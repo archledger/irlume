@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import struct
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import time
 MARKER = "IRLUME_TASK6 "
 MEDIA = Path("/run/irlume-task6-media")
 CONFIG = Path("/etc/irlume/inference-backend-v1.json")
+SETTINGS = Path("/etc/irlume/settings.conf")
 STATUS = Path("/run/irlume-backend-status-v1.sock")
 RECEIPT = Path("/usr/share/irlume/backend-activation-v1.json")
 STATE = Path("/var/lib/irlume")
@@ -65,11 +67,8 @@ def record(case, **detail):
 def isolated():
     return (os.geteuid() == 0 and os.getpid() != 1 and
             Path("/sys/class/dmi/id/product_serial").read_text().strip() == "irlume-litert-private-bookworm"
-            and os.uname().nodename == "irlume-bookworm-typed" and os.uname().machine == "x86_64"
-            and {p.name for p in Path("/sys/class/net").iterdir()} == {"lo"}
-            and not list(Path("/sys/bus/usb/devices").iterdir())
-            and not any(re.match(r"video\d|media\d|tpm", p.name) for p in Path("/dev").iterdir())
-            and not any(p.name in ("9p", "virtiofs") for p in Path("/sys/bus/virtio/drivers").iterdir())
+            and os.uname().nodename == "irlume-bookworm-typed"
+            and run("systemd-detect-virt").stdout.strip() in ("qemu", "kvm")
             and Path("/proc/1/comm").read_text().strip() == "systemd")
 
 
@@ -206,8 +205,22 @@ def sealed_runtime(pid):
 
 
 def matrix():
+    # Check the same boundaries as the pinned first-boot fixture before
+    # mounting media or changing guest state. USB need not exist in sysfs.
+    require(os.uname().machine == "x86_64" and os.uname().release == "6.1.0-56-amd64",
+            "not the pinned guest kernel")
+    require(socket.if_nameindex() == [(1, "lo")] and not Path("/dev/bus/usb").exists(),
+            "guest has a network or USB device")
+    require(not any(list(Path("/dev").glob(prefix + "*")) for prefix in ("video", "media", "tpm")),
+            "guest has a camera or TPM")
+    require(not any(" - 9p " in row or " - virtiofs " in row for row in
+                    Path("/proc/self/mountinfo").read_text().splitlines()), "guest has a host share")
+    require(not Path("/usr/bin/irlumed").exists() and not STATE.exists() and
+            not Path("/usr/sbin/lightdm").exists(), "guest was not pristine")
+    require(run("dpkg", "--print-architecture").stdout.strip() == "amd64", "not a Debian amd64 install")
+
     MEDIA.mkdir(mode=0o755)
-    run("mount", "-o", "ro,nosuid,nodev,noexec", "/dev/vdb", str(MEDIA))
+    run("mount", "-o", "ro,nosuid,nodev,noexec", "/dev/disk/by-label/cidata", str(MEDIA))
     require("ro" in run("findmnt", "-nro", "OPTIONS", str(MEDIA)).stdout.strip().split(","),
             "candidate media is not read-only")
     run("sha256sum", "--quiet", "--strict", "-c", "MEDIA-SHA256SUMS", timeout=60, cwd=MEDIA)
@@ -228,7 +241,8 @@ def matrix():
     pam = snapshot(Path("/etc/pam.d"))
     identity()
     mismatch = run(*APT, "--simulate", "install", package["addon"], check=False)
-    require(mismatch.returncode != 0 and "irlume-backend-activation-v1-" in mismatch.stderr,
+    require(mismatch.returncode != 0 and
+            "irlume-backend-activation-v1-" in mismatch.stdout + mismatch.stderr,
             "same-version standard base satisfied the addon")
     record("same-version-standard-refused")
     run(*INSTALL, "--reinstall", package["capable"], timeout=175)
@@ -262,6 +276,7 @@ def matrix():
     run("chpasswd", input_text=f"irlume-vm-test:{password}\n")
     absent_profile()
     retry = snapshot(STATE / "retry")
+    policy_digest = digest(SETTINGS) if SETTINGS.is_file() else None
     run("systemctl", "stop", *UNITS)
     require("Active: unconfirmed" in passive() and all(service("ActiveState", u) == "inactive" for u in UNITS),
             "passive status started a stopped unit")
@@ -281,8 +296,9 @@ def matrix():
     absent_profile()
     cli("set", "hybrid", "--yes")
     ready_for(HYBRID)
-    require(snapshot(STATE / "retry") == retry and snapshot(Path("/etc/pam.d")) == pam,
-            "PAM or retry state changed")
+    require(snapshot(STATE / "retry") == retry and snapshot(Path("/etc/pam.d")) == pam and
+            (digest(SETTINGS) if SETTINGS.is_file() else None) == policy_digest,
+            "PAM, consent configuration or retry state changed")
     run("/usr/libexec/irlume/check-legacy-downgrade")
     run("mount", "--bind", "/usr/share", "/usr/share")
     try:
@@ -300,7 +316,9 @@ def check_profile_evidence(steps):
     require(empty is None, "first LiteRT selection inherited a profile")
     require(b_again is not None, "missing LiteRT profile evidence")
     for value in (a, b, a_again, b_again):
-        require(isinstance(value, tuple) and re.fullmatch("[a-f0-9]{64}", value[1]),
+        require(isinstance(value, tuple) and len(value) == 2 and
+                isinstance(value[0], str) and value[0] and
+                isinstance(value[1], str) and re.fullmatch("[a-f0-9]{64}", value[1]),
                 "expected profile reference and stored digest")
     require(a == a_again and b == b_again and a != b, "wrong retained profile")
 

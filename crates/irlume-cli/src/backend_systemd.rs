@@ -1309,11 +1309,10 @@ impl<H: Host> ActivationOps for Systemd<H> {
             QuiesceReason::Unverifiable
         })?;
         let were_active = if self.target == Backend::LiteRt {
-            let paired = admit::paired(&states[0], &states[1]).map_err(|refusal| {
+            admit::paired(&states[0], &states[1]).map_err(|refusal| {
                 self.record(refusal);
                 QuiesceReason::StateChanged
-            })?;
-            paired
+            })?
         } else {
             !states.iter().all(State::dead)
         };

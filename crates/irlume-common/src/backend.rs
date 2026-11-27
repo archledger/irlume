@@ -91,11 +91,24 @@ pub enum BackendLeaseKind {
     EngineExclusive,
 }
 
-/// A trusted backend activation lock. Closing the descriptor releases it.
+/// A trusted backend activation lock, held while the guard is live.
 #[derive(Debug)]
 #[must_use = "the lease is held only while the guard is live"]
 pub struct BackendLease {
     _file: File,
+}
+
+impl Drop for BackendLease {
+    fn drop(&mut self) {
+        // Release the lease here and now. Closing the descriptor alone would
+        // leave that to the last copy of it: a child forked while the lease
+        // was held keeps its copy until it execs, and a helper that outlived
+        // its deadline keeps its copy until it is reaped. Either would hold a
+        // fence or the writer lock after the transaction let it go.
+        // SAFETY: `_file` owns a live descriptor until this returns, and flock
+        // takes flags only.
+        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Try to acquire a root-only lock in the trusted [`SELECTION_PATH`] directory.
@@ -703,6 +716,49 @@ mod tests {
         drop(writer);
         let _writer = acquire(BackendLeaseKind::Writer).unwrap().unwrap();
         assert_eq!(fixture.read().unwrap(), ABSENT_SELECTION);
+    }
+
+    /// A copy of the lease's descriptor must not keep the lease held once its
+    /// guard is dropped. A child forked while the lease was held has such a
+    /// copy until it execs, and a helper that outlived its deadline has one
+    /// until it is reaped: either way the next acquirer would meet a lease
+    /// nobody holds, and a daemon could not start after a transaction. A
+    /// duplicated descriptor is one more reference to the same open file
+    /// description, which is exactly what that child keeps.
+    #[test]
+    fn backend_leases_release_when_dropped_while_a_copy_of_the_descriptor_is_open() {
+        let fixture = Fixture::new();
+        for kind in [
+            BackendLeaseKind::EngineExclusive,
+            BackendLeaseKind::EngineShared,
+            BackendLeaseKind::Writer,
+        ] {
+            let acquire =
+                |kind| try_backend_lease_from(&fixture.base, Path::new(RECORD), fixture.uid, kind);
+            let lease = acquire(kind).unwrap().unwrap();
+            let copy = lease._file.try_clone().unwrap();
+
+            // The copy is open. The dropped lease is released all the same,
+            // at once: the same mode is taken again, and so is the other
+            // mode of the same file.
+            drop(lease);
+            let again = acquire(kind).unwrap_or_else(|error| {
+                panic!("{kind:?}: a dropped lease is still held while a copy of its descriptor is open: {error}")
+            });
+            assert!(again.is_some());
+            drop(again);
+            if kind != BackendLeaseKind::Writer {
+                let other = acquire(match kind {
+                    BackendLeaseKind::EngineExclusive => BackendLeaseKind::EngineShared,
+                    _ => BackendLeaseKind::EngineExclusive,
+                })
+                .unwrap()
+                .expect("the other mode of the same file is free too");
+                drop(other);
+            }
+            // The copy was open throughout.
+            assert!(copy.metadata().is_ok());
+        }
     }
 
     thread_local! {

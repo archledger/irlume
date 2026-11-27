@@ -195,11 +195,7 @@ impl Receipt {
             }
         }
         let meta = daemon.metadata()?;
-        if meta.mode() & 0o7777 != 0o755
-            || meta.nlink() != 1
-            || meta.len() == 0
-            || meta.len() > MAX_DAEMON
-        {
+        if !packaged_image_shape(&meta) {
             return Err(invalid());
         }
         let mut input = (&mut daemon).take(MAX_DAEMON + 1);
@@ -246,6 +242,12 @@ fn open_while_present(
         },
         Err(error) => Err(error),
     }
+}
+
+/// Whether an installed image has the packaged shape: mode `0755`, one
+/// link, neither empty nor over the size bound.
+fn packaged_image_shape(meta: &Metadata) -> bool {
+    meta.mode() & 0o7777 == 0o755 && meta.nlink() == 1 && meta.len() > 0 && meta.len() <= MAX_DAEMON
 }
 
 fn bookworm(release: &str) -> bool {
@@ -558,6 +560,48 @@ mod tests {
         // A receipt for other bytes names no installed image.
         let other = Fixture::receipt(&crate::sha256_hex(b"another daemon"));
         assert!(fixture.verify(&other, &image, &service).is_err());
+    }
+
+    #[test]
+    fn backend_receipt_judges_the_image_shape_on_its_own() {
+        let fixture = Fixture::new();
+        // Each clause of the shape refuses by itself: no digest takes part,
+        // so removing one clause fails here and nowhere else.
+        let shape = |path: &Path| packaged_image_shape(&fs::metadata(path).unwrap());
+        let image = fixture.file("image", b"approved daemon", 0o755);
+        assert!(shape(&image), "the packaged shape is admitted");
+
+        for mode in [0o700, 0o750, 0o4755, 0o777] {
+            fs::set_permissions(&image, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!shape(&image), "mode {mode:o}");
+        }
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(shape(&image));
+
+        let link = fixture.path.join("image-link");
+        fs::hard_link(&image, &link).unwrap();
+        assert!(!shape(&image), "a second link");
+        fs::remove_file(&link).unwrap();
+        assert!(shape(&image));
+
+        let empty = fixture.file("empty", b"", 0o755);
+        assert!(!shape(&empty), "an empty image");
+
+        let huge = fixture.file("huge", b"", 0o755);
+        File::options()
+            .write(true)
+            .open(&huge)
+            .unwrap()
+            .set_len(MAX_DAEMON + 1)
+            .unwrap();
+        assert!(!shape(&huge), "over the size bound");
+        File::options()
+            .write(true)
+            .open(&huge)
+            .unwrap()
+            .set_len(MAX_DAEMON)
+            .unwrap();
+        assert!(shape(&huge), "at the size bound");
     }
 
     #[test]

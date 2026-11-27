@@ -237,11 +237,13 @@ no-op that reports the current state and touches no unit.
   (`backend_leases_loser_of_a_creation_race_opens_the_winners_file`), no
   lease without the directory, and removal with its durability distinction.
 - `crates/irlume-common/src/backend_receipt.rs`: the object-only decoder,
-  absence confirmed by a second look, the trusted walk, and each file check
-  of the receipt (`backend_receipt_requires_the_packaged_daemon_shape`).
+  absence confirmed by a second look, the trusted walk, each file check
+  of the receipt (`backend_receipt_requires_the_packaged_daemon_shape`), and
+  the image's shape judged on its own
+  (`backend_receipt_judges_the_image_shape_on_its_own`).
 - `crates/irlume-common/src/backend_status.rs`: the single-frame protocol,
-  the root peer check, refusal before connecting, and the unknown readiness
-  arm.
+  the root peer check, each path clause refusing before connecting on its
+  own, and the unknown readiness arm.
 - `crates/irlume-common/tests/backend_activation.rs`: the transaction, with
   a typed reason at each boundary, the resume after a refused switch and a
   failed resume, both rechecks, the removal that restores Hybrid and the

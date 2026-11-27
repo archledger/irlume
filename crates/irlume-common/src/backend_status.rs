@@ -79,22 +79,27 @@ impl BackendStatus {
 /// Fails on missing or busy endpoint, a non-root peer, an invalid frame, or
 /// reaching the deadline. The caller must not infer active from such a failure.
 pub fn query(deadline: Instant) -> io::Result<(u32, BackendStatus)> {
-    query_at(Path::new("/run"), Path::new(STATUS_PATH), deadline)
+    query_at(Path::new("/run"), Path::new(STATUS_PATH), 0, deadline)
 }
 
-/// [`query`] against `endpoint` below `dir`: the production pair, or a
-/// private pair in a test. Only the parent's kind, owner and mode, the
-/// endpoint's kind and owner, and the peer's credentials decide. Nothing
-/// here can start a process.
-fn query_at(dir: &Path, endpoint: &Path, deadline: Instant) -> io::Result<(u32, BackendStatus)> {
+/// [`query`] against `endpoint` below a directory that must belong to
+/// `owner`: the production pair with root, or a private pair in a test.
+/// Only the parent's kind, owner and mode, the endpoint's kind and owner,
+/// and the peer's credentials decide. Nothing here can start a process.
+fn query_at(
+    dir: &Path,
+    endpoint: &Path,
+    owner: u32,
+    deadline: Instant,
+) -> io::Result<(u32, BackendStatus)> {
     let _ = remaining(deadline)?;
     let dir = std::fs::symlink_metadata(dir)?;
     let found = std::fs::symlink_metadata(endpoint)?;
     if !dir.is_dir()
-        || dir.uid() != 0
+        || dir.uid() != owner
         || dir.mode() & 0o022 != 0
         || !found.file_type().is_socket()
-        || found.uid() != 0
+        || found.uid() != owner
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -343,31 +348,103 @@ mod tests {
             }
         }
         let held = Private(dir.clone());
+        let owner = std::fs::metadata(&dir).unwrap().uid();
         let endpoint = dir.join("status.sock");
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        // The listener stands where the endpoint must be. Whether it saw a
+        // connection tells a refusal before connecting from one made after.
+        let listener = UnixListener::bind(dir.join("stage.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let connected = |listener: &UnixListener| listener.accept().is_ok();
+        let refusal = |dir: &Path, owner: u32| {
+            query_at(dir, &endpoint, owner, deadline)
+                .unwrap_err()
+                .kind()
+        };
+        // One clause refuses alone: everything else about the paths is as the
+        // production pair has it, for the owner the call expects.
+        let alone = |dir: &Path, owner: u32, why: &str| {
+            assert_eq!(
+                refusal(dir, owner),
+                io::ErrorKind::PermissionDenied,
+                "{why}"
+            );
+            assert!(!connected(&listener), "{why} must refuse before connecting");
+        };
 
-        // Each refusal comes from what the paths are, never from the
-        // caller's uid, and comes before any connection.
-        assert_eq!(
-            query_at(&dir, &endpoint, deadline).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        // No endpoint: nothing to connect to.
+        assert_eq!(refusal(&dir, owner), io::ErrorKind::NotFound);
+
+        // An entry that is not a socket.
         std::fs::write(&endpoint, b"not a socket").unwrap();
-        assert_eq!(
-            query_at(&dir, &endpoint, deadline).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        let _listener = UnixListener::bind(dir.join("stage.sock")).unwrap();
+        alone(&dir, owner, "an entry that is not a socket");
+        std::fs::remove_file(&endpoint).unwrap();
         std::fs::rename(dir.join("stage.sock"), &endpoint).unwrap();
+
+        // A parent that is not a directory.
+        alone(&endpoint, owner, "a parent that is not a directory");
+
+        // A directory that group or others can write.
         for mode in [0o775, 0o757] {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
-            assert_eq!(
-                query_at(&dir, &endpoint, deadline).unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied,
-                "{mode:o}"
-            );
+            alone(&dir, owner, &format!("a directory with mode {mode:o}"));
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Both entries here belong to the caller, so the two owner clauses
+        // are told apart only through a directory that belongs to another
+        // account and that group and others cannot write. Where the host has
+        // one, each clause refuses alone; where it has none, only their sum
+        // is shown here, and the cases that run a real daemon in a private
+        // root (`backend_startup`) keep them apart.
+        let another = ["/", "/usr", "/etc"].into_iter().find_map(|candidate| {
+            let meta = std::fs::symlink_metadata(candidate).ok()?;
+            (meta.is_dir() && meta.uid() != owner && meta.mode() & 0o022 == 0)
+                .then_some((Path::new(candidate), meta.uid()))
+        });
+        match another {
+            Some((dir, its_owner)) => {
+                alone(dir, owner, "a directory of another owner");
+                alone(dir, its_owner, "a socket of another owner");
+            }
+            None if owner != 0 => {
+                alone(&dir, owner ^ 1, "a directory or socket of another owner");
+            }
+            None => {
+                // Root can still hand the entries to another account. A user
+                // namespace with one mapped uid refuses that, and the clauses
+                // then stay with the cases named above.
+                let c_path = |path: &Path| path.as_os_str().as_bytes().as_ptr().cast();
+                // SAFETY: the endpoint is this test's private socket, and chown
+                // changes only its owner.
+                let handed = unsafe { libc::chown(c_path(&endpoint), 1, 0) };
+                if handed == 0 {
+                    alone(&dir, owner, "a socket of another owner");
+                    // SAFETY: the same private socket, given back to its owner.
+                    let returned = unsafe { libc::chown(c_path(&endpoint), owner, 0) };
+                    assert_eq!(returned, 0);
+                    // SAFETY: the private fixture directory, handed to another
+                    // account.
+                    let handed = unsafe { libc::chown(c_path(&dir), 1, 0) };
+                    assert_eq!(handed, 0);
+                    alone(&dir, owner, "a directory of another owner");
+                    // SAFETY: the same private directory, given back to its
+                    // owner.
+                    let returned = unsafe { libc::chown(c_path(&dir), owner, 0) };
+                    assert_eq!(returned, 0);
+                }
+            }
+        }
+
+        // Every path clause satisfied: the connection is made, and only the
+        // peer's credentials, or a reply that never comes, can still refuse.
+        let short = Instant::now() + Duration::from_millis(300);
+        let result = query_at(&dir, &endpoint, owner, short);
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            connected(&listener),
+            "satisfied path clauses must lead to a connection"
+        );
         drop(held);
     }
 }

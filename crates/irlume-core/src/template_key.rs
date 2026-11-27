@@ -2711,26 +2711,36 @@ mod tests {
     #[test]
     fn writes_that_check_a_key_first_use_the_unmoved_loader() {
         let source = include_str!("template_key.rs");
-        for wrapper in [
-            "ensure_key_unlocked",
-            "ensure_enrollment_key_unlocked",
-            "ensure_camera_store_key",
-            "setup_recovery",
+        for (wrapper, admission, end) in [
+            ("ensure_key_unlocked", "load_key_unmoved_as", "\n}\n"),
+            (
+                "ensure_enrollment_key_unlocked",
+                "KeyLoadPolicy::Keep",
+                "\n}\n",
+            ),
+            (
+                "ensure_camera_store_key",
+                "with_camera_store_key(HYBRID",
+                "\n}\n",
+            ),
+            ("with_camera_store_key<R>", "KeyLoadPolicy::Keep", "\n}\n"),
+            ("setup_recovery", "HYBRID.setup_recovery", "\n}\n"),
+            ("setup_recovery_guarded", "KeyLoadPolicy::Keep", "\n    }\n"),
         ] {
             let signature = format!("fn {wrapper}(");
             let body = source
                 .split_once(&signature)
                 .unwrap_or_else(|| panic!("missing production wrapper {wrapper}"))
                 .1
-                .split_once("\n}\n")
+                .split_once(end)
                 .unwrap_or_else(|| panic!("missing end of production wrapper {wrapper}"))
                 .0;
             assert!(
-                body.contains("load_key_unmoved_as"),
+                body.contains(admission),
                 "{wrapper} must check the key before it can move"
             );
             assert!(
-                !body.contains("load_key_as,"),
+                !body.contains("load_key_as,") && !body.contains("KeyLoadPolicy::Upgrade"),
                 "{wrapper} must not pass the moving loader"
             );
         }

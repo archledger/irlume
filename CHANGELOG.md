@@ -18,6 +18,11 @@ All notable changes to irlume are documented here. This project adheres to
   from frames the daemon already assesses, without sending webcam
   images or facial landmarks.
 
+- Stage a private optional Debian LiteRT payload tied to the exact capable
+  base receipt. Standard packages still ship Hybrid only. The legacy
+  downgrade check refuses unconfirmed Hybrid, retained LiteRT state, or
+  pending account-wide removal (ADR-0042 §4, §7).
+
 - TUI Preferences shows the configured and confirmed active inference
   backend and lets an administrator select LiteRT or restore Hybrid after
   machine-wide confirmation (ADR-0042 §6, §8).

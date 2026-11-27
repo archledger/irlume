@@ -12,6 +12,25 @@ wired yet, and nothing touches your login until you ask. Two ways to set up:
 Both do the same thing. The password is always the fallback; no step can lock
 you out.
 
+## Optional inference backend
+
+Regular packages use Hybrid (ONNX Runtime and TFLite). The private Debian 12
+amd64 LightDM qualification lane builds an explicit capable `irlume` base
+and a separate `irlume-litert-backend` payload. The payload is not a public
+installation option. Installing it alongside its matching base does not
+select LiteRT, change PAM, or move enrollments.
+
+On a qualified install, verify password sign-in and administrator recovery
+before using [the backend commands](../reference/COMMANDS.md#inference-backend).
+Every account needs a separate LiteRT enrollment. Returning to Hybrid restores
+use of the original Hybrid enrollment, without deleting the LiteRT one. Preview
+1 is not an upgrade or enrollment migration source; restore the verified
+stable setup before using a new LiteRT v1 install.
+
+Do not replace the capable package with an older stable-only package while it
+still has LiteRT state or a pending account-wide removal. Use the
+[guarded downgrade procedure](../security/LITERT_OPT_IN_QUALIFICATION.md#rollback-and-legacy-downgrade).
+
 ---
 
 ## Guided setup (TUI)

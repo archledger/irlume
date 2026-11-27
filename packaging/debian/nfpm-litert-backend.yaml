@@ -1,0 +1,44 @@
+# Private payload build. Never use this manifest directly to publish a package.
+name: irlume-litert-backend
+arch: amd64
+platform: linux
+version: ${IRLUME_LITERT_PACKAGE_VERSION}
+section: admin
+priority: optional
+maintainer: Wisbendji Fimerlus <archledger236@gmail.com>
+description: |
+  Optional CPU-only LiteRT v1 runtime and models for a matching Irlume base.
+  Installing the payload does not select the backend or change PAM or units.
+homepage: https://github.com/archledger/irlume
+depends:
+  - irlume (= ${IRLUME_LITERT_PACKAGE_VERSION})
+  - ${IRLUME_LITERT_CAPABILITY}
+contents:
+  - src: runtime/libtensorflowlite_c.so
+    dst: /usr/lib/irlume/litert-v1/libtensorflowlite_c.so
+  - src: models/face_detection_yunet_2023mar_float32.tflite
+    dst: /usr/share/irlume/litert-v1/face_detection_yunet_2023mar_float32.tflite
+  - src: models/glintr100_float32.tflite
+    dst: /usr/share/irlume/litert-v1/glintr100_float32.tflite
+  - src: models/face_landmarks_detector.tflite
+    dst: /usr/share/irlume/litert-v1/face_landmarks_detector.tflite
+  - src: models/blaze_face_short_range_float32.tflite
+    dst: /usr/share/irlume/litert-v1/blaze_face_short_range_float32.tflite
+  - src: models/liveness_vit_float32.tflite
+    dst: /usr/share/irlume/litert-v1/liveness_vit_float32.tflite
+  - src: models/flir_float32.tflite
+    dst: /usr/share/irlume/litert-v1/flir_float32.tflite
+  - src: models/payload-abi
+    dst: /usr/share/irlume/litert-v1/payload-abi
+  - src: docs/PREVIEW-NOTICES.md
+    dst: /usr/share/doc/irlume-litert-backend/PREVIEW-NOTICES.md
+  - src: docs/SOURCE-AND-VERIFICATION.md
+    dst: /usr/share/doc/irlume-litert-backend/SOURCE-AND-VERIFICATION.md
+  - src: docs/runtime-notices.tar.gz
+    dst: /usr/share/doc/irlume-litert-backend/runtime-notices.tar.gz
+  - src: docs/runtime.spdx.json
+    dst: /usr/share/doc/irlume-litert-backend/runtime.spdx.json
+  - src: docs/PROVENANCE
+    dst: /usr/share/doc/irlume-litert-backend/PROVENANCE
+  - src: docs/SHA256SUMS
+    dst: /usr/share/doc/irlume-litert-backend/SHA256SUMS

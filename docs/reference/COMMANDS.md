@@ -50,6 +50,12 @@ Conventions that apply everywhere:
 | `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
 | `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal, but no LiteRT payload or receipt |
 
+### Inference backend
+
+The LiteRT commands require the matching capable Debian base and optional
+payload for selection. They do not make the payload publicly available.
+See [qualification and downgrade checks](../security/LITERT_OPT_IN_QUALIFICATION.md).
+
 [TUI Preferences](TUI.md#inference-backend) shows the same passive status
 and runs the matching CLI's fixed `auth backend set <target> --yes` after
 administrator confirmation. Use the CLI from the same Irlume version as the

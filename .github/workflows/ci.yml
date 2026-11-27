@@ -694,6 +694,9 @@ jobs:
           bash scripts/ci-bubblewrap.sh
           ./scripts/check-packaging-parity.sh
 
+      - name: LiteRT Debian packaging contracts (asset-free)
+        run: python3 -B packaging/debian/test-litert-backend-package.py
+
       # Nothing validated the AppArmor profiles until 0.9.0, and they are the
       # only confinement on the Debian/Ubuntu lane. A profile that fails to
       # parse does not confine, and the two bugs this release fixed (a missing

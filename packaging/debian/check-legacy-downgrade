@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright the irlume contributors.
+set -eu
+
+ready='Active: Hybrid (ONNX Runtime and TFLite) (engine ready, not authentication qualification)'
+
+safe_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] &&
+        [ "$(find -P "$1" -maxdepth 0 -uid 0 ! -perm /022 -printf safe)" = safe ]
+}
+
+check_state() {
+    state=$1
+    [ "$2" = "$ready" ] || return 1
+    records=$(find -P /etc/irlume -maxdepth 1 -name inference-backend-v1.json -printf x -quit) || return 1
+    [ -z "$records" ] || return 1
+    safe_dir "$state" || return 1
+    records=$(find -P "$state" -maxdepth 1 -name '.face-removal-*' -printf x -quit) || return 1
+    [ -z "$records" ] || return 1
+    profiles="$state/litert-v1"
+    if [ -e "$profiles" ] || [ -L "$profiles" ]; then
+        safe_dir "$profiles" || return 1
+        # Empty directories left by the store are harmless. Refuse every
+        # non-directory and any unsafe directory, including unknown records.
+        records=$(find -P "$profiles" \( ! -type d -o ! -uid 0 -o -perm /022 \) -printf x -quit) || return 1
+        [ -z "$records" ] || return 1
+    fi
+}
+
+case ${1-}:$# in
+    :0) ;;
+    *) echo "usage: $0" >&2; exit 2 ;;
+esac
+
+PATH=/usr/bin:/bin
+LC_ALL=C
+export PATH LC_ALL
+if [ "$(id -u)" != 0 ]; then
+    echo 'The legacy downgrade check requires root.' >&2
+    exit 1
+fi
+refuse() {
+    echo 'Legacy downgrade refused. Keep Hybrid on the current version until Hybrid is confirmed active and no LiteRT state or pending account-wide removal remains.' >&2
+    exit 1
+}
+for dir in /var /var/lib /etc /etc/irlume; do safe_dir "$dir" || refuse; done
+status=$(env -i PATH="$PATH" LC_ALL=C /usr/bin/irlume auth backend status) || refuse
+active=$(printf '%s\n' "$status" | sed -n '/^Active:/p')
+check_state /var/lib/irlume "$active" || refuse
+echo 'Hybrid is confirmed active; no saved LiteRT state or pending account-wide removal was found.'

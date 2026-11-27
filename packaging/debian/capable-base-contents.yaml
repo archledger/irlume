@@ -1,0 +1,12 @@
+  - src: ../../.deb-staging/backend-activation-v1.json
+    dst: /usr/share/irlume/backend-activation-v1.json
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ./check-legacy-downgrade
+    dst: /usr/libexec/irlume/check-legacy-downgrade
+    file_info:
+      mode: 0755
+      owner: root
+      group: root

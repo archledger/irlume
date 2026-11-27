@@ -5324,10 +5324,12 @@ fn group_handle(id: &str) -> String {
 /// The store id a peer's `group` names: the id itself, or the id whose
 /// group handle it is. An unknown value passes through unchanged so the
 /// store's own "no such group" refusal names what the peer sent.
-fn resolve_group_id(user: &str, group: &str) -> String {
-    let store = irlume_core::multi_camera::load_secondary(
-        &irlume_core::multi_camera::secondary_store_path(user),
-    );
+fn resolve_group_id(
+    namespace: irlume_core::backend_enrollment::EnrollmentStore,
+    user: &str,
+    group: &str,
+) -> String {
+    let store = namespace.load_secondary(user);
     let Ok(Some(store)) = store else {
         return group.to_owned();
     };
@@ -5816,6 +5818,11 @@ fn summary_owner(
         _ => None,
     };
     Ok((owner, held))
+}
+
+fn uses_legacy_enrollment_cache(engine: &irlume_auth::Engine) -> bool {
+    let selection = engine.profile_selection();
+    selection.backend == irlume_common::backend::Backend::Hybrid && selection.generation == [0; 16]
 }
 
 fn publish_enrollment_summary(user: &str, summary: EnrollmentSummary) {
@@ -9526,17 +9533,17 @@ fn split_group_authorization(
     let pair = engine
         .prepared_enrollment_binding()
         .map_err(|error| error.to_string())?;
-    let store = irlume_core::multi_camera::load_secondary(
-        &irlume_core::multi_camera::secondary_store_path(user),
-    )
-    .map_err(|error| error.to_string())?
-    .unwrap_or_else(|| irlume_core::multi_camera::SecondaryStore {
-        format_version: irlume_core::multi_camera::SECONDARY_STORE_VERSION,
-        owner: user.to_owned(),
-        generation: 0,
-        primary_snapshot_sha256: String::new(),
-        groups: Vec::new(),
-    });
+    let store = engine
+        .enrollment_store()
+        .load_secondary(user)
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| irlume_core::multi_camera::SecondaryStore {
+            format_version: irlume_core::multi_camera::SECONDARY_STORE_VERSION,
+            owner: user.to_owned(),
+            generation: 0,
+            primary_snapshot_sha256: String::new(),
+            groups: Vec::new(),
+        });
     let group =
         irlume_core::multi_camera::derive_group_id(&store, pair.rgb_identity(), pair.ir_identity())
             .as_str()
@@ -9809,9 +9816,7 @@ fn dispatch_after_authorization(
                         file_digest_now(&namespace.primary_path(&user)),
                     );
                     sum.owner = owner;
-                    if engine.profile_selection().generation == [0; 16]
-                        && namespace.backend() == irlume_common::backend::Backend::Hybrid
-                    {
+                    if uses_legacy_enrollment_cache(engine) {
                         publish_enrollment_summary(&user, sum.clone());
                     }
                     let mut response = sum.into_response_for(peer, handles);
@@ -10189,7 +10194,7 @@ fn dispatch_after_authorization(
             // A handle-correlating client names the group by its handle;
             // the store id it resolves to may carry the serial, so the
             // replies name the group as the peer named it.
-            let store_id = resolve_group_id(&user, &group);
+            let store_id = resolve_group_id(engine.enrollment_store(), &user, &group);
             match remove_camera_group(engine, peer, &user, &store_id) {
                 Ok(()) => Response::Ok(format!(
                     "camera group '{group}' removed; in-flight use refuses at its boundary"
@@ -11462,16 +11467,19 @@ fn set_require_eyes_open_off(user: &str, engine: &irlume_auth::Engine) -> Respon
     enrollment.require_eyes_open = false;
     match engine.save_profile(&enrollment) {
         Ok(()) => {
-            let mut summary = summarize_enrollment(
-                Some(&enrollment),
-                engine.embed_space(),
-                engine.ir_space(),
-                engine.ir_dim(),
-            );
-            summarize_camera_groups(&mut summary, user, engine);
-            summary.primary_digest = primary_digest_now(user);
-            summary.owner = owner;
-            publish_enrollment_summary(user, summary);
+            if uses_legacy_enrollment_cache(engine) {
+                let mut summary = summarize_enrollment(
+                    Some(&enrollment),
+                    engine.embed_space(),
+                    engine.ir_space(),
+                    engine.ir_dim(),
+                );
+                summarize_camera_groups(&mut summary, user, engine);
+                summary.primary_digest =
+                    file_digest_now(&engine.enrollment_store().primary_path(user));
+                summary.owner = owner;
+                publish_enrollment_summary(user, summary);
+            }
             Response::Ok("require-eyes-open disabled".into())
         }
         Err(error) => Response::Error(error.to_string()),
@@ -28334,6 +28342,99 @@ mod tests {
             3,
             "derived_at_start: declared, set from the start-up step's answer and read by the \
              census, nothing else"
+        );
+    }
+
+    #[test]
+    fn task2_review_group_handle_and_summary_follow_the_selected_store() {
+        use irlume_common::backend::{Backend, Selection};
+        use irlume_core::backend_enrollment::EnrollmentStore;
+        let _g = env_lock();
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let mut e = engine();
+        let sb = sandbox("backend-group-review");
+        let user = "carol";
+        let _account = irlume_core::account::remember(user, 4042);
+        let lite = EnrollmentStore::for_backend(Backend::LiteRt);
+        let hybrid = EnrollmentStore::HYBRID;
+        let lite_dir = sb.dir.join("litert-v1");
+        std::fs::create_dir(&lite_dir).unwrap();
+        let (_, stable) = camera_group_fixture(&sb.dir);
+        let (mut active_primary, mut active) = camera_group_fixture(&lite_dir);
+        active_primary.uid = Some(4042);
+        active_primary.profiles[0].scans[0].embed_space = Some(e.embed_space().into());
+        write_enrollment(&lite_dir, &active_primary);
+        active.primary_snapshot_sha256 =
+            irlume_common::sha256_hex(&std::fs::read(lite.primary_path(user)).unwrap());
+        active.groups[0].id =
+            irlume_core::multi_camera::CameraGroupId::new("cam-active".into()).unwrap();
+        for (store, secondary) in [(hybrid, stable), (lite, active)] {
+            let path = store.secondary_path(user);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            irlume_core::multi_camera::save_secondary_resolved(&path, &secondary, |_| Ok(None))
+                .unwrap();
+        }
+        let inactive_key = hybrid.key_path(user);
+        std::fs::create_dir_all(inactive_key.parent().unwrap()).unwrap();
+        std::fs::write(&inactive_key, b"synthetic inactive sentinel").unwrap();
+        let inactive = std::fs::read(hybrid.secondary_path(user)).unwrap();
+        let selected = Selection {
+            backend: Backend::LiteRt,
+            generation: [4; 16],
+        };
+        e.set_fixture_profile_selection(selected);
+        let request = || {
+            Request::RemoveCameraGroup {
+                user: user.into(),
+                group: group_handle("cam-active"),
+            }
+            .bind_profile_generation(selected.generation)
+        };
+        let first = dispatch(request(), &peer(0), &mut e);
+        let active_bytes = std::fs::read(lite.secondary_path(user)).unwrap();
+        let marker = sb.dir.join(format!(
+            ".face-removal-{}",
+            irlume_common::sha256_hex(user.as_bytes())
+        ));
+        std::fs::write(&marker, b"synthetic pending marker").unwrap();
+        let pending = dispatch(request(), &peer(0), &mut e);
+        assert_eq!(
+            std::fs::read(lite.secondary_path(user)).unwrap(),
+            active_bytes
+        );
+        std::fs::remove_file(marker).unwrap();
+        let eyes = dispatch(
+            Request::SetRequireEyesOpen {
+                user: user.into(),
+                on: false,
+            }
+            .bind_profile_generation(selected.generation),
+            &peer(0),
+            &mut e,
+        );
+        let leaked_summary = cached_enrollment_summary(user).is_some();
+        e.set_fixture_profile_selection(Selection {
+            backend: Backend::Hybrid,
+            generation: [0; 16],
+        });
+        assert!(
+            matches!(first, Response::Ok(message) if message.contains(&group_handle("cam-active")) && !message.contains("cam-active"))
+        );
+        assert!(
+            matches!(pending, Response::Error(message) if message.contains("removal is pending"))
+        );
+        assert!(matches!(eyes, Response::Ok(_)), "{eyes:?}");
+        assert!(
+            !leaked_summary,
+            "an explicit backend must not seed the legacy summary cache"
+        );
+        assert_eq!(
+            std::fs::read(hybrid.secondary_path(user)).unwrap(),
+            inactive
+        );
+        assert_eq!(
+            std::fs::read(inactive_key).unwrap(),
+            b"synthetic inactive sentinel"
         );
     }
 

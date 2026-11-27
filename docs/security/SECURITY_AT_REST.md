@@ -371,6 +371,35 @@ each record it does not use, with the uids and the next step.
 - The field is additive: an older irlumed ignores it and keeps using records
   by name.
 
+### Repair an account-wide face removal
+
+`irlume profiles delete --all` reports the kind of artifact and the reason
+it could not proceed, without revealing private paths or file contents.
+Before retrying:
+
+- If ownership or a binding could not be verified, confirm the current
+  account UID and the original backend of each affected artifact. An
+  added-camera store or journal must match the verified primary snapshot.
+  A readable or authenticated stale store is not enough. Do not move
+  artifacts between accounts or backends, edit their ownership, or recreate
+  a primary just to get the removal to pass.
+- For an unreadable artifact or interrupted replacement, check the state
+  volume, access permissions, and availability of the matching template
+  key. Preserve the current state before any repair. Use only a verified
+  private backup of the matching account and backend; leave state intact
+  if the original binding cannot be established.
+- If removal is pending, do not delete, edit, or replace its removal record
+  to clear the refusal. Fix the reported storage problem or reconcile the
+  changed artifact with the original authorized removal. If the record
+  itself is unreadable or its account cannot be proved, preserve it and the
+  remaining artifacts for diagnosis. Do not re-enroll to bypass it.
+
+Once the cause is resolved, retry the same authorized
+`profiles delete --all` request for that account so the daemon can verify
+and complete it. If the selected daemon cannot serve it, repair the daemon
+or explicitly return to a working backend before retrying. Switching alone
+does not finish the removal or restore eligibility.
+
 ## Disk-theft test
 
 Simulated a full exfiltration: copied **both** the encrypted enrollment and the

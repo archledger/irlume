@@ -131,7 +131,9 @@ impl EnrollmentStore {
         self.require_layout(user)?;
         if self.0 == Backend::LiteRt {
             for path in self.removal_paths(user) {
-                present_file(&path)?;
+                present_file(&path).map_err(|_| {
+                    Error::Policy("LiteRT enrollment artifact is not usable".into())
+                })?;
             }
         }
         require_not_removing(user)
@@ -190,35 +192,109 @@ struct Removal {
 
 const MAX_REMOVAL_RECORD: usize = 128 * 1024;
 
-fn repair() -> Error {
-    Error::Policy("cannot verify ownership or safely complete removal of both face stores; ask an administrator to inspect the account's enrollment state".into())
+#[derive(Clone, Copy)]
+enum RemovalCause {
+    Unreadable,
+    Orphaned,
+    Ownership,
+    Binding,
+    Replacement,
+    Changed,
+    Durability,
+    Storage,
 }
 
-fn file_digest(path: &Path) -> Result<Option<String>> {
-    if !present_file(path)? {
+#[derive(Clone, Copy)]
+enum Artifact {
+    SecondaryJournal,
+    Secondary,
+    ReplacementJournal,
+    Primary,
+    Recovery,
+    TemplateKey,
+    Stage,
+    RemovalRecord,
+    Account,
+    AccountLock,
+    Layout,
+}
+
+const REMOVAL_ARTIFACTS: [Artifact; 6] = [
+    Artifact::SecondaryJournal,
+    Artifact::Secondary,
+    Artifact::ReplacementJournal,
+    Artifact::Primary,
+    Artifact::Recovery,
+    Artifact::TemplateKey,
+];
+
+fn refusal(cause: RemovalCause, artifact: Artifact) -> Error {
+    let detail = match cause {
+        RemovalCause::Unreadable => "unreadable or invalid",
+        RemovalCause::Orphaned => "orphaned",
+        RemovalCause::Ownership => "account ownership could not be verified",
+        RemovalCause::Binding => "binding could not be verified",
+        RemovalCause::Replacement => "interrupted replacement",
+        RemovalCause::Changed => "changed since removal was authorized",
+        RemovalCause::Durability => "durability could not be confirmed",
+        RemovalCause::Storage => "storage operation failed",
+    };
+    let class = match artifact {
+        Artifact::SecondaryJournal => "secondary store journal",
+        Artifact::Secondary => "secondary store",
+        Artifact::ReplacementJournal => "replacement journal",
+        Artifact::Primary => "primary enrollment",
+        Artifact::Recovery => "recovery envelope",
+        Artifact::TemplateKey => "template key",
+        Artifact::Stage => "staging file",
+        Artifact::RemovalRecord => "removal record",
+        Artifact::Account => "account identity",
+        Artifact::AccountLock => "account lock",
+        Artifact::Layout => "enrollment storage layout",
+    };
+    let action = match (artifact, cause) {
+        (Artifact::RemovalRecord, _) => "Preserve the removal record and matching artifacts; do not remove the record to clear this refusal.",
+        (Artifact::Account, _) => "Verify the account and UID in the account database.",
+        (_, RemovalCause::Storage | RemovalCause::Durability) => "Check filesystem access, free space and storage health.",
+        (_, RemovalCause::Changed) => "Preserve current artifacts and reconcile the change with the authorized account.",
+        (_, RemovalCause::Replacement) => "Resolve the interrupted enrollment replacement before retrying.",
+        (_, RemovalCause::Unreadable) => "Check that the artifact and any matching template key are readable and intact.",
+        _ => "Verify the artifact belongs to this account and matches its enrollment. Do not copy or relabel face data to force a match.",
+    };
+    Error::Policy(format!("Face data removal did not complete ({class}: {detail}). Administrator recovery: {action} See Security at Rest, then retry the same authorized removal when repaired."))
+}
+
+fn artifact_present(path: &Path, artifact: Artifact) -> Result<bool> {
+    present_file(path).map_err(|_| refusal(RemovalCause::Unreadable, artifact))
+}
+
+fn file_digest(path: &Path, artifact: Artifact) -> Result<Option<String>> {
+    if !artifact_present(path, artifact)? {
         return Ok(None);
     }
-    crate::replacement::digest(path)
+    crate::replacement::digest(path).map_err(|_| refusal(RemovalCause::Unreadable, artifact))
 }
 
-fn present_file(path: &Path) -> Result<bool> {
+fn present_file(path: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt as _;
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        _ => Err(repair()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a single-link regular file",
+        )),
+        Err(error) => Err(error),
     }
 }
 
 fn durable_sync(path: &Path) -> Result<()> {
     let Some(dir) = path.parent() else {
-        return Err(repair());
+        return Err(refusal(RemovalCause::Storage, Artifact::Layout));
     };
-    fs::File::open(dir).and_then(|f| f.sync_all()).map_err(io)
-}
-
-fn io(error: std::io::Error) -> Error {
-    Error::Io(error.to_string())
+    fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|error| Error::Io(error.to_string()))
 }
 
 impl EnrollmentStore {
@@ -233,25 +309,34 @@ impl EnrollmentStore {
     }
 
     fn delete_all_with(self, user: &str, mut sync: impl FnMut(&Path) -> Result<()>) -> Result<()> {
-        check_account_name(user)?;
-        let _lock = template_key::UserStateLock::acquire_raw(user)?;
+        check_account_name(user)
+            .map_err(|_| refusal(RemovalCause::Ownership, Artifact::Account))?;
+        let _lock = template_key::UserStateLock::acquire_raw(user)
+            .map_err(|_| refusal(RemovalCause::Storage, Artifact::AccountLock))?;
         let crate::account::Resolution::Uid(uid) = crate::account::resolve(user) else {
-            return Err(repair());
+            return Err(refusal(RemovalCause::Ownership, Artifact::Account));
         };
         let namespaces = [Self::HYBRID, Self::for_backend(Backend::LiteRt)];
         let marker = marker_path(user);
-        let record = if present_file(&marker)? {
-            let bytes =
-                crate::envelope::read_bounded(&marker, MAX_REMOVAL_RECORD as u64).map_err(io)?;
-            let record: Removal = serde_json::from_slice(&bytes).map_err(|_| repair())?;
-            if record.version != 1 || record.uid != uid {
-                return Err(repair());
+        let marker_refusal = |cause| refusal(cause, Artifact::RemovalRecord);
+        let record = if artifact_present(&marker, Artifact::RemovalRecord)? {
+            let bytes = crate::envelope::read_bounded(&marker, MAX_REMOVAL_RECORD as u64)
+                .map_err(|_| marker_refusal(RemovalCause::Unreadable))?;
+            let record: Removal = serde_json::from_slice(&bytes)
+                .map_err(|_| marker_refusal(RemovalCause::Unreadable))?;
+            if record.version != 1 {
+                return Err(marker_refusal(RemovalCause::Unreadable));
+            }
+            if record.uid != uid {
+                return Err(marker_refusal(RemovalCause::Ownership));
             }
             record
         } else {
             let mut files = Vec::new();
             for store in namespaces {
-                store.require_layout(user)?;
+                store
+                    .require_layout(user)
+                    .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::Layout))?;
                 files.extend(store.confirm_removal(user, uid)?);
             }
             if files.is_empty() {
@@ -262,61 +347,87 @@ impl EnrollmentStore {
                 uid,
                 files,
             };
-            let bytes = serde_json::to_vec(&record).map_err(|_| repair())?;
+            let bytes = serde_json::to_vec(&record)
+                .map_err(|_| marker_refusal(RemovalCause::Unreadable))?;
             if bytes.len() > MAX_REMOVAL_RECORD {
-                return Err(repair());
+                return Err(marker_refusal(RemovalCause::Unreadable));
             }
-            fs::create_dir_all(irlume_common::state_dir()).map_err(io)?;
-            match irlume_common::write_atomic_reporting(&marker, &bytes, 0o600).map_err(io)? {
+            fs::create_dir_all(irlume_common::state_dir())
+                .map_err(|_| refusal(RemovalCause::Storage, Artifact::Layout))?;
+            match irlume_common::write_atomic_reporting(&marker, &bytes, 0o600)
+                .map_err(|_| marker_refusal(RemovalCause::Storage))?
+            {
                 irlume_common::AtomicWrite::Durable => {}
-                irlume_common::AtomicWrite::VisibleNotDurable(error) => return Err(io(error)),
+                irlume_common::AtomicWrite::VisibleNotDurable(_) => {
+                    return Err(marker_refusal(RemovalCause::Durability))
+                }
             }
             record
         };
         // The account lock may have created the state root on a source install.
         // Sync both directory entries before relying on the suppression.
-        durable_sync(&marker)?;
-        durable_sync(&irlume_common::state_dir())?;
+        durable_sync(&marker).map_err(|_| marker_refusal(RemovalCause::Durability))?;
+        durable_sync(&irlume_common::state_dir())
+            .map_err(|_| marker_refusal(RemovalCause::Durability))?;
         // Check all remaining artifacts before unlinking anything. The persisted
         // manifest is bound to the held UID, exact layout and verified bytes.
         for store in namespaces {
-            store.require_layout(user)?;
+            store
+                .require_layout(user)
+                .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::Layout))?;
             let paths = store.removal_paths(user);
             let stages = removal_stages(&paths)?;
-            for path in paths.into_iter().chain(stages) {
-                if present_file(&path)?
+            for (path, artifact) in paths
+                .into_iter()
+                .zip(REMOVAL_ARTIFACTS)
+                .chain(stages.into_iter().map(|path| (path, Artifact::Stage)))
+            {
+                if artifact_present(&path, artifact)?
                     && !record.files.iter().any(|(recorded, _)| *recorded == path)
                 {
-                    return Err(repair());
+                    return Err(refusal(RemovalCause::Changed, artifact));
                 }
             }
         }
-        for (path, expected) in &record.files {
-            if !namespaces.iter().any(|store| {
-                let targets = store.removal_paths(user);
-                targets.contains(path)
-                    || targets
+        let classify = |path: &Path| {
+            namespaces
+                .iter()
+                .find_map(|store| {
+                    let targets = store.removal_paths(user);
+                    if let Some(index) = targets.iter().position(|target| target == path) {
+                        Some(REMOVAL_ARTIFACTS[index])
+                    } else if targets
                         .iter()
                         .any(|target| is_atomic_stage_of(target, path))
-                    || (path.parent() == targets[1].parent()
-                        && path.file_name().is_some_and(|name| {
-                            crate::multi_camera::is_staging_file_of(&targets[1], name)
-                        }))
-            }) || file_digest(path)?.is_some_and(|actual| actual != *expected)
-            {
-                return Err(repair());
+                        || (path.parent() == targets[1].parent()
+                            && path.file_name().is_some_and(|name| {
+                                crate::multi_camera::is_staging_file_of(&targets[1], name)
+                            }))
+                    {
+                        Some(Artifact::Stage)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| marker_refusal(RemovalCause::Unreadable))
+        };
+        for (path, expected) in &record.files {
+            let artifact = classify(path)?;
+            if file_digest(path, artifact)?.is_some_and(|actual| actual != *expected) {
+                return Err(refusal(RemovalCause::Changed, artifact));
             }
         }
         for (path, _) in record.files {
+            let artifact = classify(&path)?;
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io(error)),
+                Err(_) => return Err(refusal(RemovalCause::Storage, artifact)),
             }
-            sync(&path)?;
+            sync(&path).map_err(|_| refusal(RemovalCause::Durability, artifact))?;
         }
-        fs::remove_file(&marker).map_err(io)?;
-        durable_sync(&marker)
+        fs::remove_file(&marker).map_err(|_| marker_refusal(RemovalCause::Storage))?;
+        durable_sync(&marker).map_err(|_| marker_refusal(RemovalCause::Durability))
     }
 
     fn removal_paths(self, user: &str) -> [PathBuf; 6] {
@@ -335,26 +446,47 @@ impl EnrollmentStore {
         let paths = self.removal_paths(user);
         let mut files = paths
             .iter()
-            .filter_map(|path| {
-                file_digest(path)
+            .zip(REMOVAL_ARTIFACTS)
+            .filter_map(|(path, artifact)| {
+                file_digest(path, artifact)
                     .transpose()
                     .map(|digest| digest.map(|hash| (path.clone(), hash)))
             })
             .collect::<Result<Vec<_>>>()?;
-        if present_file(&paths[2])? {
+        if artifact_present(&paths[2], Artifact::ReplacementJournal)? {
             // The journal may retain a different UID's previous sealed key.
-            return Err(repair());
+            return Err(refusal(
+                RemovalCause::Replacement,
+                Artifact::ReplacementJournal,
+            ));
         }
         let stages = removal_stages(&paths)?;
         if files.is_empty() && stages.is_empty() {
             return Ok(files);
         }
-        let Some(snapshot) = storage::snapshot_for_removal(self, user).map_err(|_| repair())?
+        let Some(snapshot) = storage::snapshot_for_removal(self, user)
+            .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::Primary))?
         else {
-            return Err(repair());
+            if artifact_present(&paths[3], Artifact::Primary)? {
+                return Err(refusal(RemovalCause::Ownership, Artifact::Primary));
+            }
+            let artifact = REMOVAL_ARTIFACTS
+                .into_iter()
+                .zip(&paths)
+                .find_map(|(artifact, path)| {
+                    files
+                        .iter()
+                        .any(|(found, _)| found == path)
+                        .then_some(artifact)
+                })
+                .unwrap_or(Artifact::Stage);
+            return Err(refusal(RemovalCause::Orphaned, artifact));
         };
-        let sealed = if present_file(&paths[5])? {
-            Some(crate::envelope::SealedEnvelope::load(&paths[5]).map_err(|_| repair())?)
+        let sealed = if artifact_present(&paths[5], Artifact::TemplateKey)? {
+            Some(
+                crate::envelope::SealedEnvelope::load(&paths[5])
+                    .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::TemplateKey))?,
+            )
         } else {
             None
         };
@@ -362,18 +494,21 @@ impl EnrollmentStore {
         if snapshot.enrollment.user != user
             || (snapshot.enrollment.uid != Some(uid)
                 && !(snapshot.key.is_some() && key_uid == Some(uid)))
-            || key_uid.is_some_and(|key_uid| key_uid != uid)
+        {
+            return Err(refusal(RemovalCause::Ownership, Artifact::Primary));
+        }
+        if key_uid.is_some_and(|key_uid| key_uid != uid)
             || (sealed.is_some() && key_uid.is_none() && snapshot.key.is_none())
         {
-            return Err(repair());
+            return Err(refusal(RemovalCause::Ownership, Artifact::TemplateKey));
         }
         if template_key::stored_recovery(self, user)
-            .map_err(|_| repair())?
+            .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::Recovery))?
             .is_some_and(|envelope| envelope.uid != Some(uid))
         {
-            return Err(repair());
+            return Err(refusal(RemovalCause::Ownership, Artifact::Recovery));
         }
-        if present_file(&paths[0])? {
+        if artifact_present(&paths[0], Artifact::SecondaryJournal)? {
             // Do not recover-forward or infer journal ownership during preflight.
             crate::multi_camera::commit::confirm_for_removal(
                 &paths[0],
@@ -381,26 +516,26 @@ impl EnrollmentStore {
                 &snapshot.bytes,
                 snapshot.key.as_deref().map(Vec::as_slice),
             )
-            .map_err(|_| repair())?;
+            .map_err(|_| refusal(RemovalCause::Binding, Artifact::SecondaryJournal))?;
         }
-        if present_file(&paths[1])? {
+        if artifact_present(&paths[1], Artifact::Secondary)? {
             let secondary = crate::multi_camera::load_secondary_with_key(
                 &paths[1],
                 snapshot.key.as_deref().map(Vec::as_slice),
             )
-            .map_err(|_| repair())?
-            .ok_or_else(repair)?;
+            .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::Secondary))?
+            .ok_or_else(|| refusal(RemovalCause::Unreadable, Artifact::Secondary))?;
             if secondary.owner != user
                 || secondary.primary_snapshot_sha256 != irlume_common::sha256_hex(&snapshot.bytes)
             {
-                return Err(repair());
+                return Err(refusal(RemovalCause::Binding, Artifact::Secondary));
             }
         }
         // A staged byte-for-byte copy of a proved artifact is attributable.
         // A different staged file can be from another UID's interrupted write.
         for stage in stages {
-            let Some(digest) = file_digest(&stage)? else {
-                return Err(repair());
+            let Some(digest) = file_digest(&stage, Artifact::Stage)? else {
+                return Err(refusal(RemovalCause::Unreadable, Artifact::Stage));
             };
             if !files.iter().any(|(path, hash)| {
                 path.parent() == stage.parent()
@@ -411,7 +546,7 @@ impl EnrollmentStore {
                                 && (path == &paths[0] || path == &paths[1])
                         }))
             }) {
-                return Err(repair());
+                return Err(refusal(RemovalCause::Ownership, Artifact::Stage));
             }
             files.push((stage, digest));
         }
@@ -420,21 +555,22 @@ impl EnrollmentStore {
 }
 
 fn removal_stages(paths: &[PathBuf; 6]) -> Result<Vec<PathBuf>> {
-    let cam_dir = paths[1].parent().ok_or_else(repair)?;
-    let mut stages = storage::camera_staging_files(&paths[1], cam_dir)?;
+    let refuse = || refusal(RemovalCause::Unreadable, Artifact::Stage);
+    let cam_dir = paths[1].parent().ok_or_else(refuse)?;
+    let mut stages = storage::camera_staging_files(&paths[1], cam_dir).map_err(|_| refuse())?;
     for target in paths {
-        let dir = target.parent().ok_or_else(repair)?;
+        let dir = target.parent().ok_or_else(refuse)?;
         match fs::read_dir(dir) {
             Ok(entries) => {
                 for entry in entries {
-                    let stage = entry.map_err(io)?.path();
+                    let stage = entry.map_err(|_| refuse())?.path();
                     if is_atomic_stage_of(target, &stage) {
                         stages.push(stage);
                     }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io(error)),
+            Err(_) => return Err(refuse()),
         }
     }
     Ok(stages)
@@ -683,6 +819,45 @@ mod tests {
         assert!(hybrid.load_snapshot(USER).unwrap().is_none());
         assert!(litert.load_snapshot(USER).unwrap().is_none());
         assert!(!fixture.root.join(format!("litert-v1/{USER}.json")).exists());
+    }
+
+    #[test]
+    fn task2_review_removal_diagnostics_distinguish_safe_causes() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new("backend-removal-diagnostics");
+        let _account = account::remember(USER, UID);
+        let stable = EnrollmentStore::HYBRID;
+        let lite = EnrollmentStore::for_backend(Backend::LiteRt);
+        let camera = lite.secondary_path(USER);
+        plant(camera.clone(), b"private-artifact-sentinel");
+        let orphan = stable
+            .delete_account_enrollments(USER)
+            .unwrap_err()
+            .to_string();
+        fs::remove_file(camera).unwrap();
+        let pending = super::marker_path(USER);
+        plant(pending.clone(), b"private-artifact-sentinel");
+        let damaged = stable
+            .delete_account_enrollments(USER)
+            .unwrap_err()
+            .to_string();
+        for error in [&orphan, &damaged] {
+            assert!(!error.contains(fixture.root.to_str().unwrap()));
+            assert!(!error.contains("private-artifact-sentinel"));
+            assert!(!error.contains("ask an administrator"));
+        }
+        assert!(
+            orphan.contains("orphaned") && orphan.contains("secondary store"),
+            "{orphan}"
+        );
+        assert!(
+            damaged.contains("unreadable") && damaged.contains("removal record"),
+            "{damaged}"
+        );
+        assert!(damaged.contains("do not remove the record"), "{damaged}");
+        assert!(pending.exists());
     }
 
     #[test]

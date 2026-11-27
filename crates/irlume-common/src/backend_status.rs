@@ -262,7 +262,10 @@ fn connect_now(path: &Path) -> io::Result<UnixStream> {
 mod tests {
     use super::*;
     use std::ffi::{CString, OsStr};
-    use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
+    use std::os::unix::{
+        fs::{chown, PermissionsExt as _},
+        net::UnixListener,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -414,24 +417,13 @@ mod tests {
                 // Root can still hand the entries to another account. A user
                 // namespace with one mapped uid refuses that, and the clauses
                 // then stay with the cases named above.
-                let c_path = |path: &Path| path.as_os_str().as_bytes().as_ptr().cast();
-                // SAFETY: the endpoint is this test's private socket, and chown
-                // changes only its owner.
-                let handed = unsafe { libc::chown(c_path(&endpoint), 1, 0) };
-                if handed == 0 {
+                let handed = chown(&endpoint, Some(1), None);
+                if handed.is_ok() {
                     alone(&dir, owner, "a socket of another owner");
-                    // SAFETY: the same private socket, given back to its owner.
-                    let returned = unsafe { libc::chown(c_path(&endpoint), owner, 0) };
-                    assert_eq!(returned, 0);
-                    // SAFETY: the private fixture directory, handed to another
-                    // account.
-                    let handed = unsafe { libc::chown(c_path(&dir), 1, 0) };
-                    assert_eq!(handed, 0);
+                    chown(&endpoint, Some(owner), None).unwrap();
+                    chown(&dir, Some(1), None).unwrap();
                     alone(&dir, owner, "a directory of another owner");
-                    // SAFETY: the same private directory, given back to its
-                    // owner.
-                    let returned = unsafe { libc::chown(c_path(&dir), owner, 0) };
-                    assert_eq!(returned, 0);
+                    chown(&dir, Some(owner), None).unwrap();
                 }
             }
         }

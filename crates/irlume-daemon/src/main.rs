@@ -30033,7 +30033,7 @@ mod split_management_tests {
         // from this test. Continuations are flattened so needles match the
         // message regardless of line wrapping.
         let production = source
-            .split("move_to_stronger_policy(&user)")
+            .split("store.move_template_key(&user)")
             .nth(1)
             .unwrap()
             .split("Ok(None) => {}")

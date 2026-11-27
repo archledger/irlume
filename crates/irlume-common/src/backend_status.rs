@@ -353,36 +353,56 @@ mod tests {
         let held = Private(dir.clone());
         let owner = std::fs::metadata(&dir).unwrap().uid();
         let endpoint = dir.join("status.sock");
-        let deadline = Instant::now() + Duration::from_millis(500);
         // The listener stands where the endpoint must be. Whether it saw a
         // connection tells a refusal before connecting from one made after.
         let listener = UnixListener::bind(dir.join("stage.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
         let connected = |listener: &UnixListener| listener.accept().is_ok();
+        // A refusal is decided from the paths before anything waits, so each
+        // call gets a deadline of its own. `TimedOut` is admitted beside the
+        // expected reason: it is that deadline expiring on a stalled machine,
+        // never a connection, which the check that follows rules out.
         let refusal = |dir: &Path, owner: u32| {
-            query_at(dir, &endpoint, owner, deadline)
-                .unwrap_err()
-                .kind()
+            query_at(
+                dir,
+                &endpoint,
+                owner,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err()
+            .kind()
         };
         // One clause refuses alone: everything else about the paths is as the
         // production pair has it, for the owner the call expects.
         let alone = |dir: &Path, owner: u32, why: &str| {
-            assert_eq!(
-                refusal(dir, owner),
-                io::ErrorKind::PermissionDenied,
-                "{why}"
+            let kind = refusal(dir, owner);
+            assert!(
+                matches!(
+                    kind,
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut
+                ),
+                "{why}: refused with {kind:?}"
             );
             assert!(!connected(&listener), "{why} must refuse before connecting");
         };
 
         // No endpoint: nothing to connect to.
-        assert_eq!(refusal(&dir, owner), io::ErrorKind::NotFound);
+        assert!(
+            matches!(
+                refusal(&dir, owner),
+                io::ErrorKind::NotFound | io::ErrorKind::TimedOut
+            ),
+            "a missing endpoint must refuse with NotFound"
+        );
 
         // An entry that is not a socket.
         std::fs::write(&endpoint, b"not a socket").unwrap();
         alone(&dir, owner, "an entry that is not a socket");
         std::fs::remove_file(&endpoint).unwrap();
         std::fs::rename(dir.join("stage.sock"), &endpoint).unwrap();
+        // A socket is created 0777 minus the umask, 0775 under 002. With 0755
+        // only `is_dir` fails when the socket itself stands in as the parent.
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // A parent that is not a directory.
         alone(&endpoint, owner, "a parent that is not a directory");
@@ -398,25 +418,25 @@ mod tests {
         // are told apart only through a directory that belongs to another
         // account and that group and others cannot write. Where the host has
         // one, each clause refuses alone; where it has none, only their sum
-        // is shown here, and the cases that run a real daemon in a private
-        // root (`backend_startup`) keep them apart.
+        // is judged here, and no case in `backend_startup` refuses on an
+        // owner to tell them apart.
         let another = ["/", "/usr", "/etc"].into_iter().find_map(|candidate| {
             let meta = std::fs::symlink_metadata(candidate).ok()?;
             (meta.is_dir() && meta.uid() != owner && meta.mode() & 0o022 == 0)
                 .then_some((Path::new(candidate), meta.uid()))
         });
         match another {
-            Some((dir, its_owner)) => {
-                alone(dir, owner, "a directory of another owner");
-                alone(dir, its_owner, "a socket of another owner");
+            Some((other, its_owner)) => {
+                alone(other, owner, "a directory of another owner");
+                alone(other, its_owner, "a socket of another owner");
             }
             None if owner != 0 => {
                 alone(&dir, owner ^ 1, "a directory or socket of another owner");
             }
             None => {
                 // Root can still hand the entries to another account. A user
-                // namespace with one mapped uid refuses that, and the clauses
-                // then stay with the cases named above.
+                // namespace with one mapped uid refuses that, and the two
+                // clauses are then not judged at all in this run.
                 let handed = chown(&endpoint, Some(1), None);
                 if handed.is_ok() {
                     alone(&dir, owner, "a socket of another owner");

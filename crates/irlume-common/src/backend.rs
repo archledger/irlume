@@ -7,6 +7,7 @@
 //! `"litert"`, and a nonzero `generation` encoded as 32 lowercase hex digits.
 //! The record is limited to 1024 bytes.
 
+use crate::AtomicWrite;
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata, OpenOptions, Permissions};
@@ -58,7 +59,7 @@ pub enum SelectionError {
     /// A path component failed the ownership, permission, or file-type check.
     #[error("untrusted inference backend selection path")]
     Untrusted,
-    /// A filesystem operation failed. On write, the record may already be visible.
+    /// A filesystem operation failed before a selection could be read or published.
     #[error("inference backend selection I/O: {0}")]
     Io(#[from] io::Error),
 }
@@ -67,6 +68,7 @@ pub enum SelectionError {
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u8,
+    #[serde(deserialize_with = "deserialize_disk_backend")]
     backend: Backend,
     generation: String,
 }
@@ -87,7 +89,7 @@ pub fn read_selection(path: &Path) -> Result<Selection, SelectionError> {
     let relative = path
         .strip_prefix("/")
         .map_err(|_| SelectionError::Untrusted)?;
-    read_selection_from(&open_root()?, relative, ROOT_UID)
+    read_selection_from(&open_root(ROOT_UID)?, relative, ROOT_UID)
 }
 
 /// Publish a root-owned mode-0644 record. Production callers use [`SELECTION_PATH`].
@@ -96,29 +98,30 @@ pub fn read_selection(path: &Path) -> Result<Selection, SelectionError> {
 /// record; it does not authorize or activate a backend. An existing trusted
 /// regular file can be replaced even if its contents are invalid.
 ///
+/// [`AtomicWrite::Durable`] means publication and sync succeeded.
+/// [`AtomicWrite::VisibleNotDurable`] means the rename succeeded, but the
+/// directory sync failed. Read back the visible selection and report the
+/// uncertain durability; do not automatically retry or activate it.
+///
 /// # Errors
 ///
-/// Returns [`SelectionError::Invalid`] for a zero generation,
+/// These errors occur before publication: [`SelectionError::Invalid`] for a zero generation,
 /// [`SelectionError::Untrusted`] for the same path restrictions as
 /// [`read_selection`], and [`SelectionError::Io`] on filesystem failure,
-/// including if the containing directory does not exist. An I/O error can
-/// arrive after publication. For example, if the directory sync fails, the
-/// record may be visible but its durability is unconfirmed. Read the selection
-/// back before deciding what to do; do not assume it is unchanged or retry
-/// automatically.
-pub fn write_selection(path: &Path, value: Selection) -> Result<(), SelectionError> {
+/// including if the containing directory does not exist.
+pub fn write_selection(path: &Path, value: Selection) -> Result<AtomicWrite, SelectionError> {
     let relative = path
         .strip_prefix("/")
         .map_err(|_| SelectionError::Untrusted)?;
-    write_selection_from(&open_root()?, relative, value, ROOT_UID)
+    write_selection_from(&open_root(ROOT_UID)?, relative, value, ROOT_UID)
 }
 
-fn open_root() -> Result<File, SelectionError> {
+fn open_root(owner: u32) -> Result<File, SelectionError> {
     let root = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
         .open("/")?;
-    verify_owner(&root.metadata()?, ROOT_UID)?;
+    verify_owner(&root.metadata()?, owner)?;
     Ok(root)
 }
 
@@ -154,7 +157,7 @@ fn write_selection_from(
     path: &Path,
     value: Selection,
     owner: u32,
-) -> Result<(), SelectionError> {
+) -> Result<AtomicWrite, SelectionError> {
     if value.generation == NO_GENERATION {
         return Err(SelectionError::Invalid);
     }
@@ -255,6 +258,20 @@ fn open_at(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> i
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+fn deserialize_disk_backend<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Backend, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    match name.as_str() {
+        "hybrid" => Ok(Backend::Hybrid),
+        "litert" => Ok(Backend::LiteRt),
+        _ => Err(serde::de::Error::unknown_variant(
+            &name,
+            &["hybrid", "litert"],
+        )),
+    }
+}
+
 fn decode(bytes: &[u8]) -> Result<Selection, SelectionError> {
     // Serde's struct decoder also accepts positional arrays. V1 is an object.
     if bytes.len() > MAX_RECORD_BYTES || bytes.trim_ascii_start().first() != Some(&b'{') {
@@ -282,7 +299,7 @@ fn decode(bytes: &[u8]) -> Result<Selection, SelectionError> {
     })
 }
 
-fn publish(dir: &File, value: Selection, owner: u32) -> Result<(), SelectionError> {
+fn publish(dir: &File, value: Selection, owner: u32) -> Result<AtomicWrite, SelectionError> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let (name, mut file) = loop {
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -334,8 +351,10 @@ fn publish(dir: &File, value: Selection, owner: u32) -> Result<(), SelectionErro
         unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
     }
     result?;
-    dir.sync_all()?;
-    Ok(())
+    Ok(match dir.sync_all() {
+        Ok(()) => AtomicWrite::Durable,
+        Err(error) => AtomicWrite::VisibleNotDurable(error),
+    })
 }
 
 #[cfg(test)]
@@ -390,7 +409,7 @@ mod tests {
             read_selection_from(&self.base, Path::new(RECORD), self.uid)
         }
 
-        fn write(&self, value: Selection) -> Result<(), SelectionError> {
+        fn write(&self, value: Selection) -> Result<AtomicWrite, SelectionError> {
             write_selection_from(&self.base, Path::new(RECORD), value, self.uid)
         }
 
@@ -423,6 +442,98 @@ mod tests {
     }
 
     #[test]
+    fn backend_selector_production_wrappers_and_root() {
+        let relative = Path::new("inference-backend-v1.json");
+        assert!(matches!(
+            read_selection(relative),
+            Err(SelectionError::Untrusted)
+        ));
+        // Even if the wrapper accepted the relative path, this cannot publish.
+        let zero = Selection {
+            generation: [0; 16],
+            ..LITERT
+        };
+        assert!(matches!(
+            write_selection(relative, zero),
+            Err(SelectionError::Untrusted)
+        ));
+        assert_eq!(SELECTION_PATH, "/etc/irlume/inference-backend-v1.json");
+        let canonical = Path::new(SELECTION_PATH);
+        assert_eq!(
+            canonical.file_name().unwrap().as_bytes(),
+            RECORD_NAME.to_bytes()
+        );
+        assert_eq!(ROOT_UID, 0);
+
+        let expected = fs::metadata("/").unwrap();
+        let root = open_root(ROOT_UID);
+        if expected.uid() == 0 && expected.mode() & 0o022 == 0 {
+            let actual = root.unwrap().metadata().unwrap();
+            assert!(actual.is_dir());
+            assert_eq!(
+                (actual.dev(), actual.ino()),
+                (expected.dev(), expected.ino())
+            );
+        } else {
+            assert!(matches!(root, Err(SelectionError::Untrusted)));
+        }
+        assert!(matches!(
+            open_root(expected.uid() ^ 1),
+            Err(SelectionError::Untrusted)
+        ));
+    }
+
+    #[test]
+    fn backend_selector_post_publish_sync_failure_is_visible() {
+        let fixture = Fixture::new();
+        seed_record(&fixture.path.join(RECORD), HYBRID_JSON);
+        let dir = open_selection_dir(&fixture.base, Path::new(RECORD), fixture.uid)
+            .unwrap()
+            .unwrap();
+        // This O_PATH fd supports the rename but the kernel rejects fsync on it.
+        let result = publish(&dir, LITERT, fixture.uid);
+        assert_eq!(fixture.read().unwrap(), LITERT, "the rename must land");
+        assert!(
+            matches!(&result, Ok(AtomicWrite::VisibleNotDurable(error))
+                if error.raw_os_error() == Some(libc::EBADF)),
+            "directory fsync must be reported separately from rename: {result:?}"
+        );
+    }
+
+    #[test]
+    fn backend_selector_pre_publish_failure_keeps_old_record() {
+        let fixture = Fixture::new();
+        let record = fixture.path.join(RECORD);
+        seed_record(&record, HYBRID_JSON);
+        let parent = record.parent().unwrap();
+        let dir = File::open(parent).unwrap();
+        let result = publish(&dir, LITERT, fixture.uid ^ 1);
+        assert!(matches!(result, Err(SelectionError::Untrusted)));
+        assert_eq!(fs::read_to_string(&record).unwrap(), HYBRID_JSON);
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn backend_selector_disk_backend_requires_string() {
+        let fixture = Fixture::new();
+        let record = fixture.path.join(RECORD);
+        for value in [
+            r#"{"hybrid":null}"#,
+            r#"{"litert":null}"#,
+            r#"["hybrid"]"#,
+            "0",
+            "null",
+            "true",
+        ] {
+            seed_record(&record, HYBRID_JSON.replace(r#""hybrid""#, value));
+            assert!(
+                matches!(fixture.read(), Err(SelectionError::Invalid)),
+                "non-string JSON backend was not rejected: {value}"
+            );
+        }
+    }
+
+    #[test]
     fn backend_selector_default_and_exact_values() {
         let fixture = Fixture::new();
         let default = Selection {
@@ -452,7 +563,7 @@ mod tests {
             seed_record(&record, json);
             assert_eq!(fixture.read().unwrap(), value);
             fs::remove_file(&record).unwrap();
-            fixture.write(value).unwrap();
+            assert!(matches!(fixture.write(value), Ok(AtomicWrite::Durable)));
             assert_eq!(fixture.read().unwrap(), value);
             assert_eq!(fs::read_to_string(&record).unwrap().trim_end(), json);
             let metadata = fs::metadata(&record).unwrap();

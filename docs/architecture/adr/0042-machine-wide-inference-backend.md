@@ -177,7 +177,9 @@ fixture can refuse at each boundary with a typed reason.
    or manager-wide environment is copied. Standalone preflight performs
    the same admission and check without writing the selector or acting on
    units.
-5. Stop the socket then the service. Prove both are `inactive/dead` with
+5. Check the two units' state again after the checker. If they are
+   unpaired or have a pending job, LiteRT refuses before stopping either.
+   Stop the socket then the service. Prove both are `inactive/dead` with
    no job, service `MainPID=0`, and no bound `/run/irlume.sock` in
    `/proc/net/unix`; a leftover socket node does not prove a listener.
    Never connect to the authentication socket. Take the exclusive engine

@@ -93,6 +93,8 @@ pub(super) struct Script {
     pub manager_busy_when_stopped: bool,
     /// What the kernel's socket table says once the socket unit is stopped.
     pub bound_after_stop: Option<bool>,
+    /// The socket stops while the verified checker is running.
+    pub checker_unpairs_units: bool,
 }
 
 pub(super) struct Scripted {
@@ -515,6 +517,10 @@ impl super::backend_systemd::Host for Scripted {
         );
         assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
         self.checker_environment = environment.to_vec();
+        if self.script.checker_unpairs_units {
+            self.phase.insert(SOCKET_UNIT, Phase::Stopped);
+            self.bound = false;
+        }
         Ok(self.checker.take().expect("the checker runs once"))
     }
 

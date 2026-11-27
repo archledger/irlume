@@ -260,7 +260,8 @@ pub(crate) struct Systemd<H> {
     /// What the last full admission verified.
     verified: Option<File>,
     admitted: Option<admit::Admitted>,
-    were_active: Option<bool>,
+    packages_held: bool,
+    checker_admitted: bool,
     stop_begun: bool,
     restore_identity: Option<RecheckReason>,
     wait_until: Option<Instant>,
@@ -275,7 +276,8 @@ impl<H: Host> Systemd<H> {
             objects: None,
             verified: None,
             admitted: None,
-            were_active: None,
+            packages_held: false,
+            checker_admitted: false,
             stop_begun: false,
             restore_identity: None,
             wait_until: None,
@@ -289,7 +291,8 @@ impl<H: Host> Systemd<H> {
 
     /// Let the package database go when a command that holds no unit is done.
     pub(crate) fn release(&mut self) {
-        if self.report.package_locks.is_some() {
+        self.checker_admitted = false;
+        if std::mem::take(&mut self.packages_held) {
             self.host.release_packages();
         }
     }
@@ -1099,6 +1102,7 @@ impl<H: Host> ActivationOps for Systemd<H> {
     }
 
     fn prepare(&mut self) -> Result<(), PlatformReason> {
+        self.checker_admitted = false;
         let taken = self.host.package_locks().map_err(|error| {
             let reason = match &error {
                 PackageLockError::Busy { .. } => PlatformReason::Busy,
@@ -1108,6 +1112,7 @@ impl<H: Host> ActivationOps for Systemd<H> {
             self.note("dpkg locks", error.to_string());
             reason
         })?;
+        self.packages_held = true;
         self.report.package_locks = Some(taken);
         if self.target == Backend::LiteRt {
             if taken != irlume_common::backend::PACKAGE_LOCKS.len() {
@@ -1117,12 +1122,14 @@ impl<H: Host> ActivationOps for Systemd<H> {
                 );
                 return Err(PlatformReason::Unverified);
             }
-            return self.recheck(true).map_err(|reason| match reason {
+            self.recheck(true).map_err(|reason| match reason {
                 RecheckReason::ManagerBusy => PlatformReason::Busy,
                 RecheckReason::UnitsChanged | RecheckReason::BinaryChanged => {
                     PlatformReason::Unverified
                 }
-            });
+            })?;
+            self.checker_admitted = true;
+            return Ok(());
         }
         self.tools(&[Tool::Busctl, Tool::Systemctl])?;
         self.restore_units().map_err(|error| {
@@ -1162,6 +1169,10 @@ impl<H: Host> ActivationOps for Systemd<H> {
     }
 
     fn check_litert_payload(&mut self) -> Result<(), PreflightReason> {
+        if !self.checker_admitted {
+            self.note("receipt", "the checker requires prepared LiteRT admission");
+            return Err(PreflightReason::Unavailable);
+        }
         let Some(admitted) = self.admitted.as_ref() else {
             self.note("receipt", "no admission verified the daemon");
             return Err(PreflightReason::Unavailable);
@@ -1204,18 +1215,27 @@ impl<H: Host> ActivationOps for Systemd<H> {
     }
 
     fn quiesce(&mut self) -> Result<(), QuiesceReason> {
-        // Remember how the units were: running, or stopped.
-        match self.states() {
-            Ok(states) => {
-                self.were_active = Some(!states.iter().all(State::dead));
-                self.report.were_active = self.were_active;
+        let states = self.states().map_err(|error| {
+            self.note("Unit.ActiveState", error.detail());
+            QuiesceReason::Unverifiable
+        })?;
+        let were_active = if self.target == Backend::LiteRt {
+            let paired = admit::paired(&states[0], &states[1]).map_err(|refusal| {
+                self.record(refusal);
+                QuiesceReason::StateChanged
+            })?;
+            if states.iter().any(|state| state.job.is_some()) {
+                self.note(
+                    "Unit.Job",
+                    "an inference unit acquired a job during preflight",
+                );
+                return Err(QuiesceReason::StateChanged);
             }
-            Err(error) => {
-                let detail = error.detail();
-                self.note("Unit.ActiveState", detail);
-                return Err(QuiesceReason::Unverifiable);
-            }
-        }
+            paired
+        } else {
+            !states.iter().all(State::dead)
+        };
+        self.report.were_active = Some(were_active);
         self.stop()
     }
 
@@ -1367,7 +1387,7 @@ impl<H: Host> Systemd<H> {
     }
 
     fn restart_wanted(&self) -> bool {
-        self.were_active == Some(true)
+        self.report.were_active == Some(true)
             && !self.report.masked.contains(&true)
             && !self.report.disabled
     }
@@ -1400,7 +1420,7 @@ impl<H: Host> Systemd<H> {
     }
 
     fn bring_back(&mut self) -> Result<(), ResumeReason> {
-        if self.were_active != Some(true) {
+        if self.report.were_active != Some(true) {
             // They were stopped already, and a proven stop left them so.
             return Ok(());
         }

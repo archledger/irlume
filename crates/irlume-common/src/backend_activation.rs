@@ -144,6 +144,9 @@ pub enum PreflightReason {
 /// Why the socket and service could not be proven quiescent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum QuiesceReason {
+    /// The units were no longer in an admitted state before a stop was sent.
+    #[error("the units changed state before the stop")]
+    StateChanged,
     /// The stop request itself failed.
     #[error("the stop request failed")]
     StopFailed,

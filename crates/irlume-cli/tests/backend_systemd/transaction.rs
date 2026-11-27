@@ -183,6 +183,29 @@ fn root_and_the_acknowledgement_come_before_anything_is_asked() {
 }
 
 #[test]
+fn units_unpaired_during_preflight_are_not_stopped_or_switched() {
+    let mut host = Scripted::running();
+    serving(&mut host);
+    host.script.checker_unpairs_units = true;
+    let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+    assert!(
+        matches!(
+            outcome,
+            Err(ActivationError::Quiescence(QuiesceReason::StateChanged))
+        ),
+        "{outcome:?}"
+    );
+    assert!(adapter
+        .report()
+        .refusal
+        .as_ref()
+        .is_some_and(|(_, detail)| detail.contains("unpaired units")));
+    assert!(adapter.host.asked("check"));
+    assert!(!adapter.host.asked("run:Systemctl"));
+    assert!(adapter.host.published.is_empty());
+}
+
+#[test]
 fn a_failed_recheck_before_the_commit_publishes_nothing_and_resumes() {
     let new_drop_in = || {
         typed(
@@ -559,6 +582,36 @@ fn without_a_receipt_restoration_does_not_infer_readiness_from_main_pid() {
     assert_eq!(adapter.host.published, [None]);
     assert!(adapter.host.asked("start irlumed.service"));
     assert!(adapter.host.asked("status"));
+    assert!(!adapter.host.asked("check"));
+}
+
+#[test]
+fn a_recovery_identity_is_never_authority_to_run_the_checker() {
+    use irlume_common::backend_activation::{ActivationOps as _, PreflightReason};
+    let mut host = Scripted::running();
+    host.script.no_receipt = true;
+    let mut adapter = Systemd::new(host, Backend::Hybrid);
+    adapter.prepare().unwrap();
+    assert!(adapter.host.asked("stock-daemon"));
+    assert_eq!(
+        adapter.check_litert_payload(),
+        Err(PreflightReason::Unavailable)
+    );
+    assert!(!adapter.host.asked("check"));
+}
+
+#[test]
+fn preflight_cannot_run_a_checker_after_readmission_fails() {
+    use irlume_common::backend_activation::{ActivationOps as _, PreflightReason};
+    let mut host = Scripted::running();
+    host.installed_fails_at = Some(2);
+    let mut adapter = Systemd::new(host, Backend::LiteRt);
+    adapter.supported_platform().unwrap();
+    assert_eq!(adapter.prepare(), Err(PlatformReason::Unverified));
+    assert_eq!(
+        adapter.check_litert_payload(),
+        Err(PreflightReason::Unavailable)
+    );
     assert!(!adapter.host.asked("check"));
 }
 

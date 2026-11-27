@@ -16,6 +16,7 @@ import subprocess
 import sys
 import termios
 import time
+import traceback
 
 MARKER = "IRLUME_TASK6 "
 MEDIA = Path("/run/irlume-task6-media")
@@ -361,7 +362,10 @@ if __name__ == "__main__":
             log = run("journalctl", "-u", "irlumed.service", "-n", "12", "--no-pager", check=False)
             audit = run("journalctl", "-k", "-n", "200", "--no-pager", check=False).stdout.splitlines()
             denials = [line for line in audit if 'apparmor="DENIED"' in line and 'profile="irlumed"' in line]
-            record("error", reason=str(error), daemon=log.stdout[-2000:], apparmor=denials[-6:])
+            where = [f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__)
+                     if frame.filename == __file__]
+            record("error", reason=str(error), where=where[-4:], daemon=log.stdout[-2000:],
+                   apparmor=denials[-6:])
         finally:
             record("poweroff")
             run("systemctl", "poweroff", "--no-block")

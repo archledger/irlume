@@ -86,6 +86,13 @@ podman run "${seed_args[@]}" --read-only --volume "$work/seed.iso:/seed.iso:ro" 
     sort iso-files.txt | diff -u expected-iso-files.txt -
     sha256sum seed.iso > seed.sha256
 )
+while read -r expected name; do
+    actual=$(bsdtar -xOf "$work/seed.iso" "$name" | sha256sum | cut -d ' ' -f1)
+    if [[ "$actual" != "$expected" ]]; then
+        printf 'ISO candidate bytes did not match: %s\n' "$name" >&2
+        exit 1
+    fi
+done < "$manifest"
 qemu-img create -f qcow2 -F qcow2 -b "$base" "$work/disk.qcow2" 14G
 args=(/usr/bin/qemu-system-x86_64
     -machine 'q35,usb=off' -accel kvm -cpu host -m 4096 -smp 2 -nodefaults -no-reboot

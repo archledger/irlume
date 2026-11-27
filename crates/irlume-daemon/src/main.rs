@@ -13795,8 +13795,9 @@ mod tests {
         //
         // `include_str!` and not a runtime read: a renamed or deleted module
         // is then a compile error rather than a silently smaller scan.
-        let sources: [(&str, &str); 34] = [
+        let sources: [(&str, &str); 35] = [
             ("main.rs", include_str!("main.rs")),
+            ("backend_payload.rs", include_str!("backend_payload.rs")),
             ("listener_tests.rs", include_str!("listener_tests.rs")),
             (
                 "request_preparation_tests.rs",

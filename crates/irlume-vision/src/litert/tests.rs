@@ -2,7 +2,31 @@
 // Copyright the irlume contributors.
 
 use super::*;
-use std::{fs, os::unix::fs::PermissionsExt as _};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
+};
+
+fn private_tempdir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+fn make_private_dir(path: &Path) {
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
+fn private_file(path: &Path) -> File {
+    OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+}
 
 fn refusal<T>(result: Result<T>) -> Error {
     result.err().expect("incompatible payload was accepted")
@@ -10,21 +34,23 @@ fn refusal<T>(result: Result<T>) -> Error {
 
 #[test]
 fn payload_rejects_wrong_abi_same_length_runtime_and_missing_or_short_model() {
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = private_tempdir();
     let root = File::open(scratch.path()).unwrap();
     let owner = root.metadata().unwrap().uid();
     let receipt = scratch.path().join("payload-abi");
     let mut bad = PAYLOAD_ABI.as_bytes().to_vec();
     bad[0] = b'X';
-    fs::write(&receipt, bad).unwrap();
+    private_file(&receipt).write_all(&bad).unwrap();
     assert!(matches!(
         refusal(check_abi(&root, owner)),
         Error::Policy(reason) if reason.contains("application ABI mismatch")
     ));
-    fs::write(&receipt, PAYLOAD_ABI).unwrap();
+    private_file(&receipt)
+        .write_all(PAYLOAD_ABI.as_bytes())
+        .unwrap();
     check_abi(&root, owner).unwrap();
 
-    let runtime = File::create(scratch.path().join("libtensorflowlite_c.so")).unwrap();
+    let runtime = private_file(&scratch.path().join("libtensorflowlite_c.so"));
     runtime.set_len(9_040_968).unwrap();
     assert!(matches!(
         refusal(read_runtime(&root, owner)),
@@ -40,7 +66,7 @@ fn payload_rejects_wrong_abi_same_length_runtime_and_missing_or_short_model() {
         refusal(read_model(&root, &FLIR, owner)),
         Error::Io(reason) if reason.starts_with("LiteRT flir_float32.tflite:")
     ));
-    fs::write(scratch.path().join("flir_float32.tflite"), []).unwrap();
+    drop(private_file(&scratch.path().join("flir_float32.tflite")));
     assert!(matches!(
         refusal(read_model(&root, &FLIR, owner)),
         Error::Policy(reason) if reason.contains("flir_float32.tflite: unexpected file length")
@@ -49,15 +75,18 @@ fn payload_rejects_wrong_abi_same_length_runtime_and_missing_or_short_model() {
 
 #[test]
 fn payload_rejects_untrusted_roots_and_members() {
-    let scratch = tempfile::tempdir().unwrap();
+    let scratch = private_tempdir();
     let base = scratch.path();
     let open_base = || File::open(base).unwrap();
     let owner = open_base().metadata().unwrap().uid();
     let walk = |relative: &str| walk_root(open_base(), Path::new(relative), owner);
 
     let direct = base.join("direct");
-    fs::create_dir_all(direct.join("models")).unwrap();
-    fs::write(direct.join("models/payload-abi"), PAYLOAD_ABI).unwrap();
+    make_private_dir(&direct);
+    make_private_dir(&direct.join("models"));
+    private_file(&direct.join("models/payload-abi"))
+        .write_all(PAYLOAD_ABI.as_bytes())
+        .unwrap();
     let dir = walk("direct/models").unwrap();
     check_abi(&dir, owner).unwrap();
     let member_owner = fs::metadata(direct.join("models/payload-abi"))

@@ -1301,6 +1301,14 @@ fn guest(case: Case) {
                 log.contains(reason),
                 "{name}: the log must name {reason:?}: {log}"
             );
+            if matches!(case.selector, Selector::Fenced) {
+                // An administrator reading the journal learns which file to
+                // repair, and how.
+                assert!(
+                    log.contains(ENGINE_LOCK) && log.contains("remove it as root"),
+                    "{name}: the lease refusal must name the lock file and the repair: {log}"
+                );
+            }
             let after = cli_status();
             assert!(after.contains("Active: unconfirmed"), "{name}: {after}");
             evidence = format!("refused: {reason}");

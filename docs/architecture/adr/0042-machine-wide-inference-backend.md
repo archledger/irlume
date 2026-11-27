@@ -295,3 +295,11 @@ Section 7's removal keeps its distinction on a host that is already
 absent: the directory is synced before the absence is reported durable,
 as it is after an unlink, and a sync that fails reports the absence with
 durability uncertain.
+
+## Amendment 2026-11-27: a lease refusal names the lock file and the repair
+
+Section 3.1's repair now reaches the administrator. The journal line of a
+start-up that could not take the engine lease names
+`/etc/irlume/inference-backend-engine.lock` and the repair of section 3.1.
+The error does not say whether a path component or the lock file failed
+the check, so the repair is stated as a condition on the lock file.

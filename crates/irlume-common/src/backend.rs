@@ -27,6 +27,9 @@ pub const SELECTION_PATH: &str = "/etc/irlume/inference-backend-v1.json";
 const RECORD_NAME: &CStr = c"inference-backend-v1.json";
 const WRITER_LOCK: &CStr = c"inference-backend-writer.lock";
 const ENGINE_LOCK: &CStr = c"inference-backend-engine.lock";
+/// The engine lease's lock file, in the record's directory. A lease refusal
+/// names it, with the repair, in the journal.
+pub const ENGINE_LOCK_PATH: &str = "/etc/irlume/inference-backend-engine.lock";
 const ROOT_UID: u32 = 0;
 const RECORD_VERSION: u8 = 1;
 const RECORD_MODE: u32 = 0o644;
@@ -920,6 +923,16 @@ mod tests {
         fs::set_permissions(&root, Permissions::from_mode(0o770)).unwrap();
         assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
         assert!(!name.exists());
+    }
+
+    #[test]
+    fn backend_engine_lock_path_is_the_lease_file_in_the_records_directory() {
+        let path = Path::new(ENGINE_LOCK_PATH);
+        assert_eq!(path.parent(), Path::new(SELECTION_PATH).parent());
+        assert_eq!(
+            path.file_name().map(OsStrExt::as_bytes),
+            Some(ENGINE_LOCK.to_bytes())
+        );
     }
 
     #[test]

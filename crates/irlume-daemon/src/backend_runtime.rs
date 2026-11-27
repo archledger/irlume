@@ -75,8 +75,9 @@ trait StartupOps {
     /// configuration directory does not exist, so nothing holds a lease.
     ///
     /// # Errors
-    /// Contention, an untrusted path and I/O failure are all fatal.
-    fn take_lease(&mut self) -> Result<Option<Self::Lease>, SelectionError>;
+    /// Contention, an untrusted path and I/O failure are all fatal, and the
+    /// error names the lock file and its repair.
+    fn take_lease(&mut self) -> io::Result<Option<Self::Lease>>;
 
     /// Read the selector once.
     ///
@@ -180,7 +181,7 @@ fn bind<O: StartupOps>(ops: &mut O, packaged_listener: bool) -> io::Result<Appli
     }
     // With a receipt the lease comes first, and nothing reads the selector
     // before it is held.
-    let lease = ops.take_lease().map_err(io::Error::other)?;
+    let lease = ops.take_lease()?;
     let selection = ops.read_selector().map_err(io::Error::other)?;
     if selection == Selection::default() {
         // Absent: the stock Hybrid engine. No platform, unit, image or
@@ -229,8 +230,8 @@ impl StartupOps for Installed {
         }
     }
 
-    fn take_lease(&mut self) -> Result<Option<BackendLease>, SelectionError> {
-        try_backend_lease(BackendLeaseKind::EngineShared)
+    fn take_lease(&mut self) -> io::Result<Option<BackendLease>> {
+        try_backend_lease(BackendLeaseKind::EngineShared).map_err(lease_refusal)
     }
 
     fn read_selector(&mut self) -> Result<Selection, SelectionError> {
@@ -266,6 +267,17 @@ impl StartupOps for Installed {
             ))
         })
     }
+}
+
+/// The error for a lease that could not be taken. The journal line that
+/// carries it tells an administrator which file to repair, and how.
+fn lease_refusal(error: SelectionError) -> io::Error {
+    io::Error::other(format!(
+        "the shared engine lease could not be taken ({error}). Its lock file is {}: one \
+         with another owner, link count or mode is refused, and the repair is to remove it \
+         as root while irlumed is stopped",
+        irlume_common::backend::ENGINE_LOCK_PATH
+    ))
 }
 
 fn observe_ready(selected: Selection, ready: bool, built: Option<Selection>) -> BackendStatus {
@@ -525,7 +537,7 @@ mod tests {
         calls: Vec<&'static str>,
         receipt: Option<io::Result<bool>>,
         present: Option<io::Result<bool>>,
-        lease: Option<Result<Option<()>, SelectionError>>,
+        lease: Option<io::Result<Option<()>>>,
         selector: Option<Result<Selection, SelectionError>>,
         image: Option<io::Result<()>>,
         environment: Option<io::Result<()>>,
@@ -544,7 +556,7 @@ mod tests {
             self.present.take().unwrap_or(Ok(false))
         }
 
-        fn take_lease(&mut self) -> Result<Option<()>, SelectionError> {
+        fn take_lease(&mut self) -> io::Result<Option<()>> {
             self.calls.push("lease");
             self.lease.take().unwrap_or(Ok(Some(())))
         }
@@ -710,9 +722,7 @@ mod tests {
     fn backend_startup_treats_lease_trouble_as_fatal_before_any_read() {
         // Contention is fatal...
         let mut recorder = Recorder {
-            lease: Some(Err(SelectionError::Io(io::Error::from(
-                io::ErrorKind::WouldBlock,
-            )))),
+            lease: Some(Err(io::Error::from(io::ErrorKind::WouldBlock))),
             // ...and the selector is never reached to answer either way.
             selector: Some(Err(SelectionError::Invalid)),
             ..Recorder::default()
@@ -726,11 +736,25 @@ mod tests {
 
         // So is an untrusted lock file.
         let mut recorder = Recorder {
-            lease: Some(Err(SelectionError::Untrusted)),
+            lease: Some(Err(io::Error::other("untrusted lock file"))),
             ..Recorder::default()
         };
         assert!(run(&mut recorder, true).is_err());
         assert_eq!(recorder.calls, ["receipt", "lease"]);
+    }
+
+    #[test]
+    fn backend_lease_refusal_names_the_lock_file_and_the_repair() {
+        let refusal = lease_refusal(SelectionError::Untrusted).to_string();
+        assert!(
+            refusal.contains(irlume_common::backend::ENGINE_LOCK_PATH),
+            "{refusal}"
+        );
+        assert!(refusal.contains("remove it as root"), "{refusal}");
+        assert!(
+            refusal.contains("untrusted inference backend selection"),
+            "{refusal}"
+        );
     }
 
     #[test]

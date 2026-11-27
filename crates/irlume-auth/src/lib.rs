@@ -32,6 +32,10 @@ pub mod ir_request_evaluation;
 use irlume_liveness::{LivenessGate, Signals, Verdict};
 use irlume_vision::{align, Adapter, Detection, Embedder, Landmarks5, EMBED_DIM};
 
+/// Model-only LiteRT payload admission and CPU preflight.
+#[cfg(feature = "litert-backend")]
+pub use irlume_vision::litert;
+
 pub use irlume_camera::capture_qualification::{
     AttemptOutcome, CaptureQualificationRecord, InconclusiveReason, QualificationAttempt,
     QualificationMismatch, QualificationResolution, QualificationStore, QualificationStoreError,
@@ -4297,13 +4301,37 @@ impl Engine {
         // Full digest: the tag resists an adversarial model, and truncation
         // halves its strength per dropped character.
         let embed_space = format!("embed:{}", model.sha256());
-        Ok(Self {
-            enrollment_store: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
-            enrollment_generation: [0; 16],
+        let det = Detector::load_from_file(det_path)?;
+        let emb = Embedder::load_from_memory(model.bytes())?;
+        Ok(Self::from_recognition(
+            det,
+            emb,
+            embed_space,
+            irlume_common::backend::Selection {
+                backend: irlume_common::backend::Backend::Hybrid,
+                generation: [0; 16],
+            },
+            // No detection/probe: the selection's existence is enough.
+            selected_ir_available(irlume_camera::DEFAULT_IR_DEVICE),
+        ))
+    }
+
+    fn from_recognition(
+        det: Detector,
+        emb: Embedder,
+        embed_space: String,
+        selection: irlume_common::backend::Selection,
+        ir_available: bool,
+    ) -> Self {
+        let enrollment_store =
+            irlume_core::backend_enrollment::EnrollmentStore::for_backend(selection.backend);
+        Self {
+            enrollment_store,
+            enrollment_generation: selection.generation,
             expected_profile_generation: None,
             camera_selection: None,
-            det: Detector::load_from_file(det_path)?,
-            emb: Embedder::load_from_memory(model.bytes())?,
+            det,
+            emb,
             ir_adapter: None,
             ir_adapter_required: false,
             ir_space: "raw".into(),
@@ -4317,15 +4345,7 @@ impl Engine {
             gate: LivenessGate::new(),
             rgb_dev: irlume_camera::DEFAULT_RGB_DEVICE.into(),
             ir_dev: irlume_camera::DEFAULT_IR_DEVICE.into(),
-            // From the DEFAULT selection's mere existence, not a probe.
-            // `capabilities()` opens every /dev/video* node to classify it, and
-            // every shipped caller then chains `.with_devices(...)`, which
-            // recomputes this field the non-probing way and throws the probed
-            // answer away. So it was pure dead work of exactly the shape that
-            // races the daemon's own capture (#187), and it used the racy
-            // source #281 removed everywhere else. Same helper as
-            // `with_devices`, so `IRLUME_FORCE_NO_IR=1` still outranks it.
-            ir_available: selected_ir_available(irlume_camera::DEFAULT_IR_DEVICE),
+            ir_available,
             secondary_attempt: None,
             #[cfg(feature = "ir-only-evaluation")]
             request_evaluation: None,
@@ -4340,23 +4360,38 @@ impl Engine {
             last_release_cost: None,
             capture_setup_started: None,
             request_key: std::sync::Arc::new(std::sync::Mutex::new(
-                irlume_core::template_key::RequestTemplateKey::production(),
+                irlume_core::template_key::RequestTemplateKey::for_store(enrollment_store),
             )),
             finalization_started: std::sync::Arc::default(),
-        })
+        }
     }
 
-    /// Bind this engine's face data to the selected backend's namespace.
-    #[must_use]
-    pub fn with_enrollment_store(
-        mut self,
-        store: irlume_core::backend_enrollment::EnrollmentStore,
-    ) -> Self {
-        self.enrollment_store = store;
-        self.request_key = std::sync::Arc::new(std::sync::Mutex::new(
-            irlume_core::template_key::RequestTemplateKey::for_store(store),
-        ));
-        self
+    /// Bind the complete LiteRT model set and its enrollment space to the
+    /// daemon's applied selection. This does not discover devices or open profiles.
+    ///
+    /// # Errors
+    /// Refuses a hybrid or generation-zero selection.
+    #[cfg(feature = "litert-backend")]
+    #[doc(hidden)]
+    pub fn from_litert_models(
+        models: litert::LiteRtModels,
+        selection: irlume_common::backend::Selection,
+    ) -> irlume_common::Result<Self> {
+        if selection.backend != irlume_common::backend::Backend::LiteRt
+            || selection.generation == [0; 16]
+        {
+            return Err(irlume_common::Error::Policy(
+                "LiteRT requires an explicit applied selection".into(),
+            ));
+        }
+        let space = models.embedding_space();
+        let (det, emb, mesh, blaze, vit_pad, pad_ir) = models.into_roles();
+        let mut engine = Self::from_recognition(det, emb, space, selection, false);
+        engine.mesh = Some(mesh);
+        engine.blaze = Some(Rescue(blaze));
+        engine.vit_pad = Some(vit_pad);
+        engine.pad_ir = Some(pad_ir);
+        Ok(engine)
     }
 
     /// Face data namespace for this engine.
@@ -4380,6 +4415,7 @@ impl Engine {
     }
 
     /// Check the accepted generation at the final store publication boundary.
+    /// This compares to the applied in-memory selection, not a new disk read.
     ///
     /// # Errors
     /// Returns a policy refusal if the active generation no longer matches.

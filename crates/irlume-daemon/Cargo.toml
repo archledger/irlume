@@ -21,6 +21,7 @@ dbus.workspace = true
 
 [features]
 default = []
+litert-backend = ["irlume-auth/litert-backend"]
 
 [dev-dependencies]
 irlume-liveness.workspace = true

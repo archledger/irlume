@@ -111,6 +111,7 @@ pub(crate) mod test_support {
 
 mod arbiter;
 mod attempt_record;
+mod backend_payload;
 mod connection_slots;
 mod diagnostics;
 mod enrollment_session;
@@ -760,6 +761,16 @@ fn main() {
                 "irlumed: cannot clear the dumpable flag ({e}); not starting, so no core file can hold its memory. Face authentication is unavailable; passwords still work"
             );
             std::process::exit(1);
+        }
+    }
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--check-litert-payload")) {
+        match backend_payload::preflight(args.next().is_none()) {
+            Ok(()) => return,
+            Err(error) => {
+                jout_err!("irlumed: {error}");
+                std::process::exit(1);
+            }
         }
     }
     // The NSS subprocess exits before sockets, models, TPM or worker startup.

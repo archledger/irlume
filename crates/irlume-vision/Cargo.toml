@@ -16,6 +16,9 @@ onnx = ["dep:ort", "tflite"]
 # runtime answer, not a build requirement, so the feature costs nothing on
 # systems without the library.
 tflite = ["dep:edgefirst-tflite"]
+# Adds the pinned CPU backend to the existing model interfaces; does not
+# change what their shipped constructors load.
+litert-backend = ["onnx"]
 
 [dependencies]
 libc.workspace = true   # dlopen/dlsym probe: prove a library is loadable ort BEFORE ort can park on it (#266)

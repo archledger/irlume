@@ -233,6 +233,30 @@ impl TfliteSession {
         threads: i32,
         runtime: impl FnOnce() -> irlume_common::Result<&'static Library>,
     ) -> irlume_common::Result<Self> {
+        let bytes = Self::checked_model_bytes(model, expected_sha256)?;
+        let lib = runtime()?;
+        Self::build(bytes, lib, threads, || {
+            Delegate::xnnpack(lib, threads).map_err(err)
+        })
+    }
+
+    #[cfg(feature = "litert-backend")]
+    pub(crate) fn from_pinned_litert_model(
+        model: irlume_common::HashedModel,
+        expected_sha256: &str,
+        threads: i32,
+        runtime: &'static crate::litert::LiteRtRuntime,
+    ) -> irlume_common::Result<Self> {
+        let bytes = Self::checked_model_bytes(model, expected_sha256)?;
+        Self::build(bytes, runtime.library(), threads, || {
+            runtime.delegate(threads)
+        })
+    }
+
+    fn checked_model_bytes(
+        model: irlume_common::HashedModel,
+        expected_sha256: &str,
+    ) -> irlume_common::Result<Vec<u8>> {
         let actual = model.sha256();
         if actual != expected_sha256 {
             return Err(err_str(format!(
@@ -240,9 +264,17 @@ impl TfliteSession {
             )));
         }
         model_buffer::require_inline_buffers(model.bytes()).map_err(err_str)?;
-        let lib = runtime()?;
-        let model = Model::from_bytes(lib, model.into_bytes()).map_err(err)?;
-        let xnnpack = Delegate::xnnpack(lib, threads).map_err(err)?;
+        Ok(model.into_bytes())
+    }
+
+    fn build(
+        bytes: Vec<u8>,
+        lib: &'static Library,
+        threads: i32,
+        delegate: impl FnOnce() -> irlume_common::Result<Delegate>,
+    ) -> irlume_common::Result<Self> {
+        let model = Model::from_bytes(lib, bytes).map_err(err)?;
+        let xnnpack = delegate()?;
         let mut interp = Interpreter::builder(lib)
             .map_err(err)?
             .num_threads(threads)
@@ -254,6 +286,32 @@ impl TfliteSession {
             interp,
             _model: model,
         })
+    }
+
+    #[cfg(feature = "litert-backend")]
+    pub(crate) fn require_named_fp32_io(
+        &self,
+        input: (&str, &[usize]),
+        outputs: &[(&str, &[usize])],
+    ) -> irlume_common::Result<()> {
+        let inputs = self.interp.inputs().map_err(err)?;
+        let actual_outputs = self.interp.outputs().map_err(err)?;
+        if inputs.len() != 1 || actual_outputs.len() != outputs.len() {
+            return Err(err_str("unexpected model tensor count"));
+        }
+        for (tensor, (name, dims)) in inputs
+            .iter()
+            .chain(&actual_outputs)
+            .zip(std::iter::once(input).chain(outputs.iter().copied()))
+        {
+            if tensor.tensor_type() != TensorType::Float32
+                || tensor.name() != name
+                || tensor.shape().map_err(err)? != dims
+            {
+                return Err(err_str(format!("unexpected tensor contract for {name}")));
+            }
+        }
+        Ok(())
     }
 
     /// Shape of the single Float32 input tensor.

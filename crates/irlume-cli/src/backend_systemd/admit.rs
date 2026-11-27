@@ -8,6 +8,7 @@
 //! against the stock Debian 12 layout the fixture captured. A refusal names
 //! the property. Nothing here reads anything: the adapter reads, this decides.
 
+use irlume_common::backend::Backend;
 use irlume_common::backend_activation::PlatformReason;
 use irlume_common::backend_env::payload_relevant;
 use irlume_common::backend_receipt::{DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH, STOCK_EXEC_ENV};
@@ -180,6 +181,7 @@ pub(crate) struct Socket {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Snapshot {
     pub manager: Manager,
+    pub requires: [Vec<String>; 2],
     pub service: Service,
     pub socket: Socket,
     /// The object paths `lightdm.service` and `display-manager.service`
@@ -202,6 +204,7 @@ pub(crate) struct Packaged {
 pub(crate) struct Admitted {
     pub manager_version: String,
     pub daemon: Identity,
+    pub requires: [Vec<String>; 2],
     pub service: (UnitFile, ServiceConfig),
     pub socket: (UnitFile, SocketConfig),
     /// The eight stock assignments, each as the typed unit `Environment`
@@ -240,6 +243,7 @@ pub(crate) fn admit(
     snapshot: &Snapshot,
     packaged: Packaged,
     require_paired: bool,
+    target: Backend,
 ) -> Result<Admitted, Refusal> {
     use PlatformReason::{Busy, Unsupported, Unverified};
     let refuse =
@@ -487,7 +491,7 @@ pub(crate) fn admit(
             return refuse(Unsupported, property, value.clone());
         }
     }
-    let stock_environment = environment(&config.environment)?;
+    let stock_environment = environment(&config.environment, target)?;
 
     // The socket.
     let config = &snapshot.socket.config;
@@ -534,16 +538,17 @@ pub(crate) fn admit(
     }
 
     // The display manager.
-    match &snapshot.display_manager {
-        Some((lightdm, alias)) if lightdm == alias => {}
-        Some((lightdm, alias)) => {
+    match (&snapshot.display_manager, target) {
+        (_, Backend::Hybrid) => {}
+        (Some((lightdm, alias)), Backend::LiteRt) if lightdm == alias => {}
+        (Some((lightdm, alias)), Backend::LiteRt) => {
             return refuse(
                 Unsupported,
                 DISPLAY_MANAGER,
                 format!("resolves to {alias}, not to {LIGHTDM} at {lightdm}"),
             )
         }
-        None => {
+        (None, Backend::LiteRt) => {
             return refuse(
                 Unsupported,
                 LIGHTDM,
@@ -555,6 +560,7 @@ pub(crate) fn admit(
     Ok(Admitted {
         manager_version: snapshot.manager.version.clone(),
         daemon: packaged.daemon,
+        requires: snapshot.requires.clone(),
         service: (
             snapshot.service.file.clone(),
             snapshot.service.config.clone(),
@@ -594,7 +600,7 @@ pub(crate) fn paired(service: &State, socket: &State) -> Result<bool, Refusal> {
 /// The eight stock assignments, each once with its stock value, and nothing
 /// else that the payload or the loader reads. A refusal names a key and
 /// never a value.
-fn environment(entries: &[String]) -> Result<Vec<(String, String)>, Refusal> {
+fn environment(entries: &[String], target: Backend) -> Result<Vec<(String, String)>, Refusal> {
     let refuse = |detail: String| {
         Err(Refusal::new(
             PlatformReason::Unsupported,
@@ -618,6 +624,8 @@ fn environment(entries: &[String]) -> Result<Vec<(String, String)>, Refusal> {
                 }
                 stock[index] = Some((name.to_owned(), value.to_owned()));
             }
+            None if matches!(target, Backend::Hybrid)
+                && matches!(key, "IRLUME_IR_ADAPTER" | "IRLUME_PAD_IR" | "IRLUME_PAD_VIT") => {}
             None if payload_relevant(key) => {
                 return refuse(format!(
                     "an entry with the payload-relevant key {key}, which the LiteRT contract constrains"

@@ -164,9 +164,15 @@ pub enum RecheckReason {
     /// A loaded unit or drop-in differs from the admitted ones.
     #[error("the loaded units changed")]
     UnitsChanged,
+    /// The effective unit layout could not be admitted.
+    #[error("the loaded units could not be verified for restart")]
+    LayoutUnverified,
     /// The installed daemon image differs from the admitted one.
     #[error("the installed daemon changed")]
     BinaryChanged,
+    /// The receipt or executable identity could not be established.
+    #[error("the installed daemon could not be verified")]
+    IdentityUnverified,
     /// A package transaction, a pending reload or a job appeared.
     #[error("the service manager or package database became busy")]
     ManagerBusy,
@@ -175,6 +181,9 @@ pub enum RecheckReason {
 /// Why the units a stop took down could not be started again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ResumeReason {
+    /// A bounded recheck could not establish that a restart was safe.
+    #[error("restart prerequisites could not be verified: {0}")]
+    Recheck(RecheckReason),
     /// The start request failed.
     #[error("the start request failed")]
     StartFailed,
@@ -203,9 +212,8 @@ pub enum PendingReason {
     /// There was no ready reply matching both the backend and the generation.
     #[error("selected generation is not confirmed ready")]
     NotConfirmed,
-    /// The admitted install changed after publication, so the new selection
-    /// was not started.
-    #[error("the inference backend install changed after the selection was saved: {0}")]
+    /// The prerequisites for starting the saved selection were not verified.
+    #[error("restart was not attempted: {0}")]
     InstallChanged(RecheckReason),
 }
 
@@ -243,9 +251,8 @@ pub enum ActivationError {
     /// A competing daemon holds the lease, or the lease cannot be secured.
     #[error("cannot fence the running inference engine: {0}")]
     EngineFence(#[source] SelectionError),
-    /// The admitted install changed under the transaction, before anything
-    /// was published.
-    #[error("the inference backend install changed during the change: {0}")]
+    /// The admitted prerequisites did not hold before publication.
+    #[error("the inference backend recheck failed: {0}")]
     Recheck(RecheckReason),
     /// Publication failed before the selector was rewritten.
     #[error("inference backend selection was not published: {0}")]

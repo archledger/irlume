@@ -51,10 +51,14 @@ Conventions that apply everywhere:
 | `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal, but no LiteRT payload or receipt |
 
 Backend changes do not alter PAM or unit enablement. If the units were
-stopped, the command saves the selection and leaves them stopped. A saved
+stopped, the command saves the selection and leaves them stopped. Hybrid
+recovery leaves masked or disabled units stopped. If the selector was
+removed but an automatic restart could not be verified, the command reports
+the reason and the current unit observations. Inspect or repair the units
+and start the known service and socket through the system manager. A saved
 selection without a verified ready reply is not a confirmation of face sign-in.
-If durability is uncertain, the command reports the selector it reads back
-and does not start the units or automatically retry.
+If durability is uncertain, the command reports the backend and generation
+it reads back, or that readback failed. It does not start the units or retry.
 
 ## Enrollment and profiles
 

@@ -74,6 +74,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a start has to leave every unit it started active.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+const RESUME_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_SERVICE_ABSENT_252: &[u8] = b"Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\n";
 /// How long the daemon has to confirm the requested selection.
 pub(crate) const OBSERVE_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often the adapter looks again.
@@ -131,7 +133,7 @@ pub(crate) trait Host {
     /// Where a tool resolves to, at a fixed location and never through
     /// `PATH`.
     fn tool(&mut self, tool: Tool) -> Option<PathBuf>;
-    /// Run one tool with no environment but [`STOCK_PATH`].
+    /// Run one tool with the stock path and C locale, not caller variables.
     fn run(&mut self, tool: Tool, args: &[&str], deadline: Instant) -> io::Result<Output>;
     /// Execute the verified daemon descriptor with `arguments` and exactly
     /// `environment`, and collect what it prints.
@@ -176,12 +178,14 @@ pub(crate) struct Report {
     pub were_active: Option<bool>,
     /// A start was asked for in this transaction.
     pub started: bool,
+    /// No restart was intended because of the original state or enablement.
+    pub kept_stopped: bool,
     /// The units an administrator had masked, the socket first. A masked
     /// unit is left masked.
     pub masked: [bool; 2],
     /// At least one unit is disabled. Recovery leaves both stopped.
     pub disabled: bool,
-    /// Both units were proven stopped before the selector write.
+    /// The most recent observation proved both units and the listener stopped.
     pub stopped: bool,
     /// What ended a step: the property and what was seen.
     pub refusal: Option<(String, String)>,
@@ -202,8 +206,10 @@ enum Unread {
     Tool(io::Error),
     /// The tool answered with an error: the first line of what it printed.
     Manager(String),
+    /// The manager has outstanding jobs, so no snapshot can be admitted.
+    Busy(String),
     /// A required typed property could not be read.
-    Property(String),
+    Property { exit: Option<i32>, stderr: Vec<u8> },
     /// The reply is not of the shape the contract names.
     Shape(typed::Shape),
     /// A manager path did not resolve to a trusted file.
@@ -229,7 +235,8 @@ impl Unread {
                 "the tool did not answer in time".to_owned()
             }
             Unread::Tool(error) => single_line(&format!("the tool could not run: {error}")),
-            Unread::Manager(text) | Unread::Property(text) => single_line(text),
+            Unread::Manager(text) | Unread::Busy(text) => single_line(text),
+            Unread::Property { stderr, .. } => first_line(stderr),
             Unread::Shape(shape) => single_line(&shape.to_string()),
             Unread::Identity(error) => single_line(&error.to_string()),
         }
@@ -299,6 +306,9 @@ impl<H: Host> Systemd<H> {
 
     pub(crate) fn change(&mut self, acknowledged: bool) -> Result<Selection, ActivationError> {
         let result = activate(self, self.target, acknowledged);
+        if matches!(result, Err(ActivationError::Pending { .. })) {
+            self.report.stopped = self.settle_units() == UnitsAfterFailedResume::Stopped;
+        }
         self.release();
         result
     }
@@ -346,7 +356,10 @@ impl<H: Host> Systemd<H> {
         let interface_name = format!("{BUS}.{interface}");
         let output = self.busctl(&["get-property", BUS, object, &interface_name, member])?;
         if !output.status.success() {
-            return Err(Unread::Property(first_line(&output.stderr)));
+            return Err(Unread::Property {
+                exit: output.status.code(),
+                stderr: output.stderr,
+            });
         }
         typed::reply(&output.stdout)?
             .property(signature)
@@ -525,6 +538,16 @@ impl<H: Host> Systemd<H> {
     fn manager(&mut self) -> Result<Manager, (&'static str, Unread)> {
         let version = read!(self, MANAGER, "Manager", "Version", "s", text)?;
         let architecture = read!(self, MANAGER, "Manager", "Architecture", "s", text)?;
+        let (n_jobs, jobs) = self.manager_jobs()?;
+        Ok(Manager {
+            version,
+            architecture,
+            n_jobs,
+            jobs,
+        })
+    }
+
+    fn manager_jobs(&mut self) -> Result<(u32, usize), (&'static str, Unread)> {
         let count = read!(self, MANAGER, "Manager", "NJobs", "u", uint)?;
         let n_jobs = u32::try_from(count).map_err(|_| {
             (
@@ -536,12 +559,7 @@ impl<H: Host> Systemd<H> {
             .call("ListJobs", "", &[], "a(usssoo)")
             .and_then(|rows| rows.job_rows().map_err(Unread::from))
             .map_err(|error| ("Manager.ListJobs", error))?;
-        Ok(Manager {
-            version,
-            architecture,
-            n_jobs,
-            jobs: jobs.len(),
-        })
+        Ok((n_jobs, jobs.len()))
     }
 
     /// A list of names, compared as a set whatever order the manager prints.
@@ -562,7 +580,11 @@ impl<H: Host> Systemd<H> {
 
     /// Pin the direct edges that can pull in, stop or trigger other units.
     /// Do not pin reverse ordering edges from unrelated installed units.
-    fn unit_edges(&mut self, object: &str, service: bool) -> Result<(), (&'static str, Unread)> {
+    fn unit_edges(
+        &mut self,
+        object: &str,
+        service: bool,
+    ) -> Result<Vec<String>, (&'static str, Unread)> {
         let (wants, mounts, triggers, triggered_by): (&[_], &[_], &[_], &[_]) = if service {
             (
                 &[SOCKET_UNIT, "tmp.mount"],
@@ -575,10 +597,6 @@ impl<H: Host> Systemd<H> {
         };
         for (property, expected) in [
             ("Unit.Wants", wants),
-            (
-                "Unit.Requires",
-                &["-.mount", "sysinit.target", "system.slice"],
-            ),
             ("Unit.RequiresMountsFor", mounts),
             ("Unit.Conflicts", &["shutdown.target"]),
             ("Unit.ConflictedBy", &[]),
@@ -599,7 +617,33 @@ impl<H: Host> Systemd<H> {
                 ));
             }
         }
-        Ok(())
+        let requires = self.names(object, "Unit", "Unit.Requires")?;
+        // These are the fixed, validated absolute paths above. Their
+        // components need no systemd path escaping other than `/` to `-`.
+        let allowed_mounts: Vec<_> = mounts
+            .iter()
+            .flat_map(|path| Path::new(path).ancestors())
+            .filter_map(|path| path.to_str()?.strip_prefix('/'))
+            .filter(|path| !path.is_empty())
+            .map(|path| format!("{}.mount", path.replace('/', "-")))
+            .collect();
+        let base = ["-.mount", "sysinit.target", "system.slice"];
+        if !base
+            .iter()
+            .all(|unit| requires.iter().any(|name| name == unit))
+            || requires.windows(2).any(|pair| pair[0] == pair[1])
+            || requires
+                .iter()
+                .any(|unit| !base.contains(&unit.as_str()) && !allowed_mounts.contains(unit))
+        {
+            return Err((
+                "Unit.Requires",
+                Unread::Manager(
+                    "the loaded unit has different dependencies from the stock unit".to_owned(),
+                ),
+            ));
+        }
+        Ok(requires)
     }
 
     fn service(&mut self, object: &str) -> Result<Service, (&'static str, Unread)> {
@@ -708,20 +752,24 @@ impl<H: Host> Systemd<H> {
                 .len();
             exec.insert(property, count);
         }
-        // Not available on systemd 252. Not available is not a guess, and
-        // not a refusal.
+        let accept = read!(self, object, "Socket", "Accept", "b", boolean)?;
+        // A successful typed sibling proves this is the Socket interface.
+        // Only v252's exact unknown-property diagnostic means absence.
         let service = match self.get(object, "Socket", "Service", "s") {
             Ok(found) => Some(
                 found
                     .text()
                     .map_err(|error| ("Socket.Service", error.into()))?,
             ),
-            Err(Unread::Property(text)) if text.contains("Unknown property") => None,
+            Err(Unread::Property {
+                exit: Some(1),
+                stderr,
+            }) if stderr == SOCKET_SERVICE_ABSENT_252 => None,
             Err(error) => return Err(("Socket.Service", error)),
         };
         let config = SocketConfig {
             listen,
-            accept: read!(self, object, "Socket", "Accept", "b", boolean)?,
+            accept,
             remove_on_stop: read!(self, object, "Socket", "RemoveOnStop", "b", boolean)?,
             socket_mode: self
                 .get(object, "Socket", "SocketMode", "u")
@@ -744,23 +792,39 @@ impl<H: Host> Systemd<H> {
     /// Everything the admission reads, through the tools.
     fn snapshot(&mut self) -> Result<Snapshot, (&'static str, Unread)> {
         let manager = self.manager()?;
+        if manager.jobs != 0 {
+            return Err((
+                "Manager.ListJobs",
+                Unread::Busy("a job is queued".to_owned()),
+            ));
+        }
+        if manager.n_jobs != 0 {
+            return Err(("Manager.NJobs", Unread::Busy(manager.n_jobs.to_string())));
+        }
         let [service, socket] = self.loaded().map_err(|error| ("Unit.LoadState", error))?;
-        self.unit_edges(&service, true)?;
-        self.unit_edges(&socket, false)?;
+        let requires = [
+            self.unit_edges(&service, true)?,
+            self.unit_edges(&socket, false)?,
+        ];
         let service = self.service(&service)?;
         let socket = self.socket(&socket)?;
-        let lightdm = self.unit_path(LIGHTDM).map_err(|error| (LIGHTDM, error))?;
-        let alias = self
-            .unit_path(DISPLAY_MANAGER)
-            .map_err(|error| (DISPLAY_MANAGER, error))?;
-        if let Some(object) = &lightdm {
-            let reject = |error| (LIGHTDM, error);
-            if self.text(object, "LoadState").map_err(reject)? != "loaded"
-                || self.text(object, "Id").map_err(reject)? != LIGHTDM
-            {
-                return Err((LIGHTDM, Unread::Manager("LightDM is not loaded".to_owned())));
+        let display_manager = if self.target == Backend::LiteRt {
+            let lightdm = self.unit_path(LIGHTDM).map_err(|error| (LIGHTDM, error))?;
+            let alias = self
+                .unit_path(DISPLAY_MANAGER)
+                .map_err(|error| (DISPLAY_MANAGER, error))?;
+            if let Some(object) = &lightdm {
+                let reject = |error| (LIGHTDM, error);
+                if self.text(object, "LoadState").map_err(reject)? != "loaded"
+                    || self.text(object, "Id").map_err(reject)? != LIGHTDM
+                {
+                    return Err((LIGHTDM, Unread::Manager("LightDM is not loaded".to_owned())));
+                }
             }
-        }
+            lightdm.zip(alias)
+        } else {
+            None
+        };
         let dpkg = self
             .run(Tool::Dpkg, &["--print-architecture"])
             .map_err(|error| ("dpkg --print-architecture", Unread::Tool(error)))?;
@@ -770,9 +834,10 @@ impl<H: Host> Systemd<H> {
             .then(|| String::from_utf8_lossy(&dpkg.stdout).trim().to_owned());
         Ok(Snapshot {
             manager,
+            requires,
             service,
             socket,
-            display_manager: lightdm.zip(alias),
+            display_manager,
             dpkg_architecture,
         })
     }
@@ -783,7 +848,8 @@ impl<H: Host> Systemd<H> {
         let snapshot = self.snapshot().map_err(|(property, error)| {
             let reason = match &error {
                 Unread::Tool(error) if error.kind() == io::ErrorKind::TimedOut => Busy,
-                Unread::Shape(_) | Unread::Identity(_) | Unread::Property(_) => Unverified,
+                Unread::Busy(_) => Busy,
+                Unread::Shape(_) | Unread::Identity(_) | Unread::Property { .. } => Unverified,
                 _ => Unsupported,
             };
             Refusal::new(reason, property, error.detail())
@@ -830,27 +896,19 @@ impl<H: Host> Systemd<H> {
             service,
             socket,
         };
-        let admitted = admit(&snapshot, packaged, require_paired)?;
+        let admitted = admit(&snapshot, packaged, require_paired, self.target)?;
         Ok((admitted, daemon))
     }
 
     // ---- steps ----
 
     /// Record the baseline used at later rechecks.
-    fn admit(&mut self) -> Result<(), PlatformReason> {
-        match self.read_admission(self.target == Backend::LiteRt) {
-            Ok((admitted, daemon)) => {
-                self.report.admitted = Some(admitted.clone());
-                self.admitted = Some(admitted);
-                self.verified = Some(daemon);
-                Ok(())
-            }
-            Err(refusal) => {
-                let reason = refusal.reason;
-                self.record(refusal);
-                Err(reason)
-            }
-        }
+    fn admit(&mut self) -> Result<(), Refusal> {
+        let (admitted, daemon) = self.read_admission(self.target == Backend::LiteRt)?;
+        self.report.admitted = Some(admitted.clone());
+        self.admitted = Some(admitted);
+        self.verified = Some(daemon);
+        Ok(())
     }
 
     fn systemctl(&mut self, action: &str, unit: &str) -> Result<Output, Unread> {
@@ -967,6 +1025,7 @@ impl<H: Host> Systemd<H> {
             // Clearing a failed state is the manager's to refuse; a start
             // that then fails is what the administrator is told.
             let _ = self.systemctl("reset-failed", unit);
+            self.report.started = true;
             let started = match self.systemctl("start", unit) {
                 Ok(output) if output.status.success() => None,
                 Ok(output) => Some(first_line(&output.stderr)),
@@ -975,7 +1034,6 @@ impl<H: Host> Systemd<H> {
             if let Some(why) = started {
                 return Err(format!("systemctl start {unit} failed ({why})"));
             }
-            self.report.started = true;
         }
         let deadline = self.host.now() + START_TIMEOUT;
         loop {
@@ -1098,7 +1156,11 @@ impl<H: Host> ActivationOps for Systemd<H> {
             return Ok(());
         }
         self.tools(&Tool::ALL)?;
-        self.admit()
+        self.admit().map_err(|refusal| {
+            let reason = refusal.reason;
+            self.record(refusal);
+            reason
+        })
     }
 
     fn prepare(&mut self) -> Result<(), PlatformReason> {
@@ -1124,9 +1186,10 @@ impl<H: Host> ActivationOps for Systemd<H> {
             }
             self.recheck(true).map_err(|reason| match reason {
                 RecheckReason::ManagerBusy => PlatformReason::Busy,
-                RecheckReason::UnitsChanged | RecheckReason::BinaryChanged => {
-                    PlatformReason::Unverified
-                }
+                RecheckReason::UnitsChanged
+                | RecheckReason::LayoutUnverified
+                | RecheckReason::BinaryChanged
+                | RecheckReason::IdentityUnverified => PlatformReason::Unverified,
             })?;
             self.checker_admitted = true;
             return Ok(());
@@ -1136,10 +1199,12 @@ impl<H: Host> ActivationOps for Systemd<H> {
             self.note("Unit.LoadState", error.detail());
             PlatformReason::Unsupported
         })?;
-        if !self.report.masked.contains(&true) && !self.report.disabled && self.admit().is_err() {
-            // Optional evidence may gate restarting the default daemon, but
-            // not removing a selector after a proven stop.
-            self.restore_identity = Some(RecheckReason::BinaryChanged);
+        if !self.report.masked.contains(&true) && !self.report.disabled {
+            if let Err(refusal) = self.admit() {
+                // Optional restart evidence does not gate proven-stop removal.
+                self.restore_identity = Some(recheck_reason(&refusal));
+                self.record(refusal);
+            }
         }
         Ok(())
     }
@@ -1215,6 +1280,30 @@ impl<H: Host> ActivationOps for Systemd<H> {
     }
 
     fn quiesce(&mut self) -> Result<(), QuiesceReason> {
+        if self.target == Backend::LiteRt {
+            // The checker can take long enough for the manager or installed
+            // image to change. No stop uses the earlier admission alone.
+            self.recheck(false)
+                .map_err(|_| QuiesceReason::StateChanged)?;
+        } else {
+            self.recheck_restore_units()
+                .map_err(|_| QuiesceReason::StateChanged)?;
+        }
+        let (n_jobs, jobs) = self.manager_jobs().map_err(|(property, error)| {
+            self.note(property, error.detail());
+            QuiesceReason::Unverifiable
+        })?;
+        if jobs != 0 || n_jobs != 0 {
+            self.note(
+                if jobs != 0 {
+                    "Manager.ListJobs"
+                } else {
+                    "Manager.NJobs"
+                },
+                "the manager has a pending job",
+            );
+            return Err(QuiesceReason::StateChanged);
+        }
         let states = self.states().map_err(|error| {
             self.note("Unit.ActiveState", error.detail());
             QuiesceReason::Unverifiable
@@ -1224,17 +1313,14 @@ impl<H: Host> ActivationOps for Systemd<H> {
                 self.record(refusal);
                 QuiesceReason::StateChanged
             })?;
-            if states.iter().any(|state| state.job.is_some()) {
-                self.note(
-                    "Unit.Job",
-                    "an inference unit acquired a job during preflight",
-                );
-                return Err(QuiesceReason::StateChanged);
-            }
             paired
         } else {
             !states.iter().all(State::dead)
         };
+        if states.iter().any(|state| state.job.is_some()) {
+            self.note("Unit.Job", "an inference unit has a pending job");
+            return Err(QuiesceReason::StateChanged);
+        }
         self.report.were_active = Some(were_active);
         self.stop()
     }
@@ -1318,8 +1404,33 @@ impl<H: Host> ActivationOps for Systemd<H> {
     }
 
     fn units_after_failed_resume(&mut self) -> UnitsAfterFailedResume {
+        self.settle_units()
+    }
+}
+
+fn recheck_reason(refusal: &Refusal) -> RecheckReason {
+    match (refusal.reason, refusal.property.as_str()) {
+        (PlatformReason::Busy, _) => RecheckReason::ManagerBusy,
+        (_, "receipt" | "stock install" | "daemon") => RecheckReason::IdentityUnverified,
+        _ => RecheckReason::LayoutUnverified,
+    }
+}
+
+impl<H: Host> Systemd<H> {
+    fn settle_units(&mut self) -> UnitsAfterFailedResume {
         self.report.settled = None;
-        if let Ok(states) = self.states() {
+        let observe = |this: &mut Self| {
+            let [service, socket] = this.loaded()?;
+            if this.text(&service, "Id")? != SERVICE_UNIT
+                || this.text(&socket, "Id")? != SOCKET_UNIT
+            {
+                return Err(Unread::Manager(
+                    "the manager resolved a different unit".to_owned(),
+                ));
+            }
+            this.states()
+        };
+        if let Ok(states) = observe(self) {
             self.settled(&states);
             if states.iter().all(State::dead) && matches!(self.host.bound(SOCKET_PATH), Ok(false)) {
                 return UnitsAfterFailedResume::Stopped;
@@ -1327,9 +1438,7 @@ impl<H: Host> ActivationOps for Systemd<H> {
         }
         UnitsAfterFailedResume::Unproven
     }
-}
 
-impl<H: Host> Systemd<H> {
     /// Read everything again and require the same admission (ADR-0042 §6).
     fn recheck(&mut self, require_paired: bool) -> Result<(), RecheckReason> {
         let refused = match self.read_admission(require_paired) {
@@ -1351,16 +1460,7 @@ impl<H: Host> Systemd<H> {
                 "units".to_owned(),
                 "the loaded units or the package changed since the admission".to_owned(),
             )),
-            Err(refusal) => {
-                // What changed says which: the manager's business, the
-                // package, or the units.
-                let reason = match (refusal.reason, refusal.property.as_str()) {
-                    (PlatformReason::Busy, _) => RecheckReason::ManagerBusy,
-                    (_, "receipt" | "stock install" | "daemon") => RecheckReason::BinaryChanged,
-                    _ => RecheckReason::UnitsChanged,
-                };
-                Some((reason, refusal.property, refusal.detail))
-            }
+            Err(refusal) => Some((recheck_reason(&refusal), refusal.property, refusal.detail)),
         };
         match refused {
             None => Ok(()),
@@ -1381,7 +1481,7 @@ impl<H: Host> Systemd<H> {
             }
             Err(error) => {
                 self.note("Unit.LoadState", error.detail());
-                Err(RecheckReason::UnitsChanged)
+                Err(RecheckReason::LayoutUnverified)
             }
         }
     }
@@ -1395,9 +1495,12 @@ impl<H: Host> Systemd<H> {
     /// The start of a switch: nothing for units that were stopped, and a
     /// masked unit is left masked.
     fn bring_up(&mut self, requested: Selection) -> Result<Option<Selection>, PendingReason> {
+        if self.target == Backend::Hybrid {
+            self.recheck_restore_units()
+                .map_err(PendingReason::InstallChanged)?;
+        }
         if !self.restart_wanted() {
-            self.report.stopped =
-                self.units_after_failed_resume() == UnitsAfterFailedResume::Stopped;
+            self.report.kept_stopped = true;
             return Ok(None);
         }
         let masked = match self.masked() {
@@ -1405,11 +1508,14 @@ impl<H: Host> Systemd<H> {
             Err(error) => {
                 let detail = error.detail();
                 self.note("Unit.UnitFileState", detail);
-                return Err(PendingReason::NotConfirmed);
+                return Err(PendingReason::InstallChanged(
+                    RecheckReason::LayoutUnverified,
+                ));
             }
         };
         self.report.masked = masked;
         if masked.contains(&true) {
+            self.report.kept_stopped = true;
             return Ok(None);
         }
         if let Err(detail) = self.raise(masked) {
@@ -1438,10 +1544,7 @@ impl<H: Host> Systemd<H> {
         }
         // Re-admit the effective configuration before starting anything.
         // A partially completed stop can leave the units unpaired.
-        let (found, _) = self.read_admission(false).map_err(|refusal| {
-            self.record(refusal);
-            ResumeReason::StartFailed
-        })?;
+        let (found, _) = self.resume_admission()?;
         if self
             .admitted
             .as_ref()
@@ -1451,13 +1554,60 @@ impl<H: Host> Systemd<H> {
                 DAEMON_PATH,
                 "cannot verify the previously admitted executable",
             );
-            return Err(ResumeReason::StartFailed);
+            return Err(ResumeReason::Recheck(RecheckReason::IdentityUnverified));
+        }
+        if self.target == Backend::Hybrid
+            && [&found.service.0, &found.socket.0]
+                .iter()
+                .any(|unit| unit.unit_file_state == "disabled")
+        {
+            self.report.disabled = true;
+            return Err(ResumeReason::NotRunning);
         }
         if let Err(detail) = self.raise(masked) {
             self.note("systemctl start", detail);
             return Err(ResumeReason::StartFailed);
         }
         Ok(())
+    }
+
+    fn resume_admission(&mut self) -> Result<(admit::Admitted, File), ResumeReason> {
+        let deadline = self.host.now() + RESUME_SETTLE_TIMEOUT;
+        self.wait_until = Some(deadline);
+        let result = loop {
+            match self.read_admission(false) {
+                Ok(admitted) if self.host.now() < deadline => break Ok(admitted),
+                Ok(_) => {
+                    self.note(
+                        "restart",
+                        "the restart prerequisites were not verified within the settle window",
+                    );
+                    break Err(ResumeReason::Recheck(RecheckReason::LayoutUnverified));
+                }
+                Err(refusal)
+                    if refusal.reason == PlatformReason::Busy
+                        && matches!(
+                            refusal.property.as_str(),
+                            "Manager.ListJobs" | "Manager.NJobs"
+                        )
+                        && self.host.now() < deadline =>
+                {
+                    let remaining = deadline.saturating_duration_since(self.host.now());
+                    self.host.pause(POLL.min(remaining));
+                    if self.host.now() >= deadline {
+                        self.record(refusal);
+                        break Err(ResumeReason::Recheck(RecheckReason::ManagerBusy));
+                    }
+                }
+                Err(refusal) => {
+                    let reason = recheck_reason(&refusal);
+                    self.record(refusal);
+                    break Err(ResumeReason::Recheck(reason));
+                }
+            }
+        };
+        self.wait_until = None;
+        result
     }
 }
 
@@ -1562,6 +1712,7 @@ impl Host for Installed {
             .args(args)
             .env_clear()
             .env("PATH", STOCK_PATH)
+            .env("LC_ALL", "C")
             .stdin(Stdio::null());
         irlume_common::process::output_until(&mut command, deadline)
     }

@@ -168,8 +168,13 @@ fixture can refuse at each boundary with a typed reason.
    (including the merged `/lib` alias), require trusted drop-ins in the
    unit's directory under `/etc`, `/usr/lib` or `/lib`, and require the
    stock effective exec, identity, socket, mount and environment settings.
+   In `Requires`, additional mounts must be named for an admitted
+   `RequiresMountsFor` path or an ancestor, such as `var.mount` for
+   `/var/tmp`. Other direct dependencies stay pinned.
    Pending reloads and jobs refuse. A manager-wide failed-unit count is
-   not a gate. `Socket.Service` is not available on the Bookworm fixture.
+   not a gate. `Socket.Service` is not available on Bookworm 252. The
+   adapter recognizes that version's exact C-locale absence diagnostic
+   only after a successful typed read of `Socket.Accept`.
    Recheck after taking the package locks, before commit and before start.
 4. The camera-free checker executes the receipt-verified daemon descriptor
    with `--check-litert-payload`. The environment is the eight stock
@@ -177,8 +182,9 @@ fixture can refuse at each boundary with a typed reason.
    or manager-wide environment is copied. Standalone preflight performs
    the same admission and check without writing the selector or acting on
    units.
-5. Check the two units' state again after the checker. If they are
-   unpaired or have a pending job, LiteRT refuses before stopping either.
+5. Recheck installed and loaded identity, the manager's jobs and the
+   unit states after the checker. LiteRT refuses before stopping either
+   unit if identity or pairing changed, or a job is pending.
    Stop the socket then the service. Prove both are `inactive/dead` with
    no job, service `MainPID=0`, and no bound `/run/irlume.sock` in
    `/proc/net/unix`; a leftover socket node does not prove a listener.
@@ -186,12 +192,14 @@ fixture can refuse at each boundary with a typed reason.
    lease, recheck, then publish once with both leases held.
 6. Before publication, after any stop began, attempt to resume the prior
    state with the fence released and the writer held. Re-admit before
-   issuing any start. If resume fails, report both units stopped only
+   issuing any start. Allow up to five seconds for manager jobs to settle
+   during that re-admission. If resume fails, report both units stopped only
    after proving the stop again; otherwise report what can be observed
    about each unit.
 7. After publication do not roll back or retry. Uncertain directory sync
-   means read back and report the selector under both leases, but start
-   nothing. If publication was durable, release the fence, recheck and
+   means report the observed backend and generation (or the readback
+   failure) under both leases, but start nothing. If publication was
+   durable, release the fence, recheck and
    start only if appropriate. Clear the failed state on the two units
    only, and start socket then service. Deliberately stopped units stay
    stopped. Within the confirmation budget, accept only the passive root
@@ -217,6 +225,12 @@ Restart needs independently verified stock unit and daemon identity. With
 no receipt, the trusted installed stock executable may establish process
 identity, but MainPID alone never confirms readiness. Invalid receipt or
 unverifiable restart evidence does not authorize starting the units.
+Hybrid restart does not depend on LightDM or the LiteRT payload: the
+adapter permits the Hybrid IR adapter and PAD controls while retaining the
+stock environment and loader checks. When restart cannot be verified, the
+removal remains saved, the command reports the reason and freshly observed
+unit states, and the administrator can inspect or repair the units and
+start the known socket and service through systemd.
 
 ### 8. The passive status socket
 

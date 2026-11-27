@@ -46,6 +46,8 @@ pub(super) struct Script {
     pub stopped: BTreeMap<(&'static str, &'static str, &'static str), serde_json::Value>,
     /// Properties a test made the manager not answer.
     pub missing: BTreeSet<(&'static str, &'static str, &'static str)>,
+    pub socket_service_error: Option<&'static str>,
+    pub socket_service_timeout: bool,
     /// Raw standard output a test hands back for a property, typed or not.
     pub raw: BTreeMap<(&'static str, &'static str, &'static str), &'static str>,
     /// Manager properties a test replaced.
@@ -91,10 +93,14 @@ pub(super) struct Script {
     pub confirm: Option<u32>,
     /// The manager reports a queued job while the units are stopped.
     pub manager_busy_when_stopped: bool,
+    pub manager_settles_after: Option<Duration>,
+    pub manager_stays_busy: bool,
+    pub manager_busy_after_checker: bool,
     /// What the kernel's socket table says once the socket unit is stopped.
     pub bound_after_stop: Option<bool>,
     /// The socket stops while the verified checker is running.
     pub checker_unpairs_units: bool,
+    pub checker_replaces_daemon: bool,
 }
 
 pub(super) struct Scripted {
@@ -123,6 +129,7 @@ pub(super) struct Scripted {
     pub installed: Option<(&'static str, io::ErrorKind)>,
     /// The `installed` call, counted from one, that fails as an invalid receipt.
     pub installed_fails_at: Option<usize>,
+    pub changed_daemon_at: Option<usize>,
     installed_calls: usize,
     pub bound: bool,
     clock: Instant,
@@ -185,6 +192,7 @@ impl Scripted {
             checker_environment: Vec::new(),
             installed: None,
             installed_fails_at: None,
+            changed_daemon_at: None,
             installed_calls: 0,
             bound: true,
             clock: Instant::now(),
@@ -336,6 +344,11 @@ impl Scripted {
         }
         match self.fixture[phase][unit][interface].get(property) {
             Some(value) => success(value.to_string().as_bytes()),
+            None if (unit, interface, property) == (SOCKET_UNIT, "Socket", "Service") => {
+                failure(self.script.socket_service_error.unwrap_or(
+                    "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\n",
+                ))
+            }
             None => failure("Unknown property.\n"),
         }
     }
@@ -363,6 +376,17 @@ impl Scripted {
                         && self.phase(SERVICE_UNIT) == Phase::Stopped
                     {
                         self.script.manager_busy_when_stopped = false;
+                        return success(br#"{"type":"u","data":1}"#);
+                    }
+                    if property == "NJobs"
+                        && ((self.phase(SERVICE_UNIT) == Phase::Stopped
+                            && (self.script.manager_stays_busy
+                                || self
+                                    .script
+                                    .manager_settles_after
+                                    .is_some_and(|end| self.paused < end)))
+                            || (self.script.manager_busy_after_checker && self.checker.is_none()))
+                    {
                         return success(br#"{"type":"u","data":1}"#);
                     }
                     return match self.fixture["manager"].get(property) {
@@ -487,6 +511,15 @@ impl super::backend_systemd::Host for Scripted {
 
     fn run(&mut self, tool: Tool, args: &[&str], _deadline: Instant) -> io::Result<Output> {
         self.log.push(format!("run:{tool:?} {}", args.join(" ")));
+        if tool == Tool::Busctl
+            && self.script.socket_service_timeout
+            && args
+                .get(6)
+                .is_some_and(|interface| *interface == "org.freedesktop.systemd1.Socket")
+            && args.get(7) == Some(&"Service")
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let output = match tool {
             Tool::Busctl => self.busctl(args),
             Tool::Systemctl => self.systemctl(args),
@@ -520,6 +553,9 @@ impl super::backend_systemd::Host for Scripted {
         if self.script.checker_unpairs_units {
             self.phase.insert(SOCKET_UNIT, Phase::Stopped);
             self.bound = false;
+        }
+        if self.script.checker_replaces_daemon {
+            self.changed_daemon_at = Some(self.installed_calls + 1);
         }
         Ok(self.checker.take().expect("the checker runs once"))
     }
@@ -561,7 +597,11 @@ impl super::backend_systemd::Host for Scripted {
         }
         let file = |name: &'static str| self.files[name].try_clone().unwrap();
         Ok(Some(VerifiedInstall {
-            daemon: file("daemon"),
+            daemon: if self.changed_daemon_at == Some(self.installed_calls) {
+                file("service")
+            } else {
+                file("daemon")
+            },
             service: file("service"),
             socket: file("socket"),
             drop_in: file("drop-in"),

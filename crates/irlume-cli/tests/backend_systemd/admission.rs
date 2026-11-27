@@ -186,6 +186,107 @@ fn name_arrays_are_compared_as_sets() {
 }
 
 #[test]
+fn bookworm_socket_service_absence_requires_the_exact_diagnostic_and_typed_socket() {
+    const ABSENT: &str = "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\n";
+    let mut host = Scripted::running();
+    host.script.socket_service_error = Some(ABSENT);
+    let (result, adapter) = admit(host);
+    result.expect("stock systemd 252 has no Socket.Service");
+    assert_eq!(
+        adapter.report().admitted.as_ref().unwrap().socket_service,
+        None
+    );
+    assert!(adapter.host.before("Socket Accept", "Socket Service"));
+
+    for error in [
+        "Unknown property.\n",
+        "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\nAdditional diagnostic\n",
+        "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Access denied\n",
+        "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Transport endpoint is not connected\n",
+        "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Listen.\n",
+    ] {
+        let (property, _, reason) = refused_with(error, |host| host.script.socket_service_error = Some(error));
+        assert_eq!((property.as_str(), reason), ("Socket.Service", PlatformReason::Unverified));
+    }
+
+    let (property, _, _) = refused_with("no typed sibling", |host| {
+        host.script.socket_service_error = Some(ABSENT);
+        host.script.raw.insert(
+            (SOCKET_UNIT, "Socket", "Accept"),
+            r#"{"type":"s","data":"false"}"#,
+        );
+    });
+    assert_eq!(property, "Socket.Accept");
+
+    let (property, _, reason) = refused_with("timed out", |host| {
+        host.script.socket_service_timeout = true
+    });
+    assert_eq!(
+        (property.as_str(), reason),
+        ("Socket.Service", PlatformReason::Busy)
+    );
+    let (property, _, reason) = refused_with(
+        "malformed success",
+        socket("Socket", "Service", typed("b", json!(true))),
+    );
+    assert_eq!(
+        (property.as_str(), reason),
+        ("Socket.Service", PlatformReason::Unverified)
+    );
+
+    let mut host = Scripted::running();
+    socket("Socket", "Service", typed("s", json!(SERVICE_UNIT)))(&mut host);
+    let (outcome, adapter) = admit(host);
+    outcome.unwrap();
+    assert_eq!(
+        adapter
+            .report()
+            .admitted
+            .as_ref()
+            .unwrap()
+            .socket_service
+            .as_deref(),
+        Some(SERVICE_UNIT)
+    );
+}
+
+#[test]
+fn stock_requires_allows_mount_ancestors_but_not_unrelated_units() {
+    let mut host = Scripted::running();
+    let mounts = vec![
+        "-.mount",
+        "var.mount",
+        "var-tmp.mount",
+        "sysinit.target",
+        "system.slice",
+    ];
+    service("Unit", "Requires", typed("as", json!(mounts)))(&mut host);
+    socket(
+        "Unit",
+        "Requires",
+        typed(
+            "as",
+            json!(["-.mount", "run.mount", "sysinit.target", "system.slice"]),
+        ),
+    )(&mut host);
+    admit(host)
+        .0
+        .expect("stock paths can be on separate mounts");
+    for extra in ["var-lib.mount", "run.mount", "home.mount", "x.service"] {
+        let mut requires = mounts.clone();
+        requires.push(extra);
+        let (property, _, reason) = refused_with(
+            extra,
+            service("Unit", "Requires", typed("as", json!(requires))),
+        );
+        assert_eq!(
+            (property.as_str(), reason),
+            ("Unit.Requires", PlatformReason::Unsupported)
+        );
+    }
+}
+
+#[test]
 fn effective_units_cannot_start_stop_or_trigger_another_service() {
     for (unit, property, value) in [
         (

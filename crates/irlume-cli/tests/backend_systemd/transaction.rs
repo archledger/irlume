@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 type OutcomeCase<'a, R> = (&'static str, Box<dyn FnOnce(&mut Scripted) + 'a>, R);
 use std::io;
 use std::os::unix::process::ExitStatusExt as _;
+use std::time::Duration;
 
 /// The pid the service reports once the daemon runs.
 const DAEMON: u32 = 4242;
@@ -206,6 +207,79 @@ fn units_unpaired_during_preflight_are_not_stopped_or_switched() {
 }
 
 #[test]
+fn checker_completion_is_not_authority_to_stop_if_jobs_or_image_changed() {
+    for busy in [true, false] {
+        let mut host = Scripted::running();
+        serving(&mut host);
+        host.script.manager_busy_after_checker = busy;
+        host.script.checker_replaces_daemon = !busy;
+        let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+        assert!(
+            matches!(
+                outcome,
+                Err(ActivationError::Quiescence(QuiesceReason::StateChanged))
+            ),
+            "{outcome:?}"
+        );
+        assert!(adapter.host.asked("check"));
+        assert!(!adapter.host.asked("run:Systemctl"), "{outcome:?}");
+        assert!(adapter.host.published.is_empty());
+        let (property, _) = adapter.report().refusal.as_ref().unwrap();
+        assert_eq!(
+            property,
+            if busy {
+                "Manager.NJobs"
+            } else {
+                "/usr/bin/irlumed"
+            }
+        );
+    }
+}
+
+#[test]
+fn a_busy_manager_after_stop_gets_a_bounded_resume_window() {
+    for settles in [true, false] {
+        let mut host = Scripted::running();
+        serving(&mut host);
+        let delay = Duration::from_millis(750);
+        host.script.manager_settles_after = settles.then_some(delay);
+        host.script.manager_stays_busy = !settles;
+        let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+        if settles {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(ActivationError::Recheck(RecheckReason::ManagerBusy))
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(starts(&adapter.host), 2);
+            assert!(adapter.host.paused >= delay);
+        } else {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(ActivationError::ResumeFailed {
+                        reason: ResumeReason::Recheck(RecheckReason::ManagerBusy),
+                        units: UnitsAfterFailedResume::Stopped,
+                        ..
+                    })
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(starts(&adapter.host), 0);
+            assert!(adapter.host.paused >= delay && adapter.host.paused <= Duration::from_secs(30));
+            assert_eq!(
+                adapter.report().settled,
+                Some(["inactive".to_owned(), "inactive".to_owned()])
+            );
+        }
+        assert!(adapter.host.published.is_empty());
+        assert!(matches!(adapter.host.record, Ok(record) if record == Selection::default()));
+    }
+}
+
+#[test]
 fn a_failed_recheck_before_the_commit_publishes_nothing_and_resumes() {
     let new_drop_in = || {
         typed(
@@ -230,11 +304,11 @@ fn a_failed_recheck_before_the_commit_publishes_nothing_and_resumes() {
             RecheckReason::UnitsChanged,
         ),
         (
-            "the image changed",
+            "the daemon identity could not be verified",
             Box::new(|host: &mut Scripted| {
-                host.installed_fails_at = Some(3);
+                host.installed_fails_at = Some(4);
             }),
-            RecheckReason::BinaryChanged,
+            RecheckReason::IdentityUnverified,
         ),
         (
             "the manager grew busy",
@@ -625,7 +699,7 @@ fn an_invalid_receipt_cannot_block_removal_or_authorize_restart() {
     assert!(
         matches!(
             outcome,
-            Err(ActivationError::Pending { selection, reason: PendingReason::InstallChanged(_) })
+            Err(ActivationError::Pending { selection, reason: PendingReason::InstallChanged(RecheckReason::IdentityUnverified) })
                 if selection == Selection::default()
         ),
         "{outcome:?}"
@@ -633,13 +707,64 @@ fn an_invalid_receipt_cannot_block_removal_or_authorize_restart() {
     assert_eq!(adapter.host.published, [None]);
     assert_eq!(starts(&adapter.host), 0);
     assert!(!adapter.host.asked("check"));
+    assert_eq!(adapter.report().refusal.as_ref().unwrap().0, "receipt");
+    assert!(adapter
+        .host
+        .log
+        .iter()
+        .skip_while(|line| line.as_str() != "remove")
+        .any(|line| line == "bound:/run/irlume.sock"));
+}
+
+#[test]
+fn verified_hybrid_restart_does_not_require_lightdm_or_a_litert_payload_configuration() {
+    let mut host = Scripted::running();
+    serving(&mut host);
+    host.record = Err(SelectionError::Invalid);
+    host.script.unloaded.insert("lightdm.service");
+    let mut environment: Vec<_> = STOCK_EXEC_ENV
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    environment.push("IRLUME_IR_ADAPTER=/etc/irlume/ir_adapter.onnx".to_owned());
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "Environment"),
+        typed("as", json!(environment)),
+    );
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    assert_eq!(outcome.unwrap(), Selection::default());
+    assert_eq!(adapter.host.published, [None]);
+    assert_eq!(starts(&adapter.host), 2);
+    assert!(!adapter.host.asked("check"));
+
+    let mut host = Scripted::running();
+    serving(&mut host);
+    host.record = Err(SelectionError::Invalid);
+    host.script.unloaded.insert("lightdm.service");
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "ExecStartPreEx"),
+        typed(
+            "a(sasasttttuii)",
+            json!([["/bin/true", ["/bin/true"], [], 0, 0, 0, 0, 0, 0, 0]]),
+        ),
+    );
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    assert!(
+        matches!(outcome, Err(ActivationError::Pending { selection, reason: PendingReason::InstallChanged(RecheckReason::LayoutUnverified) }) if selection == Selection::default())
+    );
+    assert_eq!(adapter.host.published, [None]);
+    assert_eq!(starts(&adapter.host), 0);
+    assert_eq!(
+        adapter.report().refusal.as_ref().unwrap().0,
+        "Service.ExecStartPreEx"
+    );
 }
 
 #[test]
 fn a_failed_recheck_before_the_start_leaves_the_selection_saved_and_unstarted() {
     let mut host = Scripted::running();
     serving(&mut host);
-    host.installed_fails_at = Some(4);
+    host.changed_daemon_at = Some(5);
     let (outcome, adapter) = switch(host, Backend::LiteRt, true);
     let selected = match outcome {
         Err(ActivationError::Pending {

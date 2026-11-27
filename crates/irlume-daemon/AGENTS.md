@@ -36,7 +36,8 @@ the `Request::ListProfiles` doc in `crates/irlume-common/src/lib.rs`).
   old field carries a value old clients know and the precise one travels in a
   new field. Only `OutcomeCause`, `OperationErrorCode`, `IrOnlyReadiness`,
   `IrScope`, `IrTargetIssue`, `LiveStage`, `LiveOperationKind`,
-  `StorageEncryption`, in `TpmReadiness`, `OriginalKey`, `RetirementWait`,
+  `StorageEncryption`, `BackendReadiness`, in `TpmReadiness`, `OriginalKey`,
+  `RetirementWait`,
   `EnvelopeKind`, `RefusalReason` and `StorageKeyRole`, and in
   `TpmEndorsement`, `EndorsementState` and `SkippedKind` have the `Unknown` arm;
   other reply enums, such as `KeyringSecretKind`, have none.
@@ -130,7 +131,8 @@ root-or-account read, ask.
 
 - Build `cargo build --locked -p irlume-cli` before the daemon suite: the
   `token_delivery` private-root test runs the real installed sibling helper
-  inside `/usr/bin/bwrap` (`bash scripts/ci-bubblewrap.sh --check`).
+  inside `/usr/bin/bwrap` (`bash scripts/ci-bubblewrap.sh --check`), and the
+  `backend_startup` cases run the real CLI and daemon in a private root.
   For instrumented or relocated test binaries, set `IRLUME_TEST_CLI` to the
   CLI's `compiler-artifact.executable` from `--message-format=json`, built
   with the same toolchain, target, profile and flags. An invalid explicit
@@ -157,4 +159,12 @@ root-or-account read, ask.
   compiler (one also bubblewrap) and `cargo build -p irlume-pam --locked`
   first. CI runs them with
   `-- --ignored shared_greeter_real_daemon --test-threads=1`.
+- The ignored `backend_startup::*` cases need bubblewrap, the built CLI and
+  daemon, and the models with the ONNX Runtime and TFLite runtimes to reach a
+  ready engine (`IRLUME_TFLITE_LIB` or a packaged copy). Without a runtime a
+  case still requires that the start-up gate pass and the stock socket be
+  bound. The private LiteRT payload is read from `/opt/litert-test`, or from
+  the directory `IRLUME_TEST_LITERT_PAYLOAD` names. CI runs the target's
+  ignored lane in the `check` job; a case must outlive the socket
+  watchdog's interval before it calls an engine ready.
 - Logs follow `deny_score` and `deny_reason`; device text uses `journal_safe`.

@@ -270,3 +270,13 @@ the path, of any kind, fails closed with the base-package refusal, and any
 other lookup error is fatal. A host that never opted in must not start
 more strictly than it does today, so a configuration directory the trusted
 walk would refuse, group-writable or a symlink, does not stop it.
+
+## Amendment 2026-11-27: `IRLUME_SOCKET` joins the payload contract
+
+Section 5.1 gains a row. For an explicit LiteRT selection `IRLUME_SOCKET`
+is absent or `/run/irlume.sock`; any other value refuses, naming the key.
+The variable is not inert: the socket watchdog, older than this decision,
+exits the daemon when that path does not exist, whichever listener is
+served, so a packaged listener inherited under an override is left about
+three seconds after the daemon starts serving. A Hybrid record and the
+default path keep their rules: the variable is theirs to set.

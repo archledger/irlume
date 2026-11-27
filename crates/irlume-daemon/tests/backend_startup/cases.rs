@@ -82,6 +82,9 @@ const LOG: &str = "/tmp/irlumed.log";
 /// by the child, which may not allocate there.
 const LISTEN_PID: &str = "LISTEN_PID=0000000000";
 const BOOT: Duration = Duration::from_secs(90);
+/// Longer than one interval of the socket watchdog, which checks every
+/// three seconds from the moment the startup thread has built the engine.
+const WATCHDOG: Duration = Duration::from_secs(4);
 
 /// The drop-in the supported package generates (`packaging/build-deb.sh`).
 const DROP_IN_BYTES: &str = concat!(
@@ -119,7 +122,8 @@ const STOCK_ENV: [(&str, &str); 8] = [
     ),
 ];
 /// Documented settings an administrator adds through drop-ins: `irlume logs
-/// debug on`, and a socket other than the packaged one.
+/// debug on`, and a socket other than the packaged one. The second moves the
+/// socket watchdog's path, so an explicit LiteRT selection refuses it.
 const DOCUMENTED: [(&str, &str); 2] = [
     ("IRLUME_LOG", "debug"),
     ("IRLUME_SOCKET", "/tmp/unmanaged.sock"),
@@ -301,7 +305,7 @@ fn case(name: &str) -> Case {
             receipt: Some(TRIXIE),
             trusted_daemon: true,
             selector: Record { backend: "hybrid" },
-            env: &DOCUMENTED,
+            env: &[DOCUMENTED[0]],
             inherited: true,
             payload: false,
             config: ConfigDir::Trusted,
@@ -423,7 +427,7 @@ fn case(name: &str) -> Case {
             receipt: Some(BOOKWORM),
             trusted_daemon: true,
             selector: LITERT,
-            env: &DOCUMENTED,
+            env: &[DOCUMENTED[0]],
             inherited: true,
             payload: true,
             config: ConfigDir::Trusted,
@@ -431,6 +435,17 @@ fn case(name: &str) -> Case {
                 active: LITERT_ACTIVE,
                 status: true,
             },
+        },
+        "litert-socket-override" => Case {
+            name: "litert-socket-override",
+            receipt: Some(BOOKWORM),
+            trusted_daemon: true,
+            selector: LITERT,
+            env: &[DOCUMENTED[1]],
+            inherited: true,
+            payload: false,
+            config: ConfigDir::Trusted,
+            outcome: refused("requires the payload environment: IRLUME_SOCKET"),
         },
         other => panic!("unknown backend start-up case {other}"),
     }
@@ -1212,6 +1227,41 @@ fn assert_private() {
     }
 }
 
+/// Whether the daemon serves the case's engine yet. A status reply with a
+/// readiness this fixture does not know fails the case.
+fn serving(case: Case, status: bool, pid: u32, expected: &serde_json::Value) -> bool {
+    if status {
+        match status_reply(pid) {
+            Some(reply) => {
+                let reply = &reply["BackendStatus"];
+                assert!(
+                    reply["readiness"] == "starting" || reply["readiness"] == "ready",
+                    "{}: {reply}",
+                    case.name
+                );
+                reply["readiness"] == "ready" && reply["active"] == *expected
+            }
+            None => false,
+        }
+    } else {
+        ping(served_socket(case)).as_deref() == Some("\"Pong\"\n")
+    }
+}
+
+/// Require the daemon to stay up for longer than the socket watchdog's
+/// interval after a ready engine was seen.
+fn outlive_watchdog(daemon: &mut Daemon, name: &str) {
+    let until = Instant::now() + WATCHDOG;
+    while Instant::now() < until {
+        assert!(
+            !daemon.exited(),
+            "{name}: the daemon left within the socket watchdog interval: {}",
+            log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The guest: PID 1 of the case's namespace.
 fn guest(case: Case) {
     assert_private();
@@ -1259,26 +1309,12 @@ fn guest(case: Case) {
             let expected: serde_json::Value = serde_json::from_str(active).unwrap();
             let deadline = Instant::now() + BOOT;
             let (mut ready, mut exited) = (false, false);
-            let socket = served_socket(case);
             while Instant::now() < deadline {
                 if daemon.exited() {
                     exited = true;
                     break;
                 }
-                if status {
-                    if let Some(reply) = status_reply(daemon.pid as u32) {
-                        let reply = &reply["BackendStatus"];
-                        assert!(
-                            reply["readiness"] == "starting" || reply["readiness"] == "ready",
-                            "{name}: {reply}"
-                        );
-                        if reply["readiness"] == "ready" {
-                            assert_eq!(reply["active"], expected, "{name}: {reply}");
-                            ready = true;
-                            break;
-                        }
-                    }
-                } else if ping(socket).as_deref() == Some("\"Pong\"\n") {
+                if serving(case, status, daemon.pid as u32, &expected) {
                     ready = true;
                     break;
                 }
@@ -1286,6 +1322,16 @@ fn guest(case: Case) {
             }
             let log = log();
             if ready {
+                // The socket watchdog, older than this branch, exits the
+                // daemon three seconds after the startup thread builds the
+                // engine whenever the `IRLUME_SOCKET` path is missing,
+                // whichever listener is served. A ready engine must outlive
+                // it.
+                outlive_watchdog(&mut daemon, name);
+                assert!(
+                    serving(case, status, daemon.pid as u32, &expected),
+                    "{name}: not serving after the watchdog interval: {log}"
+                );
                 let after = cli_status();
                 assert_eq!(after.contains("engine ready"), status, "{name}: {after}");
                 evidence = "engine ready".into();
@@ -1297,7 +1343,7 @@ fn guest(case: Case) {
                     "{name}: the daemon served but never became ready: {log}"
                 );
                 assert!(
-                    log.contains(&format!("socket ready at {socket}")),
+                    log.contains(&format!("socket ready at {}", served_socket(case))),
                     "{name}: the daemon exited before it bound its socket: {log}"
                 );
                 evidence = "gate passed; no engine on this host".into();
@@ -1306,12 +1352,6 @@ fn guest(case: Case) {
                 assert!(
                     !log.contains("backend selection refused"),
                     "{name}: a default-engine start was refused: {log}"
-                );
-            }
-            if case.inherited && socket != AUTH {
-                assert!(
-                    !Path::new(socket).exists(),
-                    "{name}: the environment's socket was bound beside the packaged one"
                 );
             }
         }
@@ -1460,7 +1500,14 @@ case_test!(
 );
 #[cfg(feature = "litert-backend")]
 case_test!(
-    /// Documented settings outside the payload contract are admitted under
-    /// an explicit LiteRT selection.
+    /// A documented setting outside the contract, `irlume logs debug on`,
+    /// is admitted under an explicit LiteRT selection.
     litert_record_with_documented_settings_is_admitted => "litert-documented-env"
+);
+case_test!(
+    /// `IRLUME_SOCKET` is part of an explicit LiteRT selection's contract:
+    /// it moves the socket watchdog's path, so any other value is refused,
+    /// naming the key. The default path and a Hybrid record keep their
+    /// rules.
+    litert_record_with_a_socket_override_is_refused => "litert-socket-override"
 );

@@ -196,8 +196,10 @@ impl Contract {
 
 /// The payload's environment contract, the only variables an explicit
 /// LiteRT selection constrains. The preflight and the daemon's start-up
-/// check this one table.
-static PAYLOAD_ENV_CONTRACT: [Contract; 12] = [
+/// check this one table. The socket variable belongs to it because it names
+/// the path the daemon's socket watchdog checks, whichever listener is
+/// served.
+static PAYLOAD_ENV_CONTRACT: [Contract; 13] = [
     Contract::Model {
         key: MODEL_PATHS[0].0,
         default: MODEL_PATHS[0].1,
@@ -248,6 +250,10 @@ static PAYLOAD_ENV_CONTRACT: [Contract; 12] = [
     Contract::Admitted {
         key: "IRLUME_CONFIG_DIR",
         value: "/etc/irlume",
+    },
+    Contract::Admitted {
+        key: "IRLUME_SOCKET",
+        value: irlume_common::SOCKET_PATH,
     },
 ];
 
@@ -583,7 +589,6 @@ mod tests {
             ("IRLUME_LOG", "debug"),
             ("IRLUME_TCTI", "device:/dev/tpmrm0"),
             ("IRLUME_SRK_HANDLE", "0x81000001"),
-            ("IRLUME_SOCKET", "/tmp/other.sock"),
             ("IRLUME_RGB_DEVICE", "/dev/video9"),
             ("LD_LIBRARY_PATH", "/opt/other"),
             ("TPM2TOOLS_TCTI", "device:/dev/tpmrm0"),
@@ -600,6 +605,7 @@ mod tests {
             ("IRLUME_PAD_VIT", "1"),
             ("IRLUME_PAD_IR", "true"),
             ("IRLUME_MODEL", "/etc/irlume/face.onnx"),
+            ("IRLUME_SOCKET", "/run/irlume.sock"),
         ] {
             assert_eq!(check(&[admitted]), Ok(()), "{admitted:?}");
         }
@@ -628,6 +634,8 @@ mod tests {
             ("IRLUME_PAD_IR", "off", "RGB or IR PAD disabled"),
             ("IRLUME_PAD_VIT", "maybe", "IRLUME_PAD_VIT"),
             ("IRLUME_CONFIG_DIR", "/fixture", "IRLUME_CONFIG_DIR"),
+            // The socket variable moves the socket watchdog's path.
+            ("IRLUME_SOCKET", "/tmp/other.sock", "IRLUME_SOCKET"),
         ] {
             assert_eq!(
                 check(&[(key, value)]).unwrap_err().subject(),
@@ -653,10 +661,20 @@ mod tests {
             });
             assert_eq!(admitted, Some(*packaged), "{key}");
         }
-        // The socket variable is the one stock variable the contract leaves alone.
-        assert!(!PAYLOAD_ENV_CONTRACT
+        // The socket variable is a row too, admitting only the packaged path.
+        let socket = PAYLOAD_ENV_CONTRACT
             .iter()
-            .any(|row| row.key() == "IRLUME_SOCKET"));
+            .find(|row| row.key() == "IRLUME_SOCKET");
+        assert!(
+            matches!(
+                socket,
+                Some(Contract::Admitted {
+                    value: "/run/irlume.sock",
+                    ..
+                })
+            ),
+            "{socket:?}"
+        );
     }
 
     #[test]

@@ -909,8 +909,17 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            stream.write_all(b"\"BackendStatus\"\n").unwrap();
-            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            // A refused peer is closed unread. If it is already gone, the
+            // write itself fails, and that is the refusal too.
+            let sent = stream
+                .write_all(b"\"BackendStatus\"\n")
+                .and_then(|()| stream.shutdown(std::net::Shutdown::Write));
+            if let Err(error) = sent {
+                return match error.kind() {
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => None,
+                    _ => panic!("the status frame was not sent: {error}"),
+                };
+            }
             let mut reply = String::new();
             match BufReader::new(stream).read_line(&mut reply) {
                 Ok(_) if reply.is_empty() => None,

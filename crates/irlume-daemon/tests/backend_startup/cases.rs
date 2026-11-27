@@ -1247,24 +1247,48 @@ fn assert_private() {
     }
 }
 
-/// Whether the daemon serves the case's engine yet. A status reply with a
-/// readiness this fixture does not know fails the case.
-fn serving(case: Case, status: bool, pid: u32, expected: &serde_json::Value) -> bool {
+/// What one probe of the daemon saw: the case's engine, another status
+/// reply, or nothing. A status reply with a readiness this fixture does not
+/// know fails the case.
+enum Probe {
+    Serving,
+    Reply(String),
+    NoReply,
+}
+
+impl Probe {
+    /// What it saw, for a failure to say.
+    fn seen(&self) -> String {
+        match self {
+            Self::Serving => "the case's engine".into(),
+            Self::Reply(reply) => format!("another status reply, {reply}"),
+            Self::NoReply => "no reply".into(),
+        }
+    }
+}
+
+fn probe(case: Case, status: bool, pid: u32, expected: &serde_json::Value) -> Probe {
     if status {
         match status_reply(pid) {
             Some(reply) => {
                 let reply = &reply["BackendStatus"];
                 assert!(
                     reply["readiness"] == "starting" || reply["readiness"] == "ready",
-                    "{}: {reply}",
+                    "{}: a status reply with a readiness this fixture does not know: {reply}",
                     case.name
                 );
-                reply["readiness"] == "ready" && reply["active"] == *expected
+                if reply["readiness"] == "ready" && reply["active"] == *expected {
+                    Probe::Serving
+                } else {
+                    Probe::Reply(reply.to_string())
+                }
             }
-            None => false,
+            None => Probe::NoReply,
         }
+    } else if ping(served_socket(case)).as_deref() == Some("\"Pong\"\n") {
+        Probe::Serving
     } else {
-        ping(served_socket(case)).as_deref() == Some("\"Pong\"\n")
+        Probe::NoReply
     }
 }
 
@@ -1343,18 +1367,20 @@ fn guest(case: Case) {
             let expected: serde_json::Value = serde_json::from_str(active).unwrap();
             let deadline = Instant::now() + BOOT;
             let (mut ready, mut exited) = (false, false);
+            // What the last probe saw, for a failure to say.
+            let mut last = Probe::NoReply;
             while Instant::now() < deadline {
                 if daemon.exited() {
                     exited = true;
                     break;
                 }
-                if serving(case, status, daemon.pid as u32, &expected) {
+                last = probe(case, status, daemon.pid as u32, &expected);
+                if matches!(last, Probe::Serving) {
                     ready = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let log = log();
             if ready {
                 // The socket watchdog, older than this branch, exits the
                 // daemon three seconds after the startup thread builds the
@@ -1362,9 +1388,12 @@ fn guest(case: Case) {
                 // whichever listener is served. A ready engine must outlive
                 // it.
                 outlive_watchdog(&mut daemon, name);
+                let seen = probe(case, status, daemon.pid as u32, &expected);
                 assert!(
-                    serving(case, status, daemon.pid as u32, &expected),
-                    "{name}: not serving after the watchdog interval: {log}"
+                    matches!(seen, Probe::Serving),
+                    "{name}: not serving after the watchdog interval; the probe saw {}: {}",
+                    seen.seen(),
+                    log()
                 );
                 let after = cli_status();
                 assert_eq!(after.contains("engine ready"), status, "{name}: {after}");
@@ -1374,14 +1403,19 @@ fn guest(case: Case) {
                 // passed, and the stock socket been bound before the failure.
                 assert!(
                     exited,
-                    "{name}: the daemon served but never became ready: {log}"
+                    "{name}: the daemon served but never became ready; the last probe saw {}: {}",
+                    last.seen(),
+                    log()
                 );
                 assert!(
-                    log.contains(&format!("socket ready at {}", served_socket(case))),
-                    "{name}: the daemon exited before it bound its socket: {log}"
+                    log().contains(&format!("socket ready at {}", served_socket(case))),
+                    "{name}: the daemon exited before it bound its socket: {}",
+                    log()
                 );
                 evidence = "gate passed; no engine on this host".into();
             }
+            // Read here, after the waits: a failure below prints it as it is.
+            let log = log();
             if expected["backend"] == "hybrid" {
                 assert!(
                     !log.contains("backend selection refused"),

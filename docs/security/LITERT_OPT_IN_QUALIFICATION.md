@@ -88,6 +88,8 @@ unchanged. A missing saved LiteRT observation on the second visit is not a pass.
    LiteRT start or rebuild. Neither failure switches the machine to Hybrid.
 3. For replacement with a legacy stable-only package, use an administrator
    maintenance window with no other backend, package or enrollment changes.
+   The check covers the stock service and canonical `/var/lib/irlume` layout.
+   Do not use it to qualify custom units or relocated state.
    Run `sudo /usr/libexec/irlume/check-legacy-downgrade` on the current base
    immediately before replacing it. Proceed only if it confirms both active
    Hybrid and the absence of retained LiteRT state and pending account-wide

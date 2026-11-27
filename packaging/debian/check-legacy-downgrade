@@ -21,10 +21,16 @@ check_state() {
     profiles="$state/litert-v1"
     if [ -e "$profiles" ] || [ -L "$profiles" ]; then
         safe_dir "$profiles" || return 1
-        # Empty directories left by the store are harmless. Refuse every
-        # non-directory and any unsafe directory, including unknown records.
-        records=$(find -P "$profiles" \( ! -type d -o ! -uid 0 -o -perm /022 \) -printf x -quit) || return 1
+        # An empty LiteRT store still writes its notice-only IR sweep marker.
+        # Accept only the exact raw-space marker, never an account artifact.
+        marker="$profiles/.ir-retag-space"
+        records=$(find -P "$profiles" \( ! -type d -o ! -uid 0 -o -perm /022 -o -path "$marker" \) \
+            ! \( -path "$marker" -type f -uid 0 -gid 0 -perm 0600 -links 1 -size 4c \) \
+            -printf x -quit) || return 1
         [ -z "$records" ] || return 1
+        if [ -f "$marker" ]; then
+            printf 'raw\n' | cmp -s - "$marker" || return 1
+        fi
     fi
 }
 

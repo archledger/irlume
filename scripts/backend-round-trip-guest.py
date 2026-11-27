@@ -270,6 +270,10 @@ def matrix():
         cli("preflight", "litert", check=False, reason=pad.name)
         require(not CONFIG.exists(), "failed PAD preflight selected a backend")
         ready_for(HYBRID)
+        pad.touch(exist_ok=False)
+        cli("preflight", "litert", check=False, reason="unexpected file length")
+        require(not CONFIG.exists(), "invalid PAD asset selected a backend")
+        ready_for(HYBRID)
     finally:
         hidden.rename(pad)
 
@@ -287,21 +291,28 @@ def matrix():
     record("stock-lightdm-password-with-daemon-stopped", irlume_pam_wired=False)
     cli("set", "litert", "--yes")
     require(all(service("ActiveState", u) == "inactive" for u in UNITS), "stopped units were started")
+    pending = passive()
+    require("Configured: LiteRT\n" in pending and "Active: unconfirmed" in pending,
+            "saved-but-stopped selection was reported as active")
+    record("saved-selection-restart-pending", configured="LiteRT", active=None)
     run("systemctl", "start", *UNITS)
     sealed_runtime(ready_for("LiteRT"))
     absent_profile()
+    record("litert-engine-ready", visit=1, sealed_runtime=True, profile_present=False)
     cli("set", "hybrid", "--yes")
     ready_for(HYBRID)
     absent_profile()
     cli("set", "litert", "--yes")
     sealed_runtime(ready_for("LiteRT"))
     absent_profile()
+    record("litert-engine-ready", visit=2, sealed_runtime=True, profile_present=False)
     cli("set", "hybrid", "--yes")
     ready_for(HYBRID)
     require(snapshot(STATE / "retry") == retry and snapshot(Path("/etc/pam.d")) == pam and
             (digest(SETTINGS) if SETTINGS.is_file() else None) == policy_digest,
             "PAM, consent configuration or retry state changed")
     run("/usr/libexec/irlume/check-legacy-downgrade")
+    record("installed-legacy-downgrade-check", active="Hybrid")
     run("mount", "--bind", "/usr/share", "/usr/share")
     try:
         run("mount", "-o", "remount,bind,ro", "/usr/share")

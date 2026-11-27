@@ -101,7 +101,7 @@ class PackageContract(unittest.TestCase):
                  "--ro-bind", str(guard), "/guard", "--setenv", "PATH", "/usr/bin"]
         if Path("/lib64").exists():
             bwrap += ["--ro-bind", "/lib64", "/lib64"]
-        for name in ("sh", "find", "id", "env", "sed", "cat", "chmod", "mkdir", "rm", "ln"):
+        for name in ("sh", "find", "id", "env", "sed", "cat", "chmod", "mkdir", "rm", "ln", "cmp"):
             bwrap += ["--ro-bind", shutil.which(name), "/usr/bin/" + name]
         run = subprocess.run([*bwrap, "/usr/bin/sh", "-eu", "-s"], text=True,
                              input="""\
@@ -119,7 +119,22 @@ can() { /usr/bin/sh /guard; }
 cannot() { if can; then exit 9; fi; }
 can
 mkdir -p /var/lib/irlume/litert-v1/cameras
+marker=/var/lib/irlume/litert-v1/.ir-retag-space
+printf 'raw\\n' >"$marker"
+chmod 600 "$marker"
 can
+printf 'raw\\n' | cmp -s - "$marker"
+chmod 666 "$marker"
+cannot
+chmod 600 "$marker"
+printf 'bad\\n' >"$marker"
+cannot
+rm "$marker"
+ln -s /missing "$marker"
+cannot
+rm "$marker"
+printf 'raw\\n' >"$marker"
+chmod 600 "$marker"
 printf 'synthetic sentinel' >/var/lib/irlume/litert-v1/cameras/test.json
 cannot
 [ "$(cat /var/lib/irlume/litert-v1/cameras/test.json)" = 'synthetic sentinel' ]

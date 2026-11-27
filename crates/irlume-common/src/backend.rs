@@ -27,8 +27,10 @@ pub const SELECTION_PATH: &str = "/etc/irlume/inference-backend-v1.json";
 const RECORD_NAME: &CStr = c"inference-backend-v1.json";
 const WRITER_LOCK: &CStr = c"inference-backend-writer.lock";
 const ENGINE_LOCK: &CStr = c"inference-backend-engine.lock";
-/// The engine lease's lock file, in the record's directory. A lease refusal
-/// names it, with the repair, in the journal.
+/// The engine lease's lock file, in the record's directory. A daemon that
+/// cannot take the lease names it in the journal. Only a refusal for an
+/// untrusted path or lock file also states the repair; contention means a
+/// backend change is in progress and names none.
 pub const ENGINE_LOCK_PATH: &str = "/etc/irlume/inference-backend-engine.lock";
 const ROOT_UID: u32 = 0;
 const RECORD_VERSION: u8 = 1;
@@ -220,6 +222,151 @@ fn vanished() -> io::Error {
 
 fn same_lease_inode(left: &Metadata, right: &Metadata) -> bool {
     (left.dev(), left.ino()) == (right.dev(), right.ino())
+}
+
+/// The package database's lock files, in the order dpkg takes them. A backend
+/// transaction holds write locks on the ones that exist from its admission to
+/// readiness, so no package operation replaces the daemon, a unit file or the
+/// payload under it (ADR-0042 §6).
+pub const PACKAGE_LOCKS: [&str; 2] = ["/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"];
+
+/// A write lock on one package database file, held while the guard is live.
+#[derive(Debug)]
+#[must_use = "the lock is held only while the guard is live"]
+pub struct PackageLock {
+    _file: File,
+}
+
+/// Why the package database could not be locked.
+#[derive(Debug, thiserror::Error)]
+pub enum PackageLockError {
+    /// Another process holds the file: a package operation is running.
+    #[error("the package database lock {path} is held by another process")]
+    Busy {
+        /// The lock file, among [`PACKAGE_LOCKS`].
+        path: &'static str,
+    },
+    /// The file, or a directory on the way to it, is not root's alone.
+    #[error("untrusted package database lock {path}")]
+    Untrusted {
+        /// The lock file the walk had reached.
+        path: &'static str,
+    },
+    /// The lock could not be taken for another filesystem reason, or the
+    /// caller is not root.
+    #[error("package database lock {path}: {source}")]
+    Io {
+        /// The lock file the call had reached.
+        path: &'static str,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Hold the package database's write locks without waiting.
+///
+/// Each of [`PACKAGE_LOCKS`] that exists is opened through directories that
+/// are root-owned and not writable by group or others, following no symlink,
+/// and locked for writing with `fcntl`: the lock dpkg and a package manager
+/// take, so it conflicts with theirs. The lock covers the whole file and the
+/// descriptor is close-on-exec. Nothing is created: an absent file, or an
+/// absent directory on the way to it, is skipped. The files are locked in
+/// dpkg's order, and a refusal at one releases those before it.
+///
+/// # Errors
+/// [`PackageLockError::Busy`] for a file another process holds,
+/// [`PackageLockError::Untrusted`] for an unsafe path or file, and
+/// [`PackageLockError::Io`] for any other failure, a caller who is not root
+/// included. The error names the file it concerns.
+pub fn try_package_locks() -> Result<Vec<PackageLock>, PackageLockError> {
+    // SAFETY: geteuid has no pointer arguments and does not change privilege.
+    if unsafe { libc::geteuid() } != ROOT_UID {
+        return Err(PackageLockError::Io {
+            path: PACKAGE_LOCKS[0],
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
+        });
+    }
+    let root = open_root(ROOT_UID).map_err(|error| match error {
+        // `/` itself failed the check, so the first lock file is named.
+        SelectionError::Untrusted => PackageLockError::Untrusted {
+            path: PACKAGE_LOCKS[0],
+        },
+        // Opening `/` cannot reach the record's own refusals.
+        error => PackageLockError::Io {
+            path: PACKAGE_LOCKS[0],
+            source: match error {
+                SelectionError::Io(source) => source,
+                _ => io::Error::new(io::ErrorKind::PermissionDenied, "untrusted root"),
+            },
+        },
+    })?;
+    package_locks_from(&root, ROOT_UID, &PACKAGE_LOCKS)
+}
+
+/// [`try_package_locks`] below an opened root, where `owner` stands in for
+/// root. `paths` are absolute and name the files in the order to take them.
+fn package_locks_from(
+    base: &File,
+    owner: u32,
+    paths: &[&'static str],
+) -> Result<Vec<PackageLock>, PackageLockError> {
+    let mut held = Vec::with_capacity(paths.len());
+    for &path in paths {
+        let refused = |source| PackageLockError::Io { path, source };
+        let relative = Path::new(path)
+            .strip_prefix("/")
+            .map_err(|_| PackageLockError::Untrusted { path })?;
+        let file = match crate::backend_receipt::open_member_as(
+            base,
+            relative,
+            owner,
+            libc::O_RDWR | libc::O_NONBLOCK,
+        ) {
+            Ok(file) => file,
+            // Nothing to hold: the package database is not installed here,
+            // or its lock file was just removed by root.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Err(PackageLockError::Untrusted { path })
+            }
+            Err(error) => return Err(refused(error)),
+        };
+        if let Err(error) = write_lock(&file, 0, 0) {
+            return Err(match error.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::PermissionDenied => {
+                    PackageLockError::Busy { path }
+                }
+                _ => refused(error),
+            });
+        }
+        held.push(PackageLock { _file: file });
+    }
+    Ok(held)
+}
+
+/// One non-blocking `fcntl` write lock on `file`: bytes `start` to
+/// `start + len`, the whole file when `len` is zero. A conflicting lock
+/// answers `WouldBlock` (the kernel's `EAGAIN`) or `PermissionDenied`
+/// (`EACCES`).
+fn write_lock(file: &File, start: libc::off_t, len: libc::off_t) -> io::Result<()> {
+    let mut lock = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: start,
+        l_len: len,
+        l_pid: 0,
+    };
+    loop {
+        // SAFETY: `file` owns a live descriptor, and `lock` is one plain
+        // struct that fcntl only reads.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut lock) } != -1 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -979,6 +1126,305 @@ mod tests {
         fs::set_permissions(&root, Permissions::from_mode(0o770)).unwrap();
         assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
         assert!(!name.exists());
+    }
+
+    /// The child modes of the package lock test, each one other process for
+    /// the whole test. With `ATTEMPTER` set, the child makes one non-blocking
+    /// write-lock attempt for each input line `<offset> <path>` and prints `0`
+    /// or `3`. With `HOLDER` set, `hold <path>` keeps that file locked until
+    /// `release <path>` comes for it.
+    fn package_lock_child() {
+        const ATTEMPTER: &str = "IRLUME_TEST_PACKAGE_LOCK_ATTEMPTER";
+        const HOLDER: &str = "IRLUME_TEST_PACKAGE_LOCK_HOLDER";
+        let attempter = match (std::env::var_os(ATTEMPTER), std::env::var_os(HOLDER)) {
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return,
+            (Some(_), Some(_)) => panic!("one child mode at a time"),
+        };
+        use std::io::BufRead as _;
+        let opened = |path: &str| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap()
+        };
+        // One entry per held file: a process holds an `fcntl` lock only
+        // while it has the file open.
+        let mut held: Vec<(String, File)> = Vec::new();
+        for line in std::io::stdin().lock().lines() {
+            let line = line.expect("the parent's request");
+            if attempter {
+                let (offset, path) = line.split_once(' ').expect("offset and path");
+                let offset: libc::off_t = offset.parse().expect("a numeric offset");
+                // As the package manager locks, the whole file; or with an
+                // offset, one byte far into it, to show the whole file is covered.
+                let taken = write_lock(&opened(path), offset, i64::from(offset != 0)).is_ok();
+                println!("{}", if taken { 0 } else { 3 });
+            } else if let Some(path) = line.strip_prefix("hold ") {
+                let file = opened(path);
+                if write_lock(&file, 0, 0).is_err() {
+                    println!("busy");
+                } else {
+                    held.push((path.to_owned(), file));
+                    println!("held");
+                }
+            } else if let Some(path) = line.strip_prefix("release ") {
+                let position = held
+                    .iter()
+                    .position(|(name, _)| name == path)
+                    .expect("a held file");
+                drop(held.remove(position));
+                println!("released");
+            } else {
+                panic!("unknown request {line:?}");
+            }
+        }
+        std::process::exit(0);
+    }
+
+    /// One child of the test binary in a mode of [`package_lock_child`],
+    /// spoken to through its standard streams.
+    struct Child {
+        stdin: Option<std::process::ChildStdin>,
+        stdout: std::io::BufReader<std::process::ChildStdout>,
+        child: Option<std::process::Child>,
+    }
+
+    impl Child {
+        fn start(mode: &str) -> Self {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backend::tests::backend_package_locks_exclude_another_process_in_dpkg_order",
+                    "--nocapture",
+                ])
+                .env(mode, "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Self {
+                stdin: Some(child.stdin.take().unwrap()),
+                stdout: std::io::BufReader::new(child.stdout.take().unwrap()),
+                child: Some(child),
+            }
+        }
+
+        /// Send one line and return the child's answer: its next line that is
+        /// not what the test harness prints around the test.
+        fn ask(&mut self, request: &str) -> String {
+            use std::io::{BufRead as _, Write as _};
+            let stdin = self.stdin.as_mut().expect("the child's request stream");
+            writeln!(stdin, "{request}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(
+                    self.stdout.read_line(&mut line).unwrap() > 0,
+                    "the child ended before it answered {request:?}"
+                );
+                let answer = line.trim_end();
+                if !answer.is_empty()
+                    && !answer.starts_with("running ")
+                    && !answer.starts_with("test ")
+                {
+                    return answer.to_owned();
+                }
+            }
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                // Closing the request stream ends the child; it is reaped here.
+                drop(self.stdin.take());
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// The child that makes one lock attempt for each request.
+    struct Attempter(Child);
+
+    impl Attempter {
+        /// Another process can take a write lock on one byte of `path` at
+        /// `offset` now.
+        fn free_at(&mut self, path: &Path, offset: libc::off_t) -> bool {
+            assert_eq!(
+                self.0.ask(&format!("{offset} {}", path.display())),
+                "0",
+                "another process is excluded from {}",
+                path.display()
+            );
+            true
+        }
+
+        /// Another process is refused that lock now.
+        fn busy_at(&mut self, path: &Path, offset: libc::off_t) {
+            assert_eq!(
+                self.0.ask(&format!("{offset} {}", path.display())),
+                "3",
+                "another process was not excluded from {}",
+                path.display()
+            );
+        }
+    }
+
+    /// The child that keeps a lock on request.
+    struct Holder(Child);
+
+    impl Holder {
+        fn hold(&mut self, path: &Path) {
+            assert_eq!(self.0.ask(&format!("hold {}", path.display())), "held");
+        }
+
+        fn release(&mut self, path: &Path) {
+            assert_eq!(
+                self.0.ask(&format!("release {}", path.display())),
+                "released"
+            );
+        }
+    }
+
+    /// dpkg's two locks are write locks another process is excluded from,
+    /// taken frontend first, over absent files that are never created, and
+    /// refused for a file or directory that is not root's alone.
+    #[test]
+    fn backend_package_locks_exclude_another_process_in_dpkg_order() {
+        package_lock_child();
+        // The two other processes are started late on purpose. A child forked
+        // while another test of this binary holds an `flock` carries a copy of
+        // that descriptor until it execs, and the copy holds the lock; the
+        // tests that drop such a lock and take it again run in the first wave.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let mut attempter = Attempter(Child::start("IRLUME_TEST_PACKAGE_LOCK_ATTEMPTER"));
+        let mut holder = Holder(Child::start("IRLUME_TEST_PACKAGE_LOCK_HOLDER"));
+        let fixture = Fixture::new();
+        let dpkg = fixture.path.join("var/lib/dpkg");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&dpkg)
+            .unwrap();
+        // Fixed modes, whatever the umask: each directory is the caller's
+        // alone, and later cases change only the one they name.
+        for dir in [
+            fixture.path.join("var"),
+            fixture.path.join("var/lib"),
+            dpkg.clone(),
+        ] {
+            fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        }
+        let frontend = dpkg.join("lock-frontend");
+        let database = dpkg.join("lock");
+        let take = || package_locks_from(&fixture.base, fixture.uid, &PACKAGE_LOCKS);
+
+        // Absent files are skipped and never created.
+        assert!(take().unwrap().is_empty());
+        assert!(!frontend.exists() && !database.exists());
+
+        // One file: it alone is locked, whole, and another process is
+        // excluded from it for as long as the guard lives.
+        seed_record(&frontend, b"");
+        assert!(attempter.free_at(&frontend, 0));
+        let held = take().unwrap();
+        assert_eq!(held.len(), 1);
+        attempter.busy_at(&frontend, 0);
+        attempter.busy_at(&frontend, 1 << 20);
+        assert!(!database.exists());
+        drop(held);
+        assert!(attempter.free_at(&frontend, 0), "released with its guard");
+
+        // Both files: the other process is excluded from each.
+        seed_record(&database, b"");
+        let held = take().unwrap();
+        assert_eq!(held.len(), 2);
+        attempter.busy_at(&frontend, 0);
+        attempter.busy_at(&database, 0);
+        drop(held);
+        assert!(attempter.free_at(&frontend, 0) && attempter.free_at(&database, 0));
+
+        // The frontend lock comes first: with both held elsewhere the refusal
+        // names it, and with only the database lock held it names that one.
+        holder.hold(&frontend);
+        holder.hold(&database);
+        assert!(matches!(
+            take(),
+            Err(PackageLockError::Busy {
+                path: "/var/lib/dpkg/lock-frontend"
+            })
+        ));
+        holder.release(&frontend);
+        assert!(attempter.free_at(&frontend, 0));
+        assert!(matches!(
+            take(),
+            Err(PackageLockError::Busy {
+                path: "/var/lib/dpkg/lock"
+            })
+        ));
+        // A refusal at the second file leaves the first one free.
+        assert!(attempter.free_at(&frontend, 0));
+        holder.release(&database);
+        assert_eq!(take().unwrap().len(), 2);
+
+        // A file that group can write is not trusted, and neither is one
+        // that others can write; nothing stays held after either refusal.
+        for mode in [0o660, 0o602] {
+            fs::set_permissions(&database, Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    take(),
+                    Err(PackageLockError::Untrusted {
+                        path: "/var/lib/dpkg/lock"
+                    })
+                ),
+                "mode {mode:o}"
+            );
+            assert!(attempter.free_at(&frontend, 0));
+        }
+        fs::set_permissions(&database, Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(take().unwrap().len(), 2);
+
+        // A directory where the lock file should be.
+        fs::remove_file(&database).unwrap();
+        fs::create_dir(&database).unwrap();
+        assert!(matches!(
+            take(),
+            Err(PackageLockError::Untrusted {
+                path: "/var/lib/dpkg/lock"
+            })
+        ));
+        fs::remove_dir(&database).unwrap();
+
+        // A directory that others can write: refused before anything in it
+        // is opened.
+        fs::set_permissions(&dpkg, Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            take(),
+            Err(PackageLockError::Untrusted {
+                path: "/var/lib/dpkg/lock-frontend"
+            })
+        ));
+
+        // The production order and names, and a caller who is not root is
+        // refused before any of the files is looked at.
+        assert_eq!(
+            PACKAGE_LOCKS,
+            ["/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"]
+        );
+        // SAFETY: geteuid takes no arguments and does not change credentials.
+        if unsafe { libc::geteuid() } != ROOT_UID {
+            assert!(matches!(
+                try_package_locks(),
+                Err(PackageLockError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::PermissionDenied
+            ));
+        }
     }
 
     #[test]

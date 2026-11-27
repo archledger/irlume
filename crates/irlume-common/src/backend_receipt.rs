@@ -150,23 +150,16 @@ impl Receipt {
 
     /// Validate the named binary and exact stock fragments against the receipt.
     ///
-    /// The returned descriptor identifies the hashed inode. This proves file
-    /// contents, not the system manager's loaded effective configuration.
+    /// The returned descriptors identify the files whose bytes were checked:
+    /// the hashed daemon image, the service unit, the socket unit and the
+    /// drop-in. This proves file contents, not the system manager's loaded
+    /// effective configuration.
     ///
     /// # Errors
     /// Refuses another platform, unexpected vendor bytes, executable mode,
     /// provenance or I/O.
-    pub fn verify_installed_files(&self) -> io::Result<File> {
-        let mut os_release = String::new();
-        trusted_open(Path::new(OS_RELEASE_PATH))?
-            .take(MAX_OS_RELEASE + 1)
-            .read_to_string(&mut os_release)?;
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || !bookworm(&os_release) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "backend package requires Debian 12 amd64",
-            ));
-        }
+    pub fn verify_installed(&self) -> io::Result<VerifiedInstall> {
+        verify_platform()?;
         self.verify_files(
             trusted_open(Path::new(DAEMON_PATH))?,
             trusted_open(Path::new(SERVICE_PATH))?,
@@ -175,17 +168,26 @@ impl Receipt {
         )
     }
 
+    /// [`Self::verify_installed`] for a caller that needs only the daemon
+    /// image it checked.
+    ///
+    /// # Errors
+    /// The refusals of [`Self::verify_installed`].
+    pub fn verify_installed_files(&self) -> io::Result<File> {
+        self.verify_installed().map(|verified| verified.daemon)
+    }
+
     fn verify_files(
         &self,
         mut daemon: File,
-        service: File,
-        socket: File,
-        drop_in: File,
-    ) -> io::Result<File> {
+        mut service: File,
+        mut socket: File,
+        mut drop_in: File,
+    ) -> io::Result<VerifiedInstall> {
         for (file, expected, recorded) in [
-            (service, SERVICE, &self.service_sha256),
-            (socket, SOCKET, &self.socket_sha256),
-            (drop_in, DROP_IN, &self.ort_drop_in_sha256),
+            (&mut service, SERVICE, &self.service_sha256),
+            (&mut socket, SOCKET, &self.socket_sha256),
+            (&mut drop_in, DROP_IN, &self.ort_drop_in_sha256),
         ] {
             let mut contents = Vec::new();
             file.take(expected.len() as u64 + 1)
@@ -214,8 +216,47 @@ impl Receipt {
         if bytes != meta.len() || digest != self.daemon_sha256 {
             return Err(invalid());
         }
-        Ok(daemon)
+        Ok(VerifiedInstall {
+            daemon,
+            service,
+            socket,
+            drop_in,
+        })
     }
+}
+
+/// Verify the stock Debian 12 amd64 host, independently of receipt presence.
+///
+/// # Errors
+/// Returns `Unsupported` for another platform or an error reading a trusted
+/// stock OS release file.
+pub fn verify_platform() -> io::Result<()> {
+    let mut os_release = String::new();
+    trusted_open(Path::new(OS_RELEASE_PATH))?
+        .take(MAX_OS_RELEASE + 1)
+        .read_to_string(&mut os_release)?;
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || !bookworm(&os_release) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "backend package requires Debian 12 amd64",
+        ));
+    }
+    Ok(())
+}
+
+/// The installed files a receipt verified, each the descriptor whose bytes
+/// were checked. A transaction binds the manager's loaded units to the three
+/// unit files by inode, and runs `daemon` as its payload checker.
+#[derive(Debug)]
+pub struct VerifiedInstall {
+    /// The packaged daemon image, hashed through this descriptor.
+    pub daemon: File,
+    /// The service unit fragment at [`SERVICE_PATH`].
+    pub service: File,
+    /// The socket unit fragment at [`SOCKET_UNIT_PATH`].
+    pub socket: File,
+    /// The vendor ORT drop-in at [`DROP_IN_PATH`].
+    pub drop_in: File,
 }
 
 /// Open what a first look found present.
@@ -279,8 +320,14 @@ fn invalid() -> io::Error {
 
 /// Open the regular file at absolute `path` through directories that are
 /// root-owned and not writable by group or others, following no symlink.
-/// The descriptor is the file whose metadata was checked.
-fn trusted_open(path: &Path) -> io::Result<File> {
+/// The descriptor is the file whose metadata was checked. A path the walk
+/// cannot take is refused, and an absent leaf answers `NotFound`.
+///
+/// # Errors
+/// `InvalidData` for a symlink anywhere in the path, a directory or file
+/// that is not root's alone, or a leaf that is no regular file; `NotFound`
+/// for an absent file; and the I/O errors of the walk.
+pub fn trusted_open(path: &Path) -> io::Result<File> {
     let relative = path.strip_prefix("/").map_err(|_| invalid())?;
     open_member(&open_root(0).map_err(|_| invalid())?, relative, 0)
 }
@@ -288,6 +335,18 @@ fn trusted_open(path: &Path) -> io::Result<File> {
 /// The walk of [`trusted_open`] below an opened root. A private tree uses it
 /// with its own owner, which stands in for root.
 pub(crate) fn open_member(base: &File, relative: &Path, owner: u32) -> io::Result<File> {
+    open_member_as(base, relative, owner, libc::O_RDONLY)
+}
+
+/// [`open_member`] with the access the leaf is opened for. `access` is
+/// `O_RDONLY`, or `O_RDWR` for a file the caller locks, which dpkg's write
+/// lock needs; nothing is ever created.
+pub(crate) fn open_member_as(
+    base: &File,
+    relative: &Path,
+    owner: u32,
+    access: libc::c_int,
+) -> io::Result<File> {
     let names = relative
         .components()
         .map(|component| match component {
@@ -326,7 +385,7 @@ pub(crate) fn open_member(base: &File, relative: &Path, owner: u32) -> io::Resul
     let file = open_at(
         &dir,
         &name(leaf)?,
-        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW,
+        access | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW,
         0,
     )
     .map_err(|error| {
@@ -445,12 +504,14 @@ mod tests {
 
         /// `verify_files` with the three unit files the fixture names.
         fn verify(&self, receipt: &Receipt, daemon: &Path, service: &Path) -> io::Result<File> {
-            receipt.verify_files(
-                File::open(daemon).unwrap(),
-                File::open(service).unwrap(),
-                File::open(self.path.join("socket")).unwrap(),
-                File::open(self.path.join("drop-in")).unwrap(),
-            )
+            receipt
+                .verify_files(
+                    File::open(daemon).unwrap(),
+                    File::open(service).unwrap(),
+                    File::open(self.path.join("socket")).unwrap(),
+                    File::open(self.path.join("drop-in")).unwrap(),
+                )
+                .map(|verified| verified.daemon)
         }
     }
 
@@ -560,6 +621,55 @@ mod tests {
         // A receipt for other bytes names no installed image.
         let other = Fixture::receipt(&crate::sha256_hex(b"another daemon"));
         assert!(fixture.verify(&other, &image, &service).is_err());
+    }
+
+    /// A transaction binds the manager's loaded units to the packaged files
+    /// by inode, so it must receive the descriptors whose bytes were checked.
+    #[test]
+    fn backend_receipt_hands_back_each_file_it_verified() {
+        let fixture = Fixture::new();
+        let daemon = fixture.file("daemon", b"approved daemon", 0o755);
+        let service = fixture.file("service", SERVICE, 0o644);
+        let socket = fixture.file("socket", SOCKET, 0o644);
+        let drop_in = fixture.file("drop-in", DROP_IN, 0o644);
+        let receipt = Fixture::receipt(&crate::sha256_hex(b"approved daemon"));
+        let verified = receipt
+            .verify_files(
+                File::open(&daemon).unwrap(),
+                File::open(&service).unwrap(),
+                File::open(&socket).unwrap(),
+                File::open(&drop_in).unwrap(),
+            )
+            .unwrap();
+        let on_disk = |path: &Path| {
+            let meta = fs::metadata(path).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        for (opened, path) in [
+            (&verified.daemon, &daemon),
+            (&verified.service, &service),
+            (&verified.socket, &socket),
+            (&verified.drop_in, &drop_in),
+        ] {
+            let meta = opened.metadata().unwrap();
+            assert_eq!(
+                (meta.dev(), meta.ino()),
+                on_disk(path),
+                "the descriptor names the file whose bytes were checked: {}",
+                path.display()
+            );
+        }
+        // A refused verification hands back nothing that could be mistaken
+        // for a checked file.
+        let old = Fixture::receipt(&crate::sha256_hex(b"another daemon"));
+        assert!(old
+            .verify_files(
+                File::open(&daemon).unwrap(),
+                File::open(&service).unwrap(),
+                File::open(&socket).unwrap(),
+                File::open(&drop_in).unwrap(),
+            )
+            .is_err());
     }
 
     #[test]

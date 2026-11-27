@@ -4,8 +4,8 @@
 //! Process-lifetime selector binding and the independent passive status
 //! listener (ADR-0042 §2, §5 and §8).
 
-use crate::backend_payload::{check_payload_env, unrelated_keys};
 use crate::connection_slots::ConnectionSlots;
+use irlume_common::backend_env::{check_payload_env, unrelated_keys};
 use irlume_common::{
     backend::{
         read_selection, try_backend_lease, Backend, BackendLease, BackendLeaseKind, Selection,
@@ -76,7 +76,8 @@ trait StartupOps {
     ///
     /// # Errors
     /// Contention, an untrusted path and I/O failure are all fatal, and the
-    /// error names the lock file and its repair.
+    /// error names the lock file. Only an untrusted path or lock file also
+    /// names its repair.
     fn take_lease(&mut self) -> io::Result<Option<Self::Lease>>;
 
     /// Read the selector once.

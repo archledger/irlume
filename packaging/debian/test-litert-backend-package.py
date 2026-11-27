@@ -7,8 +7,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import select
 import shutil
 import subprocess
+import sys
 import tarfile
 import unittest
 
@@ -158,6 +160,20 @@ cannot
                          "/run/irlume-backend-status-v1.sock rw,",
                          "/run/irlume-backend-status-v1.sock.[0-9]* rw,"):
                 self.assertIn("  " + rule + "\n", text, profile)
+
+    def test_guest_evidence_is_flushed_before_poweroff(self):
+        guest = REPO / "scripts/backend-round-trip-guest.py"
+        with subprocess.Popen([sys.executable, "-I", "-B", guest, "--filter"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                proc.stdin.write('unrelated serial output\nIRLUME_TASK6 {"case":"synthetic"}\n')
+                proc.stdin.flush()
+                readable, _, _ = select.select([proc.stdout], [], [], 3)
+                self.assertTrue(readable, "guest evidence buffered until serial EOF")
+                self.assertEqual(json.loads(proc.stdout.readline()), {"case": "synthetic"})
+            finally:
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
 
 
 class ActualPackages(unittest.TestCase):

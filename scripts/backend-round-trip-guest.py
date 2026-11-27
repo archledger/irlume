@@ -218,6 +218,8 @@ def matrix():
     require(not Path("/usr/bin/irlumed").exists() and not STATE.exists() and
             not Path("/usr/sbin/lightdm").exists(), "guest was not pristine")
     require(run("dpkg", "--print-architecture").stdout.strip() == "amd64", "not a Debian amd64 install")
+    record("isolated-guest", kernel=os.uname().release, network="loopback-only",
+           usb=False, camera=False, tpm=False, host_share=False)
 
     MEDIA.mkdir(mode=0o755)
     run("mount", "-o", "ro,nosuid,nodev,noexec", "/dev/disk/by-label/cidata", str(MEDIA))
@@ -340,7 +342,7 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--filter"]:
         for line in sys.stdin:
             if line.startswith(MARKER):
-                print(json.dumps(json.loads(line.removeprefix(MARKER)), sort_keys=True))
+                print(json.dumps(json.loads(line.removeprefix(MARKER)), sort_keys=True), flush=True)
     elif not sys.argv[1:] and isolated():
         try:
             matrix()

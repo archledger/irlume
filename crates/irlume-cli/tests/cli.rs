@@ -717,6 +717,24 @@ fn version_prints_the_crate_version_for_all_spellings() {
 }
 
 #[test]
+fn task2_review_help_keeps_the_eyes_open_migration_note_attached() {
+    let sb = Sandbox::new("help-profile-migration-note");
+    let (code, out, _) = run(&mut sb.cmd(&["--help"]));
+    assert_eq!(code, 0);
+    let lines: Vec<_> = out.lines().map(str::trim).collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("profiles [list|"))
+        .unwrap();
+    assert!(
+        lines[at + 1].starts_with("(one-release migration only:"),
+        "{out}"
+    );
+    assert!(lines[at + 2].ends_with("see issue #386)"), "{out}");
+    assert!(lines[at + 3].starts_with("profiles delete --all "), "{out}");
+}
+
+#[test]
 fn help_lists_every_public_command_and_hides_dev_tools() {
     let sb = Sandbox::new("help");
     // `help`, `--help`, `-h`, and no arguments all print the same listing.

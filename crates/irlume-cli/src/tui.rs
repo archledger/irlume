@@ -583,6 +583,7 @@ enum WMsg {
 /// confirmation, raised when scan 1 of a new-profile enroll merged. `remaining`
 /// is how many more scans to capture on confirm (capped at the 30-scan budget).
 struct MergeConfirm {
+    generation: Option<[u8; 16]>,
     profile: String,
     added_scans: Vec<String>,
     remaining: usize,
@@ -620,6 +621,7 @@ struct EnrollmentResultView {
 }
 
 struct EnrollUi {
+    generation: Option<[u8; 16]>,
     session_merge: Option<SessionMerge>,
     rx: mpsc::Receiver<WMsg>,
     stop: Arc<AtomicBool>,
@@ -906,6 +908,7 @@ struct App {
     /// Enrollment intent parked while the daemon fix runs; resumed (once) as
     /// soon as the daemon answers after the suspended sudo step.
     resume_enroll: Option<ResumeEnroll>,
+    resume_enroll_generation: Option<[u8; 16]>,
     /// This session's last recognition test result, (recognized, words),
     /// shown under the Faces list.
     identify_result: Option<(bool, String)>,
@@ -2459,6 +2462,7 @@ impl App {
             recovery: None,
             suspend: None,
             resume_enroll: None,
+            resume_enroll_generation: None,
             identify_result: None,
             repair: Vec::new(),
             repair_sel: 0,
@@ -4040,6 +4044,7 @@ impl App {
             format!("guided enroll → '{profile}' ({target} scan(s))"),
         );
         self.enroll = Some(EnrollUi {
+            generation,
             session_merge: None,
             rx,
             stop,
@@ -4062,13 +4067,8 @@ impl App {
     /// still has room and more scans were requested, capture the rest via
     /// AddScan targeting the resolved profile (never a new merge).
     fn confirm_enroll_merge(&mut self, mc: MergeConfirm) {
-        if self
-            .profile_generation
-            .is_some_and(|generation| generation != [0; 16])
-        {
-            self.set_error(
-                "the face store changed; refresh the selected profile before adding scans",
-            );
+        if mc.generation != self.profile_generation {
+            self.stale_saved_merge();
             return;
         }
         self.log(
@@ -4087,11 +4087,13 @@ impl App {
         let add = Some(mc.profile.clone());
         let base = mc.added_scans.len(); // the merged scan(s), for a continuous count
         let ambient_base = mc.ambient_lit;
+        let generation = mc.generation;
         let viewfinder = !self.reduce_motion;
         std::thread::spawn(move || {
-            enroll_worker_scoped(user, pn, add, mc.remaining, st, tx, None, viewfinder)
+            enroll_worker_scoped(user, pn, add, mc.remaining, st, tx, generation, viewfinder)
         });
         self.enroll = Some(EnrollUi {
+            generation,
             session_merge: None,
             rx,
             stop,
@@ -4113,11 +4115,8 @@ impl App {
     /// User declined the merge: remove the scan(s) scan 1 already added, so the
     /// cancel leaves the existing profile exactly as it was.
     fn cancel_enroll_merge(&mut self, mc: MergeConfirm) {
-        if self
-            .profile_generation
-            .is_some_and(|generation| generation != [0; 16])
-        {
-            self.set_error("the face store changed; no scan was removed");
+        if mc.generation != self.profile_generation {
+            self.stale_saved_merge();
             return;
         }
         self.log(
@@ -4132,19 +4131,35 @@ impl App {
         // and so a delete failure surfaces instead of being silently ignored
         // (which would leave the scan on the profile).
         if let Some(scan) = mc.added_scans.into_iter().next() {
+            let req = Request::DeleteScan {
+                user: self.user.clone(),
+                profile: mc.profile,
+                scan,
+            };
+            let req = match mc.generation {
+                Some(generation) => req.bind_profile_generation(generation),
+                None => req,
+            };
             self.start_async_observed(
                 "(undo merge)",
                 OpTag::Generic,
-                Request::DeleteScan {
-                    user: self.user.clone(),
-                    profile: mc.profile,
-                    scan,
+                req,
+                |reply| {
+                    let (ok, message) = map_confirm(reply);
+                    if ok {
+                        (ok, message)
+                    } else {
+                        (false, format!("{message}. The undo was not confirmed. Check Faces on the original backend before trying to remove the scan."))
+                    }
                 },
-                map_confirm,
             );
         } else {
             self.refresh();
         }
+    }
+
+    fn stale_saved_merge(&mut self) {
+        self.set_error("The face store changed. No continuation or undo was sent. The scan was already saved on the original backend. To undo it, return to that backend, refresh Faces, and remove the saved scan there.");
     }
 
     /// How long the cached Bitwarden state may be reused before the poll
@@ -4416,6 +4431,8 @@ impl App {
         }
         if let Some(e) = &self.enroll {
             let target = e.target;
+            let generation = e.generation;
+            let continuing_saved_merge = e.base != 0;
             let mut msgs = Vec::new();
             let disconnected = loop {
                 match e.rx.try_recv() {
@@ -4581,7 +4598,11 @@ impl App {
                             .as_ref()
                             .map(|e| e.result_view("Enrollment failed"));
                         let e = e.strip_prefix("hardware: ").unwrap_or(&e);
-                        self.set_error(format!("Enrollment failed: {e}"));
+                        if continuing_saved_merge {
+                            self.set_error(format!("Enrollment failed: {e}. Check Faces on the original backend for the scan saved before this continuation."));
+                        } else {
+                            self.set_error(format!("Enrollment failed: {e}"));
+                        }
                         finished = true;
                     }
                     WMsg::Unknown(e) => {
@@ -4589,7 +4610,11 @@ impl App {
                             .enroll
                             .as_ref()
                             .map(|e| e.result_view("Enrollment outcome unknown"));
-                        self.set_error(e);
+                        if continuing_saved_merge {
+                            self.set_error(format!("{e}. Check Faces on the original backend for the scan saved before this continuation."));
+                        } else {
+                            self.set_error(e);
+                        }
                         finished = true;
                     }
                     WMsg::MergePrompt {
@@ -4620,6 +4645,7 @@ impl App {
                             None => rest,
                         };
                         merge = Some(MergeConfirm {
+                            generation,
                             profile,
                             added_scans,
                             remaining,
@@ -4714,12 +4740,16 @@ impl App {
                 // banner from the failed sudo step explains what happened.
                 if let Some(r) = self.resume_enroll.take() {
                     if self.daemon_up {
-                        self.screen = SC_PROFILES;
-                        self.log('✓', "daemon is up; continuing enrollment");
-                        match r {
-                            ResumeEnroll::New => self.begin_enroll(),
-                            ResumeEnroll::Add(p) => self.start_enroll(Some(p)),
-                            ResumeEnroll::Named(n) => self.start_enroll_named(n),
+                        if self.resume_enroll_generation.take() == self.profile_generation {
+                            self.screen = SC_PROFILES;
+                            self.log('✓', "daemon is up; continuing enrollment");
+                            match r {
+                                ResumeEnroll::New => self.begin_enroll(),
+                                ResumeEnroll::Add(p) => self.start_enroll(Some(p)),
+                                ResumeEnroll::Named(n) => self.start_enroll_named(n),
+                            }
+                        } else {
+                            self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
                         }
                     }
                 }
@@ -6491,6 +6521,7 @@ impl App {
         self.repair_sel = 0; // the Daemon row is always first
         self.repair_reveal.set(true);
         self.resume_enroll = Some(resume);
+        self.resume_enroll_generation = self.profile_generation;
         self.confirm = Some((
             "Start Irlume and continue enrollment? This enables and restarts the daemon as administrator. Enrollment continues only if the command succeeds and the daemon answers.".into(),
             "Start", ConfirmAct::Sus(Suspend::RestartDaemon),
@@ -6515,6 +6546,7 @@ impl App {
             String::new(),
             Pending::EnrollName,
         ));
+        self.input_profile_generation = self.profile_generation;
     }
 
     /// The recognition test for the account the TUI shows (ADR-0030 §2):
@@ -7087,6 +7119,7 @@ impl App {
             format!("guided enroll → '{name}' ({ENROLL_SCANS} scans)"),
         );
         self.enroll = Some(EnrollUi {
+            generation,
             session_merge: None,
             rx,
             stop,
@@ -14145,6 +14178,7 @@ mod tests {
             recovery: None,
             suspend: None,
             resume_enroll: None,
+            resume_enroll_generation: None,
             identify_result: None,
             repair: Vec::new(),
             repair_sel: 0,
@@ -14210,6 +14244,7 @@ mod tests {
         (
             tx,
             EnrollUi {
+                generation: None,
                 session_merge: None,
                 rx,
                 stop: Arc::new(AtomicBool::new(false)),
@@ -19329,6 +19364,7 @@ mod tests {
     fn merge_modal_renders_the_resolved_profile() {
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: vec!["s".into()],
             remaining: 4,
@@ -19341,10 +19377,172 @@ mod tests {
     }
 
     #[test]
+    fn task2_review_stale_merge_never_sends_undo_to_the_refreshed_store() {
+        let _sock = dead_socket();
+        for (key, refresh_before_prompt) in [('y', false), ('n', true)] {
+            let mut app = test_app();
+            app.profile_generation = Some([9; 16]);
+            let (tx, enrollment) = fake_enroll_for_merge_review(app.profile_generation);
+            app.enroll = Some(enrollment);
+            if refresh_before_prompt {
+                app.profile_generation = Some([8; 16]);
+            }
+            tx.send(WMsg::MergePrompt {
+                profile: "Alice".into(),
+                added_scans: vec!["fixture scan".into()],
+                room: Some(3),
+                ambient_lit: None,
+            })
+            .unwrap();
+            app.poll();
+            app.profile_generation = Some([8; 16]);
+            app.on_key(KeyCode::Char(key));
+            assert!(app.op.is_none() && app.enroll.is_none());
+            wait_live_done(&mut app);
+            assert!(app
+                .activity
+                .iter()
+                .any(|(_, message)| message.contains("original backend")
+                    && message.contains("already saved")));
+        }
+    }
+
+    fn fake_enroll_for_merge_review(
+        generation: Option<[u8; 16]>,
+    ) -> (mpsc::Sender<WMsg>, EnrollUi) {
+        let (tx, mut enrollment) = fake_enroll(0, 4);
+        enrollment.generation = generation;
+        (tx, enrollment)
+    }
+
+    #[test]
+    fn task2_review_same_explicit_generation_can_continue_or_undo_a_merge() {
+        use irlume_common::BackendProfileMutation::{DeleteScan, EnrollmentSession};
+        use std::io::{BufRead, Write};
+        let _sock = dead_socket();
+        // Continue once with the framing guide and once under reduced motion,
+        // so the bound request is shown to carry the guide decision both ways.
+        for (key, reduced) in [('y', false), ('y', true), ('n', false)] {
+            let mut app = test_app();
+            app.reduce_motion = reduced;
+            app.user = "test-user".into();
+            app.profile_generation = Some([9; 16]);
+            let (tx, enrollment) = fake_enroll_for_merge_review(app.profile_generation);
+            app.enroll = Some(enrollment);
+            tx.send(WMsg::MergePrompt {
+                profile: "Alice".into(),
+                added_scans: vec!["fixture scan".into()],
+                room: Some(3),
+                ambient_lit: None,
+            })
+            .unwrap();
+            app.poll();
+            let path = std::env::temp_dir().join(format!(
+                "irlume-tui-merge-review-{}.sock",
+                std::process::id()
+            ));
+            let server = if key == 'n' {
+                serve_one(
+                    &path,
+                    |req| {
+                        matches!(
+                            req,
+                            Request::BackendProfileMutation {
+                                mutation: DeleteScan { .. },
+                                ..
+                            }
+                        )
+                    },
+                    Response::Ok("fixture scan removed".into()),
+                    Duration::ZERO,
+                )
+            } else {
+                let _ = std::fs::remove_file(&path);
+                let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+                std::env::set_var("IRLUME_SOCKET", &path);
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let (mut guide, mut reader, _) = accept_wanted(&listener, framing_start);
+                    writeln!(guide, "\"PositionSessionStarted\"").unwrap();
+                    let mut line = String::new();
+                    for _ in 0..6 {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        assert_eq!(line.trim(), "\"Sample\"");
+                        writeln!(
+                            guide,
+                            "{}",
+                            serde_json::to_string(&Response::Position(good_report("Ready")))
+                                .unwrap()
+                        )
+                        .unwrap();
+                    }
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), "\"Finish\"");
+                    writeln!(guide, "\"PositionSessionEnded\"").unwrap();
+                    let (mut socket, _, line) = accept_wanted(&listener, |req| {
+                        enrollment_capture(req)
+                            || matches!(
+                                req,
+                                Request::BackendProfileMutation {
+                                    mutation: EnrollmentSession { .. },
+                                    ..
+                                }
+                            )
+                    });
+                    drop(listener);
+                    std::fs::remove_file(path).unwrap();
+                    let reply = Response::Enrolled {
+                        profile: "Alice".into(),
+                        created: false,
+                        added: 3,
+                        total: 4,
+                        room: Some(4),
+                        added_scans: vec![],
+                        ambient_lit: Some(0),
+                    };
+                    writeln!(socket, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                    serde_json::from_str(&line).unwrap()
+                })
+            };
+            let viewfinder = !app.reduce_motion;
+            app.on_key(KeyCode::Char(key));
+            if key == 'y' {
+                assert!(
+                    app.enroll.is_some(),
+                    "an unchanged explicit generation can continue"
+                );
+                assert_eq!(app.enroll.as_ref().unwrap().generation, Some([9; 16]));
+                wait_enroll_done(&mut app);
+                assert!(
+                    matches!(server.join().unwrap(), Request::BackendProfileMutation {
+                    generation, mutation: EnrollmentSession { profile: Some(profile), scans: 3, improve: true, viewfinder: requested, .. }
+                } if generation == [9; 16] && profile == "Alice" && requested == viewfinder)
+                );
+            } else {
+                assert!(
+                    app.op.is_some(),
+                    "an unchanged explicit generation can undo"
+                );
+                wait_op_done(&mut app);
+                assert!(
+                    matches!(server.join().unwrap(), Request::BackendProfileMutation {
+                    generation,
+                    mutation: DeleteScan { profile, scan, .. }
+                } if generation == [9; 16] && profile == "Alice" && scan == "fixture scan")
+                );
+            }
+            wait_live_done(&mut app);
+        }
+    }
+
+    #[test]
     fn merge_confirm_continues_with_the_base_offset() {
         let _sock = dead_socket();
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: vec!["s1".into()],
             remaining: 3,
@@ -19366,6 +19564,7 @@ mod tests {
         let _sock = dead_socket();
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: vec!["s1".into()],
             remaining: 0,
@@ -19389,6 +19588,7 @@ mod tests {
         let _sock = dead_socket();
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: vec!["scanZ".into()],
             remaining: 3,
@@ -19416,6 +19616,7 @@ mod tests {
         // With no scan recorded there is nothing to undo: no op is started.
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: Vec::new(),
             remaining: 3,
@@ -19553,6 +19754,26 @@ mod tests {
         // The terminal path refreshes daemon state. Finish those workers
         // before releasing the socket guard to the next test.
         drain_loads(&mut app);
+    }
+
+    #[test]
+    fn poll_unknown_keeps_the_continuation_hint_for_a_saved_merge() {
+        let _sock = dead_socket();
+        let message =
+            "enrollment connection ended: closed; refresh profiles before retrying".to_string();
+        let hinted = format!(
+            "{message}. Check Faces on the original backend for the scan saved before this continuation."
+        );
+        for (base, expected) in [(0_usize, message.clone()), (1, hinted)] {
+            let mut app = test_app();
+            let (tx, enroll) = fake_enroll(base, 4);
+            app.enroll = Some(enroll);
+            tx.send(WMsg::Unknown(message.clone())).unwrap();
+            app.poll();
+            assert!(app.enroll.is_none());
+            assert_eq!(app.error.as_deref(), Some(expected.as_str()), "base {base}");
+            drain_loads(&mut app);
+        }
     }
 
     /// Regression for #309: a framing guide that stops answering must not
@@ -23600,6 +23821,7 @@ mod tests {
         let mut app = test_app();
         app.screen = SC_PROFILES;
         app.enroll = Some(EnrollUi {
+            generation: None,
             rx: mpsc::channel().1,
             stop: Arc::new(AtomicBool::new(false)),
             profile: "BEN".into(),
@@ -26995,6 +27217,7 @@ mod tests {
         let mut app = test_app();
         let (_tx, rx) = mpsc::channel();
         app.enroll = Some(EnrollUi {
+            generation: None,
             session_merge: None,
             rx,
             stop: Arc::new(AtomicBool::new(false)),

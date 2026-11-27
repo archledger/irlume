@@ -126,7 +126,7 @@ fn save_envelope(user: &str, env: &SealedEnvelope) -> Result<()> {
 fn publish_envelope(user: &str, env: &SealedEnvelope) -> Result<irlume_common::AtomicWrite> {
     crate::storage_key::publish_envelope(
         &envelope_path(user),
-        irlume_common::tpm_readiness::EnvelopeKind::KeyringSecret,
+        crate::storage_key::EnvelopeScope::Keyring,
         user,
         env,
     )

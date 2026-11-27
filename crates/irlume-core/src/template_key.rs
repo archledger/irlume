@@ -23,7 +23,7 @@ use crate::backend_enrollment::EnrollmentStore;
 use crate::recovery::RecoveryEnvelope;
 use crate::tpm;
 use crate::{crypto, envelope::SealedEnvelope};
-use irlume_common::{Error, Result};
+use irlume_common::{backend::Backend, Error, Result};
 #[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 #[cfg(unix)]
@@ -960,6 +960,7 @@ pub(crate) fn move_kept_key(user: &str, key: &[u8]) {
 
 pub(crate) fn move_kept_in(store: EnrollmentStore, user: &str, key: &[u8]) {
     move_kept_at(
+        store.backend(),
         user,
         store.key_path(user),
         key,
@@ -978,10 +979,19 @@ pub(crate) fn move_kept_key_with(
     unseal: impl FnOnce(&SealedEnvelope) -> Result<Zeroizing<Vec<u8>>>,
     seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
 ) {
-    move_kept_at(user, key_path(user), key, move_available, unseal, seal);
+    move_kept_at(
+        Backend::Hybrid,
+        user,
+        key_path(user),
+        key,
+        move_available,
+        unseal,
+        seal,
+    );
 }
 
 fn move_kept_at(
+    backend: Backend,
     user: &str,
     path: PathBuf,
     key: &[u8],
@@ -990,7 +1000,12 @@ fn move_kept_at(
     seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
 ) {
     if let Ok(env) = SealedEnvelope::load(&path) {
-        move_best_effort(user, &path, &env, key, move_available, unseal, seal);
+        let publication = TemplatePublication {
+            backend,
+            user,
+            path: &path,
+        };
+        move_best_effort(publication, &env, key, move_available, unseal, seal);
     }
 }
 
@@ -1033,6 +1048,7 @@ impl EnrollmentStore {
         }
         let _state = UserStateLock::acquire_in(self, user, false)?;
         move_at(
+            self.backend(),
             user,
             self.key_path(user),
             tpm::unseal_for_move,
@@ -1052,10 +1068,18 @@ fn move_with(
     move_available: impl FnOnce(&SealedEnvelope) -> bool,
     seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
 ) -> Result<Option<tpm::MoveGain>> {
-    move_at(user, key_path(user), unseal, move_available, seal)
+    move_at(
+        Backend::Hybrid,
+        user,
+        key_path(user),
+        unseal,
+        move_available,
+        seal,
+    )
 }
 
 fn move_at(
+    backend: Backend,
     user: &str,
     path: PathBuf,
     mut unseal: impl FnMut(&SealedEnvelope) -> Result<Zeroizing<Vec<u8>>>,
@@ -1079,7 +1103,15 @@ fn move_at(
         return Ok(None);
     };
     check_round_trip(&candidate, &key, unseal)?;
-    publish_move(user, &path, &candidate, gain)?;
+    publish_move(
+        TemplatePublication {
+            backend,
+            user,
+            path: &path,
+        },
+        &candidate,
+        gain,
+    )?;
     Ok(Some(gain))
 }
 
@@ -1100,19 +1132,30 @@ fn check_round_trip(
     Ok(())
 }
 
-/// Write `candidate`, `user`'s moved template key envelope, at `path`. Once
+#[derive(Clone, Copy)]
+struct TemplatePublication<'a> {
+    backend: Backend,
+    user: &'a str,
+    path: &'a Path,
+}
+
+/// Write `candidate`, the moved template key envelope, in its namespace. Once
 /// the new envelope is visible the move happened, even when syncing the
 /// directory failed: an error here must mean the old one is still in place.
 /// A power loss may bring the old envelope back, which unseals too.
 fn publish_move(
-    user: &str,
-    path: &Path,
+    publication: TemplatePublication<'_>,
     candidate: &SealedEnvelope,
     gain: tpm::MoveGain,
 ) -> Result<()> {
+    let TemplatePublication {
+        backend,
+        user,
+        path,
+    } = publication;
     if let irlume_common::AtomicWrite::VisibleNotDurable(e) = crate::storage_key::publish_envelope(
         path,
-        irlume_common::tpm_readiness::EnvelopeKind::TemplateKey,
+        crate::storage_key::EnvelopeScope::Template(backend),
         user,
         candidate,
     )? {
@@ -1219,18 +1262,22 @@ fn load_at(
     // usable. The move keeps the uid the key records, or none (see
     // `move_with`).
     if policy == KeyLoadPolicy::Upgrade {
-        move_best_effort(user, &path, &env, &key, move_available, unseal, seal);
+        let publication = TemplatePublication {
+            backend: store.backend(),
+            user,
+            path: &path,
+        };
+        move_best_effort(publication, &env, &key, move_available, unseal, seal);
     }
     Ok(key)
 }
 
-/// Move `key`, `user`'s template key unsealed from `env` at `path`, to a
+/// Move `key`, the template key unsealed from `env`, to a
 /// better envelope when one is available, keeping the uid `env` records:
 /// the steps of [`move_at`]. Best effort: a failed seal, round trip or
 /// save, or a candidate that gains nothing, leaves `env` in place.
 fn move_best_effort(
-    user: &str,
-    path: &Path,
+    publication: TemplatePublication<'_>,
     env: &SealedEnvelope,
     key: &[u8],
     move_available: impl FnOnce(&SealedEnvelope) -> bool,
@@ -1247,7 +1294,7 @@ fn move_best_effort(
     if let Some(gain) = tpm::move_gain(&candidate, env) {
         if check_round_trip(&candidate, key, unseal).is_ok() {
             // A failed write leaves `env` in place, which still unseals.
-            let _ = publish_move(user, path, &candidate, gain);
+            let _ = publish_move(publication, &candidate, gain);
         }
     }
 }
@@ -1290,7 +1337,7 @@ fn reseal_in(store: EnrollmentStore, user: &str, key: &[u8], uid: Option<u32>) -
     let path = store.key_path(user);
     let written = crate::storage_key::publish_envelope(
         &path,
-        irlume_common::tpm_readiness::EnvelopeKind::TemplateKey,
+        crate::storage_key::EnvelopeScope::Template(store.backend()),
         user,
         &env,
     )?;
@@ -2152,8 +2199,11 @@ mod tests {
             Ok(env)
         };
         move_best_effort(
-            "alice",
-            &path,
+            TemplatePublication {
+                backend: Backend::Hybrid,
+                user: "alice",
+                path: &path,
+            },
             &old,
             &[42; 32],
             |env| force_gate || tpm::stronger_tier_available_than(env),

@@ -824,6 +824,32 @@ mod tests {
     }
 
     #[test]
+    fn backend_startup_takes_a_failed_lookup_as_fatal() {
+        // The other lookup errors are fatal: for the receipt, and for the
+        // record that is looked up without one. Neither may read as absent.
+        let mut recorder = Recorder {
+            receipt: Some(Err(io::Error::other("receipt path unreadable"))),
+            ..Recorder::default()
+        };
+        assert_eq!(
+            run(&mut recorder, true).unwrap_err().to_string(),
+            "receipt path unreadable"
+        );
+        assert_eq!(recorder.calls, ["receipt"]);
+
+        let mut recorder = Recorder {
+            receipt: Some(Ok(false)),
+            present: Some(Err(io::Error::other("record path unreadable"))),
+            ..Recorder::default()
+        };
+        assert_eq!(
+            run(&mut recorder, true).unwrap_err().to_string(),
+            "record path unreadable"
+        );
+        assert_eq!(recorder.calls, ["receipt", "present"]);
+    }
+
+    #[test]
     fn backend_startup_fails_closed_on_the_image_and_the_environment_for_litert() {
         let mut recorder = Recorder {
             selector: Some(Ok(LITERT)),

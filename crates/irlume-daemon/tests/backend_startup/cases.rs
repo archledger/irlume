@@ -1322,11 +1322,17 @@ fn guest(case: Case) {
                 "{name}: the log must name {reason:?}: {log}"
             );
             if matches!(case.selector, Selector::Fenced) {
-                // An administrator reading the journal learns which file to
-                // repair, and how.
+                // Contention means a switch transaction holds the lock file
+                // exclusively. The line says so and names no repair:
+                // removing the file then would let the next start lock a new
+                // inode while the transaction still holds the old one.
                 assert!(
-                    log.contains(ENGINE_LOCK) && log.contains("remove it as root"),
-                    "{name}: the lease refusal must name the lock file and the repair: {log}"
+                    log.contains("a backend change is in progress"),
+                    "{name}: a lease refusal for contention must say a backend change is in progress: {log}"
+                );
+                assert!(
+                    !log.contains("remove it as root"),
+                    "{name}: a lease refusal for contention must name no repair: {log}"
                 );
             }
             let after = cli_status();

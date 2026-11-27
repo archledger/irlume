@@ -305,3 +305,13 @@ start-up that could not take the engine lease names
 `/etc/irlume/inference-backend-engine.lock` and the repair of section 3.1.
 The error does not say whether a path component or the lock file failed
 the check, so the repair is stated as a condition on the lock file.
+
+## Amendment 2026-11-27: a lease refusal for contention names no repair
+
+The earlier amendment today printed the removal repair for every lease
+refusal, contention included. Contention means a switch transaction holds
+the lock file exclusively; removing the file then would let the next start
+lock a new inode while the transaction holds the old one. The journal line
+now says a backend change is in progress and names no repair. The removal
+repair is printed for an untrusted path or lock file alone, and any other
+failure names the lock file and no repair.

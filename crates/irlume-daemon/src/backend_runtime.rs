@@ -269,15 +269,31 @@ impl StartupOps for Installed {
     }
 }
 
-/// The error for a lease that could not be taken. The journal line that
-/// carries it tells an administrator which file to repair, and how.
+/// The error for a lease that could not be taken, worded for what happened.
+/// Contention means a switch transaction holds the lock file exclusively:
+/// the journal line says a backend change is in progress and names no
+/// repair, because removing the file then would let the next start lock a
+/// new inode while the transaction holds the old one. The removal repair
+/// belongs to an untrusted path or lock file alone; any other failure names
+/// the lock file and no repair.
 fn lease_refusal(error: SelectionError) -> io::Error {
-    io::Error::other(format!(
-        "the shared engine lease could not be taken ({error}). Its lock file is {}: one \
-         with another owner, link count or mode is refused, and the repair is to remove it \
-         as root while irlumed is stopped",
-        irlume_common::backend::ENGINE_LOCK_PATH
-    ))
+    let line = match &error {
+        SelectionError::Io(cause) if cause.kind() == io::ErrorKind::WouldBlock => format!(
+            "the shared engine lease could not be taken ({error}): another process holds it, \
+             so a backend change is in progress"
+        ),
+        SelectionError::Untrusted => format!(
+            "the shared engine lease could not be taken ({error}). Its lock file is {}: one \
+             with another owner, link count or mode is refused, and the repair is to remove it \
+             as root while irlumed is stopped",
+            irlume_common::backend::ENGINE_LOCK_PATH
+        ),
+        _ => format!(
+            "the shared engine lease could not be taken ({error}). Its lock file is {}",
+            irlume_common::backend::ENGINE_LOCK_PATH
+        ),
+    };
+    io::Error::other(line)
 }
 
 fn observe_ready(selected: Selection, ready: bool, built: Option<Selection>) -> BackendStatus {
@@ -776,6 +792,35 @@ mod tests {
             refusal.contains("untrusted inference backend selection"),
             "{refusal}"
         );
+    }
+
+    #[test]
+    fn backend_lease_refusal_for_contention_names_no_repair() {
+        // Contention: a switch transaction holds the lock file exclusively.
+        // Removing it then would let the next start lock a new inode while
+        // the transaction holds the old one.
+        let refusal = lease_refusal(SelectionError::Io(io::Error::from(
+            io::ErrorKind::WouldBlock,
+        )))
+        .to_string();
+        assert!(
+            refusal.contains("a backend change is in progress"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("remove it"), "{refusal}");
+    }
+
+    #[test]
+    fn backend_lease_refusal_for_any_other_failure_names_no_repair() {
+        let refusal = lease_refusal(SelectionError::Io(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )))
+        .to_string();
+        assert!(
+            refusal.contains(irlume_common::backend::ENGINE_LOCK_PATH),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("remove it"), "{refusal}");
     }
 
     #[test]

@@ -274,9 +274,10 @@ pub enum ActivationError {
 /// selection; after publication nothing is resumed or rolled back.
 ///
 /// # Errors
-/// Returns the refused stage, the stopped units when a resume failed, or the
-/// saved or read-back selection when a publication or readiness result is
-/// uncertain.
+/// Returns the refused stage; a failed resume, which says what the stop left,
+/// the units stopped after a proven stop or possibly still running after a
+/// refused one; or the saved or read-back selection when a publication or
+/// readiness result is uncertain.
 pub fn activate(
     ops: &mut impl ActivationOps,
     target: Backend,

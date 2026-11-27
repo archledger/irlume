@@ -41,4 +41,16 @@ fn backend_status_wire_is_additive_and_needs_matching_ready_evidence() {
         active: Some(selection),
     };
     assert!(!inconsistent.confirmed(selection));
+
+    // A readiness this build does not know (a newer daemon) decodes, and
+    // never confirms an engine (ADR-0042 §8).
+    let newer: Response = serde_json::from_str(
+        r#"{"BackendStatus":{"active":{"backend":"hybrid","generation":[91,91,91,91,91,91,91,91,91,91,91,91,91,91,91,91]},"readiness":"quiescent"}}"#,
+    )
+    .unwrap();
+    let Response::BackendStatus(newer) = newer else {
+        panic!("unexpected response type");
+    };
+    assert_eq!(newer.readiness, BackendReadiness::Unknown);
+    assert!(!newer.confirmed(selection));
 }

@@ -1420,11 +1420,16 @@ fn main() {
                 let arbiter = std::sync::Arc::clone(&arbiter);
                 let diagnostic_state = std::sync::Arc::clone(&diagnostic_state);
                 let worker_ready = std::sync::Arc::clone(&engine_ready);
+                // The readiness gate belongs to an explicit selection alone
+                // (ADR-0042 §2): the default path stays as it was.
+                let status_lifetime = (selection != irlume_common::backend::Selection::default())
+                    .then(|| {
+                        backend_runtime::WorkerReadiness(std::sync::Arc::clone(&worker_ready))
+                    });
                 std::thread::Builder::new()
                     .name("irlume-camera".into())
                     .spawn(move || {
-                        let _status_lifetime =
-                            backend_runtime::WorkerReadiness(std::sync::Arc::clone(&worker_ready));
+                        let _status_lifetime = status_lifetime;
                         let _live_worker_lifetime = diagnostic_state.live().worker_lifetime();
                         // The engine asks this between whole captures, so a long
                         // enrolment yields the camera to an authentication instead of
@@ -16951,6 +16956,58 @@ mod tests {
         assert!(
             arbiter.take().is_none(),
             "split reads never queue to the worker"
+        );
+    }
+
+    /// Backend status has its own passive listener (ADR-0042 §8). On the
+    /// main socket the request is refused on the connection thread, for
+    /// every peer, and never queues to the worker.
+    #[test]
+    fn backend_status_is_refused_on_the_main_socket() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        const REFUSAL: &str = "backend status requires the passive listener";
+        let is_refusal = |response: &Response| matches!(response, Response::Error(refused) if refused == REFUSAL);
+        let _g = env_lock();
+        let _sb = sandbox("backend-status-main-socket");
+        let arbiter = arbiter::Arbiter::<Queued>::new();
+        let ready = std::sync::atomic::AtomicBool::new(false);
+        let diagnostics = diagnostics::DiagnosticState::default();
+        for uid in [0, NOBODY] {
+            let response = with_serve_as_peer_and_diagnostics(
+                &arbiter,
+                &ready,
+                &diagnostics,
+                peer(uid),
+                |client| {
+                    serde_json::to_writer(client, &Request::BackendStatus).unwrap();
+                    (&*client).write_all(b"\n").unwrap();
+                    let mut line = String::new();
+                    BufReader::new(client).read_line(&mut line).unwrap();
+                    serde_json::from_str::<Response>(&line).unwrap()
+                },
+            );
+            assert!(is_refusal(&response), "{response:?}");
+            let status = dispatch_status_with_diagnostics(
+                &Request::BackendStatus,
+                &peer(uid),
+                Some(&diagnostics),
+            );
+            assert!(
+                status.as_ref().is_some_and(is_refusal),
+                "answered on the connection thread: {status:?}"
+            );
+        }
+        // Through the worker's dispatch too, which must not reach the engine.
+        let mut engine = engine();
+        assert!(is_refusal(&dispatch(
+            Request::BackendStatus,
+            &peer(0),
+            &mut engine
+        )));
+        arbiter.close();
+        assert!(
+            arbiter.take().is_none(),
+            "the refusal never queues to the worker"
         );
     }
 

@@ -30,6 +30,10 @@ pub enum BackendReadiness {
     Starting,
     /// A worker published the applied selection.
     Ready,
+    /// A state this build does not know (a newer daemon). It never confirms
+    /// an engine.
+    #[serde(other)]
+    Unknown,
 }
 
 /// No account or hardware state belongs on this endpoint.
@@ -75,19 +79,26 @@ impl BackendStatus {
 /// Fails on missing or busy endpoint, a non-root peer, an invalid frame, or
 /// reaching the deadline. The caller must not infer active from such a failure.
 pub fn query(deadline: Instant) -> io::Result<(u32, BackendStatus)> {
+    query_at(Path::new("/run"), Path::new(STATUS_PATH), deadline)
+}
+
+/// [`query`] against `endpoint` below `dir`: the production pair, or a
+/// private pair in a test. Only the parent's kind, owner and mode, the
+/// endpoint's kind and owner, and the peer's credentials decide. Nothing
+/// here can start a process.
+fn query_at(dir: &Path, endpoint: &Path, deadline: Instant) -> io::Result<(u32, BackendStatus)> {
     let _ = remaining(deadline)?;
-    let path = Path::new(STATUS_PATH);
-    let dir = std::fs::symlink_metadata("/run")?;
-    let endpoint = std::fs::symlink_metadata(path)?;
+    let dir = std::fs::symlink_metadata(dir)?;
+    let found = std::fs::symlink_metadata(endpoint)?;
     if !dir.is_dir()
         || dir.uid() != 0
         || dir.mode() & 0o022 != 0
-        || !endpoint.file_type().is_socket()
-        || endpoint.uid() != 0
+        || !found.file_type().is_socket()
+        || found.uid() != 0
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let stream = connect_now(path)?;
+    let stream = connect_now(endpoint)?;
     let pid = root_peer_pid(&stream)?;
     exchange(&stream, deadline).map(|status| (pid, status))
 }
@@ -245,6 +256,9 @@ fn connect_now(path: &Path) -> io::Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
+    use std::path::PathBuf;
 
     #[test]
     fn backend_status_replies_only_to_one_passive_frame() {
@@ -290,5 +304,70 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn backend_status_reads_a_newer_daemons_state_as_unknown_never_ready() {
+        let selection = Selection {
+            backend: crate::backend::Backend::LiteRt,
+            generation: [7; 16],
+        };
+        let active = r#"{"backend":"litert","generation":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]}"#;
+        let newer: BackendStatus =
+            serde_json::from_str(&format!(r#"{{"active":{active},"readiness":"quiescent"}}"#))
+                .unwrap();
+        assert_eq!(newer.readiness, BackendReadiness::Unknown);
+        assert!(!newer.confirmed(selection));
+        let starting: BackendStatus =
+            serde_json::from_str(r#"{"active":null,"readiness":"starting"}"#).unwrap();
+        assert_eq!(starting.readiness, BackendReadiness::Starting);
+        let ready: BackendStatus =
+            serde_json::from_str(&format!(r#"{{"active":{active},"readiness":"ready"}}"#)).unwrap();
+        assert_eq!(ready.readiness, BackendReadiness::Ready);
+        assert!(ready.confirmed(selection));
+    }
+
+    #[test]
+    fn backend_status_query_refuses_before_it_connects() {
+        let template = std::env::temp_dir().join("irlume-status-query-XXXXXX");
+        let mut template = CString::new(template.as_os_str().as_bytes())
+            .unwrap()
+            .into_bytes_with_nul();
+        // SAFETY: mkdtemp receives a writable, NUL-terminated template.
+        assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+        let dir = PathBuf::from(OsStr::from_bytes(template.strip_suffix(&[0]).unwrap()));
+        struct Private(PathBuf);
+        impl Drop for Private {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let held = Private(dir.clone());
+        let endpoint = dir.join("status.sock");
+        let deadline = Instant::now() + Duration::from_secs(3);
+
+        // Each refusal comes from what the paths are, never from the
+        // caller's uid, and comes before any connection.
+        assert_eq!(
+            query_at(&dir, &endpoint, deadline).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        std::fs::write(&endpoint, b"not a socket").unwrap();
+        assert_eq!(
+            query_at(&dir, &endpoint, deadline).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let _listener = UnixListener::bind(dir.join("stage.sock")).unwrap();
+        std::fs::rename(dir.join("stage.sock"), &endpoint).unwrap();
+        for mode in [0o775, 0o757] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                query_at(&dir, &endpoint, deadline).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{mode:o}"
+            );
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(held);
     }
 }

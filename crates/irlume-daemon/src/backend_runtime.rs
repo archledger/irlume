@@ -1,34 +1,46 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Process-lifetime selector binding and independent passive status listener.
+//! Process-lifetime selector binding and the independent passive status
+//! listener (ADR-0042 §2, §5 and §8).
 
+use crate::backend_payload::{check_payload_env, unrelated_keys};
+use crate::connection_slots::ConnectionSlots;
 use irlume_common::{
     backend::{
-        read_selection, try_backend_lease, BackendLease, BackendLeaseKind, Selection,
-        SELECTION_PATH,
+        read_selection, try_backend_lease, Backend, BackendLease, BackendLeaseKind, Selection,
+        SelectionError, SELECTION_PATH,
     },
-    backend_receipt::{Receipt, STOCK_EXEC_ENV},
+    backend_receipt::Receipt,
     backend_status::{self, BackendStatus, STATUS_PATH},
 };
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::{
     fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
-    net::UnixListener,
+    net::{UnixListener, UnixStream},
 };
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
+
+/// What a stock start-up says when a record has no lease to stand on.
+const BASE_PACKAGE: &str = "backend selection requires the supported base package";
+/// ...and when an explicit LiteRT selection did not come from the packaged
+/// socket.
+const PACKAGED_SOCKET: &str = "explicit backend selection requires the packaged activation socket";
 
 pub(super) struct AppliedSelection {
     pub(super) selection: Selection,
     lease: Option<BackendLease>,
 }
 
+/// Clears readiness when the worker that owns the engine ends, so the
+/// passive status socket cannot report a ready engine with no worker behind
+/// it. Only an explicit selection installs it; the default path is unchanged.
 pub(super) struct WorkerReadiness(pub(super) Arc<AtomicBool>);
 
 impl Drop for WorkerReadiness {
@@ -37,47 +49,70 @@ impl Drop for WorkerReadiness {
     }
 }
 
+/// The fixed facts a stock start-up binds, in the order ADR-0042 §2 fixes.
+/// The installed system answers through the production paths; a test
+/// records the order they are asked in.
+trait StartupOps {
+    /// The shared engine lease, held for the process lifetime.
+    type Lease;
+
+    /// Whether a receipt is installed at its path. Presence alone: a host
+    /// with no record must not depend on what the receipt says.
+    ///
+    /// # Errors
+    /// Fails only when the path cannot be looked at.
+    fn receipt_installed(&mut self) -> io::Result<bool>;
+
+    /// Take the shared engine lease. `Ok(None)` when the trusted
+    /// configuration directory does not exist, so nothing holds a lease.
+    ///
+    /// # Errors
+    /// Contention, an untrusted path and I/O failure are all fatal.
+    fn take_lease(&mut self) -> Result<Option<Self::Lease>, SelectionError>;
+
+    /// Read the selector once.
+    ///
+    /// # Errors
+    /// An invalid record and an untrusted path are errors, never the default.
+    fn read_selector(&mut self) -> Result<Selection, SelectionError>;
+
+    /// Prove the receipt is valid for this platform and layout and that the
+    /// running image is the one it names.
+    ///
+    /// # Errors
+    /// Refuses any other platform, layout or image.
+    fn verify_image(&mut self) -> io::Result<()>;
+
+    /// Check the environment against the payload contract, journaling the
+    /// unrelated `IRLUME_*` and TPM variables by name.
+    ///
+    /// # Errors
+    /// Refuses a value outside its row of the contract.
+    fn payload_environment(&mut self) -> io::Result<()>;
+}
+
+/// A bound start-up: what the engine must be, and the lease held for it.
+#[derive(Debug)]
+struct Applied<Lease> {
+    selection: Selection,
+    lease: Option<Lease>,
+}
+
 impl AppliedSelection {
-    /// Enter before reading any supported selector or opening any work socket.
+    /// Enter before reading any supported selector or opening any work
+    /// socket. A daemon that is not root, or that does not serve the stock
+    /// socket, keeps the stock path and reads nothing.
     pub(super) fn load(socket: &str, inherited: Option<&UnixListener>) -> io::Result<Self> {
         // SAFETY: geteuid takes no arguments and does not change credentials.
-        let is_root = unsafe { libc::geteuid() } == 0;
-        if !is_root
-            || !(socket == irlume_common::SOCKET_PATH || inherited.is_some_and(stock_address))
-        {
+        let stock = unsafe { libc::geteuid() } == 0
+            && (socket == irlume_common::SOCKET_PATH || inherited.is_some_and(stock_address));
+        if !stock {
             return Ok(Self::legacy());
         }
-        let Some(receipt) = Receipt::installed()? else {
-            return match std::fs::symlink_metadata(SELECTION_PATH) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::legacy()),
-                Err(error) => Err(error),
-                Ok(_) => Err(io::Error::other(
-                    "backend selection requires the supported base package",
-                )),
-            };
-        };
-        let packaged = receipt.verify_installed_files()?.metadata()?;
-        let running = std::fs::metadata("/proc/self/exe")?;
-        if (packaged.dev(), packaged.ino()) != (running.dev(), running.ino()) {
-            return Err(io::Error::other(
-                "running daemon does not match the base package receipt",
-            ));
-        }
-        let lease = try_backend_lease(BackendLeaseKind::EngineShared).map_err(io::Error::other)?;
-        let selection = read_selection(Path::new(SELECTION_PATH)).map_err(io::Error::other)?;
-        if selection != Selection::default() && !inherited.is_some_and(stock_listener) {
-            return Err(io::Error::other(
-                "explicit backend selection requires the packaged activation socket",
-            ));
-        }
-        if selection != Selection::default() && !stock_backend_env(std::env::vars_os()) {
-            return Err(io::Error::other(
-                "explicit backend selection requires the stock daemon environment",
-            ));
-        }
+        let applied = bind(&mut Installed, inherited.is_some_and(stock_listener))?;
         Ok(Self {
-            selection,
-            lease: Some(lease),
+            selection: applied.selection,
+            lease: applied.lease,
         })
     }
 
@@ -88,33 +123,123 @@ impl AppliedSelection {
         }
     }
 
+    /// Serve the passive status socket for the rest of the process. Only a
+    /// daemon that holds a lease has a selection to report, so only that
+    /// daemon binds it.
     pub(super) fn start_status(&self, ready: Arc<AtomicBool>) -> io::Result<()> {
         if self.lease.is_none() {
             return Ok(());
         }
-        let listener = bind_status(Path::new(STATUS_PATH))?;
+        let listener = bind_status(Path::new(STATUS_PATH), 0)?;
+        listener.set_nonblocking(true)?;
         let selected = self.selection;
+        let answer = move |stream: UnixStream| {
+            let status = observe_ready(
+                selected,
+                ready.load(Ordering::Acquire),
+                crate::ACTIVE_FACE_SELECTION.get().copied(),
+            );
+            let _ = backend_status::answer(&stream, Instant::now() + STATUS_BUDGET, || status);
+        };
         std::thread::Builder::new()
             .name("irlume-backend-status".into())
             .spawn(move || {
-                for connection in listener.incoming() {
-                    let Ok(connection) = connection else { break };
-                    // One connection at a time, with one deadline for the
-                    // entire exchange. No worker, camera or account access.
-                    let _ = backend_status::answer(
-                        &connection,
-                        Instant::now() + Duration::from_millis(200),
-                        || {
-                            observe_ready(
-                                selected,
-                                ready.load(Ordering::Acquire),
-                                crate::ACTIVE_FACE_SELECTION.get().copied(),
-                            )
-                        },
-                    );
-                }
+                let slots = Arc::new(ConnectionSlots::with_limits(
+                    STATUS_TOTAL,
+                    STATUS_ROOT_RESERVED,
+                    STATUS_PER_ACCOUNT,
+                ));
+                serve_status(&slots, || accept(&listener).map(Some), answer);
             })?;
         Ok(())
+    }
+}
+
+/// Bind a stock start-up to its selection.
+fn bind<O: StartupOps>(ops: &mut O, packaged_listener: bool) -> io::Result<Applied<O::Lease>> {
+    // 1. The lease comes first, and only where a receipt is installed.
+    let lease = if ops.receipt_installed()? {
+        ops.take_lease().map_err(io::Error::other)?
+    } else {
+        None
+    };
+    // 2. Nothing reads the selector before the lease is held.
+    let selection = ops.read_selector().map_err(io::Error::other)?;
+    if selection == Selection::default() {
+        // 3. Absent: the stock Hybrid engine. No receipt, platform, unit,
+        //    image or environment check runs.
+        return Ok(Applied { selection, lease });
+    }
+    // 4. A record without a lease has no base package to stand on.
+    let Some(lease) = lease else {
+        return Err(io::Error::other(BASE_PACKAGE));
+    };
+    match selection.backend {
+        // Generation binding only, and no check the default path lacks.
+        Backend::Hybrid => Ok(Applied {
+            selection,
+            lease: Some(lease),
+        }),
+        Backend::LiteRt => {
+            if !packaged_listener {
+                return Err(io::Error::other(PACKAGED_SOCKET));
+            }
+            ops.verify_image()?;
+            ops.payload_environment()?;
+            Ok(Applied {
+                selection,
+                lease: Some(lease),
+            })
+        }
+    }
+}
+
+/// The installed system, read through the production paths.
+struct Installed;
+
+impl StartupOps for Installed {
+    type Lease = BackendLease;
+
+    fn receipt_installed(&mut self) -> io::Result<bool> {
+        Receipt::present()
+    }
+
+    fn take_lease(&mut self) -> Result<Option<BackendLease>, SelectionError> {
+        try_backend_lease(BackendLeaseKind::EngineShared)
+    }
+
+    fn read_selector(&mut self) -> Result<Selection, SelectionError> {
+        read_selection(Path::new(SELECTION_PATH))
+    }
+
+    fn verify_image(&mut self) -> io::Result<()> {
+        let receipt = Receipt::installed()?.ok_or_else(|| io::Error::other(BASE_PACKAGE))?;
+        let packaged = receipt.verify_installed_files()?.metadata()?;
+        let running = std::fs::metadata("/proc/self/exe")?;
+        if (packaged.dev(), packaged.ino()) != (running.dev(), running.ino()) {
+            return Err(io::Error::other(
+                "running daemon does not match the base package receipt",
+            ));
+        }
+        Ok(())
+    }
+
+    fn payload_environment(&mut self) -> io::Result<()> {
+        let environment: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+            std::env::vars_os().collect();
+        for key in unrelated_keys(environment.iter().cloned()) {
+            // By name, never by value: a TPM transport or handle may be sensitive.
+            irlume_common::jout_info!(
+                "irlumed: explicit LiteRT selection with unrelated environment variable {}",
+                crate::journal_safe(&key.to_string_lossy())
+            );
+        }
+        check_payload_env(environment).map_err(|refused| {
+            io::Error::other(format!(
+                "explicit LiteRT selection requires the payload environment: {}",
+                refused.subject()
+            ))
+        })
     }
 }
 
@@ -155,73 +280,163 @@ fn stock_listener(listener: &UnixListener) -> bool {
     result == 0 && len == size && accepts == 1
 }
 
-fn stock_backend_env(
-    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-) -> bool {
-    use std::os::unix::ffi::OsStrExt as _;
-    let mut found = [false; STOCK_EXEC_ENV.len()];
-    for (key, value) in env {
-        if let Some((index, (_, expected))) = STOCK_EXEC_ENV
-            .iter()
-            .enumerate()
-            .find(|(_, (name, _))| key == *name)
-        {
-            if found[index] || value != *expected {
-                return false;
+/// Slots of the passive status listener: how many connections it serves at
+/// once, how many of those only root may take, and how many one uid may
+/// hold. The exchange lasts milliseconds, so the caps are small.
+const STATUS_TOTAL: usize = 16;
+const STATUS_ROOT_RESERVED: usize = 4;
+const STATUS_PER_ACCOUNT: usize = 4;
+/// The whole budget of one exchange.
+const STATUS_BUDGET: Duration = Duration::from_millis(200);
+/// How long the accept loop pauses after an error, so a failing accept
+/// cannot spin.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
+/// One accepted connection and the uid its credentials name.
+struct Connection {
+    stream: UnixStream,
+    uid: Option<u32>,
+}
+
+/// The passive status listener's accept loop. A connection takes a slot at
+/// accept and its own thread, so no reader waits behind another and root
+/// keeps its reserve whatever other accounts hold. A refused connection is
+/// closed without being read: a client that has sent its frame then reads a
+/// reset or an end of file, either of which it reports as unconfirmed. An
+/// accept error is logged, bounded, and the loop goes on.
+///
+/// `next` yields the next connection; `Ok(None)` ends the loop, which only a
+/// test asks for.
+fn serve_status(
+    slots: &Arc<ConnectionSlots>,
+    mut next: impl FnMut() -> io::Result<Option<Connection>>,
+    answer: impl Fn(UnixStream) + Send + Clone + 'static,
+) {
+    let (refused, failed) = (AtomicU64::new(0), AtomicU64::new(0));
+    loop {
+        let connection = match next() {
+            Ok(Some(connection)) => connection,
+            Ok(None) => break,
+            Err(error) => {
+                // One failed accept must not end status for the life of the
+                // process.
+                bounded(
+                    &failed,
+                    format!(
+                        "irlumed: passive backend status could not accept a connection ({error}); continuing"
+                    ),
+                );
+                std::thread::sleep(ACCEPT_RETRY);
+                continue;
             }
-            found[index] = true;
-        } else if !ordinary_stock_env(key.as_bytes(), value.as_bytes()) {
-            return false;
+        };
+        let slot = match slots.take(connection.uid) {
+            Ok(slot) => slot,
+            Err(refusal) => {
+                bounded(
+                    &refused,
+                    format!(
+                        "irlumed: passive backend status refused a connection ({})",
+                        refusal.message()
+                    ),
+                );
+                continue;
+            }
+        };
+        let answer = answer.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("irlume-backend-status-peer".into())
+            .spawn(move || {
+                let _slot = slot;
+                answer(connection.stream);
+            })
+        {
+            bounded(
+                &failed,
+                format!("irlumed: passive backend status could not start a reply thread ({error})"),
+            );
         }
-    }
-    found.into_iter().all(|yes| yes)
-}
-
-fn ordinary_stock_env(key: &[u8], value: &[u8]) -> bool {
-    let word = || {
-        !value.is_empty()
-            && value.len() <= 128
-            && value
-                .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-:@".contains(byte))
-    };
-    let number = |bytes: &[u8]| {
-        !bytes.is_empty() && bytes.len() <= 20 && bytes.iter().all(u8::is_ascii_digit)
-    };
-    match key {
-        b"LANG" | b"LANGUAGE" | b"TERM" | b"LC_ALL" | b"LC_ADDRESS" | b"LC_COLLATE"
-        | b"LC_CTYPE" | b"LC_IDENTIFICATION" | b"LC_MEASUREMENT" | b"LC_MESSAGES"
-        | b"LC_MONETARY" | b"LC_NAME" | b"LC_NUMERIC" | b"LC_PAPER" | b"LC_TELEPHONE"
-        | b"LC_TIME" => word(),
-        b"USER" | b"LOGNAME" => value == b"root",
-        b"HOME" => value == b"/root",
-        b"PWD" => value == b"/",
-        b"SHELL" => matches!(value, b"/bin/bash" | b"/bin/sh"),
-        b"PATH" => matches!(
-            value,
-            b"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
-                | b"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        ),
-        b"NOTIFY_SOCKET" => value == b"/run/systemd/notify",
-        b"WATCHDOG_USEC" => value == b"90000000",
-        b"WATCHDOG_PID" | b"SYSTEMD_EXEC_PID" => number(value),
-        b"CONFIGURATION_DIRECTORY" => value == b"/etc/irlume",
-        b"INVOCATION_ID" => value.len() == 32 && value.iter().all(u8::is_ascii_hexdigit),
-        b"JOURNAL_STREAM" => {
-            let mut pieces = value.split(|byte| *byte == b':');
-            matches!((pieces.next(), pieces.next(), pieces.next()), (Some(dev), Some(ino), None) if number(dev) && number(ino))
-        }
-        _ => false,
     }
 }
 
-fn bind_status(path: &Path) -> io::Result<UnixListener> {
+/// Journal the first of a kind and then every hundredth, so a peer that
+/// keeps failing cannot flood the journal.
+fn bounded(seen: &AtomicU64, line: String) {
+    let count = seen.fetch_add(1, Ordering::Relaxed) + 1;
+    if report(count) {
+        irlume_common::jout_warn!("{line} ({count} so far)");
+    }
+}
+
+/// Whether the `count`-th event of one kind is journaled.
+fn report(count: u64) -> bool {
+    count == 1 || count % 100 == 0
+}
+
+/// Wait for the next connection and read its credentials. A nonblocking
+/// listener with `poll` keeps one idle peer from holding the loop.
+fn accept(listener: &UnixListener) -> io::Result<Connection> {
+    let mut poller = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `poll` reads one descriptor entry and writes only its own
+        // event word.
+        let ready = unsafe { libc::poll(std::ptr::from_mut(&mut poller).cast(), 1, -1) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+            continue;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let uid = peer_uid(&stream);
+                return Ok(Connection { stream, uid });
+            }
+            // Readable when polled, nothing to take now: look again.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The uid at the other end, or `None` when its credentials cannot be read.
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let expected = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let mut len = expected;
+    // SAFETY: the live stream owns its descriptor, and both outputs have the
+    // size `getsockopt` is told.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut credentials).cast(),
+            &mut len,
+        )
+    };
+    (result == 0 && len == expected).then_some(credentials.uid)
+}
+
+/// Bind the status endpoint beside a directory `owner` trusts, replacing a
+/// socket an earlier daemon left. It is bound under a staging name and
+/// renamed into place, so no client meets a name with no listener behind it.
+fn bind_status(path: &Path, owner: u32) -> io::Result<UnixListener> {
     let dir = std::fs::symlink_metadata(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    if !dir.is_dir() || dir.uid() != 0 || dir.mode() & 0o022 != 0 {
+    if !dir.is_dir() || dir.uid() != owner || dir.mode() & 0o022 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() && meta.uid() == 0 => {}
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == owner => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
         Err(error) => return Err(error),
@@ -239,42 +454,631 @@ fn bind_status(path: &Path) -> io::Result<UnixListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
+    use std::collections::VecDeque;
+    use std::ffi::{CStr, CString, OsStr};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    const LITERT: Selection = Selection {
+        backend: Backend::LiteRt,
+        generation: [9; 16],
+    };
 
     #[test]
-    fn backend_status_cannot_claim_a_ready_unpublished_or_wrong_engine() {
+    fn backend_status_reports_starting_until_the_worker_publishes_this_selection() {
         let selected = Selection::default();
         let stale = Selection {
             generation: [5; 16],
             ..selected
         };
-        for (ready, built) in [(true, None), (false, Some(selected)), (true, Some(stale))] {
+        for (ready, built) in [
+            (true, None),
+            (false, Some(selected)),
+            (true, Some(stale)),
+            (false, Some(stale)),
+            (false, None),
+        ] {
+            assert_eq!(
+                observe_ready(selected, ready, built),
+                BackendStatus::starting(),
+                "({ready}, {built:?})"
+            );
             assert!(!observe_ready(selected, ready, built).confirmed(selected));
         }
-        assert!(observe_ready(selected, true, Some(selected)).confirmed(selected));
+        assert_eq!(
+            observe_ready(selected, true, Some(selected)),
+            BackendStatus::ready(selected)
+        );
+    }
+
+    /// Answers each step from fixed facts and records the order they are
+    /// asked in.
+    #[derive(Default)]
+    struct Recorder {
+        calls: Vec<&'static str>,
+        receipt: Option<io::Result<bool>>,
+        lease: Option<Result<Option<()>, SelectionError>>,
+        selector: Option<Result<Selection, SelectionError>>,
+        image: Option<io::Result<()>>,
+        environment: Option<io::Result<()>>,
+    }
+
+    impl StartupOps for Recorder {
+        type Lease = ();
+
+        fn receipt_installed(&mut self) -> io::Result<bool> {
+            self.calls.push("receipt");
+            self.receipt.take().unwrap_or(Ok(true))
+        }
+
+        fn take_lease(&mut self) -> Result<Option<()>, SelectionError> {
+            self.calls.push("lease");
+            self.lease.take().unwrap_or(Ok(Some(())))
+        }
+
+        fn read_selector(&mut self) -> Result<Selection, SelectionError> {
+            self.calls.push("selector");
+            self.selector.take().unwrap_or(Ok(Selection::default()))
+        }
+
+        fn verify_image(&mut self) -> io::Result<()> {
+            self.calls.push("image");
+            self.image.take().unwrap_or(Ok(()))
+        }
+
+        fn payload_environment(&mut self) -> io::Result<()> {
+            self.calls.push("environment");
+            self.environment.take().unwrap_or(Ok(()))
+        }
+    }
+
+    fn run(recorder: &mut Recorder, packaged_listener: bool) -> io::Result<Applied<()>> {
+        bind(recorder, packaged_listener)
     }
 
     #[test]
-    fn backend_explicit_selection_requires_the_stock_model_environment() {
-        let stock = STOCK_EXEC_ENV.map(|(key, value)| (OsString::from(key), OsString::from(value)));
-        assert!(stock_backend_env(stock.clone()));
-        assert!(!stock_backend_env(stock.clone().into_iter().skip(1)));
-        for (key, value) in [
-            ("IRLUME_PAD_IR", "0"),
-            ("IRLUME_CONFIG_DIR", "/fixture"),
-            ("IRLUME_STATE_DIR", "/fixture"),
-            ("IRLUME_IR_ADAPTER", "/fixture"),
-            ("LD_LIBRARY_PATH", "/fixture"),
-        ] {
-            assert!(!stock_backend_env(
-                stock
-                    .clone()
-                    .into_iter()
-                    .chain([(key.into(), value.into())])
-            ));
+    fn backend_startup_takes_the_lease_before_it_reads_the_selector() {
+        let mut recorder = Recorder {
+            selector: Some(Ok(LITERT)),
+            ..Recorder::default()
+        };
+        let applied = run(&mut recorder, true).unwrap();
+        assert_eq!(applied.selection, LITERT);
+        assert!(applied.lease.is_some());
+        assert_eq!(
+            recorder.calls,
+            ["receipt", "lease", "selector", "image", "environment"]
+        );
+    }
+
+    #[test]
+    fn backend_startup_reads_an_absent_selector_without_any_litert_check() {
+        let mut recorder = Recorder::default();
+        let applied = run(&mut recorder, false).unwrap();
+        assert_eq!(applied.selection, Selection::default());
+        assert!(
+            applied.lease.is_some(),
+            "the lease is held, so the status socket runs"
+        );
+        assert_eq!(recorder.calls, ["receipt", "lease", "selector"]);
+        assert_eq!(
+            recorder
+                .calls
+                .iter()
+                .filter(|call| **call == "selector")
+                .count(),
+            1,
+            "the selector is read once"
+        );
+    }
+
+    #[test]
+    fn backend_startup_binds_a_hybrid_record_with_its_generation_only() {
+        let mut recorder = Recorder {
+            selector: Some(Ok(Selection {
+                backend: Backend::Hybrid,
+                generation: [9; 16],
+            })),
+            ..Recorder::default()
+        };
+        // The packaged listener is not asked for either.
+        let applied = run(&mut recorder, false).unwrap();
+        assert_eq!(applied.selection.generation, [9; 16]);
+        assert!(applied.lease.is_some());
+        assert_eq!(recorder.calls, ["receipt", "lease", "selector"]);
+    }
+
+    #[test]
+    fn backend_startup_refuses_litert_without_the_packaged_listener() {
+        let mut recorder = Recorder {
+            selector: Some(Ok(LITERT)),
+            ..Recorder::default()
+        };
+        let refused = run(&mut recorder, false).unwrap_err();
+        assert_eq!(refused.to_string(), PACKAGED_SOCKET);
+        assert_eq!(
+            recorder.calls,
+            ["receipt", "lease", "selector"],
+            "no receipt or environment check runs first"
+        );
+    }
+
+    #[test]
+    fn backend_startup_fails_closed_for_a_record_without_a_lease() {
+        // Without a receipt no lease is taken, and an explicit record is
+        // refused.
+        let mut recorder = Recorder {
+            receipt: Some(Ok(false)),
+            selector: Some(Ok(LITERT)),
+            ..Recorder::default()
+        };
+        assert_eq!(
+            run(&mut recorder, true).unwrap_err().to_string(),
+            BASE_PACKAGE
+        );
+        assert_eq!(recorder.calls, ["receipt", "selector"]);
+
+        // A directory nothing has provisioned holds no lease either.
+        let mut recorder = Recorder {
+            lease: Some(Ok(None)),
+            selector: Some(Ok(LITERT)),
+            ..Recorder::default()
+        };
+        assert_eq!(
+            run(&mut recorder, true).unwrap_err().to_string(),
+            BASE_PACKAGE
+        );
+        assert_eq!(recorder.calls, ["receipt", "lease", "selector"]);
+
+        // With no record, the same host runs the stock engine without a
+        // lease.
+        let mut recorder = Recorder {
+            lease: Some(Ok(None)),
+            ..Recorder::default()
+        };
+        let applied = run(&mut recorder, false).unwrap();
+        assert_eq!(applied.selection, Selection::default());
+        assert!(applied.lease.is_none());
+    }
+
+    #[test]
+    fn backend_startup_treats_lease_trouble_as_fatal_before_any_read() {
+        // Contention is fatal...
+        let mut recorder = Recorder {
+            lease: Some(Err(SelectionError::Io(io::Error::from(
+                io::ErrorKind::WouldBlock,
+            )))),
+            // ...and the selector is never reached to answer either way.
+            selector: Some(Err(SelectionError::Invalid)),
+            ..Recorder::default()
+        };
+        assert!(run(&mut recorder, true).is_err());
+        assert_eq!(
+            recorder.calls,
+            ["receipt", "lease"],
+            "nothing is read from the selector without the lease held"
+        );
+
+        // So is an untrusted lock file.
+        let mut recorder = Recorder {
+            lease: Some(Err(SelectionError::Untrusted)),
+            ..Recorder::default()
+        };
+        assert!(run(&mut recorder, true).is_err());
+        assert_eq!(recorder.calls, ["receipt", "lease"]);
+    }
+
+    #[test]
+    fn backend_startup_fails_closed_on_the_image_and_the_environment_for_litert() {
+        let mut recorder = Recorder {
+            selector: Some(Ok(LITERT)),
+            image: Some(Err(io::Error::other("another image"))),
+            ..Recorder::default()
+        };
+        assert!(run(&mut recorder, true).is_err());
+        assert_eq!(recorder.calls, ["receipt", "lease", "selector", "image"]);
+
+        let mut recorder = Recorder {
+            selector: Some(Ok(LITERT)),
+            environment: Some(Err(io::Error::other("IRLUME_PAD_IR"))),
+            ..Recorder::default()
+        };
+        assert!(run(&mut recorder, true).is_err());
+        assert_eq!(
+            recorder.calls,
+            ["receipt", "lease", "selector", "image", "environment"]
+        );
+
+        // An invalid or untrusted record is refused before its backend is
+        // even looked at.
+        for error in [SelectionError::Invalid, SelectionError::Untrusted] {
+            let mut recorder = Recorder {
+                selector: Some(Err(error)),
+                ..Recorder::default()
+            };
+            assert!(run(&mut recorder, true).is_err());
+            assert_eq!(recorder.calls, ["receipt", "lease", "selector"]);
         }
-        let mut edited = stock;
-        edited[0].1 = "/nonstock-model".into();
-        assert!(!stock_backend_env(edited));
+    }
+
+    #[test]
+    fn backend_status_journals_the_first_refusal_and_then_every_hundredth() {
+        assert!((1..=300)
+            .filter(|count| report(*count))
+            .eq([1, 100, 200, 300]));
+    }
+
+    /// A private directory from `mkdtemp` with a listener for the status
+    /// loop. Its owner stands in for root through the `owner` argument.
+    struct StatusFixture {
+        dir: PathBuf,
+        listener: UnixListener,
+    }
+
+    impl StatusFixture {
+        fn new() -> Self {
+            let template = std::env::temp_dir().join("irlume-backend-status-XXXXXX");
+            let mut template = CString::new(template.as_os_str().as_bytes())
+                .unwrap()
+                .into_bytes_with_nul();
+            // SAFETY: mkdtemp receives a writable, NUL-terminated template.
+            assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+            let dir = PathBuf::from(OsStr::from_bytes(
+                CStr::from_bytes_with_nul(&template).unwrap().to_bytes(),
+            ));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let listener = UnixListener::bind(dir.join("status.sock")).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            Self { dir, listener }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.dir.join("status.sock")
+        }
+    }
+
+    impl Drop for StatusFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The status loop on its own thread, until the test ends.
+    struct Served {
+        path: PathBuf,
+        done: Arc<AtomicBool>,
+        server: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Served {
+        fn start(
+            fixture: &StatusFixture,
+            mut next: impl FnMut() -> io::Result<Option<Connection>> + Send + 'static,
+            answer: impl Fn(UnixStream) + Send + Clone + 'static,
+        ) -> Self {
+            let path = fixture.path();
+            let listener = fixture.listener.try_clone().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&done);
+            let slots = Arc::new(ConnectionSlots::with_limits(
+                STATUS_TOTAL,
+                STATUS_ROOT_RESERVED,
+                STATUS_PER_ACCOUNT,
+            ));
+            let server = std::thread::Builder::new()
+                .name("status-test-server".into())
+                .spawn(move || {
+                    // The listener stays alive as long as the loop.
+                    let _listener = listener;
+                    serve_status(
+                        &slots,
+                        move || {
+                            if stop.load(Ordering::Acquire) {
+                                Ok(None)
+                            } else {
+                                next()
+                            }
+                        },
+                        answer,
+                    )
+                })
+                .unwrap();
+            Self {
+                path,
+                done,
+                server: Some(server),
+            }
+        }
+
+        /// One status exchange: the reply line, or `None` when the
+        /// connection ended without a reply. A refusal closes the connection
+        /// unread, so the client meets an end of file or a reset; a timeout
+        /// is a failure, not a refusal.
+        fn ask(&self) -> Option<String> {
+            let mut stream = UnixStream::connect(&self.path).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream.write_all(b"\"BackendStatus\"\n").unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut reply = String::new();
+            match BufReader::new(stream).read_line(&mut reply) {
+                Ok(_) if reply.is_empty() => None,
+                Ok(_) => Some(reply),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => None,
+                Err(error) => panic!("no reply and no refusal: {error}"),
+            }
+        }
+
+        fn stop(&mut self) {
+            self.done.store(true, Ordering::Release);
+            // Wake a loop that is waiting for a connection.
+            let _ = UnixStream::connect(&self.path);
+            if let Some(server) = self.server.take() {
+                server.join().unwrap();
+            }
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    /// A ready reply through the production frame.
+    fn reply(stream: UnixStream) {
+        let _ = backend_status::answer(&stream, Instant::now() + STATUS_BUDGET, || {
+            BackendStatus::ready(LITERT)
+        });
+    }
+
+    /// Wait for `condition`, for as long as many exchanges' budgets allow.
+    fn until(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "the status loop did not catch up"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The status loop's connections as a test assigns them uids, with the
+    /// counts the test waits on.
+    #[derive(Default)]
+    struct Peers {
+        accepted: Arc<AtomicU64>,
+        entered: Arc<AtomicU64>,
+        left: Arc<AtomicU64>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl Peers {
+        /// Start the loop. Each accepted connection takes the next uid from
+        /// `labels`; the first `held` connections keep their slots until
+        /// [`Self::let_go`], and every other one gets a ready reply.
+        fn start(
+            &self,
+            fixture: &StatusFixture,
+            labels: VecDeque<Option<u32>>,
+            held: u64,
+        ) -> Served {
+            let labels = Arc::new(Mutex::new(labels));
+            let poll = fixture.listener.try_clone().unwrap();
+            let (accepted, entered, left, release) = (
+                Arc::clone(&self.accepted),
+                Arc::clone(&self.entered),
+                Arc::clone(&self.left),
+                Arc::clone(&self.release),
+            );
+            Served::start(
+                fixture,
+                move || {
+                    let connection = accept(&poll)?;
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Connection {
+                        uid: labels.lock().unwrap().pop_front().flatten(),
+                        stream: connection.stream,
+                    }))
+                },
+                move |stream: UnixStream| {
+                    if entered.fetch_add(1, Ordering::SeqCst) < held {
+                        while !release.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    } else {
+                        reply(stream);
+                    }
+                    left.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        }
+
+        /// Connect, and wait until the loop has taken `n` connections.
+        fn hold(&self, path: &Path, n: u64) -> UnixStream {
+            let stream = UnixStream::connect(path).unwrap();
+            self.taken(n);
+            stream
+        }
+
+        fn taken(&self, n: u64) {
+            until(|| self.accepted.load(Ordering::SeqCst) >= n);
+        }
+
+        fn let_go(&self) {
+            self.release.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn backend_status_binds_only_beside_a_trusted_directory() {
+        let fixture = StatusFixture::new();
+        let owner = std::fs::metadata(&fixture.dir).unwrap().uid();
+        let path = fixture.dir.join("bound.sock");
+
+        let listener = bind_status(&path, owner).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.mode() & 0o777, 0o666, "any local account may read it");
+        assert_eq!(meta.uid(), owner);
+        assert_eq!(
+            std::fs::read_dir(&fixture.dir).unwrap().count(),
+            2,
+            "the staging name is renamed into place"
+        );
+        // A socket an earlier daemon left is replaced.
+        drop(listener);
+        let _again = bind_status(&path, owner).unwrap();
+        let _ = bind_status(&path, owner).unwrap();
+
+        // Another owner for the directory is refused, and so is a directory
+        // that group or others can write.
+        assert_eq!(
+            bind_status(&path, owner ^ 1).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        for mode in [0o775, 0o757] {
+            std::fs::set_permissions(&fixture.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                bind_status(&path, owner).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{mode:o}"
+            );
+        }
+        std::fs::set_permissions(&fixture.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // An entry that is not a socket is never replaced.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"not a socket").unwrap();
+        assert_eq!(
+            bind_status(&path, owner).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a socket");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(bind_status(&path, owner).is_err());
+    }
+
+    #[test]
+    fn backend_status_serves_root_while_unprivileged_peers_hold_their_slots() {
+        let fixture = StatusFixture::new();
+        // Three accounts at their cap fill every slot that non-root peers
+        // share.
+        let shared = (STATUS_TOTAL - STATUS_ROOT_RESERVED) as u64;
+        assert_eq!(shared as usize % STATUS_PER_ACCOUNT, 0);
+        let mut labels: VecDeque<Option<u32>> = (0..shared)
+            .map(|n| Some(1 + (n / STATUS_PER_ACCOUNT as u64) as u32))
+            .collect();
+        // Then one more unprivileged peer, then root.
+        labels.extend([Some(9), Some(0)]);
+        let peers = Peers::default();
+        let mut served = peers.start(&fixture, labels, shared);
+
+        let mut held = Vec::new();
+        for n in 1..=shared {
+            held.push(peers.hold(&served.path, n));
+        }
+        until(|| peers.entered.load(Ordering::SeqCst) == shared);
+
+        // The shared pool is full: another unprivileged peer is closed
+        // without a reply...
+        assert!(
+            served.ask().is_none(),
+            "a peer beyond the shared pool is refused"
+        );
+        until(|| peers.accepted.load(Ordering::SeqCst) == shared + 1);
+        // ...and root is answered from its reserve within the CLI's budget.
+        let started = Instant::now();
+        let reply = served.ask();
+        assert!(
+            reply
+                .as_deref()
+                .is_some_and(|reply| reply.contains("\"BackendStatus\"")),
+            "root was refused: {reply:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "root waited {:?} behind unprivileged readers",
+            started.elapsed()
+        );
+
+        peers.let_go();
+        until(|| peers.left.load(Ordering::SeqCst) == shared + 1);
+        drop(held);
+        served.stop();
+    }
+
+    #[test]
+    fn backend_status_caps_one_uid_and_serves_it_again_once_its_slots_are_free() {
+        let fixture = StatusFixture::new();
+        let cap = STATUS_PER_ACCOUNT as u64;
+        // One account at its cap, its next connection, another account, and
+        // the first again once its slots are free.
+        let mut labels: VecDeque<Option<u32>> = (0..cap).map(|_| Some(1)).collect();
+        labels.extend([Some(1), Some(2), Some(1)]);
+        let peers = Peers::default();
+        let mut served = peers.start(&fixture, labels, cap);
+
+        let mut held = Vec::new();
+        for n in 1..=cap {
+            held.push(peers.hold(&served.path, n));
+        }
+        until(|| peers.entered.load(Ordering::SeqCst) == cap);
+        assert!(
+            served.ask().is_none(),
+            "a connection over one uid's cap is refused"
+        );
+        until(|| peers.accepted.load(Ordering::SeqCst) == cap + 1);
+        assert!(
+            served
+                .ask()
+                .is_some_and(|reply| reply.contains("\"BackendStatus\"")),
+            "another account is served"
+        );
+        until(|| peers.accepted.load(Ordering::SeqCst) == cap + 2);
+
+        peers.let_go();
+        until(|| peers.left.load(Ordering::SeqCst) == cap + 1);
+        drop(held);
+        assert!(
+            served
+                .ask()
+                .is_some_and(|reply| reply.contains("\"BackendStatus\"")),
+            "the uid is served again once its slots are free"
+        );
+        until(|| peers.accepted.load(Ordering::SeqCst) == cap + 3);
+        until(|| peers.left.load(Ordering::SeqCst) == cap + 2);
+        served.stop();
+    }
+
+    #[test]
+    fn backend_status_listener_survives_accept_errors() {
+        let fixture = StatusFixture::new();
+        let poll = fixture.listener.try_clone().unwrap();
+        let failures = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&failures);
+        let mut served = Served::start(
+            &fixture,
+            move || {
+                if seen.fetch_add(1, Ordering::SeqCst) < 3 {
+                    return Err(io::Error::other("synthetic accept failure"));
+                }
+                accept(&poll).map(Some)
+            },
+            reply,
+        );
+        until(|| failures.load(Ordering::SeqCst) >= 3);
+        assert!(
+            served
+                .ask()
+                .is_some_and(|reply| reply.contains("\"BackendStatus\"")),
+            "the loop goes on after failed accepts"
+        );
+        served.stop();
     }
 }

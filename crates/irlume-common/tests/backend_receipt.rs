@@ -24,3 +24,18 @@ fn backend_receipt_is_a_closed_versioned_digest_contract() {
         assert!(Receipt::decode(invalid.as_bytes()).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn backend_receipt_is_an_object_not_a_positional_array() {
+    let array = format!(
+        r#"[1,"{}","{}","{}","{}"]"#,
+        "12".repeat(32),
+        "ab".repeat(32),
+        "34".repeat(32),
+        "56".repeat(32)
+    );
+    assert!(
+        Receipt::decode(array.as_bytes()).is_err(),
+        "a positional array must not decode as a receipt"
+    );
+}

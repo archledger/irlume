@@ -3,18 +3,21 @@
 
 use irlume_common::{
     backend::{Backend, Selection, SelectionError},
-    backend_activation::{activate, ActivationError, ActivationOps, PendingReason},
+    backend_activation::{
+        activate, ActivationError, ActivationOps, PendingReason, PlatformReason, PreflightReason,
+        QuiesceReason, RecheckReason, ResumeReason,
+    },
     AtomicWrite,
 };
 use std::{
+    ffi::{CString, OsStr},
     fs::{File, OpenOptions},
     io::{self, Read as _},
     os::unix::{
-        fs::DirBuilderExt as _,
+        ffi::OsStrExt as _,
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
 const BEFORE: Selection = Selection {
@@ -25,47 +28,54 @@ const LITERT: Selection = Selection {
     backend: Backend::LiteRt,
     generation: [17; 16],
 };
-const RESTORED: Selection = Selection {
-    backend: Backend::Hybrid,
-    generation: [29; 16],
-};
 
 struct Fixture {
     run: PrivateDir,
     authorized: bool,
-    supported: bool,
-    preflight_ok: bool,
-    stop_ok: bool,
+    platform: Result<(), PlatformReason>,
+    preflight: Result<(), PreflightReason>,
+    stop: Result<(), QuiesceReason>,
     publish_ok: bool,
     sync_ok: bool,
     awaiting_readback: bool,
     readback_fails: bool,
     restart_ok: bool,
+    commit_recheck: Result<(), RecheckReason>,
+    start_recheck: Result<(), RecheckReason>,
+    resume_result: Result<(), ResumeReason>,
     observed: Option<Selection>,
     selected: Result<Selection, SelectionError>,
     generation: [u8; 16],
     listener: Option<UnixListener>,
     service_listener: Option<UnixListener>,
     engine: Option<File>,
+    /// What the one publication asked for, when it landed: `Some(None)` is
+    /// a removal.
+    publication: Option<Option<Selection>>,
     reads: usize,
+    draws: usize,
+    preflights: usize,
     writes: usize,
+    stops: usize,
+    resumes: usize,
     starts: usize,
 }
 
+/// A private directory from `mkdtemp`, below the caller's temporary
+/// directory: no fixed name, no dependence on the umask.
 struct PrivateDir(PathBuf);
 
 impl PrivateDir {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        loop {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = Path::new("/tmp").join(format!("irlume-ba-{}-{n}", std::process::id()));
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => return Self(dir),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => panic!("create private fixture: {error}"),
-            }
-        }
+        let template = std::env::temp_dir().join("irlume-backend-activation-XXXXXX");
+        let mut template = CString::new(template.as_os_str().as_bytes())
+            .unwrap()
+            .into_bytes_with_nul();
+        // SAFETY: mkdtemp receives a writable, NUL-terminated template.
+        assert!(!unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null());
+        Self(PathBuf::from(OsStr::from_bytes(
+            template.strip_suffix(&[0]).unwrap(),
+        )))
     }
 
     fn path(&self) -> &Path {
@@ -109,22 +119,30 @@ impl Fixture {
         Self {
             run,
             authorized: true,
-            supported: true,
-            preflight_ok: true,
-            stop_ok: true,
+            platform: Ok(()),
+            preflight: Ok(()),
+            stop: Ok(()),
             publish_ok: true,
             sync_ok: true,
             awaiting_readback: false,
             readback_fails: false,
             restart_ok: true,
+            commit_recheck: Ok(()),
+            start_recheck: Ok(()),
+            resume_result: Ok(()),
             observed: Some(LITERT),
             selected: Ok(BEFORE),
             generation: LITERT.generation,
             listener: Some(listener),
             service_listener: Some(service_listener),
             engine: None,
+            publication: None,
             reads: 0,
+            draws: 0,
+            preflights: 0,
             writes: 0,
+            stops: 0,
+            resumes: 0,
             starts: 0,
         }
     }
@@ -139,6 +157,29 @@ impl Fixture {
             b"litert"
         );
     }
+
+    /// The service is (re)started: a new listener owns the socket.
+    fn bind(&mut self) {
+        let socket = self.run.path().join("socket");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(socket).unwrap();
+        self.service_listener = Some(listener.try_clone().unwrap());
+        self.listener = Some(listener);
+    }
+
+    fn assert_running(&self) {
+        assert!(
+            UnixStream::connect(self.run.path().join("socket")).is_ok(),
+            "the service must be running"
+        );
+    }
+
+    fn assert_stopped(&self) {
+        assert!(
+            UnixStream::connect(self.run.path().join("socket")).is_err(),
+            "the service must be stopped"
+        );
+    }
 }
 
 impl ActivationOps for Fixture {
@@ -149,8 +190,8 @@ impl ActivationOps for Fixture {
         self.authorized
     }
 
-    fn supported_platform(&mut self) -> bool {
-        self.supported
+    fn supported_platform(&mut self) -> Result<(), PlatformReason> {
+        self.platform
     }
 
     fn lock_writer(&mut self) -> Result<File, SelectionError> {
@@ -175,32 +216,43 @@ impl ActivationOps for Fixture {
     }
 
     fn new_generation(&mut self) -> io::Result<[u8; 16]> {
+        self.draws += 1;
         Ok(self.generation)
     }
 
-    fn check_litert_payload(&mut self) -> bool {
-        self.preflight_ok
+    fn check_litert_payload(&mut self) -> Result<(), PreflightReason> {
+        self.preflights += 1;
+        self.preflight
     }
 
-    fn quiesce(&mut self) -> bool {
-        if self.stop_ok {
+    fn quiesce(&mut self) -> Result<(), QuiesceReason> {
+        self.stops += 1;
+        if self.stop.is_ok() {
             self.listener.take();
             self.service_listener.take();
-            true
-        } else {
-            false
+            // A daemon that stopped lets go of its shared engine lease.
+            self.engine.take();
         }
+        self.stop
     }
 
     fn fence_engines(&mut self) -> Result<File, SelectionError> {
         Ok(lock(self.run.path(), "engine", true)?)
     }
 
+    fn recheck_before_commit(&mut self) -> Result<(), RecheckReason> {
+        assert!(
+            lock(self.run.path(), "engine", false).is_err(),
+            "the fence is held at the commit recheck"
+        );
+        self.commit_recheck
+    }
+
     fn commit(
         &mut self,
         _writer: &File,
         _fence: &File,
-        selected: Selection,
+        selection: Option<Selection>,
     ) -> Result<AtomicWrite, SelectionError> {
         assert!(lock(self.run.path(), "writer", true).is_err());
         assert!(lock(self.run.path(), "engine", false).is_err());
@@ -208,13 +260,23 @@ impl ActivationOps for Fixture {
         if !self.publish_ok {
             return Err(io::Error::other("no publish").into());
         }
-        self.selected = Ok(selected);
+        self.publication = Some(selection);
+        // A removal makes the host a default host; a record is published as it is.
+        self.selected = Ok(selection.unwrap_or_default());
         Ok(if self.sync_ok {
             AtomicWrite::Durable
         } else {
             self.awaiting_readback = true;
             AtomicWrite::VisibleNotDurable(io::Error::other("directory sync failed"))
         })
+    }
+
+    fn recheck_before_start(&mut self) -> Result<(), RecheckReason> {
+        assert!(
+            lock(self.run.path(), "engine", false).is_ok(),
+            "the fence is released before the service starts"
+        );
+        self.start_recheck
     }
 
     fn restart_and_observe(&mut self, _: Selection) -> Result<Option<Selection>, PendingReason> {
@@ -224,13 +286,27 @@ impl ActivationOps for Fixture {
         if !self.restart_ok {
             return Err(PendingReason::StartupFailed);
         }
-        let socket = self.run.path().join("socket");
-        std::fs::remove_file(&socket).unwrap();
-        let listener = UnixListener::bind(socket).unwrap();
-        self.service_listener = Some(listener.try_clone().unwrap());
-        self.listener = Some(listener);
+        self.bind();
         self.engine = Some(engine);
         Ok(self.observed)
+    }
+
+    fn resume(&mut self) -> Result<(), ResumeReason> {
+        self.resumes += 1;
+        assert!(
+            lock(self.run.path(), "writer", true).is_err(),
+            "the writer is held through the resume"
+        );
+        assert!(
+            self.publication.is_none(),
+            "nothing is resumed after a publication"
+        );
+        self.resume_result?;
+        // The daemon needs its shared lease to come back.
+        let engine = lock(self.run.path(), "engine", false).unwrap();
+        self.bind();
+        self.engine = Some(engine);
+        Ok(())
     }
 }
 
@@ -249,31 +325,44 @@ fn backend_switch_races_or_interruption() {
     assert!(fixture.listener.is_some());
     drop(competing_writer);
 
-    fixture.preflight_ok = false;
+    fixture.preflight = Err(PreflightReason::InvalidPayload);
     assert!(matches!(
         activate(&mut fixture, Backend::LiteRt, true),
-        Err(ActivationError::Preflight)
+        Err(ActivationError::Preflight(PreflightReason::InvalidPayload))
     ));
     assert_eq!(fixture.selected.as_ref().unwrap(), &BEFORE);
-    assert!(fixture.listener.is_some());
+    assert_eq!(
+        (fixture.stops, fixture.resumes),
+        (0, 0),
+        "a preflight refusal stops nothing"
+    );
+    fixture.assert_running();
     fixture.assert_stores_untouched();
 
-    fixture.preflight_ok = true;
-    fixture.stop_ok = false;
+    fixture.preflight = Ok(());
+    fixture.stop = Err(QuiesceReason::StillRunning);
     assert!(matches!(
         activate(&mut fixture, Backend::LiteRt, true),
-        Err(ActivationError::Quiescence)
+        Err(ActivationError::Quiescence(QuiesceReason::StillRunning))
     ));
-    assert_eq!(fixture.writes, 0);
-    assert_eq!(fixture.starts, 0);
+    assert_eq!((fixture.writes, fixture.starts), (0, 0));
+    assert_eq!(
+        fixture.resumes, 1,
+        "a stop was attempted, so the prior selection is resumed"
+    );
+    fixture.assert_running();
 
-    fixture.stop_ok = true;
+    fixture.stop = Ok(());
     let competing = lock(fixture.run.path(), "engine", false).unwrap();
     assert!(matches!(
         activate(&mut fixture, Backend::LiteRt, true),
         Err(ActivationError::EngineFence(_))
     ));
     assert_eq!(fixture.writes, 0);
+    assert!(
+        fixture.listener.is_some(),
+        "the prior selection was resumed"
+    );
     drop(competing);
     assert!(activate(&mut fixture, Backend::LiteRt, true).is_ok());
     // The old peer was queued against the old listener. The newly bound
@@ -306,14 +395,166 @@ fn backend_switch_races_or_interruption() {
 }
 
 #[test]
+fn backend_switch_names_the_platform_preflight_and_stop_refusals() {
+    let mut fixture = Fixture::new();
+    for reason in [
+        PlatformReason::Unsupported,
+        PlatformReason::Unverified,
+        PlatformReason::Busy,
+    ] {
+        fixture.platform = Err(reason);
+        assert!(
+            matches!(
+                activate(&mut fixture, Backend::LiteRt, true),
+                Err(ActivationError::UnsupportedPlatform(found)) if found == reason
+            ),
+            "{reason:?}"
+        );
+    }
+    fixture.platform = Ok(());
+    assert_eq!(
+        (fixture.reads, fixture.stops, fixture.resumes),
+        (0, 0, 0),
+        "admission precedes the writer lock and every side effect"
+    );
+
+    for reason in [
+        PreflightReason::Unavailable,
+        PreflightReason::InvalidPayload,
+        PreflightReason::Incompatible,
+        PreflightReason::Failed,
+    ] {
+        fixture.preflight = Err(reason);
+        assert!(
+            matches!(
+                activate(&mut fixture, Backend::LiteRt, true),
+                Err(ActivationError::Preflight(found)) if found == reason
+            ),
+            "{reason:?}"
+        );
+    }
+    fixture.preflight = Ok(());
+    assert_eq!((fixture.stops, fixture.resumes, fixture.writes), (0, 0, 0));
+    assert_eq!(fixture.preflights, 4, "only LiteRT asks for the payload");
+
+    for reason in [
+        QuiesceReason::StopFailed,
+        QuiesceReason::StillRunning,
+        QuiesceReason::Unverifiable,
+    ] {
+        fixture.stop = Err(reason);
+        assert!(
+            matches!(
+                activate(&mut fixture, Backend::LiteRt, true),
+                Err(ActivationError::Quiescence(found)) if found == reason
+            ),
+            "{reason:?}"
+        );
+        assert!(fixture.listener.is_some(), "{reason:?}: resumed");
+    }
+    assert_eq!(fixture.writes, 0);
+    assert_eq!(fixture.selected.as_ref().unwrap(), &BEFORE);
+}
+
+#[test]
+fn backend_switch_refused_after_the_stop_resumes_the_prior_selection() {
+    let mut fixture = Fixture::new();
+    let socket = fixture.run.path().join("socket");
+    let competing = lock(fixture.run.path(), "engine", false).unwrap();
+    assert!(matches!(
+        activate(&mut fixture, Backend::LiteRt, true),
+        Err(ActivationError::EngineFence(_))
+    ));
+    assert_eq!((fixture.reads, fixture.writes, fixture.starts), (1, 0, 0));
+    assert_eq!((fixture.stops, fixture.resumes), (1, 1));
+    assert!(
+        UnixStream::connect(&socket).is_ok(),
+        "a refusal after the stop must return the host to its prior running selection"
+    );
+    drop(competing);
+
+    // A resume that fails is its own outcome, and it says the units are stopped.
+    let competing = lock(fixture.run.path(), "engine", false).unwrap();
+    fixture.resume_result = Err(ResumeReason::NotRunning);
+    assert!(matches!(
+        activate(&mut fixture, Backend::LiteRt, true),
+        Err(ActivationError::ResumeFailed {
+            refused,
+            reason: ResumeReason::NotRunning
+        }) if matches!(*refused, ActivationError::EngineFence(_))
+    ));
+    drop(competing);
+    assert_eq!(fixture.resumes, 2);
+    let outcome = ActivationError::ResumeFailed {
+        refused: Box::new(ActivationError::Unauthorized),
+        reason: ResumeReason::NotRunning,
+    }
+    .to_string();
+    assert!(
+        outcome.contains("socket and daemon are stopped"),
+        "the outcome names the stopped units: {outcome}"
+    );
+    fixture.assert_stopped();
+    assert_eq!(
+        fixture.selected.as_ref().unwrap(),
+        &BEFORE,
+        "the selector was never written"
+    );
+    fixture.assert_stores_untouched();
+}
+
+#[test]
+fn backend_switch_rechecks_the_install_before_commit_and_before_start() {
+    for reason in [
+        RecheckReason::UnitsChanged,
+        RecheckReason::BinaryChanged,
+        RecheckReason::ManagerBusy,
+    ] {
+        // Before the commit: nothing is published, and the prior selection
+        // is resumed.
+        let mut fixture = Fixture::new();
+        fixture.commit_recheck = Err(reason);
+        assert!(matches!(
+            activate(&mut fixture, Backend::LiteRt, true),
+            Err(ActivationError::Recheck(found)) if found == reason
+        ));
+        assert_eq!(
+            (fixture.writes, fixture.starts, fixture.resumes),
+            (0, 0, 1),
+            "{reason:?}"
+        );
+        fixture.assert_running();
+        assert_eq!(fixture.selected.as_ref().unwrap(), &BEFORE);
+
+        // Before the start: the selection is saved and not started, and
+        // nothing is resumed.
+        let mut fixture = Fixture::new();
+        fixture.start_recheck = Err(reason);
+        assert!(matches!(
+            activate(&mut fixture, Backend::LiteRt, true),
+            Err(ActivationError::Pending {
+                selection: LITERT,
+                reason: PendingReason::InstallChanged(found)
+            }) if found == reason
+        ));
+        assert_eq!(
+            (fixture.writes, fixture.starts, fixture.resumes),
+            (1, 0, 0),
+            "{reason:?}"
+        );
+        fixture.assert_stopped();
+        assert_eq!(fixture.selected.as_ref().unwrap(), &LITERT);
+    }
+}
+
+#[test]
 fn backend_restore_without_daemon_or_payload() {
     let mut fixture = Fixture::new();
-    fixture.preflight_ok = false;
+    fixture.preflight = Err(PreflightReason::Unavailable);
     fixture.listener.take();
     fixture.service_listener.take();
     fixture.selected = Err(SelectionError::Invalid);
-    fixture.observed = Some(RESTORED);
-    fixture.generation = RESTORED.generation;
+    fixture.observed = Some(Selection::default());
 
     fixture.authorized = false;
     assert!(matches!(
@@ -325,32 +566,98 @@ fn backend_restore_without_daemon_or_payload() {
         activate(&mut fixture, Backend::Hybrid, false),
         Err(ActivationError::AcknowledgementRequired)
     ));
-    fixture.supported = false;
+    fixture.platform = Err(PlatformReason::Unsupported);
     assert!(matches!(
         activate(&mut fixture, Backend::Hybrid, true),
-        Err(ActivationError::UnsupportedPlatform)
+        Err(ActivationError::UnsupportedPlatform(
+            PlatformReason::Unsupported
+        ))
     ));
-    fixture.supported = true;
+    fixture.platform = Ok(());
     fixture.selected = Err(SelectionError::Untrusted);
     assert!(matches!(
         activate(&mut fixture, Backend::Hybrid, true),
         Err(ActivationError::ReadSelection(SelectionError::Untrusted))
     ));
-    assert_eq!(fixture.writes, 0);
-    assert_eq!(fixture.starts, 0);
+    assert_eq!(
+        (
+            fixture.writes,
+            fixture.stops,
+            fixture.resumes,
+            fixture.starts
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(fixture.publication, None);
 
     fixture.selected = Err(SelectionError::Invalid);
     assert!(matches!(
         activate(&mut fixture, Backend::LiteRt, true),
         Err(ActivationError::ReadSelection(SelectionError::Invalid))
     ));
-    assert!(fixture.listener.is_none());
+    fixture.assert_stopped();
+
     assert_eq!(
         activate(&mut fixture, Backend::Hybrid, true).unwrap(),
-        RESTORED
+        Selection::default()
     );
-    assert_eq!(fixture.selected.as_ref().unwrap(), &RESTORED);
+    assert_eq!(fixture.selected.as_ref().unwrap(), &Selection::default());
+    assert_eq!(
+        fixture.publication,
+        Some(None),
+        "the restore removed the record"
+    );
+    fixture.assert_running();
+    assert_eq!(fixture.starts, 1);
+    assert_eq!(
+        (fixture.preflights, fixture.draws),
+        (0, 0),
+        "a removal needs neither the LiteRT payload nor a generation"
+    );
     fixture.assert_stores_untouched();
+}
+
+/// `set hybrid` returns the host to an absent record, never to a new
+/// explicit Hybrid record: a restored host is a default host.
+#[test]
+fn backend_restore_returns_the_host_to_an_absent_record() {
+    let mut fixture = Fixture::new();
+    fixture.selected = Err(SelectionError::Invalid);
+    // The restart confirms whatever the transaction asks for, so the
+    // assertion below is about what it asked for.
+    fixture.observed = None;
+    let restored = activate(&mut fixture, Backend::Hybrid, true);
+    assert!(
+        matches!(
+            restored,
+            Err(ActivationError::Pending {
+                selection,
+                reason: PendingReason::NotConfirmed
+            }) if selection == Selection::default()
+        ),
+        "`set hybrid` must leave no record behind: {restored:?}"
+    );
+    assert_eq!(fixture.selected.as_ref().unwrap(), &Selection::default());
+}
+
+/// `set hybrid` on a host that is already absent is a no-op: it reports the
+/// current state and touches no unit.
+#[test]
+fn backend_restore_on_an_absent_host_touches_no_unit() {
+    let mut fixture = Fixture::new();
+    let restored = activate(&mut fixture, Backend::Hybrid, true);
+    assert_eq!(
+        (fixture.reads, fixture.writes, fixture.starts, fixture.stops),
+        (1, 0, 0, 0),
+        "an absent host needs no stop, no publication and no restart: {restored:?}"
+    );
+    assert!(
+        matches!(restored, Ok(selection) if selection == Selection::default()),
+        "an absent host is reported as it is: {restored:?}"
+    );
+    assert_eq!((fixture.resumes, fixture.draws), (0, 0));
+    assert_eq!(fixture.publication, None);
+    fixture.assert_running();
 }
 
 #[test]
@@ -362,7 +669,18 @@ fn backend_visible_not_durable_reads_back_and_does_not_restart_or_rollback() {
         Err(ActivationError::Publish(_))
     ));
     assert_eq!(fixture.selected.as_ref().unwrap(), &BEFORE);
-    assert_eq!((fixture.reads, fixture.writes, fixture.starts), (1, 1, 0));
+    assert_eq!(
+        (
+            fixture.reads,
+            fixture.writes,
+            fixture.starts,
+            fixture.resumes
+        ),
+        (1, 1, 0, 1),
+        "a publication that did not land is a refusal after the stop"
+    );
+    assert_eq!(fixture.publication, None);
+    fixture.assert_running();
 
     fixture.publish_ok = true;
     fixture.sync_ok = false;
@@ -374,8 +692,17 @@ fn backend_visible_not_durable_reads_back_and_does_not_restart_or_rollback() {
         })
     ));
     assert_eq!(fixture.selected.as_ref().unwrap(), &LITERT);
-    assert_eq!((fixture.reads, fixture.writes, fixture.starts), (3, 2, 0));
-    assert!(UnixStream::connect(fixture.run.path().join("socket")).is_err());
+    assert_eq!(
+        (
+            fixture.reads,
+            fixture.writes,
+            fixture.starts,
+            fixture.resumes
+        ),
+        (3, 2, 0, 1),
+        "nothing is restarted or resumed after a publication"
+    );
+    fixture.assert_stopped();
     fixture.assert_stores_untouched();
 
     let mut fixture = Fixture::new();
@@ -388,8 +715,31 @@ fn backend_visible_not_durable_reads_back_and_does_not_restart_or_rollback() {
             ..
         })
     ));
-    assert_eq!((fixture.reads, fixture.writes, fixture.starts), (2, 1, 0));
+    assert_eq!(
+        (
+            fixture.reads,
+            fixture.writes,
+            fixture.starts,
+            fixture.resumes
+        ),
+        (2, 1, 0, 0)
+    );
     assert_eq!(fixture.selected.as_ref().unwrap(), &LITERT);
+
+    // A removal that is not known durable is reported the same way, with
+    // the absent record read back, and starts nothing.
+    let mut fixture = Fixture::new();
+    fixture.selected = Err(SelectionError::Invalid);
+    fixture.sync_ok = false;
+    assert!(matches!(
+        activate(&mut fixture, Backend::Hybrid, true),
+        Err(ActivationError::VisibleNotDurable {
+            observed: Ok(selection),
+            ..
+        }) if selection == Selection::default()
+    ));
+    assert_eq!(fixture.publication, Some(None));
+    assert_eq!((fixture.starts, fixture.resumes), (0, 0));
 }
 
 #[test]
@@ -404,7 +754,8 @@ fn backend_pending_commit_is_not_reported_as_rollback() {
         })
     ));
     assert_eq!(fixture.selected.as_ref().unwrap(), &LITERT);
-    assert!(fixture.listener.is_none());
+    assert_eq!(fixture.resumes, 0);
+    fixture.assert_stopped();
     fixture.assert_stores_untouched();
 }
 
@@ -416,11 +767,35 @@ fn backend_write_requires_a_fresh_generation_and_restart_requires_the_same_one()
         activate(&mut fixture, Backend::LiteRt, true),
         Err(ActivationError::Generation(_))
     ));
-    assert!(
-        fixture.listener.is_some(),
-        "invalid generation must not stop services"
+    assert_eq!(
+        fixture.stops, 0,
+        "an empty generation must not stop the service"
+    );
+    fixture.assert_running();
+
+    // A nonzero generation the host already uses is refused the same way.
+    let mut fixture = Fixture::new();
+    fixture.selected = Ok(LITERT);
+    fixture.generation = LITERT.generation;
+    assert!(matches!(
+        activate(&mut fixture, Backend::LiteRt, true),
+        Err(ActivationError::Generation(_))
+    ));
+    assert_eq!((fixture.stops, fixture.writes), (0, 0));
+    assert_eq!(fixture.selected.as_ref().unwrap(), &LITERT);
+    fixture.assert_running();
+
+    fixture.generation = [18; 16];
+    fixture.observed = Some(Selection {
+        backend: Backend::LiteRt,
+        generation: [18; 16],
+    });
+    assert_eq!(
+        activate(&mut fixture, Backend::LiteRt, true).unwrap(),
+        fixture.observed.unwrap()
     );
 
+    let mut fixture = Fixture::new();
     fixture.generation = LITERT.generation;
     fixture.observed = Some(Selection {
         generation: [16; 16],

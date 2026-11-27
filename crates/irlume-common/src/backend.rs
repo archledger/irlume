@@ -6,6 +6,10 @@
 //! V1 is a JSON object with `version: 1`, a `backend` of `"hybrid"` or
 //! `"litert"`, and a nonzero `generation` encoded as 32 lowercase hex digits.
 //! The record is limited to 1024 bytes.
+//!
+//! An absent record is the default backend, and restoring the default
+//! removes the record (ADR-0042 §7): [`remove_selection`] is that
+//! publication. The engine lease and the writer lock are taken beside it.
 
 use crate::AtomicWrite;
 use serde::{Deserialize, Serialize};
@@ -95,13 +99,16 @@ pub struct BackendLease {
 ///
 /// Both engine modes lock the same file. The writer lock is independent so an
 /// admin can wait for a new daemon without blocking its shared engine lease.
-/// Lock files are never removed or replaced by Irlume.
+/// Lock files are never removed or replaced by Irlume. One with another
+/// owner, link count or mode is refused; the repair is to remove it as root
+/// while `irlumed` is stopped, and the next acquirer creates it again.
 ///
 /// # Errors
-/// Returns [`SelectionError::Untrusted`] for unsafe paths or lock files,
-/// [`SelectionError::Io`] for non-root callers, lock contention, or
-/// filesystem failures, including a missing selector directory.
-pub fn try_backend_lease(kind: BackendLeaseKind) -> Result<BackendLease, SelectionError> {
+/// Returns [`SelectionError::Untrusted`] for unsafe paths or lock files and
+/// [`SelectionError::Io`] for non-root callers, lock contention and
+/// filesystem failures. A missing selector directory is `Ok(None)`, not an
+/// error: a directory nothing has provisioned holds no lease.
+pub fn try_backend_lease(kind: BackendLeaseKind) -> Result<Option<BackendLease>, SelectionError> {
     // SAFETY: geteuid has no pointer arguments and does not change privilege.
     if unsafe { libc::geteuid() } != ROOT_UID {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
@@ -117,54 +124,82 @@ fn try_backend_lease_from(
     selector: &Path,
     owner: u32,
     kind: BackendLeaseKind,
-) -> Result<BackendLease, SelectionError> {
-    let dir = open_selection_dir(base, selector, owner)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selection directory is absent"))?;
+) -> Result<Option<BackendLease>, SelectionError> {
+    try_backend_lease_with(base, selector, owner, kind, open_at)
+}
+
+/// `create` makes a lock file that is missing. A test supplies one that
+/// loses the race to another first acquirer.
+fn try_backend_lease_with(
+    base: &File,
+    selector: &Path,
+    owner: u32,
+    kind: BackendLeaseKind,
+    create: fn(&File, &CStr, libc::c_int, libc::mode_t) -> io::Result<File>,
+) -> Result<Option<BackendLease>, SelectionError> {
+    let Some(dir) = open_selection_dir(base, selector, owner)? else {
+        return Ok(None);
+    };
     let (name, op) = match kind {
         BackendLeaseKind::Writer => (WRITER_LOCK, libc::LOCK_EX),
         BackendLeaseKind::EngineShared => (ENGINE_LOCK, libc::LOCK_SH),
         BackendLeaseKind::EngineExclusive => (ENGINE_LOCK, libc::LOCK_EX),
     };
     let flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW;
-    let probe = || -> Result<Metadata, SelectionError> {
-        let file = open_at(&dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+    let probe = || -> Result<Option<Metadata>, SelectionError> {
+        // O_PATH inspects the entry without operating a device or opening a FIFO.
+        let file = match open_at(&dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(path_error(error)),
+        };
         let meta = file.metadata()?;
         verify_record(&meta, owner)?;
         if meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
             return Err(SelectionError::Untrusted);
         }
-        Ok(meta)
+        Ok(Some(meta))
     };
-    let existing = match probe() {
-        Ok(meta) => Some(meta),
-        Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+    // Open what the probe inspected, and refuse an entry replaced in between.
+    let open_probed = |expected: Metadata| -> Result<File, SelectionError> {
+        let file = open_at(&dir, name, flags, 0).map_err(path_error)?;
+        if !same_lease_inode(&file.metadata()?, &expected) {
+            return Err(SelectionError::Untrusted);
+        }
+        Ok(file)
     };
-    let file = match existing {
-        Some(expected) => {
-            let file = open_at(&dir, name, flags, 0).map_err(path_error)?;
-            if !same_lease_inode(&file.metadata()?, &expected) {
-                return Err(SelectionError::Untrusted);
+    let file = match probe()? {
+        Some(expected) => open_probed(expected)?,
+        None => match create(&dir, name, flags | libc::O_CREAT | libc::O_EXCL, 0o600) {
+            Ok(file) => {
+                // Do not let the creating process's umask or inherited ACL keep
+                // future commands from acquiring the same trusted lock.
+                file.set_permissions(Permissions::from_mode(0o600))?;
+                file
             }
-            file
-        }
-        None => {
-            let file = open_at(&dir, name, flags | libc::O_CREAT | libc::O_EXCL, 0o600)
-                .map_err(path_error)?;
-            // Do not let the creating process's umask or inherited ACL keep
-            // future commands from acquiring the same trusted lock.
-            file.set_permissions(Permissions::from_mode(0o600))?;
-            file
-        }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // Another first acquirer created the file between the probe and
+                // this call. Open and re-verify theirs; only the lock decides.
+                open_probed(probe()?.ok_or_else(vanished)?)?
+            }
+            Err(error) => return Err(path_error(error)),
+        },
     };
     // SAFETY: file owns a live descriptor; flock takes flags and no pointers.
     if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    if !same_lease_inode(&file.metadata()?, &probe()?) {
+    if !same_lease_inode(&file.metadata()?, &probe()?.ok_or_else(vanished)?) {
         return Err(SelectionError::Untrusted);
     }
-    Ok(BackendLease { _file: file })
+    Ok(Some(BackendLease { _file: file }))
+}
+
+fn vanished() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "lock file vanished while it was acquired",
+    )
 }
 
 fn same_lease_inode(left: &Metadata, right: &Metadata) -> bool {
@@ -223,7 +258,8 @@ pub fn write_selection(path: &Path, value: Selection) -> Result<AtomicWrite, Sel
     write_selection_from(&open_root(ROOT_UID)?, relative, value, ROOT_UID)
 }
 
-fn open_root(owner: u32) -> Result<File, SelectionError> {
+/// `/`, opened for the descriptor walk of a trusted absolute path.
+pub(crate) fn open_root(owner: u32) -> Result<File, SelectionError> {
     let root = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
@@ -275,6 +311,76 @@ fn write_selection_from(
     // directory for syncing before any change, without resolving its name again.
     let dir = open_at(&dir, c".", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
     publish(&dir, value, owner)
+}
+
+/// Remove the activation record. Production callers use [`SELECTION_PATH`].
+///
+/// The privileged caller holds the writer and engine locks. A trusted
+/// regular file is removed whatever its contents; an untrusted entry is never
+/// removed. [`AtomicWrite::Durable`] means the directory was synced after the
+/// removal, and [`AtomicWrite::VisibleNotDurable`] that the record is gone but
+/// this call synced nothing. A record that is already absent is `Durable`.
+///
+/// # Errors
+///
+/// [`SelectionError::Untrusted`] for the same path restrictions as
+/// [`read_selection`] and for an untrusted entry, and
+/// [`SelectionError::Io`] on filesystem failure, including if the containing
+/// directory does not exist.
+pub fn remove_selection(path: &Path) -> Result<AtomicWrite, SelectionError> {
+    let relative = path
+        .strip_prefix("/")
+        .map_err(|_| SelectionError::Untrusted)?;
+    remove_selection_from(&open_root(ROOT_UID)?, relative, ROOT_UID)
+}
+
+fn remove_selection_from(
+    base: &File,
+    path: &Path,
+    owner: u32,
+) -> Result<AtomicWrite, SelectionError> {
+    let dir = open_selection_dir(base, path, owner)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selection directory is absent"))?;
+    trusted_record(&dir, owner)?;
+    // The traversal uses O_PATH, which cannot be fsynced. Open the same
+    // directory for syncing before any change, without resolving its name again.
+    let dir = open_at(&dir, c".", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    remove_record(&dir, owner, unlink_record)
+}
+
+/// `unlink` is the operation that removes the record's entry. A test supplies
+/// one that finds the entry already gone.
+fn remove_record(
+    dir: &File,
+    owner: u32,
+    unlink: fn(&File) -> io::Result<()>,
+) -> Result<AtomicWrite, SelectionError> {
+    if trusted_record(dir, owner)?.is_none() {
+        // The directory already says the host is a default host.
+        return Ok(AtomicWrite::Durable);
+    }
+    if let Err(error) = unlink(dir) {
+        return match error.kind() {
+            // Another writer removed it first: visible, but this call synced nothing.
+            io::ErrorKind::NotFound => Ok(AtomicWrite::VisibleNotDurable(io::Error::new(
+                error.kind(),
+                "the record was removed before this call unlinked it",
+            ))),
+            _ => Err(error.into()),
+        };
+    }
+    Ok(match dir.sync_all() {
+        Ok(()) => AtomicWrite::Durable,
+        Err(error) => AtomicWrite::VisibleNotDurable(error),
+    })
+}
+
+fn unlink_record(dir: &File) -> io::Result<()> {
+    // SAFETY: only the record's name in this live, trusted directory is unlinked.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), RECORD_NAME.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn open_selection_dir(
@@ -348,7 +454,13 @@ fn path_error(error: io::Error) -> SelectionError {
     }
 }
 
-fn open_at(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+/// `openat` below a live directory descriptor, close-on-exec.
+pub(crate) fn open_at(
+    dir: &File,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> io::Result<File> {
     // SAFETY: `dir` stays live, `name` is NUL-terminated, and mode is provided for O_CREAT.
     let fd = unsafe {
         libc::openat(
@@ -520,6 +632,10 @@ mod tests {
             write_selection_from(&self.base, Path::new(RECORD), value, self.uid)
         }
 
+        fn remove(&self) -> Result<AtomicWrite, SelectionError> {
+            remove_selection_from(&self.base, Path::new(RECORD), self.uid)
+        }
+
         fn assert_untrusted(&self) {
             assert!(matches!(self.read(), Err(SelectionError::Untrusted)));
             assert!(matches!(self.write(LITERT), Err(SelectionError::Untrusted)));
@@ -553,9 +669,9 @@ mod tests {
         let fixture = Fixture::new();
         let acquire =
             |kind| try_backend_lease_from(&fixture.base, Path::new(RECORD), fixture.uid, kind);
-        let writer = acquire(BackendLeaseKind::Writer).unwrap();
-        let startup_one = acquire(BackendLeaseKind::EngineShared).unwrap();
-        let startup_two = acquire(BackendLeaseKind::EngineShared).unwrap();
+        let writer = acquire(BackendLeaseKind::Writer).unwrap().unwrap();
+        let startup_one = acquire(BackendLeaseKind::EngineShared).unwrap().unwrap();
+        let startup_two = acquire(BackendLeaseKind::EngineShared).unwrap().unwrap();
         for kind in [BackendLeaseKind::Writer, BackendLeaseKind::EngineExclusive] {
             assert!(matches!(
                 acquire(kind),
@@ -574,11 +690,198 @@ mod tests {
             Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
         ));
         drop(fence);
-        let _started = acquire(BackendLeaseKind::EngineShared).unwrap();
+        let _started = acquire(BackendLeaseKind::EngineShared).unwrap().unwrap();
         assert!(acquire(BackendLeaseKind::Writer).is_err());
         drop(writer);
-        let _writer = acquire(BackendLeaseKind::Writer).unwrap();
+        let _writer = acquire(BackendLeaseKind::Writer).unwrap().unwrap();
         assert_eq!(fixture.read().unwrap(), ABSENT_SELECTION);
+    }
+
+    thread_local! {
+        /// The other first acquirer's descriptor, for the test to let go
+        /// of. Test-local: the creation runs on the test's own thread, and
+        /// two of these tests run at once. A shared slot let one test drop
+        /// the other's held lock.
+        static WINNER: std::cell::RefCell<Option<File>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    fn stash(winner: File) {
+        WINNER.with(|slot| *slot.borrow_mut() = Some(winner));
+    }
+
+    fn stashed() -> File {
+        WINNER.with(|slot| slot.borrow_mut().take().expect("the winner ran"))
+    }
+
+    /// Make the lock file exactly as the production creation does.
+    fn create_winner(dir: &File, name: &CStr) -> File {
+        let winner = open_at(
+            dir,
+            name,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+        .unwrap();
+        winner
+            .set_permissions(Permissions::from_mode(0o600))
+            .unwrap();
+        winner
+    }
+
+    /// The other first acquirer, in a race it does not lock: it makes the
+    /// file, keeps its descriptor and reports that the name was taken.
+    fn win_without_a_lock(
+        dir: &File,
+        name: &CStr,
+        _flags: libc::c_int,
+        _mode: libc::mode_t,
+    ) -> io::Result<File> {
+        stash(create_winner(dir, name));
+        Err(io::Error::from(io::ErrorKind::AlreadyExists))
+    }
+
+    /// The other first acquirer, holding the file exclusively, as a writer
+    /// does across its publication.
+    fn win_and_hold(
+        dir: &File,
+        name: &CStr,
+        _flags: libc::c_int,
+        _mode: libc::mode_t,
+    ) -> io::Result<File> {
+        let winner = create_winner(dir, name);
+        // SAFETY: the live file owns its descriptor; flock takes flags only.
+        let held = unsafe { libc::flock(winner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(held, 0);
+        stash(winner);
+        Err(io::Error::from(io::ErrorKind::AlreadyExists))
+    }
+
+    #[test]
+    fn backend_leases_loser_of_a_creation_race_opens_the_winners_file() {
+        let fixture = Fixture::new();
+        let race = |kind| {
+            try_backend_lease_with(
+                &fixture.base,
+                Path::new(RECORD),
+                fixture.uid,
+                kind,
+                win_without_a_lock,
+            )
+        };
+        let lock = fixture
+            .path
+            .join("etc/irlume/inference-backend-engine.lock");
+        assert!(!lock.exists(), "the race starts without a lock file");
+
+        // The loser takes its shared lease on the file the winner made.
+        let loser = race(BackendLeaseKind::EngineShared)
+            .unwrap()
+            .expect("the loser of the race still acquires its lease");
+        let winner = stashed();
+        let other = File::open(&lock).unwrap();
+        assert_eq!(
+            (
+                other.metadata().unwrap().dev(),
+                other.metadata().unwrap().ino()
+            ),
+            (
+                winner.metadata().unwrap().dev(),
+                winner.metadata().unwrap().ino()
+            ),
+            "the lock file is the winner's"
+        );
+        // SAFETY: the opened lock file owns a live descriptor.
+        let taken = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_ne!(taken, 0, "the loser holds its lease on the winner's file");
+        drop(loser);
+        // SAFETY: the same descriptor, once the loser has let go.
+        let taken = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(
+            taken, 0,
+            "and on no other: nothing else was locked or left behind"
+        );
+    }
+
+    #[test]
+    fn backend_leases_report_contention_not_a_taken_name_after_the_race() {
+        let fixture = Fixture::new();
+        let race = |kind| {
+            try_backend_lease_with(
+                &fixture.base,
+                Path::new(RECORD),
+                fixture.uid,
+                kind,
+                win_and_hold,
+            )
+        };
+        // The winner holds the file it made. An exclusive loser opens that
+        // file and meets the winner's lease: contention, never a taken name.
+        assert!(matches!(
+            race(BackendLeaseKind::EngineExclusive),
+            Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        let winner = stashed();
+        assert_eq!(
+            winner.metadata().unwrap().mode() & 0o7777,
+            0o600,
+            "the winner made the file as the production creation does"
+        );
+        drop(winner);
+        assert!(race(BackendLeaseKind::EngineExclusive).unwrap().is_some());
+    }
+
+    #[test]
+    fn backend_leases_hold_nothing_without_the_configuration_directory() {
+        let fixture = Fixture::new();
+        fs::remove_dir(fixture.path.join("etc/irlume")).unwrap();
+        for kind in [
+            BackendLeaseKind::Writer,
+            BackendLeaseKind::EngineShared,
+            BackendLeaseKind::EngineExclusive,
+        ] {
+            assert!(
+                try_backend_lease_from(&fixture.base, Path::new(RECORD), fixture.uid, kind)
+                    .unwrap()
+                    .is_none(),
+                "{kind:?}"
+            );
+        }
+        assert!(!fixture.path.join("etc/irlume").exists());
+        // Writing still needs the directory.
+        assert!(matches!(
+            fixture.write(LITERT),
+            Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn backend_leases_refuse_a_lock_file_without_the_exact_mode() {
+        let fixture = Fixture::new();
+        let name = fixture
+            .path
+            .join("etc/irlume/inference-backend-engine.lock");
+        let acquire = || {
+            try_backend_lease_from(
+                &fixture.base,
+                Path::new(RECORD),
+                fixture.uid,
+                BackendLeaseKind::EngineShared,
+            )
+        };
+        // Each mode passes the ownership check and differs from 0600 alone.
+        for mode in [0o400, 0o644, 0o700, 0o755, 0o4600] {
+            let _ = fs::remove_file(&name);
+            seed_record(&name, b"");
+            fs::set_permissions(&name, Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(acquire(), Err(SelectionError::Untrusted)),
+                "mode {mode:o} must be refused"
+            );
+        }
+        fs::remove_file(&name).unwrap();
+        assert!(acquire().unwrap().is_some());
     }
 
     #[test]
@@ -911,5 +1214,85 @@ mod tests {
             write_selection_from(&fixture.base, too_long, LITERT, fixture.uid),
             Err(SelectionError::Io(error)) if error.raw_os_error() == Some(libc::ENAMETOOLONG)
         ));
+    }
+
+    #[test]
+    fn backend_selector_removal_returns_the_host_to_the_default() {
+        let fixture = Fixture::new();
+        let dir = fixture.path.join("etc/irlume");
+
+        // Already absent: the directory says so and nothing appears.
+        assert!(matches!(fixture.remove(), Ok(AtomicWrite::Durable)));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        // A valid record and an invalid one are both removed, and the
+        // removal leaves no other entry behind.
+        for bytes in [HYBRID_JSON.as_bytes(), b"\xff".as_slice()] {
+            seed_record(&fixture.path.join(RECORD), bytes);
+            assert!(matches!(fixture.remove(), Ok(AtomicWrite::Durable)));
+            assert_eq!(fixture.read().unwrap(), ABSENT_SELECTION);
+            assert_eq!(
+                fs::read_dir(&dir).unwrap().count(),
+                0,
+                "removal leaves no temporary entry"
+            );
+        }
+
+        // An untrusted entry is never removed.
+        let record = fixture.path.join(RECORD);
+        let target = fixture.path.join("target");
+        fs::write(&target, HYBRID_JSON).unwrap();
+        symlink(&target, &record).unwrap();
+        assert!(matches!(fixture.remove(), Err(SelectionError::Untrusted)));
+        assert!(fs::symlink_metadata(&record)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_file(&record).unwrap();
+        seed_record(&record, HYBRID_JSON);
+        fs::set_permissions(&record, Permissions::from_mode(0o664)).unwrap();
+        assert!(matches!(fixture.remove(), Err(SelectionError::Untrusted)));
+        assert_eq!(fs::read_to_string(&record).unwrap(), HYBRID_JSON);
+        fs::set_permissions(&record, Permissions::from_mode(0o644)).unwrap();
+
+        // A default host takes its next record as before.
+        assert!(matches!(fixture.remove(), Ok(AtomicWrite::Durable)));
+        assert!(matches!(fixture.write(LITERT), Ok(AtomicWrite::Durable)));
+        assert_eq!(fixture.read().unwrap(), LITERT);
+    }
+
+    #[test]
+    fn backend_selector_removal_reports_uncertain_durability() {
+        let fixture = Fixture::new();
+        let record = fixture.path.join(RECORD);
+
+        // The directory sync fails: the record is gone, and the result says
+        // that this call established no durability.
+        seed_record(&record, HYBRID_JSON);
+        let dir = open_selection_dir(&fixture.base, Path::new(RECORD), fixture.uid)
+            .unwrap()
+            .unwrap();
+        let result = remove_record(&dir, fixture.uid, unlink_record);
+        assert_eq!(fixture.read().unwrap(), ABSENT_SELECTION);
+        assert!(
+            matches!(&result, Ok(AtomicWrite::VisibleNotDurable(error))
+                if error.raw_os_error() == Some(libc::EBADF)),
+            "{result:?}"
+        );
+
+        // Another writer removed the record before this call unlinked it.
+        fn already_removed(dir: &File) -> io::Result<()> {
+            unlink_record(dir)?;
+            unlink_record(dir)
+        }
+        seed_record(&record, LITERT_JSON);
+        let dir = File::open(record.parent().unwrap()).unwrap();
+        let result = remove_record(&dir, fixture.uid, already_removed);
+        assert!(
+            matches!(&result, Ok(AtomicWrite::VisibleNotDurable(error))
+                if error.kind() == io::ErrorKind::NotFound),
+            "{result:?}"
+        );
+        assert_eq!(fixture.read().unwrap(), ABSENT_SELECTION);
     }
 }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Backend activation ordering, independent of the installed service manager.
+//! Backend activation ordering, independent of the installed service manager
+//! (ADR-0042 §6 and §7).
 
 use crate::{
     backend::{Backend, Selection, SelectionError},
@@ -23,7 +24,11 @@ pub trait ActivationOps {
     /// Verify the caller's effective privilege, independently of arguments.
     fn authorized(&self) -> bool;
     /// Admit only an install whose executable and effective unit policy are known.
-    fn supported_platform(&mut self) -> bool;
+    ///
+    /// # Errors
+    /// Refuses an unsupported layout, an identity that could not be verified
+    /// and a manager that another transaction holds.
+    fn supported_platform(&mut self) -> Result<(), PlatformReason>;
     /// Serialize writers through restart and readiness confirmation.
     ///
     /// # Errors
@@ -40,16 +45,29 @@ pub trait ActivationOps {
     /// Refuses if the entropy source cannot produce a generation.
     fn new_generation(&mut self) -> io::Result<[u8; 16]>;
     /// Run the camera-free check on the admitted binary and service configuration.
-    fn check_litert_payload(&mut self) -> bool;
+    ///
+    /// # Errors
+    /// Names the check that refused.
+    fn check_litert_payload(&mut self) -> Result<(), PreflightReason>;
     /// Stop and verify both the socket and service are quiescent.
-    fn quiesce(&mut self) -> bool;
+    ///
+    /// # Errors
+    /// Names what could not be stopped or proven.
+    fn quiesce(&mut self) -> Result<(), QuiesceReason>;
     /// Acquire the exclusive engine lease before any write. Never wait
     /// indefinitely for a racing or lingering daemon.
     ///
     /// # Errors
     /// Refuses on contention or inability to establish the trusted fence.
     fn fence_engines(&mut self) -> Result<Self::Fence, SelectionError>;
-    /// Publish once with both guards held.
+    /// Prove the admitted unit and binary identity still holds, with the
+    /// fence taken and before anything is published.
+    ///
+    /// # Errors
+    /// Names what changed.
+    fn recheck_before_commit(&mut self) -> Result<(), RecheckReason>;
+    /// Publish once with both guards held: the selection, or `None` to
+    /// remove the record, which makes the host a default host.
     ///
     /// # Errors
     /// An error means this call did not publish. A rename followed by a
@@ -58,8 +76,13 @@ pub trait ActivationOps {
         &mut self,
         writer: &Self::Writer,
         fence: &Self::Fence,
-        selection: Selection,
+        selection: Option<Selection>,
     ) -> Result<AtomicWrite, SelectionError>;
+    /// Prove the identity again after publication, before the service starts.
+    ///
+    /// # Errors
+    /// Names what changed.
+    fn recheck_before_start(&mut self) -> Result<(), RecheckReason>;
     /// Start the supported units and observe readiness within a fixed budget.
     /// Return a selection only if a trusted daemon actually reports it ready.
     ///
@@ -69,6 +92,82 @@ pub trait ActivationOps {
         &mut self,
         requested: Selection,
     ) -> Result<Option<Selection>, PendingReason>;
+    /// Start the units a stop took down, for the selection that is still
+    /// published. Called with the fence released and the writer held.
+    ///
+    /// # Errors
+    /// Names why the units are still stopped.
+    fn resume(&mut self) -> Result<(), ResumeReason>;
+}
+
+/// Why an install was not admitted for a backend change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PlatformReason {
+    /// Not the supported platform and stock service layout.
+    #[error("not the supported inference backend platform and service layout")]
+    Unsupported,
+    /// The receipt, the daemon image or a unit file could not be verified.
+    #[error("the inference backend package could not be verified")]
+    Unverified,
+    /// A package transaction, a pending reload or a job holds the manager.
+    #[error("the service manager or package database is busy")]
+    Busy,
+}
+
+/// Why the camera-free LiteRT check refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PreflightReason {
+    /// This build or host cannot offer the LiteRT backend.
+    #[error("the LiteRT backend is unavailable here")]
+    Unavailable,
+    /// The runtime or a model is missing or does not match its pin.
+    #[error("the LiteRT payload is missing or does not match its pin")]
+    InvalidPayload,
+    /// The host's configuration conflicts with the payload contract.
+    #[error("the host configuration conflicts with the LiteRT payload contract")]
+    Incompatible,
+    /// The models did not load or failed the smoke check.
+    #[error("the LiteRT models did not load")]
+    Failed,
+}
+
+/// Why the socket and service could not be proven quiescent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum QuiesceReason {
+    /// The stop request itself failed.
+    #[error("the stop request failed")]
+    StopFailed,
+    /// Something is still running or pending after the stop.
+    #[error("a unit is still running or has a pending job")]
+    StillRunning,
+    /// The state of the units could not be observed.
+    #[error("the unit state could not be observed")]
+    Unverifiable,
+}
+
+/// Why the admitted identity no longer holds at a recheck.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum RecheckReason {
+    /// A loaded unit or drop-in differs from the admitted ones.
+    #[error("the loaded units changed")]
+    UnitsChanged,
+    /// The installed daemon image differs from the admitted one.
+    #[error("the installed daemon changed")]
+    BinaryChanged,
+    /// A package transaction, a pending reload or a job appeared.
+    #[error("the service manager or package database became busy")]
+    ManagerBusy,
+}
+
+/// Why the units a stop took down could not be started again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ResumeReason {
+    /// The start request failed.
+    #[error("the start request failed")]
+    StartFailed,
+    /// The start was accepted, but the service did not come up.
+    #[error("the service did not come up")]
+    NotRunning,
 }
 
 /// Why a published selection has not been confirmed active.
@@ -80,6 +179,10 @@ pub enum PendingReason {
     /// There was no ready reply matching both the backend and the generation.
     #[error("selected generation is not confirmed ready")]
     NotConfirmed,
+    /// The admitted install changed after publication, so the new selection
+    /// was not started.
+    #[error("the inference backend install changed after the selection was saved: {0}")]
+    InstallChanged(RecheckReason),
 }
 
 /// Refusal, or a published configuration that was not confirmed ready.
@@ -92,26 +195,31 @@ pub enum ActivationError {
     #[error("confirm password sign-in and administrator recovery with --yes")]
     AcknowledgementRequired,
     /// The install or effective service configuration was not admitted.
-    #[error("unsupported inference backend service layout")]
-    UnsupportedPlatform,
+    #[error("inference backend change is not admitted: {0}")]
+    UnsupportedPlatform(PlatformReason),
     /// The writer lock could not be acquired.
     #[error("cannot serialize the inference backend change: {0}")]
     Writer(#[source] SelectionError),
     /// The selector was unreadable, untrusted, or invalid for this operation.
     #[error("cannot read the current inference backend selection: {0}")]
     ReadSelection(#[source] SelectionError),
-    /// Fresh generation creation failed.
+    /// Fresh generation creation failed, or the generation was empty or one
+    /// the host already uses.
     #[error("cannot choose a fresh inference backend generation: {0}")]
     Generation(#[source] io::Error),
     /// LiteRT did not pass the camera-free check.
-    #[error("LiteRT payload preflight failed")]
-    Preflight,
+    #[error("LiteRT payload preflight failed: {0}")]
+    Preflight(PreflightReason),
     /// The socket and service could not both be stopped and verified.
-    #[error("could not verify that the inference socket and daemon stopped")]
-    Quiescence,
+    #[error("could not verify that the inference socket and daemon stopped: {0}")]
+    Quiescence(QuiesceReason),
     /// A competing daemon holds the lease, or the lease cannot be secured.
     #[error("cannot fence the running inference engine: {0}")]
     EngineFence(#[source] SelectionError),
+    /// The admitted install changed under the transaction, before anything
+    /// was published. The prior selection was restarted.
+    #[error("the inference backend install changed during the change ({0}); the prior selection was restarted")]
+    Recheck(RecheckReason),
     /// Publication failed before the selector was rewritten.
     #[error("inference backend selection was not published: {0}")]
     Publish(#[source] SelectionError),
@@ -132,16 +240,29 @@ pub enum ActivationError {
         /// Why the active generation could not be confirmed.
         reason: PendingReason,
     },
+    /// The switch was refused after the stop began, and the prior selection
+    /// could not be restarted. The socket and the daemon are stopped.
+    #[error("the inference backend change was refused ({refused}) and the prior selection could not be restarted ({reason}); the inference socket and daemon are stopped, and password sign-in still works")]
+    ResumeFailed {
+        /// The refusal that ended the switch.
+        refused: Box<ActivationError>,
+        /// Why the stopped units did not come back.
+        reason: ResumeReason,
+    },
 }
 
 /// Stop, publish, start, and confirm a machine-wide backend change.
 ///
-/// There is no automatic retry or rollback. Hybrid recovery does not require
-/// a working LiteRT payload, a valid old record, or a responsive old daemon.
+/// There is no automatic retry or rollback. Hybrid is the absence of a
+/// record: restoring it removes the record, needs no LiteRT payload, no valid
+/// old record and no responsive old daemon, and is a no-op on a host that is
+/// already default. A refusal after the stop began resumes the prior
+/// selection; after publication nothing is resumed or rolled back.
 ///
 /// # Errors
-/// Returns the refused stage or the saved/read-back selection when a
-/// publication or readiness result is uncertain.
+/// Returns the refused stage, the stopped units when a resume failed, or the
+/// saved or read-back selection when a publication or readiness result is
+/// uncertain.
 pub fn activate(
     ops: &mut impl ActivationOps,
     target: Backend,
@@ -153,45 +274,85 @@ pub fn activate(
     if !acknowledged {
         return Err(ActivationError::AcknowledgementRequired);
     }
-    if !ops.supported_platform() {
-        return Err(ActivationError::UnsupportedPlatform);
-    }
+    ops.supported_platform()
+        .map_err(ActivationError::UnsupportedPlatform)?;
     let writer = ops.lock_writer().map_err(ActivationError::Writer)?;
     let previous = match ops.read_selection() {
         Ok(selection) => Some(selection),
         Err(SelectionError::Invalid) if target == Backend::Hybrid => None,
         Err(error) => return Err(ActivationError::ReadSelection(error)),
     };
-    let generation = ops.new_generation().map_err(ActivationError::Generation)?;
-    if generation == [0; 16] || previous.is_some_and(|old| generation == old.generation) {
-        return Err(ActivationError::Generation(io::Error::other(
-            "empty or reused generation",
-        )));
+    // The default backend is the absence of a record. A host that is already
+    // default has nothing to change, and no unit is touched.
+    if target == Backend::Hybrid && previous == Some(Selection::default()) {
+        return Ok(Selection::default());
     }
-    let selection = Selection {
-        backend: target,
-        generation,
+    let selection = if target == Backend::Hybrid {
+        // No generation is drawn for a removal, and nothing is reused.
+        Selection::default()
+    } else {
+        let generation = ops.new_generation().map_err(ActivationError::Generation)?;
+        if generation == [0; 16] || previous.is_some_and(|old| generation == old.generation) {
+            return Err(ActivationError::Generation(io::Error::other(
+                "empty or reused generation",
+            )));
+        }
+        Selection {
+            backend: target,
+            generation,
+        }
     };
-    if target == Backend::LiteRt && !ops.check_litert_payload() {
-        return Err(ActivationError::Preflight);
+    if target == Backend::LiteRt {
+        ops.check_litert_payload()
+            .map_err(ActivationError::Preflight)?;
     }
-    if !ops.quiesce() {
-        return Err(ActivationError::Quiescence);
+    // From here on a stop was asked for: every refusal below resumes.
+    if let Err(reason) = ops.quiesce() {
+        return Err(stopped(ops, ActivationError::Quiescence(reason)));
     }
-    let fence = ops.fence_engines().map_err(ActivationError::EngineFence)?;
-    match ops
-        .commit(&writer, &fence, selection)
-        .map_err(ActivationError::Publish)?
-    {
+    let fence = match ops.fence_engines() {
+        Ok(fence) => fence,
+        Err(error) => return Err(stopped(ops, ActivationError::EngineFence(error))),
+    };
+    let published = match ops.recheck_before_commit() {
+        Err(reason) => {
+            // A daemon needs its shared lease to come back.
+            drop(fence);
+            return Err(stopped(ops, ActivationError::Recheck(reason)));
+        }
+        Ok(()) => ops.commit(
+            &writer,
+            &fence,
+            (target == Backend::LiteRt).then_some(selection),
+        ),
+    };
+    let published = match published {
+        Ok(published) => published,
+        Err(error) => {
+            // Nothing was published by this call, and a resume needs the
+            // shared lease the fence excludes.
+            drop(fence);
+            return Err(stopped(ops, ActivationError::Publish(error)));
+        }
+    };
+    match published {
         AtomicWrite::Durable => {}
+        // Published, but not known durable: read back under both guards and
+        // report. Nothing is resumed, retried or rolled back afterwards.
         AtomicWrite::VisibleNotDurable(sync) => {
             let observed = ops.read_selection();
             return Err(ActivationError::VisibleNotDurable { sync, observed });
         }
     }
-    // The daemon needs a shared engine lease to start. The separate writer
+    // The daemon needs its shared engine lease to start. The separate writer
     // lock still excludes another admin through readiness confirmation.
     drop(fence);
+    if let Err(reason) = ops.recheck_before_start() {
+        return Err(ActivationError::Pending {
+            selection,
+            reason: PendingReason::InstallChanged(reason),
+        });
+    }
     match ops.restart_and_observe(selection) {
         Ok(Some(active)) if active == selection => Ok(selection),
         Ok(_) => Err(ActivationError::Pending {
@@ -199,5 +360,18 @@ pub fn activate(
             reason: PendingReason::NotConfirmed,
         }),
         Err(reason) => Err(ActivationError::Pending { selection, reason }),
+    }
+}
+
+/// A refusal after a stop began returns the host to its prior selection
+/// through an ordered resume. A failed resume is its own outcome and says
+/// that the units are stopped.
+fn stopped<O: ActivationOps>(ops: &mut O, refused: ActivationError) -> ActivationError {
+    match ops.resume() {
+        Ok(()) => refused,
+        Err(reason) => ActivationError::ResumeFailed {
+            refused: Box::new(refused),
+            reason,
+        },
     }
 }

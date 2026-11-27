@@ -392,16 +392,25 @@ installs and loads by hand.
 
 The passive backend status endpoint is separate from the socket-activated
 authentication listener. It accepts only a bounded, read-only request and
-returns no enrollment or account data. The CLI verifies the daemon's root
-socket credentials and compares its ready generation with the trusted
-selector. Absent, stale, or unmatched evidence is not an active claim.
+returns no enrollment or account data. A connection takes a slot at accept,
+with a cap for each account and slots reserved for root, so no local peer
+can delay an administrator's read. The CLI verifies the daemon's root socket
+credentials and compares its ready generation with the trusted selector.
+Absent, stale, or unmatched evidence is not an active claim (ADR-0042 §8).
 
-For a supported Debian base package, the daemon checks the installed
-capability receipt against its running image and the admitted vendor files.
-It holds a shared engine lease before reading the selector and through
-process exit. Startup and rebuild use the same selection. A required LiteRT
-backend that fails to load or revalidate does not retry with Hybrid or keep
-using the earlier engine. The password is still available.
+On the stock socket as root, the daemon takes the shared engine lease when
+the base package receipt is installed and the configuration directory
+exists, and only then reads the selector. It holds the lease through process
+exit. An absent selector is the stock Hybrid engine, and nothing about the
+receipt is read: a host that never opted in depends on neither the receipt,
+the platform nor the units. An explicit LiteRT selection must also prove the
+receipt valid for the platform and layout, the running image the one it
+names, the listener the packaged one and the environment within the payload
+contract. An explicit Hybrid record binds its generation under the default
+path's checks alone. Startup and rebuild use the same selection. A required
+LiteRT backend that fails to load or revalidate does not retry with Hybrid
+or keep using the earlier engine. The password is still available
+(ADR-0042 §2, §4, §5).
 
 ## Side channels
 

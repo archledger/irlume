@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Internal preflight and the factory reserved for transactional activation.
+//! Internal preflight, the factory reserved for transactional activation,
+//! and the payload environment contract they share with daemon start-up.
 
 use irlume_common::backend::{Backend, Selection};
-use irlume_common::{Error, Result};
+use irlume_common::{
+    config::{falsy, truthy},
+    Error, Result,
+};
+use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) type BuiltEngine = (
@@ -47,6 +52,13 @@ pub(super) fn rebuild_after_panic<T>(
     if selection.backend == Backend::LiteRt {
         ready.store(false, Ordering::Release);
         return Ok(build().unwrap_or_else(|error| {
+            // The panicked request's attempt is not filed first (its worker
+            // files it after this call returns). That loses no retry
+            // accounting: the charge was taken when the request registered
+            // (`retry_throttle::FaceAttempt::begin`), and a reservation that
+            // never completes keeps it, as
+            // `cumulative_reservation_survives_abandoned_requests` pins.
+            // Only the attempt record's history line is lost (ADR-0030 §5).
             crate::jout_err!("irlumed: selected LiteRT engine rebuild failed ({error}); stopping face authentication");
             std::process::exit(1);
         }));
@@ -76,17 +88,228 @@ pub(super) fn preflight(no_extra_args: bool) -> Result<()> {
     ))
 }
 
+/// The Hybrid model variables, each with the daemon's default path and the
+/// packaged file: an override may name either.
+const MODEL_PATHS: [(&str, &str, &str); 6] = [
+    (
+        "IRLUME_DET_MODEL",
+        "/etc/irlume/det.onnx",
+        "/usr/share/irlume/models/face_detection_yunet_2023mar.onnx",
+    ),
+    (
+        "IRLUME_MODEL",
+        "/etc/irlume/face.onnx",
+        "/usr/share/irlume/models/glintr100.onnx",
+    ),
+    (
+        "IRLUME_MESH_MODEL",
+        "/etc/irlume/face_landmarks_detector.tflite",
+        "/usr/share/irlume/models/face_landmarks_detector.tflite",
+    ),
+    (
+        "IRLUME_BLAZE_MODEL",
+        "/etc/irlume/blaze_face_short_range.onnx",
+        "/usr/share/irlume/models/blaze_face_short_range.onnx",
+    ),
+    (
+        "IRLUME_VIT_PAD_MODEL",
+        "/etc/irlume/liveness_vit.onnx",
+        "/usr/share/irlume/models/liveness_vit.onnx",
+    ),
+    (
+        "IRLUME_PAD_IR_MODEL",
+        "/etc/irlume/flir.onnx",
+        "/usr/share/irlume/models/flir.onnx",
+    ),
+];
+/// The TFLite runtime override the preflight tolerates beside none.
+const LEGACY_RUNTIME: &str = "/usr/share/irlume/tflite/libtensorflowlite_c.so";
+
+/// One variable of the LiteRT payload's environment contract
+/// (ADR-0042 §5). The contract is the preflight's and nothing else: an
+/// explicit LiteRT selection refuses a value outside its row and permits
+/// every other variable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Contract {
+    /// A Hybrid model path: absent, the daemon's default or the packaged file.
+    Model {
+        key: &'static str,
+        default: &'static str,
+        packaged: &'static str,
+    },
+    /// Must be absent: the IR adapter is a Hybrid-only setting.
+    Absent { key: &'static str },
+    /// Absent, or exactly the admitted value.
+    Admitted {
+        key: &'static str,
+        value: &'static str,
+    },
+    /// A PAD kill switch: absent or affirmative, never off and never other text.
+    PadSwitch { key: &'static str },
+}
+
+impl Contract {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Model { key, .. } | Self::Absent { key } | Self::PadSwitch { key } => key,
+            Self::Admitted { key, .. } => key,
+        }
+    }
+
+    fn check(self, value: &std::ffi::OsStr) -> std::result::Result<(), Refusal> {
+        let admitted = |choices: &[&str]| {
+            choices
+                .iter()
+                .any(|choice| value.as_encoded_bytes() == choice.as_bytes())
+        };
+        match self {
+            Self::Model {
+                key,
+                default,
+                packaged,
+            } => {
+                if admitted(&[default, packaged]) {
+                    Ok(())
+                } else {
+                    Err(Refusal::Value(key))
+                }
+            }
+            Self::Absent { key } => Err(Refusal::Present(key)),
+            Self::Admitted { key, value } => {
+                if admitted(&[value]) {
+                    Ok(())
+                } else {
+                    Err(Refusal::Value(key))
+                }
+            }
+            Self::PadSwitch { key } => {
+                let text = value.to_string_lossy();
+                match (falsy(&text), truthy(&text)) {
+                    (false, true) => Ok(()),
+                    (true, _) => Err(Refusal::PadOff),
+                    (false, false) => Err(Refusal::Unrecognized(key)),
+                }
+            }
+        }
+    }
+}
+
+/// The payload's environment contract, the only variables an explicit
+/// LiteRT selection constrains. The preflight and the daemon's start-up
+/// check this one table.
+static PAYLOAD_ENV_CONTRACT: [Contract; 12] = [
+    Contract::Model {
+        key: MODEL_PATHS[0].0,
+        default: MODEL_PATHS[0].1,
+        packaged: MODEL_PATHS[0].2,
+    },
+    Contract::Model {
+        key: MODEL_PATHS[1].0,
+        default: MODEL_PATHS[1].1,
+        packaged: MODEL_PATHS[1].2,
+    },
+    Contract::Model {
+        key: MODEL_PATHS[2].0,
+        default: MODEL_PATHS[2].1,
+        packaged: MODEL_PATHS[2].2,
+    },
+    Contract::Model {
+        key: MODEL_PATHS[3].0,
+        default: MODEL_PATHS[3].1,
+        packaged: MODEL_PATHS[3].2,
+    },
+    Contract::Model {
+        key: MODEL_PATHS[4].0,
+        default: MODEL_PATHS[4].1,
+        packaged: MODEL_PATHS[4].2,
+    },
+    Contract::Model {
+        key: MODEL_PATHS[5].0,
+        default: MODEL_PATHS[5].1,
+        packaged: MODEL_PATHS[5].2,
+    },
+    Contract::Absent {
+        key: "IRLUME_IR_ADAPTER",
+    },
+    Contract::Admitted {
+        key: "IRLUME_TFLITE_LIB",
+        value: LEGACY_RUNTIME,
+    },
+    Contract::Admitted {
+        key: "ORT_DYLIB_PATH",
+        value: irlume_common::backend_receipt::STOCK_EXEC_ENV[7].1,
+    },
+    Contract::PadSwitch {
+        key: "IRLUME_PAD_VIT",
+    },
+    Contract::PadSwitch {
+        key: "IRLUME_PAD_IR",
+    },
+    Contract::Admitted {
+        key: "IRLUME_CONFIG_DIR",
+        value: "/etc/irlume",
+    },
+];
+
+/// How the environment breaks a row of the contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Refusal {
+    /// A value the row does not admit.
+    Value(&'static str),
+    /// A variable that must be absent.
+    Present(&'static str),
+    /// A PAD switch that is off.
+    PadOff,
+    /// A PAD switch with text that is neither off nor on.
+    Unrecognized(&'static str),
+}
+
+impl Refusal {
+    /// The subject of the refusal, in the preflight's wording.
+    pub(super) fn subject(self) -> &'static str {
+        match self {
+            Self::Value(key) | Self::Present(key) | Self::Unrecognized(key) => key,
+            Self::PadOff => "RGB or IR PAD disabled",
+        }
+    }
+}
+
+/// Check an environment against the payload contract. Every variable
+/// outside the table is permitted: unrelated `IRLUME_*` and TPM settings
+/// included.
+pub(super) fn check_payload_env(
+    environment: impl IntoIterator<Item = (OsString, OsString)>,
+) -> std::result::Result<(), Refusal> {
+    for (key, value) in environment {
+        if let Some(row) = PAYLOAD_ENV_CONTRACT.iter().find(|row| key == row.key()) {
+            row.check(value.as_os_str())?;
+        }
+    }
+    Ok(())
+}
+
+/// The `IRLUME_*` and TPM variables the contract does not constrain. The
+/// daemon journals these by name and never by value.
+pub(super) fn unrelated_keys(
+    environment: impl IntoIterator<Item = (OsString, OsString)>,
+) -> impl Iterator<Item = OsString> {
+    environment.into_iter().map(|(key, _)| key).filter(|key| {
+        let bytes = key.as_encoded_bytes();
+        (bytes.starts_with(b"IRLUME_")
+            || [b"TPM" as &[u8], b"TCTI", b"SRK"]
+                .iter()
+                .any(|needle| bytes.windows(needle.len()).any(|w| w == *needle)))
+            && !PAYLOAD_ENV_CONTRACT.iter().any(|row| *key == *row.key())
+    })
+}
+
 #[cfg(feature = "litert-backend")]
 mod enabled {
     use super::*;
     use crate::EngineBuildConfig;
     use irlume_auth::{litert::VerifiedLiteRtPayload, Engine};
-    use irlume_common::{
-        config::{falsy, truthy},
-        PadModelStatus,
-    };
+    use irlume_common::PadModelStatus;
     use std::{
-        ffi::OsStr,
         fs::{self, File, OpenOptions},
         io::{ErrorKind, Read as _},
         os::{
@@ -98,99 +321,50 @@ mod enabled {
 
     const RUNTIME_ROOT: &str = "/usr/lib/irlume/litert-v1";
     const MODEL_ROOT: &str = "/usr/share/irlume/litert-v1";
-    const LEGACY_RUNTIME: &str = "/usr/share/irlume/tflite/libtensorflowlite_c.so";
+    /// Where a Hybrid install may keep its IR adapter. LiteRT refuses one.
     const DEFAULT_ADAPTER: &str = "/etc/irlume/ir_adapter.onnx";
-    const MODEL_PATHS: [(&str, &str, &str); 6] = [
-        (
-            "IRLUME_DET_MODEL",
-            "/etc/irlume/det.onnx",
-            "/usr/share/irlume/models/face_detection_yunet_2023mar.onnx",
-        ),
-        (
-            "IRLUME_MODEL",
-            "/etc/irlume/face.onnx",
-            "/usr/share/irlume/models/glintr100.onnx",
-        ),
-        (
-            "IRLUME_MESH_MODEL",
-            "/etc/irlume/face_landmarks_detector.tflite",
-            "/usr/share/irlume/models/face_landmarks_detector.tflite",
-        ),
-        (
-            "IRLUME_BLAZE_MODEL",
-            "/etc/irlume/blaze_face_short_range.onnx",
-            "/usr/share/irlume/models/blaze_face_short_range.onnx",
-        ),
-        (
-            "IRLUME_VIT_PAD_MODEL",
-            "/etc/irlume/liveness_vit.onnx",
-            "/usr/share/irlume/models/liveness_vit.onnx",
-        ),
-        (
-            "IRLUME_PAD_IR_MODEL",
-            "/etc/irlume/flir.onnx",
-            "/usr/share/irlume/models/flir.onnx",
-        ),
-    ];
 
     pub(super) fn preflight() -> Result<()> {
-        // Production paths are fixed; these are existing hybrid overrides,
-        // read here only to refuse a conflicting configuration.
-        let [det, model, mesh, blaze, vit_pad, pad_ir] =
-            MODEL_PATHS.map(|(key, default, _)| match std::env::var(key) {
-                Ok(value) => Ok(value),
-                Err(std::env::VarError::NotPresent) => Ok(default.into()),
-                Err(std::env::VarError::NotUnicode(_)) => Err(conflict(key)),
-            });
-        let config = EngineBuildConfig {
-            det: det?,
-            model: model?,
-            mesh: mesh?,
-            blaze: blaze?,
-            vit_pad: vit_pad?,
-            pad_ir: pad_ir?,
-            adapter: DEFAULT_ADAPTER.into(),
-            adapter_required: std::env::var_os("IRLUME_IR_ADAPTER").is_some(),
-            rgb_dev: String::new(),
-            ir_dev: String::new(),
-        };
-        check_active_model_config(&config)?;
+        // Production paths are fixed. The Hybrid overrides, the PAD keys and
+        // the adapter are read here only to refuse a conflicting configuration.
+        check_active_model_config()?;
         verify_litert_payload(Path::new(RUNTIME_ROOT), Path::new(MODEL_ROOT))?
             .load_models()?
             .smoke()
     }
 
-    fn check_active_model_config(config: &EngineBuildConfig) -> Result<()> {
+    /// The payload environment contract and the two facts that are not
+    /// environment: the PAD keys of `settings.conf`, and no adapter file at
+    /// the implicit location.
+    pub(super) fn check_active_model_config() -> Result<()> {
+        check_payload_env(std::env::vars_os()).map_err(|refused| conflict(refused.subject()))?;
         let settings = read_pad_settings()?;
-        let rgb = pad_enabled(&settings, "pad_vit", "IRLUME_PAD_VIT")?;
-        let ir = pad_enabled(&settings, "pad_ir", "IRLUME_PAD_IR")?;
-        let runtime = std::env::var_os("IRLUME_TFLITE_LIB");
-        check_model_config(config, rgb, ir, runtime.as_deref())
-    }
-
-    fn pad_enabled(settings: &str, key: &str, env: &str) -> Result<bool> {
-        // The existing settings grammar uses the first nonempty assignment.
-        let configured = settings
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .filter_map(|line| line.split_once('='))
-            .find_map(|(name, value)| {
-                (name.trim() == key && !value.trim().is_empty()).then(|| value.trim())
-            });
-        let override_value = match std::env::var(env) {
-            Ok(value) => Some(value),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => return Err(conflict(env)),
-        };
-        for value in configured.into_iter().chain(override_value.as_deref()) {
-            if falsy(value) {
-                return Ok(false);
-            }
-            if !truthy(value) {
-                return Err(conflict(key));
+        for key in ["pad_vit", "pad_ir"] {
+            // The existing settings grammar uses the first nonempty assignment.
+            let configured = settings
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .filter_map(|line| line.split_once('='))
+                .find_map(|(name, value)| {
+                    (name.trim() == key && !value.trim().is_empty()).then(|| value.trim())
+                });
+            match configured {
+                // The environment contract has already answered for its own switches.
+                Some(value) if falsy(value) => return Err(conflict("RGB or IR PAD disabled")),
+                Some(value) if !truthy(value) => return Err(conflict(key)),
+                _ => {}
             }
         }
-        Ok(true)
+        // Even an adapter installed at the old implicit location is active
+        // under hybrid. Never silently remove it or feed it LiteRT embeddings.
+        match fs::symlink_metadata(DEFAULT_ADAPTER) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            _ => Err(conflict("IR adapter")),
+        }
+    }
+
+    fn conflict(key: &str) -> Error {
+        Error::Policy(format!("LiteRT is incompatible with {key}"))
     }
 
     fn read_pad_settings() -> Result<String> {
@@ -232,47 +406,6 @@ mod enabled {
             return Err(conflict("settings.conf"));
         }
         Ok(text)
-    }
-
-    pub(super) fn check_model_config(
-        config: &EngineBuildConfig,
-        rgb_pad: bool,
-        ir_pad: bool,
-        runtime_override: Option<&OsStr>,
-    ) -> Result<()> {
-        let models = [
-            &config.det,
-            &config.model,
-            &config.mesh,
-            &config.blaze,
-            &config.vit_pad,
-            &config.pad_ir,
-        ];
-        for (actual, (key, default, packaged)) in models.into_iter().zip(MODEL_PATHS) {
-            if actual != default && actual != packaged {
-                return Err(conflict(key));
-            }
-        }
-        if runtime_override.is_some_and(|path| path != OsStr::new(LEGACY_RUNTIME)) {
-            return Err(conflict("IRLUME_TFLITE_LIB"));
-        }
-        if config.adapter_required || config.adapter != DEFAULT_ADAPTER {
-            return Err(conflict("IRLUME_IR_ADAPTER"));
-        }
-        // Even an adapter installed at the old implicit location is active
-        // under hybrid. Never silently remove it or feed it LiteRT embeddings.
-        match fs::symlink_metadata(&config.adapter) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            _ => return Err(conflict("IR adapter")),
-        }
-        if !rgb_pad || !ir_pad {
-            return Err(conflict("RGB or IR PAD disabled"));
-        }
-        Ok(())
-    }
-
-    fn conflict(key: &str) -> Error {
-        Error::Policy(format!("LiteRT is incompatible with {key}"))
     }
 
     pub(super) fn verify_litert_payload(
@@ -321,7 +454,7 @@ mod enabled {
         }
 
         pub(crate) fn build(&self) -> Result<(Engine, PadModelStatus, PadModelStatus)> {
-            check_active_model_config(self.config)?;
+            check_active_model_config()?;
             let payload = verify_litert_payload(self.runtime_root, self.model_root)?;
             self.build_litert_engine(payload)
         }
@@ -342,7 +475,9 @@ mod enabled {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "litert-backend")]
-    use super::enabled::{check_model_config, verify_litert_payload, LiteRtEngineFactory};
+    use super::enabled::{verify_litert_payload, LiteRtEngineFactory};
+    use super::*;
+
     use crate::{build_engine_from_config, EngineBuildConfig};
     use irlume_common::{
         backend::{Backend, Selection},
@@ -407,30 +542,166 @@ mod tests {
         }
     }
 
+    /// The payload contract in the vendor unit's own environment.
+    fn stock_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        irlume_common::backend_receipt::STOCK_EXEC_ENV
+            .iter()
+            .map(|(key, value)| {
+                (
+                    std::ffi::OsString::from(key),
+                    std::ffi::OsString::from(value),
+                )
+            })
+            .collect()
+    }
+
+    fn check(environment: &[(&str, &str)]) -> std::result::Result<(), super::Refusal> {
+        check_payload_env(
+            stock_environment()
+                .into_iter()
+                .chain(environment.iter().map(|(key, value)| {
+                    (
+                        std::ffi::OsString::from(key),
+                        std::ffi::OsString::from(value),
+                    )
+                })),
+        )
+    }
+
+    #[test]
+    fn backend_payload_contract_admits_only_its_own_variables() {
+        assert_eq!(check(&[]), Ok(()));
+        // The preflight runs in an administrator's shell, where none of the
+        // contract's variables need be set.
+        let shell: std::result::Result<(), super::Refusal> =
+            check_payload_env([(std::ffi::OsString::from("PATH"), "/usr/bin".into())]);
+        assert_eq!(shell, Ok(()));
+
+        // Documented settings outside the contract are admitted: `irlume logs
+        // debug on` installs the first as a drop-in, and the next two are TPM knobs.
+        for admitted in [
+            ("IRLUME_LOG", "debug"),
+            ("IRLUME_TCTI", "device:/dev/tpmrm0"),
+            ("IRLUME_SRK_HANDLE", "0x81000001"),
+            ("IRLUME_SOCKET", "/tmp/other.sock"),
+            ("IRLUME_RGB_DEVICE", "/dev/video9"),
+            ("LD_LIBRARY_PATH", "/opt/other"),
+            ("TPM2TOOLS_TCTI", "device:/dev/tpmrm0"),
+        ] {
+            assert_eq!(check(&[admitted]), Ok(()), "{admitted:?}");
+        }
+        // The contract's own variables also pass with an admitted value or
+        // none at all.
+        for admitted in [
+            (
+                "IRLUME_TFLITE_LIB",
+                "/usr/share/irlume/tflite/libtensorflowlite_c.so",
+            ),
+            ("IRLUME_PAD_VIT", "1"),
+            ("IRLUME_PAD_IR", "true"),
+            ("IRLUME_MODEL", "/etc/irlume/face.onnx"),
+        ] {
+            assert_eq!(check(&[admitted]), Ok(()), "{admitted:?}");
+        }
+
+        // Each row refuses what it does not admit, and names its subject.
+        for (key, value, subject) in [
+            (
+                "IRLUME_IR_ADAPTER",
+                "/etc/irlume/ir_adapter.onnx",
+                "IRLUME_IR_ADAPTER",
+            ),
+            ("IRLUME_MODEL", "/etc/irlume/custom.onnx", "IRLUME_MODEL"),
+            ("IRLUME_VIT_PAD_MODEL", "", "IRLUME_VIT_PAD_MODEL"),
+            (
+                "IRLUME_DET_MODEL",
+                "/usr/share/irlume/models/other.onnx",
+                "IRLUME_DET_MODEL",
+            ),
+            ("IRLUME_TFLITE_LIB", "/tmp/runtime", "IRLUME_TFLITE_LIB"),
+            (
+                "ORT_DYLIB_PATH",
+                "/opt/other/libonnxruntime.so",
+                "ORT_DYLIB_PATH",
+            ),
+            ("IRLUME_PAD_VIT", "0", "RGB or IR PAD disabled"),
+            ("IRLUME_PAD_IR", "off", "RGB or IR PAD disabled"),
+            ("IRLUME_PAD_VIT", "maybe", "IRLUME_PAD_VIT"),
+            ("IRLUME_CONFIG_DIR", "/fixture", "IRLUME_CONFIG_DIR"),
+        ] {
+            assert_eq!(
+                check(&[(key, value)]).unwrap_err().subject(),
+                subject,
+                "{key}={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backend_payload_contract_names_the_packaged_models() {
+        use irlume_common::backend_receipt::STOCK_EXEC_ENV;
+        // Every stock model variable is a row of the contract, with the
+        // packaged file as the override it admits.
+        for (key, packaged) in STOCK_EXEC_ENV.iter().take(6) {
+            let admitted = PAYLOAD_ENV_CONTRACT.iter().find_map(|row| match row {
+                Contract::Model {
+                    key: name,
+                    packaged: stock,
+                    ..
+                } if name == key => Some(*stock),
+                _ => None,
+            });
+            assert_eq!(admitted, Some(*packaged), "{key}");
+        }
+        // The socket variable is the one stock variable the contract leaves alone.
+        assert!(!PAYLOAD_ENV_CONTRACT
+            .iter()
+            .any(|row| row.key() == "IRLUME_SOCKET"));
+    }
+
+    #[test]
+    fn backend_payload_unrelated_keys_name_irlume_and_tpm_variables_only() {
+        let names = |environment: &[(&str, &str)]| {
+            unrelated_keys(environment.iter().map(|(key, value)| {
+                (
+                    std::ffi::OsString::from(key),
+                    std::ffi::OsString::from(value),
+                )
+            }))
+            .map(|key| key.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&[
+                ("IRLUME_MODEL", "/usr/share/irlume/models/glintr100.onnx"),
+                ("IRLUME_PAD_IR", "0"),
+                ("PATH", "/usr/bin"),
+                ("IRLUME_LOG", "debug"),
+                ("TPM2TOOLS_TCTI", "device:/dev/tpmrm0"),
+                ("IRLUME_TCTI", "device:/dev/tpmrm0"),
+            ]),
+            ["IRLUME_LOG", "TPM2TOOLS_TCTI", "IRLUME_TCTI"]
+        );
+        assert!(names(&[("HOME", "/root"), ("IRLUME_MODEL", "x"), ("USER", "root")]).is_empty());
+    }
+
     #[cfg(feature = "litert-backend")]
     #[test]
     fn backend_litert_requires_supported_and_pinned_assets() {
         let config = stock_config();
-        assert!(check_model_config(&config, true, true, None).is_ok());
-        for config in [
-            EngineBuildConfig {
-                adapter_required: true,
-                ..stock_config()
-            },
-            EngineBuildConfig {
-                model: "/etc/irlume/custom.onnx".into(),
-                ..stock_config()
-            },
-            EngineBuildConfig {
-                vit_pad: String::new(),
-                ..stock_config()
-            },
-        ] {
-            assert!(check_model_config(&config, true, true, None).is_err());
-        }
-        assert!(check_model_config(&config, false, true, None).is_err());
-        assert!(check_model_config(&config, true, false, None).is_err());
-        assert!(check_model_config(&config, true, true, Some("/tmp/runtime".as_ref())).is_err());
+        assert!(
+            LiteRtEngineFactory::new(
+                &config,
+                irlume_common::backend::Selection {
+                    backend: Backend::LiteRt,
+                    generation: [9; 16],
+                },
+                "/not-opened".as_ref(),
+                "/not-opened".as_ref()
+            )
+            .is_ok(),
+            "a LiteRT record may build; the rows it must satisfy are checked at build time"
+        );
         for selection in [
             irlume_common::backend::Selection {
                 backend: Backend::Hybrid,

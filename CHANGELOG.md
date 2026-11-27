@@ -20,7 +20,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 - `irlume auth backend status` shows the configured inference backend and
   confirms an active engine only when the running daemon reports a matching
-  selection. Reading status never starts the daemon.
+  selection. Reading status never starts the daemon (ADR-0042 §8). On a
+  supported Debian base package the daemon keeps
+  `/etc/irlume/inference-backend-engine.lock`, mode 0600, while it runs; a
+  host that never opted in starts as before (ADR-0042 §2, §3).
 
 - `irlume profiles delete --all` removes both face enrollment stores for one
   account with whole-profile approval, without changing retry or wallet state.

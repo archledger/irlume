@@ -401,9 +401,11 @@ Absent, stale, or unmatched evidence is not an active claim (ADR-0042 §8).
 On the stock socket as root, the daemon takes the shared engine lease when
 the base package receipt is installed and the configuration directory
 exists, and only then reads the selector. It holds the lease through process
-exit. An absent selector is the stock Hybrid engine, and nothing about the
-receipt is read: a host that never opted in depends on neither the receipt,
-the platform nor the units. An explicit LiteRT selection must also prove the
+exit. Without a receipt it takes no lease, trusts no directory and looks the
+record path up once: an absent path is the stock Hybrid engine, and anything
+present is refused as needing the base package. An absent selector is the
+stock Hybrid engine, and nothing about the receipt is read: a host that never
+opted in depends on neither the receipt, the platform nor the units. An explicit LiteRT selection must also prove the
 receipt valid for the platform and layout, the running image the one it
 names, the listener the packaged one and the environment within the payload
 contract. An explicit Hybrid record binds its generation under the default

@@ -63,6 +63,14 @@ trait StartupOps {
     /// Fails only when the path cannot be looked at.
     fn receipt_installed(&mut self) -> io::Result<bool>;
 
+    /// Whether a record is at the selector's path, by one lookup of the
+    /// path itself: no directory is trusted for it. Asked only without a
+    /// receipt.
+    ///
+    /// # Errors
+    /// Fails for any error but a missing path.
+    fn record_present(&mut self) -> io::Result<bool>;
+
     /// Take the shared engine lease. `Ok(None)` when the trusted
     /// configuration directory does not exist, so nothing holds a lease.
     ///
@@ -157,20 +165,29 @@ impl AppliedSelection {
 
 /// Bind a stock start-up to its selection.
 fn bind<O: StartupOps>(ops: &mut O, packaged_listener: bool) -> io::Result<Applied<O::Lease>> {
-    // 1. The lease comes first, and only where a receipt is installed.
-    let lease = if ops.receipt_installed()? {
-        ops.take_lease().map_err(io::Error::other)?
-    } else {
-        None
-    };
-    // 2. Nothing reads the selector before the lease is held.
+    if !ops.receipt_installed()? {
+        // Without a receipt no record can be honoured, and the trusted walk
+        // buys nothing. One lookup of the record path, as the shipped daemon
+        // did: a host that never opted in must not become stricter.
+        return if ops.record_present()? {
+            Err(io::Error::other(BASE_PACKAGE))
+        } else {
+            Ok(Applied {
+                selection: Selection::default(),
+                lease: None,
+            })
+        };
+    }
+    // With a receipt the lease comes first, and nothing reads the selector
+    // before it is held.
+    let lease = ops.take_lease().map_err(io::Error::other)?;
     let selection = ops.read_selector().map_err(io::Error::other)?;
     if selection == Selection::default() {
-        // 3. Absent: the stock Hybrid engine. No receipt, platform, unit,
-        //    image or environment check runs.
+        // Absent: the stock Hybrid engine. No platform, unit, image or
+        // environment check runs.
         return Ok(Applied { selection, lease });
     }
-    // 4. A record without a lease has no base package to stand on.
+    // A record without a lease has no base package to stand on.
     let Some(lease) = lease else {
         return Err(io::Error::other(BASE_PACKAGE));
     };
@@ -202,6 +219,14 @@ impl StartupOps for Installed {
 
     fn receipt_installed(&mut self) -> io::Result<bool> {
         Receipt::present()
+    }
+
+    fn record_present(&mut self) -> io::Result<bool> {
+        match std::fs::symlink_metadata(SELECTION_PATH) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     fn take_lease(&mut self) -> Result<Option<BackendLease>, SelectionError> {
@@ -499,6 +524,7 @@ mod tests {
     struct Recorder {
         calls: Vec<&'static str>,
         receipt: Option<io::Result<bool>>,
+        present: Option<io::Result<bool>>,
         lease: Option<Result<Option<()>, SelectionError>>,
         selector: Option<Result<Selection, SelectionError>>,
         image: Option<io::Result<()>>,
@@ -511,6 +537,11 @@ mod tests {
         fn receipt_installed(&mut self) -> io::Result<bool> {
             self.calls.push("receipt");
             self.receipt.take().unwrap_or(Ok(true))
+        }
+
+        fn record_present(&mut self) -> io::Result<bool> {
+            self.calls.push("present");
+            self.present.take().unwrap_or(Ok(false))
         }
 
         fn take_lease(&mut self) -> Result<Option<()>, SelectionError> {
@@ -550,6 +581,26 @@ mod tests {
         assert_eq!(
             recorder.calls,
             ["receipt", "lease", "selector", "image", "environment"]
+        );
+    }
+
+    #[test]
+    fn backend_startup_without_a_receipt_never_walks_the_selector() {
+        // No record can be honoured without a receipt, so the trusted walk
+        // buys nothing: a configuration directory it would refuse must not
+        // stop a host that never opted in.
+        let mut recorder = Recorder {
+            receipt: Some(Ok(false)),
+            selector: Some(Err(SelectionError::Untrusted)),
+            ..Recorder::default()
+        };
+        let applied = run(&mut recorder, true).unwrap();
+        assert_eq!(applied.selection, Selection::default());
+        assert!(applied.lease.is_none());
+        assert!(
+            !recorder.calls.contains(&"selector"),
+            "{:?}",
+            recorder.calls
         );
     }
 
@@ -607,10 +658,11 @@ mod tests {
 
     #[test]
     fn backend_startup_fails_closed_for_a_record_without_a_lease() {
-        // Without a receipt no lease is taken, and an explicit record is
-        // refused.
+        // Without a receipt no lease is taken and no directory is walked: a
+        // record at the path, of any kind, is refused.
         let mut recorder = Recorder {
             receipt: Some(Ok(false)),
+            present: Some(Ok(true)),
             selector: Some(Ok(LITERT)),
             ..Recorder::default()
         };
@@ -618,7 +670,18 @@ mod tests {
             run(&mut recorder, true).unwrap_err().to_string(),
             BASE_PACKAGE
         );
-        assert_eq!(recorder.calls, ["receipt", "selector"]);
+        assert_eq!(recorder.calls, ["receipt", "present"]);
+
+        // Without a receipt and without a record, the stock engine and no
+        // lease.
+        let mut recorder = Recorder {
+            receipt: Some(Ok(false)),
+            ..Recorder::default()
+        };
+        let applied = run(&mut recorder, false).unwrap();
+        assert_eq!(applied.selection, Selection::default());
+        assert!(applied.lease.is_none());
+        assert_eq!(recorder.calls, ["receipt", "present"]);
 
         // A directory nothing has provisioned holds no lease either.
         let mut recorder = Recorder {

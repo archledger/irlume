@@ -144,6 +144,18 @@ enum Selector {
     Fenced,
 }
 
+/// How `/etc/irlume` appears in the private root.
+#[derive(Clone, Copy, PartialEq)]
+enum ConfigDir {
+    /// A private directory, mode 0755, writable: the daemon's lock file
+    /// goes there.
+    Trusted,
+    /// A directory that group can write, mode 0770.
+    GroupWritable,
+    /// A symlink to a directory elsewhere.
+    Symlink,
+}
+
 #[derive(Clone, Copy)]
 enum Outcome {
     /// The daemon serves `active` on the status socket, or on the stock
@@ -172,6 +184,8 @@ struct Case {
     inherited: bool,
     /// Whether the private LiteRT payload is mounted at all.
     payload: bool,
+    /// How `/etc/irlume` appears.
+    config: ConfigDir,
     outcome: Outcome,
 }
 
@@ -192,6 +206,35 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
+            outcome: Ready {
+                active: ABSENT_ACTIVE,
+                status: false,
+            },
+        },
+        "legacy-group-writable" => Case {
+            name: "legacy-group-writable",
+            receipt: None,
+            trusted_daemon: true,
+            selector: Absent,
+            env: &[],
+            inherited: true,
+            payload: false,
+            config: ConfigDir::GroupWritable,
+            outcome: Ready {
+                active: ABSENT_ACTIVE,
+                status: false,
+            },
+        },
+        "legacy-symlink" => Case {
+            name: "legacy-symlink",
+            receipt: None,
+            trusted_daemon: true,
+            selector: Absent,
+            env: &[],
+            inherited: true,
+            payload: false,
+            config: ConfigDir::Symlink,
             outcome: Ready {
                 active: ABSENT_ACTIVE,
                 status: false,
@@ -205,6 +248,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: Ready {
                 active: ABSENT_ACTIVE,
                 status: true,
@@ -218,6 +262,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: Ready {
                 active: ABSENT_ACTIVE,
                 status: true,
@@ -231,6 +276,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: Ready {
                 active: ABSENT_ACTIVE,
                 status: true,
@@ -244,6 +290,7 @@ fn case(name: &str) -> Case {
             env: &[DOCUMENTED[1]],
             inherited: false,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: Ready {
                 active: ABSENT_ACTIVE,
                 status: false,
@@ -257,6 +304,7 @@ fn case(name: &str) -> Case {
             env: &DOCUMENTED,
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: Ready {
                 active: HYBRID_ACTIVE,
                 status: true,
@@ -270,6 +318,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: refused("invalid inference backend selection"),
         },
         "untrusted" => Case {
@@ -280,6 +329,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: refused("untrusted inference backend selection"),
         },
         "fenced" => Case {
@@ -290,6 +340,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: refused("Resource temporarily unavailable"),
         },
         "litert-unpackaged" => Case {
@@ -300,6 +351,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: refused("requires the supported base package"),
         },
         "litert-self-bound" => Case {
@@ -310,6 +362,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: false,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: refused("requires the packaged activation socket"),
         },
         "litert-feature-off" => Case {
@@ -320,6 +373,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: Refused {
                 reason: "no LiteRT backend",
                 after_gate: true,
@@ -333,6 +387,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: true,
+            config: ConfigDir::Trusted,
             outcome: Ready {
                 active: LITERT_ACTIVE,
                 status: true,
@@ -346,6 +401,7 @@ fn case(name: &str) -> Case {
             env: &[],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: Refused {
                 reason: "LiteRT open payload directory",
                 after_gate: true,
@@ -359,6 +415,7 @@ fn case(name: &str) -> Case {
             env: &[("IRLUME_PAD_IR", "0")],
             inherited: true,
             payload: false,
+            config: ConfigDir::Trusted,
             outcome: refused("requires the payload environment: RGB or IR PAD disabled"),
         },
         "litert-documented-env" => Case {
@@ -369,6 +426,7 @@ fn case(name: &str) -> Case {
             env: &DOCUMENTED,
             inherited: true,
             payload: true,
+            config: ConfigDir::Trusted,
             outcome: Ready {
                 active: LITERT_ACTIVE,
                 status: true,
@@ -404,6 +462,18 @@ impl Fixture {
             .create(&path)
             .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A directory with the mode the case needs, whatever the umask is.
+    fn dir_mode(&self, relative: &str, mode: u32) -> PathBuf {
+        let path = self.0.join(relative);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(mode)
+            .create(&path)
+            .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
         path
     }
 
@@ -585,8 +655,10 @@ struct Image {
     /// `(source, destination)` read-only mounts, in mount order.
     mounts: Vec<(PathBuf, String)>,
     /// The one writable mount, shown at `/etc/irlume`: the daemon creates
-    /// its lease's lock file there.
+    /// its lease's lock file there. Its mode is the case's.
     writable: PathBuf,
+    /// How `/etc/irlume` is shown.
+    config: ConfigDir,
 }
 
 impl Image {
@@ -721,11 +793,15 @@ impl Image {
             }
         }
         mounts.push((own, "/fixture/startup-test".into()));
-        let writable = fixture.dir("etc");
+        let writable = match case.config {
+            ConfigDir::GroupWritable => fixture.dir_mode("etc", 0o770),
+            ConfigDir::Trusted | ConfigDir::Symlink => fixture.dir("etc"),
+        };
         Self {
             fixture,
             mounts,
             writable,
+            config: case.config,
         }
     }
 
@@ -773,31 +849,36 @@ impl Image {
         for (source, destination) in &self.mounts {
             command.args(["--ro-bind", &source.to_string_lossy(), destination]);
         }
-        command
-            .arg("--bind")
-            .arg(&self.writable)
-            .arg("/etc/irlume")
-            .args([
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--chdir",
-                "/tmp",
-                "--setenv",
-                "PATH",
-                "/usr/bin",
-                "--setenv",
-                CASE,
-                case.name,
-                "--",
-                "/fixture/startup-test",
-                "--ignored",
-                "--exact",
-                CHILD,
-                "--nocapture",
-                "--test-threads=1",
-            ]);
+        command.arg("--bind").arg(&self.writable);
+        if self.config == ConfigDir::Symlink {
+            // `/etc/irlume` is a link to a directory elsewhere.
+            command
+                .arg("/etc/irlume-real")
+                .args(["--symlink", "irlume-real", "/etc/irlume"]);
+        } else {
+            command.arg("/etc/irlume");
+        }
+        command.args([
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--chdir",
+            "/tmp",
+            "--setenv",
+            "PATH",
+            "/usr/bin",
+            "--setenv",
+            CASE,
+            case.name,
+            "--",
+            "/fixture/startup-test",
+            "--ignored",
+            "--exact",
+            CHILD,
+            "--nocapture",
+            "--test-threads=1",
+        ]);
         command
     }
 }
@@ -1311,6 +1392,17 @@ case_test!(
     /// A host that never received the receipt keeps today's start-up: no
     /// lease, no status socket, the stock engine.
     legacy_install_without_a_receipt_runs_the_stock_engine => "legacy"
+);
+case_test!(
+    /// Without a receipt no record can be honoured, so a configuration
+    /// directory the trusted walk would refuse must not stop a host that
+    /// never opted in: one lookup of the record path, as the shipped daemon
+    /// did.
+    legacy_install_without_a_receipt_starts_on_a_group_writable_configuration_directory => "legacy-group-writable"
+);
+case_test!(
+    /// The same for a configuration directory that is a symlink.
+    legacy_install_without_a_receipt_starts_on_a_symlinked_configuration_directory => "legacy-symlink"
 );
 case_test!(
     /// With the receipt installed and no selector, the lease is held, the

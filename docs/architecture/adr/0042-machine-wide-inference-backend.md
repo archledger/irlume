@@ -259,3 +259,14 @@ no-op that reports the current state and touches no unit.
   installed paths in a private root, with and without the receipt, on
   another platform, with a mismatched receipt, for each refusal and for each
   backend.
+
+## Amendment 2026-11-27: a host without the receipt is not walked
+
+Section 2's order holds where a receipt is installed. Without one, step 1
+does not apply: no lease is taken and no directory is trusted. Start-up
+looks the record path up once, as the shipped daemon does. An absent path
+is the stock path, with no lease and no status socket. Anything present at
+the path, of any kind, fails closed with the base-package refusal, and any
+other lookup error is fatal. A host that never opted in must not start
+more strictly than it does today, so a configuration directory the trusted
+walk would refuse, group-writable or a symlink, does not stop it.

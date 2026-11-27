@@ -1144,6 +1144,10 @@ fn guest(case: Case) {
         matches!(listener.accept(), Err(ref error) if error.kind() == io::ErrorKind::WouldBlock),
         "{name}: a status read reached the activation socket: {before}"
     );
+    // The daemon is given the listener blocking, as systemd gives it one
+    // (`NonBlocking=` is off by default): left nonblocking, each of its
+    // accepts fails at once.
+    listener.set_nonblocking(false).unwrap();
     let _fence = install_selector(case.selector);
     let selector = fingerprint(SELECTION);
     let mut daemon = launch(case, &listener);
@@ -1232,6 +1236,20 @@ fn guest(case: Case) {
         }
     }
     daemon.finish();
+
+    // The listener is blocking, as the one systemd hands over, so an accept
+    // that fails is a daemon spinning on an idle socket.
+    let log = log();
+    let failed = log
+        .lines()
+        .filter(|line| line.contains("accept error"))
+        .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{name}: the daemon failed {} times to accept its socket; first: {}",
+        failed.len(),
+        failed.first().copied().unwrap_or_default()
+    );
 
     // The lease is taken on the stock socket alone, and only when a
     // receipt is installed.

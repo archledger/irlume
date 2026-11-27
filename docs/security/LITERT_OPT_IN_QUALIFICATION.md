@@ -81,8 +81,9 @@ unchanged. A missing saved LiteRT observation on the second visit is not a pass.
    to select a backend.
 2. Staying on the current capable base is the safe rollback. With Hybrid
    confirmed, the optional payload can be removed without removing either
-   enrollment. Do not remove it while LiteRT is selected. Loss of a required
-   asset on selected LiteRT makes face authentication unavailable, not Hybrid.
+   enrollment. Do not remove it while LiteRT is selected. Package removal
+   does not unload a running engine; a missing required asset fails the next
+   LiteRT start or rebuild. Neither failure switches the machine to Hybrid.
 3. For replacement with a legacy stable-only package, use an administrator
    maintenance window with no other backend, package or enrollment changes.
    Run `sudo /usr/libexec/irlume/check-legacy-downgrade` on the current base

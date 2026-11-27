@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Host inference backend activation record.
+//!
+//! V1 is a JSON object with `version: 1`, a `backend` of `"hybrid"` or
+//! `"litert"`, and a nonzero `generation` encoded as 32 lowercase hex digits.
+//! The record is limited to 1024 bytes.
+
+use serde::{Deserialize, Serialize};
+use std::ffi::{CStr, CString};
+use std::fs::{File, Metadata, OpenOptions, Permissions};
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The production activation record. It is independent of `settings.conf`.
+pub const SELECTION_PATH: &str = "/etc/irlume/inference-backend-v1.json";
+const RECORD_NAME: &CStr = c"inference-backend-v1.json";
+const ROOT_UID: u32 = 0;
+const RECORD_VERSION: u8 = 1;
+const RECORD_MODE: u32 = 0o644;
+const MAX_RECORD_BYTES: usize = 1024;
+const NO_GENERATION: [u8; 16] = [0; 16];
+const ABSENT_SELECTION: Selection = Selection {
+    backend: Backend::Hybrid,
+    generation: NO_GENERATION,
+};
+
+/// The inference backend selected for the host.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// The stable ONNX Runtime and TFLite combination.
+    Hybrid,
+    /// The opt-in all-LiteRT backend.
+    LiteRt,
+}
+
+/// Configured backend and the generation of its activation record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Selection {
+    /// The configured backend, not necessarily the running backend.
+    pub backend: Backend,
+    /// All zeroes only for an absent record, never for an explicit selection.
+    pub generation: [u8; 16],
+}
+
+/// A selection could not be read or published.
+#[derive(Debug, thiserror::Error)]
+pub enum SelectionError {
+    /// The record has invalid v1 contents, or a write requests a zero generation.
+    #[error("invalid inference backend selection")]
+    Invalid,
+    /// A path component failed the ownership, permission, or file-type check.
+    #[error("untrusted inference backend selection path")]
+    Untrusted,
+    /// A filesystem operation failed. On write, the record may already be visible.
+    #[error("inference backend selection I/O: {0}")]
+    Io(#[from] io::Error),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    version: u8,
+    backend: Backend,
+    generation: String,
+}
+
+/// Read the configured backend. Production callers use [`SELECTION_PATH`].
+///
+/// Only a missing record or missing containing directory under a trusted
+/// ancestor yields [`Backend::Hybrid`] with generation `[0; 16]`.
+///
+/// # Errors
+///
+/// Returns [`SelectionError::Invalid`] for a malformed or oversized record,
+/// [`SelectionError::Untrusted`] for a path other than an absolute path to a
+/// record with the dedicated filename under root-owned, non-group/other-writable
+/// directories (or for an untrusted record), and [`SelectionError::Io`] if a
+/// filesystem operation fails. Symlinks are not allowed.
+pub fn read_selection(path: &Path) -> Result<Selection, SelectionError> {
+    let relative = path
+        .strip_prefix("/")
+        .map_err(|_| SelectionError::Untrusted)?;
+    read_selection_from(&open_root()?, relative, ROOT_UID)
+}
+
+/// Publish a root-owned mode-0644 record. Production callers use [`SELECTION_PATH`].
+///
+/// The privileged caller must hold the activation lock. This only writes the
+/// record; it does not authorize or activate a backend. An existing trusted
+/// regular file can be replaced even if its contents are invalid.
+///
+/// # Errors
+///
+/// Returns [`SelectionError::Invalid`] for a zero generation,
+/// [`SelectionError::Untrusted`] for the same path restrictions as
+/// [`read_selection`], and [`SelectionError::Io`] on filesystem failure,
+/// including if the containing directory does not exist. An I/O error can
+/// arrive after publication. For example, if the directory sync fails, the
+/// record may be visible but its durability is unconfirmed. Read the selection
+/// back before deciding what to do; do not assume it is unchanged or retry
+/// automatically.
+pub fn write_selection(path: &Path, value: Selection) -> Result<(), SelectionError> {
+    let relative = path
+        .strip_prefix("/")
+        .map_err(|_| SelectionError::Untrusted)?;
+    write_selection_from(&open_root()?, relative, value, ROOT_UID)
+}
+
+fn open_root() -> Result<File, SelectionError> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open("/")?;
+    verify_owner(&root.metadata()?, ROOT_UID)?;
+    Ok(root)
+}
+
+fn read_selection_from(base: &File, path: &Path, owner: u32) -> Result<Selection, SelectionError> {
+    let Some(dir) = open_selection_dir(base, path, owner)? else {
+        return Ok(ABSENT_SELECTION);
+    };
+    let Some(metadata) = trusted_record(&dir, owner)? else {
+        return Ok(ABSENT_SELECTION);
+    };
+    if metadata.len() > MAX_RECORD_BYTES as u64 {
+        return Err(SelectionError::Invalid);
+    }
+    let file = open_at(
+        &dir,
+        RECORD_NAME,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY,
+        0,
+    )
+    .map_err(path_error)?;
+    // An atomic publish can replace the inode between opens. Validate the
+    // descriptor we will actually read, and never reinterpret a failed open
+    // after the observed record as absence.
+    verify_record(&file.metadata()?, owner)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_RECORD_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    decode(&bytes)
+}
+
+fn write_selection_from(
+    base: &File,
+    path: &Path,
+    value: Selection,
+    owner: u32,
+) -> Result<(), SelectionError> {
+    if value.generation == NO_GENERATION {
+        return Err(SelectionError::Invalid);
+    }
+    let dir = open_selection_dir(base, path, owner)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selection directory is absent"))?;
+    let _ = trusted_record(&dir, owner)?;
+    // The traversal uses O_PATH, which cannot be fsynced. Open the same
+    // directory for syncing before any change, without resolving its name again.
+    let dir = open_at(&dir, c".", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    publish(&dir, value, owner)
+}
+
+fn open_selection_dir(
+    base: &File,
+    path: &Path,
+    owner: u32,
+) -> Result<Option<File>, SelectionError> {
+    let parent = path.parent().ok_or(SelectionError::Untrusted)?;
+    if path.file_name().map(OsStrExt::as_bytes) != Some(RECORD_NAME.to_bytes())
+        || !parent
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(SelectionError::Untrusted);
+    }
+
+    // Open one component at a time from a verified ancestor. Never resolve a
+    // symlink, and use the checked directory fd for subsequent file operations.
+    let mut dir = base.try_clone()?;
+    let mut parts = parent.iter().peekable();
+    while let Some(part) = parts.next() {
+        let name = CString::new(part.as_bytes()).map_err(|_| SelectionError::Untrusted)?;
+        let child = match open_at(
+            &dir,
+            &name,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            0,
+        ) {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && parts.peek().is_none() => {
+                return Ok(None);
+            }
+            Err(error) => return Err(path_error(error)),
+        };
+        verify_owner(&child.metadata()?, owner)?;
+        dir = child;
+    }
+    Ok(Some(dir))
+}
+
+fn trusted_record(dir: &File, owner: u32) -> Result<Option<Metadata>, SelectionError> {
+    // O_PATH inspects the entry without operating a device or opening a FIFO.
+    let file = match open_at(dir, RECORD_NAME, libc::O_PATH | libc::O_NOFOLLOW, 0) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(path_error(error)),
+    };
+    let metadata = file.metadata()?;
+    verify_record(&metadata, owner)?;
+    Ok(Some(metadata))
+}
+
+fn verify_record(metadata: &Metadata, owner: u32) -> Result<(), SelectionError> {
+    if !metadata.is_file() {
+        return Err(SelectionError::Untrusted);
+    }
+    verify_owner(metadata, owner)
+}
+
+fn verify_owner(metadata: &Metadata, owner: u32) -> Result<(), SelectionError> {
+    if metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+        return Err(SelectionError::Untrusted);
+    }
+    Ok(())
+}
+
+fn path_error(error: io::Error) -> SelectionError {
+    match error.raw_os_error() {
+        Some(libc::ENOTDIR | libc::ELOOP) => SelectionError::Untrusted,
+        _ => error.into(),
+    }
+}
+
+fn open_at(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+    // SAFETY: `dir` stays live, `name` is NUL-terminated, and mode is provided for O_CREAT.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new fd, now owned by File.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn decode(bytes: &[u8]) -> Result<Selection, SelectionError> {
+    // Serde's struct decoder also accepts positional arrays. V1 is an object.
+    if bytes.len() > MAX_RECORD_BYTES || bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err(SelectionError::Invalid);
+    }
+    let record: Record = serde_json::from_slice(bytes).map_err(|_| SelectionError::Invalid)?;
+    if record.version != RECORD_VERSION
+        || record.generation.len() != 32
+        || !record
+            .generation
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(SelectionError::Invalid);
+    }
+    let generation = u128::from_str_radix(&record.generation, 16)
+        .map_err(|_| SelectionError::Invalid)?
+        .to_be_bytes();
+    if generation == NO_GENERATION {
+        return Err(SelectionError::Invalid);
+    }
+    Ok(Selection {
+        backend: record.backend,
+        generation,
+    })
+}
+
+fn publish(dir: &File, value: Selection, owner: u32) -> Result<(), SelectionError> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let (name, mut file) = loop {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = CString::new(format!(
+            ".inference-backend-v1.tmp.{}.{sequence}",
+            std::process::id()
+        ))
+        .map_err(io::Error::other)?;
+        match open_at(
+            dir,
+            &name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            0o600,
+        ) {
+            Ok(file) => break (name, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+
+    let result = (|| -> Result<(), SelectionError> {
+        let record = Record {
+            version: RECORD_VERSION,
+            backend: value.backend,
+            generation: format!("{:032x}", u128::from_be_bytes(value.generation)),
+        };
+        serde_json::to_writer(&mut file, &record).map_err(io::Error::from)?;
+        file.write_all(b"\n")?;
+        file.set_permissions(Permissions::from_mode(RECORD_MODE))?;
+        verify_record(&file.metadata()?, owner)?;
+        file.sync_all()?;
+
+        // SAFETY: both NUL-terminated names are relative to the live dir fd.
+        let renamed = unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                dir.as_raw_fd(),
+                RECORD_NAME.as_ptr(),
+            )
+        };
+        if renamed < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // SAFETY: only the temporary name in this live directory is unlinked.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    }
+    result?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, DirBuilderExt as _};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+
+    const RECORD: &str = "etc/irlume/inference-backend-v1.json";
+    const HYBRID_JSON: &str =
+        r#"{"version":1,"backend":"hybrid","generation":"0123456789abcdef0011223344556677"}"#;
+    const LITERT_JSON: &str =
+        r#"{"version":1,"backend":"litert","generation":"0123456789abcdef0011223344556677"}"#;
+    const GENERATION: [u8; 16] = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+        0x77,
+    ];
+    const LITERT: Selection = Selection {
+        backend: Backend::LiteRt,
+        generation: GENERATION,
+    };
+
+    struct Fixture {
+        path: PathBuf,
+        base: File,
+        uid: u32,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let template = std::env::temp_dir().join("irlume-backend-XXXXXX");
+            let mut template = CString::new(template.as_os_str().as_bytes())
+                .unwrap()
+                .into_bytes_with_nul();
+            // SAFETY: mkdtemp receives a writable, NUL-terminated template.
+            let result = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+            assert!(!result.is_null(), "{}", io::Error::last_os_error());
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(
+                CStr::from_bytes_with_nul(&template).unwrap().to_bytes(),
+            ));
+            let base = File::open(&path).unwrap();
+            let uid = base.metadata().unwrap().uid();
+            let fixture = Self { path, base, uid };
+            make_dir(&fixture.path.join("etc"));
+            make_dir(&fixture.path.join("etc/irlume"));
+            fixture
+        }
+
+        fn read(&self) -> Result<Selection, SelectionError> {
+            read_selection_from(&self.base, Path::new(RECORD), self.uid)
+        }
+
+        fn write(&self, value: Selection) -> Result<(), SelectionError> {
+            write_selection_from(&self.base, Path::new(RECORD), value, self.uid)
+        }
+
+        fn assert_untrusted(&self) {
+            assert!(matches!(self.read(), Err(SelectionError::Untrusted)));
+            assert!(matches!(self.write(LITERT), Err(SelectionError::Untrusted)));
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_dir(path: &Path) {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+
+    fn seed_record(path: &Path, bytes: impl AsRef<[u8]>) {
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(bytes.as_ref())
+            .unwrap();
+    }
+
+    #[test]
+    fn backend_selector_default_and_exact_values() {
+        let fixture = Fixture::new();
+        let default = Selection {
+            backend: Backend::Hybrid,
+            generation: [0; 16],
+        };
+        assert_eq!(fixture.read().unwrap(), default);
+        let config = fixture.path.join("etc/irlume");
+        fs::remove_dir(&config).unwrap();
+        assert_eq!(fixture.read().unwrap(), default);
+        assert!(!config.exists());
+        assert!(matches!(
+            fixture.write(LITERT),
+            Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+        make_dir(&config);
+
+        let record = fixture.path.join(RECORD);
+        for (backend, json) in [
+            (Backend::Hybrid, HYBRID_JSON),
+            (Backend::LiteRt, LITERT_JSON),
+        ] {
+            let value = Selection {
+                backend,
+                generation: GENERATION,
+            };
+            seed_record(&record, json);
+            assert_eq!(fixture.read().unwrap(), value);
+            fs::remove_file(&record).unwrap();
+            fixture.write(value).unwrap();
+            assert_eq!(fixture.read().unwrap(), value);
+            assert_eq!(fs::read_to_string(&record).unwrap().trim_end(), json);
+            let metadata = fs::metadata(&record).unwrap();
+            assert_eq!(metadata.uid(), fixture.uid);
+            assert_eq!(metadata.mode() & 0o7777, 0o644);
+        }
+    }
+
+    #[test]
+    fn backend_selector_repair_boundary() {
+        let fixture = Fixture::new();
+        let record = fixture.path.join(RECORD);
+        let settings = fixture.path.join("etc/irlume/settings.conf");
+        let original_settings = b"# preserve whitespace and line endings\r\nkey = untouched\r\n";
+        fs::write(&settings, original_settings).unwrap();
+
+        let invalid = [
+            "{".into(),
+            r#"{"version":1,"backend":"hybrid"}"#.into(),
+            r#"[1,"hybrid","0123456789abcdef0011223344556677"]"#.into(),
+            HYBRID_JSON.replace(r#""version":1"#, r#""version":1,"version":1"#),
+            HYBRID_JSON.replace(r#""version":1"#, r#""version":1,"extra":null"#),
+            HYBRID_JSON.replace(r#""version":1"#, r#""version":"1""#),
+            HYBRID_JSON.replace(r#""version":1"#, r#""version":2"#),
+            HYBRID_JSON.replace("hybrid", "Hybrid"),
+            HYBRID_JSON.replace("hybrid", "onnx"),
+            HYBRID_JSON.replace("0123", "012"),
+            HYBRID_JSON.replace("0123", "00123"),
+            HYBRID_JSON.replace("abcd", "ABCD"),
+            HYBRID_JSON.replace("abcd", "abgd"),
+            HYBRID_JSON.replace("abcd", "éab"),
+            HYBRID_JSON.replace(
+                "0123456789abcdef0011223344556677",
+                "00000000000000000000000000000000",
+            ),
+            format!("{HYBRID_JSON} {{}}"),
+        ];
+        for input in &invalid {
+            seed_record(&record, input);
+            assert!(
+                matches!(fixture.read(), Err(SelectionError::Invalid)),
+                "{input:?} was not rejected as invalid"
+            );
+        }
+        seed_record(&record, b"\xff");
+        assert!(matches!(fixture.read(), Err(SelectionError::Invalid)));
+        let mut before_repair = File::open(&record).unwrap();
+        fixture.write(LITERT).unwrap();
+        assert_eq!(fixture.read().unwrap(), LITERT);
+        let mut old_bytes = Vec::new();
+        before_repair.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes, b"\xff", "repair must replace, not truncate");
+
+        let zero = Selection {
+            generation: [0; 16],
+            ..LITERT
+        };
+        assert!(matches!(fixture.write(zero), Err(SelectionError::Invalid)));
+        assert_eq!(fixture.read().unwrap(), LITERT);
+        assert!(matches!(
+            write_selection_from(
+                &fixture.base,
+                Path::new("etc/irlume/settings.conf"),
+                LITERT,
+                fixture.uid,
+            ),
+            Err(SelectionError::Untrusted)
+        ));
+        assert_eq!(fs::read(&settings).unwrap(), original_settings);
+        assert_eq!(fs::read_dir(settings.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn backend_selector_rejects_untrusted_records() {
+        let fixture = Fixture::new();
+        let record = fixture.path.join(RECORD);
+        let target = fixture.path.join("target");
+        fs::write(&target, HYBRID_JSON).unwrap();
+        symlink(&target, &record).unwrap();
+        fixture.assert_untrusted();
+        assert_eq!(fs::read_to_string(&target).unwrap(), HYBRID_JSON);
+        fs::remove_file(target).unwrap();
+        fixture.assert_untrusted();
+        assert!(fs::symlink_metadata(&record)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        fs::remove_file(&record).unwrap();
+
+        fs::create_dir(&record).unwrap();
+        fixture.assert_untrusted();
+        fs::remove_dir(&record).unwrap();
+        let fifo = CString::new(record.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a valid C pathname in the private fixture.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        fixture.assert_untrusted();
+        fs::remove_file(&record).unwrap();
+        let _socket = UnixListener::bind(&record).unwrap();
+        fixture.assert_untrusted();
+        fs::remove_file(&record).unwrap();
+
+        seed_record(&record, HYBRID_JSON);
+        for mode in [0o664, 0o646] {
+            fs::set_permissions(&record, Permissions::from_mode(mode)).unwrap();
+            fixture.assert_untrusted();
+            assert_eq!(fs::read_to_string(&record).unwrap(), HYBRID_JSON);
+        }
+        fs::set_permissions(&record, Permissions::from_mode(0o644)).unwrap();
+        let dir = File::open(record.parent().unwrap()).unwrap();
+        assert!(matches!(trusted_record(&dir, fixture.uid), Ok(Some(_))));
+        assert!(matches!(
+            trusted_record(&dir, fixture.uid ^ 1),
+            Err(SelectionError::Untrusted)
+        ));
+    }
+
+    #[test]
+    fn backend_selector_rejects_untrusted_directories() {
+        let fixture = Fixture::new();
+        let config = fixture.path.join("etc/irlume");
+        for dir in [&config, &fixture.path.join("etc")] {
+            for mode in [0o770, 0o707] {
+                fs::set_permissions(dir, Permissions::from_mode(mode)).unwrap();
+                fixture.assert_untrusted();
+            }
+            fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let etc = File::open(fixture.path.join("etc")).unwrap();
+        let path = Path::new("irlume/inference-backend-v1.json");
+        assert!(matches!(
+            read_selection_from(&etc, path, fixture.uid ^ 1),
+            Err(SelectionError::Untrusted)
+        ));
+        assert!(matches!(
+            write_selection_from(&etc, path, LITERT, fixture.uid ^ 1),
+            Err(SelectionError::Untrusted)
+        ));
+
+        fs::remove_dir(&config).unwrap();
+        fs::write(&config, b"not a directory").unwrap();
+        fixture.assert_untrusted();
+        fs::remove_file(&config).unwrap();
+        let target = fixture.path.join("target");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, &config).unwrap();
+        fixture.assert_untrusted();
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        fs::remove_dir(&target).unwrap();
+        fixture.assert_untrusted();
+    }
+
+    #[test]
+    fn backend_selector_limits_reads_and_distinguishes_io() {
+        let fixture = Fixture::new();
+        let record = fixture.path.join(RECORD);
+        let mut input = LITERT_JSON.to_owned();
+        input.push_str(&" ".repeat(1024 - input.len()));
+        seed_record(&record, &input);
+        assert_eq!(fixture.read().unwrap(), LITERT);
+        input.push(' ');
+        seed_record(&record, &input);
+        assert!(matches!(fixture.read(), Err(SelectionError::Invalid)));
+
+        let too_long = format!("{}/irlume/inference-backend-v1.json", "x".repeat(4096));
+        let too_long = Path::new(&too_long);
+        assert!(matches!(
+            read_selection_from(&fixture.base, too_long, fixture.uid),
+            Err(SelectionError::Io(error)) if error.raw_os_error() == Some(libc::ENAMETOOLONG)
+        ));
+        assert!(matches!(
+            write_selection_from(&fixture.base, too_long, LITERT, fixture.uid),
+            Err(SelectionError::Io(error)) if error.raw_os_error() == Some(libc::ENAMETOOLONG)
+        ));
+    }
+}

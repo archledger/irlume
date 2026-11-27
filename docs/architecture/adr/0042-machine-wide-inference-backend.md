@@ -9,9 +9,9 @@ ADR-0019 (PAD cues are deny-only, and a missing required PAD model refuses),
 ADR-0017 (authentication never changes enrollment) and ADR-0030 §5 (the
 attempt record). It amends nothing.
 
-The service manager adapter, the CLI `set` and `preflight` paths and the
-package that generates the receipt are not built yet. Nothing here changes
-the default backend: a host that never opted in starts as it does today.
+The Bookworm systemd adapter and the CLI `set` and `preflight` paths are
+implemented in source. Packaging the receipt and qualifying the installed
+layout are separate work. A host that never opted in keeps Hybrid.
 
 ## Context
 
@@ -66,16 +66,22 @@ Four facts shape the design.
 ### 2. Start-up order
 
 A daemon that is not root, or that does not serve the stock socket, keeps
-the stock path and reads nothing. Otherwise start-up follows this order,
-and nothing reads the selector before step 1 has held the lease.
+the stock path and reads nothing. Otherwise it checks whether the base
+receipt is present. Without one, it looks up the selector path once, without
+walking the directory or taking a lease. Absence keeps the stock path and
+does not bind a passive socket. Any entry or other lookup error fails closed.
+A group-writable or symlinked configuration directory without a selector
+therefore does not stop a host that never opted in.
 
-1. If a receipt is installed and the trusted configuration directory
-   exists, take the shared engine lease. Contention on a leased path, and
-   any other lease error, is fatal.
-2. Read the selector once.
+With a receipt present:
+
+1. Take the shared engine lease before reading the selector. Contention
+   and any other lease error are fatal; no configuration directory means
+   no lease.
+2. Read the selector once through trusted directories.
    - Absent: the stock Hybrid engine. With a lease held, the passive status
-     socket runs. No receipt, platform, unit, image or environment check
-     runs.
+     socket runs. No receipt contents, platform, unit, image or payload
+     environment checks run.
    - A record naming LiteRT: fail closed unless the listener is the
      packaged one, the receipt is valid for this platform and layout, the
      running image is the one it names and the environment satisfies the
@@ -83,9 +89,7 @@ and nothing reads the selector before step 1 has held the lease.
    - A record naming Hybrid: the stock Hybrid engine with generation
      binding only, and no check the default path does not apply.
    - Invalid or untrusted: fail closed.
-3. A record without a lease, which is what a host without the receipt
-   has, fails closed. An absent selector on such a host is today's stock
-   path: no lease and no status socket.
+3. A record without a lease fails closed.
 
 The worker readiness gate is installed for an explicit selection only. The
 default path is unchanged.
@@ -95,11 +99,16 @@ default path is unchanged.
 1. Two lock files in the configuration directory, created on first use and
    never removed or replaced by Irlume: `inference-backend-engine.lock` and
    `inference-backend-writer.lock`. Each must be a regular file with one
-   link, owned by root, mode `0600`. Any other shape is refused, and the
-   repair is to remove the file as root while the daemon is stopped.
+   link, owned by root, mode `0600`. An untrusted lock error names the
+   path and gives the repair only if the lock file itself is malformed:
+   remove it as root with the daemon stopped and no transaction holding it.
+   Contention says a backend change is in progress and gives no removal
+   advice. Other errors name the path without that repair.
 2. A daemon holds a shared `flock` on the engine lock for its process
-   lifetime. A transaction holds the writer lock from admission to its
-   result and the engine lock exclusively across publication.
+   lifetime. A transaction holds the writer lock from before reading the
+   selector through its result, and the engine lock exclusively across
+   publication. A lease is released when its guard drops (including if a
+   child inherited a copy of the descriptor) or when the process exits.
 3. Two first acquirers may race on creating a lock file. The loser opens
    and re-verifies the file the winner created; only the lock decides.
 4. An absent configuration directory holds no lease. systemd provisions it
@@ -116,9 +125,10 @@ default path is unchanged.
    amd64, the three unit files match their tracked stock bytes and the
    receipt, and the daemon image hashed through its descriptor matches the
    receipt and the running executable's inode.
-3. Only an explicit LiteRT selection reads the receipt. An old, mismatched,
-   unsafe or absent receipt is never authority, and never a reason to stop
-   a host that did not opt in.
+3. At start-up only an explicit LiteRT selection reads receipt contents.
+   An old, mismatched, unsafe or absent receipt is never authority for a
+   checker. Hybrid recovery may use a valid receipt to verify the daemon it
+   restarts, but removal does not require one.
 4. Every file is opened through root-owned directories that group and
    others cannot write, following no symlink, and is read from the
    descriptor whose metadata was checked. A receipt that vanishes between
@@ -129,8 +139,10 @@ default path is unchanged.
 
 1. One table is the preflight's contract and nothing else: the six Hybrid
    model paths, the IR adapter, `IRLUME_TFLITE_LIB`, `ORT_DYLIB_PATH`, the
-   two PAD switches and `IRLUME_CONFIG_DIR`. The preflight and daemon
-   start-up check the same table.
+   two PAD switches, `IRLUME_CONFIG_DIR` and `IRLUME_SOCKET`. The preflight
+   and daemon start-up share the table. On explicit LiteRT, `IRLUME_SOCKET`
+   is absent or `/run/irlume.sock`. The watchdog checks this path even
+   with an inherited listener. Hybrid keeps the existing override behavior.
 2. The contract applies to an explicit LiteRT selection only. Any other
    variable is permitted, `irlume logs debug on` and the documented TPM
    knobs included. The daemon journals unrelated `IRLUME_*` and TPM
@@ -143,33 +155,66 @@ default path is unchanged.
 `activate` owns the ordering and takes its steps through a trait, so a
 fixture can refuse at each boundary with a typed reason.
 
-1. Authority, the explicit recovery acknowledgement and platform admission
-   come before any side effect. The writer lock follows.
-2. A zero or reused generation is refused before anything stops.
-3. For LiteRT the camera-free payload check runs before anything stops.
-4. The socket and the service are stopped and proven quiescent, the engine
-   lease is taken exclusively, the admitted unit and binary identity is
-   rechecked, and the selector is published once with both guards held.
-5. A refusal from step 4 on, after any stop began, returns the host to its
-   prior running selection through an ordered resume, with the fence
-   released and the writer held. A failed resume is its own outcome and
-   says that the units are stopped.
-6. After publication there is no rollback and no automatic retry. A rename
-   without a confirmed directory sync reports the selection read back under
-   both guards and the uncertain durability. The fence is released, the
-   identity is rechecked, and the service starts and is confirmed ready
-   against the published backend and generation. A failure there reports
-   the selection as saved and not confirmed active.
+1. Require root and an explicit acknowledgement. LiteRT makes a preliminary,
+   read-only admission. Take the writer lease, then read the selector. For
+   LiteRT draw a nonzero generation different from the preceding one.
+2. For an actual transaction acquire whole-file, nonblocking `fcntl` write
+   locks on `/var/lib/dpkg/lock-frontend` then `/var/lib/dpkg/lock`. Close
+   both on exec. Hold them through the outcome, not just the selector
+   write. Hybrid recovery skips lock files that are absent.
+3. LiteRT admits Debian 12 amd64, systemd 252, LightDM and the verified
+   package layout. Read the loaded units with typed `busctl` replies, not
+   `systemctl show`. Bind the fragments to the packaged files by inode
+   (including the merged `/lib` alias), require trusted drop-ins in the
+   unit's directory under `/etc`, `/usr/lib` or `/lib`, and require the
+   stock effective exec, identity, socket, mount and environment settings.
+   Pending reloads and jobs refuse. A manager-wide failed-unit count is
+   not a gate. `Socket.Service` is not available on the Bookworm fixture.
+   Recheck after taking the package locks, before commit and before start.
+4. The camera-free checker executes the receipt-verified daemon descriptor
+   with `--check-litert-payload`. The environment is the eight stock
+   assignments from the loaded service and a fixed system `PATH`. No caller
+   or manager-wide environment is copied. Standalone preflight performs
+   the same admission and check without writing the selector or acting on
+   units.
+5. Stop the socket then the service. Prove both are `inactive/dead` with
+   no job, service `MainPID=0`, and no bound `/run/irlume.sock` in
+   `/proc/net/unix`; a leftover socket node does not prove a listener.
+   Never connect to the authentication socket. Take the exclusive engine
+   lease, recheck, then publish once with both leases held.
+6. Before publication, after any stop began, attempt to resume the prior
+   state with the fence released and the writer held. Re-admit before
+   issuing any start. If resume fails, report both units stopped only
+   after proving the stop again; otherwise report what can be observed
+   about each unit.
+7. After publication do not roll back or retry. Uncertain directory sync
+   means read back and report the selector under both leases, but start
+   nothing. If publication was durable, release the fence, recheck and
+   start only if appropriate. Clear the failed state on the two units
+   only, and start socket then service. Deliberately stopped units stay
+   stopped. Within the confirmation budget, accept only the passive root
+   peer reporting the requested generation ready, with PID equal to the
+   manager's `MainPID` and a verified executable identity. Otherwise report
+   the selection saved and not confirmed active.
 
 ### 7. Hybrid is the absence of a record
 
 Restoring Hybrid removes the record. A restored host is byte-identical to a
 default host: the legacy profile protocol, the listing cache and the
 default start-up all apply. Removing an invalid regular record is the same
-repair, and a removal keeps the publication distinction: not removed,
-removed and durable, removed with durability uncertain. An untrusted entry
-is never removed. On a host that is already absent, restoring Hybrid is a
-no-op that reports the current state and touches no unit.
+repair. An untrusted entry is never removed. The removal primitive syncs
+the directory even if the leaf was already absent. It distinguishes not
+removed, removed and durable, and removed with durability uncertain.
+
+Restoring with an absent selector is a no-op under the writer lease:
+no package locks, preflight or unit actions. On a host with a selector,
+recovery needs a responding manager and the two loaded units, a proven stop
+and the exclusive lease. It does not require a responsive old daemon,
+receipt or LiteRT payload. A masked or disabled pair is not started.
+Restart needs independently verified stock unit and daemon identity. With
+no receipt, the trusted installed stock executable may establish process
+identity, but MainPID alone never confirms readiness. Invalid receipt or
+unverifiable restart evidence does not authorize starting the units.
 
 ### 8. The passive status socket
 
@@ -207,9 +252,9 @@ no-op that reports the current state and touches no unit.
   disposable Debian 12 lane must confirm that the supported image has one
   there: a symlink would refuse every explicit LiteRT start until the walk
   admits that alias.
-- A refused switch after the stop restarts the prior selection. The
-  administrator sees the refusal and a running daemon, or a second outcome
-  that says the units are stopped.
+- A refused switch after the stop attempts to resume the prior state.
+  A failed resume reports the observed unit states rather than inferring
+  they are still stopped. Password sign-in remains available.
 - A reader of an older daemon sees no status socket and reports the active
   backend as unconfirmed. It never falls back to the main socket.
 - A client refused by the status socket, having sent its frame, reads a
@@ -253,7 +298,7 @@ no-op that reports the current state and touches no unit.
   (`backend_startup_takes_the_lease_before_it_reads_the_selector`), and the
   status listener's slots, its reserve for root and its recovery from an
   accept error.
-- `crates/irlume-daemon/src/backend_payload.rs`: the contract admits only
+- `crates/irlume-common/src/backend_env.rs`: the shared contract admits only
   its own variables and refuses each row's subject.
 - `crates/irlume-daemon/src/main.rs`: the main socket refuses the status
   request without queueing.
@@ -261,57 +306,6 @@ no-op that reports the current state and touches no unit.
   installed paths in a private root, with and without the receipt, on
   another platform, with a mismatched receipt, for each refusal and for each
   backend.
-
-## Amendment 2026-11-27: a host without the receipt is not walked
-
-Section 2's order holds where a receipt is installed. Without one, step 1
-does not apply: no lease is taken and no directory is trusted. Start-up
-looks the record path up once, as the shipped daemon does. An absent path
-is the stock path, with no lease and no status socket. Anything present at
-the path, of any kind, fails closed with the base-package refusal, and any
-other lookup error is fatal. A host that never opted in must not start
-more strictly than it does today, so a configuration directory the trusted
-walk would refuse, group-writable or a symlink, does not stop it.
-
-## Amendment 2026-11-27: `IRLUME_SOCKET` joins the payload contract
-
-Section 5.1 gains a row. For an explicit LiteRT selection `IRLUME_SOCKET`
-is absent or `/run/irlume.sock`; any other value refuses, naming the key.
-The variable is not inert: the socket watchdog, older than this decision,
-exits the daemon when that path does not exist, whichever listener is
-served, so a packaged listener inherited under an override is left about
-three seconds after the daemon starts serving. A Hybrid record and the
-default path keep their rules: the variable is theirs to set.
-
-## Amendment 2026-11-27: a failed resume says what the stop left
-
-Section 6.5, and the consequence that repeats it, said a failed resume
-reports the units stopped. It reports what the stop left. After a stop
-that was refused, a unit still running or with a pending job, the units
-may be stopped or still running; only a stop that was proven leaves them
-reported as stopped. Password sign-in works in both.
-
-## Amendment 2026-11-27: an absent removal syncs before it reports durable
-
-Section 7's removal keeps its distinction on a host that is already
-absent: the directory is synced before the absence is reported durable,
-as it is after an unlink, and a sync that fails reports the absence with
-durability uncertain.
-
-## Amendment 2026-11-27: a lease refusal names the lock file and the repair
-
-Section 3.1's repair now reaches the administrator. The journal line of a
-start-up that could not take the engine lease names
-`/etc/irlume/inference-backend-engine.lock` and the repair of section 3.1.
-The error does not say whether a path component or the lock file failed
-the check, so the repair is stated as a condition on the lock file.
-
-## Amendment 2026-11-27: a lease refusal for contention names no repair
-
-The earlier amendment today printed the removal repair for every lease
-refusal, contention included. Contention means a switch transaction holds
-the lock file exclusively; removing the file then would let the next start
-lock a new inode while the transaction holds the old one. The journal line
-now says a backend change is in progress and names no repair. The removal
-repair is printed for an untrusted path or lock file alone, and any other
-failure names the lock file and no repair.
+- `crates/irlume-cli/tests/backend_systemd.rs`: replay the Bookworm typed
+  capture, mutate admission properties, order the locks and actions, and
+  require authenticated readiness. No host manager commands run.

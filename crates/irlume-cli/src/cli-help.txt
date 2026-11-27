@@ -85,6 +85,9 @@ SYSTEM INTEGRATION
                         subcommands are removed (ADR-0015) and answer with a notice
   auth consent [status]         show privileged face-confirmation policy
   auth backend status           show configured and confirmed active inference
+  auth backend preflight litert check LiteRT without changing units (root)
+  auth backend set litert --yes select LiteRT for every account (root)
+  auth backend set hybrid --yes restore the default backend (root)
   auth sensor status            show the saved/daemon-observed face sensor policy
   auth sensor preflight [--user U]  camera-free experimental IR prerequisites
   auth sensor dual              restore dual sensors (sudo; no PAM changes)

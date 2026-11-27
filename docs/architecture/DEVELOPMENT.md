@@ -257,7 +257,7 @@ throwaway dev daemon never write to the real system:
 
 | Variable | Redirects | Default |
 |---|---|---|
-| `IRLUME_SOCKET` | the daemon socket (daemon and all clients read it) | `/run/irlume.sock` |
+| `IRLUME_SOCKET` | the daemon socket (daemon and all clients read it). An explicit LiteRT selection refuses a non-stock value. Backend selection and passive status use fixed paths regardless of this override | `/run/irlume.sock` |
 | `IRLUME_STATE_DIR` | enrollment profiles (JSON, 0600) | `$HOME/.local/share/irlume` for dev builds, `/var/lib/irlume` in production |
 | `IRLUME_CONFIG_DIR` | the `key=value` config root | `/etc/irlume` |
 | `IRLUME_KEYRING_DIR` | sealed-password envelopes | `/var/lib/irlume/keyring` |

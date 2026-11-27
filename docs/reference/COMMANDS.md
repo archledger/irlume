@@ -45,7 +45,16 @@ Conventions that apply everywhere:
 | `irlume version` | print the installed version (`--version` / `-V` also work); `version --json` uses the public [machine API](MACHINE-API.md) |
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | inspect or select the machine-wide face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores the default. `preflight` is camera-free and reports prerequisites only, never capture success, login readiness, or qualification |
 | `irlume auth consent <status\|required\|hands-free --yes>` | privileged-prompt consent policy (ADR-0018): `required` (default) asks for the literal `yes` before a face attempt on sudo/polkit-class services; `hands-free --yes` is the root-only owner opt-out that waives it |
-| `irlume auth backend status` | show the configured inference backend and the running engine only if its readiness and selection agree. This read does not start the daemon; an unavailable or older daemon leaves the active backend unconfirmed. Readiness is not authentication qualification. |
+| `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches. Any user can run it; it never starts the daemon. Readiness is not authentication qualification |
+| `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on a supported Debian 12 amd64 LightDM install. No cameras, selector writes or unit actions |
+| `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
+| `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal, but no LiteRT payload or receipt |
+
+Backend changes do not alter PAM or unit enablement. If the units were
+stopped, the command saves the selection and leaves them stopped. A saved
+selection without a verified ready reply is not a confirmation of face sign-in.
+If durability is uncertain, the command reports the selector it reads back
+and does not start the units or automatically retry.
 
 ## Enrollment and profiles
 
@@ -356,7 +365,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: eac1a1af8a479017167023fbe023eea31e5f8ae39ca94d1af3958ca994dc60d6 -->
+<!-- parser option inventory sha256: 8994ed1ec61dba27a47ea7fd44afbdd754d87eacbd15c1ae73c2ceb46f545c6a -->
 
 ```text
 irlume - local face authentication
@@ -446,6 +455,9 @@ SYSTEM INTEGRATION
                         subcommands are removed (ADR-0015) and answer with a notice
   auth consent [status]         show privileged face-confirmation policy
   auth backend status           show configured and confirmed active inference
+  auth backend preflight litert check LiteRT without changing units (root)
+  auth backend set litert --yes select LiteRT for every account (root)
+  auth backend set hybrid --yes restore the default backend (root)
   auth sensor status            show the saved/daemon-observed face sensor policy
   auth sensor preflight [--user U]  camera-free experimental IR prerequisites
   auth sensor dual              restore dual sensors (sudo; no PAM changes)

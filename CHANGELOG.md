@@ -18,6 +18,12 @@ All notable changes to irlume are documented here. This project adheres to
   from frames the daemon already assesses, without sending webcam
   images or facial landmarks.
 
+- `irlume auth backend preflight litert` checks the supported Debian 12
+  install and LiteRT payload without using a camera or changing units.
+  `irlume auth backend set litert --yes` selects LiteRT for every account;
+  `set hybrid --yes` restores the default without deleting either backend's
+  enrollments (ADR-0042 §6, §7).
+
 - `irlume auth backend status` shows the configured inference backend and
   confirms an active engine only when the running daemon reports a matching
   selection. Reading status never starts the daemon (ADR-0042 §8). On a

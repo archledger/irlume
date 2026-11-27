@@ -18,6 +18,10 @@ All notable changes to irlume are documented here. This project adheres to
   from frames the daemon already assesses, without sending webcam
   images or facial landmarks.
 
+- TUI Preferences shows the configured and confirmed active inference
+  backend and lets an administrator select LiteRT or restore Hybrid after
+  machine-wide confirmation (ADR-0042 §6, §8).
+
 - `irlume auth backend preflight litert` checks the supported Debian 12
   install and LiteRT payload without using a camera or changing units.
   `irlume auth backend set litert --yes` selects LiteRT for every account;

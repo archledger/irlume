@@ -50,6 +50,16 @@ Conventions that apply everywhere:
 | `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
 | `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal, but no LiteRT payload or receipt |
 
+[TUI Preferences](TUI.md#inference-backend) shows the same passive status
+and runs the matching CLI's fixed `auth backend set <target> --yes` after
+administrator confirmation. Use the CLI from the same Irlume version as the
+installed daemon. On an older daemon, a missing or mismatched reply does not
+confirm the active backend. If the TUI cannot read the selection or offer
+the change, run `irlume auth backend status` and choose an explicit admin
+command from the table. `set hybrid --yes` does not need a responsive LiteRT
+engine. Use password sign-in while the engine is unconfirmed or until the
+account has a valid profile for the selected backend.
+
 Backend changes do not alter PAM or unit enablement. If the units were
 stopped, the command saves the selection and leaves them stopped. Hybrid
 recovery leaves masked or disabled units stopped. If the selector was
@@ -369,7 +379,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 8994ed1ec61dba27a47ea7fd44afbdd754d87eacbd15c1ae73c2ceb46f545c6a -->
+<!-- parser option inventory sha256: c6d48bf108311b4f08ad376490079793c35585eedb6004d7ae63341b8801d21b -->
 
 ```text
 irlume - local face authentication

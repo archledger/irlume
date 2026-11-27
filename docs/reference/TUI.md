@@ -317,6 +317,10 @@ Click an action or use its key:
 - **p** switches hands-free privileged authentication on or restores required
   confirmation. Enabling hands-free explains its scope and asks first.
 - **b** switches the biopolicy operation-class gate on or off.
+- **s** opens the machine-wide inference backend confirmation, or explains
+  why a change is unavailable. In action focus, Enter or Space opens the
+  same confirmation; Esc cancels it. The account shown in the header does
+  not limit the switch.
 
 Administrator approval is requested by the action itself. State refreshes after
 it returns, including after a failed command. An unknown observation never
@@ -329,6 +333,29 @@ retry reset. Password Wallet's Reseal uses the same seal-type handling as the CL
 Forget removes a sealed login password or KDE wallet key; it refuses a GNOME
 token, which is retained while token disarm is unavailable, and refuses an
 unsuccessful inspection. No command needs to be typed for these workflows.
+
+### Inference backend
+
+**Configured** is the saved backend. **Active** is confirmed only when the
+daemon's passive status matches the saved selection. The page reads backend
+status in the background without starting the daemon. A missing or older
+daemon can leave Active unconfirmed; a restart in progress can report that
+the engine is starting. A stale report does not confirm an active engine.
+Engine readiness does not qualify face sign-in.
+
+LiteRT stays listed if the install is unsupported, its optional payload is
+missing, or eligibility is unconfirmed. The TUI does not run preflight or
+request elevation on page load. The administrator CLI verifies the package,
+units and payload before selecting LiteRT; seeing files locally does not
+verify them. A known LiteRT selection offers **Restore Hybrid** even if
+LiteRT is down. For an unknown selection, or if approval is unavailable in
+the TUI, use the matching [administrator CLI](COMMANDS.md#setup-and-status)
+to inspect status and explicitly choose a target.
+
+A switch can interrupt face sign-in for every account. Verify password
+sign-in and administrator recovery before confirming. Enrollments remain
+with their own backend. Enroll again only if the profile for the selected
+backend is missing or invalid.
 
 ## Password Wallet and Recovery
 
@@ -605,6 +632,7 @@ scan lists. Rename and Delete confirmations name their exact target.
 | `auth consent status/required/hands-free` | Preferences (`p`); F2 status |
 | `auth sensor status/dual/ir-only` | Preferences (`o`); F2 status |
 | `auth sensor preflight [--user U]` | Preferences (`c`); F2 readiness for the selected account |
+| `auth backend status`, administrator `auth backend set <target> --yes` | Preferences shows passive status; `s` opens the machine-wide confirmation when available |
 | `retry status/reset`, administrator `retry reset` | F2: status, password-verified reset or administrator reset |
 | `auth test` | F2: Test authentication for this account; JSON `granted` is the verdict |
 | `keyring arm/status/forget`, `reseal` | Password Wallet |

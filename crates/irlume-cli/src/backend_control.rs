@@ -5,7 +5,7 @@ use crate::backend_systemd::{Installed, Report, Systemd, MANUAL_STOP};
 use irlume_common::{
     backend::{read_selection, Backend, Selection, SelectionError, SELECTION_PATH},
     backend_activation::{ActivationError, ActivationOps, PendingReason, UnitsAfterFailedResume},
-    backend_receipt::Receipt,
+    backend_receipt::{trusted_open, verify_platform, Receipt},
     backend_status::{self, BackendReadiness, BackendStatus},
 };
 use std::{
@@ -18,6 +18,7 @@ use std::{
 #[derive(Debug)]
 pub(crate) struct BackendObservation {
     pub(crate) configured: Result<Selection, SelectionError>,
+    pub(crate) selection_stable: bool,
     pub(crate) active: Option<Selection>,
     pub(crate) starting: bool,
     pub(crate) query_error: Option<io::ErrorKind>,
@@ -61,11 +62,64 @@ fn observe(
         });
     BackendObservation {
         configured,
+        selection_stable: stable,
         active,
         starting,
         query_error: query.err(),
         reported: response,
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LiteRtEligibility {
+    Unsupported,
+    MissingPayload,
+    Unconfirmed,
+    NeedsPreflight,
+}
+
+/// A negative-only hint for Preferences. Neither a receipt nor readable
+/// files prove package pairing, effective unit eligibility or payload bytes.
+pub(crate) fn read_litert_eligibility() -> LiteRtEligibility {
+    match verify_platform() {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return LiteRtEligibility::Unsupported;
+        }
+        Err(_) => return LiteRtEligibility::Unconfirmed,
+    }
+    match Receipt::installed() {
+        Ok(Some(_)) => {}
+        Ok(None) => return LiteRtEligibility::Unsupported,
+        Err(_) => return LiteRtEligibility::Unconfirmed,
+    }
+    litert_presence(|path| trusted_open(Path::new(path)).map(drop))
+}
+
+fn litert_presence(check: impl Fn(&str) -> io::Result<()>) -> LiteRtEligibility {
+    // Only an absence hint for the v1 paths. The daemon checker owns the
+    // actual payload contract, including the pinned bytes and model loading.
+    const MEMBERS: [&str; 8] = [
+        "/usr/lib/irlume/litert-v1/libtensorflowlite_c.so",
+        "/usr/share/irlume/litert-v1/payload-abi",
+        "/usr/share/irlume/litert-v1/face_detection_yunet_2023mar_float32.tflite",
+        "/usr/share/irlume/litert-v1/glintr100_float32.tflite",
+        "/usr/share/irlume/litert-v1/face_landmarks_detector.tflite",
+        "/usr/share/irlume/litert-v1/blaze_face_short_range_float32.tflite",
+        "/usr/share/irlume/litert-v1/liveness_vit_float32.tflite",
+        "/usr/share/irlume/litert-v1/flir_float32.tflite",
+    ];
+    let mut result = LiteRtEligibility::NeedsPreflight;
+    for path in MEMBERS {
+        match check(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return LiteRtEligibility::MissingPayload;
+            }
+            Err(_) => result = LiteRtEligibility::Unconfirmed,
+        }
+    }
+    result
 }
 
 fn label(backend: Backend) -> &'static str {
@@ -546,6 +600,7 @@ mod tests {
                 || answer.ok_or(io::ErrorKind::NotFound),
             );
             assert_eq!(observed.active, active);
+            assert_eq!(observed.selection_stable, first == last);
             assert_eq!(observed.configured.unwrap(), last);
         }
         let invalid = observe(
@@ -553,6 +608,29 @@ mod tests {
             || Err(io::ErrorKind::ConnectionReset),
         );
         assert!(invalid.active.is_none());
+        assert!(!invalid.selection_stable);
         assert_eq!(invalid.query_error, Some(io::ErrorKind::ConnectionReset));
+    }
+
+    #[test]
+    fn backend_payload_presence_never_replaces_preflight() {
+        assert_eq!(
+            litert_presence(|_| Ok(())),
+            LiteRtEligibility::NeedsPreflight
+        );
+        assert_eq!(
+            litert_presence(|_| Err(io::ErrorKind::PermissionDenied.into())),
+            LiteRtEligibility::Unconfirmed
+        );
+        assert_eq!(
+            litert_presence(|path| {
+                if path.ends_with("/flir_float32.tflite") {
+                    Err(io::ErrorKind::NotFound.into())
+                } else {
+                    Ok(())
+                }
+            }),
+            LiteRtEligibility::MissingPayload
+        );
     }
 }

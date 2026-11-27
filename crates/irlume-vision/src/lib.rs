@@ -804,6 +804,12 @@ mod onnx {
         build_or_small_pool(pool, |pool| build_session(model, pool))
     }
 
+    #[cfg(all(test, feature = "litert-backend"))]
+    pub(super) fn comparison_session(model: &[u8], heavy: bool) -> irlume_common::Result<Session> {
+        let pool = if heavy { heavy_pool() } else { SMALL_POOL };
+        build(model, &pool)
+    }
+
     /// The fallback of [`build`] over any session constructor.
     fn build_or_small_pool<T>(
         pool: &IntraPool,

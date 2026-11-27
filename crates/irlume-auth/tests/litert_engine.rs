@@ -39,3 +39,38 @@ fn backend_litert_cpu_model_contract() {
     assert!(maps.contains("irlume-litert-runtime"));
     assert!(!maps.contains("libonnxruntime"));
 }
+
+#[test]
+#[ignore = "requires the private pinned payload in a root-mapped device-free sandbox"]
+fn backend_litert_engine_refuses_unapplied_selection() {
+    use irlume_common::{
+        backend::{Backend, Selection},
+        Error,
+    };
+
+    for selection in [
+        Selection {
+            backend: Backend::Hybrid,
+            generation: [9; 16],
+        },
+        Selection {
+            backend: Backend::LiteRt,
+            generation: [0; 16],
+        },
+    ] {
+        let models = VerifiedLiteRtPayload::verify(
+            Path::new("/opt/litert-test/runtime"),
+            Path::new("/opt/litert-test/models"),
+        )
+        .unwrap()
+        .load_models()
+        .unwrap();
+        assert!(
+            matches!(
+                irlume_auth::Engine::from_litert_models(models, selection),
+                Err(Error::Policy(reason)) if reason.contains("requires an explicit applied selection")
+            ),
+            "{selection:?}"
+        );
+    }
+}

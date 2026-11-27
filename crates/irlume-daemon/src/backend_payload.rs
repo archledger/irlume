@@ -447,7 +447,7 @@ mod tests {
     fn backend_litert_refuses_wrong_abi_runtime_and_models_before_loading() {
         use std::{
             fs,
-            os::unix::fs::{symlink, PermissionsExt as _},
+            os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _},
             path::Path,
         };
 
@@ -463,6 +463,14 @@ mod tests {
             };
             assert!(error.to_string().contains(reason), "{error}");
         };
+        let foreign_root = Path::new("/opt/litert-test/foreign");
+        assert_ne!(
+            fs::metadata(foreign_root.join("payload-abi"))
+                .unwrap()
+                .uid(),
+            0
+        );
+        expect(&runtime, foreign_root, "not a root-owned direct path");
         let write_abi = |value: &str| fs::write(models.join("payload-abi"), value).unwrap();
         write_abi("irlume-litert-v9 0.16.0\n");
         expect(&runtime, &models, "application ABI mismatch");

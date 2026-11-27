@@ -27,6 +27,7 @@ pub const PAYLOAD_ABI: &str = concat!("irlume-litert-v1 ", env!("CARGO_PKG_VERSI
 const RUNTIME_BYTES: usize = 9_040_968;
 const RUNTIME_SHA256: &str = "8fbdab61b184bd36979c2159dac0ea9569652e37962ca0b0985c72ddda92e034";
 const THREADS: i32 = 6;
+const ROOT_UID: u32 = 0;
 
 // The LiteRT 2.3.2 C interpreter uses the same ABI family as the mesh's TFLite
 // runtime but not necessarily the same XNNPACK options struct.
@@ -102,20 +103,25 @@ fn open_at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
     own_fd(fd)
 }
 
-fn trusted(meta: &Metadata) -> bool {
-    meta.uid() == 0 && meta.mode() & 0o022 == 0
+fn trusted(meta: &Metadata, owner: u32) -> bool {
+    meta.uid() == owner && meta.mode() & 0o022 == 0
 }
 
 fn open_root(path: &Path) -> Result<File> {
     let relative = path.strip_prefix("/").map_err(|_| untrusted_path())?;
-    let mut dir = OpenOptions::new()
+    let dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
         .open("/")
         .map_err(|error| io_error("open root directory", error))?;
+    walk_root(dir, relative, ROOT_UID)
+}
+
+fn walk_root(mut dir: File, relative: &Path, owner: u32) -> Result<File> {
     if !trusted(
         &dir.metadata()
             .map_err(|error| io_error("stat root directory", error))?,
+        owner,
     ) {
         return Err(untrusted_path());
     }
@@ -133,6 +139,7 @@ fn open_root(path: &Path) -> Result<File> {
         if !trusted(
             &dir.metadata()
                 .map_err(|error| io_error("stat payload directory", error))?,
+            owner,
         ) {
             return Err(untrusted_path());
         }
@@ -140,12 +147,12 @@ fn open_root(path: &Path) -> Result<File> {
     Ok(dir)
 }
 
-fn read_member(dir: &File, name: &str, len: usize) -> Result<Vec<u8>> {
+fn read_member(dir: &File, name: &str, len: usize, owner: u32) -> Result<Vec<u8>> {
     let member = CString::new(name).map_err(|_| untrusted_path())?;
     let path = open_at(dir, &member, libc::O_PATH | libc::O_NOFOLLOW)
         .map_err(|error| io_error(name, error))?;
     let meta = path.metadata().map_err(|error| io_error(name, error))?;
-    if !meta.is_file() || !trusted(&meta) {
+    if !meta.is_file() || !trusted(&meta, owner) {
         return Err(untrusted_path());
     }
     if meta.len() != len as u64 {
@@ -251,6 +258,35 @@ const FLIR: ModelSpec = ModelSpec {
     outputs: &[("131", &[1, 2])],
 };
 
+fn check_abi(dir: &File, owner: u32) -> Result<()> {
+    let abi = read_member(dir, "payload-abi", PAYLOAD_ABI.len(), owner)?;
+    if abi != PAYLOAD_ABI.as_bytes() {
+        return Err(Error::Policy(
+            "LiteRT payload application ABI mismatch".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_runtime(dir: &File, owner: u32) -> Result<Vec<u8>> {
+    let runtime = read_member(dir, "libtensorflowlite_c.so", RUNTIME_BYTES, owner)?;
+    if irlume_common::sha256_hex(&runtime) != RUNTIME_SHA256 {
+        return Err(Error::Policy("LiteRT runtime digest mismatch".into()));
+    }
+    Ok(runtime)
+}
+
+fn read_model(dir: &File, spec: &ModelSpec, owner: u32) -> Result<HashedModel> {
+    let model = HashedModel::new(read_member(dir, spec.file, spec.bytes, owner)?);
+    if model.sha256() != spec.sha256 {
+        return Err(Error::Policy(format!(
+            "LiteRT {}: digest mismatch",
+            spec.file
+        )));
+    }
+    Ok(model)
+}
+
 /// Exact model and runtime bytes verified without invoking any native loader.
 pub struct VerifiedLiteRtPayload {
     runtime: Vec<u8>,
@@ -270,7 +306,7 @@ impl VerifiedLiteRtPayload {
     /// missing files and any ABI, size or digest mismatch.
     pub fn verify(runtime_root: &Path, model_root: &Path) -> Result<Self> {
         // SAFETY: geteuid takes no arguments and has no pointer or ownership effects.
-        if unsafe { libc::geteuid() } != 0 {
+        if unsafe { libc::geteuid() } != ROOT_UID {
             return Err(Error::NotAuthorized(
                 "LiteRT payload check requires root".into(),
             ));
@@ -281,27 +317,10 @@ impl VerifiedLiteRtPayload {
             ));
         }
         let model_dir = open_root(model_root)?;
-        let abi = read_member(&model_dir, "payload-abi", PAYLOAD_ABI.len())?;
-        if abi != PAYLOAD_ABI.as_bytes() {
-            return Err(Error::Policy(
-                "LiteRT payload application ABI mismatch".into(),
-            ));
-        }
+        check_abi(&model_dir, ROOT_UID)?;
         let runtime_dir = open_root(runtime_root)?;
-        let runtime = read_member(&runtime_dir, "libtensorflowlite_c.so", RUNTIME_BYTES)?;
-        if irlume_common::sha256_hex(&runtime) != RUNTIME_SHA256 {
-            return Err(Error::Policy("LiteRT runtime digest mismatch".into()));
-        }
-        let load = |spec: &ModelSpec| {
-            let model = HashedModel::new(read_member(&model_dir, spec.file, spec.bytes)?);
-            if model.sha256() != spec.sha256 {
-                return Err(Error::Policy(format!(
-                    "LiteRT {}: digest mismatch",
-                    spec.file
-                )));
-            }
-            Ok(model)
-        };
+        let runtime = read_runtime(&runtime_dir, ROOT_UID)?;
+        let load = |spec: &ModelSpec| read_model(&model_dir, spec, ROOT_UID);
         // Check PAD before retaining the large recognizer buffer.
         let flir = load(&FLIR)?;
         let yunet = load(&YUNET)?;
@@ -413,6 +432,10 @@ pub(crate) struct ModelSession {
     spec: ModelSpec,
     session: TfliteSession,
 }
+
+#[cfg(test)]
+#[path = "litert/tests.rs"]
+mod tests;
 
 impl ModelSession {
     fn new(model: HashedModel, spec: ModelSpec, runtime: &'static LiteRtRuntime) -> Result<Self> {

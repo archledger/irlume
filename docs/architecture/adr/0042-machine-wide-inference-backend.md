@@ -246,8 +246,8 @@ no-op that reports the current state and touches no unit.
   own, and the unknown readiness arm.
 - `crates/irlume-common/tests/backend_activation.rs`: the transaction, with
   a typed reason at each boundary, the resume after a refused switch and a
-  failed resume, both rechecks, the removal that restores Hybrid and the
-  no-op on an absent host.
+  failed resume, both rechecks, the removal that restores Hybrid from an
+  invalid and from a valid LiteRT record, and the no-op on an absent host.
 - `crates/irlume-daemon/src/backend_runtime.rs`: the start-up order behind
   a recording step trait
   (`backend_startup_takes_the_lease_before_it_reads_the_selector`), and the

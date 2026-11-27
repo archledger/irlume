@@ -694,6 +694,44 @@ fn backend_restore_returns_the_host_to_an_absent_record() {
     assert_eq!(fixture.selected.as_ref().unwrap(), &Selection::default());
 }
 
+/// Restoring Hybrid from a valid LiteRT record removes the record, as it
+/// does from an invalid one. The transaction asks for neither the payload
+/// nor a generation, publishes once, and the restart confirms the default
+/// selection.
+#[test]
+fn backend_restore_from_a_valid_litert_record_removes_it() {
+    let mut fixture = Fixture::new();
+    fixture.selected = Ok(LITERT);
+    fixture.observed = Some(Selection::default());
+    let restored = activate(&mut fixture, Backend::Hybrid, true);
+    assert!(
+        matches!(restored, Ok(selection) if selection == Selection::default()),
+        "{restored:?}"
+    );
+    assert_eq!(fixture.selected.as_ref().unwrap(), &Selection::default());
+    assert_eq!(
+        fixture.publication,
+        Some(None),
+        "the LiteRT record was removed, not overwritten"
+    );
+    assert_eq!(
+        (fixture.writes, fixture.resumes),
+        (1, 0),
+        "one publication, the removal, and no resume"
+    );
+    assert_eq!(
+        (
+            fixture.preflights,
+            fixture.draws,
+            fixture.stops,
+            fixture.starts
+        ),
+        (0, 0, 1, 1)
+    );
+    fixture.assert_running();
+    fixture.assert_stores_untouched();
+}
+
 /// `set hybrid` on a host that is already absent is a no-op: it reports the
 /// current state and touches no unit.
 #[test]

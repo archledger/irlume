@@ -654,6 +654,27 @@ mod tests {
     }
 
     #[test]
+    fn backend_startup_refuses_a_hybrid_record_without_a_receipt() {
+        // A record of either backend needs the base package. It is not read
+        // to learn which one it names.
+        let hybrid = Selection {
+            backend: Backend::Hybrid,
+            generation: [9; 16],
+        };
+        let mut recorder = Recorder {
+            receipt: Some(Ok(false)),
+            present: Some(Ok(true)),
+            selector: Some(Ok(hybrid)),
+            ..Recorder::default()
+        };
+        assert_eq!(
+            run(&mut recorder, true).unwrap_err().to_string(),
+            BASE_PACKAGE
+        );
+        assert_eq!(recorder.calls, ["receipt", "present"]);
+    }
+
+    #[test]
     fn backend_startup_refuses_litert_without_the_packaged_listener() {
         let mut recorder = Recorder {
             selector: Some(Ok(LITERT)),

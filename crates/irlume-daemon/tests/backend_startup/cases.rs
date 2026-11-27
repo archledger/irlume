@@ -347,6 +347,17 @@ fn case(name: &str) -> Case {
             config: ConfigDir::Trusted,
             outcome: refused("Resource temporarily unavailable"),
         },
+        "hybrid-unpackaged" => Case {
+            name: "hybrid-unpackaged",
+            receipt: None,
+            trusted_daemon: true,
+            selector: Record { backend: "hybrid" },
+            env: &[],
+            inherited: true,
+            payload: false,
+            config: ConfigDir::Trusted,
+            outcome: refused("requires the supported base package"),
+        },
         "litert-unpackaged" => Case {
             name: "litert-unpackaged",
             receipt: None,
@@ -1487,6 +1498,11 @@ case_test!(
 );
 case_test!(
     litert_record_without_the_base_package_fails_closed => "litert-unpackaged"
+);
+case_test!(
+    /// A Hybrid record needs the base package as much as a LiteRT one, and
+    /// takes no lease.
+    hybrid_record_without_the_base_package_fails_closed => "hybrid-unpackaged"
 );
 case_test!(
     litert_record_on_a_self_bound_socket_fails_closed => "litert-self-bound"

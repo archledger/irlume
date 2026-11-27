@@ -9,10 +9,12 @@ Activation is explicit even on a capable base.
 
 Use a disposable, offline Debian 12 amd64 build environment with Rust 1.88.0,
 the locked Cargo inputs, nFPM, binutils, and Debian package tools. Use a clean,
-writable scratch checkout. The explicit offline build path takes the signed
-standard 0.16.0 package as a pinned donor for the unchanged Hybrid models and
-runtimes only. Verify the donor with the existing release checksum signature
-and key before use. Both variants compile the application from the checkout.
+writable scratch checkout. Keep the working directory private, but preserve
+the tracked input modes if extracting a Git archive (`tar -xpf`). The offline
+build path takes the signed standard 0.16.0 package as a pinned donor for the
+unchanged Hybrid models and runtimes only. Verify the donor with the existing
+release checksum signature and key before use. Both variants compile the
+application from the checkout.
 
 ```sh
 bash packaging/debian/build-deb.sh --offline /private/verified-stable.deb

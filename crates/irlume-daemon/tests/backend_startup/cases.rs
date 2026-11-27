@@ -756,10 +756,19 @@ impl Image {
             OS_RELEASE.into(),
         ));
         if case.receipt.is_some() {
-            let packaging = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging");
+            let units = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/systemd");
+            // The stock units are copied with an explicit mode, like every
+            // other fixture file: a checkout made under another umask must
+            // not make them group-writable.
             let (service, socket) = (
-                packaging.join("systemd/irlumed.service"),
-                packaging.join("systemd/irlumed.socket"),
+                fixture.file(
+                    "irlumed.service",
+                    &fs::read(units.join("irlumed.service")).unwrap(),
+                ),
+                fixture.file(
+                    "irlumed.socket",
+                    &fs::read(units.join("irlumed.socket")).unwrap(),
+                ),
             );
             let daemon_sha256 = if case.trusted_daemon {
                 daemon_sha256

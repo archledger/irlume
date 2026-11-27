@@ -5,7 +5,7 @@ use irlume_common::{
     backend::{Backend, Selection, SelectionError},
     backend_activation::{
         activate, ActivationError, ActivationOps, PendingReason, PlatformReason, PreflightReason,
-        QuiesceReason, RecheckReason, ResumeReason,
+        QuiesceReason, RecheckReason, ResumeReason, UnitsAfterFailedResume,
     },
     AtomicWrite,
 };
@@ -473,14 +473,16 @@ fn backend_switch_refused_after_the_stop_resumes_the_prior_selection() {
     );
     drop(competing);
 
-    // A resume that fails is its own outcome, and it says the units are stopped.
+    // A resume that fails is its own outcome, and after a stop that
+    // succeeded it says the units are stopped.
     let competing = lock(fixture.run.path(), "engine", false).unwrap();
     fixture.resume_result = Err(ResumeReason::NotRunning);
     assert!(matches!(
         activate(&mut fixture, Backend::LiteRt, true),
         Err(ActivationError::ResumeFailed {
             refused,
-            reason: ResumeReason::NotRunning
+            reason: ResumeReason::NotRunning,
+            units: UnitsAfterFailedResume::Stopped
         }) if matches!(*refused, ActivationError::EngineFence(_))
     ));
     drop(competing);
@@ -488,6 +490,7 @@ fn backend_switch_refused_after_the_stop_resumes_the_prior_selection() {
     let outcome = ActivationError::ResumeFailed {
         refused: Box::new(ActivationError::Unauthorized),
         reason: ResumeReason::NotRunning,
+        units: UnitsAfterFailedResume::Stopped,
     }
     .to_string();
     assert!(
@@ -501,6 +504,57 @@ fn backend_switch_refused_after_the_stop_resumes_the_prior_selection() {
         "the selector was never written"
     );
     fixture.assert_stores_untouched();
+}
+
+/// A failed resume says what is true of the units. A stop that could not be
+/// proven leaves them stopped or still running; only a refusal that follows
+/// a successful stop leaves them stopped.
+#[test]
+fn backend_failed_resume_names_the_state_a_failed_stop_leaves() {
+    let mut fixture = Fixture::new();
+    fixture.stop = Err(QuiesceReason::StillRunning);
+    fixture.resume_result = Err(ResumeReason::StartFailed);
+    let refused = activate(&mut fixture, Backend::LiteRt, true).unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            ActivationError::ResumeFailed {
+                refused: inner,
+                reason: ResumeReason::StartFailed,
+                ..
+            } if matches!(**inner, ActivationError::Quiescence(QuiesceReason::StillRunning))
+        ),
+        "{refused}"
+    );
+    let outcome = refused.to_string();
+    assert!(
+        outcome.contains("may be stopped or still running"),
+        "{outcome}"
+    );
+    assert!(!outcome.contains("daemon are stopped"), "{outcome}");
+
+    // After a stop that succeeded, they are stopped.
+    let mut fixture = Fixture::new();
+    let competing = lock(fixture.run.path(), "engine", false).unwrap();
+    fixture.resume_result = Err(ResumeReason::NotRunning);
+    let refused = activate(&mut fixture, Backend::LiteRt, true).unwrap_err();
+    drop(competing);
+    assert!(
+        matches!(
+            &refused,
+            ActivationError::ResumeFailed {
+                reason: ResumeReason::NotRunning,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("the inference socket and daemon are stopped"),
+        "{refused}"
+    );
 }
 
 #[test]

@@ -170,6 +170,18 @@ pub enum ResumeReason {
     NotRunning,
 }
 
+/// What a failed resume leaves behind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum UnitsAfterFailedResume {
+    /// The stop succeeded, so the units are stopped.
+    #[error("are stopped")]
+    Stopped,
+    /// The stop itself could not be made or proven, so the units may be
+    /// stopped or still running.
+    #[error("may be stopped or still running")]
+    Unproven,
+}
+
 /// Why a published selection has not been confirmed active.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PendingReason {
@@ -241,13 +253,15 @@ pub enum ActivationError {
         reason: PendingReason,
     },
     /// The switch was refused after the stop began, and the prior selection
-    /// could not be restarted. The socket and the daemon are stopped.
-    #[error("the inference backend change was refused ({refused}) and the prior selection could not be restarted ({reason}); the inference socket and daemon are stopped, and password sign-in still works")]
+    /// could not be restarted. `units` says what the stop left.
+    #[error("the inference backend change was refused ({refused}) and the prior selection could not be restarted ({reason}); the inference socket and daemon {units}, and password sign-in still works")]
     ResumeFailed {
         /// The refusal that ended the switch.
         refused: Box<ActivationError>,
-        /// Why the stopped units did not come back.
+        /// Why the units did not come back.
         reason: ResumeReason,
+        /// Stopped, unless the stop itself failed.
+        units: UnitsAfterFailedResume,
     },
 }
 
@@ -365,11 +379,16 @@ pub fn activate(
 
 /// A refusal after a stop began returns the host to its prior selection
 /// through an ordered resume. A failed resume is its own outcome and says
-/// that the units are stopped.
+/// what the stop left: only a stop that succeeded leaves the units stopped.
 fn stopped<O: ActivationOps>(ops: &mut O, refused: ActivationError) -> ActivationError {
     match ops.resume() {
         Ok(()) => refused,
         Err(reason) => ActivationError::ResumeFailed {
+            units: if matches!(refused, ActivationError::Quiescence(_)) {
+                UnitsAfterFailedResume::Unproven
+            } else {
+                UnitsAfterFailedResume::Stopped
+            },
             refused: Box::new(refused),
             reason,
         },

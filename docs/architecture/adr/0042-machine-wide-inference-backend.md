@@ -280,3 +280,11 @@ exits the daemon when that path does not exist, whichever listener is
 served, so a packaged listener inherited under an override is left about
 three seconds after the daemon starts serving. A Hybrid record and the
 default path keep their rules: the variable is theirs to set.
+
+## Amendment 2026-11-27: a failed resume says what the stop left
+
+Section 6.5, and the consequence that repeats it, said a failed resume
+reports the units stopped. It reports what the stop left. After a stop
+that was refused, a unit still running or with a pending job, the units
+may be stopped or still running; only a stop that was proven leaves them
+reported as stopped. Password sign-in works in both.

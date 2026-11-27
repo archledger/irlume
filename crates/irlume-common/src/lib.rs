@@ -12,6 +12,7 @@
 
 pub mod artifact;
 pub mod backend;
+pub mod backend_activation;
 pub mod binding_key;
 pub mod client;
 pub mod config;

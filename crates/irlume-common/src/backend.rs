@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The production activation record. It is independent of `settings.conf`.
 pub const SELECTION_PATH: &str = "/etc/irlume/inference-backend-v1.json";
 const RECORD_NAME: &CStr = c"inference-backend-v1.json";
+const WRITER_LOCK: &CStr = c"inference-backend-writer.lock";
+const ENGINE_LOCK: &CStr = c"inference-backend-engine.lock";
 const ROOT_UID: u32 = 0;
 const RECORD_VERSION: u8 = 1;
 const RECORD_MODE: u32 = 0o644;
@@ -62,6 +64,104 @@ pub enum SelectionError {
     /// A filesystem operation failed before a selection could be read or published.
     #[error("inference backend selection I/O: {0}")]
     Io(#[from] io::Error),
+}
+
+/// Which activation lock to take alongside the selector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackendLeaseKind {
+    /// Serialize administrator transactions through readiness verification.
+    Writer,
+    /// Hold from before reading the selector to daemon process exit.
+    EngineShared,
+    /// Exclude old or racing daemon startups during publication.
+    EngineExclusive,
+}
+
+/// A trusted backend activation lock. Closing the descriptor releases it.
+#[derive(Debug)]
+#[must_use = "the lease is held only while the guard is live"]
+pub struct BackendLease {
+    _file: File,
+}
+
+/// Try to acquire a root-only lock in the trusted [`SELECTION_PATH`] directory.
+///
+/// Both engine modes lock the same file. The writer lock is independent so an
+/// admin can wait for a new daemon without blocking its shared engine lease.
+/// Lock files are never removed or replaced by Irlume.
+///
+/// # Errors
+/// Returns [`SelectionError::Untrusted`] for unsafe paths or lock files,
+/// [`SelectionError::Io`] for non-root callers, lock contention, or
+/// filesystem failures, including a missing selector directory.
+pub fn try_backend_lease(kind: BackendLeaseKind) -> Result<BackendLease, SelectionError> {
+    // SAFETY: geteuid has no pointer arguments and does not change privilege.
+    if unsafe { libc::geteuid() } != ROOT_UID {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+    }
+    let relative = Path::new(SELECTION_PATH)
+        .strip_prefix("/")
+        .map_err(|_| SelectionError::Untrusted)?;
+    try_backend_lease_from(&open_root(ROOT_UID)?, relative, ROOT_UID, kind)
+}
+
+fn try_backend_lease_from(
+    base: &File,
+    selector: &Path,
+    owner: u32,
+    kind: BackendLeaseKind,
+) -> Result<BackendLease, SelectionError> {
+    let dir = open_selection_dir(base, selector, owner)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selection directory is absent"))?;
+    let (name, op) = match kind {
+        BackendLeaseKind::Writer => (WRITER_LOCK, libc::LOCK_EX),
+        BackendLeaseKind::EngineShared => (ENGINE_LOCK, libc::LOCK_SH),
+        BackendLeaseKind::EngineExclusive => (ENGINE_LOCK, libc::LOCK_EX),
+    };
+    let flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW;
+    let probe = || -> Result<Metadata, SelectionError> {
+        let file = open_at(&dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0)?;
+        let meta = file.metadata()?;
+        verify_record(&meta, owner)?;
+        if meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
+            return Err(SelectionError::Untrusted);
+        }
+        Ok(meta)
+    };
+    let existing = match probe() {
+        Ok(meta) => Some(meta),
+        Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let file = match existing {
+        Some(expected) => {
+            let file = open_at(&dir, name, flags, 0).map_err(path_error)?;
+            if !same_lease_inode(&file.metadata()?, &expected) {
+                return Err(SelectionError::Untrusted);
+            }
+            file
+        }
+        None => {
+            let file = open_at(&dir, name, flags | libc::O_CREAT | libc::O_EXCL, 0o600)
+                .map_err(path_error)?;
+            // Do not let the creating process's umask or inherited ACL keep
+            // future commands from acquiring the same trusted lock.
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            file
+        }
+    };
+    // SAFETY: file owns a live descriptor; flock takes flags and no pointers.
+    if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if !same_lease_inode(&file.metadata()?, &probe()?) {
+        return Err(SelectionError::Untrusted);
+    }
+    Ok(BackendLease { _file: file })
+}
+
+fn same_lease_inode(left: &Metadata, right: &Metadata) -> bool {
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -439,6 +539,72 @@ mod tests {
             .unwrap()
             .write_all(bytes.as_ref())
             .unwrap();
+    }
+
+    #[test]
+    fn backend_leases_keep_the_writer_and_engine_fences_independent() {
+        let fixture = Fixture::new();
+        let acquire =
+            |kind| try_backend_lease_from(&fixture.base, Path::new(RECORD), fixture.uid, kind);
+        let writer = acquire(BackendLeaseKind::Writer).unwrap();
+        let startup_one = acquire(BackendLeaseKind::EngineShared).unwrap();
+        let startup_two = acquire(BackendLeaseKind::EngineShared).unwrap();
+        for kind in [BackendLeaseKind::Writer, BackendLeaseKind::EngineExclusive] {
+            assert!(matches!(
+                acquire(kind),
+                Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+            ));
+        }
+        drop(startup_one);
+        assert!(matches!(
+            acquire(BackendLeaseKind::EngineExclusive),
+            Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(startup_two);
+        let fence = acquire(BackendLeaseKind::EngineExclusive).unwrap();
+        assert!(matches!(
+            acquire(BackendLeaseKind::EngineShared),
+            Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(fence);
+        let _started = acquire(BackendLeaseKind::EngineShared).unwrap();
+        assert!(acquire(BackendLeaseKind::Writer).is_err());
+        drop(writer);
+        let _writer = acquire(BackendLeaseKind::Writer).unwrap();
+        assert_eq!(fixture.read().unwrap(), ABSENT_SELECTION);
+    }
+
+    #[test]
+    fn backend_leases_refuse_untrusted_ancestors_and_lock_members() {
+        let fixture = Fixture::new();
+        let root = fixture.path.join("etc/irlume");
+        let acquire = || {
+            try_backend_lease_from(
+                &fixture.base,
+                Path::new(RECORD),
+                fixture.uid,
+                BackendLeaseKind::Writer,
+            )
+        };
+        let innocent = fixture.path.join("untouched");
+        let name = root.join("inference-backend-writer.lock");
+        seed_record(&innocent, b"unrelated data");
+        fs::set_permissions(&innocent, Permissions::from_mode(0o600)).unwrap();
+        symlink(&innocent, &name).unwrap();
+        assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
+        fs::remove_file(&name).unwrap();
+        fs::hard_link(&innocent, &name).unwrap();
+        assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
+        fs::remove_file(&name).unwrap();
+        assert_eq!(fs::read(&innocent).unwrap(), b"unrelated data");
+
+        seed_record(&name, b"");
+        fs::set_permissions(&name, Permissions::from_mode(0o620)).unwrap();
+        assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
+        fs::remove_file(&name).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o770)).unwrap();
+        assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
+        assert!(!name.exists());
     }
 
     #[test]

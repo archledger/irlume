@@ -638,6 +638,7 @@ pub(crate) fn on_original_key() -> Result<OriginalKeyEnvelopes> {
     let mut total = 0u32;
     for (dir, kind) in [
         (template_key::key_dir(), EnvelopeKind::TemplateKey),
+        (litert_key_dir(), EnvelopeKind::TemplateKey),
         (keyring::keyring_dir(), EnvelopeKind::KeyringSecret),
     ] {
         for path in envelope_paths(&dir)? {
@@ -1115,6 +1116,7 @@ fn envelopes_naming(name: &str) -> Result<(OriginalKeyEnvelopes, bool)> {
     let mut unreadable = false;
     for (dir, kind) in [
         (template_key::key_dir(), EnvelopeKind::TemplateKey),
+        (litert_key_dir(), EnvelopeKind::TemplateKey),
         (keyring::keyring_dir(), EnvelopeKind::KeyringSecret),
     ] {
         for path in envelope_paths(&dir)? {
@@ -1296,7 +1298,11 @@ fn mark_with(record: &Record, in_use: bool, boot: Option<&str>) -> (Record, Cens
 /// one that records no parent, or one that cannot be read, whatever its file
 /// is named.
 fn any_under_original_key() -> Result<bool> {
-    for dir in [template_key::key_dir(), keyring::keyring_dir()] {
+    for dir in [
+        template_key::key_dir(),
+        litert_key_dir(),
+        keyring::keyring_dir(),
+    ] {
         if envelope_paths(&dir)?
             .iter()
             .any(|path| under_original_key(path))
@@ -1360,7 +1366,17 @@ pub enum RepointOutcome {
 /// When an envelope directory cannot be read, or the TPM cannot be opened or
 /// read. An envelope that cannot be rewritten is reported in the result.
 pub fn repoint_at_start() -> Result<Vec<Repointed>> {
-    let envelopes = recorded_parents()?;
+    repoint_at_start_in(crate::backend_enrollment::EnrollmentStore::HYBRID)
+}
+
+/// Repoint only the active face namespace's template keys at startup.
+///
+/// # Errors
+/// As [`repoint_at_start`].
+pub fn repoint_at_start_in(
+    store: crate::backend_enrollment::EnrollmentStore,
+) -> Result<Vec<Repointed>> {
+    let envelopes = recorded_parents_in(store)?;
     if envelopes.is_empty() {
         return Ok(Vec::new());
     }
@@ -1376,10 +1392,17 @@ pub(crate) type RecordedParent = (PathBuf, EnvelopeKind, String, crate::envelope
 /// Only a file named for an account name irlumed accepts is taken: irlume
 /// writes no other, and the state directory is untrusted where it is
 /// writable offline (§5). An envelope that cannot be parsed is left alone.
+#[cfg(test)]
 pub(crate) fn recorded_parents() -> Result<Vec<RecordedParent>> {
+    recorded_parents_in(crate::backend_enrollment::EnrollmentStore::HYBRID)
+}
+
+fn recorded_parents_in(
+    store: crate::backend_enrollment::EnrollmentStore,
+) -> Result<Vec<RecordedParent>> {
     let mut found = Vec::new();
     for (dir, kind) in [
-        (template_key::key_dir(), EnvelopeKind::TemplateKey),
+        (store.key_dir(), EnvelopeKind::TemplateKey),
         (keyring::keyring_dir(), EnvelopeKind::KeyringSecret),
     ] {
         for path in envelope_paths(&dir)? {
@@ -1461,7 +1484,15 @@ fn record_parent_handle(
     parent: &crate::envelope::ParentKey,
     handle: u32,
 ) -> Result<()> {
-    let _state = template_key::UserStateLock::acquire(user)?;
+    let litert = crate::backend_enrollment::EnrollmentStore::for_backend(
+        irlume_common::backend::Backend::LiteRt,
+    );
+    let store = if path == litert.key_path(user) {
+        litert
+    } else {
+        crate::backend_enrollment::EnrollmentStore::HYBRID
+    };
+    let _state = template_key::UserStateLock::acquire_in(store, user, false)?;
     let mut envelope = crate::envelope::SealedEnvelope::load(path)?;
     match envelope.parent.as_mut() {
         Some(recorded) if recorded.name == parent.name => recorded.handle = handle,
@@ -1968,7 +1999,11 @@ pub(crate) fn recorded_key() -> Option<(u32, Vec<u8>)> {
 /// blocks none of them. An envelope that cannot be parsed counts as not on
 /// any.
 pub(crate) fn every_envelope_on(names: &[&str]) -> Result<bool> {
-    for dir in [template_key::key_dir(), keyring::keyring_dir()] {
+    for dir in [
+        template_key::key_dir(),
+        litert_key_dir(),
+        keyring::keyring_dir(),
+    ] {
         for path in envelope_paths(&dir)? {
             // The bounded loader: an oversized, linked or unreadable file
             // counts as not on the key, and cannot exhaust irlumed's memory.
@@ -2024,7 +2059,14 @@ pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
 /// move, and envelopes on the DA-exempt key need it still there, so the
 /// start-up step runs while any exists.
 fn any_envelope() -> Result<bool> {
-    Ok(has_envelope(&template_key::key_dir())? || has_envelope(&keyring::keyring_dir())?)
+    Ok(has_envelope(&template_key::key_dir())?
+        || has_envelope(&litert_key_dir())?
+        || has_envelope(&keyring::keyring_dir())?)
+}
+
+fn litert_key_dir() -> PathBuf {
+    crate::backend_enrollment::EnrollmentStore::for_backend(irlume_common::backend::Backend::LiteRt)
+        .key_dir()
 }
 
 /// Whether `dir` holds an envelope. A missing directory holds none; any other

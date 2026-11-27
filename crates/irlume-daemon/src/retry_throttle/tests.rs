@@ -503,6 +503,7 @@ mod cumulative {
                 cause: None,
             },
             completion: Some(crate::FaceCompletion {
+                face_publication: crate::FacePublicationBoundary::SyntheticReply,
                 attempt: start_attempt(f).unwrap().unwrap(),
                 window: irlume_auth::AuthenticationWindow::for_service(None),
                 shared_unlock: None,

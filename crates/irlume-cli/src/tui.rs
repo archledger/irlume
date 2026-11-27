@@ -992,6 +992,8 @@ struct App {
     /// machine start another TPM-backed listing, and each one occupies the
     /// daemon worker, which a login then waits behind.
     profiles_loaded: bool,
+    profile_generation: Option<[u8; 16]>,
+    input_profile_generation: Option<[u8; 16]>,
     /// The last landed machine snapshot; see [`Probes`]. Draw and run_checks
     /// only ever READ it, so both stay off every external interface.
     probes: Probes,
@@ -1017,6 +1019,7 @@ struct App {
 /// What one background `ListProfiles` produced (see `App::profiles_load`).
 enum ProfilesOutcome {
     Loaded {
+        backend_generation: Option<[u8; 16]>,
         profiles: Vec<ProfileSummary>,
         camera_groups: Vec<irlume_common::CameraGroupSummary>,
         camera_store_error: Option<String>,
@@ -2488,6 +2491,8 @@ impl App {
             advanced: false,
             profiles_load: None,
             profiles_loaded: false,
+            profile_generation: None,
+            input_profile_generation: None,
             probes: Probes::default(),
             probes_load: None,
             probes_landed: false,
@@ -2826,16 +2831,19 @@ impl App {
                     user,
                     structured_errors: false,
                     handles: true,
+                    report_backend_generation: true,
                 },
                 std::time::Duration::from_secs(60),
             ) {
                 Ok(Response::Enrollment {
+                    backend_generation,
                     profiles,
                     camera_groups,
                     camera_store_error,
                     primary_camera,
                     ..
                 }) => ProfilesOutcome::Loaded {
+                    backend_generation,
                     profiles,
                     camera_groups,
                     camera_store_error,
@@ -3958,11 +3966,25 @@ impl App {
         req: Request,
         map: impl FnOnce(Response) -> (bool, String) + Send + 'static,
     ) {
+        let req = match self.profile_generation {
+            Some(generation) => req.bind_profile_generation(generation),
+            None => req,
+        };
+        self.start_async_observed(label, tag, req, map);
+    }
+
+    fn start_async_observed(
+        &mut self,
+        label: impl Into<String>,
+        tag: OpTag,
+        req: Request,
+        map: impl FnOnce(Response) -> (bool, String) + Send + 'static,
+    ) {
         let label = label.into();
         self.log('→', format!("daemon: {label}\n{}", request_effect(&req)));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let r = match crate::daemon_request(&req) {
+            let r = match crate::daemon_request_observed(&req) {
                 Ok(resp) => map(resp),
                 Err(e) => (false, e),
             };
@@ -4008,8 +4030,11 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (st, pn, addc) = (stop.clone(), profile.clone(), add.clone());
+        let generation = self.profile_generation;
         let viewfinder = !self.reduce_motion;
-        std::thread::spawn(move || enroll_worker(user, pn, addc, target, viewfinder, st, tx));
+        std::thread::spawn(move || {
+            enroll_worker_scoped(user, pn, addc, target, st, tx, generation, viewfinder)
+        });
         self.log(
             '→',
             format!("guided enroll → '{profile}' ({target} scan(s))"),
@@ -4037,6 +4062,15 @@ impl App {
     /// still has room and more scans were requested, capture the rest via
     /// AddScan targeting the resolved profile (never a new merge).
     fn confirm_enroll_merge(&mut self, mc: MergeConfirm) {
+        if self
+            .profile_generation
+            .is_some_and(|generation| generation != [0; 16])
+        {
+            self.set_error(
+                "the face store changed; refresh the selected profile before adding scans",
+            );
+            return;
+        }
         self.log(
             '·',
             format!("adding these scans to '{}' (already your face)", mc.profile),
@@ -4054,7 +4088,9 @@ impl App {
         let base = mc.added_scans.len(); // the merged scan(s), for a continuous count
         let ambient_base = mc.ambient_lit;
         let viewfinder = !self.reduce_motion;
-        std::thread::spawn(move || enroll_worker(user, pn, add, mc.remaining, viewfinder, st, tx));
+        std::thread::spawn(move || {
+            enroll_worker_scoped(user, pn, add, mc.remaining, st, tx, None, viewfinder)
+        });
         self.enroll = Some(EnrollUi {
             session_merge: None,
             rx,
@@ -4077,6 +4113,13 @@ impl App {
     /// User declined the merge: remove the scan(s) scan 1 already added, so the
     /// cancel leaves the existing profile exactly as it was.
     fn cancel_enroll_merge(&mut self, mc: MergeConfirm) {
+        if self
+            .profile_generation
+            .is_some_and(|generation| generation != [0; 16])
+        {
+            self.set_error("the face store changed; no scan was removed");
+            return;
+        }
         self.log(
             '·',
             format!(
@@ -4089,7 +4132,7 @@ impl App {
         // and so a delete failure surfaces instead of being silently ignored
         // (which would leave the scan on the profile).
         if let Some(scan) = mc.added_scans.into_iter().next() {
-            self.start_async(
+            self.start_async_observed(
                 "(undo merge)",
                 OpTag::Generic,
                 Request::DeleteScan {
@@ -4268,14 +4311,28 @@ impl App {
                     .record(matches!(&outcome, ProfilesOutcome::Loaded { .. }), now);
                 match outcome {
                     ProfilesOutcome::Loaded {
+                        backend_generation,
                         profiles,
                         camera_groups,
                         camera_store_error,
                         primary_camera,
                     } => {
+                        let changed_generation =
+                            self.profiles_loaded && self.profile_generation != backend_generation;
+                        self.profile_generation = backend_generation;
+                        if changed_generation {
+                            self.selected_profile_identity = None;
+                            self.faces_expanded.clear();
+                            self.faces_expanded_parked = None;
+                        }
                         let selected = self.selected_profile_identity.take().or_else(|| {
-                            (self.profiles_loaded || !self.profiles.is_empty())
-                                .then(|| self.selected_profile_row())
+                            (self.profiles_loaded || !self.profiles.is_empty()).then(|| {
+                                if changed_generation {
+                                    None
+                                } else {
+                                    self.selected_profile_row()
+                                }
+                            })
                         });
                         let selection_cleared = matches!(selected, Some(None));
                         let selected = selected.flatten();
@@ -5404,16 +5461,34 @@ impl App {
                         // result (✓/error banner) and refreshes. map_confirm
                         // handles the Ok acks and PasswordForgotten.
                         // Its replies name the group by id, which never shows.
-                        ConfirmAct::Daemon(req @ Request::RemoveCameraGroup { .. }) => {
-                            let Request::RemoveCameraGroup { group, .. } = &req else {
-                                unreachable!("matched above");
-                            };
-                            let group = group.clone();
-                            let map = move |resp| map_camera_removed(resp, &group);
-                            self.start_async("Remove Added Camera", OpTag::Generic, req, map)
-                        }
                         ConfirmAct::Daemon(req) => {
-                            self.start_async("(confirmed)", OpTag::Generic, req, map_confirm)
+                            let group = match &req {
+                                Request::RemoveCameraGroup { group, .. }
+                                | Request::BackendProfileMutation {
+                                    mutation:
+                                        irlume_common::BackendProfileMutation::RemoveCameraGroup {
+                                            group,
+                                            ..
+                                        },
+                                    ..
+                                } => Some(group.clone()),
+                                _ => None,
+                            };
+                            if let Some(group) = group {
+                                self.start_async_observed(
+                                    "Remove Added Camera",
+                                    OpTag::Generic,
+                                    req,
+                                    move |resp| map_camera_removed(resp, &group),
+                                );
+                            } else {
+                                self.start_async_observed(
+                                    "(confirmed)",
+                                    OpTag::Generic,
+                                    req,
+                                    map_confirm,
+                                );
+                            }
                         }
                         // Root op: leave the alt-screen and run it under sudo.
                         ConfirmAct::Sus(s) => self.suspend = Some(s),
@@ -5565,7 +5640,17 @@ impl App {
             // of on_key so they also work mid-op and mid-enroll).
             KeyCode::Home => self.act_scroll = self.act_max(),
             KeyCode::End => self.act_scroll = 0,
-            _ => self.on_action(code),
+            _ => {
+                self.on_action(code);
+                if self.input.is_some() {
+                    self.input_profile_generation = self.profile_generation;
+                }
+                if let (Some(generation), Some((_, _, ConfirmAct::Daemon(req)))) =
+                    (self.profile_generation, self.confirm.as_mut())
+                {
+                    *req = req.clone().bind_profile_generation(generation);
+                }
+            }
         }
     }
 
@@ -6776,6 +6861,18 @@ impl App {
         // on drop, not left in swappable heap. The trimmed copy is computed only
         // in the non-secret arms so a password never leaves a plain-String copy.
         let buf = zeroize::Zeroizing::new(buf);
+        if matches!(
+            pending,
+            Pending::EnrollName
+                | Pending::RenameProfile(_)
+                | Pending::RenameScan(..)
+                | Pending::RecoveryPw(_)
+                | Pending::RecoveryRestorePw
+        ) && self.input_profile_generation != self.profile_generation
+        {
+            self.set_error("the face store changed; select the profile and confirm again");
+            return;
+        }
         match pending {
             Pending::ActionField(mut invocation) => {
                 let field = invocation.action.fields[invocation.values.len()];
@@ -6980,8 +7077,11 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (st, pn) = (stop.clone(), name.clone());
+        let generation = self.profile_generation;
         let viewfinder = !self.reduce_motion;
-        std::thread::spawn(move || enroll_worker(user, pn, None, ENROLL_SCANS, viewfinder, st, tx));
+        std::thread::spawn(move || {
+            enroll_worker_scoped(user, pn, None, ENROLL_SCANS, st, tx, generation, viewfinder)
+        });
         self.log(
             '→',
             format!("guided enroll → '{name}' ({ENROLL_SCANS} scans)"),
@@ -11834,6 +11934,7 @@ fn tflite_fallback_check(
 /// records intent here; only the later response can establish an outcome.
 fn request_effect(request: &Request) -> &'static str {
     match request {
+        Request::BackendProfileMutation { mutation, .. } => request_effect(&mutation.clone().into_legacy_operation()),
         Request::IdentifyFor { .. } => {
             "Requests a camera capture and compares it with this account's enrolled faces only. This recognition test signs nothing in and does not change login wiring."
         }
@@ -12258,6 +12359,7 @@ fn enrollment_position_sample(request: &Request) -> Result<Response, String> {
 }
 
 /// One framing/countdown phase followed by one authorized batch connection.
+#[cfg(test)]
 fn enroll_worker(
     user: String,
     profile: String,
@@ -12267,9 +12369,32 @@ fn enroll_worker(
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<WMsg>,
 ) {
+    enroll_worker_scoped(user, profile, add, target, stop, tx, None, viewfinder);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the framing request joins the store generation"
+)]
+fn enroll_worker_scoped(
+    user: String,
+    profile: String,
+    add: Option<String>,
+    target: usize,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<WMsg>,
+    generation: Option<[u8; 16]>,
+    viewfinder: bool,
+) {
     use irlume_common::client::PositionSession;
 
     let send = |m| tx.send(m).is_ok();
+    if generation.is_none() && !crate::profile_backend_record_absent() {
+        let _ = send(WMsg::Err(
+            "refresh face profiles before enrolling on this backend".into(),
+        ));
+        return;
+    }
     let mut misses = 0;
     let connect = if viewfinder {
         PositionSession::connect_with_viewfinder
@@ -12321,6 +12446,10 @@ fn enroll_worker(
         scans: target,
         improve: add.is_some(),
         viewfinder,
+    };
+    let request = match generation {
+        Some(generation) => request.bind_profile_generation(generation),
+        None => request,
     };
     let mut started = false;
     let result = irlume_common::client::enrollment_session(&request, &stop, |event| {
@@ -12387,12 +12516,21 @@ fn enroll_worker(
         }
         // The old daemon answers an unknown request with exactly "bad request".
         // Only that pre-acceptance parse refusal permits the old path. Never repeat an accepted operation after a lost reply.
-        Ok(Response::Error(error)) if !started && error == "bad request" => {
+        Ok(Response::Error(error))
+            if generation.is_none()
+                && !started
+                && error == "bad request"
+                && crate::profile_backend_record_absent() =>
+        {
             let _ = send(WMsg::Stall("older daemon: using per-scan enrollment; update and restart irlumed for the faster flow".into()));
             legacy_enroll_worker(user, profile, add, target, stop, tx);
         }
         Ok(Response::Error(error)) => {
-            let _ = send(WMsg::Err(error));
+            let _ = send(WMsg::Err(if error == "bad request" {
+                "this operation needs a newer irlumed; restart it after the upgrade and list profiles again".into()
+            } else {
+                error
+            }));
         }
         Ok(_) => {
             let _ = send(WMsg::Err(unexpected_response()));
@@ -12420,6 +12558,12 @@ fn legacy_enroll_worker(
     // summed across captures and reported once at Done.
     let mut ambient_lit_total = 0usize;
     for i in 0..target {
+        if !crate::profile_backend_record_absent() {
+            let _ = send(WMsg::Err(
+                "the face store changed; refresh profiles before enrolling again".into(),
+            ));
+            return;
+        }
         // Consecutive guide misses for THIS scan, framing and countdown
         // together; only a successful sample resets it.
         let mut misses = 0u32;
@@ -13724,6 +13868,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Alice", &["a1", "a2"]), profile("Bob", &["b1"])],
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -13750,6 +13895,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Alice", &["a1"]), profile("Carol", &["c1"])],
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -13762,6 +13908,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Alice", &["a1", "a2"]), profile("Carol", &["c1"])],
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -14029,6 +14176,8 @@ mod tests {
             fp_known: true,
             profiles_load: None,
             profiles_loaded: false,
+            profile_generation: None,
+            input_profile_generation: None,
             probes: Probes::default(),
             probes_load: None,
             probes_landed: false,
@@ -16612,6 +16761,7 @@ mod tests {
                 let (tx, rx) = mpsc::channel();
                 app.profiles_load = Some(rx);
                 tx.send(ProfilesOutcome::Loaded {
+                    backend_generation: None,
                     profiles: vec![profile("A", &["a1"])],
                     camera_groups: Vec::new(),
                     camera_store_error: None,
@@ -16848,6 +16998,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Bob", &["Alice"]), profile("Alice", &["a1"])],
             camera_groups: vec![camera_group("Bob", &[("Alice", 3)], None)],
             camera_store_error: None,
@@ -16904,6 +17055,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             app.profiles_load = Some(rx);
             tx.send(ProfilesOutcome::Loaded {
+                backend_generation: None,
                 profiles: vec![profile("A", &["a1"])],
                 camera_groups: landed,
                 camera_store_error: None,
@@ -17367,6 +17519,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             app.profiles_load = Some(rx);
             tx.send(ProfilesOutcome::Loaded {
+                backend_generation: None,
                 profiles,
                 camera_groups: Vec::new(),
                 camera_store_error: None,
@@ -21338,6 +21491,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Alice", &["s1"])],
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -21397,6 +21551,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: Vec::new(),
             camera_groups: Vec::new(),
             camera_store_error: None,

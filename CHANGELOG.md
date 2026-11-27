@@ -18,6 +18,10 @@ All notable changes to irlume are documented here. This project adheres to
   from frames the daemon already assesses, without sending webcam
   images or facial landmarks.
 
+- `irlume profiles delete --all` removes both face enrollment stores for one
+  account with whole-profile approval, without changing retry or wallet state.
+  Named profile and scan operations keep their single-store scope (ADR-0024).
+
 - `irlume trace explain` summarizes recorded IR face-region clipping,
   distinguishing above-limit saturation, measurements within the limit,
   and insufficient evidence. It does not test exposure controls

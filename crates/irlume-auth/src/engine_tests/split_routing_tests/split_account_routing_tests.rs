@@ -457,8 +457,15 @@ fn route(
         .camera_selection
         .as_ref()
         .expect("a prepared request");
-    let choice =
-        select_account_classified(USER, primary, selection, eligible, &mut keys, read_only);
+    let choice = select_account_classified(
+        irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+        USER,
+        primary,
+        selection,
+        eligible,
+        &mut keys,
+        read_only,
+    );
     (choice, keys.unseals())
 }
 

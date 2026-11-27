@@ -612,9 +612,98 @@ pub const POSITION_SESSION_SECONDS: u64 = 60;
 /// Bounds an untrusted peer independently of the elapsed-time limit.
 pub const POSITION_SESSION_MAX_SAMPLES: usize = 256;
 
+macro_rules! backend_profile_operations {
+    ($($op:ident { $($field:ident: $ty:ty),* $(,)? }),* $(,)?) => {
+        /// The closed set of requests that may mutate a selected face store.
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub enum BackendProfileMutation {
+            $($op { user: String, $($field: $ty),* }),*
+        }
+
+        impl BackendProfileMutation {
+            /// The account named by the operation.
+            #[must_use]
+            pub fn user(&self) -> &str {
+                match self {
+                    $(Self::$op { user, .. } => user),*
+                }
+            }
+
+            /// Project the operation onto its existing posture and worker handler.
+            /// This does not authorize executing it without its generation.
+            #[must_use]
+            pub fn into_legacy_operation(self) -> Request {
+                match self {
+                    $(Self::$op { user, $($field),* } => Request::$op { user, $($field),* }),*
+                }
+            }
+        }
+
+        impl Request {
+            /// Whether this is one of the historical face-store mutations.
+            #[must_use]
+            pub fn is_legacy_profile_mutation(&self) -> bool {
+                matches!(self, $(Self::$op { .. })|*)
+            }
+
+            /// The account of a historical, unguarded enrollment mutation.
+            #[must_use]
+            pub fn legacy_profile_mutation_user(&self) -> Option<&str> {
+                match self {
+                    $(Self::$op { user, .. } => Some(user),)*
+                    _ => None,
+                }
+            }
+
+            /// Attach the generation from the same listing as the profile
+            /// choice. Requests outside the closed set are left unchanged.
+            #[must_use]
+            pub fn bind_profile_generation(self, generation: [u8; 16]) -> Self {
+                let mutation = match self {
+                    $(Self::$op { user, $($field),* } => BackendProfileMutation::$op { user, $($field),* },)*
+                    other => return other,
+                };
+                Self::BackendProfileMutation { generation, mutation }
+            }
+        }
+    };
+}
+
+backend_profile_operations! {
+    Enroll { profile: Option<String>, scans: Option<usize>, reset: bool },
+    EnrollOn { profile: Option<String>, scans: Option<usize>, reset: bool, pair: Box<live_camera::EnrollmentCameraChoice> },
+    EnrollSplitOn { profile: Option<String>, scans: Option<usize>, reset: bool, pair: Box<split_wire::SplitEnrollmentCameraChoice> },
+    EnrollmentSession { profile: Option<String>, scans: usize, improve: bool, viewfinder: bool },
+    AddScan { profile: String, scans: Option<usize>, report_enrollment: bool },
+    AddCameraGroup { profile: Option<String>, scans: Option<usize> },
+    AddCameraGroupOn { profile: Option<String>, scans: Option<usize>, pair: Box<live_camera::EnrollmentCameraChoice> },
+    AddSplitCameraGroupOn { profile: Option<String>, scans: Option<usize>, pair: Box<split_wire::SplitEnrollmentCameraChoice> },
+    RemoveCameraGroup { group: String },
+    DeleteProfile { profile: String },
+    DeleteScan { profile: String, scan: String },
+    ForgetRecognizer { space: String },
+    RenameProfile { profile: String, new_name: String },
+    RenameScan { profile: String, scan: String, new_name: String },
+    SetRequireEyesOpen { on: bool },
+    RecoverySetup { passphrase: SecretBytes },
+    RecoveryRestore { passphrase: SecretBytes },
+    RecoveryForget {},
+}
+
 /// Request from an untrusted client to the privileged daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
+    /// Root or target account, with the original operation's OS approval.
+    /// An older daemon answers `Error("bad request")`; do not retry unguarded.
+    BackendProfileMutation {
+        generation: [u8; 16],
+        mutation: BackendProfileMutation,
+    },
+    /// Explicitly remove both face stores, for root or the target account,
+    /// with the same OS approval as whole-profile removal. An older daemon
+    /// answers `Error("bad request")`; do not try a narrower deletion.
+    DeleteAllFaceData { user: String },
     /// Attempt to authenticate `user` from a live capture. The default,
     /// unprivileged operation. `service` is the PAM service name (e.g. `sudo`,
     /// `kde-fingerprint`) for tier×operation-class gating; on an RGB-only
@@ -788,6 +877,9 @@ pub enum Request {
         /// compatibility shape as `structured_errors`.
         #[serde(default)]
         handles: bool,
+        /// Attach the generation to the exact set of choices in this reply.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        report_backend_generation: bool,
     },
     /// Delete a whole profile (and its scans). PRIVILEGED, same rule as Enroll.
     DeleteProfile { user: String, profile: String },
@@ -1154,6 +1246,60 @@ pub enum Request {
         guard: Box<crate::split_wire::SplitMutationGuard>,
         pair: String,
     },
+}
+
+#[cfg(test)]
+#[test]
+fn backend_profile_protocol_only_accepts_closed_mutations() {
+    use serde_json::json;
+    let generation = vec![1_u8; 16];
+    let guarded = json!({"BackendProfileMutation": {
+        "generation": generation,
+        "mutation": {"RenameProfile": {"user": "synthetic", "profile": "A", "new_name": "B"}}
+    }});
+    let request = serde_json::from_value::<Request>(guarded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), guarded);
+    let non_profile = json!({"BackendProfileMutation": {
+        "generation": generation,
+        "mutation": {"ForgetPassword": {"user": "synthetic"}}
+    }});
+    assert!(serde_json::from_value::<Request>(non_profile).is_err());
+    let plain = Request::EnrollmentSession {
+        user: "synthetic".into(),
+        profile: None,
+        scans: 3,
+        improve: false,
+        viewfinder: true,
+    };
+    let session = json!({"BackendProfileMutation": {
+        "generation": generation,
+        "mutation": {"EnrollmentSession": {
+            "user": "synthetic", "profile": null, "scans": 3, "improve": false, "viewfinder": true
+        }}
+    }});
+    // Binding a generation keeps the framing request, and the wire carries it.
+    assert_eq!(
+        serde_json::to_value(plain.bind_profile_generation([1; 16])).unwrap(),
+        session
+    );
+    let request = serde_json::from_value::<Request>(session.clone()).unwrap();
+    assert_eq!(serde_json::to_value(request.clone()).unwrap(), session);
+    assert!(matches!(
+        request,
+        Request::BackendProfileMutation {
+            generation,
+            mutation: BackendProfileMutation::EnrollmentSession {
+                user,
+                profile: None,
+                scans: 3,
+                improve: false,
+                viewfinder: true
+            }
+        } if user == "synthetic" && generation == [1; 16]
+    ));
+    let all = json!({"DeleteAllFaceData": {"user": "synthetic"}});
+    let request = serde_json::from_value::<Request>(all.clone()).unwrap();
+    assert_eq!(serde_json::to_value(request).unwrap(), all);
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -2012,6 +2158,9 @@ pub enum Response {
     /// on the wire and are frozen at false for compatibility.
     Enrollment {
         profiles: Vec<ProfileSummary>,
+        /// The active face store generation, when the client asked for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend_generation: Option<[u8; 16]>,
         require_eyes_open: bool,
         /// Retired eye-closure signal, frozen at false for compatibility.
         #[serde(default)]
@@ -2638,6 +2787,7 @@ mod tests {
             camera_groups: vec![row],
             camera_store_error: None,
             primary_camera: None,
+            backend_generation: None,
         };
         let encoded = serde_json::to_value(&response).unwrap();
         assert_eq!(
@@ -3587,6 +3737,7 @@ mod tests {
             camera_groups: Vec::new(),
             camera_store_error: None,
             primary_camera: None,
+            backend_generation: None,
         };
         let old: OldResponse = serde_json::from_value(
             serde_json::to_value(new).expect("serialize current enrollment response"),
@@ -3614,6 +3765,7 @@ mod tests {
             camera_groups,
             camera_store_error,
             primary_camera,
+            ..
         } = current
         else {
             panic!("old enrollment reply must remain Enrollment");
@@ -3862,6 +4014,7 @@ mod tests {
                 user,
                 structured_errors,
                 handles,
+                ..
             } => {
                 assert_eq!(user, "alice");
                 assert!(!structured_errors, "absent field must default to opted-out");
@@ -3889,6 +4042,7 @@ mod tests {
             user: "alice".into(),
             structured_errors: true,
             handles: true,
+            report_backend_generation: true,
         })
         .unwrap();
         let parsed: OldRequest =

@@ -494,6 +494,7 @@ fn status_eyes_open_unarmed_plaintext_and_biopolicy_enforcing() {
     serve(&sb.sock(), |req| match req {
         Request::Ping => Response::Pong,
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: one_profile(),
             require_eyes_open: true,
             closure_calibrated: false,
@@ -537,6 +538,7 @@ fn status_empty_legacy_enrollment_keeps_the_targeted_cleanup() {
     serve(&sb.sock(), |req| match req {
         Request::Ping => Response::Pong,
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: Vec::new(),
             require_eyes_open: true,
             closure_calibrated: false,
@@ -603,6 +605,7 @@ fn status_enrollment_none_and_keyring_fallback_not_armed() {
     serve(&sb.sock(), |req| match req {
         Request::Ping => Response::Pong,
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: Vec::new(),
             require_eyes_open: false,
             closure_calibrated: false,
@@ -1000,6 +1003,7 @@ fn setup_already_enrolled_skips_reenroll_and_reports_arm_failure() {
             split_trust: None,
         },
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: one_profile(),
             require_eyes_open: false,
             closure_calibrated: false,
@@ -1046,6 +1050,7 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
             split_trust: None,
         },
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: Vec::new(),
             require_eyes_open: false,
             closure_calibrated: false,
@@ -1090,6 +1095,7 @@ fn setup_enroll_merge_and_enroll_failure_paths() {
             split_trust: None,
         },
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: Vec::new(),
             require_eyes_open: false,
             closure_calibrated: false,
@@ -1319,6 +1325,7 @@ fn profiles_accepts_a_flag_before_the_subcommand() {
     serve(&sb.sock(), |req| match req {
         Request::Ping => Response::Pong,
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: one_profile(),
             require_eyes_open: false,
             closure_calibrated: false,

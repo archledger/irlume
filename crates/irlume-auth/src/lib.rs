@@ -97,6 +97,9 @@ pub use request_preparation::is_split_external_refusal;
 
 /// Loaded models + camera device selection. Build once, reuse per request.
 pub struct Engine {
+    enrollment_store: irlume_core::backend_enrollment::EnrollmentStore,
+    enrollment_generation: [u8; 16],
+    expected_profile_generation: Option<[u8; 16]>,
     #[cfg(feature = "ir-only-evaluation")]
     request_evaluation: Option<ir_request_evaluation::SharedContext>,
     #[cfg(all(test, feature = "ir-only-evaluation"))]
@@ -572,6 +575,7 @@ fn publish_camera_group(
     let primary_digest = irlume_common::sha256_hex(&primary_bytes);
     publish_camera_group_with(
         CameraGroupPublication {
+            namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
             user,
             pair,
             group_id,
@@ -587,6 +591,7 @@ fn publish_camera_group(
 }
 
 struct CameraGroupPublication<'a> {
+    namespace: irlume_core::backend_enrollment::EnrollmentStore,
     user: &'a str,
     pair: &'a irlume_core::multi_camera::GroupPair,
     group_id: &'a str,
@@ -657,9 +662,12 @@ fn publish_camera_group_with(
     publish: impl FnOnce(PreparedCameraGroupCommit<'_>) -> irlume_common::Result<()>,
     now: impl Fn() -> u64,
 ) -> irlume_common::Result<String> {
+    let namespace = input.namespace;
     publish_camera_group_preparing_with(
         input,
-        irlume_core::multi_camera::commit::prepare_with_intent,
+        |path, store, digest| {
+            irlume_core::multi_camera::commit::prepare_in(namespace, path, store, digest)
+        },
         publish,
         now,
     )
@@ -679,6 +687,7 @@ fn publish_camera_group_preparing_with(
     now: impl Fn() -> u64,
 ) -> irlume_common::Result<String> {
     let CameraGroupPublication {
+        namespace,
         user,
         pair,
         group_id,
@@ -693,10 +702,11 @@ fn publish_camera_group_preparing_with(
     authorization
         .validate_for(user, &operation, now_unix)
         .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
-    let secondary_path = irlume_core::multi_camera::secondary_store_path(user);
+    let secondary_path = namespace.secondary_path(user);
     let secondary_digest = optional_file_digest(&secondary_path)?;
     let account = irlume_core::account::resolve(user);
-    let store = irlume_core::multi_camera::load_secondary(&secondary_path)
+    let store = namespace
+        .load_secondary(user)
         .map_err(|error| irlume_common::Error::Protocol(error.to_string()))?
         .unwrap_or(irlume_core::multi_camera::SecondaryStore {
             format_version: irlume_core::multi_camera::SECONDARY_STORE_VERSION,
@@ -724,7 +734,7 @@ fn publish_camera_group_preparing_with(
     // capture validated its profile against. A legacy rewrite mid-capture
     // publishes nothing (§4.1: a conflicting mutation never partially
     // activates a group).
-    let primary_path = irlume_core::multi_camera::primary_enrollment_path(user);
+    let primary_path = namespace.primary_path(user);
     let primary_bytes = std::fs::read(&primary_path)
         .map_err(|error| irlume_common::Error::Io(error.to_string()))?;
     if irlume_common::sha256_hex(&primary_bytes) != start_primary_sha256 {
@@ -733,7 +743,8 @@ fn publish_camera_group_preparing_with(
         ));
     }
     inactive_store_write_refusal(&store, &primary_bytes)?;
-    let current_enr = irlume_core::storage::load_path_unlocked(user, &primary_path)
+    let current_enr = namespace
+        .load_unmoved(user)
         .map_err(|error| irlume_common::Error::Protocol(error.to_string()))?
         .ok_or_else(|| {
             irlume_common::Error::Protocol("the primary enrollment vanished during capture".into())
@@ -4287,6 +4298,9 @@ impl Engine {
         // halves its strength per dropped character.
         let embed_space = format!("embed:{}", model.sha256());
         Ok(Self {
+            enrollment_store: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+            enrollment_generation: [0; 16],
+            expected_profile_generation: None,
             camera_selection: None,
             det: Detector::load_from_file(det_path)?,
             emb: Embedder::load_from_memory(model.bytes())?,
@@ -4330,6 +4344,84 @@ impl Engine {
             )),
             finalization_started: std::sync::Arc::default(),
         })
+    }
+
+    /// Bind this engine's face data to the selected backend's namespace.
+    #[must_use]
+    pub fn with_enrollment_store(
+        mut self,
+        store: irlume_core::backend_enrollment::EnrollmentStore,
+    ) -> Self {
+        self.enrollment_store = store;
+        self.request_key = std::sync::Arc::new(std::sync::Mutex::new(
+            irlume_core::template_key::RequestTemplateKey::for_store(store),
+        ));
+        self
+    }
+
+    /// Face data namespace for this engine.
+    #[must_use]
+    pub fn enrollment_store(&self) -> irlume_core::backend_enrollment::EnrollmentStore {
+        self.enrollment_store
+    }
+
+    /// The selection attached to this engine's lifetime, not a client choice.
+    #[must_use]
+    pub fn profile_selection(&self) -> irlume_common::backend::Selection {
+        irlume_common::backend::Selection {
+            backend: self.enrollment_store.backend(),
+            generation: self.enrollment_generation,
+        }
+    }
+
+    /// Retain the accepted generation for this worker operation only.
+    pub fn expect_profile_generation(&mut self, generation: Option<[u8; 16]>) {
+        self.expected_profile_generation = generation;
+    }
+
+    /// Check the accepted generation at the final store publication boundary.
+    ///
+    /// # Errors
+    /// Returns a policy refusal if the active generation no longer matches.
+    pub fn validate_profile_publication(&self) -> irlume_common::Result<()> {
+        if self
+            .expected_profile_generation
+            .is_some_and(|generation| generation != self.profile_selection().generation)
+        {
+            return Err(irlume_common::Error::Policy(
+                "the inference backend changed; refresh face profiles before confirming again"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Publish a mutation without bypassing its backend-generation check.
+    ///
+    /// # Errors
+    /// Returns the backend admission, ownership or persistence error.
+    pub fn save_profile(
+        &self,
+        enrollment: &irlume_core::storage::Enrollment,
+    ) -> irlume_common::Result<()> {
+        self.enrollment_store
+            .save_with_publisher(enrollment, |path, bytes| {
+                self.validate_profile_publication()?;
+                irlume_common::write_atomic_reporting(path, bytes, 0o600)
+                    .map_err(|error| irlume_common::Error::Io(error.to_string()))
+            })
+    }
+
+    /// Inject an active backend and generation in a device-free fixture.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_fixture_profile_selection(&mut self, selection: irlume_common::backend::Selection) {
+        self.enrollment_generation = selection.generation;
+        self.enrollment_store =
+            irlume_core::backend_enrollment::EnrollmentStore::for_backend(selection.backend);
+        self.request_key = std::sync::Arc::new(std::sync::Mutex::new(
+            irlume_core::template_key::RequestTemplateKey::for_store(self.enrollment_store),
+        ));
     }
 
     /// Point the engine at a signal asked between whole captures, so a long
@@ -7263,7 +7355,7 @@ impl Engine {
         }
         // Preserve the no-store instant deny without starting a loader or
         // creating its lock files. Other metadata failures reach the real load.
-        if matches!(std::fs::metadata(irlume_core::storage::profile_path(user)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        if matches!(std::fs::metadata(self.enrollment_store.primary_path(user)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
         {
             return Ok(Outcome::deny(
                 OutcomeKind::SetupUnavailable,
@@ -7306,6 +7398,7 @@ impl Engine {
             let selected = {
                 let mut keys = self.request_key();
                 account_selection::select_account_classified(
+                    self.enrollment_store,
                     user,
                     snapshot,
                     self.camera_selection.as_ref().expect("prepared selection"),
@@ -8691,12 +8784,15 @@ impl Engine {
         let mut compared = false;
         let candidates: Vec<String> = match restrict {
             Some(u) => vec![u.to_string()],
-            None => irlume_core::storage::list_users(),
+            None => self.enrollment_store.list_users(),
         };
         for user in candidates {
             // An unreadable enrollment is a setup failure here as on the
             // authentication path.
-            let Some(enr) = irlume_core::storage::load(&user).map_err(enrollment_unreadable)?
+            let Some(enr) = self
+                .enrollment_store
+                .load(&user)
+                .map_err(enrollment_unreadable)?
             else {
                 continue;
             };
@@ -9575,11 +9671,13 @@ impl Engine {
     ) -> irlume_common::Result<EnrollOutcome> {
         let EnrollmentPublication { replace, observer } = publication;
         observer.check()?;
-        use irlume_core::storage::{self, Enrollment, MAX_SCANS_PER_PROFILE};
+        use irlume_core::storage::{Enrollment, MAX_SCANS_PER_PROFILE};
         let enr = if replace {
             Enrollment::new(user)
         } else {
-            storage::load_unmoved(user)?.unwrap_or_else(|| Enrollment::new(user))
+            self.enrollment_store
+                .load_unmoved(user)?
+                .unwrap_or_else(|| Enrollment::new(user))
         };
         self.validate_operation_primary(&enr, replace)?;
         let want = want.clamp(1, MAX_SCANS_PER_PROFILE);
@@ -9636,14 +9734,17 @@ impl Engine {
         self.validate_camera_request()?;
         let publish = |path: &std::path::Path, bytes: &[u8]| {
             self.with_prepared_camera_publication(|| {
+                observer.check()?;
+                self.validate_profile_publication()?;
                 irlume_common::write_atomic_reporting(path, bytes, 0o600)
                     .map_err(|error| irlume_common::Error::Io(error.to_string()))
             })
         };
         if replace {
-            storage::save_replacement_with_publisher(&enr, publish)?;
+            self.enrollment_store
+                .save_replacement_with_publisher(&enr, publish)?;
         } else {
-            storage::save_with_publisher(&enr, publish)?;
+            self.enrollment_store.save_with_publisher(&enr, publish)?;
         }
         Ok(outcome)
     }
@@ -9996,7 +10097,7 @@ impl Engine {
         // survive this resolution (the entry-point `begin_attempt` is the
         // first line of defense; this is the second).
         self.secondary_attempt = None;
-        let primary_path = irlume_core::multi_camera::primary_enrollment_path(user);
+        let primary_path = self.enrollment_store.primary_path(user);
         let live_binding = irlume_core::multi_camera::GroupPair::Ordinary {
             rgb: live.0.clone(),
             ir: live.1.clone(),
@@ -10006,7 +10107,7 @@ impl Engine {
             .as_ref()
             .is_none_or(|bind| bind.matches_binding(&live_binding));
         if !primary_matches {
-            let secondary_path = irlume_core::multi_camera::secondary_store_path(user);
+            let secondary_path = self.enrollment_store.secondary_path(user);
             let pinned =
                 irlume_core::multi_camera::coordinator::SecondaryAuthContext::pin_with_source(
                     &secondary_path,
@@ -10075,8 +10176,8 @@ impl Engine {
             .as_ref()
             .is_some_and(|binding| !binding.matches_binding(&live_binding))
         {
-            let secondary_path = irlume_core::multi_camera::secondary_store_path(user);
-            let primary_path = irlume_core::multi_camera::primary_enrollment_path(user);
+            let secondary_path = self.enrollment_store.secondary_path(user);
+            let primary_path = self.enrollment_store.primary_path(user);
             let pinned = irlume_core::multi_camera::coordinator::SecondaryAuthContext::pin_with_primary_snapshot(
                 irlume_core::multi_camera::coordinator::StrictPinStores { user, secondary_path: &secondary_path, primary_path: &primary_path },
                 &primary, &bytes, &live_binding, &mut *self.request_key(),
@@ -10168,7 +10269,9 @@ impl Engine {
     ) -> irlume_common::Result<AddScanOutcome> {
         observer.check()?;
         use irlume_core::storage::{self, FaceScan, MAX_SCANS_PER_PROFILE};
-        let mut enr = storage::load_unmoved(user)?
+        let mut enr = self
+            .enrollment_store
+            .load_unmoved(user)?
             .ok_or_else(|| irlume_common::Error::Protocol(format!("'{user}' is not enrolled")))?;
         let idx = enr
             .profiles
@@ -10289,7 +10392,7 @@ impl Engine {
                 "enrollment stopped before publication".into(),
             ));
         }
-        storage::save(&enr)?;
+        self.save_profile(&enr)?;
         Ok(AddScanOutcome {
             added_scans: added,
             total,
@@ -10396,9 +10499,9 @@ impl Engine {
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         observer: &dyn EnrollmentObserver,
     ) -> irlume_common::Result<String> {
-        use irlume_core::storage::{self, MAX_SCANS_PER_PROFILE};
+        use irlume_core::storage::MAX_SCANS_PER_PROFILE;
         observer.check()?;
-        let primary_path = irlume_core::multi_camera::primary_enrollment_path(user);
+        let primary_path = self.enrollment_store.primary_path(user);
         let primary_bytes = std::fs::read(&primary_path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 irlume_common::Error::Protocol(format!("'{user}' is not enrolled"))
@@ -10408,7 +10511,9 @@ impl Engine {
         })?;
         let primary_bytes = irlume_common::SecretBytes::new(primary_bytes);
         let start_primary_sha256 = irlume_common::sha256_hex(primary_bytes.expose());
-        let enr = storage::load_unmoved(user)?
+        let enr = self
+            .enrollment_store
+            .load_unmoved(user)?
             .ok_or_else(|| irlume_common::Error::Protocol(format!("'{user}' is not enrolled")))?;
         if optional_file_digest(&primary_path)?.as_deref() != Some(start_primary_sha256.as_str()) {
             return Err(irlume_common::Error::Protocol(
@@ -10460,8 +10565,9 @@ impl Engine {
                 "this camera pair is already the primary camera; enroll a DIFFERENT pair as a secondary group".into(),
             ));
         }
-        let secondary_path = irlume_core::multi_camera::secondary_store_path(user);
-        let existing = irlume_core::multi_camera::load_secondary(&secondary_path)
+        let existing = self
+            .enrollment_store
+            .load_secondary(user)
             .map_err(|error| irlume_common::Error::Protocol(error.to_string()))?;
         if let Some(store) = &existing {
             if let Some(group) = store.group_for_binding(&pair) {
@@ -10585,6 +10691,7 @@ impl Engine {
         self.validate_camera_request()?;
         publish_camera_group_with(
             CameraGroupPublication {
+                namespace: self.enrollment_store,
                 user,
                 pair: &pair,
                 group_id: &group_id,
@@ -10598,7 +10705,10 @@ impl Engine {
                 authorization,
                 now_unix,
             },
-            |prepared| self.publish_active_camera_group(prepared, observer),
+            |prepared| {
+                self.validate_profile_publication()?;
+                self.publish_active_camera_group(prepared, observer)
+            },
             || {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -10650,8 +10760,10 @@ impl Engine {
         authorization
             .validate_for(user, &operation, now_unix)
             .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
-        let secondary_path = irlume_core::multi_camera::secondary_store_path(user);
-        let store = irlume_core::multi_camera::load_secondary(&secondary_path)
+        let secondary_path = self.enrollment_store.secondary_path(user);
+        let store = self
+            .enrollment_store
+            .load_secondary(user)
             .map_err(|error| irlume_common::Error::Protocol(error.to_string()))?
             .ok_or_else(|| {
                 irlume_common::Error::Protocol("no secondary cameras are enrolled".into())
@@ -10670,12 +10782,19 @@ impl Engine {
         let mut next = store.clone();
         next.generation += 1;
         next.groups.retain(|g| g.id.as_str() != group);
-        irlume_core::multi_camera::commit::publish_with_intent(
+        irlume_core::multi_camera::commit::prepare_in(
+            self.enrollment_store,
             &secondary_path,
             &next,
             &next.primary_snapshot_sha256,
         )
-        .map_err(|error| irlume_common::Error::Protocol(error.to_string()))
+        .map_err(|error| irlume_common::Error::Protocol(error.to_string()))?
+        .with_account_publication(user, |commit| {
+            self.validate_profile_publication()?;
+            commit
+                .publish()
+                .map_err(|error| irlume_common::Error::Protocol(error.to_string()))
+        })
     }
 
     #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
@@ -10693,7 +10812,7 @@ impl Engine {
     ) -> irlume_common::Result<irlume_common::PositionReport> {
         // This user's calibrated pitch neutral, if any (read-only; absent = global default).
         let pitch_neutral = user
-            .and_then(|u| irlume_core::storage::load(u).ok().flatten())
+            .and_then(|u| self.enrollment_store.load(u).ok().flatten())
             .and_then(|e| e.pitch_neutral());
 
         let rgb = irlume_camera::capture_rgb_burst_with_progress(
@@ -10740,7 +10859,7 @@ impl Engine {
             return Err(irlume_common::Error::Preempted("framing cancelled".into()));
         }
         let pitch_neutral = user
-            .and_then(|u| irlume_core::storage::load(u).ok().flatten())
+            .and_then(|u| self.enrollment_store.load(u).ok().flatten())
             .and_then(|e| e.pitch_neutral());
         if self.should_stop() || std::time::Instant::now() >= deadline {
             return Err(irlume_common::Error::Preempted(
@@ -17919,8 +18038,9 @@ mod engine_tests {
             .split_once("/// One framing-guide sample")
             .expect("add-scan method ends before the framing guide")
             .0;
-        assert!(method.contains("storage::load_unmoved(user)?"));
-        assert!(!method.contains("storage::load(user)?"));
+        assert!(method.contains(".enrollment_store\n            .load_unmoved(user)?"));
+        assert!(!method.contains(".load(user)?"));
+        assert!(!method.contains("storage::load"));
     }
 
     #[test]

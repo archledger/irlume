@@ -522,6 +522,9 @@ pub(crate) fn request_kind(req: &Request) -> Option<(LiveOperationKind, bool)> {
     use LiveOperationKind as K;
     use Request::*;
     Some(match req {
+        BackendProfileMutation { mutation, .. } => {
+            return request_kind(&mutation.clone().into_legacy_operation())
+        }
         Authenticate { .. } => (K::Authentication, false),
         // A disarm's token release checks the account's password and hands
         // the token out: a credential release, shown to root and its account
@@ -555,6 +558,7 @@ pub(crate) fn request_kind(req: &Request) -> Option<(LiveOperationKind, bool)> {
         }
         ListProfiles { .. } => (K::ProfileRead, false),
         DeleteProfile { .. }
+        | DeleteAllFaceData { .. }
         | DeleteScan { .. }
         | ForgetRecognizer { .. }
         | RenameProfile { .. }

@@ -673,6 +673,7 @@ fn check_ordinary_group_publication_cancellation(use_stop: bool) {
         let observer_cancelled = Cell::new(false);
         let result = publish_camera_group_preparing_with(
             CameraGroupPublication {
+                namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
                 user: "pad-contract",
                 pair: &pair,
                 group_id: "cam-046d-desk",
@@ -928,6 +929,7 @@ fn guarded_group_publication_refuses_exact_primary_bytes_or_authorization_drift_
         let published_called = Cell::new(false);
         let result = publish_camera_group_preparing_with(
             CameraGroupPublication {
+                namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
                 user: "pad-contract",
                 pair: &pair,
                 group_id: "cam-046d-desk",
@@ -998,6 +1000,7 @@ fn guarded_group_publication_preserves_a_concurrent_secondary_write_after_prepar
     let expected = serde_json::to_vec(&concurrent).unwrap();
     let result = publish_camera_group_preparing_with(
         CameraGroupPublication {
+            namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
             user: "pad-contract",
             pair: &pair,
             group_id: "cam-046d-desk",
@@ -1062,6 +1065,7 @@ fn guarded_group_publication_holds_account_lock_through_consuming_callback() {
     );
     let result = publish_camera_group_with(
         CameraGroupPublication {
+            namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
             user: "pad-contract",
             pair: &pair,
             group_id: "cam-046d-desk",
@@ -1104,6 +1108,7 @@ fn guarded_group_publication_refuses_account_drift_after_preparation() {
     let drift = std::cell::RefCell::new(None);
     let result = publish_camera_group_preparing_with(
         CameraGroupPublication {
+            namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
             user: "pad-contract",
             pair: &pair,
             group_id: "cam-046d-desk",
@@ -1462,8 +1467,9 @@ fn add_camera_group_loads_the_primary_without_moving_its_key() {
         .split_once("/// Removes one secondary camera group")
         .expect("add-camera method ends before remove-camera")
         .0;
-    assert!(method.contains("storage::load_unmoved(user)?"));
-    assert!(!method.contains("storage::load(user)?"));
+    assert!(method.contains(".enrollment_store\n            .load_unmoved(user)?"));
+    assert!(!method.contains(".load(user)?"));
+    assert!(!method.contains("storage::load"));
 }
 
 #[test]

@@ -208,6 +208,7 @@ mod split_runtime_gates {
             user: user.into(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         }
     }
 

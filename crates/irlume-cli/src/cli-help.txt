@@ -31,6 +31,7 @@ ENROLLMENT & AUTH
                         or authorized split pair for this operation only
                         (split stays refused until activation)
   profiles [list|add-scan|remove-camera|rename|delete|forget-model|eyes-open off]   manage profiles
+  profiles delete --all [--user U]            remove both face enrollment stores for one account
                         (one-release migration only: clears the retired gate;
                         it cannot be turned on, see issue #386)
   identify              1:N "who is this?" (all users as root; else scoped to you)

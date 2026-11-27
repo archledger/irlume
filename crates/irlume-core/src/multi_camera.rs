@@ -160,9 +160,7 @@ pub fn group_summaries_with_presence(
 /// nor open the store. Writers create the directory before publication.
 #[must_use]
 pub fn secondary_store_path(user: &str) -> PathBuf {
-    irlume_common::state_dir()
-        .join("cameras")
-        .join(format!("{user}.json"))
+    crate::backend_enrollment::EnrollmentStore::HYBRID.secondary_path(user)
 }
 
 /// The staging tag of [`save_secondary`]'s writes.
@@ -641,6 +639,42 @@ pub fn load_secondary(path: &Path) -> Result<Option<SecondaryStore>, SecondarySt
     load_secondary_resolved(path, existing_key_for)
 }
 
+impl crate::backend_enrollment::EnrollmentStore {
+    /// Load a secondary store with only its namespace's template key.
+    ///
+    /// # Errors
+    /// Returns pending-removal, key, parsing or I/O errors.
+    pub fn load_secondary(self, user: &str) -> Result<Option<SecondaryStore>, SecondaryStoreError> {
+        self.require_available(user).map_err(key_unavailable)?;
+        load_secondary_with_source(
+            &self.secondary_path(user),
+            &mut crate::template_key::RequestTemplateKey::for_store(self),
+        )
+    }
+
+    /// Resolve this namespace's existing secondary-store key without writing it.
+    ///
+    /// # Errors
+    /// Returns a layout, pending removal or unseal error.
+    pub fn existing_secondary_key(
+        self,
+        user: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, SecondaryStoreError> {
+        self.require_available(user).map_err(key_unavailable)?;
+        if !crate::template_key::tpm_available() {
+            return Ok(None);
+        }
+        crate::template_key::load_in(
+            self,
+            user,
+            &mut crate::account::Account::new(user),
+            crate::template_key::KeyLoadPolicy::ReadOnly,
+        )
+        .map(Some)
+        .map_err(key_unavailable)
+    }
+}
+
 /// [`load_secondary`] with an explicit key: `Some` decrypts an envelope (or
 /// reads a legacy plaintext store unchanged); `None` reads legacy plaintext
 /// and FAILS CLOSED on an encrypted store (the key-holder must not be
@@ -816,7 +850,7 @@ pub fn load_secondary_with_key(
 
 /// Parses persisted store bytes: legacy plaintext v1, or the encrypted v2
 /// envelope decrypted under `key` (`None` + encrypted = fail closed).
-fn parse_store_bytes(
+pub(crate) fn parse_store_bytes(
     bytes: &[u8],
     key: Option<&[u8]>,
 ) -> Result<SecondaryStore, SecondaryStoreError> {

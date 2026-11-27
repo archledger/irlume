@@ -2372,8 +2372,8 @@ impl Engine {
                 let resolved = resolve_ir_only_scope_read_only_at(
                     &IrOnlyStores {
                         user,
-                        primary_path: &irlume_core::multi_camera::primary_enrollment_path(user),
-                        secondary_path: &irlume_core::multi_camera::secondary_store_path(user),
+                        primary_path: &self.enrollment_store.primary_path(user),
+                        secondary_path: &self.enrollment_store.secondary_path(user),
                     },
                     primary,
                     (target.rgb_identity(), target.identity()),
@@ -2396,8 +2396,8 @@ impl Engine {
         resolve_ir_only_scope_at(
             &IrOnlyStores {
                 user,
-                primary_path: &irlume_core::multi_camera::primary_enrollment_path(user),
-                secondary_path: &irlume_core::multi_camera::secondary_store_path(user),
+                primary_path: &self.enrollment_store.primary_path(user),
+                secondary_path: &self.enrollment_store.secondary_path(user),
             },
             primary,
             (target.rgb_identity(), target.identity()),
@@ -2422,6 +2422,7 @@ impl Engine {
             TraceStageTimer::new(sink, irlume_common::diagnostics::TraceStage::EnrollmentLoad)
         });
         let (sender, receiver) = std::sync::mpsc::channel();
+        let store = self.enrollment_store;
         let user = user.to_string();
         #[cfg(feature = "ir-only-evaluation")]
         let evaluation = self.request_evaluation.clone();
@@ -2437,9 +2438,9 @@ impl Engine {
                 // adopts the key into its request source and pins the
                 // scope by the bytes (ADR-0028 §4-5).
                 let loaded = if read_only {
-                    irlume_core::storage::load_snapshot_read_only(&user)
+                    store.load_snapshot_read_only(&user)
                 } else {
-                    irlume_core::storage::load_snapshot(&user)
+                    store.load_snapshot(&user)
                 };
                 let _ = sender.send(loaded);
             })
@@ -2540,13 +2541,14 @@ impl Engine {
         }
         // The one unsealed allocation moves into the call's source; nothing
         // keeps a second copy.
-        let mut keys = irlume_core::template_key::RequestTemplateKey::production();
+        let mut keys =
+            irlume_core::template_key::RequestTemplateKey::for_store(self.enrollment_store);
         keys.adopt(user, snapshot.key.take());
         match resolve_ir_only_scope_read_only_at(
             &IrOnlyStores {
                 user,
-                primary_path: &irlume_core::multi_camera::primary_enrollment_path(user),
-                secondary_path: &irlume_core::multi_camera::secondary_store_path(user),
+                primary_path: &self.enrollment_store.primary_path(user),
+                secondary_path: &self.enrollment_store.secondary_path(user),
             },
             snapshot,
             (target.rgb_identity(), target.identity()),
@@ -2646,9 +2648,11 @@ impl Engine {
         if legacy_eye_policy(&snapshot.enrollment).is_err() {
             return IrOnlyPreflight::unscoped(Ready::IncompatibleEnrollment);
         }
-        let mut keys = irlume_core::template_key::RequestTemplateKey::production();
+        let mut keys =
+            irlume_core::template_key::RequestTemplateKey::for_store(self.enrollment_store);
         keys.adopt(user, snapshot.key.take());
         let choice = crate::account_selection::select_account_classified(
+            self.enrollment_store,
             user,
             snapshot,
             selection,
@@ -2701,7 +2705,7 @@ impl Engine {
                     return IrOnlyPreflight::unscoped(readiness);
                 }
                 let scope = IrOnlyScope::Primary {
-                    path: irlume_core::multi_camera::primary_enrollment_path(user),
+                    path: self.enrollment_store.primary_path(user),
                     digest: irlume_common::sha256_hex(&snapshot.bytes),
                 };
                 (
@@ -2765,6 +2769,7 @@ impl Engine {
         let selected = {
             let mut keys = self.request_key();
             crate::account_selection::select_account_classified(
+                self.enrollment_store,
                 user,
                 snapshot,
                 self.camera_selection.as_ref().expect("prepared selection"),

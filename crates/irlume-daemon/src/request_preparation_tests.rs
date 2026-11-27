@@ -369,7 +369,7 @@ mod request_preparation_gates {
         let account = sb.dir.join(format!("{user}.json"));
         let before = std::fs::read(&account).unwrap();
         let config = std::fs::read(sb.dir.join("config/cameras.conf")).unwrap();
-        let listing = Request::ListProfiles { user: user.clone(), structured_errors: false, handles: false };
+        let listing = Request::ListProfiles { user: user.clone(), structured_errors: false, handles: false, report_backend_generation: false };
         assert!(matches!(dispatch(listing.clone(), &peer(0), &mut engine), Response::Enrollment { .. }));
         assert!(dispatch_status(&listing, &peer(0)).is_some());
         for (variant, reset) in [("EnrollSplitOn", false), ("EnrollSplitOn", true), ("AddSplitCameraGroupOn", false)] {

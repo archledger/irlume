@@ -5815,6 +5815,41 @@ fn a_flag_with_no_value_is_refused_before_anything_is_destroyed() {
     assert!(out.contains("tester"), "{out}");
 }
 
+#[test]
+fn backend_delete_all_rejects_mixed_scope_before_contacting_daemon() {
+    let sb = Sandbox::new("mixed-face-removal");
+    let log = serve(&sock(&sb), |_| Response::Ok("must not be reached".into()));
+    for args in [
+        &["profiles", "delete", "--all", "--profile", "P"][..],
+        &["profiles", "delete", "--profile=P", "--all"],
+        &["profiles", "delete", "--all", "--scan=S"],
+        &["profiles", "delete", "--all", "--profile"],
+        &["profiles", "delete", "--all", "--scan"],
+    ] {
+        let (code, _, err) = run(&mut sb.cmd(args));
+        let requests = log.lock().unwrap();
+        assert!(
+            code == 2 && requests.is_empty(),
+            "{}: expected a usage error and no request, got {code}, {requests:?}: {err}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn backend_delete_all_never_falls_back_on_an_older_daemon() {
+    let sb = Sandbox::new("older-daemon-face-removal");
+    let log = serve(&sock(&sb), |_| Response::Error("bad request".into()));
+    let (code, _, stderr) = run(&mut sb.cmd(&["profiles", "delete", "--all", "--user", "tester"]));
+    assert_eq!(code, 1);
+    assert!(stderr.contains("removal did not complete"), "{stderr}");
+    assert!(stderr.contains("needs a newer irlumed"), "{stderr}");
+    assert!(matches!(
+        log.lock().unwrap().as_slice(),
+        [Request::DeleteAllFaceData { user }] if user == "tester"
+    ));
+}
+
 /// A slow daemon is not an absent daemon.
 ///
 /// `caps()` and `camera_pair()` fall back to a local probe when the socket poll
@@ -6005,6 +6040,7 @@ fn profiles_listing_renders_profiles_and_toggle_state() {
     let sb = Sandbox::new("proflist");
     serve(&sock(&sb), |req| match req {
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: vec![ProfileSummary {
                 name: "Face Profile 1".into(),
                 scans: vec!["Scan 1".into(), "Glasses".into()],
@@ -6047,6 +6083,7 @@ fn profile_ir_listing_text_and_json_keep_counts_and_targeted_refresh_command() {
         Request::ListProfiles { user, .. } => {
             assert_eq!(user, "tester");
             Response::Enrollment {
+                backend_generation: None,
                 profiles: vec![ProfileSummary {
                     name: "Person's glasses".into(),
                     scans: vec!["s".into()],
@@ -6107,6 +6144,7 @@ fn profile_recognizer_refresh_hint_keeps_the_selected_account() {
         Request::ListProfiles { user, .. } => {
             assert_eq!(user, "tester");
             Response::Enrollment {
+                backend_generation: None,
                 profiles: vec![ProfileSummary {
                     name: "Other model".into(),
                     scans: vec!["s".into()],
@@ -6138,6 +6176,7 @@ fn profile_recognizer_refresh_hint_keeps_the_selected_account() {
 fn profiles_empty_listing_says_none_enrolled() {
     let sb = Sandbox::new("profempty");
     serve(&sock(&sb), |_| Response::Enrollment {
+        backend_generation: None,
         profiles: Vec::new(),
         require_eyes_open: false,
         closure_calibrated: false,
@@ -6161,6 +6200,7 @@ fn profiles_empty_listing_says_none_enrolled() {
 fn profiles_empty_legacy_listing_keeps_the_targeted_cleanup() {
     let sb = Sandbox::new("profempty-legacy");
     serve(&sock(&sb), |_| Response::Enrollment {
+        backend_generation: None,
         profiles: Vec::new(),
         require_eyes_open: true,
         closure_calibrated: false,
@@ -6743,6 +6783,7 @@ fn status_renders_the_full_dashboard_from_daemon_answers() {
     serve(&sock(&sb), |req| match req {
         Request::Ping => Response::Pong,
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: vec![ProfileSummary {
                 name: "Face Profile 1".into(),
                 scans: vec!["Scan 1".into(), "Scan 2".into()],
@@ -6860,6 +6901,7 @@ fn setup_walks_every_step_noninteractively() {
             split_trust: None,
         },
         Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
             profiles: Vec::new(),
             require_eyes_open: false,
             closure_calibrated: false,

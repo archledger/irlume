@@ -483,6 +483,7 @@ pub fn status(args: &[String]) -> ExitCode {
         user: user.clone(),
         structured_errors: true,
         handles: false,
+        report_backend_generation: false,
     }) {
         Some(Response::Enrollment { profiles, .. }) => {
             let scans: usize = profiles.iter().map(|p| p.scans.len()).sum();
@@ -2528,6 +2529,7 @@ pub fn profiles_list(args: &[String]) -> ExitCode {
         user,
         structured_errors: true,
         handles: false,
+        report_backend_generation: false,
     }) {
         Ok(Response::Enrollment {
             profiles,

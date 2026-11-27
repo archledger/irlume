@@ -19,6 +19,7 @@
 //! security/reliability trade the operator opted into.
 
 use crate::account::{Account, Record};
+use crate::backend_enrollment::EnrollmentStore;
 use crate::recovery::RecoveryEnvelope;
 use crate::tpm;
 use crate::{crypto, envelope::SealedEnvelope};
@@ -29,6 +30,8 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+const HYBRID: EnrollmentStore = EnrollmentStore::HYBRID;
 
 /// Return the sealed-template-key directory used by this process so
 /// diagnostics report the same location as key operations.
@@ -45,7 +48,7 @@ pub fn key_dir() -> PathBuf {
         .unwrap_or_else(|_| irlume_common::state_dir().join("template-keys"))
 }
 
-fn recovery_dir() -> PathBuf {
+pub(crate) fn recovery_dir() -> PathBuf {
     std::env::var("IRLUME_RECOVERY_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| irlume_common::state_dir().join("recovery"))
@@ -64,8 +67,15 @@ impl UserStateLock {
         Self::acquire_with_options(user, false, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn acquire_read_only(user: &str) -> Result<Self> {
-        Self::acquire_with_creation(user, false)
+        Self::read_only_in(HYBRID, user)
+    }
+
+    pub(crate) fn read_only_in(store: EnrollmentStore, user: &str) -> Result<Self> {
+        let lock = Self::acquire_with_creation(user, false)?;
+        store.require_available(user)?;
+        Ok(lock)
     }
 
     /// The lock a write takes. Taking it first settles a replacement of
@@ -73,18 +83,25 @@ impl UserStateLock {
     /// ([`crate::replacement::settle_interrupted`]), so the operation that
     /// takes it starts from a finished or undone replacement.
     pub(crate) fn acquire(user: &str) -> Result<Self> {
-        let lock = Self::acquire_with_creation(user, true)?;
-        crate::replacement::settle_interrupted(user, false)?;
-        Ok(lock)
+        Self::acquire_in(HYBRID, user, false)
     }
 
     /// [`Self::acquire`] for a load of the enrollment or the key: a
     /// replacement whose enrollment is published but whose removals fail
     /// is logged and left for the next acquisition, and the load goes on.
     pub(crate) fn acquire_for_load(user: &str) -> Result<Self> {
-        let lock = Self::acquire_with_creation(user, true)?;
-        crate::replacement::settle_interrupted(user, true)?;
+        Self::acquire_in(HYBRID, user, true)
+    }
+
+    pub(crate) fn acquire_in(store: EnrollmentStore, user: &str, loading: bool) -> Result<Self> {
+        let lock = Self::acquire_raw(user)?;
+        store.require_available(user)?;
+        crate::replacement::settle_interrupted(store, user, loading)?;
         Ok(lock)
+    }
+
+    pub(crate) fn acquire_raw(user: &str) -> Result<Self> {
+        Self::acquire_with_creation(user, true)
     }
 
     fn acquire_with_creation(user: &str, create: bool) -> Result<Self> {
@@ -255,26 +272,32 @@ pub enum SealBlocked {
 /// # Errors
 /// Returns an error when the SHA-256 bank cannot be read.
 pub fn new_key_seal_blocked(user: &str) -> Result<Option<SealBlocked>> {
-    if !tpm_available() {
-        return Ok(None);
-    }
-    new_key_seal_blocked_with(
-        reusable_key(user),
-        || tpm::pcrlock_seals_here().unwrap_or(true),
-        tpm::unsupported_policy_pcrs,
-        tpm::pcr_bank_readiness,
-    )
+    HYBRID.new_key_seal_blocked(user)
 }
 
-/// Whether an enrollment write for `user` would keep the account's sealed key
-/// rather than seal a new one: a key is stored and is not recorded for another
-/// uid, the check the save makes before any unseal (a name now held by another
-/// account gets a key of its own, `storage::first_save`). A key recorded
-/// without a uid that the save, once it has unsealed it, finds to be another
-/// account's is not seen here; that write still fails at the seal, as it did
-/// before this check.
+impl EnrollmentStore {
+    /// Check the seal needed to start a new enrollment.
+    ///
+    /// # Errors
+    /// Returns pending-removal or TPM readiness errors.
+    pub fn new_key_seal_blocked(self, user: &str) -> Result<Option<SealBlocked>> {
+        self.require_available(user)?;
+        if !tpm_available() {
+            return Ok(None);
+        }
+        new_key_seal_blocked_with(
+            self.key_path(user).exists()
+                && !key_is_for_another_account(self, user, &mut Account::new(user)),
+            || tpm::pcrlock_seals_here().unwrap_or(true),
+            tpm::unsupported_policy_pcrs,
+            tpm::pcr_bank_readiness,
+        )
+    }
+}
+
+#[cfg(test)]
 fn reusable_key(user: &str) -> bool {
-    has_key(user) && !key_is_for_another_account(user, &mut Account::new(user))
+    has_key(user) && !key_is_for_another_account(HYBRID, user, &mut Account::new(user))
 }
 
 fn new_key_seal_blocked_with(
@@ -299,8 +322,12 @@ fn new_key_seal_blocked_with(
 /// Whether `user`'s sealed template key was recorded for another uid
 /// ([`crate::account`]), as `account` resolves it; `false` when there is no
 /// key or it cannot be read.
-pub(crate) fn key_is_for_another_account(user: &str, account: &mut Account<'_>) -> bool {
-    SealedEnvelope::load(&key_path(user))
+pub(crate) fn key_is_for_another_account(
+    store: EnrollmentStore,
+    user: &str,
+    account: &mut Account<'_>,
+) -> bool {
+    SealedEnvelope::load(&store.key_path(user))
         .is_ok_and(|env| matches!(account.owner(env.uid), crate::account::Owner::Other { .. }))
 }
 
@@ -322,14 +349,15 @@ pub(crate) fn key_is_for_another_account(user: &str, account: &mut Account<'_>) 
 /// what is at the recovery path ([`recovery_forget_removes`]), and
 /// otherwise says to move the path away.
 pub(crate) fn unbound_key_has_another_accounts_recovery(
+    store: EnrollmentStore,
     user: &str,
     account: &mut Account<'_>,
 ) -> Result<bool> {
-    if !SealedEnvelope::load(&key_path(user)).is_ok_and(|env| env.uid.is_none()) {
+    if !SealedEnvelope::load(&store.key_path(user)).is_ok_and(|env| env.uid.is_none()) {
         return Ok(false);
     }
-    let envelope = stored_recovery(user).map_err(|e| {
-        let path = recovery_path(user);
+    let envelope = stored_recovery(store, user).map_err(|e| {
+        let path = store.recovery_path(user);
         let next_step = if recovery_forget_removes(&path) {
             format!(
                 "remove it with `irlume recovery forget`, or move {} away",
@@ -353,7 +381,7 @@ pub(crate) fn unbound_key_has_another_accounts_recovery(
 
 /// Whether the refusal over an unreadable recovery envelope at `path` names
 /// `irlume recovery forget` as the next step: for a regular file, or a
-/// symbolic link, FIFO, socket, or device, which [`forget_recovery_unlocked`]
+/// symbolic link, FIFO, socket, or device, which [`forget_recovery_in`]
 /// removes. It leaves a directory in place, so that refusal says to move
 /// the path away instead.
 fn recovery_forget_removes(path: &Path) -> bool {
@@ -412,17 +440,19 @@ pub(crate) type KeyIsAnotherAccounts<'f> =
 /// stronger TPM policy or onto irlume's DA-exempt storage key
 /// ([`move_kept_key`]).
 pub(crate) fn ensure_enrollment_key_unlocked(
+    store: EnrollmentStore,
     user: &str,
     account: &mut Account<'_>,
     is_other: KeyIsAnotherAccounts<'_>,
 ) -> Result<WriteKey> {
-    ensure_key_with(
+    ensure_key_in(
+        store,
         user,
         account,
         Some(is_other),
-        load_key_unmoved_as,
-        move_kept_key,
-        reseal_key_unlocked,
+        |user, account| load_in(store, user, account, KeyLoadPolicy::Keep),
+        |user, key| move_kept_in(store, user, key),
+        |user, key, uid| reseal_in(store, user, key, uid),
     )
 }
 
@@ -449,32 +479,26 @@ pub(crate) fn ensure_camera_store_key(
     user: &str,
     is_other: KeyIsAnotherAccounts<'_>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let _state = UserStateLock::acquire(user)?;
-    camera_store_key_with(
-        user,
-        &mut Account::new(user),
-        is_other,
-        load_key_unmoved_as,
-        move_kept_key,
-        reseal_key_unlocked,
-    )
+    with_camera_store_key(HYBRID, user, is_other, |key, _| Ok(key))
 }
 
 /// Finish key-dependent preparation before releasing the account lock. The
 /// callback may retain envelope context but must not reacquire the state lock.
 pub(crate) fn with_camera_store_key<R>(
+    store: EnrollmentStore,
     user: &str,
     is_other: KeyIsAnotherAccounts<'_>,
     finish: impl FnOnce(Zeroizing<Vec<u8>>, &UserStateLock) -> Result<R>,
 ) -> Result<R> {
-    let _state = UserStateLock::acquire(user)?;
-    let key = camera_store_key_with(
+    let _state = UserStateLock::acquire_in(store, user, false)?;
+    let key = camera_store_key_in(
+        store,
         user,
         &mut Account::new(user),
         is_other,
-        load_key_unmoved_as,
-        move_kept_key,
-        reseal_key_unlocked,
+        |user, account| load_in(store, user, account, KeyLoadPolicy::Keep),
+        |user, key| move_kept_in(store, user, key),
+        |user, key, uid| reseal_in(store, user, key, uid),
     )?;
     finish(key, &_state)
 }
@@ -484,7 +508,20 @@ pub(crate) fn with_camera_store_key<R>(
 /// stronger policy (`move_kept`) and the seal (`reseal`) passed in. A key
 /// sealed here, because none was stored, is the account's own and is not
 /// checked.
+#[cfg(test)]
 pub(crate) fn camera_store_key_with(
+    user: &str,
+    account: &mut Account<'_>,
+    is_other: KeyIsAnotherAccounts<'_>,
+    load: impl FnMut(&str, &mut Account<'_>) -> Result<Zeroizing<Vec<u8>>>,
+    move_kept: impl FnOnce(&str, &[u8]),
+    reseal: impl FnOnce(&str, &[u8], Option<u32>) -> Result<()>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    camera_store_key_in(HYBRID, user, account, is_other, load, move_kept, reseal)
+}
+
+fn camera_store_key_in(
+    store: EnrollmentStore,
     user: &str,
     account: &mut Account<'_>,
     is_other: KeyIsAnotherAccounts<'_>,
@@ -492,8 +529,9 @@ pub(crate) fn camera_store_key_with(
     move_kept: impl FnOnce(&str, &[u8]),
     reseal: impl FnOnce(&str, &[u8], Option<u32>) -> Result<()>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if !has_key(user) {
-        return ensure_key_with(user, account, None, load, |_, _| {}, reseal).map(|key| key.key);
+    if !store.key_path(user).exists() {
+        return ensure_key_in(store, user, account, None, load, |_, _| {}, reseal)
+            .map(|key| key.key);
     }
     let key = load(user, account)?;
     if is_other(user, &key, account)? {
@@ -520,15 +558,17 @@ pub(crate) struct WriteKey {
 /// durably first ([`crate::replacement`]), so a write that stops part way
 /// is settled the next time the account's state lock is taken.
 struct ReplacedKey {
+    store: EnrollmentStore,
     user: String,
     envelope: Vec<u8>,
 }
 
 impl ReplacedKey {
-    fn set_aside(user: &str) -> Result<Self> {
-        let envelope = std::fs::read(key_path(user)).map_err(|e| Error::Io(e.to_string()))?;
-        crate::replacement::begin(user, Some(&envelope))?;
+    fn set_aside(store: EnrollmentStore, user: &str) -> Result<Self> {
+        let envelope = std::fs::read(store.key_path(user)).map_err(|e| Error::Io(e.to_string()))?;
+        crate::replacement::begin(store, user, Some(&envelope))?;
         Ok(Self {
+            store,
             user: user.to_owned(),
             envelope,
         })
@@ -537,13 +577,14 @@ impl ReplacedKey {
     /// Put the replaced key's envelope back in place of the new key; the
     /// record of the replacement then goes.
     fn put_back(self, why: &str) -> Result<()> {
-        irlume_common::write_0600_atomic(&key_path(&self.user), &self.envelope).map_err(|e| {
-            Error::Io(format!(
-                "{why}, and the template key it replaced could not be put back ({e}); its \
+        irlume_common::write_0600_atomic(&self.store.key_path(&self.user), &self.envelope)
+            .map_err(|e| {
+                Error::Io(format!(
+                    "{why}, and the template key it replaced could not be put back ({e}); its \
                  recovery envelope is kept"
-            ))
-        })?;
-        crate::replacement::undo(&self.user)
+                ))
+            })?;
+        crate::replacement::undo(self.store, &self.user)
     }
 }
 
@@ -583,7 +624,9 @@ impl WriteKey {
             return Ok(());
         };
         match published {
-            Some(irlume_common::AtomicWrite::Durable) => crate::replacement::finish(&replaced.user),
+            Some(irlume_common::AtomicWrite::Durable) => {
+                crate::replacement::finish(replaced.store, &replaced.user)
+            }
             Some(irlume_common::AtomicWrite::VisibleNotDurable(_)) => Ok(()),
             None => replaced.put_back("the enrollment was not written"),
         }
@@ -603,26 +646,46 @@ pub(crate) fn ensure_key_with(
     user: &str,
     account: &mut Account<'_>,
     replace_other: Option<KeyIsAnotherAccounts<'_>>,
+    load: impl FnMut(&str, &mut Account<'_>) -> Result<Zeroizing<Vec<u8>>>,
+    move_kept: impl FnOnce(&str, &[u8]),
+    reseal: impl FnOnce(&str, &[u8], Option<u32>) -> Result<()>,
+) -> Result<WriteKey> {
+    ensure_key_in(
+        HYBRID,
+        user,
+        account,
+        replace_other,
+        load,
+        move_kept,
+        reseal,
+    )
+}
+
+fn ensure_key_in(
+    store: EnrollmentStore,
+    user: &str,
+    account: &mut Account<'_>,
+    replace_other: Option<KeyIsAnotherAccounts<'_>>,
     mut load: impl FnMut(&str, &mut Account<'_>) -> Result<Zeroizing<Vec<u8>>>,
     move_kept: impl FnOnce(&str, &[u8]),
     reseal: impl FnOnce(&str, &[u8], Option<u32>) -> Result<()>,
 ) -> Result<WriteKey> {
     let mut replaced = None;
-    if has_key(user) {
+    if store.key_path(user).exists() {
         match (load(user, account), replace_other) {
             (Ok(key), Some(is_other)) => {
                 if !is_other(user, &key, account)? {
                     move_kept(user, &key);
                     return Ok(WriteKey::kept(key));
                 }
-                replaced = Some(ReplacedKey::set_aside(user)?);
+                replaced = Some(ReplacedKey::set_aside(store, user)?);
             }
             (Ok(key), None) => {
                 move_kept(user, &key);
                 return Ok(WriteKey::kept(key));
             }
             (Err(_), Some(_)) if account.found_other() => {
-                replaced = Some(ReplacedKey::set_aside(user)?);
+                replaced = Some(ReplacedKey::set_aside(store, user)?);
             }
             (Err(error), _) => return Err(error),
         }
@@ -731,7 +794,25 @@ impl RequestTemplateKey {
     /// needed, and lends nothing on a host without a TPM.
     #[must_use]
     pub fn production() -> Self {
-        Self::with_unsealer(existing_key_read_only)
+        Self::for_store(HYBRID)
+    }
+
+    /// A request key source that never loads from the other backend.
+    #[must_use]
+    pub fn for_store(store: EnrollmentStore) -> Self {
+        Self::with_unsealer(move |user| {
+            store.require_available(user)?;
+            if !tpm_available() {
+                return Ok(None);
+            }
+            load_in(
+                store,
+                user,
+                &mut Account::new(user),
+                KeyLoadPolicy::ReadOnly,
+            )
+            .map(Some)
+        })
     }
 
     /// A source with an injected unsealer (tests count and script it).
@@ -840,6 +921,7 @@ pub(crate) fn load_key_as(user: &str, account: &mut Account<'_>) -> Result<Zeroi
 /// Never moves the envelope to a stronger policy, which would unseal the key
 /// a second time inside the request (ADR-0025); irlumed does that at startup
 /// ([`move_to_stronger_policy`]). Resolves the account through `account`.
+#[cfg(test)]
 pub(crate) fn load_key_for_authentication_as(
     user: &str,
     account: &mut Account<'_>,
@@ -873,10 +955,22 @@ pub(crate) fn load_key_unmoved_as(
 /// The caller holds the user state lock it loaded the key under, so the
 /// envelope read here is the one `key` was unsealed from.
 pub(crate) fn move_kept_key(user: &str, key: &[u8]) {
-    move_kept_key_with(user, key, tpm::move_available, tpm::unseal, tpm::seal);
+    move_kept_in(HYBRID, user, key);
+}
+
+pub(crate) fn move_kept_in(store: EnrollmentStore, user: &str, key: &[u8]) {
+    move_kept_at(
+        user,
+        store.key_path(user),
+        key,
+        tpm::move_available,
+        tpm::unseal,
+        tpm::seal,
+    );
 }
 
 /// [`move_kept_key`] with the TPM calls passed in.
+#[cfg(test)]
 pub(crate) fn move_kept_key_with(
     user: &str,
     key: &[u8],
@@ -884,7 +978,17 @@ pub(crate) fn move_kept_key_with(
     unseal: impl FnOnce(&SealedEnvelope) -> Result<Zeroizing<Vec<u8>>>,
     seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
 ) {
-    let path = key_path(user);
+    move_kept_at(user, key_path(user), key, move_available, unseal, seal);
+}
+
+fn move_kept_at(
+    user: &str,
+    path: PathBuf,
+    key: &[u8],
+    move_available: impl FnOnce(&SealedEnvelope) -> bool,
+    unseal: impl FnOnce(&SealedEnvelope) -> Result<Zeroizing<Vec<u8>>>,
+    seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
+) {
     if let Ok(env) = SealedEnvelope::load(&path) {
         move_best_effort(user, &path, &env, key, move_available, unseal, seal);
     }
@@ -914,23 +1018,50 @@ pub(crate) fn move_kept_key_with(
 /// Returns the lock, envelope, unseal, seal, round-trip or save error; the
 /// envelope is then left as it was.
 pub fn move_to_stronger_policy(user: &str) -> Result<Option<tpm::MoveGain>> {
-    if !has_key(user) {
-        return Ok(None);
+    HYBRID.move_template_key(user)
+}
+
+impl EnrollmentStore {
+    /// Move the key for this store to a stronger policy when one is available.
+    ///
+    /// # Errors
+    /// As [`move_to_stronger_policy`].
+    pub fn move_template_key(self, user: &str) -> Result<Option<tpm::MoveGain>> {
+        self.require_available(user)?;
+        if !self.key_path(user).exists() {
+            return Ok(None);
+        }
+        let _state = UserStateLock::acquire_in(self, user, false)?;
+        move_at(
+            user,
+            self.key_path(user),
+            tpm::unseal_for_move,
+            tpm::move_available,
+            tpm::seal,
+        )
     }
-    let _state = UserStateLock::acquire(user)?;
-    move_with(user, tpm::unseal_for_move, tpm::move_available, tpm::seal)
 }
 
 /// [`move_to_stronger_policy`] with the TPM calls passed in. Unlike the
 /// best-effort move in [`load_key_with`], a failed seal, round trip or save
 /// is an error, so irlumed can say the key stayed where it was.
+#[cfg(test)]
 fn move_with(
     user: &str,
+    unseal: impl FnMut(&SealedEnvelope) -> Result<Zeroizing<Vec<u8>>>,
+    move_available: impl FnOnce(&SealedEnvelope) -> bool,
+    seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
+) -> Result<Option<tpm::MoveGain>> {
+    move_at(user, key_path(user), unseal, move_available, seal)
+}
+
+fn move_at(
+    user: &str,
+    path: PathBuf,
     mut unseal: impl FnMut(&SealedEnvelope) -> Result<Zeroizing<Vec<u8>>>,
     move_available: impl FnOnce(&SealedEnvelope) -> bool,
     seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
 ) -> Result<Option<tpm::MoveGain>> {
-    let path = key_path(user);
     let env = SealedEnvelope::load(&path)?;
     if !move_available(&env) {
         return Ok(None);
@@ -1021,17 +1152,56 @@ pub(crate) fn load_key_with(
     user: &str,
     account: &mut Account<'_>,
     policy: KeyLoadPolicy,
+    unseal: impl FnMut(&SealedEnvelope) -> Result<Zeroizing<Vec<u8>>>,
+    move_available: impl FnOnce(&SealedEnvelope) -> bool,
+    seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    load_at(HYBRID, user, account, policy, unseal, move_available, seal)
+}
+
+pub(crate) fn load_in(
+    store: EnrollmentStore,
+    user: &str,
+    account: &mut Account<'_>,
+    policy: KeyLoadPolicy,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let unseal = if policy == KeyLoadPolicy::ReadOnly {
+        tpm::unseal_read_only
+    } else {
+        tpm::unseal
+    };
+    load_at(
+        store,
+        user,
+        account,
+        policy,
+        unseal,
+        tpm::move_available,
+        tpm::seal,
+    )
+}
+
+fn load_at(
+    store: EnrollmentStore,
+    user: &str,
+    account: &mut Account<'_>,
+    policy: KeyLoadPolicy,
     mut unseal: impl FnMut(&SealedEnvelope) -> Result<Zeroizing<Vec<u8>>>,
     move_available: impl FnOnce(&SealedEnvelope) -> bool,
     seal: impl FnOnce(&[u8]) -> Result<SealedEnvelope>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let path = key_path(user);
+    let path = store.key_path(user);
     if !path.exists() {
         return Err(Error::Policy(format!(
             "no template key sealed for '{user}'"
         )));
     }
     let env = SealedEnvelope::load(&path)?;
+    if store != HYBRID && env.uid.is_none() {
+        return Err(Error::Policy(
+            "LiteRT template key has no account UID".into(),
+        ));
+    }
     // A key sealed for another uid is never unsealed (the account's
     // enrollment then reads as absent; see `storage`).
     account.require(Record::TemplateKey, env.uid)?;
@@ -1056,7 +1226,7 @@ pub(crate) fn load_key_with(
 
 /// Move `key`, `user`'s template key unsealed from `env` at `path`, to a
 /// better envelope when one is available, keeping the uid `env` records:
-/// the steps of [`move_with`]. Best effort: a failed seal, round trip or
+/// the steps of [`move_at`]. Best effort: a failed seal, round trip or
 /// save, or a candidate that gains nothing, leaves `env` in place.
 fn move_best_effort(
     user: &str,
@@ -1100,20 +1270,24 @@ pub fn reseal_key(user: &str, key: &[u8]) -> Result<()> {
 
 /// Seal `key` for `user`, recording `uid` as the account it belongs to.
 fn reseal_key_unlocked(user: &str, key: &[u8], uid: Option<u32>) -> Result<()> {
+    reseal_in(HYBRID, user, key, uid)
+}
+
+fn reseal_in(store: EnrollmentStore, user: &str, key: &[u8], uid: Option<u32>) -> Result<()> {
     if key.len() != crypto::KEY_LEN {
         return Err(Error::Policy(format!(
             "template key must be {} bytes",
             crypto::KEY_LEN
         )));
     }
-    let dir = key_dir();
+    let dir = store.key_dir();
     std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
     let mut env = tpm::seal(key)?;
     env.uid = uid;
     // Through the storage key record, which records a move off the original
     // storage key (ADR-0034, Phase 3 amendment); a write that is visible but
     // not durable is an error, as for `SealedEnvelope::save`.
-    let path = key_path(user);
+    let path = store.key_path(user);
     let written = crate::storage_key::publish_envelope(
         &path,
         irlume_common::tpm_readiness::EnvelopeKind::TemplateKey,
@@ -1136,7 +1310,11 @@ pub fn forget_key(user: &str) -> Result<()> {
 }
 
 pub(crate) fn forget_key_unlocked(user: &str) -> Result<()> {
-    let path = key_path(user);
+    forget_key_in(HYBRID, user)
+}
+
+pub(crate) fn forget_key_in(store: EnrollmentStore, user: &str) -> Result<()> {
+    let path = store.key_path(user);
     if path.exists() {
         std::fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?;
     }
@@ -1158,9 +1336,7 @@ pub(crate) fn forget_key_unlocked(user: &str) -> Result<()> {
 /// ([`crate::account`]).
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn setup_recovery(user: &str, passphrase: &[u8]) -> Result<()> {
-    crate::recovery::check_new_passphrase(passphrase)?;
-    let _state = UserStateLock::acquire(user)?;
-    setup_recovery_with(user, passphrase, load_key_unmoved_as, move_kept_key)
+    HYBRID.setup_recovery(user, passphrase)
 }
 
 /// [`setup_recovery`] once the passphrase passed and the user state lock is
@@ -1168,7 +1344,18 @@ pub fn setup_recovery(user: &str, passphrase: &[u8]) -> Result<()> {
 /// a key the setup keeps to a stronger policy (`move_kept`) passed in. The
 /// key moves only once it is found to be the account's, so a refused setup
 /// leaves the key file as it was.
+#[cfg(test)]
 pub(crate) fn setup_recovery_with(
+    user: &str,
+    passphrase: &[u8],
+    load: impl FnOnce(&str, &mut Account<'_>) -> Result<Zeroizing<Vec<u8>>>,
+    move_kept: impl FnOnce(&str, &[u8]),
+) -> Result<()> {
+    setup_recovery_in(HYBRID, user, passphrase, load, move_kept)
+}
+
+fn setup_recovery_in(
+    store: EnrollmentStore,
     user: &str,
     passphrase: &[u8],
     load: impl FnOnce(&str, &mut Account<'_>) -> Result<Zeroizing<Vec<u8>>>,
@@ -1177,11 +1364,11 @@ pub(crate) fn setup_recovery_with(
     let mut account = Account::new(user);
     // `load` refuses a key sealed for another uid; one without a uid is
     // checked against the records coupled to it.
-    let key_uid = SealedEnvelope::load(&key_path(user))
+    let key_uid = SealedEnvelope::load(&store.key_path(user))
         .ok()
         .and_then(|env| env.uid);
     let key = load(user, &mut account)?;
-    require_key_is_the_accounts(user, &key, key_uid, &mut account).map_err(|e| match e {
+    require_key_is_the_accounts(store, user, &key, key_uid, &mut account).map_err(|e| match e {
         Error::Policy(message) => Error::Policy(format!(
             "no recovery passphrase was set for '{user}': {message}"
         )),
@@ -1191,7 +1378,7 @@ pub(crate) fn setup_recovery_with(
     move_kept(user, &key);
     let mut env = crate::recovery::wrap(passphrase, &key)?;
     env.uid = uid;
-    save_recovery(user, &env)
+    save_recovery_in(store, user, &env)
 }
 
 /// `Ok` when `key`, `user`'s template key recording `key_uid`, may be wrapped
@@ -1207,15 +1394,16 @@ pub(crate) fn setup_recovery_with(
 ///   and so kept; once the account has enrolled again its enrollment
 ///   records the account's uid, and the envelope is replaced.
 fn require_key_is_the_accounts(
+    store: EnrollmentStore,
     user: &str,
     key: &[u8],
     key_uid: Option<u32>,
     account: &mut Account<'_>,
 ) -> Result<()> {
-    let enrollment_uid = crate::storage::stored_enrollment_uid(user, Some(key));
+    let enrollment_uid = crate::storage::stored_enrollment_uid_in(store, user, Some(key));
     account.require(Record::Enrollment, enrollment_uid)?;
     if key_uid.is_none() && enrollment_uid.is_none() {
-        if let Ok(existing) = load_recovery(user) {
+        if let Ok(Some(existing)) = stored_recovery(store, user) {
             account.require(Record::Recovery, existing.uid)?;
         }
     }
@@ -1230,35 +1418,51 @@ fn require_key_is_the_accounts(
 /// the restored key does not read a stored enrollment or added-camera store.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn restore_from_recovery(user: &str, passphrase: &[u8]) -> Result<()> {
-    let _state = UserStateLock::acquire(user)?;
-    restore_from_recovery_unlocked(user, passphrase)
+    HYBRID.restore_from_recovery(user, passphrase)
 }
 
+#[cfg(test)]
 pub(crate) fn restore_from_recovery_unlocked(user: &str, passphrase: &[u8]) -> Result<()> {
     restore_with(user, passphrase, reseal_key_unlocked)
 }
 
 /// [`restore_from_recovery_unlocked`] with the seal passed in.
+#[cfg(test)]
 pub(crate) fn restore_with(
     user: &str,
     passphrase: &[u8],
     reseal: impl FnOnce(&str, &[u8], Option<u32>) -> Result<()>,
 ) -> Result<()> {
-    let path = recovery_path(user);
+    restore_in(HYBRID, user, passphrase, reseal)
+}
+
+fn restore_in(
+    store: EnrollmentStore,
+    user: &str,
+    passphrase: &[u8],
+    reseal: impl FnOnce(&str, &[u8], Option<u32>) -> Result<()>,
+) -> Result<()> {
+    let path = store.recovery_path(user);
     if !path.exists() {
         return Err(Error::Policy(format!(
             "no recovery passphrase set for '{user}'; run `irlume recovery setup`"
         )));
     }
-    let env = load_recovery(user)?;
+    let env = stored_recovery(store, user)?
+        .ok_or_else(|| Error::Policy("no recovery passphrase set".into()))?;
     // A recovery file, or the key it restores, written for another uid
     // restores nothing: it would re-seal that account's key for this one. A
     // recovery file from an earlier release records no uid, so the key's
     // own uid decides; a key that cannot be read has none to keep.
-    let existing = SealedEnvelope::load(&key_path(user))
+    let existing = SealedEnvelope::load(&store.key_path(user))
         .ok()
         .and_then(|key| key.uid);
     let mut account = Account::new(user);
+    if store != HYBRID && env.uid.is_none() {
+        return Err(Error::Policy(
+            "LiteRT recovery envelope has no account UID".into(),
+        ));
+    }
     account.require(Record::Recovery, env.uid)?;
     account.require(Record::TemplateKey, existing)?;
     let uid = account.uid_to_record(Record::TemplateKey, env.uid.or(existing))?;
@@ -1274,7 +1478,7 @@ pub(crate) fn restore_with(
     // the key records a uid, the enrollment may, and one recorded for
     // another uid means the key protects that account's templates, so it is
     // not sealed for this one.
-    let enrollment = crate::storage::inspect_recovery_enrollment(user, &key)?;
+    let enrollment = crate::storage::inspect_recovery_enrollment_in(store, user, &key)?;
     let enrollment_uid = match enrollment {
         crate::storage::RecoveryEnrollment::Absent
         | crate::storage::RecoveryEnrollment::Unbound => None,
@@ -1299,15 +1503,16 @@ pub(crate) fn restore_with(
 /// go through `forget_recovery_unlocked`.
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn forget_recovery(user: &str) -> Result<()> {
-    let _state = UserStateLock::acquire(user)?;
-    if let Ok(env) = load_recovery(user) {
-        Account::new(user).require(Record::Recovery, env.uid)?;
-    }
-    forget_recovery_unlocked(user)
+    HYBRID.forget_recovery(user)
 }
 
+#[cfg(test)]
 pub(crate) fn forget_recovery_unlocked(user: &str) -> Result<()> {
-    let path = recovery_path(user);
+    forget_recovery_in(HYBRID, user)
+}
+
+pub(crate) fn forget_recovery_in(store: EnrollmentStore, user: &str) -> Result<()> {
+    let path = store.recovery_path(user);
     match std::fs::symlink_metadata(&path) {
         Ok(_) => std::fs::remove_file(&path).map_err(|e| Error::Io(e.to_string()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1331,16 +1536,22 @@ fn forget_recovery_unlocked_no_lock(user: &str) -> Result<()> {
     forget_recovery_unlocked(user)
 }
 
+#[cfg(test)]
 fn save_recovery(user: &str, env: &RecoveryEnvelope) -> Result<()> {
-    let dir = recovery_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| Error::Io(e.to_string()))?;
+    save_recovery_in(HYBRID, user, env)
+}
+
+fn save_recovery_in(store: EnrollmentStore, user: &str, env: &RecoveryEnvelope) -> Result<()> {
+    let path = store.recovery_path(user);
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| Error::Io(e.to_string()))?;
     let json = serde_json::to_vec_pretty(env).map_err(|e| Error::Protocol(e.to_string()))?;
-    let path = recovery_path(user);
     // Atomic: replacing a recovery envelope must not corrupt the existing one on
     // a failed write; it is the last-resort backstop after a TPM seal breaks.
     irlume_common::write_0600_atomic(&path, &json).map_err(|e| Error::Io(e.to_string()))
 }
 
+#[cfg(test)]
 fn load_recovery(user: &str) -> Result<RecoveryEnvelope> {
     let data = read_recovery_file(&recovery_path(user)).map_err(|e| Error::Io(e.to_string()))?;
     serde_json::from_slice(&data).map_err(|e| Error::Protocol(e.to_string()))
@@ -1379,10 +1590,13 @@ fn read_recovery_file(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
-/// [`load_recovery`], with `Ok(None)` when no recovery envelope is stored.
+/// Read the recovery envelope, returning `Ok(None)` when none is stored.
 /// A stored one that cannot be read or parsed is an error.
-fn stored_recovery(user: &str) -> Result<Option<RecoveryEnvelope>> {
-    let path = recovery_path(user);
+pub(crate) fn stored_recovery(
+    store: EnrollmentStore,
+    user: &str,
+) -> Result<Option<RecoveryEnvelope>> {
+    let path = store.recovery_path(user);
     let data = match read_recovery_file(&path) {
         Ok(data) => data,
         // A link whose target is missing also reads as not found, but an
@@ -1402,6 +1616,88 @@ fn stored_recovery(user: &str) -> Result<Option<RecoveryEnvelope>> {
     serde_json::from_slice(&data)
         .map(Some)
         .map_err(|e| Error::Protocol(e.to_string()))
+}
+
+impl EnrollmentStore {
+    /// Wrap this store's template key for account recovery.
+    ///
+    /// # Errors
+    /// Returns the passphrase, account, key or persistence error.
+    pub fn setup_recovery(self, user: &str, passphrase: &[u8]) -> Result<()> {
+        self.setup_recovery_guarded(user, passphrase, || Ok(()))
+    }
+
+    /// As [`Self::setup_recovery`], with admission under the account lock.
+    ///
+    /// # Errors
+    /// As [`Self::setup_recovery`], or the supplied admission refusal.
+    pub fn setup_recovery_guarded(
+        self,
+        user: &str,
+        passphrase: &[u8],
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        crate::recovery::check_new_passphrase(passphrase)?;
+        let _state = UserStateLock::acquire_in(self, user, false)?;
+        check()?;
+        setup_recovery_in(
+            self,
+            user,
+            passphrase,
+            |user, account| load_in(self, user, account, KeyLoadPolicy::Keep),
+            |user, key| move_kept_in(self, user, key),
+        )
+    }
+
+    /// Restore this store's template key, verifying the enrollment and its binding.
+    ///
+    /// # Errors
+    /// Returns the recovery, account, key or persistence error.
+    pub fn restore_from_recovery(self, user: &str, passphrase: &[u8]) -> Result<()> {
+        self.restore_from_recovery_guarded(user, passphrase, || Ok(()))
+    }
+
+    /// As [`Self::restore_from_recovery`], checking admission before sealing.
+    ///
+    /// # Errors
+    /// As [`Self::restore_from_recovery`], or the supplied admission refusal.
+    pub fn restore_from_recovery_guarded(
+        self,
+        user: &str,
+        passphrase: &[u8],
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let _state = UserStateLock::acquire_in(self, user, false)?;
+        restore_in(self, user, passphrase, |user, key, uid| {
+            check()?;
+            reseal_in(self, user, key, uid)
+        })
+    }
+
+    /// Forget only this store's template recovery envelope.
+    ///
+    /// # Errors
+    /// Returns the account, pending removal or persistence error.
+    pub fn forget_recovery(self, user: &str) -> Result<()> {
+        self.forget_recovery_guarded(user, || Ok(()))
+    }
+
+    /// As [`Self::forget_recovery`], with admission before unlinking the record.
+    ///
+    /// # Errors
+    /// As [`Self::forget_recovery`], or the supplied admission refusal.
+    pub fn forget_recovery_guarded(
+        self,
+        user: &str,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let _state = UserStateLock::acquire_in(self, user, false)?;
+        if let Ok(Some(env)) = stored_recovery(self, user) {
+            Account::new(user).require(Record::Recovery, env.uid)?;
+        }
+        check()?;
+        forget_recovery_in(self, user)
+    }
 }
 
 #[cfg(unix)]
@@ -1598,7 +1894,11 @@ mod tests {
         );
         assert!(error.contains("irlume enroll"), "{error}");
         assert!(account.found_other());
-        assert!(key_is_for_another_account(user, &mut Account::new(user)));
+        assert!(key_is_for_another_account(
+            HYBRID,
+            user,
+            &mut Account::new(user)
+        ));
         assert!(move_with(
             user,
             |_| panic!("the startup move must not unseal it"),
@@ -1610,7 +1910,11 @@ mod tests {
 
         for uid in [Some(4102), None] {
             write(uid);
-            assert!(!key_is_for_another_account(user, &mut Account::new(user)));
+            assert!(!key_is_for_another_account(
+                HYBRID,
+                user,
+                &mut Account::new(user)
+            ));
             let key = load_key_with(
                 user,
                 &mut Account::new(user),
@@ -2489,9 +2793,10 @@ mod tests {
         for (kind, plant, forget_removes) in kinds {
             clear();
             plant();
-            let error = unbound_key_has_another_accounts_recovery(user, &mut Account::new(user))
-                .unwrap_err()
-                .to_string();
+            let error =
+                unbound_key_has_another_accounts_recovery(HYBRID, user, &mut Account::new(user))
+                    .unwrap_err()
+                    .to_string();
             assert!(error.contains("cannot be read"), "{kind}: {error}");
             assert!(
                 !error.contains('\u{2014}') && !error.contains('\u{2013}'),
@@ -2506,8 +2811,12 @@ mod tests {
                     "{kind}: forget removed it"
                 );
                 assert!(
-                    !unbound_key_has_another_accounts_recovery(user, &mut Account::new(user))
-                        .unwrap(),
+                    !unbound_key_has_another_accounts_recovery(
+                        HYBRID,
+                        user,
+                        &mut Account::new(user)
+                    )
+                    .unwrap(),
                     "{kind}: and the next write goes ahead"
                 );
             } else {
@@ -2561,10 +2870,12 @@ mod tests {
                 let worker = std::thread::spawn(move || {
                     let result = match operation {
                         "load" => load_recovery(user).map(|_| ()),
-                        "ownership" => {
-                            unbound_key_has_another_accounts_recovery(user, &mut Account::new(user))
-                                .map(|_| ())
-                        }
+                        "ownership" => unbound_key_has_another_accounts_recovery(
+                            HYBRID,
+                            user,
+                            &mut Account::new(user),
+                        )
+                        .map(|_| ()),
                         "forget" => forget_recovery(user),
                         _ => unreachable!(),
                     };
@@ -2730,8 +3041,10 @@ mod tests {
         let replace = || {
             let _state = UserStateLock::acquire(user).unwrap();
             // No enrollment here: only the key's own uid decides.
-            ensure_enrollment_key_unlocked(user, &mut Account::new(user), &|_, _, _| Ok(false))
-                .unwrap()
+            ensure_enrollment_key_unlocked(HYBRID, user, &mut Account::new(user), &|_, _, _| {
+                Ok(false)
+            })
+            .unwrap()
         };
         let unpublished = replace();
         assert_eq!(recorded(), Some(5102));

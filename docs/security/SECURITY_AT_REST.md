@@ -212,6 +212,19 @@ a claim of equivalence.
 
 ## Records belong to an account uid
 
+The default Hybrid backend keeps the historical file paths below. The
+separate LiteRT v1 namespace under `litert-v1/` has its own primary enrollment,
+added-camera store, template key, and recovery envelope. Enrollment data is
+not copied across backends. Retry state, wallet credentials and camera host
+policy remain shared.
+
+An explicitly authorized account-wide face removal checks ownership for both
+stores before erasing either. Data whose account cannot be verified is left
+intact for administrator repair. After the removal record is durable, both
+stores refuse face use and conflicting enrollment writes until the same
+account's authorized removal is retried or completes. No inactive engine or
+model is needed. A daemon that cannot serve the request has not completed it.
+
 irlume stores each account's records under the account name. The
 enrollment (`<user>.json`), the sealed template key
 (`template-keys/<user>.json`), the keyring envelope (`keyring/<user>.json`)

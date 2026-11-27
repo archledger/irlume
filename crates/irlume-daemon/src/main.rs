@@ -1120,6 +1120,7 @@ fn main() {
                 }
             };
             let (engine, rgb_pad_status, ir_pad_status) = engine;
+            let _ = ACTIVE_FACE_SELECTION.set(engine.profile_selection());
             publish_engine_bits(&engine, rgb_pad_status, ir_pad_status);
 
             // Read-only compatibility notices. Historical untagged IR may be
@@ -1127,11 +1128,12 @@ fn main() {
             // the existing sweep marker to avoid repeated TPM unseals (#249).
             // The marker only skips notices; matching always checks tags.
             let ir_space = engine.ir_space();
-            let sweep_needed = !irlume_core::storage::retag_done_for(ir_space);
+            let store = engine.enrollment_store();
+            let sweep_needed = !store.retag_done_for(ir_space);
             if sweep_needed {
                 let mut all_swept = true;
-                for user in irlume_core::storage::list_users() {
-                    match irlume_core::storage::load(&user) {
+                for user in store.list_users() {
+                    match store.load(&user) {
                         Ok(Some(enr)) => {
                             let stale = enr.stale_ir_scans(ir_space);
                             if stale > 0 && enr.usable_ir_scans(ir_space) == 0 {
@@ -1154,7 +1156,7 @@ fn main() {
                     }
                 }
                 if all_swept {
-                    irlume_core::storage::mark_retag_done(ir_space);
+                    store.mark_retag_done(ir_space);
                 } else {
                     jout_notice!(
                         "irlumed: the IR compatibility sweep did not complete for every user; \
@@ -1236,7 +1238,7 @@ fn main() {
                 // persisted the key again if it went missing: an envelope whose
                 // recorded handle no longer holds its key records the handle
                 // where a key with its recorded TPM name now is.
-                match irlume_core::storage_key::repoint_at_start() {
+                match irlume_core::storage_key::repoint_at_start_in(store) {
                     Ok(repointed) => {
                         for envelope in repointed {
                             log_repointed(&envelope);
@@ -1261,8 +1263,8 @@ fn main() {
             // policy files and the storage-key record are read, so an ordinary
             // start does no TPM work here.
             if startup_tpm_reachable() {
-                for user in irlume_core::storage::list_users() {
-                    match irlume_core::template_key::move_to_stronger_policy(&user) {
+                for user in store.list_users() {
+                    match store.move_template_key(&user) {
                         Ok(Some(gain)) => {
                             let gained = gain.describe();
                             if matches!(
@@ -2050,6 +2052,25 @@ fn enrollment_framing_allowed(peer: &Peer, user: &str, requested: bool, approved
     approved && framing_viewfinder_allowed(peer, Some(user), requested)
 }
 
+/// The account and framing request of a guided enrollment, whichever request
+/// carries it: the plain session, or the same session bound to a profile
+/// generation. Both reach one framing decision. `None` for any other request.
+fn enrollment_framing_request(req: &Request) -> Option<(&str, bool)> {
+    match req {
+        Request::EnrollmentSession {
+            user, viewfinder, ..
+        }
+        | Request::BackendProfileMutation {
+            mutation:
+                irlume_common::BackendProfileMutation::EnrollmentSession {
+                    user, viewfinder, ..
+                },
+            ..
+        } => Some((user, *viewfinder)),
+        _ => None,
+    }
+}
+
 /// Whether a refusal at the door belongs in the named account's history
 /// (ADR-0030 §5): only a peer that may act for that account leaves a
 /// trace there — root, or the account itself for a verification; the
@@ -2313,7 +2334,20 @@ const CONNECTION_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// answer. The reply travels back over a channel rather than being written by
 /// the worker, so a client that stops reading stalls its own connection thread
 /// instead of the one thread every login needs.
+enum FacePublicationBoundary {
+    Account(irlume_common::Result<irlume_core::backend_enrollment::FacePublication>),
+    #[cfg(test)]
+    SyntheticReply,
+}
+
+impl FacePublicationBoundary {
+    fn for_user(user: &str) -> Self {
+        Self::Account(irlume_core::backend_enrollment::lock_face_publication(user))
+    }
+}
+
 struct FaceCompletion {
+    face_publication: FacePublicationBoundary,
     attempt: retry_throttle::FaceAttempt,
     window: irlume_auth::AuthenticationWindow,
     shared_unlock: Option<std::sync::Arc<shared_unlock::Binding>>,
@@ -2578,34 +2612,39 @@ impl WorkerReply {
             }
             return result;
         };
-        let result = respond_admitted(stream, &self.response, |stream| {
-            let timeout = completion
-                .window
-                .remaining()
-                .unwrap_or(std::time::Duration::from_secs(15))
-                .min(std::time::Duration::from_secs(15));
-            if timeout.is_zero() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "authentication window expired",
-                ));
-            }
-            stream.set_write_timeout(Some(timeout))?;
-            if peer_gone(stream) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "authentication client disconnected",
-                ));
-            }
-            // Last admission check, after serialization and before the first
-            // byte. A partial write cannot be retracted if expiry arrives later.
-            let expired = |e| std::io::Error::new(std::io::ErrorKind::TimedOut, e);
-            completion.window.check().map_err(expired)?;
-            if let Some(binding) = &completion.shared_unlock {
-                binding.validate().map_err(std::io::Error::other)?;
-            }
-            completion.window.check().map_err(expired)
-        });
+        let result =
+            if let FacePublicationBoundary::Account(Err(error)) = &completion.face_publication {
+                Err(std::io::Error::other(error.to_string()))
+            } else {
+                respond_admitted(stream, &self.response, |stream| {
+                    let timeout = completion
+                        .window
+                        .remaining()
+                        .unwrap_or(std::time::Duration::from_secs(15))
+                        .min(std::time::Duration::from_secs(15));
+                    if timeout.is_zero() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "authentication window expired",
+                        ));
+                    }
+                    stream.set_write_timeout(Some(timeout))?;
+                    if peer_gone(stream) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "authentication client disconnected",
+                        ));
+                    }
+                    // Last admission check, after serialization and before the first
+                    // byte. A partial write cannot be retracted if expiry arrives later.
+                    let expired = |e| std::io::Error::new(std::io::ErrorKind::TimedOut, e);
+                    completion.window.check().map_err(expired)?;
+                    if let Some(binding) = &completion.shared_unlock {
+                        binding.validate().map_err(std::io::Error::other)?;
+                    }
+                    completion.window.check().map_err(expired)
+                })
+            };
         // A grant withheld here was already journaled as granted, where its
         // request journals decisions: say it did not reach the client.
         if let (Err(error), Some(line)) = (&result, &completion.withheld_line) {
@@ -4383,15 +4422,12 @@ fn serve_peer_until(
                     return respond(stream, &resp);
                 }
             }
-            let (session, session_connection) = if let Request::EnrollmentSession {
-                user,
-                viewfinder,
-                ..
-            } = &req
+            let (session, session_connection) = if let Some((user, viewfinder)) =
+                enrollment_framing_request(&req)
             {
                 let (worker, connection) = enrollment_session::channel_with_framing(
                     arbiter.cancel_token(),
-                    enrollment_framing_allowed(&peer, user, *viewfinder, authorization.is_some()),
+                    enrollment_framing_allowed(&peer, user, viewfinder, authorization.is_some()),
                 );
                 (Some(worker), Some(connection))
             } else {
@@ -4665,6 +4701,22 @@ fn posture(req: &Request) -> RequestPosture<'_> {
     use Privilege::{AnyPeer, RootOnly, RootOrTarget};
     use Request::*;
     match req {
+        BackendProfileMutation { mutation, .. } => {
+            let legacy = mutation.clone().into_legacy_operation();
+            let projected = posture(&legacy);
+            RequestPosture {
+                privilege: projected.privilege,
+                user: Some(mutation.user()),
+                enrollment: projected.enrollment,
+                camera: projected.camera,
+            }
+        }
+        DeleteAllFaceData { user } => RequestPosture {
+            privilege: Privilege::RootOrTarget { verb: "modify" },
+            user: Some(user),
+            enrollment: EnrollmentEffect::Mutates,
+            camera: CameraUse::NoCapture,
+        },
         // Storage-only management of one account's enrollment. Same refusal
         // wording ("modify") and same invalidation for all of them.
         DeleteProfile { user, .. }
@@ -5223,8 +5275,21 @@ fn primary_digest_now(user: &str) -> PrimaryDigest {
     file_digest_now(&irlume_core::multi_camera::primary_enrollment_path(user))
 }
 
+static ACTIVE_FACE_SELECTION: std::sync::OnceLock<irlume_common::backend::Selection> =
+    std::sync::OnceLock::new();
+
+fn active_face_namespace() -> irlume_core::backend_enrollment::EnrollmentStore {
+    ACTIVE_FACE_SELECTION.get().map_or(
+        irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+        |selection| {
+            irlume_core::backend_enrollment::EnrollmentStore::for_backend(selection.backend)
+        },
+    )
+}
+
 /// The current secondary camera store file's state: one file read, never
 /// parsed or decrypted, so no template key and no TPM.
+#[cfg(test)]
 fn camera_store_digest_now(user: &str) -> PrimaryDigest {
     file_digest_now(&irlume_core::multi_camera::secondary_store_path(user))
 }
@@ -5505,6 +5570,7 @@ impl EnrollmentSummary {
     fn into_response(self) -> Response {
         Response::Enrollment {
             profiles: self.profiles,
+            backend_generation: None,
             // Retired settings remain on the wire for older clients.
             require_eyes_open: false,
             closure_calibrated: false,
@@ -5535,12 +5601,9 @@ fn summarize_camera_groups(
     user: &str,
     engine: &irlume_auth::Engine,
 ) {
-    summarize_camera_groups_keyed(
-        summary,
-        user,
-        engine,
-        irlume_core::multi_camera::existing_key_for,
-    );
+    summarize_camera_groups_keyed(summary, user, engine, |user| {
+        engine.enrollment_store().existing_secondary_key(user)
+    });
 }
 
 /// [`summarize_camera_groups`] with the store's key resolver (production
@@ -5556,8 +5619,8 @@ fn summarize_camera_groups_keyed(
         irlume_core::multi_camera::SecondaryStoreError,
     >,
 ) {
-    let path = irlume_core::multi_camera::secondary_store_path(user);
-    let before = camera_store_digest_now(user);
+    let path = engine.enrollment_store().secondary_path(user);
+    let before = file_digest_now(&path);
     let key_unavailable = std::cell::Cell::new(false);
     let loaded = irlume_core::multi_camera::load_secondary_resolved(&path, |user| {
         let key = key_for(user);
@@ -5568,7 +5631,7 @@ fn summarize_camera_groups_keyed(
     summary.camera_store_error = None;
     summary.camera_store = CameraStoreSnapshot {
         // Tied to the bytes the load read, as the primary's digest is.
-        file: PrimaryDigest::settled(before, camera_store_digest_now(user)),
+        file: PrimaryDigest::settled(before, file_digest_now(&path)),
         activation: None,
         key_unavailable: key_unavailable.get(),
         bindings: Some(Default::default()),
@@ -5582,7 +5645,7 @@ fn summarize_camera_groups_keyed(
             return;
         }
     };
-    let primary = std::fs::read(irlume_core::multi_camera::primary_enrollment_path(user)).ok();
+    let primary = std::fs::read(engine.enrollment_store().primary_path(user)).ok();
     let live = engine.live_pair();
     let present = irlume_auth::present_device_identities();
     let rows = irlume_core::multi_camera::group_summaries(
@@ -5962,9 +6025,22 @@ fn enrollment_capture_user<'a>(req: &'a Request, peer: &Peer) -> Option<&'a str>
 /// `irlume_core::storage::has_enrollment_for` is false: no profile, or one or
 /// its key recorded for another uid): that reaches no save, and its handler
 /// answers that the account is not enrolled (#1077).
+#[cfg(test)]
 fn seal_preflight_user<'a>(req: &'a Request, peer: &Peer) -> Option<&'a str> {
+    seal_preflight_user_in(
+        req,
+        peer,
+        irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
+    )
+}
+
+fn seal_preflight_user_in<'a>(
+    req: &'a Request,
+    peer: &Peer,
+    store: irlume_core::backend_enrollment::EnrollmentStore,
+) -> Option<&'a str> {
     enrollment_capture_user(req, peer)
-        .filter(|user| !adds_to_enrollment(req) || irlume_core::storage::has_enrollment_for(user))
+        .filter(|user| !adds_to_enrollment(req) || store.has_enrollment_for(user))
 }
 
 /// The refusal for an enrollment capture whose new template key could not be
@@ -6140,6 +6216,9 @@ fn intent_confirmation_gate(req: &Request, peer: &Peer) -> Option<Response> {
 /// The checks read the same table, so a variant cannot pass one and skip
 /// another the way `ReleaseTokenForDisarm` did (#344).
 fn pregate(req: &Request, peer: &Peer) -> Option<Response> {
+    if let Request::BackendProfileMutation { mutation, .. } = req {
+        return pregate(&mutation.clone().into_legacy_operation(), peer);
+    }
     if let Request::EnrollmentSession {
         scans,
         improve,
@@ -6585,7 +6664,7 @@ fn dispatch_status_with_diagnostics(
             };
             Response::SealedStorage {
                 keyring: configured(&irlume_core::keyring::keyring_dir(), "keyring"),
-                template_key: configured(&irlume_core::template_key::key_dir(), "template-key"),
+                template_key: configured(&active_face_namespace().key_dir(), "template-key"),
                 system: ["/", "/usr", "/etc"]
                     .map(|path| configured(std::path::Path::new(path), path))
                     .into(),
@@ -6633,25 +6712,26 @@ fn dispatch_status_with_diagnostics(
             Response::HasPassword(irlume_core::keyring::has_sealed_password(user))
         }
         Request::KeyringMetadata { user } => keyring_info(user, |_| None),
-        Request::RecoveryStatus { user } => {
-            Response::RecoveryStatus {
-                // The store's own shape, not the key's presence: those differ
-                // exactly when the key is gone, and that case has to be
-                // reportable rather than collapsed into "plaintext".
-                // Ok(Some(true)) is the only "encrypted" answer; absent and
-                // unreadable stores both report as not-encrypted here (a
-                // status read, not an auth decision — the auth path
-                // propagates the read error instead).
-                encrypted: matches!(
-                    irlume_core::storage::store_is_encrypted(user),
-                    Ok(Some(true))
-                ),
-                recovery_set: irlume_core::template_key::has_recovery(user),
-                tpm_present: irlume_core::template_key::tpm_available(),
-                key_present: irlume_core::template_key::has_key(user),
+        Request::RecoveryStatus { user } => recovery_status(active_face_namespace(), user),
+        Request::ListProfiles {
+            user,
+            handles,
+            report_backend_generation,
+            ..
+        } => {
+            if active_face_namespace() != irlume_core::backend_enrollment::EnrollmentStore::HYBRID
+                || ACTIVE_FACE_SELECTION
+                    .get()
+                    .is_some_and(|selection| selection.generation != [0; 16])
+            {
+                return None;
             }
-        }
-        Request::ListProfiles { user, handles, .. } => {
+            if irlume_core::backend_enrollment::EnrollmentStore::HYBRID
+                .require_available(user)
+                .is_err()
+            {
+                return None;
+            }
             // Cache HIT only: the summary the worker published after its
             // last load or mutation of this enrollment. A miss returns None
             // and the request queues to the worker, whose ListProfiles arm
@@ -6688,10 +6768,35 @@ fn dispatch_status_with_diagnostics(
             if !refresh_camera_group_flags(user, &primary, &mut sum) {
                 return None;
             }
-            sum.into_response_for(peer, *handles)
+            let mut response = sum.into_response_for(peer, *handles);
+            if *report_backend_generation {
+                if let Response::Enrollment {
+                    backend_generation, ..
+                } = &mut response
+                {
+                    *backend_generation = Some([0; 16]);
+                }
+            }
+            response
         }
         _ => return None,
     })
+}
+
+fn recovery_status(
+    store: irlume_core::backend_enrollment::EnrollmentStore,
+    user: &str,
+) -> Response {
+    if let Err(error) = store.require_available(user) {
+        return Response::Error(error.to_string());
+    }
+    Response::RecoveryStatus {
+        // Report the store's own envelope, even if its key is missing.
+        encrypted: matches!(store.store_is_encrypted(user), Ok(Some(true))),
+        recovery_set: store.recovery_path(user).exists(),
+        tpm_present: irlume_core::template_key::tpm_available(),
+        key_present: store.key_path(user).exists(),
+    }
 }
 
 /// Refreshes the VOLATILE camera-group flags on a cached summary before it
@@ -7483,6 +7588,9 @@ fn diagnostic_operation_class(req: &Request) -> irlume_common::diagnostics::Oper
     use irlume_common::diagnostics::OperationClass;
     use Request::*;
     match req {
+        BackendProfileMutation { mutation, .. } => {
+            diagnostic_operation_class(&mutation.clone().into_legacy_operation())
+        }
         // `ReleaseTokenForDisarm` checks the account's password against the
         // token's wrap and hands the GNOME keyring token out: a credential
         // release like `UnsealKeyring`, so its events are the account's
@@ -7525,6 +7633,7 @@ fn diagnostic_operation_class(req: &Request) -> irlume_common::diagnostics::Oper
         | TpmEndorsement
         | LastAttempts { .. }
         | ListProfiles { .. }
+        | DeleteAllFaceData { .. }
         | DeleteProfile { .. }
         | DeleteScan { .. }
         | ForgetRecognizer { .. }
@@ -8641,6 +8750,10 @@ fn dispatch_scoped_session_delivering(
         })
         .map(|attempt| (attempt, scope.clone()));
     }
+    engine.expect_profile_generation(match &req {
+        Request::BackendProfileMutation { generation, .. } => Some(*generation),
+        _ => None,
+    });
     let response = dispatch_scoped_session_inner(
         req,
         peer,
@@ -8652,6 +8765,7 @@ fn dispatch_scoped_session_delivering(
         &mut completion,
         delivery,
     );
+    engine.expect_profile_generation(None);
     if !is_face_grant(&response) {
         completion = None;
     }
@@ -8690,6 +8804,8 @@ struct VerifyReplyInputs {
 /// arm, like [`posture`], so a new variant names itself before it compiles.
 fn request_label(req: &Request) -> &'static str {
     match req {
+        Request::BackendProfileMutation { .. } => "BackendProfileMutation",
+        Request::DeleteAllFaceData { .. } => "DeleteAllFaceData",
         Request::Authenticate { .. } => "Authenticate",
         Request::Enroll { .. } => "Enroll",
         Request::EnrollOn { .. } => "EnrollOn",
@@ -9108,6 +9224,7 @@ fn verify_reply(
         || {
             if o.granted {
                 *completion = Some(FaceCompletion {
+                    face_publication: FacePublicationBoundary::for_user(user),
                     attempt: retry_attempt,
                     window,
                     shared_unlock: shared_unlock.clone(),
@@ -9209,13 +9326,17 @@ fn dispatch_scoped_session_inner(
             return Response::Error(error);
         }
     }
+    let req = match profile_operation(req, engine.profile_selection()) {
+        Ok(req) => req,
+        Err(error) => return Response::Error(error),
+    };
     // A capture into an enrollment that must seal a new template key cannot
     // finish when the SHA-256 PCR bank cannot carry that seal. Refuse it, and
     // the enrollment guide's framing before it, before any camera opens rather
     // than after the scans.
-    if let Some(user) = seal_preflight_user(&req, peer) {
+    if let Some(user) = seal_preflight_user_in(&req, peer, engine.enrollment_store()) {
         if let Some(refusal) =
-            enrollment_seal_refusal(|| irlume_core::template_key::new_key_seal_blocked(user))
+            enrollment_seal_refusal(|| engine.enrollment_store().new_key_seal_blocked(user))
         {
             return Response::Error(refusal);
         }
@@ -9311,6 +9432,24 @@ fn dispatch_scoped_session_inner(
     dispatch_after_authorization(
         req, peer, engine, scope, session, position, completion, delivery,
     )
+}
+
+fn profile_operation(
+    req: Request,
+    selection: irlume_common::backend::Selection,
+) -> Result<Request, String> {
+    use irlume_common::backend::Backend;
+    let default = selection.backend == Backend::Hybrid && selection.generation == [0; 16];
+    match req {
+        Request::BackendProfileMutation { generation, mutation }
+            if generation == selection.generation && (default || generation != [0; 16]) => {
+                Ok(mutation.into_legacy_operation())
+            }
+        Request::BackendProfileMutation { .. } => Err("the inference backend changed; list face profiles and confirm again".into()),
+        req if req.is_legacy_profile_mutation() && !default =>
+            Err("this inference backend requires a current profile generation; list face profiles and confirm again".into()),
+        req => Ok(req),
+    }
 }
 
 /// The dedicated split enrollment handlers (ADR-0032 Step 5). The caller runs
@@ -9540,6 +9679,15 @@ fn dispatch_after_authorization(
         invalidate_enrollment_summary(user);
     }
     match req {
+        Request::BackendProfileMutation { .. } => {
+            Response::Error("profile operation was not admitted".into())
+        }
+        Request::DeleteAllFaceData { user } => {
+            match engine.enrollment_store().delete_account_enrollments(&user) {
+                Ok(()) => Response::Ok("all face data for this account removed".into()),
+                Err(error) => Response::Error(error.to_string()),
+            }
+        }
         Request::EnrollOn { .. }
         | Request::AddCameraGroupOn { .. }
         | Request::EnrollSplitOn { .. }
@@ -9602,6 +9750,7 @@ fn dispatch_after_authorization(
             user,
             structured_errors,
             handles,
+            report_backend_generation,
         } => {
             // Only ever answer with a typed error when the request asked for
             // one. An older client cannot deserialize an unknown response
@@ -9627,8 +9776,9 @@ fn dispatch_after_authorization(
                     )
                 }
             };
-            let digest_before = primary_digest_now(&user);
-            match irlume_core::storage::load(&user) {
+            let namespace = engine.enrollment_store();
+            let digest_before = file_digest_now(&namespace.primary_path(&user));
+            match namespace.load(&user) {
                 Ok(enr) => {
                     // The status path serves this snapshot from now on; the
                     // load above is also the moment `load_key` may have
@@ -9648,17 +9798,32 @@ fn dispatch_after_authorization(
                         // camera store beside it records no uid and is that
                         // account's as well: not summarized. Its file state
                         // is kept, so the status path serves this summary.
-                        sum.camera_store.file = camera_store_digest_now(&user);
+                        sum.camera_store.file = file_digest_now(&namespace.secondary_path(&user));
                     } else {
                         summarize_camera_groups(&mut sum, &user, engine);
                     }
                     // Tied to the bytes the load read: a file that changed
                     // under the load is not filed under its new digest.
-                    sum.primary_digest =
-                        PrimaryDigest::settled(digest_before, primary_digest_now(&user));
+                    sum.primary_digest = PrimaryDigest::settled(
+                        digest_before,
+                        file_digest_now(&namespace.primary_path(&user)),
+                    );
                     sum.owner = owner;
-                    publish_enrollment_summary(&user, sum.clone());
-                    sum.into_response_for(peer, handles)
+                    if engine.profile_selection().generation == [0; 16]
+                        && namespace.backend() == irlume_common::backend::Backend::Hybrid
+                    {
+                        publish_enrollment_summary(&user, sum.clone());
+                    }
+                    let mut response = sum.into_response_for(peer, handles);
+                    if report_backend_generation {
+                        if let Response::Enrollment {
+                            backend_generation, ..
+                        } = &mut response
+                        {
+                            *backend_generation = Some(engine.profile_selection().generation);
+                        }
+                    }
+                    response
                 }
                 Err(e) => fail(
                     irlume_common::OperationErrorCode::OperationFailed,
@@ -10606,9 +10771,10 @@ fn dispatch_after_authorization(
             // and seal a template key now by re-saving; encryption takes effect
             // and there's a key for the recovery passphrase to wrap. A no-op when
             // already encrypted or when the user isn't enrolled.
-            if !irlume_core::template_key::has_key(&user) {
-                if let Ok(Some(enr)) = irlume_core::storage::load(&user) {
-                    if let Err(e) = irlume_core::storage::save(&enr) {
+            let store = engine.enrollment_store();
+            if !store.key_path(&user).exists() {
+                if let Ok(Some(enr)) = store.load(&user) {
+                    if let Err(e) = engine.save_profile(&enr) {
                         return Response::Error(format!(
                             "could not encrypt existing templates: {e}"
                         ));
@@ -10618,7 +10784,9 @@ fn dispatch_after_authorization(
                     );
                 }
             }
-            match irlume_core::template_key::setup_recovery(&user, passphrase.expose()) {
+            match store.setup_recovery_guarded(&user, passphrase.expose(), || {
+                engine.validate_profile_publication()
+            }) {
                 Ok(()) => {
                     jout_notice!("irlumed: RecoverySetup: recovery passphrase set for '{user}'");
                     Response::Ok(format!("recovery passphrase set for '{user}'"))
@@ -10627,7 +10795,11 @@ fn dispatch_after_authorization(
             }
         }
         Request::RecoveryRestore { user, passphrase } => {
-            match irlume_core::template_key::restore_from_recovery(&user, passphrase.expose()) {
+            match engine.enrollment_store().restore_from_recovery_guarded(
+                &user,
+                passphrase.expose(),
+                || engine.validate_profile_publication(),
+            ) {
                 Ok(()) => {
                     jout_notice!(
                         "irlumed: RecoveryRestore: re-sealed '{user}' template key to current PCRs"
@@ -10638,7 +10810,10 @@ fn dispatch_after_authorization(
             }
         }
         Request::RecoveryForget { user } => {
-            match irlume_core::template_key::forget_recovery(&user) {
+            match engine
+                .enrollment_store()
+                .forget_recovery_guarded(&user, || engine.validate_profile_publication())
+            {
                 Ok(()) => Response::Ok(format!("recovery passphrase erased for '{user}'")),
                 Err(e) => Response::Error(e.to_string()),
             }
@@ -10732,7 +10907,7 @@ fn dispatch_after_authorization(
                 })
                 .collect(),
         ),
-        Request::DeleteProfile { user, profile } => mutate_enrollment(&user, |enr| {
+        Request::DeleteProfile { user, profile } => mutate_enrollment(engine, &user, |enr| {
             let before = enr.profiles.len();
             enr.profiles.retain(|p| p.name != profile);
             if enr.profiles.len() == before {
@@ -10745,7 +10920,7 @@ fn dispatch_after_authorization(
             user,
             profile,
             scan,
-        } => mutate_enrollment(&user, |enr| {
+        } => mutate_enrollment(engine, &user, |enr| {
             let p = enr
                 .profiles
                 .iter_mut()
@@ -10765,7 +10940,7 @@ fn dispatch_after_authorization(
             // Read before mutating: is the loaded recognizer the one being
             // forgotten? Decided here because the closure below has no engine.
             let forgetting_live = space == engine.embed_space();
-            mutate_enrollment(&user, |enr| {
+            mutate_enrollment(engine, &user, |enr| {
                 let mut scans_removed = 0usize;
                 let mut calibs_removed = 0usize;
                 for p in &mut enr.profiles {
@@ -10825,7 +11000,7 @@ fn dispatch_after_authorization(
             user,
             profile,
             new_name,
-        } => mutate_enrollment(&user, |enr| {
+        } => mutate_enrollment(engine, &user, |enr| {
             if enr.profiles.iter().any(|p| p.name == new_name) {
                 return Err(format!("'{new_name}' already exists"));
             }
@@ -10842,7 +11017,7 @@ fn dispatch_after_authorization(
             profile,
             scan,
             new_name,
-        } => mutate_enrollment(&user, |enr| {
+        } => mutate_enrollment(engine, &user, |enr| {
             let p = enr
                 .profiles
                 .iter_mut()
@@ -11070,10 +11245,12 @@ fn enroll_response(outcome: irlume_auth::EnrollOutcome) -> Response {
 /// leaves no profile, the account's face data is deleted instead, the added
 /// cameras' store included (ADR-0024 §4.2), and the reply names what went.
 fn mutate_enrollment(
+    engine: &irlume_auth::Engine,
     user: &str,
     f: impl FnOnce(&mut irlume_core::storage::Enrollment) -> Result<String, String>,
 ) -> Response {
-    let mut enr = match irlume_core::storage::load_unmoved(user) {
+    let store = engine.enrollment_store();
+    let mut enr = match store.load_unmoved(user) {
         Ok(Some(e)) => e,
         Ok(None) => return Response::Error(format!("'{user}' is not enrolled")),
         Err(e) => return Response::Error(e.to_string()),
@@ -11082,10 +11259,11 @@ fn mutate_enrollment(
         Ok(msg) => {
             // If no profiles remain, remove the file entirely.
             let saved = if enr.profiles.is_empty() {
-                irlume_core::storage::delete(user)
+                store
+                    .delete_with_guard(user, || engine.validate_profile_publication())
                     .map(|deleted| format!("{msg}; {}", last_profile_removed(deleted)))
             } else {
-                irlume_core::storage::save(&enr).map(|()| msg)
+                engine.save_profile(&enr).map(|()| msg)
             };
             match saved {
                 Ok(msg) => Response::Ok(msg),
@@ -11164,7 +11342,7 @@ fn add_camera_group(
     let expected = engine.prepared_camera_lease();
     // The enrollment gate first (the engine re-checks; this is the UX
     // order): an account with no primary enrollment has nothing to extend.
-    if matches!(irlume_core::storage::load_unmoved(user), Ok(None)) {
+    if matches!(engine.enrollment_store().load_unmoved(user), Ok(None)) {
         return Response::Error(format!("'{user}' is not enrolled"));
     }
     let pair = engine.live_pair();
@@ -11179,8 +11357,7 @@ fn add_camera_group(
             "the current cameras expose no USB identity; a camera group cannot bind to them".into(),
         );
     }
-    let secondary_path = irlume_core::multi_camera::secondary_store_path(user);
-    let store = match irlume_core::multi_camera::load_secondary(&secondary_path) {
+    let store = match engine.enrollment_store().load_secondary(user) {
         Ok(store) => store.unwrap_or(irlume_core::multi_camera::SecondaryStore {
             format_version: irlume_core::multi_camera::SECONDARY_STORE_VERSION,
             owner: user.to_owned(),
@@ -11277,13 +11454,13 @@ fn set_require_eyes_open_off(user: &str, engine: &irlume_auth::Engine) -> Respon
         Ok(owner) => owner,
         Err(error) => return Response::Error(error.to_string()),
     };
-    let mut enrollment = match irlume_core::storage::load_unmoved(user) {
+    let mut enrollment = match engine.enrollment_store().load_unmoved(user) {
         Ok(Some(enrollment)) => enrollment,
         Ok(None) => return Response::Error(format!("'{user}' is not enrolled")),
         Err(error) => return Response::Error(error.to_string()),
     };
     enrollment.require_eyes_open = false;
-    match irlume_core::storage::save(&enrollment) {
+    match engine.save_profile(&enrollment) {
         Ok(()) => {
             let mut summary = summarize_enrollment(
                 Some(&enrollment),
@@ -11673,6 +11850,7 @@ fn unseal_reply(
         || {
             if outcome.granted {
                 *completion = Some(FaceCompletion {
+                    face_publication: FacePublicationBoundary::for_user(user),
                     attempt: retry_attempt,
                     window,
                     shared_unlock: None,
@@ -14160,6 +14338,8 @@ mod tests {
 
     request_catalog! {
         u, secret;
+        BackendProfileMutation => Request::RenameProfile { user: u(), profile: "original".into(), new_name: "renamed".into() }.bind_profile_generation([0; 16]),
+        DeleteAllFaceData => Request::DeleteAllFaceData { user: u() },
         Authenticate => Request::Authenticate {
             structured_errors: false,
             user: u(),
@@ -14223,6 +14403,7 @@ mod tests {
             user: u(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         },
         DeleteProfile => Request::DeleteProfile {
             user: u(),
@@ -14417,7 +14598,7 @@ mod tests {
     #[test]
     fn each_request_labels_itself_by_its_variant_name() {
         let samples = named_samples(SAMPLE_USER);
-        assert_eq!(samples.len(), 64, "one sample per Request variant");
+        assert_eq!(samples.len(), 66, "one sample per Request variant");
         for (name, req) in samples {
             assert_eq!(request_label(&req), name);
         }
@@ -15236,7 +15417,7 @@ mod tests {
             .and_then(|rest| rest.split("\nfn ").next())
             .expect("dispatch_scoped_session_inner");
         let refusal = body
-            .find("irlume_core::template_key::new_key_seal_blocked(user)")
+            .find("engine.enrollment_store().new_key_seal_blocked(user)")
             .expect("the dispatch refuses an unsealable capture");
         assert!(body.find("grant.consume(").expect("authorization") < refusal);
         for camera in [
@@ -15335,6 +15516,7 @@ mod tests {
         assert_eq!(
             approved,
             [
+                "DeleteAllFaceData",
                 "EnrollmentSession",
                 "Enroll",
                 "EnrollOn",
@@ -15608,6 +15790,7 @@ mod tests {
                 // The two opt-ins are independent: handles must not cost
                 // the client its typed authorization error.
                 handles: true,
+                report_backend_generation: false,
             },
             &stranger,
         );
@@ -15627,6 +15810,7 @@ mod tests {
                 user: SAMPLE_USER.into(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             &stranger,
         );
@@ -15743,6 +15927,49 @@ mod tests {
         assert!(!enrollment_framing_allowed(&owner, user, false, true));
         assert!(!enrollment_framing_allowed(&owner, "root", true, true));
         assert!(!enrollment_framing_allowed(&peer(0), user, true, true));
+    }
+
+    #[test]
+    fn a_bound_enrollment_session_gets_the_framing_decision_of_the_plain_one() {
+        let _g = env_lock();
+        let user = "nobody";
+        let owner = peer(uid_of(user).expect("fixture has a nobody account"));
+        assert_ne!(owner.uid, 0);
+        for viewfinder in [false, true] {
+            let plain = Request::EnrollmentSession {
+                user: user.into(),
+                profile: None,
+                scans: 10,
+                improve: false,
+                viewfinder,
+            };
+            let bound = plain.clone().bind_profile_generation([7; 16]);
+            assert_eq!(enrollment_framing_request(&plain), Some((user, viewfinder)));
+            let (bound_user, bound_viewfinder) =
+                enrollment_framing_request(&bound).expect("the bound session opens a channel");
+            assert_eq!((bound_user, bound_viewfinder), (user, viewfinder));
+            // An approved account owner gets exactly the framing the plain
+            // session asked for; without approval the bound session gets none.
+            assert_eq!(
+                enrollment_framing_allowed(&owner, bound_user, bound_viewfinder, true),
+                viewfinder
+            );
+            assert!(!enrollment_framing_allowed(
+                &owner,
+                bound_user,
+                bound_viewfinder,
+                false
+            ));
+        }
+        let mut other = Request::Enroll {
+            user: user.into(),
+            profile: None,
+            scans: None,
+            reset: false,
+        };
+        assert_eq!(enrollment_framing_request(&other), None);
+        other = other.bind_profile_generation([7; 16]);
+        assert_eq!(enrollment_framing_request(&other), None);
     }
 
     #[test]
@@ -16262,6 +16489,7 @@ mod tests {
                     // a miss, and what publishes the summary afterwards.
                     let resp = match req {
                         Request::ListProfiles { .. } => Response::Enrollment {
+                            backend_generation: None,
                             profiles: vec![irlume_common::ProfileSummary {
                                 name: "FromWorker".into(),
                                 scans: vec!["s1".into()],
@@ -17861,6 +18089,7 @@ mod tests {
                 user: u(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             Request::SupportSnapshot { since_ms: 60_000 },
         ] {
@@ -17925,6 +18154,7 @@ mod tests {
             user: me.clone(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         };
         invalidate_enrollment_summary(&me);
         // MISS: the status path must NOT answer (None queues it to the
@@ -17988,6 +18218,8 @@ mod tests {
         // here rather than agree with itself. Recovery is on the list because
         // it changes the key material the enrollment is sealed under.
         let mutates = [
+            "BackendProfileMutation",
+            "DeleteAllFaceData",
             "Enroll",
             "EnrollOn",
             "EnrollSplitOn",
@@ -18292,6 +18524,7 @@ mod tests {
             user: user.into(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         };
         assert!(
             matches!(
@@ -20138,7 +20371,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("IRLUME_STATE_DIR", &dir);
-        let resp = mutate_enrollment("ghost", |_| Ok("never runs".into()));
+        let resp = mutate_enrollment(&engine(), "ghost", |_| Ok("never runs".into()));
         match resp {
             Response::Error(msg) => assert_eq!(msg, "'ghost' is not enrolled"),
             other => panic!("expected Error, got {other:?}"),
@@ -20673,6 +20906,7 @@ mod tests {
                 user: "../root".into(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             Request::Authenticate {
                 structured_errors: false,
@@ -21567,6 +21801,7 @@ mod tests {
             user: user.into(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         }
     }
 
@@ -22628,6 +22863,7 @@ mod tests {
             user: name.clone(),
             structured_errors,
             handles: false,
+            report_backend_generation: false,
         };
         let structured = |response: &Response| {
             matches!(
@@ -23053,6 +23289,7 @@ mod tests {
                 user: "carol".into(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             &peer(0),
             &mut e,
@@ -23080,6 +23317,7 @@ mod tests {
                 user: "ghost".into(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             &peer(0),
             &mut e,
@@ -23093,6 +23331,7 @@ mod tests {
                 user: "carol".into(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             &peer(NOBODY),
             &mut e,
@@ -23100,6 +23339,121 @@ mod tests {
             Response::Error(msg) => assert_eq!(msg, "not authorized to list 'carol'"),
             other => panic!("foreign peer must be refused, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn backend_stale_profile_edit_refused() {
+        use irlume_common::backend::{Backend, Selection};
+        let _guard = env_lock();
+        let mut engine = engine();
+        engine.set_fixture_profile_selection(Selection {
+            backend: Backend::Hybrid,
+            generation: [1; 16],
+        });
+        let sb = sandbox("backend-stale-profile");
+        let user = "backend-fixture";
+        let _account = irlume_core::account::remember(user, 4042);
+        let root = peer(0);
+        let mut enrollment = enrollment_with(user, &["scan"]);
+        enrollment.uid = Some(4042);
+        enrollment.profiles[0].scans[0].embed_space = Some(engine.embed_space().into());
+        write_enrollment(&sb.dir, &enrollment);
+        let nested = sb.dir.join("litert-v1");
+        std::fs::create_dir(&nested).unwrap();
+        write_enrollment(&nested, &enrollment);
+        let primary = sb.dir.join(format!("{user}.json"));
+        let inactive = nested.join(format!("{user}.json"));
+        let before = std::fs::read(&primary).unwrap();
+        let listing = |report_backend_generation| Request::ListProfiles {
+            user: user.into(),
+            structured_errors: false,
+            handles: false,
+            report_backend_generation,
+        };
+        let Response::Enrollment {
+            backend_generation: Some(generation),
+            profiles,
+            ..
+        } = dispatch(listing(true), &root, &mut engine)
+        else {
+            panic!("guarded listing failed")
+        };
+        assert_eq!(generation, [1; 16]);
+        assert_eq!(profiles[0].name, "Face Profile 1");
+        engine.set_fixture_profile_selection(Selection {
+            backend: Backend::LiteRt,
+            generation: [2; 16],
+        });
+        assert!(matches!(
+            dispatch(listing(false), &root, &mut engine),
+            Response::Enrollment {
+                backend_generation: None,
+                ..
+            }
+        ));
+        let rename = || Request::RenameProfile {
+            user: user.into(),
+            profile: "Face Profile 1".into(),
+            new_name: "renamed".into(),
+        };
+        for request in [rename().bind_profile_generation(generation), rename()] {
+            assert!(matches!(dispatch(request, &root, &mut engine),
+                Response::Error(message) if message.contains("list face profiles")));
+            assert_eq!(std::fs::read(&primary).unwrap(), before);
+            assert_eq!(std::fs::read(&inactive).unwrap(), before);
+        }
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        assert!(matches!(
+            dispatch(
+                rename().bind_profile_generation([2; 16]),
+                &root,
+                &mut engine
+            ),
+            Response::Ok(_)
+        ));
+        assert_eq!(std::fs::read(&primary).unwrap(), before);
+        assert_ne!(std::fs::read(&inactive).unwrap(), before);
+        engine.set_fixture_profile_selection(Selection {
+            backend: Backend::Hybrid,
+            generation: [0; 16],
+        });
+        assert!(matches!(
+            dispatch(rename(), &root, &mut engine),
+            Response::Ok(_)
+        ));
+    }
+
+    #[test]
+    fn backend_delete_all_scope() {
+        let _guard = env_lock();
+        let mut e = engine();
+        let sb = sandbox("backend-delete-all");
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let user = users::name_for_uid(uid).expect("fixture user");
+        let mut enrollment = enrollment_with(&user, &["scan"]);
+        enrollment.uid = Some(uid);
+        enrollment.profiles[0].scans[0].embed_space = Some(e.embed_space().into());
+        write_enrollment(&sb.dir, &enrollment);
+        let nested = sb.dir.join("litert-v1");
+        std::fs::create_dir(&nested).unwrap();
+        write_enrollment(&nested, &enrollment);
+        let primary = sb.dir.join(format!("{user}.json"));
+        let inactive = nested.join(format!("{user}.json"));
+        let request = || Request::DeleteAllFaceData { user: user.clone() };
+        assert!(matches!(dispatch(request(), &peer(uid + 1), &mut e),
+            Response::Error(message) if message.contains("not authorized")));
+        assert!(primary.exists() && inactive.exists());
+        if uid != 0 {
+            assert!(matches!(dispatch(request(), &peer(uid), &mut e),
+                Response::Error(message) if message.contains("requires OS authorization")));
+            assert!(primary.exists() && inactive.exists());
+        }
+        assert!(matches!(
+            dispatch(request(), &peer(0), &mut e),
+            Response::Ok(_)
+        ));
+        assert!(!primary.exists() && !inactive.exists());
     }
 
     /// `dispatch` answers a listing from the published summary before it
@@ -23140,6 +23494,7 @@ mod tests {
                 user: "carol".into(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             &peer(0),
             &mut e,
@@ -24027,6 +24382,7 @@ mod tests {
                 user: "carol".into(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             &root,
             &mut e,
@@ -27946,19 +28302,19 @@ mod tests {
         // The production start only, cut out first, so that the steps below,
         // which this test also holds, are found in it alone.
         let start = source
-            .split("let sweep_needed = !irlume_core::storage::retag_done_for(")
+            .split("let sweep_needed = !store.retag_done_for(")
             .nth(1)
             .expect("the IR compatibility sweep")
             .split("engine_ready.store(true")
             .next()
             .expect("the engine marked ready");
         let steps = [
-            "irlume_core::storage::load(&user)",
+            "store.load(&user)",
             "let mut derived_at_start = true;",
             "irlume_core::storage_key::ensure_at_start_reporting()",
             "derived_at_start = *derived;",
-            "irlume_core::storage_key::repoint_at_start()",
-            "irlume_core::template_key::move_to_stronger_policy(&user)",
+            "irlume_core::storage_key::repoint_at_start_in(store)",
+            "store.move_template_key(&user)",
             "irlume_core::storage_key::settle_at_start(derived_at_start)",
         ];
         let mut from = 0;
@@ -28440,6 +28796,7 @@ mod tests {
             user: "carol".into(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         }
     }
 
@@ -28810,6 +29167,7 @@ mod tests {
                 user: "carol".into(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             &peer(0),
             &mut e,
@@ -28855,6 +29213,7 @@ mod tests {
                 user: "carol".into(),
                 structured_errors: false,
                 handles: false,
+                report_backend_generation: false,
             },
             &peer(0),
             &mut e,

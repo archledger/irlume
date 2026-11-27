@@ -783,6 +783,7 @@ fn profiles(sub: Option<&str>, args: &[String]) -> std::process::ExitCode {
             user,
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         },
         Some("add-scan") => match flag(args, "--profile") {
             Some(p) => {
@@ -853,6 +854,23 @@ fn profiles(sub: Option<&str>, args: &[String]) -> std::process::ExitCode {
             }
         }
         Some("delete") => {
+            if flag_present(args, "--all") {
+                if flag_present(args, "--profile") || flag_present(args, "--scan") {
+                    eprintln!("[profiles] --all cannot be combined with --profile or --scan");
+                    return std::process::ExitCode::from(2);
+                }
+                if args
+                    .iter()
+                    .filter(|arg| arg.as_str() == "--all" || arg.starts_with("--all="))
+                    .count()
+                    != 1
+                    || !args.iter().any(|arg| arg == "--all")
+                {
+                    eprintln!("[profiles] specify --all once, without a value");
+                    return std::process::ExitCode::from(2);
+                }
+                return delete_all_face_data(user);
+            }
             // A `--scan` with no value must not widen the deletion from one
             // scan to the whole profile. `flag` cannot tell "absent" from
             // "present with nothing after it", and the arms below read absence
@@ -1008,6 +1026,31 @@ fn profiles(sub: Option<&str>, args: &[String]) -> std::process::ExitCode {
         }
         Err(e) => {
             eprintln!("[profiles] {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn delete_all_face_data(user: String) -> std::process::ExitCode {
+    use irlume_common::{Request, Response};
+    println!(
+        "[profiles] Removing both face stores for {user}; wallet and retry state are unchanged."
+    );
+    match daemon_request(&Request::DeleteAllFaceData { user }) {
+        Ok(Response::Ok(message)) => {
+            println!("[profiles] {message}");
+            std::process::ExitCode::SUCCESS
+        }
+        result => {
+            let reason = match result {
+                Ok(Response::Error(message)) if message == "bad request" => {
+                    "this operation needs a newer irlumed; restart it after the upgrade".into()
+                }
+                Ok(Response::Error(message)) | Err(message) => message,
+                _ => "the daemon returned an unexpected reply".into(),
+            };
+            eprintln!("[profiles] Account-wide removal did not complete: {reason}");
+            eprintln!("[profiles] If the selected daemon cannot serve this request, repair it or explicitly switch to a working backend, then retry the account-wide request.");
             std::process::ExitCode::FAILURE
         }
     }
@@ -2040,6 +2083,70 @@ pub(crate) fn keyring(sub: Option<&str>, args: &[String]) -> std::process::ExitC
 pub(crate) fn daemon_request(
     req: &irlume_common::Request,
 ) -> Result<irlume_common::Response, String> {
+    use irlume_common::{Request, Response};
+    let guarded;
+    let req = if let Some(user) = req.legacy_profile_mutation_user() {
+        // An untouched host can use the legacy protocol. A configured host
+        // must obtain an explicit generation from an authoritative listing.
+        if !profile_backend_record_absent() {
+            let selected = irlume_common::backend::read_selection(std::path::Path::new(
+                irlume_common::backend::SELECTION_PATH,
+            ))
+            .map_err(|error| error.to_string())?;
+            let listing = daemon_request(&Request::ListProfiles {
+                user: user.into(),
+                structured_errors: false,
+                handles: false,
+                report_backend_generation: true,
+            })?;
+            let Response::Enrollment {
+                backend_generation: Some(generation),
+                ..
+            } = listing
+            else {
+                return Err("cannot establish the active face store; refresh profiles after restarting irlumed".into());
+            };
+            if generation == [0; 16] || generation != selected.generation {
+                return Err("the configured backend is not the one that listed these profiles; restart irlumed and refresh profiles".into());
+            }
+            guarded = req.clone().bind_profile_generation(generation);
+            &guarded
+        } else {
+            req
+        }
+    } else {
+        req
+    };
+    daemon_request_observed(req)
+}
+
+pub(crate) fn profile_backend_record_absent() -> bool {
+    let path = std::path::Path::new(irlume_common::backend::SELECTION_PATH);
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    match std::fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(metadata) if metadata.is_dir() => irlume_common::backend::read_selection(path)
+            .is_ok_and(|selection| selection.generation == [0; 16]),
+        _ => false,
+    }
+}
+
+/// A request that already consumed its choice's listing must not look up a
+/// fresh token. An old daemon may only serve a legacy request on the default.
+pub(crate) fn daemon_request_observed(
+    req: &irlume_common::Request,
+) -> Result<irlume_common::Response, String> {
+    use irlume_common::{Request, Response};
+    if (req.is_legacy_profile_mutation()
+        || matches!(req, Request::BackendProfileMutation { generation, .. } if *generation == [0; 16]))
+        && !profile_backend_record_absent()
+    {
+        return Err(
+            "this face store needs a current profile listing; refresh and confirm again".into(),
+        );
+    }
     // Trust changes allow OS approval, queue admission and the worker budget.
     // Other operations keep their existing timeout, including authentication.
     let seconds = if matches!(
@@ -2055,6 +2162,8 @@ pub(crate) fn daemon_request(
             | irlume_common::Request::RecoverySetup { .. }
             | irlume_common::Request::RecoveryForget { .. }
             | irlume_common::Request::DeleteProfile { .. }
+            | irlume_common::Request::DeleteAllFaceData { .. }
+            | irlume_common::Request::BackendProfileMutation { .. }
             | irlume_common::Request::ForgetRecognizer { .. }
     ) {
         380
@@ -2062,6 +2171,12 @@ pub(crate) fn daemon_request(
         120
     };
     irlume_common::client::request_with_timeout(req, std::time::Duration::from_secs(seconds))
+        .map(|reply| match reply {
+            Response::Error(message) if message == "bad request" && matches!(req, Request::BackendProfileMutation { .. }) => {
+                Response::Error("this operation needs a newer irlumed; restart it after the upgrade and list profiles again".into())
+            }
+            reply => reply,
+        })
         .map_err(|e| {
             // The connect-failure message already names irlumed and the exact
             // fix (client.rs); only append the hint where it adds information.
@@ -6744,6 +6859,7 @@ fn doctor_run(
             user: user.clone(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         }) {
             Ok(irlume_common::Response::Enrollment {
                 ref profiles,

@@ -56,6 +56,7 @@ Conventions that apply everywhere:
 | `irlume profiles remove-camera --group ID` | remove one enrolled camera group (its store and scans); the primary enrollment and other groups are untouched. Find the group ID in `profiles list`, which shows every enrolled camera |
 | `irlume profiles rename --profile P [--scan S] --name N` | rename a profile, or one scan inside it |
 | `irlume profiles delete --profile P [--scan S]` | delete a profile, or one scan inside it |
+| `irlume profiles delete --all` | remove this account's face data from both backend stores |
 | `irlume profiles forget-model <model>` | remove one recognizer's scans (and the calibrations fitted from them) from every profile of a user. `<model>` is `shipped` or an `embed:<sha256>` tag as `profiles list` prints it (used to clean scans left by the removed third-party lane, ADR-0015). A profile left with no scans is deleted with them |
 | `irlume profiles eyes-open off` | one-release migration command: clear a stored legacy eyes-open blocker. It cannot be turned on |
 | `irlume identify` | 1:N "who is this?"; as root it checks all users, otherwise scoped to you |
@@ -354,7 +355,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 6353064b35cd25bddf9b78a00f35836beee34e5a667f43709c792bc8397fcbe7 -->
+<!-- parser option inventory sha256: 6bf22136bab9e2f727bf2ed88f67cc03a37020c570155ef18c9f00aa2bcd8198 -->
 
 ```text
 irlume - local face authentication
@@ -390,6 +391,7 @@ ENROLLMENT & AUTH
                         or authorized split pair for this operation only
                         (split stays refused until activation)
   profiles [list|add-scan|remove-camera|rename|delete|forget-model|eyes-open off]   manage profiles
+  profiles delete --all [--user U]            remove both face enrollment stores for one account
                         (one-release migration only: clears the retired gate;
                         it cannot be turned on, see issue #386)
   identify              1:N "who is this?" (all users as root; else scoped to you)
@@ -551,6 +553,15 @@ Deleting individual scans and renaming profiles/scans keep their existing behavi
 a profile's final scan cannot be deleted individually. Root retains administrative
 access. These approval checks require the updated daemon; an older daemon does not
 enforce them even when called by a newer client.
+
+Use `irlume profiles delete --all` to remove both face stores for the selected
+account, including their camera groups, template keys and recovery envelopes.
+The command cannot be combined with `--profile` or `--scan`. It requires a
+running daemon that supports the request and the same OS approval as whole-profile
+removal for a non-root account owner. It does not change keyring or retry state.
+If the daemon reports an interruption after removal began, correct the reported
+problem and repeat this same authorized command. Neither face store can be used
+while the removal is pending.
 
 Setting, replacing or erasing a recovery passphrase (`recovery setup` and
 `recovery forget`) also requires OS authorization for non-root users, including

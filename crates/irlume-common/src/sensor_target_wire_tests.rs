@@ -242,6 +242,7 @@ fn camera_names_and_binding_are_additive_on_the_wire() {
         ir_ratio_calibrated: false,
         camera_groups: Vec::new(),
         camera_store_error: None,
+        backend_generation: None,
         primary_camera: Some(PrimaryCameraBinding {
             rgb: Some("046d:085e:e179cb54".into()),
             ir: Some("046d:085e:e179cb54".into()),

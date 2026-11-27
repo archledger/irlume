@@ -18,6 +18,10 @@ All notable changes to irlume are documented here. This project adheres to
   from frames the daemon already assesses, without sending webcam
   images or facial landmarks.
 
+- `irlume auth backend status` shows the configured inference backend and
+  confirms an active engine only when the running daemon reports a matching
+  selection. Reading status never starts the daemon.
+
 - `irlume profiles delete --all` removes both face enrollment stores for one
   account with whole-profile approval, without changing retry or wallet state.
   Named profile and scan operations keep their single-store scope (ADR-0024).

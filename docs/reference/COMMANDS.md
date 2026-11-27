@@ -45,6 +45,7 @@ Conventions that apply everywhere:
 | `irlume version` | print the installed version (`--version` / `-V` also work); `version --json` uses the public [machine API](MACHINE-API.md) |
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | inspect or select the machine-wide face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores the default. `preflight` is camera-free and reports prerequisites only, never capture success, login readiness, or qualification |
 | `irlume auth consent <status\|required\|hands-free --yes>` | privileged-prompt consent policy (ADR-0018): `required` (default) asks for the literal `yes` before a face attempt on sudo/polkit-class services; `hands-free --yes` is the root-only owner opt-out that waives it |
+| `irlume auth backend status` | show the configured inference backend and the running engine only if its readiness and selection agree. This read does not start the daemon; an unavailable or older daemon leaves the active backend unconfirmed. Readiness is not authentication qualification. |
 
 ## Enrollment and profiles
 
@@ -355,7 +356,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 6bf22136bab9e2f727bf2ed88f67cc03a37020c570155ef18c9f00aa2bcd8198 -->
+<!-- parser option inventory sha256: eac1a1af8a479017167023fbe023eea31e5f8ae39ca94d1af3958ca994dc60d6 -->
 
 ```text
 irlume - local face authentication
@@ -444,6 +445,7 @@ SYSTEM INTEGRATION
   models list --json           machine model listing; all other models
                         subcommands are removed (ADR-0015) and answer with a notice
   auth consent [status]         show privileged face-confirmation policy
+  auth backend status           show configured and confirmed active inference
   auth sensor status            show the saved/daemon-observed face sensor policy
   auth sensor preflight [--user U]  camera-free experimental IR prerequisites
   auth sensor dual              restore dual sensors (sudo; no PAM changes)

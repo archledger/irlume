@@ -84,6 +84,7 @@ SYSTEM INTEGRATION
   models list --json           machine model listing; all other models
                         subcommands are removed (ADR-0015) and answer with a notice
   auth consent [status]         show privileged face-confirmation policy
+  auth backend status           show configured and confirmed active inference
   auth sensor status            show the saved/daemon-observed face sensor policy
   auth sensor preflight [--user U]  camera-free experimental IR prerequisites
   auth sensor dual              restore dual sensors (sudo; no PAM changes)

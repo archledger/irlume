@@ -3,7 +3,56 @@
 
 //! Internal preflight and the factory reserved for transactional activation.
 
+use irlume_common::backend::{Backend, Selection};
 use irlume_common::{Error, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(super) type BuiltEngine = (
+    irlume_auth::Engine,
+    irlume_common::PadModelStatus,
+    irlume_common::PadModelStatus,
+);
+
+pub(super) fn build_selected(
+    config: &crate::EngineBuildConfig,
+    selection: Selection,
+    recognizer: Option<irlume_common::HashedModel>,
+) -> Result<BuiltEngine> {
+    if selection.backend == Backend::Hybrid {
+        let (engine, rgb_pad, ir_pad) = match recognizer {
+            Some(recognizer) => crate::build_engine_from_config(config, Some(recognizer)),
+            None => crate::rebuild_engine_from_config(config),
+        }?;
+        return Ok((engine.with_hybrid_selection(selection)?, rgb_pad, ir_pad));
+    }
+
+    #[cfg(feature = "litert-backend")]
+    {
+        enabled::installed_factory(config, selection)?.build()
+    }
+    #[cfg(not(feature = "litert-backend"))]
+    {
+        let _ = (config, selection);
+        Err(Error::Policy(
+            "this irlumed build has no LiteRT backend".into(),
+        ))
+    }
+}
+
+pub(super) fn rebuild_after_panic<T>(
+    selection: Selection,
+    ready: &AtomicBool,
+    build: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if selection.backend == Backend::LiteRt {
+        ready.store(false, Ordering::Release);
+        return Ok(build().unwrap_or_else(|error| {
+            crate::jout_err!("irlumed: selected LiteRT engine rebuild failed ({error}); stopping face authentication");
+            std::process::exit(1);
+        }));
+    }
+    build()
+}
 
 pub(super) fn preflight(no_extra_args: bool) -> Result<()> {
     // SAFETY: geteuid takes no arguments and has no pointer or ownership effects.
@@ -33,7 +82,6 @@ mod enabled {
     use crate::EngineBuildConfig;
     use irlume_auth::{litert::VerifiedLiteRtPayload, Engine};
     use irlume_common::{
-        backend::{Backend, Selection},
         config::{falsy, truthy},
         PadModelStatus,
     };
@@ -242,13 +290,18 @@ mod enabled {
         model_root: &'a Path,
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "normal startup cannot select LiteRT until transactional activation"
+    pub(super) fn installed_factory(
+        config: &EngineBuildConfig,
+        selection: Selection,
+    ) -> Result<LiteRtEngineFactory<'_>> {
+        LiteRtEngineFactory::new(
+            config,
+            selection,
+            Path::new(RUNTIME_ROOT),
+            Path::new(MODEL_ROOT),
         )
-    )]
+    }
+
     impl<'a> LiteRtEngineFactory<'a> {
         pub(crate) fn new(
             config: &'a EngineBuildConfig,
@@ -291,7 +344,10 @@ mod tests {
     #[cfg(feature = "litert-backend")]
     use super::enabled::{check_model_config, verify_litert_payload, LiteRtEngineFactory};
     use crate::{build_engine_from_config, EngineBuildConfig};
-    use irlume_common::{backend::Backend, PadModelStatus};
+    use irlume_common::{
+        backend::{Backend, Selection},
+        PadModelStatus,
+    };
 
     fn stock_config() -> EngineBuildConfig {
         EngineBuildConfig {
@@ -331,6 +387,24 @@ mod tests {
             (PadModelStatus::Loaded, PadModelStatus::Loaded)
         );
         assert!(!engine.has_ir_adapter());
+
+        let restored = Selection {
+            backend: Backend::Hybrid,
+            generation: [44; 16],
+        };
+        let store = engine.enrollment_store();
+        assert!(engine
+            .with_hybrid_selection(Selection {
+                backend: Backend::LiteRt,
+                ..restored
+            })
+            .is_err());
+        let verified = irlume_common::HashedModel::new(std::fs::read(&config.model).unwrap());
+        for recognizer in [Some(verified), None] {
+            let (active, _, _) = super::build_selected(&config, restored, recognizer).unwrap();
+            assert_eq!(active.profile_selection(), restored);
+            assert_eq!(active.enrollment_store(), store);
+        }
     }
 
     #[cfg(feature = "litert-backend")]
@@ -508,5 +582,39 @@ mod tests {
         // The rebuild test may have already loaded the sealed runtime when
         // these tests run in the same harness process, but never ORT.
         assert!(!maps.contains("libonnxruntime"));
+    }
+    #[test]
+    fn backend_litert_worker_rebuild_refusal_exits_instead_of_retaining_the_engine() {
+        const CHILD: &str = "IRLUME_PRIVATE_BACKEND_REBUILD_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let selected = irlume_common::backend::Selection {
+                backend: irlume_common::backend::Backend::LiteRt,
+                generation: [45; 16],
+            };
+            let ready = std::sync::atomic::AtomicBool::new(true);
+            let _ = super::rebuild_after_panic::<()>(selected, &ready, || {
+                assert!(!ready.load(std::sync::atomic::Ordering::Acquire));
+                Err(irlume_common::Error::Policy(
+                    "synthetic revalidation refusal".into(),
+                ))
+            });
+            panic!("selected worker continued after rebuilding failed");
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+                "--exact",
+                "backend_payload::tests::backend_litert_worker_rebuild_refusal_exits_instead_of_retaining_the_engine",
+                "--nocapture",
+            ])
+        .env(CHILD, "1");
+        let output = irlume_common::process::output_until(
+            &mut command,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("synthetic revalidation refusal"));
+        assert!(!stderr.contains("selected worker continued"));
     }
 }

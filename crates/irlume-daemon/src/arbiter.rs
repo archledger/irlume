@@ -97,6 +97,7 @@ pub fn classify(req: &Request) -> Class {
         Ping
         | Health
         | PreferencesStatus
+        | BackendStatus
         | SealedStorage
         | LastAttempts { .. }
         | FaceSensorStatus { user: None }

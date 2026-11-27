@@ -44,12 +44,19 @@ pub enum Backend {
 }
 
 /// Configured backend and the generation of its activation record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Selection {
     /// The configured backend, not necessarily the running backend.
     pub backend: Backend,
     /// All zeroes only for an absent record, never for an explicit selection.
     pub generation: [u8; 16],
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        ABSENT_SELECTION
+    }
 }
 
 /// A selection could not be read or published.

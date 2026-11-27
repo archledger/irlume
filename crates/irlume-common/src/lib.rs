@@ -13,6 +13,8 @@
 pub mod artifact;
 pub mod backend;
 pub mod backend_activation;
+pub mod backend_receipt;
+pub mod backend_status;
 pub mod binding_key;
 pub mod client;
 pub mod config;
@@ -695,6 +697,9 @@ backend_profile_operations! {
 /// Request from an untrusted client to the privileged daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
+    /// Any local peer, on the passive status endpoint only. Older daemons
+    /// answer `Error("bad request")` on the main socket.
+    BackendStatus,
     /// Root or target account, with the original operation's OS approval.
     /// An older daemon answers `Error("bad request")`; do not retry unguarded.
     BackendProfileMutation {
@@ -2034,6 +2039,8 @@ pub struct CameraGroupProfileSummary {
 /// Daemon response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Response {
+    /// Only in reply to an explicit backend status request.
+    BackendStatus(backend_status::BackendStatus),
     /// Reply only to the explicit preferences request; older clients are unchanged.
     PreferencesStatus(PreferencesState),
     /// The account's attempt record (`LastAttempts`).

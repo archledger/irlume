@@ -18,6 +18,7 @@
 //!   irlume login <status|enable|disable|reconcile> wire face auth into PAM (+--with-polkit for apps)
 //!   irlume logs [-f] [debug on|off]              face-auth journal view + tracing switch
 
+mod backend_control;
 mod bitwarden;
 mod commands;
 mod consent;
@@ -127,7 +128,7 @@ fn machine_handler(args: &[String]) -> Option<fn(&[String]) -> std::process::Exi
         (Some("login"), _) if args.iter().any(|a| a == "verify") => machine::login_verify,
         (Some("login"), _) if args.iter().any(|a| a == "rollback") => machine::login_rollback,
         // Human auth subcommands precede the presence-based auth-test route.
-        (Some("auth"), Some("consent" | "sensor")) => return None,
+        (Some("auth"), Some("backend" | "consent" | "sensor")) => return None,
         (Some("auth"), _) if args.iter().any(|a| a == "test") => machine::auth_test,
         // The capability survives removal of the third-party model lane.
         (Some("models"), _)
@@ -235,6 +236,7 @@ fn main() -> std::process::ExitCode {
         (Some("retry"), _) => retry::run(recovery_sub(&args), &args),
         (Some("bitwarden"), sub) => bitwarden::run(sub, &args),
         (Some("fingerprint"), _) => fingerprint::run(fingerprint_sub(&args), &args),
+        (Some("auth"), Some("backend")) => backend_control::run_backend(&args[2..]),
         (Some("auth"), Some("consent")) => consent::run(&args[2..]),
         (Some("auth"), Some("sensor")) => sensor_policy::run(&args[2..]),
         (Some("login"), sub) => pamwire::run(sub, &args),

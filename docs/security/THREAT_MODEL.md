@@ -388,6 +388,21 @@ request is what applies. `packaging/apparmor/usr.local.bin.irlumed` is a
 profile for that install's `/usr/local/bin/irlumed`, which an administrator
 installs and loads by hand.
 
+### Inference backend observation
+
+The passive backend status endpoint is separate from the socket-activated
+authentication listener. It accepts only a bounded, read-only request and
+returns no enrollment or account data. The CLI verifies the daemon's root
+socket credentials and compares its ready generation with the trusted
+selector. Absent, stale, or unmatched evidence is not an active claim.
+
+For a supported Debian base package, the daemon checks the installed
+capability receipt against its running image and the admitted vendor files.
+It holds a shared engine lease before reading the selector and through
+process exit. Startup and rebuild use the same selection. A required LiteRT
+backend that fails to load or revalidate does not retry with Hybrid or keep
+using the earlier engine. The password is still available.
+
 ## Side channels
 
 - **No early-out in matching.** Every enrolled scan is scored: fixed-length

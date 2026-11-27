@@ -4409,6 +4409,28 @@ impl Engine {
         }
     }
 
+    /// Apply a generation to an already-built Hybrid engine without changing
+    /// its model, profile namespace or template-key source.
+    ///
+    /// # Errors
+    /// Refuses a LiteRT engine or selection.
+    #[doc(hidden)]
+    pub fn with_hybrid_selection(
+        mut self,
+        selection: irlume_common::backend::Selection,
+    ) -> irlume_common::Result<Self> {
+        use irlume_common::backend::Backend;
+        if selection.backend != Backend::Hybrid
+            || self.enrollment_store.backend() != Backend::Hybrid
+        {
+            return Err(irlume_common::Error::Policy(
+                "Hybrid selection cannot change the model or enrollment namespace".into(),
+            ));
+        }
+        self.enrollment_generation = selection.generation;
+        Ok(self)
+    }
+
     /// Retain the accepted generation for this worker operation only.
     pub fn expect_profile_generation(&mut self, generation: Option<[u8; 16]>) {
         self.expected_profile_generation = generation;

@@ -112,6 +112,7 @@ pub(crate) mod test_support {
 mod arbiter;
 mod attempt_record;
 mod backend_payload;
+mod backend_runtime;
 mod connection_slots;
 mod diagnostics;
 mod enrollment_session;
@@ -789,6 +790,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let socket = std::env::var("IRLUME_SOCKET").unwrap_or_else(|_| SOCKET_PATH.into());
+    let applied = backend_runtime::AppliedSelection::load(&socket, inherited.as_ref())
+        .unwrap_or_else(|error| {
+            jout_err!("irlumed: backend selection refused ({error}); passwords still work");
+            std::process::exit(1);
+        });
+    let selection = applied.selection;
     users::initialize();
     latch_split_camera_pairs();
     // Next, before models load. The watchdog deadline starts ticking the moment
@@ -814,7 +822,6 @@ fn main() {
     // Shipped PAD cues (ADR-0013): default-on, kill-switchable.
     let vit_pad_path = env_or("IRLUME_VIT_PAD_MODEL", "/etc/irlume/liveness_vit.onnx");
     let pad_ir_path = env_or("IRLUME_PAD_IR_MODEL", "/etc/irlume/flir.onnx");
-    let socket = std::env::var("IRLUME_SOCKET").unwrap_or_else(|_| SOCKET_PATH.into());
 
     // PREFER THE SOCKET SYSTEMD ALREADY BOUND, else bind our own.
     //
@@ -898,6 +905,12 @@ fn main() {
     // needs no engine and is served, everything else is told the daemon is
     // starting and falls through to the password.
     let engine_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Err(error) = applied.start_status(std::sync::Arc::clone(&engine_ready)) {
+        jout_err!("irlumed: passive backend status could not start ({error})");
+        if selection != irlume_common::backend::Selection::default() {
+            std::process::exit(1);
+        }
+    }
     let arbiter = std::sync::Arc::new(arbiter::Arbiter::<Queued>::new());
     let diagnostic_state = std::sync::Arc::new(diagnostics::DiagnosticState::default());
     diagnostic_state
@@ -918,10 +931,14 @@ fn main() {
             // The recognizer's verified bytes come back and go straight into the
             // engine below (#346), so the 260MB file is read and hashed once per
             // start rather than once here and once again inside the loader.
-            let verified_recognizer = verify_models(
-                &models_to_verify([&det, &model, &mesh, &blaze], &adapter),
-                Some(&model),
-            );
+            let verified_recognizer = if selection.backend == irlume_common::backend::Backend::Hybrid {
+                verify_models(
+                    &models_to_verify([&det, &model, &mesh, &blaze], &adapter),
+                    Some(&model),
+                )
+            } else {
+                None
+            };
             // Auto-select the camera pair: explicit IRLUME_RGB_DEVICE/IR_DEVICE, else a
             // discovered Hello camera (built-in or external Brio/NexiGo). No node-number
             // fallback: a camera-less or RGB-only machine has no pair, and the
@@ -1080,10 +1097,13 @@ fn main() {
                 ir_dev,
             };
             let build_engine = move |recognizer: Option<irlume_common::HashedModel>| {
-                match recognizer {
-                    Some(recognizer) => build_engine_from_config(&engine_config, Some(recognizer)),
-                    None => rebuild_engine_from_config(&engine_config),
+                let built = backend_payload::build_selected(&engine_config, selection, recognizer)?;
+                if built.0.profile_selection() != selection {
+                    return Err(irlume_common::Error::Policy(
+                        "constructed inference engine does not match the applied selection".into(),
+                    ));
                 }
+                Ok(built)
             };
             // Bits are published before the socket binds (bind happens after the
             // models load), so no connection can observe the default EngineBits.
@@ -1399,9 +1419,12 @@ fn main() {
             let _worker = {
                 let arbiter = std::sync::Arc::clone(&arbiter);
                 let diagnostic_state = std::sync::Arc::clone(&diagnostic_state);
+                let worker_ready = std::sync::Arc::clone(&engine_ready);
                 std::thread::Builder::new()
                     .name("irlume-camera".into())
                     .spawn(move || {
+                        let _status_lifetime =
+                            backend_runtime::WorkerReadiness(std::sync::Arc::clone(&worker_ready));
                         let _live_worker_lifetime = diagnostic_state.live().worker_lifetime();
                         // The engine asks this between whole captures, so a long
                         // enrolment yields the camera to an authentication instead of
@@ -1522,9 +1545,9 @@ fn main() {
                                     // removes that doubt. Chosen over exiting and
                                     // letting systemd restart because a reproducible
                                     // panic would become a restart loop that takes the
-                                    // login path down entirely. If the rebuild fails,
-                                    // the old engine is kept: still better than a dead
-                                    // daemon.
+                                    // login path down entirely. Legacy Hybrid retains
+                                    // its existing recovery policy. LiteRT must stop
+                                    // if it cannot revalidate the selected payload.
                                     // No bytes in hand here: the startup buffer
                                     // was released once the first session owned
                                     // its copy, so this rebuild re-reads the
@@ -1540,7 +1563,7 @@ fn main() {
                                     // recovery itself as a wedge and have
                                     // systemd kill the daemon MID-REBUILD.
                                     note_worker_progress();
-                                    match build_engine(None) {
+                                    match backend_payload::rebuild_after_panic(selection, &worker_ready, || build_engine(None)) {
                                         Ok((fresh, rgb_pad_status, ir_pad_status)) => {
                                             // The rebuild bound the startup pair.
                                             // Keep the pair this engine was using,
@@ -1556,6 +1579,9 @@ fn main() {
                                                 rgb_pad_status,
                                                 ir_pad_status,
                                             );
+                                            if selection.backend == irlume_common::backend::Backend::LiteRt {
+                                                worker_ready.store(true, std::sync::atomic::Ordering::Release);
+                                            }
                                             jout_notice!("irlumed: engine rebuilt after panic");
                                         }
                                         Err(e) => jout_err!(
@@ -4357,6 +4383,7 @@ fn serve_peer_until(
                     | Request::SupportSnapshot { .. }
                     | Request::FaceSensorStatus { .. }
                     | Request::PreferencesStatus
+                    | Request::BackendStatus
                     | Request::SealedStorage
                     | Request::LastAttempts { .. }
                     | Request::ListSplitAuthorizations
@@ -5082,6 +5109,7 @@ fn posture(req: &Request) -> RequestPosture<'_> {
         // work.
         Ping
         | PreferencesStatus
+        | BackendStatus
         | SealedStorage
         | Health
         | ListCameras
@@ -6603,6 +6631,11 @@ fn dispatch_status_with_diagnostics(
     if let Some(resp) = pregate(req, peer) {
         return Some(resp);
     }
+    if matches!(req, Request::BackendStatus) {
+        return Some(Response::Error(
+            "backend status requires the passive listener".into(),
+        ));
+    }
     let _gate_uid = match gate_account_uid(req, peer) {
         Ok(held) => held,
         Err(error) => return Some(held_account_reply(req, &error)),
@@ -7646,6 +7679,7 @@ fn diagnostic_operation_class(req: &Request) -> irlume_common::diagnostics::Oper
         | SetCamerasIfCurrent { .. }
         | FaceSensorStatus { .. }
         | PreferencesStatus
+        | BackendStatus
         | SealedStorage
         | TpmReadiness
         | TpmEndorsement
@@ -8853,6 +8887,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::LastAttempts { .. } => "LastAttempts",
         Request::IdentifyFor { .. } => "IdentifyFor",
         Request::PreferencesStatus => "PreferencesStatus",
+        Request::BackendStatus => "BackendStatus",
         Request::SelfTest { .. } => "SelfTest",
         Request::ListCameras => "ListCameras",
         Request::CameraDiagnostics => "CameraDiagnostics",
@@ -9725,6 +9760,7 @@ fn dispatch_after_authorization(
         | Request::Health
         | Request::FaceSensorStatus { user: None }
         | Request::PreferencesStatus
+        | Request::BackendStatus
         | Request::SealedStorage
         | Request::LastAttempts { .. }
         | Request::HasSealedPassword { .. }
@@ -13057,9 +13093,12 @@ mod tests {
     #[test]
     fn panic_rebuild_carries_the_camera_pair_and_republishes_both_pad_statuses() {
         let source = include_str!("main.rs");
-        let rebuild = &source[source.find("match build_engine(None)").unwrap()
+        let rebuild = &source[source
+            .find("match backend_payload::rebuild_after_panic(")
+            .unwrap()
             ..source.find("Response::Error(\"request failed\"").unwrap()];
 
+        assert!(rebuild.contains("|| build_engine(None)"));
         assert!(rebuild.contains("Ok((fresh, rgb_pad_status, ir_pad_status))"));
         assert!(rebuild.contains("rgb_pad_status,"));
         assert!(rebuild.contains("ir_pad_status,"));
@@ -13106,7 +13145,7 @@ mod tests {
             (
                 concat!("jout_err!(\"{", "HANDLER_PANIC_LINE}\")"),
                 concat!("LiveStage::", "Rebuilding"),
-                concat!("match build_engine", "(None)"),
+                concat!("match backend_payload::", "rebuild_after_panic("),
             ),
         ] {
             assert_eq!(source.matches(call).count(), 1, "{call}");
@@ -13795,9 +13834,10 @@ mod tests {
         //
         // `include_str!` and not a runtime read: a renamed or deleted module
         // is then a compile error rather than a silently smaller scan.
-        let sources: [(&str, &str); 35] = [
+        let sources: [(&str, &str); 36] = [
             ("main.rs", include_str!("main.rs")),
             ("backend_payload.rs", include_str!("backend_payload.rs")),
+            ("backend_runtime.rs", include_str!("backend_runtime.rs")),
             ("listener_tests.rs", include_str!("listener_tests.rs")),
             (
                 "request_preparation_tests.rs",
@@ -14470,6 +14510,7 @@ mod tests {
         LastAttempts => Request::LastAttempts { user: u() },
         IdentifyFor => Request::IdentifyFor { user: u() },
         PreferencesStatus => Request::PreferencesStatus,
+        BackendStatus => Request::BackendStatus,
         SealedStorage => Request::SealedStorage,
         TpmReadiness => Request::TpmReadiness,
         TpmEndorsement => Request::TpmEndorsement,

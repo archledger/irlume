@@ -319,7 +319,8 @@ fn write_selection_from(
 /// regular file is removed whatever its contents; an untrusted entry is never
 /// removed. [`AtomicWrite::Durable`] means the directory was synced after the
 /// removal, and [`AtomicWrite::VisibleNotDurable`] that the record is gone but
-/// this call synced nothing. A record that is already absent is `Durable`.
+/// this call synced nothing. A record that is already absent is `Durable` once
+/// the directory is synced.
 ///
 /// # Errors
 ///
@@ -356,8 +357,12 @@ fn remove_record(
     unlink: fn(&File) -> io::Result<()>,
 ) -> Result<AtomicWrite, SelectionError> {
     if trusted_record(dir, owner)?.is_none() {
-        // The directory already says the host is a default host.
-        return Ok(AtomicWrite::Durable);
+        // The directory already says the host is a default host. It is synced
+        // all the same, so `Durable` is never reported without a sync.
+        return Ok(match dir.sync_all() {
+            Ok(()) => AtomicWrite::Durable,
+            Err(error) => AtomicWrite::VisibleNotDurable(error),
+        });
     }
     if let Err(error) = unlink(dir) {
         return match error.kind() {
@@ -1259,6 +1264,30 @@ mod tests {
         assert!(matches!(fixture.remove(), Ok(AtomicWrite::Durable)));
         assert!(matches!(fixture.write(LITERT), Ok(AtomicWrite::Durable)));
         assert_eq!(fixture.read().unwrap(), LITERT);
+    }
+
+    #[test]
+    fn backend_selector_removal_syncs_an_already_absent_directory() {
+        let fixture = Fixture::new();
+        // Nothing to remove. The directory is synced all the same, so a
+        // sync that fails is never reported as durable: this O_PATH
+        // descriptor supports the lookup, but the kernel rejects fsync on it.
+        let dir = open_selection_dir(&fixture.base, Path::new(RECORD), fixture.uid)
+            .unwrap()
+            .unwrap();
+        let result = remove_record(&dir, fixture.uid, unlink_record);
+        assert!(
+            matches!(&result, Ok(AtomicWrite::VisibleNotDurable(error))
+                if error.raw_os_error() == Some(libc::EBADF)),
+            "{result:?}"
+        );
+        // A directory that syncs makes the absence durable.
+        let dir = File::open(fixture.path.join("etc/irlume")).unwrap();
+        assert!(matches!(
+            remove_record(&dir, fixture.uid, unlink_record),
+            Ok(AtomicWrite::Durable)
+        ));
+        assert_eq!(fixture.read().unwrap(), ABSENT_SELECTION);
     }
 
     #[test]

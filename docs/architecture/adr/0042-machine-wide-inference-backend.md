@@ -288,3 +288,10 @@ reports the units stopped. It reports what the stop left. After a stop
 that was refused, a unit still running or with a pending job, the units
 may be stopped or still running; only a stop that was proven leaves them
 reported as stopped. Password sign-in works in both.
+
+## Amendment 2026-11-27: an absent removal syncs before it reports durable
+
+Section 7's removal keeps its distinction on a host that is already
+absent: the directory is synced before the absence is reported durable,
+as it is after an unlink, and a sync that fails reports the absence with
+durability uncertain.

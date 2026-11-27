@@ -81,6 +81,13 @@ pub(crate) enum LiteRtEligibility {
 /// A negative-only hint for Preferences. Neither a receipt nor readable
 /// files prove package pairing, effective unit eligibility or payload bytes.
 pub(crate) fn read_litert_eligibility() -> LiteRtEligibility {
+    // Default installs can lack both the base receipt and the passive status
+    // endpoint. Establish that absence even when the OS release is unreadable.
+    match Receipt::present() {
+        Ok(true) => {}
+        Ok(false) => return LiteRtEligibility::Unsupported,
+        Err(_) => return LiteRtEligibility::Unconfirmed,
+    }
     match verify_platform() {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {

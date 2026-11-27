@@ -748,6 +748,7 @@ impl BackendPreferences {
     const INTERVAL: Duration = Duration::from_secs(5);
     const MAX_AGE: Duration = Duration::from_secs(10);
     const ADMIN_HELP: &str = "Admin: run irlume auth backend for explicit set commands.";
+    const STATUS_HELP: &str = "Inspect with: irlume auth backend status.";
 
     fn refresh(&mut self, now: Instant, invalidate: bool) {
         if invalidate {
@@ -777,21 +778,26 @@ impl BackendPreferences {
     fn poll(&mut self, now: Instant) {
         if let Some(result) = receive_finished(&self.load) {
             self.load = None;
-            if self.cycle.finish(now) {
-                self.snapshot = result.ok();
-            } else {
+            if !self.cycle.finish(now)
+                || result
+                    .as_ref()
+                    .is_ok_and(|(checked, _)| Self::expired(now, *checked))
+            {
+                self.snapshot = None;
                 self.refresh(now, false);
+            } else {
+                self.snapshot = result.ok();
             }
         }
     }
 
+    fn expired(now: Instant, checked: Instant) -> bool {
+        now.saturating_duration_since(checked) >= Self::MAX_AGE
+    }
+
     fn current(&self, now: Instant) -> Result<&BackendSnapshot, &'static str> {
         match &self.snapshot {
-            Some((checked, snapshot))
-                if now.saturating_duration_since(*checked) < Self::MAX_AGE =>
-            {
-                Ok(snapshot)
-            }
+            Some((checked, snapshot)) if !Self::expired(now, *checked) => Ok(snapshot),
             Some(_) => Err("stale observation"),
             None if self.load.is_some() || self.cycle.completed.is_none() => Err("checking"),
             None => Err("unavailable"),
@@ -816,6 +822,7 @@ impl BackendPreferences {
                     LiteRtEligibility::NeedsPreflight => Err("Active Hybrid is unconfirmed. Check status with a matching CLI and daemon."),
                 },
             },
+            _ if snapshot.litert == LiteRtEligibility::Unsupported => Err(Self::STATUS_HELP),
             _ => Err(Self::ADMIN_HELP),
         }
     }
@@ -4839,8 +4846,9 @@ impl App {
                     );
                 }
                 terminal.clear()?;
-                if !backend_switch {
-                    self.refresh();
+                self.refresh_after_suspend(backend_switch);
+                if backend_switch {
+                    continue;
                 }
                 // irlumed binds its socket only after loading the ONNX models;
                 // give a just-started daemon a bounded moment before judging.
@@ -5086,6 +5094,23 @@ impl App {
         status
     }
 
+    fn refresh_after_suspend(&mut self, backend_switch: bool) {
+        if backend_switch {
+            // The command may have left the daemon stopped. Refresh only
+            // passive status, and supersede reads from before terminal return.
+            let now = self.now();
+            let had_load = self.backend.load.is_some();
+            self.backend.refresh(now, true);
+            if had_load {
+                // If the old worker has already finished, replace it now;
+                // otherwise the normal poll replaces it when it finishes.
+                self.backend.poll(now);
+            }
+        } else {
+            self.refresh();
+        }
+    }
+
     /// Run an interactive sub-flow outside the alt-screen via the CLI handlers
     /// (no-echo passphrase / fprintd prompts), then wait for the user to return.
     /// The arms that call a CLI handler returning `ExitCode` drop it
@@ -5306,9 +5331,6 @@ impl App {
                         BackendPreferences::ADMIN_HELP
                     )),
                 }
-                // Use only passive status here, even if the command kept the
-                // daemon stopped or changed the selection before failing.
-                self.backend.refresh(self.now(), true);
             }
             Suspend::PrivilegedConsent(required) => self.sudo_step(
                 if required {
@@ -8973,7 +8995,8 @@ impl App {
         lines.push(Line::raw(""));
         lines.push(section("Inference backend (machine-wide)"));
         let now = self.now();
-        match self.backend.current(now) {
+        let current = self.backend.current(now);
+        match current {
             Ok(snapshot) => {
                 let status = &snapshot.observation;
                 let configured = match &status.configured {
@@ -8996,6 +9019,11 @@ impl App {
                         Some(
                             std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidData,
                         ) => "unconfirmed (passive status refused)",
+                        _ if snapshot.litert == LiteRtEligibility::Unsupported
+                            && status.reported.is_none() =>
+                        {
+                            "unconfirmed (not reported on this install)"
+                        }
                         Some(_) => "unconfirmed (daemon absent, older or not reporting)",
                         None => "unconfirmed (no ready engine reported)",
                     }
@@ -9030,7 +9058,14 @@ impl App {
         };
         push_page_actions(lines, actions, &[("s", label)]);
         if target.is_err() {
-            lines.push(Line::raw(format!("  {}", BackendPreferences::ADMIN_HELP)));
+            let help = if current
+                .is_ok_and(|snapshot| snapshot.litert == LiteRtEligibility::Unsupported)
+            {
+                BackendPreferences::STATUS_HELP
+            } else {
+                BackendPreferences::ADMIN_HELP
+            };
+            lines.push(Line::raw(format!("  {help}")));
         }
     }
 
@@ -26606,6 +26641,7 @@ mod tests {
         assert!(matches!(action, Suspend::BackendSwitch(Backend::LiteRt)));
         assert_eq!(launches.load(Ordering::Relaxed), 0);
         app.run_suspended_action(action);
+        app.refresh_after_suspend(true);
         assert_eq!(launches.load(Ordering::Relaxed), 1);
         let after = backend_tui_frame(&app, 120, 40);
         assert!(after.contains("Configured: checking"), "{after}");
@@ -26630,6 +26666,175 @@ mod tests {
         );
         assert!(!pending.contains("Active: LiteRT"), "{pending}");
         eprintln!("120x40 after successful command, restart pending\n{pending}");
+    }
+
+    #[test]
+    fn backend_tui_refreshes_after_delayed_successful_return() {
+        check_delayed_backend_reentry(0);
+    }
+
+    #[test]
+    fn backend_tui_refreshes_after_delayed_failed_return() {
+        check_delayed_backend_reentry(1);
+    }
+
+    fn check_delayed_backend_reentry(exit: i32) {
+        use irlume_common::backend_status::BackendStatus;
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let start = app.now();
+        app.clock_override = Some(start);
+        app.backend.snapshot = Some((
+            start,
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                LiteRtEligibility::NeedsPreflight,
+            ),
+        ));
+        app.backend.observe = Some(Arc::new(|| {
+            backend_fixture(
+                Some(Backend::LiteRt),
+                Some(BackendStatus::ready(backend_selection(Backend::LiteRt))),
+                LiteRtEligibility::NeedsPreflight,
+            )
+        }));
+        app.mock_sudo_status = Some(Box::new(move |cmd| {
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(
+                &args[args.len() - 5..],
+                ["auth", "backend", "set", "litert", "--yes"]
+            );
+            Ok(std::process::ExitStatus::from_raw(exit << 8))
+        }));
+        let (w, h) = (80, 24);
+        backend_tui_frame(&app, w, h);
+        backend_tui_key(&mut app, KeyCode::Char('s'), w, h);
+        backend_tui_key(&mut app, KeyCode::Char('y'), w, h);
+        let action = app.suspend.take().expect("explicit keyboard confirmation");
+        app.run_suspended_action(action);
+        let requested_while_cooked = app.backend.load.is_some();
+
+        // The cooked terminal waits for Enter after the child has exited.
+        // Move the clock past the full observation age before re-entry.
+        let returned = start + BackendPreferences::MAX_AGE + Duration::from_secs(2);
+        app.clock_override = Some(returned);
+        app.refresh_after_suspend(true);
+        assert!(app.light_load.is_none() && app.live_load.is_none() && app.profiles_load.is_none());
+        if exit != 0 {
+            assert!(app.error.is_some());
+            backend_tui_key(&mut app, KeyCode::Esc, w, h);
+        }
+        let checking = backend_tui_frame(&app, w, h);
+        assert!(checking.contains("Configured: checking"), "{checking}");
+        assert!(!checking.contains("engine ready"), "{checking}");
+        eprintln!("80x24 re-entry checking after exit {exit}\n{checking}");
+        drain_loads(&mut app);
+        let fresh = backend_tui_frame(&app, w, h);
+        assert!(fresh.contains("Configured: LiteRT"), "{fresh}");
+        assert!(
+            fresh.contains("Active: LiteRT (engine ready; not a face sign-in check)"),
+            "{fresh}"
+        );
+        assert_eq!(
+            app.backend.snapshot.as_ref().map(|(at, _)| *at),
+            Some(returned)
+        );
+        assert!(
+            !requested_while_cooked,
+            "the passive worker must wait for terminal re-entry"
+        );
+        eprintln!("80x24 re-entry fresh after exit {exit}\n{fresh}");
+    }
+
+    #[test]
+    fn backend_tui_discards_expired_ready_reply_and_reloads_without_waiting() {
+        use irlume_common::backend_status::BackendStatus;
+
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let started = app.now();
+        app.clock_override = Some(started + BackendPreferences::MAX_AGE);
+        let (tx, rx) = mpsc::channel();
+        assert!(app.backend.cycle.begin());
+        app.backend.load = Some(rx);
+        app.backend.observe = Some(Arc::new(|| {
+            backend_fixture(
+                Some(Backend::LiteRt),
+                Some(BackendStatus::starting()),
+                LiteRtEligibility::NeedsPreflight,
+            )
+        }));
+        tx.send((
+            started,
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                LiteRtEligibility::NeedsPreflight,
+            ),
+        ))
+        .unwrap();
+        app.poll();
+        assert!(
+            app.backend.load.is_some(),
+            "an expired result must start its replacement without waiting for the normal interval"
+        );
+        assert!(
+            app.backend.snapshot.is_none(),
+            "do not publish the expired ready result"
+        );
+        drain_loads(&mut app);
+        let fresh = backend_tui_frame(&app, 80, 24);
+        assert!(fresh.contains("Configured: LiteRT"), "{fresh}");
+        assert!(
+            fresh.contains("Active: unconfirmed (engine starting)"),
+            "{fresh}"
+        );
+        eprintln!("80x24 replacement for expired ready reply\n{fresh}");
+    }
+
+    #[test]
+    fn backend_tui_unsupported_without_reply_does_not_imply_daemon_failure() {
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        app.backend.snapshot = Some((
+            app.now(),
+            backend_fixture(Some(Backend::Hybrid), None, LiteRtEligibility::Unsupported),
+        ));
+        let (w, h) = (80, 24);
+        let initial = backend_tui_frame(&app, w, h);
+        assert!(initial.contains("Configured: Hybrid"), "{initial}");
+        assert!(
+            initial.contains("Active: unconfirmed (not reported on this install)"),
+            "{initial}"
+        );
+        assert!(!initial.contains("daemon absent, older"), "{initial}");
+        assert!(!initial.contains("Active: Hybrid"), "{initial}");
+        eprintln!("80x24 unsupported install without sideband\n{initial}");
+        backend_tui_key(&mut app, KeyCode::F(6), w, h);
+        for _ in 0..8 {
+            if app.focused_action().is_some_and(|(key, _)| key == "s") {
+                break;
+            }
+            backend_tui_key(&mut app, KeyCode::Down, w, h);
+        }
+        let focused = backend_tui_frame(&app, w, h);
+        assert!(focused.contains("LiteRT: unsupported install"), "{focused}");
+        assert!(focused.contains("[s] Change unavailable"), "{focused}");
+        assert!(!focused.contains("explicit set commands"), "{focused}");
+        backend_tui_key(&mut app, KeyCode::Enter, w, h);
+        assert!(app.confirm.is_none() && app.suspend.is_none());
+        let inspected = backend_tui_frame(&app, w, h);
+        assert!(
+            inspected.contains("LiteRT is unsupported on this install"),
+            "{inspected}"
+        );
+        eprintln!("80x24 unsupported details via focused Enter\n{inspected}");
     }
 
     #[test]
@@ -26697,7 +26902,12 @@ mod tests {
             let frame = backend_tui_frame(&app, 120, 40);
             assert!(frame.contains(expected), "{frame}");
             assert!(frame.contains("Change unavailable"), "{frame}");
-            assert!(frame.contains("explicit set commands"), "{frame}");
+            if eligibility == LiteRtEligibility::Unsupported {
+                assert!(frame.contains("irlume auth backend status"), "{frame}");
+                assert!(!frame.contains("explicit set commands"), "{frame}");
+            } else {
+                assert!(frame.contains("explicit set commands"), "{frame}");
+            }
             assert!(!frame.contains("Select LiteRT (asks first)"), "{frame}");
             backend_tui_key(&mut app, KeyCode::Char('s'), 120, 40);
             assert!(app.confirm.is_none() && app.suspend.is_none(), "{expected}");
@@ -26825,6 +27035,7 @@ mod tests {
         let action = app.suspend.take().expect("clicked confirm");
         assert!(matches!(action, Suspend::BackendSwitch(Backend::Hybrid)));
         app.run_suspended_action(action);
+        app.refresh_after_suspend(true);
         let failure = backend_tui_frame(&app, w, h);
         assert!(failure.contains("selection may have changed"), "{failure}");
         eprintln!("120x40 failed command\n{failure}");

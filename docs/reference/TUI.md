@@ -341,21 +341,26 @@ daemon's passive status matches the saved selection. The page reads backend
 status in the background without starting the daemon. A missing or older
 daemon can leave Active unconfirmed; a restart in progress can report that
 the engine is starting. A stale report does not confirm an active engine.
-Engine readiness does not qualify face sign-in.
+If a known unsupported install does not report engine status, Preferences
+says so without interpreting it as a daemon failure. Engine readiness does
+not qualify face sign-in.
 
 LiteRT stays listed if the install is unsupported, its optional payload is
 missing, or eligibility is unconfirmed. The TUI does not run preflight or
 request elevation on page load. The administrator CLI verifies the package,
 units and payload before selecting LiteRT; seeing files locally does not
 verify them. A known LiteRT selection offers **Restore Hybrid** even if
-LiteRT is down. For an unknown selection, or if approval is unavailable in
-the TUI, use the matching [administrator CLI](COMMANDS.md#setup-and-status)
-to inspect status and explicitly choose a target.
+LiteRT is down. An unsupported install without an available switch offers
+read-only status guidance. Otherwise, for an unknown selection or if
+approval is unavailable in the TUI, use the matching
+[administrator CLI](COMMANDS.md#setup-and-status) to inspect status and
+explicitly choose a target.
 
 A switch can interrupt face sign-in for every account. Verify password
 sign-in and administrator recovery before confirming. Enrollments remain
 with their own backend. Enroll again only if the profile for the selected
-backend is missing or invalid.
+backend is missing or invalid. Preferences refreshes passive status when
+you return to the TUI, even after a failed command.
 
 ## Password Wallet and Recovery
 

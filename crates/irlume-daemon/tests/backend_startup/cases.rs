@@ -996,20 +996,16 @@ impl Drop for Daemon {
     }
 }
 
-/// The CLI's only backend command is the status read. Any other spelling
-/// is a usage error: nothing writable is exposed yet.
-fn cli_refuses_other_backend_arguments() {
+/// The private root has no manager tool. The CLI must refuse before acting.
+fn cli_refuses_a_backend_change_without_a_manager() {
     let output = Command::new(CLI)
         .args(["auth", "backend", "set", "litert", "--yes"])
         .env_clear()
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(
-        stderr.contains("usage: irlume auth backend status"),
-        "{stderr}"
-    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr.contains("/usr/bin/busctl"), "{stderr}");
     assert!(output.stdout.is_empty(), "{output:?}");
 }
 
@@ -1238,6 +1234,8 @@ fn assert_private() {
     for absent in [
         "/run/systemd",
         "/usr/bin/systemctl",
+        "/usr/bin/busctl",
+        "/usr/bin/dpkg",
         "/dev/tpm0",
         "/dev/tpmrm0",
         "/dev/video0",
@@ -1309,7 +1307,7 @@ fn outlive_watchdog(daemon: &mut Daemon, name: &str) {
 /// The guest: PID 1 of the case's namespace.
 fn guest(case: Case) {
     assert_private();
-    cli_refuses_other_backend_arguments();
+    cli_refuses_a_backend_change_without_a_manager();
     let name = case.name;
     let listener = UnixListener::bind(AUTH).unwrap();
     let before = cli_status();

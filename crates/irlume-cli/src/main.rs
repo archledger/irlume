@@ -19,6 +19,7 @@
 //!   irlume logs [-f] [debug on|off]              face-auth journal view + tracing switch
 
 mod backend_control;
+mod backend_systemd;
 mod bitwarden;
 mod commands;
 mod consent;

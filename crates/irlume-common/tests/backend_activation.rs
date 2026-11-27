@@ -220,6 +220,15 @@ impl ActivationOps for Fixture {
         Ok(self.generation)
     }
 
+    fn prepare(&mut self) -> Result<(), PlatformReason> {
+        assert!(lock(self.run.path(), "writer", true).is_err());
+        assert!(
+            self.reads > 0,
+            "the selector is read before package coordination"
+        );
+        Ok(())
+    }
+
     fn check_litert_payload(&mut self) -> Result<(), PreflightReason> {
         self.preflights += 1;
         self.preflight
@@ -307,6 +316,14 @@ impl ActivationOps for Fixture {
         self.bind();
         self.engine = Some(engine);
         Ok(())
+    }
+
+    fn units_after_failed_resume(&mut self) -> UnitsAfterFailedResume {
+        if self.listener.is_none() && self.service_listener.is_none() {
+            UnitsAfterFailedResume::Stopped
+        } else {
+            UnitsAfterFailedResume::Unproven
+        }
     }
 }
 

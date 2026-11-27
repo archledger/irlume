@@ -44,6 +44,13 @@ pub trait ActivationOps {
     /// # Errors
     /// Refuses if the entropy source cannot produce a generation.
     fn new_generation(&mut self) -> io::Result<[u8; 16]>;
+    /// Coordinate with the package manager and revalidate the installation.
+    /// For activation, called under the writer only if a transaction is
+    /// needed. A standalone preflight can prepare without writing.
+    ///
+    /// # Errors
+    /// Refuses a busy or untrusted package database or a changed installation.
+    fn prepare(&mut self) -> Result<(), PlatformReason>;
     /// Run the camera-free check on the admitted binary and service configuration.
     ///
     /// # Errors
@@ -96,8 +103,11 @@ pub trait ActivationOps {
     /// published. Called with the fence released and the writer held.
     ///
     /// # Errors
-    /// Names why the units are still stopped.
+    /// Names why the prior state could not be restored.
     fn resume(&mut self) -> Result<(), ResumeReason>;
+    /// Settle both units again after a failed resume. A successful earlier
+    /// stop does not prove either unit is still stopped after a start request.
+    fn units_after_failed_resume(&mut self) -> UnitsAfterFailedResume;
 }
 
 /// Why an install was not admitted for a backend change.
@@ -173,11 +183,10 @@ pub enum ResumeReason {
 /// What a failed resume leaves behind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum UnitsAfterFailedResume {
-    /// The stop succeeded, so the units are stopped.
+    /// Both units are still proven stopped after the failed resume.
     #[error("are stopped")]
     Stopped,
-    /// The stop itself could not be made or proven, so the units may be
-    /// stopped or still running.
+    /// At least one unit may still be running after the failed resume.
     #[error("may be stopped or still running")]
     Unproven,
 }
@@ -219,6 +228,9 @@ pub enum ActivationError {
     /// the host already uses.
     #[error("cannot choose a fresh inference backend generation: {0}")]
     Generation(#[source] io::Error),
+    /// Package coordination or the admission under its locks refused.
+    #[error("cannot prepare the inference backend change: {0}")]
+    Preparation(PlatformReason),
     /// LiteRT did not pass the camera-free check.
     #[error("LiteRT payload preflight failed: {0}")]
     Preflight(PreflightReason),
@@ -229,8 +241,8 @@ pub enum ActivationError {
     #[error("cannot fence the running inference engine: {0}")]
     EngineFence(#[source] SelectionError),
     /// The admitted install changed under the transaction, before anything
-    /// was published. The prior selection was restarted.
-    #[error("the inference backend install changed during the change ({0}); the prior selection was restarted")]
+    /// was published.
+    #[error("the inference backend install changed during the change: {0}")]
     Recheck(RecheckReason),
     /// Publication failed before the selector was rewritten.
     #[error("inference backend selection was not published: {0}")]
@@ -253,14 +265,14 @@ pub enum ActivationError {
         reason: PendingReason,
     },
     /// The switch was refused after the stop began, and the prior selection
-    /// could not be restarted. `units` says what the stop left.
+    /// could not be restarted. `units` says what the resume left.
     #[error("the inference backend change was refused ({refused}) and the prior selection could not be restarted ({reason}); the inference socket and daemon {units}, and password sign-in still works")]
     ResumeFailed {
         /// The refusal that ended the switch.
         refused: Box<ActivationError>,
         /// Why the units did not come back.
         reason: ResumeReason,
-        /// Stopped, unless the stop itself failed.
+        /// What could be established after the failed resume.
         units: UnitsAfterFailedResume,
     },
 }
@@ -274,9 +286,9 @@ pub enum ActivationError {
 /// selection; after publication nothing is resumed or rolled back.
 ///
 /// # Errors
-/// Returns the refused stage; a failed resume, which says what the stop left,
-/// the units stopped after a proven stop or possibly still running after a
-/// refused one; or the saved or read-back selection when a publication or
+/// Returns the refused stage; a failed resume, which says whether the units
+/// were proven stopped after the resume attempt; or the
+/// saved or read-back selection when a publication or
 /// readiness result is uncertain.
 pub fn activate(
     ops: &mut impl ActivationOps,
@@ -317,6 +329,7 @@ pub fn activate(
             generation,
         }
     };
+    ops.prepare().map_err(ActivationError::Preparation)?;
     if target == Backend::LiteRt {
         ops.check_litert_payload()
             .map_err(ActivationError::Preflight)?;
@@ -380,16 +393,12 @@ pub fn activate(
 
 /// A refusal after a stop began returns the host to its prior selection
 /// through an ordered resume. A failed resume is its own outcome and says
-/// what the stop left: only a stop that succeeded leaves the units stopped.
+/// what the resume attempt left, rather than inferring it from the old stop.
 fn stopped<O: ActivationOps>(ops: &mut O, refused: ActivationError) -> ActivationError {
     match ops.resume() {
         Ok(()) => refused,
         Err(reason) => ActivationError::ResumeFailed {
-            units: if matches!(refused, ActivationError::Quiescence(_)) {
-                UnitsAfterFailedResume::Unproven
-            } else {
-                UnitsAfterFailedResume::Stopped
-            },
+            units: ops.units_after_failed_resume(),
             refused: Box::new(refused),
             reason,
         },

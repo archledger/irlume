@@ -1,0 +1,1718 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! The Debian 12 systemd 252 manager adapter of the backend transaction
+//! (ADR-0042 §6): the installed system behind [`ActivationOps`].
+//!
+//! The adapter reads the loaded units as typed D-Bus properties through
+//! `busctl`, at its fixed path, and decides in [`admit::admit`]; it acts
+//! through `systemctl`. No tool's text is parsed as output. Every effect
+//! goes through [`Host`], so a test replays the published capture.
+
+// The paths are written out so that the file loads the same way from the
+// binary and from the test that includes it by path.
+#[path = "backend_systemd/admit.rs"]
+pub(crate) mod admit;
+#[path = "backend_systemd/typed.rs"]
+pub(crate) mod typed;
+
+use admit::{
+    admit, Identity, Manager, Packaged, Refusal, Service, ServiceConfig, Snapshot, Socket,
+    SocketConfig, State, UnitFile, DISPLAY_MANAGER, LIGHTDM, SERVICE_UNIT, SOCKET_UNIT,
+};
+use irlume_common::backend::{
+    Backend, BackendLease, BackendLeaseKind, PackageLockError, Selection, SelectionError,
+    SELECTION_PATH,
+};
+use irlume_common::backend_activation::{
+    activate, ActivationError, ActivationOps, PendingReason, PlatformReason, PreflightReason,
+    QuiesceReason, RecheckReason, ResumeReason, UnitsAfterFailedResume,
+};
+use irlume_common::backend_receipt::{
+    trusted_open, verify_platform, Receipt, VerifiedInstall, DAEMON_PATH, SERVICE_PATH,
+    SOCKET_UNIT_PATH,
+};
+use irlume_common::backend_status::{self, BackendStatus};
+use irlume_common::{platform::SystemCommand, AtomicWrite, SOCKET_PATH};
+use std::ffi::{CString, OsString};
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The system manager's D-Bus name, also the prefix of its interfaces.
+pub(crate) const BUS: &str = "org.freedesktop.systemd1";
+/// The manager's object.
+pub(crate) const MANAGER: &str = "/org/freedesktop/systemd1";
+/// The daemon's camera-free LiteRT check.
+pub(crate) const CHECKER_FLAG: &str = "--check-litert-payload";
+/// The only variable a tool or the checker gets beside what admission read.
+pub(crate) const STOCK_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+/// The status socket's path, for the reply.
+pub(crate) const STATUS_PATH: &str = irlume_common::backend_status::STATUS_PATH;
+/// What an administrator runs when the adapter cannot stop or prove the
+/// stop, the socket first.
+pub(crate) const MANUAL_STOP: [&str; 2] = [
+    "systemctl stop irlumed.socket",
+    "systemctl stop irlumed.service",
+];
+/// The two units, the socket first: the order they are stopped in and
+/// started in.
+const UNITS: [&str; 2] = [SOCKET_UNIT, SERVICE_UNIT];
+
+/// How long one tool call may take.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the checker may take to load and smoke the models.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a stop has to leave both units dead, over the unit's own
+/// ten-second stop timeout.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a start has to leave every unit it started active.
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the daemon has to confirm the requested selection.
+pub(crate) const OBSERVE_TIMEOUT: Duration = Duration::from_secs(90);
+/// How often the adapter looks again.
+const POLL: Duration = Duration::from_millis(250);
+
+/// Read one property and narrow it. Any failure names the property.
+macro_rules! read {
+    ($self:ident, $object:expr, $interface:literal, $property:literal, $signature:literal, $narrow:ident) => {
+        match $self.get($object, $interface, $property, $signature) {
+            Ok(found) => found
+                .$narrow()
+                .map_err(|error| (concat!($interface, ".", $property), Unread::Shape(error))),
+            Err(error) => Err((concat!($interface, ".", $property), error)),
+        }
+    };
+}
+
+/// A fixed-location tool the adapter runs, where the package installs it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Tool {
+    Busctl,
+    Systemctl,
+    Dpkg,
+}
+
+impl Tool {
+    const ALL: [Tool; 3] = [Tool::Busctl, Tool::Systemctl, Tool::Dpkg];
+
+    /// Where the supported package installs the tool.
+    pub(crate) fn packaged(self) -> &'static str {
+        match self {
+            Tool::Busctl => "/usr/bin/busctl",
+            Tool::Systemctl => "/usr/bin/systemctl",
+            Tool::Dpkg => "/usr/bin/dpkg",
+        }
+    }
+
+    fn command(self) -> SystemCommand {
+        match self {
+            Tool::Busctl => SystemCommand::Busctl,
+            Tool::Systemctl => SystemCommand::Systemctl,
+            Tool::Dpkg => SystemCommand::Dpkg,
+        }
+    }
+}
+
+/// Everything the adapter does outside its own decisions. The installed
+/// system implements it; a test replays the capture through it.
+pub(crate) trait Host {
+    /// A lease this host took.
+    type Lease;
+
+    /// Whether this process is root.
+    fn root(&self) -> bool;
+    /// Where a tool resolves to, at a fixed location and never through
+    /// `PATH`.
+    fn tool(&mut self, tool: Tool) -> Option<PathBuf>;
+    /// Run one tool with no environment but [`STOCK_PATH`].
+    fn run(&mut self, tool: Tool, args: &[&str], deadline: Instant) -> io::Result<Output>;
+    /// Execute the verified daemon descriptor with `arguments` and exactly
+    /// `environment`, and collect what it prints.
+    fn check(
+        &mut self,
+        daemon: &File,
+        arguments: &[&str],
+        environment: &[(OsString, OsString)],
+    ) -> io::Result<Output>;
+    /// One bounded query of the passive status socket.
+    fn status(&mut self, deadline: Instant) -> io::Result<(u32, BackendStatus)>;
+    /// The adapter's clock, which only [`Host::pause`] moves.
+    fn now(&self) -> Instant;
+    fn pause(&mut self, time: Duration);
+    /// The receipt and the files it verified, or `None` with no receipt.
+    fn installed(&mut self) -> io::Result<Option<VerifiedInstall>>;
+    /// Pin the installed stock daemon for Hybrid recovery, never for preflight.
+    fn stock_daemon(&mut self) -> io::Result<File>;
+    /// The file a path the manager printed names, opened through trusted
+    /// directories.
+    fn named(&mut self, path: &str) -> io::Result<Identity>;
+    fn lease(&mut self, kind: BackendLeaseKind) -> Result<Option<Self::Lease>, SelectionError>;
+    fn selection(&mut self) -> Result<Selection, SelectionError>;
+    fn publish(&mut self, selection: Selection) -> Result<AtomicWrite, SelectionError>;
+    fn remove(&mut self) -> Result<AtomicWrite, SelectionError>;
+    /// Hold the package database's locks, and say how many were taken.
+    fn package_locks(&mut self) -> Result<usize, PackageLockError>;
+    /// Let the package database go, at readiness.
+    fn release_packages(&mut self);
+    /// The executable of a process, by identity.
+    fn executable(&mut self, pid: u32) -> io::Result<Identity>;
+    /// Whether anything is bound to a socket path, read from the kernel's
+    /// table and never by connecting.
+    fn bound(&mut self, path: &str) -> io::Result<bool>;
+}
+
+/// What the last steps did and saw, for the reply.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Report {
+    /// How the units were when the switch remembered them: running, or
+    /// stopped.
+    pub were_active: Option<bool>,
+    /// A start was asked for in this transaction.
+    pub started: bool,
+    /// The units an administrator had masked, the socket first. A masked
+    /// unit is left masked.
+    pub masked: [bool; 2],
+    /// At least one unit is disabled. Recovery leaves both stopped.
+    pub disabled: bool,
+    /// Both units were proven stopped before the selector write.
+    pub stopped: bool,
+    /// What ended a step: the property and what was seen.
+    pub refusal: Option<(String, String)>,
+    /// The checker's own message, when it gave one.
+    pub checker: Option<String>,
+    /// Package database locks taken; absent files are skipped.
+    pub package_locks: Option<usize>,
+    /// The `ActiveState` of the socket and of the service, as last read.
+    pub settled: Option<[String; 2]>,
+    /// What the last full admission established.
+    pub admitted: Option<admit::Admitted>,
+}
+
+/// A read that did not answer what the contract says.
+#[derive(Debug)]
+enum Unread {
+    /// The tool could not be run, or did not finish in time.
+    Tool(io::Error),
+    /// The tool answered with an error: the first line of what it printed.
+    Manager(String),
+    /// A required typed property could not be read.
+    Property(String),
+    /// The reply is not of the shape the contract names.
+    Shape(typed::Shape),
+    /// A manager path did not resolve to a trusted file.
+    Identity(io::Error),
+}
+
+impl From<io::Error> for Unread {
+    fn from(error: io::Error) -> Self {
+        Self::Tool(error)
+    }
+}
+
+impl From<typed::Shape> for Unread {
+    fn from(shape: typed::Shape) -> Self {
+        Self::Shape(shape)
+    }
+}
+
+impl Unread {
+    fn detail(&self) -> String {
+        match self {
+            Unread::Tool(error) if error.kind() == io::ErrorKind::TimedOut => {
+                "the tool did not answer in time".to_owned()
+            }
+            Unread::Tool(error) => single_line(&format!("the tool could not run: {error}")),
+            Unread::Manager(text) | Unread::Property(text) => single_line(text),
+            Unread::Shape(shape) => single_line(&shape.to_string()),
+            Unread::Identity(error) => single_line(&error.to_string()),
+        }
+    }
+}
+
+/// One bounded line of text from outside this program.
+fn single_line(text: &str) -> String {
+    irlume_common::single_line(text, 200)
+}
+
+/// The first line of what a tool printed.
+fn first_line(bytes: &[u8]) -> String {
+    single_line(
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .next()
+            .unwrap_or_default(),
+    )
+}
+
+/// The systemd 252 manager adapter.
+pub(crate) struct Systemd<H> {
+    pub(crate) host: H,
+    target: Backend,
+    /// The two units' object paths, the service first.
+    objects: Option<[String; 2]>,
+    /// What the last full admission verified.
+    verified: Option<File>,
+    admitted: Option<admit::Admitted>,
+    were_active: Option<bool>,
+    stop_begun: bool,
+    restore_identity: Option<RecheckReason>,
+    wait_until: Option<Instant>,
+    report: Report,
+}
+
+impl<H: Host> Systemd<H> {
+    pub(crate) fn new(host: H, target: Backend) -> Self {
+        Self {
+            host,
+            target,
+            objects: None,
+            verified: None,
+            admitted: None,
+            were_active: None,
+            stop_begun: false,
+            restore_identity: None,
+            wait_until: None,
+            report: Report::default(),
+        }
+    }
+
+    pub(crate) fn report(&self) -> &Report {
+        &self.report
+    }
+
+    /// Let the package database go when a command that holds no unit is done.
+    pub(crate) fn release(&mut self) {
+        if self.report.package_locks.is_some() {
+            self.host.release_packages();
+        }
+    }
+
+    pub(crate) fn change(&mut self, acknowledged: bool) -> Result<Selection, ActivationError> {
+        let result = activate(self, self.target, acknowledged);
+        self.release();
+        result
+    }
+
+    fn note(&mut self, property: &str, detail: impl Into<String>) {
+        self.report.refusal = Some((property.to_owned(), single_line(&detail.into())));
+    }
+
+    fn record(&mut self, refusal: Refusal) {
+        let Refusal {
+            reason: _,
+            property,
+            detail,
+        } = refusal;
+        self.report.refusal = Some((property, single_line(&detail)));
+    }
+
+    // ---- reads ----
+
+    fn run(&mut self, tool: Tool, args: &[&str]) -> io::Result<Output> {
+        let now = self.host.now();
+        let deadline = (now + TOOL_TIMEOUT).min(self.wait_until.unwrap_or(now + TOOL_TIMEOUT));
+        if deadline <= now {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.host.run(tool, args, deadline)
+    }
+
+    fn busctl(&mut self, args: &[&str]) -> Result<Output, Unread> {
+        let mut all = vec!["--system", "--auto-start=no", "--json=short"];
+        all.extend_from_slice(args);
+        self.run(Tool::Busctl, &all).map_err(Unread::Tool)
+    }
+
+    /// Read one property. `property` may name its interface too, which is
+    /// how a refusal then names it; the manager is asked for the member.
+    fn get(
+        &mut self,
+        object: &str,
+        interface: &str,
+        property: &str,
+        signature: &str,
+    ) -> Result<typed::Typed, Unread> {
+        let member = property.rsplit('.').next().unwrap_or(property);
+        let interface_name = format!("{BUS}.{interface}");
+        let output = self.busctl(&["get-property", BUS, object, &interface_name, member])?;
+        if !output.status.success() {
+            return Err(Unread::Property(first_line(&output.stderr)));
+        }
+        typed::reply(&output.stdout)?
+            .property(signature)
+            .map_err(Unread::Shape)
+    }
+
+    /// Call a manager method and take its one output argument. `input` is
+    /// the signature of `args`, empty for a method without arguments; the
+    /// reply is checked against `output`.
+    fn call(
+        &mut self,
+        method: &str,
+        input: &str,
+        args: &[&str],
+        output: &str,
+    ) -> Result<typed::Typed, Unread> {
+        let interface = format!("{BUS}.Manager");
+        let mut all = vec!["call", BUS, MANAGER, &interface, method];
+        if !input.is_empty() {
+            all.push(input);
+            all.extend_from_slice(args);
+        }
+        let reply = self.busctl(&all)?;
+        if !reply.status.success() {
+            return Err(Unread::Manager(first_line(&reply.stderr)));
+        }
+        typed::reply(&reply.stdout)?
+            .output(output)
+            .map_err(Unread::Shape)
+    }
+
+    /// The object of a unit the manager has loaded; `None` when it has not.
+    fn unit_path(&mut self, name: &str) -> Result<Option<String>, Unread> {
+        match self.call("GetUnit", "s", &[name], "o") {
+            Ok(found) => Ok(Some(found.text()?)),
+            Err(Unread::Manager(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The two units' objects. A unit the manager has not loaded is named.
+    fn loaded(&mut self) -> Result<[String; 2], Unread> {
+        let [service, socket] = [self.unit_path(SERVICE_UNIT)?, self.unit_path(SOCKET_UNIT)?];
+        let objects = [
+            service.ok_or_else(|| Unread::Manager(format!("{SERVICE_UNIT} is not loaded")))?,
+            socket.ok_or_else(|| Unread::Manager(format!("{SOCKET_UNIT} is not loaded")))?,
+        ];
+        self.objects = Some(objects.clone());
+        Ok(objects)
+    }
+
+    fn objects(&self) -> Result<[String; 2], Unread> {
+        self.objects.clone().ok_or_else(|| {
+            Unread::Manager("the units were not resolved before they were read".to_owned())
+        })
+    }
+
+    /// The file a path the manager printed names, bound by inode.
+    fn identity(&mut self, path: &str) -> Result<Identity, Unread> {
+        self.host.named(path).map_err(|error| {
+            Unread::Identity(io::Error::new(error.kind(), format!("{path}: {error}")))
+        })
+    }
+
+    /// One unit's file as the manager loaded it.
+    fn unit_file(&mut self, object: &str, name: &str) -> Result<UnitFile, (&'static str, Unread)> {
+        let id = read!(self, object, "Unit", "Id", "s", text)?;
+        if id != name {
+            return Err((
+                "Unit.Id",
+                Unread::Manager(format!("the object names {id} where {name} was asked for")),
+            ));
+        }
+        let load_state = read!(self, object, "Unit", "LoadState", "s", text)?;
+        let unit_file_state = read!(self, object, "Unit", "UnitFileState", "s", text)?;
+        if load_state == "masked" || unit_file_state.starts_with("masked") {
+            return Err((
+                "Unit.LoadState",
+                Unread::Manager(format!("{name} is masked: unmask irlumed first")),
+            ));
+        }
+        if load_state != "loaded" {
+            return Err((
+                "Unit.LoadState",
+                Unread::Manager(format!("{name}: {load_state}")),
+            ));
+        }
+        let fragment_path = read!(self, object, "Unit", "FragmentPath", "s", text)?;
+        let fragment = self
+            .identity(&fragment_path)
+            .map_err(|error| ("Unit.FragmentPath", error))?;
+        let mut drop_ins = Vec::new();
+        for path in read!(self, object, "Unit", "DropInPaths", "as", texts)? {
+            let identity = self.identity(&path).ok();
+            drop_ins.push((path, identity));
+        }
+        drop_ins.sort();
+        Ok(UnitFile {
+            id,
+            load_state,
+            unit_file_state,
+            fragment_path,
+            fragment: Some(fragment),
+            drop_ins,
+            transient: read!(self, object, "Unit", "Transient", "b", boolean)?,
+            need_daemon_reload: read!(self, object, "Unit", "NeedDaemonReload", "b", boolean)?,
+        })
+    }
+
+    /// One unit's state. Only the service has a `MainPID`.
+    fn state(&mut self, object: &str, service: bool) -> Result<State, (&'static str, Unread)> {
+        Ok(State {
+            active: read!(self, object, "Unit", "ActiveState", "s", text)?,
+            sub: read!(self, object, "Unit", "SubState", "s", text)?,
+            job: read!(self, object, "Unit", "Job", "(uo)", job)?,
+            main_pid: if service {
+                Some(
+                    self.number(object, "Service", "MainPID")
+                        .map_err(|error| ("Service.MainPID", error))?,
+                )
+            } else {
+                None
+            },
+        })
+    }
+
+    fn text(&mut self, object: &str, property: &str) -> Result<String, Unread> {
+        Ok(self.get(object, "Unit", property, "s")?.text()?)
+    }
+
+    fn number(&mut self, object: &str, interface: &str, property: &str) -> Result<u32, Unread> {
+        let number = self.get(object, interface, property, "u")?.uint()?;
+        u32::try_from(number).map_err(|_| typed::Shape("a 32-bit number".to_owned()).into())
+    }
+
+    /// Both units as they are right now, the service first.
+    fn states(&mut self) -> Result<[State; 2], Unread> {
+        let [service, socket] = self.objects()?;
+        let detail = |(property, error): (_, Unread)| {
+            Unread::Manager(format!("{property}: {}", error.detail()))
+        };
+        Ok([
+            self.state(&service, true).map_err(detail)?,
+            self.state(&socket, false).map_err(detail)?,
+        ])
+    }
+
+    /// Whether the administrator masked each unit, the socket first.
+    fn masked(&mut self) -> Result<[bool; 2], Unread> {
+        let [service, socket] = self.objects()?;
+        let mut masked = [false; 2];
+        for (slot, object) in masked.iter_mut().zip([&socket, &service]) {
+            let file_state = self.text(object, "UnitFileState")?;
+            let load_state = self.text(object, "LoadState")?;
+            *slot = file_state.starts_with("masked") || load_state == "masked";
+        }
+        Ok(masked)
+    }
+
+    /// Recovery may stop masked units, but never starts a disabled or masked
+    /// pair (starting one can pull the other as a dependency).
+    fn restore_units(&mut self) -> Result<[String; 2], Unread> {
+        let objects = self.loaded()?;
+        for ((object, unit), slot) in objects.iter().rev().zip(UNITS).zip(0..2) {
+            let load = self.text(object, "LoadState")?;
+            if self.text(object, "Id")? != unit || !matches!(load.as_str(), "loaded" | "masked") {
+                return Err(Unread::Manager(format!("{unit} is not loaded ({load})")));
+            }
+            let file = self.text(object, "UnitFileState")?;
+            self.report.masked[slot] |= load == "masked" || file.starts_with("masked");
+            self.report.disabled |= file == "disabled";
+        }
+        Ok(objects)
+    }
+
+    fn manager(&mut self) -> Result<Manager, (&'static str, Unread)> {
+        let version = read!(self, MANAGER, "Manager", "Version", "s", text)?;
+        let architecture = read!(self, MANAGER, "Manager", "Architecture", "s", text)?;
+        let count = read!(self, MANAGER, "Manager", "NJobs", "u", uint)?;
+        let n_jobs = u32::try_from(count).map_err(|_| {
+            (
+                "Manager.NJobs",
+                typed::Shape("a 32-bit count".to_owned()).into(),
+            )
+        })?;
+        let jobs = self
+            .call("ListJobs", "", &[], "a(usssoo)")
+            .and_then(|rows| rows.job_rows().map_err(Unread::from))
+            .map_err(|error| ("Manager.ListJobs", error))?;
+        Ok(Manager {
+            version,
+            architecture,
+            n_jobs,
+            jobs: jobs.len(),
+        })
+    }
+
+    /// A list of names, compared as a set whatever order the manager prints.
+    /// `property` names its interface too, for the refusal.
+    fn names(
+        &mut self,
+        object: &str,
+        interface: &str,
+        property: &'static str,
+    ) -> Result<Vec<String>, (&'static str, Unread)> {
+        let mut names = self
+            .get(object, interface, property, "as")
+            .and_then(|names| names.texts().map_err(Unread::from))
+            .map_err(|error| (property, error))?;
+        names.sort();
+        Ok(names)
+    }
+
+    /// Pin the direct edges that can pull in, stop or trigger other units.
+    /// Do not pin reverse ordering edges from unrelated installed units.
+    fn unit_edges(&mut self, object: &str, service: bool) -> Result<(), (&'static str, Unread)> {
+        let (wants, mounts, triggers, triggered_by): (&[_], &[_], &[_], &[_]) = if service {
+            (
+                &[SOCKET_UNIT, "tmp.mount"],
+                &["/etc/irlume", "/var/tmp"],
+                &[],
+                &[SOCKET_UNIT],
+            )
+        } else {
+            (&[], &[SOCKET_PATH], &[SERVICE_UNIT], &[])
+        };
+        for (property, expected) in [
+            ("Unit.Wants", wants),
+            (
+                "Unit.Requires",
+                &["-.mount", "sysinit.target", "system.slice"],
+            ),
+            ("Unit.RequiresMountsFor", mounts),
+            ("Unit.Conflicts", &["shutdown.target"]),
+            ("Unit.ConflictedBy", &[]),
+            ("Unit.Requisite", &[]),
+            ("Unit.BindsTo", &[]),
+            ("Unit.Upholds", &[]),
+            ("Unit.OnFailure", &[]),
+            ("Unit.OnSuccess", &[]),
+            ("Unit.Triggers", triggers),
+            ("Unit.TriggeredBy", triggered_by),
+        ] {
+            if self.names(object, "Unit", property)? != expected {
+                return Err((
+                    property,
+                    Unread::Manager(
+                        "the loaded unit has different dependencies from the stock unit".to_owned(),
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn service(&mut self, object: &str) -> Result<Service, (&'static str, Unread)> {
+        let file = self.unit_file(object, SERVICE_UNIT)?;
+        let state = self.state(object, true)?;
+        let rows = |this: &mut Self, property: &'static str| {
+            this.get(object, "Service", property, "a(sasasttttuii)")
+                .and_then(|rows| rows.exec_rows().map_err(Unread::from))
+                .map_err(|error| (property, error))
+        };
+        let mut other_exec = std::collections::BTreeMap::new();
+        for property in [
+            "Service.ExecConditionEx",
+            "Service.ExecStartPreEx",
+            "Service.ExecStartPostEx",
+            "Service.ExecReloadEx",
+            "Service.ExecStopEx",
+            "Service.ExecStopPostEx",
+        ] {
+            let count = rows(self, property)?.len();
+            other_exec.insert(property, count);
+        }
+        let binds = |this: &mut Self, property: &'static str| {
+            this.get(object, "Service", property, "a(ssbt)")
+                .and_then(|rows| rows.binds().map_err(Unread::from))
+                .map_err(|error| (property, error))
+        };
+        let flagged = |this: &mut Self| {
+            this.get(object, "Service", "EnvironmentFiles", "a(sb)")
+                .and_then(|rows| rows.flagged().map_err(Unread::from))
+                .map(|mut rows| {
+                    rows.sort();
+                    rows
+                })
+                .map_err(|error| ("Service.EnvironmentFiles", error))
+        };
+        let mode = |this: &mut Self, property: &'static str| {
+            this.get(object, "Service", property, "u")
+                .and_then(|mode| mode.uint().map_err(Unread::from))
+                .and_then(|mode| {
+                    u32::try_from(mode)
+                        .map_err(|_| Unread::Shape(typed::Shape("a 32-bit mode".to_owned())))
+                })
+                .map_err(|error| (property, error))
+        };
+        let config = ServiceConfig {
+            exec_start: rows(self, "Service.ExecStartEx")?,
+            other_exec,
+            environment: self.names(object, "Service", "Service.Environment")?,
+            environment_files: flagged(self)?,
+            pass_environment: self.names(object, "Service", "Service.PassEnvironment")?,
+            unset_environment: self.names(object, "Service", "Service.UnsetEnvironment")?,
+            user: read!(self, object, "Service", "User", "s", text)?,
+            group: read!(self, object, "Service", "Group", "s", text)?,
+            working_directory: read!(self, object, "Service", "WorkingDirectory", "s", text)?,
+            root_directory: read!(self, object, "Service", "RootDirectory", "s", text)?,
+            root_image: read!(self, object, "Service", "RootImage", "s", text)?,
+            dynamic_user: read!(self, object, "Service", "DynamicUser", "b", boolean)?,
+            configuration_directory: self.names(
+                object,
+                "Service",
+                "Service.ConfigurationDirectory",
+            )?,
+            configuration_directory_mode: mode(self, "Service.ConfigurationDirectoryMode")?,
+            runtime_directory: self.names(object, "Service", "Service.RuntimeDirectory")?,
+            state_directory: self.names(object, "Service", "Service.StateDirectory")?,
+            cache_directory: self.names(object, "Service", "Service.CacheDirectory")?,
+            logs_directory: self.names(object, "Service", "Service.LogsDirectory")?,
+            private_tmp: read!(self, object, "Service", "PrivateTmp", "b", boolean)?,
+            private_mounts: read!(self, object, "Service", "PrivateMounts", "b", boolean)?,
+            bind_paths: binds(self, "Service.BindPaths")?,
+            bind_read_only_paths: binds(self, "Service.BindReadOnlyPaths")?,
+            read_write_paths: self.names(object, "Service", "Service.ReadWritePaths")?,
+            read_only_paths: self.names(object, "Service", "Service.ReadOnlyPaths")?,
+            inaccessible_paths: self.names(object, "Service", "Service.InaccessiblePaths")?,
+            service_type: read!(self, object, "Service", "Type", "s", text)?,
+            restart: read!(self, object, "Service", "Restart", "s", text)?,
+            notify_access: read!(self, object, "Service", "NotifyAccess", "s", text)?,
+        };
+        Ok(Service {
+            file,
+            state,
+            config,
+        })
+    }
+
+    fn socket(&mut self, object: &str) -> Result<Socket, (&'static str, Unread)> {
+        let file = self.unit_file(object, SOCKET_UNIT)?;
+        let state = self.state(object, false)?;
+        let mut listen = self
+            .get(object, "Socket", "Listen", "a(ss)")
+            .and_then(|rows| rows.pairs().map_err(Unread::from))
+            .map_err(|error| ("Socket.Listen", error))?;
+        listen.sort();
+        let mut exec = std::collections::BTreeMap::new();
+        for property in [
+            "Socket.ExecStartPre",
+            "Socket.ExecStartPost",
+            "Socket.ExecStopPre",
+            "Socket.ExecStopPost",
+        ] {
+            let count = self
+                .get(object, "Socket", property, "a(sasbttttuii)")
+                .and_then(|rows| rows.socket_exec_rows().map_err(Unread::from))
+                .map_err(|error| (property, error))?
+                .len();
+            exec.insert(property, count);
+        }
+        // Not available on systemd 252. Not available is not a guess, and
+        // not a refusal.
+        let service = match self.get(object, "Socket", "Service", "s") {
+            Ok(found) => Some(
+                found
+                    .text()
+                    .map_err(|error| ("Socket.Service", error.into()))?,
+            ),
+            Err(Unread::Property(text)) if text.contains("Unknown property") => None,
+            Err(error) => return Err(("Socket.Service", error)),
+        };
+        let config = SocketConfig {
+            listen,
+            accept: read!(self, object, "Socket", "Accept", "b", boolean)?,
+            remove_on_stop: read!(self, object, "Socket", "RemoveOnStop", "b", boolean)?,
+            socket_mode: self
+                .get(object, "Socket", "SocketMode", "u")
+                .and_then(|mode| mode.uint().map_err(Unread::from))
+                .and_then(|mode| {
+                    u32::try_from(mode)
+                        .map_err(|_| Unread::Shape(typed::Shape("a 32-bit mode".to_owned())))
+                })
+                .map_err(|error| ("Socket.SocketMode", error))?,
+            exec,
+            service,
+        };
+        Ok(Socket {
+            file,
+            state,
+            config,
+        })
+    }
+
+    /// Everything the admission reads, through the tools.
+    fn snapshot(&mut self) -> Result<Snapshot, (&'static str, Unread)> {
+        let manager = self.manager()?;
+        let [service, socket] = self.loaded().map_err(|error| ("Unit.LoadState", error))?;
+        self.unit_edges(&service, true)?;
+        self.unit_edges(&socket, false)?;
+        let service = self.service(&service)?;
+        let socket = self.socket(&socket)?;
+        let lightdm = self.unit_path(LIGHTDM).map_err(|error| (LIGHTDM, error))?;
+        let alias = self
+            .unit_path(DISPLAY_MANAGER)
+            .map_err(|error| (DISPLAY_MANAGER, error))?;
+        if let Some(object) = &lightdm {
+            let reject = |error| (LIGHTDM, error);
+            if self.text(object, "LoadState").map_err(reject)? != "loaded"
+                || self.text(object, "Id").map_err(reject)? != LIGHTDM
+            {
+                return Err((LIGHTDM, Unread::Manager("LightDM is not loaded".to_owned())));
+            }
+        }
+        let dpkg = self
+            .run(Tool::Dpkg, &["--print-architecture"])
+            .map_err(|error| ("dpkg --print-architecture", Unread::Tool(error)))?;
+        let dpkg_architecture = dpkg
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&dpkg.stdout).trim().to_owned());
+        Ok(Snapshot {
+            manager,
+            service,
+            socket,
+            display_manager: lightdm.zip(alias),
+            dpkg_architecture,
+        })
+    }
+
+    /// Read everything, verify the receipt and admit the layout.
+    fn read_admission(&mut self, require_paired: bool) -> Result<(admit::Admitted, File), Refusal> {
+        use PlatformReason::{Busy, Unsupported, Unverified};
+        let snapshot = self.snapshot().map_err(|(property, error)| {
+            let reason = match &error {
+                Unread::Tool(error) if error.kind() == io::ErrorKind::TimedOut => Busy,
+                Unread::Shape(_) | Unread::Identity(_) | Unread::Property(_) => Unverified,
+                _ => Unsupported,
+            };
+            Refusal::new(reason, property, error.detail())
+        })?;
+        let refuse_identity = |property, error: io::Error| {
+            Refusal::new(
+                if error.kind() == io::ErrorKind::Unsupported {
+                    Unsupported
+                } else {
+                    Unverified
+                },
+                property,
+                single_line(&error.to_string()),
+            )
+        };
+        let installed = self
+            .host
+            .installed()
+            .map_err(|error| refuse_identity("receipt", error))?;
+        let fallback = |error| refuse_identity("stock install", error);
+        let (daemon, service, socket) = match installed {
+            Some(verified) => (
+                verified.daemon,
+                file_identity(&verified.service)
+                    .map_err(|error| refuse_identity("receipt", error))?,
+                file_identity(&verified.socket)
+                    .map_err(|error| refuse_identity("receipt", error))?,
+            ),
+            None if self.target == Backend::Hybrid => (
+                self.host.stock_daemon().map_err(fallback)?,
+                self.host.named(SERVICE_PATH).map_err(fallback)?,
+                self.host.named(SOCKET_UNIT_PATH).map_err(fallback)?,
+            ),
+            None => {
+                return Err(Refusal::new(
+                    Unverified,
+                    "receipt",
+                    "no receipt is installed, so this is not the supported base package",
+                ))
+            }
+        };
+        let packaged = Packaged {
+            daemon: file_identity(&daemon).map_err(|error| refuse_identity("daemon", error))?,
+            service,
+            socket,
+        };
+        let admitted = admit(&snapshot, packaged, require_paired)?;
+        Ok((admitted, daemon))
+    }
+
+    // ---- steps ----
+
+    /// Record the baseline used at later rechecks.
+    fn admit(&mut self) -> Result<(), PlatformReason> {
+        match self.read_admission(self.target == Backend::LiteRt) {
+            Ok((admitted, daemon)) => {
+                self.report.admitted = Some(admitted.clone());
+                self.admitted = Some(admitted);
+                self.verified = Some(daemon);
+                Ok(())
+            }
+            Err(refusal) => {
+                let reason = refusal.reason;
+                self.record(refusal);
+                Err(reason)
+            }
+        }
+    }
+
+    fn systemctl(&mut self, action: &str, unit: &str) -> Result<Output, Unread> {
+        self.run(Tool::Systemctl, &["--system", action, unit])
+            .map_err(Unread::Tool)
+    }
+
+    fn tools(&mut self, required: &[Tool]) -> Result<(), PlatformReason> {
+        for &tool in required {
+            let found = self.host.tool(tool);
+            let refused = match &found {
+                Some(path) if path == Path::new(tool.packaged()) => None,
+                Some(path) => Some(format!(
+                    "it resolves to {}, not to its packaged path {}",
+                    path.display(),
+                    tool.packaged()
+                )),
+                None => Some(format!(
+                    "{} is not installed or could not be verified",
+                    tool.packaged()
+                )),
+            };
+            if let Some(detail) = refused {
+                self.note(tool.packaged(), detail);
+                return Err(PlatformReason::Unsupported);
+            }
+        }
+        Ok(())
+    }
+
+    fn settled(&mut self, states: &[State; 2]) {
+        self.report.settled = Some([states[1].active.clone(), states[0].active.clone()]);
+    }
+
+    /// Stop the socket, then the service, and prove both are gone.
+    fn stop(&mut self) -> Result<(), QuiesceReason> {
+        for unit in UNITS {
+            self.stop_begun = true;
+            let failed = match self.systemctl("stop", unit) {
+                Ok(output) if output.status.success() => None,
+                Ok(output) => Some(first_line(&output.stderr)),
+                Err(error) => Some(error.detail()),
+            };
+            if let Some(why) = failed {
+                let detail = format!(
+                    "systemctl stop {unit} failed ({why}). If the stop cannot be made and proven, \
+                     run both by hand: {}",
+                    MANUAL_STOP.join(" and ")
+                );
+                self.note(&format!("systemctl stop {unit}"), detail);
+                return Err(QuiesceReason::StopFailed);
+            }
+        }
+        let deadline = self.host.now() + STOP_TIMEOUT;
+        let mut cleared = false;
+        loop {
+            let states = match self.states() {
+                Ok(states) => states,
+                Err(error) => {
+                    let detail = error.detail();
+                    self.note("Unit.ActiveState", detail);
+                    return Err(QuiesceReason::Unverifiable);
+                }
+            };
+            let bound = match self.host.bound(SOCKET_PATH) {
+                Ok(bound) => bound,
+                Err(error) => {
+                    self.note(SOCKET_PATH, error.to_string());
+                    return Err(QuiesceReason::Unverifiable);
+                }
+            };
+            self.settled(&states);
+            if states.iter().all(State::dead) && !bound {
+                self.report.stopped = true;
+                return Ok(());
+            }
+            // A unit that only failed has its failed state cleared, on the
+            // two units alone, so that the wait can see it dead.
+            if !cleared
+                && states.iter().any(State::failed)
+                && states
+                    .iter()
+                    .all(|state| state.job.is_none() && state.main_pid.unwrap_or(0) == 0)
+            {
+                cleared = true;
+                for unit in UNITS {
+                    let _ = self.systemctl("reset-failed", unit);
+                }
+                continue;
+            }
+            if self.host.now() >= deadline {
+                let what = states
+                    .iter()
+                    .zip([SERVICE_UNIT, SOCKET_UNIT])
+                    .filter(|(state, _)| !state.dead())
+                    .map(|(state, unit)| format!("{unit} is {} {}", state.active, state.sub))
+                    .chain(bound.then(|| format!("something is bound to {SOCKET_PATH}")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.note("Unit.ActiveState", what);
+                return Err(QuiesceReason::StillRunning);
+            }
+            self.host.pause(POLL);
+        }
+    }
+
+    /// Clear a failed state on the two units only and start each one that
+    /// is not masked, the socket first. A masked unit is left masked.
+    fn raise(&mut self, masked: [bool; 2]) -> Result<(), String> {
+        for (unit, masked) in UNITS.into_iter().zip(masked) {
+            if masked {
+                continue;
+            }
+            // Clearing a failed state is the manager's to refuse; a start
+            // that then fails is what the administrator is told.
+            let _ = self.systemctl("reset-failed", unit);
+            let started = match self.systemctl("start", unit) {
+                Ok(output) if output.status.success() => None,
+                Ok(output) => Some(first_line(&output.stderr)),
+                Err(error) => Some(error.detail()),
+            };
+            if let Some(why) = started {
+                return Err(format!("systemctl start {unit} failed ({why})"));
+            }
+            self.report.started = true;
+        }
+        let deadline = self.host.now() + START_TIMEOUT;
+        loop {
+            let states = self.states().map_err(|error| error.detail())?;
+            self.settled(&states);
+            let running = [
+                states[0].active() || masked[1],
+                states[1].active() || masked[0],
+            ];
+            if running.iter().all(|running| *running) {
+                return Ok(());
+            }
+            if states.iter().any(State::failed) {
+                return Err("an inference unit entered the failed state".to_owned());
+            }
+            if self.host.now() >= deadline {
+                let idle = [SERVICE_UNIT, SOCKET_UNIT]
+                    .into_iter()
+                    .zip(running)
+                    .filter(|(_, running)| !running)
+                    .map(|(unit, _)| unit)
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                return Err(format!("{idle} did not become active"));
+            }
+            self.host.pause(POLL);
+        }
+    }
+
+    /// Wait until the daemon confirms `requested`, and trust only a reply of
+    /// the service's own process running the verified image.
+    fn observe(&mut self, requested: Selection) -> Result<Option<Selection>, PendingReason> {
+        let deadline = self.host.now() + OBSERVE_TIMEOUT;
+        self.wait_until = Some(deadline);
+        let outcome = self.observe_until(requested, deadline);
+        self.wait_until = None;
+        outcome
+    }
+
+    fn observe_until(
+        &mut self,
+        requested: Selection,
+        deadline: Instant,
+    ) -> Result<Option<Selection>, PendingReason> {
+        loop {
+            let answer = self
+                .host
+                .status(deadline.min(self.host.now() + Duration::from_millis(500)));
+            if let Ok((pid, status)) = &answer {
+                if status.confirmed(requested)
+                    && self.is_the_daemon(*pid)
+                    && self.host.now() < deadline
+                {
+                    return Ok(Some(requested));
+                }
+            }
+            if self.host.now() >= deadline {
+                let last = match answer {
+                    Err(error) => format!("; the status socket last answered {error}"),
+                    Ok(_) => String::new(),
+                };
+                self.note(
+                    STATUS_PATH,
+                    format!(
+                        "no ready reply within {} seconds{last}",
+                        OBSERVE_TIMEOUT.as_secs()
+                    ),
+                );
+                return Err(PendingReason::NotConfirmed);
+            }
+            let states = match self.states() {
+                Ok(states) => states,
+                Err(error) => {
+                    let detail = error.detail();
+                    self.note("Unit.ActiveState", detail);
+                    return Err(PendingReason::NotConfirmed);
+                }
+            };
+            self.settled(&states);
+            if states[0].failed() {
+                let detail = format!("{SERVICE_UNIT} is failed {}", states[0].sub);
+                self.note("Unit.ActiveState", detail);
+                return Err(PendingReason::StartupFailed);
+            }
+            self.host
+                .pause(POLL.min(deadline.saturating_duration_since(self.host.now())));
+        }
+    }
+
+    /// Whether `pid` is the service's main process and runs the image the
+    /// receipt verified.
+    fn is_the_daemon(&mut self, pid: u32) -> bool {
+        let Ok(states) = self.states() else {
+            return false;
+        };
+        let verified = self
+            .verified
+            .as_ref()
+            .and_then(|file| file_identity(file).ok());
+        pid > 1
+            && states[0].active()
+            && states[0].job.is_none()
+            && states[0].main_pid == Some(pid)
+            && verified.is_some_and(|identity| self.host.executable(pid).ok() == Some(identity))
+    }
+}
+
+impl<H: Host> ActivationOps for Systemd<H> {
+    type Writer = H::Lease;
+    type Fence = H::Lease;
+
+    fn authorized(&self) -> bool {
+        self.host.root()
+    }
+
+    /// Preliminary, read-only admission. Recovery checks the manager only
+    /// when a record was actually found under the writer lease.
+    fn supported_platform(&mut self) -> Result<(), PlatformReason> {
+        if self.target == Backend::Hybrid {
+            return Ok(());
+        }
+        self.tools(&Tool::ALL)?;
+        self.admit()
+    }
+
+    fn prepare(&mut self) -> Result<(), PlatformReason> {
+        let taken = self.host.package_locks().map_err(|error| {
+            let reason = match &error {
+                PackageLockError::Busy { .. } => PlatformReason::Busy,
+                PackageLockError::Untrusted { .. } => PlatformReason::Unverified,
+                PackageLockError::Io { .. } => PlatformReason::Unsupported,
+            };
+            self.note("dpkg locks", error.to_string());
+            reason
+        })?;
+        self.report.package_locks = Some(taken);
+        if self.target == Backend::LiteRt {
+            if taken != irlume_common::backend::PACKAGE_LOCKS.len() {
+                self.note(
+                    "dpkg locks",
+                    "both package lock files must exist for LiteRT",
+                );
+                return Err(PlatformReason::Unverified);
+            }
+            return self.recheck(true).map_err(|reason| match reason {
+                RecheckReason::ManagerBusy => PlatformReason::Busy,
+                RecheckReason::UnitsChanged | RecheckReason::BinaryChanged => {
+                    PlatformReason::Unverified
+                }
+            });
+        }
+        self.tools(&[Tool::Busctl, Tool::Systemctl])?;
+        self.restore_units().map_err(|error| {
+            self.note("Unit.LoadState", error.detail());
+            PlatformReason::Unsupported
+        })?;
+        if !self.report.masked.contains(&true) && !self.report.disabled && self.admit().is_err() {
+            // Optional evidence may gate restarting the default daemon, but
+            // not removing a selector after a proven stop.
+            self.restore_identity = Some(RecheckReason::BinaryChanged);
+        }
+        Ok(())
+    }
+
+    fn lock_writer(&mut self) -> Result<Self::Writer, SelectionError> {
+        self.host.lease(BackendLeaseKind::Writer)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "the trusted configuration directory does not exist, so there is no writer lock to take",
+            )
+            .into()
+        })
+    }
+
+    fn read_selection(&mut self) -> Result<Selection, SelectionError> {
+        self.host.selection()
+    }
+
+    fn new_generation(&mut self) -> io::Result<[u8; 16]> {
+        use rand::TryRng as _;
+        let mut generation = [0_u8; 16];
+        // The operating system's generator, which cannot fail quietly.
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut generation)
+            .map_err(io::Error::other)?;
+        Ok(generation)
+    }
+
+    fn check_litert_payload(&mut self) -> Result<(), PreflightReason> {
+        let Some(admitted) = self.admitted.as_ref() else {
+            self.note("receipt", "no admission verified the daemon");
+            return Err(PreflightReason::Unavailable);
+        };
+        let Some(verified) = self.verified.as_ref() else {
+            self.note("receipt", "no admission verified the daemon");
+            return Err(PreflightReason::Unavailable);
+        };
+        // The stock assignments as the typed unit environment gave them, and
+        // a path. Nothing from this process's own environment.
+        let mut environment: Vec<(OsString, OsString)> = admitted
+            .stock_environment
+            .iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect();
+        environment.push((OsString::from("PATH"), OsString::from(STOCK_PATH)));
+        let output = match self.host.check(verified, &[CHECKER_FLAG], &environment) {
+            Ok(output) => output,
+            Err(error) => {
+                let detail = single_line(&format!(
+                    "the verified daemon image could not be executed: {error}"
+                ));
+                self.note(DAEMON_PATH, detail);
+                return Err(PreflightReason::InvalidPayload);
+            }
+        };
+        if output.status.success() {
+            return Ok(());
+        }
+        let message = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next_back()
+            .unwrap_or_default()
+            .to_owned();
+        let reason = checker_reason(output.status.code(), &message);
+        if !message.trim().is_empty() {
+            self.report.checker = Some(single_line(&message));
+        }
+        Err(reason)
+    }
+
+    fn quiesce(&mut self) -> Result<(), QuiesceReason> {
+        // Remember how the units were: running, or stopped.
+        match self.states() {
+            Ok(states) => {
+                self.were_active = Some(!states.iter().all(State::dead));
+                self.report.were_active = self.were_active;
+            }
+            Err(error) => {
+                let detail = error.detail();
+                self.note("Unit.ActiveState", detail);
+                return Err(QuiesceReason::Unverifiable);
+            }
+        }
+        self.stop()
+    }
+
+    fn fence_engines(&mut self) -> Result<Self::Fence, SelectionError> {
+        self.host
+            .lease(BackendLeaseKind::EngineExclusive)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the trusted configuration directory does not exist, so there is no engine lock to fence",
+                )
+                .into()
+            })
+    }
+
+    fn recheck_before_commit(&mut self) -> Result<(), RecheckReason> {
+        if self.target == Backend::Hybrid {
+            self.recheck_restore_units()?;
+            if self.restart_wanted() && self.restore_identity.is_none() {
+                self.restore_identity = self.recheck(false).err();
+            }
+        } else {
+            self.recheck(true)?;
+        }
+        match (self.states(), self.host.bound(SOCKET_PATH)) {
+            (Ok(states), Ok(false)) if states.iter().all(State::dead) => Ok(()),
+            _ => {
+                self.report.stopped = false;
+                self.note(
+                    "Unit.ActiveState",
+                    "the units were no longer proven stopped at commit",
+                );
+                Err(RecheckReason::ManagerBusy)
+            }
+        }
+    }
+
+    fn commit(
+        &mut self,
+        _writer: &Self::Writer,
+        _fence: &Self::Fence,
+        selection: Option<Selection>,
+    ) -> Result<AtomicWrite, SelectionError> {
+        match selection {
+            Some(selection) => self.host.publish(selection),
+            None => self.host.remove(),
+        }
+    }
+
+    fn recheck_before_start(&mut self) -> Result<(), RecheckReason> {
+        if self.target == Backend::Hybrid {
+            self.recheck_restore_units()?;
+            if !self.restart_wanted() {
+                return Ok(());
+            }
+            if let Some(reason) = self.restore_identity {
+                return Err(reason);
+            }
+        }
+        self.recheck(true)
+    }
+
+    /// Start the units if they were running, and observe. Units that were
+    /// stopped stay stopped.
+    fn restart_and_observe(
+        &mut self,
+        requested: Selection,
+    ) -> Result<Option<Selection>, PendingReason> {
+        self.bring_up(requested)
+    }
+
+    /// Start the units a stop took down. A failed resume says what is true
+    /// of each unit, which the reply reads from the report.
+    fn resume(&mut self) -> Result<(), ResumeReason> {
+        if !self.stop_begun {
+            // Nothing was taken down, so nothing is resumed.
+            return Ok(());
+        }
+        self.bring_back()
+    }
+
+    fn units_after_failed_resume(&mut self) -> UnitsAfterFailedResume {
+        self.report.settled = None;
+        if let Ok(states) = self.states() {
+            self.settled(&states);
+            if states.iter().all(State::dead) && matches!(self.host.bound(SOCKET_PATH), Ok(false)) {
+                return UnitsAfterFailedResume::Stopped;
+            }
+        }
+        UnitsAfterFailedResume::Unproven
+    }
+}
+
+impl<H: Host> Systemd<H> {
+    /// Read everything again and require the same admission (ADR-0042 §6).
+    fn recheck(&mut self, require_paired: bool) -> Result<(), RecheckReason> {
+        let refused = match self.read_admission(require_paired) {
+            Ok((admitted, _)) if self.admitted.as_ref() == Some(&admitted) => None,
+            Ok((admitted, _))
+                if self
+                    .admitted
+                    .as_ref()
+                    .is_some_and(|old| old.daemon != admitted.daemon) =>
+            {
+                Some((
+                    RecheckReason::BinaryChanged,
+                    DAEMON_PATH.to_owned(),
+                    "the daemon file identity changed since admission".to_owned(),
+                ))
+            }
+            Ok(_) => Some((
+                RecheckReason::UnitsChanged,
+                "units".to_owned(),
+                "the loaded units or the package changed since the admission".to_owned(),
+            )),
+            Err(refusal) => {
+                // What changed says which: the manager's business, the
+                // package, or the units.
+                let reason = match (refusal.reason, refusal.property.as_str()) {
+                    (PlatformReason::Busy, _) => RecheckReason::ManagerBusy,
+                    (_, "receipt" | "stock install" | "daemon") => RecheckReason::BinaryChanged,
+                    _ => RecheckReason::UnitsChanged,
+                };
+                Some((reason, refusal.property, refusal.detail))
+            }
+        };
+        match refused {
+            None => Ok(()),
+            Some((reason, property, detail)) => {
+                self.note(&property, detail);
+                Err(reason)
+            }
+        }
+    }
+
+    fn recheck_restore_units(&mut self) -> Result<(), RecheckReason> {
+        let before = self.objects.clone();
+        match self.restore_units() {
+            Ok(objects) if before.as_ref() == Some(&objects) => Ok(()),
+            Ok(_) => {
+                self.note("Unit.Id", "the manager resolved a different unit object");
+                Err(RecheckReason::UnitsChanged)
+            }
+            Err(error) => {
+                self.note("Unit.LoadState", error.detail());
+                Err(RecheckReason::UnitsChanged)
+            }
+        }
+    }
+
+    fn restart_wanted(&self) -> bool {
+        self.were_active == Some(true)
+            && !self.report.masked.contains(&true)
+            && !self.report.disabled
+    }
+
+    /// The start of a switch: nothing for units that were stopped, and a
+    /// masked unit is left masked.
+    fn bring_up(&mut self, requested: Selection) -> Result<Option<Selection>, PendingReason> {
+        if !self.restart_wanted() {
+            self.report.stopped =
+                self.units_after_failed_resume() == UnitsAfterFailedResume::Stopped;
+            return Ok(None);
+        }
+        let masked = match self.masked() {
+            Ok(masked) => masked,
+            Err(error) => {
+                let detail = error.detail();
+                self.note("Unit.UnitFileState", detail);
+                return Err(PendingReason::NotConfirmed);
+            }
+        };
+        self.report.masked = masked;
+        if masked.contains(&true) {
+            return Ok(None);
+        }
+        if let Err(detail) = self.raise(masked) {
+            self.note("systemctl start", detail);
+            return Err(PendingReason::StartupFailed);
+        }
+        self.observe(requested)
+    }
+
+    fn bring_back(&mut self) -> Result<(), ResumeReason> {
+        if self.were_active != Some(true) {
+            // They were stopped already, and a proven stop left them so.
+            return Ok(());
+        }
+        let masked = match self.masked() {
+            Ok(masked) => masked,
+            Err(error) => {
+                let detail = error.detail();
+                self.note("Unit.UnitFileState", detail);
+                return Err(ResumeReason::StartFailed);
+            }
+        };
+        self.report.masked = masked;
+        if masked.contains(&true) || self.report.disabled {
+            return Err(ResumeReason::NotRunning);
+        }
+        // Re-admit the effective configuration before starting anything.
+        // A partially completed stop can leave the units unpaired.
+        let (found, _) = self.read_admission(false).map_err(|refusal| {
+            self.record(refusal);
+            ResumeReason::StartFailed
+        })?;
+        if self
+            .admitted
+            .as_ref()
+            .is_none_or(|before| before.daemon != found.daemon)
+        {
+            self.note(
+                DAEMON_PATH,
+                "cannot verify the previously admitted executable",
+            );
+            return Err(ResumeReason::StartFailed);
+        }
+        if let Err(detail) = self.raise(masked) {
+            self.note("systemctl start", detail);
+            return Err(ResumeReason::StartFailed);
+        }
+        Ok(())
+    }
+}
+
+fn file_identity(file: &File) -> io::Result<Identity> {
+    file.metadata().map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Why the checker refused, from its exit and its own last line.
+pub(crate) fn checker_reason(code: Option<i32>, message: &str) -> PreflightReason {
+    let message = message.trim_start_matches("irlumed:").trim();
+    if message.contains("has no LiteRT backend") {
+        PreflightReason::Unavailable
+    } else if message.contains("is incompatible with") {
+        PreflightReason::Incompatible
+    } else if message.contains("LiteRT payload")
+        || message.contains("LiteRT runtime")
+        || message.contains("digest mismatch")
+        || code.is_none()
+    {
+        PreflightReason::InvalidPayload
+    } else {
+        PreflightReason::Failed
+    }
+}
+
+/// Whether anything is bound to `path`, from the kernel's table of Unix
+/// sockets. A row's last field is the socket's path.
+pub(crate) fn socket_bound(table: &str, path: &str) -> bool {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|row| row.split_whitespace().next_back())
+        .any(|printed| printed == path)
+}
+
+/// A path the manager printed, through the merged-`/usr` alias. `/lib` is
+/// followed to `/usr/lib` only when it is that alias; every other path is
+/// taken as printed, and the trusted walk decides whether it may be opened.
+pub(crate) fn through_alias(path: &str, merged: bool) -> io::Result<PathBuf> {
+    let printed = Path::new(path);
+    if !printed.is_absolute()
+        || printed
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the manager printed no absolute, plain path",
+        ));
+    }
+    Ok(match (merged, path.strip_prefix("/lib/")) {
+        (true, Some(below)) => PathBuf::from("/usr/lib").join(below),
+        _ => printed.to_path_buf(),
+    })
+}
+
+/// Whether `/lib` is the merged-`/usr` alias: root's own symlink to
+/// `usr/lib`.
+fn merged_usr() -> io::Result<bool> {
+    match std::fs::symlink_metadata("/lib") {
+        Ok(meta) => Ok(meta.file_type().is_symlink()
+            && meta.uid() == 0
+            && std::fs::read_link("/lib")? == Path::new("usr/lib")),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The installed system.
+#[derive(Default)]
+pub(crate) struct Installed {
+    /// The package database's locks, from admission to readiness.
+    packages: Vec<irlume_common::backend::PackageLock>,
+}
+
+impl Host for Installed {
+    type Lease = BackendLease;
+
+    fn root(&self) -> bool {
+        // SAFETY: geteuid takes no arguments and does not change credentials.
+        let uid = unsafe { libc::geteuid() };
+        uid == 0
+    }
+
+    fn tool(&mut self, tool: Tool) -> Option<PathBuf> {
+        let path = tool.command().path()?;
+        trusted_open(&path).ok()?;
+        Some(path)
+    }
+
+    fn run(&mut self, tool: Tool, args: &[&str], deadline: Instant) -> io::Result<Output> {
+        let path = self
+            .tool(tool)
+            .filter(|path| path == Path::new(tool.packaged()))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{} is not at {}", tool.packaged(), tool.packaged()),
+                )
+            })?;
+        let mut command = Command::new(path);
+        command
+            .args(args)
+            .env_clear()
+            .env("PATH", STOCK_PATH)
+            .stdin(Stdio::null());
+        irlume_common::process::output_until(&mut command, deadline)
+    }
+
+    fn check(
+        &mut self,
+        daemon: &File,
+        arguments: &[&str],
+        environment: &[(OsString, OsString)],
+    ) -> io::Result<Output> {
+        exec_descriptor(
+            daemon,
+            arguments,
+            environment,
+            Instant::now() + CHECK_TIMEOUT,
+        )
+    }
+
+    fn status(&mut self, deadline: Instant) -> io::Result<(u32, BackendStatus)> {
+        backend_status::query(deadline)
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&mut self, time: Duration) {
+        std::thread::sleep(time);
+    }
+
+    fn installed(&mut self) -> io::Result<Option<VerifiedInstall>> {
+        match Receipt::installed()? {
+            Some(receipt) => receipt.verify_installed().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn stock_daemon(&mut self) -> io::Result<File> {
+        verify_platform()?;
+        let file = trusted_open(Path::new(DAEMON_PATH))?;
+        let meta = file.metadata()?;
+        if meta.nlink() != 1 || meta.len() == 0 || meta.mode() & 0o6111 != 0o111 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a stock daemon executable",
+            ));
+        }
+        Ok(file)
+    }
+
+    fn named(&mut self, path: &str) -> io::Result<Identity> {
+        let file = trusted_open(&through_alias(path, merged_usr()?)?)?;
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn lease(&mut self, kind: BackendLeaseKind) -> Result<Option<BackendLease>, SelectionError> {
+        irlume_common::backend::try_backend_lease(kind)
+    }
+
+    fn selection(&mut self) -> Result<Selection, SelectionError> {
+        irlume_common::backend::read_selection(Path::new(SELECTION_PATH))
+    }
+
+    fn publish(&mut self, selection: Selection) -> Result<AtomicWrite, SelectionError> {
+        irlume_common::backend::write_selection(Path::new(SELECTION_PATH), selection)
+    }
+
+    fn remove(&mut self) -> Result<AtomicWrite, SelectionError> {
+        irlume_common::backend::remove_selection(Path::new(SELECTION_PATH))
+    }
+
+    fn package_locks(&mut self) -> Result<usize, PackageLockError> {
+        let locks = irlume_common::backend::try_package_locks()?;
+        let taken = locks.len();
+        self.packages = locks;
+        Ok(taken)
+    }
+
+    fn release_packages(&mut self) {
+        self.packages.clear();
+    }
+
+    fn executable(&mut self, pid: u32) -> io::Result<Identity> {
+        let meta = std::fs::metadata(format!("/proc/{pid}/exe"))?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn bound(&mut self, path: &str) -> io::Result<bool> {
+        Ok(socket_bound(
+            &std::fs::read_to_string("/proc/net/unix")?,
+            path,
+        ))
+    }
+}
+
+/// A borrowed text as a C string. A NUL inside one is refused: no argument
+/// or variable of the checker's environment may carry one.
+fn c(text: impl Into<Vec<u8>>) -> io::Result<CString> {
+    CString::new(text).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a NUL byte in an argument or a variable",
+        )
+    })
+}
+
+/// Execute the open descriptor `image`, not a path: the file whose bytes
+/// were checked is the file that runs, whatever was renamed over its name.
+/// The child gets exactly `arguments` and exactly `environment`.
+pub(crate) fn exec_descriptor(
+    image: &File,
+    arguments: &[&str],
+    environment: &[(OsString, OsString)],
+    deadline: Instant,
+) -> io::Result<Output> {
+    // The NUL-terminated strings, then the arrays of their addresses. Each
+    // array ends with a null address, as execve reads it, and the strings
+    // stay alive beside the addresses. The addresses are integers, because a
+    // pointer is not sent between threads.
+    let mut argv = vec![c(DAEMON_PATH)?];
+    for argument in arguments {
+        argv.push(c(*argument)?);
+    }
+    let mut envp = Vec::with_capacity(environment.len());
+    for (key, value) in environment {
+        let mut entry = key.as_encoded_bytes().to_vec();
+        entry.push(b'=');
+        entry.extend_from_slice(value.as_encoded_bytes());
+        envp.push(c(entry)?);
+    }
+    let addresses = |texts: &[CString]| {
+        texts
+            .iter()
+            .map(|text| text.as_ptr() as usize)
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let arrays = Arc::new((addresses(&argv), addresses(&envp), argv, envp));
+    let descriptor = image.as_raw_fd();
+    let empty = c("")?;
+    // The command's own program is never run: the closure below execs first.
+    let mut command = Command::new(DAEMON_PATH);
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the closure runs in the child between `fork` and `exec`, where
+    // only async-signal-safe calls may be made. It makes one, `execveat`,
+    // with arrays prepared before the fork and the live descriptor.
+    unsafe {
+        command.pre_exec(move || {
+            let (argv, envp, _, _) = &*arrays;
+            // SAFETY: `descriptor` is a live open descriptor in this process
+            // (inherited), the path is an empty NUL-terminated string, each
+            // array ends with a null address and the preceding addresses
+            // point to NUL-terminated strings that live beside it. The call does
+            // not return on success.
+            if libc::execveat(
+                descriptor,
+                empty.as_ptr(),
+                argv.as_ptr().cast(),
+                envp.as_ptr().cast(),
+                libc::AT_EMPTY_PATH,
+            ) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    irlume_common::process::output_until(&mut command, deadline)
+}

@@ -6893,6 +6893,11 @@ impl App {
         // on drop, not left in swappable heap. The trimmed copy is computed only
         // in the non-secret arms so a password never leaves a plain-String copy.
         let buf = zeroize::Zeroizing::new(buf);
+        // A new name targets no saved profile. The first observation of the
+        // untouched hybrid store does not invalidate that prompt.
+        let new_name_learned_default = matches!(pending, Pending::EnrollName)
+            && self.input_profile_generation.is_none()
+            && self.profile_generation == Some([0; 16]);
         if matches!(
             pending,
             Pending::EnrollName
@@ -6901,6 +6906,7 @@ impl App {
                 | Pending::RecoveryPw(_)
                 | Pending::RecoveryRestorePw
         ) && self.input_profile_generation != self.profile_generation
+            && !new_name_learned_default
         {
             self.set_error("the face store changed; select the profile and confirm again");
             return;
@@ -18859,6 +18865,157 @@ mod tests {
         wait_enroll_done(&mut app);
         let err = app.error.as_ref().expect("the dead socket fails the scan");
         assert!(err.contains("Enrollment failed"), "got: {err}");
+    }
+
+    fn profile_generation_fixture() -> (App, std::path::PathBuf) {
+        let mut app = test_app();
+        app.user = "tui-generation-fixture".into();
+        app.screen = SC_PROFILES;
+        app.caps.rgb = true;
+        app.reported_caps = app.caps;
+        app.daemon_up = true;
+        app.recompute_visible();
+        let path = std::env::temp_dir().join(format!(
+            "irlume-tui-profile-generation-{}.sock",
+            std::process::id()
+        ));
+        (app, path)
+    }
+
+    fn load_profile_generation(
+        app: &mut App,
+        path: &std::path::Path,
+        generation: Option<[u8; 16]>,
+        profiles: Vec<ProfileSummary>,
+    ) {
+        let server = serve_one(
+            path,
+            |request| {
+                matches!(
+                    request,
+                    Request::ListProfiles {
+                        user,
+                        report_backend_generation: true,
+                        ..
+                    } if user == "tui-generation-fixture"
+                )
+            },
+            Response::Enrollment {
+                profiles,
+                backend_generation: generation,
+                require_eyes_open: false,
+                closure_calibrated: false,
+                ir_ratio_calibrated: false,
+                camera_groups: vec![],
+                camera_store_error: None,
+                primary_camera: None,
+            },
+            Duration::ZERO,
+        );
+        app.refresh_profiles();
+        drain_loads(app);
+        wait_live_done(app);
+        server.join().unwrap();
+        assert!(app.profiles_loaded);
+        assert_eq!(app.profile_generation, generation);
+    }
+
+    fn assert_stale_profile_input_does_not_dispatch(app: &mut App, path: &std::path::Path) {
+        use std::io::ErrorKind;
+        use std::os::unix::net::UnixListener;
+
+        let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        app.on_key(KeyCode::Enter);
+        let staged = app.enroll.is_some() || app.op.is_some();
+        if !staged {
+            drain_loads(app);
+            wait_live_done(app);
+        }
+        let socket_error = listener.accept().err().map(|error| error.kind());
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+        // If a regression started work, disconnect it before driving poll.
+        wait_enroll_done(app);
+        wait_op_done(app);
+        wait_live_done(app);
+        assert!(!staged, "stale input must not stage a profile operation");
+        assert_eq!(
+            socket_error,
+            Some(ErrorKind::WouldBlock),
+            "unexpected daemon request"
+        );
+        assert!(app
+            .error
+            .as_ref()
+            .is_some_and(|error| error.contains("face store changed")));
+    }
+
+    #[test]
+    fn profile_generation_prompt_starts_default_enrollment_with_the_typed_name() {
+        let _sock = dead_socket();
+        let (mut app, path) = profile_generation_fixture();
+        assert!(!app.profiles_loaded);
+        app.on_key(KeyCode::Char('e'));
+        assert!(matches!(app.input, Some((_, _, Pending::EnrollName))));
+        assert_eq!(app.input_profile_generation, None);
+        for c in "First face".chars() {
+            app.on_key(KeyCode::Char(c));
+        }
+        load_profile_generation(&mut app, &path, Some([0; 16]), vec![]);
+
+        app.on_key(KeyCode::Enter);
+        let staged = app
+            .enroll
+            .as_ref()
+            .map(|enroll| (enroll.profile.clone(), enroll.generation, enroll.target));
+        let submit_error = app.error.clone();
+        wait_enroll_done(&mut app);
+        wait_live_done(&mut app);
+        assert!(app.input.is_none(), "one Enter must consume the prompt");
+        assert_eq!(
+            staged,
+            Some(("First face".into(), Some([0; 16]), ENROLL_SCANS)),
+            "the first default listing must not invalidate a new name: {submit_error:?}"
+        );
+    }
+
+    #[test]
+    fn profile_generation_prompt_rejects_stale_or_disappearing_enrollment_generation() {
+        let _sock = dead_socket();
+        for (opened, submitted) in [
+            (None, Some([7; 16])),
+            (Some([0; 16]), None),
+            (Some([7; 16]), Some([8; 16])),
+            (Some([7; 16]), Some([0; 16])),
+        ] {
+            let (mut app, path) = profile_generation_fixture();
+            if opened.is_some() {
+                load_profile_generation(&mut app, &path, opened, vec![]);
+            }
+            app.on_key(KeyCode::Char('e'));
+            assert!(matches!(app.input, Some((_, _, Pending::EnrollName))));
+            assert_eq!(app.input_profile_generation, opened);
+            app.on_key(KeyCode::Char('x'));
+            load_profile_generation(&mut app, &path, submitted, vec![]);
+            assert_stale_profile_input_does_not_dispatch(&mut app, &path);
+        }
+    }
+
+    #[test]
+    fn profile_generation_prompt_requires_an_exact_observation_for_a_named_profile() {
+        let _sock = dead_socket();
+        let (mut app, path) = profile_generation_fixture();
+        load_profile_generation(&mut app, &path, None, vec![profile("saved", &[])]);
+        app.on_key(KeyCode::Char('n'));
+        assert!(matches!(
+            app.input,
+            Some((_, _, Pending::RenameProfile(ref name))) if name == "saved"
+        ));
+        assert_eq!(app.input_profile_generation, None);
+        app.on_key(KeyCode::Char('x'));
+        load_profile_generation(&mut app, &path, Some([0; 16]), vec![profile("saved", &[])]);
+        assert_stale_profile_input_does_not_dispatch(&mut app, &path);
     }
 
     #[test]

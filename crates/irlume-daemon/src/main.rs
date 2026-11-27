@@ -14659,7 +14659,7 @@ mod tests {
     #[test]
     fn each_request_labels_itself_by_its_variant_name() {
         let samples = named_samples(SAMPLE_USER);
-        assert_eq!(samples.len(), 66, "one sample per Request variant");
+        assert_eq!(samples.len(), 67, "one sample per Request variant");
         for (name, req) in samples {
             assert_eq!(request_label(&req), name);
         }

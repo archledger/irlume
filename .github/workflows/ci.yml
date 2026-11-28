@@ -247,6 +247,11 @@ jobs:
       - name: clippy (warnings are errors)
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Optional LiteRT daemon checks (no LiteRT assets)
+        run: |
+          cargo clippy --locked -p irlume-daemon --features litert-backend --bin irlumed -- -D warnings
+          ./scripts/run-tests-guarded.sh --require backend_payload::tests::backend_litert_requires_supported_and_pinned_assets,backend_payload::tests::backend_litert_worker_rebuild_refusal_exits_instead_of_retaining_the_engine -- cargo test --locked -p irlume-daemon --features litert-backend --bin irlumed backend_payload::tests::backend_litert_
+
       # Required-feature examples and cfg-gated library code are skipped by the
       # default workspace checks. Exercise the non-granting diagnostic explicitly.
       - name: Optional IR diagnostic checks (no camera)

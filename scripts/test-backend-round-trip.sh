@@ -23,6 +23,9 @@ image=15b62283b08551df1306f9e3e4a908b048f827f08ca8eb69e5af83da9b51a235
 names=(standard.deb capable.deb addon.deb)
 
 [[ $EUID -ne 0 && -r /dev/kvm && -w /dev/kvm && ! -L "$base" && -f "$base" ]]
+repo=$(dirname -- "$here")
+revision=$(git -C "$repo" rev-parse --verify HEAD)
+git -C "$repo" diff --quiet "$revision" -- scripts/test-backend-round-trip.sh scripts/backend-round-trip-guest.py
 [[ $(podman info --format '{{.Host.Security.Rootless}}') == true ]]
 [[ $(podman image inspect --format '{{.Id}}' "$image") == "$image" ]]
 printf '1b399a51396c645155698ff89324e530446829d1ec0035aa26c784d4292bc22a  %s\n' "$stage" |
@@ -57,6 +60,8 @@ done
 work=$(mktemp -d /mnt/archhost-hdd/irlume-bookworm-typed-attempt.XXXXXX)
 printf 'Private disposable guest evidence: %s\n' "$work"
 export TMPDIR="$work"
+printf 'commit=%s\ntree=%s\n' "$revision" "$(git -C "$repo" rev-parse "$revision^{tree}")" > "$work/source.txt"
+sha256sum "$here/test-backend-round-trip.sh" "$here/backend-round-trip-guest.py" >> "$work/source.txt"
 for name in "${names[@]}"; do
     install -m 0400 -- "$packages/$name" "$work/$name"
 done
@@ -113,5 +118,4 @@ date -u +%FT%TZ > "$work/end-utc.txt"
 printf 'qemu_exit=%s\nfilter_exit=%s\n' "${codes[@]}" > "$work/status.txt"
 (cd "$cache/inputs" && sha512sum --strict -c "$cache/evidence/BOOKWORM-IMAGE-SHA512.txt")
 [[ "${codes[*]}" == '0 0' ]]
-jq -es 'any(.[]; .case == "poweroff") and any(.[]; .case == "device-free-controls-complete")
-        and all(.[]; .case != "error")' "$work/serial.jsonl" >/dev/null
+python3 -I -B "$here/backend-round-trip-guest.py" --validate "$work/serial.jsonl" "$manifest"

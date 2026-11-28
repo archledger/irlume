@@ -5,6 +5,7 @@
 
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import select
@@ -159,13 +160,29 @@ cannot
 """, capture_output=True, timeout=8)
         self.assertEqual(run.returncode, 0, run)
 
-    def test_backend_packaged_profile_round_trip(self):
+    def test_profile_evidence_validator_refuses_missing_litert_return(self):
         harness = REPO / "scripts/test-backend-round-trip.sh"
         self.assertTrue(harness.is_file(), "missing isolated round-trip harness")
         run = subprocess.run(["bash", str(harness), "--self-test"], text=True,
                              capture_output=True, timeout=8)
         self.assertEqual(run.returncode, 0, run)
         self.assertIn("missing LiteRT profile evidence refused", run.stdout)
+
+    def test_matrix_validator_rejects_missing_or_reordered_observations(self):
+        guest = REPO / "scripts/backend-round-trip-guest.py"
+        spec = importlib.util.spec_from_file_location("backend_round_trip_guest", guest)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        records = [{"case": name} for name in module.MATRIX_CASES]
+        module.validate_case_order(records)
+        for name in ("standard-engine-ready", "selected-litert-startup-refused", "profile-return-litert"):
+            index = next(i for i, record in enumerate(records) if record["case"] == name)
+            with self.subTest(case=name), self.assertRaisesRegex(RuntimeError, "ordered"):
+                module.validate_case_order(records[:index] + records[index+1:])
+            swapped = records.copy()
+            swapped[index-1], swapped[index] = swapped[index], swapped[index-1]
+            with self.subTest(case=name), self.assertRaisesRegex(RuntimeError, "ordered"):
+                module.validate_case_order(swapped)
 
     def test_narrow_backend_apparmor_paths(self):
         for profile in ("usr.bin.irlumed", "usr.local.bin.irlumed"):

@@ -3,6 +3,7 @@
 """Bounded device-free observations of actual Debian candidates."""
 
 import ctypes as c
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -25,6 +26,9 @@ SETTINGS = Path("/etc/irlume/settings.conf")
 STATUS = Path("/run/irlume-backend-status-v1.sock")
 RECEIPT = Path("/usr/share/irlume/backend-activation-v1.json")
 STATE = Path("/var/lib/irlume")
+OPTIONAL = (Path("/usr/lib/irlume/litert-v1"), Path("/usr/share/irlume/litert-v1"))
+ACCOUNT = "irlume-vm-test"
+DAEMON = Path("/usr/bin/irlumed")
 BIN = "/usr/bin/irlume"
 UNITS = ("irlumed.socket", "irlumed.service")
 HYBRID = "Hybrid (ONNX Runtime and TFLite)"
@@ -33,6 +37,19 @@ APT = ("apt-get", "-o", "Dir::Etc::sourcelist=/run/irlume-task6.list",
 INSTALL = (*APT, "--yes", "--no-install-recommends", "--no-remove", "install")
 STOCK_252_ERROR = ("Failed to get property Service on interface org.freedesktop.systemd1.Socket: "
                    "Unknown interface org.freedesktop.systemd1.Socket or property Service.\n")
+MATRIX_CASES = (
+    "isolated-guest", "candidates", "standard-engine-ready", "bookworm-abi",
+    "same-version-standard-refused", "capable-hybrid-ready", "preflight-missing-payload",
+    "preflight-paired", "preflight-missing-pad", "preflight-invalid-pad",
+    "lightdm-wiring", "lightdm-password-with-daemon-stopped", "profile-initial-hybrid",
+    "select-litert-stopped", "saved-selection-restart-pending", "profile-first-litert-empty",
+    "profile-saved-litert", "select-hybrid", "profile-return-hybrid", "select-litert",
+    "profile-return-litert", "selected-litert-startup-refused", "recover-hybrid-without-pad",
+    "hybrid-recovered", "retained-metadata-blocks-downgrade", "installed-legacy-downgrade-check",
+    "preflight-second-layout", "second-layout", "device-free-controls-complete", "poweroff",
+)
+PROFILE_CASES = ("profile-initial-hybrid", "profile-first-litert-empty", "profile-saved-litert",
+                 "profile-return-hybrid", "profile-return-litert")
 
 
 def require(ok, label):
@@ -56,7 +73,9 @@ def digest(path):
 
 def record(case, **detail):
     with open("/dev/ttyS0", "w", encoding="ascii") as serial:
-        serial.write("\n" + MARKER + json.dumps({"case": case, **detail}, sort_keys=True) + "\n")
+        serial.write("\n" + MARKER + json.dumps({
+            "case": case, "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), **detail,
+        }, sort_keys=True) + "\n")
         serial.flush()
         deadline = time.monotonic() + 10
         pending = struct.pack("I", 0)
@@ -84,25 +103,69 @@ def passive(nobody=False):
     return run(*argv).stdout
 
 
+def confined_pid():
+    pid = int(service("MainPID"))
+    require(pid > 1 and Path(f"/proc/{pid}/attr/current").read_text().strip() ==
+            "irlumed (enforce)", "daemon not in packaged AppArmor enforce profile")
+    require(os.path.samefile(f"/proc/{pid}/exe", DAEMON),
+            "service executable does not match installed image")
+    return pid
+
+
+def standard_ready():
+    # Ping returns Ok("starting") before engine_ready, and Pong afterwards.
+    # Check the responding root process is the already-active systemd MainPID.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        require(service("ActiveState") == "active", "standard service is not active")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1)
+                client.connect("/run/irlume.sock")
+                pid, uid, _ = struct.unpack("3i", client.getsockopt(
+                    socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+                # systemd bound this socket. Its SO_PEERCRED may name PID 1.
+                require(uid == 0 and pid in (1, int(service("MainPID"))),
+                        "standard readiness peer was not systemd or the packaged daemon")
+                client.sendall(b'"Ping"\n')
+                with client.makefile("rb") as stream:
+                    reply = stream.readline(256)
+                if reply == b'"Pong"\n':
+                    confined_pid()
+                    require("libonnxruntime.so" in Path(f"/proc/{confined_pid()}/maps").read_text(),
+                            "standard daemon did not map ONNX Runtime")
+                    listing = run("dpkg-query", "-S", str(DAEMON)).stdout
+                    require(listing.strip() == "irlume: /usr/bin/irlumed", "standard image owner mismatch")
+                    expected, = [line.split()[0] for line in
+                                 Path("/var/lib/dpkg/info/irlume.md5sums").read_text().splitlines()
+                                 if line.split()[-1] == "usr/bin/irlumed"]
+                    with DAEMON.open("rb") as executable:
+                        actual = hashlib.file_digest(executable, lambda: hashlib.md5(usedforsecurity=False))
+                    require(actual.hexdigest() == expected, "standard installed image changed")
+                    record("standard-engine-ready", apparmor="enforce", engine="Hybrid",
+                           probe="Pong", daemon_sha256=digest(DAEMON))
+                    return
+                require(reply == b'{"Ok":"starting"}\n', "unexpected standard readiness reply")
+        except (TimeoutError, ConnectionError):
+            pass
+        time.sleep(0.25)
+    raise RuntimeError("standard engine never answered ready within the deadline")
+
+
 def ready_for(backend):
     expected = f"Active: {backend} (engine ready, not authentication qualification)"
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         if expected in passive().splitlines():
             require(expected in passive(nobody=True).splitlines(), "public passive status")
-            pid = int(service("MainPID"))
-            require(pid > 1 and Path(f"/proc/{pid}/attr/current").read_text().strip() ==
-                    "irlumed (enforce)", "daemon not in packaged AppArmor enforce profile")
-            require(Path(f"/proc/{pid}/exe").stat() == Path("/usr/bin/irlumed").stat(),
-                    "service executable does not match installed image")
-            return pid
+            return confined_pid()
         time.sleep(0.25)
     raise RuntimeError(f"passive readiness did not confirm {backend}: {passive().strip()}")
 
 
-def cli(*args, check=True, reason=None):
+def cli(case, *args, check=True, reason=None):
     result = run(BIN, "auth", "backend", *args, check=False, timeout=45)
-    record("backend-command", args=args, code=result.returncode,
+    record(case, args=args, code=result.returncode,
            stdout=result.stdout[-1000:], stderr=result.stderr[-1000:])
     require((result.returncode == 0) == check, "backend command did not match expected status")
     if reason is not None:
@@ -132,10 +195,53 @@ def snapshot(directory):
             if path.is_file() and not path.is_symlink()}
 
 
-def absent_profile():
-    result = run("runuser", "-u", "irlume-vm-test", "--", BIN, "profiles", "list", "--json")
+def profile_listing():
+    result = run("runuser", "-u", ACCOUNT, "--", BIN, "profiles", "list", "--json")
     data = json.loads(result.stdout)
-    require(data.get("ok") is True and data["data"]["profiles"] == [], "missing profile not observed")
+    require(data.get("ok") is True and data.get("command") == "profiles.list", "profile listing failed")
+    return data["data"]["profiles"]
+
+
+def metadata_path(backend):
+    root = STATE if backend == "hybrid" else STATE / "litert-v1"
+    return root / f"{ACCOUNT}.json"
+
+
+def write_metadata(backend):
+    require(all(service("ActiveState", unit) == "inactive" for unit in UNITS),
+            "metadata writes require both Irlume units stopped")
+    path = metadata_path(backend)
+    info = path.parent.lstat()
+    require(not path.parent.is_symlink() and path.parent.is_dir() and
+            info.st_uid == 0 and not info.st_mode & 0o022, "unsafe fixture namespace")
+    uid = int(run("id", "-u", ACCOUNT).stdout)
+    require(uid >= 1000, "fixture is not an ordinary guest account")
+    # Enrollment and FaceProfile's existing plaintext metadata shape. No key,
+    # camera binding, calibration, scan, embedding or face authority.
+    name = f"metadata-only-{backend}"
+    payload = json.dumps({"user": ACCOUNT, "uid": uid,
+                          "profiles": [{"name": name, "scans": []}]}).encode() + b"\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(payload)
+    return name, hashlib.sha256(payload).hexdigest()
+
+
+def record_profile(case, backend, expected):
+    listed = profile_listing()
+    path = metadata_path(backend)
+    if expected is None:
+        require(not listed and not path.exists() and not path.is_symlink(),
+                "first LiteRT listing or namespace was not empty")
+        value = None
+    else:
+        require(len(listed) == 1 and listed[0]["display_name"] == expected[0] and
+                listed[0]["scans"] == listed[0]["recognizers"] == [],
+                "installed listing did not return the expected zero-scan metadata")
+        value = (listed[0]["display_name"], digest(path))
+        require(value == expected, "metadata file bytes changed")
+    record(case, backend=backend, metadata=value)
+    return value
 
 
 def lightdm_password(password):
@@ -182,7 +288,7 @@ def lightdm_password(password):
         return 0
 
     handle = c.c_void_p()
-    code = pam.pam_start(b"lightdm", b"irlume-vm-test", c.byref(Conv(answer, None)), c.byref(handle))
+    code = pam.pam_start(b"lightdm", ACCOUNT.encode(), c.byref(Conv(answer, None)), c.byref(handle))
     require(code == 0, "LightDM PAM did not initialize")
     try:
         code = pam.pam_authenticate(handle, 0)
@@ -203,6 +309,64 @@ def sealed_runtime(pid):
                 require(fcntl.fcntl(runtime, fcntl.F_GET_SEALS) & 0x0f == 0x0f, "runtime is not sealed")
                 return
     raise RuntimeError("retained memfd not found")
+
+
+def lightdm_wiring():
+    # No force, direct edits, private-view fabrication, or dummy devices. A
+    # successful command with face login 'off' does not wire face fallback.
+    result = run(BIN, "login", "enable", "--apply", check=False, timeout=30)
+    plan = [line.strip() for line in result.stdout.splitlines()
+            if "plan " in line and "face login:" in line]
+    sources = (Path("/etc/pam.d/lightdm"), Path("/run/irlume-lightdm/pam.d/lightdm"))
+    wired = any(path.is_file() and any(
+        line.strip().startswith("auth ") and re.search(r"\bpam_irlume\.so\b", line)
+        for line in path.read_text().splitlines()) for path in sources)
+    require(not wired, "unexpected LightDM face wiring; stock PAM control would be ambiguous")
+    require(len(plan) == 1 and "face login: off" in plan[0],
+            "product did not establish the device-free LightDM wiring limitation")
+    record("lightdm-wiring", outcome="face-login-off", irlume_pam_wired=False,
+           product_exit=result.returncode)
+
+
+def selected_startup_failure(pad, hidden):
+    run("systemctl", "stop", *UNITS)
+    selector = digest(CONFIG)
+    pad_hash = digest(pad)
+    pad.rename(hidden)
+    try:
+        cursor = run("journalctl", "-n", "0", "--show-cursor").stdout.split("-- cursor: ")[-1].strip()
+        require(re.fullmatch(r"[a-z]=[0-9a-f]+(?:;[a-z]=[0-9a-f]+)+", cursor),
+                "no unambiguous fresh journal cursor")
+        run("systemctl", "start", *UNITS, check=False)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            lines = run("journalctl", "--after-cursor", cursor, "-u", UNITS[1],
+                        "--no-pager", "-o", "cat").stdout.splitlines()
+            if any(line.startswith("irlumed: failed to load models: io: LiteRT " + pad.name + ":")
+                   and "No such file or directory" in line for line in lines):
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("selected daemon did not report the fresh missing PAD startup failure")
+        # Stock restart policy may be in auto-restart. Quiesce before
+        # recovery; no unit overrides, fake selector or auth request.
+        run("systemctl", "stop", *UNITS)
+        status = passive().splitlines()
+        require(digest(CONFIG) == selector and "Configured: LiteRT" in status and
+                any(line.startswith("Active: unconfirmed") for line in status),
+                "selected startup failure hid the selection or reported a ready engine")
+        record("selected-litert-startup-refused", selected="LiteRT", active=None,
+               reason="missing-rgb-pad", selector_preserved=True)
+        cli("recover-hybrid-without-pad", "set", "hybrid", "--yes")
+        require(not CONFIG.exists() and all(service("ActiveState", unit) == "inactive" for unit in UNITS),
+                "offline Hybrid recovery did not preserve the stopped pair")
+        run("systemctl", "start", *UNITS)
+        ready_for(HYBRID)
+        require(not pad.exists(), "Hybrid recovery unexpectedly required a LiteRT PAD file")
+        record("hybrid-recovered", active="Hybrid", litert_pad_present=False)
+    finally:
+        hidden.rename(pad)
+        require(digest(pad) == pad_hash, "original PAD file did not survive the negative control")
 
 
 def matrix():
@@ -238,9 +402,11 @@ def matrix():
     policy.chmod(0o755)
     run(*INSTALL, "lightdm=1.26.0-8+deb12u1", timeout=300)
     run(*INSTALL, package["standard"], timeout=175)
-    require(not RECEIPT.exists() and not STATUS.exists() and not CONFIG.exists() and
-            "Active: unconfirmed" in passive() and service("ActiveState") == "active",
+    require(all(not path.exists() and not path.is_symlink()
+                for path in (RECEIPT, STATUS, CONFIG, *OPTIONAL)) and
+            "Active: unconfirmed" in passive(),
             "standard first install is not Hybrid-only")
+    standard_ready()
     pam = snapshot(Path("/etc/pam.d"))
     identity()
     mismatch = run(*APT, "--simulate", "install", package["addon"], check=False)
@@ -259,29 +425,33 @@ def matrix():
     }.items():
         require(receipt[key] == digest(path), f"installed receipt mismatch: {key}")
     record("capable-hybrid-ready", receipt=receipt)
-    cli("preflight", "litert", check=False, reason="LiteRT open payload directory")
+    cli("preflight-missing-payload", "preflight", "litert", check=False,
+        reason="LiteRT open payload directory")
     run(*INSTALL, package["addon"], timeout=150)
     require(not CONFIG.exists() and snapshot(Path("/etc/pam.d")) == pam, "addon changed selection or PAM")
     ready_for(HYBRID)
-    cli("preflight", "litert")
+    cli("preflight-paired", "preflight", "litert")
     pad = Path("/usr/share/irlume/litert-v1/liveness_vit_float32.tflite")
     hidden = pad.with_suffix(".held")
     pad.rename(hidden)
     try:
-        cli("preflight", "litert", check=False, reason=pad.name)
+        cli("preflight-missing-pad", "preflight", "litert", check=False, reason=pad.name)
         require(not CONFIG.exists(), "failed PAD preflight selected a backend")
         ready_for(HYBRID)
         pad.touch(exist_ok=False)
-        cli("preflight", "litert", check=False, reason="unexpected file length")
+        cli("preflight-invalid-pad", "preflight", "litert", check=False, reason="unexpected file length")
         require(not CONFIG.exists(), "invalid PAD asset selected a backend")
         ready_for(HYBRID)
     finally:
         hidden.rename(pad)
 
-    run("useradd", "-M", "-s", "/usr/sbin/nologin", "irlume-vm-test")
+    run("useradd", "-M", "-s", "/usr/sbin/nologin", ACCOUNT)
     password = secrets.token_urlsafe(24)
-    run("chpasswd", input_text=f"irlume-vm-test:{password}\n")
-    absent_profile()
+    require(run("chpasswd", input_text=f"{ACCOUNT}:{password}\n", check=False).returncode == 0,
+            "could not set up the disposable PAM account")
+    require(not profile_listing(), "new account unexpectedly has a profile")
+    lightdm_wiring()
+    require(snapshot(Path("/etc/pam.d")) == pam, "unwired LightDM check altered the vendor PAM stack")
     retry = snapshot(STATE / "retry")
     policy_digest = digest(SETTINGS) if SETTINGS.is_file() else None
     run("systemctl", "stop", *UNITS)
@@ -289,8 +459,14 @@ def matrix():
             "passive status started a stopped unit")
     require(lightdm_password(password) == 0 and lightdm_password(password + "wrong") != 0,
             "vendor LightDM PAM password control failed")
-    record("stock-lightdm-password-with-daemon-stopped", irlume_pam_wired=False)
-    cli("set", "litert", "--yes")
+    record("lightdm-password-with-daemon-stopped", irlume_pam_wired=False, stock_password_control=True)
+    del password
+    hybrid = write_metadata("hybrid")
+    run("systemctl", "start", *UNITS)
+    ready_for(HYBRID)
+    first_hybrid = record_profile(PROFILE_CASES[0], "hybrid", hybrid)
+    run("systemctl", "stop", *UNITS)
+    cli("select-litert-stopped", "set", "litert", "--yes")
     require(all(service("ActiveState", u) == "inactive" for u in UNITS), "stopped units were started")
     pending = passive()
     require("Configured: LiteRT\n" in pending and "Active: unconfirmed" in pending,
@@ -298,30 +474,46 @@ def matrix():
     record("saved-selection-restart-pending", configured="LiteRT", active=None)
     run("systemctl", "start", *UNITS)
     sealed_runtime(ready_for("LiteRT"))
-    absent_profile()
-    record("litert-engine-ready", visit=1, sealed_runtime=True, profile_present=False)
-    cli("set", "hybrid", "--yes")
-    ready_for(HYBRID)
-    absent_profile()
-    cli("set", "litert", "--yes")
+    empty_litert = record_profile(PROFILE_CASES[1], "litert", None)
+    run("systemctl", "stop", *UNITS)
+    litert = write_metadata("litert")
+    run("systemctl", "start", *UNITS)
     sealed_runtime(ready_for("LiteRT"))
-    absent_profile()
-    record("litert-engine-ready", visit=2, sealed_runtime=True, profile_present=False)
-    cli("set", "hybrid", "--yes")
+    saved_litert = record_profile(PROFILE_CASES[2], "litert", litert)
+    cli("select-hybrid", "set", "hybrid", "--yes")
     ready_for(HYBRID)
+    returned_hybrid = record_profile(PROFILE_CASES[3], "hybrid", hybrid)
+    cli("select-litert", "set", "litert", "--yes")
+    sealed_runtime(ready_for("LiteRT"))
+    returned_litert = record_profile(PROFILE_CASES[4], "litert", litert)
+    check_profile_evidence([first_hybrid, empty_litert, saved_litert, returned_hybrid, returned_litert])
+    selected_startup_failure(pad, hidden)
     require(snapshot(STATE / "retry") == retry and snapshot(Path("/etc/pam.d")) == pam and
             (digest(SETTINGS) if SETTINGS.is_file() else None) == policy_digest,
             "PAM, consent configuration or retry state changed")
-    run("/usr/libexec/irlume/check-legacy-downgrade")
+    guard = "/usr/libexec/irlume/check-legacy-downgrade"
+    refused = run(guard, check=False)
+    require(refused.returncode == 1 and "Legacy downgrade refused" in refused.stderr,
+            "installed downgrade guard accepted retained LiteRT metadata")
+    record("retained-metadata-blocks-downgrade")
+    run("systemctl", "stop", *UNITS)
+    for backend, value in (("hybrid", hybrid), ("litert", litert)):
+        path = metadata_path(backend)
+        require(not path.is_symlink() and digest(path) == value[1], "fixture changed before cleanup")
+        path.unlink()  # Remove only our verified guest test files, not from the package guard.
+    run("systemctl", "start", *UNITS)
+    ready_for(HYBRID)
+    run(guard)
     record("installed-legacy-downgrade-check", active="Hybrid")
     run("mount", "--bind", "/usr/share", "/usr/share")
     try:
         run("mount", "-o", "remount,bind,ro", "/usr/share")
-        cli("preflight", "litert")
+        cli("preflight-second-layout", "preflight", "litert")
         record("second-layout", mount=run("findmnt", "-nro", "TARGET,OPTIONS", "/usr/share").stdout.strip())
     finally:
         run("umount", "/usr/share")
-    record("device-free-controls-complete", enrollments=0, saved_profile_round_trip="not-run")
+    record("device-free-controls-complete", enrollments=0, metadata_writes=2,
+           biometric_decisions=0, saved_profile_authentication="not-run")
 
 
 def check_profile_evidence(steps):
@@ -335,6 +527,61 @@ def check_profile_evidence(steps):
                 isinstance(value[1], str) and re.fullmatch("[a-f0-9]{64}", value[1]),
                 "expected profile reference and stored digest")
     require(a == a_again and b == b_again and a != b, "wrong retained profile")
+
+
+def validate_case_order(records):
+    errors = [r for r in records if r.get("case") == "error"]
+    require(not errors, "guest reported an error; inspect the private serial evidence")
+    require(tuple(r.get("case") for r in records) == MATRIX_CASES,
+            "ordered guest observations are missing, duplicated or out of order")
+
+
+def validate_matrix(serial, manifest):
+    records = [json.loads(line) for line in serial.read_text().splitlines()]
+    validate_case_order(records)
+    evidence = {row["case"]: row for row in records}
+    timestamps = [datetime.fromisoformat(row["utc"]) for row in records]
+    require(all(stamp.utcoffset() == timezone.utc.utcoffset(None) for stamp in timestamps)
+            and timestamps == sorted(timestamps), "invalid ordered UTC timestamps")
+    require({key: value for key, value in evidence["isolated-guest"].items() if key not in ("case", "utc")}
+            == dict(kernel="6.1.0-56-amd64", network="loopback-only", usb=False, camera=False,
+                    tpm=False, host_share=False), "guest isolation evidence mismatch")
+    hashes = {name.removesuffix(".deb"): sha for sha, name in
+              (line.split() for line in manifest.read_text().splitlines())}
+    require(evidence["candidates"]["sha256"] == hashes, "installed candidate inputs differ from the manifest")
+    ready = evidence["standard-engine-ready"]
+    require(ready["engine"] == "Hybrid" and ready["apparmor"] == "enforce" and
+            ready["probe"] == "Pong" and re.fullmatch("[a-f0-9]{64}", ready["daemon_sha256"]),
+            "standard engine readiness proof missing")
+    abi = evidence["bookworm-abi"]
+    require(abi["systemd"] == "252.39-1~deb12u2" and abi["v252_stderr"] == STOCK_252_ERROR,
+            "Bookworm ABI evidence mismatch")
+    require(all(evidence[case]["code"] == code for case, code in {
+        "preflight-missing-payload": 1, "preflight-paired": 0, "preflight-missing-pad": 1,
+        "preflight-invalid-pad": 1, "select-litert-stopped": 0, "select-hybrid": 0,
+        "select-litert": 0, "recover-hybrid-without-pad": 0, "preflight-second-layout": 0,
+    }.items()), "wrong backend command result")
+    require([evidence[case]["backend"] for case in PROFILE_CASES] ==
+            ["hybrid", "litert", "litert", "hybrid", "litert"], "wrong metadata listing backend")
+    check_profile_evidence([None if (value := evidence[case]["metadata"]) is None else tuple(value)
+                            for case in PROFILE_CASES])
+    failure, recovered = (evidence[case] for case in ("selected-litert-startup-refused", "hybrid-recovered"))
+    require(failure["selected"] == "LiteRT" and failure["active"] is None and
+            failure["selector_preserved"] is True and failure["reason"] == "missing-rgb-pad" and
+            recovered["active"] == "Hybrid" and recovered["litert_pad_present"] is False,
+            "selected-LiteRT failure and Hybrid recovery not established")
+    require(evidence["lightdm-wiring"]["outcome"] == "face-login-off" and
+            evidence["lightdm-wiring"]["irlume_pam_wired"] is False and
+            evidence["lightdm-password-with-daemon-stopped"]["stock_password_control"] is True and
+            evidence["lightdm-password-with-daemon-stopped"]["irlume_pam_wired"] is False,
+            "PAM control is ambiguous")
+    require(evidence["second-layout"]["mount"].startswith("/usr/share ro,"),
+            "second layout did not prove a read-only /usr/share")
+    summary = evidence["device-free-controls-complete"]
+    require(summary["metadata_writes"] == 2 and summary["enrollments"] == 0 and
+            summary["biometric_decisions"] == 0 and summary["saved_profile_authentication"] == "not-run",
+            "invalid qualification scope")
+    print(f"Verified {len(records)} ordered device-free observations; no enrollments or face decisions.")
 
 
 def profile_negative_control():
@@ -351,6 +598,8 @@ def profile_negative_control():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         profile_negative_control()
+    elif len(sys.argv) == 4 and sys.argv[1] == "--validate":
+        validate_matrix(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1:] == ["--filter"]:
         for line in sys.stdin:
             if line.startswith(MARKER):

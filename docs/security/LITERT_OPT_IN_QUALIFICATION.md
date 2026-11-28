@@ -31,6 +31,15 @@ A same-version standard package does not provide that capability. Neither
 dependency replaces verification of the installed files, effective units,
 payload and OS release at preflight. The receipt is not a signature.
 
+The local standard and capable builds use the same Debian package name,
+version and architecture. They are private experiment artifacts, not
+interchangeable candidates for the same APT feed. Before offering the capable
+build outside the isolated guest, give it a distinct Debian package version
+or separately review an equivalent package selection policy. Keep the addon's
+exact-version and capability dependencies in either case. This task does not
+change a public version or establish which artifact APT would choose from
+competing sources.
+
 `packaging/debian/build-litert-backend.sh` takes the capable `.deb`, a private
 `runtime/` and `models/` fixture, the historical signed Preview 1 offer, and a
 private mode-0700 output directory. It verifies the historical offer signature
@@ -58,21 +67,28 @@ verified private package directory, its three-line SHA-256 manifest, and the
 pinned Bookworm fixture `stage.py`. The runner requires the exact dated
 Bookworm image and offline dependency media, a new overlay, AppArmor enforce
 mode and no guest NIC, USB, camera, TPM, passthrough or host share. It verifies
-the candidate hashes in the guest, captures the v252 missing-property
-diagnostic, and distinguishes an authenticated passive status reply from
-merely finding a PID. The runner refuses rather than disabling confinement
-or changing the stock unit to pass. Review the filtered serial evidence
-and the exit receipt as well as the result of the command.
+the candidate hashes in the guest and checks the v252 missing-property
+diagnostic. The ordinary package must answer the daemon's ready `Ping`
+response under AppArmor enforce; a running PID alone is not enough. The
+capable package must report the selected engine through its passive socket.
+The runner refuses rather than disabling confinement or changing the stock
+unit to pass. Review the ordered, UTC-stamped serial evidence and the exit
+receipt as well as the result of the command.
 
-Device-free tests can exercise missing input, passive readiness and selected
-engine routing without face decisions. They do not establish a saved-profile
-round trip. The approved profile qualification requires two successful
-enrollments through the real path: one on Hybrid, then one on LiteRT after
-confirming that LiteRT initially has no profile. Switch back to Hybrid and
-then to LiteRT again without enrolling. Compare each original opaque profile
-reference and stored digest; record no face material. Check the password path
-with the daemon stopped and confirm that PAM, consent and retry policy are
-unchanged. A missing saved LiteRT observation on the second visit is not a pass.
+The device-free guest writes only two zero-scan metadata records for a
+disposable account. It checks actual installed listing and file digests in
+Hybrid, first empty LiteRT, populated LiteRT, return to Hybrid, and return
+to LiteRT. This proves listing and storage retention only, not two successful
+enrollments or reuse for authentication. A missing second LiteRT observation
+fails the matrix. The guest also requires a selected LiteRT process to refuse
+startup with a missing PAD file and verifies explicit Hybrid recovery before
+restoring that file.
+
+The fixture uses the documented `irlume login enable --apply` command.
+When the product leaves face login off in the camera-free guest, a password
+test on the unchanged LightDM PAM stack is only a stock baseline, not
+Irlume-wired fallback. A saved selector with stopped units is a restart
+boundary, not a test of killing the command during publication.
 
 ## Rollback and legacy downgrade
 
@@ -108,6 +124,8 @@ configuration and enroll afresh for LiteRT v1.
 Do not publish, re-host or sign a release while the RGB ViT weight
 redistribution rights are unresolved. Require a signed exact-build
 qualification with agreed false-accept, false-reject and PAD criteria versus
-unchanged Hybrid, the saved-profile and password cases, and separately
-authorized live face and hardware tests. Debian 12 LightDM results do not
-qualify another OS, display manager, or PAM stack.
+unchanged Hybrid, two real enrollments with saved-profile authentication
+after both backend returns, and a password test with Irlume actually wired
+and unavailable. Those live face and hardware tests require separate
+authorization. Debian 12 LightDM results do not qualify another OS, display
+manager, or PAM stack.

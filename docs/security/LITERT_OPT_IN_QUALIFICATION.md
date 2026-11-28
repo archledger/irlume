@@ -31,14 +31,14 @@ A same-version standard package does not provide that capability. Neither
 dependency replaces verification of the installed files, effective units,
 payload and OS release at preflight. The receipt is not a signature.
 
-The local standard and capable builds use the same Debian package name,
-version and architecture. They are private experiment artifacts, not
-interchangeable candidates for the same APT feed. Before offering the capable
-build outside the isolated guest, give it a distinct Debian package version
-or separately review an equivalent package selection policy. Keep the addon's
-exact-version and capability dependencies in either case. This task does not
-change a public version or establish which artifact APT would choose from
-competing sources.
+The local standard and capable builds share the public `irlume` package
+identity, version `0.16.0` and architecture `amd64`. They are private
+experiment artifacts, not interchangeable candidates for the same APT feed.
+Before offering the capable build outside the isolated guest, give it a
+distinct Debian package version or separately review an equivalent package
+selection policy. Keep the addon's exact-version and capability dependencies
+in either case. No public version changed. The local APT refusal does not
+establish which artifact APT would choose from competing sources.
 
 `packaging/debian/build-litert-backend.sh` takes the capable `.deb`, a private
 `runtime/` and `models/` fixture, the historical signed Preview 1 offer, and a
@@ -122,10 +122,27 @@ configuration and enroll afresh for LiteRT v1.
 ## Release holds
 
 Do not publish, re-host or sign a release while the RGB ViT weight
-redistribution rights are unresolved. Require a signed exact-build
-qualification with agreed false-accept, false-reject and PAD criteria versus
-unchanged Hybrid, two real enrollments with saved-profile authentication
-after both backend returns, and a password test with Irlume actually wired
-and unavailable. Those live face and hardware tests require separate
-authorization. Debian 12 LightDM results do not qualify another OS, display
-manager, or PAM stack.
+redistribution rights or the APT package identity above remain unresolved.
+Full Task 6 qualification is still open. Require these checks on the exact
+shipping build, with separate authorization for live face and hardware tests:
+
+1. Enroll once on Hybrid. On the first LiteRT visit, confirm that its store
+   has no enrollment for that account and that password fallback works.
+   Enroll once on LiteRT, for exactly two authorized enrollments total.
+2. Return to Hybrid, then to LiteRT. Authenticate with each original saved
+   profile without re-enrolling. Verify the original profile identifiers
+   and unchanged stored bytes on both returns. The other store must not
+   supply a profile or a grant. Record only identifiers, digests and
+   outcomes, not frames, templates or other face material.
+3. Confirm that the wired LightDM stack uses the password when Irlume is
+   unavailable, including with its daemon stopped. Verify that PAM wiring,
+   consent requirements and retry behavior are unchanged across the
+   switches. The guest proved zero-scan metadata retention and a stock
+   PAM password baseline only, not Irlume-wired fallback or saved-profile
+   authentication.
+4. Complete the historical wire compatibility and actual legacy package
+   replacement controls; neither was run. Evaluate agreed false-accept,
+   false-reject and PAD criteria against unchanged Hybrid.
+
+Debian 12 LightDM results do not qualify another OS, display manager, or
+PAM stack.

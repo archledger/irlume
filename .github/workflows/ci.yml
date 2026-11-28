@@ -247,12 +247,16 @@ jobs:
       - name: clippy (warnings are errors)
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Optional LiteRT daemon checks (no LiteRT assets)
+      - name: Optional LiteRT checks (no LiteRT assets)
         env:
           CARGO_NET_OFFLINE: 'true'
         run: |
           cargo clippy --locked -p irlume-daemon --features litert-backend --bin irlumed -- -D warnings
           ./scripts/run-tests-guarded.sh --require backend_payload::tests::backend_litert_requires_supported_and_pinned_assets,backend_payload::tests::backend_litert_worker_rebuild_refusal_exits_instead_of_retaining_the_engine -- cargo test --locked -p irlume-daemon --features litert-backend --bin irlumed backend_payload::tests::backend_litert_
+          ./scripts/run-tests-guarded.sh \
+            --require litert::tests::payload_rejects_wrong_abi_same_length_runtime_and_missing_or_short_model \
+            --require litert::tests::payload_rejects_untrusted_roots_and_members \
+            -- cargo test --locked -p irlume-vision --features litert-backend --lib litert::tests::payload_rejects_
 
       # Required-feature examples and cfg-gated library code are skipped by the
       # default workspace checks. Exercise the non-granting diagnostic explicitly.

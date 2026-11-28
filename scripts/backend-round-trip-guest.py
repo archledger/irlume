@@ -20,6 +20,7 @@ import time
 import traceback
 
 MARKER = "IRLUME_TASK6 "
+SERIAL = "/dev/ttyS1"
 MEDIA = Path("/run/irlume-task6-media")
 CONFIG = Path("/etc/irlume/inference-backend-v1.json")
 SETTINGS = Path("/etc/irlume/settings.conf")
@@ -71,8 +72,12 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def serial_without_controlling_tty(path, flags):
+    return os.open(path, flags | os.O_NOCTTY | os.O_CLOEXEC)
+
+
 def record(case, **detail):
-    with open("/dev/ttyS0", "w", encoding="ascii") as serial:
+    with open(SERIAL, "w", encoding="ascii", opener=serial_without_controlling_tty) as serial:
         serial.write("\n" + MARKER + json.dumps({
             "case": case, "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), **detail,
         }, sort_keys=True) + "\n")
@@ -383,6 +388,9 @@ def matrix():
     require(not Path("/usr/bin/irlumed").exists() and not STATE.exists() and
             not Path("/usr/sbin/lightdm").exists(), "guest was not pristine")
     require(run("dpkg", "--print-architecture").stdout.strip() == "amd64", "not a Debian amd64 install")
+    require(Path(SERIAL).is_char_device() and
+            Path(SERIAL).name not in Path("/sys/class/tty/console/active").read_text().split(),
+            "guest evidence serial must not be a kernel console")
     record("isolated-guest", kernel=os.uname().release, network="loopback-only",
            usb=False, camera=False, tpm=False, host_share=False)
 

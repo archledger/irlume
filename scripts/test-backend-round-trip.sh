@@ -101,7 +101,8 @@ done < "$manifest"
 qemu-img create -f qcow2 -F qcow2 -b "$base" "$work/disk.qcow2" 14G
 args=(/usr/bin/qemu-system-x86_64
     -machine 'q35,usb=off' -accel kvm -cpu host -m 4096 -smp 2 -nodefaults -no-reboot
-    -nic none -display none -monitor none -serial stdio
+    # Keep the kernel/getty console away from the evidence UART.
+    -nic none -display none -monitor none -serial null -serial stdio
     -smbios 'type=1,serial=irlume-litert-private-bookworm'
     -sandbox 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny'
     -drive "file=$work/disk.qcow2,if=virtio,format=qcow2"

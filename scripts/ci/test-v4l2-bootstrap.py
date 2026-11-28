@@ -198,8 +198,18 @@ class BootstrapTests(unittest.TestCase):
                       if step.get('name') == 'test (camera + capture paths, against v4l2loopback)')
         self.assertNotIn('if', camera)
         self.assertNotIn('continue-on-error', camera)
-        for floor in (19, 6, 5, 1):
+        for floor in (19, 6, 5):
             self.assertIn(f'run-tests-guarded.sh --min {floor} --', camera['run'])
+        # The shutdown lane names its cases instead of counting them, and
+        # leaves out only the fresh-process helper.
+        self.assertEqual(camera['run'].count('--require '), 19)
+        self.assertIn('--require daemon_exits_promptly_on_sigterm', camera['run'])
+        self.assertIn(
+            '-- cargo test -p irlume-daemon --test shutdown --locked -- --ignored '
+            '--test-threads=1 --skip backend_startup::guest_child',
+            camera['run'],
+        )
+        self.assertNotIn('--min 1 --', camera['run'])
 
     def test_workflow_runs_bootstrap_regressions_before_camera_setup(self):
         regressions = next((step for step in self.steps

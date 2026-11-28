@@ -19,7 +19,7 @@ All notable changes to irlume are documented here. This project adheres to
   images or facial landmarks.
 
 - Stage a private optional Debian LiteRT payload tied to the exact capable
-  base receipt. Standard packages still ship Hybrid only. The legacy
+  base receipt. Standard packages ship Hybrid without the receipt. The legacy
   downgrade check refuses unconfirmed Hybrid, retained LiteRT state, or
   pending account-wide removal (ADR-0042 §4, §7).
 
@@ -35,10 +35,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 - `irlume auth backend status` shows the configured inference backend and
   confirms an active engine only when the running daemon reports a matching
-  selection. Reading status never starts the daemon (ADR-0042 §8). On a
-  supported Debian base package the daemon keeps
-  `/etc/irlume/inference-backend-engine.lock`, mode 0600, while it runs; a
-  host that never opted in starts as before (ADR-0042 §2, §3).
+  selection. Reading status never starts the daemon (ADR-0042 §8). The
+  private LiteRT-capable base requires the trusted selector path and, where
+  the configuration directory exists, a shared engine lease even when the
+  selector is absent. Ordinary packages with no selector keep the stock
+  start-up (ADR-0042 §2, §3).
 
 - `irlume profiles delete --all` removes both face enrollment stores for one
   account with whole-profile approval, without changing retry or wallet state.
@@ -311,6 +312,11 @@ All notable changes to irlume are documented here. This project adheres to
   report contract, #1329).
 
 ### Fixed
+
+- Keep stock CLI and TUI profile changes available on ordinary installations
+  with a symlinked or group-writable configuration directory when no
+  activation receipt is installed and no selector entry is found
+  (ADR-0042 §2).
 
 - Leave RGB backlight compensation unchanged when the camera does not
   advertise Irlume's optional tuning value.

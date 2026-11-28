@@ -164,7 +164,9 @@ root-or-account read, ask.
   ready engine (`IRLUME_TFLITE_LIB` or a packaged copy). Without a runtime a
   case still requires that the start-up gate pass and the stock socket be
   bound. The private LiteRT payload is read from `/opt/litert-test`, or from
-  the directory `IRLUME_TEST_LITERT_PAYLOAD` names. CI runs the target's
-  ignored lane in the `check` job; a case must outlive the socket
-  watchdog's interval before it calls an engine ready.
+  the directory `IRLUME_TEST_LITERT_PAYLOAD` names. In the `check` job,
+  the default build requires the real ignored shutdown cases by name and
+  skips the standalone `guest_child`. The LiteRT all-targets Clippy lane
+  checks, but does not run, the feature-gated shutdown cases. A case must
+  outlive the socket watchdog's interval before it calls an engine ready.
 - Logs follow `deny_score` and `deny_reason`; device text uses `journal_safe`.

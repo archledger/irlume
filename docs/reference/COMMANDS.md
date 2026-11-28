@@ -91,6 +91,13 @@ it reads back, or that readback failed. It does not start the units or retry.
 | `irlume profiles eyes-open off` | one-release migration command: clear a stored legacy eyes-open blocker. It cannot be turned on |
 | `irlume identify` | 1:N "who is this?"; as root it checks all users, otherwise scoped to you |
 
+On a standard installation with no activation receipt, profile changes use
+the stock route when the client can confirm there is no selector. If the
+client cannot search the configuration directory, it cannot tell whether a
+selector exists and does not use that route. A capable base still requires
+a trusted selector path, and an explicit selection needs a matching profile
+listing generation.
+
 ## Keyring, TPM, and recovery
 
 | Command | What it does |

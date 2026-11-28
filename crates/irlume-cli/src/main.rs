@@ -2124,15 +2124,26 @@ pub(crate) fn daemon_request(
 }
 
 pub(crate) fn profile_backend_record_absent() -> bool {
-    let path = std::path::Path::new(irlume_common::backend::SELECTION_PATH);
-    let Some(dir) = path.parent() else {
-        return false;
-    };
-    match std::fs::symlink_metadata(dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Ok(metadata) if metadata.is_dir() => irlume_common::backend::read_selection(path)
+    profile_backend_record_absent_at(
+        std::path::Path::new(irlume_common::backend::SELECTION_PATH),
+        irlume_common::backend_receipt::Receipt::present(),
+    )
+}
+
+fn profile_backend_record_absent_at(
+    path: &std::path::Path,
+    receipt_installed: std::io::Result<bool>,
+) -> bool {
+    match receipt_installed {
+        // Without a receipt the daemon cannot honor a selector. Match its
+        // entry lookup without following a final symlink or masking EACCES.
+        Ok(false) => matches!(
+            std::fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ),
+        Ok(true) => irlume_common::backend::read_selection(path)
             .is_ok_and(|selection| selection.generation == [0; 16]),
-        _ => false,
+        Err(_) => false,
     }
 }
 
@@ -7358,6 +7369,89 @@ fn selftest_align(args: &[String]) -> std::process::ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use super::profile_backend_record_absent_at;
+    use irlume_common::backend::SELECTION_PATH;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::path::Path;
+
+    fn selector_in(dir: &Path) -> std::path::PathBuf {
+        dir.join(Path::new(SELECTION_PATH).file_name().unwrap())
+    }
+
+    #[test]
+    fn profile_backend_routing_without_receipt_accepts_absence_through_a_symlinked_directory() {
+        let (root, _scratch) = crate::testenv::scratch("profile-routing-symlink");
+        let target = root.join("config");
+        std::fs::create_dir(&target).unwrap();
+        let link = root.join("irlume");
+        symlink(target, &link).unwrap();
+        let path = selector_in(&link);
+        assert!(profile_backend_record_absent_at(&path, Ok(false)));
+        assert!(!profile_backend_record_absent_at(&path, Ok(true)));
+    }
+
+    #[test]
+    fn profile_backend_routing_without_receipt_accepts_absence_in_a_group_writable_directory() {
+        let (root, _scratch) = crate::testenv::scratch("profile-routing-group-writable");
+        let dir = root.join("irlume");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let path = selector_in(&dir);
+        assert!(profile_backend_record_absent_at(&path, Ok(false)));
+        assert!(!profile_backend_record_absent_at(&path, Ok(true)));
+    }
+
+    #[test]
+    fn profile_backend_routing_requires_known_receipt_absence_to_skip_the_trusted_walk() {
+        let (root, _scratch) = crate::testenv::scratch("profile-routing-missing-parent");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let path = selector_in(&root.join("irlume"));
+        assert!(profile_backend_record_absent_at(&path, Ok(false)));
+        assert!(!profile_backend_record_absent_at(&path, Ok(true)));
+        assert!(!profile_backend_record_absent_at(
+            &path,
+            Err(std::io::Error::from_raw_os_error(libc::EACCES))
+        ));
+    }
+
+    #[test]
+    fn profile_backend_routing_without_receipt_refuses_any_selector_entry_or_non_directory() {
+        let (root, _scratch) = crate::testenv::scratch("profile-routing-entry");
+        let path = selector_in(&root);
+        std::fs::write(&path, "").unwrap();
+        assert!(!profile_backend_record_absent_at(&path, Ok(false)));
+        std::fs::remove_file(&path).unwrap();
+        symlink("no-such-selector", &path).unwrap();
+        assert!(!profile_backend_record_absent_at(&path, Ok(false)));
+
+        let non_directory = root.join("not-a-directory");
+        std::fs::write(&non_directory, "").unwrap();
+        let path = selector_in(&non_directory);
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert!(!profile_backend_record_absent_at(&path, Ok(false)));
+    }
+
+    #[test]
+    fn profile_backend_routing_without_receipt_refuses_a_non_searchable_directory() {
+        let (root, _scratch) = crate::testenv::scratch("profile-routing-no-search");
+        let dir = root.join("irlume");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let path = selector_in(&dir);
+        let error = std::fs::symlink_metadata(&path).unwrap_err();
+        let absent = profile_backend_record_absent_at(&path, Ok(false));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        match error.kind() {
+            ErrorKind::PermissionDenied => assert!(!absent),
+            // A privileged caller may be able to prove absence here.
+            ErrorKind::NotFound => assert!(absent),
+            _ => panic!("unexpected selector lookup error: {error}"),
+        }
+    }
 
     /// #1069: the rows name exactly the cameras the packaged udev rule
     /// covers; a hardened node the seat user's scan cannot open arrives as an

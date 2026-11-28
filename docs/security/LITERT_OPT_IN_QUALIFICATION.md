@@ -23,13 +23,20 @@ bash packaging/debian/build-deb.sh --litert-capable /private/verified-stable.deb
 # Move this output to the same directory as capable.deb.
 ```
 
-The capable base supplies `/usr/share/irlume/backend-activation-v1.json`.
+Only the private `--litert-capable` build supplies
+`/usr/share/irlume/backend-activation-v1.json`.
 The receipt covers the exact stripped daemon, the stock service and socket,
 and the canonical ORT drop-in. The add-on depends on both the exact `irlume`
 package version and a Debian virtual capability named by the receipt hash.
 A same-version standard package does not provide that capability. Neither
 dependency replaces verification of the installed files, effective units,
 payload and OS release at preflight. The receipt is not a signature.
+
+On stock daemon start-up, a receipt requires a trusted selector path and,
+where the configuration directory exists, the shared lease even when Hybrid
+is still the default. An absent selector does not trigger platform, unit,
+packaged image or payload checks. The standard base has no receipt and
+needs only to find no selector entry to use stock Hybrid.
 
 The local standard and capable builds share the public `irlume` package
 identity, version `0.16.0` and architecture `amd64`. They are private
@@ -134,15 +141,19 @@ shipping build, with separate authorization for live face and hardware tests:
    and unchanged stored bytes on both returns. The other store must not
    supply a profile or a grant. Record only identifiers, digests and
    outcomes, not frames, templates or other face material.
-3. Confirm that the wired LightDM stack uses the password when Irlume is
-   unavailable, including with its daemon stopped. Verify that PAM wiring,
-   consent requirements and retry behavior are unchanged across the
-   switches. The guest proved zero-scan metadata retention and a stock
-   PAM password baseline only, not Irlume-wired fallback or saved-profile
-   authentication.
-4. Complete the historical wire compatibility and actual legacy package
-   replacement controls; neither was run. Evaluate agreed false-accept,
-   false-reject and PAD criteria against unchanged Hybrid.
+3. Confirm that wired LightDM falls through to a working password when the
+   daemon is stopped, no face is present, or required PAD cannot run. Verify
+   that PAM wiring, consent requirements and retry behavior are unchanged
+   across the switches. The device-free guest's stock PAM password baseline
+   does not establish Irlume-wired fallback.
+4. Force an interruption at selector publication and verify recovery. The
+   saved-but-stopped test does not exercise interruption during publication.
+5. Complete the historical wire compatibility, legacy package replacement,
+   and standard stable install and upgrade controls. Check isolation of the
+   stable and Preview 1 distribution channels before any offer; the local
+   APT refusal is not a channel or upgrade qualification.
+6. Evaluate agreed false-accept, false-reject and PAD criteria against
+   unchanged Hybrid.
 
 Debian 12 LightDM results do not qualify another OS, display manager, or
 PAM stack.

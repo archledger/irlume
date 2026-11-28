@@ -10,8 +10,9 @@ ADR-0017 (authentication never changes enrollment) and ADR-0030 §5 (the
 attempt record). It amends nothing.
 
 The Bookworm systemd adapter and the CLI `set` and `preflight` paths are
-implemented in source. Packaging the receipt and qualifying the installed
-layout are separate work. A host that never opted in keeps Hybrid.
+implemented in source. Only the private LiteRT-capable Debian base build
+packages the receipt. Hybrid stays the default on both bases; full installed
+qualification is still open.
 
 ## Context
 
@@ -24,16 +25,15 @@ login for every account on the host.
 
 Four facts shape the design.
 
-1. The default must not come to depend on the opt-in's machinery. The
-   receipt ships in the universal package, so Debian 13 and Ubuntu receive
-   it too, where the platform check answers "unsupported". A start-up that
-   verifies the receipt on every boot would stop face login and engine-free
-   keyring release on default hosts at upgrade.
-2. A daemon and an administrator's transaction must not both act on the
-   selector. The daemon holds an engine lease from before it reads the
-   selector until it exits. The transaction stops the units, proves they
-   are quiet, takes that lease exclusively, publishes, lets the lease go and
-   only then starts the service.
+1. Ordinary packages do not install the receipt and keep the stock start-up
+   when no selector exists. The capable base uses the lease and trusted path
+   even before LiteRT is selected, but only an explicit LiteRT selection
+   triggers platform, packaged image and payload checks.
+2. A daemon on the capable base and an administrator's transaction must not
+   both act on the selector. The daemon holds an engine lease from before it
+   reads the selector until it exits. The transaction stops the units, proves
+   they are quiet, takes that lease exclusively, publishes, lets the lease
+   go and only then starts the service.
 3. Password sign-in must survive every refusal. A selected backend that
    cannot load or revalidate makes face unavailable and never retries with
    the other engine. The PAM module answers `PAM_IGNORE` and the password
@@ -50,10 +50,10 @@ Four facts shape the design.
    JSON object with `version` 1, a `backend` of `hybrid` or `litert`, and a
    nonzero `generation` of 32 lowercase hex digits, at most 1024 bytes. A
    positional array is not a record.
-2. An absent record, or an absent trusted directory under a trusted
-   ancestor, is the default: Hybrid, generation zero. Every other read
-   failure, an invalid record and an untrusted path are errors, never the
-   default.
+2. In a trusted walk, an absent record or missing directory beneath a trusted
+   ancestor is the default: Hybrid, generation zero. Other read failures, an
+   invalid record and an untrusted path never establish the default. The
+   stock start-up without a receipt uses the presence-only check in §2.
 3. The path is trusted only when it is the dedicated filename under
    root-owned directories that group and others cannot write, with no
    symlink anywhere in the walk. The walk opens one component at a time
@@ -66,12 +66,18 @@ Four facts shape the design.
 ### 2. Start-up order
 
 A daemon that is not root, or that does not serve the stock socket, keeps
-the stock path and reads nothing. Otherwise it checks whether the base
-receipt is present. Without one, it looks up the selector path once, without
-walking the directory or taking a lease. Absence keeps the stock path and
-does not bind a passive socket. Any entry or other lookup error fails closed.
-A group-writable or symlinked configuration directory without a selector
-therefore does not stop a host that never opted in.
+the stock path and reads nothing. Otherwise it looks for the base receipt.
+Without one, it looks up the selector path once, without a trusted walk or
+lease. Only ENOENT keeps the stock path with no passive socket. Any entry
+(including a dangling final symlink) or other lookup error fails closed.
+A group-writable or symlinked configuration directory does not block this
+path when the lookup proves there is no selector.
+
+For profile changes the CLI and TUI use the same presence-only check when
+receipt absence is known. A permission error is not absence: a non-root
+client may refuse the legacy route even when the root daemon sees no
+selector. With a receipt the client still requires the trusted selector
+read, and an explicit selection still requires a matching listing generation.
 
 With a receipt present:
 
@@ -91,8 +97,8 @@ With a receipt present:
    - Invalid or untrusted: fail closed.
 3. A record without a lease fails closed.
 
-The worker readiness gate is installed for an explicit selection only. The
-default path is unchanged.
+The worker readiness gate is installed for an explicit selection only. An
+absent selector on the capable base still has the lease and trust checks above.
 
 ### 3. The lease
 
@@ -116,7 +122,7 @@ default path is unchanged.
 
 ### 4. The receipt
 
-1. The supported Debian base package installs
+1. Only the private Debian base built with `--litert-capable` installs
    `/usr/share/irlume/backend-activation-v1.json`: version 1 and the SHA-256
    of the packaged daemon, the service unit, the socket unit and the vendor
    ORT drop-in. It is part of the privileged package boundary, not a new
@@ -209,12 +215,12 @@ fixture can refuse at each boundary with a typed reason.
 
 ### 7. Hybrid is the absence of a record
 
-Restoring Hybrid removes the record. A restored host is byte-identical to a
-default host: the legacy profile protocol, the listing cache and the
-default start-up all apply. Removing an invalid regular record is the same
-repair. An untrusted entry is never removed. The removal primitive syncs
-the directory even if the leaf was already absent. It distinguishes not
-removed, removed and durable, and removed with durability uncertain.
+Restoring Hybrid removes the record. The legacy profile protocol, listing
+cache and absent-selector start-up path apply on that same base. Removing
+an invalid regular record is the same repair. An untrusted entry is never
+removed. The removal primitive syncs the directory even if the leaf was
+already absent. It distinguishes not removed, removed and durable, and
+removed with durability uncertain.
 
 Restoring with an absent selector is a no-op under the writer lease:
 no package locks, preflight or unit actions. On a host with a selector,
@@ -252,15 +258,15 @@ start the known socket and service through systemd.
 
 ## Consequences
 
-- A host that never opted in keeps its start-up, with one difference on a
-  supported package: the daemon creates
-  `/etc/irlume/inference-backend-engine.lock` at its first start. An
-  administrator transaction creates the writer lock. Packaging and
-  confinement must allow the directory, the receipt, `/usr/share/irlume/`
-  and the status socket with its staging name.
-- The daemon reads the receipt only for an explicit LiteRT selection, so an
-  upgrade that replaces the receipt or the daemon does not stop a default
-  host. The next LiteRT start verifies both again.
+- An ordinary package with no selector keeps the stock start-up. The
+  capable base takes the shared lease through the trusted configuration
+  directory even without a selector, creating
+  `/etc/irlume/inference-backend-engine.lock` if needed. An administrator
+  transaction creates the writer lock. Packaging and confinement must allow
+  the directory, receipt and status socket with its staging name.
+- Start-up checks receipt presence, not its contents, on the default path.
+  An image mismatch in the receipt does not by itself stop default Hybrid.
+  The next explicit LiteRT start checks the image and receipt again.
 - The environment gate proves the payload contract, not the whole unit. A
   drop-in that sets an unrelated variable no longer refuses an explicit
   selection. Unit identity is the transaction's rechecks' job.
@@ -286,9 +292,9 @@ start the known socket and service through systemd.
    offline Hybrid restore come with a loaded Bookworm 252 unit fixture. The
    adapter validates the effective loaded unit graph and takes the package
    locks; the transaction's rechecks are its boundaries.
-3. The package generates the receipt from the staged bytes, and the
-   installed layout, confinement and downgrade are qualified on the
-   disposable Debian 12 machine.
+3. The capable package generates the receipt from the staged bytes.
+   [The qualification guide](../../security/LITERT_OPT_IN_QUALIFICATION.md)
+   distinguishes the installed-path checks from the remaining release holds.
 
 ## Acceptance tests
 
@@ -321,7 +327,8 @@ start the known socket and service through systemd.
 - `crates/irlume-daemon/tests/backend_startup/cases.rs`: the real daemon on the
   installed paths in a private root, with and without the receipt, on
   another platform, with a mismatched receipt, for each refusal and for each
-  backend.
+  backend. With no selector, the group-writable configuration directory is
+  accepted without a receipt and refused with one.
 - `crates/irlume-cli/tests/backend_systemd.rs`: replay the Bookworm typed
   capture, mutate admission properties, order the locks and actions, and
   require authenticated readiness. No host manager commands run.

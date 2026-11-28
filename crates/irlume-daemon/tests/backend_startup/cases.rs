@@ -258,6 +258,17 @@ fn case(name: &str) -> Case {
                 status: true,
             },
         },
+        "absent-untrusted-config" => Case {
+            name: "absent-untrusted-config",
+            receipt: Some(BOOKWORM),
+            trusted_daemon: true,
+            selector: Absent,
+            env: &[],
+            inherited: true,
+            payload: false,
+            config: ConfigDir::GroupWritable,
+            outcome: refused("untrusted inference backend selection"),
+        },
         "foreign-platform" => Case {
             name: "foreign-platform",
             receipt: Some(TRIXIE),
@@ -1438,9 +1449,10 @@ fn guest(case: Case) {
         failed.first().copied().unwrap_or_default()
     );
 
-    // The lease is taken on the stock socket alone, and only when a
-    // receipt is installed.
-    let leased = case.receipt.is_some() && (case.inherited || served_socket(case) == AUTH);
+    // A lease requires the stock socket, a receipt and a trusted directory.
+    let leased = case.receipt.is_some()
+        && matches!(case.config, ConfigDir::Trusted)
+        && (case.inherited || served_socket(case) == AUTH);
     assert_eq!(
         Path::new(ENGINE_LOCK).exists(),
         leased,
@@ -1516,8 +1528,13 @@ case_test!(
     receipt_without_a_selector_holds_the_lease_and_runs_the_default_engine => "absent"
 );
 case_test!(
-    /// The receipt ships in the universal package, so Debian 13 and Ubuntu
-    /// receive it too. With no selector nothing may depend on it.
+    /// A receipt requires a trusted configuration directory even when
+    /// there is no selector. The ordinary no-receipt case permits this layout.
+    receipt_without_a_selector_refuses_a_group_writable_configuration_directory => "absent-untrusted-config"
+);
+case_test!(
+    /// A synthetic receipt on a foreign platform still triggers the lease
+    /// and trusted walk. No platform check runs without a selector.
     receipt_on_another_platform_without_a_selector_runs_the_default_engine => "foreign-platform"
 );
 case_test!(

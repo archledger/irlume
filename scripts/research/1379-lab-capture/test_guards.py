@@ -130,6 +130,14 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("src/a.rs:2", findings[0])
 
+    def test_cfg_test_field_does_not_hide_library_code(self):
+        crate = self.fixture.root / LAB
+        field = "pub struct S {\n    #[cfg(test)]\n    probe: u8,\n}\n\n"
+        self.fixture.write({f"{LAB}/src/a.rs": field + ENV_READ})
+        findings = no_environment_reads(crate)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("src/a.rs:7", findings[0])
+
     def test_env_read_in_test_code_is_allowed(self):
         crate = self.fixture.root / LAB
         self.fixture.write({

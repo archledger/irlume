@@ -24,6 +24,10 @@ ENV_READS = re.compile(
     r"|\b(?:secure_)?getenv\b"
     r"|\benviron\b"
 )
+MOD_HEAD = re.compile(
+    r"(?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s*(?:\([^)]*\))?\s*)?"
+    r"mod\s+[A-Za-z_][A-Za-z0-9_]*\s*([{;])"
+)
 RAW_STR = re.compile(r'b?r(#*)"')
 CHAR_LIT = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'])'")
 
@@ -145,19 +149,26 @@ def _code_only(text):
     return "".join(out)
 
 
-def _item_end(code, start):
-    """End offset of the item that begins at or after `start`."""
+def _test_module_end(code, start):
+    """End offset of the `mod` that the attribute ending at `start` decorates.
+
+    Returns None when the attribute decorates anything else (a field, a
+    variant, a function), so that code stays scanned.
+    """
+    head = MOD_HEAD.match(code, start)
+    if not head:
+        return None
+    if head.group(1) == ";":
+        return head.end()
     depth = 0
-    for k in range(start, len(code)):
+    for k in range(head.end() - 1, len(code)):
         if code[k] == "{":
             depth += 1
         elif code[k] == "}":
             depth -= 1
             if depth == 0:
                 return k + 1
-        elif code[k] == ";" and depth == 0:
-            return k + 1
-    return len(code)
+    return None
 
 
 def _test_only(code):
@@ -170,7 +181,7 @@ def _test_only(code):
 
 
 def no_environment_reads(crate: Path) -> list[str]:
-    """Environment reads in `src/**/*.rs` outside `#[cfg(test)]` code."""
+    """Environment reads in `src/**/*.rs` outside `#[cfg(test)]` modules."""
     findings = []
     for path in sorted((Path(crate) / "src").rglob("*.rs")):
         code = _code_only(path.read_text())
@@ -178,8 +189,11 @@ def no_environment_reads(crate: Path) -> list[str]:
             continue
         spans = []
         for attr in TEST_ATTR.finditer(code):
-            if not spans or attr.start() >= spans[-1][1]:
-                spans.append((attr.start(), _item_end(code, attr.end())))
+            if spans and attr.start() < spans[-1][1]:
+                continue
+            end = _test_module_end(code, attr.end())
+            if end is not None:
+                spans.append((attr.start(), end))
         for read in ENV_READS.finditer(code):
             if any(a <= read.start() < b for a, b in spans):
                 continue

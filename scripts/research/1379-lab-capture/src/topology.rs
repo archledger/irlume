@@ -289,6 +289,14 @@ struct EntityRecord<'a> {
     pads: Vec<&'a str>,
 }
 
+// The function codes `check_front` compares, spelled as the graph records
+// print them (`lab_contract.cpp`); `function_codes_are_the_pinned_constants`
+// ties each to its `MEDIA_ENT_F_*` mirror.
+const SENSOR_FUNCTION: &str = "0x20001";
+const RECEIVER_FUNCTION: &str = "0x5002";
+const VIDEO_FUNCTION: &str = "0x10001";
+const IMGU_FUNCTION: &str = "0x4006";
+
 /// The `entity` and `link` records of a reservation's graph.
 struct Graph<'a> {
     entities: BTreeMap<&'a str, EntityRecord<'a>>,
@@ -341,9 +349,9 @@ impl<'a> Graph<'a> {
             (Some(a), Some(b)) => a == b,
             _ => false,
         };
-        let shaped = self.is(sensor, "cio2", "0x20001")
-            && self.is(csi2, "cio2", "0x5002")
-            && self.is(video, "cio2", "0x10001")
+        let shaped = self.is(sensor, "cio2", SENSOR_FUNCTION)
+            && self.is(csi2, "cio2", RECEIVER_FUNCTION)
+            && self.is(video, "cio2", VIDEO_FUNCTION)
             && same_port
             && self.pad_is(sensor, 0, "source")
             && self.pad_is(csi2, 0, "sink")
@@ -382,7 +390,8 @@ pub fn check_binding(
     ir: &IrRoute,
 ) -> Result<(), BindingError> {
     let graph = Graph::new(&reservation.graph);
-    let imgu_ok = graph.is(&front.imgu, "imgu", "0x4006") && front.imgu.starts_with("ipu3-imgu_");
+    let imgu_ok =
+        graph.is(&front.imgu, "imgu", IMGU_FUNCTION) && front.imgu.starts_with("ipu3-imgu_");
     if !(imgu_ok && graph.route_ok(&front.sensor, &front.csi2, &front.video)) {
         return Err(BindingError::Front);
     }
@@ -447,6 +456,22 @@ mod tests {
                 top.num_links += 1;
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn function_codes_are_the_pinned_constants() {
+        use crate::uapi::{
+            MEDIA_ENT_F_CAM_SENSOR, MEDIA_ENT_F_IO_V4L, MEDIA_ENT_F_PROC_VIDEO_STATISTICS,
+            MEDIA_ENT_F_VID_IF_BRIDGE,
+        };
+        for (literal, constant) in [
+            (SENSOR_FUNCTION, MEDIA_ENT_F_CAM_SENSOR),
+            (RECEIVER_FUNCTION, MEDIA_ENT_F_VID_IF_BRIDGE),
+            (VIDEO_FUNCTION, MEDIA_ENT_F_IO_V4L),
+            (IMGU_FUNCTION, MEDIA_ENT_F_PROC_VIDEO_STATISTICS),
+        ] {
+            assert_eq!(literal, format!("0x{constant:x}"));
         }
     }
 

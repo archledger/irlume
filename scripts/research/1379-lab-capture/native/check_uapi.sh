@@ -18,6 +18,8 @@ out=$(realpath -m -- "$2")
 export LC_ALL=C
 unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH
 
+# The witness binary is compiled into OUT, which must stay out of the tree.
+[[ $out == /tmp/opencode/* ]] || die "output must be under /tmp/opencode"
 mkdir -p -- "$out"
 [[ -z $(find "$out" -mindepth 1 -print -quit) ]] || die "output directory must be empty"
 # check_headers.py requires only media.h and videodev2.h; the witness needs all five.
@@ -36,4 +38,5 @@ if gcc "${c_args[@]}" -DCHECK_NEGATIVE -fsyntax-only "$here/uapi_witness.c" \
         >"$out/negative.log" 2>&1; then
     die "negative case: the failing static assertion compiled"
 fi
-grep -F -- 'static assertion failed' "$out/negative.log"
+grep -qF -- 'static assertion failed' "$out/negative.log" ||
+    die "negative case failed for another reason: see $out/negative.log"

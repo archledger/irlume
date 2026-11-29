@@ -8,6 +8,8 @@ use core::mem::{offset_of, size_of};
 pub const MEDIA_ENT_F_IO_V4L: u32 = 0x0001_0001;
 pub const MEDIA_ENT_F_CAM_SENSOR: u32 = 0x0002_0001;
 pub const MEDIA_ENT_F_VID_IF_BRIDGE: u32 = 0x0000_5002;
+/// The function `check_binding` requires of the front route's ImgU entity.
+pub const MEDIA_ENT_F_PROC_VIDEO_STATISTICS: u32 = 0x0000_4006;
 
 pub const MEDIA_PAD_FL_SINK: u32 = 1 << 0;
 pub const MEDIA_PAD_FL_SOURCE: u32 = 1 << 1;
@@ -20,9 +22,11 @@ pub const MEDIA_LNK_FL_DYNAMIC: u32 = 1 << 2;
 pub const MEDIA_INTF_T_V4L_VIDEO: u32 = 0x0000_0200;
 pub const MEDIA_INTF_T_V4L_SUBDEV: u32 = 0x0000_0203;
 
-// From here to the end of `MediaV2Link`, copied from
-// crates/irlume-camera/src/media_graph.rs:33-123 (fields made public, the
-// encoder typed `u8`/`u32` and made public), with its comments.
+// From here to the end of `MediaV2Link`, from
+// crates/irlume-camera/src/media_graph.rs:33-123 with its comments: the
+// structs copied with their fields made public, and `media_iowr` rewritten
+// on `super::ioc`, typed `u8`/`u32` and made public. The mask-and-compare
+// rule sits here on `MEDIA_LNK_FL_LINK_TYPE`, the mask it is about.
 
 /// `_IOWR('|', nr, T)`. The media ioctl type byte is `'|'`, not the V4L2
 /// `'V'` that [`super::iocwr`] encodes.
@@ -35,12 +39,11 @@ pub const fn media_iowr(nr: u8, size: usize) -> u32 {
     super::ioc(super::IOC_READ | super::IOC_WRITE, b'|', nr, size)
 }
 
-/// The link-type field is the top nibble of the flags word, and DATA_LINK is
-/// its ZERO value, so link kinds are told apart by mask-and-compare, never by
-/// testing a bit.
 pub const MEDIA_LNK_FL_INTERFACE_LINK: u32 = 1 << 28;
-/// The link-type field; the header's `(0xf << 28)` is a signed `int`, and
-/// this is its bit pattern in the `__u32` flags word.
+/// The link-type field is the top nibble of the flags word, and DATA_LINK is
+/// its ZERO value, so link kinds are told apart by mask-and-compare with this
+/// mask, never by testing a bit. The header's `(0xf << 28)` is a signed
+/// `int`, and this is its bit pattern in the `__u32` flags word.
 pub const MEDIA_LNK_FL_LINK_TYPE: u32 = 0xf << 28;
 pub const MEDIA_LNK_FL_DATA_LINK: u32 = 0;
 

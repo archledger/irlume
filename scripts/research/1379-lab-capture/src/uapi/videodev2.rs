@@ -4,7 +4,7 @@
 //! `linux/videodev2.h` and `linux/v4l2-controls.h`: capture queue, buffers
 //! and controls.
 
-use core::mem::{offset_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 
 use super::{iocr, iocw, iocwr};
 
@@ -102,14 +102,15 @@ pub struct V4l2Format {
 }
 const _: () = assert!(size_of::<V4l2Format>() == 208 && offset_of!(V4l2Format, fmt) == 8);
 const _: () = assert!(size_of::<V4l2PixFormatMplane>() <= size_of::<[u64; 25]>());
+const _: () = assert!(align_of::<V4l2PixFormatMplane>() <= align_of::<u64>());
 
 impl V4l2Format {
     /// The `fmt.pix_mp` member of the union.
     #[must_use]
     pub fn pix_mp(&self) -> &V4l2PixFormatMplane {
         // SAFETY: `fmt` is 200 bytes aligned to 8, and `V4l2PixFormatMplane`
-        // is 192 bytes aligned to 4 (asserted above), so the cast stays in
-        // bounds and aligned. The mirror holds only integers, so every bit
+        // is 192 bytes with an alignment of at most 8 (both asserted above),
+        // so the cast stays in bounds and aligned. The mirror holds only integers, so every bit
         // pattern is a valid value, and the borrow is tied to `&self`.
         unsafe { &*self.fmt.as_ptr().cast::<V4l2PixFormatMplane>() }
     }
@@ -166,6 +167,7 @@ const _: () = assert!(
         && offset_of!(V4l2Plane, m) == 8
         && offset_of!(V4l2Plane, data_offset) == 16
 );
+const _: () = assert!(align_of::<V4l2Plane>() == 8);
 
 impl V4l2Plane {
     /// `m.mem_offset`, the MMAP offset of this plane.

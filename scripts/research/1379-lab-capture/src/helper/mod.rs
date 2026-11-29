@@ -231,6 +231,19 @@ mod tests {
         assert_eq!(sent, 32, "{}", io::Error::last_os_error());
     }
 
+    /// Sends `bytes` as one control datagram, of any length.
+    fn send_raw(bytes: &[u8]) {
+        // SAFETY: `bytes` is that many readable bytes and descriptor 3 is
+        // the control socket.
+        let sent = unsafe { libc::send(3, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
+        assert_eq!(
+            sent,
+            isize::try_from(bytes.len()).unwrap(),
+            "{}",
+            io::Error::last_os_error()
+        );
+    }
+
     /// Runs `writer` on four threads, forever.
     fn flood(writer: fn()) -> i32 {
         for _ in 0..3 {
@@ -262,6 +275,41 @@ mod tests {
                     assert_eq!(error.raw_os_error(), Some(libc::EPERM));
                 }
                 assert_eq!(fstat(4).st_size, size);
+                0
+            }
+            "overflow-control" => {
+                write_output(&output_file(), &fake.contract, fake.contract.frames);
+                for _ in 0..1025 {
+                    send(&Message {
+                        kind: KIND_STAGE,
+                        code: 0,
+                        arg: 1,
+                    });
+                }
+                0
+            }
+            "empty-control" => {
+                write_output(&output_file(), &fake.contract, fake.contract.frames);
+                send_raw(&[]);
+                0
+            }
+            "shutdown-control" => {
+                write_output(&output_file(), &fake.contract, fake.contract.frames);
+                send(&Message {
+                    kind: KIND_FRAMES,
+                    code: 0,
+                    arg: u64::from(fake.contract.frames),
+                });
+                // SAFETY: shutdown takes a descriptor and a flag; 3 is the
+                // control socket.
+                assert_eq!(unsafe { libc::shutdown(3, libc::SHUT_RDWR) }, 0);
+                // The launcher sees the end of file while the helper lives.
+                thread::sleep(Duration::from_millis(50));
+                0
+            }
+            "short-control" => {
+                write_output(&output_file(), &fake.contract, fake.contract.frames);
+                send_raw(&[0; 31]);
                 0
             }
             "exit-7" => 7,
@@ -415,6 +463,9 @@ mod tests {
             HelperOutcome::Signalled { stderr, .. } => ("Signalled".to_owned(), &stderr[..]),
             HelperOutcome::Killed { stderr, .. } => ("Killed".to_owned(), &stderr[..]),
             HelperOutcome::Unreaped => ("Unreaped".to_owned(), &[][..]),
+            HelperOutcome::MalformedControl { reason, stderr, .. } => {
+                (format!("MalformedControl({reason})"), &stderr[..])
+            }
         };
         let shown = &stderr[..stderr.len().min(512)];
         format!("{name}: {}", String::from_utf8_lossy(shown))
@@ -529,15 +580,35 @@ mod tests {
         assert!(!ran(&stderr));
         assert_eq!(children(), []);
 
-        // More than 1024 messages is malformed, reported once the child the
-        // deadline killed is reaped.
+        // A helper that floods its control socket: on a loaded host it may
+        // not reach the message limit before the deadline, so only the
+        // bound is checked, by run_bounded, and the deadline.
         let case = CaseDir::new();
         let control = spec(&case, "flood-control", worker());
         let (outcome, elapsed) = run_bounded(&control, contract(8, deadline), bound);
-        let error = outcome.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
-        assert!(elapsed >= deadline, "{elapsed:?}");
+        let outcome = outcome.unwrap();
+        assert!(elapsed >= deadline, "{elapsed:?}: {}", show(&outcome));
         assert!(!ran(&control));
+        assert_eq!(children(), []);
+    }
+
+    #[test]
+    fn more_than_1024_control_messages_are_malformed() {
+        // A finite sender: 1025 messages, a complete output, exit 0.
+        let _children = child_lock();
+        let case = CaseDir::new();
+        let spec = spec(&case, "overflow-control", worker());
+        let outcome = run_helper(&spec, &contract(8, GENEROUS), STDERR_CAP).unwrap();
+        let shown = show(&outcome);
+        let HelperOutcome::MalformedControl {
+            reason, messages, ..
+        } = outcome
+        else {
+            panic!("{shown}");
+        };
+        assert_eq!(reason, "helper sent too many control messages");
+        assert_eq!(messages.len(), 1024);
+        assert!(ran(&spec));
         assert_eq!(children(), []);
     }
 
@@ -595,6 +666,70 @@ mod tests {
     }
 
     #[test]
+    fn malformed_control_packet_is_an_outcome_not_a_spawn_error() {
+        // The helper ran, wrote a complete output, sent a 31-byte packet and
+        // exited 0.
+        let _children = child_lock();
+        let case = CaseDir::new();
+        let spec = spec(&case, "short-control", worker());
+        let outcome = run_helper(&spec, &contract(8, GENEROUS), STDERR_CAP)
+            .expect("a malformed control packet is an outcome, not a spawn error");
+        let shown = show(&outcome);
+        let HelperOutcome::MalformedControl {
+            reason, messages, ..
+        } = outcome
+        else {
+            panic!("{shown}");
+        };
+        assert_eq!(reason, "helper control message of 31 bytes");
+        assert_eq!(messages, []);
+        assert!(ran(&spec));
+        assert_eq!(children(), []);
+    }
+
+    #[test]
+    fn empty_control_datagram_is_malformed() {
+        // A zero-length SOCK_SEQPACKET datagram reads as 0 bytes, as the
+        // peer's shutdown does; it is a malformed record, not an end of file.
+        let _children = child_lock();
+        let case = CaseDir::new();
+        let spec = spec(&case, "empty-control", worker());
+        let outcome = run_helper(&spec, &contract(8, GENEROUS), STDERR_CAP).unwrap();
+        let shown = show(&outcome);
+        let HelperOutcome::MalformedControl { reason, .. } = outcome else {
+            panic!("{shown}");
+        };
+        assert_eq!(reason, "helper control message of 0 bytes");
+        assert!(ran(&spec));
+        assert_eq!(children(), []);
+    }
+
+    #[test]
+    fn control_socket_shutdown_is_an_end_of_file() {
+        let _children = child_lock();
+        let case = CaseDir::new();
+        let spec = spec(&case, "shutdown-control", worker());
+        let outcome = run_helper(&spec, &contract(8, GENEROUS), STDERR_CAP).unwrap();
+        let shown = show(&outcome);
+        let HelperOutcome::Exited {
+            code: 0, messages, ..
+        } = outcome
+        else {
+            panic!("{shown}");
+        };
+        assert_eq!(
+            messages,
+            [Message {
+                kind: KIND_FRAMES,
+                code: 0,
+                arg: 8
+            }]
+        );
+        assert!(ran(&spec));
+        assert_eq!(children(), []);
+    }
+
+    #[test]
     fn memfd_is_sealed_before_the_spawn() {
         let _children = child_lock();
         let contract = contract(2, GENEROUS);
@@ -648,24 +783,43 @@ mod tests {
         assert_eq!(children(), []);
     }
 
-    #[test]
-    fn failed_execve_is_not_a_spawn_error() {
-        // A 0755 file the kernel refuses to execute: its interpreter does
-        // not exist, so execve fails with ENOENT and no shell is tried.
-        let _children = child_lock();
+    /// Runs a `0755` file with `text` in place of the helper; the outcome.
+    fn run_file(text: &[u8]) -> HelperOutcome {
         let case = CaseDir::new();
         let mut spec = spec(&case, "complete", worker());
         let program = case.join("not-an-executable");
-        fs::write(&program, b"#!/nonexistent/book2-lab-interpreter\n").unwrap();
+        fs::write(&program, text).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
         spec.program = program;
         spec.prefix_args.clear();
-        let outcome = run_helper(&spec, &contract(8, GENEROUS), STDERR_CAP)
-            .expect("an outcome, not a spawn error");
-        let shown = show(&outcome);
+        run_helper(&spec, &contract(8, GENEROUS), STDERR_CAP)
+            .expect("an outcome, not a spawn error")
+    }
+
+    #[test]
+    fn failed_execve_is_not_a_spawn_error() {
+        // A 0755 file the kernel refuses to execute: its interpreter does
+        // not exist, so execve fails with ENOENT. The child exits 127.
+        let _children = child_lock();
+        let outcome = run_file(b"#!/nonexistent/book2-lab-interpreter\n");
         assert!(
-            matches!(outcome, HelperOutcome::Signalled { .. }),
-            "{shown}"
+            matches!(outcome, HelperOutcome::Exited { code: 127, .. }),
+            "{}",
+            show(&outcome)
+        );
+        assert_eq!(children(), []);
+    }
+
+    #[test]
+    fn text_file_without_a_shebang_is_not_run_by_a_shell() {
+        // execve fails with ENOEXEC. glibc's execvp would then run the file
+        // with /bin/sh, which would exit 42 here; the child exits 127.
+        let _children = child_lock();
+        let outcome = run_file(b"exit 42\n");
+        assert!(
+            matches!(outcome, HelperOutcome::Exited { code: 127, .. }),
+            "{}",
+            show(&outcome)
         );
         assert_eq!(children(), []);
     }

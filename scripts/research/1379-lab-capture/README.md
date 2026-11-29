@@ -305,7 +305,7 @@ The reasons `run_operation` sends as `hold <reason>` (from
 | `protocol` | after the attempt record: a worker line cannot be sent; a supervisor line is unexpected or malformed, or was already waiting before `phase-end` or `release-request`; or the channel reports an I/O error or an end of file |
 | `graph-unreadable`, `graph-mismatch` | a media node, or a node a `fmt` state names, cannot be opened or read, or a graph or ACTIVE format differs from the reservation's records, or a media node's topology version differs from the version its `bind-media` record reserved (at the baseline read and every read after); every node of a phase's `fmt` states is opened and read before any is compared, and a hold parks them all |
 | `helper-home-failed`, `helper-spawn-failed` | the helper's home directory or the spawn fails |
-| `helper-malformed-output` | the helper exited 0 but its output memfd does not parse |
+| `helper-malformed-output` | the helper exited 0 but its output memfd does not parse, or it sent a malformed control record (`MalformedControl`) |
 | `helper-exited`, `helper-signalled`, `helper-killed`, `helper-unreaped` | any other helper outcome |
 | `receipt-failed` | a receipt cannot be written |
 | `supervisor-hold` | the supervisor answered `hold` to `phase-end` or `release-request` |
@@ -341,6 +341,30 @@ refusal before any effect, 3 a stop after an effect; anything else is
 unknown. Control messages are 32 bytes, little-endian: magic `0x424C4D53`,
 version 1, kind (1 `stage`, 2 `frames`, 3 `refused`, 4 `stop-report`), code,
 arg, 16 zero bytes.
+
+The launcher (`run_helper` in `src/helper/spawn.rs`):
+
+- The child calls `execve` itself, with the program, arguments and
+  environment above. std's child would call `execvp`, which on glibc runs
+  the file with `/bin/sh` when the kernel refuses it with `ENOEXEC`. When
+  `execve` fails, for a missing interpreter or a file the kernel cannot
+  execute, the child exits 127, as it does when its parent has changed;
+  the operation holds with `helper-exited`.
+- At the deadline the launcher sends `SIGKILL` through the pidfd and waits
+  5000 ms for the exit; a `poll` wake at or after the deadline takes this
+  path even when it reports the exit. When `pidfd_open` fails after the
+  spawn, it sends `SIGKILL` with `kill` and polls `waitpid(WNOHANG)` every
+  10 ms for the same 5000 ms. A child still not reaped is `Unreaped`
+  (`helper-unreaped`); a reaped one leaves the spawn error
+  (`helper-spawn-failed`).
+- A control datagram of another length than 32 bytes, an empty one
+  included, one that does not decode, or a 1025th is malformed: once the
+  child is reaped the run ends `MalformedControl`, whatever its exit, and
+  the operation holds with `helper-malformed-output`. Only a failed read on
+  the launcher's side is an error (`helper-spawn-failed`). An empty
+  datagram and the peer's shutdown both read as 0 bytes; the launcher's
+  end sets `SO_PASSCRED`, so a received datagram reports `MSG_CTRUNC` and
+  the end of the stream does not (`Reader::read_control`).
 
 ### Output memfd
 
@@ -423,7 +447,9 @@ plan must resolve.
   every `execve` (`discovery_worker.cpp:46-60`). A worker that spawns a
   helper needs at least process creation, `execve` of the fixed helper path,
   `memfd_create`, `ftruncate`, `fcntl`, `pidfd_open`, `pidfd_send_signal`,
-  `kill` (`src/helper/spawn.rs:256`), `wait4`, `socketpair` and socket I/O,
+  `kill` (`Child::kill` when `pidfd_open` fails, in `run_helper` of
+  `src/helper/spawn.rs`), `wait4`, `socketpair`, `setsockopt`
+  (`SO_PASSCRED`) and socket I/O,
   `setrlimit`, `close_range`, `fsync`, `renameat2`, `unlinkat`, `mkdirat`
   and the `chmod` family (`set_permissions` in `write_record`,
   `create_file` and `create_dir` of `src/journal.rs`), and its ioctl list
@@ -527,8 +553,8 @@ plan must resolve.
 - A hold whose disarm failed is safe only while the process lives. Exit
   closes the video node and the kernel stops the stream, but the strobe
   cache stays at 1.
-- `Unreaped` drops the pidfd and the child handle
-  (`src/helper/spawn.rs:273-275`), so the hold owns no handle on a helper
+- `Unreaped` drops the pidfd and the child handle (both `Unreaped`
+  returns of `run_helper` in `src/helper/spawn.rs`), so the hold owns no handle on a helper
   that may still hold camera nodes. Rung 2 carries the pidfd inside the
   hold.
 - A clearance expires with `clearance-ms`: the window from `arm-request`

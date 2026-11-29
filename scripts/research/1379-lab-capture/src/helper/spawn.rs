@@ -8,7 +8,8 @@
 //! socket on 3 and the output memfd on 4, and nothing else. Before `execve`
 //! it asks for `SIGKILL` when its parent dies, then exits 127 when its parent
 //! is already another process: a parent that died between `fork` and
-//! `prctl` would otherwise never send that signal.
+//! `prctl` would otherwise never send that signal. It calls `execve` itself,
+//! with no shell fallback, and exits 127 when that fails.
 
 use std::ffi::{CString, OsString};
 use std::fs::File;
@@ -18,7 +19,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -92,6 +93,24 @@ pub enum HelperOutcome {
     /// The helper had not exited [`KILL_WAIT_MS`] after the `SIGKILL`; it is
     /// left unreaped.
     Unreaped,
+    /// The helper ran and sent a malformed control record: a datagram of
+    /// another length than 32 bytes, an empty one included, one that does
+    /// not decode, or more than 1024. Reported once the helper is reaped, in
+    /// place of its exit or its kill.
+    MalformedControl {
+        reason: String,
+        stderr: Vec<u8>,
+        messages: Vec<Message>,
+    },
+}
+
+/// What went wrong on the control socket or the stderr pipe.
+#[derive(Debug)]
+enum Failure {
+    /// The helper sent a malformed control record.
+    Malformed(String),
+    /// A read failed on this side.
+    Io(io::Error),
 }
 
 /// Checks, without following a final symlink, that the helper is a regular
@@ -186,11 +205,14 @@ fn mode_token(mode: RgbMode) -> &'static str {
 /// ignored, before anything is spawned, since the kernel would reap the
 /// child behind the pidfd; the error of creating the memfd, socket, pipe or
 /// pidfd, or of the spawn. A failed `execve` is no error here: the child
-/// has already closed the pipe std reports it through, so it aborts on its
-/// own and the run ends [`HelperOutcome::Signalled`]. Once the child is
-/// reaped, `InvalidData` for a malformed control message, or the error of
-/// a read, in place of the outcome. A child that is still not reaped is
-/// [`HelperOutcome::Unreaped`], never an error.
+/// calls `execve` itself, never a shell, and exits [`EXIT_BEFORE_EXEC`]
+/// when it fails, so the run ends `Exited { code: 127, .. }`. Once the
+/// child is reaped, the error of a read on this side, in place of the
+/// outcome; a malformed control message is no error but
+/// [`HelperOutcome::MalformedControl`]. A child that is still not reaped
+/// is [`HelperOutcome::Unreaped`], never an error, as is one that
+/// `pidfd_open` failed for and that has not exited [`KILL_WAIT_MS`] after
+/// its `SIGKILL`.
 pub fn run_helper(
     spec: &HelperSpec,
     contract: &HelperContract,
@@ -237,12 +259,17 @@ pub fn run_helper(
         output.as_fd().as_raw_fd(),
     ];
     let expected = spec.expected_parent;
+    let image = ExecImage::of(&command)?;
     // SAFETY: the closure runs in the forked child before execve, where only
-    // async-signal-safe calls are sound. before_exec makes only such calls
-    // (prctl, fcntl, dup2, close_range, setrlimit, getppid, _exit), touches
-    // no lock and no allocation, and copies in only integers.
+    // async-signal-safe calls are sound. before_exec and exec_or_exit make
+    // only such calls (prctl, fcntl, dup2, close_range, setrlimit, getppid,
+    // execve, _exit), touch no lock and no allocation, and read only the
+    // integers and the image built before the fork.
     unsafe {
-        command.pre_exec(move || before_exec(sources, expected));
+        command.pre_exec(move || {
+            before_exec(sources, expected)?;
+            exec_or_exit(&image)
+        });
     }
     let deadline = Instant::now()
         .checked_add(contract.deadline)
@@ -254,8 +281,10 @@ pub fn run_helper(
         Ok(pidfd) => pidfd,
         Err(error) => {
             let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
+            return match reap_within(&mut child, Duration::from_millis(KILL_WAIT_MS)) {
+                Ok(Some(_)) => Err(error),
+                _ => Ok(HelperOutcome::Unreaped),
+            };
         }
     };
     let mut reader = Reader {
@@ -268,7 +297,7 @@ pub fn run_helper(
         messages: Vec::new(),
         failure: None,
     };
-    let exited = reader.until_exit(&pidfd, deadline);
+    let exited = reader.until_exit(&pidfd, deadline, &mut Instant::now);
     let killed = !matches!(exited, Ok(true));
     if killed && !kill_and_wait(&pidfd) {
         return Ok(HelperOutcome::Unreaped);
@@ -276,10 +305,18 @@ pub fn run_helper(
     let status = child.wait()?;
     reader.drain();
     exited?;
-    if let Some(failure) = reader.failure {
-        return Err(failure);
-    }
     let (stderr, messages) = (reader.stderr_bytes, reader.messages);
+    match reader.failure {
+        Some(Failure::Io(error)) => return Err(error),
+        Some(Failure::Malformed(reason)) => {
+            return Ok(HelperOutcome::MalformedControl {
+                reason,
+                stderr,
+                messages,
+            })
+        }
+        None => {}
+    }
     if killed {
         return Ok(HelperOutcome::Killed {
             output,
@@ -371,6 +408,77 @@ fn exit_before_exec() -> ! {
     unsafe { libc::_exit(EXIT_BEFORE_EXEC) }
 }
 
+/// The program, argument vector and environment a [`Command`] was built
+/// with, as the NUL-terminated arrays `execve` takes, built before the fork
+/// so the child allocates nothing.
+///
+/// std's child calls `execvp` (`library/std/src/sys/process/unix/unix.rs`
+/// at 1.88.0), and glibc's `execvp` runs the file with `/bin/sh` when the
+/// kernel refuses it with `ENOEXEC`; the child calls `execve` itself
+/// instead, so a file the kernel cannot execute is never run by a shell.
+struct ExecImage {
+    program: CString,
+    /// The strings `argv` and `envp` point into; a `CString` keeps its bytes
+    /// on the heap, so moving the vector moves no byte.
+    _strings: Vec<CString>,
+    argv: Vec<*const libc::c_char>,
+    envp: Vec<*const libc::c_char>,
+}
+
+// SAFETY: the pointers point only into the `CString`s the image owns, which
+// nothing mutates or frees while the image lives; the image is read, never
+// written, after it is built.
+unsafe impl Send for ExecImage {}
+// SAFETY: as for `Send`: shared access only reads immutable bytes.
+unsafe impl Sync for ExecImage {}
+
+impl ExecImage {
+    /// `command`'s program, its arguments after the program as `argv[0]`,
+    /// and its environment, which `env_clear` makes exactly the variables
+    /// set on it.
+    fn of(command: &Command) -> io::Result<Self> {
+        let program = CString::new(command.get_program().as_bytes())?;
+        let mut strings = vec![program.clone()];
+        for arg in command.get_args() {
+            strings.push(CString::new(arg.as_bytes())?);
+        }
+        let argc = strings.len();
+        for (key, value) in command.get_envs() {
+            let Some(value) = value else { continue };
+            let mut entry = key.as_bytes().to_vec();
+            entry.push(b'=');
+            entry.extend_from_slice(value.as_bytes());
+            strings.push(CString::new(entry)?);
+        }
+        let terminated = |strings: &[CString]| {
+            let mut pointers: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
+            pointers.push(ptr::null());
+            pointers
+        };
+        Ok(Self {
+            argv: terminated(&strings[..argc]),
+            envp: terminated(&strings[argc..]),
+            program,
+            _strings: strings,
+        })
+    }
+}
+
+/// `execve` of `image`; when it returns, the child exits
+/// [`EXIT_BEFORE_EXEC`].
+fn exec_or_exit(image: &ExecImage) -> ! {
+    // SAFETY: the program and every entry of the two NULL-terminated arrays
+    // are NUL-terminated strings the image owns; execve is async-signal-safe.
+    unsafe {
+        libc::execve(
+            image.program.as_ptr(),
+            image.argv.as_ptr(),
+            image.envp.as_ptr(),
+        )
+    };
+    exit_before_exec()
+}
+
 /// Whether `SIGCHLD` is ignored, or children are reaped without a wait.
 fn sigchld_ignored() -> io::Result<bool> {
     let mut action = MaybeUninit::<libc::sigaction>::uninit();
@@ -384,7 +492,12 @@ fn sigchld_ignored() -> io::Result<bool> {
     Ok(action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0)
 }
 
-/// A `SOCK_SEQPACKET` pair, close-on-exec: the worker's end, the child's.
+/// A `SOCK_SEQPACKET` pair, close-on-exec: the worker's end, with
+/// `SO_PASSCRED` set, then the child's. With `SO_PASSCRED` on the receiving
+/// end every datagram sent to it carries the sender's credentials
+/// (`unix_maybe_add_creds`, `net/unix/af_unix.c:2025-2031` at `988117cc`),
+/// which is how [`Reader::read_control`] tells an empty datagram from the
+/// end of the stream.
 fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
     // SAFETY: `fds` is two writable ints, as socketpair requires.
@@ -401,7 +514,23 @@ fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     }
     // SAFETY: socketpair succeeded, so both descriptors are open and nothing
     // else owns them.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    let (worker, child) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let on: libc::c_int = 1;
+    // SAFETY: `on` is a readable int of the length given, as SO_PASSCRED
+    // takes.
+    let set = unsafe {
+        libc::setsockopt(
+            worker.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PASSCRED,
+            (&raw const on).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if set != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((worker, child))
 }
 
 /// A close-on-exec pipe: the read end, nonblocking, then the write end.
@@ -437,6 +566,30 @@ fn pidfd_open(child: &Child) -> io::Result<OwnedFd> {
     let fd = RawFd::try_from(fd).map_err(|_| io::Error::other("pidfd"))?;
     // SAFETY: pidfd_open returned a new descriptor that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// How long [`reap_within`] sleeps between two `waitpid(WNOHANG)` calls.
+const REAP_POLL: Duration = Duration::from_millis(10);
+
+/// Reaps `child`, which has no pidfd, waiting at most `budget`: it polls
+/// with `waitpid(WNOHANG)` (`Child::try_wait`) and sleeps [`REAP_POLL`]
+/// between polls. Its status, or `None` when it has not exited by then.
+///
+/// # Errors
+///
+/// The error of `waitpid`.
+fn reap_within(child: &mut Child, budget: Duration) -> io::Result<Option<ExitStatus>> {
+    let until = Instant::now() + budget;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(left.min(REAP_POLL));
+    }
 }
 
 /// Sends `SIGKILL` through `pidfd` and waits [`KILL_WAIT_MS`] for the exit;
@@ -493,19 +646,24 @@ struct Reader {
     messages: Vec<Message>,
     /// The first malformed message or read error, reported once the child
     /// is reaped.
-    failure: Option<io::Error>,
+    failure: Option<Failure>,
 }
 
 impl Reader {
     /// Reads until the pidfd reports the exit (`Ok(true)`) or the deadline
-    /// passes (`Ok(false)`).
+    /// passes (`Ok(false)`), reading the time from `clock`.
     ///
     /// # Errors
     ///
     /// The error of `poll`, other than `EINTR`.
-    fn until_exit(&mut self, pidfd: &OwnedFd, deadline: Instant) -> io::Result<bool> {
+    fn until_exit(
+        &mut self,
+        pidfd: &OwnedFd,
+        deadline: Instant,
+        clock: &mut dyn FnMut() -> Instant,
+    ) -> io::Result<bool> {
         loop {
-            let now = Instant::now();
+            let now = clock();
             if now >= deadline {
                 return Ok(false);
             }
@@ -523,6 +681,12 @@ impl Reader {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
+            }
+            // poll rounds its timeout up to a millisecond, so a wake can
+            // come at or after the deadline: an exit first seen then is not
+            // in time, and what else is ready is left to the drain.
+            if clock() >= deadline {
+                return Ok(false);
             }
             if fds[1].revents != 0 {
                 self.read_control(READS_PER_WAKE);
@@ -543,25 +707,47 @@ impl Reader {
         self.read_stderr(DRAIN_STDERR_CHUNKS);
     }
 
-    fn fail(&mut self, error: io::Error) {
-        self.failure.get_or_insert(error);
+    fn fail(&mut self, failure: Failure) {
+        self.failure.get_or_insert(failure);
+    }
+
+    fn malformed(&mut self, reason: impl Into<String>) {
+        self.fail(Failure::Malformed(reason.into()));
     }
 
     /// Reads at most `budget` waiting control messages; a message of
-    /// another length than 32 bytes is malformed.
+    /// another length than 32 bytes, an empty one included, is malformed.
+    ///
+    /// `recvmsg` returns 0 both for an empty datagram and, on a
+    /// nonblocking `SOCK_SEQPACKET` socket whose peer has shut down, for
+    /// the end of the stream (`__unix_dgram_recvmsg`,
+    /// `net/unix/af_unix.c:2606-2610`). A received datagram carries
+    /// credentials, as `SO_PASSCRED` is set on this end; with no control
+    /// buffer the kernel drops them and sets `MSG_CTRUNC`
+    /// (`__scm_recv_common`, `net/core/scm.c:528-531`), which the end of
+    /// the stream never does. No control buffer also means a descriptor the
+    /// helper sends is closed by the kernel, never installed here.
     fn read_control(&mut self, budget: usize) {
         for _ in 0..budget {
             if !self.control_open {
                 return;
             }
             let mut bytes = [0; protocol::LEN];
-            // SAFETY: `bytes` is LEN writable bytes; MSG_TRUNC makes recv
-            // return the datagram's real length without writing past them.
+            let mut iov = libc::iovec {
+                iov_base: bytes.as_mut_ptr().cast(),
+                iov_len: bytes.len(),
+            };
+            // SAFETY: an all-zero msghdr is valid: no name, no control.
+            let mut header: libc::msghdr = unsafe { std::mem::zeroed() };
+            header.msg_iov = &raw mut iov;
+            header.msg_iovlen = 1;
+            // SAFETY: `header` names one iovec of LEN writable bytes and no
+            // name or control buffer; MSG_TRUNC makes recvmsg return the
+            // datagram's real length without writing past them.
             let got = unsafe {
-                libc::recv(
+                libc::recvmsg(
                     self.control.as_raw_fd(),
-                    bytes.as_mut_ptr().cast(),
-                    bytes.len(),
+                    &raw mut header,
                     libc::MSG_DONTWAIT | libc::MSG_TRUNC,
                 )
             };
@@ -572,33 +758,22 @@ impl Reader {
                     io::ErrorKind::Interrupted => continue,
                     _ => {
                         self.control_open = false;
-                        self.fail(error);
+                        self.fail(Failure::Io(error));
                         return;
                     }
                 }
             }
+            let datagram = header.msg_flags & libc::MSG_CTRUNC != 0;
             match got as usize {
-                // A zero-length datagram reads as the end of the stream
-                // too, so the rest of the helper's messages are not read;
-                // the operation does not read messages at all.
-                0 => self.control_open = false,
+                0 if !datagram => self.control_open = false,
                 protocol::LEN if self.messages.len() < MAX_MESSAGES => {
                     match protocol::decode(&bytes) {
                         Ok(message) => self.messages.push(message),
-                        Err(error) => self.fail(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            error.to_string(),
-                        )),
+                        Err(error) => self.malformed(error.to_string()),
                     }
                 }
-                protocol::LEN => self.fail(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "helper sent too many control messages",
-                )),
-                other => self.fail(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("helper control message of {other} bytes"),
-                )),
+                protocol::LEN => self.malformed("helper sent too many control messages"),
+                other => self.malformed(format!("helper control message of {other} bytes")),
             }
         }
     }
@@ -621,7 +796,7 @@ impl Reader {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     self.stderr_open = false;
-                    self.fail(error);
+                    self.fail(Failure::Io(error));
                 }
             }
         }
@@ -630,12 +805,133 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_helper, HelperSpec};
-    use crate::testing::CaseDir;
-    use std::fs::{self, DirBuilder, Permissions};
+    use super::{
+        check_helper, pidfd_open, pipe, poll, reap_within, seqpacket_pair, HelperSpec, Reader,
+    };
+    use crate::testing::{child_lock, CaseDir};
+    use std::env;
+    use std::fs::{self, DirBuilder, File, Permissions};
     use std::io;
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+    use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// The test that stands in for a child that does not exit.
+    const SLEEPER: &str = "helper::spawn::tests::sleeping_child";
+
+    /// In a normal test run it returns at once; launched with
+    /// `--sleep-child` it sleeps for a minute.
+    #[test]
+    fn sleeping_child() {
+        if env::args().any(|word| word == "--sleep-child") {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// This test executable, running [`sleeping_child`] with `words` after
+    /// `--`.
+    fn child(words: &[&str]) -> Child {
+        Command::new(env::current_exe().unwrap())
+            .args(["--exact", SLEEPER, "--nocapture", "--"])
+            .args(words)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn reap_without_a_pidfd_is_bounded() {
+        let _children = child_lock();
+        let mut sleeper = child(&["--sleep-child"]);
+        let pid = libc::pid_t::try_from(sleeper.id()).unwrap();
+        let budget = Duration::from_millis(100);
+        let bound = Duration::from_secs(5);
+        let (done, result) = mpsc::channel();
+        let reaper = thread::spawn(move || {
+            let started = Instant::now();
+            let got = reap_within(&mut sleeper, budget).map(|status| status.is_some());
+            done.send((got, started.elapsed())).unwrap();
+            sleeper
+        });
+        let Ok((got, elapsed)) = result.recv_timeout(bound) else {
+            // SAFETY: kill takes a pid and a signal; the pid is the
+            // sleeper's, not yet reaped.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            let late = result.recv().unwrap();
+            let mut killed = reaper.join().unwrap();
+            let _ = killed.wait();
+            panic!("reap_within held past its budget of {budget:?}: {late:?}");
+        };
+        let mut sleeper = reaper.join().unwrap();
+        assert!(matches!(got, Ok(false)), "{got:?}");
+        assert!(elapsed >= budget && elapsed < bound, "{elapsed:?}");
+
+        // Killed, the child is reaped within the budget.
+        sleeper.kill().unwrap();
+        let status = reap_within(&mut sleeper, bound).unwrap();
+        assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGKILL));
+    }
+
+    /// A reader over a fresh control socket and stderr pipe, and the
+    /// helper's ends of both, kept open.
+    fn reader() -> (Reader, OwnedFd, OwnedFd) {
+        let (control, child_control) = seqpacket_pair().unwrap();
+        let (stderr, child_stderr) = pipe().unwrap();
+        let reader = Reader {
+            control,
+            stderr: File::from(stderr),
+            control_open: true,
+            stderr_open: true,
+            stderr_cap: 64,
+            stderr_bytes: Vec::new(),
+            messages: Vec::new(),
+            failure: None,
+        };
+        (reader, child_control, child_stderr)
+    }
+
+    /// A clock that reads `times` in turn, then the last of them.
+    fn scripted_clock(times: Vec<Instant>) -> impl FnMut() -> Instant {
+        let mut at = 0;
+        move || {
+            let time = times[at.min(times.len() - 1)];
+            at += 1;
+            time
+        }
+    }
+
+    #[test]
+    fn exit_first_seen_at_the_deadline_takes_the_timeout_path() {
+        let _children = child_lock();
+        let mut exited = child(&[]);
+        let pidfd = pidfd_open(&exited).unwrap();
+        let mut fds = [libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        assert_eq!(poll(&mut fds, Duration::from_secs(30)).unwrap(), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let before = deadline - Duration::from_millis(1);
+        // The pidfd is ready, and the clock reads the deadline once poll
+        // returns: the exit was not seen in time.
+        let (mut late, _control, _stderr) = reader();
+        let mut clock = scripted_clock(vec![before, deadline]);
+        assert!(!late.until_exit(&pidfd, deadline, &mut clock).unwrap());
+        // Read before the deadline, the same exit is in time.
+        let (mut early, _control, _stderr) = reader();
+        let mut clock = scripted_clock(vec![before]);
+        assert!(early.until_exit(&pidfd, deadline, &mut clock).unwrap());
+        exited.wait().unwrap();
+    }
 
     fn spec(program: &Path, uid: u32) -> HelperSpec {
         HelperSpec {

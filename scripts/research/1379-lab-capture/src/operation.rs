@@ -355,7 +355,9 @@ pub trait HelperRunner {
     ///
     /// # Errors
     ///
-    /// A check, spawn or read error: the operation holds.
+    /// A check, spawn or read error: the operation holds
+    /// (`helper-spawn-failed`). A malformed control record is an outcome,
+    /// [`HelperOutcome::MalformedControl`], not an error.
     fn run(&mut self, spec: &HelperSpec, contract: &HelperContract) -> io::Result<HelperOutcome>;
 }
 
@@ -792,6 +794,9 @@ impl Run<'_> {
             Ok(HelperOutcome::Signalled { .. }) => return Err(hold("helper-signalled")),
             Ok(HelperOutcome::Killed { .. }) => return Err(hold("helper-killed")),
             Ok(HelperOutcome::Unreaped) => return Err(hold("helper-unreaped")),
+            Ok(HelperOutcome::MalformedControl { .. }) => {
+                return Err(hold("helper-malformed-output"))
+            }
         };
         let receipt = Receipt {
             ordinal: phase.ordinal,
@@ -1512,6 +1517,8 @@ mod run_tests {
         Signalled,
         Killed,
         Unreaped,
+        /// Ran and sent a malformed control record.
+        MalformedControl,
     }
 
     type Hook = Box<dyn FnMut()>;
@@ -1660,6 +1667,11 @@ mod run_tests {
                     messages: Vec::new(),
                 },
                 Play::Unreaped => HelperOutcome::Unreaped,
+                Play::MalformedControl => HelperOutcome::MalformedControl {
+                    reason: "helper control message of 31 bytes".into(),
+                    stderr: Vec::new(),
+                    messages: Vec::new(),
+                },
             })
         }
     }
@@ -2444,6 +2456,20 @@ mod run_tests {
             .exit();
         assert_held(&lab, exit, "helper-malformed-output", 2);
         assert_eq!(lab.count("wrk> phase-end"), 0);
+    }
+
+    #[test]
+    fn malformed_control_record_holds_as_malformed_output() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([expect("phase-begin 1"), expect("hold")]);
+        let exit = lab
+            .run(script, ScriptedHelper::new(vec![Play::MalformedControl]))
+            .exit();
+        assert_held(&lab, exit, "helper-malformed-output", 2);
+        assert_eq!(lab.count("wrk> phase-end"), 0);
+        assert!(lab.exists("attempt.unresolved"));
     }
 
     #[test]

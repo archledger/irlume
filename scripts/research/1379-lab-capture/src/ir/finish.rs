@@ -24,8 +24,9 @@ impl IrPhase {
     /// # Errors
     ///
     /// A [`FaultOutcome::Held`] fault at [`IrStep::RestoreLink`] without
-    /// the confirmation, for a link in another state, or when a call fails
-    /// or a readback differs. Nothing further is written, the undo record
+    /// the confirmation, for a link in another state, or when a link call
+    /// fails or a readback differs; at [`IrStep::ClearUndo`] when removing
+    /// the undo record fails. Nothing further is written, the undo record
     /// stays, and [`IrFault::parked`] holds the three nodes.
     pub fn finish(mut self, io: &mut PhaseIo<'_>, confirmed: bool) -> Result<(), IrFault> {
         if self.link_restored {
@@ -40,17 +41,22 @@ impl IrPhase {
             Ok(_) => return Err(self.held(None)),
             Err(e) => return Err(self.held(errno(&e))),
         }
-        if let Err(errno) = self.restore_link(io) {
-            return Err(self.held(errno));
+        if let Err(failed) = self.restore_link(io) {
+            return Err(self.held_at(failed.step, failed.errno));
         }
         drop(self);
         Ok(())
     }
 
-    /// A hold of `finish`, with the nodes parked.
+    /// A hold of `finish` at `RestoreLink`, with the nodes parked.
     fn held(self, errno: Option<i32>) -> IrFault {
+        self.held_at(IrStep::RestoreLink, errno)
+    }
+
+    /// A hold of `finish` at `step`, with the nodes parked.
+    fn held_at(self, step: IrStep, errno: Option<i32>) -> IrFault {
         IrFault {
-            step: IrStep::RestoreLink,
+            step,
             errno,
             outcome: FaultOutcome::Held,
             parked: Some(self.park()),
@@ -123,6 +129,25 @@ mod tests {
         assert_eq!(rig.undo(), None);
         assert_eq!(rig.link(), 0);
         rig.settled();
+    }
+
+    #[test]
+    fn failed_undo_clear_in_finish_holds_at_clear_undo() {
+        let rig = Rig::new();
+        let phase = streamed(&rig);
+        std::fs::remove_file(rig.case.join("undo.2")).expect("undo.2");
+        let fault = phase
+            .finish(&mut rig.io(), true)
+            .expect_err("a failed clear_undo holds");
+        assert_eq!(
+            (fault.step, fault.outcome),
+            (IrStep::ClearUndo, FaultOutcome::Held)
+        );
+        assert_eq!(fault.errno, Some(libc::ENOENT));
+        assert_eq!(rig.link(), 0);
+        assert_eq!(rig.closes(), 0);
+        drop(fault);
+        assert_eq!(rig.closes(), 3);
     }
 
     #[test]

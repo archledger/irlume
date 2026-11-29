@@ -34,7 +34,7 @@ const GAINS: [u32; 2] = [V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN];
 
 /// Why a step stopped. [`IrPhase::bind`] turns it into an [`IrFault`],
 /// parking the nodes on a hold.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Stop {
     pub(super) step: IrStep,
     pub(super) errno: Option<i32>,
@@ -251,9 +251,11 @@ impl IrPhase {
         self.write_undo(io)?;
         self.enable_link(io)?;
         if let Err(stop) = self.set_formats(spec, gain) {
+            // A completed restore leaves the format fault's refusal; a
+            // failed one holds at the restore's own step.
             return Err(match self.restore_link(io) {
                 Ok(()) => stop,
-                Err(errno) => Stop::held(stop.step, errno),
+                Err(failed) => failed,
             });
         }
         Ok(())
@@ -367,7 +369,8 @@ impl IrPhase {
 
     /// Design step 4, the link: enables it and reads it back. On a fault
     /// the link is read again: still the prior flags refuses after removing
-    /// the undo record, anything else holds.
+    /// the undo record, anything else holds. A failed removal holds at
+    /// `ClearUndo`, the cleanup's step.
     fn enable_link(&self, io: &PhaseIo<'_>) -> Result<(), Stop> {
         let step = IrStep::EnableLink;
         let enabled = self.link.flags | MEDIA_LNK_FL_ENABLED;
@@ -377,7 +380,7 @@ impl IrPhase {
             (result, Ok(flags)) if flags == self.link.flags => {
                 io.journal
                     .clear_undo(self.ordinal)
-                    .map_err(|e| Stop::held(step, errno(&e)))?;
+                    .map_err(|e| Stop::held(IrStep::ClearUndo, errno(&e)))?;
                 Err(Stop::refused(step, result.err().as_ref().and_then(errno)))
             }
             (Err(e), _) => Err(Stop::held(step, errno(&e))),
@@ -446,15 +449,20 @@ impl IrPhase {
 
     /// Restores the sensor link to its prior flags, reads it back, removes
     /// the undo record and notes that the link is restored: the cleanup of
-    /// a refusal before any stream. `Err` carries the errno of the failed
-    /// cleanup call, `None` for a readback that differs.
-    pub(super) fn restore_link(&mut self, io: &PhaseIo<'_>) -> Result<(), Option<i32>> {
-        self.setup(io, self.link.flags).map_err(|e| errno(&e))?;
-        let flags = link_flags(io.media, self.link_id).map_err(|e| errno(&e))?;
+    /// a refusal before any stream, and of `finish`. `Err` is a hold at the
+    /// failed call's own step: `RestoreLink` for `MEDIA_IOC_SETUP_LINK` or
+    /// its readback (errno `None` for a readback that differs), `ClearUndo`
+    /// for the journal's removal of the undo record.
+    pub(super) fn restore_link(&mut self, io: &PhaseIo<'_>) -> Result<(), Stop> {
+        let restore = |e: io::Error| Stop::held(IrStep::RestoreLink, errno(&e));
+        self.setup(io, self.link.flags).map_err(restore)?;
+        let flags = link_flags(io.media, self.link_id).map_err(restore)?;
         if flags != self.link.flags {
-            return Err(None);
+            return Err(Stop::held(IrStep::RestoreLink, None));
         }
-        io.journal.clear_undo(self.ordinal).map_err(|e| errno(&e))?;
+        io.journal
+            .clear_undo(self.ordinal)
+            .map_err(|e| Stop::held(IrStep::ClearUndo, errno(&e)))?;
         self.link_restored = true;
         Ok(())
     }
@@ -1044,7 +1052,9 @@ mod tests {
             rig.sim.fail_nth(call, n, FailMode::Before, libc::EIO);
             rig.sim
                 .fail_nth(Call::SetupLink, 2, FailMode::Before, libc::EIO);
-            let fault = held(rig.bind(), step);
+            // The failed cleanup call is the restore's.
+            let fault = held(rig.bind(), IrStep::RestoreLink);
+            assert_eq!(fault.errno, Some(libc::EIO), "{step:?}");
             let lines = rig.lines();
             assert_eq!(
                 lines.last().map(String::as_str),
@@ -1059,6 +1069,90 @@ mod tests {
             assert_eq!(rig.link(SENSOR, 0), MEDIA_LNK_FL_ENABLED);
             rig.unarmed();
         }
+    }
+
+    /// The CIO2 media node, which removes `undo.2` behind the journal's
+    /// back just before its `nth` `MEDIA_IOC_SETUP_LINK`, so that the
+    /// journal's `clear_undo` that follows fails with `ENOENT`.
+    struct UndoThief {
+        inner: Box<dyn NodeIo>,
+        undo: std::path::PathBuf,
+        nth: u32,
+        calls: std::sync::atomic::AtomicU32,
+    }
+
+    impl NodeIo for UndoThief {
+        fn topology(
+            &self,
+            top: &mut crate::uapi::MediaV2Topology,
+            bufs: Option<crate::dev::TopologyBufs<'_>>,
+        ) -> io::Result<()> {
+            self.inner.topology(top, bufs)
+        }
+        fn device_info(&self, info: &mut crate::uapi::MediaDeviceInfo) -> io::Result<()> {
+            self.inner.device_info(info)
+        }
+        fn setup_link(&self, link: &mut crate::uapi::MediaLinkDesc) -> io::Result<()> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n == self.nth {
+                fs::remove_file(&self.undo).expect("undo.2");
+            }
+            self.inner.setup_link(link)
+        }
+    }
+
+    impl Rig {
+        /// `bind` through an [`UndoThief`] that strikes before the `nth`
+        /// link setup.
+        fn bind_stealing_undo(&self, nth: u32) -> Result<IrPhase, IrFault> {
+            let thief = UndoThief {
+                inner: self.sim.open_media(cio2(&lab())).expect("media"),
+                undo: self.case.join("undo.2"),
+                nth,
+                calls: std::sync::atomic::AtomicU32::new(0),
+            };
+            let mut io = PhaseIo {
+                media: &thief,
+                journal: &self.journal,
+                nonce: &self.nonce,
+                digest: [0; 32],
+                clock: &self.clock,
+            };
+            IrPhase::bind(&self.spec, &mut io, &self.sim)
+        }
+    }
+
+    #[test]
+    fn failed_undo_clear_in_a_cleanup_holds_at_clear_undo() {
+        // After a format fault: the restore's link setup is the second;
+        // the link is restored and read back, then clear_undo fails.
+        let rig = Rig::new();
+        rig.sim
+            .fail_nth(Call::SubdevSFmt, 1, FailMode::Before, libc::EIO);
+        let fault = held(rig.bind_stealing_undo(2), IrStep::ClearUndo);
+        assert_eq!(fault.errno, Some(libc::ENOENT));
+        assert_eq!(rig.link(SENSOR, 0), 0);
+        // Only the wrapper's own media node has closed; the three IR nodes
+        // are parked.
+        assert_eq!(
+            rig.lines()
+                .iter()
+                .filter(|l| *l == "dev close cio2")
+                .count(),
+            rig.closes()
+        );
+        drop(fault);
+        rig.unarmed();
+
+        // After a failed enable that left the link unchanged.
+        let rig = Rig::new();
+        rig.sim
+            .fail_nth(Call::SetupLink, 1, FailMode::Before, libc::EINVAL);
+        let fault = held(rig.bind_stealing_undo(1), IrStep::ClearUndo);
+        assert_eq!(fault.errno, Some(libc::ENOENT));
+        assert_eq!(rig.link(SENSOR, 0), 0);
+        drop(fault);
+        rig.unarmed();
     }
 
     #[test]

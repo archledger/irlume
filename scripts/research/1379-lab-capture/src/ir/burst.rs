@@ -235,22 +235,23 @@ impl IrPhase {
     }
 
     /// The cleanup of a `Buffers` fault, before any stream: unmaps what was
-    /// mapped, releases a granted count, restores the link. A failed
-    /// cleanup call holds.
+    /// mapped, releases a granted count, restores the link. A completed
+    /// cleanup returns the fault as it was; a failed cleanup call holds at
+    /// its own step: `Unmap`, `Release`, or the restore's step.
     fn release(&mut self, io: &PhaseIo<'_>, run: &mut Run<'_>, stop: Stop) -> Stop {
         for map in run.maps.drain(..) {
             if let Err(e) = self.video.munmap(map) {
-                return Stop::held(stop.step, errno(&e));
+                return Stop::held(IrStep::Unmap, errno(&e));
             }
         }
         if run.granted {
             if let Err(e) = self.video.reqbufs(0) {
-                return Stop::held(stop.step, errno(&e));
+                return Stop::held(IrStep::Release, errno(&e));
             }
         }
         match self.restore_link(io) {
             Ok(()) => stop,
-            Err(errno) => Stop::held(stop.step, errno),
+            Err(failed) => failed,
         }
     }
 
@@ -1948,13 +1949,19 @@ mod tests {
 
     #[test]
     fn failed_release_after_a_buffers_fault_holds() {
-        // A Buffers fault after one mapping, then each cleanup call fails.
+        // A Buffers fault after one mapping, then each cleanup call fails;
+        // the hold names the failed call's step.
         let cases = [
-            (Call::Munmap, 1, "dev munmap 0"),
-            (Call::Reqbufs, 2, "dev reqbufs 0"),
-            (Call::SetupLink, 2, "dev setup-link 0x0"),
+            (Call::Munmap, 1, "dev munmap 0", IrStep::Unmap),
+            (Call::Reqbufs, 2, "dev reqbufs 0", IrStep::Release),
+            (
+                Call::SetupLink,
+                2,
+                "dev setup-link 0x0",
+                IrStep::RestoreLink,
+            ),
         ];
-        for (call, n, last) in cases {
+        for (call, n, last, step) in cases {
             let rig = Rig::new();
             let mut phase = rig.bind();
             rig.sim
@@ -1964,7 +1971,7 @@ mod tests {
             let (supervisor, mut channel) = rig.supervisor(vec![]);
             let result = phase.burst(&mut rig.io(), &mut channel, false, &plan());
             supervisor.finish(channel);
-            let fault = held(result, IrStep::Buffers);
+            let fault = held(result, step);
             assert_eq!(fault.errno, Some(libc::EIO), "{call:?}");
             let view = rig.view(mark);
             assert_eq!(view.last().map(String::as_str), Some(last), "{call:?}");
@@ -1972,6 +1979,21 @@ mod tests {
             assert!(!rig.sim.streaming());
             rig.park(phase);
         }
+
+        // The restore's link setup and readback succeed, and the undo
+        // record is gone, so clear_undo fails.
+        let rig = Rig::new();
+        let mut phase = rig.bind();
+        std::fs::remove_file(rig.case.join("undo.2")).expect("undo.2");
+        rig.sim
+            .fail_nth(Call::Reqbufs, 1, FailMode::Before, libc::EIO);
+        let (supervisor, mut channel) = rig.supervisor(vec![]);
+        let result = phase.burst(&mut rig.io(), &mut channel, false, &plan());
+        supervisor.finish(channel);
+        let fault = held(result, IrStep::ClearUndo);
+        assert_eq!(fault.errno, Some(libc::ENOENT));
+        assert_eq!(rig.link(), 0);
+        rig.park(phase);
     }
 
     #[test]

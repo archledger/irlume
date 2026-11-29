@@ -238,14 +238,17 @@ one trailing newline. A `reason` matches `[a-z0-9-]{1,64}`. An ordinal is 1,
 - Timeouts: the operation line within the bound the caller of
   `accept_operation` supplies; `go` and `released` within `control-ms`;
   `clear` within `clearance-ms`; `ports-idle` within `ports-ms`;
-  `phase-confirmed` within `phase-confirm-ms`. The clearance window of
+  `phase-confirmed` within `phase-confirm-ms`. Bytes read at or after a
+  positive deadline are late: a line they complete is not taken, stays
+  buffered, and the next quiet check refuses it. The clearance window of
   `clearance-ms` from `arm-request` must still be open when the arm record
   is written and again when the strobe is written.
 
 The operation is two functions. `accept_operation` sends `ready`, receives
 and parses the operation line within a bound the caller supplies, and
 answers `operation-accepted` or `operation-refused`; nothing is opened or
-written. `run_operation` then runs from the supervisor's `go`. The caller
+written. A line already waiting behind a valid operation line, such as a
+`go` written with it, is refused (`operation-refused unexpected-line`). `run_operation` then runs from the supervisor's `go`. The caller
 opens the journal; the operation first verifies that the operation line's
 `journal` names that journal's directory (else `refused journal-mismatch`),
 then that no record is unresolved and the directory is unused.
@@ -300,7 +303,7 @@ The reasons `run_operation` sends as `hold <reason>` (from
 | `journal-unreadable` | at start, the journal's directory cannot be listed, or holds a name that is not UTF-8 or an `undo.` or `arm.` name without a canonical ordinal |
 | `attempt-record-failed` | the attempt record cannot be written |
 | `protocol` | after the attempt record: a worker line cannot be sent; a supervisor line is unexpected or malformed, or was already waiting before `phase-end` or `release-request`; or the channel reports an I/O error or an end of file |
-| `graph-unreadable`, `graph-mismatch` | a media node, or a node a `fmt` state names, cannot be opened or read, or a graph or ACTIVE format differs from the reservation's records; every node of a phase's `fmt` states is opened and read before any is compared, and a hold parks them all |
+| `graph-unreadable`, `graph-mismatch` | a media node, or a node a `fmt` state names, cannot be opened or read, or a graph or ACTIVE format differs from the reservation's records, or a media node's topology version differs from the version its `bind-media` record reserved (at the baseline read and every read after); every node of a phase's `fmt` states is opened and read before any is compared, and a hold parks them all |
 | `helper-home-failed`, `helper-spawn-failed` | the helper's home directory or the spawn fails |
 | `helper-malformed-output` | the helper exited 0 but its output memfd does not parse |
 | `helper-exited`, `helper-signalled`, `helper-killed`, `helper-unreaped` | any other helper outcome |

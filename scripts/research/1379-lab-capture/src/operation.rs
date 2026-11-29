@@ -409,7 +409,9 @@ pub enum Exit {
 ///
 /// The refusal reason, matching `[a-z0-9-]{1,64}`: the parser's for a
 /// malformed operation line, `unexpected-line` or `malformed-line` for
-/// another line (both answered with `operation-refused`), and, with no
+/// another line, `unexpected-line` too for any line already waiting
+/// behind a valid operation line (all answered with `operation-refused`),
+/// and, with no
 /// answer, `ready-failed`, `operation-timeout`, `channel-error` (an I/O
 /// error or end of file) or `accept-failed`.
 pub fn accept_operation(channel: &mut Channel, wait: Duration) -> Result<Operation, String> {
@@ -431,6 +433,13 @@ pub fn accept_operation(channel: &mut Channel, wait: Duration) -> Result<Operati
     };
     match parse_operation(&line) {
         Ok(operation) => {
+            // A line already waiting, such as `go` written with the
+            // operation line, was sent before the acceptance it answers.
+            match channel.quiet() {
+                Ok(()) => {}
+                Err(ProtocolError::Malformed(_)) => return refuse(channel, "unexpected-line"),
+                Err(ProtocolError::Io(_)) => return Err("channel-error".into()),
+            }
             let accepted = WorkerLine::OperationAccepted {
                 digest: operation.digest(),
             };
@@ -472,7 +481,7 @@ pub fn run_operation(env: &OperationEnv, io: &mut OperationIo, channel: &mut Cha
             let _ = run.channel.send(&WorkerLine::Hold {
                 reason: reason.clone(),
             });
-            let mut parked = Parked::new(run.media.drain(..).map(|(_, node)| node).collect());
+            let mut parked = Parked::new(run.media.drain(..).map(|m| m.node).collect());
             if let Some(extra) = extra {
                 parked.absorb(extra);
             }
@@ -528,8 +537,16 @@ struct Run<'a> {
     clock: &'a dyn Clock,
     helper: &'a mut dyn HelperRunner,
     channel: &'a mut Channel,
-    /// The media nodes by role, open from step 4 on.
-    media: Vec<(String, Box<dyn NodeIo>)>,
+    /// The media nodes, open from step 4 on.
+    media: Vec<MediaNode>,
+}
+
+/// One open media node: its role and the topology version the
+/// reservation's `bind-media` record reserved for it.
+struct MediaNode {
+    role: String,
+    version: u64,
+    node: Box<dyn NodeIo>,
 }
 
 impl Run<'_> {
@@ -578,9 +595,13 @@ impl Run<'_> {
                 .factory
                 .open_media(bind)
                 .map_err(|_| hold("graph-unreadable"))?;
-            self.media.push((bind.role.clone(), node));
+            self.media.push(MediaNode {
+                role: bind.role.clone(),
+                version: bind.version,
+                node,
+            });
         }
-        if self.live_graph()? != sorted(reservation.graph.clone()) {
+        if self.live_graph().map_err(hold)? != sorted(reservation.graph.clone()) {
             return Err(hold("graph-mismatch"));
         }
         // Steps 5 and 6: each phase, then its confirmation and checks.
@@ -706,12 +727,19 @@ impl Run<'_> {
         }
     }
 
-    /// Both graphs' records, sorted.
-    fn live_graph(&self) -> Result<Vec<String>, End> {
+    /// Both graphs' records, sorted. Each live topology version must be
+    /// the one reserved for that node (`bind-media`), as the C++ contract
+    /// requires (`lab_contract.cpp:556-558`): a re-registered graph can
+    /// render the same records with other identities. A differing version
+    /// holds `graph-mismatch`. The error is the hold reason.
+    fn live_graph(&self) -> Result<Vec<String>, &'static str> {
         let mut records = Vec::new();
-        for (_, node) in &self.media {
-            let top = read_topology(&**node).map_err(|_| hold("graph-unreadable"))?;
-            records.extend(graph_records(&top).map_err(|_| hold("graph-unreadable"))?);
+        for media in &self.media {
+            let top = read_topology(&*media.node).map_err(|_| "graph-unreadable")?;
+            if top.version != media.version {
+                return Err("graph-mismatch");
+            }
+            records.extend(graph_records(&top).map_err(|_| "graph-unreadable")?);
         }
         Ok(sorted(records))
     }
@@ -915,7 +943,7 @@ impl Run<'_> {
         let expected = expected_graph(reservation, phase.ordinal, ir.is_some());
         let live = match self.live_graph() {
             Ok(live) => live,
-            Err(_) => return Err(park(ir, "graph-unreadable")),
+            Err(reason) => return Err(park(ir, reason)),
         };
         if live != expected {
             return Err(park(ir, "graph-mismatch"));
@@ -940,7 +968,7 @@ impl Run<'_> {
                 clock: self.clock,
             };
             ir.finish(&mut pio, true).map_err(ir_hold)?;
-            let live = self.live_graph()?;
+            let live = self.live_graph().map_err(hold)?;
             let record = ir_link_record(reservation);
             if !record.is_some_and(|record| live.contains(&record)) {
                 return Err(hold("graph-mismatch"));
@@ -1000,8 +1028,13 @@ impl Run<'_> {
             .iter()
             .filter_map(|g| split_flags(g))
             .collect();
-        for (_, node) in &self.media {
+        for media in &self.media {
+            let node = &media.node;
             let top = read_topology(&**node).map_err(|_| hold("graph-unreadable"))?;
+            // Link ids of another topology version may name other links.
+            if top.version != media.version {
+                return Err(hold("graph-mismatch"));
+            }
             let records = graph_records(&top).map_err(|_| hold("graph-unreadable"))?;
             // One record per link, after the media line and the entities.
             let per_link = records.get(1 + top.entities.len()..).unwrap_or(&[]);
@@ -1040,7 +1073,7 @@ impl Run<'_> {
                     .map_err(|_| hold("restore-failed"))?;
             }
         }
-        if self.live_graph()? != sorted(reservation.graph.clone()) {
+        if self.live_graph().map_err(hold)? != sorted(reservation.graph.clone()) {
             return Err(hold("graph-mismatch"));
         }
         Ok(())
@@ -1080,11 +1113,11 @@ fn read_reservation(path: &Path) -> io::Result<String> {
 }
 
 /// The CIO2 media node, which the IR route runs on.
-fn cio2(media: &[(String, Box<dyn NodeIo>)]) -> Result<&dyn NodeIo, End> {
+fn cio2(media: &[MediaNode]) -> Result<&dyn NodeIo, End> {
     media
         .iter()
-        .find(|(role, _)| role == "cio2")
-        .map(|(_, node)| &**node)
+        .find(|m| m.role == "cio2")
+        .map(|m| &*m.node)
         .ok_or_else(|| hold("graph-unreadable"))
 }
 
@@ -2204,6 +2237,36 @@ mod run_tests {
     }
 
     #[test]
+    fn topology_version_other_than_reserved_holds() {
+        // At the baseline read, before any phase.
+        let lab = Lab::new(&[]);
+        lab.sim.bump_topology_version("cio2");
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.push(expect("hold"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "graph-mismatch", 2);
+        assert_eq!(lab.count("wrk> phase-begin"), 0);
+        assert!(lab.exists("attempt.unresolved"));
+
+        // Between phases: the graph's records are unchanged, its version
+        // is not.
+        let lab = Lab::new(&[]);
+        let sim = lab.sim.clone();
+        let helper = ScriptedHelper::good().hook(1, move || sim.bump_topology_version("imgu"));
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, false, None));
+        script.push(expect("hold"));
+        let exit = lab.run(script, helper).exit();
+        let mark = lab.position("wrk< phase-confirmed 1");
+        assert_eq!(lab.writes_after(mark), Vec::<String>::new());
+        assert_held(&lab, exit, "graph-mismatch", 2);
+        assert_eq!(lab.count("wrk> phase-begin"), 1);
+        assert!(!lab.exists("receipt.1"));
+    }
+
+    #[test]
     fn graph_mismatch_after_a_phase_holds() {
         let lab = Lab::new(&[]);
         let sim = lab.sim.clone();
@@ -3009,6 +3072,39 @@ mod run_tests {
             assert_eq!(lab.count("dev"), 0);
             drop(supervisor_write);
         }
+    }
+
+    #[test]
+    fn go_waiting_before_acceptance_refuses_the_operation() {
+        use crate::channel::Channel;
+        use crate::testing::pipe;
+        use std::io::Write;
+        let lab = Lab::new(&[]);
+        let (worker_read, supervisor_write) = pipe().unwrap();
+        let (_supervisor_read, worker_write) = pipe().unwrap();
+        let mut channel = Channel::from_fds(worker_read, worker_write).unwrap();
+        channel.set_tape(Arc::clone(&lab.timeline));
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut supervisor_write = File::from(supervisor_write);
+        // The operation line and `go` in one write.
+        supervisor_write
+            .write_all(format!("{line}\ngo\n").as_bytes())
+            .unwrap();
+        let result = accept_operation(&mut channel, Duration::from_secs(5));
+        assert_eq!(result.map(|_| ()), Err("unexpected-line".to_owned()));
+        assert_eq!(
+            lab.lines(),
+            [
+                "wrk> ready".to_owned(),
+                format!("wrk< {line}"),
+                "wrk< go".to_owned(),
+                "wrk> operation-refused unexpected-line".to_owned(),
+            ]
+        );
+        assert_eq!(lab.count("wrk> operation-accepted"), 0);
+        assert_eq!(lab.count("wrk> attempt-recorded"), 0);
+        assert_eq!(lab.count("jrn"), 0);
+        assert_eq!(lab.count("dev"), 0);
     }
 
     #[test]

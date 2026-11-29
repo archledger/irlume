@@ -384,7 +384,10 @@ impl Channel {
     }
 
     /// The next supervisor line: one already buffered, else one that arrives
-    /// before `timeout` passes in real time. `None` at the deadline.
+    /// before `timeout` passes in real time. `None` at the deadline, also
+    /// when the bytes that complete a line are read only at or after a
+    /// positive deadline; those bytes stay buffered. A zero timeout reads
+    /// once and returns a line that read completes.
     ///
     /// # Errors
     ///
@@ -409,6 +412,13 @@ impl Channel {
                 return Ok(None);
             }
             self.fill()?;
+            // Bytes read once a positive deadline has passed are late: a
+            // line they complete is not returned, and stays buffered for
+            // the next read, where a quiet check refuses it. A zero
+            // timeout is one read now and has no lateness.
+            if !timeout.is_zero() && start.elapsed() >= timeout {
+                return Ok(None);
+            }
         }
     }
 
@@ -866,6 +876,39 @@ mod tests {
         assert_eq!(
             channel.recv(WAIT).expect("whole"),
             Some(SupervisorLine::PortsIdle)
+        );
+    }
+
+    #[test]
+    fn line_completed_after_a_positive_deadline_is_a_timeout() {
+        // `released` arrived without its newline; the newline is in the
+        // pipe only once the 1 ns deadline has passed. The wait sees it
+        // readable, but the line completes too late: the timeout result,
+        // with the bytes left buffered.
+        let (mut late, _from_worker, mut to_worker) = channel();
+        to_worker.write_all(b"released").expect("write");
+        assert!(late.await_input(WAIT));
+        assert_eq!(late.recv(Duration::ZERO).expect("partial"), None);
+        to_worker.write_all(b"\n").expect("write");
+        assert_eq!(
+            late.recv(Duration::from_nanos(1)).expect("late"),
+            None,
+            "a line completed after the deadline is not on time"
+        );
+        // The next quiet check finds the late line and refuses it.
+        match late.quiet() {
+            Err(ProtocolError::Malformed(reason)) => assert_eq!(reason, "unexpected-line"),
+            other => panic!("quiet after a late line: {other:?}"),
+        }
+
+        // The zero-timeout read of a quiet check is unchanged: a line that
+        // completes in that read is returned.
+        let (mut zero, _from_worker, mut to_worker) = channel();
+        to_worker.write_all(b"go\n").expect("write");
+        assert!(zero.await_input(WAIT));
+        assert_eq!(
+            zero.recv(Duration::ZERO).expect("zero"),
+            Some(SupervisorLine::Go)
         );
     }
 

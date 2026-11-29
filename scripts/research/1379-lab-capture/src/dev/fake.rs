@@ -897,6 +897,23 @@ impl Sim {
         });
     }
 
+    /// Advances the topology version of the media device of `role` by one,
+    /// as a graph that changed behind the worker's back reports it
+    /// (`media_device_get_topology` copies `topology_version`).
+    ///
+    /// # Panics
+    ///
+    /// When the lab graph has no media device of `role`.
+    pub fn bump_topology_version(&self, role: &str) {
+        let mut state = self.lock();
+        let device = state
+            .devices
+            .iter_mut()
+            .find(|d| d.role == role)
+            .expect("media device of the lab graph");
+        device.version += 1;
+    }
+
     /// Sets the strobe control's cached value, as an earlier user left it;
     /// the sensor's register is untouched.
     pub fn preset_strobe(&self, value: i32) {

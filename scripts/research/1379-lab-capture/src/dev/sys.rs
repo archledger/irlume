@@ -13,7 +13,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 use super::{
-    zeroed, Dequeued, Mapping, MappingTarget, NodeFactory, NodeIo, PlaneQuery, TopologyBufs,
+    node_id, zeroed, Dequeued, Mapping, MappingTarget, NodeFactory, NodeIo, PlaneQuery,
+    TopologyBufs,
 };
 use crate::reservation::{BindMedia, BindNode};
 use crate::uapi::{
@@ -37,6 +38,8 @@ pub struct Devnum {
 #[derive(Debug)]
 pub struct SysNode {
     fd: OwnedFd,
+    /// This node's [`node_id`], which its mappings carry.
+    id: u64,
 }
 
 fn invalid(what: &str) -> io::Error {
@@ -81,7 +84,7 @@ impl SysNode {
         if st.st_ino != inode {
             return Err(invalid("inode differs from the reservation"));
         }
-        Ok(SysNode { fd })
+        Ok(SysNode { fd, id: node_id() })
     }
 
     /// One `ioctl(fd, request, arg)`.
@@ -270,20 +273,27 @@ impl NodeIo for SysNode {
                 addr: addr as usize,
             },
             length,
+            owner: self.id,
         })
     }
 
-    fn with_mapping(&self, m: &Mapping, f: &mut dyn FnMut(&[u8])) -> io::Result<()> {
+    fn copy_mapping(&self, m: &Mapping) -> io::Result<Vec<u8>> {
+        if m.owner != self.id {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         match m.target {
             MappingTarget::Sys { addr } => {
-                // SAFETY: a `Sys` mapping is made only by `mmap` above with
-                // `m.length` readable bytes at `addr`, and it stays mapped
-                // while `m` exists: only `munmap`, which consumes it, unmaps
-                // it. The route reads a buffer only after DQBUF, when the
-                // device no longer writes it.
-                let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, m.length) };
-                f(bytes);
-                Ok(())
+                let mut out = vec![0_u8; m.length];
+                // SAFETY: this node's `mmap` made `m` with `m.length`
+                // readable bytes at `addr`, and they stay mapped while `m`
+                // is borrowed here: only `munmap`, which consumes `m`,
+                // unmaps them. `out` is a fresh allocation of `m.length`
+                // bytes, so the two regions do not overlap. No reference to
+                // the mapped bytes is formed, and none outlives the call.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), m.length);
+                }
+                Ok(out)
             }
             #[cfg(test)]
             MappingTarget::Fake { .. } => Err(io::Error::from_raw_os_error(libc::EINVAL)),
@@ -291,6 +301,9 @@ impl NodeIo for SysNode {
     }
 
     fn munmap(&self, m: Mapping) -> io::Result<()> {
+        if m.owner != self.id {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         match m.target {
             MappingTarget::Sys { addr } => {
                 // SAFETY: `addr` and `m.length` are one live mapping made by

@@ -18,12 +18,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::{
-    not_served, zeroed, Dequeued, Mapping, MappingTarget, NodeFactory, NodeIo, PlaneQuery,
+    node_id, not_served, zeroed, Dequeued, Mapping, MappingTarget, NodeFactory, NodeIo, PlaneQuery,
     TopologyBufs,
 };
 use crate::reservation::{parse_reservation, BindMedia, BindNode, IrRoute, Reservation};
@@ -113,7 +112,7 @@ pub enum Call {
     Reqbufs,
     Querybuf,
     Mmap,
-    WithMapping,
+    CopyMapping,
     Munmap,
     Qbuf,
     Poll,
@@ -738,7 +737,6 @@ fn arm_record_present(dir: &Path) -> bool {
 struct SimInner {
     timeline: Timeline,
     clock: FakeClock,
-    next_node: AtomicU64,
     state: Mutex<SimState>,
 }
 
@@ -819,7 +817,6 @@ impl Sim {
         Sim(Arc::new(SimInner {
             timeline,
             clock,
-            next_node: AtomicU64::new(1),
             state: Mutex::new(state),
         }))
     }
@@ -984,7 +981,7 @@ impl Sim {
             sim: self.clone(),
             kind,
             name: name.to_string(),
-            id: self.0.next_node.fetch_add(1, Ordering::Relaxed),
+            id: node_id(),
         })
     }
 }
@@ -1426,6 +1423,7 @@ impl NodeIo for FakeNode {
                 generation,
             },
             length,
+            owner: self.id,
         };
         match fault {
             Some((FailMode::After, errno)) => {
@@ -1436,10 +1434,10 @@ impl NodeIo for FakeNode {
         }
     }
 
-    fn with_mapping(&self, m: &Mapping, f: &mut dyn FnMut(&[u8])) -> io::Result<()> {
+    fn copy_mapping(&self, m: &Mapping) -> io::Result<Vec<u8>> {
         let bytes = {
             let mut state = self.sim.lock();
-            let fault = state.enter(Call::WithMapping);
+            let fault = state.enter(Call::CopyMapping);
             if self.kind != Kind::Video {
                 return not_served();
             }
@@ -1447,6 +1445,9 @@ impl NodeIo for FakeNode {
             let MappingTarget::Fake { index, generation } = m.target else {
                 return os(libc::EINVAL);
             };
+            if m.owner != self.id {
+                return os(libc::EINVAL);
+            }
             if generation != state.queue.generation {
                 return os(libc::EINVAL);
             }
@@ -1458,8 +1459,7 @@ impl NodeIo for FakeNode {
             }
             buffer.data[..m.length].to_vec()
         };
-        f(&bytes);
-        Ok(())
+        Ok(bytes)
     }
 
     fn munmap(&self, m: Mapping) -> io::Result<()> {
@@ -1467,6 +1467,10 @@ impl NodeIo for FakeNode {
             let _ = self.sim.lock().enter(Call::Munmap);
             return os(libc::EINVAL);
         };
+        if m.owner != self.id {
+            let _ = self.sim.lock().enter(Call::Munmap);
+            return os(libc::EINVAL);
+        }
         let (mut state, fault) = self.enter(Call::Munmap, &format!("munmap {index}"));
         if self.kind != Kind::Video {
             return not_served();
@@ -1764,6 +1768,35 @@ mod tests {
             bytes_used: None,
             data_offset: 0,
         }
+    }
+
+    #[test]
+    fn a_mapping_works_only_on_the_node_that_made_it() {
+        // Two fresh simulations allocate buffer 0 at the same generation.
+        let r = lab();
+        let open = || {
+            let sim = Sim::lab(Timeline::default(), FakeClock::new());
+            let video = sim.open_node(node_bind(&r, &r.ir.video)).expect("video");
+            assert_eq!(video.reqbufs(2).expect("reqbufs"), 2);
+            (sim, video)
+        };
+        let (sim_a, video_a) = open();
+        let (_sim_b, video_b) = open();
+        let plane = video_a.querybuf(0).expect("querybuf");
+        let mapping = video_a.mmap(plane.mem_offset, plane.length).expect("mmap");
+        assert_eq!(errno(video_b.copy_mapping(&mapping)), Some(libc::EINVAL));
+        // Another node of the same simulation is foreign too.
+        let rival = sim_a.open_node(node_bind(&r, &r.ir.video)).expect("video");
+        assert_eq!(errno(rival.copy_mapping(&mapping)), Some(libc::EINVAL));
+        // The owner copies the plane out, all of it.
+        let copy = video_a.copy_mapping(&mapping).expect("copy");
+        assert_eq!(copy.len(), plane.length);
+        // A foreign unmap leaves the mapping counted on its own queue.
+        let second = video_a.mmap(plane.mem_offset, plane.length).expect("mmap");
+        assert_eq!(errno(video_b.munmap(second)), Some(libc::EINVAL));
+        assert_eq!(sim_a.lock().queue.buffers[0].mapped, 2);
+        video_a.munmap(mapping).expect("munmap");
+        assert_eq!(sim_a.lock().queue.buffers[0].mapped, 1);
     }
 
     #[test]
@@ -2144,11 +2177,8 @@ mod tests {
         assert_eq!(normal.index, 1);
         assert_eq!(normal.timestamp, 66_000_000);
         assert_eq!(normal.flags, DEQUEUED_FLAGS | V4L2_BUF_FLAG_MAPPED);
-        let mut seen = 0;
-        video
-            .with_mapping(&mapping, &mut |bytes| seen = bytes.len())
-            .expect("with_mapping");
-        assert_eq!(seen, plane.length);
+        let copy = video.copy_mapping(&mapping).expect("copy_mapping");
+        assert_eq!(copy.len(), plane.length);
         video.munmap(mapping).expect("munmap");
 
         // An empty queue times out after the whole timeout.

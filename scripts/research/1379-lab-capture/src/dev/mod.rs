@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::reservation::{BindMedia, BindNode};
@@ -108,12 +109,23 @@ pub struct Dequeued {
     pub data_offset: usize,
 }
 
-/// An opaque, owned mapping of one buffer plane. Dropping it unmaps
-/// nothing: the route returns it to [`NodeIo::munmap`].
+/// An opaque, owned mapping of one buffer plane, bound to the node that
+/// made it. Dropping it unmaps nothing: the route returns it to
+/// [`NodeIo::munmap`] of that node.
 #[derive(Debug)]
 pub struct Mapping {
     pub(crate) target: MappingTarget,
     pub(crate) length: usize,
+    /// The [`node_id`] of the node that made it.
+    pub(crate) owner: u64,
+}
+
+/// A process-wide identity for one open node, never reused, so a
+/// [`Mapping`] can name the node it belongs to across every node kind and
+/// every fake simulation.
+pub(crate) fn node_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// What a [`Mapping`] refers to.
@@ -286,13 +298,18 @@ pub trait NodeIo: Send {
         not_served()
     }
 
-    /// Calls `f` with the bytes of `m`.
+    /// A copy of the bytes of `m`, made while `m` is borrowed, in an owned
+    /// buffer: no slice of the mapped memory outlives the call, so the
+    /// caller may requeue the buffer as soon as this returns. Read a buffer
+    /// only between its dequeue and its requeue, when the device does not
+    /// write it. The cost is one copy of the plane, about 400 KB for a
+    /// 640x480 `ip3y` frame.
     ///
     /// # Errors
     ///
-    /// `EINVAL` when `m` is not a mapping this kind of node made.
-    fn with_mapping(&self, m: &Mapping, f: &mut dyn FnMut(&[u8])) -> io::Result<()> {
-        let _ = (m, f);
+    /// `EINVAL` when `m` was made by another node.
+    fn copy_mapping(&self, m: &Mapping) -> io::Result<Vec<u8>> {
+        let _ = m;
         not_served()
     }
 
@@ -300,7 +317,8 @@ pub trait NodeIo: Send {
     ///
     /// # Errors
     ///
-    /// The `munmap` error.
+    /// `EINVAL` when `m` was made by another node, which leaves it mapped;
+    /// the `munmap` error.
     fn munmap(&self, m: Mapping) -> io::Result<()> {
         let _ = m;
         not_served()

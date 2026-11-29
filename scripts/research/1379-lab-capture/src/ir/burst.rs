@@ -516,19 +516,16 @@ impl IrPhase {
             data_offset: d.data_offset,
             bytes_used: d.bytes_used,
         };
-        let geometry = self.geometry;
-        let mut checked = None;
-        self.video
-            .with_mapping(map, &mut |bytes| {
-                checked = Some(Frame::from_plane(geometry, plane, bytes).map(|frame| {
-                    let payload = &bytes[plane.data_offset..plane.bytes_used];
-                    (frame.padding_chunks(), sha256::digest(payload))
-                }));
-            })
+        // An owned copy, read before the buffer is requeued.
+        let bytes = self
+            .video
+            .copy_mapping(map)
             .map_err(refuse(IrStep::Capture))?;
-        let Some(Ok((padding_chunks, digest))) = checked else {
+        let Ok(frame) = Frame::from_plane(self.geometry, plane, &bytes) else {
             return Err(invalid());
         };
+        let padding_chunks = frame.padding_chunks();
+        let digest = sha256::digest(&bytes[plane.data_offset..plane.bytes_used]);
         Ok(Taken {
             index: d.index,
             frame: IrFrame {
@@ -1639,8 +1636,8 @@ mod tests {
         fn mmap(&self, offset: u64, length: usize) -> io::Result<Mapping> {
             self.inner.mmap(offset, length)
         }
-        fn with_mapping(&self, m: &Mapping, f: &mut dyn FnMut(&[u8])) -> io::Result<()> {
-            self.inner.with_mapping(m, f)
+        fn copy_mapping(&self, m: &Mapping) -> io::Result<Vec<u8>> {
+            self.inner.copy_mapping(m)
         }
         fn munmap(&self, m: Mapping) -> io::Result<()> {
             self.inner.munmap(m)
@@ -1885,7 +1882,7 @@ mod tests {
             },
             CaptureCase {
                 name: "mapping-error",
-                apply: |sim, _| sim.fail_nth(Call::WithMapping, 1, FailMode::Before, libc::EIO),
+                apply: |sim, _| sim.fail_nth(Call::CopyMapping, 1, FailMode::Before, libc::EIO),
                 per_frame: lab,
             },
         ]

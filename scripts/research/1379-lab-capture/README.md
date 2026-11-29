@@ -481,11 +481,11 @@ plan must resolve.
 - The worker binary must know the journal path before the operation line
   arrives, as it must for the helper, and must supply the bound for the
   operation line itself, because `control-ms` is a field of that line.
-- `with_mapping` hands out a slice whose validity rests on call order:
-  decide that before rung 2.
-- Receipts and the helper's home directory are written by path, while the
-  journal promises descriptor-only access; the journal's identity is checked
-  once. Opening through the held directory descriptor is a candidate.
+- A mapped plane is read only through `NodeIo::copy_mapping`, which
+  copies the bytes into an owned buffer while the `Mapping` is borrowed,
+  so no slice of driver memory outlives the call or the dequeue; the cost
+  is one copy of about 400 KB per 640x480 frame. Each `Mapping` is bound
+  to the node that made it, and another node refuses it with `EINVAL`.
 - A start whose operation line names another journal is refused before the
   journal's unresolved records are read, and an unreadable journal or
   record holds. The rung 2 binary must open the path the line names.

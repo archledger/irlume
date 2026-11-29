@@ -701,6 +701,7 @@ The twelve tasks ran on `feat/1379-native-backend` and ended with a whole-branch
 ### Changed after the pull request's review
 
 - A dequeued buffer is complete when `VIDIOC_DQBUF` succeeds with `ERROR` clear; `DONE` is never required, because `vb2_ioctl_dqbuf` clears it before returning (`videobuf2-v4l2.c:845-850` at `988117cc`, and `buffer.rst:486-496`). The design's step 8 and the `Capture` row of the IR fault policy said "`DONE` with `ERROR` clear" and are corrected; the fake's dequeued buffers carry the pinned driver's flags: `TIMESTAMP_MONOTONIC`, `MAPPED` while mapped, `ERROR` for an errored frame, never `DONE` or `QUEUED`.
+- `NodeIo::with_mapping`, which lent the caller a slice of the mapped plane, is replaced by `NodeIo::copy_mapping`, which returns an owned copy made while the `Mapping` is borrowed, and the fake's `Call::WithMapping` is `Call::CopyMapping`; lines 30, 452, 455 and 543 name the old method. Each `Mapping` is bound to the node that made it.
 
 ### Decisions by the owner after the final review
 

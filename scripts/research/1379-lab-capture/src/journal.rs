@@ -1,2 +1,826 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
+
+//! The worker's journal: the attempt, undo and per-arm records that make an
+//! interrupted operation refuse to start again.
+//!
+//! Extends the Stage A intent marker (`1379-stage-a/fixture/src/journal.rs:9-26`):
+//! a private directory, every record written with `create_new` and mode
+//! `0600`, the file synced, then the held directory descriptor synced. No
+//! function here clears a hold: a record left by an interrupted operation
+//! stays until a person removes it.
+
+use crate::operation::Route;
+use crate::sha256::hex;
+use std::ffi::CString;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+#[cfg(test)]
+use crate::testing::Timeline;
+#[cfg(test)]
+use std::sync::Mutex;
+
+/// The first line of every record file.
+const VERSION: &str = "journal v1";
+/// The attempt record while its operation runs.
+const ATTEMPT: &str = "attempt.unresolved";
+/// The attempt record after `resolve(Complete)`.
+const COMPLETE: &str = "attempt.complete";
+/// The attempt record after `resolve(Refused)`.
+const REFUSED: &str = "attempt.refused";
+
+/// A record that an earlier start left behind and that refuses the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unresolved {
+    /// `attempt.unresolved`.
+    Attempt,
+    /// `undo.<ordinal>`.
+    Undo(u8),
+    /// `arm.<ordinal>`.
+    Arm(u8),
+}
+
+/// How an operation's attempt record is resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disposition {
+    /// Renamed to `attempt.complete`.
+    Complete,
+    /// Renamed to `attempt.refused`.
+    Refused,
+}
+
+/// The `link` line of an undo record: the link and its flags before the
+/// IR phase enables it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkState {
+    /// Source entity id.
+    pub source: u32,
+    /// Source pad index.
+    pub source_pad: u32,
+    /// Sink entity id.
+    pub sink: u32,
+    /// Sink pad index.
+    pub sink_pad: u32,
+    /// `MEDIA_LNK_FL_*` flags.
+    pub flags: u32,
+}
+
+/// The `sensor` or `receiver` line of an undo record: an ACTIVE subdevice
+/// format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatState {
+    /// Media bus code.
+    pub code: u32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+/// The `video` line of an undo record: the capture node's `ip3y` format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoState {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Bytes per line.
+    pub bytes_per_line: u32,
+    /// Image size in bytes.
+    pub size_image: u32,
+}
+
+/// The state an IR phase restores: written before its `MEDIA_IOC_SETUP_LINK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UndoRecord {
+    /// The `link` line.
+    pub link: LinkState,
+    /// The `sensor` line.
+    pub sensor: FormatState,
+    /// The `receiver` line.
+    pub receiver: FormatState,
+    /// The `video` line.
+    pub video: VideoState,
+    /// The `strobe` line.
+    pub strobe: i32,
+}
+
+/// One operation's journal directory, held open for directory syncs.
+#[derive(Debug)]
+pub struct Journal {
+    path: PathBuf,
+    dir: File,
+    /// The nonce of the attempt this journal began, for the undo records.
+    nonce: OnceLock<String>,
+    #[cfg(test)]
+    tape: Mutex<Option<Timeline>>,
+}
+
+impl Journal {
+    /// Opens `dir`, which must be a directory, not a symlink, with mode
+    /// exactly `0700` and owned by the caller's effective uid.
+    ///
+    /// # Errors
+    ///
+    /// The `open` or `fstat` error, or `InvalidInput` when the directory is
+    /// not private to the caller.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let held = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)?;
+        let metadata = held.metadata()?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if !metadata.is_dir() || metadata.mode() & 0o7777 != 0o700 || metadata.uid() != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "journal directory must be 0700 and owned by the caller",
+            ));
+        }
+        Ok(Self {
+            path: dir.to_path_buf(),
+            dir: held,
+            nonce: OnceLock::new(),
+            #[cfg(test)]
+            tape: Mutex::new(None),
+        })
+    }
+
+    /// The record that refuses the next start, if any: the attempt record
+    /// first, then the lowest undo ordinal, then the lowest arm ordinal.
+    ///
+    /// # Errors
+    ///
+    /// A directory read error, or `InvalidData` for an `undo.` or `arm.`
+    /// name whose ordinal is not a decimal `u8`.
+    pub fn unresolved(&self) -> io::Result<Option<Unresolved>> {
+        unresolved_in(&self.names()?)
+    }
+
+    /// Whether this directory already served an operation: any `attempt.*`
+    /// or `arm.*` file is there.
+    ///
+    /// # Errors
+    ///
+    /// A directory read error.
+    pub fn used(&self) -> io::Result<bool> {
+        Ok(used_in(&self.names()?))
+    }
+
+    /// Writes and syncs `attempt.unresolved`, before the first device
+    /// handle is opened.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a nonce that is not 32 lowercase hex digits,
+    /// `AlreadyExists` when the directory holds an unresolved record or
+    /// served an operation already, or the write or sync error.
+    pub fn begin(&self, nonce: &str, route: Route, digest: &[u8; 32]) -> io::Result<()> {
+        check_nonce(nonce)?;
+        let names = self.names()?;
+        if self.nonce.get().is_some() || unresolved_in(&names)?.is_some() || used_in(&names) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "journal directory already holds an operation",
+            ));
+        }
+        let route = match route {
+            Route::RgbIrRgb => "rgb-ir-rgb",
+            Route::IrRgbIr => "ir-rgb-ir",
+        };
+        let body = format!(
+            "{VERSION}\nnonce {nonce}\nroute {route}\noperation {}\n",
+            hex(digest)
+        );
+        self.write_record(ATTEMPT, "attempt", &body)?;
+        self.nonce
+            .set(nonce.to_owned())
+            .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "attempt already begun"))
+    }
+
+    /// Writes and syncs `undo.<ordinal>` with the nonce of the attempt this
+    /// journal began.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when this journal has not begun an attempt,
+    /// `AlreadyExists` when the record is there, or the write or sync error.
+    pub fn write_undo(&self, ordinal: u8, record: &UndoRecord) -> io::Result<()> {
+        let nonce = self.nonce.get().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "undo record before begin")
+        })?;
+        let UndoRecord {
+            link,
+            sensor,
+            receiver,
+            video,
+            strobe,
+        } = record;
+        let body = format!(
+            "{VERSION}\nnonce {nonce}\nordinal {ordinal}\n\
+             link {:#x}:{} {:#x}:{} {:#x}\n\
+             sensor {:#x} {}x{}\n\
+             receiver {:#x} {}x{}\n\
+             video ip3y {}x{} {} {}\n\
+             strobe {strobe}\n",
+            link.source,
+            link.source_pad,
+            link.sink,
+            link.sink_pad,
+            link.flags,
+            sensor.code,
+            sensor.width,
+            sensor.height,
+            receiver.code,
+            receiver.width,
+            receiver.height,
+            video.width,
+            video.height,
+            video.bytes_per_line,
+            video.size_image,
+        );
+        let name = format!("undo.{ordinal}");
+        self.write_record(&name, &name, &body)
+    }
+
+    /// Whether `token` is the clearance of any `arm.*` record.
+    ///
+    /// # Errors
+    ///
+    /// A read error, or `InvalidData` for an `arm.*` record without exactly
+    /// one `clearance <16 hex>` line.
+    pub fn clearance_used(&self, token: u64) -> io::Result<bool> {
+        for name in self.names()? {
+            if !name.starts_with("arm.") {
+                continue;
+            }
+            let mut text = String::new();
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(self.path.join(&name))?
+                .read_to_string(&mut text)?;
+            if clearance_in(&text)? == token {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Writes and syncs `arm.<ordinal>`, after clearance and before the
+    /// strobe write of 1.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a nonce that is not 32 lowercase hex digits,
+    /// `AlreadyExists` when the record is there, or the write or sync error.
+    pub fn write_arm(
+        &self,
+        ordinal: u8,
+        nonce: &str,
+        clearance: u64,
+        digest: &[u8; 32],
+    ) -> io::Result<()> {
+        check_nonce(nonce)?;
+        let body = format!(
+            "{VERSION}\nnonce {nonce}\nordinal {ordinal}\nclearance {clearance:016x}\noperation {}\n",
+            hex(digest)
+        );
+        let name = format!("arm.{ordinal}");
+        self.write_record(&name, &name, &body)
+    }
+
+    /// Removes `undo.<ordinal>` and syncs the directory, after every
+    /// readback of the finished phase matches.
+    ///
+    /// # Errors
+    ///
+    /// The unlink or sync error; `NotFound` when the record is not there.
+    pub fn clear_undo(&self, ordinal: u8) -> io::Result<()> {
+        let name = format!("undo.{ordinal}");
+        fs::remove_file(self.path.join(&name))?;
+        self.note(format_args!("jrn remove {name}"));
+        self.dir.sync_all()
+    }
+
+    /// Renames `attempt.unresolved` to `attempt.complete` or
+    /// `attempt.refused` without replacing anything, then syncs the
+    /// directory. Never called on a hold.
+    ///
+    /// # Errors
+    ///
+    /// `AlreadyExists` when the attempt is already resolved either way, or
+    /// the rename or sync error.
+    pub fn resolve(&self, disposition: Disposition) -> io::Result<()> {
+        let (target, other) = match disposition {
+            Disposition::Complete => (COMPLETE, REFUSED),
+            Disposition::Refused => (REFUSED, COMPLETE),
+        };
+        if self.exists(other)? {
+            return Err(already_resolved());
+        }
+        let from = c_name(ATTEMPT)?;
+        let to = c_name(target)?;
+        let fd = self.dir.as_raw_fd();
+        // SAFETY: `fd` is the open directory descriptor `self.dir` owns, and
+        // both names are NUL-terminated strings that outlive the call.
+        let rc =
+            unsafe { libc::renameat2(fd, from.as_ptr(), fd, to.as_ptr(), libc::RENAME_NOREPLACE) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::NotFound && self.exists(target)? {
+                return Err(already_resolved());
+            }
+            return Err(error);
+        }
+        self.dir.sync_all()?;
+        self.note(format_args!("jrn dirsync"));
+        Ok(())
+    }
+
+    /// Appends this journal's `jrn` lines to `tape` from now on.
+    #[cfg(test)]
+    pub fn set_tape(&self, tape: Timeline) {
+        *self
+            .tape
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tape);
+    }
+
+    #[cfg(test)]
+    fn note(&self, line: fmt::Arguments<'_>) {
+        let tape = self
+            .tape
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tape) = tape.as_ref() {
+            tape.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(line.to_string());
+        }
+    }
+
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the test build appends the line to the tape"
+    )]
+    fn note(&self, _line: fmt::Arguments<'_>) {}
+
+    /// Creates `name` with `create_new` and mode `0600`, writes `body`,
+    /// syncs the file, then the directory. `label` names the record on the
+    /// tape.
+    fn write_record(&self, name: &str, label: &str, body: &str) -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.path.join(name))?;
+        // The umask can only narrow the creation mode; make it exact.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(body.as_bytes())?;
+        self.note(format_args!("jrn write {label}"));
+        file.sync_all()?;
+        self.note(format_args!("jrn sync {label}"));
+        self.dir.sync_all()?;
+        self.note(format_args!("jrn dirsync"));
+        Ok(())
+    }
+
+    /// The UTF-8 names in the directory, sorted. A name that is not UTF-8 is
+    /// none of this journal's records.
+    fn names(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            if let Ok(name) = entry?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        match fs::symlink_metadata(self.path.join(name)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn unresolved_in(names: &[String]) -> io::Result<Option<Unresolved>> {
+    if names.iter().any(|name| name == ATTEMPT) {
+        return Ok(Some(Unresolved::Attempt));
+    }
+    let mut undo: Option<u8> = None;
+    let mut arm: Option<u8> = None;
+    for name in names {
+        if let Some(suffix) = name.strip_prefix("undo.") {
+            let ordinal = ordinal(suffix)?;
+            undo = Some(undo.map_or(ordinal, |low| low.min(ordinal)));
+        } else if let Some(suffix) = name.strip_prefix("arm.") {
+            let ordinal = ordinal(suffix)?;
+            arm = Some(arm.map_or(ordinal, |low| low.min(ordinal)));
+        }
+    }
+    Ok(undo.map(Unresolved::Undo).or(arm.map(Unresolved::Arm)))
+}
+
+fn used_in(names: &[String]) -> bool {
+    names
+        .iter()
+        .any(|name| name.starts_with("attempt.") || name.starts_with("arm."))
+}
+
+/// A record name's ordinal: canonical decimal, so `undo.+2` and `undo.02`
+/// are malformed rather than ordinal 2.
+fn ordinal(suffix: &str) -> io::Result<u8> {
+    suffix
+        .parse::<u8>()
+        .ok()
+        .filter(|ordinal| ordinal.to_string() == suffix)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed record ordinal"))
+}
+
+/// The token of the one `clearance <16 hex>` line of an arm record.
+fn clearance_in(text: &str) -> io::Result<u64> {
+    let mut tokens = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("clearance "));
+    match (tokens.next(), tokens.next()) {
+        (Some(token), None)
+            if token.len() == 16
+                && token
+                    .bytes()
+                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            u64::from_str_radix(token, 16)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "arm record without one clearance line",
+        )),
+    }
+}
+
+fn check_nonce(nonce: &str) -> io::Result<()> {
+    if nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "nonce must be 32 lowercase hex digits",
+        ))
+    }
+}
+
+fn c_name(name: &str) -> io::Result<CString> {
+    CString::new(name).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+fn already_resolved() -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, "attempt already resolved")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Disposition, FormatState, Journal, LinkState, UndoRecord, Unresolved, VideoState};
+    use crate::operation::Route;
+    use crate::sha256::{digest, hex};
+    use crate::testing::{CaseDir, Timeline};
+    use std::fs::{self, DirBuilder};
+    use std::io::{self, Write};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::Path;
+    use std::process::{self, Command, Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn operation() -> [u8; 32] {
+        digest(b"operation v1 route=ir-rgb-ir")
+    }
+
+    fn taped(dir: &Path) -> (Journal, Timeline) {
+        let journal = Journal::open(dir).unwrap();
+        let tape = Timeline::default();
+        journal.set_tape(tape.clone());
+        (journal, tape)
+    }
+
+    fn lines(tape: &Timeline) -> Vec<String> {
+        tape.lock().unwrap().clone()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn undo_record() -> UndoRecord {
+        UndoRecord {
+            link: LinkState {
+                source: 0x1d,
+                source_pad: 0,
+                sink: 0x20,
+                sink_pad: 0,
+                flags: 0x0,
+            },
+            sensor: FormatState {
+                code: 0x2008,
+                width: 640,
+                height: 480,
+            },
+            receiver: FormatState {
+                code: 0x300f,
+                width: 640,
+                height: 480,
+            },
+            video: VideoState {
+                width: 640,
+                height: 480,
+                bytes_per_line: 832,
+                size_image: 399_360,
+            },
+            strobe: 0,
+        }
+    }
+
+    #[test]
+    fn attempt_record_is_synced_before_begin_returns() {
+        let case = CaseDir::new();
+        let (journal, tape) = taped(&case);
+        assert_eq!(journal.unresolved().unwrap(), None);
+        assert!(!journal.used().unwrap());
+        journal.begin(NONCE, Route::IrRgbIr, &operation()).unwrap();
+        let path = case.join("attempt.unresolved");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!(
+                "journal v1\nnonce {NONCE}\nroute ir-rgb-ir\noperation {}\n",
+                hex(&operation())
+            )
+        );
+        assert_eq!(
+            lines(&tape),
+            ["jrn write attempt", "jrn sync attempt", "jrn dirsync"]
+        );
+        assert_eq!(journal.unresolved().unwrap(), Some(Unresolved::Attempt));
+        assert!(journal.used().unwrap());
+
+        let other = CaseDir::new();
+        let journal = Journal::open(&other).unwrap();
+        journal.begin(NONCE, Route::RgbIrRgb, &operation()).unwrap();
+        assert!(fs::read_to_string(other.join("attempt.unresolved"))
+            .unwrap()
+            .contains("\nroute rgb-ir-rgb\n"));
+    }
+
+    #[test]
+    fn occupied_or_unwritable_journal_never_begins() {
+        let case = CaseDir::new();
+        let attempt = case.join("attempt.unresolved");
+        fs::write(&attempt, b"existing attempt").unwrap();
+        let (journal, tape) = taped(&case);
+        assert!(journal.begin(NONCE, Route::RgbIrRgb, &operation()).is_err());
+        assert_eq!(fs::read(&attempt).unwrap(), b"existing attempt");
+        assert!(lines(&tape).is_empty());
+
+        let file = case.join("not-a-directory");
+        fs::write(&file, b"not a directory").unwrap();
+        let link = case.join("symlink");
+        std::os::unix::fs::symlink(&*case, &link).unwrap();
+        let open = case.join("open");
+        DirBuilder::new().mode(0o700).create(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        let read_only = case.join("read-only");
+        DirBuilder::new().mode(0o700).create(&read_only).unwrap();
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+        for dir in [&file, &link, &open, &read_only, &case.join("missing")] {
+            assert!(Journal::open(dir).is_err(), "{}", dir.display());
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"not a directory");
+        assert_eq!(fs::read_dir(&open).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&read_only).unwrap().count(), 0);
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn leftover_undo_or_arm_record_refuses_the_next_start() {
+        for (name, want) in [
+            ("undo.2", Unresolved::Undo(2)),
+            ("arm.2", Unresolved::Arm(2)),
+        ] {
+            let case = CaseDir::new();
+            let leftover = case.join(name);
+            fs::write(&leftover, b"leftover record").unwrap();
+            let (journal, tape) = taped(&case);
+            assert_eq!(journal.unresolved().unwrap(), Some(want));
+            assert!(journal.begin(NONCE, Route::IrRgbIr, &operation()).is_err());
+            assert_eq!(fs::read(&leftover).unwrap(), b"leftover record");
+            assert!(!case.join("attempt.unresolved").exists());
+            assert_eq!(fs::read_dir(&*case).unwrap().count(), 1);
+            assert!(lines(&tape).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_used_journal_directory_never_begins_again() {
+        let case = CaseDir::new();
+        let complete = case.join("attempt.complete");
+        fs::write(&complete, b"an earlier operation").unwrap();
+        let journal = Journal::open(&case).unwrap();
+        assert!(journal.used().unwrap());
+        assert_eq!(journal.unresolved().unwrap(), None);
+        assert!(journal.begin(NONCE, Route::RgbIrRgb, &operation()).is_err());
+        assert!(!case.join("attempt.unresolved").exists());
+        assert_eq!(fs::read(&complete).unwrap(), b"an earlier operation");
+    }
+
+    #[test]
+    fn undo_record_holds_its_lines_and_clears_with_a_remove() {
+        let case = CaseDir::new();
+        let (journal, tape) = taped(&case);
+        assert!(journal.write_undo(2, &undo_record()).is_err());
+        assert!(lines(&tape).is_empty());
+        journal.begin(NONCE, Route::IrRgbIr, &operation()).unwrap();
+        tape.lock().unwrap().clear();
+        journal.write_undo(2, &undo_record()).unwrap();
+        let path = case.join("undo.2");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!(
+                "journal v1\nnonce {NONCE}\nordinal 2\nlink 0x1d:0 0x20:0 0x0\n\
+                 sensor 0x2008 640x480\nreceiver 0x300f 640x480\n\
+                 video ip3y 640x480 832 399360\nstrobe 0\n"
+            )
+        );
+        assert_eq!(
+            lines(&tape),
+            ["jrn write undo.2", "jrn sync undo.2", "jrn dirsync"]
+        );
+        let err = journal.write_undo(2, &undo_record()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        tape.lock().unwrap().clear();
+        journal.clear_undo(2).unwrap();
+        assert!(!path.exists());
+        assert_eq!(lines(&tape), ["jrn remove undo.2"]);
+        assert_eq!(journal.unresolved().unwrap(), Some(Unresolved::Attempt));
+    }
+
+    #[test]
+    fn second_arm_record_for_a_phase_is_refused() {
+        let case = CaseDir::new();
+        let journal = Journal::open(&case).unwrap();
+        journal.write_arm(3, NONCE, 5, &operation()).unwrap();
+        let first = fs::read(case.join("arm.3")).unwrap();
+        let err = journal.write_arm(3, NONCE, 6, &operation()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(case.join("arm.3")).unwrap(), first);
+    }
+
+    #[test]
+    fn clearance_token_cannot_be_reused() {
+        let case = CaseDir::new();
+        let journal = Journal::open(&case).unwrap();
+        assert!(!journal.clearance_used(7).unwrap());
+        journal.write_arm(2, NONCE, 7, &operation()).unwrap();
+        assert!(journal.clearance_used(7).unwrap());
+        assert!(!journal.clearance_used(8).unwrap());
+        assert_eq!(journal.unresolved().unwrap(), Some(Unresolved::Arm(2)));
+    }
+
+    #[test]
+    fn arm_record_tape_shows_sync_before_return() {
+        let case = CaseDir::new();
+        let (journal, tape) = taped(&case);
+        journal.write_arm(2, NONCE, 0xfeed, &operation()).unwrap();
+        assert_eq!(
+            lines(&tape),
+            ["jrn write arm.2", "jrn sync arm.2", "jrn dirsync"]
+        );
+        let path = case.join("arm.2");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!(
+                "journal v1\nnonce {NONCE}\nordinal 2\nclearance 000000000000feed\noperation {}\n",
+                hex(&operation())
+            )
+        );
+    }
+
+    #[test]
+    fn resolve_renames_without_replacing_and_leaves_no_unresolved_record() {
+        for (disposition, name) in [
+            (Disposition::Complete, "attempt.complete"),
+            (Disposition::Refused, "attempt.refused"),
+        ] {
+            let case = CaseDir::new();
+            let (journal, tape) = taped(&case);
+            journal.begin(NONCE, Route::RgbIrRgb, &operation()).unwrap();
+            let body = fs::read(case.join("attempt.unresolved")).unwrap();
+            tape.lock().unwrap().clear();
+            journal.resolve(disposition).unwrap();
+            assert_eq!(lines(&tape), ["jrn dirsync"]);
+            assert_eq!(fs::read(case.join(name)).unwrap(), body);
+            assert!(!case.join("attempt.unresolved").exists());
+            assert_eq!(journal.unresolved().unwrap(), None);
+            assert!(journal.used().unwrap());
+            for again in [Disposition::Complete, Disposition::Refused] {
+                let err = journal.resolve(again).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            }
+            assert_eq!(fs::read_dir(&*case).unwrap().count(), 1);
+            assert_eq!(fs::read(case.join(name)).unwrap(), body);
+            assert_eq!(lines(&tape), ["jrn dirsync"]);
+        }
+
+        let case = CaseDir::new();
+        fs::write(case.join("attempt.unresolved"), b"unresolved").unwrap();
+        fs::write(case.join("attempt.complete"), b"complete").unwrap();
+        let journal = Journal::open(&case).unwrap();
+        for disposition in [Disposition::Complete, Disposition::Refused] {
+            let err = journal.resolve(disposition).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(
+            fs::read(case.join("attempt.unresolved")).unwrap(),
+            b"unresolved"
+        );
+        assert_eq!(
+            fs::read(case.join("attempt.complete")).unwrap(),
+            b"complete"
+        );
+        assert!(!case.join("attempt.refused").exists());
+    }
+
+    fn run_child(instruction: &str, case_dir: &Path) -> Output {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "journal::tests::child_exit_after_begin_keeps_the_attempt_closed",
+                "--nocapture",
+            ])
+            .env("BOOK2_LAB_CHILD", instruction)
+            .env("BOOK2_LAB_CASE", case_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("journal subprocess timed out");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn child_exit_after_begin_keeps_the_attempt_closed() {
+        if let Ok(instruction) = std::env::var("BOOK2_LAB_CHILD") {
+            let path = std::env::var_os("BOOK2_LAB_CASE").unwrap();
+            let journal = Journal::open(Path::new(&path)).unwrap();
+            if instruction == "interrupt" {
+                journal.begin(NONCE, Route::IrRgbIr, &operation()).unwrap();
+                println!("attempt synced");
+                io::stdout().flush().unwrap();
+                process::exit(73);
+            }
+            assert_eq!(instruction, "reopen");
+            assert_eq!(journal.unresolved().unwrap(), Some(Unresolved::Attempt));
+            assert!(journal.begin(NONCE, Route::IrRgbIr, &operation()).is_err());
+            println!("reopen held");
+            return;
+        }
+
+        let case = CaseDir::new();
+        let crashed = run_child("interrupt", &case);
+        assert_eq!(crashed.status.code(), Some(73), "{crashed:?}");
+        assert!(String::from_utf8_lossy(&crashed.stdout).contains("attempt synced"));
+        let reopened = run_child("reopen", &case);
+        assert!(reopened.status.success(), "{reopened:?}");
+        assert!(String::from_utf8_lossy(&reopened.stdout).contains("reopen held"));
+        assert_eq!(fs::read_dir(&*case).unwrap().count(), 1);
+        assert!(case.join("attempt.unresolved").is_file());
+    }
+}

@@ -86,7 +86,9 @@ The runner runs these gates in order and stops at the first failure with
    on, the crate. Guard 3 reports a product file that names the crate as
    `irlume_book2_lab_capture`, `irlume-book2-lab-capture`, `book2_lab_` or
    `1379-lab-capture`. Guard 4 reports any `env::` path, `use std::env`,
-   `env!`, `getenv` or `environ` in the crate's non-test code.
+   `env!`, `getenv` or `environ` in the crate's non-test code, and any path
+   through a name a non-test `use` item of the same file binds `env` to
+   (`use std::env as e;`, `use std::{env::{self as e}};`).
 3. `uapi-witness`: `$UAPI/source.txt` must name the pinned commit and a
    clean checkout; `native/check_uapi.sh` runs into an empty directory the
    runner creates, compiling against `$UAPI/include` only and checking the

@@ -232,6 +232,51 @@ class GuardTests(unittest.TestCase):
                 self.fixture.write({f"{LAB}/src/a.rs": text})
                 self.assertEqual(len(no_environment_reads(crate)), 1, text)
 
+    def test_env_under_another_name_is_a_finding(self):
+        # Each form imports env as e. A read through e is found on its line;
+        # the form or the read only in a comment or a string is not.
+        forms = (
+            "use std::env as e;",
+            "use ::std::env as e;",
+            "use std::{env as e, fs};",
+            "use std::{env::{self as e}};",
+        )
+        crate = self.fixture.root / LAB
+        read = 'pub fn f() -> bool { e::var("X").is_ok() }\n'
+        for form in forms:
+            with self.subTest(form):
+                self.fixture.write({f"{LAB}/src/a.rs": f"{form}\n{read}"})
+                findings = no_environment_reads(crate)
+                at_read = [f for f in findings if f.startswith("src/a.rs:2:")]
+                self.assertEqual(len(at_read), 1, findings)
+                self.assertIn("alias e", at_read[0])
+                for quiet in (
+                    f"// {form}\n{read}",
+                    f'pub const S: &str = "{form}";\n{read}',
+                    f"/* {form} */\n{read}",
+                ):
+                    self.fixture.write({f"{LAB}/src/a.rs": quiet})
+                    self.assertEqual(no_environment_reads(crate), [], quiet)
+                for unused in ('// e::var("X")\n', 'pub const S: &str = "e::var";\n'):
+                    self.fixture.write({f"{LAB}/src/a.rs": f"{form}\n{unused}"})
+                    findings = no_environment_reads(crate)
+                    self.assertFalse(
+                        [f for f in findings if f.startswith("src/a.rs:2:")], findings,
+                    )
+
+    def test_env_alias_in_test_code_is_allowed(self):
+        crate = self.fixture.root / LAB
+        self.fixture.write({
+            f"{LAB}/src/a.rs": (
+                "pub fn a() {}\n\n#[cfg(test)]\nmod tests {\n"
+                "    use std::{env as e, fs};\n"
+                "    #[test]\n    fn reads() {\n"
+                '        let _ = e::var("HOME");\n'
+                "    }\n}\n"
+            ),
+        })
+        self.assertEqual(no_environment_reads(crate), [])
+
     def test_lexer_blanks_comments_and_literals_only(self):
         # Each construct holds an env path that must not be found, then the
         # same construct followed by a real read that must be found once.

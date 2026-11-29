@@ -29,6 +29,12 @@ ENV_READS = re.compile(
     r"|\b(?:secure_)?getenv\b"
     r"|\benviron\b"
 )
+# A `use` item, up to its semicolon, and the two ways it can bind `env`
+# under another name: `env as e` (alone or in a group) and `env::{self as e}`.
+USE_ITEM = re.compile(r"\buse\b[^;]*;")
+ENV_AS = re.compile(r"\benv\s+as\s+([A-Za-z_][A-Za-z0-9_]*)")
+ENV_GROUP = re.compile(r"\benv\s*::\s*\{")
+SELF_AS = re.compile(r"\bself\s+as\s+([A-Za-z_][A-Za-z0-9_]*)")
 MOD_HEAD = re.compile(
     r"(?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s*(?:\([^)]*\))?\s*)?"
     r"mod\s+[A-Za-z_][A-Za-z0-9_]*\s*([{;])"
@@ -198,8 +204,35 @@ def _test_only(code):
     return False
 
 
+def _env_aliases(code, scanned):
+    """The names a `use` item in scanned code binds `env` to, except `_`."""
+    names = set()
+    for item in USE_ITEM.finditer(code):
+        if not scanned(item.start()):
+            continue
+        text = item.group(0)
+        names.update(m.group(1) for m in ENV_AS.finditer(text))
+        for group in ENV_GROUP.finditer(text):
+            # Keep only the text directly inside `env::{...}`: a `self`
+            # nested deeper names a module below env, not env.
+            top, depth = [], 1
+            for ch in text[group.end():]:
+                depth += (ch == "{") - (ch == "}")
+                if depth == 0:
+                    break
+                top.append(ch if depth == 1 and ch not in "{}" else " ")
+            names.update(m.group(1) for m in SELF_AS.finditer("".join(top)))
+    names.discard("_")
+    return names
+
+
 def no_environment_reads(crate: Path) -> list[str]:
-    """Environment reads in `src/**/*.rs` outside `#[cfg(test)]` modules."""
+    """Environment reads in `src/**/*.rs` outside `#[cfg(test)]` modules.
+
+    A read is an `env` path or macro, `getenv` or `environ`, or a path
+    through a name a non-test `use` item binds `env` to (`use std::env as
+    e;`, `use std::{env::{self as e}};`) in the same file.
+    """
     findings = []
     for path in sorted((Path(crate) / "src").rglob("*.rs")):
         code = _code_only(path.read_text(encoding="utf-8"))
@@ -212,10 +245,23 @@ def no_environment_reads(crate: Path) -> list[str]:
             end = _test_module_end(code, attr.end())
             if end is not None:
                 spans.append((attr.start(), end))
+
+        def scanned(offset):
+            return not any(a <= offset < b for a, b in spans)
+
+        rel = path.relative_to(crate)
         for read in ENV_READS.finditer(code):
-            if any(a <= read.start() < b for a, b in spans):
+            if not scanned(read.start()):
                 continue
             line = code.count("\n", 0, read.start()) + 1
-            rel = path.relative_to(crate)
             findings.append(f"{rel}:{line}: reads the environment: {read.group(0)}")
+        for alias in sorted(_env_aliases(code, scanned)):
+            for read in re.finditer(rf"\b{re.escape(alias)}\s*::", code):
+                if not scanned(read.start()):
+                    continue
+                line = code.count("\n", 0, read.start()) + 1
+                findings.append(
+                    f"{rel}:{line}: reads the environment through alias {alias}: "
+                    f"{read.group(0)}"
+                )
     return findings

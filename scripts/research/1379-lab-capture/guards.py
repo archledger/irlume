@@ -1,7 +1,13 @@
 """B11 guards: the lab capture crate stays outside the product.
 
 Each guard returns its findings as strings; an empty list passes. A guard
-that cannot run (a missing base ref, a failing cargo) raises instead.
+that cannot run (a missing base ref, no Cargo home or no cargo in it, a
+failing cargo) raises instead.
+
+Every git call runs with [git_env] and every Cargo call with [cargo_env],
+Cargo being rustup's proxy in the Cargo home's `bin` ([rustup_cargo]): the
+host runner imports these, so its gates and the guards share one definition
+of each.
 """
 
 import json
@@ -58,6 +64,100 @@ def git_env() -> dict[str, str]:
     return env
 
 
+class GateFailure(Exception):
+    """A gate that did not pass; the message says which and why."""
+
+
+# The names Cargo reads under each `.cargo` directory it searches.
+CARGO_CONFIGS = ("config.toml", "config")
+# Compilers and the oracle see no ambient include path, flag or locale.
+TOOL_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
+
+
+def cargo_home() -> Path:
+    """The Cargo home the test build and guard 2 use: `$CARGO_HOME` when
+    set and not empty, else `$HOME/.cargo`, as an absolute path.
+
+    Cargo reads its registry cache, the one dependency `libc` among it, and
+    a configuration file from there. Refuses when neither names a directory.
+    """
+    value = os.environ.get("CARGO_HOME")
+    if value:
+        home = Path(os.path.abspath(value))
+    elif os.environ.get("HOME"):
+        home = Path(os.path.abspath(os.environ["HOME"])) / ".cargo"
+    else:
+        home = None
+    if home is None:
+        raise GateFailure("neither CARGO_HOME nor HOME is set, so the run names no Cargo home;"
+                          " the test build cannot read the registry cache without one")
+    if not home.is_dir():
+        raise GateFailure(f"{'CARGO_HOME' if value else 'HOME'} names no Cargo home ({home} is"
+                          " not a directory); the test build cannot read the registry cache"
+                          " without one")
+    return home
+
+
+def check_cargo_configs(crate: Path, home: Path) -> None:
+    """Refuses when Cargo, run in `crate` with its home at `home`, would
+    read a configuration file.
+
+    Cargo reads `.cargo/config.toml` and `.cargo/config` from its working
+    directory and every ancestor up to `/`, and `config.toml` and `config`
+    in its home, so a file in the scratch directory or above it, or in the
+    Cargo home, would shape the test build without being in the commit. The
+    search starts at `crate`, so one inside the export refuses too. Anything
+    at any of these paths, file or not, refuses, named.
+    """
+    paths = [directory / ".cargo" / name
+             for directory in (crate, *crate.parents) for name in CARGO_CONFIGS]
+    paths += [home / name for name in CARGO_CONFIGS]
+    for path in paths:
+        if os.path.lexists(path):
+            raise GateFailure(f"Cargo would read {path} into the test build; "
+                              "remove it before the run")
+
+
+def cargo_env(target: Path | None = None) -> dict[str, str]:
+    """The whole environment of every Cargo call of the guards and of the
+    host runner: nothing else of the runner's own reaches Cargo, so no
+    `RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `RUSTC_WRAPPER` or other `CARGO_*`
+    variable shapes what is built or listed. `CARGO_TARGET_DIR` is `target`
+    when given (the test build) and absent otherwise (guard 2, which builds
+    nothing)."""
+    env = {
+        # /usr/bin only, as for the other gates: the linker `cc` and the
+        # tools rustup's toolchain runs. Cargo itself runs by absolute path.
+        "PATH": TOOL_ENV["PATH"],
+        # Compiler messages without the caller's locale.
+        "LC_ALL": TOOL_ENV["LC_ALL"],
+    }
+    if target is not None:
+        # Where the build writes, under the run's directory.
+        env["CARGO_TARGET_DIR"] = str(target)
+    # HOME locates ~/.rustup (the 1.88.0 toolchain) and ~/.cargo (the
+    # registry cache with `libc`); without it rustup and Cargo fall back to
+    # the passwd entry, which could be another home than the one
+    # [check_cargo_configs] examined. CARGO_HOME and RUSTUP_HOME pass only
+    # when the caller set them, for homes placed elsewhere.
+    for name in ("HOME", "CARGO_HOME", "RUSTUP_HOME"):
+        if os.environ.get(name):
+            env[name] = os.path.abspath(os.environ[name])
+    return env
+
+
+def rustup_cargo(home: Path) -> Path:
+    """`home/bin/cargo`, rustup's proxy, which handles `+1.88.0`: the one
+    Cargo every Cargo call of the guards and of the host runner runs, by
+    absolute path. Refuses when it is not an executable file, so a `cargo`
+    on the caller's PATH is never taken instead."""
+    cargo = home / "bin" / "cargo"
+    if not (cargo.is_file() and os.access(cargo, os.X_OK)):
+        raise GateFailure(f"{cargo} is not an executable; the test build and guard 2 run"
+                          " rustup's cargo from the Cargo home")
+    return cargo
+
+
 def _git(repo, *args):
     return subprocess.run(
         ("git", "-C", str(repo), *args),
@@ -98,22 +198,21 @@ def no_workspace_dependency(repo: Path) -> list[str]:
     directory, so a path dependency on it makes cargo refuse with "multiple
     workspace roots". That refusal, naming the lab directory, is the finding;
     any other cargo failure raises.
+
+    Cargo is the test build's: [rustup_cargo] of [cargo_home], run with
+    [cargo_env] as its whole environment. No Cargo home, or no executable
+    cargo in it, raises [GateFailure] as the test build does.
     """
     lab = (Path(repo) / LAB).resolve()
-    # shortcut: this call inherits the caller's environment, unlike the
-    # runner's test build. `PATH` picks the proxy, and `RUSTUP_HOME` or
-    # `HOME` the toolchain; the test build takes its toolchain from the
-    # caller's `RUSTUP_HOME` and `HOME` too, on purpose, but runs the proxy
-    # from the Cargo home by absolute path with `PATH=/usr/bin`. With
-    # `--no-deps` and `--offline` the call lists the root workspace's
-    # packages from their manifests and resolves nothing, which leaves the
-    # build's variables (`CARGO_*`, `RUSTFLAGS`, `RUSTC*`) nothing to
-    # shape. Give it the runner's `cargo_env` when this guard ever resolves
-    # dependencies.
+    cargo = rustup_cargo(cargo_home())
+    # No check_cargo_configs here: this runs in the working tree, where the
+    # repository's committed `.cargo/config.toml` applies to every Cargo
+    # command a developer runs, and with `--no-deps` nothing a configuration
+    # says changes the listing.
     run = subprocess.run(
-        ("cargo", "+1.88.0", "metadata", "--format-version", "1", "--no-deps",
+        (str(cargo), "+1.88.0", "metadata", "--format-version", "1", "--no-deps",
          "--offline", "--manifest-path", "Cargo.toml"),
-        cwd=repo, capture_output=True, text=True,
+        cwd=repo, capture_output=True, text=True, env=cargo_env(),
     )
     if run.returncode != 0:
         if "multiple workspace roots" in run.stderr and str(lab) in run.stderr:

@@ -89,8 +89,11 @@ stderr and exit status 1:
    that cannot run, stops the run before anything is built. Guard 1 reports
    a path outside the crate and `docs/superpowers/` that differs from the
    base in the working tree, in the index, in `HEAD`, or as an untracked
-   file that is not ignored. Guard 2 reports a root workspace package that
-   is, or depends on, the crate. Guard 3 reports a product file that names
+   file that is not ignored. Guard 2 runs `cargo +1.88.0 metadata
+   --format-version 1 --no-deps --offline` on the root workspace, in the
+   working tree, with the Cargo of the run described below the list, and
+   reports a root workspace package that is, or depends on, the crate.
+   Guard 3 reports a product file that names
    the crate as `irlume_book2_lab_capture`, `irlume-book2-lab-capture`,
    `book2_lab_` or `1379-lab-capture`. Guard 4 reports any `env::` path,
    `use std::env`, `env!`, `getenv` or `environ` in the crate's non-test
@@ -121,17 +124,12 @@ stderr and exit status 1:
 6. `test-build`: `cargo +1.88.0 test --locked --offline --no-run
    --message-format=json` of the export's `Cargo.toml`, run in the export's
    crate directory (so no Cargo configuration of the working tree applies),
-   into a target directory under `SCRATCH`. Cargo searches that directory and
-   every ancestor up to `/`, and its home (`$CARGO_HOME` when set, else
-   `$HOME/.cargo`), so the gate first refuses, naming the file, when any of
-   the directories holds `.cargo/config.toml` or `.cargo/config`, or the
-   home holds `config.toml` or `config`; with neither variable naming a
-   directory it refuses too. Cargo is rustup's proxy in the home's `bin`,
-   run with an explicit environment and nothing else of the caller's:
-   `PATH=/usr/bin`, `LC_ALL=C`, `CARGO_TARGET_DIR`, the caller's `HOME`, and
-   `CARGO_HOME` and `RUSTUP_HOME` only when the caller set them, so no
-   `RUSTFLAGS`, `RUSTC_WRAPPER` or other `CARGO_*` variable shapes the
-   build. Of every
+   into a target directory under `SCRATCH`, with the Cargo of the run
+   described below the list and `CARGO_TARGET_DIR` naming that directory.
+   Cargo searches the crate directory and every ancestor up to `/`, and its
+   home, so the gate first refuses, naming the file, when any of the
+   directories holds `.cargo/config.toml` or `.cargo/config`, or the home
+   holds `config.toml` or `config`. Of every
    `compiler-artifact` with `profile.test` true and an executable, of any
    target, there must be exactly one, and it must be the library
    `irlume_book2_lab_capture` (target kind `lib`): an integration test or a
@@ -152,6 +150,20 @@ stderr and exit status 1:
    tree must still be clean and `HEAD` the commit recorded, else the run is
    refused, with `HEAD moved from <first> to <last>` when it moved;
    `summary.txt` ends with the line that says the tree was checked again.
+
+The Cargo of a run is defined once, in `guards.py`, for guard 2 and
+`test-build` alike: rustup's proxy at `bin/cargo` in the Cargo home
+(`$CARGO_HOME` when set, else `$HOME/.cargo`), run by absolute path, never
+a `cargo` on the caller's `PATH`, with the environment `cargo_env` builds
+and nothing else of the caller's: `PATH=/usr/bin`, `LC_ALL=C`, the caller's
+`HOME`, `CARGO_HOME` and `RUSTUP_HOME` only when the caller set them, and
+`CARGO_TARGET_DIR` for the test build only. No `RUSTFLAGS`, `RUSTC_WRAPPER`
+or other `CARGO_*` variable of the caller's reaches either call. With
+neither variable naming a directory, or no executable file at that path,
+the gate refuses. Guard 2 does not check for Cargo configuration files: it
+runs in the working tree, where the repository's committed
+`.cargo/config.toml` applies to every Cargo command, and with `--no-deps` no
+configuration changes what it lists.
 
 The test executable never runs on the host. Everything the runner writes
 goes into a fresh `run-host.*` directory under `SCRATCH`: `summary.txt`

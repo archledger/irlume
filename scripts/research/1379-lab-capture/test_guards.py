@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -5,6 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import guards
 from guards import (
     changes_outside_allowlist,
     no_environment_reads,
@@ -38,6 +40,12 @@ FILES = {
     f"{LAB}/src/lib.rs": "",
 }
 ENV_READ = 'pub fn f() -> bool {\n    std::env::var("HOME").is_ok()\n}\n'
+
+
+def write_file(path: Path, text: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
 
 
 class Fixture:
@@ -219,6 +227,92 @@ class GuardTests(unittest.TestCase):
                 findings = no_workspace_dependency(self.fixture.root)
                 self.assertEqual(len(findings), 1, findings)
                 self.assertIn("irlume-book2-lab-capture", findings[0])
+
+    def decoy_on_path(self):
+        """A `cargo` first on a PATH that leaves a marker when it runs, with
+        the variables that would shape a Cargo call; the PATH and the
+        variables to set, and the marker."""
+        decoy = self.fixture.root / "decoy"
+        marker = self.fixture.root / "decoy-ran"
+        write_file(decoy / "cargo", f"#!/bin/sh\ntouch '{marker}'\nexit 1\n", 0o755)
+        ambient = {
+            "PATH": f"{decoy}:/usr/bin", "LC_ALL": "de_DE.UTF-8",
+            "RUSTFLAGS": "-Cdebuginfo=0", "CARGO_BUILD_RUSTFLAGS": "-Copt-level=3",
+            "RUSTC_WRAPPER": "/usr/bin/false", "CARGO_TARGET_DIR": str(decoy / "target"),
+            "CARGO_NET_OFFLINE": "false",
+        }
+        return ambient, marker
+
+    def test_guard_runs_the_cargo_home_cargo_with_an_explicit_environment(self):
+        # Guard 2 runs the Cargo of the runner's test build: rustup's cargo by
+        # absolute path in the Cargo home, with `cargo_env` as its whole
+        # environment, never the `cargo` first on the caller's PATH and
+        # nothing of the caller's CARGO_* or RUSTFLAGS.
+        home = self.fixture.root / "cargo-home"
+        record = self.fixture.root / "cargo-call.json"
+        write_file(home / "bin" / "cargo", (
+            "#!/usr/bin/python3 -I\nimport json, os, sys\n"
+            f"open({str(record)!r}, 'w').write(json.dumps("
+            "[sys.argv, os.getcwd(), dict(os.environ)]))\n"
+            "print(json.dumps({'packages': []}))\n"), 0o755)
+        user = self.fixture.root / "user"
+        user.mkdir()
+        rustup = self.fixture.root / "rustup"
+        ambient, marker = self.decoy_on_path()
+        given = {"HOME": str(user), "CARGO_HOME": str(home), "RUSTUP_HOME": str(rustup)}
+        with mock.patch.dict(os.environ, {**ambient, **given}, clear=True):
+            self.assertEqual(no_workspace_dependency(self.fixture.root), [])
+        argv, cwd, env = json.loads(record.read_text())
+        self.assertEqual(argv, [str(home / "bin" / "cargo"), "+1.88.0", "metadata",
+                                "--format-version", "1", "--no-deps", "--offline",
+                                "--manifest-path", "Cargo.toml"])
+        self.assertEqual(Path(cwd), self.fixture.root.resolve())
+        self.assertEqual(env, {"PATH": "/usr/bin", "LC_ALL": "C", **given})
+        self.assertFalse(marker.exists())
+
+    def test_guard_with_the_real_cargo_home_still_finds_a_path_dependency(self):
+        # The same call with this host's own Cargo home, under a caller whose
+        # PATH and variables would otherwise steer it: the root workspace
+        # reaching the lab crate by path is still the finding.
+        self.fixture.write({
+            "crates/x/Cargo.toml": FILES["crates/x/Cargo.toml"] + (
+                "\n[dependencies]\n"
+                'irlume-book2-lab-capture = { path = "../../' + LAB + '" }\n'
+            ),
+        })
+        ambient, marker = self.decoy_on_path()
+        with mock.patch.dict(os.environ, ambient):
+            findings = no_workspace_dependency(self.fixture.root)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("root workspace reaches irlume-book2-lab-capture by path", findings[0])
+        self.assertFalse(marker.exists())
+
+    def test_guard_refuses_without_the_cargo_home_cargo(self):
+        # No Cargo home, or no executable cargo in its `bin`, is the test
+        # build's refusal, raised by the guard; a `cargo` on PATH is never
+        # taken instead.
+        home = self.fixture.root / "cargo-home"
+        ambient, marker = self.decoy_on_path()
+        missing = str(self.fixture.root / "missing")
+        cases = {
+            "neither home set": ({}, None, "names no Cargo home"),
+            "CARGO_HOME missing": ({"CARGO_HOME": missing}, None, "names no Cargo home"),
+            "no cargo": ({"CARGO_HOME": str(home)}, None, "is not an executable"),
+            "not executable": ({"CARGO_HOME": str(home)}, 0o644, "is not an executable"),
+            "a directory": ({"CARGO_HOME": str(home)}, "dir", "is not an executable"),
+        }
+        for name, (given, cargo, refusal) in cases.items():
+            with self.subTest(name):
+                subprocess.run(("rm", "-rf", "--", str(home)), check=True)
+                home.mkdir()
+                if cargo == "dir":
+                    (home / "bin" / "cargo").mkdir(parents=True)
+                elif cargo is not None:
+                    write_file(home / "bin" / "cargo", "#!/bin/sh\nexit 0\n", cargo)
+                with mock.patch.dict(os.environ, {**ambient, **given}, clear=True), \
+                        self.assertRaisesRegex(guards.GateFailure, refusal):
+                    no_workspace_dependency(self.fixture.root)
+                self.assertFalse(marker.exists())
 
     def test_env_read_in_library_code_is_a_finding(self):
         crate = self.fixture.root / LAB

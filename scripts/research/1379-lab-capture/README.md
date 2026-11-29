@@ -57,7 +57,9 @@ Linux `988117cc1bb17338c586a4e21ade88b5397eac33` with
 `$UAPI/source.txt` with the lines `source: <commit>` and `dirty_lines: 0`
 (the line count of `git status --porcelain` in that checkout). Never
 substitute the host's `/usr/include`. `UAPI` and `SCRATCH` must be canonical
-directories under `/tmp/opencode`.
+directories under `/tmp/opencode`. `/lib` and `/lib64` must resolve to
+`/usr/lib`, as on Arch (`../1379-stage-a/run_isolated.py:51-53`); elsewhere
+the runner refuses with "unexpected Arch loader path".
 
 From the repository root:
 
@@ -70,17 +72,27 @@ python3 -B "$S/run_host.py" "$SCRATCH" "$UAPI"
 The runner runs these gates in order and stops at the first failure with
 `Host run refused at <gate>: <reason>` on stderr and exit status 1:
 
-1. `commit`: `git status --porcelain --untracked-files=all` must be empty, else the run is
-   refused with the changed paths; `HEAD` is recorded in `summary.txt`, so a
-   passing run is bound to one commit. Commit before running it.
+1. `commit`: `git status --porcelain --untracked-files=all` must be empty,
+   else the run is refused with the changed paths; `HEAD` is recorded in
+   `summary.txt`, so a passing run is bound to one commit. Commit before
+   running it.
 2. `guards`: the four guards of `guards.py`, with the base resolved as
    `git merge-base HEAD origin/main`, else `main`. Any finding, or a guard
-   that cannot run, stops the run before anything is built.
+   that cannot run, stops the run before anything is built. Guard 1 reports
+   a path outside the crate and `docs/superpowers/` that differs from the
+   base in the working tree, in `HEAD`, or as an untracked file that is not
+   ignored. Guard 2 reports a root workspace package that is, or depends
+   on, the crate. Guard 3 reports a product file that names the crate as
+   `irlume_book2_lab_capture`, `irlume-book2-lab-capture`, `book2_lab_` or
+   `1379-lab-capture`. Guard 4 reports any `env::` path, `use std::env`,
+   `env!`, `getenv` or `environ` in the crate's non-test code.
 3. `uapi-witness`: `$UAPI/source.txt` must name the pinned commit and a
    clean checkout; `native/check_uapi.sh` runs into an empty directory the
    runner creates, compiling against `$UAPI/include` only and checking the
    header trace; its `uapi.txt` must equal `fixtures/uapi-host.txt` byte for
-   byte.
+   byte. The witness prints every mirrored size, the offset of every field
+   the crate's non-test code reads or writes, and every mirrored constant
+   and request number.
 4. `oracle`: `native/reservation_oracle.cpp` is built with
    `../1379-lab-discovery/lab/lab_contract.cpp`, every kernel header taken
    from `$UAPI/include` through `-isystem`, and its `-H` trace is checked to
@@ -99,7 +111,9 @@ The runner runs these gates in order and stops at the first failure with
    no video, media, subdevice or TPM node, an empty `/run`, `/home`, `/sys`
    and `/etc`, and user and network namespaces other than the host's.
 7. `sandboxed-tests`: the receipt is checked again and the test executable
-   runs inside the same sandbox as `/lab-test`. Its output must hold one
+   runs as `/lab-test` in a second bubblewrap instance, built the same way
+   as the isolation check's; the namespace ids in `summary.txt` are those of
+   the isolation check's instance. Its output must hold one
    `running N tests` line and one
    `test result: ok. N passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`
    line with the same N, greater than 0, and N passing test lines. An empty,
@@ -111,9 +125,12 @@ goes into a fresh `run-host.*` directory under `SCRATCH`: `summary.txt`
 (with the header trace `uapi-headers.log`), `oracle/` (with
 `oracle-headers.log`), `cargo-test-build.log`, `rust-target/`, and the
 sandboxed run's `lab-test.out` and `lab-test.err`. Nothing is written inside
-the repository.
+the repository, with or without `-B`: the runner turns bytecode writing off
+before its imports.
 
-The individual checks:
+The runner runs its own gates only. Formatting, clippy, rustdoc, the release
+build and the Python tests are run by hand with the commands below; a green
+run of the runner is not those. The individual checks:
 
 ```sh
 cargo +1.88.0 fmt --manifest-path "$S/Cargo.toml" --all --check
@@ -125,7 +142,18 @@ python3 -B -m unittest discover -s "$S" -p 'test_*.py'
 ```
 
 Set `CARGO_TARGET_DIR="$SCRATCH/rust-target"` for the Cargo commands, so no
-build output lands in the tree.
+build output lands in the tree; the crate's `.gitignore` ignores a
+`/target/` left by a plain `cargo` command in the crate. `check_uapi.sh`
+refuses an output directory outside `/tmp/opencode`.
+
+Running the tests on the host during development is supported:
+`cargo +1.88.0 test --locked --offline --manifest-path "$S/Cargo.toml"` with
+a `CARGO_TARGET_DIR` outside the tree. The `[lib]` section sets
+`doctest = false`, so no doc example runs. The runner's sandboxed run is the
+evidence. The operation line accepts only paths of at most 100 bytes from
+`[A-Za-z0-9._/-]`, so a `TMPDIR` outside that charset fails the tests run
+this way. `test_guards.py` also checks that the crate's lockfile pins the
+same `libc` version and checksum as the root `Cargo.lock`.
 
 ## Formats
 
@@ -203,7 +231,8 @@ one trailing newline. A `reason` matches `[a-z0-9-]{1,64}`. An ordinal is 1,
   among them, is consumed and held as out of order: `ir-held-at-clearance`
   before `arm-request`, `ir-held-at-ports-idle` before `ports-query`, and
   `protocol` before the other two.
-- Timeouts: the operation line, `go` and `released` within `control-ms`;
+- Timeouts: the operation line within the bound the caller of
+  `accept_operation` supplies; `go` and `released` within `control-ms`;
   `clear` within `clearance-ms`; `ports-idle` within `ports-ms`;
   `phase-confirmed` within `phase-confirm-ms`.
 
@@ -251,7 +280,7 @@ The reasons `run_operation` sends as `hold <reason>` (from
 | `unresolved-attempt`, `unresolved-undo`, `unresolved-arm` | the journal holds such a record at start |
 | `journal-unreadable` | at start, the journal's directory cannot be listed, or holds a name that is not UTF-8 or an `undo.` or `arm.` name without a canonical ordinal |
 | `attempt-record-failed` | the attempt record cannot be written |
-| `protocol` | a worker line cannot be sent, or a supervisor line is unexpected or malformed |
+| `protocol` | after the attempt record: a worker line cannot be sent; a supervisor line is unexpected or malformed, or was already waiting before `phase-end` or `release-request`; or the channel reports an I/O error or an end of file |
 | `graph-unreadable`, `graph-mismatch` | a media node, or a node a `fmt` state names, cannot be opened or read, or a graph or ACTIVE format differs from the reservation's records; every node of a phase's `fmt` states is opened and read before any is compared, and a hold parks them all |
 | `helper-home-failed`, `helper-spawn-failed` | the helper's home directory or the spawn fails |
 | `helper-malformed-output` | the helper exited 0 but its output memfd does not parse |
@@ -306,7 +335,7 @@ frame) and the NV12 frame.
 ### Journal records
 
 In the journal directory, mode `0600`, `create_new`, the file and then the
-directory fsynced; text, the version first. A record read back (an
+directory fsynced; text, the version line `journal v1` first. A record read back (an
 `arm.*` record, for its clearance) is opened nonblocking, must be a regular
 file and is read within 4096 bytes; one that reaches the cap is
 unreadable.
@@ -360,11 +389,13 @@ plan must resolve.
   `CLONE_THREAD`, and admits ioctls only from `kDiscoveryRequests`
   (`discovery_supervisor.cpp:385-435`); the worker's second stage kills
   every `execve` (`discovery_worker.cpp:46-60`). A worker that spawns a
-  helper needs process creation, `execve` of the fixed helper path,
+  helper needs at least process creation, `execve` of the fixed helper path,
   `memfd_create`, `ftruncate`, `fcntl`, `pidfd_open`, `pidfd_send_signal`,
-  `wait4`, `socketpair` and socket I/O, `setrlimit`, `close_range`, `fsync`,
-  `renameat2`, `unlinkat`, `mkdir` and `rename`, and its ioctl list needs the
-  capture requests. The helper's own syscall and ioctl set is still to be
+  `kill` (`src/helper/spawn.rs:256`), `wait4`, `socketpair` and socket I/O,
+  `setrlimit`, `close_range`, `fsync`, `renameat2`, `unlinkat`, `mkdir` and
+  the `chmod` family (`fs::set_permissions` at `src/operation.rs:719`,
+  `src/receipts.rs:132` and `src/journal.rs:447`), and its ioctl list needs
+  the capture requests. The helper's own syscall and ioctl set is still to be
   enumerated, as the design's open items say.
 - The guard is called only from `match()` and `registerCameras()`:
   `configure()`, `start()` and `stop()` are uncovered, as the design's
@@ -413,10 +444,53 @@ plan must resolve.
   journal promises descriptor-only access; the journal's identity is checked
   once. Opening through the held directory descriptor is a candidate.
 - A start whose operation line names another journal is refused before the
-  journal's unresolved records are read, and an unreadable or malformed
-  record name in the journal is refused as well. Whether those should hold
-  instead is an open question for the design.
-- A supervisor answer that is buffered before the worker asked for it is
-  accepted; the Formats section calls an out-of-order line a protocol hold.
+  journal's unresolved records are read, and an unreadable journal or
+  record holds. The rung 2 binary must open the path the line names.
+- The worker holds on any supervisor answer that was already waiting
+  before its request. The supervisor must answer each request only after
+  the request arrives.
+- The helper inherits the worker's working directory, umask, signal mask
+  and ignored signals (std resets only `SIGPIPE`); the design lists none of
+  them.
+- The helper's control messages and its stderr are discarded
+  (`src/operation.rs:735-758`): an exit 0 with a `stop-report partial` or
+  `refused` message counts as `done`, as the Formats outcome table keys on
+  the exit code and the frames. Rung 2 decides who reads them and whether
+  such a message refuses.
+- The pinned `ipu3-cio2.c` (lines 1518-1519 and 1529) marks its sink pads
+  `MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT`, and both reservation
+  parsers refuse any pad flag other than plain sink or source (the graph
+  record in `src/topology.rs:228-232`). Decide that rule for both parsers
+  before CIO2 is ported into the simulator.
+- Exposure and gain are never checked against their queried ranges, and the
+  fake's exposure range is the backport's, 1 to 1704, while the lab
+  simulator's is 1 to 32; only the fake's gain range is the lab's.
+- A held IR phase writes no receipt, so frames captured before the hold are
+  on no record; the `arm.<n>` record still shows the armed window. The plan
+  does not say whether a hold owes a receipt.
+- `arm-recorded` carries the digest of the operation line, not of the
+  `arm.N` bytes; the plan does not say which digest is meant.
+- The reservation parser is a line-for-line port of the C++ one, so it
+  accepts leading zeros and any byte but space and newline in the `front`,
+  `media`, `ipa` and path tokens, and any `u32` as the `ir` bus code.
+- `burst` returns `parked: None` on a hold while `bind` and `finish` return
+  `Some`; the one caller is right today, and the type does not enforce it.
+  Make `burst` consume the phase or return a token that `finish` requires.
+- A hold whose disarm failed is safe only while the process lives. Exit
+  closes the video node and the kernel stops the stream, but the strobe
+  cache stays at 1.
+- `Unreaped` drops the pidfd and the child handle
+  (`src/helper/spawn.rs:273-275`), so the hold owns no handle on a helper
+  that may still hold camera nodes. Rung 2 carries the pidfd inside the
+  hold.
+- `clearance-ms` is a wait bound, not a validity lifetime: no deadline is
+  rechecked between the `clear` and the strobe write, across two syncs and a
+  send.
+- A `clear` that arrives at once arms the burst before any pre-arm frame
+  exists, as the plan's own test specifies; if the supervisor must see
+  pre-arm frames before it clears, that is the supervisor's rule.
+- A failed cleanup after a `Buffers` fault (`munmap`, `REQBUFS(0)` or the
+  link restore) holds at `buffers`, the fault's step, not at the cleanup's
+  as a failed cleanup from `Queue` on does.
 - `OutputMemfd::parse` does not require the frame sequences to increase;
   the Formats section is silent on it.

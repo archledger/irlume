@@ -1,11 +1,13 @@
 """Host runner for the Book 2 lab capture crate.
 
 python3 -B run_host.py SCRATCH UAPI runs every gate in order and stops at
-the first failure: a clean tree at one commit, the four guards, the UAPI witness against
-fixtures/uapi-host.txt, the C++ reservation oracle against validity.txt,
-the test build, and the crate's tests inside the Stage A sandbox. The test
-executable never runs on the host. Everything the runner writes goes to a
-fresh run-host.* directory under SCRATCH.
+the first failure: a clean tree at one commit, the four guards, an export of
+that commit, the UAPI witness against fixtures/uapi-host.txt, the C++
+reservation oracle against validity.txt, the test build, and the crate's
+tests inside the Stage A sandbox. Every gate that compiles or runs crate
+code reads the export, never the working tree. The test executable never
+runs on the host. Everything the runner writes goes to a fresh run-host.*
+directory under SCRATCH.
 """
 
 import difflib
@@ -35,10 +37,13 @@ from guards import (  # noqa: E402
 )
 
 PIN = "988117cc1bb17338c586a4e21ade88b5397eac33"
-CHECK_UAPI = HERE / "native" / "check_uapi.sh"
-GOLDEN = HERE / "fixtures" / "uapi-host.txt"
-FIXTURES = HERE / "fixtures" / "reservation"
-LAB = HERE.parent / "1379-lab-discovery" / "lab"
+# The paths of the recorded commit the gates build from, relative to the
+# repository root: the crate, the lab whose lab_contract.cpp the oracle
+# links, and the Stage A header check that check_uapi.sh runs from beside it.
+CRATE = "scripts/research/1379-lab-capture"
+LAB_DIR = "scripts/research/1379-lab-discovery"
+EXPORTED = (CRATE, LAB_DIR, "scripts/research/1379-stage-a/native/check_headers.py")
+GOLDEN = "uapi-host.txt"
 LAB_TEST = "irlume_book2_lab_capture"
 GUARDS = (
     "changes_outside_allowlist", "no_workspace_dependency",
@@ -96,9 +101,8 @@ def check_tree(repo: Path) -> str:
     """`HEAD`, once `git status --porcelain` shows the tree has no change.
 
     The runner calls it before its first gate and again after its last, and
-    fails when `HEAD` differs between the two: a passing run is then bound
-    to one commit, as the gates build the live tree, which held exactly what
-    `HEAD` holds at both ends.
+    fails when `HEAD` differs between the two. The gates build an export of
+    the commit recorded first ([export_tree]), never the working tree.
     """
     status = subprocess.run(
         ("git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"),
@@ -111,6 +115,29 @@ def check_tree(repo: Path) -> str:
         ("git", "-C", str(repo), "rev-parse", "HEAD"),
         check=True, capture_output=True, text=True, timeout=30,
     ).stdout.strip()
+
+
+def export_tree(repo: Path, head: str, work: Path) -> Path:
+    """work/export: `git archive` of `head` at the EXPORTED paths, unpacked.
+
+    The export comes from the commit object, so no edit of the working tree,
+    made or reverted at any time during the run, reaches a gate that reads it.
+    """
+    export = work / "export"
+    export.mkdir()
+    archive = work / "export.tar"
+    subprocess.run(
+        ("git", "-C", str(repo), "archive", "--format=tar", f"--output={archive}",
+         head, "--", *EXPORTED),
+        stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True, timeout=120,
+    )
+    subprocess.run(
+        ("tar", "-x", "--no-same-owner", "-f", str(archive), "-C", str(export)),
+        stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True,
+        env=TOOL_ENV, timeout=120,
+    )
+    archive.unlink()
+    return export
 
 
 def run_guards(repo: Path, base: str) -> None:
@@ -131,8 +158,7 @@ def check_uapi_source(uapi: Path) -> None:
         raise GateFailure(f"{uapi}/source.txt does not name a clean checkout of {PIN}")
 
 
-def check_witness(uapi: Path, work: Path, *, script: Path = CHECK_UAPI,
-                  golden: Path = GOLDEN) -> None:
+def check_witness(uapi: Path, work: Path, *, script: Path, golden: Path) -> None:
     """check_uapi.sh into an empty work/uapi, then its output against golden."""
     out = work / "uapi"
     out.mkdir()
@@ -141,7 +167,7 @@ def check_witness(uapi: Path, work: Path, *, script: Path = CHECK_UAPI,
         run = subprocess.run(
             ("bash", str(script), str(uapi), str(out)),
             stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-            env=TOOL_ENV, timeout=300,
+            env=TOOL_ENV, cwd=work, timeout=300,
         )
     if run.returncode != 0:
         raise GateFailure(f"check_uapi.sh exited {run.returncode}:\n"
@@ -159,8 +185,9 @@ def check_witness(uapi: Path, work: Path, *, script: Path = CHECK_UAPI,
         raise GateFailure(f"{derived} differs from {golden}:\n" + "".join(diff)[-2000:])
 
 
-def build_oracle(uapi: Path, work: Path) -> Path:
-    """The C++ oracle with every kernel header from UAPI, its trace checked."""
+def build_oracle(uapi: Path, work: Path, crate: Path, lab: Path) -> Path:
+    """The C++ oracle from crate and lab, every kernel header from UAPI, its
+    trace checked."""
     out = work / "oracle"
     out.mkdir()
     binary = out / "reservation_oracle"
@@ -168,10 +195,10 @@ def build_oracle(uapi: Path, work: Path) -> Path:
     with trace.open("w", encoding="utf-8") as stream:
         run = subprocess.run(
             ("g++", "-std=c++20", "-O2", "-H", "-isystem", str(uapi / "include"),
-             "-I", str(LAB), str(HERE / "native" / "reservation_oracle.cpp"),
-             str(LAB / "lab_contract.cpp"), "-o", str(binary)),
+             "-I", str(lab), str(crate / "native" / "reservation_oracle.cpp"),
+             str(lab / "lab_contract.cpp"), "-o", str(binary)),
             stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-            env=TOOL_ENV, timeout=300,
+            env=TOOL_ENV, cwd=work, timeout=300,
         )
     text = trace.read_text(encoding="utf-8")
     if run.returncode != 0:
@@ -180,7 +207,7 @@ def build_oracle(uapi: Path, work: Path) -> Path:
     return binary
 
 
-def check_oracle(oracle: Path, fixtures: Path = FIXTURES) -> tuple[int, int]:
+def check_oracle(oracle: Path, fixtures: Path) -> tuple[int, int]:
     """Each fixture's oracle verdict against validity.txt, except cpp-unknown.
 
     Returns the number of fixtures compared and of cpp-unknown fixtures.
@@ -221,16 +248,18 @@ def check_oracle(oracle: Path, fixtures: Path = FIXTURES) -> tuple[int, int]:
     return compared, unknown
 
 
-def build_tests(work: Path) -> Path:
-    """The crate's one test executable, built into work, with its receipt."""
+def build_tests(work: Path, crate: Path) -> Path:
+    """The one test executable of the crate at `crate`, built into work, with
+    its receipt. Cargo runs in `crate`, so no Cargo configuration of the
+    working tree applies."""
     target = work / "rust-target"
     target.mkdir()
     log = work / "cargo-test-build.log"
     with log.open("w", encoding="utf-8") as stream:
         build = subprocess.run(
             ("cargo", "+1.88.0", "test", "--locked", "--offline", "--no-run",
-             "--message-format=json", "--manifest-path", str(HERE / "Cargo.toml")),
-            env={**os.environ, "CARGO_TARGET_DIR": str(target)},
+             "--message-format=json", "--manifest-path", str(crate / "Cargo.toml")),
+            env={**os.environ, "CARGO_TARGET_DIR": str(target)}, cwd=crate,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stream,
             text=True, timeout=1800,
         )
@@ -322,15 +351,22 @@ def run_gates(scratch: Path, uapi: Path) -> int:
     base = _gate("guards", resolve_base, repo)
     _gate("guards", run_guards, repo, base)
     summary.add(f"guards 4 passed against base {base}")
+    export = _gate("export", export_tree, repo, head, work)
+    crate, lab = export / CRATE, export / LAB_DIR / "lab"
+    summary.add(f"export {export} holds commit {head} ({', '.join(EXPORTED)});"
+                " every later gate builds from it, not from the working tree")
     _gate("uapi-witness", check_uapi_source, uapi)
-    _gate("uapi-witness", check_witness, uapi, work)
-    summary.add(f"uapi-witness {work / 'uapi' / 'uapi.txt'} equals {GOLDEN.name}"
+    _gate("uapi-witness", lambda: check_witness(
+        uapi, work, script=crate / "native" / "check_uapi.sh",
+        golden=crate / "fixtures" / GOLDEN))
+    summary.add(f"uapi-witness {work / 'uapi' / 'uapi.txt'} equals {GOLDEN}"
                 f" (trace {work / 'uapi' / 'uapi-headers.log'})")
-    oracle = _gate("oracle", build_oracle, uapi, work)
-    compared, unknown = _gate("oracle", check_oracle, oracle)
+    oracle = _gate("oracle", build_oracle, uapi, work, crate, lab)
+    compared, unknown = _gate("oracle", check_oracle, oracle,
+                              crate / "fixtures" / "reservation")
     summary.add(f"oracle {compared} fixtures agree with validity.txt, {unknown} cpp-unknown"
                 f" (trace {work / 'oracle' / 'oracle-headers.log'})")
-    test_bin = _gate("test-build", build_tests, work)
+    test_bin = _gate("test-build", build_tests, work, crate)
     summary.add(f"test-executable {executable_receipt(test_bin)}".rstrip())
     inner = _gate("isolation", check_isolation)
     summary.add(f"isolation {' '.join(inner)}")

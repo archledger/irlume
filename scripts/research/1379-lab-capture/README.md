@@ -70,14 +70,15 @@ SCRATCH=$(mktemp -d /tmp/opencode/book2-r1.XXXXXXXX)
 python3 -B "$S/run_host.py" "$SCRATCH" "$UAPI"
 ```
 
-The runner runs these gates in order and stops at the first failure with
-`Host run refused at <gate>: <reason>` on stderr and exit status 1:
+The runner checks that the working tree is clean before its first gate and
+again after its last, and builds every gate from an export of the commit it
+recorded, never from the working tree. It runs these gates in order and
+stops at the first failure with `Host run refused at <gate>: <reason>` on
+stderr and exit status 1:
 
 1. `commit`: `git status --porcelain --untracked-files=all` must be empty,
    else the run is refused with the changed paths; `HEAD` is recorded in
-   `summary.txt`, and the `tree-end` gate checks the tree again after the
-   last gate, so a passing run is bound to one commit. Commit before
-   running it.
+   `summary.txt`. Commit before running it.
 2. `guards`: the four guards of `guards.py`, with the base resolved as
    `git merge-base HEAD origin/main`, else `main`. Any finding, or a guard
    that cannot run, stops the run before anything is built. Guard 1 reports
@@ -90,31 +91,41 @@ The runner runs these gates in order and stops at the first failure with
    `use std::env`, `env!`, `getenv` or `environ` in the crate's non-test
    code, and any path through a name a non-test `use` item of the same file
    binds `env` to (`use std::env as e;`, `use std::{env::{self as e}};`).
-3. `uapi-witness`: `$UAPI/source.txt` must name the pinned commit and a
-   clean checkout; `native/check_uapi.sh` runs into an empty directory the
-   runner creates, compiling against `$UAPI/include` only and checking the
-   header trace; its `uapi.txt` must equal `fixtures/uapi-host.txt` byte for
-   byte. The witness prints every mirrored size, the offset of every field
-   the crate's non-test code reads or writes, and every mirrored constant
-   and request number.
-4. `oracle`: `native/reservation_oracle.cpp` is built with
-   `../1379-lab-discovery/lab/lab_contract.cpp`, every kernel header taken
-   from `$UAPI/include` through `-isystem`, and its `-H` trace is checked to
-   stay there. Its verdict on each fixture must equal `validity.txt`, except
+   The guards and the Stage A helpers the runner imports are read from the
+   working tree, which the `commit` gate found equal to `HEAD`.
+3. `export`: `git archive` of the recorded commit at this crate,
+   `../1379-lab-discovery` and `../1379-stage-a/native/check_headers.py`
+   (which `check_uapi.sh` runs), unpacked into `export/`. Every later gate
+   that compiles or runs crate code takes its sources, fixtures and manifest
+   from there, so an edit of the working tree during the run, even one
+   reverted before `tree-end`, reaches no gate; `summary.txt` says so.
+4. `uapi-witness`: `$UAPI/source.txt` must name the pinned commit and a
+   clean checkout; the export's `native/check_uapi.sh` runs into an empty
+   directory the runner creates, compiling against `$UAPI/include` only
+   and checking the header trace; its `uapi.txt` must equal the export's
+   `fixtures/uapi-host.txt` byte for byte. The witness prints every
+   mirrored size, the offset of every field the crate's non-test code
+   reads or writes, and every mirrored constant and request number.
+5. `oracle`: the export's `native/reservation_oracle.cpp` is built with
+   its `../1379-lab-discovery/lab/lab_contract.cpp`, every kernel header
+   taken from `$UAPI/include` through `-isystem`, and its `-H` trace is
+   checked to stay there. Its verdict on each fixture must equal `validity.txt`, except
    for the `cpp-unknown` fixtures (those with `ir` or `state` records, which
    the C++ parser refuses as unknown). `validity.txt` must name exactly the
    fixture files, sorted, and at least one verdict must be compared.
-5. `test-build`: `cargo +1.88.0 test --locked --offline --no-run
-   --message-format=json` into a target directory under `SCRATCH`. Of every
+6. `test-build`: `cargo +1.88.0 test --locked --offline --no-run
+   --message-format=json` of the export's `Cargo.toml`, run in the export's
+   crate directory (so no Cargo configuration of the working tree applies),
+   into a target directory under `SCRATCH`. Of every
    `compiler-artifact` with `profile.test` true and an executable, of any
    target, there must be exactly one, and it must be the library
    `irlume_book2_lab_capture` (target kind `lib`): an integration test or a
    binary would add a second, which refuses. Its SHA-256 receipt is written
    beside it.
-6. `isolation`: the Stage A preflight runs inside the sandbox and must find
+7. `isolation`: the Stage A preflight runs inside the sandbox and must find
    no video, media, subdevice or TPM node, an empty `/run`, `/home`, `/sys`
    and `/etc`, and user and network namespaces other than the host's.
-7. `sandboxed-tests`: the receipt is checked again and the test executable
+8. `sandboxed-tests`: the receipt is checked again and the test executable
    runs as `/lab-test` in a second bubblewrap instance, built the same way
    as the isolation check's; the namespace ids in `summary.txt` are those of
    the isolation check's instance. Its output must hold one
@@ -122,16 +133,15 @@ The runner runs these gates in order and stops at the first failure with
    `test result: ok. N passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`
    line with the same N, greater than 0, and N passing test lines. An empty,
    failed, ignored or filtered run fails.
-8. `tree-end`: the `commit` gate's check again, after the last gate: the
+9. `tree-end`: the `commit` gate's check again, after the last gate: the
    tree must still be clean and `HEAD` the commit recorded, else the run is
-   refused, with `HEAD moved from <first> to <last>` when it moved. The
-   gates build the live tree, so this binds what they built to that commit;
+   refused, with `HEAD moved from <first> to <last>` when it moved;
    `summary.txt` ends with the line that says the tree was checked again.
 
 The test executable never runs on the host. Everything the runner writes
 goes into a fresh `run-host.*` directory under `SCRATCH`: `summary.txt`
-(the record of each gate, also printed), `check_uapi.log` and `uapi/`
-(with the header trace `uapi-headers.log`), `oracle/` (with
+(the record of each gate, also printed), `export/`, `check_uapi.log` and
+`uapi/` (with the header trace `uapi-headers.log`), `oracle/` (with
 `oracle-headers.log`), `cargo-test-build.log`, `rust-target/`, and the
 sandboxed run's `lab-test.out` and `lab-test.err`. Nothing is written inside
 the repository, with or without `-B`: the runner turns bytecode writing off

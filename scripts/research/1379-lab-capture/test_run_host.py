@@ -70,6 +70,7 @@ class Case(unittest.TestCase):
         self.patch("resolve_base", return_value="base")
         for guard in run_host.GUARDS:
             self.patch(guard, return_value=[])
+        self.patch("export_tree", return_value=self.root / "export")
         self.patch("check_witness", return_value=None)
         self.patch("build_oracle", return_value=self.root / "oracle")
         self.patch("check_oracle", return_value=(4, 3))
@@ -127,8 +128,9 @@ class RunHostTests(Case):
         self.assertTrue(set(checked).isdisjoint(OUTER))
 
     def test_guard_failure_stops_before_any_build(self):
-        later = ("check_uapi_source", "check_witness", "build_oracle", "check_oracle",
-                 "build_tests", "check_isolation", "run_sandboxed", "sandbox_run")
+        later = ("export_tree", "check_uapi_source", "check_witness", "build_oracle",
+                 "check_oracle", "build_tests", "check_isolation", "run_sandboxed",
+                 "sandbox_run")
         cases = {
             "finding": {"return_value": ["changed outside the allowlist: Cargo.toml"]},
             "guard cannot run": {"side_effect": subprocess.CalledProcessError(128, ("git",))},
@@ -266,9 +268,10 @@ class RunHostTests(Case):
             '#!/bin/sh\nset -e\nT=$CARGO_TARGET_DIR\nmkdir -p "$T/debug/deps"\n' + make
             + f'sed "s|@T@|$T|g" "{bin_dir}/messages.jsonl"\n'), 0o755)
         work = Path(tempfile.mkdtemp(dir=self.root))
+        crate = Path(tempfile.mkdtemp(dir=self.root))
         path = f"{bin_dir}:{os.environ.get('PATH', '/usr/bin')}"
         with mock.patch.dict(os.environ, {"PATH": path}):
-            return run_host.build_tests(work), work
+            return run_host.build_tests(work, crate), work
 
     def test_second_test_executable_fails(self):
         lab = ("irlume_book2_lab_capture", ["lib"], True, True)
@@ -309,6 +312,7 @@ class RunHostTests(Case):
         self.assertIn("lab-tests 3 passed in the sandbox", out)
         self.assertEqual((work / "lab-test.out").read_text(encoding="utf-8"), GOOD_RUN)
         self.assertIn(f"commit {HEAD} with a clean tree\n", summary)
+        self.assertIn(f"export {self.root / 'export'} holds commit {HEAD}", summary)
         self.assertTrue(summary.endswith(
             f"tree-end commit {HEAD} with a clean tree, checked again after the last gate\n"))
         self.assertEqual(run_host.check_tree.call_count, 2)
@@ -338,18 +342,151 @@ class RunHostTests(Case):
                 else:
                     self.assertIn("x.rs", err)
 
-    def git_repo(self) -> Path:
+    def git_repo(self, files=None) -> Path:
+        """A repository whose one commit holds tracked.txt and `files`."""
         repo = self.root / "repo"
         env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid",
                "PATH": os.environ.get("PATH", "/usr/bin")}
         write(repo / "tracked.txt", "one\n")
+        for name, text in (files or {}).items():
+            write(repo / name, text)
         for args in (("init", "-q", "-b", "main"), ("add", "-A"),
                      ("commit", "-q", "--no-gpg-sign", "-m", "base")):
             subprocess.run(("git", "-C", str(repo), *args), check=True, env=env,
                            capture_output=True)
         return repo
+
+    def head_of(self, repo: Path) -> str:
+        return subprocess.run(("git", "-C", str(repo), "rev-parse", "HEAD"), check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def export_files(self) -> dict[str, str]:
+        """One committed file under each exported path, and one outside them."""
+        files = {f"{path}/x.txt" if path.endswith(("capture", "discovery")) else path:
+                 f"committed {path}\n" for path in run_host.EXPORTED}
+        files[f"{run_host.CRATE}/Cargo.toml"] = "committed manifest\n"
+        files[f"{run_host.LAB_DIR}/lab/lab_contract.cpp"] = "committed lab\n"
+        files["scripts/research/1379-stage-a/run_isolated.py"] = "not exported\n"
+        return files
+
+    def test_export_holds_the_recorded_commit_not_the_working_tree(self):
+        files = self.export_files()
+        repo = self.git_repo(files)
+        head = self.head_of(repo)
+        manifest = repo / run_host.CRATE / "Cargo.toml"
+        # Edited and untracked before the export: neither reaches it.
+        write(manifest, "edited manifest\n")
+        write(repo / run_host.CRATE / "untracked.rs", "new\n")
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        export = run_host.export_tree(repo, head, work)
+        self.assertEqual(export, work / "export")
+        got = {p.relative_to(export).as_posix(): p.read_text(encoding="utf-8")
+               for p in export.rglob("*") if p.is_file()}
+        want = {name: text for name, text in files.items()
+                if name != "scripts/research/1379-stage-a/run_isolated.py"}
+        self.assertEqual(got, want)
+        # An edit of the working tree after the export changes nothing in it.
+        write(manifest, "edited again\n")
+        exported = export / run_host.CRATE / "Cargo.toml"
+        self.assertEqual(exported.read_text(encoding="utf-8"), "committed manifest\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            run_host.export_tree(repo, "f" * 40, Path(tempfile.mkdtemp(dir=self.root)))
+
+    def test_gates_take_their_input_from_the_export(self):
+        repo = self.git_repo(self.export_files())
+        head = self.head_of(repo)
+        manifest = repo / run_host.CRATE / "Cargo.toml"
+        binary, marker = fake_test_binary(self.root)
+        self.patch("repo_root", return_value=repo)
+        self.patch("resolve_base", return_value="base")
+        for guard in run_host.GUARDS:
+            self.patch(guard, return_value=[])
+        calls = {}
+
+        def witness(*args, **kwargs):
+            calls["check_witness"] = (args, kwargs)
+            # An edit that a later gate could read, reverted before tree-end.
+            write(manifest, "edited during the run\n")
+
+        def tests(*args, **kwargs):
+            calls["build_tests"] = (args, kwargs)
+            crate = Path(args[1])
+            calls["manifest seen"] = (crate / "Cargo.toml").read_text(encoding="utf-8")
+            write(manifest, "committed manifest\n")
+            return binary
+
+        def recorder(name, value=None):
+            def record(*args, **kwargs):
+                calls[name] = (args, kwargs)
+                return value
+            return record
+
+        self.patch("check_uapi_source", return_value=None)
+        self.patch("check_witness", side_effect=witness)
+        self.patch("build_oracle", side_effect=recorder("build_oracle", self.root / "oracle"))
+        self.patch("check_oracle", side_effect=recorder("check_oracle", (4, 3)))
+        self.patch("build_tests", side_effect=tests)
+        self.patch("check_isolation", return_value=SANDBOXED.splitlines())
+        self.patch("sandbox_run",
+                   return_value=subprocess.CompletedProcess(("/lab-test",), 0, GOOD_RUN, ""))
+        code, out, err = run_main(self.scratch, self.uapi)
+        self.assertEqual((code, err), (0, ""))
+        self.assertFalse(marker.exists())
+        work, = self.scratch.glob("run-host.*")
+        export = work / "export"
+        crate, lab = export / run_host.CRATE, export / run_host.LAB_DIR / "lab"
+        self.assertEqual(calls["check_witness"],
+                         ((self.uapi, work), {"script": crate / "native" / "check_uapi.sh",
+                                              "golden": crate / "fixtures" / "uapi-host.txt"}))
+        self.assertEqual(calls["build_oracle"], ((self.uapi, work, crate, lab), {}))
+        self.assertEqual(calls["check_oracle"],
+                         ((self.root / "oracle", crate / "fixtures" / "reservation"), {}))
+        self.assertEqual(calls["build_tests"], ((work, crate), {}))
+        self.assertEqual(calls.pop("manifest seen"), "committed manifest\n")
+        for name, (args, kwargs) in calls.items():
+            for value in (*args, *kwargs.values()):
+                self.assertFalse(Path(value).is_relative_to(repo), f"{name}: {value}")
+        summary = (work / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn(f"export {export} holds commit {head}", summary)
+
+    def test_each_command_names_paths_under_the_export(self):
+        export = self.root / "export"
+        crate, lab = export / run_host.CRATE, export / run_host.LAB_DIR / "lab"
+        tree = run_host.HERE.parent
+        argvs = []
+
+        def refuse(argv, **kwargs):
+            argvs.append((argv, kwargs.get("cwd")))
+            return subprocess.CompletedProcess(argv, 1, "", "")
+
+        steps = {
+            "check_witness": lambda work: run_host.check_witness(
+                self.uapi, work, script=crate / "native" / "check_uapi.sh",
+                golden=crate / "fixtures" / "uapi-host.txt"),
+            "build_oracle": lambda work: run_host.build_oracle(self.uapi, work, crate, lab),
+            "build_tests": lambda work: run_host.build_tests(work, crate),
+        }
+        sources = {
+            "check_witness": [crate / "native" / "check_uapi.sh"],
+            "build_oracle": [crate / "native" / "reservation_oracle.cpp",
+                             lab / "lab_contract.cpp", lab],
+            "build_tests": [crate / "Cargo.toml"],
+        }
+        for name, step in steps.items():
+            with self.subTest(name), mock.patch.object(run_host.subprocess, "run", refuse):
+                argvs.clear()
+                work = Path(tempfile.mkdtemp(dir=self.root))
+                with self.assertRaises(run_host.GateFailure):
+                    step(work)
+                (argv, cwd), = argvs
+                for source in sources[name]:
+                    self.assertIn(str(source), argv)
+                # Cargo reads its configuration from its directory upward.
+                self.assertEqual(cwd, crate if name == "build_tests" else work)
+                for arg in (*argv, cwd):
+                    self.assertFalse(str(arg).startswith(str(tree)), f"{name}: {arg}")
 
     def test_run_is_bound_to_a_clean_commit(self):
         repo = self.git_repo()

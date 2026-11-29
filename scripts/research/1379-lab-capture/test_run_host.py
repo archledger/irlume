@@ -1,0 +1,261 @@
+import contextlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import run_host
+from artifact_receipt import executable_receipt
+
+SCRATCH = "/tmp/opencode"
+PIN = "988117cc1bb17338c586a4e21ade88b5397eac33"
+GOOD_RUN = (
+    "\nrunning 3 tests\n"
+    "test a::one ... ok\n"
+    "test a::two ... ok\n"
+    "test b::three ... ok\n"
+    "\n"
+    "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; "
+    "finished in 0.01s\n\n"
+)
+OUTER = [os.readlink("/proc/self/ns/user"), os.readlink("/proc/self/ns/net")]
+SANDBOXED = "user:[1]\nnet:[2]\n"
+
+
+def write(path: Path, text: str, mode: int = 0o644) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def fake_test_binary(root: Path) -> tuple[Path, Path]:
+    """An executable that leaves a marker if anything runs it, with its receipt."""
+    marker = root / "ran-on-host"
+    binary = write(root / "lab-test", f"#!/bin/sh\ntouch '{marker}'\n", 0o755)
+    binary.with_name("lab-test.sha256").write_text(executable_receipt(binary), encoding="utf-8")
+    return binary, marker
+
+
+def run_main(scratch: Path, uapi: Path) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = run_host.main([str(scratch), str(uapi)])
+    return code, out.getvalue(), err.getvalue()
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="run-host-test.", dir=SCRATCH))
+        self.addCleanup(subprocess.run, ("rm", "-rf", "--", str(self.root)), check=True)
+        self.scratch = self.root / "scratch"
+        self.scratch.mkdir()
+        self.uapi = self.root / "uapi"
+        write(self.uapi / "source.txt", f"source: {PIN}\ndirty_lines: 0\nmake: 7.3.5.\n")
+
+    def patch(self, name, **kwargs):
+        patcher = mock.patch.object(run_host, name, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def pass_gates_before_isolation(self, binary: Path):
+        """Every gate before the sandbox passes, without the real toolchain."""
+        self.patch("repo_root", return_value=self.root)
+        self.patch("resolve_base", return_value="base")
+        for guard in run_host.GUARDS:
+            self.patch(guard, return_value=[])
+        self.patch("check_witness", return_value=None)
+        self.patch("build_oracle", return_value=self.root / "oracle")
+        self.patch("check_oracle", return_value=(4, 3))
+        self.patch("build_tests", return_value=binary)
+
+
+class RunHostTests(Case):
+    def test_isolation_unavailable_fails_closed(self):
+        binary, marker = fake_test_binary(self.root)
+        self.pass_gates_before_isolation(binary)
+        lab_runs = []
+
+        def namespaces_shared(argv, **_):
+            if argv[0] == "/lab-test":
+                lab_runs.append(argv)
+                return subprocess.CompletedProcess(argv, 0, GOOD_RUN, "")
+            return subprocess.CompletedProcess(argv, 0, "\n".join(OUTER) + "\n", "")
+
+        def preflight_then_lab_fails(argv, **_):
+            if argv[0] == "/lab-test":
+                lab_runs.append(argv)
+                raise subprocess.CalledProcessError(1, argv, "", "bwrap: setting up uid map")
+            return subprocess.CompletedProcess(argv, 0, SANDBOXED, "")
+
+        cases = {
+            "bubblewrap missing": FileNotFoundError(2, "No such file", "/usr/bin/bwrap"),
+            "bubblewrap refuses": subprocess.CalledProcessError(
+                1, ("bwrap",), "", "bwrap: No permissions to create a new namespace"),
+            "namespaces not unshared": namespaces_shared,
+            "sandboxed run fails": preflight_then_lab_fails,
+        }
+        for name, effect in cases.items():
+            with self.subTest(name):
+                lab_runs.clear()
+                with mock.patch.object(run_host, "sandbox_run", side_effect=effect):
+                    code, out, err = run_main(self.scratch, self.uapi)
+                self.assertEqual(code, 1)
+                self.assertIn("Host run refused at", err)
+                self.assertNotIn("Host run passed", out)
+                self.assertFalse(marker.exists(), "the test executable ran on the host")
+                if name != "sandboxed run fails":
+                    self.assertEqual(lab_runs, [])
+
+    def test_host_devices_and_paths_are_absent_in_the_sandbox(self):
+        result = run_host.sandbox_run(("/usr/bin/python3", "-I", "-c", run_host.PREFLIGHT))
+        inner = result.stdout.splitlines()
+        self.assertEqual(len(inner), 2)
+        self.assertTrue(inner[0].startswith("user:["))
+        self.assertTrue(inner[1].startswith("net:["))
+        for ours, host in zip(inner, OUTER, strict=True):
+            self.assertNotEqual(ours, host)
+        # The runner's own gate passes on the same sandbox; each run unshares anew.
+        checked = run_host.check_isolation()
+        self.assertEqual([line.split(":")[0] for line in checked], ["user", "net"])
+        self.assertTrue(set(checked).isdisjoint(OUTER))
+
+    def test_guard_failure_stops_before_any_build(self):
+        later = ("check_uapi_source", "check_witness", "build_oracle", "check_oracle",
+                 "build_tests", "check_isolation", "run_sandboxed", "sandbox_run")
+        cases = {
+            "finding": {"return_value": ["changed outside the allowlist: Cargo.toml"]},
+            "guard cannot run": {"side_effect": subprocess.CalledProcessError(128, ("git",))},
+        }
+        for name, behaviour in cases.items():
+            with self.subTest(name), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(run_host, "repo_root", return_value=self.root))
+                stack.enter_context(mock.patch.object(run_host, "resolve_base", return_value="b"))
+                for guard in run_host.GUARDS:
+                    stack.enter_context(mock.patch.object(run_host, guard, return_value=[]))
+                stack.enter_context(
+                    mock.patch.object(run_host, "changes_outside_allowlist", **behaviour))
+                mocks = [stack.enter_context(mock.patch.object(run_host, step)) for step in later]
+                code, out, err = run_main(self.scratch, self.uapi)
+                self.assertEqual(code, 1)
+                self.assertIn("Host run refused at guards", err)
+                if name == "finding":
+                    self.assertIn("changed outside the allowlist: Cargo.toml", err)
+                for step, called in zip(later, mocks, strict=True):
+                    self.assertFalse(called.called, f"{step} ran after a failed guard")
+
+    def test_uapi_drift_fails(self):
+        golden = write(self.root / "golden.txt", "size v4l2_capability 104\nconst VIDIOC_X 0x1\n")
+        # Stands in for check_uapi.sh: copies UAPI/derived.txt to OUT/uapi.txt.
+        script = write(self.root / "check.sh", 'cp -- "$1/derived.txt" "$2/uapi.txt"\n')
+        failing = write(self.root / "fail.sh", "echo 'missing exported Linux media.h' >&2; exit 1\n")
+        silent = write(self.root / "silent.sh", "exit 0\n")
+
+        def witness(derived, check=script):
+            if derived is not None:
+                write(self.uapi / "derived.txt", derived)
+            work = Path(tempfile.mkdtemp(dir=self.root))
+            run_host.check_witness(self.uapi, work, script=check, golden=golden)
+
+        witness(golden.read_text())  # the same bytes pass
+        drifted = {
+            "one value": "size v4l2_capability 105\nconst VIDIOC_X 0x1\n",
+            "missing line": "size v4l2_capability 104\n",
+            "trailing newline": "size v4l2_capability 104\nconst VIDIOC_X 0x1",
+        }
+        for name, derived in drifted.items():
+            with self.subTest(name), self.assertRaisesRegex(run_host.GateFailure, "differs"):
+                witness(derived)
+        for name, check in {"witness fails": failing, "no output": silent}.items():
+            with self.subTest(name), self.assertRaises(run_host.GateFailure):
+                witness(None, check)
+        sources = {
+            "another commit": "source: 0000000000000000000000000000000000000000\ndirty_lines: 0\n",
+            "dirty checkout": f"source: {PIN}\ndirty_lines: 3\n",
+        }
+        for name, text in sources.items():
+            with self.subTest(name), self.assertRaises(run_host.GateFailure):
+                write(self.uapi / "source.txt", text)
+                run_host.check_uapi_source(self.uapi)
+
+    def test_oracle_disagreement_fails(self):
+        oracle = write(self.root / "oracle", "#!/bin/sh\nexec cat\n", 0o755)
+        refusing = write(self.root / "refusing", "#!/bin/sh\nexit 1\n", 0o755)
+        header = "# one\n# two\n# three\n"
+
+        def check(files, validity, binary=oracle):
+            fixtures = Path(tempfile.mkdtemp(dir=self.root))
+            for name, text in files.items():
+                write(fixtures / name, text)
+            write(fixtures / "validity.txt", header + validity)
+            return run_host.check_oracle(binary, fixtures)
+
+        # The fake oracle answers with each fixture's content.
+        files = {"a.txt": "valid\n", "b.txt": "invalid\n", "c.txt": "invalid\n"}
+        agree = "a.txt valid\nb.txt invalid\nc.txt cpp-unknown\n"
+        self.assertEqual(check(files, agree), (2, 1))
+        bad = {
+            "disagreement": (files, "a.txt valid\nb.txt valid\nc.txt cpp-unknown\n", oracle),
+            "fixture without a verdict": (files, "a.txt valid\nb.txt invalid\n", oracle),
+            "verdict without a fixture": (files, agree + "d.txt valid\n", oracle),
+            "unknown verdict": (files, "a.txt valid\nb.txt maybe\nc.txt cpp-unknown\n", oracle),
+            "unsorted": (files, "b.txt invalid\na.txt valid\nc.txt cpp-unknown\n", oracle),
+            "oracle fails": (files, agree, refusing),
+            "unexpected answer": ({**files, "a.txt": "yes\n"}, agree, oracle),
+            "nothing compared": (files, "a.txt cpp-unknown\nb.txt cpp-unknown\n"
+                                 "c.txt cpp-unknown\n", oracle),
+        }
+        for name, (fixtures, validity, binary) in bad.items():
+            with self.subTest(name), self.assertRaises(run_host.GateFailure):
+                check(fixtures, validity, binary)
+
+    def test_zero_ignored_or_filtered_tests_fail(self):
+        def result(passed, ignored=0, filtered=0, status="ok", failed=0):
+            return (f"test result: {status}. {passed} passed; {failed} failed; {ignored} ignored; "
+                    f"0 measured; {filtered} filtered out; finished in 0.01s\n")
+
+        oks = "test a::one ... ok\ntest a::two ... ok\ntest b::three ... ok\n"
+        bad = {
+            "empty output": "",
+            "zero tests": "running 0 tests\n\n" + result(0),
+            "one ignored": ("running 3 tests\n" + oks.replace("three ... ok", "three ... ignored")
+                            + result(2, ignored=1)),
+            "filtered out": "running 3 tests\n" + oks + result(3, filtered=2),
+            "failed": ("running 3 tests\n" + oks.replace("three ... ok", "three ... FAILED")
+                       + result(2, status="FAILED", failed=1)),
+            "no running line": oks + result(3),
+            "no result line": "running 3 tests\n" + oks,
+            "counts disagree": "running 4 tests\n" + oks + result(3),
+            "two runs": "running 3 tests\n" + oks + result(3) + "running 3 tests\n" + result(3),
+            "names missing": "running 3 tests\n" + result(3),
+        }
+        self.assertEqual(run_host.count_tests(GOOD_RUN), 3)
+        for name, output in bad.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                run_host.count_tests(output)
+
+    def test_nonzero_test_count_is_recorded(self):
+        binary, marker = fake_test_binary(self.root)
+        self.pass_gates_before_isolation(binary)
+        self.patch("check_isolation", return_value=SANDBOXED.splitlines())
+        sandbox = self.patch(
+            "sandbox_run",
+            return_value=subprocess.CompletedProcess(("/lab-test",), 0, GOOD_RUN, ""))
+        code, out, err = run_main(self.scratch, self.uapi)
+        self.assertEqual((code, err), (0, ""))
+        sandbox.assert_called_once_with(
+            ("/lab-test",), mounts=((binary, "/lab-test"),), timeout=600)
+        self.assertFalse(marker.exists())
+        work, = self.scratch.glob("run-host.*")
+        summary = (work / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn("lab-tests 3 passed in the sandbox\n", summary)
+        self.assertIn(f"test-executable {executable_receipt(binary)}", summary)
+        self.assertIn("lab-tests 3 passed in the sandbox", out)
+        self.assertEqual((work / "lab-test.out").read_text(encoding="utf-8"), GOOD_RUN)
+
+
+if __name__ == "__main__":
+    unittest.main()

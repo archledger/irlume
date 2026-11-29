@@ -115,6 +115,17 @@ class GuardTests(unittest.TestCase):
             "kcm/CMakeLists.txt",
         ]))
 
+    def test_staged_change_the_working_tree_reverts_is_a_finding(self):
+        # Staged, then put back in the working tree only: the index differs
+        # from the base while the working tree and HEAD do not.
+        self.fixture.write({"crates/x/src/lib.rs": "pub fn staged() {}\n"})
+        self.fixture.git("add", "crates/x/src/lib.rs")
+        self.fixture.write({"crates/x/src/lib.rs": FILES["crates/x/src/lib.rs"]})
+        self.assertEqual(
+            changes_outside_allowlist(self.fixture.root, "base"),
+            ["changed outside the allowlist: crates/x/src/lib.rs"],
+        )
+
     def test_untouched_tree_passes(self):
         self.fixture.write({
             f"{LAB}/src/lib.rs": "pub mod a;\n",
@@ -238,6 +249,7 @@ class GuardTests(unittest.TestCase):
         forms = (
             "use std::env as e;",
             "use ::std::env as e;",
+            "use std::{env as e};",
             "use std::{env as e, fs};",
             "use std::{env::{self as e}};",
         )

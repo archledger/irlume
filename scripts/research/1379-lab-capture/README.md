@@ -75,14 +75,15 @@ The runner runs these gates in order and stops at the first failure with
 
 1. `commit`: `git status --porcelain --untracked-files=all` must be empty,
    else the run is refused with the changed paths; `HEAD` is recorded in
-   `summary.txt`, so a passing run is bound to one commit. Commit before
+   `summary.txt`, and the `tree-end` gate checks the tree again after the
+   last gate, so a passing run is bound to one commit. Commit before
    running it.
 2. `guards`: the four guards of `guards.py`, with the base resolved as
    `git merge-base HEAD origin/main`, else `main`. Any finding, or a guard
    that cannot run, stops the run before anything is built. Guard 1 reports
    a path outside the crate and `docs/superpowers/` that differs from the
-   base in the working tree, in `HEAD`, or as an untracked file that is not
-   ignored. Guard 2 reports a root workspace package that is, or depends
+   base in the working tree, in the index, in `HEAD`, or as an untracked
+   file that is not ignored. Guard 2 reports a root workspace package that is, or depends
    on, the crate. Guard 3 reports a product file that names the crate as
    `irlume_book2_lab_capture`, `irlume-book2-lab-capture`, `book2_lab_` or
    `1379-lab-capture`. Guard 4 reports any `env::` path, `use std::env`,
@@ -121,6 +122,11 @@ The runner runs these gates in order and stops at the first failure with
    `test result: ok. N passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`
    line with the same N, greater than 0, and N passing test lines. An empty,
    failed, ignored or filtered run fails.
+8. `tree-end`: the `commit` gate's check again, after the last gate: the
+   tree must still be clean and `HEAD` the commit recorded, else the run is
+   refused, with `HEAD moved from <first> to <last>` when it moved. The
+   gates build the live tree, so this binds what they built to that commit;
+   `summary.txt` ends with the line that says the tree was checked again.
 
 The test executable never runs on the host. Everything the runner writes
 goes into a fresh `run-host.*` directory under `SCRATCH`: `summary.txt`

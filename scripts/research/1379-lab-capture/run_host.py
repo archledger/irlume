@@ -95,8 +95,10 @@ def resolve_base(repo: Path) -> str:
 def check_tree(repo: Path) -> str:
     """`HEAD`, once `git status --porcelain` shows the tree has no change.
 
-    A passing run is then bound to one commit: what the gates checked is
-    exactly what `HEAD` holds.
+    The runner calls it before its first gate and again after its last, and
+    fails when `HEAD` differs between the two: a passing run is then bound
+    to one commit, as the gates build the live tree, which held exactly what
+    `HEAD` holds at both ends.
     """
     status = subprocess.run(
         ("git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"),
@@ -334,6 +336,10 @@ def run_gates(scratch: Path, uapi: Path) -> int:
     summary.add(f"isolation {' '.join(inner)}")
     count = _gate("sandboxed-tests", run_sandboxed, test_bin, work)
     summary.add(f"lab-tests {count} passed in the sandbox")
+    end = _gate("tree-end", check_tree, repo)
+    if end != head:
+        raise GateFailure(f"tree-end: HEAD moved from {head} to {end}")
+    summary.add(f"tree-end commit {head} with a clean tree, checked again after the last gate")
     return count
 
 

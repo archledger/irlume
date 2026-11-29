@@ -309,7 +309,34 @@ class RunHostTests(Case):
         self.assertIn("lab-tests 3 passed in the sandbox", out)
         self.assertEqual((work / "lab-test.out").read_text(encoding="utf-8"), GOOD_RUN)
         self.assertIn(f"commit {HEAD} with a clean tree\n", summary)
+        self.assertTrue(summary.endswith(
+            f"tree-end commit {HEAD} with a clean tree, checked again after the last gate\n"))
+        self.assertEqual(run_host.check_tree.call_count, 2)
         self.assertIn("Host run passed: every runner gate, 3 tests in the sandbox.", out)
+
+    def test_tree_changed_during_the_run_fails(self):
+        other = "f" * 40
+        cases = {
+            "HEAD moved": [HEAD, other],
+            "tree dirty": [HEAD, run_host.GateFailure("the tree has uncommitted changes: x.rs")],
+        }
+        for name, checks in cases.items():
+            with self.subTest(name):
+                binary, _ = fake_test_binary(self.root / name.replace(" ", "-"))
+                self.pass_gates_before_isolation(binary)
+                self.patch("check_tree", side_effect=checks)
+                self.patch("check_isolation", return_value=SANDBOXED.splitlines())
+                self.patch(
+                    "sandbox_run",
+                    return_value=subprocess.CompletedProcess(("/lab-test",), 0, GOOD_RUN, ""))
+                code, out, err = run_main(self.scratch, self.uapi)
+                self.assertEqual(code, 1)
+                self.assertIn("Host run refused at tree-end", err)
+                self.assertNotIn("Host run passed", out)
+                if name == "HEAD moved":
+                    self.assertIn(f"HEAD moved from {HEAD} to {other}", err)
+                else:
+                    self.assertIn("x.rs", err)
 
     def git_repo(self) -> Path:
         repo = self.root / "repo"

@@ -54,15 +54,18 @@ def _git(repo, *args):
 def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
     """Every path outside the lab crate and the plans that differs from `base`.
 
-    The union of three lists: the working tree against `base` (staged and
-    unstaged changes), `HEAD` against `base` (committed changes, even when
-    the working tree puts them back), and untracked files that are not
-    ignored, which a build would see as much as a tracked one.
+    The union of four lists: the working tree against `base` (staged and
+    unstaged changes), the index against `base` (staged changes, even when
+    the working tree puts them back), `HEAD` against `base` (committed
+    changes, even when the working tree puts them back), and untracked
+    files that are not ignored, which a build would see as much as a
+    tracked one.
     """
     _git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
     paths = set()
     for args in (
         ("diff", "--name-only", "--no-renames", "-z", base, "--"),
+        ("diff", "--cached", "--name-only", "--no-renames", "-z", base, "--"),
         ("diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--"),
         ("ls-files", "-z", "--others", "--exclude-standard"),
     ):

@@ -213,7 +213,7 @@ one trailing newline. A `reason` matches `[a-z0-9-]{1,64}`. An ordinal is 1,
 | worker | `phase-begin <ordinal> <rgb or ir>` |
 | worker | `arm-request <ordinal>` |
 | supervisor | `clear <ordinal> <16 hex>` or `deny <ordinal> <reason>` |
-| worker | `arm-recorded <ordinal> <64 hex>` |
+| worker | `arm-recorded <ordinal> <64 hex>` (SHA-256 of the bytes of the `arm.<ordinal>` record) |
 | worker | `ports-query` |
 | supervisor | `ports-idle` or `ports-busy <port>` |
 | worker | `phase-end <ordinal> <rgb or ir> <done or refused-at-step>` |
@@ -490,8 +490,9 @@ plan must resolve.
 - A phase that holds before its after-phase checks pass writes no
   receipt, so frames captured before the hold are on no record; the
   `arm.<n>` record still shows the armed window.
-- `arm-recorded` carries the digest of the operation line, not of the
-  `arm.N` bytes; the plan does not say which digest is meant.
+- `arm-recorded` carries the SHA-256 of the bytes of the `arm.<ordinal>`
+  record, so the supervisor can later hash the record and compare (the
+  owner's decision, recorded in the design).
 - The reservation parser is a line-for-line port of the C++ one, so it
   accepts leading zeros and any byte but space and newline in the `front`,
   `media`, `ipa` and path tokens, and any `u32` as the `ir` bus code.

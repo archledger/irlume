@@ -11,7 +11,7 @@
 //! stays until a person removes it.
 
 use crate::operation::Route;
-use crate::sha256::hex;
+use crate::sha256::{self, hex};
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -284,7 +284,9 @@ impl Journal {
     }
 
     /// Writes and syncs `arm.<ordinal>`, after clearance and before the
-    /// strobe write of 1.
+    /// strobe write of 1, and returns the SHA-256 of the exact bytes
+    /// written, computed in memory over the same buffer: the digest
+    /// `arm-recorded` carries.
     ///
     /// # Errors
     ///
@@ -296,14 +298,15 @@ impl Journal {
         nonce: &str,
         clearance: u64,
         digest: &[u8; 32],
-    ) -> io::Result<()> {
+    ) -> io::Result<[u8; 32]> {
         check_nonce(nonce)?;
         let body = format!(
             "{VERSION}\nnonce {nonce}\nordinal {ordinal}\nclearance {clearance:016x}\noperation {}\n",
             hex(digest)
         );
         let name = format!("arm.{ordinal}");
-        self.write_record(&name, &name, &body)
+        self.write_record(&name, &name, &body)?;
+        Ok(sha256::digest(body.as_bytes()))
     }
 
     /// Removes `undo.<ordinal>` and syncs the directory, after every
@@ -914,6 +917,16 @@ mod tests {
         let err = journal.write_arm(3, NONCE, 6, &operation()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(case.join("arm.3")).unwrap(), first);
+    }
+
+    #[test]
+    fn arm_record_digest_is_the_sha256_of_the_bytes_written() {
+        let case = CaseDir::new();
+        let journal = Journal::open(&case).unwrap();
+        let digest = journal.write_arm(2, NONCE, 7, &operation()).unwrap();
+        let bytes = fs::read(case.join("arm.2")).unwrap();
+        assert_eq!(digest, crate::sha256::digest(&bytes));
+        assert_ne!(digest, operation());
     }
 
     #[test]

@@ -427,13 +427,14 @@ impl IrPhase {
     ) -> Result<(), Stop> {
         self.window(io, run)?;
         let step = IrStep::ArmRecord;
-        io.journal
+        let record = io
+            .journal
             .write_arm(self.ordinal, io.nonce, token, &io.digest)
             .map_err(hold(step))?;
         channel
             .send(&WorkerLine::ArmRecorded {
                 ordinal: self.ordinal,
-                digest: io.digest,
+                digest: record,
             })
             .map_err(|e| Stop::held(step, protocol_errno(&e)))?;
         self.window(io, run)?;
@@ -882,9 +883,16 @@ mod tests {
         sequences.map(|n| format!("dev dqbuf {n}")).collect()
     }
 
-    /// The arming lines from `arm-request` through the readback of 1.
+    /// The SHA-256 of the bytes of `arm.<ordinal>` in the case directory.
+    fn arm_record_digest(rig: &Rig, ordinal: u8) -> [u8; 32] {
+        let bytes = std::fs::read(rig.case.join(format!("arm.{ordinal}"))).expect("arm record");
+        crate::sha256::digest(&bytes)
+    }
+
+    /// The arming lines from `arm-request` through the readback of 1;
+    /// `arm-recorded` carries the digest of the arm record's bytes.
     fn arming(rig: &Rig, ordinal: u8, clear: &str) -> Vec<String> {
-        let hex = crate::sha256::hex(&rig.digest);
+        let hex = crate::sha256::hex(&arm_record_digest(rig, ordinal));
         vec![
             format!("wrk> arm-request {ordinal}"),
             format!("wrk< {clear}"),
@@ -1042,6 +1050,13 @@ mod tests {
         assert_eq!((burst.pre_arm, burst.partial, burst.gaps), (0, 1, 0));
         let sequences: Vec<u32> = burst.frames.iter().map(|f| f.sequence).collect();
         assert_eq!(sequences, (1..=8).collect::<Vec<_>>());
+        // arm-recorded carries the digest of the arm record's own bytes,
+        // not the operation line's.
+        let recorded = crate::sha256::hex(&arm_record_digest(&rig, 2));
+        assert_ne!(arm_record_digest(&rig, 2), rig.digest);
+        assert!(rig
+            .lines()
+            .contains(&format!("wrk> arm-recorded 2 {recorded}")));
         let record = std::fs::read_to_string(rig.case.join("arm.2")).expect("arm.2");
         assert!(
             record.contains("\nclearance 0000000000000007\n"),

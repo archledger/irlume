@@ -111,7 +111,8 @@ pub enum WorkerLine {
     PhaseBegin { ordinal: u8, kind: PhaseKind },
     /// `arm-request <ordinal>`.
     ArmRequest { ordinal: u8 },
-    /// `arm-recorded <ordinal> <64 hex>`: the operation line's SHA-256.
+    /// `arm-recorded <ordinal> <64 hex>`: the SHA-256 of the bytes of the
+    /// `arm.<ordinal>` record.
     ArmRecorded { ordinal: u8, digest: [u8; 32] },
     /// `ports-query`.
     PortsQuery,

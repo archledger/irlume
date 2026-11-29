@@ -12,13 +12,18 @@ import subprocess
 LAB = "scripts/research/1379-lab-capture/"
 ALLOWED = (LAB, "docs/superpowers/")
 LAB_PACKAGE = "irlume-book2-lab-capture"
-LAB_NAMES = ("irlume_book2_lab_capture", "book2_lab_")
+# The crate name, the shared prefix of its test case directories, the
+# package name and the directory name: a product file naming any of them
+# reaches the lab crate.
+LAB_NAMES = (
+    "irlume_book2_lab_capture", "book2_lab_", "irlume-book2-lab-capture", "1379-lab-capture",
+)
 PRODUCT = ("crates/", "fuzz/", "kcm/", "nix/", "packaging/")
 
 TEST_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 INNER_ATTR = re.compile(r"\s*#\s*!\s*\[([^\]]*)\]")
 ENV_READS = re.compile(
-    r"\benv\s*::\s*(?:var|var_os|vars|vars_os)\b"
+    r"\benv\s*::"
     r"|\buse\s+std\s*::\s*env\b"
     r"|\b(?:option_)?env\s*!"
     r"|\b(?:secure_)?getenv\b"
@@ -28,7 +33,8 @@ MOD_HEAD = re.compile(
     r"(?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s*(?:\([^)]*\))?\s*)?"
     r"mod\s+[A-Za-z_][A-Za-z0-9_]*\s*([{;])"
 )
-RAW_STR = re.compile(r'b?r(#*)"')
+# A raw string, byte string or C string: r"", br"", cr"", with any #s.
+RAW_STR = re.compile(r'[bc]?r(#*)"')
 CHAR_LIT = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'])'")
 
 
@@ -40,12 +46,24 @@ def _git(repo, *args):
 
 
 def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
-    """Every path that differs from `base` outside the lab crate and the plans."""
+    """Every path outside the lab crate and the plans that differs from `base`.
+
+    The union of three lists: the working tree against `base` (staged and
+    unstaged changes), `HEAD` against `base` (committed changes, even when
+    the working tree puts them back), and untracked files that are not
+    ignored, which a build would see as much as a tracked one.
+    """
     _git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
-    out = _git(repo, "diff", "--name-only", "--no-renames", "-z", base, "--")
+    paths = set()
+    for args in (
+        ("diff", "--name-only", "--no-renames", "-z", base, "--"),
+        ("diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--"),
+        ("ls-files", "-z", "--others", "--exclude-standard"),
+    ):
+        paths.update(_git(repo, *args).split("\0"))
     return [
         f"changed outside the allowlist: {path}"
-        for path in out.split("\0")
+        for path in sorted(paths)
         if path and not path.startswith(ALLOWED)
     ]
 
@@ -184,7 +202,7 @@ def no_environment_reads(crate: Path) -> list[str]:
     """Environment reads in `src/**/*.rs` outside `#[cfg(test)]` modules."""
     findings = []
     for path in sorted((Path(crate) / "src").rglob("*.rs")):
-        code = _code_only(path.read_text())
+        code = _code_only(path.read_text(encoding="utf-8"))
         if _test_only(code):
             continue
         spans = []

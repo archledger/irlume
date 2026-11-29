@@ -13,6 +13,9 @@ autobenches = false
 [lib]
 name = "irlume_book2_lab_capture"
 path = "src/lib.rs"
+# No doc example ever runs: the host runner counts exactly one test
+# executable, and a plain `cargo test` must not run code it never checks.
+doctest = false
 
 [dependencies]
 libc = "=0.2.191"

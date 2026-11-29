@@ -1048,8 +1048,54 @@ mod tests {
         assert!(parse_reservation(&with_ir).is_ok());
     }
 
+    /// The verdicts of `validity.txt`, which the host runner checks against
+    /// the C++ parser, hold for this one: every `invalid` fixture is
+    /// refused, and every `valid` one is refused only for the `ir` record
+    /// the C++ grammar does not know and parses with it added.
+    #[test]
+    fn validity_verdicts_hold_for_the_rust_parser() {
+        const VALIDITY: &str = include_str!("../fixtures/reservation/validity.txt");
+        let fixtures = [
+            ("bad-nonce.txt", BAD_NONCE),
+            ("duplicate-record.txt", DUPLICATE_RECORD),
+            ("ir-route.txt", IR_ROUTE),
+            ("ir-unbound.txt", IR_UNBOUND),
+            ("no-front.txt", NO_FRONT),
+            ("valid-b03.txt", VALID_B03),
+            ("valid-lab.txt", VALID_LAB),
+            ("whitespace-line.txt", WHITESPACE_LINE),
+        ];
+        let mut judged = [0; 2];
+        for line in VALIDITY.lines().filter(|l| !l.starts_with('#')) {
+            let (name, verdict) = line.split_once(' ').expect("fixture and verdict");
+            let text = fixtures
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, text)| *text)
+                .unwrap_or_else(|| panic!("no fixture {name}"));
+            match verdict {
+                "invalid" => {
+                    assert!(parse_reservation(text).is_err(), "{name}");
+                    judged[0] += 1;
+                }
+                "valid" => {
+                    let refusal = parse_reservation(text).map(|_| ()).map_err(|e| e.refusal);
+                    assert_eq!(refusal, Err(Refusal::Missing("ir")), "{name}");
+                    let with_ir =
+                        format!("{text}ir ov5693_2-0036 ipu3-csi2_0 ipu3-cio2_0 0x3007\n");
+                    assert!(parse_reservation(&with_ir).is_ok(), "{name}");
+                    judged[1] += 1;
+                }
+                "cpp-unknown" => {}
+                other => panic!("unknown verdict {other} for {name}"),
+            }
+        }
+        assert_eq!(judged, [4, 1], "invalid and valid fixtures judged");
+    }
+
     /// Refusals of the ported grammar the fixtures do not cover, most from
-    /// `test_lab_contract.cpp:324-332` and `:570-575`.
+    /// `test_lab_contract.cpp:324-332` and `:570-575`. It runs no C++: the
+    /// comparison with the C++ oracle is the host runner's gate.
     #[test]
     fn cpp_lab_contract_refusals_agree() {
         let ok = insert_after(

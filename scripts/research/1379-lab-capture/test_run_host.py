@@ -13,6 +13,7 @@ from artifact_receipt import executable_receipt
 
 SCRATCH = "/tmp/opencode"
 PIN = "988117cc1bb17338c586a4e21ade88b5397eac33"
+HEAD = "0123456789abcdef0123456789abcdef01234567"
 GOOD_RUN = (
     "\nrunning 3 tests\n"
     "test a::one ... ok\n"
@@ -65,6 +66,7 @@ class Case(unittest.TestCase):
     def pass_gates_before_isolation(self, binary: Path):
         """Every gate before the sandbox passes, without the real toolchain."""
         self.patch("repo_root", return_value=self.root)
+        self.patch("check_tree", return_value=HEAD)
         self.patch("resolve_base", return_value="base")
         for guard in run_host.GUARDS:
             self.patch(guard, return_value=[])
@@ -134,6 +136,7 @@ class RunHostTests(Case):
         for name, behaviour in cases.items():
             with self.subTest(name), contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(run_host, "repo_root", return_value=self.root))
+                stack.enter_context(mock.patch.object(run_host, "check_tree", return_value=HEAD))
                 stack.enter_context(mock.patch.object(run_host, "resolve_base", return_value="b"))
                 for guard in run_host.GUARDS:
                     stack.enter_context(mock.patch.object(run_host, guard, return_value=[]))
@@ -305,6 +308,61 @@ class RunHostTests(Case):
         self.assertIn(f"test-executable {executable_receipt(binary)}", summary)
         self.assertIn("lab-tests 3 passed in the sandbox", out)
         self.assertEqual((work / "lab-test.out").read_text(encoding="utf-8"), GOOD_RUN)
+        self.assertIn(f"commit {HEAD} with a clean tree\n", summary)
+        self.assertIn("Host run passed: every runner gate, 3 tests in the sandbox.", out)
+
+    def git_repo(self) -> Path:
+        repo = self.root / "repo"
+        env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid",
+               "PATH": os.environ.get("PATH", "/usr/bin")}
+        write(repo / "tracked.txt", "one\n")
+        for args in (("init", "-q", "-b", "main"), ("add", "-A"),
+                     ("commit", "-q", "--no-gpg-sign", "-m", "base")):
+            subprocess.run(("git", "-C", str(repo), *args), check=True, env=env,
+                           capture_output=True)
+        return repo
+
+    def test_run_is_bound_to_a_clean_commit(self):
+        repo = self.git_repo()
+        head = subprocess.run(("git", "-C", str(repo), "rev-parse", "HEAD"), check=True,
+                              capture_output=True, text=True).stdout.strip()
+        self.assertEqual(run_host.check_tree(repo), head)
+        write(repo / "tracked.txt", "two\n")
+        write(repo / "untracked.txt", "new\n")
+        with self.assertRaisesRegex(run_host.GateFailure, "tracked.txt") as raised:
+            run_host.check_tree(repo)
+        self.assertIn("untracked.txt", str(raised.exception))
+
+        # The dirty tree stops the run before the guards.
+        self.patch("repo_root", return_value=repo)
+        guards = [self.patch(guard, return_value=[]) for guard in run_host.GUARDS]
+        code, out, err = run_main(self.scratch, self.uapi)
+        self.assertEqual(code, 1)
+        self.assertIn("Host run refused at commit", err)
+        self.assertIn("untracked.txt", err)
+        for guard in guards:
+            self.assertFalse(guard.called)
+
+    def test_should_panic_test_line_counts_as_passing(self):
+        run = GOOD_RUN.replace("test b::three ... ok", "test b::three - should panic ... ok")
+        self.assertEqual(run_host.count_tests(run), 3)
+
+    def test_no_bytecode_is_written_without_dash_b(self):
+        # Without -B, any bytecode the imports write lands under the prefix.
+        prefix = Path(tempfile.mkdtemp(dir=self.root))
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+        env["PYTHONPYCACHEPREFIX"] = str(prefix)
+        run = subprocess.run(("python3", str(Path(run_host.__file__))), env=env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        # The prefix mirrors each source's absolute path; the standard
+        # library's own bytecode may land there and is not the runner's.
+        here = Path(run_host.__file__).resolve().parent
+        for source in (here, here.parent / "1379-stage-a"):
+            mirrored = prefix / source.relative_to("/")
+            self.assertEqual(sorted(p.name for p in mirrored.rglob("*.pyc")), [], source)
 
 
 if __name__ == "__main__":

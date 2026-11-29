@@ -70,32 +70,35 @@ python3 -B "$S/run_host.py" "$SCRATCH" "$UAPI"
 The runner runs these gates in order and stops at the first failure with
 `Host run refused at <gate>: <reason>` on stderr and exit status 1:
 
-1. `guards`: the four guards of `guards.py`, with the base resolved as
+1. `commit`: `git status --porcelain --untracked-files=all` must be empty, else the run is
+   refused with the changed paths; `HEAD` is recorded in `summary.txt`, so a
+   passing run is bound to one commit. Commit before running it.
+2. `guards`: the four guards of `guards.py`, with the base resolved as
    `git merge-base HEAD origin/main`, else `main`. Any finding, or a guard
    that cannot run, stops the run before anything is built.
-2. `uapi-witness`: `$UAPI/source.txt` must name the pinned commit and a
+3. `uapi-witness`: `$UAPI/source.txt` must name the pinned commit and a
    clean checkout; `native/check_uapi.sh` runs into an empty directory the
    runner creates, compiling against `$UAPI/include` only and checking the
    header trace; its `uapi.txt` must equal `fixtures/uapi-host.txt` byte for
    byte.
-3. `oracle`: `native/reservation_oracle.cpp` is built with
+4. `oracle`: `native/reservation_oracle.cpp` is built with
    `../1379-lab-discovery/lab/lab_contract.cpp`, every kernel header taken
    from `$UAPI/include` through `-isystem`, and its `-H` trace is checked to
    stay there. Its verdict on each fixture must equal `validity.txt`, except
    for the `cpp-unknown` fixtures (those with `ir` or `state` records, which
    the C++ parser refuses as unknown). `validity.txt` must name exactly the
    fixture files, sorted, and at least one verdict must be compared.
-4. `test-build`: `cargo +1.88.0 test --locked --offline --no-run
+5. `test-build`: `cargo +1.88.0 test --locked --offline --no-run
    --message-format=json` into a target directory under `SCRATCH`. Of every
    `compiler-artifact` with `profile.test` true and an executable, of any
    target, there must be exactly one, and it must be the library
    `irlume_book2_lab_capture` (target kind `lib`): an integration test or a
    binary would add a second, which refuses. Its SHA-256 receipt is written
    beside it.
-5. `isolation`: the Stage A preflight runs inside the sandbox and must find
+6. `isolation`: the Stage A preflight runs inside the sandbox and must find
    no video, media, subdevice or TPM node, an empty `/run`, `/home`, `/sys`
    and `/etc`, and user and network namespaces other than the host's.
-6. `sandboxed-tests`: the receipt is checked again and the test executable
+7. `sandboxed-tests`: the receipt is checked again and the test executable
    runs inside the same sandbox as `/lab-test`. Its output must hold one
    `running N tests` line and one
    `test result: ok. N passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`

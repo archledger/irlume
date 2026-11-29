@@ -1,7 +1,7 @@
 """Host runner for the Book 2 lab capture crate.
 
 python3 -B run_host.py SCRATCH UAPI runs every gate in order and stops at
-the first failure: the four guards, the UAPI witness against
+the first failure: a clean tree at one commit, the four guards, the UAPI witness against
 fixtures/uapi-host.txt, the C++ reservation oracle against validity.txt,
 the test build, and the crate's tests inside the Stage A sandbox. The test
 executable never runs on the host. Everything the runner writes goes to a
@@ -16,6 +16,10 @@ import re
 import subprocess
 import sys
 import tempfile
+
+# Before the imports below, so that a run without -B writes no __pycache__
+# into this directory or 1379-stage-a.
+sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "1379-stage-a"))
@@ -86,6 +90,25 @@ def resolve_base(repo: Path) -> str:
         capture_output=True, text=True, timeout=30,
     )
     return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() else "main"
+
+
+def check_tree(repo: Path) -> str:
+    """`HEAD`, once `git status --porcelain` shows the tree has no change.
+
+    A passing run is then bound to one commit: what the gates checked is
+    exactly what `HEAD` holds.
+    """
+    status = subprocess.run(
+        ("git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"),
+        check=True, capture_output=True, text=True, timeout=60,
+    ).stdout
+    if status.strip():
+        paths = [line[3:] for line in status.splitlines() if line]
+        raise GateFailure("the tree has uncommitted changes: " + ", ".join(paths))
+    return subprocess.run(
+        ("git", "-C", str(repo), "rev-parse", "HEAD"),
+        check=True, capture_output=True, text=True, timeout=30,
+    ).stdout.strip()
 
 
 def run_guards(repo: Path, base: str) -> None:
@@ -253,7 +276,7 @@ def count_tests(output: str) -> int:
     if len(start) != 1 or len(results) != 1 or start != end or int(start[0]) == 0:
         raise ValueError("expected one nonzero test run with no failure, ignore or filter")
     count = int(start[0])
-    names = re.findall(r"^test (\S+) \.\.\. ok$", output, re.M)
+    names = re.findall(r"^test (\S+) (?:- should panic )?\.\.\. ok$", output, re.M)
     if len(names) != count or len(set(names)) != count:
         raise ValueError(f"expected {count} passing test lines, found {len(names)}")
     return count
@@ -291,7 +314,9 @@ def run_gates(scratch: Path, uapi: Path) -> int:
     work = Path(tempfile.mkdtemp(prefix="run-host.", dir=scratch))
     summary = Summary(work / "summary.txt")
     summary.add(f"work {work}")
-    repo = _gate("guards", repo_root)
+    repo = _gate("commit", repo_root)
+    head = _gate("commit", check_tree, repo)
+    summary.add(f"commit {head} with a clean tree")
     base = _gate("guards", resolve_base, repo)
     _gate("guards", run_guards, repo, base)
     summary.add(f"guards 4 passed against base {base}")
@@ -324,7 +349,7 @@ def main(argv: list[str]) -> int:
     except GateFailure as error:
         print(f"Host run refused at {error}", file=sys.stderr)
         return 1
-    print(f"Host run passed: every gate, {count} tests in the sandbox.")
+    print(f"Host run passed: every runner gate, {count} tests in the sandbox.")
     return 0
 
 

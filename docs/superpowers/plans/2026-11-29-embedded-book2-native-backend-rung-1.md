@@ -712,6 +712,9 @@ Recorded with their evidence in the design's section "Decisions after the final 
 - `arm-recorded` carries the SHA-256 of the bytes of the `arm.<ordinal>` record, not the operation line's.
 - A hold owes no receipt; its evidence is the attempt record, the arm records and the hold reason.
 - The reservation parser stays the line-for-line port of the C++ one, its leniency accepted, until the supervisor writes reservations.
+
+### Corrections after the pull request's review
+
 - A correction after the pull request's review, recorded beside them in the design: the driver stamps a buffer when it services the interrupt and only then makes it pollable (`ipu3-cio2.c:558`, `:586` and `:593`, `videobuf2-core.c:1207` at `988117cc`), so no timestamp is compared. A frame counts as armed only if its buffer was queued after the strobe write; a frame from a buffer queued before it is pre-arm and requeued, at most four after the write, one per buffer. Task 9's burst bullet and test expectations change with it: the partial frame is the first from a buffer queued after the strobe write, not the first dequeued after it, and an armed burst now also counts the frames of the four buffers queued before the strobe write as pre-arm, so `armed_burst_arms_only_after_clearance_and_a_synced_record` has four pre-arm frames before its partial frame and `pre_arm_frames_are_validated_requeued_and_not_counted` seven. The one residual is a frame from a buffer queued after the write, which completed after it but may have been exposed partly before it: the first is the `partial` frame, and excluding every such frame needs the sensor's exposure and readout times, left for the next rung.
 
 ### Known and left for rung 2

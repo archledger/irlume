@@ -2416,8 +2416,12 @@ mod tests {
         let (phase, result, mark) = run(&rig, advanced_on_record(150), true, &plan());
         let burst = result.expect("burst");
         assert!(burst.armed);
-        assert_eq!((burst.pre_arm, burst.partial), (4, 1));
-        assert!(burst.frames.iter().all(|f| f.sequence > 3), "{burst:?}");
+        // While every queued buffer waits 200 ms for its service, the
+        // frames due then find no buffer, land in the dummy buffer and
+        // still advance the sequence (ipu3-cio2.c:595): nine are skipped.
+        assert_eq!((burst.pre_arm, burst.partial, burst.gaps), (4, 1, 9));
+        let sequences: Vec<u32> = burst.frames.iter().map(|f| f.sequence).collect();
+        assert_eq!(sequences, [8, 9, 10, 14, 15, 16, 17, 21]);
 
         // No frame was pollable before the write: the four are the first
         // dequeues after it.

@@ -15,7 +15,10 @@ use crate::sha256::hex;
 pub struct ReceiptFrame {
     /// The driver's or the helper's sequence number.
     pub sequence: u32,
-    /// `CLOCK_MONOTONIC` nanoseconds at completion.
+    /// The frame's stamp in `CLOCK_MONOTONIC` nanoseconds, as reported: for
+    /// an IR frame, when the driver serviced the completion's interrupt
+    /// (ipu3-cio2.c:558, :586), not when the frame completed; for an RGB
+    /// frame, the helper's value. Recorded, never compared.
     pub timestamp: u64,
     /// SHA-256 of the frame bytes.
     pub digest: [u8; 32],
@@ -24,9 +27,14 @@ pub struct ReceiptFrame {
 /// The counts only an IR phase has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IrCounts {
-    /// Frames requeued while an armed burst waited for clearance.
+    /// Frames set aside, validated and requeued, never in the burst: those
+    /// dequeued while an armed burst waited for clearance, and those
+    /// dequeued after the strobe write of 1 from a buffer last queued
+    /// before it, at most four, one per buffer.
     pub pre_arm: u32,
-    /// Frames dequeued first after the strobe write of 1.
+    /// The first frame from a buffer queued after the strobe write of 1,
+    /// 0 or 1: it completed after the write but may have been exposed
+    /// partly before it; validated, never in the burst.
     pub partial: u32,
     /// Sequence numbers skipped in the stream.
     pub gaps: u32,

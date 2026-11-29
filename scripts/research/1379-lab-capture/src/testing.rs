@@ -286,7 +286,8 @@ pub enum ScriptStep {
     /// line the worker sends without moving the clock before it reads the
     /// channel again. A reply the pipe does not take whole fails that
     /// `send` with a panic in the test. A script with this step holds a
-    /// second handle on the write end, so it must not use `GatedClose`.
+    /// second handle on the write end, so it must not use `GatedClose`;
+    /// [`ScriptedSupervisor::start`] panics on a script with both.
     ReplyOnSend { prefix: String, reply: String },
 }
 
@@ -330,7 +331,28 @@ impl ScriptedSupervisor {
     /// # Errors
     ///
     /// The `pipe2`, `fcntl` or thread spawn error.
+    ///
+    /// # Panics
+    ///
+    /// When the script has both a `ReplyOnSend` and a `GatedClose` step,
+    /// naming both: the send hook's handle on the write end would keep the
+    /// worker's file open past the close, and the script would fail later
+    /// on a time-out far from its cause.
     pub fn start(script: Vec<ScriptStep>, clock: FakeClock) -> io::Result<(Self, Channel)> {
+        let on_send = script.iter().find_map(|step| match step {
+            ScriptStep::ReplyOnSend { prefix, .. } => Some(prefix),
+            _ => None,
+        });
+        let close = script.iter().find_map(|step| match step {
+            ScriptStep::GatedClose { prefix, .. } => Some(prefix),
+            _ => None,
+        });
+        if let (Some(on_send), Some(close)) = (on_send, close) {
+            panic!(
+                "a script cannot combine ReplyOnSend {on_send:?} with GatedClose {close:?}: \
+                 the send hook's handle on the write end keeps the worker's file open"
+            );
+        }
         let (worker_read, supervisor_write) = pipe()?;
         let (supervisor_read, worker_write) = pipe()?;
         let mut channel = Channel::from_fds(worker_read, worker_write)?;
@@ -883,6 +905,24 @@ mod tests {
         );
         assert_eq!(clock.now(), Duration::ZERO);
         supervisor.finish(channel);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a script cannot combine ReplyOnSend \"arm-request 1\" with GatedClose \"stop-report\""
+    )]
+    fn reply_on_send_with_gated_close_panics_at_start() {
+        let script = vec![
+            ScriptStep::ReplyOnSend {
+                prefix: "arm-request 1".into(),
+                reply: "clear 1 0000000000000001".into(),
+            },
+            ScriptStep::GatedClose {
+                prefix: "stop-report".into(),
+                after: Duration::from_millis(10),
+            },
+        ];
+        let _ = ScriptedSupervisor::start(script, FakeClock::new());
     }
 
     #[test]

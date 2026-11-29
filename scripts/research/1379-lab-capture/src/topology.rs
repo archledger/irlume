@@ -56,6 +56,19 @@ fn is_enospc(error: &io::Error) -> bool {
 pub fn read_topology(node: &dyn NodeIo) -> io::Result<Topology> {
     let mut info: MediaDeviceInfo = zeroed();
     node.device_info(&mut info)?;
+    let mut top = read_graph(node)?;
+    top.info = info;
+    Ok(top)
+}
+
+/// Reads `node`'s graph as [`read_topology`] does, without its
+/// `device_info` call: up to four pairs of `topology` calls, a count call
+/// and a fill call. The snapshot's `info` is all zero.
+///
+/// # Errors
+///
+/// As [`read_topology`], apart from the `device_info` error.
+pub fn read_graph(node: &dyn NodeIo) -> io::Result<Topology> {
     for _ in 0..PAIRS {
         let mut top: MediaV2Topology = zeroed();
         match node.topology(&mut top, None) {
@@ -100,7 +113,7 @@ pub fn read_topology(node: &dyn NodeIo) -> io::Result<Topology> {
         if same {
             return Ok(Topology {
                 version,
-                info,
+                info: zeroed(),
                 entities,
                 interfaces,
                 pads,

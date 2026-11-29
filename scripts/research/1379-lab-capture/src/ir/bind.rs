@@ -14,17 +14,16 @@
 use std::io;
 
 use super::{FaultOutcome, IrFault, IrPhase, IrSpec, IrStep, PhaseIo};
-use crate::dev::{zeroed, NodeFactory, NodeIo, TopologyBufs};
+use crate::dev::{zeroed, NodeFactory, NodeIo};
 use crate::ip3y::Geometry;
 use crate::journal::{FormatState, LinkState, UndoRecord, VideoState};
 use crate::reservation::BindNode;
-use crate::topology::{devnode, label, read_topology, Topology, MAX_OBJECTS};
+use crate::topology::{devnode, label, read_graph, read_topology, Topology};
 use crate::uapi::{
-    MediaLinkDesc, MediaV2Entity, MediaV2Interface, MediaV2Link, MediaV2Pad, MediaV2Topology,
-    V4l2Capability, V4l2MbusFramefmt, V4l2PixFormatMplane, V4l2QueryCtrl, MEDIA_INTF_T_V4L_SUBDEV,
-    MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DATA_LINK, MEDIA_LNK_FL_ENABLED, MEDIA_LNK_FL_IMMUTABLE,
-    MEDIA_LNK_FL_LINK_TYPE, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING,
-    V4L2_CAP_VIDEO_CAPTURE_MPLANE, V4L2_CID_ANALOGUE_GAIN, V4L2_CID_EXPOSURE,
+    MediaLinkDesc, MediaV2Link, V4l2Capability, V4l2MbusFramefmt, V4l2PixFormatMplane,
+    V4l2QueryCtrl, MEDIA_INTF_T_V4L_SUBDEV, MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DATA_LINK,
+    MEDIA_LNK_FL_ENABLED, MEDIA_LNK_FL_IMMUTABLE, MEDIA_LNK_FL_LINK_TYPE, V4L2_CAP_DEVICE_CAPS,
+    V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE_MPLANE, V4L2_CID_ANALOGUE_GAIN, V4L2_CID_EXPOSURE,
     V4L2_CID_FLASH_STROBE_OE, V4L2_CID_GAIN, V4L2_CTRL_TYPE_BOOLEAN, V4L2_FIELD_NONE,
     V4L2_PIX_FMT_IPU3_Y10, V4L2_SUBDEV_FORMAT_ACTIVE,
 };
@@ -32,9 +31,6 @@ use crate::uapi::{
 /// The gain controls in the order they are tried: the reporter's backport
 /// registers the first, mainline OV7251 the second.
 const GAINS: [u32; 2] = [V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN];
-
-/// How many count-and-fill pairs [`link_flags`] tries, as `read_topology`.
-const PAIRS: usize = 4;
 
 /// Why a step stopped. [`IrPhase::bind`] turns it into an [`IrFault`],
 /// parking the nodes on a hold.
@@ -147,66 +143,19 @@ fn bound(top: &Topology, spec: &IrSpec, route: &Route) -> bool {
         && route.out_flags & fixed == fixed
 }
 
-/// The flags of link `id`, read with count-and-fill pairs of
-/// `MEDIA_IOC_G_TOPOLOGY` as `read_topology` reads them, without its
+/// The flags of link `id`, read with [`read_graph`]: no
 /// `MEDIA_IOC_DEVICE_INFO` call.
 ///
 /// # Errors
 ///
-/// The first error other than `ENOSPC`; `InvalidData` for a count above
-/// [`MAX_OBJECTS`] or a graph without the link; `EAGAIN` when four pairs
-/// fail.
+/// The [`read_graph`] error; `InvalidData` for a graph without the link.
 fn link_flags(media: &dyn NodeIo, id: u32) -> io::Result<u32> {
-    let enospc = |e: &io::Error| e.raw_os_error() == Some(libc::ENOSPC);
-    for _ in 0..PAIRS {
-        let mut top: MediaV2Topology = zeroed();
-        match media.topology(&mut top, None) {
-            Ok(()) => {}
-            Err(error) if enospc(&error) => continue,
-            Err(error) => return Err(error),
-        }
-        let counts = [
-            top.num_entities,
-            top.num_interfaces,
-            top.num_pads,
-            top.num_links,
-        ];
-        if counts.iter().any(|&n| n > MAX_OBJECTS) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("topology counts {counts:?} exceed {MAX_OBJECTS} per kind"),
-            ));
-        }
-        let mut entities = vec![zeroed::<MediaV2Entity>(); top.num_entities as usize];
-        let mut interfaces = vec![zeroed::<MediaV2Interface>(); top.num_interfaces as usize];
-        let mut pads = vec![zeroed::<MediaV2Pad>(); top.num_pads as usize];
-        let mut links = vec![zeroed::<MediaV2Link>(); top.num_links as usize];
-        let mut fill: MediaV2Topology = zeroed();
-        let bufs = TopologyBufs {
-            entities: &mut entities,
-            interfaces: &mut interfaces,
-            pads: &mut pads,
-            links: &mut links,
-        };
-        match media.topology(&mut fill, Some(bufs)) {
-            Ok(()) => {}
-            Err(error) if enospc(&error) => continue,
-            Err(error) => return Err(error),
-        }
-        let same = fill.topology_version == top.topology_version
-            && fill.num_entities as usize == entities.len()
-            && fill.num_interfaces as usize == interfaces.len()
-            && fill.num_pads as usize == pads.len()
-            && fill.num_links as usize == links.len();
-        if same {
-            return links
-                .iter()
-                .find(|l| l.id == id)
-                .map(|l| l.flags)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the IR link is gone"));
-        }
-    }
-    Err(io::Error::from_raw_os_error(libc::EAGAIN))
+    let top = read_graph(media)?;
+    top.links
+        .iter()
+        .find(|l| l.id == id)
+        .map(|l| l.flags)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the IR link is gone"))
 }
 
 /// Whether a subdevice format is `code` at `geometry`.
@@ -529,7 +478,8 @@ mod tests {
     const SENSOR: &str = "ov7251_4-0060";
     const RECEIVER: &str = "ipu3-csi2_1";
 
-    /// The timeline of a bind on a sensor that offers `V4L2_CID_GAIN` only.
+    /// The timeline of a bind on the lab sensor, which offers
+    /// `V4L2_CID_GAIN` only.
     const EXPECTED: [&str; 26] = [
         "dev device-info",
         "dev topology",
@@ -735,7 +685,6 @@ mod tests {
     #[test]
     fn bind_follows_the_design_order() {
         let rig = Rig::new();
-        rig.sim.gain_controls(&[V4L2_CID_GAIN]);
         let phase = rig.bind().expect("bind");
         assert_eq!(rig.lines(), EXPECTED);
         assert!(!phase.link_restored());

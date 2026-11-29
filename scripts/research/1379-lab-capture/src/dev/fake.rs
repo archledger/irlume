@@ -363,7 +363,12 @@ impl Control {
 }
 
 /// The controls the backport registers that a route touches
-/// (ov7251 backport:1641-1687), after `init_state` set the 640x480 mode.
+/// (ov7251 backport:1641-1687), after `init_state` set the 640x480 mode,
+/// with the gain control of the lab's simulated OV7251: `V4L2_CID_GAIN`
+/// only (`book2_lab_sim.c:273-279`, the ov7251 entry of
+/// `sim_sensor_descs`), where the backport registers
+/// `V4L2_CID_ANALOGUE_GAIN`. [`Sim::gain_controls`] makes the other
+/// variants.
 fn sensor_controls() -> Vec<Control> {
     vec![
         Control::new(
@@ -374,8 +379,8 @@ fn sensor_controls() -> Vec<Control> {
             EXPOSURE_DEF,
         ),
         Control::new(
-            V4L2_CID_ANALOGUE_GAIN,
-            "Analogue Gain",
+            V4L2_CID_GAIN,
+            "Gain",
             V4L2_CTRL_TYPE_INTEGER,
             (16, 1023, 1),
             GAIN_DEF,
@@ -821,8 +826,9 @@ impl Sim {
     }
 
     /// Makes the sensor offer exactly the gain controls in `ids`, of
-    /// `V4L2_CID_ANALOGUE_GAIN` (the backport's, offered by default) and
-    /// `V4L2_CID_GAIN` (mainline's), each with the backport's range.
+    /// `V4L2_CID_ANALOGUE_GAIN` (the backport's) and `V4L2_CID_GAIN` (the
+    /// lab sensor's and mainline's, offered by default), each with the
+    /// range 16 to 1023.
     pub fn gain_controls(&self, ids: &[u32]) {
         let mut state = self.lock();
         let gains = [V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN];

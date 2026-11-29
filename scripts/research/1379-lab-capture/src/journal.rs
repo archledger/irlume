@@ -412,29 +412,20 @@ impl Journal {
     /// `AlreadyExists` when `name` is there, `InvalidInput` for a name with
     /// a NUL byte, or the open, write or sync error.
     pub fn create_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let mut file = File::from(self.open_at(name, flags, 0o600)?);
-        // The umask can only narrow the creation mode; make it exact.
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(bytes)?;
-        self.note(format_args!("jrn write {name}"));
-        file.sync_all()?;
-        self.note(format_args!("jrn sync {name}"));
-        self.dir.sync_all()?;
-        self.note(format_args!("jrn dirsync"));
-        Ok(())
+        self.write_synced(name, name, bytes)
     }
 
     /// Creates the directory `name` in the held directory with mode
-    /// exactly `mode`: `mkdirat`, which fails on an existing name, then an
-    /// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` open of what it made and
-    /// `fchmod`, since the umask can only narrow the creation mode.
+    /// exactly `mode`: `mkdirat`, which fails on an existing name, then
+    /// `fchmodat` of that name, since the umask can only narrow the
+    /// creation mode. The directory is never opened, so a umask that drops
+    /// the owner's read bit cannot stop the mode being made exact; the name
+    /// is not a symlink, because `mkdirat` refused any existing name.
     ///
     /// # Errors
     ///
     /// `AlreadyExists` when `name` is there, `InvalidInput` for a name with
-    /// a NUL byte, or the `mkdirat`, open or `fchmod` error.
+    /// a NUL byte, or the `mkdirat` or `fchmodat` error.
     pub fn create_dir(&self, name: &str, mode: libc::mode_t) -> io::Result<()> {
         let c = c_name(name)?;
         // SAFETY: `self.dir` is an open directory descriptor this journal
@@ -442,9 +433,10 @@ impl Journal {
         if unsafe { libc::mkdirat(self.dir.as_raw_fd(), c.as_ptr(), mode) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let made = File::from(self.open_at(name, flags, 0)?);
-        made.set_permissions(fs::Permissions::from_mode(mode))?;
+        // SAFETY: as for `mkdirat`; `fchmodat` takes plain integer flags.
+        if unsafe { libc::fchmodat(self.dir.as_raw_fd(), c.as_ptr(), mode, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         self.note(format_args!("jrn mkdir {name}"));
         Ok(())
     }
@@ -487,16 +479,24 @@ impl Journal {
     )]
     fn note(&self, _line: fmt::Arguments<'_>) {}
 
-    /// Creates `name` in the held directory with `create_new`
-    /// (`O_CREAT | O_EXCL`) and mode `0600`, writes `body`, syncs the file,
-    /// then the directory. `label` names the record on the tape.
+    /// Creates the record `name` in the held directory and writes `body`
+    /// as [`Journal::write_synced`] does. `label` names the record on the
+    /// tape.
     fn write_record(&self, name: &str, label: &str, body: &str) -> io::Result<()> {
+        self.write_synced(name, label, body.as_bytes())
+    }
+
+    /// The one synced writer of receipts and records: creates `name` in
+    /// the held directory with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`
+    /// and mode exactly `0600`, writes `bytes`, syncs the file, then the
+    /// directory. `label` names the file on the tape.
+    fn write_synced(&self, name: &str, label: &str, bytes: &[u8]) -> io::Result<()> {
         let flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         let mut file = File::from(self.open_at(name, flags, 0o600)?);
         // The umask can only narrow the creation mode; make it exact.
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(body.as_bytes())?;
+        file.write_all(bytes)?;
         self.note(format_args!("jrn write {label}"));
         file.sync_all()?;
         self.note(format_args!("jrn sync {label}"));
@@ -1148,13 +1148,54 @@ mod tests {
         assert!(!case.join("attempt.refused").exists());
     }
 
+    #[test]
+    fn helper_home_mode_is_exact_under_a_umask_without_owner_read() {
+        // A umask is process-wide, so the umask runs only in a re-executed
+        // copy of this test binary.
+        if let Ok(instruction) = std::env::var("BOOK2_LAB_CHILD") {
+            assert_eq!(instruction, "umask");
+            let path = std::env::var_os("BOOK2_LAB_CASE").unwrap();
+            let journal = Journal::open(Path::new(&path)).unwrap();
+            // SAFETY: umask has no memory arguments and cannot fail.
+            unsafe { libc::umask(0o577) };
+            journal.create_dir("helper-home.1", 0o700).unwrap();
+            println!("home made");
+            return;
+        }
+
+        let _children = crate::testing::child_lock();
+        let case = CaseDir::new();
+        let child = run_test_child(
+            "journal::tests::helper_home_mode_is_exact_under_a_umask_without_owner_read",
+            "umask",
+            &case,
+        );
+        let home = case.join("helper-home.1");
+        let mode = fs::metadata(&home).map(|m| m.permissions().mode() & 0o7777);
+        // A directory left without owner read would outlive the case
+        // directory's removal; give it back before asserting.
+        if mode.is_ok() {
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("home made"));
+        assert_eq!(mode.unwrap(), 0o700);
+    }
+
     fn run_child(instruction: &str, case_dir: &Path) -> Output {
+        run_test_child(
+            "journal::tests::child_exit_after_begin_keeps_the_attempt_closed",
+            instruction,
+            case_dir,
+        )
+    }
+
+    /// Runs the test `test` of this test binary alone in a child process
+    /// with `BOOK2_LAB_CHILD` set to `instruction` and `BOOK2_LAB_CASE` to
+    /// `case_dir`, within three seconds.
+    fn run_test_child(test: &str, instruction: &str, case_dir: &Path) -> Output {
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "journal::tests::child_exit_after_begin_keeps_the_attempt_closed",
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--nocapture"])
             .env("BOOK2_LAB_CHILD", instruction)
             .env("BOOK2_LAB_CASE", case_dir)
             .stdout(Stdio::piped())

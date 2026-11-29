@@ -464,8 +464,9 @@ plan must resolve.
   `reap_within` there), `socketpair`, `setsockopt`
   (`SO_PASSCRED`) and socket I/O,
   `setrlimit`, `close_range`, `fsync`, `renameat2`, `unlinkat`, `mkdirat`
-  and the `chmod` family (`set_permissions` in `write_record`,
-  `create_file` and `create_dir` of `src/journal.rs`), and its ioctl list
+  and the `chmod` family (`fchmod` through `set_permissions` in
+  `write_synced`, which `write_record` and `create_file` share, and
+  `fchmodat` in `create_dir` of `src/journal.rs`), and its ioctl list
   needs the capture requests. The
   helper's own syscall and ioctl set is still to be enumerated, as the
   design's open items say.

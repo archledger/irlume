@@ -929,7 +929,8 @@ impl Run<'_> {
     }
 
     /// Step 6: `phase-confirmed` for this ordinal, both graphs against the
-    /// records of this ordinal, then `finish` and its link readback.
+    /// records of this ordinal, then `finish` and both graphs again, the IR
+    /// link at its `link` record.
     fn after_phase(
         &mut self,
         phase: Phase,
@@ -946,7 +947,12 @@ impl Run<'_> {
             Ok(None) => return Err(park(ir, "confirmation-missing")),
             Ok(Some(_)) | Err(_) => return Err(park(ir, "protocol")),
         }
-        let expected = expected_graph(reservation, phase.ordinal, ir.is_some());
+        let ir_link = if ir.is_some() {
+            IrLink::Enabled
+        } else {
+            IrLink::AsOthers
+        };
+        let expected = expected_graph(reservation, phase.ordinal, ir_link);
         let live = match self.live_graph() {
             Ok(live) => live,
             Err(reason) => return Err(park(ir, reason)),
@@ -974,9 +980,11 @@ impl Run<'_> {
                 clock: self.clock,
             };
             ir.finish(&mut pio, true).map_err(ir_hold)?;
+            // The whole graph again, the IR link now restored: a link
+            // another client changed since the comparison above is seen
+            // before the receipt is written.
             let live = self.live_graph().map_err(hold)?;
-            let record = ir_link_record(reservation);
-            if !record.is_some_and(|record| live.contains(&record)) {
+            if live != expected_graph(reservation, phase.ordinal, IrLink::Recorded) {
                 return Err(hold("graph-mismatch"));
             }
         }
@@ -1190,17 +1198,31 @@ fn ir_link_record(reservation: &Reservation) -> Option<String> {
         .cloned()
 }
 
+/// What [`expected_graph`] expects of the IR route's sensor link.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IrLink {
+    /// As any other link: no IR phase holds it.
+    AsOthers,
+    /// Enabled: the IR phase just run still holds it.
+    Enabled,
+    /// At its `link` record: `finish` restored it.
+    Recorded,
+}
+
 /// The graph expected after phase `ordinal`: each link at its `state`
-/// record for the ordinal, else its `link` record, and the IR link enabled
-/// when `ir_enabled`.
-fn expected_graph(reservation: &Reservation, ordinal: u8, ir_enabled: bool) -> Vec<String> {
-    let ir_link = ir_link_record(reservation);
+/// record for the ordinal, else its `link` record, and the IR link as
+/// `ir_link` says.
+fn expected_graph(reservation: &Reservation, ordinal: u8, ir_link: IrLink) -> Vec<String> {
+    let ir_record = ir_link_record(reservation);
     let records = reservation.graph.iter().map(|g| {
         let Some((endpoints, flags)) = split_flags(g) else {
             return g.clone();
         };
-        let flags = if ir_enabled && ir_link.as_deref() == Some(g.as_str()) {
+        let is_ir = ir_record.as_deref() == Some(g.as_str());
+        let flags = if is_ir && ir_link == IrLink::Enabled {
             flags | MEDIA_LNK_FL_ENABLED
+        } else if is_ir && ir_link == IrLink::Recorded {
+            flags
         } else {
             reservation
                 .states
@@ -3169,6 +3191,27 @@ mod run_tests {
         assert_eq!(lab.count("jrn remove undo.2"), 1, "finish completed");
         assert!(lab.exists("receipt.1"));
         assert!(!lab.exists("receipt.2"), "link readback");
+    }
+
+    #[test]
+    fn a_link_changed_before_finish_holds_after_it_without_a_receipt() {
+        // Of the TOPOLOGY calls the 17th is finish's read (see
+        // `topology_version_changed_before_finish_holds_without_a_link_write`):
+        // another client enables the front sensor's link just after the
+        // after-phase comparison. finish restores the IR link; the graph
+        // compared after it differs in that other link.
+        let lab = Lab::new(&[]);
+        lab.sim
+            .mutate_link_before_nth(Call::Topology, 17, FRONT, 0, MEDIA_LNK_FL_ENABLED);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab
+            .run(held_after_phase_2(&line), ScriptedHelper::good())
+            .exit();
+        assert_held(&lab, exit, "graph-mismatch", 2);
+        assert_eq!(lab.count("jrn remove undo.2"), 1, "finish completed");
+        assert!(lab.exists("receipt.1"));
+        assert!(!lab.exists("receipt.2"));
+        assert_eq!(lab.count("wrk> phase-begin 3"), 0);
     }
 
     #[test]

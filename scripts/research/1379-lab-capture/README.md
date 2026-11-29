@@ -450,8 +450,11 @@ write of 1, never merely because the schedule asked for it. A refused IR
 phase's counts are what its burst observed before the fault (zeros for a
 refusal before any dequeue), and it lists no frames. A receipt
 exists only for a phase whose after-phase checks passed (`phase-confirmed`,
-both graphs, the `fmt` states, and for an IR phase `finish` and its link
-readback): it is written once they pass, and a hold before then leaves no
+both graphs, the `fmt` states, and for an IR phase `finish` and then both
+complete graphs again, compared with the same records except that the IR
+link is at its `link` record, so a link another client changed after the
+first comparison holds `graph-mismatch`): it is written once they pass,
+and a hold before then leaves no
 receipt for that phase. `formats checked` therefore means the ordinal has
 `fmt` states and they were compared and matched.
 

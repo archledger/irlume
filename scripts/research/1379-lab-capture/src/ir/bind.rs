@@ -334,6 +334,7 @@ impl IrPhase {
             sensor: format_state(&sensor),
             receiver: format_state(&receiver),
             video: VideoState {
+                fourcc: video.pixelformat,
                 width: video.width,
                 height: video.height,
                 bytes_per_line: video.plane_fmt[0].bytesperline,
@@ -692,7 +693,7 @@ mod tests {
         let undo = format!(
             "journal v1\nnonce {nonce}\nordinal 2\nlink 0x2c:0 0x7:0 0x0\n\
              sensor 0x200a 640x480\nreceiver 0x300a 1936x1096\n\
-             video ip3y 1936x1096 2496 2735616\nstrobe 0\n"
+             video 0x47337069 1936x1096 2496 2735616\nstrobe 0\n"
         );
         assert_eq!(rig.undo(), Some(undo));
         assert_eq!(rig.link(SENSOR, 0), MEDIA_LNK_FL_ENABLED);
@@ -754,7 +755,9 @@ mod tests {
     fn strobe_current_value_one_holds() {
         let rig = Rig::new();
         // An earlier client armed while idle and stopped without disarming,
-        // so the cache and the register both hold 1.
+        // so the cache and the register both hold 1. That setup is the
+        // misuse itself, so this test, like the fake's misuse test, does not
+        // assert `!armed_outside_stream()`.
         {
             let r = lab();
             let sensor = rig.sim.open_node(&node(&r, SENSOR)).expect("sensor");

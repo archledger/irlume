@@ -83,9 +83,11 @@ pub struct FormatState {
     pub height: u32,
 }
 
-/// The `video` line of an undo record: the capture node's `ip3y` format.
+/// The `video` line of an undo record: the capture node's format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoState {
+    /// The FourCC.
+    pub fourcc: u32,
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
@@ -220,7 +222,7 @@ impl Journal {
              link {:#x}:{} {:#x}:{} {:#x}\n\
              sensor {:#x} {}x{}\n\
              receiver {:#x} {}x{}\n\
-             video ip3y {}x{} {} {}\n\
+             video {:#x} {}x{} {} {}\n\
              strobe {strobe}\n",
             link.source,
             link.source_pad,
@@ -233,6 +235,7 @@ impl Journal {
             receiver.code,
             receiver.width,
             receiver.height,
+            video.fourcc,
             video.width,
             video.height,
             video.bytes_per_line,
@@ -625,6 +628,7 @@ mod tests {
                 height: 480,
             },
             video: VideoState {
+                fourcc: crate::uapi::V4L2_PIX_FMT_IPU3_Y10,
                 width: 640,
                 height: 480,
                 bytes_per_line: 832,
@@ -783,7 +787,7 @@ mod tests {
             format!(
                 "journal v1\nnonce {NONCE}\nordinal 2\nlink 0x1d:0 0x20:0 0x0\n\
                  sensor 0x2008 640x480\nreceiver 0x300f 640x480\n\
-                 video ip3y 640x480 832 399360\nstrobe 0\n"
+                 video 0x79337069 640x480 832 399360\nstrobe 0\n"
             )
         );
         assert_eq!(

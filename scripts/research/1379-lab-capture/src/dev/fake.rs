@@ -122,6 +122,8 @@ pub enum Call {
 }
 
 /// Whether an injected fault fails a call before its effect or after it.
+/// A failed `mmap` or `munmap` has no effect, so on those two both modes
+/// leave the buffer's mapping count as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailMode {
     Before,
@@ -1551,7 +1553,11 @@ impl NodeIo for FakeNode {
         if self.kind != Kind::Video {
             return refused(m, libc::ENOTTY);
         }
-        if let Some((FailMode::Before, errno)) = fault {
+        // A failed `munmap` has no effect and hands the handle back, so a
+        // failure injected before or after the effect leaves the mapping
+        // counted: the caller's handling of the failure, a retry among it,
+        // is what the fault exercises.
+        if let Some((_, errno)) = fault {
             return refused(m, errno);
         }
         if generation == state.queue.generation {
@@ -1559,12 +1565,7 @@ impl NodeIo for FakeNode {
                 buffer.mapped = buffer.mapped.saturating_sub(1);
             }
         }
-        // A failure injected after the effect still hands the handle back,
-        // as a failed `munmap` does.
-        match fault {
-            Some((FailMode::After, errno)) => refused(m, errno),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     fn qbuf(&self, index: u32) -> io::Result<()> {
@@ -1920,6 +1921,36 @@ mod tests {
         assert_eq!((a.index, b.index), (0, 1));
         assert_eq!(u128::from(a.timestamp), serviced.as_nanos());
         assert_eq!(u128::from(b.timestamp), serviced.as_nanos());
+    }
+
+    #[test]
+    fn a_failed_unmap_leaves_the_mapping_counted() {
+        // A failed munmap has no effect: the buffer stays mapped once per
+        // live mapping, so a retry that succeeds removes that mapping once
+        // and the other still reports MAPPED (videobuf2-v4l2.c:575-576).
+        let r = lab();
+        let sim = Sim::lab(Timeline::default(), FakeClock::new());
+        let video = sim.open_node(node_bind(&r, &r.ir.video)).expect("video");
+        assert_eq!(video.reqbufs(2).expect("reqbufs"), 2);
+        let plane = video.querybuf(0).expect("querybuf");
+        let first = video.mmap(plane.mem_offset, plane.length).expect("mmap");
+        let second = video.mmap(plane.mem_offset, plane.length).expect("mmap");
+        sim.fail_nth(Call::Munmap, 1, FailMode::After, libc::EIO);
+        let refused = video.munmap(first).expect_err("the injected failure");
+        assert_eq!(refused.error.raw_os_error(), Some(libc::EIO));
+        assert_eq!(sim.lock().queue.buffers[0].mapped, 2);
+        video.munmap(refused.mapping).expect("the retry");
+        assert_eq!(sim.lock().queue.buffers[0].mapped, 1);
+        video.qbuf(0).expect("qbuf");
+        video.streamon().expect("streamon");
+        assert!(video.poll(POLL).expect("poll"));
+        let frame = video.dqbuf().expect("dqbuf");
+        assert_ne!(frame.flags & V4L2_BUF_FLAG_MAPPED, 0);
+        video.munmap(second).expect("munmap");
+        video.qbuf(0).expect("qbuf");
+        assert!(video.poll(POLL).expect("poll"));
+        let frame = video.dqbuf().expect("dqbuf");
+        assert_eq!(frame.flags & V4L2_BUF_FLAG_MAPPED, 0);
     }
 
     #[test]

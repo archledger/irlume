@@ -1005,12 +1005,19 @@ mod tests {
 
     /// The injected faults of the three format rows, and the step each one
     /// stops.
-    fn format_faults() -> [(IrStep, Call, u32); 4] {
+    fn format_faults() -> [(IrStep, Call, u32); 8] {
         [
             (IrStep::SensorFormat, Call::SubdevSFmt, 1),
             (IrStep::ReceiverFormat, Call::SubdevSFmt, 2),
             (IrStep::ReceiverFormat, Call::SubdevGFmt, 3),
             (IrStep::VideoFormat, Call::SFmt, 1),
+            // The exposure and the gain writes.
+            (IrStep::SensorFormat, Call::SCtrl, 1),
+            (IrStep::SensorFormat, Call::SCtrl, 2),
+            // The first G_FMT is the undo record's: then the video
+            // format's read before S_FMT and its readback after.
+            (IrStep::VideoFormat, Call::GFmt, 2),
+            (IrStep::VideoFormat, Call::GFmt, 3),
         ]
     }
 

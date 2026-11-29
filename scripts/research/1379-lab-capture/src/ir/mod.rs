@@ -123,7 +123,8 @@ impl IrStep {
 /// The outcome of a fault, as the IR fault policy assigns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultOutcome {
-    /// The phase undid what it changed, or changed nothing.
+    /// The phase refused: it restored the link it had enabled, or changed
+    /// nothing. Formats and controls it set before the refusal stay as set.
     Refused,
     /// The state is unresolved: nothing further is written to any device.
     Held,

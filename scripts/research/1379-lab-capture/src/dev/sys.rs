@@ -122,6 +122,15 @@ impl SysNode {
     }
 }
 
+/// A buffer's `timeval` in nanoseconds, saturating; a negative field
+/// counts as 0.
+fn timestamp_ns(tv: &libc::timeval) -> u64 {
+    let secs = u64::try_from(tv.tv_sec).unwrap_or(0);
+    let micros = u64::try_from(tv.tv_usec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000)
+        .saturating_add(micros.saturating_mul(1_000))
+}
+
 fn len_u32(len: usize) -> io::Result<u32> {
     u32::try_from(len).map_err(|_| invalid("topology array too long"))
 }
@@ -326,14 +335,10 @@ impl NodeIo for SysNode {
         let mut plane: V4l2Plane = zeroed();
         let mut buf = Self::buffer(0, &mut plane);
         self.ioctl(VIDIOC_DQBUF, &mut buf)?;
-        let secs = u64::try_from(buf.timestamp.tv_sec).unwrap_or(0);
-        let micros = u64::try_from(buf.timestamp.tv_usec).unwrap_or(0);
         Ok(Dequeued {
             index: buf.index,
             sequence: buf.sequence,
-            timestamp: secs
-                .saturating_mul(1_000_000_000)
-                .saturating_add(micros * 1_000),
+            timestamp: timestamp_ns(&buf.timestamp),
             flags: buf.flags,
             plane_count: buf.length,
             bytes_used: plane.bytesused as usize,
@@ -394,16 +399,13 @@ impl NodeFactory for SysFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dev::fake::Sim;
     use crate::dev::{zeroed, NodeIo};
-    use crate::testing::{FakeClock, Timeline};
     use crate::uapi::V4l2Capability;
     use std::io;
     use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn sys_node_binds_devnum_and_inode_on_a_non_camera_device() {
-        let sim = Sim::lab(Timeline::default(), FakeClock::new());
         let path = c"/dev/null";
         let inode = std::fs::metadata("/dev/null").expect("stat").ino();
         let null = Devnum { major: 1, minor: 3 };
@@ -425,14 +427,19 @@ mod tests {
                 "{devnum:?} {ino}"
             );
         }
+    }
 
-        assert!(!sim.armed_outside_stream());
-        assert_eq!(sim.strobe(), (0, 0));
+    #[test]
+    fn dequeued_timestamp_saturates() {
+        let tv = |tv_sec, tv_usec| libc::timeval { tv_sec, tv_usec };
+        assert_eq!(timestamp_ns(&tv(2, 500)), 2_000_500_000);
+        assert_eq!(timestamp_ns(&tv(-1, -1)), 0);
+        assert_eq!(timestamp_ns(&tv(libc::time_t::MAX, 0)), u64::MAX);
+        assert_eq!(timestamp_ns(&tv(0, libc::suseconds_t::MAX)), u64::MAX);
     }
 
     #[test]
     fn poll_reports_ready_only_for_pollin_and_errors_for_err_hup_and_nval() {
-        let sim = Sim::lab(Timeline::default(), FakeClock::new());
         let errno = |r: io::Result<bool>| r.map_err(|e| e.raw_os_error());
         assert_eq!(errno(poll_outcome(0, 0)), Ok(false));
         assert_eq!(errno(poll_outcome(1, libc::POLLIN)), Ok(true));
@@ -452,8 +459,5 @@ mod tests {
             Err(Some(libc::EBADF))
         );
         assert_eq!(errno(poll_outcome(1, libc::POLLPRI)), Ok(false));
-
-        assert!(!sim.armed_outside_stream());
-        assert_eq!(sim.strobe(), (0, 0));
     }
 }

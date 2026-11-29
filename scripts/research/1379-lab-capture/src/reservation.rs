@@ -1048,6 +1048,94 @@ mod tests {
         assert!(parse_reservation(&with_ir).is_ok());
     }
 
+    /// `VALID_LAB` with line `n` (from 1) replaced by `to`, or removed.
+    fn lab_with(n: usize, to: Option<&str>) -> String {
+        let mut lines: Vec<&str> = VALID_LAB.lines().collect();
+        match to {
+            Some(to) => lines[n - 1] = to,
+            None => {
+                lines.remove(n - 1);
+            }
+        }
+        lines.join("\n") + "\n"
+    }
+
+    #[test]
+    fn ported_number_and_name_rules_refuse() {
+        assert!(parse_reservation(VALID_LAB).is_ok());
+        let bind_ov7251 = "bind-node ov7251_4-0060 44 81:5 1105 /dev/v4l-subdev5";
+        let ir = "ir ov7251_4-0060 ipu3-csi2_1 ipu3-cio2_1 0x200a";
+        assert_eq!(VALID_LAB.lines().nth(108), Some(bind_ov7251));
+        assert_eq!(VALID_LAB.lines().nth(69), Some(ir));
+        let cases = [
+            // A sign, an uppercase hex digit or prefix, 17 decimal digits,
+            // and a value past u32 in a bind-node id.
+            (109, bind_ov7251.replace(" 44 ", " +5 ")),
+            (70, ir.replace("0x200a", "0x200A")),
+            (
+                71,
+                "state 1 cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0X1".to_string(),
+            ),
+            (
+                98,
+                "bind-media cio2 250:0 10000000000000000 40 /dev/media0".to_string(),
+            ),
+            (109, bind_ov7251.replace(" 44 ", " 4294967296 ")),
+            // A control byte in a name, and a CR, tab and NUL in a record.
+            (70, ir.replace("ov7251_4-0060", "ov7251\u{1}4-0060")),
+            (70, format!("{ir}\r")),
+            (70, ir.replace("ov7251_4-0060", "ov7251_4-0060\t")),
+            (70, ir.replace("ov7251_4-0060", "ov7251\u{0}4-0060")),
+        ];
+        for (line, record) in cases {
+            assert_eq!(
+                parse_reservation(&lab_with(line, Some(&record))),
+                Err(refused(line, Refusal::Malformed)),
+                "{record:?}"
+            );
+        }
+        // Sixteen decimal digits are still a number.
+        let sixteen = "bind-media cio2 250:0 1000000000000000 40 /dev/media0";
+        assert!(parse_reservation(&lab_with(98, Some(sixteen))).is_ok());
+    }
+
+    #[test]
+    fn missing_records_and_ir_and_state_rules_refuse() {
+        assert_eq!(
+            parse_reservation(""),
+            Err(refused(1, Refusal::Missing("header")))
+        );
+        let past = VALID_LAB.lines().count();
+        for (line, record) in [(97, "ipa"), (5, "media"), (99, "bind-media")] {
+            assert_eq!(
+                parse_reservation(&lab_with(line, None)),
+                Err(refused(past, Refusal::Missing(record))),
+                "{record}"
+            );
+        }
+        // Rulings of L107: a dropped grant, a link state and a format state
+        // that name nothing in the graph.
+        assert_eq!(VALID_LAB.lines().nth(84), Some("grant ipu3-csi2_1"));
+        assert_eq!(
+            parse_reservation(&lab_with(85, None)),
+            Err(refused(70, Refusal::IrUngranted))
+        );
+        let link = insert_after(
+            VALID_LAB,
+            72,
+            "state 2 cio2 ov5693_2-0036:0 ipu3-csi2_1:0 0x1",
+        );
+        assert_eq!(
+            parse_reservation(&link),
+            Err(refused(73, Refusal::StateUnknownLink))
+        );
+        let entity = insert_after(VALID_LAB, 72, "state 2 fmt nosuch 0 0x200a 640x480");
+        assert_eq!(
+            parse_reservation(&entity),
+            Err(refused(73, Refusal::StateUnknownEntity))
+        );
+    }
+
     /// The verdicts of `validity.txt`, which the host runner checks against
     /// the C++ parser, hold for this one: every `invalid` fixture is
     /// refused, and every `valid` one is refused only for the `ir` record

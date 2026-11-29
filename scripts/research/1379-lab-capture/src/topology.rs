@@ -617,7 +617,6 @@ mod tests {
 
     #[test]
     fn binding_check_refuses_a_wrong_ir_route() {
-        let sim = Sim::lab(Timeline::default(), FakeClock::new());
         let r = lab();
         assert_eq!(check_binding(&r, &r.front, &r.ir), Ok(()));
 
@@ -665,8 +664,70 @@ mod tests {
             check_binding(&front_moved, &front_moved.front, &front_moved.ir),
             Err(BindingError::Front)
         );
+    }
 
-        assert!(!sim.armed_outside_stream());
-        assert_eq!(sim.strobe(), (0, 0));
+    #[test]
+    fn binding_check_pins_each_route_rule() {
+        let r = lab();
+        let edited = |from: &str, to: Option<&str>| {
+            let mut changed = r.clone();
+            let at = changed
+                .graph
+                .iter()
+                .position(|g| g == from)
+                .expect("record to edit");
+            match to {
+                Some(to) => changed.graph[at] = to.to_string(),
+                None => {
+                    changed.graph.remove(at);
+                }
+            }
+            changed
+        };
+        let ir = |wrong: &Reservation| check_binding(wrong, &wrong.front, &wrong.ir);
+
+        // The sensor's pad 0 is a source, the receiver's pad 0 a sink and
+        // the video node's pad 0 a sink.
+        for (from, to) in [
+            (
+                "entity cio2 ov7251_4-0060 0x20001 source",
+                "entity cio2 ov7251_4-0060 0x20001 sink",
+            ),
+            (
+                "entity cio2 ipu3-csi2_1 0x5002 sink source",
+                "entity cio2 ipu3-csi2_1 0x5002 source source",
+            ),
+            (
+                "entity cio2 ipu3-cio2_1 0x10001 sink",
+                "entity cio2 ipu3-cio2_1 0x10001 source",
+            ),
+        ] {
+            assert_eq!(ir(&edited(from, Some(to))), Err(BindingError::Ir), "{to}");
+        }
+
+        // The receiver-to-video link is missing.
+        let unlinked = edited("link cio2 ipu3-csi2_1:1 ipu3-cio2_1:0 0x3", None);
+        assert_eq!(ir(&unlinked), Err(BindingError::Ir));
+
+        // The same-port rule alone: receiver 1 linked to video node 0.
+        let mut other_port = r.clone();
+        other_port
+            .graph
+            .push("link cio2 ipu3-csi2_1:1 ipu3-cio2_0:0 0x0".to_string());
+        other_port.ir.video = "ipu3-cio2_0".into();
+        assert_eq!(ir(&other_port), Err(BindingError::Ir));
+
+        // The front's ImgU: its function, and its name's prefix.
+        let not_imgu = edited(
+            "entity imgu ipu3-imgu_1 0x4006 sink sink source source source",
+            Some("entity imgu ipu3-imgu_1 0x4007 sink sink source source source"),
+        );
+        assert_eq!(ir(&not_imgu), Err(BindingError::Front));
+        let mut renamed = r.clone();
+        renamed
+            .graph
+            .push("entity imgu imgu_1 0x4006 sink".to_string());
+        renamed.front.imgu = "imgu_1".into();
+        assert_eq!(ir(&renamed), Err(BindingError::Front));
     }
 }

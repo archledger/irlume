@@ -172,6 +172,18 @@ mod tests {
     }
 
     #[test]
+    fn sha256_two_block_padding_matches_fips_180_4() {
+        // FIPS 180-4's two-block example: 56 bytes, so the length no longer
+        // fits the first block and the padding runs into a second.
+        let message = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(message.len(), 56);
+        assert_eq!(
+            hex(&digest(message)),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
     fn sha256_matches_recorded_vectors() {
         assert_eq!(
             hex(&digest(b"")),

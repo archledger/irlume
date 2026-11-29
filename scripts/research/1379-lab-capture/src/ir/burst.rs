@@ -1706,6 +1706,11 @@ mod tests {
         expected.extend(dqbufs(0..=8));
         expected.push(format!("dev s-ctrl {STROBE} 0"));
         assert_eq!(rig.view(mark), expected);
+        // The view hides QBUF and poll: nothing at all follows the write.
+        assert_eq!(
+            rig.raw(mark).last(),
+            Some(&format!("dev s-ctrl {STROBE} 0"))
+        );
         assert_eq!(rig.sim.strobe(), (1, 1));
         assert!(rig.sim.streaming());
         // Parking keeps the stream running armed and every node open.
@@ -1716,6 +1721,8 @@ mod tests {
         assert_eq!(rig.closes(), 0);
         assert!(rig.sim.streaming());
         assert!(!rig.sim.armed_outside_stream());
+        // This drop stands for the process exit; library code never drops a
+        // `Parked`.
         drop(parked);
     }
 
@@ -1758,6 +1765,16 @@ mod tests {
                     let mut repeat = ok_frame();
                     repeat.sequence = Some(0);
                     sim.frames(vec![ok_frame(), repeat]);
+                },
+                per_frame: lab,
+            },
+            CaptureCase {
+                name: "sequence-lower",
+                apply: |sim, _| {
+                    let (mut high, mut low) = (ok_frame(), ok_frame());
+                    high.sequence = Some(5);
+                    low.sequence = Some(3);
+                    sim.frames(vec![high, low]);
                 },
                 per_frame: lab,
             },
@@ -1912,6 +1929,11 @@ mod tests {
         expected.push("dev dqbuf error".into());
         expected.push(format!("dev s-ctrl {STROBE} 0"));
         assert_eq!(rig.view(mark), expected);
+        // The view hides QBUF and poll: nothing at all follows the write.
+        assert_eq!(
+            rig.raw(mark).last(),
+            Some(&format!("dev s-ctrl {STROBE} 0"))
+        );
         assert_eq!(rig.sim.strobe(), (1, 1));
         assert!(rig.sim.streaming());
         assert!(!rig.sim.armed_outside_stream());
@@ -1919,7 +1941,62 @@ mod tests {
         let parked = phase.park();
         assert_eq!(rig.closes(), 0);
         assert!(!rig.sim.armed_outside_stream());
+        // This drop stands for the process exit; library code never drops a
+        // `Parked`.
         drop(parked);
+    }
+
+    #[test]
+    fn failed_release_after_a_buffers_fault_holds() {
+        // A Buffers fault after one mapping, then each cleanup call fails.
+        let cases = [
+            (Call::Munmap, 1, "dev munmap 0"),
+            (Call::Reqbufs, 2, "dev reqbufs 0"),
+            (Call::SetupLink, 2, "dev setup-link 0x0"),
+        ];
+        for (call, n, last) in cases {
+            let rig = Rig::new();
+            let mut phase = rig.bind();
+            rig.sim
+                .fail_nth(Call::Querybuf, 2, FailMode::Before, libc::EIO);
+            rig.sim.fail_nth(call, n, FailMode::Before, libc::EIO);
+            let mark = rig.mark();
+            let (supervisor, mut channel) = rig.supervisor(vec![]);
+            let result = phase.burst(&mut rig.io(), &mut channel, false, &plan());
+            supervisor.finish(channel);
+            let fault = held(result, IrStep::Buffers);
+            assert_eq!(fault.errno, Some(libc::EIO), "{call:?}");
+            let view = rig.view(mark);
+            assert_eq!(view.last().map(String::as_str), Some(last), "{call:?}");
+            assert!(!view.iter().any(|l| l == "wrk> ports-query"), "{call:?}");
+            assert!(!rig.sim.streaming());
+            rig.park(phase);
+        }
+    }
+
+    #[test]
+    fn disarm_readback_other_than_zero_holds_in_stop_and_abort() {
+        for case in ["stop", "abort"] {
+            let rig = Rig::new();
+            let mut phase = rig.bind();
+            if case == "abort" {
+                rig.sim
+                    .fail_nth(Call::Dqbuf, 1, FailMode::Before, libc::EIO);
+            }
+            // The arm readback, then the disarm's.
+            rig.sim.strobe_readback(vec![1, 1]);
+            let mark = rig.mark();
+            let (supervisor, mut channel) = rig.supervisor(cleared(2, CLEAR, 0));
+            let result = phase.burst(&mut rig.io(), &mut channel, true, &plan());
+            supervisor.finish(channel);
+            let fault = held(result, IrStep::Disarm);
+            assert_eq!(fault.errno, None, "{case}");
+            let raw = rig.raw(mark);
+            assert_eq!(raw.last(), Some(&format!("dev g-ctrl {STROBE}")), "{case}");
+            assert!(!raw.iter().any(|l| l == "wrk> ports-query"), "{case}");
+            assert!(rig.sim.streaming(), "{case}");
+            rig.park(phase);
+        }
     }
 
     /// No arm record, no `arm-recorded` and no strobe write anywhere in the

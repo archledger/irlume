@@ -1335,6 +1335,77 @@ mod tests {
                 "{reason}"
             );
         }
+        // Strict spellings: a number with a sign (Rust's parse would take a
+        // plus), empty, with a leading zero or past u32; a byte outside
+        // printable ASCII; a path byte outside the charset; the path cap;
+        // malformed armed lists.
+        let strict: Vec<(String, OperationError)> = vec![
+            (
+                LAB_LINE.replace("rgb-frames=16", "rgb-frames=+16"),
+                OperationError::Invalid("rgb-frames"),
+            ),
+            (
+                LAB_LINE.replace("rgb-frames=16", "rgb-frames=-1"),
+                OperationError::Invalid("rgb-frames"),
+            ),
+            (
+                LAB_LINE.replace("rgb-frames=16", "rgb-frames="),
+                OperationError::Invalid("rgb-frames"),
+            ),
+            (
+                LAB_LINE.replace("rgb-frames=16", "rgb-frames=016"),
+                OperationError::Invalid("rgb-frames"),
+            ),
+            (
+                LAB_LINE.replace("rgb-frames=16", "rgb-frames=4294967296"),
+                OperationError::Invalid("rgb-frames"),
+            ),
+            (
+                LAB_LINE.replace("ir-gain=16", "ir-gain=1\u{0}6"),
+                OperationError::NotPrintable,
+            ),
+            (
+                LAB_LINE.replace("ir-gain=16", "ir-gain=1\t6"),
+                OperationError::NotPrintable,
+            ),
+            (
+                LAB_LINE.replace("ir-gain=16", "ir-gain=1\u{e9}"),
+                OperationError::NotPrintable,
+            ),
+            (
+                LAB_LINE.replace("helper=/lab/rgb-helper", "helper=/lab/rgb+helper"),
+                OperationError::Invalid("helper"),
+            ),
+            (
+                // 101 bytes.
+                LAB_LINE.replace("helper=/lab/rgb-helper", &format!("helper={long_path}")),
+                OperationError::Invalid("helper"),
+            ),
+            (
+                LAB_LINE.replace("armed=1,3", "armed="),
+                OperationError::Invalid("armed"),
+            ),
+            (
+                LAB_LINE.replace("armed=1,3", "armed=1,"),
+                OperationError::Invalid("armed"),
+            ),
+            (
+                LAB_LINE.replace("armed=1,3", "armed=0"),
+                OperationError::Invalid("armed"),
+            ),
+        ];
+        for (line, want) in strict {
+            assert_eq!(parse_operation(&line), Err(want), "{line:?}");
+        }
+        // A path of exactly 100 bytes is accepted.
+        let hundred = format!("/{}", "a".repeat(99));
+        assert_eq!(hundred.len(), 100);
+        let line = LAB_LINE.replace("helper=/lab/rgb-helper", &format!("helper={hundred}"));
+        assert_eq!(
+            parse_operation(&line).map(|op| op.helper),
+            Ok(hundred.into())
+        );
+
         // The cap binds at exactly MAX_LINE bytes.
         let at_cap = format!("{LAB_LINE} {}", "x".repeat(MAX_LINE - LAB_LINE.len() - 1));
         assert_eq!(at_cap.len(), MAX_LINE);
@@ -2588,6 +2659,101 @@ mod run_tests {
         );
         assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 0);
         assert_eq!(armed_line(&lab, 1), "armed 0");
+    }
+
+    #[test]
+    fn buffers_fault_refuses_and_closes_the_restored_phase() {
+        let lab = Lab::new(&[]);
+        lab.sim
+            .fail_nth(Call::Reqbufs, 1, FailMode::Before, libc::EIO);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            expect("phase-end 1"),
+            reply("phase-confirmed 1"),
+        ]);
+        script.extend(closing("refused"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "refused-at-buffers"),
+            "{exit:?}"
+        );
+        // The refusal restored the link, so the phase closes its three
+        // nodes before phase-end; the media nodes close at the end.
+        let begin = lab.position("wrk> phase-begin 1 ir");
+        let end = lab.position("wrk> phase-end 1 ir refused-at-buffers");
+        let closes = lab.lines()[begin..end]
+            .iter()
+            .filter(|l| l.starts_with("dev close"))
+            .count();
+        assert_eq!(closes, 3);
+        assert_eq!(lab.count("dev close"), 5);
+        assert!(lab.exists("attempt.refused"));
+    }
+
+    #[test]
+    fn accept_operation_without_a_good_line_refuses_before_anything() {
+        use crate::channel::Channel;
+        use crate::testing::pipe;
+        use std::io::Write;
+        for case in ["timeout", "unexpected", "end-of-file"] {
+            let lab = Lab::new(&[]);
+            let (worker_read, mut supervisor_write) = {
+                let (r, w) = pipe().unwrap();
+                (r, Some(File::from(w)))
+            };
+            let (_supervisor_read, worker_write) = pipe().unwrap();
+            let mut channel = Channel::from_fds(worker_read, worker_write).unwrap();
+            channel.set_tape(Arc::clone(&lab.timeline));
+            match case {
+                "unexpected" => supervisor_write
+                    .as_mut()
+                    .unwrap()
+                    .write_all(b"go\n")
+                    .unwrap(),
+                "end-of-file" => supervisor_write = None,
+                _ => {}
+            }
+            let result = accept_operation(&mut channel, Duration::from_millis(50));
+            let want = match case {
+                "timeout" => "operation-timeout",
+                "unexpected" => "unexpected-line",
+                _ => "channel-error",
+            };
+            assert_eq!(result.map(|_| ()), Err(want.to_owned()), "{case}");
+            let mut sent = vec!["wrk> ready".to_owned()];
+            if case == "unexpected" {
+                sent.extend([
+                    "wrk< go".to_owned(),
+                    "wrk> operation-refused unexpected-line".to_owned(),
+                ]);
+            }
+            assert_eq!(lab.lines(), sent, "{case}");
+            assert_eq!(lab.count("jrn"), 0);
+            assert_eq!(lab.count("dev"), 0);
+            drop(supervisor_write);
+        }
+    }
+
+    #[test]
+    fn failed_strobe_write_refuses_at_arm_and_reports_armed() {
+        let lab = Lab::new(&[]);
+        // Exposure and gain are the first two s-ctrl calls, the strobe
+        // write of 1 the third.
+        lab.sim
+            .fail_nth(Call::SCtrl, 3, FailMode::Before, libc::EIO);
+        let line = lab.line("ir-rgb-ir", "1", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, true, Some("00000000000000b5")));
+        script.extend(closing("refused"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "refused-at-arm"),
+            "{exit:?}"
+        );
+        assert_eq!(armed_line(&lab, 1), "armed 1");
+        assert_eq!(lab.sim.strobe(), (0, 0));
     }
 
     #[test]

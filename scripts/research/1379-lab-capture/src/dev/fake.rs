@@ -64,6 +64,9 @@ const DEFAULT_HEIGHT: u32 = 1096;
 const SENSOR_WIDTH: u32 = 640;
 const SENSOR_HEIGHT: u32 = 480;
 const SENSOR_VTS: i32 = 1724;
+/// The exposure range is the backport's, 1 to 1704, while the lab
+/// simulator's is 1 to 32 (`book2_lab_sim.c:278`); only the gain, 16 to 1023,
+/// is the lab's. No code checks exposure or gain against its queried range.
 const EXPOSURE_MAX: i32 = 1704;
 const EXPOSURE_DEF: i32 = 504;
 const GAIN_DEF: i32 = 16;

@@ -88,7 +88,7 @@ pub struct FormatState {
 /// The `video` line of an undo record: the capture node's format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoState {
-    /// The FourCC.
+    /// The prior FourCC, as `G_FMT` returned it.
     pub fourcc: u32,
     /// Width in pixels.
     pub width: u32,

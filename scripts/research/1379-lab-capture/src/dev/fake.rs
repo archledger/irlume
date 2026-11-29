@@ -34,8 +34,9 @@ use crate::uapi::{
     MEDIA_BUS_FMT_SBGGR10_1X10, MEDIA_BUS_FMT_SGBRG10_1X10, MEDIA_BUS_FMT_SGRBG10_1X10,
     MEDIA_BUS_FMT_SRGGB10_1X10, MEDIA_BUS_FMT_Y10_1X10, MEDIA_INTF_T_V4L_SUBDEV,
     MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DYNAMIC, MEDIA_LNK_FL_ENABLED, MEDIA_LNK_FL_IMMUTABLE,
-    MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE, V4L2_BUF_FLAG_DONE,
-    V4L2_BUF_FLAG_MAPPED, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE_MPLANE,
+    MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE, V4L2_BUF_FLAG_ERROR,
+    V4L2_BUF_FLAG_MAPPED, V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC, V4L2_BUF_FLAG_TSTAMP_SRC_EOF,
+    V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE_MPLANE,
     V4L2_CID_ANALOGUE_GAIN, V4L2_CID_EXPOSURE, V4L2_CID_FLASH_STROBE_OE, V4L2_CID_GAIN,
     V4L2_CID_VBLANK, V4L2_CTRL_TYPE_BOOLEAN, V4L2_CTRL_TYPE_INTEGER, V4L2_FIELD_NONE,
     V4L2_PIX_FMT_IPU3_SBGGR10, V4L2_PIX_FMT_IPU3_SGBRG10, V4L2_PIX_FMT_IPU3_SGRBG10,
@@ -43,6 +44,17 @@ use crate::uapi::{
 };
 
 const LAB: &str = include_str!("../../fixtures/reservation/valid-lab.txt");
+
+/// The flags of every buffer `VIDIOC_DQBUF` returns, besides
+/// `V4L2_BUF_FLAG_MAPPED` while the buffer is mapped (videobuf2-v4l2.c:575-576)
+/// and `V4L2_BUF_FLAG_ERROR` for one completed in error (:558-560).
+/// `__fill_v4l2_buffer` clears the state flags and sets the queue's
+/// timestamp type and source (:539-547); CIO2 asks for monotonic
+/// timestamps (ipu3-cio2.c:1566) and leaves the source at end of frame,
+/// 0. A completed buffer is filled with `V4L2_BUF_FLAG_DONE` (:561-562),
+/// which `vb2_ioctl_dqbuf` clears before returning (:845-850). So never
+/// `DONE`, never `QUEUED`.
+pub const DEQUEUED_FLAGS: u32 = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_EOF;
 
 /// One frame per 33 ms of fake time while streaming with a buffer queued.
 const FRAME: Duration = Duration::from_millis(33);
@@ -119,13 +131,15 @@ pub enum FailMode {
 
 /// One scripted frame. `None` fields take the normal value: the running
 /// sequence, the completion time in nanoseconds, and `bytes_used` the
-/// payload plus `data_offset`. `flags` and `plane_count` are reported as
-/// written.
+/// payload plus `data_offset`. `plane_count` is reported as written.
+/// `error` completes the buffer in vb2's error state, so its dequeue
+/// carries `V4L2_BUF_FLAG_ERROR`; the other flags are those of every
+/// dequeued buffer ([`DEQUEUED_FLAGS`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameScript {
     pub sequence: Option<u32>,
     pub timestamp: Option<u64>,
-    pub flags: u32,
+    pub error: bool,
     pub plane_count: u32,
     pub bytes_used: Option<usize>,
     pub data_offset: usize,
@@ -433,11 +447,12 @@ struct Buffer {
     state: BufState,
 }
 
-/// A completed buffer waiting for DQBUF.
+/// A completed buffer waiting for DQBUF; its flags are set at the dequeue.
 #[derive(Debug, Clone, Copy)]
 struct Done {
     frame: Dequeued,
-    scripted: bool,
+    /// Completed in vb2's error state.
+    error: bool,
 }
 
 /// The vb2 capture queue of the IR video node.
@@ -620,7 +635,7 @@ impl SimState {
                     index,
                     sequence: s.sequence.unwrap_or(sequence),
                     timestamp: s.timestamp.unwrap_or(tick_ns),
-                    flags: s.flags,
+                    flags: 0,
                     plane_count: s.plane_count,
                     bytes_used: s.bytes_used.unwrap_or(buffer.payload + s.data_offset),
                     data_offset: s.data_offset,
@@ -629,7 +644,7 @@ impl SimState {
                     index,
                     sequence,
                     timestamp: tick_ns,
-                    flags: V4L2_BUF_FLAG_DONE,
+                    flags: 0,
                     plane_count: 1,
                     bytes_used: buffer.payload,
                     data_offset: 0,
@@ -637,7 +652,7 @@ impl SimState {
             };
             queue.done.push_back(Done {
                 frame,
-                scripted: script.is_some(),
+                error: script.is_some_and(|s| s.error),
             });
         }
     }
@@ -1554,7 +1569,13 @@ impl NodeIo for FakeNode {
             let mut frame = done.frame;
             let buffer = &mut state.queue.buffers[frame.index as usize];
             buffer.state = BufState::Dequeued;
-            if !done.scripted && buffer.mapped > 0 {
+            // __fill_v4l2_buffer (videobuf2-v4l2.c:539-576) and
+            // vb2_ioctl_dqbuf (:845-850): see DEQUEUED_FLAGS.
+            frame.flags = DEQUEUED_FLAGS;
+            if done.error {
+                frame.flags |= V4L2_BUF_FLAG_ERROR;
+            }
+            if buffer.mapped > 0 {
                 frame.flags |= V4L2_BUF_FLAG_MAPPED;
             }
             Ok(frame)
@@ -1721,7 +1742,7 @@ mod tests {
         FrameScript {
             sequence: None,
             timestamp,
-            flags: V4L2_BUF_FLAG_DONE,
+            error: false,
             plane_count: 1,
             bytes_used: None,
             data_offset: 0,
@@ -1868,10 +1889,15 @@ mod tests {
         video.qbuf(first.index).expect("qbuf");
         assert!(video.poll(POLL).expect("poll"));
         let normal = video.dqbuf().expect("dqbuf");
+        // videobuf2-v4l2.c L539-L576 and L845-L850: a dequeued buffer
+        // carries the queue's timestamp flags (monotonic, ipu3-cio2.c
+        // L1566, source end of frame), MAPPED only while mapped (none is
+        // here), and neither DONE, which vb2_ioctl_dqbuf clears, nor QUEUED.
         for done in [&first, &second, &normal] {
             assert_eq!(done.bytes_used, sizeimage);
             assert_eq!((done.plane_count, done.data_offset), (1, 0));
-            assert_ne!(done.flags & V4L2_BUF_FLAG_DONE, 0);
+            assert_eq!(done.flags, V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC);
+            assert_eq!(done.flags & (V4L2_BUF_FLAG_DONE | V4L2_BUF_FLAG_QUEUED), 0);
         }
 
         // The disarm while streaming reaches the sensor; STREAMOFF then
@@ -2070,12 +2096,13 @@ mod tests {
             (f.width, f.height, f.plane_fmt[0].sizeimage)
         );
 
-        // frames: a scripted frame reports its fields as written; the next
-        // one is normal again, 33 ms later, with the mapped flag.
+        // frames: a scripted frame reports its fields as written and, as an
+        // errored buffer, ERROR beside the dequeue flags; the next one is
+        // normal again, 33 ms later, and mapped.
         sim.frames(vec![FrameScript {
             sequence: Some(7),
             timestamp: None,
-            flags: V4L2_BUF_FLAG_ERROR,
+            error: true,
             plane_count: 2,
             bytes_used: Some(5),
             data_offset: 3,
@@ -2092,14 +2119,14 @@ mod tests {
                 scripted.bytes_used,
                 scripted.data_offset,
             ),
-            (7, V4L2_BUF_FLAG_ERROR, 2, 5, 3)
+            (7, V4L2_BUF_FLAG_ERROR | DEQUEUED_FLAGS, 2, 5, 3)
         );
         assert_eq!(scripted.timestamp, 33_000_000);
         assert!(video.poll(POLL).expect("poll"));
         let normal = video.dqbuf().expect("dqbuf");
         assert_eq!(normal.index, 1);
         assert_eq!(normal.timestamp, 66_000_000);
-        assert_eq!(normal.flags, V4L2_BUF_FLAG_DONE | V4L2_BUF_FLAG_MAPPED);
+        assert_eq!(normal.flags, DEQUEUED_FLAGS | V4L2_BUF_FLAG_MAPPED);
         let mut seen = 0;
         video
             .with_mapping(&mapping, &mut |bytes| seen = bytes.len())

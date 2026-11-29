@@ -22,9 +22,7 @@ use crate::channel::{Channel, ProtocolError, SupervisorLine, WorkerLine};
 use crate::dev::{zeroed, Mapping};
 use crate::ip3y::{Frame, Plane};
 use crate::sha256;
-use crate::uapi::{
-    V4l2PixFormatMplane, V4L2_BUF_FLAG_DONE, V4L2_BUF_FLAG_ERROR, V4L2_CID_FLASH_STROBE_OE,
-};
+use crate::uapi::{V4l2PixFormatMplane, V4L2_BUF_FLAG_ERROR, V4L2_CID_FLASH_STROBE_OE};
 
 /// The buffers the phase requests.
 const BUFFERS: u32 = 4;
@@ -462,14 +460,16 @@ impl IrPhase {
         self.video.qbuf(index).map_err(refuse(IrStep::Capture))
     }
 
-    /// Dequeues one buffer and validates it: `DONE` with `ERROR` clear, one
-    /// plane, a sequence above the last, and a payload of exactly
-    /// `sizeimage` within its mapping. Skipped sequences are counted.
+    /// Dequeues one buffer and validates it: the successful dequeue is the
+    /// completion, since `vb2_ioctl_dqbuf` clears `V4L2_BUF_FLAG_DONE`
+    /// before it returns (videobuf2-v4l2.c:845-850 at Linux `988117cc`), so
+    /// `DONE` is never looked at; then `ERROR` clear, one plane, a sequence
+    /// above the last, and a payload of exactly `sizeimage` within its
+    /// mapping. Skipped sequences are counted.
     fn take(&self, io: &PhaseIo<'_>, run: &mut Run<'_>) -> Result<Taken, Stop> {
         let d = self.video.dqbuf().map_err(refuse(IrStep::Capture))?;
         run.last_dequeue = Some(io.clock.now());
-        let done = d.flags & V4L2_BUF_FLAG_DONE != 0 && d.flags & V4L2_BUF_FLAG_ERROR == 0;
-        if !done || d.plane_count != 1 {
+        if d.flags & V4L2_BUF_FLAG_ERROR != 0 || d.plane_count != 1 {
             return Err(invalid());
         }
         if let Some(last) = run.last_sequence {
@@ -828,15 +828,14 @@ mod tests {
 
     use super::rig::{answered, cleared, idle, lab, node, plan, Rig, STROBE};
     use super::{Burst, BurstPlan};
-    use crate::dev::fake::{Call, FailMode, FrameScript, Sim};
+    use crate::dev::fake::{Call, FailMode, FrameScript, Sim, DEQUEUED_FLAGS};
     use crate::dev::{zeroed, Dequeued, Mapping, NodeFactory, NodeIo, PlaneQuery};
     use crate::ip3y::{Frame, Geometry, Plane};
     use crate::ir::{FaultOutcome, IrFault, IrStep};
     use crate::reservation::{BindMedia, BindNode};
     use crate::testing::ScriptStep;
     use crate::uapi::{
-        V4l2Capability, V4l2PixFormatMplane, MEDIA_LNK_FL_ENABLED, V4L2_BUF_FLAG_DONE,
-        V4L2_BUF_FLAG_ERROR,
+        V4l2Capability, V4l2PixFormatMplane, MEDIA_LNK_FL_ENABLED, V4L2_BUF_FLAG_MAPPED,
     };
 
     const SIZE_IMAGE: usize = 399_360;
@@ -966,7 +965,7 @@ mod tests {
         FrameScript {
             sequence: None,
             timestamp: None,
-            flags: V4L2_BUF_FLAG_DONE,
+            error: false,
             plane_count: 1,
             bytes_used: None,
             data_offset: 0,
@@ -1017,7 +1016,7 @@ mod tests {
             let bytes = payload(n);
             assert_eq!(frame.digest, crate::sha256::digest(&bytes));
             let plane = Plane {
-                flags: V4L2_BUF_FLAG_DONE,
+                flags: DEQUEUED_FLAGS | V4L2_BUF_FLAG_MAPPED,
                 length: SIZE_IMAGE,
                 data_offset: 0,
                 bytes_used: SIZE_IMAGE,
@@ -1784,12 +1783,7 @@ mod tests {
         vec![
             CaptureCase {
                 name: "error-flag",
-                apply: |sim, _| sim.frames(bad(|f| f.flags |= V4L2_BUF_FLAG_ERROR)),
-                per_frame: lab,
-            },
-            CaptureCase {
-                name: "done-clear",
-                apply: |sim, _| sim.frames(bad(|f| f.flags = 0)),
+                apply: |sim, _| sim.frames(bad(|f| f.error = true)),
                 per_frame: lab,
             },
             CaptureCase {
@@ -1865,6 +1859,39 @@ mod tests {
                 per_frame: lab,
             },
         ]
+    }
+
+    /// A dequeue as the pinned vb2 returns it, `V4L2_BUF_FLAG_DONE` clear
+    /// (the fake's flags are [`DEQUEUED_FLAGS`] and `MAPPED`, as its own
+    /// test pins), is a completed frame; `V4L2_BUF_FLAG_ERROR` set refuses.
+    #[test]
+    fn a_dequeue_with_done_clear_is_a_frame_and_error_refuses() {
+        let rig = Rig::new();
+        let (phase, result, _) = run(&rig, idle(), false, &plan());
+        let burst = result.expect("frames with DONE clear are accepted");
+        assert_eq!(burst.frames.len(), 8);
+        drop(phase);
+        let dequeued: Vec<String> = rig
+            .lines()
+            .into_iter()
+            .filter(|l| l.starts_with("dev dqbuf "))
+            .collect();
+        assert_eq!(dequeued.len(), 8);
+
+        let rig = Rig::new();
+        let mut error = ok_frame();
+        error.error = true;
+        rig.sim.frames(vec![ok_frame(), error]);
+        let (phase, result, mark) = run(&rig, idle(), false, &plan());
+        refused(result, IrStep::Capture);
+        let view = rig.view(mark);
+        assert!(view.ends_with(&drain()), "{view:?}");
+        assert_eq!(
+            view.iter().filter(|l| l.starts_with("dev dqbuf ")).count(),
+            2
+        );
+        awaits_evidence(&rig);
+        drop(phase);
     }
 
     #[test]
@@ -2276,7 +2303,7 @@ mod tests {
     fn capture_fault_before_any_arm_write_makes_no_strobe_write() {
         let rig = Rig::new();
         let mut late = ok_frame();
-        late.flags |= V4L2_BUF_FLAG_ERROR;
+        late.error = true;
         rig.sim.frames(vec![ok_frame(), late]);
         let mut script = vec![ScriptStep::Stall {
             prefix: "arm-request 2".into(),

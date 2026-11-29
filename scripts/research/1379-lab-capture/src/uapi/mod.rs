@@ -238,6 +238,9 @@ mod tests {
             "V4L2_CAP_STREAMING" => V4L2_CAP_STREAMING,
             "V4L2_CAP_DEVICE_CAPS" => V4L2_CAP_DEVICE_CAPS,
             "V4L2_BUF_FLAG_MAPPED" => V4L2_BUF_FLAG_MAPPED,
+            "V4L2_BUF_FLAG_QUEUED" => V4L2_BUF_FLAG_QUEUED,
+            "V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC" => V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC,
+            "V4L2_BUF_FLAG_TSTAMP_SRC_EOF" => V4L2_BUF_FLAG_TSTAMP_SRC_EOF,
             "MEDIA_LNK_FL_LINK_TYPE" => MEDIA_LNK_FL_LINK_TYPE,
             "MEDIA_LNK_FL_DATA_LINK" => MEDIA_LNK_FL_DATA_LINK,
             _ => return None,
@@ -324,7 +327,7 @@ mod tests {
             assert_eq!(got, want, "{line}");
             counts[slot] += 1;
         }
-        assert_eq!(counts, [22, 79, 42, 20], "witness line counts");
+        assert_eq!(counts, [22, 79, 45, 20], "witness line counts");
 
         assert_eq!(core::mem::size_of::<V4l2Buffer>(), 88);
         assert_eq!(core::mem::offset_of!(V4l2Buffer, sequence), 56);

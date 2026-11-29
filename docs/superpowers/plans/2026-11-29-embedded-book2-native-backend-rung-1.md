@@ -216,7 +216,7 @@ A *drain* is `ports-query`, then `STREAMOFF`, `munmap` of every buffer and `REQB
 | `Clearance`: `send` of `arm-request` fails; or the answer is for another ordinal, reuses a token, is a second answer or any other unexpected line, or was already waiting when the request was sent; or the channel errors or ends while waiting | streaming, unarmed; *drain* | no strobe write | `Held` |
 | `ArmRecord` write fails, or `send` of `arm-recorded` fails | streaming, unarmed; *drain* | no strobe write | `Held` |
 | `Arm` write fails, or its readback is other than 1 | streaming; *drain* | write 0 and read it back | `Refused` with evidence when that readback is 0 and the drain completes; otherwise `Held` |
-| `Capture`: `ERROR` set, `DONE` clear, `plane_count` not 1, a sequence not greater than the last, `bytes_used - data_offset` not `sizeimage`, a poll timeout, or an error from any call in the loop | streaming; *drain* | when this burst already issued the strobe write of 1: write 0 and read it back | as `Arm` |
+| `Capture`: `ERROR` set on a dequeued buffer, `plane_count` not 1, a sequence not greater than the last, `bytes_used - data_offset` not `sizeimage`, a poll timeout, or an error from any call in the loop | streaming; *drain* | when this burst already issued the strobe write of 1: write 0 and read it back | as `Arm` |
 | `Disarm` write fails, or its readback is other than 0 | streaming, armed | none | `Held` |
 | `Readback`: `G_FMT` fails or the format differs; the strobe is disarmed by then | streaming; *drain* | none | `Refused` with evidence when the drain completes; otherwise `Held` |
 | `PortsIdle` busy, late or errored | streaming, disarmed | none | `Held` |
@@ -678,6 +678,7 @@ The twelve tasks ran on `feat/1379-native-backend` and ended with a whole-branch
 - Line 204: a failed cleanup holds at the step of the cleanup call that failed, and a completed cleanup leaves the fault's refusal and its step (the final review's ruling on `abort`, extended by the follow-up to every cleanup in the IR phase).
 - Line 208: the strobe preflight holds on any value other than 0 (the final review's ruling on `preflight`).
 - Line 216: an answer already waiting when the request was sent is unexpected (the final review's ruling on out-of-order lines).
+- Line 219: the `Capture` row refuses `ERROR` set on a dequeued buffer and no longer requires `DONE` (see "Changed after the pull request's review").
 
 ### Changed by the final review
 
@@ -696,6 +697,10 @@ The twelve tasks ran on `feat/1379-native-backend` and ended with a whole-branch
 - The output memfd's seal read-back accepts the seals alone or with `F_SEAL_EXEC`, which the kernel adds when `vm.memfd_noexec` is 1 or more.
 - `run_helper` refuses a deadline under 1 ms; a failed `execve` ends `Signalled`. `Frame`'s `Debug` prints the geometry and the length only.
 - The dequeued timestamp saturates. Tests now pin the ruled refusals of the operation line, the reservation, the binding check and the IR phase.
+
+### Changed after the pull request's review
+
+- A dequeued buffer is complete when `VIDIOC_DQBUF` succeeds with `ERROR` clear; `DONE` is never required, because `vb2_ioctl_dqbuf` clears it before returning (`videobuf2-v4l2.c:845-850` at `988117cc`, and `buffer.rst:486-496`). The design's step 8 and the `Capture` row of the IR fault policy said "`DONE` with `ERROR` clear" and are corrected; the fake's dequeued buffers carry the pinned driver's flags: `TIMESTAMP_MONOTONIC`, `MAPPED` while mapped, `ERROR` for an errored frame, never `DONE` or `QUEUED`.
 
 ### Decisions by the owner after the final review
 

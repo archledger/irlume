@@ -30,6 +30,10 @@ pub const V4L2_CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x0000_1000;
 pub const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
 pub const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
 pub const V4L2_BUF_FLAG_MAPPED: u32 = 0x0000_0001;
+pub const V4L2_BUF_FLAG_QUEUED: u32 = 0x0000_0002;
+pub const V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC: u32 = 0x0000_2000;
+/// The timestamp is taken at the end of the frame; its value is 0.
+pub const V4L2_BUF_FLAG_TSTAMP_SRC_EOF: u32 = 0x0000_0000;
 
 pub const V4L2_CID_EXPOSURE: u32 = 0x0098_0911;
 pub const V4L2_CID_GAIN: u32 = 0x0098_0913;

@@ -712,6 +712,7 @@ Recorded with their evidence in the design's section "Decisions after the final 
 - `arm-recorded` carries the SHA-256 of the bytes of the `arm.<ordinal>` record, not the operation line's.
 - A hold owes no receipt; its evidence is the attempt record, the arm records and the hold reason.
 - The reservation parser stays the line-for-line port of the C++ one, its leniency accepted, until the supervisor writes reservations.
+- A correction after the pull request's review, recorded beside them in the design: the driver stamps at interrupt service time (`ipu3-cio2.c:558` and `:586` at `988117cc`), so the worker services pending completions before the strobe write and counts them as pre-arm; a frame completing between that last poll and the write, and a frame exposed partly before the write, remain for the next rung.
 
 ### Known and left for rung 2
 

@@ -48,8 +48,8 @@ pub struct Burst {
     /// The `ir-frames` frames of the burst, in sequence order.
     pub frames: Vec<IrFrame>,
     /// Frames validated and requeued while an armed burst waited for
-    /// clearance, or completed at or before the strobe write of 1 and
-    /// dequeued after it; not counted.
+    /// clearance or just before the strobe write of 1, or stamped at or
+    /// before that write and dequeued after it; not counted.
     pub pre_arm: u32,
     /// The first frame completed after the strobe write of 1, which may
     /// have been exposed partly before it; validated, not counted.
@@ -103,9 +103,12 @@ struct Run<'p> {
 
 impl Run<'_> {
     /// Whether `frame` completed at or before the strobe write of 1 read
-    /// back 1 (`armed_at`), on the same monotonic clock: a frame of the
-    /// pre-arm backlog that the arm record's sync left queued. `false`
-    /// before the burst armed.
+    /// back 1 (`armed_at`), on the same monotonic clock: a frame that
+    /// completed between the last poll of [`IrPhase::service_pending`] and
+    /// the write. The driver stamps at interrupt service time, so this
+    /// comparison alone cannot place a frame serviced late; the frames
+    /// already held before the write are dequeued there. `false` before
+    /// the burst armed.
     fn completed_before_arm(&self, frame: &IrFrame) -> bool {
         self.armed_at
             .is_some_and(|at| u128::from(frame.timestamp) <= at.as_nanos())
@@ -150,10 +153,11 @@ impl IrPhase {
     /// Steps 6 to 9 of design section 4 on a bound phase: requests and
     /// maps four buffers, queues them, reads the video format back and
     /// streams. An `armed` burst then asks the supervisor for clearance,
-    /// writes and syncs `arm.<ordinal>`, sends `arm-recorded` and writes the
+    /// writes and syncs `arm.<ordinal>`, sends `arm-recorded`, dequeues the
+    /// completions the driver already holds as pre-arm, and writes the
     /// strobe 1 while streaming, each write only while the clearance window
     /// of `clearance-ms` from `arm-request` is still open. Every dequeued
-    /// buffer is validated; one completed at or before the strobe write is
+    /// buffer is validated; one stamped at or before the strobe write is
     /// pre-arm, and a fifth such frame dequeued after the strobe write, one
     /// more than there are buffers, refuses at `Capture`; the first
     /// completed after it is `partial`, then
@@ -444,11 +448,13 @@ impl IrPhase {
     }
 
     /// Judges the window ([`IrPhase::window`]), writes and syncs
-    /// `arm.<ordinal>`, sends `arm-recorded`, judges the window again, then
+    /// `arm.<ordinal>`, sends `arm-recorded`, judges the window again,
+    /// services the completions the driver already holds
+    /// ([`IrPhase::service_pending`]), judges the window a third time, then
     /// writes the strobe 1 while streaming and reads it back. The first
     /// judgement leaves no arm record for a burst that cannot arm; the
-    /// second, immediately before the strobe write, is the one that binds.
-    /// A window that closed at the second leaves the arm record, writes
+    /// last, immediately before the strobe write, is the one that binds.
+    /// A window that closed at a later judgement leaves the arm record, writes
     /// nothing to the sensor, and the burst is not armed.
     fn arm(
         &self,
@@ -469,6 +475,10 @@ impl IrPhase {
                 digest: record,
             })
             .map_err(|e| Stop::held(step, protocol_errno(&e)))?;
+        // A window that closed while the record was written refuses at
+        // `Clearance` before a late frame could refuse at `Capture`.
+        self.window(io, run)?;
+        self.service_pending(io, run)?;
         self.window(io, run)?;
         // Issued from here on, even when the call fails: a stop disarms.
         run.armed = true;
@@ -483,6 +493,28 @@ impl IrPhase {
             Err(e) => return Err(Stop::refused(step, errno(&e))),
         }
         run.armed_at = Some(io.clock.now());
+        Ok(())
+    }
+
+    /// Immediately before the strobe write of 1: dequeues, validates,
+    /// counts as `pre_arm` and requeues every buffer the driver already
+    /// holds as completed, polling with a zero timeout, at most
+    /// [`BUFFERS`] times. Such a frame completed before the write whatever
+    /// its stamp: the pinned driver stamps every buffer of one interrupt
+    /// with the time it serviced the interrupt (`ktime_get_ns()` at
+    /// ipu3-cio2.c:558, given to each buffer at :586), so a frame serviced
+    /// late carries a stamp after the write. [`Run::completed_before_arm`]
+    /// is left only a frame that completes between the last poll here and
+    /// the write.
+    fn service_pending(&self, io: &PhaseIo<'_>, run: &mut Run<'_>) -> Result<(), Stop> {
+        for _ in 0..BUFFERS {
+            if !self.poll(Duration::ZERO)? {
+                break;
+            }
+            let taken = self.take(io, run)?;
+            run.burst.pre_arm += 1;
+            self.requeue(taken.index)?;
+        }
         Ok(())
     }
 
@@ -1888,10 +1920,12 @@ mod tests {
             },
             CaptureCase {
                 name: "poll-error",
+                // Armed, the clearance wait polls once and the service of
+                // pending completions before the strobe write once more.
                 apply: |sim, armed| {
                     sim.fail_nth(
                         Call::Poll,
-                        if armed { 2 } else { 1 },
+                        if armed { 3 } else { 1 },
                         FailMode::Before,
                         libc::EIO,
                     )
@@ -2285,6 +2319,35 @@ mod tests {
         assert!(burst.frames.iter().all(|f| f.timestamp > strobe_ns));
         let sequences: Vec<u32> = burst.frames.iter().map(|f| f.sequence).collect();
         assert_eq!(sequences, (5..=12).collect::<Vec<_>>());
+        awaits_evidence(&rig);
+        drop(phase);
+    }
+
+    #[test]
+    fn frames_completed_before_the_strobe_write_but_stamped_after_are_pre_arm() {
+        // The schedule of frames_completed_before_the_strobe_write_are_pre_arm,
+        // with every interrupt serviced 200 ms late: the four frames that
+        // complete at 33, 66, 99 and 132 ms, before the strobe write at
+        // 160 ms, carry stamps of 233 to 332 ms, after it. The worker
+        // services them before the write, so none enters the burst.
+        let rig = Rig::new();
+        rig.sim.stamp_lag(Duration::from_millis(200));
+        let (phase, result, mark) = run(&rig, advanced_on_record(150), true, &plan());
+        let burst = result.expect("burst");
+        assert!(burst.armed);
+        assert_eq!((burst.pre_arm, burst.partial, burst.gaps), (4, 1, 0));
+        let sequences: Vec<u32> = burst.frames.iter().map(|f| f.sequence).collect();
+        assert_eq!(sequences, (5..=12).collect::<Vec<_>>());
+
+        // The four are dequeued after arm-recorded and before the write.
+        let view = rig.view(mark);
+        let recorded = view
+            .iter()
+            .position(|l| l.starts_with("wrk> arm-recorded 2"))
+            .expect("arm-recorded");
+        let write = format!("dev s-ctrl {STROBE} 1 arm-record-present=true");
+        let at = view.iter().position(|l| *l == write).expect("strobe write");
+        assert_eq!(view[recorded + 1..at], dqbufs(0..=3)[..]);
         awaits_evidence(&rig);
         drop(phase);
     }

@@ -579,9 +579,24 @@ plan must resolve.
 - A `clear` that arrives at once arms the burst before any pre-arm frame
   exists, as the plan's own test specifies; if the supervisor must see
   pre-arm frames before it clears, that is the supervisor's rule.
-- A frame whose buffer timestamp is at or before the strobe write's
-  readback (`armed_at`) counts as pre-arm, is requeued and stays out of
-  the burst. At most four such frames, one per buffer, can be dequeued
+- The pinned driver stamps every buffer one interrupt completes with the
+  time it serviced that interrupt, not the time the frame completed
+  (`u64 ns = ktime_get_ns()` in `cio2_buffer_done`, `ipu3-cio2.c:558`,
+  given to each buffer at `:586`), so a frame completed before the strobe
+  write and serviced after it carries a later stamp. Before the strobe
+  write the worker therefore services every completion the driver
+  already holds: after `arm-recorded`, it polls with a zero timeout and,
+  while a buffer is ready, dequeues, validates, counts as pre-arm and
+  requeues it, at most four times; those frames completed before the
+  write whatever their stamps.
+- A frame dequeued after the strobe write whose buffer timestamp is at or
+  before the write's readback (`armed_at`) also counts as pre-arm, is
+  requeued and stays out of the burst; this residual rule covers only a
+  frame that completes between that last poll and the write. A frame
+  that completes in that moment but whose interrupt is serviced after
+  `armed_at` still enters as the `partial` frame or, behind another, the
+  burst; it and a frame exposed partly before the write remain for rung
+  2. At most four stamped-before frames, one per buffer, can be dequeued
   after the strobe write; a fifth refuses at `capture`, so the abort
   disarms the strobe and drains. A frame exposed partly before the strobe
   write but completed after it is only the one `partial` frame; excluding

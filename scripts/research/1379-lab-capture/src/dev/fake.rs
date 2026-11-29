@@ -524,6 +524,8 @@ struct SimState {
     substitute: Option<u32>,
     drift: bool,
     frames: VecDeque<FrameScript>,
+    /// Added to every stamp taken from the clock at a completion.
+    stamp_lag: Duration,
     journal: Option<PathBuf>,
     counts: BTreeMap<Call, u32>,
     faults: Vec<Fault>,
@@ -627,7 +629,8 @@ impl SimState {
                 *byte = (sequence as u8).wrapping_add(i as u8);
             }
             buffer.state = BufState::Done;
-            let tick_ns = u64::try_from(tick.as_nanos()).unwrap_or(u64::MAX);
+            let stamp = tick.saturating_add(self.stamp_lag);
+            let tick_ns = u64::try_from(stamp.as_nanos()).unwrap_or(u64::MAX);
             let script = self.frames.pop_front();
             let frame = match script {
                 Some(s) => Dequeued {
@@ -813,6 +816,7 @@ impl Sim {
             substitute: None,
             drift: false,
             frames: VecDeque::new(),
+            stamp_lag: Duration::ZERO,
             journal: None,
             counts: BTreeMap::new(),
             faults: Vec::new(),
@@ -862,6 +866,15 @@ impl Sim {
     /// Queues scripted frames: each later completion takes the next one.
     pub fn frames(&self, frames: Vec<FrameScript>) {
         self.lock().frames.extend(frames);
+    }
+
+    /// Adds `lag` to the stamp of every later completion that takes its
+    /// stamp from the clock, as an interrupt serviced `lag` after the frame
+    /// completed stamps it: `cio2_buffer_done` takes one `ktime_get_ns()`
+    /// when it runs and gives it to every buffer it completes
+    /// (ipu3-cio2.c:558 and :586). A scripted timestamp is kept as written.
+    pub fn stamp_lag(&self, lag: Duration) {
+        self.lock().stamp_lag = lag;
     }
 
     /// Sets the flags of the data link out of `source:source_pad` behind

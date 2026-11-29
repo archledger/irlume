@@ -4,11 +4,9 @@
 //! One receipt per phase, `receipt.<ordinal>`: the phase's outcome, its
 //! counts and one line per frame with the frame's digest, never its pixels.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::io;
 
+use crate::journal::Journal;
 use crate::operation::PhaseKind;
 use crate::sha256::hex;
 
@@ -103,14 +101,15 @@ fn receipt_line(line: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b" .:_=-".contains(&b))
 }
 
-/// Writes `receipt` to `dir/receipt.<ordinal>` with `create_new` and mode
-/// `0600`, then syncs the file.
+/// Writes `receipt` to `receipt.<ordinal>` in the directory `journal`
+/// holds, never by path ([`Journal::create_file`]: exclusive create, mode
+/// `0600`, the file then the directory synced).
 ///
 /// # Errors
 ///
 /// `InvalidInput` when a line would not match `^[a-z0-9 .:_=-]+$`;
 /// `AlreadyExists` when the receipt is there; the write or sync error.
-pub fn write_receipt(dir: &Path, ordinal: u8, receipt: &Receipt) -> io::Result<()> {
+pub fn write_receipt(journal: &Journal, ordinal: u8, receipt: &Receipt) -> io::Result<()> {
     let lines = receipt.lines();
     if !lines.iter().all(|line| receipt_line(line)) {
         return Err(io::Error::new(
@@ -120,14 +119,5 @@ pub fn write_receipt(dir: &Path, ordinal: u8, receipt: &Receipt) -> io::Result<(
     }
     let mut body = lines.join("\n");
     body.push('\n');
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dir.join(format!("receipt.{ordinal}")))?;
-    // The umask can only narrow the creation mode; make it exact.
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(body.as_bytes())?;
-    file.sync_all()
+    journal.create_file(&format!("receipt.{ordinal}"), body.as_bytes())
 }

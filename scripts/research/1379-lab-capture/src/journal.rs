@@ -401,6 +401,54 @@ impl Journal {
             && (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino))
     }
 
+    /// Creates `name` in the held directory with the journal's flags
+    /// (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) and mode exactly
+    /// `0600`, writes `bytes`, syncs the file, then the directory: a file
+    /// such as a receipt that must land beside the records whatever the
+    /// journal's path names now.
+    ///
+    /// # Errors
+    ///
+    /// `AlreadyExists` when `name` is there, `InvalidInput` for a name with
+    /// a NUL byte, or the open, write or sync error.
+    pub fn create_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut file = File::from(self.open_at(name, flags, 0o600)?);
+        // The umask can only narrow the creation mode; make it exact.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        self.note(format_args!("jrn write {name}"));
+        file.sync_all()?;
+        self.note(format_args!("jrn sync {name}"));
+        self.dir.sync_all()?;
+        self.note(format_args!("jrn dirsync"));
+        Ok(())
+    }
+
+    /// Creates the directory `name` in the held directory with mode
+    /// exactly `mode`: `mkdirat`, which fails on an existing name, then an
+    /// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` open of what it made and
+    /// `fchmod`, since the umask can only narrow the creation mode.
+    ///
+    /// # Errors
+    ///
+    /// `AlreadyExists` when `name` is there, `InvalidInput` for a name with
+    /// a NUL byte, or the `mkdirat`, open or `fchmod` error.
+    pub fn create_dir(&self, name: &str, mode: libc::mode_t) -> io::Result<()> {
+        let c = c_name(name)?;
+        // SAFETY: `self.dir` is an open directory descriptor this journal
+        // owns and `c` is a NUL-terminated string that outlives the call.
+        if unsafe { libc::mkdirat(self.dir.as_raw_fd(), c.as_ptr(), mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let made = File::from(self.open_at(name, flags, 0)?);
+        made.set_permissions(fs::Permissions::from_mode(mode))?;
+        self.note(format_args!("jrn mkdir {name}"));
+        Ok(())
+    }
+
     /// Makes the next `begin` fail with `errno` before anything is written.
     #[cfg(test)]
     pub(crate) fn fail_next_begin(&self, errno: i32) {
@@ -767,6 +815,45 @@ mod tests {
         assert!(fs::read_to_string(other.join("attempt.unresolved"))
             .unwrap()
             .contains("\nroute rgb-ir-rgb\n"));
+    }
+
+    #[test]
+    fn files_and_directories_are_made_in_the_held_directory() {
+        let case = CaseDir::new();
+        let aside = CaseDir::new();
+        let (journal, tape) = taped(&case);
+        let held = aside.join("held");
+        fs::rename(&*case, &held).unwrap();
+        DirBuilder::new().mode(0o700).create(&*case).unwrap();
+
+        journal.create_file("receipt.1", b"receipt v1\n").unwrap();
+        journal.create_dir("helper-home.1", 0o700).unwrap();
+        assert_eq!(fs::read(held.join("receipt.1")).unwrap(), b"receipt v1\n");
+        assert_eq!(mode(&held.join("receipt.1")), 0o600);
+        assert!(held.join("helper-home.1").is_dir());
+        assert_eq!(mode(&held.join("helper-home.1")), 0o700);
+        assert_eq!(fs::read_dir(&*case).unwrap().count(), 0, "the replacement");
+        assert_eq!(
+            lines(&tape),
+            [
+                "jrn write receipt.1",
+                "jrn sync receipt.1",
+                "jrn dirsync",
+                "jrn mkdir helper-home.1"
+            ]
+        );
+
+        // Both refuse an existing name and leave it as it was.
+        let err = journal.create_file("receipt.1", b"other").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(held.join("receipt.1")).unwrap(), b"receipt v1\n");
+        let err = journal.create_dir("helper-home.1", 0o700).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        // A symlink in the name's place is not followed.
+        std::os::unix::fs::symlink(aside.join("target"), held.join("receipt.2")).unwrap();
+        let err = journal.create_file("receipt.2", b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!aside.join("target").exists());
     }
 
     #[test]

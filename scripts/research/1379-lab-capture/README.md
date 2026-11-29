@@ -331,7 +331,8 @@ argv `--contract <decimal u64> --mode <rgb-mode> --frames <rgb-frames>
 environment is exactly `LIBCAMERA_PIPELINES_MATCH_LIST=ipu3`,
 `HOME=<journal>/helper-home.<ordinal>` and
 `XDG_CONFIG_HOME=<journal>/helper-home.<ordinal>`. Before each spawn the
-operation creates that directory, empty and mode `0700`; one per RGB phase.
+operation creates that directory, empty and mode `0700`, through the
+journal's held directory descriptor (`mkdirat`); one per RGB phase.
 The file and its directory must be owned by `helper-uid`, the file regular
 with mode `0755` and the directory `0755`. In the child, fds 0 and 1 are
 `/dev/null`, 2 the stderr pipe, 3 the control `SOCK_SEQPACKET` socket and
@@ -375,7 +376,9 @@ The undo record's video line is `video <fourcc> <w>x<h> <bytesperline>
 
 ### Receipts
 
-`receipt.<ordinal>`, mode `0600`: `receipt v1`; `phase <ordinal> <rgb or
+`receipt.<ordinal>`, mode `0600`, created through the journal's held
+directory descriptor like the journal records, the file and then the
+directory synced: `receipt v1`; `phase <ordinal> <rgb or
 ir>`; `outcome <done or refused-at-step>`; `frames <n>`; for an IR phase
 `pre-arm`, `partial`, `gaps`, `padding-chunks`, `armed <0 or 1>` and
 `formats <checked or unchecked>`; then `frame <sequence> <timestamp-ns>
@@ -421,10 +424,10 @@ plan must resolve.
   helper needs at least process creation, `execve` of the fixed helper path,
   `memfd_create`, `ftruncate`, `fcntl`, `pidfd_open`, `pidfd_send_signal`,
   `kill` (`src/helper/spawn.rs:256`), `wait4`, `socketpair` and socket I/O,
-  `setrlimit`, `close_range`, `fsync`, `renameat2`, `unlinkat`, `mkdir` and
-  the `chmod` family (`set_permissions` in `rgb_phase` of
-  `src/operation.rs`, at `src/receipts.rs:130` and at
-  `src/journal.rs:447`), and its ioctl list needs the capture requests. The
+  `setrlimit`, `close_range`, `fsync`, `renameat2`, `unlinkat`, `mkdirat`
+  and the `chmod` family (`set_permissions` in `write_record`,
+  `create_file` and `create_dir` of `src/journal.rs`), and its ioctl list
+  needs the capture requests. The
   helper's own syscall and ioctl set is still to be enumerated, as the
   design's open items say.
 - The guard is called only from `match()` and `registerCameras()`:
@@ -454,6 +457,16 @@ plan must resolve.
   stage bitmap and the supervisor's validator for them are all new: this
   rung's worker only waits for `phase-confirmed` and never reads an observer
   record.
+- The helper's home is made through the held journal directory, but the
+  helper still receives it only as a path in `HOME` and
+  `XDG_CONFIG_HOME`; a journal path replaced after the start names
+  another directory to the helper. Rung 2 decides whether the helper gets
+  a descriptor instead.
+- When `resolve`'s rename succeeds and the directory sync after it fails,
+  the operation holds `resolve-failed`, but the next start sees a
+  resolved attempt and refuses `journal-used` instead of holding
+  `unresolved-attempt`. No device is touched either way; making the next
+  start hold needs a two-step resolve, left to rung 2.
 - The helper path and uid are parameters here so the library can be tested;
   the rung 2 binary must compile in both and refuse any other.
 - The simulator has no streaming and no strobe, and its OV7251 gain control

@@ -15,9 +15,9 @@
 //! the attempt, or holds with every open node parked.
 
 use std::fmt;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -631,7 +631,7 @@ impl Run<'_> {
             // A receipt exists only for a phase that passed its after-phase
             // checks, so `formats checked` reports a comparison that ran
             // and matched.
-            write_receipt(&op.journal, phase.ordinal, &result.receipt)
+            write_receipt(self.journal, phase.ordinal, &result.receipt)
                 .map_err(|_| hold("receipt-failed"))?;
             if result.outcome != PhaseOutcome::Done {
                 refusal = Some(token(&result.outcome));
@@ -748,12 +748,13 @@ impl Run<'_> {
     /// and its receipt, which the caller writes after the after-phase checks.
     fn rgb_phase(&mut self, phase: Phase) -> Result<PhaseResult, End> {
         let op = self.op;
-        let home = op.journal.join(format!("helper-home.{}", phase.ordinal));
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&home)
-            .and_then(|()| fs::set_permissions(&home, fs::Permissions::from_mode(0o700)))
+        // Made through the held journal directory; the helper itself is
+        // still given the home only as a path (rung 2 handoff).
+        let name = format!("helper-home.{}", phase.ordinal);
+        self.journal
+            .create_dir(&name, 0o700)
             .map_err(|_| hold("helper-home-failed"))?;
+        let home = op.journal.join(name);
         let spec = HelperSpec {
             program: op.helper.clone(),
             prefix_args: Vec::new(),
@@ -1521,6 +1522,9 @@ mod run_tests {
         plays: VecDeque<Play>,
         hooks: Vec<(u8, Hook)>,
         homes: Arc<Mutex<Vec<PathBuf>>>,
+        /// Where the home directories are checked, by name, after the
+        /// hooks ran; `None` checks the path the spec names.
+        home_dir: Option<PathBuf>,
     }
 
     impl ScriptedHelper {
@@ -1529,7 +1533,14 @@ mod run_tests {
                 plays: plays.into(),
                 hooks: Vec::new(),
                 homes: Arc::default(),
+                home_dir: None,
             }
+        }
+
+        /// Checks each home by its name in `dir` instead of at its path.
+        fn homes_in(mut self, dir: PathBuf) -> ScriptedHelper {
+            self.home_dir = Some(dir);
+            self
         }
 
         fn good() -> ScriptedHelper {
@@ -1587,17 +1598,8 @@ mod run_tests {
             spec: &HelperSpec,
             contract: &HelperContract,
         ) -> io::Result<HelperOutcome> {
-            let home = &spec.helper_home;
-            let meta = fs::symlink_metadata(home).expect("helper home exists");
-            assert!(meta.is_dir());
-            assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
-            assert_eq!(fs::read_dir(home).unwrap().count(), 0, "home not empty");
-            assert_eq!(contract.id, CONTRACT_ID);
-            self.homes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(home.clone());
-            let ordinal: u8 = home
+            let ordinal: u8 = spec
+                .helper_home
                 .extension()
                 .and_then(|e| e.to_str())
                 .and_then(|e| e.parse().ok())
@@ -1607,6 +1609,19 @@ mod run_tests {
                     hook();
                 }
             }
+            let home = match &self.home_dir {
+                Some(dir) => dir.join(spec.helper_home.file_name().expect("home name")),
+                None => spec.helper_home.clone(),
+            };
+            let meta = fs::symlink_metadata(&home).expect("helper home exists");
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
+            assert_eq!(fs::read_dir(&home).unwrap().count(), 0, "home not empty");
+            assert_eq!(contract.id, CONTRACT_ID);
+            self.homes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(spec.helper_home.clone());
             let play = self.plays.pop_front().expect("a play for every run");
             let output = || OutputMemfd::create(contract);
             Ok(match play {
@@ -1950,12 +1965,22 @@ mod run_tests {
                         "wrk> ports-query".into(),
                         "wrk< ports-idle".into(),
                     ]);
+                } else {
+                    // The helper's home, made through the held journal.
+                    want.push(format!("jrn mkdir helper-home.{n}"));
                 }
                 want.push(format!("wrk> phase-end {n} {kind} done"));
                 want.push(format!("wrk< phase-confirmed {n}"));
                 if ir {
                     want.push(format!("jrn remove undo.{n}"));
                 }
+                // The receipt, through the held journal, file and directory
+                // synced.
+                want.extend([
+                    format!("jrn write receipt.{n}"),
+                    format!("jrn sync receipt.{n}"),
+                    "jrn dirsync".into(),
+                ]);
             }
             want.extend([
                 "wrk> graph-restored".into(),
@@ -2264,6 +2289,62 @@ mod run_tests {
         assert_held(&lab, exit, "graph-mismatch", 2);
         assert_eq!(lab.count("wrk> phase-begin"), 1);
         assert!(!lab.exists("receipt.1"));
+    }
+
+    #[test]
+    fn receipts_and_helper_homes_stay_in_the_held_journal_directory() {
+        // During phase 1 the journal directory is renamed and a new one
+        // takes its path: every later receipt and home must still go to
+        // the directory the journal holds open.
+        let lab = Lab::new(&[]);
+        let path = lab.journal_dir.clone();
+        let held = lab.journal_dir.with_file_name("held-journal");
+        let (from, to) = (path.clone(), held.clone());
+        let helper = ScriptedHelper::good()
+            .hook(1, move || {
+                fs::rename(&from, &to).unwrap();
+                DirBuilder::new().mode(0o700).create(&from).unwrap();
+                fs::set_permissions(&from, fs::Permissions::from_mode(0o700)).unwrap();
+            })
+            .homes_in(held.clone());
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab.run(whole(&line, RGB_IR_RGB, [None; 3]), helper).exit();
+        assert!(matches!(exit, Exit::Complete), "{exit:?}");
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&path), Vec::<String>::new(), "the replacement");
+        assert_eq!(
+            names(&held),
+            [
+                "attempt.complete",
+                "helper-home.1",
+                "helper-home.3",
+                "receipt.1",
+                "receipt.2",
+                "receipt.3"
+            ]
+        );
+        let mode = fs::metadata(held.join("receipt.1"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o600);
+        // The receipt's directory entry is synced before the next step.
+        let receipt = lab.position("jrn write receipt.1");
+        assert_eq!(
+            lab.lines()[receipt..receipt + 3],
+            [
+                "jrn write receipt.1".to_owned(),
+                "jrn sync receipt.1".to_owned(),
+                "jrn dirsync".to_owned()
+            ]
+        );
     }
 
     #[test]

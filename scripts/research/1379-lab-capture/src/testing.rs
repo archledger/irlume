@@ -108,14 +108,26 @@ struct Gate {
     released: bool,
 }
 
+/// Where the send hook has got to with one script step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepMark {
+    /// No sent line has gone to this step yet.
+    Open,
+    /// An `Expect` or `Stall` step took a sent line.
+    Satisfied,
+    /// A gated step took a sent line, which armed this gate.
+    Armed(GateId),
+}
+
 #[derive(Debug)]
 struct ClockState {
     now: Duration,
     watchdog: Duration,
     gates: Vec<Gate>,
-    /// Per script step of every supervisor on this clock, the gate its
-    /// worker line armed; a supervisor owns a run of slots from its base.
-    step_gates: Vec<Option<GateId>>,
+    /// Per script step of every supervisor on this clock, whether a sent
+    /// line has gone to it and the gate it armed; a supervisor owns a run of
+    /// slots from its base.
+    step_gates: Vec<StepMark>,
 }
 
 impl ClockState {
@@ -229,6 +241,10 @@ impl FakeClock {
 }
 
 /// One step of a [`ScriptedSupervisor`]'s script.
+///
+/// Every step but `Reply` takes one sent line whose text starts with its
+/// prefix: the first such step in script order that has not yet taken one
+/// (see [`ScriptedSupervisor::start`]). A gated step arms its gate on it.
 #[derive(Debug, Clone)]
 pub enum ScriptStep {
     /// Read a worker line starting with this prefix.
@@ -262,8 +278,12 @@ pub struct ScriptedSupervisor {
 
 impl ScriptedSupervisor {
     /// Starts the script thread over two fresh pipes and returns the
-    /// worker's [`Channel`], whose `send` arms the gate of the first unarmed
-    /// gated step whose prefix its line matches.
+    /// worker's [`Channel`]. Its `send` gives each line to the first step,
+    /// in script order, that has not yet taken a line and whose prefix the
+    /// line starts with; `Reply` steps are skipped. A gated step arms its
+    /// gate at `now + after` on that line; an `Expect` or `Stall` step only
+    /// takes it, so a later gated step with the same prefix arms on the next
+    /// such line. The script thread's own position plays no part.
     ///
     /// # Errors
     ///
@@ -277,31 +297,40 @@ impl ScriptedSupervisor {
         let base = {
             let mut state = clock.lock();
             let base = state.step_gates.len();
-            state.step_gates.resize(base + script.len(), None);
+            state.step_gates.resize(base + script.len(), StepMark::Open);
             base
         };
-        let gated: Vec<(usize, String, Duration)> = script
+        // Per step that reads a line: its slot, prefix, and the delay of its
+        // gate (`None` for `Expect` and `Stall`). `Reply` reads nothing.
+        let readers: Vec<(usize, String, Option<Duration>)> = script
             .iter()
             .enumerate()
             .filter_map(|(index, step)| match step {
                 ScriptStep::GatedReply { prefix, after, .. }
                 | ScriptStep::GatedClose { prefix, after } => {
-                    Some((base + index, prefix.clone(), *after))
+                    Some((base + index, prefix.clone(), Some(*after)))
                 }
-                _ => None,
+                ScriptStep::Expect(prefix) | ScriptStep::Stall { prefix } => {
+                    Some((base + index, prefix.clone(), None))
+                }
+                ScriptStep::Reply(_) => None,
             })
             .collect();
         let hook_clock = clock.clone();
         channel.set_send_hook(Box::new(move |line| {
             let mut state = hook_clock.lock();
-            let slot = gated.iter().find(|(slot, prefix, _)| {
-                state.step_gates[*slot].is_none() && line.starts_with(prefix.as_str())
+            let step = readers.iter().find(|(slot, prefix, _)| {
+                state.step_gates[*slot] == StepMark::Open && line.starts_with(prefix.as_str())
             });
-            if let Some((slot, _, after)) = slot {
-                let due = state.now + *after;
-                let id = state.arm(due);
-                state.step_gates[*slot] = Some(id);
-                hook_clock.0.changed.notify_all();
+            match step {
+                Some((slot, _, Some(after))) => {
+                    let due = state.now + *after;
+                    let id = state.arm(due);
+                    state.step_gates[*slot] = StepMark::Armed(id);
+                    hook_clock.0.changed.notify_all();
+                }
+                Some((slot, _, None)) => state.step_gates[*slot] = StepMark::Satisfied,
+                None => {}
             }
         }));
 
@@ -451,7 +480,7 @@ impl ScriptRun {
                 if self.stop.load(Ordering::SeqCst) {
                     return false;
                 }
-                if let Some(id) = state.step_gates[slot] {
+                if let StepMark::Armed(id) = state.step_gates[slot] {
                     if state.gates[id.0].reached {
                         break id;
                     }

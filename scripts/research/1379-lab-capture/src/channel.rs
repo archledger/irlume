@@ -916,6 +916,53 @@ mod tests {
     }
 
     #[test]
+    fn earlier_expect_consumes_its_line_before_a_gate_arms() {
+        let clock = FakeClock::new();
+        clock.set_watchdog(Duration::from_millis(200));
+        let (supervisor, mut channel) = ScriptedSupervisor::start(
+            vec![
+                ScriptStep::Expect("ports-query".into()),
+                ScriptStep::Reply("ports-idle".into()),
+                ScriptStep::GatedReply {
+                    prefix: "ports-query".into(),
+                    reply: "ports-idle".into(),
+                    after: Duration::from_millis(50),
+                },
+            ],
+            clock.clone(),
+        )
+        .expect("supervisor");
+
+        // The first query satisfies the Expect step and arms nothing.
+        channel.send(&WorkerLine::PortsQuery).expect("send");
+        assert_eq!(
+            channel.recv(WAIT).expect("first"),
+            Some(SupervisorLine::PortsIdle)
+        );
+        let start = Instant::now();
+        clock
+            .advance_to(Duration::from_millis(100))
+            .expect("the first ports-query arms no gate");
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(clock.now(), Duration::from_millis(100));
+
+        // The second query arms the gated step at 100 ms + 50 ms.
+        channel.send(&WorkerLine::PortsQuery).expect("send");
+        clock
+            .advance_to(Duration::from_millis(140))
+            .expect("before the gate");
+        assert_eq!(channel.recv(Duration::from_millis(5)).expect("open"), None);
+        clock
+            .advance_to(Duration::from_millis(150))
+            .expect("the gate");
+        assert_eq!(
+            channel.recv(WAIT).expect("second"),
+            Some(SupervisorLine::PortsIdle)
+        );
+        supervisor.finish(channel);
+    }
+
+    #[test]
     fn second_answer_in_one_write_is_received_in_order() {
         let (supervisor, mut channel) = ScriptedSupervisor::start(
             vec![

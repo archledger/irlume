@@ -1,0 +1,11 @@
+# <fixture> <verdict>, one per line. The verdict is what the C++
+# parse_reservation (lab_contract.cpp) returns: valid or invalid, or
+# cpp-unknown for a file with ir or state records, which it does not know.
+bad-nonce.txt invalid
+duplicate-record.txt invalid
+ir-route.txt cpp-unknown
+ir-unbound.txt cpp-unknown
+no-front.txt invalid
+valid-b03.txt valid
+valid-lab.txt cpp-unknown
+whitespace-line.txt invalid

@@ -6,7 +6,8 @@ supervisor and a reservation file, it runs an RGB/IR/RGB or IR/RGB/IR
 operation: it records the attempt in a journal, binds and configures the IR
 route, streams and arms one burst per armed IR phase under the supervisor's
 clearance, runs the RGB helper for each RGB phase, writes one receipt per
-phase, restores the media graph and resolves the attempt, or holds. It is
+phase that passes its after-phase checks, restores the media graph and
+resolves the attempt, or holds. It is
 its own Cargo workspace, depends only on `libc` 0.2.191, and nothing in the
 product depends on it.
 
@@ -258,12 +259,15 @@ returns `Exit::Complete`, `Exit::Refused(reason)` or
 
 Three rules of the IR fault policy as the crate applies them:
 
-- A fault from `Queue` on is cleaned up by a disarm (when the burst wrote
-  the strobe 1) and a drain. When that cleanup completes, the fault keeps
-  its own step and outcome. When it fails, the hold names the cleanup's
-  step: `ir-held-at-disarm` for a failed disarm (the strobe may still be 1
-  and the stream on), and the drain's own step (`ports-idle`, `stop`,
-  `unmap` or `release`) for an incomplete drain.
+- Every cleanup in the IR phase names its own step. When a cleanup
+  completes, the fault keeps its own step and outcome. When a cleanup call
+  fails, the hold names that call's step: for a fault from `Queue` on,
+  `ir-held-at-disarm` for a failed disarm (the strobe may still be 1 and the
+  stream on) and the drain's own step (`ports-idle`, `stop`, `unmap` or
+  `release`) for an incomplete drain; for a `Buffers` fault, `unmap`,
+  `release` or the link restore's step; for the restore after a format
+  fault, after a failed link enable and in `finish`, `restore-link` for the
+  link setup or its readback and `clear-undo` for removing the undo record.
 - Control preflight reads the strobe's value as soon as its control answers
   `QUERYCTRL`, before judging the control's shape. Any value other than 0
   holds (`ir-held-at-control-preflight`); a misshaped control that reads 0
@@ -288,7 +292,7 @@ The reasons `run_operation` sends as `hold <reason>` (from
 | `receipt-failed` | a receipt cannot be written |
 | `supervisor-hold` | the supervisor answered `hold` to `phase-end` or `release-request` |
 | `confirmation-missing` | no `phase-confirmed` within `phase-confirm-ms` |
-| `ir-held-at-<step>` | an IR fault the fault policy marks held, `<step>` its `IrStep` token: the step that failed, which for a failed cleanup is the cleanup's step |
+| `ir-held-at-<step>` | an IR fault the fault policy marks held, `<step>` its `IrStep` token: the step that failed, which for a failed cleanup call is that call's step; a completed cleanup leaves the fault's refusal and its step |
 | `restore-failed` | restoring a link to its record fails |
 | `release-missing` | no `released` within `control-ms` |
 | `resolve-failed` | the attempt record cannot be resolved to `attempt.complete` or `attempt.refused` |
@@ -356,9 +360,12 @@ ir>`; `outcome <done or refused-at-step>`; `frames <n>`; for an IR phase
 `pre-arm`, `partial`, `gaps`, `padding-chunks`, `armed <0 or 1>` and
 `formats <checked or unchecked>`; then `frame <sequence> <timestamp-ns>
 <64 hex>` per frame. `armed` is 1 exactly when that burst issued the strobe
-write of 1, never merely because the schedule asked for it. `formats
-checked` means the ordinal has `fmt` states: the receipt is written before
-they are compared after `phase-confirmed`, and a mismatch then holds.
+write of 1, never merely because the schedule asked for it. A receipt
+exists only for a phase whose after-phase checks passed (`phase-confirmed`,
+both graphs, the `fmt` states, and for an IR phase `finish` and its link
+readback): it is written once they pass, and a hold before then leaves no
+receipt for that phase. `formats checked` therefore means the ordinal has
+`fmt` states and they were compared and matched.
 
 ### Reservation records this rung adds
 
@@ -465,9 +472,9 @@ plan must resolve.
 - Exposure and gain are never checked against their queried ranges, and the
   fake's exposure range is the backport's, 1 to 1704, while the lab
   simulator's is 1 to 32; only the fake's gain range is the lab's.
-- A held IR phase writes no receipt, so frames captured before the hold are
-  on no record; the `arm.<n>` record still shows the armed window. The plan
-  does not say whether a hold owes a receipt.
+- A phase that holds before its after-phase checks pass writes no
+  receipt, so frames captured before the hold are on no record; the
+  `arm.<n>` record still shows the armed window.
 - `arm-recorded` carries the digest of the operation line, not of the
   `arm.N` bytes; the plan does not say which digest is meant.
 - The reservation parser is a line-for-line port of the C++ one, so it
@@ -489,8 +496,5 @@ plan must resolve.
 - A `clear` that arrives at once arms the burst before any pre-arm frame
   exists, as the plan's own test specifies; if the supervisor must see
   pre-arm frames before it clears, that is the supervisor's rule.
-- A failed cleanup after a `Buffers` fault (`munmap`, `REQBUFS(0)` or the
-  link restore) holds at `buffers`, the fault's step, not at the cleanup's
-  as a failed cleanup from `Queue` on does.
 - `OutputMemfd::parse` does not require the frame sequences to increase;
   the Formats section is silent on it.

@@ -10,9 +10,9 @@
 //! exactly the bytes passed to [`parse_operation`]. [`accept_operation`]
 //! receives and answers that line; [`run_operation`] then records the
 //! attempt, runs the three phases (the IR phase through [`IrPhase`], the RGB
-//! phase through a [`HelperRunner`]), writes a receipt per phase, restores
-//! the graph, releases and resolves the attempt, or holds with every open
-//! node parked.
+//! phase through a [`HelperRunner`]), writes a receipt for each phase that
+//! passes its after-phase checks, restores the graph, releases and resolves
+//! the attempt, or holds with every open node parked.
 
 use std::fmt;
 use std::fs::{self, DirBuilder};
@@ -505,6 +505,8 @@ struct PhaseResult {
     outcome: PhaseOutcome,
     /// An IR phase whose link is still enabled: `finish` restores it.
     phase: Option<IrPhase>,
+    /// The phase's receipt, written only once its after-phase checks pass.
+    receipt: Receipt,
 }
 
 const fn ms(value: u32) -> Duration {
@@ -605,6 +607,11 @@ impl Run<'_> {
                 });
             }
             self.after_phase(phase, result.phase, &reservation)?;
+            // A receipt exists only for a phase that passed its after-phase
+            // checks, so `formats checked` reports a comparison that ran
+            // and matched.
+            write_receipt(&op.journal, phase.ordinal, &result.receipt)
+                .map_err(|_| hold("receipt-failed"))?;
             if result.outcome != PhaseOutcome::Done {
                 refusal = Some(token(&result.outcome));
                 break;
@@ -709,7 +716,8 @@ impl Run<'_> {
         Ok(sorted(records))
     }
 
-    /// An RGB phase through the helper, as the helper outcome table says.
+    /// An RGB phase through the helper, as the helper outcome table says,
+    /// and its receipt, which the caller writes after the after-phase checks.
     fn rgb_phase(&mut self, phase: Phase) -> Result<PhaseResult, End> {
         let op = self.op;
         let home = op.journal.join(format!("helper-home.{}", phase.ordinal));
@@ -770,15 +778,16 @@ impl Run<'_> {
                 .collect(),
             ir: None,
         };
-        write_receipt(&op.journal, phase.ordinal, &receipt).map_err(|_| hold("receipt-failed"))?;
         Ok(PhaseResult {
             outcome,
             phase: None,
+            receipt,
         })
     }
 
-    /// An IR phase: `bind`, `burst`, the receipt. A hold parks the nodes
-    /// at once; a refusal keeps a phase whose link is still enabled.
+    /// An IR phase: `bind`, `burst` and its receipt, which the caller
+    /// writes after the after-phase checks. A hold parks the nodes at once;
+    /// a refusal keeps a phase whose link is still enabled.
     fn ir_phase(
         &mut self,
         phase: Phase,
@@ -865,17 +874,12 @@ impl Run<'_> {
                 formats_checked,
             }),
         };
-        if write_receipt(&op.journal, phase.ordinal, &receipt).is_err() {
-            return Err(match kept {
-                Some(ir) => hold_with("receipt-failed", ir.park()),
-                None => hold("receipt-failed"),
-            });
-        }
         // A refusal that already restored the link leaves `finish` nothing.
         let kept = kept.filter(|ir| !ir.link_restored());
         Ok(PhaseResult {
             outcome,
             phase: kept,
+            receipt,
         })
     }
 
@@ -2659,6 +2663,131 @@ mod run_tests {
         );
         assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 0);
         assert_eq!(armed_line(&lab, 1), "armed 0");
+    }
+
+    #[test]
+    fn a_phase_held_in_its_after_phase_checks_has_no_receipt() {
+        // confirmation-missing, after an RGB phase.
+        let lab = Lab::new(&[]);
+        let line = lab.line(
+            "rgb-ir-rgb",
+            "none",
+            &[("phase-confirm-ms=5000", "phase-confirm-ms=100")],
+        );
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            ScriptStep::Stall {
+                prefix: "phase-end 1".into(),
+            },
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "confirmation-missing", 2);
+        assert!(!lab.exists("receipt.1"), "confirmation-missing");
+
+        // supervisor-hold, after an IR phase.
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            expect("ports-query"),
+            reply("ports-idle"),
+            expect("phase-end 1"),
+            reply("hold observer-lost"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "supervisor-hold", 5);
+        assert!(!lab.exists("receipt.1"), "supervisor-hold");
+
+        // protocol: a confirmation for another ordinal.
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, false, None));
+        script.extend(phase(2, true, None));
+        script.extend([
+            expect("phase-begin 3"),
+            expect("phase-end 3"),
+            reply("phase-confirmed 1"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "protocol", 2);
+        assert!(lab.exists("receipt.2"));
+        assert!(!lab.exists("receipt.3"), "protocol");
+
+        // graph-mismatch: a link another client changed during phase 3.
+        let lab = Lab::new(&[]);
+        let sim = lab.sim.clone();
+        let helper = ScriptedHelper::good().hook(3, move || sim.mutate_link(FRONT, 0, 0x1));
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, false, None));
+        script.extend(phase(2, true, None));
+        script.extend(phase(3, false, None));
+        script.push(expect("hold"));
+        let exit = lab.run(script, helper).exit();
+        assert_held(&lab, exit, "graph-mismatch", 2);
+        assert!(!lab.exists("receipt.3"), "graph-mismatch");
+
+        // A mismatching fmt state, a node that cannot be opened, and a
+        // failed format read, each after IR phase 2.
+        let cases: [(&[&str], Option<u32>, &str, usize); 3] = [
+            (
+                &["state 2 fmt ov7251_4-0060 0 0x200a 1280x960"],
+                None,
+                "graph-mismatch",
+                6,
+            ),
+            (
+                &["state 2 fmt ov5693_2-0036 0 0x2008 1296x972"],
+                None,
+                "graph-unreadable",
+                5,
+            ),
+            // Bind reads three subdevice formats; the fourth read is the
+            // fmt state's.
+            (
+                &["state 2 fmt ov7251_4-0060 0 0x200a 640x480"],
+                Some(4),
+                "graph-unreadable",
+                6,
+            ),
+        ];
+        for (states, fail_read, reason, nodes) in cases {
+            let lab = Lab::new(states);
+            if let Some(n) = fail_read {
+                lab.sim
+                    .fail_nth(Call::SubdevGFmt, n, FailMode::Before, libc::EIO);
+            }
+            let line = lab.line("rgb-ir-rgb", "none", &[]);
+            let exit = lab
+                .run(held_after_phase_2(&line), ScriptedHelper::good())
+                .exit();
+            assert_held(&lab, exit, reason, nodes);
+            assert!(lab.exists("receipt.1"));
+            assert!(!lab.exists("receipt.2"), "{states:?}");
+        }
+    }
+
+    #[test]
+    fn failed_receipt_write_after_the_checks_holds() {
+        let lab = Lab::new(&[]);
+        fs::write(lab.journal_dir.join("receipt.2"), b"left behind\n").unwrap();
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab
+            .run(held_after_phase_2(&line), ScriptedHelper::good())
+            .exit();
+        // The IR phase finished before the write: only the media nodes stay.
+        assert_held(&lab, exit, "receipt-failed", 2);
+        let finished = lab.position("jrn remove undo.2");
+        assert!(finished < lab.position("wrk> hold receipt-failed"));
+        assert_eq!(
+            fs::read(lab.journal_dir.join("receipt.2")).unwrap(),
+            b"left behind\n"
+        );
     }
 
     #[test]

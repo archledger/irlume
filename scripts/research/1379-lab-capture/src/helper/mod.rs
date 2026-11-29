@@ -15,7 +15,8 @@ pub mod spawn;
 #[cfg(test)]
 mod tests {
     use super::memfd::{
-        HelperContract, OutputMemfd, CONTRACT_ID, HEADER_LEN, MAGIC, RECORD_LEN, SEALS, VERSION,
+        seals_accepted, HelperContract, OutputMemfd, CONTRACT_ID, HEADER_LEN, MAGIC, RECORD_LEN,
+        VERSION,
     };
     use super::protocol::{encode, Message, KIND_FRAMES, KIND_STAGE};
     use super::spawn::{parent_is, run_helper, HelperOutcome, HelperSpec};
@@ -192,7 +193,10 @@ mod tests {
         assert_eq!(kind, libc::SOCK_SEQPACKET);
         assert_eq!(fstat(4).st_mode & libc::S_IFMT, libc::S_IFREG);
         // SAFETY: F_GET_SEALS takes no argument and only reads the seals.
-        assert_eq!(unsafe { libc::fcntl(4, libc::F_GET_SEALS) }, SEALS);
+        let seals = unsafe { libc::fcntl(4, libc::F_GET_SEALS) };
+        // The seals the launcher accepts: with vm.memfd_noexec at 1 or more
+        // the kernel adds F_SEAL_EXEC.
+        assert!(seals_accepted(seals), "seals {seals:#x}");
         for fd in 5..=64 {
             // SAFETY: F_GETFD takes no argument and changes nothing.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -595,7 +599,7 @@ mod tests {
         let _children = child_lock();
         let contract = contract(2, GENEROUS);
         let memfd = OutputMemfd::create(&contract).unwrap();
-        assert_eq!(memfd.seals(), SEALS);
+        assert!(seals_accepted(memfd.seals()), "seals {:#x}", memfd.seals());
         assert_eq!(memfd.size(), contract.total_bytes());
 
         let case = CaseDir::new();

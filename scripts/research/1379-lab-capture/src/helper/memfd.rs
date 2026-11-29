@@ -44,7 +44,7 @@ const NAME: &CStr = c"book2-lab-rgb";
 /// memfd created without an exec flag (`check_sysctl_memfd_noexec` in
 /// `mm/memfd.c`), and with it `F_SEAL_EXEC`; any other bit, or a failed read
 /// (-1), refuses.
-fn seals_accepted(seals: i32) -> bool {
+pub(crate) fn seals_accepted(seals: i32) -> bool {
     seals == SEALS || seals == SEALS | libc::F_SEAL_EXEC
 }
 

@@ -147,8 +147,13 @@ pub(crate) fn node_id() -> u64 {
 /// What a [`Mapping`] refers to.
 #[derive(Debug)]
 pub(crate) enum MappingTarget {
-    /// A live `mmap` of `length` bytes at this address.
-    Sys { addr: usize },
+    /// A live `mmap` of `length` bytes at this address, of buffer `index`
+    /// of allocation `generation` when the offset was one `QUERYBUF`
+    /// reported for that allocation, as `(index, generation)`.
+    Sys {
+        addr: usize,
+        buffer: Option<(u32, u64)>,
+    },
     /// Buffer `index` of the fake queue, from allocation `generation`.
     #[cfg(test)]
     Fake { index: u32, generation: u64 },
@@ -316,14 +321,15 @@ pub trait NodeIo: Send {
 
     /// A copy of the bytes of `m`, made while `m` is borrowed, in an owned
     /// buffer: no slice of the mapped memory outlives the call, so the
-    /// caller may requeue the buffer as soon as this returns. Read a buffer
-    /// only between its dequeue and its requeue, when the device does not
-    /// write it. The cost is one copy of the plane, about 400 KB for a
-    /// 640x480 `ip3y` frame.
+    /// caller may requeue the buffer as soon as this returns. The copy is
+    /// refused unless `m`'s buffer is dequeued at that moment, between its
+    /// dequeue and its requeue, when the device does not write it. The cost
+    /// is one copy of the plane, about 400 KB for a 640x480 `ip3y` frame.
     ///
     /// # Errors
     ///
-    /// `EINVAL` when `m` was made by another node.
+    /// `EINVAL` when `m` was made by another node; `EBUSY` when its buffer
+    /// is not dequeued.
     fn copy_mapping(&self, m: &Mapping) -> io::Result<Vec<u8>> {
         let _ = m;
         not_served()

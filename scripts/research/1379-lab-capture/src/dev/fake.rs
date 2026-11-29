@@ -1507,6 +1507,10 @@ impl NodeIo for FakeNode {
             let Some(buffer) = state.queue.buffers.get(index as usize) else {
                 return os(libc::EINVAL);
             };
+            // Queued, or done and not dequeued: the device may write it.
+            if buffer.state != BufState::Dequeued {
+                return os(libc::EBUSY);
+            }
             if let Some((FailMode::After, errno)) = fault {
                 return os(errno);
             }
@@ -1865,6 +1869,46 @@ mod tests {
         assert_eq!(sim_a.lock().queue.buffers[0].mapped, 1);
         video_a.munmap(mapping).expect("munmap");
         assert_eq!(sim_a.lock().queue.buffers[0].mapped, 0);
+    }
+
+    #[test]
+    fn a_mapping_is_copied_only_while_its_buffer_is_dequeued() {
+        let r = lab();
+        let clock = FakeClock::new();
+        let sim = Sim::lab(Timeline::default(), clock.clone());
+        let video = sim.open_node(node_bind(&r, &r.ir.video)).expect("video");
+        assert_eq!(video.reqbufs(2).expect("reqbufs"), 2);
+        let maps: Vec<Mapping> = (0..2)
+            .map(|index| {
+                let plane = video.querybuf(index).expect("querybuf");
+                video.mmap(plane.mem_offset, plane.length).expect("mmap")
+            })
+            .collect();
+        // vb2 allocates every buffer in the dequeued state.
+        video.copy_mapping(&maps[0]).expect("a fresh buffer");
+        // Queued: refused, and nothing is read; the other buffer still copies.
+        video.qbuf(0).expect("qbuf");
+        assert_eq!(errno(video.copy_mapping(&maps[0])), Some(libc::EBUSY));
+        video.copy_mapping(&maps[1]).expect("buffer 1 is dequeued");
+        // Streaming, and done but not yet dequeued: still refused.
+        video.streamon().expect("streamon");
+        assert!(video.poll(POLL).expect("poll"));
+        assert_eq!(sim.lock().queue.buffers[0].state, BufState::Done);
+        assert_eq!(errno(video.copy_mapping(&maps[0])), Some(libc::EBUSY));
+        // Dequeued: the copy is the frame the device wrote.
+        let frame = video.dqbuf().expect("dqbuf");
+        assert_eq!(frame.index, 0);
+        let copy = video.copy_mapping(&maps[0]).expect("dequeued");
+        assert_eq!(copy, sim.lock().queue.buffers[0].data);
+        // Given back by the requeue: refused again.
+        video.qbuf(0).expect("requeue");
+        assert_eq!(errno(video.copy_mapping(&maps[0])), Some(libc::EBUSY));
+        // vb2_core_streamoff returns every buffer to the dequeued state.
+        video.streamoff().expect("streamoff");
+        video.copy_mapping(&maps[0]).expect("after STREAMOFF");
+        for map in maps {
+            video.munmap(map).expect("munmap");
+        }
     }
 
     #[test]

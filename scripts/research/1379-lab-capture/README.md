@@ -538,6 +538,15 @@ plan must resolve.
   so no slice of driver memory outlives the call or the dequeue; the cost
   is one copy of about 400 KB per 640x480 frame. Each `Mapping` is bound
   to the node that made it, and another node refuses it with `EINVAL`.
+  A copy is refused with `EBUSY` unless the mapping's buffer is dequeued
+  at that moment, so it never overlaps a write by the device. The Linux
+  node (`src/dev/sys.rs`) marks a buffer dequeued only by a successful
+  `DQBUF`, clears it at the `QBUF` of that buffer, and clears every buffer
+  at `STREAMOFF` and at any `REQBUFS`, before the ioctl, so even a failed
+  call only refuses more; a mapping of an earlier allocation, or of an
+  offset `QUERYBUF` did not report, is never copied. The fake refuses
+  unless its buffer's state is dequeued, as vb2's is after `REQBUFS` and
+  `STREAMOFF`, where the Linux node is stricter.
 - A start whose operation line names another journal is refused before the
   journal's unresolved records are read, and an unreadable journal or
   record holds. The rung 2 binary must open the path the line names.

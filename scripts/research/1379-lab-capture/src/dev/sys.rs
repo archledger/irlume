@@ -7,9 +7,11 @@
 //! Every method builds its `#[repr(C)]` argument zeroed, fills the inputs,
 //! issues one `ioctl` and maps `-1` to [`io::Error::last_os_error`].
 
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::{
@@ -40,6 +42,73 @@ pub struct SysNode {
     fd: OwnedFd,
     /// This node's [`node_id`], which its mappings carry.
     id: u64,
+    /// The buffers of its MMAP queue this process holds dequeued.
+    buffers: Mutex<Buffers>,
+}
+
+/// Which buffers of a node's MMAP capture queue the process holds, so a
+/// mapped plane is copied only while the device cannot write it. Each
+/// change is made before its ioctl, under the node's lock, so a copy never
+/// overlaps a QBUF of its buffer; a failed QBUF, STREAMOFF or REQBUFS
+/// still clears, which only refuses more copies.
+#[derive(Debug, Default)]
+struct Buffers {
+    /// Advanced by every REQBUFS: a mapping of an earlier allocation, whose
+    /// memory vb2 freed or orphaned (`vb2_core_reqbufs`), is never copied.
+    generation: u64,
+    /// The `mem_offset` QUERYBUF reported for each index of this
+    /// allocation.
+    offsets: Vec<(u64, u32)>,
+    /// The indexes a successful DQBUF returned that no QBUF, STREAMOFF or
+    /// REQBUFS has given back since.
+    dequeued: BTreeSet<u32>,
+}
+
+impl Buffers {
+    /// REQBUFS, of any count: every buffer of the old allocation is gone.
+    fn reallocate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.offsets.clear();
+        self.dequeued.clear();
+    }
+
+    /// STREAMOFF: no buffer counts as dequeued until the next DQBUF.
+    fn stop(&mut self) {
+        self.dequeued.clear();
+    }
+
+    /// QUERYBUF reported `offset` for `index`.
+    fn query(&mut self, index: u32, offset: u64) {
+        self.offsets.retain(|&(o, i)| i != index && o != offset);
+        self.offsets.push((offset, index));
+    }
+
+    /// The `(index, generation)` of the buffer at `offset`, if QUERYBUF
+    /// reported it for this allocation.
+    fn at(&self, offset: u64) -> Option<(u32, u64)> {
+        self.offsets
+            .iter()
+            .find(|&&(o, _)| o == offset)
+            .map(|&(_, index)| (index, self.generation))
+    }
+
+    /// QBUF of `index`: the device may write it from now on.
+    fn queue(&mut self, index: u32) {
+        self.dequeued.remove(&index);
+    }
+
+    /// A successful DQBUF returned `index`.
+    fn dequeue(&mut self, index: u32) {
+        self.dequeued.insert(index);
+    }
+
+    /// Whether a mapping of `buffer` may be copied now: it is a buffer of
+    /// this allocation, dequeued and not given back.
+    fn may_copy(&self, buffer: Option<(u32, u64)>) -> bool {
+        buffer.is_some_and(|(index, generation)| {
+            generation == self.generation && self.dequeued.contains(&index)
+        })
+    }
 }
 
 fn invalid(what: &str) -> io::Error {
@@ -84,7 +153,15 @@ impl SysNode {
         if st.st_ino != inode {
             return Err(invalid("inode differs from the reservation"));
         }
-        Ok(SysNode { fd, id: node_id() })
+        Ok(SysNode {
+            fd,
+            id: node_id(),
+            buffers: Mutex::default(),
+        })
+    }
+
+    fn buffers(&self) -> MutexGuard<'_, Buffers> {
+        self.buffers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// One `ioctl(fd, request, arg)`.
@@ -236,6 +313,8 @@ impl NodeIo for SysNode {
     }
 
     fn reqbufs(&self, count: u32) -> io::Result<u32> {
+        let mut buffers = self.buffers();
+        buffers.reallocate();
         let mut arg: V4l2RequestBuffers = zeroed();
         arg.count = count;
         arg.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -247,14 +326,18 @@ impl NodeIo for SysNode {
     fn querybuf(&self, index: u32) -> io::Result<PlaneQuery> {
         let mut plane: V4l2Plane = zeroed();
         let mut buf = Self::buffer(index, &mut plane);
+        let mut buffers = self.buffers();
         self.ioctl(VIDIOC_QUERYBUF, &mut buf)?;
+        let mem_offset = u64::from(plane.mem_offset());
+        buffers.query(index, mem_offset);
         Ok(PlaneQuery {
             length: plane.length as usize,
-            mem_offset: u64::from(plane.mem_offset()),
+            mem_offset,
         })
     }
 
     fn mmap(&self, offset: u64, length: usize) -> io::Result<Mapping> {
+        let buffer = self.buffers().at(offset);
         let offset = libc::off_t::try_from(offset).map_err(|_| invalid("mmap offset"))?;
         // SAFETY: a fresh shared read-only mapping chosen by the kernel
         // (null hint) aliases no Rust object; the fd is open for the call.
@@ -274,6 +357,7 @@ impl NodeIo for SysNode {
         Ok(Mapping {
             target: MappingTarget::Sys {
                 addr: addr as usize,
+                buffer,
             },
             length,
             owner: self.id,
@@ -285,12 +369,20 @@ impl NodeIo for SysNode {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         match m.target {
-            MappingTarget::Sys { addr } => {
+            MappingTarget::Sys { addr, buffer } => {
+                // Held through the copy, so no QBUF of the buffer starts
+                // before the copy ends.
+                let buffers = self.buffers();
+                if !buffers.may_copy(buffer) {
+                    return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                }
                 let mut out = vec![0_u8; m.length];
                 // SAFETY: this node's `mmap` made `m` with `m.length`
                 // readable bytes at `addr`, and they stay mapped while `m`
                 // is borrowed here: only `munmap`, which consumes `m`,
-                // unmaps them. `out` is a fresh allocation of `m.length`
+                // unmaps them. The buffer is dequeued, so the device does
+                // not write it, and the lock held keeps it so until the
+                // copy ends. `out` is a fresh allocation of `m.length`
                 // bytes, so the two regions do not overlap. No reference to
                 // the mapped bytes is formed, and none outlives the call.
                 unsafe {
@@ -311,7 +403,7 @@ impl NodeIo for SysNode {
             ));
         }
         match m.target {
-            MappingTarget::Sys { addr } => {
+            MappingTarget::Sys { addr, .. } => {
                 // SAFETY: `addr` and `m.length` are one live mapping made by
                 // `mmap` above. On success `m` is dropped here, so no handle
                 // or slice of it remains; on failure the range stays mapped
@@ -334,6 +426,8 @@ impl NodeIo for SysNode {
         // vb2_queue_or_prepare_buf refuses a memory type other than the
         // queue's (videobuf2-v4l2.c:380); `buffer` sets MMAP.
         let mut buf = Self::buffer(index, &mut plane);
+        let mut buffers = self.buffers();
+        buffers.queue(index);
         self.ioctl(VIDIOC_QBUF, &mut buf)
     }
 
@@ -357,7 +451,9 @@ impl NodeIo for SysNode {
     fn dqbuf(&self) -> io::Result<Dequeued> {
         let mut plane: V4l2Plane = zeroed();
         let mut buf = Self::buffer(0, &mut plane);
+        let mut buffers = self.buffers();
         self.ioctl(VIDIOC_DQBUF, &mut buf)?;
+        buffers.dequeue(buf.index);
         Ok(Dequeued {
             index: buf.index,
             sequence: buf.sequence,
@@ -374,6 +470,8 @@ impl NodeIo for SysNode {
     }
 
     fn streamoff(&self) -> io::Result<()> {
+        let mut buffers = self.buffers();
+        buffers.stop();
         self.stream(VIDIOC_STREAMOFF)
     }
 }
@@ -422,7 +520,7 @@ impl NodeFactory for SysFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dev::{zeroed, NodeIo};
+    use crate::dev::{zeroed, Mapping, MappingTarget, NodeIo};
     use crate::uapi::V4l2Capability;
     use std::io;
     use std::os::unix::fs::MetadataExt;
@@ -450,6 +548,91 @@ mod tests {
                 "{devnum:?} {ino}"
             );
         }
+    }
+
+    fn errno<T>(r: io::Result<T>) -> Option<i32> {
+        r.err().and_then(|e| e.raw_os_error())
+    }
+
+    fn null_node() -> SysNode {
+        let inode = std::fs::metadata("/dev/null").expect("stat").ino();
+        SysNode::open(c"/dev/null", Devnum { major: 1, minor: 3 }, inode).expect("/dev/null")
+    }
+
+    #[test]
+    fn buffer_tracking_follows_dequeue_queue_streamoff_and_reqbufs() {
+        let mut b = Buffers::default();
+        b.reallocate();
+        b.query(0, 0);
+        b.query(1, 4096);
+        let (zero, one) = (b.at(0), b.at(4096));
+        assert_eq!((zero, one), (Some((0, 1)), Some((1, 1))));
+        assert_eq!(b.at(8192), None);
+        assert!(!b.may_copy(None));
+        // A fresh allocation: this process has dequeued nothing yet.
+        assert!(!b.may_copy(zero));
+        // DQBUF sets the buffer it returned, QBUF of it clears it.
+        b.dequeue(0);
+        assert!(b.may_copy(zero));
+        assert!(!b.may_copy(one));
+        b.queue(0);
+        assert!(!b.may_copy(zero));
+        // STREAMOFF clears every buffer.
+        b.dequeue(0);
+        b.dequeue(1);
+        b.stop();
+        assert!(!b.may_copy(zero) && !b.may_copy(one));
+        // REQBUFS clears every buffer and its offsets, and a mapping of the
+        // old allocation stays refused when the new one reuses its index.
+        b.dequeue(0);
+        b.dequeue(1);
+        b.reallocate();
+        assert!(!b.may_copy(zero) && !b.may_copy(one));
+        assert_eq!(b.at(0), None);
+        b.query(0, 0);
+        b.dequeue(0);
+        assert!(!b.may_copy(zero));
+        assert!(b.may_copy(b.at(0)));
+    }
+
+    #[test]
+    fn a_plane_is_copied_only_while_its_buffer_is_dequeued() {
+        let node = null_node();
+        let plane: Vec<u8> = (0..64).collect();
+        // A mapping of `plane`'s bytes, standing for a mapped buffer:
+        // /dev/null refuses every V4L2 ioctl, so no real mapping exists.
+        let mapping = |buffer| Mapping {
+            target: MappingTarget::Sys {
+                addr: plane.as_ptr() as usize,
+                buffer,
+            },
+            length: plane.len(),
+            owner: node.id,
+        };
+        // An offset QUERYBUF never reported names no buffer.
+        assert_eq!(errno(node.copy_mapping(&mapping(None))), Some(libc::EBUSY));
+        node.buffers().reallocate();
+        node.buffers().query(0, 0);
+        let m = mapping(node.buffers().at(0));
+        // Allocated, never dequeued.
+        assert_eq!(errno(node.copy_mapping(&m)), Some(libc::EBUSY));
+        node.buffers().dequeue(0);
+        assert_eq!(node.copy_mapping(&m).expect("dequeued"), plane);
+        // QBUF, STREAMOFF and REQBUFS clear before their ioctl, so even the
+        // failed calls here leave the buffer refused.
+        assert_eq!(errno(node.qbuf(0)), Some(libc::ENOTTY));
+        assert_eq!(errno(node.copy_mapping(&m)), Some(libc::EBUSY));
+        node.buffers().dequeue(0);
+        assert_eq!(errno(node.streamoff()), Some(libc::ENOTTY));
+        assert_eq!(errno(node.copy_mapping(&m)), Some(libc::EBUSY));
+        node.buffers().dequeue(0);
+        assert_eq!(errno(node.reqbufs(0)), Some(libc::ENOTTY));
+        assert_eq!(errno(node.copy_mapping(&m)), Some(libc::EBUSY));
+        // A failed DQBUF marks nothing.
+        node.buffers().query(0, 0);
+        let fresh = mapping(node.buffers().at(0));
+        assert_eq!(errno(node.dqbuf()), Some(libc::ENOTTY));
+        assert_eq!(errno(node.copy_mapping(&fresh)), Some(libc::EBUSY));
     }
 
     #[test]

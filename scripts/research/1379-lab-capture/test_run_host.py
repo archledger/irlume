@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -236,6 +237,55 @@ class RunHostTests(Case):
         for name, output in bad.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 run_host.count_tests(output)
+
+    def build_with_fake_cargo(self, artifacts):
+        """build_tests against a fake cargo on PATH that reports `artifacts`.
+
+        Each artifact is (name, kinds, test, executable); with an executable
+        the fake creates it under CARGO_TARGET_DIR/debug/deps.
+        """
+        bin_dir = Path(tempfile.mkdtemp(dir=self.root))
+        lines, files = [], []
+        for name, kinds, test, executable in artifacts:
+            path = f"@T@/debug/deps/{name}-0123456789abcdef" if executable else None
+            if path:
+                files.append(path)
+            lines.append(json.dumps({
+                "reason": "compiler-artifact", "profile": {"test": test},
+                "target": {"name": name, "kind": kinds}, "executable": path,
+            }))
+        lines.append(json.dumps({"reason": "build-finished", "success": True}))
+        write(bin_dir / "messages.jsonl", "\n".join(lines) + "\n")
+        make = "".join(
+            f'f="{f}"; f="$T${{f#@T@}}"; printf "#!/bin/sh\\n" >"$f"; chmod 755 "$f"\n'
+            for f in files)
+        write(bin_dir / "cargo", (
+            '#!/bin/sh\nset -e\nT=$CARGO_TARGET_DIR\nmkdir -p "$T/debug/deps"\n' + make
+            + f'sed "s|@T@|$T|g" "{bin_dir}/messages.jsonl"\n'), 0o755)
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        path = f"{bin_dir}:{os.environ.get('PATH', '/usr/bin')}"
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            return run_host.build_tests(work), work
+
+    def test_second_test_executable_fails(self):
+        lab = ("irlume_book2_lab_capture", ["lib"], True, True)
+        # The lab crate's real shape: libc built normally, the library's tests.
+        built, work = self.build_with_fake_cargo([("libc", ["lib"], False, False), lab])
+        self.assertEqual(built.parent, work / "rust-target" / "debug" / "deps")
+        self.assertTrue(built.name.startswith("irlume_book2_lab_capture-"))
+        self.assertTrue(built.with_name(built.name + ".sha256").is_file())
+        # A binary built normally has no test executable and is not counted.
+        self.build_with_fake_cargo([("tool", ["bin"], False, True), lab])
+        refused = {
+            "integration test": ([lab, ("extra", ["test"], True, True)], "extra"),
+            "binary in test mode": ([lab, ("tool", ["bin"], True, True)], "tool"),
+            "none": ([("libc", ["lib"], False, False)], "built none"),
+            "wrong name": ([("other", ["lib"], True, True)], "other"),
+            "wrong kind": ([("irlume_book2_lab_capture", ["bin"], True, True)], "bin"),
+        }
+        for name, (artifacts, named) in refused.items():
+            with self.subTest(name), self.assertRaisesRegex(run_host.GateFailure, named):
+                self.build_with_fake_cargo(artifacts)
 
     def test_nonzero_test_count_is_recorded(self):
         binary, marker = fake_test_binary(self.root)

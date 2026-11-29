@@ -86,8 +86,11 @@ The runner runs these gates in order and stops at the first failure with
    the C++ parser refuses as unknown). `validity.txt` must name exactly the
    fixture files, sorted, and at least one verdict must be compared.
 4. `test-build`: `cargo +1.88.0 test --locked --offline --no-run
-   --message-format=json` into a target directory under `SCRATCH`; exactly
-   one test executable must be reported, and its SHA-256 receipt is written
+   --message-format=json` into a target directory under `SCRATCH`. Of every
+   `compiler-artifact` with `profile.test` true and an executable, of any
+   target, there must be exactly one, and it must be the library
+   `irlume_book2_lab_capture` (target kind `lib`): an integration test or a
+   binary would add a second, which refuses. Its SHA-256 receipt is written
    beside it.
 5. `isolation`: the Stage A preflight runs inside the sandbox and must find
    no video, media, subdevice or TPM node, an empty `/run`, `/home`, `/sys`

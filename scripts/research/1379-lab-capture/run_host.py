@@ -212,14 +212,24 @@ def build_tests(work: Path) -> Path:
     if build.returncode != 0:
         raise GateFailure(f"cargo test --no-run exited {build.returncode}:\n"
                           + _tail(log.read_text(encoding="utf-8")))
-    executables = [
-        item["executable"] for item in map(json.loads, build.stdout.splitlines())
+    # Every test executable cargo built, of any target: the crate must have one.
+    tests = [
+        item for item in map(json.loads, build.stdout.splitlines())
         if item.get("reason") == "compiler-artifact" and item["profile"]["test"]
-        and item["target"]["name"] == LAB_TEST and item["executable"]
+        and item["executable"]
     ]
-    if len(executables) != 1:
-        raise GateFailure(f"expected one test executable, cargo reported {executables}")
-    path = _scratch_path(executables[0])
+    if not tests:
+        raise GateFailure("expected one test executable, cargo built none")
+    if len(tests) > 1:
+        found = ", ".join(f"{t['target']['name']} ({'/'.join(t['target']['kind'])})"
+                          for t in tests)
+        raise GateFailure(f"expected one test executable, cargo built {len(tests)}: {found}")
+    test, = tests
+    name, kind = test["target"]["name"], test["target"]["kind"]
+    if name != LAB_TEST or kind != ["lib"]:
+        raise GateFailure(f"expected the test executable of library {LAB_TEST}, "
+                          f"cargo built {name} ({'/'.join(kind)})")
+    path = _scratch_path(test["executable"])
     if not path.is_relative_to(target):
         raise GateFailure("test executable is outside the chosen Cargo target directory")
     path.with_name(path.name + ".sha256").write_text(executable_receipt(path), encoding="utf-8")

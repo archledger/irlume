@@ -298,6 +298,10 @@ enum Take {
 pub struct ScriptedSupervisor {
     thread: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    /// Set by the script thread once a reply found the pipe full.
+    full: Arc<AtomicBool>,
+    /// The capacity of the pipe the replies are written to, in bytes.
+    capacity: usize,
     clock: FakeClock,
     /// This supervisor's run of step slots on the clock.
     slots: Range<usize>,
@@ -322,6 +326,10 @@ impl ScriptedSupervisor {
         let mut channel = Channel::from_fds(worker_read, worker_write)?;
         let reader = LineReader::new(supervisor_read)?;
         set_nonblocking(&supervisor_write)?;
+        // SAFETY: `supervisor_write` is open for the call; F_GETPIPE_SZ
+        // takes no argument.
+        let capacity = unsafe { libc::fcntl(supervisor_write.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        let capacity = usize::try_from(capacity).map_err(|_| io::Error::last_os_error())?;
 
         let base = {
             let mut state = clock.lock();
@@ -348,10 +356,19 @@ impl ScriptedSupervisor {
                 ScriptStep::Reply(_) => None,
             })
             .collect();
+        let stop = Arc::new(AtomicBool::new(false));
         let hook_clock = clock.clone();
+        let hook_stop = Arc::clone(&stop);
         channel.set_send_hook(Box::new(move |line| {
             let target = {
                 let mut state = hook_clock.lock();
+                // Checked under the clock lock that `shut_down` takes after
+                // setting the flag to cancel gates: a hook that sees it
+                // clear arms a gate `shut_down` then cancels, and once it is
+                // set no step takes a line, so no gate outlives the thread.
+                if hook_stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 let step = readers.iter().find(|(slot, prefix, _)| {
                     state.step_gates[*slot] == StepMark::Open && line.starts_with(prefix.as_str())
                 });
@@ -381,12 +398,13 @@ impl ScriptedSupervisor {
             }
         }));
 
-        let stop = Arc::new(AtomicBool::new(false));
         let log = Timeline::default();
+        let full = Arc::new(AtomicBool::new(false));
         let mut run = ScriptRun {
             reader,
             write: Some(File::from(supervisor_write)),
             stop: Arc::clone(&stop),
+            full: Arc::clone(&full),
             clock: clock.clone(),
             base,
             log: Arc::clone(&log),
@@ -399,6 +417,8 @@ impl ScriptedSupervisor {
             Self {
                 thread: Some(thread),
                 stop,
+                full,
+                capacity,
                 clock,
                 slots,
                 log,
@@ -413,6 +433,17 @@ impl ScriptedSupervisor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Whether a reply has found the pipe to the worker full, so the
+    /// script thread waited in its interruptible write.
+    pub fn found_pipe_full(&self) -> bool {
+        self.full.load(Ordering::SeqCst)
+    }
+
+    /// The capacity of the pipe to the worker, in bytes.
+    pub fn pipe_capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Drops `channel` so the thread sees end of file, stops the thread and
@@ -459,6 +490,7 @@ struct ScriptRun {
     reader: LineReader,
     write: Option<File>,
     stop: Arc<AtomicBool>,
+    full: Arc<AtomicBool>,
     clock: FakeClock,
     base: usize,
     log: Timeline,
@@ -537,6 +569,7 @@ impl ScriptRun {
                 Ok(n) => format!("{n} of {} bytes", bytes.len()),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.full.store(true, Ordering::SeqCst);
                     if self.stop.load(Ordering::SeqCst) {
                         self.note("sup! reply not written: stopped on a full pipe".into());
                         return false;
@@ -785,6 +818,26 @@ mod tests {
     }
 
     #[test]
+    fn a_send_after_shut_down_arms_no_gate() {
+        let clock = FakeClock::new();
+        clock.set_watchdog(Duration::from_millis(200));
+        let (supervisor, mut channel) = ScriptedSupervisor::start(gated(1), clock.clone()).unwrap();
+        // Dropped while its channel lives: the thread stops and is joined.
+        drop(supervisor);
+        // The line matches the open gated step; the write may fail, as no
+        // one reads the pipe now.
+        let _ = channel.send(&WorkerLine::ArmRequest { ordinal: 1 });
+        clock
+            .advance_to(Duration::from_millis(200))
+            .expect("no gate waits for a thread that has gone");
+        assert!(
+            clock.lock().gates.is_empty(),
+            "a gate armed after shut-down"
+        );
+        drop(channel);
+    }
+
+    #[test]
     fn reply_beyond_one_atomic_pipe_write_is_a_script_error() {
         // 256 KiB, more than the pipe holds; the worker reads nothing.
         let (supervisor, channel) = ScriptedSupervisor::start(
@@ -812,13 +865,34 @@ mod tests {
 
     #[test]
     fn supervisor_stops_while_the_worker_does_not_read() {
-        // Twenty replies of 4000 bytes fill the pipe; the worker reads
-        // nothing, so the script thread waits to write.
-        let script = (0..20)
-            .map(|_| ScriptStep::Reply("y".repeat(3999)))
-            .collect();
+        // Replies of 4000 bytes, with the newline, one more than the pipe
+        // holds; the worker reads nothing, so the script thread finds the
+        // pipe full and waits to write.
+        const REPLY: usize = 4000;
+        let capacity = ScriptedSupervisor::start(Vec::new(), FakeClock::new())
+            .unwrap()
+            .0
+            .pipe_capacity();
+        let script = (0..capacity / REPLY + 1)
+            .map(|_| ScriptStep::Reply("y".repeat(REPLY - 1)))
+            .collect::<Vec<_>>();
+        let replies = script.len();
         let (supervisor, channel) = ScriptedSupervisor::start(script, FakeClock::new()).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        assert!(
+            replies * REPLY > supervisor.pipe_capacity(),
+            "{replies} replies fit a pipe of {} bytes",
+            supervisor.pipe_capacity()
+        );
+        // Wait for the writer's own signal that it reached the full pipe.
+        let started = Instant::now();
+        while !supervisor.found_pipe_full() {
+            if started.elapsed() > BOUND {
+                drop(channel);
+                drop(supervisor);
+                panic!("the script thread never found the pipe full");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         let (done, stopped) = mpsc::channel();
         let stopper = thread::spawn(move || {
             drop(supervisor);

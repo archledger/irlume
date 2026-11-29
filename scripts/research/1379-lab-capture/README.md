@@ -613,9 +613,3 @@ plan must resolve.
 - The helper's frame sequences must strictly increase, as the IR rule
   requires; gaps are lost frames and timestamps are not compared (the
   owner's decision, recorded in the design).
-- Test support, for its next rung: when a `ScriptedSupervisor` is dropped
-  while its `Channel` is still alive and the worker then sends a line that
-  matches one of its open steps, the send hook can arm a gate that no
-  thread will release, and the next clock advance past it times out
-  (`src/testing.rs`). Tests drop the channel first (`finish`), so no test
-  meets it today.

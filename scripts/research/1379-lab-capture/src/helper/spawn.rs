@@ -873,12 +873,19 @@ mod tests {
             panic!("reap_within held past its budget of {budget:?}: {late:?}");
         };
         let mut sleeper = reaper.join().unwrap();
+
+        // Killed, the child is reaped within the budget. Both results are
+        // taken before any assertion, so a failed one never leaves the
+        // sleeper alive behind this test.
+        let killed = sleeper.kill();
+        let status = reap_within(&mut sleeper, bound);
+        if !matches!(status, Ok(Some(_))) {
+            let _ = sleeper.wait();
+        }
         assert!(matches!(got, Ok(false)), "{got:?}");
         assert!(elapsed >= budget && elapsed < bound, "{elapsed:?}");
-
-        // Killed, the child is reaped within the budget.
-        sleeper.kill().unwrap();
-        let status = reap_within(&mut sleeper, bound).unwrap();
+        killed.unwrap();
+        let status = status.unwrap();
         assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGKILL));
     }
 

@@ -1486,7 +1486,7 @@ mod run_tests {
     use std::fs::{self, DirBuilder, File};
     use std::io;
     use std::os::fd::AsFd;
-    use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
@@ -1522,6 +1522,8 @@ mod run_tests {
     }
 
     type Hook = Box<dyn FnMut()>;
+    /// A run's ordinal and the device and inode of its `helper_home`.
+    type Received = (u8, Option<(u64, u64)>);
 
     /// A helper that plays one [`Play`] per run, in order, after checking
     /// its home directory; a hook may run for a phase ordinal first.
@@ -1529,6 +1531,11 @@ mod run_tests {
         plays: VecDeque<Play>,
         hooks: Vec<(u8, Hook)>,
         homes: Arc<Mutex<Vec<PathBuf>>>,
+        /// Per run, the ordinal and the device and inode that the
+        /// `helper_home` the launcher received resolves to when the run
+        /// starts, before any hook or rewrite; `None` when it resolves to
+        /// nothing.
+        received: Arc<Mutex<Vec<Received>>>,
         /// Where the home directories are checked, by name, after the
         /// hooks ran; `None` checks the path the spec names.
         home_dir: Option<PathBuf>,
@@ -1540,6 +1547,7 @@ mod run_tests {
                 plays: plays.into(),
                 hooks: Vec::new(),
                 homes: Arc::default(),
+                received: Arc::default(),
                 home_dir: None,
             }
         }
@@ -1611,6 +1619,13 @@ mod run_tests {
                 .and_then(|e| e.to_str())
                 .and_then(|e| e.parse().ok())
                 .expect("home ordinal");
+            let identity = fs::metadata(&spec.helper_home)
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
+            self.received
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((ordinal, identity));
             for (n, hook) in &mut self.hooks {
                 if *n == ordinal {
                     hook();
@@ -2319,9 +2334,25 @@ mod run_tests {
                 fs::set_permissions(&from, fs::Permissions::from_mode(0o700)).unwrap();
             })
             .homes_in(held.clone());
+        let received = Arc::clone(&helper.received);
         let line = lab.line("rgb-ir-rgb", "none", &[]);
         let exit = lab.run(whole(&line, RGB_IR_RGB, [None; 3]), helper).exit();
         assert!(matches!(exit, Exit::Complete), "{exit:?}");
+        // What the launcher received, by device and inode, against the
+        // directories the journal created: phase 1's path still led to its
+        // home when the helper started. Phase 3's path names the
+        // replacement, where the journal made nothing, so it resolves to
+        // nothing; giving the helper the held directory itself is the rung
+        // 2 handoff item. Either path resolving to a replacement directory
+        // fails here.
+        let identity = |p: PathBuf| {
+            let m = fs::metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        assert_eq!(
+            *received.lock().unwrap_or_else(PoisonError::into_inner),
+            [(1, Some(identity(held.join("helper-home.1")))), (3, None)]
+        );
         let names = |dir: &Path| {
             let mut names: Vec<String> = fs::read_dir(dir)
                 .unwrap()

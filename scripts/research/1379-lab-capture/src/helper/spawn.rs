@@ -121,9 +121,9 @@ enum Failure {
 /// helper's directory, from `/` down: a directory, owned by uid 0 or
 /// `spec.uid`, and either not writable by group or others or carrying the
 /// sticky bit (`ancestor_refusal`); the first that fails is refused, by
-/// name. Together
-/// these keep every name on the path from being replaced by any user but
-/// root and `spec.uid` between this check and the `execve` that follows it.
+/// name. Together these keep every name on the path from being replaced by
+/// any user but root and `spec.uid` between this check and the `execve`
+/// that follows it.
 ///
 /// # Errors
 ///

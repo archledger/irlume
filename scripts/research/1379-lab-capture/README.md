@@ -350,7 +350,7 @@ The reasons `run_operation` sends as `hold <reason>` (from
 | `protocol` | after the attempt record: a worker line cannot be sent; a supervisor line is unexpected or malformed, or was already waiting before `phase-end` or `release-request`; or the channel reports an I/O error or an end of file |
 | `graph-unreadable`, `graph-mismatch` | a media node, or a node a `fmt` state names, cannot be opened or read, or a graph or ACTIVE format differs from the reservation's records, or a media node's topology version differs from the version its `bind-media` record reserved (at the baseline read and every read after); every node of a phase's `fmt` states is opened and read before any is compared, and a hold parks them all |
 | `helper-home-failed`, `helper-spawn-failed` | the helper's home directory or the spawn fails |
-| `helper-malformed-output` | the helper exited 0 but its output memfd does not parse, or it sent a malformed control record (`MalformedControl`) |
+| `helper-malformed-output` | the helper exited 0 but the exit seal of its output memfd (`F_SEAL_WRITE` and `F_SEAL_SEAL`) fails, or the memfd does not parse, or it sent a malformed control record (`MalformedControl`) |
 | `helper-exited`, `helper-signalled`, `helper-killed`, `helper-unreaped` | any other helper outcome |
 | `receipt-failed` | a receipt cannot be written |
 | `supervisor-hold` | the supervisor answered `hold` to `phase-end` or `release-request` |

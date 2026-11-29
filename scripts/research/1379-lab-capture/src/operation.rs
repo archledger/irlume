@@ -3564,6 +3564,33 @@ mod run_tests {
         let exit = lab.run(script, helper).exit();
         let mark = lab.position("wrk< phase-confirmed 3");
         assert_eq!(lab.writes_after(mark), Vec::<String>::new());
+        // The slice is pinned, so the 31st call cannot move elsewhere
+        // unseen: phase 3's after-phase check reads both graphs, the receipt
+        // is written, then the restore's first read of the CIO2 graph and
+        // the fresh read before its write, which finds the new version.
+        let hold = lab.position("wrk> hold graph-mismatch");
+        assert_eq!(
+            lab.lines()[mark..=hold],
+            [
+                "wrk< phase-confirmed 3",
+                "dev device-info",
+                "dev topology",
+                "dev topology",
+                "dev device-info",
+                "dev topology",
+                "dev topology",
+                "jrn write receipt.3",
+                "jrn sync receipt.3",
+                "jrn dirsync",
+                "dev device-info",
+                "dev topology",
+                "dev topology",
+                "dev device-info",
+                "dev topology",
+                "dev topology",
+                "wrk> hold graph-mismatch",
+            ]
+        );
         assert_held(&lab, exit, "graph-mismatch", 2);
         assert_eq!(lab.count("wrk> graph-restored"), 0);
         assert!(lab.exists("attempt.unresolved"));

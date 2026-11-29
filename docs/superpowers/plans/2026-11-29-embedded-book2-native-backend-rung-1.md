@@ -160,7 +160,7 @@ The library returns `Exit::{Complete, Refused(String), Hold { reason: String, pa
 | 28 | 16 | width, height, Y stride, UV stride |
 | 44 | 4 | bytes per frame |
 | 48 | 16 | zero |
-| `64 + i * (64 + bytes)` | 64 | frame record: sequence `u32`, status `u32` (0 is success), timestamp `u64` (`CLOCK_MONOTONIC` ns at DMA completion), 16 zero bytes, SHA-256 of the frame bytes |
+| `64 + i * (64 + bytes)` | 64 | frame record: sequence `u32`, status `u32` (0 is success), timestamp `u64` (`CLOCK_MONOTONIC` ns when the pinned driver services the completion's interrupt, `ipu3-cio2.c:558`, `:586`, not when the frame completed), 16 zero bytes, SHA-256 of the frame bytes |
 | then | bytes | the NV12 frame |
 
 ### Helper outcomes in the operation

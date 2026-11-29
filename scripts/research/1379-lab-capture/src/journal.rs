@@ -938,6 +938,7 @@ mod tests {
             return;
         }
 
+        let _children = crate::testing::child_lock();
         let case = CaseDir::new();
         let crashed = run_child("interrupt", &case);
         assert_eq!(crashed.status.code(), Some(73), "{crashed:?}");

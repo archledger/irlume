@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! The sealed memfd the RGB helper writes its frames into, descriptor 4,
+//! and the parser the worker reads it with once the helper has exited.
+//!
+//! The layout, little-endian: a 64-byte header (`B2LABRG1`, version 1,
+//! header length 64, contract id, frames written, width, height, Y stride,
+//! UV stride, bytes per frame, 16 zero bytes), then per frame a 64-byte
+//! record (sequence, status, `CLOCK_MONOTONIC` timestamp in nanoseconds, 16
+//! zero bytes, SHA-256 of the frame bytes) followed by the NV12 frame.
+
+use std::ffi::CStr;
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::time::Duration;
+
+use crate::operation::RgbMode;
+use crate::sha256;
+
+/// The contract id every helper contract carries.
+pub const CONTRACT_ID: u64 = 0x4232_4C41_4252_4731;
+/// The first eight bytes of the memfd.
+pub const MAGIC: [u8; 8] = *b"B2LABRG1";
+/// The only layout version this rung knows.
+pub const VERSION: u32 = 1;
+/// The header's bytes.
+pub const HEADER_LEN: usize = 64;
+/// The bytes of one frame record, the frame not counted.
+pub const RECORD_LEN: usize = 64;
+/// The most frames one contract asks for: the operation line's
+/// `rgb-frames` maximum.
+pub const MAX_FRAMES: u32 = 64;
+/// The seals the memfd carries before the spawn, read back exactly.
+pub const SEALS: i32 = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+const NAME: &CStr = c"book2-lab-rgb";
+
+/// One frame the helper reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub sequence: u32,
+    /// `CLOCK_MONOTONIC` nanoseconds at DMA completion.
+    pub timestamp: u64,
+    /// SHA-256 of the frame bytes, checked against them.
+    pub digest: [u8; 32],
+}
+
+/// What one helper run is asked for; its fields become the helper's argv.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelperContract {
+    /// Always [`CONTRACT_ID`] in an operation.
+    pub id: u64,
+    pub mode: RgbMode,
+    /// The frame budget, 1 to [`MAX_FRAMES`].
+    pub frames: u32,
+    pub deadline: Duration,
+}
+
+impl HelperContract {
+    /// Width, height, Y stride and UV stride of the mode's NV12 frames.
+    pub fn dimensions(&self) -> [u32; 4] {
+        match self.mode {
+            RgbMode::Sim1280x960 | RgbMode::Unit1280x960 => [1280, 960, 1280, 1280],
+            RgbMode::Unit640x480 => [640, 480, 640, 640],
+        }
+    }
+
+    /// The bytes of one NV12 frame: the Y plane, then the half-height UV
+    /// plane.
+    pub fn bytes_per_frame(&self) -> usize {
+        let [_, height, y_stride, uv_stride] = self.dimensions().map(|value| value as usize);
+        y_stride * height + uv_stride * height / 2
+    }
+
+    /// The offset of frame `index`'s record.
+    pub fn record_offset(&self, index: usize) -> usize {
+        HEADER_LEN + index * (RECORD_LEN + self.bytes_per_frame())
+    }
+
+    /// The memfd's size: the header and the whole frame budget.
+    pub fn total_bytes(&self) -> usize {
+        self.record_offset(self.frames as usize)
+    }
+}
+
+/// The helper's output memfd, sized for its contract and sealed.
+#[derive(Debug)]
+pub struct OutputMemfd {
+    file: File,
+    size: usize,
+}
+
+impl OutputMemfd {
+    /// A `book2-lab-rgb` memfd of [`HelperContract::total_bytes`], sealed
+    /// with [`SEALS`] and read back.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a frame budget outside 1 to [`MAX_FRAMES`]; the
+    /// error of `memfd_create`, `ftruncate` or `F_ADD_SEALS`; `Other` when
+    /// `F_GET_SEALS` reads back anything but [`SEALS`].
+    pub fn create(contract: &HelperContract) -> io::Result<Self> {
+        if !(1..=MAX_FRAMES).contains(&contract.frames) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "helper frame budget {} is not 1 to {MAX_FRAMES}",
+                    contract.frames
+                ),
+            ));
+        }
+        // SAFETY: NAME is a NUL-terminated string that outlives the call.
+        let fd = unsafe {
+            libc::memfd_create(NAME.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: memfd_create returned a new descriptor that nothing else
+        // owns.
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let size = contract.total_bytes();
+        file.set_len(size as u64)?;
+        // SAFETY: F_ADD_SEALS takes an int seal mask and no pointers.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, SEALS) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let memfd = Self { file, size };
+        let seals = memfd.seals();
+        if seals != SEALS {
+            return Err(io::Error::other(format!(
+                "helper memfd seals read back as {seals:#x}, not {SEALS:#x}"
+            )));
+        }
+        Ok(memfd)
+    }
+
+    /// The seals `F_GET_SEALS` reads, or -1 when it fails.
+    pub fn seals(&self) -> i32 {
+        // SAFETY: F_GET_SEALS takes no argument and only reads.
+        unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GET_SEALS) }
+    }
+
+    /// The size the memfd was created and sealed with.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The frames the helper wrote, every field checked against `contract`
+    /// and every digest against its frame bytes. Read this only after the
+    /// helper has exited.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidData` when the size, a header field, the frame count (0 or
+    /// above the budget), a record's status or zero bytes, or a digest
+    /// differs from what `contract` makes; the error of a read.
+    pub fn parse(self, contract: &HelperContract) -> io::Result<Vec<Frame>> {
+        if self.size != contract.total_bytes() || self.file.metadata()?.len() != self.size as u64 {
+            return Err(invalid("size"));
+        }
+        let mut header = [0; HEADER_LEN];
+        self.file.read_exact_at(&mut header, 0)?;
+        if header[..8] != MAGIC {
+            return Err(invalid("magic"));
+        }
+        if u32_at(&header, 8) != VERSION {
+            return Err(invalid("version"));
+        }
+        if u32_at(&header, 12) as usize != HEADER_LEN {
+            return Err(invalid("header length"));
+        }
+        if u64_at(&header, 16) != contract.id {
+            return Err(invalid("contract id"));
+        }
+        let written = u32_at(&header, 24);
+        if !(1..=contract.frames).contains(&written) {
+            return Err(invalid("frame count"));
+        }
+        let dimensions = [28, 32, 36, 40].map(|at| u32_at(&header, at));
+        if dimensions != contract.dimensions() {
+            return Err(invalid("dimensions"));
+        }
+        let bytes_per_frame = contract.bytes_per_frame();
+        if u32_at(&header, 44) as usize != bytes_per_frame {
+            return Err(invalid("bytes per frame"));
+        }
+        if header[48..] != [0; 16] {
+            return Err(invalid("header reserved bytes"));
+        }
+        let mut bytes = vec![0; bytes_per_frame];
+        let mut frames = Vec::with_capacity(written as usize);
+        for index in 0..written as usize {
+            let at = contract.record_offset(index);
+            let mut record = [0; RECORD_LEN];
+            self.file.read_exact_at(&mut record, at as u64)?;
+            if u32_at(&record, 4) != 0 {
+                return Err(invalid("frame status"));
+            }
+            if record[16..32] != [0; 16] {
+                return Err(invalid("record reserved bytes"));
+            }
+            self.file
+                .read_exact_at(&mut bytes, (at + RECORD_LEN) as u64)?;
+            let digest = sha256::digest(&bytes);
+            if record[32..] != digest {
+                return Err(invalid("frame digest"));
+            }
+            frames.push(Frame {
+                sequence: u32_at(&record, 0),
+                timestamp: u64_at(&record, 8),
+                digest,
+            });
+        }
+        Ok(frames)
+    }
+}
+
+impl AsFd for OutputMemfd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("helper output: {what}"))
+}
+
+/// The `u32` at `at`; the callers' offsets lie inside their fixed buffers.
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    let mut value = [0; 4];
+    value.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_le_bytes(value)
+}
+
+/// The `u64` at `at`; the callers' offsets lie inside their fixed buffers.
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    let mut value = [0; 8];
+    value.copy_from_slice(&bytes[at..at + 8]);
+    u64::from_le_bytes(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HelperContract, OutputMemfd, CONTRACT_ID, HEADER_LEN, RECORD_LEN};
+    use crate::helper::tests::write_output;
+    use crate::operation::RgbMode;
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::fs::FileExt;
+    use std::time::Duration;
+
+    const CONTRACT: HelperContract = HelperContract {
+        id: CONTRACT_ID,
+        mode: RgbMode::Unit640x480,
+        frames: 2,
+        deadline: Duration::from_secs(1),
+    };
+
+    /// A well-formed image of `written` frames, changed by `edit`, parsed
+    /// against `contract`.
+    fn image(
+        contract: &HelperContract,
+        written: u32,
+        edit: impl FnOnce(&File),
+    ) -> io::Result<Vec<super::Frame>> {
+        let memfd = OutputMemfd::create(&CONTRACT).unwrap();
+        write_output(&memfd.file, &CONTRACT, written);
+        edit(&memfd.file);
+        memfd.parse(contract)
+    }
+
+    fn put(file: &File, at: usize, bytes: &[u8]) {
+        file.write_all_at(bytes, at as u64).unwrap();
+    }
+
+    #[test]
+    fn malformed_output_refuses() {
+        for written in [1, 2] {
+            let frames = image(&CONTRACT, written, |_| {}).unwrap();
+            assert_eq!(frames.len(), written as usize);
+        }
+
+        let record = CONTRACT.record_offset(1);
+        let frame = record + RECORD_LEN;
+        let le = |value: u32| value.to_le_bytes().to_vec();
+        let cases: [(&str, usize, Vec<u8>); 18] = [
+            ("magic", 0, b"B2LABRG2".to_vec()),
+            ("version 2", 8, le(2)),
+            ("header length 63", 12, le(63)),
+            ("header length 128", 12, le(128)),
+            ("contract id", 16, (CONTRACT_ID + 1).to_le_bytes().to_vec()),
+            ("frames 3", 24, le(3)),
+            ("frames 0", 24, le(0)),
+            ("width", 28, le(1280)),
+            ("height", 32, le(960)),
+            ("y stride", 36, le(641)),
+            ("uv stride", 40, le(641)),
+            ("bytes per frame", 44, le(460_801)),
+            ("header reserved first", 48, vec![1]),
+            ("header reserved last", HEADER_LEN - 1, vec![1]),
+            ("status", record + 4, le(1)),
+            ("record reserved", record + 31, vec![1]),
+            ("digest", record + 32, vec![1]),
+            ("frame byte", frame + 1000, vec![1]),
+        ];
+        for (name, at, bytes) in cases {
+            let error = image(&CONTRACT, 2, |file| put(file, at, &bytes)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{name}: {error}");
+        }
+
+        let other_id = HelperContract {
+            id: CONTRACT_ID + 1,
+            ..CONTRACT
+        };
+        let other_mode = HelperContract {
+            mode: RgbMode::Unit1280x960,
+            ..CONTRACT
+        };
+        let other_frames = HelperContract {
+            frames: 3,
+            ..CONTRACT
+        };
+        for contract in [other_id, other_mode, other_frames] {
+            let error = image(&contract, 2, |_| {}).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{contract:?}: {error}"
+            );
+        }
+        let one = HelperContract {
+            frames: 1,
+            ..CONTRACT
+        };
+        let error = image(&one, 2, |_| {}).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    }
+
+    #[test]
+    fn contract_sizes_follow_the_mode_table() {
+        for (mode, bytes) in [
+            (RgbMode::Sim1280x960, 1_843_200),
+            (RgbMode::Unit1280x960, 1_843_200),
+            (RgbMode::Unit640x480, 460_800),
+        ] {
+            let contract = HelperContract {
+                mode,
+                frames: 16,
+                ..CONTRACT
+            };
+            assert_eq!(contract.bytes_per_frame(), bytes);
+            assert_eq!(contract.total_bytes(), 64 + 16 * (64 + bytes));
+        }
+        for frames in [0, 65] {
+            let contract = HelperContract { frames, ..CONTRACT };
+            let error = OutputMemfd::create(&contract).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+}

@@ -92,6 +92,14 @@ pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+/// The lock every test holds while a child process of this test process is
+/// alive or `SIGCHLD`'s disposition is changed: while `SIGCHLD` is ignored,
+/// the kernel reaps children itself and `waitpid` fails with `ECHILD`.
+pub fn child_lock() -> MutexGuard<'static, ()> {
+    static CHILDREN: Mutex<()> = Mutex::new(());
+    CHILDREN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// How long `advance_to` waits for one reached gate to be released.
 pub const WATCHDOG: Duration = Duration::from_secs(30);
 /// How often the script thread's line read checks its stop flag.

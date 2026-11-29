@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+//
+// Prints one "kind name value" line per UAPI fact the lab crate mirrors.
+// Every value comes from the exported headers through sizeof, offsetof or
+// the macro itself; check_uapi.sh compiles this against one pinned tree.
+
+#include <stddef.h>
+#include <stdio.h>
+
+#include <linux/media.h>
+#include <linux/v4l2-controls.h>
+#include <linux/v4l2-mediabus.h>
+#include <linux/v4l2-subdev.h>
+#include <linux/videodev2.h>
+
+#ifdef CHECK_NEGATIVE
+_Static_assert(sizeof(struct v4l2_buffer) == 87, "negative case: v4l2_buffer is not 87 bytes");
+#endif
+
+#define SIZE(type) printf("size %s %zu\n", #type, sizeof(struct type))
+#define OFF(type, field) printf("off %s.%s %zu\n", #type, #field, offsetof(struct type, field))
+#define CONST(name) printf("const %s 0x%llx\n", #name, (unsigned long long)(name))
+#define IOCTL(name) printf("ioctl %s 0x%lx\n", #name, (unsigned long)(name))
+
+int main(void)
+{
+    SIZE(v4l2_capability);
+    SIZE(v4l2_format);
+    SIZE(v4l2_pix_format_mplane);
+    SIZE(v4l2_plane_pix_format);
+    SIZE(v4l2_requestbuffers);
+    SIZE(v4l2_buffer);
+    SIZE(v4l2_plane);
+    SIZE(v4l2_timecode);
+    SIZE(v4l2_queryctrl);
+    SIZE(v4l2_control);
+    SIZE(v4l2_event_subscription);
+    SIZE(v4l2_subdev_format);
+    SIZE(v4l2_mbus_framefmt);
+    SIZE(v4l2_subdev_capability);
+    SIZE(media_device_info);
+    SIZE(media_v2_topology);
+    SIZE(media_v2_entity);
+    SIZE(media_v2_interface);
+    SIZE(media_v2_pad);
+    SIZE(media_v2_link);
+    SIZE(media_link_desc);
+    SIZE(media_pad_desc);
+
+    OFF(v4l2_buffer, timestamp);
+    OFF(v4l2_buffer, sequence);
+    OFF(v4l2_buffer, m);
+    OFF(v4l2_buffer, length);
+    OFF(v4l2_plane, m);
+    OFF(v4l2_plane, data_offset);
+    OFF(v4l2_format, fmt);
+    OFF(v4l2_pix_format_mplane, plane_fmt);
+    OFF(v4l2_pix_format_mplane, num_planes);
+    OFF(v4l2_subdev_format, format);
+    OFF(v4l2_subdev_format, stream);
+    OFF(media_v2_interface, raw);
+    OFF(media_v2_entity, function);
+    OFF(media_link_desc, flags);
+
+    CONST(V4L2_BUF_FLAG_DONE);
+    CONST(V4L2_BUF_FLAG_ERROR);
+    CONST(V4L2_FIELD_NONE);
+    CONST(V4L2_MEMORY_MMAP);
+    CONST(V4L2_SUBDEV_FORMAT_ACTIVE);
+    CONST(V4L2_CID_FLASH_STROBE_OE);
+    CONST(V4L2_CID_EXPOSURE);
+    CONST(V4L2_CID_VBLANK);
+    CONST(V4L2_CID_GAIN);
+    CONST(V4L2_CID_ANALOGUE_GAIN);
+    CONST(V4L2_CTRL_TYPE_BOOLEAN);
+    CONST(MEDIA_ENT_F_CAM_SENSOR);
+    CONST(MEDIA_ENT_F_VID_IF_BRIDGE);
+    CONST(MEDIA_ENT_F_IO_V4L);
+    CONST(MEDIA_LNK_FL_ENABLED);
+    CONST(MEDIA_LNK_FL_IMMUTABLE);
+    CONST(MEDIA_LNK_FL_DYNAMIC);
+    CONST(MEDIA_LNK_FL_INTERFACE_LINK);
+    CONST(MEDIA_PAD_FL_SINK);
+    CONST(MEDIA_PAD_FL_SOURCE);
+    CONST(MEDIA_PAD_FL_MUST_CONNECT);
+    CONST(MEDIA_INTF_T_V4L_VIDEO);
+    CONST(MEDIA_INTF_T_V4L_SUBDEV);
+    CONST(MEDIA_BUS_FMT_Y10_1X10);
+    CONST(V4L2_PIX_FMT_IPU3_Y10);
+
+    IOCTL(VIDIOC_QUERYCAP);
+    IOCTL(VIDIOC_G_FMT);
+    IOCTL(VIDIOC_S_FMT);
+    IOCTL(VIDIOC_TRY_FMT);
+    IOCTL(VIDIOC_REQBUFS);
+    IOCTL(VIDIOC_QUERYBUF);
+    IOCTL(VIDIOC_QBUF);
+    IOCTL(VIDIOC_DQBUF);
+    IOCTL(VIDIOC_STREAMON);
+    IOCTL(VIDIOC_STREAMOFF);
+    IOCTL(VIDIOC_QUERYCTRL);
+    IOCTL(VIDIOC_G_CTRL);
+    IOCTL(VIDIOC_S_CTRL);
+    IOCTL(VIDIOC_SUBDEV_QUERYCAP);
+    IOCTL(VIDIOC_SUBDEV_G_FMT);
+    IOCTL(VIDIOC_SUBDEV_S_FMT);
+    IOCTL(VIDIOC_SUBSCRIBE_EVENT);
+    IOCTL(MEDIA_IOC_DEVICE_INFO);
+    IOCTL(MEDIA_IOC_G_TOPOLOGY);
+    IOCTL(MEDIA_IOC_SETUP_LINK);
+    return 0;
+}

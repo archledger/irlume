@@ -100,6 +100,16 @@ def no_workspace_dependency(repo: Path) -> list[str]:
     any other cargo failure raises.
     """
     lab = (Path(repo) / LAB).resolve()
+    # shortcut: this call inherits the caller's environment, unlike the
+    # runner's test build. `PATH` picks the proxy, and `RUSTUP_HOME` or
+    # `HOME` the toolchain; the test build takes its toolchain from the
+    # caller's `RUSTUP_HOME` and `HOME` too, on purpose, but runs the proxy
+    # from the Cargo home by absolute path with `PATH=/usr/bin`. With
+    # `--no-deps` and `--offline` the call lists the root workspace's
+    # packages from their manifests and resolves nothing, which leaves the
+    # build's variables (`CARGO_*`, `RUSTFLAGS`, `RUSTC*`) nothing to
+    # shape. Give it the runner's `cargo_env` when this guard ever resolves
+    # dependencies.
     run = subprocess.run(
         ("cargo", "+1.88.0", "metadata", "--format-version", "1", "--no-deps",
          "--offline", "--manifest-path", "Cargo.toml"),

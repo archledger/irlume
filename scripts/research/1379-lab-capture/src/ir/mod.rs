@@ -142,6 +142,9 @@ pub struct IrFault {
     /// `None` on a refusal, and on a hold from a method that leaves the
     /// phase its nodes.
     pub parked: Option<Parked>,
+    /// The burst issued the strobe write of 1 before the fault; always
+    /// `false` outside `burst`.
+    pub armed: bool,
 }
 
 /// One bound IR route: the sensor, receiver and video nodes, and the link

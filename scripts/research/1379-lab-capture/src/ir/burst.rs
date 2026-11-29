@@ -59,6 +59,8 @@ pub struct Burst {
     pub gaps: u32,
     /// Chunks of the burst's frames whose padding bits are not zero.
     pub padding_chunks: u32,
+    /// The burst issued the strobe write of 1.
+    pub armed: bool,
 }
 
 /// The schedule of one burst, from the operation line.
@@ -86,6 +88,8 @@ struct Run<'p> {
     /// The strobe write of 1 was issued and no disarm has read back 0
     /// since, so a stop must disarm first.
     armed: bool,
+    /// The strobe write of 1 was issued; set once, never cleared.
+    issued: bool,
     streamon: Duration,
     /// When the strobe write of 1 read back 1.
     armed_at: Option<Duration>,
@@ -163,6 +167,7 @@ impl IrPhase {
             maps: Vec::new(),
             granted: false,
             armed: false,
+            issued: false,
             streamon: Duration::ZERO,
             armed_at: None,
             last_dequeue: None,
@@ -173,24 +178,35 @@ impl IrPhase {
                 partial: 0,
                 gaps: 0,
                 padding_chunks: 0,
+                armed: false,
             },
         };
-        let into_fault = |stop: Stop| IrFault {
+        let into_fault = |stop: Stop, armed: bool| IrFault {
             step: stop.step,
             errno: stop.errno,
             outcome: stop.outcome,
             parked: None,
+            armed,
         };
         if let Err(stop) = self.buffers(&mut run) {
-            return Err(into_fault(self.release(io, &mut run, stop)));
+            let stop = self.release(io, &mut run, stop);
+            return Err(into_fault(stop, run.issued));
         }
         let streamed = self
             .start(io, &mut run)
             .and_then(|()| self.capture(io, channel, armed, &mut run));
         match streamed {
-            Ok(()) => self.stop(channel, &mut run).map_err(into_fault)?,
-            Err(stop) => return Err(into_fault(self.abort(channel, &mut run, stop))),
+            Ok(()) => {
+                if let Err(stop) = self.stop(channel, &mut run) {
+                    return Err(into_fault(stop, run.issued));
+                }
+            }
+            Err(stop) => {
+                let stop = self.abort(channel, &mut run, stop);
+                return Err(into_fault(stop, run.issued));
+            }
         }
+        run.burst.armed = run.issued;
         Ok(run.burst)
     }
 
@@ -390,6 +406,7 @@ impl IrPhase {
             .map_err(|e| Stop::held(step, protocol_errno(&e)))?;
         // Issued from here on, even when the call fails: a stop disarms.
         run.armed = true;
+        run.issued = true;
         let step = IrStep::Arm;
         self.sensor
             .s_ctrl(V4L2_CID_FLASH_STROBE_OE, 1)

@@ -34,7 +34,8 @@ pub struct IrCounts {
     pub gaps: u32,
     /// Chunks whose padding bits are not zero.
     pub padding_chunks: u32,
-    /// The burst armed the strobe.
+    /// This burst issued the strobe write of 1, whether it then completed
+    /// or refused; never set only because the schedule asked for an arm.
     pub armed: bool,
     /// The ordinal has `fmt` states, so formats were compared.
     pub formats_checked: bool,

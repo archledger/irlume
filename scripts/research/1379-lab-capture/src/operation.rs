@@ -532,10 +532,18 @@ impl Run<'_> {
             Ok(Some(_)) | Err(ProtocolError::Malformed(_)) => return Err(refused("go-unexpected")),
             Err(ProtocolError::Io(_)) => return Err(refused("channel-error")),
         }
-        // Step 2: nothing is opened or written.
+        // Step 2: nothing is opened or written. The journal comes first, so
+        // that any start which finds an unresolved record holds.
+        self.check_journal()?;
         let reservation = self.check_reservation()?;
         let spec = ir_spec(&reservation, op).ok_or_else(|| refused("reservation-invalid"))?;
-        self.check_journal()?;
+        // Every `fmt` state names a node the operation can open to read it.
+        let unbound = reservation.states.iter().any(|s| {
+            matches!(s, State::Format(f) if !reservation.nodes.iter().any(|n| n.entity == f.entity))
+        });
+        if unbound {
+            return Err(refused("reservation-invalid"));
+        }
         // Step 3: the attempt record, before the first handle.
         self.journal
             .begin(&op.nonce, op.route, &op.digest())
@@ -563,11 +571,18 @@ impl Run<'_> {
                 PhaseKind::Rgb => self.rgb_phase(phase)?,
                 PhaseKind::Ir => self.ir_phase(phase, &spec, &reservation)?,
             };
-            self.send(&WorkerLine::PhaseEnd {
+            let end = WorkerLine::PhaseEnd {
                 ordinal: phase.ordinal,
                 kind: phase.kind,
                 outcome: result.outcome.clone(),
-            })?;
+            };
+            if let Err(error) = self.send(&end) {
+                // A live phase is parked, never dropped.
+                return Err(match result.phase {
+                    Some(ir) => hold_with("protocol", ir.park()),
+                    None => error,
+                });
+            }
             self.after_phase(phase, result.phase, &reservation)?;
             if result.outcome != PhaseOutcome::Done {
                 refusal = Some(token(&result.outcome));
@@ -766,7 +781,7 @@ impl Run<'_> {
             digest: op.digest(),
             clock: self.clock,
         };
-        let (outcome, kept, burst) = match IrPhase::bind(&spec, &mut pio, self.factory) {
+        let (outcome, kept, burst, armed) = match IrPhase::bind(&spec, &mut pio, self.factory) {
             Err(fault) => match fault.outcome {
                 FaultOutcome::Held => return Err(ir_hold(fault)),
                 FaultOutcome::Refused => (
@@ -775,10 +790,14 @@ impl Run<'_> {
                     },
                     None,
                     None,
+                    false,
                 ),
             },
             Ok(mut ir) => match ir.burst(&mut pio, self.channel, phase.armed, &plan) {
-                Ok(burst) => (PhaseOutcome::Done, Some(ir), Some(burst)),
+                Ok(burst) => {
+                    let armed = burst.armed;
+                    (PhaseOutcome::Done, Some(ir), Some(burst), armed)
+                }
                 Err(fault) => match fault.outcome {
                     // Never `finish` after a held burst: park and return.
                     FaultOutcome::Held => {
@@ -790,6 +809,7 @@ impl Run<'_> {
                         },
                         Some(ir),
                         None,
+                        fault.armed,
                     ),
                 },
             },
@@ -817,7 +837,7 @@ impl Run<'_> {
                 partial: burst.as_ref().map_or(0, |b| b.partial),
                 gaps: burst.as_ref().map_or(0, |b| b.gaps),
                 padding_chunks: burst.as_ref().map_or(0, |b| b.padding_chunks),
-                armed: phase.armed && burst.is_some(),
+                armed,
                 formats_checked,
             }),
         };
@@ -872,8 +892,11 @@ impl Run<'_> {
             return Err(hold_with("graph-mismatch", parked));
         }
         if let Some(ir) = ir {
+            let Ok(media) = cio2(&self.media) else {
+                return Err(hold_with("graph-unreadable", ir.park()));
+            };
             let mut pio = PhaseIo {
-                media: cio2(&self.media)?,
+                media,
                 journal: self.journal,
                 nonce: &self.op.nonce,
                 digest: self.op.digest(),
@@ -1489,7 +1512,7 @@ mod run_tests {
         /// Runs `accept_operation` then `run_operation` against `script`,
         /// with a journal the test opened, as the caller does.
         fn run(&self, script: Vec<ScriptStep>, helper: ScriptedHelper) -> Outcome {
-            self.run_io(self.journal(), script, helper)
+            self.run_io(self.journal(), script, helper, None)
         }
 
         fn run_io(
@@ -1497,10 +1520,14 @@ mod run_tests {
             journal: Journal,
             script: Vec<ScriptStep>,
             helper: ScriptedHelper,
+            fail_send: Option<u32>,
         ) -> Outcome {
             let (supervisor, mut channel) =
                 ScriptedSupervisor::start(script, self.clock.clone()).expect("supervisor");
             channel.set_tape(Arc::clone(&self.timeline));
+            if let Some(n) = fail_send {
+                channel.fail_nth_send(n, libc::EPIPE);
+            }
             let outcome = match accept_operation(&mut channel, Duration::from_secs(5)) {
                 Ok(operation) => {
                     let env = OperationEnv {
@@ -1842,7 +1869,9 @@ mod run_tests {
         let mut script = opening(&line);
         script.pop();
         script.push(expect("hold"));
-        let exit = lab.run_io(journal, script, ScriptedHelper::good()).exit();
+        let exit = lab
+            .run_io(journal, script, ScriptedHelper::good(), None)
+            .exit();
         // Step 2 passed: the hold names the attempt record, not a refusal.
         assert_held(&lab, exit, "attempt-record-failed", 0);
         assert_eq!(lab.count("dev"), 0);
@@ -2134,6 +2163,149 @@ mod run_tests {
         assert_eq!(lab.count("jrn"), 0);
         assert_eq!(lab.count("dev"), 0);
         assert_eq!(names(&lab.journal_dir), before);
+
+        // The unresolved record is found before the reservation is read: a
+        // reservation with another nonce, then none at all, still holds.
+        let text = fs::read_to_string(&lab.reservation_file).unwrap();
+        let other = text.replacen(NONCE, "fedcba9876543210fedcba9876543210", 1);
+        fs::write(&lab.reservation_file, other).unwrap();
+        for case in ["another nonce", "no reservation file"] {
+            if case == "no reservation file" {
+                fs::remove_file(&lab.reservation_file).unwrap();
+            }
+            lab.timeline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            let mut script = opening(&line);
+            script.pop();
+            script.push(expect("hold"));
+            let exit = lab.run(script, ScriptedHelper::good()).exit();
+            assert!(
+                matches!(&exit, Exit::Hold { reason, .. } if reason == "unresolved-attempt"),
+                "{case}: {exit:?}"
+            );
+            assert_held(&lab, exit, "unresolved-attempt", 0);
+            assert_eq!(lab.count("jrn"), 0, "{case}");
+            assert_eq!(lab.count("dev"), 0, "{case}");
+            assert_eq!(names(&lab.journal_dir), before, "{case}");
+        }
+    }
+
+    #[test]
+    fn failed_phase_end_send_parks_the_ir_phase() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            expect("ports-query"),
+            reply("ports-idle"),
+            expect("hold"),
+        ]);
+        // Sends: ready, operation-accepted, attempt-recorded, phase-begin 1,
+        // ports-query, then phase-end 1, the sixth, which fails.
+        let exit = lab
+            .run_io(lab.journal(), script, ScriptedHelper::good(), Some(6))
+            .exit();
+        assert_eq!(lab.count("wrk> phase-end"), 0);
+        // The two media nodes and the IR phase's three, link still enabled.
+        assert_held(&lab, exit, "protocol", 5);
+        assert!(lab.exists("undo.1"));
+        assert!(lab.exists("attempt.unresolved"));
+        assert_eq!(lab.count("dev setup-link 0x0"), 0);
+    }
+
+    #[test]
+    fn fmt_state_without_a_bound_node_refuses_before_anything() {
+        let lab = Lab::new(&["state 1 fmt ipu3-imgu_0 0 0x200a 640x480"]);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let mut script = opening(&line);
+        script.pop();
+        script.push(expect("refused"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "reservation-invalid"),
+            "{exit:?}"
+        );
+        assert_eq!(lab.count("jrn"), 0);
+        assert_eq!(lab.count("dev"), 0);
+        assert_eq!(fs::read_dir(&lab.journal_dir).unwrap().count(), 0);
+    }
+
+    /// The `armed` line of `receipt.<n>`.
+    fn armed_line(lab: &Lab, n: u8) -> String {
+        let text = fs::read_to_string(lab.journal_dir.join(format!("receipt.{n}"))).unwrap();
+        text.lines()
+            .find(|l| l.starts_with("armed "))
+            .expect("armed line")
+            .to_owned()
+    }
+
+    #[test]
+    fn receipt_armed_line_reports_the_strobe_write() {
+        // A completed armed burst, and an unarmed one in the same run.
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "1", &[]);
+        let exit = lab
+            .run(
+                whole(&line, IR_RGB_IR, [Some("00000000000000b2"), None, None]),
+                ScriptedHelper::good(),
+            )
+            .exit();
+        assert!(matches!(exit, Exit::Complete), "{exit:?}");
+        assert_eq!(armed_line(&lab, 1), "armed 1");
+        assert_eq!(armed_line(&lab, 3), "armed 0");
+        // The clearance wait requeued three frames and the fourth dequeue
+        // is the partial frame after the strobe write, so the fifth dequeue
+        // below is the burst's first frame, inside the armed window.
+        let receipt = fs::read_to_string(lab.journal_dir.join("receipt.1")).unwrap();
+        for want in ["pre-arm 3", "partial 1"] {
+            assert!(receipt.lines().any(|l| l == want), "{want}: {receipt}");
+        }
+
+        // An armed burst whose capture fails after the strobe write of 1,
+        // at the fifth dequeue (see the counts above).
+        let lab = Lab::new(&[]);
+        lab.sim
+            .fail_nth(Call::Dqbuf, 5, FailMode::Before, libc::EIO);
+        let line = lab.line("ir-rgb-ir", "1", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, true, Some("00000000000000b3")));
+        script.extend(closing("refused"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "refused-at-capture"),
+            "{exit:?}"
+        );
+        assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 1);
+        assert_eq!(armed_line(&lab, 1), "armed 1");
+        assert!(lab.exists("arm.1"));
+
+        // An armed burst whose clearance is denied never writes the strobe.
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "1", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            ScriptStep::GatedReply {
+                prefix: "arm-request 1".into(),
+                reply: "deny 1 busy".into(),
+                after: Duration::from_millis(100),
+            },
+            expect("ports-query"),
+            reply("ports-idle"),
+            expect("phase-end 1"),
+            reply("phase-confirmed 1"),
+        ]);
+        script.extend(closing("refused"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "refused-at-clearance"),
+            "{exit:?}"
+        );
+        assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 0);
+        assert_eq!(armed_line(&lab, 1), "armed 0");
     }
 
     #[test]

@@ -54,6 +54,7 @@ impl IrPhase {
             errno,
             outcome: FaultOutcome::Held,
             parked: Some(self.park()),
+            armed: false,
         }
     }
 }

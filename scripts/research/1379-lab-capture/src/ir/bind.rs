@@ -206,6 +206,7 @@ impl IrPhase {
             errno: stop.errno,
             outcome: stop.outcome,
             parked: None,
+            armed: false,
         };
         let top = read_topology(io.media)
             .map_err(|e| into_fault(Stop::refused(IrStep::Topology, errno(&e))))?;

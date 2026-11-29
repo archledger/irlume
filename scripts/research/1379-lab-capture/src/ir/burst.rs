@@ -461,14 +461,16 @@ impl IrPhase {
     }
 
     /// Judges the window ([`IrPhase::window`]), writes and syncs
-    /// `arm.<ordinal>`, sends `arm-recorded`, judges the window again,
-    /// holds at `Clearance` when a supervisor line is waiting
-    /// ([`Channel::quiet`]), judges the window a third time, then writes
-    /// the strobe 1 while streaming and reads it back. The first
-    /// judgement leaves no arm record for a burst that cannot arm; the
-    /// last, immediately before the strobe write, is the one that binds.
-    /// A window that closed at a later judgement leaves the arm record, writes
-    /// nothing to the sensor, and the burst is not armed.
+    /// `arm.<ordinal>`, sends `arm-recorded`, holds at `Clearance` when a
+    /// supervisor line is waiting ([`Channel::quiet`]), judges the window
+    /// again, then writes the strobe 1 while streaming and reads it back.
+    /// The first judgement leaves no arm record for a burst that cannot
+    /// arm. A waiting answer holds before the window is judged again, as
+    /// after the `clear`, so the drain that follows sends its own
+    /// `ports-query`; the second judgement, immediately before the strobe
+    /// write, is the one that binds. A window that closed by then leaves
+    /// the arm record, writes nothing to the sensor, and the burst is not
+    /// armed.
     fn arm(
         &self,
         io: &PhaseIo<'_>,
@@ -488,14 +490,15 @@ impl IrPhase {
                 digest: record,
             })
             .map_err(|e| Stop::held(step, protocol_errno(&e)))?;
-        // A window that closed while the record was written refuses here,
-        // before the channel is read.
-        self.window(io, run)?;
         // A second answer, sent while the record was written or the line
-        // sent, holds as at `Clearance`, before any strobe write.
+        // sent, holds as at `Clearance`, before the window is judged and
+        // before any strobe write: the answer takes precedence over the
+        // deadline, as after the `clear`.
         channel
             .quiet()
             .map_err(|e| Stop::held(IrStep::Clearance, protocol_errno(&e)))?;
+        // A window that closed while the record was written or the line
+        // sent refuses here.
         self.window(io, run)?;
         // Issued from here on, even when the call fails: a stop disarms,
         // and every buffer queued now belongs to the pre-arm era.
@@ -1344,6 +1347,39 @@ mod tests {
             },
         );
         let (phase, result, mark) = run(&rig, script, true, &plan());
+        assert!(strobe_writes(&rig, mark).is_empty(), "{:?}", rig.raw(mark));
+        let fault = held(result, IrStep::Clearance);
+        assert_eq!(fault.errno, None);
+        assert!(!fault.armed);
+        let mut expected = setup();
+        expected.extend(arming(&rig, 2, CLEAR).into_iter().take(6));
+        expected.push("wrk< clear 2 0000000000000008".into());
+        expected.extend(drain());
+        assert_eq!(rig.view(mark), expected);
+        drained_hold(&rig, mark, phase);
+    }
+
+    #[test]
+    fn second_clear_while_the_window_closes_holds_before_the_window_is_judged() {
+        // While arm-recorded is sent, a second answer arrives and the
+        // clearance window closes. The answer holds first, at Clearance,
+        // and the drain then completes with its own ports-query; the frame
+        // deadline stays far off.
+        let rig = Rig::new();
+        let far = BurstPlan {
+            first_frame: Duration::from_millis(5000),
+            ..plan()
+        };
+        let mut script = answered(2, CLEAR, 0);
+        script.insert(
+            1,
+            ScriptStep::ReplyAndAdvanceOnSend {
+                prefix: "arm-recorded 2".into(),
+                reply: "clear 2 0000000000000008".into(),
+                by: Duration::from_millis(1000),
+            },
+        );
+        let (phase, result, mark) = run(&rig, script, true, &far);
         assert!(strobe_writes(&rig, mark).is_empty(), "{:?}", rig.raw(mark));
         let fault = held(result, IrStep::Clearance);
         assert_eq!(fault.errno, None);

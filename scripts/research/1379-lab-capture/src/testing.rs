@@ -290,6 +290,15 @@ pub enum ScriptStep {
     /// must not use `GatedClose`; [`ScriptedSupervisor::start`] panics on a
     /// script with both.
     ReplyOnSend { prefix: String, reply: String },
+    /// As `ReplyOnSend`, and the same `send` then moves the clock forward
+    /// by `by` as `Advance` does: the reply is waiting and the later time
+    /// is seen as soon as `send` returns. It holds the same second handle
+    /// on the write end, under the same rule on `GatedClose`.
+    ReplyAndAdvanceOnSend {
+        prefix: String,
+        reply: String,
+        by: Duration,
+    },
 }
 
 /// What the send hook does with a line one script step takes.
@@ -301,8 +310,9 @@ enum Take {
     Gate(Duration),
     /// `Advance`: moves the clock this far.
     Advance(Duration),
-    /// `ReplyOnSend`: writes these bytes to the worker.
-    Reply(Vec<u8>),
+    /// `ReplyOnSend`: writes these bytes to the worker, then, for
+    /// `ReplyAndAdvanceOnSend`, moves the clock this far.
+    Reply(Vec<u8>, Option<Duration>),
 }
 
 /// The supervisor's side of a [`Channel`], played from a script on its own
@@ -339,13 +349,15 @@ impl ScriptedSupervisor {
     ///
     /// # Panics
     ///
-    /// When the script has both a `ReplyOnSend` and a `GatedClose` step,
+    /// When the script has both a `ReplyOnSend` (or
+    /// `ReplyAndAdvanceOnSend`) and a `GatedClose` step,
     /// naming both: the send hook's handle on the write end would keep the
     /// worker's file open past the close, and the script would fail later
     /// on a time-out far from its cause.
     pub fn start(script: Vec<ScriptStep>, clock: FakeClock) -> io::Result<(Self, Channel)> {
         let on_send = script.iter().find_map(|step| match step {
-            ScriptStep::ReplyOnSend { prefix, .. } => Some(prefix),
+            ScriptStep::ReplyOnSend { prefix, .. }
+            | ScriptStep::ReplyAndAdvanceOnSend { prefix, .. } => Some(prefix),
             _ => None,
         });
         let close = script.iter().find_map(|step| match step {
@@ -368,10 +380,12 @@ impl ScriptedSupervisor {
         // `GatedClose` in such a script would not end the worker's file.
         // The stop closes it.
         let hook_write = Arc::new(Mutex::new(
-            if script
-                .iter()
-                .any(|step| matches!(step, ScriptStep::ReplyOnSend { .. }))
-            {
+            if script.iter().any(|step| {
+                matches!(
+                    step,
+                    ScriptStep::ReplyOnSend { .. } | ScriptStep::ReplyAndAdvanceOnSend { .. }
+                )
+            }) {
                 Some(File::from(supervisor_write.try_clone()?))
             } else {
                 None
@@ -408,7 +422,12 @@ impl ScriptedSupervisor {
                 ScriptStep::ReplyOnSend { prefix, reply } => Some((
                     base + index,
                     prefix.clone(),
-                    Take::Reply(format!("{reply}\n").into_bytes()),
+                    Take::Reply(format!("{reply}\n").into_bytes(), None),
+                )),
+                ScriptStep::ReplyAndAdvanceOnSend { prefix, reply, by } => Some((
+                    base + index,
+                    prefix.clone(),
+                    Take::Reply(format!("{reply}\n").into_bytes(), Some(*by)),
                 )),
                 ScriptStep::Reply(_) => None,
             })
@@ -446,10 +465,10 @@ impl ScriptedSupervisor {
                         state.step_gates[*slot] = StepMark::Satisfied;
                         Some(state.now + *by)
                     }
-                    Some((slot, _, Take::Reply(bytes))) => {
+                    Some((slot, _, Take::Reply(bytes, by))) => {
                         state.step_gates[*slot] = StepMark::Satisfied;
                         reply = Some(bytes);
-                        None
+                        by.map(|by| state.now + by)
                     }
                     None => None,
                 };
@@ -592,7 +611,8 @@ impl ScriptRun {
                 ScriptStep::Expect(prefix)
                 | ScriptStep::Stall { prefix }
                 | ScriptStep::Advance { prefix, .. }
-                | ScriptStep::ReplyOnSend { prefix, .. } => self.expect(prefix),
+                | ScriptStep::ReplyOnSend { prefix, .. }
+                | ScriptStep::ReplyAndAdvanceOnSend { prefix, .. } => self.expect(prefix),
                 ScriptStep::Reply(text) => self.reply(text),
                 ScriptStep::GatedReply { prefix, reply, .. } => {
                     self.expect(prefix) && self.gated(index, Some(reply))

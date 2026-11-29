@@ -160,8 +160,9 @@ same `libc` version and checksum as the root `Cargo.lock`.
 
 ## Formats
 
-The plan's Formats section is the reference; this is what the crate
-implements, including the rulings made while it was built.
+This section is the current reference: it is what the crate implements,
+including the rulings made while it was built. The plan's Formats section
+is not: the plan's "Amendments from execution" section amends it.
 
 ### Operation line
 
@@ -402,10 +403,11 @@ plan must resolve.
   `memfd_create`, `ftruncate`, `fcntl`, `pidfd_open`, `pidfd_send_signal`,
   `kill` (`src/helper/spawn.rs:256`), `wait4`, `socketpair` and socket I/O,
   `setrlimit`, `close_range`, `fsync`, `renameat2`, `unlinkat`, `mkdir` and
-  the `chmod` family (`fs::set_permissions` at `src/operation.rs:719`,
-  `src/receipts.rs:132` and `src/journal.rs:447`), and its ioctl list needs
-  the capture requests. The helper's own syscall and ioctl set is still to be
-  enumerated, as the design's open items say.
+  the `chmod` family (`set_permissions` in `rgb_phase` of
+  `src/operation.rs`, at `src/receipts.rs:130` and at
+  `src/journal.rs:447`), and its ioctl list needs the capture requests. The
+  helper's own syscall and ioctl set is still to be enumerated, as the
+  design's open items say.
 - The guard is called only from `match()` and `registerCameras()`:
   `configure()`, `start()` and `stop()` are uncovered, as the design's
   section 3 requires them to be.
@@ -461,11 +463,11 @@ plan must resolve.
 - The helper inherits the worker's working directory, umask, signal mask
   and ignored signals (std resets only `SIGPIPE`); the design lists none of
   them.
-- The helper's control messages and its stderr are discarded
-  (`src/operation.rs:735-758`): an exit 0 with a `stop-report partial` or
-  `refused` message counts as `done`, as the Formats outcome table keys on
-  the exit code and the frames. Rung 2 decides who reads them and whether
-  such a message refuses.
+- The helper's control messages and its stderr are discarded (the match
+  on the helper's outcome in `rgb_phase` of `src/operation.rs`): an exit 0
+  with a `stop-report partial` or `refused` message counts as `done`, as
+  the Formats outcome table keys on the exit code and the frames. Rung 2
+  decides who reads them and whether such a message refuses.
 - The pinned `ipu3-cio2.c` (lines 1518-1519 and 1529) marks its sink pads
   `MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT`, and both reservation
   parsers refuse any pad flag other than plain sink or source (the graph

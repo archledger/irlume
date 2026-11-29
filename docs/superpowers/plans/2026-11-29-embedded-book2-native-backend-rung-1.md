@@ -703,7 +703,7 @@ The README's "Rung 2 handoff" section lists what rung 2's plan must resolve.
 
 ### The controller's rulings, in order
 
-Each is a decision taken where this plan was silent, ambiguous or contradicted itself, or where a review finding needed a ruling. The code follows them. Decisions about how the work was staffed and tracked are not listed.
+Each is a decision taken where this plan was silent, ambiguous or contradicted itself, or where a review finding needed a ruling. The code follows them. Decisions about how the work was staffed and tracked are not listed. A line number inside a quoted ruling is the plan's line number as the plan was first committed (`3376d946`), while the list above gives today's: the sentence inserted at line 95, with its blank line, moves every line after it down by two, so the rulings' 181 is today's 183.
 
 - **baseline**: the product workspace gate is not run as a baseline or per task, because this slice changes no product path and the B11 guard enforces that; the baseline is the Stage A fixture suite plus the docs gates.
 - **plan-mandated duplication**: Tasks 2, 4 and 5 copy code from the Stage A fixture and from media_graph.rs with the origin noted, as the design requires (the lab crate depends on no product crate and never edits the product file); a reviewer that flags the duplication as plan-mandated is right about the rubric, and the copy stands.

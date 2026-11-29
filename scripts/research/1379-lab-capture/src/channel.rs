@@ -391,8 +391,10 @@ impl Channel {
     /// line arrives, another `Io` for a failed `poll` or `read`, and
     /// `Malformed` for a line [`parse_supervisor_line`] refuses or one that
     /// passes [`MAX_LINE`] bytes before its newline. After a `Malformed`
-    /// line the channel is unusable: the tail of an oversize line would
-    /// parse as a fresh line, so the caller must hold, never read on.
+    /// line the phase's outcome is a hold, because the tail of an oversize
+    /// line would parse as a fresh line: the channel may be read again only
+    /// by the drain's quiet check ([`Channel::quiet`]) and its
+    /// `ports-query`, and anything but `ports-idle` there holds.
     pub fn recv(&mut self, timeout: Duration) -> Result<Option<SupervisorLine>, ProtocolError> {
         let start = Instant::now();
         loop {

@@ -407,7 +407,8 @@ impl Clock for crate::testing::FakeClock {
 
 /// Open nodes held so their descriptors stay open: closing a video node
 /// would make the kernel stop its stream. Dropping it closes them and
-/// issues no ioctl.
+/// issues no ioctl. The buffer mappings of a held burst stay mapped: a
+/// [`Mapping`] unmaps nothing when dropped, and a hold never unmaps.
 pub struct Parked {
     nodes: Vec<Box<dyn NodeIo>>,
 }

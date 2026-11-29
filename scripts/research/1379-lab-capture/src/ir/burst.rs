@@ -154,7 +154,9 @@ impl IrPhase {
     /// An [`IrFault`] with the outcome of the IR fault policy's row for its
     /// step. A `Buffers` refusal has already restored the link. On a hold
     /// [`IrFault::parked`] is `None`: the phase still owns its nodes, and
-    /// the caller keeps them open with [`IrPhase::park`].
+    /// the caller keeps them open with [`IrPhase::park`]. A failed cleanup
+    /// holds at the cleanup's step. A held burst keeps the buffer mappings
+    /// it still has: they are never unmapped, which is right for a hold.
     pub fn burst(
         &mut self,
         io: &mut PhaseIo<'_>,
@@ -320,10 +322,11 @@ impl IrPhase {
     /// ordinal's `clear` within
     /// `clearance-ms` on the phase clock, reading the channel without
     /// blocking between polls of at most [`CLEAR_POLL_SLICE`]. A frame that
-    /// arrives is validated, counted as `pre_arm` and requeued. A `clear`
-    /// read once `clearance-ms` or the frame deadline has lapsed refuses.
-    /// After the `clear`, no other line may be waiting, and the token must
-    /// be in no `arm.*` record. Returns the token.
+    /// arrives is validated, counted as `pre_arm` and requeued. After the
+    /// `clear`, no other line may be waiting and the token must be in no
+    /// `arm.*` record, else it holds; only then does a `clear` read once
+    /// `clearance-ms` or the frame deadline has lapsed refuse. Returns the
+    /// token.
     fn clearance(
         &self,
         io: &PhaseIo<'_>,
@@ -367,6 +370,18 @@ impl IrPhase {
                 self.requeue(taken.index)?;
             }
         };
+        // A second answer or a reused token holds before the deadlines are
+        // judged, so a late clear that also breaks either rule holds.
+        match channel.recv(Duration::ZERO) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(Stop::held(step, None)),
+            Err(e) => return Err(lost(&e)),
+        }
+        match io.journal.clearance_used(token) {
+            Ok(false) => {}
+            Ok(true) => return Err(Stop::held(step, None)),
+            Err(e) => return Err(Stop::held(step, errno(&e))),
+        }
         // A clear read at or after a lapsed deadline does not count: late
         // for `clearance-ms`, and for the frame deadline a stream with no
         // frame, or a stalled one, is never armed.
@@ -377,16 +392,7 @@ impl IrPhase {
         if now >= run.due() {
             return Err(invalid());
         }
-        match channel.recv(Duration::ZERO) {
-            Ok(None) => {}
-            Ok(Some(_)) => return Err(Stop::held(step, None)),
-            Err(e) => return Err(lost(&e)),
-        }
-        match io.journal.clearance_used(token) {
-            Ok(false) => Ok(token),
-            Ok(true) => Err(Stop::held(step, None)),
-            Err(e) => Err(Stop::held(step, errno(&e))),
-        }
+        Ok(token)
     }
 
     /// Writes and syncs `arm.<ordinal>`, sends `arm-recorded`, then writes
@@ -510,17 +516,20 @@ impl IrPhase {
     }
 
     /// The writes of a fault from `Queue` on: the disarm when this burst
-    /// issued the strobe write of 1, then the drain. The fault keeps its
-    /// step; a failed disarm or an incomplete drain makes it a hold.
+    /// issued the strobe write of 1, then the drain. A completed cleanup
+    /// returns the fault as it was. A failed cleanup holds at the cleanup's
+    /// own step, as [`IrFault::step`] names the step that failed: a failed
+    /// disarm at `Disarm`, an incomplete drain at the step the drain
+    /// stopped at.
     fn abort(&self, channel: &mut Channel, run: &mut Run<'_>, stop: Stop) -> Stop {
         if run.armed {
             if let Err(errno) = self.disarm(run) {
-                return Stop::held(stop.step, errno);
+                return Stop::held(IrStep::Disarm, errno);
             }
         }
         match self.drain(channel, run) {
             Ok(()) => stop,
-            Err(drained) => Stop::held(stop.step, drained.errno),
+            Err(drained) => drained,
         }
     }
 
@@ -1110,7 +1119,8 @@ mod tests {
         channel.fail_nth_send(1, libc::EPIPE);
         let result = phase.burst(&mut rig.io(), &mut channel, true, &short);
         supervisor.finish(channel);
-        held(result, IrStep::Clearance);
+        // The drain's ports-query goes unanswered: the hold names it.
+        held(result, IrStep::PortsIdle);
         let mut expected = setup();
         expected.push("wrk> ports-query".into());
         assert_eq!(rig.view(mark), expected);
@@ -1126,7 +1136,7 @@ mod tests {
             after: Duration::from_millis(100),
         }];
         let (phase, result, mark) = run(&rig, script, true, &short);
-        held(result, IrStep::Clearance);
+        held(result, IrStep::PortsIdle);
         // The drain's quiet check finds the end of file: no `ports-query`.
         let mut expected = setup();
         expected.push("wrk> arm-request 2".into());
@@ -1413,7 +1423,7 @@ mod tests {
                 ScriptStep::Reply("ports-busy ipu3-cio2_0".into()),
             ];
             let (phase, result, mark) = run(&rig, script, false, &plan());
-            held(result, IrStep::Start);
+            held(result, IrStep::PortsIdle);
             let mut busy = setup();
             busy.extend(s(&["wrk> ports-query", "wrk< ports-busy ipu3-cio2_0"]));
             assert_eq!(rig.view(mark), busy, "{mode:?}");
@@ -1895,7 +1905,7 @@ mod tests {
         rig.sim
             .fail_nth(Call::SCtrl, 4, FailMode::Before, libc::EIO);
         let (phase, result, mark) = run(&rig, cleared(2, CLEAR, 0), true, &plan());
-        let fault = held(result, IrStep::Capture);
+        let fault = held(result, IrStep::Disarm);
         assert_eq!(fault.errno, Some(libc::EIO));
         let mut expected = setup();
         expected.extend(arming(&rig, 2, CLEAR));
@@ -1981,6 +1991,45 @@ mod tests {
         assert_eq!(rig.view(mark), expected);
         never_armed(&rig, mark);
         drop(phase);
+    }
+
+    #[test]
+    fn late_clear_with_a_reused_token_or_a_second_answer_holds() {
+        let short = BurstPlan {
+            clearance: Duration::from_millis(100),
+            ..plan()
+        };
+        let second = format!("{CLEAR}\nclear 2 0000000000000008");
+        for case in ["reused", "second"] {
+            let rig = Rig::new();
+            let reply = if case == "reused" {
+                rig.journal
+                    .write_arm(1, &rig.nonce, 7, &rig.digest)
+                    .expect("arm.1");
+                CLEAR
+            } else {
+                second.as_str()
+            };
+            let (phase, result, mark) = run(&rig, answered(2, reply, 100), true, &short);
+            // `no_arming` reads every line, and `arm.1` is written above.
+            assert!(!rig.case.join("arm.2").exists(), "{case}");
+            assert!(!rig
+                .raw(mark)
+                .iter()
+                .any(|l| l.starts_with("jrn write arm.") || l.starts_with("wrk> arm-recorded")));
+            let fault = held(result, IrStep::Clearance);
+            assert_eq!(fault.errno, None, "{case}");
+            let mut expected = setup();
+            expected.push("wrk> arm-request 2".into());
+            expected.extend(dqbufs(0..=2));
+            expected.push(format!("wrk< {CLEAR}"));
+            if case == "second" {
+                expected.push("wrk< clear 2 0000000000000008".into());
+            }
+            expected.extend(drain());
+            assert_eq!(rig.view(mark), expected, "{case}");
+            drained_hold(&rig, mark, phase);
+        }
     }
 
     #[test]

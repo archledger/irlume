@@ -2382,6 +2382,38 @@ mod run_tests {
     }
 
     #[test]
+    fn failed_disarm_after_a_capture_fault_holds_at_disarm() {
+        let lab = Lab::new(&[]);
+        // The fifth dequeue is the burst's first frame (see
+        // receipt_armed_line_reports_the_strobe_write); the fourth s-ctrl
+        // is the disarm after exposure, gain and the strobe write of 1.
+        lab.sim
+            .fail_nth(Call::Dqbuf, 5, FailMode::Before, libc::EIO);
+        lab.sim
+            .fail_nth(Call::SCtrl, 4, FailMode::Before, libc::EIO);
+        let line = lab.line("ir-rgb-ir", "1", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            ScriptStep::GatedReply {
+                prefix: "arm-request 1".into(),
+                reply: "clear 1 00000000000000b4".into(),
+                after: Duration::from_millis(100),
+            },
+            expect("arm-recorded 1"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(lab
+            .lines()
+            .contains(&"wrk> hold ir-held-at-disarm".to_owned()));
+        assert_eq!(lab.count("wrk> ports-query"), 0);
+        assert_eq!(lab.sim.strobe(), (1, 1));
+        assert!(lab.sim.streaming());
+        assert_held(&lab, exit, "ir-held-at-disarm", 5);
+    }
+
+    #[test]
     fn a_hold_parks_every_open_node() {
         // A hold from bind: the strobe reads 1, so the fault parks the
         // three IR nodes; the operation adds its two media nodes.

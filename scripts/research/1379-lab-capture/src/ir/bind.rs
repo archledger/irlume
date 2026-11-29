@@ -279,8 +279,12 @@ impl IrPhase {
 
     /// Design step 2: the strobe is a boolean from 0 to 1 with default 0
     /// and reads 0, the exposure control exists, and the gain control is
-    /// the first of [`GAINS`] that exists, which is returned. A strobe that
-    /// reads 1 holds.
+    /// the first of [`GAINS`] that exists, which is returned. Once the
+    /// strobe control answers its query, its value is read before its shape
+    /// is judged: any value other than 0 holds, whatever the shape, because
+    /// a refusal lets the operation restore and release while the strobe
+    /// may be on. A failed query or read refuses, and so does a misshaped
+    /// control that reads 0.
     fn preflight(&self) -> Result<u32, Stop> {
         let step = IrStep::ControlPreflight;
         let query = |id: u32| {
@@ -289,21 +293,19 @@ impl IrPhase {
             self.sensor.queryctrl(&mut q).map(|()| q)
         };
         let strobe = query(V4L2_CID_FLASH_STROBE_OE).map_err(refuse(step))?;
+        let value = self
+            .sensor
+            .g_ctrl(V4L2_CID_FLASH_STROBE_OE)
+            .map_err(refuse(step))?;
+        if value != 0 {
+            return Err(Stop::held(step, None));
+        }
         let shaped = strobe.type_ == V4L2_CTRL_TYPE_BOOLEAN
             && strobe.minimum == 0
             && strobe.maximum == 1
             && strobe.default_value == 0;
         if !shaped {
             return Err(Stop::refused(step, None));
-        }
-        match self
-            .sensor
-            .g_ctrl(V4L2_CID_FLASH_STROBE_OE)
-            .map_err(refuse(step))?
-        {
-            0 => {}
-            1 => return Err(Stop::held(step, None)),
-            _ => return Err(Stop::refused(step, None)),
         }
         query(V4L2_CID_EXPOSURE).map_err(refuse(step))?;
         let mut missing = None;
@@ -744,12 +746,37 @@ mod tests {
             let rig = Rig::new();
             rig.sim.strobe_query(kind, maximum, default);
             refused(rig.bind(), IrStep::ControlPreflight);
+            // The value is read before the shape is judged; it reads 0.
             let lines = rig.lines();
-            assert!(
-                !lines.iter().any(|l| l.starts_with("dev g-ctrl")),
+            assert_eq!(
+                lines.iter().filter(|l| *l == "dev g-ctrl 0x9c090e").count(),
+                1,
                 "{lines:?}"
             );
             no_effect(&rig, 3);
+        }
+    }
+
+    #[test]
+    fn strobe_value_other_than_zero_holds_whatever_its_shape() {
+        // A misshaped control that reads 1, a well-shaped one that reads 2.
+        for (kind, value) in [(V4L2_CTRL_TYPE_INTEGER, 1), (V4L2_CTRL_TYPE_BOOLEAN, 2)] {
+            let rig = Rig::new();
+            rig.sim.strobe_query(kind, 1, 0);
+            rig.sim.strobe_readback(vec![value]);
+            let fault = held(rig.bind(), IrStep::ControlPreflight);
+            assert_eq!(fault.errno, None);
+            let lines = rig.open_lines(0);
+            assert_eq!(
+                lines.last().map(String::as_str),
+                Some("dev g-ctrl 0x9c090e"),
+                "{kind} {value}"
+            );
+            assert_eq!(rig.writes(0), Vec::<String>::new());
+            assert_eq!(rig.closes(), 0);
+            assert_eq!(rig.undo(), None);
+            drop(fault);
+            assert_eq!(rig.closes(), 3);
         }
     }
 

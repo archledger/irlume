@@ -224,6 +224,22 @@ open node in `Exit::Hold { parked }` instead of dropping it. The library
 returns `Exit::Complete`, `Exit::Refused(reason)` or
 `Exit::Hold { reason, parked }`.
 
+Three rules of the IR fault policy as the crate applies them:
+
+- A fault from `Queue` on is cleaned up by a disarm (when the burst wrote
+  the strobe 1) and a drain. When that cleanup completes, the fault keeps
+  its own step and outcome. When it fails, the hold names the cleanup's
+  step: `ir-held-at-disarm` for a failed disarm (the strobe may still be 1
+  and the stream on), and the drain's own step (`ports-idle`, `stop`,
+  `unmap` or `release`) for an incomplete drain.
+- Control preflight reads the strobe's value as soon as its control answers
+  `QUERYCTRL`, before judging the control's shape. Any value other than 0
+  holds (`ir-held-at-control-preflight`); a misshaped control that reads 0
+  refuses, and a failed query or read refuses.
+- After a `clear`, a second waiting answer or a token already in an `arm.*`
+  record holds before the clearance and frame deadlines are judged, so a
+  late `clear` that also breaks either rule holds instead of refusing.
+
 The reasons `run_operation` sends as `hold <reason>` (from
 `src/operation.rs`):
 
@@ -239,7 +255,7 @@ The reasons `run_operation` sends as `hold <reason>` (from
 | `receipt-failed` | a receipt cannot be written |
 | `supervisor-hold` | the supervisor answered `hold` to `phase-end` or `release-request` |
 | `confirmation-missing` | no `phase-confirmed` within `phase-confirm-ms` |
-| `ir-held-at-<step>` | an IR fault the fault policy marks held, `<step>` its `IrStep` token |
+| `ir-held-at-<step>` | an IR fault the fault policy marks held, `<step>` its `IrStep` token: the step that failed, which for a failed cleanup is the cleanup's step |
 | `restore-failed` | restoring a link to its record fails |
 | `release-missing` | no `released` within `control-ms` |
 | `resolve-failed` | the attempt record cannot be resolved to `attempt.complete` or `attempt.refused` |

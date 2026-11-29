@@ -264,13 +264,12 @@ class RunHostTests(Case):
         make = "".join(
             f'f="{f}"; f="$T${{f#@T@}}"; printf "#!/bin/sh\\n" >"$f"; chmod 755 "$f"\n'
             for f in files)
-        write(bin_dir / "cargo", (
+        write(bin_dir / "bin" / "cargo", (
             '#!/bin/sh\nset -e\nT=$CARGO_TARGET_DIR\nmkdir -p "$T/debug/deps"\n' + make
             + f'sed "s|@T@|$T|g" "{bin_dir}/messages.jsonl"\n'), 0o755)
         work = Path(tempfile.mkdtemp(dir=self.root))
         crate = Path(tempfile.mkdtemp(dir=self.root))
-        path = f"{bin_dir}:{os.environ.get('PATH', '/usr/bin')}"
-        with mock.patch.dict(os.environ, {"PATH": path}):
+        with mock.patch.dict(os.environ, {"CARGO_HOME": str(bin_dir)}):
             return run_host.build_tests(work, crate), work
 
     def test_second_test_executable_fails(self):
@@ -293,20 +292,29 @@ class RunHostTests(Case):
             with self.subTest(name), self.assertRaisesRegex(run_host.GateFailure, named):
                 self.build_with_fake_cargo(artifacts)
 
-    def build_in_scratch(self, config: str | None):
+    def build_in_scratch(self, config: str | None, home_config: str | None = None,
+                         env: dict[str, str] | None = None):
         """build_tests of a crate in an export under the scratch directory,
-        with `.cargo/<config>` in the scratch directory, against a fake
-        cargo that leaves a marker and reports the lab's test executable.
+        with `.cargo/<config>` in the scratch directory and `<home_config>`
+        in the Cargo home, against a fake cargo in that home's `bin` that
+        leaves a marker and reports the lab's test executable.
 
+        The Cargo home is a directory outside the export's ancestors, named
+        by `CARGO_HOME` unless `env` replaces the runner's environment.
         Returns the build's result or its refusal, and whether cargo ran.
         """
         work = self.scratch / "run-host.test"
-        subprocess.run(("rm", "-rf", "--", str(self.scratch / ".cargo"), str(work)), check=True)
+        home = self.root / "cargo-home"
+        subprocess.run(("rm", "-rf", "--", str(self.scratch / ".cargo"), str(work), str(home),
+                        str(self.root / "cargo-ran")), check=True)
         crate = work / "export" / run_host.CRATE
         crate.mkdir(parents=True)
         if config is not None:
             write(self.scratch / ".cargo" / config, '[build]\nrustflags = ["-Cdebuginfo=0"]\n')
-        bin_dir = Path(tempfile.mkdtemp(dir=self.root))
+        if home_config is not None:
+            write(home / home_config, '[build]\nrustflags = ["-Cdebuginfo=0"]\n')
+        bin_dir = home / "bin"
+        bin_dir.mkdir(parents=True)
         marker = self.root / "cargo-ran"
         artifact = json.dumps({
             "reason": "compiler-artifact", "profile": {"test": True},
@@ -319,8 +327,8 @@ class RunHostTests(Case):
             'f="$T/debug/deps/irlume_book2_lab_capture-0123456789abcdef"\n'
             'printf "#!/bin/sh\\n" >"$f"; chmod 755 "$f"\n'
             f"echo '{artifact}' | sed \"s|@T@|$T|g\"\n"), 0o755)
-        path = f"{bin_dir}:{os.environ.get('PATH', '/usr/bin')}"
-        with mock.patch.dict(os.environ, {"PATH": path}):
+        environ = {"CARGO_HOME": str(home)} if env is None else env
+        with mock.patch.dict(os.environ, environ, clear=env is not None):
             try:
                 result = run_host.build_tests(work, crate)
             except run_host.GateFailure as error:
@@ -344,6 +352,78 @@ class RunHostTests(Case):
         self.assertNotIsInstance(result, run_host.GateFailure)
         self.assertTrue(ran)
         self.assertTrue(result.name.startswith("irlume_book2_lab_capture-"))
+
+    def test_a_cargo_configuration_in_the_cargo_home_refuses(self):
+        # Cargo also reads `config.toml` and `config` in its home, which is
+        # not an ancestor of the export: the runner refuses before cargo
+        # starts, naming the file, whether CARGO_HOME names the home or
+        # HOME/.cargo is the home.
+        home = self.root / "cargo-home"
+        for name in ("config.toml", "config"):
+            with self.subTest(name):
+                result, ran = self.build_in_scratch(None, name)
+                self.assertIsInstance(result, run_host.GateFailure)
+                self.assertIn(f"Cargo would read {home / name} into the test build", str(result))
+                self.assertFalse(ran)
+        user = self.root / "user"
+        subprocess.run(("rm", "-rf", "--", str(user)), check=True)
+        write(user / ".cargo" / "config.toml", "[build]\n")
+        result, ran = self.build_in_scratch(None, env={"HOME": str(user)})
+        self.assertIsInstance(result, run_host.GateFailure)
+        self.assertIn(f"Cargo would read {user / '.cargo' / 'config.toml'}", str(result))
+        self.assertFalse(ran)
+
+    def test_no_cargo_home_refuses(self):
+        # With neither CARGO_HOME nor HOME naming a directory there is no
+        # registry cache to build from, and the gate says so.
+        missing = str(self.root / "missing")
+        for name, env in {"neither set": {}, "HOME missing": {"HOME": missing},
+                          "CARGO_HOME missing": {"CARGO_HOME": missing}}.items():
+            with self.subTest(name):
+                result, ran = self.build_in_scratch(None, env=env)
+                self.assertIsInstance(result, run_host.GateFailure)
+                self.assertIn("names no Cargo home", str(result))
+                self.assertFalse(ran)
+
+    def test_cargo_runs_with_an_explicit_environment(self):
+        # Nothing of the runner's own environment but HOME, CARGO_HOME and
+        # RUSTUP_HOME reaches Cargo: a RUSTFLAGS, RUSTC_WRAPPER or CARGO_*
+        # variable there would shape what is built.
+        home, user = self.root / "cargo-home", self.root / "user"
+        rustup = self.root / "rustup"
+        seen = []
+
+        def refuse(argv, **kwargs):
+            seen.append((argv, kwargs.get("env")))
+            return subprocess.CompletedProcess(argv, 1, "", "")
+
+        ambient = {"RUSTFLAGS": "-Cdebuginfo=0", "CARGO_BUILD_RUSTFLAGS": "-Copt-level=3",
+                   "RUSTC_WRAPPER": "/usr/bin/false", "CARGO_INCREMENTAL": "1",
+                   "PATH": "/opt/elsewhere/bin:/usr/bin", "LC_ALL": "de_DE.UTF-8"}
+        cases = {
+            "every home set": ({"HOME": str(user), "CARGO_HOME": str(home),
+                                "RUSTUP_HOME": str(rustup)},
+                               {"HOME": str(user), "CARGO_HOME": str(home),
+                                "RUSTUP_HOME": str(rustup)}),
+            "HOME only": ({"HOME": str(self.root)}, {"HOME": str(self.root)}),
+        }
+        for directory in (home, self.root / ".cargo"):
+            write(directory / "bin" / "cargo", "#!/bin/sh\n", 0o755)
+        for name, (given, passed) in cases.items():
+            with self.subTest(name):
+                seen.clear()
+                work = Path(tempfile.mkdtemp(dir=self.root))
+                crate = Path(tempfile.mkdtemp(dir=self.root))
+                with mock.patch.dict(os.environ, {**ambient, **given}, clear=True), \
+                        mock.patch.object(run_host.subprocess, "run", refuse), \
+                        self.assertRaises(run_host.GateFailure):
+                    run_host.build_tests(work, crate)
+                (argv, env), = seen
+                cargo_home = Path(passed.get("CARGO_HOME", f"{passed['HOME']}/.cargo"))
+                self.assertEqual(argv[0], str(cargo_home / "bin" / "cargo"))
+                self.assertEqual(env, {"PATH": "/usr/bin", "LC_ALL": "C",
+                                       "CARGO_TARGET_DIR": str(work / "rust-target"),
+                                       **passed})
 
     def test_nonzero_test_count_is_recorded(self):
         binary, marker = fake_test_binary(self.root)

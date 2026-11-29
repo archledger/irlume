@@ -117,8 +117,16 @@ stderr and exit status 1:
    --message-format=json` of the export's `Cargo.toml`, run in the export's
    crate directory (so no Cargo configuration of the working tree applies),
    into a target directory under `SCRATCH`. Cargo searches that directory and
-   every ancestor up to `/`, so the gate first refuses, naming the file, when
-   any of them holds `.cargo/config.toml` or `.cargo/config`. Of every
+   every ancestor up to `/`, and its home (`$CARGO_HOME` when set, else
+   `$HOME/.cargo`), so the gate first refuses, naming the file, when any of
+   the directories holds `.cargo/config.toml` or `.cargo/config`, or the
+   home holds `config.toml` or `config`; with neither variable naming a
+   directory it refuses too. Cargo is rustup's proxy in the home's `bin`,
+   run with an explicit environment and nothing else of the caller's:
+   `PATH=/usr/bin`, `LC_ALL=C`, `CARGO_TARGET_DIR`, the caller's `HOME`, and
+   `CARGO_HOME` and `RUSTUP_HOME` only when the caller set them, so no
+   `RUSTFLAGS`, `RUSTC_WRAPPER` or other `CARGO_*` variable shapes the
+   build. Of every
    `compiler-artifact` with `profile.test` true and an executable, of any
    target, there must be exactly one, and it must be the library
    `irlume_book2_lab_capture` (target kind `lib`): an integration test or a

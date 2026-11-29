@@ -23,7 +23,7 @@ use crate::testing::Timeline;
 
 /// The cap on one line's bytes, the trailing newline not counted.
 pub const MAX_LINE: usize = 512;
-/// The cap on a `reason`, `step` or `port` token.
+/// The cap on a `reason` or `step` token.
 const MAX_WORD: usize = 64;
 
 /// Why a line could not be sent or received.
@@ -77,7 +77,7 @@ pub enum SupervisorLine {
     Deny { ordinal: u8, reason: String },
     /// `ports-idle`.
     PortsIdle,
-    /// `ports-busy <port>`.
+    /// `ports-busy <port>`: any non-empty token, kept as sent.
     PortsBusy { port: String },
     /// `phase-confirmed <ordinal>`.
     PhaseConfirmed { ordinal: u8 },
@@ -155,7 +155,7 @@ pub fn parse_supervisor_line(line: &str) -> Result<SupervisorLine, ProtocolError
         },
         ["ports-idle"] => SupervisorLine::PortsIdle,
         ["ports-busy", port] => SupervisorLine::PortsBusy {
-            port: parse_word(port, "bad-port")?,
+            port: parse_port(port)?,
         },
         ["phase-confirmed", ordinal] => SupervisorLine::PhaseConfirmed {
             ordinal: parse_ordinal(ordinal)?,
@@ -251,6 +251,16 @@ fn word<'a>(token: &'a str, reason: &str) -> Result<&'a str, ProtocolError> {
 
 fn parse_word(token: &str, reason: &str) -> Result<String, ProtocolError> {
     word(token, reason).map(str::to_owned)
+}
+
+/// A non-empty token; `check_line` has already refused a non-printable
+/// byte and the split a space.
+fn parse_port(token: &str) -> Result<String, ProtocolError> {
+    if token.is_empty() {
+        malformed("bad-port")
+    } else {
+        Ok(token.to_owned())
+    }
 }
 
 fn ordinal_of(ordinal: u8) -> Result<u8, ProtocolError> {
@@ -507,9 +517,9 @@ mod tests {
             (SupervisorLine::PortsIdle, "ports-idle".into()),
             (
                 SupervisorLine::PortsBusy {
-                    port: "cio2-1".into(),
+                    port: "ipu3-cio2_1".into(),
                 },
-                "ports-busy cio2-1".into(),
+                "ports-busy ipu3-cio2_1".into(),
             ),
             (
                 SupervisorLine::PhaseConfirmed { ordinal: 1 },
@@ -686,6 +696,9 @@ mod tests {
             "hold  x",
             "phase-confirmed 0",
             "ports-busy",
+            "ports-busy ",
+            "ports-busy a b",
+            "ports-busy a\tb",
             "unknown",
         ] {
             assert!(

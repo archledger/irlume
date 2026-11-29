@@ -494,10 +494,12 @@ fn sigchld_ignored() -> io::Result<bool> {
 
 /// A `SOCK_SEQPACKET` pair, close-on-exec: the worker's end, with
 /// `SO_PASSCRED` set, then the child's. With `SO_PASSCRED` on the receiving
-/// end every datagram sent to it carries the sender's credentials
-/// (`unix_maybe_add_creds`, `net/unix/af_unix.c:2025-2031` at `988117cc`),
-/// which is how [`Reader::read_control`] tells an empty datagram from the
-/// end of the stream.
+/// end and no control buffer in the read, the kernel sets `MSG_CTRUNC` on
+/// every datagram received (`__scm_recv_common`,
+/// `net/core/scm.c:528-531` at `988117cc`), while a read that finds the
+/// peer shut down returns 0 before that point; this is how
+/// [`Reader::read_control`] tells an empty datagram from the end of the
+/// stream.
 fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
     // SAFETY: `fds` is two writable ints, as socketpair requires.
@@ -721,12 +723,13 @@ impl Reader {
     /// `recvmsg` returns 0 both for an empty datagram and, on a
     /// nonblocking `SOCK_SEQPACKET` socket whose peer has shut down, for
     /// the end of the stream (`__unix_dgram_recvmsg`,
-    /// `net/unix/af_unix.c:2606-2611`). A received datagram carries
-    /// credentials, as `SO_PASSCRED` is set on this end; with no control
-    /// buffer the kernel drops them and sets `MSG_CTRUNC`
-    /// (`__scm_recv_common`, `net/core/scm.c:528-531`), which the end of
-    /// the stream never does. No control buffer also means a descriptor the
-    /// helper sends is closed by the kernel, never installed here.
+    /// `net/unix/af_unix.c:2606-2611`). For a received datagram the kernel
+    /// sets `MSG_CTRUNC` because this end has `SO_PASSCRED` set and the
+    /// read supplies no control buffer (`__scm_recv_common`,
+    /// `net/core/scm.c:528-531`); the end of the stream returns 0 before
+    /// that point, so it never does. No control buffer also means a
+    /// descriptor the helper sends is closed by the kernel, never installed
+    /// here.
     fn read_control(&mut self, budget: usize) {
         for _ in 0..budget {
             if !self.control_open {

@@ -454,7 +454,9 @@ plan must resolve.
   helper needs at least process creation, `execve` of the fixed helper path,
   `memfd_create`, `ftruncate`, `fcntl`, `pidfd_open`, `pidfd_send_signal`,
   `kill` (`Child::kill` when `pidfd_open` fails, in `run_helper` of
-  `src/helper/spawn.rs`), `wait4`, `socketpair`, `setsockopt`
+  `src/helper/spawn.rs`), `wait4`, `clock_nanosleep` (the
+  `std::thread::sleep` between two polls of the bounded reap,
+  `reap_within` there), `socketpair`, `setsockopt`
   (`SO_PASSCRED`) and socket I/O,
   `setrlimit`, `close_range`, `fsync`, `renameat2`, `unlinkat`, `mkdirat`
   and the `chmod` family (`set_permissions` in `write_record`,
@@ -559,10 +561,11 @@ plan must resolve.
 - A hold whose disarm failed is safe only while the process lives. Exit
   closes the video node and the kernel stops the stream, but the strobe
   cache stays at 1.
-- `Unreaped` drops the pidfd and the child handle (both `Unreaped`
-  returns of `run_helper` in `src/helper/spawn.rs`), so the hold owns no
-  handle on a helper that may still hold camera nodes. Rung 2 carries the
-  pidfd inside the hold.
+- `Unreaped` leaves the hold no handle on a helper that may still hold
+  camera nodes (the two `Unreaped` returns of `run_helper` in
+  `src/helper/spawn.rs`). The first follows a failed `pidfd_open`, so only
+  the child handle is dropped; the second, after `kill_and_wait`, drops
+  the pidfd and the child handle. Rung 2 carries the pidfd inside the hold.
 - A clearance expires with `clearance-ms`: the window from `arm-request`
   must still be open when the arm record is written and again when the
   strobe is written, else the burst refuses without arming (the owner's
@@ -589,3 +592,9 @@ plan must resolve.
 - The helper's frame sequences must strictly increase, as the IR rule
   requires; gaps are lost frames and timestamps are not compared (the
   owner's decision, recorded in the design).
+- Test support, for its next rung: when a `ScriptedSupervisor` is dropped
+  while its `Channel` is still alive and the worker then sends a line that
+  matches one of its open steps, the send hook can arm a gate that no
+  thread will release, and the next clock advance past it times out
+  (`src/testing.rs`). Tests drop the channel first (`finish`), so no test
+  meets it today.

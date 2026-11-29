@@ -356,7 +356,7 @@ The reasons `run_operation` sends as `hold <reason>` (from
 | `supervisor-hold` | the supervisor answered `hold` to `phase-end` or `release-request` |
 | `confirmation-missing` | no `phase-confirmed` within `phase-confirm-ms` |
 | `ir-held-at-<step>` | an IR fault the fault policy marks held, `<step>` its `IrStep` token: the step that failed, which for a failed cleanup call is that call's step; a completed cleanup leaves the fault's refusal and its step |
-| `restore-failed` | restoring a link to its record fails |
+| `restore-failed` | restoring a link to its record fails: in the final restore, an immutable link, a pad its read does not list, or a failed `MEDIA_IOC_SETUP_LINK`. Each write of the final restore follows a fresh read of its media node at the reserved version and takes the link, its pads and their ids from that read; another version holds `graph-mismatch` and writes nothing |
 | `release-missing` | no `released` within `control-ms` |
 | `resolve-failed` | the attempt record cannot be resolved to `attempt.complete` or `attempt.refused` |
 

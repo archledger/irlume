@@ -1035,7 +1035,11 @@ impl Run<'_> {
     }
 
     /// Step 7: every data link whose flags differ from its `link` record
-    /// is set back to them, then both graphs must equal the records.
+    /// is set back to them, then both graphs must equal the records. A
+    /// first read of each media node finds the links to restore; each
+    /// write then follows a fresh read of that node at its reserved
+    /// version, and takes the link, its pads and their ids from that read,
+    /// since link ids of another topology version may name other links.
     fn restore(&mut self, reservation: &Reservation) -> Result<(), End> {
         let recorded: Vec<(String, u32)> = reservation
             .graph
@@ -1043,47 +1047,20 @@ impl Run<'_> {
             .filter_map(|g| split_flags(g))
             .collect();
         for media in &self.media {
-            let node = &media.node;
-            let top = read_topology(&**node).map_err(|_| hold("graph-unreadable"))?;
-            // Link ids of another topology version may name other links.
-            if top.version != media.version {
-                return Err(hold("graph-mismatch"));
-            }
-            let records = graph_records(&top).map_err(|_| hold("graph-unreadable"))?;
-            // One record per link, after the media line and the entities.
-            let per_link = records.get(1 + top.entities.len()..).unwrap_or(&[]);
-            for (link, record) in top.links.iter().zip(per_link) {
-                let Some((endpoints, flags)) = split_flags(record) else {
+            let pending: Vec<String> = restore_links(media, &recorded)?
+                .into_iter()
+                .map(|(_, endpoints)| endpoints)
+                .collect();
+            for endpoints in pending {
+                let fresh = restore_links(media, &recorded)?;
+                let Some((desc, _)) = fresh.into_iter().find(|(_, e)| *e == endpoints) else {
+                    // Restored since the first read: nothing to write.
                     continue;
                 };
-                if !record.starts_with("link ") {
-                    continue;
-                }
-                let Some(&(_, want)) = recorded.iter().find(|(e, _)| *e == endpoints) else {
-                    return Err(hold("graph-mismatch"));
-                };
-                if flags == want {
-                    continue;
-                }
-                if link.flags & MEDIA_LNK_FL_IMMUTABLE != 0 {
-                    return Err(hold("restore-failed"));
-                }
-                let pad = |id: u32| top.pads.iter().find(|p| p.id == id);
-                let (Some(source), Some(sink)) = (pad(link.source_id), pad(link.sink_id)) else {
-                    return Err(hold("restore-failed"));
-                };
-                let (Ok(source_index), Ok(sink_index)) =
-                    (u16::try_from(source.index), u16::try_from(sink.index))
-                else {
-                    return Err(hold("restore-failed"));
-                };
-                let mut desc: MediaLinkDesc = zeroed();
-                desc.source.entity = source.entity_id;
-                desc.source.index = source_index;
-                desc.sink.entity = sink.entity_id;
-                desc.sink.index = sink_index;
-                desc.flags = want;
-                node.setup_link(&mut desc)
+                let mut desc = desc?;
+                media
+                    .node
+                    .setup_link(&mut desc)
                     .map_err(|_| hold("restore-failed"))?;
             }
         }
@@ -1092,6 +1069,65 @@ impl Run<'_> {
         }
         Ok(())
     }
+}
+
+/// A link [`Run::restore`] must write: the descriptor that sets it back
+/// to its record, built from the read that found it, or the hold that
+/// refuses the write; and its endpoints, as its `link` record names them.
+type RestoreLink = (Result<MediaLinkDesc, End>, String);
+
+/// Reads `media`'s topology, which must report the reserved version
+/// (`graph-mismatch` otherwise, `graph-unreadable` for a failed read), and
+/// returns every data link whose flags differ from its record in
+/// `recorded`, in the order the read lists them. A data link without a
+/// record holds `graph-mismatch`.
+fn restore_links(media: &MediaNode, recorded: &[(String, u32)]) -> Result<Vec<RestoreLink>, End> {
+    let top = read_topology(&*media.node).map_err(|_| hold("graph-unreadable"))?;
+    // Link ids of another topology version may name other links.
+    if top.version != media.version {
+        return Err(hold("graph-mismatch"));
+    }
+    let records = graph_records(&top).map_err(|_| hold("graph-unreadable"))?;
+    // One record per link, after the media line and the entities.
+    let per_link = records.get(1 + top.entities.len()..).unwrap_or(&[]);
+    let mut differing = Vec::new();
+    for (link, record) in top.links.iter().zip(per_link) {
+        let Some((endpoints, flags)) = split_flags(record) else {
+            continue;
+        };
+        if !record.starts_with("link ") {
+            continue;
+        }
+        let Some(&(_, want)) = recorded.iter().find(|(e, _)| *e == endpoints) else {
+            return Err(hold("graph-mismatch"));
+        };
+        if flags == want {
+            continue;
+        }
+        let desc = (|| {
+            if link.flags & MEDIA_LNK_FL_IMMUTABLE != 0 {
+                return Err(hold("restore-failed"));
+            }
+            let pad = |id: u32| top.pads.iter().find(|p| p.id == id);
+            let (Some(source), Some(sink)) = (pad(link.source_id), pad(link.sink_id)) else {
+                return Err(hold("restore-failed"));
+            };
+            let (Ok(source_index), Ok(sink_index)) =
+                (u16::try_from(source.index), u16::try_from(sink.index))
+            else {
+                return Err(hold("restore-failed"));
+            };
+            let mut desc: MediaLinkDesc = zeroed();
+            desc.source.entity = source.entity_id;
+            desc.source.index = source_index;
+            desc.sink.entity = sink.entity_id;
+            desc.sink.index = sink_index;
+            desc.flags = want;
+            Ok(desc)
+        })();
+        differing.push((desc, endpoints));
+    }
+    Ok(differing)
 }
 
 /// The cap on the reservation file's bytes.
@@ -3506,6 +3542,29 @@ mod run_tests {
         script.push(expect("hold"));
         let exit = lab.run(script, helper).exit();
         assert_held(&lab, exit, "restore-failed", 2);
+        assert_eq!(lab.count("wrk> graph-restored"), 0);
+        assert!(lab.exists("attempt.unresolved"));
+    }
+
+    #[test]
+    fn final_restore_rereads_the_topology_before_each_write() {
+        // Of the TOPOLOGY calls, the 25th to the 28th are phase 3's
+        // after-phase check, the 29th and 30th the restore's first read of
+        // the CIO2 graph, which finds the link to restore, and the 31st
+        // begins the read before its write: the graph changes in between.
+        let state = "state 3 cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1";
+        let lab = Lab::new(&[state]);
+        let sim = lab.sim.clone();
+        let helper = ScriptedHelper::good().hook(3, move || sim.mutate_link(FRONT, 0, 0x1));
+        lab.sim
+            .bump_topology_version_before_nth(Call::Topology, 31, "cio2");
+        let mut script = whole(&line_for(&lab), RGB_IR_RGB, [None; 3]);
+        script.truncate(script.len() - 4);
+        script.push(expect("hold"));
+        let exit = lab.run(script, helper).exit();
+        let mark = lab.position("wrk< phase-confirmed 3");
+        assert_eq!(lab.writes_after(mark), Vec::<String>::new());
+        assert_held(&lab, exit, "graph-mismatch", 2);
         assert_eq!(lab.count("wrk> graph-restored"), 0);
         assert!(lab.exists("attempt.unresolved"));
     }

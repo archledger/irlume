@@ -120,6 +120,22 @@ pub struct Mapping {
     pub(crate) owner: u64,
 }
 
+/// A [`NodeIo::munmap`] that did not unmap: the mapping comes back to the
+/// caller with the error, so the caller still holds the only handle to it.
+#[derive(Debug)]
+pub struct MunmapError {
+    /// The mapping that was passed in, unconsumed.
+    pub mapping: Mapping,
+    /// Why it was not unmapped.
+    pub error: io::Error,
+}
+
+impl MunmapError {
+    pub(crate) fn new(mapping: Mapping, error: io::Error) -> MunmapError {
+        MunmapError { mapping, error }
+    }
+}
+
 /// A process-wide identity for one open node, never reused, so a
 /// [`Mapping`] can name the node it belongs to across every node kind and
 /// every fake simulation.
@@ -313,15 +329,18 @@ pub trait NodeIo: Send {
         not_served()
     }
 
-    /// Unmaps `m`.
+    /// Unmaps `m`; the handle is consumed only by a successful unmap.
     ///
     /// # Errors
     ///
-    /// `EINVAL` when `m` was made by another node, which leaves it mapped;
-    /// the `munmap` error.
-    fn munmap(&self, m: Mapping) -> io::Result<()> {
-        let _ = m;
-        not_served()
+    /// A [`MunmapError`] that returns `m` with `EINVAL` when `m` was made
+    /// by another node, which leaves it mapped, or with the `munmap`
+    /// error.
+    fn munmap(&self, m: Mapping) -> Result<(), MunmapError> {
+        Err(MunmapError::new(
+            m,
+            io::Error::from_raw_os_error(libc::ENOTTY),
+        ))
     }
 
     /// `VIDIOC_QBUF` of buffer `index`.

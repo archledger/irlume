@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::{
-    node_id, not_served, zeroed, Dequeued, Mapping, MappingTarget, NodeFactory, NodeIo, PlaneQuery,
-    TopologyBufs,
+    node_id, not_served, zeroed, Dequeued, Mapping, MappingTarget, MunmapError, NodeFactory,
+    NodeIo, PlaneQuery, TopologyBufs,
 };
 use crate::reservation::{parse_reservation, BindMedia, BindNode, IrRoute, Reservation};
 use crate::testing::{FakeClock, Timeline};
@@ -1479,26 +1479,34 @@ impl NodeIo for FakeNode {
         Ok(bytes)
     }
 
-    fn munmap(&self, m: Mapping) -> io::Result<()> {
+    fn munmap(&self, m: Mapping) -> Result<(), MunmapError> {
+        let refused = |m, errno| Err(MunmapError::new(m, io::Error::from_raw_os_error(errno)));
         let MappingTarget::Fake { index, generation } = m.target else {
             let _ = self.sim.lock().enter(Call::Munmap);
-            return os(libc::EINVAL);
+            return refused(m, libc::EINVAL);
         };
         if m.owner != self.id {
             let _ = self.sim.lock().enter(Call::Munmap);
-            return os(libc::EINVAL);
+            return refused(m, libc::EINVAL);
         }
         let (mut state, fault) = self.enter(Call::Munmap, &format!("munmap {index}"));
         if self.kind != Kind::Video {
-            return not_served();
+            return refused(m, libc::ENOTTY);
         }
-        before(fault)?;
+        if let Some((FailMode::Before, errno)) = fault {
+            return refused(m, errno);
+        }
         if generation == state.queue.generation {
             if let Some(buffer) = state.queue.buffers.get_mut(index as usize) {
                 buffer.mapped = buffer.mapped.saturating_sub(1);
             }
         }
-        after(fault, Ok(()))
+        // A failure injected after the effect still hands the handle back,
+        // as a failed `munmap` does.
+        match fault {
+            Some((FailMode::After, errno)) => refused(m, errno),
+            _ => Ok(()),
+        }
     }
 
     fn qbuf(&self, index: u32) -> io::Result<()> {
@@ -1808,12 +1816,18 @@ mod tests {
         // The owner copies the plane out, all of it.
         let copy = video_a.copy_mapping(&mapping).expect("copy");
         assert_eq!(copy.len(), plane.length);
-        // A foreign unmap leaves the mapping counted on its own queue.
+        // A foreign unmap leaves the mapping counted on its own queue and
+        // hands it back, so its own node can still unmap it.
         let second = video_a.mmap(plane.mem_offset, plane.length).expect("mmap");
-        assert_eq!(errno(video_b.munmap(second)), Some(libc::EINVAL));
+        let refused = video_b.munmap(second).expect_err("a foreign unmap");
+        assert_eq!(refused.error.raw_os_error(), Some(libc::EINVAL));
         assert_eq!(sim_a.lock().queue.buffers[0].mapped, 2);
-        video_a.munmap(mapping).expect("munmap");
+        video_a
+            .munmap(refused.mapping)
+            .expect("its own node unmaps the returned mapping");
         assert_eq!(sim_a.lock().queue.buffers[0].mapped, 1);
+        video_a.munmap(mapping).expect("munmap");
+        assert_eq!(sim_a.lock().queue.buffers[0].mapped, 0);
     }
 
     #[test]

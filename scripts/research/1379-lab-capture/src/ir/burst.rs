@@ -265,10 +265,8 @@ impl IrPhase {
     /// cleanup returns the fault as it was; a failed cleanup call holds at
     /// its own step: `Unmap`, `Release`, or the restore's step.
     fn release(&mut self, io: &PhaseIo<'_>, run: &mut Run<'_>, stop: Stop) -> Stop {
-        for map in run.maps.drain(..) {
-            if let Err(e) = self.video.munmap(map) {
-                return Stop::held(IrStep::Unmap, errno(&e));
-            }
+        if let Err(e) = self.unmap_all(run) {
+            return Stop::held(IrStep::Unmap, errno(&e));
         }
         if run.granted {
             if let Err(e) = self.video.reqbufs(0) {
@@ -279,6 +277,21 @@ impl IrPhase {
             Ok(()) => stop,
             Err(failed) => failed,
         }
+    }
+
+    /// Unmaps every mapping in `run.maps`, in order. The first that fails
+    /// stops it: that mapping, which the failed call handed back, and every
+    /// one after it stay in `run.maps`, as a hold keeps them.
+    fn unmap_all(&self, run: &mut Run<'_>) -> io::Result<()> {
+        let mut maps = std::mem::take(&mut run.maps).into_iter();
+        while let Some(map) = maps.next() {
+            if let Err(failed) = self.video.munmap(map) {
+                run.maps.push(failed.mapping);
+                run.maps.extend(maps);
+                return Err(failed.error);
+            }
+        }
+        Ok(())
     }
 
     /// Design step 6, the start: every buffer queued, the video format read
@@ -651,9 +664,7 @@ impl IrPhase {
             Err(e) => return Err(ports(&e)),
         }
         self.video.streamoff().map_err(hold(IrStep::Stop))?;
-        for map in run.maps.drain(..) {
-            self.video.munmap(map).map_err(hold(IrStep::Unmap))?;
-        }
+        self.unmap_all(run).map_err(hold(IrStep::Unmap))?;
         self.video.reqbufs(0).map_err(hold(IrStep::Release))?;
         match self.sensor.g_ctrl(V4L2_CID_FLASH_STROBE_OE) {
             Ok(0) => Ok(()),
@@ -907,7 +918,7 @@ mod tests {
     use super::rig::{answered, cleared, idle, lab, node, plan, Rig, STROBE};
     use super::{Burst, BurstPlan};
     use crate::dev::fake::{Call, FailMode, FrameScript, Sim, DEQUEUED_FLAGS};
-    use crate::dev::{zeroed, Dequeued, Mapping, NodeFactory, NodeIo, PlaneQuery};
+    use crate::dev::{zeroed, Dequeued, Mapping, MunmapError, NodeFactory, NodeIo, PlaneQuery};
     use crate::ip3y::{Frame, Geometry, Plane};
     use crate::ir::{FaultOutcome, IrFault, IrStep, Observed};
     use crate::reservation::{BindMedia, BindNode};
@@ -1718,7 +1729,7 @@ mod tests {
         fn copy_mapping(&self, m: &Mapping) -> io::Result<Vec<u8>> {
             self.inner.copy_mapping(m)
         }
-        fn munmap(&self, m: Mapping) -> io::Result<()> {
+        fn munmap(&self, m: Mapping) -> Result<(), MunmapError> {
             self.inner.munmap(m)
         }
         fn qbuf(&self, index: u32) -> io::Result<()> {

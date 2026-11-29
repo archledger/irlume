@@ -13,8 +13,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 use super::{
-    node_id, zeroed, Dequeued, Mapping, MappingTarget, NodeFactory, NodeIo, PlaneQuery,
-    TopologyBufs,
+    node_id, zeroed, Dequeued, Mapping, MappingTarget, MunmapError, NodeFactory, NodeIo,
+    PlaneQuery, TopologyBufs,
 };
 use crate::reservation::{BindMedia, BindNode};
 use crate::uapi::{
@@ -108,12 +108,15 @@ impl SysNode {
         }
     }
 
-    /// A one-plane capture buffer argument for `index`; `plane` receives
-    /// the plane the kernel writes.
+    /// A one-plane MMAP capture buffer argument for `index`; `plane`
+    /// receives the plane the kernel writes. `memory` is set for every
+    /// call, as the API asks applications to set it in accordance with the
+    /// I/O method (`buffer.rst:246-248` at Linux `988117cc`).
     fn buffer(index: u32, plane: &mut V4l2Plane) -> V4l2Buffer {
         let mut buf: V4l2Buffer = zeroed();
         buf.index = index;
         buf.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        buf.memory = V4L2_MEMORY_MMAP;
         buf.length = 1;
         buf.set_planes(plane);
         buf
@@ -300,30 +303,37 @@ impl NodeIo for SysNode {
         }
     }
 
-    fn munmap(&self, m: Mapping) -> io::Result<()> {
+    fn munmap(&self, m: Mapping) -> Result<(), MunmapError> {
         if m.owner != self.id {
-            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            return Err(MunmapError::new(
+                m,
+                io::Error::from_raw_os_error(libc::EINVAL),
+            ));
         }
         match m.target {
             MappingTarget::Sys { addr } => {
                 // SAFETY: `addr` and `m.length` are one live mapping made by
-                // `mmap` above; `m` is consumed, so no slice of it remains.
+                // `mmap` above. On success `m` is dropped here, so no handle
+                // or slice of it remains; on failure the range stays mapped
+                // and `m` goes back to the caller.
                 if unsafe { libc::munmap(addr as *mut libc::c_void, m.length) } != 0 {
-                    return Err(io::Error::last_os_error());
+                    return Err(MunmapError::new(m, io::Error::last_os_error()));
                 }
                 Ok(())
             }
             #[cfg(test)]
-            MappingTarget::Fake { .. } => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            MappingTarget::Fake { .. } => Err(MunmapError::new(
+                m,
+                io::Error::from_raw_os_error(libc::EINVAL),
+            )),
         }
     }
 
     fn qbuf(&self, index: u32) -> io::Result<()> {
         let mut plane: V4l2Plane = zeroed();
-        let mut buf = Self::buffer(index, &mut plane);
         // vb2_queue_or_prepare_buf refuses a memory type other than the
-        // queue's (videobuf2-v4l2.c:380).
-        buf.memory = V4L2_MEMORY_MMAP;
+        // queue's (videobuf2-v4l2.c:380); `buffer` sets MMAP.
+        let mut buf = Self::buffer(index, &mut plane);
         self.ioctl(VIDIOC_QBUF, &mut buf)
     }
 
@@ -440,6 +450,17 @@ mod tests {
                 "{devnum:?} {ino}"
             );
         }
+    }
+
+    #[test]
+    fn buffer_argument_names_the_mmap_memory_type() {
+        // QUERYBUF and DQBUF use this argument as QBUF does.
+        let mut plane: V4l2Plane = zeroed();
+        let buf = SysNode::buffer(3, &mut plane);
+        assert_eq!(buf.memory, V4L2_MEMORY_MMAP);
+        assert_eq!(buf.index, 3);
+        assert_eq!(buf.type_, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+        assert_eq!(buf.length, 1);
     }
 
     #[test]

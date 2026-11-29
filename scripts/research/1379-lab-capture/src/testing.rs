@@ -270,7 +270,13 @@ pub enum ScriptStep {
         reply: String,
         after: Duration,
     },
-    /// As `GatedReply`, but close the supervisor's write end instead.
+    /// As `GatedReply`, but close the supervisor's write end instead, and
+    /// release the gate only once the worker's read end reports hang-up. A
+    /// child that another test of this process forks holds a copy of the
+    /// write end from its fork until its own close or exec, so the close
+    /// takes effect only then; a worker must not resume from the gate
+    /// before it has. A stop or the clock's watchdog ends the wait, noted
+    /// as `sup! close not confirmed`.
     GatedClose { prefix: String, after: Duration },
     /// Read a worker line starting with `prefix` and write nothing: the step
     /// for a line the worker may send without going on to a gate.
@@ -372,6 +378,17 @@ impl ScriptedSupervisor {
         }
         let (worker_read, supervisor_write) = pipe()?;
         let (supervisor_read, worker_write) = pipe()?;
+        // For a script with a `GatedClose` step, a duplicate of the worker's
+        // read end: the same open file, so it reports hang-up exactly when
+        // the worker's would. A read end holds no write end open, and
+        // nothing reads from this one. Only such a script keeps it, because
+        // a reader left open keeps a reply after the worker's end has gone
+        // from failing with `EPIPE`.
+        let hangup = if close.is_some() {
+            Some(File::from(worker_read.try_clone()?))
+        } else {
+            None
+        };
         let mut channel = Channel::from_fds(worker_read, worker_write)?;
         let reader = LineReader::new(supervisor_read)?;
         set_nonblocking(&supervisor_write)?;
@@ -499,6 +516,7 @@ impl ScriptedSupervisor {
         let mut run = ScriptRun {
             reader,
             write: Some(File::from(supervisor_write)),
+            hangup,
             stop: Arc::clone(&stop),
             full: Arc::clone(&full),
             clock: clock.clone(),
@@ -597,6 +615,9 @@ impl Drop for ScriptedSupervisor {
 struct ScriptRun {
     reader: LineReader,
     write: Option<File>,
+    /// A duplicate of the worker's read end, kept for a script with a
+    /// `GatedClose` step so a close can wait for its hang-up.
+    hangup: Option<File>,
     stop: Arc<AtomicBool>,
     full: Arc<AtomicBool>,
     clock: FakeClock,
@@ -707,6 +728,13 @@ impl ScriptRun {
     /// Waits until the worker's line for step `index` armed its gate and the
     /// clock reached it, writes `reply` or closes the write end, then
     /// releases the gate.
+    ///
+    /// A close releases the gate only once the worker's read end reports
+    /// hang-up ([`ScriptRun::await_hangup`]). Dropping this thread's handle
+    /// ends the pipe's last writer only when no other process holds a copy,
+    /// and a child that another test of this process forks holds one from
+    /// its fork until its own close or exec; a worker resumed from the gate
+    /// before then would go on reading a pipe that is still open.
     fn gated(&mut self, index: usize, reply: Option<&str>) -> bool {
         let slot = self.base + index;
         let id = {
@@ -732,11 +760,72 @@ impl ScriptRun {
             Some(text) => self.reply(text),
             None => {
                 self.write = None;
-                true
+                self.await_hangup()
             }
         };
         self.clock.release(id);
         going_on
+    }
+
+    /// Waits until the duplicate read end reports `POLLHUP`. The read end of
+    /// a pipe made by `pipe2` reports it exactly when the pipe has no open
+    /// write file left, in this process or any other (`pipe_poll` in
+    /// `fs/pipe.c`: `!pipe->writers`, with the read file's `f_pipe`, 0,
+    /// never equal to the anonymous pipe's `w_counter`, 1); the same
+    /// condition makes the worker's `read` return the end of file once the
+    /// pipe is empty (`pipe_read`). Checks the stop flag every
+    /// [`STOP_POLL`] and gives up after the clock's watchdog. `false`, with
+    /// a `sup!` line, when it stopped, timed out or the `poll` failed.
+    fn await_hangup(&self) -> bool {
+        let Some(fd) = self.hangup.as_ref().map(AsRawFd::as_raw_fd) else {
+            self.note("sup! close not confirmed: no read end kept".into());
+            return false;
+        };
+        let watchdog = self.clock.lock().watchdog;
+        let start = Instant::now();
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                self.note("sup! close not confirmed: stopped before the hang-up".into());
+                return false;
+            }
+            let remaining = watchdog.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                self.note(format!(
+                    "sup! close not confirmed: no hang-up within {watchdog:?}"
+                ));
+                return false;
+            }
+            // No requested events: `poll` reports `POLLHUP` regardless, and
+            // a byte the worker has not read yet does not wake it.
+            let mut pfd = libc::pollfd {
+                fd,
+                events: 0,
+                revents: 0,
+            };
+            let millis = STOP_POLL.min(remaining).as_micros().div_ceil(1000);
+            let millis = libc::c_int::try_from(millis).unwrap_or(libc::c_int::MAX);
+            // SAFETY: `pfd` is one valid pollfd for the whole call and the
+            // descriptor is owned by `self.hangup`.
+            let ready = unsafe { libc::poll(&mut pfd, 1, millis) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                self.note(format!("sup! close not confirmed: {error}"));
+                return false;
+            }
+            if pfd.revents & libc::POLLHUP != 0 {
+                return true;
+            }
+            if ready > 0 {
+                self.note(format!(
+                    "sup! close not confirmed: poll revents {:#x}",
+                    pfd.revents
+                ));
+                return false;
+            }
+        }
     }
 }
 
@@ -1009,6 +1098,86 @@ mod tests {
             "a gate armed after shut-down"
         );
         drop(channel);
+    }
+
+    /// How long [`gated_close_waits_for_a_forked_copy_of_the_write_end`]'s
+    /// child holds the write end it inherited, in nanoseconds.
+    const HOLD_NANOS: libc::c_long = 200_000_000;
+
+    /// The forked child's whole life: sleeps [`HOLD_NANOS`] by the wall
+    /// clock, closing nothing, and exits. Only `nanosleep` and `_exit` run
+    /// here, both async-signal-safe, as a child forked from a threaded
+    /// process requires.
+    fn hold_and_exit() -> ! {
+        let mut left = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: HOLD_NANOS,
+        };
+        let mut rest = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: both timespecs are valid for the call; an interrupted
+        // sleep leaves the time still to sleep in `rest`.
+        while unsafe { libc::nanosleep(&left, &mut rest) } != 0 {
+            left = rest;
+        }
+        // SAFETY: `_exit` ends the child at once, running nothing else.
+        unsafe { libc::_exit(0) }
+    }
+
+    #[test]
+    fn gated_close_waits_for_a_forked_copy_of_the_write_end() {
+        // A child forked while the gate is armed holds a copy of the write
+        // end until it exits, as a child another test forks holds one until
+        // its own close or exec. The advance through the gate returns only
+        // once that copy is gone, and then the worker reads the end of file
+        // at once.
+        let hold = Duration::from_nanos(HOLD_NANOS.unsigned_abs());
+        let _children = super::child_lock();
+        let clock = FakeClock::new();
+        let (supervisor, mut channel) = ScriptedSupervisor::start(
+            vec![ScriptStep::GatedClose {
+                prefix: "ports-query".into(),
+                after: Duration::from_millis(50),
+            }],
+            clock.clone(),
+        )
+        .unwrap();
+        channel.send(&WorkerLine::PortsQuery).unwrap();
+        let forked = Instant::now();
+        // SAFETY: the child runs only `hold_and_exit`, which calls
+        // async-signal-safe functions alone; the parent reaps it below.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            hold_and_exit();
+        }
+        assert!(pid > 0, "fork: {}", std::io::Error::last_os_error());
+        let advanced = clock.advance_to(Duration::from_millis(50));
+        let waited = forked.elapsed();
+        let read = channel.recv(Duration::ZERO);
+        let mut status = 0;
+        // SAFETY: `pid` is this process's own child; `status` is writable.
+        let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+        supervisor.finish(channel);
+        assert_eq!(reaped, pid, "waitpid: {}", std::io::Error::last_os_error());
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child status {status:#x}"
+        );
+        advanced.expect("the gate is released");
+        assert!(
+            waited >= hold,
+            "advance_to returned {waited:?} after the fork, before the child's {hold:?} ended; \
+             the worker's read then gave {read:?}"
+        );
+        assert!(waited < BOUND, "{waited:?}");
+        match read {
+            Err(ProtocolError::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            }
+            other => panic!("expected the end of the file at once, got {other:?}"),
+        }
     }
 
     #[test]

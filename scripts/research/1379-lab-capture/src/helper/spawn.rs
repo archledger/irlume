@@ -721,7 +721,7 @@ impl Reader {
     /// `recvmsg` returns 0 both for an empty datagram and, on a
     /// nonblocking `SOCK_SEQPACKET` socket whose peer has shut down, for
     /// the end of the stream (`__unix_dgram_recvmsg`,
-    /// `net/unix/af_unix.c:2606-2610`). A received datagram carries
+    /// `net/unix/af_unix.c:2606-2611`). A received datagram carries
     /// credentials, as `SO_PASSCRED` is set on this end; with no control
     /// buffer the kernel drops them and sets `MSG_CTRUNC`
     /// (`__scm_recv_common`, `net/core/scm.c:528-531`), which the end of

@@ -414,11 +414,19 @@ The launcher (`run_helper` in `src/helper/spawn.rs`):
 ### Output memfd
 
 `memfd_create("book2-lab-rgb", MFD_CLOEXEC | MFD_ALLOW_SEALING)`, sized
-`64 + rgb-frames * (64 + bytes-per-frame)` and sealed
-`F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL`. The seals are read back and
-must be exactly those, or those and `F_SEAL_EXEC`, which the kernel adds to
-a memfd created without an exec flag when `vm.memfd_noexec` is 1 or more
-(`check_sysctl_memfd_noexec` in `mm/memfd.c`). A 64-byte header (`B2LABRG1`,
+`64 + rgb-frames * (64 + bytes-per-frame)` and sealed at two moments.
+Before the spawn: `F_SEAL_GROW | F_SEAL_SHRINK`, read back and required to
+be exactly those, or those and `F_SEAL_EXEC`, which the kernel adds to a
+memfd created without an exec flag when `vm.memfd_noexec` is 1 or more
+(`check_sysctl_memfd_noexec` in `mm/memfd.c`). After the pidfd has
+reported the exit, and before one byte is parsed: `F_SEAL_WRITE |
+F_SEAL_SEAL`, read back and required to hold all four seals, with at most
+`F_SEAL_EXEC` and `F_SEAL_FUTURE_WRITE` besides, which only forbid more.
+From then on no holder of the file can write it or map it writable
+(`EPERM`). A writable shared mapping still alive, a pinned page, or a seal
+on sealing the helper added itself makes that seal fail (`EBUSY` or
+`EPERM`, `memfd_add_seals` in `mm/memfd.c`), and the operation holds with
+`helper-malformed-output` instead of parsing (`OutputMemfd::parse`). A 64-byte header (`B2LABRG1`,
 version 1, header length 64, contract id, frames written, width, height,
 Y and UV strides, bytes per frame, zeros), then per frame a 64-byte record
 (sequence, status, `CLOCK_MONOTONIC` timestamp in ns, zeros, SHA-256 of the

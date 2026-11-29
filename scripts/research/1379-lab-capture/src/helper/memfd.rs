@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! The sealed memfd the RGB helper writes its frames into, descriptor 4,
-//! and the parser the worker reads it with once the helper has exited.
+//! The memfd the RGB helper writes its frames into, descriptor 4, sealed
+//! against resizing before the spawn and against writing once the helper
+//! has exited, and the parser the worker reads it with after that seal.
 //!
 //! The layout, little-endian: a 64-byte header (`B2LABRG1`, version 1,
 //! header length 64, contract id, frames written, width, height, Y stride,
@@ -34,9 +35,15 @@ pub const RECORD_LEN: usize = 64;
 /// The most frames one contract asks for: the operation line's
 /// `rgb-frames` maximum.
 pub const MAX_FRAMES: u32 = 64;
-/// The seals the memfd carries before the spawn; the read-back accepts
+/// The seals the memfd carries before the spawn: its size is fixed, its
+/// contents are the helper's to write, and the set stays open so that the
+/// launcher can add [`EXIT_SEALS`] after the exit. The read-back accepts
 /// these, or these and `F_SEAL_EXEC` (see `seals_accepted`).
-pub const SEALS: i32 = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+pub const SEALS: i32 = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
+/// The seals [`OutputMemfd::parse`] adds before it reads a byte, once the
+/// helper has exited: no holder of the file can then write it, map it
+/// writable or change its seals.
+pub const EXIT_SEALS: i32 = libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
 const NAME: &CStr = c"book2-lab-rgb";
 
 /// Whether `F_GET_SEALS` read back the seals the memfd must carry:
@@ -47,6 +54,18 @@ const NAME: &CStr = c"book2-lab-rgb";
 /// (-1), refuses.
 pub(crate) fn seals_accepted(seals: i32) -> bool {
     seals == SEALS || seals == SEALS | libc::F_SEAL_EXEC
+}
+
+/// Whether `F_GET_SEALS` read back a frozen file after [`EXIT_SEALS`]: all
+/// of [`SEALS`] and [`EXIT_SEALS`], and besides them at most `F_SEAL_EXEC`
+/// and `F_SEAL_FUTURE_WRITE`, which only forbid more and which the helper
+/// may have added itself (adding `F_SEAL_EXEC` to an executable memfd also
+/// adds `F_SEAL_FUTURE_WRITE`, `mm/memfd.c:291-292`). A failed read (-1)
+/// refuses.
+pub(crate) fn frozen_accepted(seals: i32) -> bool {
+    let required = SEALS | EXIT_SEALS;
+    let allowed = required | libc::F_SEAL_EXEC | libc::F_SEAL_FUTURE_WRITE;
+    seals >= 0 && seals & required == required && seals & !allowed == 0
 }
 
 /// One frame the helper reports.
@@ -109,7 +128,8 @@ pub struct OutputMemfd {
 
 impl OutputMemfd {
     /// A `book2-lab-rgb` memfd of [`HelperContract::total_bytes`], sealed
-    /// with [`SEALS`] and read back.
+    /// with [`SEALS`] and read back. It is not yet sealed against writing:
+    /// [`OutputMemfd::parse`] adds that once the helper has exited.
     ///
     /// # Errors
     ///
@@ -164,18 +184,49 @@ impl OutputMemfd {
         self.size
     }
 
-    /// The frames the helper wrote, every field checked against `contract`
-    /// and every digest against its frame bytes. Read this only after the
-    /// helper has exited.
+    /// Adds [`EXIT_SEALS`] and reads the seals back. Run only once the
+    /// helper has exited: from then on a write through any descriptor of
+    /// the file fails with `EPERM`, as does a new writable shared mapping
+    /// (`shmem_write_begin`, `mm/shmem.c:3282-3285`; `check_write_seal`,
+    /// `mm/memfd.c:374-394`), and no seal can be added.
     ///
     /// # Errors
     ///
+    /// The error of `F_ADD_SEALS`: `EBUSY` while a writable shared mapping
+    /// of the file exists or a page stays pinned (`memfd_add_seals`,
+    /// `mm/memfd.c:294-303`), `EPERM` when `F_SEAL_SEAL` is already set
+    /// (`:283-286`); `Other` when the read-back is not a frozen file.
+    fn freeze(&self) -> io::Result<()> {
+        // SAFETY: F_ADD_SEALS takes an int seal mask and no pointers.
+        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_ADD_SEALS, EXIT_SEALS) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let seals = self.seals();
+        if !frozen_accepted(seals) {
+            return Err(io::Error::other(format!(
+                "helper memfd seals read back as {seals:#x} after the exit seals"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The frames the helper wrote, every field checked against `contract`
+    /// and every digest against its frame bytes. Call this only after the
+    /// helper has exited, as [`run_helper`](super::spawn::run_helper)'s
+    /// outcomes are: before it reads one byte it seals the file against
+    /// writing and further sealing, so the bytes it checks are the bytes
+    /// that stay, whoever else still holds the file.
+    ///
+    /// # Errors
+    ///
+    /// The error of the exit seal (see `freeze`), before anything is read;
     /// `InvalidData` when the size, a header field, the frame count (0 or
     /// above the budget), a record's status or zero bytes, or a digest
     /// differs from what `contract` makes, or when a frame's sequence is
     /// not greater than the one before it in file order (gaps are allowed
     /// and timestamps are not compared); the error of a read.
     pub fn parse(self, contract: &HelperContract) -> io::Result<Vec<Frame>> {
+        self.freeze()?;
         if self.size != contract.total_bytes() || self.file.metadata()?.len() != self.size as u64 {
             return Err(invalid("size"));
         }
@@ -271,17 +322,121 @@ mod tests {
     use crate::operation::RgbMode;
     use std::fs::File;
     use std::io;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::fs::FileExt;
     use std::time::Duration;
 
     #[test]
     fn seal_readback_accepts_the_seals_and_the_kernels_exec_seal_only() {
-        use super::{seals_accepted, SEALS};
-        assert!(seals_accepted(SEALS));
-        assert!(seals_accepted(SEALS | libc::F_SEAL_EXEC));
-        assert!(!seals_accepted(SEALS | libc::F_SEAL_WRITE));
-        assert!(!seals_accepted(SEALS & !libc::F_SEAL_SEAL));
+        use super::seals_accepted;
+        let size = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
+        assert!(seals_accepted(size));
+        assert!(seals_accepted(size | libc::F_SEAL_EXEC));
+        // A write seal before the spawn would stop the helper writing, and
+        // a seal on sealing would stop the launcher's write seal after it.
+        assert!(!seals_accepted(size | libc::F_SEAL_WRITE));
+        assert!(!seals_accepted(size | libc::F_SEAL_SEAL));
+        assert!(!seals_accepted(libc::F_SEAL_GROW));
         assert!(!seals_accepted(-1));
+
+        use super::frozen_accepted;
+        let frozen = size | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+        assert!(frozen_accepted(frozen));
+        assert!(frozen_accepted(frozen | libc::F_SEAL_EXEC));
+        assert!(frozen_accepted(frozen | libc::F_SEAL_FUTURE_WRITE));
+        assert!(!frozen_accepted(frozen & !libc::F_SEAL_WRITE));
+        assert!(!frozen_accepted(frozen & !libc::F_SEAL_SEAL));
+        assert!(!frozen_accepted(frozen & !libc::F_SEAL_GROW));
+        assert!(!frozen_accepted(frozen | 0x100));
+        assert!(!frozen_accepted(-1));
+    }
+
+    #[test]
+    fn creation_seals_only_the_size() {
+        let memfd = OutputMemfd::create(&CONTRACT).unwrap();
+        let seals = memfd.seals();
+        assert_eq!(
+            seals & !libc::F_SEAL_EXEC,
+            libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+            "seals {seals:#x}"
+        );
+    }
+
+    /// A shared mapping of the first page of `file`, `PROT_READ | PROT_WRITE`
+    /// when `writable`; the error of `mmap`.
+    fn map_shared(file: &File, writable: bool) -> io::Result<*mut libc::c_void> {
+        let prot = if writable {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_READ
+        };
+        // SAFETY: a new mapping at an address the kernel picks, of a page of
+        // an open file; nothing else in the process is touched.
+        let at = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                prot,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if at == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(at)
+    }
+
+    fn unmap(at: *mut libc::c_void) {
+        // SAFETY: `at` is a 4096-byte mapping `map_shared` made, unmapped
+        // once, and no reference into it is alive.
+        assert_eq!(unsafe { libc::munmap(at, 4096) }, 0);
+    }
+
+    #[test]
+    fn parse_seals_the_contents_against_every_holder() {
+        let memfd = OutputMemfd::create(&CONTRACT).unwrap();
+        let other = File::from(memfd.as_fd().try_clone_to_owned().unwrap());
+        write_output(&memfd.file, &CONTRACT, 2);
+        assert_eq!(memfd.parse(&CONTRACT).unwrap().len(), 2);
+
+        // SAFETY: F_GET_SEALS takes no argument and only reads.
+        let seals = unsafe { libc::fcntl(other.as_raw_fd(), libc::F_GET_SEALS) };
+        let frozen =
+            libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+        assert_eq!(seals & frozen, frozen, "seals {seals:#x}");
+        let error = other.write_at(b"x", 0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
+        let error = map_shared(&other, true).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
+        unmap(map_shared(&other, false).unwrap());
+    }
+
+    #[test]
+    fn a_writable_mapping_made_before_the_seal_refuses_the_parse() {
+        let memfd = OutputMemfd::create(&CONTRACT).unwrap();
+        let other = File::from(memfd.as_fd().try_clone_to_owned().unwrap());
+        write_output(&memfd.file, &CONTRACT, 2);
+        let mapping = map_shared(&other, true).unwrap();
+        let result = memfd.parse(&CONTRACT);
+        unmap(mapping);
+        let error = result.unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBUSY), "{error}");
+        // The failed seal added nothing: the file is still writable.
+        other.write_at(b"x", 0).unwrap();
+    }
+
+    #[test]
+    fn a_seal_the_helper_added_on_sealing_refuses_the_parse() {
+        let memfd = OutputMemfd::create(&CONTRACT).unwrap();
+        write_output(&memfd.file, &CONTRACT, 2);
+        // SAFETY: F_ADD_SEALS takes an int seal mask and no pointers.
+        let added =
+            unsafe { libc::fcntl(memfd.file.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SEAL) };
+        assert_eq!(added, 0, "{}", io::Error::last_os_error());
+        let error = memfd.parse(&CONTRACT).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
     }
 
     const CONTRACT: HelperContract = HelperContract {

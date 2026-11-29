@@ -198,6 +198,10 @@ fn mode_token(mode: RgbMode) -> &'static str {
 /// that thread exits, so the thread must outlive an unreaped helper. The
 /// caller must run [`check_helper`] on `spec` first: this function does
 /// not check the helper's file.
+/// The output memfd of an `Exited` or `Killed` outcome is sealed against
+/// resizing only; [`OutputMemfd::parse`], which may run only now that the
+/// pidfd has reported the exit (after the kill wait, for `Killed`), seals
+/// it against writing before it reads a byte.
 ///
 /// # Errors
 ///

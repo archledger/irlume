@@ -2,7 +2,7 @@
 // Copyright the irlume contributors.
 
 //! The RGB helper launcher: the [`protocol`] of control messages the helper
-//! reports its stages with, the sealed [`memfd`] it writes its frames into,
+//! reports its stages with, the [`memfd`] it writes its frames into,
 //! and the checked [`spawn`] behind a pidfd and a deadline.
 //!
 //! The helper itself is a later rung's program. The tests launch this
@@ -181,7 +181,7 @@ mod tests {
     }
 
     /// 0 and 1 are `/dev/null`, 2 a pipe, 3 a `SOCK_SEQPACKET` socket, 4 a
-    /// regular file with the three seals, and nothing from 5 up to
+    /// regular file sealed against resizing only, and nothing from 5 up to
     /// [`descriptor_bound`].
     fn check_descriptors() {
         let null = fs::metadata("/dev/null").unwrap().rdev();

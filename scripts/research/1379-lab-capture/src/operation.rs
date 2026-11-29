@@ -1508,7 +1508,7 @@ mod run_tests {
     use std::collections::VecDeque;
     use std::fs::{self, DirBuilder, File};
     use std::io;
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, PoisonError};
@@ -1542,6 +1542,39 @@ mod run_tests {
         Unreaped,
         /// Ran and sent a malformed control record.
         MalformedControl,
+        /// Exits 0 with one good frame, while a writable shared mapping of
+        /// its output, made after the helper wrote it, is still alive.
+        WritableMapping,
+    }
+
+    /// A writable shared mapping of one page, unmapped when dropped.
+    struct SharedMapping(*mut libc::c_void);
+
+    impl SharedMapping {
+        fn of(file: &OutputMemfd) -> SharedMapping {
+            // SAFETY: a new mapping at an address the kernel picks, of the
+            // first page of an open memfd; nothing else is touched.
+            let at = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_fd().as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(at, libc::MAP_FAILED, "{}", io::Error::last_os_error());
+            SharedMapping(at)
+        }
+    }
+
+    impl Drop for SharedMapping {
+        fn drop(&mut self) {
+            // SAFETY: the 4096-byte mapping `of` made, unmapped once; no
+            // reference into it exists.
+            unsafe { libc::munmap(self.0, 4096) };
+        }
     }
 
     type Hook = Box<dyn FnMut()>;
@@ -1562,6 +1595,8 @@ mod run_tests {
         /// Where the home directories are checked, by name, after the
         /// hooks ran; `None` checks the path the spec names.
         home_dir: Option<PathBuf>,
+        /// Mappings of outputs, alive until the helper is dropped.
+        mappings: Vec<SharedMapping>,
     }
 
     impl ScriptedHelper {
@@ -1572,6 +1607,7 @@ mod run_tests {
                 homes: Arc::default(),
                 received: Arc::default(),
                 home_dir: None,
+                mappings: Vec::new(),
             }
         }
 
@@ -1670,7 +1706,7 @@ mod run_tests {
             let play = self.plays.pop_front().expect("a play for every run");
             let output = || OutputMemfd::create(contract);
             Ok(match play {
-                Play::Good | Play::WrongDigest | Play::RepeatedSequence => {
+                Play::Good | Play::WrongDigest | Play::RepeatedSequence | Play::WritableMapping => {
                     let memfd = output()?;
                     let sequences: &[u32] = match play {
                         Play::RepeatedSequence => &[4, 4],
@@ -1682,6 +1718,9 @@ mod run_tests {
                         sequences,
                         !matches!(play, Play::WrongDigest),
                     );
+                    if matches!(play, Play::WritableMapping) {
+                        self.mappings.push(SharedMapping::of(&memfd));
+                    }
                     HelperOutcome::Exited {
                         code: 0,
                         output: memfd,
@@ -2560,6 +2599,21 @@ mod run_tests {
             .exit();
         assert_held(&lab, exit, "helper-malformed-output", 2);
         assert_eq!(lab.count("wrk> phase-end"), 0);
+    }
+
+    #[test]
+    fn output_still_writable_after_the_exit_holds_before_parsing() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([expect("phase-begin 1"), expect("hold")]);
+        let exit = lab
+            .run(script, ScriptedHelper::new(vec![Play::WritableMapping]))
+            .exit();
+        assert_held(&lab, exit, "helper-malformed-output", 2);
+        assert_eq!(lab.count("wrk> phase-end"), 0);
+        assert!(!lab.exists("receipt.1"));
+        assert!(lab.exists("attempt.unresolved"));
     }
 
     #[test]

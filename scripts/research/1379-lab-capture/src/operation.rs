@@ -1431,6 +1431,7 @@ mod run_tests {
     use crate::testing::{
         reservation, CaseDir, FakeClock, LabReservation, ScriptStep, ScriptedSupervisor, Timeline,
     };
+    use crate::uapi::MEDIA_LNK_FL_ENABLED;
     use std::collections::VecDeque;
     use std::fs::{self, DirBuilder, File};
     use std::io;
@@ -2461,12 +2462,30 @@ mod run_tests {
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         reservation_refused(&lab, fifo.to_str().unwrap());
 
+        // Exactly 64 KiB is accepted: the parser skips empty lines, so the
+        // padding keeps the reservation valid.
+        let lab = Lab::new(&[]);
+        let full = lab.journal_dir.with_file_name("full");
+        let mut text = fs::read(&lab.reservation_file).unwrap();
+        assert!(text.len() < 64 * 1024);
+        text.resize(64 * 1024, b'\n');
+        fs::write(&full, text).unwrap();
+        assert_eq!(fs::metadata(&full).unwrap().len(), 65536);
+        let from = format!("reservation={}", lab.reservation_file.display());
+        let to = format!("reservation={}", full.display());
+        let line = lab.line("rgb-ir-rgb", "none", &[(&from, &to)]);
+        let exit = lab
+            .run(whole(&line, RGB_IR_RGB, [None; 3]), ScriptedHelper::good())
+            .exit();
+        assert!(matches!(exit, Exit::Complete), "{exit:?}");
+
         // One byte over 64 KiB.
         let lab = Lab::new(&[]);
         let big = lab.journal_dir.with_file_name("big");
         let mut text = fs::read(&lab.reservation_file).unwrap();
         text.resize(64 * 1024 + 1, b'\n');
         fs::write(&big, text).unwrap();
+        assert_eq!(fs::metadata(&big).unwrap().len(), 65537);
         reservation_refused(&lab, big.to_str().unwrap());
 
         // A symlink to a valid reservation is followed.
@@ -2770,6 +2789,46 @@ mod run_tests {
             assert!(lab.exists("receipt.1"));
             assert!(!lab.exists("receipt.2"), "{states:?}");
         }
+    }
+
+    #[test]
+    fn a_phase_held_in_finish_or_its_link_readback_has_no_receipt() {
+        // finish: the restoring SETUP_LINK of IR phase 2 fails. Bind's
+        // enable is the first SETUP_LINK, the restore the second.
+        let lab = Lab::new(&[]);
+        lab.sim
+            .fail_nth(Call::SetupLink, 2, FailMode::Before, libc::EIO);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab
+            .run(held_after_phase_2(&line), ScriptedHelper::good())
+            .exit();
+        assert_held(&lab, exit, "ir-held-at-restore-link", 5);
+        assert_eq!(lab.count("jrn remove undo.2"), 0);
+        assert!(lab.exists("receipt.1"));
+        assert!(!lab.exists("receipt.2"), "finish");
+
+        // The readback after finish: another client enables the IR link
+        // after finish restored it and cleared its undo record. Of the
+        // TOPOLOGY calls, the opening makes 4, phase 1's after-phase check
+        // 4, bind 2 and its enable's readback 2, phase 2's after-phase
+        // check 4, finish 2 and its restore's readback 2: the 21st is the
+        // readback's after finish.
+        let lab = Lab::new(&[]);
+        lab.sim.mutate_link_before_nth(
+            Call::Topology,
+            21,
+            "ov7251_4-0060",
+            0,
+            MEDIA_LNK_FL_ENABLED,
+        );
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab
+            .run(held_after_phase_2(&line), ScriptedHelper::good())
+            .exit();
+        assert_held(&lab, exit, "graph-mismatch", 2);
+        assert_eq!(lab.count("jrn remove undo.2"), 1, "finish completed");
+        assert!(lab.exists("receipt.1"));
+        assert!(!lab.exists("receipt.2"), "link readback");
     }
 
     #[test]

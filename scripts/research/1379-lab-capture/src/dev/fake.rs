@@ -139,6 +139,16 @@ struct Fault {
     errno: i32,
 }
 
+/// A data link another client sets before the `n`th call of `call`.
+#[derive(Debug, Clone)]
+struct LinkChange {
+    call: Call,
+    n: u32,
+    source: String,
+    source_pad: u32,
+    flags: u32,
+}
+
 /// An entity of a fake media device.
 #[derive(Debug, Clone)]
 struct Entity {
@@ -503,6 +513,7 @@ struct SimState {
     journal: Option<PathBuf>,
     counts: BTreeMap<Call, u32>,
     faults: Vec<Fault>,
+    link_changes: Vec<LinkChange>,
 }
 
 impl SimState {
@@ -537,15 +548,42 @@ impl SimState {
         }
     }
 
-    /// Counts one call of `call` and returns the fault injected into it.
+    /// Counts one call of `call`, applies the link changes due before it,
+    /// and returns the fault injected into it.
     fn enter(&mut self, call: Call) -> Option<(FailMode, i32)> {
         let n = self.counts.entry(call).or_insert(0);
         *n += 1;
         let n = *n;
+        let due: Vec<LinkChange> = self
+            .link_changes
+            .iter()
+            .filter(|c| c.call == call && c.n == n)
+            .cloned()
+            .collect();
+        for change in due {
+            self.set_link(&change.source, change.source_pad, change.flags);
+        }
         self.faults
             .iter()
             .find(|f| f.call == call && f.n == n)
             .map(|f| (f.mode, f.errno))
+    }
+
+    /// Sets the flags of the data link out of `source:source_pad`.
+    fn set_link(&mut self, source: &str, source_pad: u32, flags: u32) {
+        let device = self
+            .devices
+            .iter_mut()
+            .find(|d| d.entity(source).is_some())
+            .expect("entity of the lab graph");
+        let entity = device.entity(source).expect("entity").id;
+        let pad = device.pad(entity, source_pad).expect("pad").id;
+        let link = device
+            .links
+            .iter_mut()
+            .find(|l| l.flags & MEDIA_LNK_FL_INTERFACE_LINK == 0 && l.source_id == pad)
+            .expect("data link out of the pad");
+        link.flags = flags;
     }
 
     /// Completes every frame due by `now`.
@@ -761,6 +799,7 @@ impl Sim {
             journal: None,
             counts: BTreeMap::new(),
             faults: Vec::new(),
+            link_changes: Vec::new(),
         };
         Sim(Arc::new(SimInner {
             timeline,
@@ -816,20 +855,31 @@ impl Sim {
     ///
     /// When the lab graph has no such link.
     pub fn mutate_link(&self, source: &str, source_pad: u32, flags: u32) {
-        let mut state = self.lock();
-        let device = state
-            .devices
-            .iter_mut()
-            .find(|d| d.entity(source).is_some())
-            .expect("entity of the lab graph");
-        let entity = device.entity(source).expect("entity").id;
-        let pad = device.pad(entity, source_pad).expect("pad").id;
-        let link = device
-            .links
-            .iter_mut()
-            .find(|l| l.flags & MEDIA_LNK_FL_INTERFACE_LINK == 0 && l.source_id == pad)
-            .expect("data link out of the pad");
-        link.flags = flags;
+        self.lock().set_link(source, source_pad, flags);
+    }
+
+    /// Sets the flags of the data link out of `source:source_pad` behind
+    /// the worker's back just before the `n`th call of `call`, counting
+    /// from 1 over every node, as [`Sim::fail_nth`] counts.
+    ///
+    /// # Panics
+    ///
+    /// The `n`th call of `call` panics when the lab graph has no such link.
+    pub fn mutate_link_before_nth(
+        &self,
+        call: Call,
+        n: u32,
+        source: &str,
+        source_pad: u32,
+        flags: u32,
+    ) {
+        self.lock().link_changes.push(LinkChange {
+            call,
+            n,
+            source: source.to_owned(),
+            source_pad,
+            flags,
+        });
     }
 
     /// Sets the strobe control's cached value, as an earlier user left it;

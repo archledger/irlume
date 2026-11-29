@@ -51,8 +51,8 @@ pub struct Burst {
     /// clearance, or completed at or before the strobe write of 1 and
     /// dequeued after it; not counted.
     pub pre_arm: u32,
-    /// Frames dequeued first after the strobe write of 1, which may have
-    /// been exposed before it; validated, not counted.
+    /// The first frame completed after the strobe write of 1, which may
+    /// have been exposed partly before it; validated, not counted.
     pub partial: u32,
     /// Sequence numbers skipped over every frame dequeued in the stream.
     pub gaps: u32,
@@ -152,9 +152,10 @@ impl IrPhase {
     /// streams. An `armed` burst then asks the supervisor for clearance,
     /// writes and syncs `arm.<ordinal>`, sends `arm-recorded` and writes the
     /// strobe 1 while streaming, each write only while the clearance window
-    /// of `clearance-ms` from `arm-request` is still open. Every dequeued buffer is validated; the
-    /// first after the strobe write is `partial`, then `plan.frames` frames
-    /// are the burst. The stop disarms an armed burst while streaming,
+    /// of `clearance-ms` from `arm-request` is still open. Every dequeued
+    /// buffer is validated; one completed at or before the strobe write is
+    /// pre-arm, the first completed after it is `partial`, then
+    /// `plan.frames` frames are the burst. The stop disarms an armed burst while streaming,
     /// reads the format back, asks whether the ports are idle, then stops,
     /// unmaps, releases and reads the strobe back.
     ///

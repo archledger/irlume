@@ -26,7 +26,7 @@ use super::{
     not_served, zeroed, Dequeued, Mapping, MappingTarget, NodeFactory, NodeIo, PlaneQuery,
     TopologyBufs,
 };
-use crate::reservation::{parse_reservation, BindMedia, BindNode, IrRoute};
+use crate::reservation::{parse_reservation, BindMedia, BindNode, IrRoute, Reservation};
 use crate::testing::{FakeClock, Timeline};
 use crate::uapi::{
     MediaDeviceInfo, MediaLinkDesc, MediaV2Interface, MediaV2Link, MediaV2Pad, MediaV2Topology,
@@ -699,7 +699,19 @@ impl Sim {
     /// When the committed lab reservation does not parse.
     pub fn lab(timeline: Timeline, clock: FakeClock) -> Sim {
         let reservation = parse_reservation(LAB).expect("the lab reservation parses");
-        let devices = lab_devices(&reservation);
+        Sim::for_reservation(&reservation, timeline, clock)
+    }
+
+    /// The graph of `reservation`, as [`Sim::lab`] builds the committed lab
+    /// reservation's: every bound entity takes the id and device number of
+    /// its bind record, and the IR route is `reservation.ir`.
+    ///
+    /// # Panics
+    ///
+    /// When a graph record of `reservation` names an entity or pad the
+    /// graph does not hold.
+    pub fn for_reservation(reservation: &Reservation, timeline: Timeline, clock: FakeClock) -> Sim {
+        let devices = lab_devices(reservation);
         let mut formats = BTreeMap::new();
         let mut sensor: V4l2MbusFramefmt = zeroed();
         sensor.width = SENSOR_WIDTH;

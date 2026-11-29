@@ -577,3 +577,66 @@ impl LineReader {
         }
     }
 }
+
+/// The committed reservation [`reservation`] starts from.
+const VALID_B03: &str = include_str!("../fixtures/reservation/valid-b03.txt");
+
+/// A test reservation and the regular file its bind records name.
+pub struct LabReservation {
+    /// The case directory holding the bound file; removed with it.
+    _case: CaseDir,
+    /// The reservation text.
+    pub text: String,
+    /// The one file every bind record names.
+    pub bound: PathBuf,
+}
+
+/// `valid-b03.txt` with the IR route (`ir ov7251_4-0060 ipu3-csi2_1
+/// ipu3-cio2_1 0x200a`, its three grants and `bind-node` records) and the
+/// `states` lines, every `bind-media` and `bind-node` record rewritten to
+/// name one temporary regular file with its inode and the devnum `0:0`,
+/// which `stat` reports as `st_rdev` for a regular file.
+///
+/// # Panics
+///
+/// When the bound file cannot be created.
+pub fn reservation(states: &[&str]) -> LabReservation {
+    use std::os::unix::fs::MetadataExt;
+    let case = CaseDir::new();
+    let bound = case.join("bound-node");
+    fs::write(&bound, b"").expect("bound file");
+    let inode = fs::metadata(&bound).expect("bound file").ino();
+    let path = bound.to_str().expect("UTF-8 case path").to_owned();
+    let mut lines: Vec<String> = Vec::new();
+    for line in VALID_B03.lines() {
+        let t: Vec<&str> = line.split(' ').collect();
+        match t.first() {
+            Some(&"bind-media") => {
+                lines.push(format!("bind-media {} 0:0 {inode} {} {path}", t[1], t[4]))
+            }
+            Some(&"bind-node") => {
+                lines.push(format!("bind-node {} {} 0:0 {inode} {path}", t[1], t[2]));
+            }
+            _ => lines.push(line.to_owned()),
+        }
+    }
+    lines.push("ir ov7251_4-0060 ipu3-csi2_1 ipu3-cio2_1 0x200a".into());
+    lines.extend(states.iter().map(|s| (*s).to_owned()));
+    for grant in ["ov7251_4-0060", "ipu3-csi2_1", "ipu3-cio2_1"] {
+        lines.push(format!("grant {grant}"));
+    }
+    for (entity, id) in [
+        ("ov7251_4-0060", 44),
+        ("ipu3-csi2_1", 7),
+        ("ipu3-cio2_1", 9),
+    ] {
+        lines.push(format!("bind-node {entity} {id} 0:0 {inode} {path}"));
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    LabReservation {
+        _case: case,
+        text,
+        bound,
+    }
+}

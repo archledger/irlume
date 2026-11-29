@@ -121,6 +121,9 @@ pub struct Journal {
     dir: File,
     #[cfg(test)]
     tape: Mutex<Option<Timeline>>,
+    /// The errno the next `begin` fails with before writing anything.
+    #[cfg(test)]
+    fail_begin: Mutex<Option<i32>>,
 }
 
 impl Journal {
@@ -149,6 +152,8 @@ impl Journal {
             dir: held,
             #[cfg(test)]
             tape: Mutex::new(None),
+            #[cfg(test)]
+            fail_begin: Mutex::new(None),
         })
     }
 
@@ -182,6 +187,15 @@ impl Journal {
     /// `AlreadyExists` when the directory holds an unresolved record or
     /// served an operation already, or the write or sync error.
     pub fn begin(&self, nonce: &str, route: Route, digest: &[u8; 32]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(errno) = self
+            .fail_begin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
         check_nonce(nonce)?;
         let names = self.names()?;
         if unresolved_in(&names)?.is_some() || used_in(&names) {
@@ -344,6 +358,54 @@ impl Journal {
         self.dir.sync_all()?;
         self.note(format_args!("jrn dirsync"));
         Ok(())
+    }
+
+    /// Whether `path` names the directory this journal holds: the device
+    /// and inode of `fstatat(AT_SYMLINK_NOFOLLOW)` on `path` equal those of
+    /// `fstat` on the held descriptor. A symlink, another directory or a
+    /// missing path is not this journal.
+    ///
+    /// # Errors
+    ///
+    /// The `fstat` or `fstatat` error; `NotFound` for a missing path.
+    pub fn is_dir_at(&self, path: &Path) -> io::Result<bool> {
+        let mut held = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `self.dir` is an open descriptor this journal owns and
+        // `held` is writable storage for one `struct stat`.
+        if unsafe { libc::fstat(self.dir.as_raw_fd(), held.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fstat succeeded, so it filled `held`.
+        let held = unsafe { held.assume_init() };
+        let name = CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mut named = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `name` is NUL-terminated and outlives the call, and
+        // `named` is writable storage for one `struct stat`.
+        let rc = unsafe {
+            libc::fstatat(
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                named.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fstatat succeeded, so it filled `named`.
+        let named = unsafe { named.assume_init() };
+        Ok(named.st_mode & libc::S_IFMT == libc::S_IFDIR
+            && (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino))
+    }
+
+    /// Makes the next `begin` fail with `errno` before anything is written.
+    #[cfg(test)]
+    pub(crate) fn fail_next_begin(&self, errno: i32) {
+        *self
+            .fail_begin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(errno);
     }
 
     /// Appends this journal's `jrn` lines to `tape` from now on.

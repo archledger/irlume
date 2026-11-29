@@ -419,6 +419,12 @@ impl Parked {
         Self { nodes }
     }
 
+    /// Moves `other`'s nodes into `self`, leaving `other` empty, so that
+    /// dropping `other` afterwards closes nothing.
+    pub fn absorb(&mut self, mut other: Parked) {
+        self.nodes.append(&mut other.nodes);
+    }
+
     /// How many nodes are held.
     #[must_use]
     pub fn len(&self) -> usize {

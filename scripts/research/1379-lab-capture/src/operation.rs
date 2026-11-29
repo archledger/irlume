@@ -8,9 +8,27 @@
 //! is the SHA-256 of exactly the bytes passed to [`parse_operation`].
 
 use std::fmt;
-use std::path::PathBuf;
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::channel::{Channel, PhaseOutcome, ProtocolError, SupervisorLine, WorkerLine};
+use crate::dev::{zeroed, Clock, NodeFactory, NodeIo, Parked};
+use crate::helper::memfd::{HelperContract, CONTRACT_ID};
+use crate::helper::spawn::{check_helper, run_helper, HelperOutcome, HelperSpec};
+use crate::ip3y::Geometry;
+use crate::ir::{BurstPlan, FaultOutcome, IrFault, IrPhase, IrSpec, PhaseIo};
+use crate::journal::{Disposition, Journal, Unresolved};
+use crate::receipts::{write_receipt, IrCounts, Receipt, ReceiptFrame};
+use crate::reservation::{parse_reservation, Reservation, State};
 use crate::sha256;
+use crate::topology::{check_binding, graph_records, read_topology};
+use crate::uapi::{
+    MediaLinkDesc, V4l2MbusFramefmt, MEDIA_LNK_FL_ENABLED, MEDIA_LNK_FL_IMMUTABLE,
+    V4L2_SUBDEV_FORMAT_ACTIVE,
+};
 
 /// The whole line's cap, checked before any field.
 pub const MAX_LINE: usize = 512;
@@ -324,6 +342,752 @@ fn armed_ordinals(value: &str, route: Route) -> Result<Vec<u8>, OperationError> 
     Ok(out)
 }
 
+/// Runs the RGB helper for one phase.
+pub trait HelperRunner {
+    /// Starts the helper under `contract` and waits for its outcome.
+    ///
+    /// # Errors
+    ///
+    /// A check, spawn or read error: the operation holds.
+    fn run(&mut self, spec: &HelperSpec, contract: &HelperContract) -> io::Result<HelperOutcome>;
+}
+
+/// The stderr bytes [`SysHelperRunner`] keeps.
+const STDERR_CAP: usize = 64 * 1024;
+
+/// The real helper: [`check_helper`], then [`run_helper`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SysHelperRunner;
+
+impl HelperRunner for SysHelperRunner {
+    fn run(&mut self, spec: &HelperSpec, contract: &HelperContract) -> io::Result<HelperOutcome> {
+        check_helper(spec)?;
+        run_helper(spec, contract, STDERR_CAP)
+    }
+}
+
+/// What the operation reads: the accepted line and the device opener.
+pub struct OperationEnv {
+    pub operation: Operation,
+    pub factory: Box<dyn NodeFactory>,
+}
+
+/// What the operation writes through: the journal the caller opened, the
+/// phase clock and the helper runner.
+pub struct OperationIo {
+    pub journal: Journal,
+    pub clock: Box<dyn Clock>,
+    pub helper: Box<dyn HelperRunner>,
+}
+
+/// How an operation ended.
+#[derive(Debug)]
+pub enum Exit {
+    /// Every phase done, the graph restored, released and resolved.
+    Complete,
+    /// A bounded refusal: nothing was open or written, or the attempt was
+    /// restored, released and resolved as refused.
+    Refused(String),
+    /// A hold: `parked` owns every node still open, which must stay open.
+    Hold { reason: String, parked: Parked },
+}
+
+/// Sends `ready`, waits up to `wait` in real time for the operation line
+/// and parses it, answering `operation-accepted` with its digest or
+/// `operation-refused`. Nothing is opened or written.
+///
+/// # Errors
+///
+/// The refusal reason, matching `[a-z0-9-]{1,64}`: the parser's for a
+/// malformed operation line, `unexpected-line` or `malformed-line` for
+/// another line (both answered with `operation-refused`), and, with no
+/// answer, `ready-failed`, `operation-timeout`, `channel-error` (an I/O
+/// error or end of file) or `accept-failed`.
+pub fn accept_operation(channel: &mut Channel, wait: Duration) -> Result<Operation, String> {
+    let refuse = |channel: &mut Channel, reason: &str| {
+        let _ = channel.send(&WorkerLine::OperationRefused {
+            reason: reason.to_owned(),
+        });
+        Err(reason.to_owned())
+    };
+    if channel.send(&WorkerLine::Ready).is_err() {
+        return Err("ready-failed".into());
+    }
+    let line = match channel.recv(wait) {
+        Ok(Some(SupervisorLine::Operation(line))) => line,
+        Ok(Some(_)) => return refuse(channel, "unexpected-line"),
+        Ok(None) => return Err("operation-timeout".into()),
+        Err(ProtocolError::Malformed(_)) => return refuse(channel, "malformed-line"),
+        Err(ProtocolError::Io(_)) => return Err("channel-error".into()),
+    };
+    match parse_operation(&line) {
+        Ok(operation) => {
+            let accepted = WorkerLine::OperationAccepted {
+                digest: operation.digest(),
+            };
+            if channel.send(&accepted).is_err() {
+                return Err("accept-failed".into());
+            }
+            Ok(operation)
+        }
+        Err(error) => refuse(channel, &error.reason()),
+    }
+}
+
+/// Runs an accepted operation from `go` to `complete`, `refused` or a
+/// hold: design section 2 read with lab boundary section 1. Nothing is
+/// opened before the attempt record is synced, and no phase begins before
+/// the previous one is confirmed.
+pub fn run_operation(env: &OperationEnv, io: &mut OperationIo, channel: &mut Channel) -> Exit {
+    let mut run = Run {
+        op: &env.operation,
+        factory: &*env.factory,
+        journal: &io.journal,
+        clock: &*io.clock,
+        helper: &mut *io.helper,
+        channel,
+        media: Vec::new(),
+    };
+    match run.operate() {
+        Ok(exit) => exit,
+        Err(End::Refused(reason)) => {
+            let _ = run.channel.send(&WorkerLine::Refused {
+                reason: reason.clone(),
+            });
+            Exit::Refused(reason)
+        }
+        Err(End::Hold(reason, extra)) => {
+            let _ = run.channel.send(&WorkerLine::Hold {
+                reason: reason.clone(),
+            });
+            let mut parked = Parked::new(run.media.drain(..).map(|(_, node)| node).collect());
+            if let Some(extra) = extra {
+                parked.absorb(extra);
+            }
+            Exit::Hold { reason, parked }
+        }
+    }
+}
+
+/// Why the operation stops early: a refusal before anything is open or
+/// written, or a hold with the nodes it must keep beyond the media nodes.
+enum End {
+    Refused(String),
+    Hold(String, Option<Parked>),
+}
+
+fn hold(reason: &str) -> End {
+    End::Hold(reason.to_owned(), None)
+}
+
+fn hold_with(reason: &str, parked: Parked) -> End {
+    End::Hold(reason.to_owned(), Some(parked))
+}
+
+fn refused(reason: &str) -> End {
+    End::Refused(reason.to_owned())
+}
+
+/// How one phase's own steps ended.
+struct PhaseResult {
+    outcome: PhaseOutcome,
+    /// An IR phase whose link is still enabled: `finish` restores it.
+    phase: Option<IrPhase>,
+}
+
+const fn ms(value: u32) -> Duration {
+    Duration::from_millis(value as u64)
+}
+
+fn token(outcome: &PhaseOutcome) -> String {
+    match outcome {
+        PhaseOutcome::Done => "done".into(),
+        PhaseOutcome::RefusedAt { step } => format!("refused-at-{step}"),
+    }
+}
+
+/// One running operation.
+struct Run<'a> {
+    op: &'a Operation,
+    factory: &'a dyn NodeFactory,
+    journal: &'a Journal,
+    clock: &'a dyn Clock,
+    helper: &'a mut dyn HelperRunner,
+    channel: &'a mut Channel,
+    /// The media nodes by role, open from step 4 on.
+    media: Vec<(String, Box<dyn NodeIo>)>,
+}
+
+impl Run<'_> {
+    fn send(&mut self, line: &WorkerLine) -> Result<(), End> {
+        self.channel.send(line).map_err(|_| hold("protocol"))
+    }
+
+    fn operate(&mut self) -> Result<Exit, End> {
+        let op = self.op;
+        // Step 1, the second half: `go`.
+        match self.channel.recv(ms(op.control_ms)) {
+            Ok(Some(SupervisorLine::Go)) => {}
+            Ok(None) => return Err(refused("go-missing")),
+            Ok(Some(_)) | Err(ProtocolError::Malformed(_)) => return Err(refused("go-unexpected")),
+            Err(ProtocolError::Io(_)) => return Err(refused("channel-error")),
+        }
+        // Step 2: nothing is opened or written.
+        let reservation = self.check_reservation()?;
+        let spec = ir_spec(&reservation, op).ok_or_else(|| refused("reservation-invalid"))?;
+        self.check_journal()?;
+        // Step 3: the attempt record, before the first handle.
+        self.journal
+            .begin(&op.nonce, op.route, &op.digest())
+            .map_err(|_| hold("attempt-record-failed"))?;
+        self.send(&WorkerLine::AttemptRecorded)?;
+        // Step 4: the media nodes and both graphs.
+        for bind in &reservation.media {
+            let node = self
+                .factory
+                .open_media(bind)
+                .map_err(|_| hold("graph-unreadable"))?;
+            self.media.push((bind.role.clone(), node));
+        }
+        if self.live_graph()? != sorted(reservation.graph.clone()) {
+            return Err(hold("graph-mismatch"));
+        }
+        // Steps 5 and 6: each phase, then its confirmation and checks.
+        let mut refusal = None;
+        for phase in op.phases() {
+            self.send(&WorkerLine::PhaseBegin {
+                ordinal: phase.ordinal,
+                kind: phase.kind,
+            })?;
+            let result = match phase.kind {
+                PhaseKind::Rgb => self.rgb_phase(phase)?,
+                PhaseKind::Ir => self.ir_phase(phase, &spec, &reservation)?,
+            };
+            self.send(&WorkerLine::PhaseEnd {
+                ordinal: phase.ordinal,
+                kind: phase.kind,
+                outcome: result.outcome.clone(),
+            })?;
+            self.after_phase(phase, result.phase, &reservation)?;
+            if result.outcome != PhaseOutcome::Done {
+                refusal = Some(token(&result.outcome));
+                break;
+            }
+        }
+        // Step 7: every link back to its record.
+        self.restore(&reservation)?;
+        self.send(&WorkerLine::GraphRestored)?;
+        // Step 8: release once, then resolve.
+        self.send(&WorkerLine::ReleaseRequest)?;
+        match self.channel.recv(ms(op.control_ms)) {
+            Ok(Some(SupervisorLine::Released)) => {}
+            Ok(Some(SupervisorLine::Hold { .. })) => return Err(hold("supervisor-hold")),
+            Ok(None) => return Err(hold("release-missing")),
+            Ok(Some(_)) | Err(_) => return Err(hold("protocol")),
+        }
+        let disposition = if refusal.is_some() {
+            Disposition::Refused
+        } else {
+            Disposition::Complete
+        };
+        self.journal
+            .resolve(disposition)
+            .map_err(|_| hold("resolve-failed"))?;
+        // The attempt is resolved: a failed last line changes nothing.
+        let exit = match refusal {
+            Some(reason) => {
+                let _ = self.channel.send(&WorkerLine::Refused {
+                    reason: reason.clone(),
+                });
+                Exit::Refused(reason)
+            }
+            None => {
+                let _ = self.channel.send(&WorkerLine::Complete);
+                Exit::Complete
+            }
+        };
+        self.media.clear();
+        Ok(exit)
+    }
+
+    /// Step 2's reservation checks: read, parse, nonce, binding, and the
+    /// `stat` of every bound path, which opens nothing.
+    fn check_reservation(&self) -> Result<Reservation, End> {
+        let text = fs::read_to_string(&self.op.reservation)
+            .map_err(|_| refused("reservation-unreadable"))?;
+        let reservation = parse_reservation(&text).map_err(|_| refused("reservation-invalid"))?;
+        if reservation.nonce != self.op.nonce {
+            return Err(refused("reservation-nonce"));
+        }
+        check_binding(&reservation, &reservation.front, &reservation.ir)
+            .map_err(|_| refused("reservation-binding"))?;
+        let bound = reservation
+            .media
+            .iter()
+            .map(|m| (&m.path, m.major, m.minor, m.inode))
+            .chain(
+                reservation
+                    .nodes
+                    .iter()
+                    .map(|n| (&n.path, n.major, n.minor, n.inode)),
+            );
+        for (path, major, minor, inode) in bound {
+            if !same_node(Path::new(path), major, minor, inode) {
+                return Err(refused("binding-changed"));
+            }
+        }
+        Ok(reservation)
+    }
+
+    /// Step 2's journal checks: the line names the directory the journal
+    /// holds, no record is unresolved, and the directory is unused.
+    fn check_journal(&self) -> Result<(), End> {
+        match self.journal.is_dir_at(&self.op.journal) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Err(refused("journal-mismatch")),
+        }
+        match self.journal.unresolved() {
+            Ok(None) => {}
+            Ok(Some(Unresolved::Attempt)) => return Err(hold("unresolved-attempt")),
+            Ok(Some(Unresolved::Undo(_))) => return Err(hold("unresolved-undo")),
+            Ok(Some(Unresolved::Arm(_))) => return Err(hold("unresolved-arm")),
+            Err(_) => return Err(refused("journal-unreadable")),
+        }
+        match self.journal.used() {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(refused("journal-used")),
+            Err(_) => Err(refused("journal-unreadable")),
+        }
+    }
+
+    /// Both graphs' records, sorted.
+    fn live_graph(&self) -> Result<Vec<String>, End> {
+        let mut records = Vec::new();
+        for (_, node) in &self.media {
+            let top = read_topology(&**node).map_err(|_| hold("graph-unreadable"))?;
+            records.extend(graph_records(&top).map_err(|_| hold("graph-unreadable"))?);
+        }
+        Ok(sorted(records))
+    }
+
+    /// An RGB phase through the helper, as the helper outcome table says.
+    fn rgb_phase(&mut self, phase: Phase) -> Result<PhaseResult, End> {
+        let op = self.op;
+        let home = op.journal.join(format!("helper-home.{}", phase.ordinal));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&home)
+            .and_then(|()| fs::set_permissions(&home, fs::Permissions::from_mode(0o700)))
+            .map_err(|_| hold("helper-home-failed"))?;
+        let spec = HelperSpec {
+            program: op.helper.clone(),
+            prefix_args: Vec::new(),
+            uid: op.helper_uid,
+            helper_home: home,
+            expected_parent: libc::pid_t::try_from(std::process::id())
+                .map_err(|_| hold("helper-spawn-failed"))?,
+        };
+        let contract = HelperContract {
+            id: CONTRACT_ID,
+            mode: op.rgb_mode,
+            frames: op.rgb_frames,
+            deadline: ms(op.rgb_deadline_ms),
+        };
+        let (outcome, frames) = match self.helper.run(&spec, &contract) {
+            Err(_) => return Err(hold("helper-spawn-failed")),
+            Ok(HelperOutcome::Exited {
+                code: 0, output, ..
+            }) => {
+                let frames = output
+                    .parse(&contract)
+                    .map_err(|_| hold("helper-malformed-output"))?;
+                (PhaseOutcome::Done, frames)
+            }
+            Ok(HelperOutcome::Exited {
+                code: code @ (2 | 3),
+                ..
+            }) => (
+                PhaseOutcome::RefusedAt {
+                    step: format!("helper-{code}"),
+                },
+                Vec::new(),
+            ),
+            Ok(HelperOutcome::Exited { .. }) => return Err(hold("helper-exited")),
+            Ok(HelperOutcome::Signalled { .. }) => return Err(hold("helper-signalled")),
+            Ok(HelperOutcome::Killed { .. }) => return Err(hold("helper-killed")),
+            Ok(HelperOutcome::Unreaped) => return Err(hold("helper-unreaped")),
+        };
+        let receipt = Receipt {
+            ordinal: phase.ordinal,
+            kind: PhaseKind::Rgb,
+            outcome: token(&outcome),
+            frames: frames
+                .iter()
+                .map(|f| ReceiptFrame {
+                    sequence: f.sequence,
+                    timestamp: f.timestamp,
+                    digest: f.digest,
+                })
+                .collect(),
+            ir: None,
+        };
+        write_receipt(&op.journal, phase.ordinal, &receipt).map_err(|_| hold("receipt-failed"))?;
+        Ok(PhaseResult {
+            outcome,
+            phase: None,
+        })
+    }
+
+    /// An IR phase: `bind`, `burst`, the receipt. A hold parks the nodes
+    /// at once; a refusal keeps a phase whose link is still enabled.
+    fn ir_phase(
+        &mut self,
+        phase: Phase,
+        spec: &IrSpec,
+        reservation: &Reservation,
+    ) -> Result<PhaseResult, End> {
+        let op = self.op;
+        let spec = IrSpec {
+            ordinal: phase.ordinal,
+            ..spec.clone()
+        };
+        let plan = BurstPlan {
+            frames: op.ir_frames,
+            first_frame: ms(op.ir_first_frame_ms),
+            per_frame: ms(op.ir_frame_ms),
+            clearance: ms(op.clearance_ms),
+            ports: ms(op.ports_ms),
+        };
+        let cio2 = cio2(&self.media)?;
+        let mut pio = PhaseIo {
+            media: cio2,
+            journal: self.journal,
+            nonce: &op.nonce,
+            digest: op.digest(),
+            clock: self.clock,
+        };
+        let (outcome, kept, burst) = match IrPhase::bind(&spec, &mut pio, self.factory) {
+            Err(fault) => match fault.outcome {
+                FaultOutcome::Held => return Err(ir_hold(fault)),
+                FaultOutcome::Refused => (
+                    PhaseOutcome::RefusedAt {
+                        step: fault.step.token().into(),
+                    },
+                    None,
+                    None,
+                ),
+            },
+            Ok(mut ir) => match ir.burst(&mut pio, self.channel, phase.armed, &plan) {
+                Ok(burst) => (PhaseOutcome::Done, Some(ir), Some(burst)),
+                Err(fault) => match fault.outcome {
+                    // Never `finish` after a held burst: park and return.
+                    FaultOutcome::Held => {
+                        return Err(hold_with(&held_reason(&fault), ir.park()));
+                    }
+                    FaultOutcome::Refused => (
+                        PhaseOutcome::RefusedAt {
+                            step: fault.step.token().into(),
+                        },
+                        Some(ir),
+                        None,
+                    ),
+                },
+            },
+        };
+        let formats_checked = reservation
+            .states
+            .iter()
+            .any(|s| matches!(s, State::Format(f) if f.ordinal == phase.ordinal));
+        let receipt = Receipt {
+            ordinal: phase.ordinal,
+            kind: PhaseKind::Ir,
+            outcome: token(&outcome),
+            frames: burst.as_ref().map_or_else(Vec::new, |b| {
+                b.frames
+                    .iter()
+                    .map(|f| ReceiptFrame {
+                        sequence: f.sequence,
+                        timestamp: f.timestamp,
+                        digest: f.digest,
+                    })
+                    .collect()
+            }),
+            ir: Some(IrCounts {
+                pre_arm: burst.as_ref().map_or(0, |b| b.pre_arm),
+                partial: burst.as_ref().map_or(0, |b| b.partial),
+                gaps: burst.as_ref().map_or(0, |b| b.gaps),
+                padding_chunks: burst.as_ref().map_or(0, |b| b.padding_chunks),
+                armed: phase.armed && burst.is_some(),
+                formats_checked,
+            }),
+        };
+        if write_receipt(&op.journal, phase.ordinal, &receipt).is_err() {
+            return Err(match kept {
+                Some(ir) => hold_with("receipt-failed", ir.park()),
+                None => hold("receipt-failed"),
+            });
+        }
+        // A refusal that already restored the link leaves `finish` nothing.
+        let kept = kept.filter(|ir| !ir.link_restored());
+        Ok(PhaseResult {
+            outcome,
+            phase: kept,
+        })
+    }
+
+    /// Step 6: `phase-confirmed` for this ordinal, both graphs against the
+    /// records of this ordinal, then `finish` and its link readback.
+    fn after_phase(
+        &mut self,
+        phase: Phase,
+        ir: Option<IrPhase>,
+        reservation: &Reservation,
+    ) -> Result<(), End> {
+        let park = |ir: Option<IrPhase>, reason: &str| match ir {
+            Some(ir) => hold_with(reason, ir.park()),
+            None => hold(reason),
+        };
+        match self.channel.recv(ms(self.op.phase_confirm_ms)) {
+            Ok(Some(SupervisorLine::PhaseConfirmed { ordinal })) if ordinal == phase.ordinal => {}
+            Ok(Some(SupervisorLine::Hold { .. })) => return Err(park(ir, "supervisor-hold")),
+            Ok(None) => return Err(park(ir, "confirmation-missing")),
+            Ok(Some(_)) | Err(_) => return Err(park(ir, "protocol")),
+        }
+        let expected = expected_graph(reservation, phase.ordinal, ir.is_some());
+        let live = match self.live_graph() {
+            Ok(live) => live,
+            Err(_) => return Err(park(ir, "graph-unreadable")),
+        };
+        if live != expected {
+            return Err(park(ir, "graph-mismatch"));
+        }
+        if let Err(node) = self.check_formats(phase.ordinal, reservation) {
+            let mut parked = Parked::new(Vec::new());
+            if let Some(ir) = ir {
+                parked.absorb(ir.park());
+            }
+            if let Some(node) = node {
+                parked.absorb(node);
+            }
+            return Err(hold_with("graph-mismatch", parked));
+        }
+        if let Some(ir) = ir {
+            let mut pio = PhaseIo {
+                media: cio2(&self.media)?,
+                journal: self.journal,
+                nonce: &self.op.nonce,
+                digest: self.op.digest(),
+                clock: self.clock,
+            };
+            ir.finish(&mut pio, true).map_err(ir_hold)?;
+            let live = self.live_graph()?;
+            let record = ir_link_record(reservation);
+            if !record.is_some_and(|record| live.contains(&record)) {
+                return Err(hold("graph-mismatch"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `fmt` states of `ordinal`, each read through a node opened for
+    /// its entity. `Err` is a mismatch, with the node it was read through
+    /// when one was opened.
+    fn check_formats(&self, ordinal: u8, reservation: &Reservation) -> Result<(), Option<Parked>> {
+        for state in &reservation.states {
+            let State::Format(want) = state else { continue };
+            if want.ordinal != ordinal {
+                continue;
+            }
+            let bind = reservation
+                .nodes
+                .iter()
+                .find(|n| n.entity == want.entity)
+                .ok_or(None)?;
+            // On a hold this node joins `parked` and is never closed, as a
+            // hold drops nothing; it is closed only on a path that is not a
+            // hold, when it goes out of scope here.
+            let node = self.factory.open_node(bind).map_err(|_| None)?;
+            let mut format: V4l2MbusFramefmt = zeroed();
+            let read = node.subdev_g_fmt(V4L2_SUBDEV_FORMAT_ACTIVE, want.pad, &mut format);
+            let matches =
+                (format.code, format.width, format.height) == (want.code, want.width, want.height);
+            if read.is_err() || !matches {
+                return Err(Some(Parked::new(vec![node])));
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 7: every data link whose flags differ from its `link` record
+    /// is set back to them, then both graphs must equal the records.
+    fn restore(&mut self, reservation: &Reservation) -> Result<(), End> {
+        let recorded: Vec<(String, u32)> = reservation
+            .graph
+            .iter()
+            .filter_map(|g| split_flags(g))
+            .collect();
+        for (_, node) in &self.media {
+            let top = read_topology(&**node).map_err(|_| hold("graph-unreadable"))?;
+            let records = graph_records(&top).map_err(|_| hold("graph-unreadable"))?;
+            // One record per link, after the media line and the entities.
+            let per_link = records.get(1 + top.entities.len()..).unwrap_or(&[]);
+            for (link, record) in top.links.iter().zip(per_link) {
+                let Some((endpoints, flags)) = split_flags(record) else {
+                    continue;
+                };
+                if !record.starts_with("link ") {
+                    continue;
+                }
+                let Some(&(_, want)) = recorded.iter().find(|(e, _)| *e == endpoints) else {
+                    return Err(hold("graph-mismatch"));
+                };
+                if flags == want {
+                    continue;
+                }
+                if link.flags & MEDIA_LNK_FL_IMMUTABLE != 0 {
+                    return Err(hold("restore-failed"));
+                }
+                let pad = |id: u32| top.pads.iter().find(|p| p.id == id);
+                let (Some(source), Some(sink)) = (pad(link.source_id), pad(link.sink_id)) else {
+                    return Err(hold("restore-failed"));
+                };
+                let (Ok(source_index), Ok(sink_index)) =
+                    (u16::try_from(source.index), u16::try_from(sink.index))
+                else {
+                    return Err(hold("restore-failed"));
+                };
+                let mut desc: MediaLinkDesc = zeroed();
+                desc.source.entity = source.entity_id;
+                desc.source.index = source_index;
+                desc.sink.entity = sink.entity_id;
+                desc.sink.index = sink_index;
+                desc.flags = want;
+                node.setup_link(&mut desc)
+                    .map_err(|_| hold("restore-failed"))?;
+            }
+        }
+        if self.live_graph()? != sorted(reservation.graph.clone()) {
+            return Err(hold("graph-mismatch"));
+        }
+        Ok(())
+    }
+}
+
+/// The CIO2 media node, which the IR route runs on.
+fn cio2(media: &[(String, Box<dyn NodeIo>)]) -> Result<&dyn NodeIo, End> {
+    media
+        .iter()
+        .find(|(role, _)| role == "cio2")
+        .map(|(_, node)| &**node)
+        .ok_or_else(|| hold("graph-unreadable"))
+}
+
+/// A hold from an IR fault, its parked nodes kept.
+fn ir_hold(fault: IrFault) -> End {
+    let reason = held_reason(&fault);
+    End::Hold(reason, fault.parked)
+}
+
+fn held_reason(fault: &IrFault) -> String {
+    format!("ir-held-at-{}", fault.step.token())
+}
+
+/// The IR route's binding, ordinal 1 until a phase sets its own.
+fn ir_spec(reservation: &Reservation, op: &Operation) -> Option<IrSpec> {
+    let node = |entity: &str| {
+        reservation
+            .nodes
+            .iter()
+            .find(|n| n.entity == entity)
+            .cloned()
+    };
+    let ir = &reservation.ir;
+    Some(IrSpec {
+        sensor: node(&ir.sensor)?,
+        csi2: node(&ir.csi2)?,
+        video: node(&ir.video)?,
+        code: ir.code,
+        geometry: Geometry::new(IR_WIDTH, IR_HEIGHT).ok()?,
+        ordinal: 1,
+        exposure: op.ir_exposure,
+        gain: op.ir_gain,
+    })
+}
+
+/// The lab OV7251's one mode.
+const IR_WIDTH: u32 = 640;
+const IR_HEIGHT: u32 = 480;
+
+fn sorted(mut records: Vec<String>) -> Vec<String> {
+    records.sort();
+    records
+}
+
+/// A `link` record split into everything but its flags, and the flags.
+fn split_flags(record: &str) -> Option<(String, u32)> {
+    if !record.starts_with("link ") {
+        return None;
+    }
+    let (endpoints, flags) = record.rsplit_once(' ')?;
+    let flags = u32::from_str_radix(flags.strip_prefix("0x")?, 16).ok()?;
+    Some((endpoints.to_owned(), flags))
+}
+
+/// The `link` record of the IR route's sensor link.
+fn ir_link_record(reservation: &Reservation) -> Option<String> {
+    let ir = &reservation.ir;
+    let prefix = format!("link cio2 {}:0 {}:0 ", ir.sensor, ir.csi2);
+    reservation
+        .graph
+        .iter()
+        .find(|g| g.starts_with(&prefix))
+        .cloned()
+}
+
+/// The graph expected after phase `ordinal`: each link at its `state`
+/// record for the ordinal, else its `link` record, and the IR link enabled
+/// when `ir_enabled`.
+fn expected_graph(reservation: &Reservation, ordinal: u8, ir_enabled: bool) -> Vec<String> {
+    let ir_link = ir_link_record(reservation);
+    let records = reservation.graph.iter().map(|g| {
+        let Some((endpoints, flags)) = split_flags(g) else {
+            return g.clone();
+        };
+        let flags = if ir_enabled && ir_link.as_deref() == Some(g.as_str()) {
+            flags | MEDIA_LNK_FL_ENABLED
+        } else {
+            reservation
+                .states
+                .iter()
+                .find_map(|s| match s {
+                    State::Link(l)
+                        if l.ordinal == ordinal
+                            && endpoints
+                                == format!(
+                                    "link {} {}:{} {}:{}",
+                                    l.role, l.source, l.source_pad, l.sink, l.sink_pad
+                                ) =>
+                    {
+                        Some(l.flags)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(flags)
+        };
+        format!("{endpoints} 0x{flags:x}")
+    });
+    sorted(records.collect())
+}
+
+/// Whether `path`, not followed if a symlink, has the record's device
+/// number and inode.
+fn same_node(path: &Path, major: u32, minor: u32, inode: u64) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        let rdev = meta.rdev();
+        (libc::major(rdev), libc::minor(rdev), meta.ino()) == (major, minor, inode)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{parse_operation, Operation, OperationError, RgbMode, Route, MAX_LINE};
@@ -484,5 +1248,1002 @@ mod tests {
         let at_cap = format!("{LAB_LINE} {}", "x".repeat(MAX_LINE - LAB_LINE.len() - 1));
         assert_eq!(at_cap.len(), MAX_LINE);
         assert_eq!(parse_operation(&at_cap), Err(OperationError::Malformed));
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::{accept_operation, run_operation, Exit, HelperRunner, OperationEnv, OperationIo};
+    use crate::dev::fake::{Call, FailMode, Sim};
+    use crate::helper::memfd::{
+        HelperContract, OutputMemfd, CONTRACT_ID, HEADER_LEN, MAGIC, RECORD_LEN, VERSION,
+    };
+    use crate::helper::spawn::{HelperOutcome, HelperSpec};
+    use crate::journal::Journal;
+    use crate::reservation::parse_reservation;
+    use crate::sha256::{digest, hex};
+    use crate::testing::{
+        reservation, CaseDir, FakeClock, LabReservation, ScriptStep, ScriptedSupervisor, Timeline,
+    };
+    use std::collections::VecDeque;
+    use std::fs::{self, DirBuilder, File};
+    use std::io;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+    /// The front sensor's link, `0x0` in its `link` record.
+    const FRONT: &str = "ov5693_2-0036";
+    /// The bytes no receipt may contain.
+    const MARKER: [u8; 16] = *b"PIXELS-NOT-HERE!";
+    /// The device calls that write.
+    const WRITES: [&str; 4] = [
+        "dev setup-link",
+        "dev s-ctrl",
+        "dev s-fmt",
+        "dev subdev-s-fmt",
+    ];
+
+    /// How the scripted helper ends one run.
+    enum Play {
+        /// Exits 0 with one good frame.
+        Good,
+        /// Exits 0 with a frame whose record digest is wrong.
+        WrongDigest,
+        /// Exits with `code` and an unwritten output.
+        Exit(u8),
+        Signalled,
+        Killed,
+        Unreaped,
+    }
+
+    type Hook = Box<dyn FnMut()>;
+
+    /// A helper that plays one [`Play`] per run, in order, after checking
+    /// its home directory; a hook may run for a phase ordinal first.
+    struct ScriptedHelper {
+        plays: VecDeque<Play>,
+        hooks: Vec<(u8, Hook)>,
+        homes: Arc<Mutex<Vec<PathBuf>>>,
+    }
+
+    impl ScriptedHelper {
+        fn new(plays: Vec<Play>) -> ScriptedHelper {
+            ScriptedHelper {
+                plays: plays.into(),
+                hooks: Vec::new(),
+                homes: Arc::default(),
+            }
+        }
+
+        fn good() -> ScriptedHelper {
+            ScriptedHelper::new(vec![Play::Good, Play::Good])
+        }
+
+        fn hook(mut self, ordinal: u8, hook: impl FnMut() + 'static) -> ScriptedHelper {
+            self.hooks.push((ordinal, Box::new(hook)));
+            self
+        }
+    }
+
+    /// Writes a header and one frame holding [`MARKER`] into `output`.
+    fn write_frame(output: &OutputMemfd, contract: &HelperContract, good: bool) {
+        let file = File::from(output.as_fd().try_clone_to_owned().expect("dup memfd"));
+        let bytes_per_frame = contract.bytes_per_frame();
+        let mut header = [0u8; HEADER_LEN];
+        header[..8].copy_from_slice(&MAGIC);
+        header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
+        header[16..24].copy_from_slice(&contract.id.to_le_bytes());
+        header[24..28].copy_from_slice(&1u32.to_le_bytes());
+        for (i, value) in contract.dimensions().into_iter().enumerate() {
+            header[28 + 4 * i..32 + 4 * i].copy_from_slice(&value.to_le_bytes());
+        }
+        header[44..48].copy_from_slice(&u32::try_from(bytes_per_frame).unwrap().to_le_bytes());
+        file.write_all_at(&header, 0).unwrap();
+        let mut frame: Vec<u8> = (0..bytes_per_frame).map(|i| (i % 251) as u8).collect();
+        frame[..16].copy_from_slice(&MARKER);
+        let at = contract.record_offset(0);
+        file.write_all_at(&frame, (at + RECORD_LEN) as u64).unwrap();
+        let mut record = [0u8; RECORD_LEN];
+        record[8..16].copy_from_slice(&123_456_789u64.to_le_bytes());
+        let mut sum = digest(&frame);
+        if !good {
+            sum[0] ^= 1;
+        }
+        record[32..].copy_from_slice(&sum);
+        file.write_all_at(&record, at as u64).unwrap();
+    }
+
+    impl HelperRunner for ScriptedHelper {
+        fn run(
+            &mut self,
+            spec: &HelperSpec,
+            contract: &HelperContract,
+        ) -> io::Result<HelperOutcome> {
+            let home = &spec.helper_home;
+            let meta = fs::symlink_metadata(home).expect("helper home exists");
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o700);
+            assert_eq!(fs::read_dir(home).unwrap().count(), 0, "home not empty");
+            assert_eq!(contract.id, CONTRACT_ID);
+            self.homes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(home.clone());
+            let ordinal: u8 = home
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(|e| e.parse().ok())
+                .expect("home ordinal");
+            for (n, hook) in &mut self.hooks {
+                if *n == ordinal {
+                    hook();
+                }
+            }
+            let play = self.plays.pop_front().expect("a play for every run");
+            let output = || OutputMemfd::create(contract);
+            Ok(match play {
+                Play::Good | Play::WrongDigest => {
+                    let memfd = output()?;
+                    write_frame(&memfd, contract, matches!(play, Play::Good));
+                    HelperOutcome::Exited {
+                        code: 0,
+                        output: memfd,
+                        stderr: Vec::new(),
+                        messages: Vec::new(),
+                    }
+                }
+                Play::Exit(code) => HelperOutcome::Exited {
+                    code,
+                    output: output()?,
+                    stderr: Vec::new(),
+                    messages: Vec::new(),
+                },
+                Play::Signalled => HelperOutcome::Signalled {
+                    stderr: Vec::new(),
+                    messages: Vec::new(),
+                },
+                Play::Killed => HelperOutcome::Killed {
+                    output: output()?,
+                    stderr: Vec::new(),
+                    messages: Vec::new(),
+                },
+                Play::Unreaped => HelperOutcome::Unreaped,
+            })
+        }
+    }
+
+    /// One lab: a reservation file, a journal directory, the fake driver
+    /// built from the reservation, and the shared timeline and clock.
+    struct Lab {
+        timeline: Timeline,
+        clock: FakeClock,
+        sim: Sim,
+        fixture: LabReservation,
+        /// Holds the journal directory and the reservation file.
+        _case: CaseDir,
+        journal_dir: PathBuf,
+        reservation_file: PathBuf,
+    }
+
+    impl Lab {
+        fn new(states: &[&str]) -> Lab {
+            Lab::with_text(states, |text| text)
+        }
+
+        /// A lab whose reservation file holds `edit` of the reservation
+        /// text; the fake follows the unedited reservation.
+        fn with_text(states: &[&str], edit: impl FnOnce(String) -> String) -> Lab {
+            let fixture = reservation(states);
+            let parsed = parse_reservation(&fixture.text).expect("the test reservation parses");
+            let timeline = Timeline::default();
+            let clock = FakeClock::new();
+            clock.set_watchdog(Duration::from_secs(10));
+            let sim = Sim::for_reservation(&parsed, Arc::clone(&timeline), clock.clone());
+            let case = CaseDir::new();
+            let journal_dir = case.join("journal");
+            DirBuilder::new().mode(0o700).create(&journal_dir).unwrap();
+            fs::set_permissions(&journal_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let reservation_file = case.join("reservation");
+            fs::write(&reservation_file, edit(fixture.text.clone())).unwrap();
+            Lab {
+                timeline,
+                clock,
+                sim,
+                fixture,
+                _case: case,
+                journal_dir,
+                reservation_file,
+            }
+        }
+
+        /// The lab schedule's line for `route` and `armed`, with `changes`
+        /// applied as `(from, to)` replacements.
+        fn line(&self, route: &str, armed: &str, changes: &[(&str, &str)]) -> String {
+            let mut line = format!(
+                "operation v1 route={route} nonce={NONCE} reservation={} journal={} \
+                 helper=/lab/rgb-helper armed={armed} rgb-mode=sim-1280x960 rgb-frames=16 \
+                 rgb-deadline-ms=10000 ir-frames=8 ir-exposure=32 ir-gain=16 \
+                 ir-first-frame-ms=500 ir-frame-ms=200 clearance-ms=1000 \
+                 phase-confirm-ms=5000 ports-ms=2000 control-ms=5000 helper-uid=0",
+                self.reservation_file.display(),
+                self.journal_dir.display()
+            );
+            for (from, to) in changes {
+                assert!(line.contains(from), "{from}");
+                line = line.replace(from, to);
+            }
+            line
+        }
+
+        fn journal(&self) -> Journal {
+            let journal = Journal::open(&self.journal_dir).expect("journal");
+            journal.set_tape(Arc::clone(&self.timeline));
+            journal
+        }
+
+        /// Runs `accept_operation` then `run_operation` against `script`,
+        /// with a journal the test opened, as the caller does.
+        fn run(&self, script: Vec<ScriptStep>, helper: ScriptedHelper) -> Outcome {
+            self.run_io(self.journal(), script, helper)
+        }
+
+        fn run_io(
+            &self,
+            journal: Journal,
+            script: Vec<ScriptStep>,
+            helper: ScriptedHelper,
+        ) -> Outcome {
+            let (supervisor, mut channel) =
+                ScriptedSupervisor::start(script, self.clock.clone()).expect("supervisor");
+            channel.set_tape(Arc::clone(&self.timeline));
+            let outcome = match accept_operation(&mut channel, Duration::from_secs(5)) {
+                Ok(operation) => {
+                    let env = OperationEnv {
+                        operation,
+                        factory: Box::new(self.sim.clone()),
+                    };
+                    let mut io = OperationIo {
+                        journal,
+                        clock: Box::new(self.clock.clone()),
+                        helper: Box::new(helper),
+                    };
+                    Outcome::Ran(run_operation(&env, &mut io, &mut channel))
+                }
+                Err(reason) => Outcome::NotAccepted(reason),
+            };
+            supervisor.finish(channel);
+            outcome
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.timeline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        /// The `wrk` and `jrn` lines.
+        fn protocol(&self) -> Vec<String> {
+            self.lines()
+                .into_iter()
+                .filter(|l| l.starts_with("wrk") || l.starts_with("jrn"))
+                .collect()
+        }
+
+        fn count(&self, prefix: &str) -> usize {
+            self.lines()
+                .iter()
+                .filter(|l| l.starts_with(prefix))
+                .count()
+        }
+
+        fn position(&self, line: &str) -> usize {
+            self.lines()
+                .iter()
+                .position(|l| l == line)
+                .unwrap_or_else(|| panic!("no line {line}"))
+        }
+
+        fn exists(&self, name: &str) -> bool {
+            self.journal_dir.join(name).exists()
+        }
+
+        fn writes_after(&self, mark: usize) -> Vec<String> {
+            self.lines()
+                .into_iter()
+                .skip(mark)
+                .filter(|l| WRITES.iter().any(|w| l.starts_with(w)))
+                .collect()
+        }
+    }
+
+    #[derive(Debug)]
+    enum Outcome {
+        NotAccepted(String),
+        Ran(Exit),
+    }
+
+    impl Outcome {
+        fn exit(self) -> Exit {
+            match self {
+                Outcome::Ran(exit) => exit,
+                Outcome::NotAccepted(reason) => panic!("not accepted: {reason}"),
+            }
+        }
+    }
+
+    fn expect(prefix: &str) -> ScriptStep {
+        ScriptStep::Expect(prefix.into())
+    }
+
+    fn reply(text: &str) -> ScriptStep {
+        ScriptStep::Reply(text.into())
+    }
+
+    /// `ready` to `attempt-recorded`.
+    fn opening(line: &str) -> Vec<ScriptStep> {
+        vec![
+            expect("ready"),
+            reply(line),
+            expect("operation-accepted"),
+            reply("go"),
+            expect("attempt-recorded"),
+        ]
+    }
+
+    /// One phase confirmed: `phase-begin`, the burst's lines for an IR
+    /// phase (a cleared arm with `token` when armed), `phase-end` and
+    /// `phase-confirmed`.
+    fn phase(ordinal: u8, ir: bool, token: Option<&str>) -> Vec<ScriptStep> {
+        let mut steps = vec![expect(&format!("phase-begin {ordinal}"))];
+        if ir {
+            if let Some(token) = token {
+                steps.push(ScriptStep::GatedReply {
+                    prefix: format!("arm-request {ordinal}"),
+                    reply: format!("clear {ordinal} {token}"),
+                    after: Duration::from_millis(100),
+                });
+                steps.push(expect(&format!("arm-recorded {ordinal}")));
+            }
+            steps.push(expect("ports-query"));
+            steps.push(reply("ports-idle"));
+        }
+        steps.push(expect(&format!("phase-end {ordinal}")));
+        steps.push(reply(&format!("phase-confirmed {ordinal}")));
+        steps
+    }
+
+    /// `graph-restored` to `complete`.
+    fn closing(last: &str) -> Vec<ScriptStep> {
+        vec![
+            expect("graph-restored"),
+            expect("release-request"),
+            reply("released"),
+            expect(last),
+        ]
+    }
+
+    fn whole(line: &str, kinds: [bool; 3], tokens: [Option<&str>; 3]) -> Vec<ScriptStep> {
+        let mut script = opening(line);
+        for (i, (ir, token)) in kinds.into_iter().zip(tokens).enumerate() {
+            script.extend(phase(i as u8 + 1, ir, token));
+        }
+        script.extend(closing("complete"));
+        script
+    }
+
+    const RGB_IR_RGB: [bool; 3] = [false, true, false];
+    const IR_RGB_IR: [bool; 3] = [true, false, true];
+
+    /// Checks a hold: the reason, `hold <reason>` on the wire, `parked`
+    /// holding `nodes` nodes, no node closed from the hold on and every
+    /// parked node closed once `parked` drops.
+    fn assert_held(lab: &Lab, exit: Exit, reason: &str, nodes: usize) {
+        let Exit::Hold {
+            reason: got,
+            parked,
+        } = exit
+        else {
+            panic!("expected a hold {reason}, got {exit:?}");
+        };
+        assert_eq!(got, reason);
+        let held = lab.position(&format!("wrk> hold {reason}"));
+        assert_eq!(parked.len(), nodes, "parked nodes");
+        // Nodes of a phase that ended before the hold closed then; none
+        // closes from the hold decision on.
+        let closes = lab.count("dev close");
+        assert!(
+            lab.lines()[held..]
+                .iter()
+                .all(|l| !l.starts_with("dev close")),
+            "a node closed while held"
+        );
+        drop(parked);
+        assert_eq!(lab.count("dev close"), closes + nodes);
+        assert!(
+            lab.lines()[held..]
+                .iter()
+                .filter(|l| l.starts_with("dev close"))
+                .count()
+                == nodes
+        );
+    }
+
+    #[test]
+    fn both_orders_one_reservation() {
+        for (route, kinds) in [("rgb-ir-rgb", RGB_IR_RGB), ("ir-rgb-ir", IR_RGB_IR)] {
+            let lab = Lab::new(&[]);
+            let line = lab.line(route, "none", &[]);
+            let exit = lab
+                .run(whole(&line, kinds, [None; 3]), ScriptedHelper::good())
+                .exit();
+            assert!(matches!(exit, Exit::Complete), "{route}: {exit:?}");
+            let hash = hex(&digest(line.as_bytes()));
+            let mut want: Vec<String> = vec![
+                "wrk> ready".into(),
+                format!("wrk< {line}"),
+                format!("wrk> operation-accepted {hash}"),
+                "wrk< go".into(),
+                "jrn write attempt".into(),
+                "jrn sync attempt".into(),
+                "jrn dirsync".into(),
+                "wrk> attempt-recorded".into(),
+            ];
+            for (i, ir) in kinds.into_iter().enumerate() {
+                let n = i + 1;
+                let kind = if ir { "ir" } else { "rgb" };
+                want.push(format!("wrk> phase-begin {n} {kind}"));
+                if ir {
+                    want.extend([
+                        format!("jrn write undo.{n}"),
+                        format!("jrn sync undo.{n}"),
+                        "jrn dirsync".into(),
+                        "wrk> ports-query".into(),
+                        "wrk< ports-idle".into(),
+                    ]);
+                }
+                want.push(format!("wrk> phase-end {n} {kind} done"));
+                want.push(format!("wrk< phase-confirmed {n}"));
+                if ir {
+                    want.push(format!("jrn remove undo.{n}"));
+                }
+            }
+            want.extend([
+                "wrk> graph-restored".into(),
+                "wrk> release-request".into(),
+                "wrk< released".into(),
+                "jrn dirsync".into(),
+                "wrk> complete".into(),
+            ]);
+            assert_eq!(lab.protocol(), want, "{route}");
+            let ir_phases = kinds.iter().filter(|ir| **ir).count();
+            assert_eq!(lab.count("dev setup-link 0x1"), ir_phases, "{route}");
+            assert_eq!(lab.count("dev setup-link 0x0"), ir_phases, "{route}");
+            assert_eq!(lab.count("dev setup-link"), 2 * ir_phases, "{route}");
+            assert!(lab.exists("attempt.complete"));
+            assert!(!lab.exists("attempt.unresolved"));
+            for n in 1..=3 {
+                assert!(!lab.exists(&format!("undo.{n}")));
+                assert!(lab.exists(&format!("receipt.{n}")));
+            }
+            // The media nodes and every IR node are closed at the end.
+            assert_eq!(lab.count("dev close"), 2 + 3 * ir_phases);
+            assert!(!lab.sim.streaming());
+            assert_eq!(lab.sim.strobe(), (0, 0));
+        }
+    }
+
+    /// The four ways an operation refuses before anything is opened or
+    /// written.
+    #[test]
+    fn no_owner_means_no_intent_or_phase() {
+        let no_effect = |lab: &Lab| {
+            assert_eq!(lab.count("jrn"), 0, "a journal line");
+            assert_eq!(lab.count("dev"), 0, "a device line");
+            assert_eq!(fs::read_dir(&lab.journal_dir).unwrap().count(), 0);
+        };
+
+        // A malformed operation line.
+        let lab = Lab::new(&[]);
+        let line = lab.line(
+            "rgb-ir-rgb",
+            "none",
+            &[("route=rgb-ir-rgb", "route=rgb-rgb")],
+        );
+        let script = vec![expect("ready"), reply(&line), expect("operation-refused")];
+        let outcome = lab.run(script, ScriptedHelper::good());
+        assert!(
+            matches!(&outcome, Outcome::NotAccepted(r) if r == "invalid-route"),
+            "{outcome:?}"
+        );
+        assert!(lab
+            .lines()
+            .contains(&"wrk> operation-refused invalid-route".to_owned()));
+        no_effect(&lab);
+
+        // No `go` within control-ms.
+        let lab = Lab::new(&[]);
+        let line = lab.line(
+            "rgb-ir-rgb",
+            "none",
+            &[("control-ms=5000", "control-ms=100")],
+        );
+        let script = vec![
+            expect("ready"),
+            reply(&line),
+            ScriptStep::Stall {
+                prefix: "operation-accepted".into(),
+            },
+            expect("refused"),
+        ];
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "go-missing"),
+            "{exit:?}"
+        );
+        assert!(lab.lines().contains(&"wrk> refused go-missing".to_owned()));
+        no_effect(&lab);
+
+        // A reservation whose nonce differs from the operation line's.
+        let lab = Lab::with_text(&[], |t| {
+            t.replacen(NONCE, "fedcba9876543210fedcba9876543210", 1)
+        });
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.pop();
+        script.push(expect("refused"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "reservation-nonce"),
+            "{exit:?}"
+        );
+        no_effect(&lab);
+
+        // A bind-node whose path stat reports another inode or devnum. Every
+        // bind record names the fixture's one regular file.
+        let lab = Lab::new(&[]);
+        let parsed = parse_reservation(&lab.fixture.text).unwrap();
+        let bound = lab.fixture.bound.to_str().unwrap();
+        assert!(parsed
+            .nodes
+            .iter()
+            .all(|n| n.path == bound && (n.major, n.minor) == (0, 0)));
+        assert!(parsed.media.iter().all(|m| m.path == bound));
+        for (from, to) in [(" 0:0 ", " 0:0 1"), (" 0:0 ", " 81:5 ")] {
+            let lab = Lab::with_text(&[], |t| {
+                let at = t.find("bind-node ov7251_4-0060").expect("ir bind-node");
+                let (head, tail) = t.split_at(at);
+                format!("{head}{}", tail.replacen(from, to, 1))
+            });
+            let line = lab.line("rgb-ir-rgb", "none", &[]);
+            let mut script = opening(&line);
+            script.pop();
+            script.push(expect("refused"));
+            let exit = lab.run(script, ScriptedHelper::good()).exit();
+            assert!(
+                matches!(&exit, Exit::Refused(r) if r == "binding-changed"),
+                "{to}: {exit:?}"
+            );
+            no_effect(&lab);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_intent_refuses_before_effect() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let journal = lab.journal();
+        journal.fail_next_begin(libc::EIO);
+        let mut script = opening(&line);
+        script.pop();
+        script.push(expect("hold"));
+        let exit = lab.run_io(journal, script, ScriptedHelper::good()).exit();
+        // Step 2 passed: the hold names the attempt record, not a refusal.
+        assert_held(&lab, exit, "attempt-record-failed", 0);
+        assert_eq!(lab.count("dev"), 0);
+        assert_eq!(lab.count("jrn"), 0);
+        assert!(!lab.lines().contains(&"wrk> attempt-recorded".to_owned()));
+        assert!(!lab.exists("attempt.unresolved"));
+    }
+
+    #[test]
+    fn handle_reads_follow_the_attempt_record() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let exit = lab
+            .run(whole(&line, IR_RGB_IR, [None; 3]), ScriptedHelper::good())
+            .exit();
+        assert!(matches!(exit, Exit::Complete), "{exit:?}");
+        let lines = lab.lines();
+        let first_dev = lines
+            .iter()
+            .position(|l| l.starts_with("dev"))
+            .expect("dev");
+        let dirsync = lab.position("jrn dirsync");
+        assert!(lab.position("jrn write attempt") < dirsync);
+        assert!(dirsync < first_dev, "{lines:#?}");
+        assert!(lab.position("wrk> attempt-recorded") < first_dev);
+    }
+
+    #[test]
+    fn graph_mismatch_after_the_attempt_record_holds() {
+        let lab = Lab::new(&[]);
+        lab.sim.mutate_link(FRONT, 0, 0x1);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.push(expect("hold"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "graph-mismatch", 2);
+        assert_eq!(lab.writes_after(0), Vec::<String>::new());
+        assert_eq!(lab.count("wrk> phase-begin"), 0);
+        assert!(lab.exists("attempt.unresolved"));
+    }
+
+    #[test]
+    fn prior_phase_confirmation_cannot_clear_a_later_phase() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, false, None));
+        script.extend(phase(2, true, None));
+        script.push(expect("phase-begin 3"));
+        script.push(expect("phase-end 3"));
+        script.push(reply("phase-confirmed 1"));
+        script.push(expect("hold"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "protocol", 2);
+        assert!(lab.lines().contains(&"wrk< phase-confirmed 1".to_owned()));
+        assert_eq!(lab.count("wrk> graph-restored"), 0);
+        assert_eq!(lab.count("wrk> release-request"), 0);
+        assert!(lab.exists("attempt.unresolved"));
+    }
+
+    #[test]
+    fn entry_owner_loss_blocks_the_next_phase() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            expect("ports-query"),
+            reply("ports-idle"),
+            expect("phase-end 1"),
+            reply("hold observer-lost"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        // The media nodes and the IR phase's three nodes.
+        assert_held(&lab, exit, "supervisor-hold", 5);
+        assert_eq!(lab.count("wrk> phase-begin 2"), 0);
+        assert_eq!(lab.count("wrk> phase-begin 3"), 0);
+        assert!(lab.exists("undo.1"));
+        assert!(lab.exists("attempt.unresolved"));
+        assert_eq!(lab.count("dev setup-link 0x0"), 0);
+    }
+
+    #[test]
+    fn graph_mismatch_after_a_phase_holds() {
+        let lab = Lab::new(&[]);
+        let sim = lab.sim.clone();
+        let helper = ScriptedHelper::good().hook(3, move || sim.mutate_link(FRONT, 0, 0x1));
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, false, None));
+        script.extend(phase(2, true, None));
+        script.extend(phase(3, false, None));
+        script.push(expect("hold"));
+        let exit = lab.run(script, helper).exit();
+        let mark = lab.position("wrk< phase-confirmed 3");
+        assert_eq!(lab.writes_after(mark), Vec::<String>::new());
+        assert_held(&lab, exit, "graph-mismatch", 2);
+        assert_eq!(lab.count("wrk> graph-restored"), 0);
+    }
+
+    #[test]
+    fn helper_exit_3_refuses_only_with_evidence_and_ends_the_schedule() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, false, None));
+        script.extend(closing("refused"));
+        let exit = lab
+            .run(script, ScriptedHelper::new(vec![Play::Exit(3)]))
+            .exit();
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "refused-at-helper-3"),
+            "{exit:?}"
+        );
+        let lines = lab.lines();
+        for want in [
+            "wrk> phase-end 1 rgb refused-at-helper-3",
+            "wrk> graph-restored",
+            "wrk< released",
+            "wrk> refused refused-at-helper-3",
+        ] {
+            assert!(lines.contains(&want.to_owned()), "{want}");
+        }
+        assert_eq!(lab.count("wrk> phase-begin"), 1);
+        assert!(lab.exists("attempt.refused"));
+        assert!(!lab.exists("attempt.unresolved"));
+
+        // Without the confirmation the refusal is a hold.
+        let lab = Lab::new(&[]);
+        let line = lab.line(
+            "rgb-ir-rgb",
+            "none",
+            &[("phase-confirm-ms=5000", "phase-confirm-ms=100")],
+        );
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            ScriptStep::Stall {
+                prefix: "phase-end 1".into(),
+            },
+        ]);
+        let exit = lab
+            .run(script, ScriptedHelper::new(vec![Play::Exit(3)]))
+            .exit();
+        assert_held(&lab, exit, "confirmation-missing", 2);
+        assert_eq!(lab.count("wrk> graph-restored"), 0);
+        assert!(lab.exists("attempt.unresolved"));
+    }
+
+    #[test]
+    fn helper_death_or_kill_holds() {
+        for (play, kind) in [
+            (Play::Signalled, "signalled"),
+            (Play::Killed, "killed"),
+            (Play::Unreaped, "unreaped"),
+            (Play::Exit(7), "exited"),
+        ] {
+            let lab = Lab::new(&[]);
+            let line = lab.line("rgb-ir-rgb", "none", &[]);
+            let mut script = opening(&line);
+            script.extend([expect("phase-begin 1"), expect("hold")]);
+            let exit = lab.run(script, ScriptedHelper::new(vec![play])).exit();
+            assert_held(&lab, exit, &format!("helper-{kind}"), 2);
+            assert_eq!(lab.count("wrk> phase-end"), 0, "{kind}");
+            assert!(lab.exists("attempt.unresolved"));
+        }
+    }
+
+    #[test]
+    fn malformed_helper_output_holds() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([expect("phase-begin 1"), expect("hold")]);
+        let exit = lab
+            .run(script, ScriptedHelper::new(vec![Play::WrongDigest]))
+            .exit();
+        assert_held(&lab, exit, "helper-malformed-output", 2);
+        assert_eq!(lab.count("wrk> phase-end"), 0);
+    }
+
+    #[test]
+    fn lost_final_observation_is_not_complete() {
+        let lab = Lab::new(&[]);
+        let line = lab.line(
+            "rgb-ir-rgb",
+            "none",
+            &[("control-ms=5000", "control-ms=100")],
+        );
+        let mut script = whole(&line, RGB_IR_RGB, [None; 3]);
+        script.truncate(script.len() - 2);
+        script.push(ScriptStep::Stall {
+            prefix: "release-request".into(),
+        });
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "release-missing", 2);
+        assert!(lab.exists("attempt.unresolved"));
+        assert_eq!(lab.count("wrk> complete"), 0);
+    }
+
+    #[test]
+    fn resolve_failure_after_release_holds() {
+        let lab = Lab::new(&[]);
+        let dir = lab.journal_dir.clone();
+        // Another writer resolved the attempt behind the worker's back.
+        let helper = ScriptedHelper::good().hook(3, move || {
+            fs::write(dir.join("attempt.refused"), b"").unwrap();
+        });
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = whole(&line, RGB_IR_RGB, [None; 3]);
+        script.pop();
+        script.push(expect("hold"));
+        let exit = lab.run(script, helper).exit();
+        assert!(lab.lines().contains(&"wrk< released".to_owned()));
+        assert_held(&lab, exit, "resolve-failed", 2);
+        assert!(lab.exists("attempt.unresolved"));
+        assert!(!lab.exists("attempt.complete"));
+    }
+
+    #[test]
+    fn clearance_token_reuse_holds_without_arming() {
+        let lab = Lab::new(&[]);
+        lab.sim.watch_journal(lab.journal_dir.clone());
+        let token = "00000000000000a1";
+        let line = lab.line("ir-rgb-ir", "1,3", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, true, Some(token)));
+        script.extend(phase(2, false, None));
+        script.extend([
+            expect("phase-begin 3"),
+            ScriptStep::GatedReply {
+                prefix: "arm-request 3".into(),
+                reply: format!("clear 3 {token}"),
+                after: Duration::from_millis(100),
+            },
+            expect("ports-query"),
+            reply("ports-idle"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        let mark = lab.position("wrk> phase-begin 3 ir");
+        assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 1, "phase 1 armed once");
+        assert!(lab
+            .lines()
+            .iter()
+            .skip(mark)
+            .all(|l| !l.starts_with("dev s-ctrl 0x9c090e 1")));
+        assert!(lab.exists("arm.1"));
+        assert!(!lab.exists("arm.3"));
+        assert!(lab.exists("undo.3"));
+        assert_held(&lab, exit, "ir-held-at-clearance", 5);
+        assert_eq!(lab.sim.strobe(), (0, 0));
+    }
+
+    #[test]
+    fn follow_up_start_refuses_on_an_unresolved_attempt() {
+        let lab = Lab::new(&[]);
+        let line = lab.line(
+            "rgb-ir-rgb",
+            "none",
+            &[("control-ms=5000", "control-ms=100")],
+        );
+        let mut script = whole(&line, RGB_IR_RGB, [None; 3]);
+        script.truncate(script.len() - 2);
+        script.push(ScriptStep::Stall {
+            prefix: "release-request".into(),
+        });
+        let first = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, first, "release-missing", 2);
+        let names = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = names(&lab.journal_dir);
+        lab.timeline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let mut script = opening(&line);
+        script.pop();
+        script.push(expect("hold"));
+        let second = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, second, "unresolved-attempt", 0);
+        assert_eq!(lab.count("jrn"), 0);
+        assert_eq!(lab.count("dev"), 0);
+        assert_eq!(names(&lab.journal_dir), before);
+    }
+
+    #[test]
+    fn a_hold_parks_every_open_node() {
+        // A hold from bind: the strobe reads 1, so the fault parks the
+        // three IR nodes; the operation adds its two media nodes.
+        let lab = Lab::new(&[]);
+        lab.sim.preset_strobe(1);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([expect("phase-begin 1"), expect("hold")]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "ir-held-at-control-preflight", 5);
+
+        // A hold from burst with the stream still on: the ports are busy,
+        // so the operation parks the phase.
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            expect("ports-query"),
+            reply("ports-busy front-port"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(lab.sim.streaming(), "the stream is live while held");
+        assert_eq!(lab.count("dev streamoff"), 0);
+        assert_held(&lab, exit, "ir-held-at-ports-idle", 5);
+        assert!(!lab.sim.streaming(), "closing the parked nodes stops it");
+    }
+
+    #[test]
+    fn final_restore_returns_every_link_to_its_record() {
+        let state = "state 3 cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1";
+        let lab = Lab::new(&[state]);
+        let sim = lab.sim.clone();
+        let helper = ScriptedHelper::good().hook(3, move || sim.mutate_link(FRONT, 0, 0x1));
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab.run(whole(&line, RGB_IR_RGB, [None; 3]), helper).exit();
+        assert!(matches!(exit, Exit::Complete), "{exit:?}");
+        let confirmed = lab.position("wrk< phase-confirmed 3");
+        let restored = lab.position("wrk> graph-restored");
+        let between: Vec<String> = lab.lines()[confirmed..restored]
+            .iter()
+            .filter(|l| l.starts_with("dev setup-link"))
+            .cloned()
+            .collect();
+        assert_eq!(between, ["dev setup-link 0x0"]);
+        assert_eq!(lab.count("dev setup-link"), 3);
+
+        // A restore that fails holds.
+        let lab = Lab::new(&[state]);
+        let sim = lab.sim.clone();
+        let helper = ScriptedHelper::good().hook(3, move || sim.mutate_link(FRONT, 0, 0x1));
+        lab.sim
+            .fail_nth(Call::SetupLink, 3, FailMode::Before, libc::EIO);
+        let mut script = whole(&line_for(&lab), RGB_IR_RGB, [None; 3]);
+        script.truncate(script.len() - 4);
+        script.push(expect("hold"));
+        let exit = lab.run(script, helper).exit();
+        assert_held(&lab, exit, "restore-failed", 2);
+        assert_eq!(lab.count("wrk> graph-restored"), 0);
+        assert!(lab.exists("attempt.unresolved"));
+    }
+
+    fn line_for(lab: &Lab) -> String {
+        lab.line("rgb-ir-rgb", "none", &[])
+    }
+
+    #[test]
+    fn receipts_carry_digests_not_pixels() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab
+            .run(whole(&line, RGB_IR_RGB, [None; 3]), ScriptedHelper::good())
+            .exit();
+        assert!(matches!(exit, Exit::Complete), "{exit:?}");
+        for n in 1..=3u8 {
+            let path = lab.journal_dir.join(format!("receipt.{n}"));
+            let bytes = fs::read(&path).expect("receipt");
+            assert!(
+                !bytes.windows(MARKER.len()).any(|w| w == MARKER),
+                "receipt.{n} holds pixel bytes"
+            );
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+            let text = String::from_utf8(bytes).expect("text");
+            for l in text.lines() {
+                assert!(
+                    !l.is_empty()
+                        && l.bytes().all(|b| b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || b" .:_=-".contains(&b)),
+                    "receipt.{n}: {l:?}"
+                );
+            }
+            let kind = if n == 2 { "ir" } else { "rgb" };
+            let head: Vec<&str> = text.lines().take(3).collect();
+            assert_eq!(
+                head,
+                ["receipt v1", &format!("phase {n} {kind}"), "outcome done"]
+            );
+        }
+        let rgb = fs::read_to_string(lab.journal_dir.join("receipt.1")).unwrap();
+        assert!(rgb.contains("\nframes 1\nframe 0 123456789 "), "{rgb}");
+        let ir = fs::read_to_string(lab.journal_dir.join("receipt.2")).unwrap();
+        for want in ["frames 8", "armed 0", "formats unchecked"] {
+            assert!(ir.lines().any(|l| l == want), "{want}: {ir}");
+        }
+        assert_eq!(ir.lines().filter(|l| l.starts_with("frame ")).count(), 8);
     }
 }

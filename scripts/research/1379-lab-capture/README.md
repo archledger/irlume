@@ -489,13 +489,17 @@ plan must resolve.
   simulator's is 1 to 32; only the fake's gain range is the lab's.
 - A phase that holds before its after-phase checks pass writes no
   receipt, so frames captured before the hold are on no record; the
-  `arm.<n>` record still shows the armed window.
+  `arm.<n>` record still shows the armed window. Decided: a hold owes no
+  receipt; its evidence is the attempt record, the arm records and the
+  hold reason.
 - `arm-recorded` carries the SHA-256 of the bytes of the `arm.<ordinal>`
   record, so the supervisor can later hash the record and compare (the
   owner's decision, recorded in the design).
 - The reservation parser is a line-for-line port of the C++ one, so it
   accepts leading zeros and any byte but space and newline in the `front`,
   `media`, `ipa` and path tokens, and any `u32` as the `ir` bus code.
+  Decided: it stays the port, its leniency accepted, until the supervisor
+  writes reservations.
 - `burst` returns `parked: None` on a hold while `bind` and `finish` return
   `Some`; the one caller is right today, and the type does not enforce it.
   Make `burst` consume the phase or return a token that `finish` requires.

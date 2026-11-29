@@ -697,6 +697,16 @@ The twelve tasks ran on `feat/1379-native-backend` and ended with a whole-branch
 - `run_helper` refuses a deadline under 1 ms; a failed `execve` ends `Signalled`. `Frame`'s `Debug` prints the geometry and the length only.
 - The dequeued timestamp saturates. Tests now pin the ruled refusals of the operation line, the reservation, the binding check and the IR phase.
 
+### Decisions by the owner after the final review
+
+Recorded with their evidence in the design's section "Decisions after the final review".
+
+- The RGB helper's frame sequences strictly increase in file order; gaps are lost frames and timestamps are not compared.
+- A clearance expires: the window of `clearance-ms` from `arm-request` must be open when the arm record is written and again when the strobe is written, else the burst refuses without arming.
+- `arm-recorded` carries the SHA-256 of the bytes of the `arm.<ordinal>` record, not the operation line's.
+- A hold owes no receipt; its evidence is the attempt record, the arm records and the hold reason.
+- The reservation parser stays the line-for-line port of the C++ one, its leniency accepted, until the supervisor writes reservations.
+
 ### Known and left for rung 2
 
 The README's "Rung 2 handoff" section lists what rung 2's plan must resolve.

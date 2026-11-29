@@ -186,3 +186,13 @@ Rungs 1 to 3 each get their own plan and pull request, and each reruns its proof
 - the simulator's internal structure, buffer allocator and frame patterns;
 - the exact port boundary in `ipu3-cio2.c`, within the rule that only the hardware access layer and the reviewed instrumentation change;
 - the subset of cases rung 3 runs.
+
+## Decisions after the final review
+
+The owner took these five decisions on 2026-11-29, after rung 1's final review. The crate's README states how the code follows them.
+
+1. **The RGB helper's frames carry strictly increasing sequence numbers.** In the memfd's file order each frame's sequence is greater than the one before it; a gap is a lost frame, and timestamps are not compared. This is step 8's rule for IR frames and nothing more. CIO2 numbers a buffer when its frame completes and advances the count for every completed frame, with or without a buffer queued to receive it ([ipu3-cio2.c](https://github.com/gregkh/linux/blob/988117cc1bb17338c586a4e21ade88b5397eac33/drivers/media/pci/intel/ipu3/ipu3-cio2.c#L588-L595)), and resets it at each stream start ([ipu3-cio2.c](https://github.com/gregkh/linux/blob/988117cc1bb17338c586a4e21ade88b5397eac33/drivers/media/pci/intel/ipu3/ipu3-cio2.c#L1000)); libcamera numbers the requests queued over one capture session and asserts the count is 0 at each start ([camera.cpp](https://github.com/libcamera-org/libcamera/blob/df8e348d64b4932a0676256ed24f0da3ee9438bc/src/libcamera/camera.cpp#L662-L670), [camera.cpp](https://github.com/libcamera-org/libcamera/blob/df8e348d64b4932a0676256ed24f0da3ee9438bc/src/libcamera/camera.cpp#L1410)); and [step 8](#4-ir-phase) orders by sequence, never by timestamp.
+2. **A clearance expires.** The window of `clearance-ms` from `arm-request` must still be open when the arm record is written and again when the strobe is written; a closed window refuses the burst without arming. Step 7's "fresh clearance" is bounded by this window.
+3. **`arm-recorded` carries the SHA-256 of the bytes of the `arm.<ordinal>` record**, so the supervisor can later hash the record and compare.
+4. **A hold owes no receipt.** A receipt exists only for a phase that passed its after-phase checks; a hold's evidence is the attempt record, the arm records and the hold reason.
+5. **The reservation parser stays the line-for-line port of the C++ one** until the supervisor writes reservations. Its leniency (leading zeros, most bytes in names, any number as the IR bus code) is accepted until then.

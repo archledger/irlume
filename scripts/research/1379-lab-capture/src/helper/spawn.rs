@@ -176,21 +176,32 @@ fn mode_token(mode: RgbMode) -> &'static str {
 /// it sends `SIGKILL` through the pidfd and waits [`KILL_WAIT_MS`] more.
 /// Keeps the first `stderr_cap` bytes of the helper's stderr. The calling
 /// thread is the helper's parent for `PR_SET_PDEATHSIG`, which fires when
-/// that thread exits, so the thread must outlive an unreaped helper.
+/// that thread exits, so the thread must outlive an unreaped helper. The
+/// caller must run [`check_helper`] on `spec` first: this function does
+/// not check the helper's file.
 ///
 /// # Errors
 ///
-/// `InvalidInput` while `SIGCHLD` is ignored, before anything is spawned,
-/// since the kernel would reap the child behind the pidfd; the error of
-/// creating the memfd, socket, pipe or pidfd, or of the spawn. Once the
-/// child is reaped, `InvalidData` for a malformed control message, or the
-/// error of a read, in place of the outcome. A child that is still not
-/// reaped is [`HelperOutcome::Unreaped`], never an error.
+/// `InvalidInput` for a deadline under 1 ms, and while `SIGCHLD` is
+/// ignored, before anything is spawned, since the kernel would reap the
+/// child behind the pidfd; the error of creating the memfd, socket, pipe or
+/// pidfd, or of the spawn. A failed `execve` is no error here: the child
+/// has already closed the pipe std reports it through, so it aborts on its
+/// own and the run ends [`HelperOutcome::Signalled`]. Once the child is
+/// reaped, `InvalidData` for a malformed control message, or the error of
+/// a read, in place of the outcome. A child that is still not reaped is
+/// [`HelperOutcome::Unreaped`], never an error.
 pub fn run_helper(
     spec: &HelperSpec,
     contract: &HelperContract,
     stderr_cap: usize,
 ) -> io::Result<HelperOutcome> {
+    if contract.deadline < Duration::from_millis(1) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "helper deadline under 1 ms",
+        ));
+    }
     if sigchld_ignored()? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -567,6 +578,9 @@ impl Reader {
                 }
             }
             match got as usize {
+                // A zero-length datagram reads as the end of the stream
+                // too, so the rest of the helper's messages are not read;
+                // the operation does not read messages at all.
                 0 => self.control_open = false,
                 protocol::LEN if self.messages.len() < MAX_MESSAGES => {
                     match protocol::decode(&bytes) {

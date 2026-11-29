@@ -33,9 +33,20 @@ pub const RECORD_LEN: usize = 64;
 /// The most frames one contract asks for: the operation line's
 /// `rgb-frames` maximum.
 pub const MAX_FRAMES: u32 = 64;
-/// The seals the memfd carries before the spawn, read back exactly.
+/// The seals the memfd carries before the spawn; the read-back accepts
+/// these, or these and `F_SEAL_EXEC` (see `seals_accepted`).
 pub const SEALS: i32 = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
 const NAME: &CStr = c"book2-lab-rgb";
+
+/// Whether `F_GET_SEALS` read back the seals the memfd must carry:
+/// exactly [`SEALS`], or [`SEALS`] and `F_SEAL_EXEC`. With the sysctl
+/// `vm.memfd_noexec` at 1 or more, the kernel adds `MFD_NOEXEC_SEAL` to a
+/// memfd created without an exec flag (`check_sysctl_memfd_noexec` in
+/// `mm/memfd.c`), and with it `F_SEAL_EXEC`; any other bit, or a failed read
+/// (-1), refuses.
+fn seals_accepted(seals: i32) -> bool {
+    seals == SEALS || seals == SEALS | libc::F_SEAL_EXEC
+}
 
 /// One frame the helper reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +111,8 @@ impl OutputMemfd {
     ///
     /// `InvalidInput` for a frame budget outside 1 to [`MAX_FRAMES`]; the
     /// error of `memfd_create`, `ftruncate` or `F_ADD_SEALS`; `Other` when
-    /// `F_GET_SEALS` reads back anything but [`SEALS`].
+    /// `F_GET_SEALS` reads back anything but [`SEALS`], alone or with
+    /// `F_SEAL_EXEC`.
     pub fn create(contract: &HelperContract) -> io::Result<Self> {
         if !(1..=MAX_FRAMES).contains(&contract.frames) {
             return Err(io::Error::new(
@@ -129,7 +141,7 @@ impl OutputMemfd {
         }
         let memfd = Self { file, size };
         let seals = memfd.seals();
-        if seals != SEALS {
+        if !seals_accepted(seals) {
             return Err(io::Error::other(format!(
                 "helper memfd seals read back as {seals:#x}, not {SEALS:#x}"
             )));
@@ -251,6 +263,16 @@ mod tests {
     use std::io;
     use std::os::unix::fs::FileExt;
     use std::time::Duration;
+
+    #[test]
+    fn seal_readback_accepts_the_seals_and_the_kernels_exec_seal_only() {
+        use super::{seals_accepted, SEALS};
+        assert!(seals_accepted(SEALS));
+        assert!(seals_accepted(SEALS | libc::F_SEAL_EXEC));
+        assert!(!seals_accepted(SEALS | libc::F_SEAL_WRITE));
+        assert!(!seals_accepted(SEALS & !libc::F_SEAL_SEAL));
+        assert!(!seals_accepted(-1));
+    }
 
     const CONTRACT: HelperContract = HelperContract {
         id: CONTRACT_ID,

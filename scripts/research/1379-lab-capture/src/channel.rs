@@ -390,7 +390,9 @@ impl Channel {
     /// `Io(UnexpectedEof)` when the supervisor's end is closed before a whole
     /// line arrives, another `Io` for a failed `poll` or `read`, and
     /// `Malformed` for a line [`parse_supervisor_line`] refuses or one that
-    /// passes [`MAX_LINE`] bytes before its newline.
+    /// passes [`MAX_LINE`] bytes before its newline. After a `Malformed`
+    /// line the channel is unusable: the tail of an oversize line would
+    /// parse as a fresh line, so the caller must hold, never read on.
     pub fn recv(&mut self, timeout: Duration) -> Result<Option<SupervisorLine>, ProtocolError> {
         let start = Instant::now();
         loop {
@@ -849,6 +851,32 @@ mod tests {
             other => panic!("gated close: {other:?}"),
         }
         supervisor.finish(channel);
+    }
+
+    #[test]
+    fn line_split_across_two_writes_is_one_line() {
+        let (mut channel, _from_worker, mut to_worker) = channel();
+        to_worker.write_all(b"ports-").expect("write");
+        assert!(channel.await_input(WAIT));
+        assert_eq!(channel.recv(Duration::from_millis(20)).expect("half"), None);
+        to_worker.write_all(b"idle\n").expect("write");
+        assert_eq!(
+            channel.recv(WAIT).expect("whole"),
+            Some(SupervisorLine::PortsIdle)
+        );
+    }
+
+    #[test]
+    fn end_of_file_after_a_partial_line_is_an_error() {
+        let (mut channel, _from_worker, mut to_worker) = channel();
+        to_worker.write_all(b"ports-id").expect("write");
+        drop(to_worker);
+        match channel.recv(WAIT) {
+            Err(ProtocolError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            }
+            other => panic!("end of file in a line: {other:?}"),
+        }
     }
 
     #[test]

@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! The supervisor's operation line: `operation v1`, then one `key=value`
-//! token per field, in [`FIELDS`] order.
+//! One lab operation, from the supervisor's operation line to `complete`,
+//! `refused` or a hold.
 //!
-//! [`Operation`] keeps the line it was parsed from, so [`Operation::digest`]
-//! is the SHA-256 of exactly the bytes passed to [`parse_operation`].
+//! [`parse_operation`] reads the operation line: `operation v1`, then one
+//! `key=value` token per field, in [`FIELDS`] order. [`Operation`] keeps the
+//! line it was parsed from, so [`Operation::digest`] is the SHA-256 of
+//! exactly the bytes passed to [`parse_operation`]. [`accept_operation`]
+//! receives and answers that line; [`run_operation`] then records the
+//! attempt, runs the three phases (the IR phase through [`IrPhase`], the RGB
+//! phase through a [`HelperRunner`]), writes a receipt per phase, restores
+//! the graph, releases and resolves the attempt, or holds with every open
+//! node parked.
 
 use std::fmt;
 use std::fs::{self, DirBuilder};
@@ -355,7 +362,9 @@ pub trait HelperRunner {
 /// The stderr bytes [`SysHelperRunner`] keeps.
 const STDERR_CAP: usize = 64 * 1024;
 
-/// The real helper: [`check_helper`], then [`run_helper`].
+/// The real helper: [`check_helper`], then [`run_helper`]. The thread that
+/// calls `run` is the helper's parent for `PR_SET_PDEATHSIG`, which fires
+/// when that thread exits, so it must outlive an unreaped helper.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SysHelperRunner;
 
@@ -437,7 +446,10 @@ pub fn accept_operation(channel: &mut Channel, wait: Duration) -> Result<Operati
 /// Runs an accepted operation from `go` to `complete`, `refused` or a
 /// hold: design section 2 read with lab boundary section 1. Nothing is
 /// opened before the attempt record is synced, and no phase begins before
-/// the previous one is confirmed.
+/// the previous one is confirmed. The calling thread is the parent of every
+/// helper a [`SysHelperRunner`] spawns, for `PR_SET_PDEATHSIG`, which fires
+/// when that thread exits: it must outlive an unreaped helper, so run this
+/// on a thread that lives as long as the process.
 pub fn run_operation(env: &OperationEnv, io: &mut OperationIo, channel: &mut Channel) -> Exit {
     let mut run = Run {
         op: &env.operation,
@@ -1723,9 +1735,10 @@ mod run_tests {
     const RGB_IR_RGB: [bool; 3] = [false, true, false];
     const IR_RGB_IR: [bool; 3] = [true, false, true];
 
-    /// Checks a hold: the reason, `hold <reason>` on the wire, `parked`
-    /// holding `nodes` nodes, no node closed from the hold on and every
-    /// parked node closed once `parked` drops.
+    /// Checks a hold: the reason, `hold <reason>` on the wire once, no
+    /// other worker line and no device write after it, `parked` holding
+    /// `nodes` nodes, no node closed from the hold on and every parked node
+    /// closed once `parked` drops.
     fn assert_held(lab: &Lab, exit: Exit, reason: &str, nodes: usize) {
         let Exit::Hold {
             reason: got,
@@ -1736,6 +1749,13 @@ mod run_tests {
         };
         assert_eq!(got, reason);
         let held = lab.position(&format!("wrk> hold {reason}"));
+        assert_eq!(lab.count("wrk> hold "), 1, "one hold line");
+        assert!(
+            lab.lines()[held + 1..]
+                .iter()
+                .all(|l| !l.starts_with("wrk>") && !WRITES.iter().any(|w| l.starts_with(w))),
+            "a worker line or a device write after the hold"
+        );
         assert_eq!(parked.len(), nodes, "parked nodes");
         // Nodes of a phase that ended before the hold closed then; none
         // closes from the hold decision on.

@@ -294,7 +294,10 @@ arg, 16 zero bytes.
 
 `memfd_create("book2-lab-rgb", MFD_CLOEXEC | MFD_ALLOW_SEALING)`, sized
 `64 + rgb-frames * (64 + bytes-per-frame)` and sealed
-`F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL`. A 64-byte header (`B2LABRG1`,
+`F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL`. The seals are read back and
+must be exactly those, or those and `F_SEAL_EXEC`, which the kernel adds to
+a memfd created without an exec flag when `vm.memfd_noexec` is 1 or more
+(`check_sysctl_memfd_noexec` in `mm/memfd.c`). A 64-byte header (`B2LABRG1`,
 version 1, header length 64, contract id, frames written, width, height,
 Y and UV strides, bytes per frame, zeros), then per frame a 64-byte record
 (sequence, status, `CLOCK_MONOTONIC` timestamp in ns, zeros, SHA-256 of the
@@ -324,7 +327,9 @@ ir>`; `outcome <done or refused-at-step>`; `frames <n>`; for an IR phase
 `pre-arm`, `partial`, `gaps`, `padding-chunks`, `armed <0 or 1>` and
 `formats <checked or unchecked>`; then `frame <sequence> <timestamp-ns>
 <64 hex>` per frame. `armed` is 1 exactly when that burst issued the strobe
-write of 1, never merely because the schedule asked for it.
+write of 1, never merely because the schedule asked for it. `formats
+checked` means the ordinal has `fmt` states: the receipt is written before
+they are compared after `phase-confirmed`, and a mismatch then holds.
 
 ### Reservation records this rung adds
 

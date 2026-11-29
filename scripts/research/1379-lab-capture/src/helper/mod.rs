@@ -28,7 +28,7 @@ mod tests {
     use std::io;
     use std::mem::{ManuallyDrop, MaybeUninit};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+    use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process;
     use std::sync::mpsc;
@@ -629,6 +629,40 @@ mod tests {
         assert_eq!(stderr, b"", "{shown}");
         assert_eq!(messages, []);
         assert!(!ran(&spec));
+        assert_eq!(children(), []);
+    }
+
+    #[test]
+    fn deadline_under_a_millisecond_is_refused_before_the_spawn() {
+        let _children = child_lock();
+        let case = CaseDir::new();
+        let spec = spec(&case, "complete", worker());
+        let error = run_helper(&spec, &contract(8, Duration::from_micros(999)), STDERR_CAP)
+            .expect_err("a sub-millisecond deadline");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!ran(&spec));
+        assert_eq!(children(), []);
+    }
+
+    #[test]
+    fn failed_execve_is_not_a_spawn_error() {
+        // A 0755 file the kernel refuses to execute: its interpreter does
+        // not exist, so execve fails with ENOENT and no shell is tried.
+        let _children = child_lock();
+        let case = CaseDir::new();
+        let mut spec = spec(&case, "complete", worker());
+        let program = case.join("not-an-executable");
+        fs::write(&program, b"#!/nonexistent/book2-lab-interpreter\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        spec.program = program;
+        spec.prefix_args.clear();
+        let outcome = run_helper(&spec, &contract(8, GENEROUS), STDERR_CAP)
+            .expect("an outcome, not a spawn error");
+        let shown = show(&outcome);
+        assert!(
+            matches!(outcome, HelperOutcome::Signalled { .. }),
+            "{shown}"
+        );
         assert_eq!(children(), []);
     }
 

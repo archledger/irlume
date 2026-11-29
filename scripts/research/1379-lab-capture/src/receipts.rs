@@ -37,7 +37,10 @@ pub struct IrCounts {
     /// This burst issued the strobe write of 1, whether it then completed
     /// or refused; never set only because the schedule asked for an arm.
     pub armed: bool,
-    /// The ordinal has `fmt` states, so formats were compared.
+    /// The ordinal has `fmt` states. The receipt is written before they are
+    /// compared, after `phase-confirmed`; a mismatch then holds, so
+    /// `formats checked` says the phase has fmt states, not that they
+    /// matched.
     pub formats_checked: bool,
 }
 

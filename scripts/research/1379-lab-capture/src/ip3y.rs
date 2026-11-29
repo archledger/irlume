@@ -86,10 +86,21 @@ pub enum Ip3yError {
 }
 
 /// One validated `ip3y` payload: exactly `size_image` bytes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Frame<'a> {
     geom: Geometry,
     data: &'a [u8],
+}
+
+/// The geometry and the payload's length only: a frame's bytes never reach
+/// a log.
+impl std::fmt::Debug for Frame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("geom", &self.geom)
+            .field("len", &self.data.len())
+            .finish()
+    }
 }
 
 impl<'a> Frame<'a> {
@@ -346,8 +357,10 @@ mod tests {
             let geom = Geometry::new(width, 3).expect("geometry");
             let samples = random_samples(&mut rng, width as usize * 3);
             let (mut mapped, plane) = build(geom, &samples);
+            // The six padding bits of each chunk's last byte, spelled
+            // independently of the decoder's mask.
             for chunk in mapped[OFFSET..OFFSET + geom.size_image()].chunks_exact_mut(CHUNK_BYTES) {
-                chunk[CHUNK_BYTES - 1] |= PADDING_MASK;
+                chunk[CHUNK_BYTES - 1] |= 0xfc;
             }
             let frame = Frame::from_plane(geom, plane, &mapped).expect("complete payload");
             let chunks_per_row = geom.bytes_per_line() / CHUNK_BYTES;
@@ -357,7 +370,32 @@ mod tests {
                 "width {width}"
             );
             assert_round_trip(&frame, &samples);
+
+            // Only the lowest padding bit, 0x04, in one chunk.
+            let (mut mapped, plane) = build(geom, &samples);
+            mapped[OFFSET + CHUNK_BYTES - 1] |= 0x04;
+            let frame = Frame::from_plane(geom, plane, &mapped).expect("complete payload");
+            assert_eq!(frame.padding_chunks(), 1, "width {width}");
+            assert_round_trip(&frame, &samples);
         }
+    }
+
+    #[test]
+    fn frame_debug_prints_the_geometry_and_length_only() {
+        let geom = Geometry::new(25, 1).expect("geometry");
+        let samples = vec![0x2ab; 25];
+        let (mapped, plane) = build(geom, &samples);
+        let frame = Frame::from_plane(geom, plane, &mapped).expect("complete payload");
+        let shown = format!("{frame:?}");
+        assert!(
+            shown.contains("width: 25") && shown.contains("height: 1"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!("len: {}", geom.size_image())),
+            "{shown}"
+        );
+        assert!(!shown.contains('['), "payload bytes printed: {shown}");
     }
 
     #[test]

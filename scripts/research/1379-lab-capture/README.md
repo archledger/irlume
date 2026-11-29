@@ -271,7 +271,7 @@ open node in `Exit::Hold { parked }` instead of dropping it. The library
 returns `Exit::Complete`, `Exit::Refused(reason)` or
 `Exit::Hold { reason, parked }`.
 
-Three rules of the IR fault policy as the crate applies them:
+The rules of the IR fault policy as the crate applies them:
 
 - Every cleanup in the IR phase names its own step. When a cleanup
   completes, the fault keeps its own step and outcome. When a cleanup call
@@ -567,6 +567,12 @@ plan must resolve.
   must still be open when the arm record is written and again when the
   strobe is written, else the burst refuses without arming (the owner's
   decision, recorded in the design).
+- The check immediately before the strobe write also judges the frame
+  deadline: when the two disk syncs and the `arm-recorded` send take
+  longer than `ir-frame-ms` since the last pre-arm dequeue (or than
+  `ir-first-frame-ms` since `STREAMON`, before any frame), a healthy burst
+  refuses at `capture` without arming. Rung 2 must size `ir-frame-ms` with
+  that in mind; the refusal is the safe direction.
 - A `clear` that arrives at once arms the burst before any pre-arm frame
   exists, as the plan's own test specifies; if the supervisor must see
   pre-arm frames before it clears, that is the supervisor's rule.

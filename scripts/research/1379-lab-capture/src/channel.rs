@@ -386,8 +386,10 @@ impl Channel {
     /// The next supervisor line: one already buffered, else one that arrives
     /// before `timeout` passes in real time. `None` at the deadline, also
     /// when the bytes that complete a line are read only at or after a
-    /// positive deadline; those bytes stay buffered. A zero timeout reads
-    /// once and returns a line that read completes.
+    /// positive deadline; those bytes stay buffered. A zero timeout never
+    /// waits: it reads again as long as bytes are readable at once and no
+    /// whole line is buffered, returns the first line those reads complete,
+    /// and `None` once nothing more is readable.
     ///
     /// # Errors
     ///
@@ -415,7 +417,7 @@ impl Channel {
             // Bytes read once a positive deadline has passed are late: a
             // line they complete is not returned, and stays buffered for
             // the next read, where a quiet check refuses it. A zero
-            // timeout is one read now and has no lateness.
+            // timeout never waits, so it has no lateness.
             if !timeout.is_zero() && start.elapsed() >= timeout {
                 return Ok(None);
             }

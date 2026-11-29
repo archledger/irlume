@@ -1,0 +1,30 @@
+[package]
+name = "irlume-book2-lab-capture"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lib]
+name = "irlume_book2_lab_capture"
+path = "src/lib.rs"
+
+[dependencies]
+libc = "=0.2.191"
+
+[lints]
+workspace = true
+
+# Its own workspace, so the root workspace never builds or resolves it. The
+# root's three documentation lints (root Cargo.toml) apply here as well.
+[workspace]
+
+[workspace.lints.clippy]
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+undocumented_unsafe_blocks = "warn"

@@ -1,0 +1,189 @@
+"""B11 guards: the lab capture crate stays outside the product.
+
+Each guard returns its findings as strings; an empty list passes. A guard
+that cannot run (a missing base ref, a failing cargo) raises instead.
+"""
+
+import json
+from pathlib import Path
+import re
+import subprocess
+
+LAB = "scripts/research/1379-lab-capture/"
+ALLOWED = (LAB, "docs/superpowers/")
+LAB_PACKAGE = "irlume-book2-lab-capture"
+LAB_NAMES = ("irlume_book2_lab_capture", "book2_lab_")
+PRODUCT = ("crates/", "fuzz/", "kcm/", "nix/", "packaging/")
+
+TEST_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+INNER_ATTR = re.compile(r"\s*#\s*!\s*\[([^\]]*)\]")
+ENV_READS = re.compile(
+    r"\benv\s*::\s*(?:var|var_os|vars|vars_os)\b"
+    r"|\buse\s+std\s*::\s*env\b"
+    r"|\b(?:option_)?env\s*!"
+    r"|\b(?:secure_)?getenv\b"
+    r"|\benviron\b"
+)
+RAW_STR = re.compile(r'b?r(#*)"')
+CHAR_LIT = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'])'")
+
+
+def _git(repo, *args):
+    return subprocess.run(
+        ("git", "-C", str(repo), *args),
+        check=True, capture_output=True, text=True,
+    ).stdout
+
+
+def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
+    """Every path that differs from `base` outside the lab crate and the plans."""
+    _git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
+    out = _git(repo, "diff", "--name-only", "--no-renames", "-z", base, "--")
+    return [
+        f"changed outside the allowlist: {path}"
+        for path in out.split("\0")
+        if path and not path.startswith(ALLOWED)
+    ]
+
+
+def no_workspace_dependency(repo: Path) -> list[str]:
+    """Root workspace packages that are, or depend on, the lab crate.
+
+    The lab crate is its own workspace root inside the root workspace's
+    directory, so a path dependency on it makes cargo refuse with "multiple
+    workspace roots". That refusal, naming the lab directory, is the finding;
+    any other cargo failure raises.
+    """
+    lab = (Path(repo) / LAB).resolve()
+    run = subprocess.run(
+        ("cargo", "+1.88.0", "metadata", "--format-version", "1", "--no-deps",
+         "--offline", "--manifest-path", "Cargo.toml"),
+        cwd=repo, capture_output=True, text=True,
+    )
+    if run.returncode != 0:
+        if "multiple workspace roots" in run.stderr and str(lab) in run.stderr:
+            return [f"root workspace reaches {LAB_PACKAGE} by path: {run.stderr.strip()}"]
+        raise subprocess.CalledProcessError(run.returncode, run.args, run.stdout, run.stderr)
+    meta = json.loads(run.stdout)
+
+    def in_lab(path):
+        return path is not None and Path(path).resolve().is_relative_to(lab)
+
+    findings = []
+    for package in meta["packages"]:
+        if package["name"] == LAB_PACKAGE or in_lab(package["manifest_path"]):
+            findings.append(f"workspace member is the lab crate: {package['manifest_path']}")
+        for dep in package["dependencies"]:
+            if dep["name"] == LAB_PACKAGE or in_lab(dep.get("path")):
+                findings.append(f"{package['name']} depends on {dep['name']}")
+    return findings
+
+
+def no_lab_types_in_product(repo: Path) -> list[str]:
+    """Product files, tracked or untracked, that name the lab crate."""
+    out = _git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    findings = []
+    for name in sorted(set(out.split("\0"))):
+        path = Path(repo) / name
+        if not name.startswith(PRODUCT) or not path.is_file():
+            continue
+        text = path.read_bytes().decode("utf-8", errors="replace")
+        for number, line in enumerate(text.splitlines(), 1):
+            if any(word in line for word in LAB_NAMES):
+                findings.append(f"{name}:{number}: names the lab crate")
+    return findings
+
+
+def _ident_before(text, i):
+    return i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+
+
+def _code_only(text):
+    """Blank comments and literal contents, keeping offsets and newlines."""
+    out = list(text)
+    i, n = 0, len(text)
+
+    def blank(start, end):
+        for k in range(start, end):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            blank(i, end)
+            i = end
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if text.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif text.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+        elif (raw := RAW_STR.match(text, i)) and not _ident_before(text, i):
+            close = '"' + raw.group(1)
+            end = text.find(close, raw.end())
+            end = n if end < 0 else end + len(close)
+            blank(raw.end(), end - len(close))
+            i = end
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            blank(i + 1, min(j, n))
+            i = j + 1
+        elif char := CHAR_LIT.match(text, i):
+            blank(char.start() + 1, char.end() - 1)
+            i = char.end()
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _item_end(code, start):
+    """End offset of the item that begins at or after `start`."""
+    depth = 0
+    for k in range(start, len(code)):
+        if code[k] == "{":
+            depth += 1
+        elif code[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return k + 1
+        elif code[k] == ";" and depth == 0:
+            return k + 1
+    return len(code)
+
+
+def _test_only(code):
+    pos = 0
+    while attr := INNER_ATTR.match(code, pos):
+        if TEST_ATTR.fullmatch("#[" + attr.group(1) + "]"):
+            return True
+        pos = attr.end()
+    return False
+
+
+def no_environment_reads(crate: Path) -> list[str]:
+    """Environment reads in `src/**/*.rs` outside `#[cfg(test)]` code."""
+    findings = []
+    for path in sorted((Path(crate) / "src").rglob("*.rs")):
+        code = _code_only(path.read_text())
+        if _test_only(code):
+            continue
+        spans = []
+        for attr in TEST_ATTR.finditer(code):
+            if not spans or attr.start() >= spans[-1][1]:
+                spans.append((attr.start(), _item_end(code, attr.end())))
+        for read in ENV_READS.finditer(code):
+            if any(a <= read.start() < b for a, b in spans):
+                continue
+            line = code.count("\n", 0, read.start()) + 1
+            rel = path.relative_to(crate)
+            findings.append(f"{rel}:{line}: reads the environment: {read.group(0)}")
+    return findings

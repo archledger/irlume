@@ -13,7 +13,7 @@
 
 use std::io;
 
-use super::{FaultOutcome, IrFault, IrPhase, IrSpec, IrStep, PhaseIo};
+use super::{FaultOutcome, IrFault, IrPhase, IrSpec, IrStep, Observed, PhaseIo};
 use crate::dev::{zeroed, NodeFactory, NodeIo};
 use crate::ip3y::Geometry;
 use crate::journal::{FormatState, LinkState, UndoRecord, VideoState};
@@ -207,6 +207,7 @@ impl IrPhase {
             outcome: stop.outcome,
             parked: None,
             armed: false,
+            observed: Observed::default(),
         };
         let top = read_topology(io.media)
             .map_err(|e| into_fault(Stop::refused(IrStep::Topology, errno(&e))))?;

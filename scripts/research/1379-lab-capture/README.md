@@ -280,6 +280,9 @@ Three rules of the IR fault policy as the crate applies them:
 - After a `clear`, a second waiting answer or a token already in an `arm.*`
   record holds before the clearance and frame deadlines are judged, so a
   late `clear` that also breaks either rule holds instead of refusing.
+- A frame dequeued at or after the deadline that applied before its
+  dequeue is late and refuses at `capture`, even when `poll` reported it
+  ready at that instant; this holds in the clearance wait too.
 - The clearance window (`arm-request` plus `clearance-ms`) and the frame
   deadline are judged on the phase clock twice: before the arm record is
   written, and again after `arm-recorded` is sent, immediately before the
@@ -374,7 +377,9 @@ ir>`; `outcome <done or refused-at-step>`; `frames <n>`; for an IR phase
 `pre-arm`, `partial`, `gaps`, `padding-chunks`, `armed <0 or 1>` and
 `formats <checked or unchecked>`; then `frame <sequence> <timestamp-ns>
 <64 hex>` per frame. `armed` is 1 exactly when that burst issued the strobe
-write of 1, never merely because the schedule asked for it. A receipt
+write of 1, never merely because the schedule asked for it. A refused IR
+phase's counts are what its burst observed before the fault (zeros for a
+refusal before any dequeue), and it lists no frames. A receipt
 exists only for a phase whose after-phase checks passed (`phase-confirmed`,
 both graphs, the `fmt` states, and for an IR phase `finish` and its link
 readback): it is written once they pass, and a hold before then leaves no
@@ -517,6 +522,13 @@ plan must resolve.
 - A `clear` that arrives at once arms the burst before any pre-arm frame
   exists, as the plan's own test specifies; if the supervisor must see
   pre-arm frames before it clears, that is the supervisor's rule.
+- A frame whose buffer timestamp is at or before the strobe write's
+  readback (`armed_at`) counts as pre-arm, is requeued and stays out of
+  the burst. A frame exposed partly before the strobe write but completed
+  after it is only the one `partial` frame; excluding every such frame
+  needs the sensor's exposure time, which this rung does not know. The
+  comparison holds only if the real `Clock` reads `CLOCK_MONOTONIC`, the
+  clock of the buffer timestamps (CIO2 asks vb2 for monotonic ones).
 - The helper's frame sequences must strictly increase, as the IR rule
   requires; gaps are lost frames and timestamps are not compared (the
   owner's decision, recorded in the design).

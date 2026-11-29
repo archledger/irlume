@@ -11,7 +11,7 @@
 //! written, the undo record stays and the nodes are parked.
 
 use super::bind::{errno, link_flags};
-use super::{FaultOutcome, IrFault, IrPhase, IrStep, PhaseIo};
+use super::{FaultOutcome, IrFault, IrPhase, IrStep, Observed, PhaseIo};
 use crate::uapi::MEDIA_LNK_FL_ENABLED;
 
 impl IrPhase {
@@ -26,8 +26,13 @@ impl IrPhase {
     /// A [`FaultOutcome::Held`] fault at [`IrStep::RestoreLink`] without
     /// the confirmation, for a link in another state, or when a link call
     /// fails or a readback differs; at [`IrStep::ClearUndo`] when removing
-    /// the undo record fails. Nothing further is written, the undo record
-    /// stays, and [`IrFault::parked`] holds the three nodes.
+    /// the undo record fails. Nothing further is written and
+    /// [`IrFault::parked`] holds the three nodes. A hold at `RestoreLink`
+    /// leaves `undo.<ordinal>` in place. A hold at `ClearUndo` preserves the
+    /// open nodes, not necessarily that file: `clear_undo` unlinks the
+    /// record before the directory sync that may fail, or found it already
+    /// gone. The undo record is not the attempt record: `attempt.unresolved`
+    /// stays in place on any hold.
     pub fn finish(mut self, io: &mut PhaseIo<'_>, confirmed: bool) -> Result<(), IrFault> {
         if self.link_restored {
             return Ok(());
@@ -61,6 +66,7 @@ impl IrPhase {
             outcome: FaultOutcome::Held,
             parked: Some(self.park()),
             armed: false,
+            observed: Observed::default(),
         }
     }
 }

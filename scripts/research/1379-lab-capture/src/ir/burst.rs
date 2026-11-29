@@ -17,7 +17,7 @@ use std::io;
 use std::time::Duration;
 
 use super::bind::{errno, refuse, video_is, Stop};
-use super::{IrFault, IrPhase, IrStep, PhaseIo};
+use super::{IrFault, IrPhase, IrStep, Observed, PhaseIo};
 use crate::channel::{Channel, ProtocolError, SupervisorLine, WorkerLine};
 use crate::dev::{zeroed, Mapping};
 use crate::ip3y::{Frame, Plane};
@@ -48,7 +48,8 @@ pub struct Burst {
     /// The `ir-frames` frames of the burst, in sequence order.
     pub frames: Vec<IrFrame>,
     /// Frames validated and requeued while an armed burst waited for
-    /// clearance; not counted.
+    /// clearance, or completed at or before the strobe write of 1 and
+    /// dequeued after it; not counted.
     pub pre_arm: u32,
     /// Frames dequeued first after the strobe write of 1, which may have
     /// been exposed before it; validated, not counted.
@@ -101,6 +102,15 @@ struct Run<'p> {
 }
 
 impl Run<'_> {
+    /// Whether `frame` completed at or before the strobe write of 1 read
+    /// back 1 (`armed_at`), on the same monotonic clock: a frame of the
+    /// pre-arm backlog that the arm record's sync left queued. `false`
+    /// before the burst armed.
+    fn completed_before_arm(&self, frame: &IrFrame) -> bool {
+        self.armed_at
+            .is_some_and(|at| u128::from(frame.timestamp) <= at.as_nanos())
+    }
+
     /// When the next frame is due: `ir-first-frame-ms` after `STREAMON`
     /// until the first frame, then `ir-frame-ms` after the later of the
     /// last dequeue and the strobe write of 1.
@@ -186,16 +196,22 @@ impl IrPhase {
                 armed: false,
             },
         };
-        let into_fault = |stop: Stop, armed: bool| IrFault {
+        let into_fault = |stop: Stop, run: &Run<'_>| IrFault {
             step: stop.step,
             errno: stop.errno,
             outcome: stop.outcome,
             parked: None,
-            armed,
+            armed: run.issued,
+            observed: Observed {
+                pre_arm: run.burst.pre_arm,
+                partial: run.burst.partial,
+                gaps: run.burst.gaps,
+                padding_chunks: run.burst.padding_chunks,
+            },
         };
         if let Err(stop) = self.buffers(&mut run) {
             let stop = self.release(io, &mut run, stop);
-            return Err(into_fault(stop, run.issued));
+            return Err(into_fault(stop, &run));
         }
         let streamed = self
             .start(io, &mut run)
@@ -203,12 +219,12 @@ impl IrPhase {
         match streamed {
             Ok(()) => {
                 if let Err(stop) = self.stop(channel, &mut run) {
-                    return Err(into_fault(stop, run.issued));
+                    return Err(into_fault(stop, &run));
                 }
             }
             Err(stop) => {
                 let stop = self.abort(channel, &mut run, stop);
-                return Err(into_fault(stop, run.issued));
+                return Err(into_fault(stop, &run));
             }
         }
         run.burst.armed = run.issued;
@@ -303,6 +319,12 @@ impl IrPhase {
                 return Err(invalid());
             }
             let taken = self.take(io, run)?;
+            if run.completed_before_arm(&taken.frame) {
+                // Completed before the strobe write of 1: no IR lit it.
+                run.burst.pre_arm += 1;
+                self.requeue(taken.index)?;
+                continue;
+            }
             if partial {
                 partial = false;
                 run.burst.partial += 1;
@@ -465,10 +487,18 @@ impl IrPhase {
     /// before it returns (videobuf2-v4l2.c:845-850 at Linux `988117cc`), so
     /// `DONE` is never looked at; then `ERROR` clear, one plane, a sequence
     /// above the last, and a payload of exactly `sizeimage` within its
-    /// mapping. Skipped sequences are counted.
+    /// mapping. Skipped sequences are counted. A frame dequeued at or after
+    /// the deadline that applied before the dequeue is late and refuses,
+    /// even when `poll` reported it ready at that instant.
     fn take(&self, io: &PhaseIo<'_>, run: &mut Run<'_>) -> Result<Taken, Stop> {
+        // The deadline this frame had to meet, before the dequeue moves it.
+        let due = run.due();
         let d = self.video.dqbuf().map_err(refuse(IrStep::Capture))?;
-        run.last_dequeue = Some(io.clock.now());
+        let now = io.clock.now();
+        if now >= due {
+            return Err(invalid());
+        }
+        run.last_dequeue = Some(now);
         if d.flags & V4L2_BUF_FLAG_ERROR != 0 || d.plane_count != 1 {
             return Err(invalid());
         }
@@ -831,7 +861,7 @@ mod tests {
     use crate::dev::fake::{Call, FailMode, FrameScript, Sim, DEQUEUED_FLAGS};
     use crate::dev::{zeroed, Dequeued, Mapping, NodeFactory, NodeIo, PlaneQuery};
     use crate::ip3y::{Frame, Geometry, Plane};
-    use crate::ir::{FaultOutcome, IrFault, IrStep};
+    use crate::ir::{FaultOutcome, IrFault, IrStep, Observed};
     use crate::reservation::{BindMedia, BindNode};
     use crate::testing::ScriptStep;
     use crate::uapi::{
@@ -1904,7 +1934,11 @@ mod tests {
                 ..plan()
             };
             let (phase, result, mark) = run(&rig, idle(), false, &plan);
-            refused(result, IrStep::Capture);
+            let fault = refused(result, IrStep::Capture);
+            if case.name == "dqbuf-error" {
+                // A refusal before any dequeue observed nothing.
+                assert_eq!(fault.observed, Observed::default());
+            }
             let view = rig.view(mark);
             assert!(view.ends_with(&drain()), "{}: {view:?}", case.name);
             // The only G_FMT is the one before STREAMON: a drain reads none.
@@ -2208,6 +2242,72 @@ mod tests {
             ]
         );
         awaits_evidence(&rig);
+        drop(phase);
+    }
+
+    #[test]
+    fn frames_completed_before_the_strobe_write_are_pre_arm() {
+        // The arm record's sync and the send take 150 ms: four frames
+        // complete (33, 66, 99 and 132 ms) before the strobe write at
+        // 160 ms, and none of them may enter the burst.
+        let rig = Rig::new();
+        let (phase, result, _) = run(&rig, advanced_on_record(150), true, &plan());
+        let burst = result.expect("burst");
+        assert!(burst.armed);
+        let strobe_ns = 160_000_000;
+        assert_eq!((burst.pre_arm, burst.partial, burst.gaps), (4, 1, 0));
+        assert!(burst.frames.iter().all(|f| f.timestamp > strobe_ns));
+        let sequences: Vec<u32> = burst.frames.iter().map(|f| f.sequence).collect();
+        assert_eq!(sequences, (5..=12).collect::<Vec<_>>());
+        awaits_evidence(&rig);
+        drop(phase);
+    }
+
+    #[test]
+    fn a_frame_at_its_deadline_is_late() {
+        // The fake's first frame completes at 33 ms.
+        let at = BurstPlan {
+            first_frame: Duration::from_millis(33),
+            ..plan()
+        };
+        let rig = Rig::new();
+        let (phase, result, mark) = run(&rig, idle(), false, &at);
+        let fault = refused(result, IrStep::Capture);
+        assert_eq!(fault.errno, None);
+        assert!(rig.view(mark).ends_with(&drain()));
+        awaits_evidence(&rig);
+        drop(phase);
+
+        // One tick (1 ns) later the same frame is on time.
+        let after = BurstPlan {
+            first_frame: Duration::from_millis(33) + Duration::from_nanos(1),
+            ..plan()
+        };
+        let rig = Rig::new();
+        let (phase, result, _) = run(&rig, idle(), false, &after);
+        assert_eq!(result.expect("burst").frames.len(), 8);
+        drop(phase);
+    }
+
+    #[test]
+    fn a_pre_arm_frame_at_its_deadline_is_late() {
+        // The rule of a_frame_at_its_deadline_is_late in the clearance wait.
+        let at = BurstPlan {
+            first_frame: Duration::from_millis(33),
+            ..plan()
+        };
+        let rig = Rig::new();
+        let mut stalled = vec![ScriptStep::Stall {
+            prefix: "arm-request 2".into(),
+        }];
+        stalled.extend(idle());
+        let (phase, result, mark) = run(&rig, stalled, true, &at);
+        refused(result, IrStep::Capture);
+        no_arming(&rig);
+        let mut expected = setup();
+        expected.extend(s(&["wrk> arm-request 2", "dev dqbuf 0"]));
+        expected.extend(drain());
+        assert_eq!(rig.view(mark), expected);
         drop(phase);
     }
 

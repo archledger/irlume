@@ -26,7 +26,7 @@ use crate::dev::{zeroed, Clock, NodeFactory, NodeIo, Parked};
 use crate::helper::memfd::{HelperContract, CONTRACT_ID};
 use crate::helper::spawn::{check_helper, run_helper, HelperOutcome, HelperSpec};
 use crate::ip3y::Geometry;
-use crate::ir::{BurstPlan, FaultOutcome, IrFault, IrPhase, IrSpec, PhaseIo};
+use crate::ir::{BurstPlan, FaultOutcome, IrFault, IrPhase, IrSpec, Observed, PhaseIo};
 use crate::journal::{Disposition, Journal, Unresolved};
 use crate::receipts::{write_receipt, IrCounts, Receipt, ReceiptFrame};
 use crate::reservation::{parse_reservation, Reservation, State};
@@ -814,39 +814,50 @@ impl Run<'_> {
             digest: op.digest(),
             clock: self.clock,
         };
-        let (outcome, kept, burst, armed) = match IrPhase::bind(&spec, &mut pio, self.factory) {
-            Err(fault) => match fault.outcome {
-                FaultOutcome::Held => return Err(ir_hold(fault)),
-                FaultOutcome::Refused => (
-                    PhaseOutcome::RefusedAt {
-                        step: fault.step.token().into(),
-                    },
-                    None,
-                    None,
-                    false,
-                ),
-            },
-            Ok(mut ir) => match ir.burst(&mut pio, self.channel, phase.armed, &plan) {
-                Ok(burst) => {
-                    let armed = burst.armed;
-                    (PhaseOutcome::Done, Some(ir), Some(burst), armed)
-                }
+        // The receipt's counts: those of a completed burst, or what a
+        // refused burst observed before its fault.
+        let (outcome, kept, burst, armed, observed) =
+            match IrPhase::bind(&spec, &mut pio, self.factory) {
                 Err(fault) => match fault.outcome {
-                    // Never `finish` after a held burst: park and return.
-                    FaultOutcome::Held => {
-                        return Err(hold_with(&held_reason(&fault), ir.park()));
-                    }
+                    FaultOutcome::Held => return Err(ir_hold(fault)),
                     FaultOutcome::Refused => (
                         PhaseOutcome::RefusedAt {
                             step: fault.step.token().into(),
                         },
-                        Some(ir),
                         None,
-                        fault.armed,
+                        None,
+                        false,
+                        Observed::default(),
                     ),
                 },
-            },
-        };
+                Ok(mut ir) => match ir.burst(&mut pio, self.channel, phase.armed, &plan) {
+                    Ok(burst) => {
+                        let armed = burst.armed;
+                        let observed = Observed {
+                            pre_arm: burst.pre_arm,
+                            partial: burst.partial,
+                            gaps: burst.gaps,
+                            padding_chunks: burst.padding_chunks,
+                        };
+                        (PhaseOutcome::Done, Some(ir), Some(burst), armed, observed)
+                    }
+                    Err(fault) => match fault.outcome {
+                        // Never `finish` after a held burst: park and return.
+                        FaultOutcome::Held => {
+                            return Err(hold_with(&held_reason(&fault), ir.park()));
+                        }
+                        FaultOutcome::Refused => (
+                            PhaseOutcome::RefusedAt {
+                                step: fault.step.token().into(),
+                            },
+                            Some(ir),
+                            None,
+                            fault.armed,
+                            fault.observed,
+                        ),
+                    },
+                },
+            };
         let formats_checked = reservation
             .states
             .iter()
@@ -866,10 +877,10 @@ impl Run<'_> {
                     .collect()
             }),
             ir: Some(IrCounts {
-                pre_arm: burst.as_ref().map_or(0, |b| b.pre_arm),
-                partial: burst.as_ref().map_or(0, |b| b.partial),
-                gaps: burst.as_ref().map_or(0, |b| b.gaps),
-                padding_chunks: burst.as_ref().map_or(0, |b| b.padding_chunks),
+                pre_arm: observed.pre_arm,
+                partial: observed.partial,
+                gaps: observed.gaps,
+                padding_chunks: observed.padding_chunks,
                 armed,
                 formats_checked,
             }),
@@ -2693,6 +2704,12 @@ mod run_tests {
         assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 1);
         assert_eq!(armed_line(&lab, 1), "armed 1");
         assert!(lab.exists("arm.1"));
+        // The refusal's receipt reports what the burst observed: the three
+        // pre-arm frames and the partial frame.
+        let receipt = fs::read_to_string(lab.journal_dir.join("receipt.1")).unwrap();
+        for want in ["pre-arm 3", "partial 1", "gaps 0"] {
+            assert!(receipt.lines().any(|l| l == want), "{want}: {receipt}");
+        }
 
         // An armed burst whose clearance is denied never writes the strobe.
         let lab = Lab::new(&[]);
@@ -2718,6 +2735,9 @@ mod run_tests {
         );
         assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 0);
         assert_eq!(armed_line(&lab, 1), "armed 0");
+        // Denied at 100 ms, after three pre-arm frames (33, 66, 99 ms).
+        let receipt = fs::read_to_string(lab.journal_dir.join("receipt.1")).unwrap();
+        assert!(receipt.lines().any(|l| l == "pre-arm 3"), "{receipt}");
 
         // An armed burst whose clearance window closes while arm-recorded
         // is sent: the arm record stays, the strobe is never written.

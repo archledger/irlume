@@ -123,8 +123,13 @@ impl IrStep {
 /// The outcome of a fault, as the IR fault policy assigns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultOutcome {
-    /// The phase refused: it restored the link it had enabled, or changed
-    /// nothing. Formats and controls it set before the refusal stay as set.
+    /// The phase refused. Formats and controls it set before the refusal
+    /// stay as set. A refusal of `bind` restored the link it had enabled,
+    /// or changed nothing. A refusal of `burst` at `Buffers` restored the
+    /// link, which [`IrPhase::link_restored`] then reports. A refusal of
+    /// `burst` from `Queue` on drained the stream but leaves the link
+    /// enabled and `undo.<ordinal>` present: the caller still owes
+    /// [`IrPhase::finish`], after the supervisor's confirmation.
     Refused,
     /// The state is unresolved: nothing further is written to any device.
     Held,
@@ -146,6 +151,22 @@ pub struct IrFault {
     /// The burst issued the strobe write of 1 before the fault; always
     /// `false` outside `burst`.
     pub armed: bool,
+    /// What the burst observed before the fault; zeros outside `burst`
+    /// and for a fault before any dequeue.
+    pub observed: Observed,
+}
+
+/// The counts a burst kept up to a fault, as [`Burst`] reports them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Observed {
+    /// As [`Burst::pre_arm`].
+    pub pre_arm: u32,
+    /// As [`Burst::partial`].
+    pub partial: u32,
+    /// As [`Burst::gaps`].
+    pub gaps: u32,
+    /// As [`Burst::padding_chunks`].
+    pub padding_chunks: u32,
 }
 
 /// One bound IR route: the sensor, receiver and video nodes, and the link

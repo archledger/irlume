@@ -32,6 +32,8 @@ off v4l2_pix_format_mplane.num_planes 180
 off v4l2_subdev_format.format 8
 off v4l2_subdev_format.stream 56
 off media_v2_interface.raw 48
+off media_v2_interface.devnode.major 48
+off media_v2_interface.devnode.minor 52
 off media_v2_entity.function 68
 off media_link_desc.flags 40
 off v4l2_capability.capabilities 84

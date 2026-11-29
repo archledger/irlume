@@ -63,6 +63,8 @@ int main(void)
     OFF(v4l2_subdev_format, format);
     OFF(v4l2_subdev_format, stream);
     OFF(media_v2_interface, raw);
+    OFF(media_v2_interface, devnode.major);
+    OFF(media_v2_interface, devnode.minor);
     OFF(media_v2_entity, function);
     OFF(media_link_desc, flags);
 

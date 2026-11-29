@@ -187,6 +187,11 @@ mod tests {
             // union's own offset: `m` is the whole union in each mirror.
             "v4l2_buffer.m.planes" => offset_of!(V4l2Buffer, m),
             "v4l2_plane.m.mem_offset" => offset_of!(V4l2Plane, m),
+            // The mirror has `raw: [u32; 16]` where the C union holds
+            // `devnode` over `raw`: `devnode.major` is `raw[0]` and
+            // `devnode.minor` is `raw[1]`, as `topology::devnode` reads them.
+            "media_v2_interface.devnode.major" => offset_of!(MediaV2Interface, raw),
+            "media_v2_interface.devnode.minor" => offset_of!(MediaV2Interface, raw) + 4,
             _ => return None,
         })
     }
@@ -319,7 +324,7 @@ mod tests {
             assert_eq!(got, want, "{line}");
             counts[slot] += 1;
         }
-        assert_eq!(counts, [22, 77, 42, 20], "witness line counts");
+        assert_eq!(counts, [22, 79, 42, 20], "witness line counts");
 
         assert_eq!(core::mem::size_of::<V4l2Buffer>(), 88);
         assert_eq!(core::mem::offset_of!(V4l2Buffer, sequence), 56);

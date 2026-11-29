@@ -689,7 +689,7 @@ The twelve tasks ran on `feat/1379-native-backend` and ended with a whole-branch
 - An unreadable journal (a name that is not UTF-8, an `undo.` or `arm.` name without a canonical ordinal, a failed listing) holds `journal-unreadable` instead of refusing; a line naming another journal is still refused first.
 - A journal record is read nonblocking, must be a regular file and is read within 4096 bytes; the reservation file is read nonblocking, must be a regular file of at most 64 KiB, and a symlink to it is followed.
 - `check_formats` opens and reads every `fmt` node of the ordinal before comparing, holds `graph-unreadable` or `graph-mismatch`, and parks every node it opened.
-- The UAPI witness prints the offset of every field the crate's non-test code reads or writes (77 offsets) and `MEDIA_ENT_F_PROC_VIDEO_STATISTICS`; `check_uapi.sh` refuses an output outside `/tmp/opencode`.
+- The UAPI witness prints the offset of every field the crate's non-test code reads or writes (79 offsets) and `MEDIA_ENT_F_PROC_VIDEO_STATISTICS`; `check_uapi.sh` refuses an output outside `/tmp/opencode`.
 - Guard 3 also matches `irlume-book2-lab-capture` and `1379-lab-capture`; guard 1 also reports untracked files that are not ignored and committed changes the working tree reverts; guard 4 matches any `env::` path and lexes `cr""` strings.
 - The host runner refuses an uncommitted tree before the guards and records `HEAD`, writes no bytecode without `-B`, accepts a `should panic` test line, and says "every runner gate".
 - The crate has a `.gitignore` for `/target/` and `doctest = false`; a Python test keeps its `libc` lock entry equal to the root lockfile's, and a Rust test ties the Rust reservation parser to `validity.txt`.

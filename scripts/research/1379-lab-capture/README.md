@@ -572,12 +572,14 @@ plan must resolve.
   pre-arm frames before it clears, that is the supervisor's rule.
 - A frame whose buffer timestamp is at or before the strobe write's
   readback (`armed_at`) counts as pre-arm, is requeued and stays out of
-  the burst. A frame exposed partly before the strobe write but completed
-  after it is only the one `partial` frame; excluding every such frame
-  needs the sensor's exposure time, which this rung does not know. The
-  comparison needs the phase clock to read `CLOCK_MONOTONIC`, the clock of
-  the buffer timestamps (CIO2 asks vb2 for monotonic ones); `SysClock`
-  does, and rung 2's clock must too.
+  the burst. At most four such frames, one per buffer, can be dequeued
+  after the strobe write; a fifth refuses at `capture`, so the abort
+  disarms the strobe and drains. A frame exposed partly before the strobe
+  write but completed after it is only the one `partial` frame; excluding
+  every such frame needs the sensor's exposure time, which this rung does
+  not know. The comparison needs the phase clock to read
+  `CLOCK_MONOTONIC`, the clock of the buffer timestamps (CIO2 asks vb2 for
+  monotonic ones); `SysClock` does, and rung 2's clock must too.
 - The helper's frame sequences must strictly increase, as the IR rule
   requires; gaps are lost frames and timestamps are not compared (the
   owner's decision, recorded in the design).

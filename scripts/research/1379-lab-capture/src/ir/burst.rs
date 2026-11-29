@@ -154,7 +154,9 @@ impl IrPhase {
     /// strobe 1 while streaming, each write only while the clearance window
     /// of `clearance-ms` from `arm-request` is still open. Every dequeued
     /// buffer is validated; one completed at or before the strobe write is
-    /// pre-arm, the first completed after it is `partial`, then
+    /// pre-arm, and a fifth such frame dequeued after the strobe write, one
+    /// more than there are buffers, refuses at `Capture`; the first
+    /// completed after it is `partial`, then
     /// `plan.frames` frames are the burst. The stop disarms an armed burst while streaming,
     /// reads the format back, asks whether the ports are idle, then stops,
     /// unmaps, releases and reads the strobe back.
@@ -313,6 +315,8 @@ impl IrPhase {
             self.arm(io, channel, run, token)?;
         }
         let mut partial = run.armed;
+        // Frames dequeued after the strobe write that completed before it.
+        let mut backlog = 0;
         while run.burst.frames.len() < run.plan.frames as usize {
             let now = io.clock.now();
             let due = run.due();
@@ -323,6 +327,13 @@ impl IrPhase {
             if run.completed_before_arm(&taken.frame) {
                 // Completed before the strobe write of 1: no IR lit it.
                 run.burst.pre_arm += 1;
+                // At most one per buffer: a requeued buffer completes again
+                // only after the strobe write, so a later one is a timestamp
+                // that never passes it, and the strobe must not stay on.
+                backlog += 1;
+                if backlog > BUFFERS {
+                    return Err(invalid());
+                }
                 self.requeue(taken.index)?;
                 continue;
             }
@@ -2274,6 +2285,48 @@ mod tests {
         assert!(burst.frames.iter().all(|f| f.timestamp > strobe_ns));
         let sequences: Vec<u32> = burst.frames.iter().map(|f| f.sequence).collect();
         assert_eq!(sequences, (5..=12).collect::<Vec<_>>());
+        awaits_evidence(&rig);
+        drop(phase);
+    }
+
+    #[test]
+    fn timestamps_that_never_pass_the_strobe_write_refuse() {
+        // Every frame reports timestamp 0, as from a clock other than the
+        // monotonic one, so each looks completed before the strobe write.
+        // At most four such frames, one per buffer, can be real; the fifth
+        // refuses. The script holds 64 such frames and then the fake's
+        // ordinary ones, so a burst without the bound ends once they run
+        // out instead of hanging, and this test fails on its `Ok`.
+        const SCRIPTED: usize = 64;
+        let rig = Rig::new();
+        let mut zero = ok_frame();
+        zero.timestamp = Some(0);
+        rig.sim.frames(vec![zero; SCRIPTED]);
+        let (phase, result, mark) = run(&rig, cleared(2, CLEAR, 0), true, &plan());
+        let fault = refused(result, IrStep::Capture);
+        assert_eq!(fault.errno, None);
+        assert!(fault.armed);
+        assert_eq!(
+            fault.observed,
+            Observed {
+                pre_arm: 5,
+                ..Observed::default()
+            }
+        );
+
+        let mut expected = setup();
+        expected.extend(arming(&rig, 2, CLEAR));
+        expected.extend(dqbufs(0..=4));
+        expected.extend(disarm());
+        expected.extend(drain());
+        assert_eq!(rig.view(mark), expected);
+        assert_eq!(
+            strobe_writes(&rig, mark),
+            [
+                format!("dev s-ctrl {STROBE} 1 arm-record-present=true"),
+                format!("dev s-ctrl {STROBE} 0"),
+            ]
+        );
         awaits_evidence(&rig);
         drop(phase);
     }

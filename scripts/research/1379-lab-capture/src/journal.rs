@@ -28,6 +28,8 @@ use std::sync::Mutex;
 
 /// The first line of every record file.
 const VERSION: &str = "journal v1";
+/// The cap on the bytes of one record that the journal reads back.
+const MAX_RECORD: usize = 4096;
 /// The attempt record while its operation runs.
 const ATTEMPT: &str = "attempt.unresolved";
 /// The attempt record after `resolve(Complete)`.
@@ -162,8 +164,9 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// A directory read error, or `InvalidData` for an `undo.` or `arm.`
-    /// name whose ordinal is not a decimal `u8`.
+    /// A directory read error, or `InvalidData` for a name that is not
+    /// UTF-8 or an `undo.` or `arm.` name whose ordinal is not a canonical
+    /// decimal `u8`.
     pub fn unresolved(&self) -> io::Result<Option<Unresolved>> {
         unresolved_in(&self.names()?)
     }
@@ -173,7 +176,8 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// A directory read error.
+    /// A directory read error, or `InvalidData` for a name that is not
+    /// UTF-8.
     pub fn used(&self) -> io::Result<bool> {
         Ok(used_in(&self.names()?))
     }
@@ -185,7 +189,8 @@ impl Journal {
     ///
     /// `InvalidInput` for a nonce that is not 32 lowercase hex digits,
     /// `AlreadyExists` when the directory holds an unresolved record or
-    /// served an operation already, or the write or sync error.
+    /// served an operation already, the `InvalidData` of
+    /// [`Journal::unresolved`], or the write or sync error.
     pub fn begin(&self, nonce: &str, route: Route, digest: &[u8; 32]) -> io::Result<()> {
         #[cfg(test)]
         if let Some(errno) = self
@@ -263,21 +268,15 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// A read error, or `InvalidData` for an `arm.*` record without exactly
+    /// A read error, or `InvalidData` for an `arm.*` record that is not a
+    /// regular file of fewer than 4096 bytes of UTF-8 with exactly
     /// one `clearance <16 hex>` line.
     pub fn clearance_used(&self, token: u64) -> io::Result<bool> {
         for name in self.names()? {
             if !name.starts_with("arm.") {
                 continue;
             }
-            let mut text = String::new();
-            File::from(self.open_at(
-                &name,
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0,
-            )?)
-            .read_to_string(&mut text)?;
-            if clearance_in(&text)? == token {
+            if clearance_in(&self.read_record(&name)?)? == token {
                 return Ok(true);
             }
         }
@@ -455,6 +454,31 @@ impl Journal {
         Ok(())
     }
 
+    /// The text of record `name`, read within bounds: it is called while a
+    /// stream is live and has no deadline. The open is nonblocking, so a
+    /// FIFO in the record's place cannot stall it; the file must be regular
+    /// by `fstat`; at most [`MAX_RECORD`] bytes are read, and a record that
+    /// reaches the cap is `InvalidData`.
+    fn read_record(&self, name: &str) -> io::Result<String> {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        let file = File::from(self.open_at(name, flags, 0)?);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal record is not a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD as u64).read_to_end(&mut bytes)?;
+        if bytes.len() >= MAX_RECORD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "journal record reaches the size cap",
+            ));
+        }
+        String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
     /// `openat` relative to the held directory.
     fn open_at(&self, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
         let c = c_name(name)?;
@@ -469,8 +493,9 @@ impl Journal {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    /// The UTF-8 names in the held directory, sorted. A name that is not
-    /// UTF-8 is none of this journal's records.
+    /// The names in the held directory, sorted. A name that is not UTF-8 is
+    /// `InvalidData`: it could be a record this journal cannot read, so it
+    /// is never skipped.
     ///
     /// The listing reads a fresh descriptor opened as `.` relative to the
     /// held one: the same directory, with its own read offset, so listings
@@ -507,11 +532,21 @@ impl Journal {
             // SAFETY: `entry` is the dirent `readdir` just returned; its
             // `d_name` is NUL-terminated and valid until the next `readdir`
             // or `closedir` on this stream, and is copied before either.
-            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-            if let Ok(name) = name.to_str() {
-                if name != "." && name != ".." {
-                    names.push(name.to_owned());
-                }
+            // `addr_of!` takes the field's address without forming a
+            // reference to the whole array, which for the last entry of
+            // glibc's buffer may extend past the record; only the bytes up
+            // to the NUL are read.
+            let name = unsafe {
+                CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast::<libc::c_char>())
+            };
+            let Ok(name) = name.to_str() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "journal entry name is not UTF-8",
+                ));
+            };
+            if name != "." && name != ".." {
+                names.push(name.to_owned());
             }
         }
         names.sort();
@@ -890,6 +925,62 @@ mod tests {
         assert!(journal.clearance_used(7).unwrap());
         assert!(!journal.clearance_used(8).unwrap());
         assert_eq!(journal.unresolved().unwrap(), Some(Unresolved::Arm(2)));
+    }
+
+    #[test]
+    fn malformed_or_unreadable_record_names_are_invalid_data() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let names: [&[u8]; 4] = [b"undo.x", b"arm.02", b"undo.+2", b"undo.\xff"];
+        for name in names {
+            let case = CaseDir::new();
+            let path = case.join(OsStr::from_bytes(name));
+            fs::write(&path, b"leftover").unwrap();
+            let (journal, tape) = taped(&case);
+            let label = String::from_utf8_lossy(name);
+            let err = journal.unresolved().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
+            let err = journal
+                .begin(NONCE, Route::IrRgbIr, &operation())
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
+            assert!(!case.join("attempt.unresolved").exists(), "{label}");
+            assert_eq!(fs::read(&path).unwrap(), b"leftover");
+            assert!(lines(&tape).is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn arm_record_without_one_bounded_clearance_line_is_invalid_data() {
+        let long = format!(
+            "journal v1\nclearance 0000000000000007\n{}\n",
+            "x".repeat(4096)
+        );
+        let bodies = [
+            "journal v1\nordinal 1\n".to_string(),
+            "journal v1\nclearance 0000000000000007\nclearance 0000000000000008\n".to_string(),
+            long,
+        ];
+        for body in bodies {
+            let case = CaseDir::new();
+            fs::write(case.join("arm.1"), &body).unwrap();
+            let journal = Journal::open(&case).unwrap();
+            let err = journal.clearance_used(7).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{}", body.len());
+        }
+        assert!(super::clearance_in("journal v1\n").is_err());
+
+        // A FIFO in a record's place is refused at once, not read.
+        let case = CaseDir::new();
+        let fifo = std::ffi::CString::new(case.join("arm.1").into_os_string().into_encoded_bytes())
+            .unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let journal = Journal::open(&case).unwrap();
+        let start = Instant::now();
+        let err = journal.clearance_used(7).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

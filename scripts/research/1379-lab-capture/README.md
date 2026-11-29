@@ -246,9 +246,10 @@ The reasons `run_operation` sends as `hold <reason>` (from
 | Reason | When |
 | --- | --- |
 | `unresolved-attempt`, `unresolved-undo`, `unresolved-arm` | the journal holds such a record at start |
+| `journal-unreadable` | at start, the journal's directory cannot be listed, or holds a name that is not UTF-8 or an `undo.` or `arm.` name without a canonical ordinal |
 | `attempt-record-failed` | the attempt record cannot be written |
 | `protocol` | a worker line cannot be sent, or a supervisor line is unexpected or malformed |
-| `graph-unreadable`, `graph-mismatch` | a media node cannot be opened or read, or a graph or ACTIVE format differs from the reservation's records |
+| `graph-unreadable`, `graph-mismatch` | a media node, or a node a `fmt` state names, cannot be opened or read, or a graph or ACTIVE format differs from the reservation's records; every node of a phase's `fmt` states is opened and read before any is compared, and a hold parks them all |
 | `helper-home-failed`, `helper-spawn-failed` | the helper's home directory or the spawn fails |
 | `helper-malformed-output` | the helper exited 0 but its output memfd does not parse |
 | `helper-exited`, `helper-signalled`, `helper-killed`, `helper-unreaped` | any other helper outcome |
@@ -262,8 +263,9 @@ The reasons `run_operation` sends as `hold <reason>` (from
 
 `run_operation` refuses with `refused <reason>`, before anything is opened or
 written, for `go-missing`, `go-unexpected`, `channel-error`,
-`journal-mismatch`, `journal-unreadable`, `journal-used`,
-`reservation-unreadable`, `reservation-invalid`, `reservation-nonce`,
+`journal-mismatch`, `journal-used`, `reservation-unreadable` (the file
+cannot be opened, is not a regular file or is longer than 64 KiB; a symlink
+is followed), `reservation-invalid`, `reservation-nonce`,
 `reservation-binding` and `binding-changed`; after a phase that ended
 `refused-at-<step>`, it restores, releases and resolves the attempt as
 refused with `refused refused-at-<step>`.
@@ -298,7 +300,10 @@ frame) and the NV12 frame.
 ### Journal records
 
 In the journal directory, mode `0600`, `create_new`, the file and then the
-directory fsynced; text, the version first.
+directory fsynced; text, the version first. A record read back (an
+`arm.*` record, for its clearance) is opened nonblocking, must be a regular
+file and is read within 4096 bytes; one that reaches the cap is
+unreadable.
 
 | File | Lines after the version |
 | --- | --- |

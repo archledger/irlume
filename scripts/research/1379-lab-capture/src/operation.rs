@@ -637,7 +637,7 @@ impl Run<'_> {
     /// Step 2's reservation checks: read, parse, nonce, binding, and the
     /// `stat` of every bound path, which opens nothing.
     fn check_reservation(&self) -> Result<Reservation, End> {
-        let text = fs::read_to_string(&self.op.reservation)
+        let text = read_reservation(&self.op.reservation)
             .map_err(|_| refused("reservation-unreadable"))?;
         let reservation = parse_reservation(&text).map_err(|_| refused("reservation-invalid"))?;
         if reservation.nonce != self.op.nonce {
@@ -664,7 +664,10 @@ impl Run<'_> {
     }
 
     /// Step 2's journal checks: the line names the directory the journal
-    /// holds, no record is unresolved, and the directory is unused.
+    /// holds, no record is unresolved, and the directory is unused. A line
+    /// naming another journal is refused before any record is read. A
+    /// journal whose records cannot be read holds: a record that cannot be
+    /// read is unresolved state, which a refusal would wrongly call none.
     fn check_journal(&self) -> Result<(), End> {
         match self.journal.is_dir_at(&self.op.journal) {
             Ok(true) => {}
@@ -675,12 +678,12 @@ impl Run<'_> {
             Ok(Some(Unresolved::Attempt)) => return Err(hold("unresolved-attempt")),
             Ok(Some(Unresolved::Undo(_))) => return Err(hold("unresolved-undo")),
             Ok(Some(Unresolved::Arm(_))) => return Err(hold("unresolved-arm")),
-            Err(_) => return Err(refused("journal-unreadable")),
+            Err(_) => return Err(hold("journal-unreadable")),
         }
         match self.journal.used() {
             Ok(false) => Ok(()),
             Ok(true) => Err(refused("journal-used")),
-            Err(_) => Err(refused("journal-unreadable")),
+            Err(_) => Err(hold("journal-unreadable")),
         }
     }
 
@@ -890,15 +893,13 @@ impl Run<'_> {
         if live != expected {
             return Err(park(ir, "graph-mismatch"));
         }
-        if let Err(node) = self.check_formats(phase.ordinal, reservation) {
+        if let Err((reason, nodes)) = self.check_formats(phase.ordinal, reservation) {
             let mut parked = Parked::new(Vec::new());
             if let Some(ir) = ir {
                 parked.absorb(ir.park());
             }
-            if let Some(node) = node {
-                parked.absorb(node);
-            }
-            return Err(hold_with("graph-mismatch", parked));
+            parked.absorb(nodes);
+            return Err(hold_with(reason, parked));
         }
         if let Some(ir) = ir {
             let Ok(media) = cio2(&self.media) else {
@@ -921,31 +922,45 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The `fmt` states of `ordinal`, each read through a node opened for
-    /// its entity. `Err` is a mismatch, with the node it was read through
-    /// when one was opened.
-    fn check_formats(&self, ordinal: u8, reservation: &Reservation) -> Result<(), Option<Parked>> {
+    /// The `fmt` states of `ordinal`: every node is opened and read first
+    /// and kept open, then every format is compared. `Err` is the hold
+    /// reason with every node opened so far, which the hold parks, so no
+    /// node closes before the hold: `graph-unreadable` for a failed open or
+    /// read, `graph-mismatch` for a format that differs or an entity with
+    /// no `bind-node`. On success the nodes close when they go out of scope
+    /// here.
+    fn check_formats(
+        &self,
+        ordinal: u8,
+        reservation: &Reservation,
+    ) -> Result<(), (&'static str, Parked)> {
+        let mut nodes: Vec<Box<dyn NodeIo>> = Vec::new();
+        let mut read = Vec::new();
         for state in &reservation.states {
             let State::Format(want) = state else { continue };
             if want.ordinal != ordinal {
                 continue;
             }
-            let bind = reservation
-                .nodes
-                .iter()
-                .find(|n| n.entity == want.entity)
-                .ok_or(None)?;
-            // On a hold this node joins `parked` and is never closed, as a
-            // hold drops nothing; it is closed only on a path that is not a
-            // hold, when it goes out of scope here.
-            let node = self.factory.open_node(bind).map_err(|_| None)?;
+            let Some(bind) = reservation.nodes.iter().find(|n| n.entity == want.entity) else {
+                return Err(("graph-mismatch", Parked::new(nodes)));
+            };
+            let node = match self.factory.open_node(bind) {
+                Ok(node) => node,
+                Err(_) => return Err(("graph-unreadable", Parked::new(nodes))),
+            };
             let mut format: V4l2MbusFramefmt = zeroed();
-            let read = node.subdev_g_fmt(V4L2_SUBDEV_FORMAT_ACTIVE, want.pad, &mut format);
-            let matches =
-                (format.code, format.width, format.height) == (want.code, want.width, want.height);
-            if read.is_err() || !matches {
-                return Err(Some(Parked::new(vec![node])));
+            let result = node.subdev_g_fmt(V4L2_SUBDEV_FORMAT_ACTIVE, want.pad, &mut format);
+            nodes.push(node);
+            if result.is_err() {
+                return Err(("graph-unreadable", Parked::new(nodes)));
             }
+            read.push((want, format));
+        }
+        let differs = read.iter().any(|(want, format)| {
+            (format.code, format.width, format.height) != (want.code, want.width, want.height)
+        });
+        if differs {
+            return Err(("graph-mismatch", Parked::new(nodes)));
         }
         Ok(())
     }
@@ -1003,6 +1018,38 @@ impl Run<'_> {
         }
         Ok(())
     }
+}
+
+/// The cap on the reservation file's bytes.
+const MAX_RESERVATION: usize = 64 * 1024;
+
+/// The reservation file's text, read within bounds. The open is
+/// nonblocking and close-on-exec, so a FIFO cannot stall it; the file must
+/// be regular by `fstat`, and more than [`MAX_RESERVATION`] bytes is
+/// refused. A symlink is followed: the path is an explicit argument.
+fn read_reservation(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reservation is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RESERVATION as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RESERVATION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reservation is longer than 64 KiB",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// The CIO2 media node, which the IR route runs on.
@@ -2263,6 +2310,148 @@ mod run_tests {
             assert_eq!(lab.count("dev"), 0, "{case}");
             assert_eq!(names(&lab.journal_dir), before, "{case}");
         }
+    }
+
+    #[test]
+    fn unreadable_journal_holds_before_anything() {
+        let lab = Lab::new(&[]);
+        fs::write(lab.journal_dir.join("arm.x"), b"leftover").unwrap();
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.pop();
+        script.push(expect("hold"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "journal-unreadable", 0);
+        assert_eq!(lab.count("jrn"), 0);
+        assert_eq!(lab.count("dev"), 0);
+        // The journal is left as it was: no attempt record is written or
+        // resolved.
+        let names: Vec<_> = fs::read_dir(&lab.journal_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["arm.x"]);
+    }
+
+    /// Runs a start whose operation line names `reservation` and expects
+    /// `refused reservation-unreadable` within a second, before anything.
+    fn reservation_refused(lab: &Lab, reservation: &str) {
+        let from = format!("reservation={}", lab.reservation_file.display());
+        let to = format!("reservation={reservation}");
+        let line = lab.line("rgb-ir-rgb", "none", &[(&from, &to)]);
+        let mut script = opening(&line);
+        script.pop();
+        script.push(expect("refused"));
+        let start = std::time::Instant::now();
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(start.elapsed() < Duration::from_secs(1), "{reservation}");
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "reservation-unreadable"),
+            "{reservation}: {exit:?}"
+        );
+        assert_eq!(lab.count("jrn"), 0);
+        assert_eq!(lab.count("dev"), 0);
+    }
+
+    #[test]
+    fn reservation_must_be_a_bounded_regular_file() {
+        // Another file type: the one device node a test may open.
+        reservation_refused(&Lab::new(&[]), "/dev/null");
+
+        // A FIFO, which a blocking open would wait on forever.
+        let lab = Lab::new(&[]);
+        let fifo = lab.journal_dir.with_file_name("fifo");
+        let c = std::ffi::CString::new(fifo.clone().into_os_string().into_encoded_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        reservation_refused(&lab, fifo.to_str().unwrap());
+
+        // One byte over 64 KiB.
+        let lab = Lab::new(&[]);
+        let big = lab.journal_dir.with_file_name("big");
+        let mut text = fs::read(&lab.reservation_file).unwrap();
+        text.resize(64 * 1024 + 1, b'\n');
+        fs::write(&big, text).unwrap();
+        reservation_refused(&lab, big.to_str().unwrap());
+
+        // A symlink to a valid reservation is followed.
+        let lab = Lab::new(&[]);
+        let link = lab.journal_dir.with_file_name("link");
+        std::os::unix::fs::symlink(&lab.reservation_file, &link).unwrap();
+        let from = format!("reservation={}", lab.reservation_file.display());
+        let to = format!("reservation={}", link.display());
+        let line = lab.line("rgb-ir-rgb", "none", &[(&from, &to)]);
+        let exit = lab
+            .run(whole(&line, RGB_IR_RGB, [None; 3]), ScriptedHelper::good())
+            .exit();
+        assert!(matches!(exit, Exit::Complete), "{exit:?}");
+    }
+
+    /// The `formats` line of `receipt.<n>`.
+    fn formats_line(lab: &Lab, n: u8) -> String {
+        let text = fs::read_to_string(lab.journal_dir.join(format!("receipt.{n}"))).unwrap();
+        text.lines()
+            .find(|l| l.starts_with("formats "))
+            .expect("formats line")
+            .to_owned()
+    }
+
+    #[test]
+    fn matching_fmt_state_completes_with_formats_checked() {
+        let lab = Lab::new(&["state 2 fmt ov7251_4-0060 0 0x200a 640x480"]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab
+            .run(whole(&line, RGB_IR_RGB, [None; 3]), ScriptedHelper::good())
+            .exit();
+        assert!(matches!(exit, Exit::Complete), "{exit:?}");
+        assert_eq!(formats_line(&lab, 2), "formats checked");
+        assert_eq!(lab.count("dev subdev-g-fmt ov7251_4-0060 0"), 2);
+    }
+
+    /// The script of a run that holds after `phase-confirmed 2`.
+    fn held_after_phase_2(line: &str) -> Vec<ScriptStep> {
+        let mut script = opening(line);
+        script.extend(phase(1, false, None));
+        script.extend(phase(2, true, None));
+        script.push(expect("hold"));
+        script
+    }
+
+    #[test]
+    fn mismatching_fmt_state_holds_with_every_read_node_parked() {
+        // The first state matches; the second does not.
+        let lab = Lab::new(&[
+            "state 2 fmt ov7251_4-0060 0 0x200a 640x480",
+            "state 2 fmt ipu3-csi2_1 0 0x200a 1280x960",
+        ]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab
+            .run(held_after_phase_2(&line), ScriptedHelper::good())
+            .exit();
+        let confirmed = lab.position("wrk< phase-confirmed 2");
+        let closes = lab.lines()[confirmed..]
+            .iter()
+            .filter(|l| l.starts_with("dev close"))
+            .count();
+        assert_eq!(closes, 0, "a node closed before the hold");
+        // The media nodes, the IR phase's three and the two read nodes.
+        assert_held(&lab, exit, "graph-mismatch", 7);
+        assert_eq!(lab.count("wrk> graph-restored"), 0);
+    }
+
+    #[test]
+    fn unopenable_fmt_node_holds_graph_unreadable() {
+        // The fake models only the IR route's nodes, so the front sensor's
+        // node, bound in the reservation, fails to open.
+        let lab = Lab::new(&[
+            "state 2 fmt ov7251_4-0060 0 0x200a 640x480",
+            "state 2 fmt ov5693_2-0036 0 0x2008 1296x972",
+        ]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab
+            .run(held_after_phase_2(&line), ScriptedHelper::good())
+            .exit();
+        assert_held(&lab, exit, "graph-unreadable", 6);
     }
 
     #[test]

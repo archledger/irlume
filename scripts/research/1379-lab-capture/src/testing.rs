@@ -286,8 +286,9 @@ pub enum ScriptStep {
     /// line the worker sends without moving the clock before it reads the
     /// channel again. A reply the pipe does not take whole fails that
     /// `send` with a panic in the test. A script with this step holds a
-    /// second handle on the write end, so it must not use `GatedClose`;
-    /// [`ScriptedSupervisor::start`] panics on a script with both.
+    /// second handle on the write end until the supervisor stops, so it
+    /// must not use `GatedClose`; [`ScriptedSupervisor::start`] panics on a
+    /// script with both.
     ReplyOnSend { prefix: String, reply: String },
 }
 
@@ -309,6 +310,10 @@ enum Take {
 pub struct ScriptedSupervisor {
     thread: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    /// The send hook's handle on the write end, for a script with a
+    /// `ReplyOnSend` step; closed by the stop, so a channel kept past the
+    /// supervisor reads the end of the file.
+    hook_write: Arc<Mutex<Option<File>>>,
     /// Set by the script thread once a reply found the pipe full.
     full: Arc<AtomicBool>,
     /// The capacity of the pipe the replies are written to, in bytes.
@@ -361,14 +366,18 @@ impl ScriptedSupervisor {
         // The send hook's own handle on the write end, only for a script
         // with a `ReplyOnSend` step: it keeps the write end open, so a
         // `GatedClose` in such a script would not end the worker's file.
-        let hook_write = if script
-            .iter()
-            .any(|step| matches!(step, ScriptStep::ReplyOnSend { .. }))
-        {
-            Some(File::from(supervisor_write.try_clone()?))
-        } else {
-            None
-        };
+        // The stop closes it.
+        let hook_write = Arc::new(Mutex::new(
+            if script
+                .iter()
+                .any(|step| matches!(step, ScriptStep::ReplyOnSend { .. }))
+            {
+                Some(File::from(supervisor_write.try_clone()?))
+            } else {
+                None
+            },
+        ));
+        let hook_writer = Arc::clone(&hook_write);
         // SAFETY: `supervisor_write` is open for the call; F_GETPIPE_SZ
         // takes no argument.
         let capacity = unsafe { libc::fcntl(supervisor_write.as_raw_fd(), libc::F_GETPIPE_SZ) };
@@ -446,7 +455,8 @@ impl ScriptedSupervisor {
                 };
                 (target, reply)
             };
-            if let (Some(bytes), Some(write)) = (reply, hook_write.as_ref()) {
+            let writer = hook_writer.lock().unwrap_or_else(PoisonError::into_inner);
+            if let (Some(bytes), Some(write)) = (reply, writer.as_ref()) {
                 // At most `PIPE_BUF` bytes are written whole or not at all.
                 assert!(
                     bytes.len() <= libc::PIPE_BUF,
@@ -457,6 +467,7 @@ impl ScriptedSupervisor {
                     .expect("a ReplyOnSend reply is written");
                 assert_eq!(written, bytes.len(), "a ReplyOnSend reply is written whole");
             }
+            drop(writer);
             if let Some(target) = target {
                 hook_clock
                     .advance_to(target)
@@ -483,6 +494,7 @@ impl ScriptedSupervisor {
             Self {
                 thread: Some(thread),
                 stop,
+                hook_write,
                 full,
                 capacity,
                 clock,
@@ -527,9 +539,20 @@ impl ScriptedSupervisor {
 
     /// Stops the thread and cancels the gates its steps armed, so a later
     /// `advance_to` on the shared clock does not wait for a thread that has
-    /// gone; other supervisors' gates stay armed. Joins the thread.
+    /// gone; other supervisors' gates stay armed. Closes the send hook's
+    /// handle on the write end, so once the thread has gone a channel kept
+    /// past the supervisor reads the end of the file. Joins the thread.
     fn shut_down(&mut self) -> thread::Result<()> {
         self.stop.store(true, Ordering::SeqCst);
+        // A send that sees the flag writes nothing, and one that took its
+        // line before finds the handle gone and writes nothing either: no
+        // reply is owed once the supervisor stops.
+        drop(
+            self.hook_write
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
         {
             // Taken so the notification cannot fall between the thread's
             // check of the flag and its wait.
@@ -834,7 +857,7 @@ pub fn reservation(states: &[&str]) -> LabReservation {
 #[cfg(test)]
 mod tests {
     use super::{FakeClock, ScriptStep, ScriptedSupervisor};
-    use crate::channel::{SupervisorLine, WorkerLine};
+    use crate::channel::{ProtocolError, SupervisorLine, WorkerLine};
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -905,6 +928,29 @@ mod tests {
         );
         assert_eq!(clock.now(), Duration::ZERO);
         supervisor.finish(channel);
+    }
+
+    #[test]
+    fn a_dropped_supervisor_closes_the_send_hooks_writer() {
+        // The send hook's handle on the write end, kept for an unused
+        // `ReplyOnSend` step, closes with the supervisor: a channel kept
+        // past it reads the end of the file, not a time-out.
+        let script = vec![ScriptStep::ReplyOnSend {
+            prefix: "arm-request 1".into(),
+            reply: "clear 1 0000000000000001".into(),
+        }];
+        let (supervisor, mut channel) =
+            ScriptedSupervisor::start(script, FakeClock::new()).unwrap();
+        drop(supervisor);
+        let started = Instant::now();
+        let result = channel.recv(BOUND);
+        assert!(started.elapsed() < BOUND, "recv waited for its time-out");
+        match result {
+            Err(ProtocolError::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            }
+            other => panic!("expected the end of the file, got {other:?}"),
+        }
     }
 
     #[test]

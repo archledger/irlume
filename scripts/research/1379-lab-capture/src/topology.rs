@@ -23,6 +23,10 @@ use crate::uapi::{
 /// How many count-and-fill pairs [`read_topology`] tries.
 const PAIRS: usize = 4;
 
+/// The most objects of one kind [`read_topology`] accepts from a count call,
+/// far above the few dozen objects per kind of the lab graphs.
+pub const MAX_OBJECTS: u32 = 4096;
+
 /// One consistent snapshot of a media device's graph.
 #[derive(Clone)]
 pub struct Topology {
@@ -46,8 +50,9 @@ fn is_enospc(error: &io::Error) -> bool {
 ///
 /// # Errors
 ///
-/// The first error other than `ENOSPC`, at once; `EAGAIN` when four pairs
-/// fail.
+/// The first error other than `ENOSPC`, at once; `InvalidData`, before
+/// anything is allocated, when a count call reports more than
+/// [`MAX_OBJECTS`] objects of one kind; `EAGAIN` when four pairs fail.
 pub fn read_topology(node: &dyn NodeIo) -> io::Result<Topology> {
     let mut info: MediaDeviceInfo = zeroed();
     node.device_info(&mut info)?;
@@ -59,6 +64,18 @@ pub fn read_topology(node: &dyn NodeIo) -> io::Result<Topology> {
             Err(error) => return Err(error),
         }
         let version = top.topology_version;
+        let counts = [
+            top.num_entities,
+            top.num_interfaces,
+            top.num_pads,
+            top.num_links,
+        ];
+        if counts.iter().any(|&n| n > MAX_OBJECTS) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("topology counts {counts:?} exceed {MAX_OBJECTS} per kind"),
+            ));
+        }
         let mut entities = vec![zeroed::<MediaV2Entity>(); top.num_entities as usize];
         let mut interfaces = vec![zeroed::<MediaV2Interface>(); top.num_interfaces as usize];
         let mut pads = vec![zeroed::<MediaV2Pad>(); top.num_pads as usize];
@@ -381,7 +398,7 @@ mod tests {
         parse_reservation(LAB).expect("the lab reservation parses")
     }
 
-    fn count(timeline: &Timeline, line: &str) -> usize {
+    fn count_lines(timeline: &Timeline, line: &str) -> usize {
         timeline
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -427,7 +444,7 @@ mod tests {
         let r = lab();
         let bind = r.media.iter().find(|m| m.role == "cio2").expect("cio2");
         let media = sim.open_media(bind).expect("media");
-        let calls = || count(&timeline, "dev topology");
+        let calls = || count_lines(&timeline, "dev topology");
 
         // Any other error returns at once.
         sim.fail_nth(Call::Topology, 1, FailMode::Before, libc::EIO);
@@ -465,7 +482,61 @@ mod tests {
         let error = read_topology(&*media).map(|_| ()).expect_err("EAGAIN");
         assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
         assert_eq!(calls(), 21);
-        assert_eq!(count(&timeline, "dev device-info"), 5);
+        assert_eq!(count_lines(&timeline, "dev device-info"), 5);
+
+        assert!(!sim.armed_outside_stream());
+        assert_eq!(sim.strobe(), (0, 0));
+    }
+
+    /// A media node whose count call reports `count` objects of one kind.
+    struct Huge {
+        inner: Box<dyn NodeIo>,
+        kind: usize,
+        count: u32,
+    }
+
+    impl NodeIo for Huge {
+        fn device_info(&self, info: &mut MediaDeviceInfo) -> io::Result<()> {
+            self.inner.device_info(info)
+        }
+
+        fn topology(
+            &self,
+            top: &mut MediaV2Topology,
+            bufs: Option<TopologyBufs<'_>>,
+        ) -> io::Result<()> {
+            assert!(bufs.is_none(), "a fill call after an oversized count");
+            self.inner.topology(top, bufs)?;
+            let slot = match self.kind {
+                0 => &mut top.num_entities,
+                1 => &mut top.num_interfaces,
+                2 => &mut top.num_pads,
+                _ => &mut top.num_links,
+            };
+            *slot = self.count;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn topology_refuses_counts_above_the_bound_before_allocating() {
+        let timeline = Timeline::default();
+        let sim = Sim::lab(Arc::clone(&timeline), FakeClock::new());
+        let r = lab();
+        let bind = r.media.iter().find(|m| m.role == "cio2").expect("cio2");
+        for kind in 0..4 {
+            for count in [MAX_OBJECTS + 1, u32::MAX] {
+                let huge = Huge {
+                    inner: sim.open_media(bind).expect("media"),
+                    kind,
+                    count,
+                };
+                let before = count_lines(&timeline, "dev topology");
+                let error = read_topology(&huge).map(|_| ()).expect_err("too many");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{kind} {count}");
+                assert_eq!(count_lines(&timeline, "dev topology") - before, 1);
+            }
+        }
 
         assert!(!sim.armed_outside_stream());
         assert_eq!(sim.strobe(), (0, 0));

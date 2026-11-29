@@ -428,7 +428,15 @@ struct Queue {
     buffers: Vec<Buffer>,
     generation: u64,
     owner: Option<u64>,
+    /// vb2's `streaming`: STREAMON succeeded.
     streaming: bool,
+    /// vb2's `start_streaming_called`: the driver started, which needs
+    /// STREAMON and one queued buffer (videobuf2-core.c:2335 and
+    /// :1955-1957, `min_queued_buffers` 1 at ipu3-cio2.c:1567).
+    started: bool,
+    /// vb2's `waiting_for_buffers`: set when buffers are allocated and at
+    /// STREAMOFF, cleared by QBUF.
+    waiting: bool,
     queued: VecDeque<u32>,
     done: VecDeque<Done>,
     next_tick: Duration,
@@ -535,17 +543,20 @@ impl SimState {
     /// Completes every frame due by `now`.
     fn process(&mut self, now: Duration) {
         let queue = &mut self.queue;
-        if !queue.streaming {
+        if !queue.started {
             return;
         }
         while queue.next_tick <= now {
             let tick = queue.next_tick;
             let Some(index) = queue.queued.pop_front() else {
                 // No buffer for these frames: move to the first tick after
-                // `now` without completing anything.
+                // `now` without completing anything. Each missed frame lands
+                // in the dummy buffer and still advances the sequence
+                // (cio2_buffer_done, ipu3-cio2.c:595).
                 let missed = (now - tick).as_nanos() / FRAME.as_nanos() + 1;
                 let missed = u32::try_from(missed).unwrap_or(u32::MAX);
                 queue.next_tick = tick + FRAME * missed;
+                queue.sequence = queue.sequence.wrapping_add(missed);
                 break;
             };
             queue.next_tick = tick + FRAME;
@@ -600,10 +611,33 @@ impl SimState {
     /// (ov7251 backport:1371-1428).
     fn stop(&mut self) {
         self.cancel();
-        if self.queue.streaming {
-            self.queue.streaming = false;
+        self.queue.waiting = true;
+        self.queue.streaming = false;
+        if self.queue.started {
+            self.queue.started = false;
             self.sensor_streaming = false;
         }
+    }
+
+    /// `vb2_start_streaming` and `cio2_vb2_start_streaming`
+    /// (ipu3-cio2.c:992-1017): the queued buffers reach the driver, the
+    /// sequence restarts at 0 (:1000), and the sensor's `s_stream(1)` runs
+    /// `__v4l2_ctrl_handler_setup`, writing every cached control before
+    /// MODE_SELECT_STREAMING (ov7251 backport:1371-1428).
+    fn start(&mut self, now: Duration) {
+        let payload = sizeimage(&self.queue.format);
+        for buffer in &mut self.queue.buffers {
+            if buffer.state == BufState::Queued {
+                buffer.payload = payload;
+            }
+        }
+        for control in &mut self.controls {
+            control.hardware = control.cached;
+        }
+        self.queue.sequence = 0;
+        self.queue.next_tick = now + FRAME;
+        self.queue.started = true;
+        self.sensor_streaming = true;
     }
 
     /// `vb2_core_reqbufs` freeing every buffer.
@@ -619,7 +653,7 @@ impl SimState {
 
     /// Whether `pad` takes part in the started IR pipeline.
     fn pad_streaming(&self, device: usize, pad: &MediaV2Pad) -> bool {
-        if !self.queue.streaming || self.devices[device].role != "cio2" {
+        if !self.queue.started || self.devices[device].role != "cio2" {
             return false;
         }
         let ir = &self.ir;
@@ -694,6 +728,8 @@ impl Sim {
                 generation: 0,
                 owner: None,
                 streaming: false,
+                started: false,
+                waiting: false,
                 queued: VecDeque::new(),
                 done: VecDeque::new(),
                 next_tick: Duration::ZERO,
@@ -1216,6 +1252,7 @@ impl NodeIo for FakeNode {
             })
             .collect();
         state.queue.owner = Some(self.id);
+        state.queue.waiting = true;
         after(fault, Ok(granted))
     }
 
@@ -1322,7 +1359,7 @@ impl NodeIo for FakeNode {
             return os(libc::EBUSY);
         }
         state.process(now);
-        let streaming = state.queue.streaming;
+        let started = state.queue.started;
         let payload = sizeimage(&state.queue.format);
         let Some(buffer) = state.queue.buffers.get_mut(index as usize) else {
             return os(libc::EINVAL);
@@ -1331,12 +1368,19 @@ impl NodeIo for FakeNode {
             return os(libc::EINVAL);
         }
         buffer.state = BufState::Queued;
-        if streaming {
+        if started {
             // cio2_vb2_buf_queue sets the payload when the buffer reaches
             // the driver (ipu3-cio2.c:961-962).
             buffer.payload = payload;
         }
         state.queue.queued.push_back(index);
+        state.queue.waiting = false;
+        if state.queue.streaming && !started {
+            // vb2_core_qbuf starts a deferred stream (videobuf2-core.c
+            // :1955-1957).
+            state.start(now);
+        }
+        state.observe();
         after(fault, Ok(()))
     }
 
@@ -1353,14 +1397,20 @@ impl NodeIo for FakeNode {
                 self.sim.note("poll error");
                 return os(errno);
             }
+            // vb2_core_poll (videobuf2-core.c:2731-2742): EPOLLERR at once
+            // when the queue does not stream or no QBUF came since the
+            // buffers were allocated or the stream stopped. SysNode maps
+            // POLLERR to EIO.
+            if !state.queue.streaming || state.queue.waiting {
+                self.sim.note("poll error");
+                return os(libc::EIO);
+            }
             let now = clock.now();
             state.process(now);
             let queue = &state.queue;
             let target = if !queue.done.is_empty() {
                 None
-            } else if queue.streaming
-                && !queue.queued.is_empty()
-                && queue.next_tick <= now + timeout
+            } else if queue.started && !queue.queued.is_empty() && queue.next_tick <= now + timeout
             {
                 Some(queue.next_tick)
             } else {
@@ -1435,21 +1485,12 @@ impl NodeIo for FakeNode {
                 format.height = (format.height + 2).min(MAX_HEIGHT);
                 try_fmt(format);
             }
-            // vb2_start_streaming hands every queued buffer to the driver.
-            let payload = sizeimage(&state.queue.format);
-            for buffer in &mut state.queue.buffers {
-                if buffer.state == BufState::Queued {
-                    buffer.payload = payload;
-                }
-            }
-            // ov7251_s_stream(1): __v4l2_ctrl_handler_setup writes every
-            // cached control before MODE_SELECT_STREAMING.
-            for control in &mut state.controls {
-                control.hardware = control.cached;
-            }
             state.queue.streaming = true;
-            state.queue.next_tick = now + FRAME;
-            state.sensor_streaming = true;
+            // vb2_core_streamon starts the driver only with a buffer
+            // queued (videobuf2-core.c:2335); otherwise the first QBUF does.
+            if !state.queue.queued.is_empty() {
+                state.start(now);
+            }
         }
         state.observe();
         after(fault, Ok(()))
@@ -1590,7 +1631,8 @@ mod tests {
     #[test]
     fn fake_reproduces_the_pinned_driver_behaviours() {
         let timeline = Timeline::default();
-        let sim = Sim::lab(Arc::clone(&timeline), FakeClock::new());
+        let clock = FakeClock::new();
+        let sim = Sim::lab(Arc::clone(&timeline), clock.clone());
         let r = lab();
         let media = sim.open_media(media_bind(&r, "cio2")).expect("media");
         let sensor = sim.open_node(node_bind(&r, &r.ir.sensor)).expect("sensor");
@@ -1649,15 +1691,45 @@ mod tests {
             let plane = video.querybuf(index).expect("querybuf");
             assert_eq!(plane.length, sizeimage);
         }
-        video.qbuf(0).expect("qbuf");
-        video.qbuf(1).expect("qbuf");
+
+        // videobuf2-core.c L2731-L2742 (vb2_core_poll): EPOLLERR at once
+        // while the queue does not stream; the clock does not move.
+        let before = clock.now();
+        assert_eq!(errno(video.poll(POLL)), Some(libc::EIO));
+        assert_eq!(clock.now(), before);
+
+        // videobuf2-core.c L2335: vb2_core_streamon calls
+        // vb2_start_streaming only once min_queued_buffers (1,
+        // ipu3-cio2.c L1567) are queued, so with none queued the sensor's
+        // s_stream(1) (ipu3-cio2.c L1008-L1017) has not run: the sensor
+        // idles, its pads are not busy and a strobe write stays cached.
+        video.streamon().expect("streamon");
+        assert!(!sim.streaming());
+        assert_eq!(sim.strobe(), (1, 0));
+        let mut off = link(&*media, "ov7251_4-0060", 0, "ipu3-csi2_1", 0, 0);
+        media
+            .setup_link(&mut off)
+            .expect("pads not busy before the start");
+        media
+            .setup_link(&mut enable)
+            .expect("enable the IR link again");
+        sensor.s_ctrl(STROBE, 0).expect("idle write");
+        assert_eq!(sim.strobe(), (0, 0));
+        sensor.s_ctrl(STROBE, 1).expect("idle write");
+        assert_eq!(sim.strobe(), (1, 0));
+        // videobuf2-core.c L2740-L2742: EPOLLERR too while no QBUF came
+        // after STREAMON.
+        assert_eq!(errno(video.poll(POLL)), Some(libc::EIO));
+        assert_eq!(clock.now(), before);
 
         // ov7251 backport L1371-L1428: s_stream(1) runs
         // __v4l2_ctrl_handler_setup before MODE_SELECT_STREAMING, so the
-        // cached strobe reaches the sensor as the stream starts.
-        video.streamon().expect("streamon");
+        // cached strobe reaches the sensor as the stream starts, here at
+        // the first QBUF (videobuf2-core.c L1955-L1957).
+        video.qbuf(0).expect("qbuf");
         assert!(sim.streaming());
         assert_eq!(sim.strobe(), (1, 1));
+        video.qbuf(1).expect("qbuf");
 
         // videobuf2-core.c vb2_core_reqbufs L879: EBUSY while streaming.
         assert_eq!(errno(video.reqbufs(2)), Some(libc::EBUSY));
@@ -1709,6 +1781,19 @@ mod tests {
         video.streamoff().expect("streamoff");
         assert!(!sim.streaming());
         assert_eq!(sim.strobe(), (0, 0));
+
+        // ipu3-cio2.c L1000: cio2_vb2_start_streaming resets the sequence
+        // to 0 for each stream, and L595 advances it for a frame that found
+        // no buffer, so a starved queue leaves a gap.
+        video.qbuf(0).expect("qbuf");
+        video.streamon().expect("second burst");
+        assert!(video.poll(POLL).expect("poll"));
+        assert_eq!(video.dqbuf().expect("dqbuf").sequence, 0);
+        assert!(!video.poll(POLL).expect("starved poll"));
+        video.qbuf(0).expect("qbuf");
+        assert!(video.poll(POLL).expect("poll"));
+        assert_eq!(video.dqbuf().expect("dqbuf").sequence, 4);
+        video.streamoff().expect("streamoff");
         assert_eq!(video.reqbufs(0).expect("reqbufs"), 0);
         let mut restore = link(&*media, "ov7251_4-0060", 0, "ipu3-csi2_1", 0, 0);
         media.setup_link(&mut restore).expect("restore the IR link");

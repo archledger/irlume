@@ -319,7 +319,7 @@ impl NodeIo for SysNode {
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(rc > 0)
+        poll_outcome(rc, pfd.revents)
     }
 
     fn dqbuf(&self) -> io::Result<Dequeued> {
@@ -348,6 +348,27 @@ impl NodeIo for SysNode {
     fn streamoff(&self) -> io::Result<()> {
         self.stream(VIDIOC_STREAMOFF)
     }
+}
+
+/// The result of a successful `poll` of one descriptor: ready only for
+/// `POLLIN`. `POLLNVAL` is `EBADF`; `POLLHUP` means the device is gone and
+/// is `ENODEV`; `POLLERR`, which `vb2_core_poll` returns when nothing can
+/// arrive (videobuf2-core.c:2731-2742), is `EIO`. An error bit wins over
+/// `POLLIN`.
+fn poll_outcome(rc: libc::c_int, revents: libc::c_short) -> io::Result<bool> {
+    if rc == 0 {
+        return Ok(false);
+    }
+    let errno = if revents & libc::POLLNVAL != 0 {
+        libc::EBADF
+    } else if revents & libc::POLLHUP != 0 {
+        libc::ENODEV
+    } else if revents & libc::POLLERR != 0 {
+        libc::EIO
+    } else {
+        return Ok(revents & libc::POLLIN != 0);
+    };
+    Err(io::Error::from_raw_os_error(errno))
 }
 
 /// Opens bound nodes as [`SysNode`]s.
@@ -404,6 +425,33 @@ mod tests {
                 "{devnum:?} {ino}"
             );
         }
+
+        assert!(!sim.armed_outside_stream());
+        assert_eq!(sim.strobe(), (0, 0));
+    }
+
+    #[test]
+    fn poll_reports_ready_only_for_pollin_and_errors_for_err_hup_and_nval() {
+        let sim = Sim::lab(Timeline::default(), FakeClock::new());
+        let errno = |r: io::Result<bool>| r.map_err(|e| e.raw_os_error());
+        assert_eq!(errno(poll_outcome(0, 0)), Ok(false));
+        assert_eq!(errno(poll_outcome(1, libc::POLLIN)), Ok(true));
+        // vb2_core_poll answers EPOLLERR alone when nothing can arrive
+        // (videobuf2-core.c L2731-L2742); it never means a buffer is ready.
+        assert_eq!(errno(poll_outcome(1, libc::POLLERR)), Err(Some(libc::EIO)));
+        assert_eq!(
+            errno(poll_outcome(1, libc::POLLERR | libc::POLLIN)),
+            Err(Some(libc::EIO))
+        );
+        assert_eq!(
+            errno(poll_outcome(1, libc::POLLHUP)),
+            Err(Some(libc::ENODEV))
+        );
+        assert_eq!(
+            errno(poll_outcome(1, libc::POLLNVAL)),
+            Err(Some(libc::EBADF))
+        );
+        assert_eq!(errno(poll_outcome(1, libc::POLLPRI)), Ok(false));
 
         assert!(!sim.armed_outside_stream());
         assert_eq!(sim.strobe(), (0, 0));

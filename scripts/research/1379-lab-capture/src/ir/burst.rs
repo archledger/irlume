@@ -1875,6 +1875,9 @@ mod tests {
         /// wait made one `poll` first.
         apply: fn(&Sim, bool),
         per_frame: Duration,
+        /// The fault lands in the clearance wait, before the strobe write:
+        /// only an armed burst has one.
+        in_clearance: bool,
     }
 
     fn bad(edit: fn(&mut FrameScript)) -> Vec<FrameScript> {
@@ -1890,11 +1893,13 @@ mod tests {
                 name: "error-flag",
                 apply: |sim, _| sim.frames(bad(|f| f.error = true)),
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "two-planes",
                 apply: |sim, _| sim.frames(bad(|f| f.plane_count = 2)),
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "sequence-repeat",
@@ -1904,6 +1909,7 @@ mod tests {
                     sim.frames(vec![ok_frame(), repeat]);
                 },
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "sequence-lower",
@@ -1914,11 +1920,13 @@ mod tests {
                     sim.frames(vec![high, low]);
                 },
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "payload",
                 apply: |sim, _| sim.frames(bad(|f| f.bytes_used = Some(SIZE_IMAGE - 32))),
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "offset-payload",
@@ -1929,6 +1937,7 @@ mod tests {
                     }))
                 },
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 // A data offset no payload extent can follow: the worker
@@ -1941,16 +1950,19 @@ mod tests {
                     }))
                 },
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "offset-max-default-extent",
                 apply: |sim, _| sim.frames(bad(|f| f.data_offset = usize::MAX)),
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "poll-timeout",
                 apply: |_, _| {},
                 per_frame: Duration::from_millis(20),
+                in_clearance: false,
             },
             CaptureCase {
                 name: "poll-error",
@@ -1965,22 +1977,33 @@ mod tests {
                     )
                 },
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "dqbuf-error",
                 apply: |sim, _| sim.fail_nth(Call::Dqbuf, 1, FailMode::Before, libc::EIO),
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "qbuf-error",
                 // Four QBUF before STREAMON; the fifth requeues the first frame.
                 apply: |sim, _| sim.fail_nth(Call::Qbuf, 5, FailMode::Before, libc::EIO),
                 per_frame: lab,
+                in_clearance: false,
             },
             CaptureCase {
                 name: "mapping-error",
                 apply: |sim, _| sim.fail_nth(Call::CopyMapping, 1, FailMode::Before, libc::EIO),
                 per_frame: lab,
+                in_clearance: false,
+            },
+            CaptureCase {
+                name: "clearance-poll-error",
+                // The poll of the clearance wait, before the strobe write.
+                apply: |sim, _| sim.fail_nth(Call::Poll, 1, FailMode::Before, libc::EIO),
+                per_frame: lab,
+                in_clearance: true,
             },
         ]
     }
@@ -2020,7 +2043,7 @@ mod tests {
 
     #[test]
     fn capture_rejects_each_invalid_buffer() {
-        for case in capture_cases() {
+        for case in capture_cases().into_iter().filter(|c| !c.in_clearance) {
             let rig = Rig::new();
             (case.apply)(&rig.sim, false);
             let plan = BurstPlan {
@@ -2084,6 +2107,29 @@ mod tests {
                 per_frame: case.per_frame,
                 ..plan()
             };
+            if case.in_clearance {
+                // The supervisor never answers, so the fault comes first:
+                // a refusal at `Capture`, no strobe write, no disarm, and
+                // the drain completes on `ports-idle`.
+                let mut script = vec![ScriptStep::Stall {
+                    prefix: "arm-request 2".into(),
+                }];
+                script.extend(idle());
+                let (phase, result, mark) = run(&rig, script, true, &plan);
+                let fault = refused(result, IrStep::Capture);
+                assert_eq!(fault.errno, Some(libc::EIO), "{}", case.name);
+                assert_eq!(fault.observed, Observed::default(), "{}", case.name);
+                let mut expected = setup();
+                expected.push("wrk> arm-request 2".into());
+                expected.extend(drain());
+                assert_eq!(rig.view(mark), expected, "{}", case.name);
+                assert!(rig.lines().iter().any(|l| l == "dev poll error"));
+                assert!(strobe_writes(&rig, mark).is_empty(), "{}", case.name);
+                assert!(!rig.case.join("arm.2").exists(), "{}", case.name);
+                awaits_evidence(&rig);
+                drop(phase);
+                continue;
+            }
             let (phase, result, mark) = run(&rig, cleared(2, CLEAR, 0), true, &plan);
             refused(result, IrStep::Capture);
             let view = rig.view(mark);

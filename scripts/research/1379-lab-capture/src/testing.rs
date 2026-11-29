@@ -7,6 +7,7 @@
 
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -258,7 +259,8 @@ pub enum ScriptStep {
     /// Read a worker line starting with this prefix.
     Expect(String),
     /// Write this text and a newline with one `write`; the text may hold
-    /// several lines.
+    /// several lines. More than `PIPE_BUF` (4096) bytes with the newline is
+    /// a script error: the thread notes it and stops playing.
     Reply(String),
     /// Read a worker line starting with `prefix`; once the gate that line
     /// armed at `now + after` is reached, write `reply` with one `write`,
@@ -297,6 +299,8 @@ pub struct ScriptedSupervisor {
     thread: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     clock: FakeClock,
+    /// This supervisor's run of step slots on the clock.
+    slots: Range<usize>,
     log: Timeline,
 }
 
@@ -317,6 +321,7 @@ impl ScriptedSupervisor {
         let (supervisor_read, worker_write) = pipe()?;
         let mut channel = Channel::from_fds(worker_read, worker_write)?;
         let reader = LineReader::new(supervisor_read)?;
+        set_nonblocking(&supervisor_write)?;
 
         let base = {
             let mut state = clock.lock();
@@ -386,6 +391,7 @@ impl ScriptedSupervisor {
             base,
             log: Arc::clone(&log),
         };
+        let slots = base..base + script.len();
         let thread = thread::Builder::new()
             .name("scripted-supervisor".into())
             .spawn(move || run.play(&script))?;
@@ -394,6 +400,7 @@ impl ScriptedSupervisor {
                 thread: Some(thread),
                 stop,
                 clock,
+                slots,
                 log,
             },
             channel,
@@ -421,12 +428,20 @@ impl ScriptedSupervisor {
         }
     }
 
+    /// Stops the thread and cancels the gates its steps armed, so a later
+    /// `advance_to` on the shared clock does not wait for a thread that has
+    /// gone; other supervisors' gates stay armed. Joins the thread.
     fn shut_down(&mut self) -> thread::Result<()> {
         self.stop.store(true, Ordering::SeqCst);
         {
             // Taken so the notification cannot fall between the thread's
             // check of the flag and its wait.
-            let _state = self.clock.lock();
+            let mut state = self.clock.lock();
+            for slot in self.slots.clone() {
+                if let StepMark::Armed(id) = state.step_gates[slot] {
+                    state.gates[id.0].released = true;
+                }
+            }
             self.clock.0.changed.notify_all();
         }
         self.thread.take().map_or(Ok(()), JoinHandle::join)
@@ -497,19 +512,52 @@ impl ScriptRun {
         }
     }
 
-    /// Writes `text` and a newline with one `write`.
+    /// Writes `text` and a newline with one `write`. The write end is
+    /// nonblocking, so a reply of at most `PIPE_BUF` bytes is written whole
+    /// or not at all; a full pipe waits, checking the stop flag every
+    /// [`STOP_POLL`]. A longer reply cannot be one atomic write and is a
+    /// script error, noted as `sup! reply not written`.
     fn reply(&mut self, text: &str) -> bool {
         let bytes = format!("{text}\n");
-        let written = self
-            .write
-            .as_mut()
-            .map(|write| write.write(bytes.as_bytes()));
-        match written {
-            Some(Ok(n)) if n == bytes.len() => true,
-            other => {
-                self.note(format!("sup! reply not written: {other:?}"));
-                false
-            }
+        if bytes.len() > libc::PIPE_BUF {
+            self.note(format!(
+                "sup! reply not written: {} bytes is more than one atomic pipe write ({})",
+                bytes.len(),
+                libc::PIPE_BUF
+            ));
+            return false;
+        }
+        loop {
+            let Some(write) = self.write.as_mut() else {
+                self.note("sup! reply not written: the write end is closed".into());
+                return false;
+            };
+            let error = match write.write(bytes.as_bytes()) {
+                Ok(n) if n == bytes.len() => return true,
+                Ok(n) => format!("{n} of {} bytes", bytes.len()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if self.stop.load(Ordering::SeqCst) {
+                        self.note("sup! reply not written: stopped on a full pipe".into());
+                        return false;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: write.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let millis =
+                        libc::c_int::try_from(STOP_POLL.as_millis()).unwrap_or(libc::c_int::MAX);
+                    // SAFETY: `pfd` is one valid pollfd for the whole call and
+                    // the descriptor is owned by `write`. Its result is only a
+                    // wake: the next write says whether there is room.
+                    unsafe { libc::poll(&mut pfd, 1, millis) };
+                    continue;
+                }
+                Err(error) => format!("{error}"),
+            };
+            self.note(format!("sup! reply not written: {error}"));
+            return false;
         }
     }
 
@@ -549,6 +597,18 @@ impl ScriptRun {
     }
 }
 
+/// Sets `O_NONBLOCK` on `fd`.
+fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
+    let fd = fd.as_raw_fd();
+    // SAFETY: `fd` is owned by the caller, open for the whole call.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above; F_SETFL takes an int flag argument.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// The script thread's line reader on the worker's write pipe.
 struct LineReader {
     read: File,
@@ -557,13 +617,7 @@ struct LineReader {
 
 impl LineReader {
     fn new(read: OwnedFd) -> io::Result<Self> {
-        let fd = read.as_raw_fd();
-        // SAFETY: `fd` is owned by `read`, open for the whole call.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        // SAFETY: as above; F_SETFL takes an int flag argument.
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        set_nonblocking(&read)?;
         Ok(Self {
             read: File::from(read),
             buffer: Vec::new(),
@@ -674,5 +728,109 @@ pub fn reservation(states: &[&str]) -> LabReservation {
         _case: case,
         text,
         bound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FakeClock, ScriptStep, ScriptedSupervisor};
+    use crate::channel::{SupervisorLine, WorkerLine};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// How long a test waits for the script thread before it fails.
+    const BOUND: Duration = Duration::from_secs(5);
+
+    fn gated(ordinal: u8) -> Vec<ScriptStep> {
+        vec![ScriptStep::GatedReply {
+            prefix: format!("arm-request {ordinal}"),
+            reply: format!("clear {ordinal} 0000000000000001"),
+            after: Duration::from_millis(100),
+        }]
+    }
+
+    #[test]
+    fn finished_supervisor_releases_only_its_own_gates() {
+        let clock = FakeClock::new();
+        clock.set_watchdog(Duration::from_millis(200));
+        let (first, mut first_channel) =
+            ScriptedSupervisor::start(gated(1), clock.clone()).unwrap();
+        let (second, mut second_channel) =
+            ScriptedSupervisor::start(gated(2), clock.clone()).unwrap();
+        // Gate 0 is the first supervisor's, gate 1 the second's.
+        first_channel
+            .send(&WorkerLine::ArmRequest { ordinal: 1 })
+            .unwrap();
+        second_channel
+            .send(&WorkerLine::ArmRequest { ordinal: 2 })
+            .unwrap();
+        first.finish(first_channel);
+        {
+            let state = clock.lock();
+            let released: Vec<bool> = state.gates.iter().map(|gate| gate.released).collect();
+            assert_eq!(released, [true, false]);
+        }
+        // The cancelled gate does not stop the clock; the second
+        // supervisor's still answers at its gate.
+        clock.advance_to(Duration::from_millis(200)).unwrap();
+        assert_eq!(
+            second_channel.recv(Duration::from_secs(5)).unwrap(),
+            Some(SupervisorLine::Clear {
+                ordinal: 2,
+                token: 1
+            })
+        );
+        second.finish(second_channel);
+    }
+
+    #[test]
+    fn reply_beyond_one_atomic_pipe_write_is_a_script_error() {
+        // 256 KiB, more than the pipe holds; the worker reads nothing.
+        let (supervisor, channel) = ScriptedSupervisor::start(
+            vec![ScriptStep::Reply("x".repeat(256 * 1024))],
+            FakeClock::new(),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let reported = loop {
+            let log = supervisor.log();
+            if let Some(line) = log.iter().find(|l| l.starts_with("sup! reply not written")) {
+                break Some(line.clone());
+            }
+            if started.elapsed() > BOUND {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        // Closing the worker's end ends a write that still blocks.
+        drop(channel);
+        drop(supervisor);
+        let reported = reported.expect("the long reply is reported, not left blocking");
+        assert!(reported.contains("one atomic pipe write"), "{reported}");
+    }
+
+    #[test]
+    fn supervisor_stops_while_the_worker_does_not_read() {
+        // Twenty replies of 4000 bytes fill the pipe; the worker reads
+        // nothing, so the script thread waits to write.
+        let script = (0..20)
+            .map(|_| ScriptStep::Reply("y".repeat(3999)))
+            .collect();
+        let (supervisor, channel) = ScriptedSupervisor::start(script, FakeClock::new()).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let (done, stopped) = mpsc::channel();
+        let stopper = thread::spawn(move || {
+            drop(supervisor);
+            done.send(()).unwrap();
+        });
+        let in_time = stopped.recv_timeout(BOUND).is_ok();
+        // Closing the worker's end ends a write that still blocks.
+        drop(channel);
+        stopper.join().unwrap();
+        assert!(
+            in_time,
+            "dropping the supervisor waited for a blocked write"
+        );
     }
 }

@@ -166,8 +166,23 @@ mod tests {
         home
     }
 
+    /// The descriptors the fake helper checks are closed end below this:
+    /// the soft `RLIMIT_NOFILE` limit, which no descriptor reaches, capped
+    /// at 4096 for a huge limit. A child inherits the limit, so the test
+    /// process and the fake helper agree on it.
+    fn descriptor_bound() -> i32 {
+        let mut limit = MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: `limit` is a writable rlimit, as getrlimit requires.
+        let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) };
+        assert_eq!(got, 0, "{}", io::Error::last_os_error());
+        // SAFETY: getrlimit succeeded, so it filled `limit`.
+        let soft = unsafe { limit.assume_init() }.rlim_cur;
+        i32::try_from(soft.min(4096)).unwrap()
+    }
+
     /// 0 and 1 are `/dev/null`, 2 a pipe, 3 a `SOCK_SEQPACKET` socket, 4 a
-    /// regular file with the three seals, and nothing from 5 up to 64.
+    /// regular file with the three seals, and nothing from 5 up to
+    /// [`descriptor_bound`].
     fn check_descriptors() {
         let null = fs::metadata("/dev/null").unwrap().rdev();
         for fd in [0, 1] {
@@ -197,7 +212,7 @@ mod tests {
         // The seals the launcher accepts: with vm.memfd_noexec at 1 or more
         // the kernel adds F_SEAL_EXEC.
         assert!(seals_accepted(seals), "seals {seals:#x}");
-        for fd in 5..=64 {
+        for fd in 5..descriptor_bound() {
             // SAFETY: F_GETFD takes no argument and changes nothing.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             let error = io::Error::last_os_error();
@@ -623,20 +638,35 @@ mod tests {
         assert!(raw >= 5, "{}", io::Error::last_os_error());
         // SAFETY: F_DUPFD returned a new descriptor that nothing else owns.
         let foreign = unsafe { OwnedFd::from_raw_fd(raw) };
-        assert!(raw <= 64, "fd {raw} is beyond the fake helper's check");
-        // SAFETY: F_GETFD takes no argument and changes nothing.
-        let flags = unsafe { libc::fcntl(foreign.as_raw_fd(), libc::F_GETFD) };
-        assert_eq!(flags & libc::FD_CLOEXEC, 0, "fd {raw} is close-on-exec");
+        // A second copy near the top of the range, where a loaded test
+        // process puts its next descriptor.
+        let near_top = descriptor_bound() - 16;
+        // SAFETY: as above.
+        let high = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, near_top) };
+        assert!(high >= near_top, "{}", io::Error::last_os_error());
+        // SAFETY: F_DUPFD returned a new descriptor that nothing else owns.
+        let foreign_high = unsafe { OwnedFd::from_raw_fd(high) };
+        for fd in [&foreign, &foreign_high] {
+            let raw = fd.as_raw_fd();
+            assert!(
+                raw < descriptor_bound(),
+                "fd {raw} is beyond the fake helper's check"
+            );
+            // SAFETY: F_GETFD takes no argument and changes nothing.
+            let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+            assert_eq!(flags & libc::FD_CLOEXEC, 0, "fd {raw} is close-on-exec");
+        }
 
         let spec = spec(&case, "complete", worker());
         let outcome = run_helper(&spec, &contract(8, GENEROUS), STDERR_CAP).unwrap();
         assert!(
             matches!(outcome, HelperOutcome::Exited { code: 0, .. }),
-            "fd {raw}: {}",
+            "fds {raw} and {high}: {}",
             show(&outcome)
         );
         assert!(ran(&spec));
         drop(foreign);
+        drop(foreign_high);
         assert_eq!(children(), []);
     }
 

@@ -383,9 +383,9 @@ journal's held directory descriptor (`mkdirat`); one per RGB phase.
 own, from `/` down, must be a directory (a symlink is refused), owned by
 root or `helper-uid`, and either not writable by group or others or
 sticky; the first that fails is refused by name. A sticky directory such
-as a `1777` `/tmp` is safe here because only an entry's owner or the
-directory's owner may remove or replace the entry, and the walk has
-checked both. Then the file and its directory must be owned by
+as a `1777` `/tmp` is safe here because only an entry's owner, the
+directory's owner or a holder of `CAP_FOWNER` may remove or replace the
+entry, and the walk has checked both owners. Then the file and its directory must be owned by
 `helper-uid`, the file regular with mode `0755` and the directory `0755`.
 In the child, fds 0 and 1 are
 `/dev/null`, 2 the stderr pipe, 3 the control `SOCK_SEQPACKET` socket and

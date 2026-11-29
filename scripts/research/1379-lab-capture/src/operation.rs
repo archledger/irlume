@@ -1054,7 +1054,7 @@ impl Run<'_> {
             for endpoints in pending {
                 let fresh = restore_links(media, &recorded)?;
                 let Some((desc, _)) = fresh.into_iter().find(|(_, e)| *e == endpoints) else {
-                    // Restored since the first read: nothing to write.
+                    // Equal to its record in this read: nothing to write.
                     continue;
                 };
                 let mut desc = desc?;

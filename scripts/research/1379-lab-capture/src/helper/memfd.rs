@@ -53,7 +53,10 @@ pub(crate) fn seals_accepted(seals: i32) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub sequence: u32,
-    /// `CLOCK_MONOTONIC` nanoseconds at DMA completion.
+    /// `CLOCK_MONOTONIC` nanoseconds, as the helper reports it. The pinned
+    /// driver stamps a buffer when it services the completion's interrupt
+    /// (ipu3-cio2.c:558, :586), not when the frame completed. Recorded,
+    /// never compared.
     pub timestamp: u64,
     /// SHA-256 of the frame bytes, checked against them.
     pub digest: [u8; 32],

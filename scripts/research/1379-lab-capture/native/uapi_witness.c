@@ -21,6 +21,9 @@ _Static_assert(sizeof(struct v4l2_buffer) == 87, "negative case: v4l2_buffer is 
 #define SIZE(type) printf("size %s %zu\n", #type, sizeof(struct type))
 #define OFF(type, field) printf("off %s.%s %zu\n", #type, #field, offsetof(struct type, field))
 #define CONST(name) printf("const %s 0x%llx\n", #name, (unsigned long long)(name))
+// A flag the header spells as a signed int expression, printed as the __u32
+// bit pattern of the flags field it is compared with.
+#define CONST32(name) printf("const %s 0x%llx\n", #name, (unsigned long long)(unsigned int)(name))
 #define IOCTL(name) printf("ioctl %s 0x%lx\n", #name, (unsigned long)(name))
 
 int main(void)
@@ -74,6 +77,7 @@ int main(void)
     CONST(V4L2_CID_GAIN);
     CONST(V4L2_CID_ANALOGUE_GAIN);
     CONST(V4L2_CTRL_TYPE_BOOLEAN);
+    CONST(V4L2_CTRL_TYPE_INTEGER);
     CONST(MEDIA_ENT_F_CAM_SENSOR);
     CONST(MEDIA_ENT_F_VID_IF_BRIDGE);
     CONST(MEDIA_ENT_F_IO_V4L);
@@ -88,6 +92,21 @@ int main(void)
     CONST(MEDIA_INTF_T_V4L_SUBDEV);
     CONST(MEDIA_BUS_FMT_Y10_1X10);
     CONST(V4L2_PIX_FMT_IPU3_Y10);
+    CONST(V4L2_PIX_FMT_IPU3_SBGGR10);
+    CONST(V4L2_PIX_FMT_IPU3_SGBRG10);
+    CONST(V4L2_PIX_FMT_IPU3_SGRBG10);
+    CONST(V4L2_PIX_FMT_IPU3_SRGGB10);
+    CONST(MEDIA_BUS_FMT_SBGGR10_1X10);
+    CONST(MEDIA_BUS_FMT_SGBRG10_1X10);
+    CONST(MEDIA_BUS_FMT_SGRBG10_1X10);
+    CONST(MEDIA_BUS_FMT_SRGGB10_1X10);
+    CONST(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    CONST(V4L2_CAP_VIDEO_CAPTURE_MPLANE);
+    CONST(V4L2_CAP_STREAMING);
+    CONST(V4L2_CAP_DEVICE_CAPS);
+    CONST(V4L2_BUF_FLAG_MAPPED);
+    CONST32(MEDIA_LNK_FL_LINK_TYPE);
+    CONST(MEDIA_LNK_FL_DATA_LINK);
 
     IOCTL(VIDIOC_QUERYCAP);
     IOCTL(VIDIOC_G_FMT);

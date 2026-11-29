@@ -1,2 +1,563 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
+
+//! A media device's graph, read with `MEDIA_IOC_G_TOPOLOGY`, rendered as the
+//! `media`, `entity`, `node` and `link` records a reservation holds, and the
+//! route binding rules of the lab contract.
+//!
+//! [`graph_records`], [`label`] and [`check_binding`] port
+//! `scripts/research/1379-lab-discovery/lab/lab_contract.cpp`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+
+use crate::dev::{zeroed, NodeIo, TopologyBufs};
+use crate::reservation::{Front, IrRoute, Reservation};
+use crate::uapi::{
+    MediaDeviceInfo, MediaV2Entity, MediaV2Interface, MediaV2Link, MediaV2Pad, MediaV2Topology,
+    MEDIA_INTF_T_V4L_SUBDEV, MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DATA_LINK,
+    MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_LNK_FL_LINK_TYPE, MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE,
+};
+
+/// How many count-and-fill pairs [`read_topology`] tries.
+const PAIRS: usize = 4;
+
+/// One consistent snapshot of a media device's graph.
+#[derive(Clone)]
+pub struct Topology {
+    pub version: u64,
+    pub info: MediaDeviceInfo,
+    pub entities: Vec<MediaV2Entity>,
+    pub interfaces: Vec<MediaV2Interface>,
+    pub pads: Vec<MediaV2Pad>,
+    pub links: Vec<MediaV2Link>,
+}
+
+fn is_enospc(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ENOSPC)
+}
+
+/// Reads `node`'s graph: one `device_info` call, then up to four pairs of
+/// `topology` calls, a count call and a fill call. `ENOSPC` from either
+/// call, or a version or count that differs between the two, starts the
+/// next pair. The union of `read_snapshot` (`lab_contract.cpp:356-383`) and
+/// `read_topology` (`crates/irlume-camera/src/media_graph.rs:235-300`).
+///
+/// # Errors
+///
+/// The first error other than `ENOSPC`, at once; `EAGAIN` when four pairs
+/// fail.
+pub fn read_topology(node: &dyn NodeIo) -> io::Result<Topology> {
+    let mut info: MediaDeviceInfo = zeroed();
+    node.device_info(&mut info)?;
+    for _ in 0..PAIRS {
+        let mut top: MediaV2Topology = zeroed();
+        match node.topology(&mut top, None) {
+            Ok(()) => {}
+            Err(error) if is_enospc(&error) => continue,
+            Err(error) => return Err(error),
+        }
+        let version = top.topology_version;
+        let mut entities = vec![zeroed::<MediaV2Entity>(); top.num_entities as usize];
+        let mut interfaces = vec![zeroed::<MediaV2Interface>(); top.num_interfaces as usize];
+        let mut pads = vec![zeroed::<MediaV2Pad>(); top.num_pads as usize];
+        let mut links = vec![zeroed::<MediaV2Link>(); top.num_links as usize];
+        let mut fill: MediaV2Topology = zeroed();
+        let bufs = TopologyBufs {
+            entities: &mut entities,
+            interfaces: &mut interfaces,
+            pads: &mut pads,
+            links: &mut links,
+        };
+        match node.topology(&mut fill, Some(bufs)) {
+            Ok(()) => {}
+            Err(error) if is_enospc(&error) => continue,
+            Err(error) => return Err(error),
+        }
+        let same = fill.topology_version == version
+            && fill.num_entities as usize == entities.len()
+            && fill.num_interfaces as usize == interfaces.len()
+            && fill.num_pads as usize == pads.len()
+            && fill.num_links as usize == links.len();
+        if same {
+            return Ok(Topology {
+                version,
+                info,
+                entities,
+                interfaces,
+                pads,
+                links,
+            });
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::EAGAIN))
+}
+
+/// The devnode of `entity`: the major, minor and interface type of the
+/// first interface linked to it.
+#[must_use]
+pub fn devnode(top: &Topology, entity: u32) -> Option<(u32, u32, u32)> {
+    top.links
+        .iter()
+        .filter(|l| l.flags & MEDIA_LNK_FL_LINK_TYPE == MEDIA_LNK_FL_INTERFACE_LINK)
+        .filter(|l| l.sink_id == entity)
+        .find_map(|l| top.interfaces.iter().find(|i| i.id == l.source_id))
+        .map(|i| (i.raw[0], i.raw[1], i.intf_type))
+}
+
+/// The bytes of a NUL-terminated name field, up to the first NUL.
+fn c_bytes(name: &[u8]) -> &[u8] {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    &name[..end]
+}
+
+/// A kernel name as a record token: spaces become `_`. `None` for an empty
+/// name, or one holding `_` or a byte outside printable ASCII, since the
+/// token could not be told apart from another name. Port of `label`,
+/// `lab_contract.cpp:342-354`.
+#[must_use]
+pub fn label(name: &[u8]) -> Option<String> {
+    let name = c_bytes(name);
+    if name.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(name.len());
+    for &c in name {
+        if c == b'_' || !(0x20..=0x7e).contains(&c) {
+            return None;
+        }
+        out.push(if c == b' ' { '_' } else { char::from(c) });
+    }
+    Some(out)
+}
+
+/// Port of `role_for_driver`, `lab_contract.cpp:337-340`.
+fn role_for_driver(driver: &str) -> &'static str {
+    match driver {
+        "ipu3-cio2" => "cio2",
+        "ipu3-imgu" => "imgu",
+        _ => "other",
+    }
+}
+
+/// Why a graph has no record form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphError {
+    /// The model or an entity name has no [`label`].
+    Label,
+    /// An entity's pad indices are not 0, 1, 2, ... or a pad is not
+    /// exactly a sink or a source.
+    Pads,
+    /// A link names an interface, pad or entity that is not in the graph.
+    Dangling,
+}
+
+impl fmt::Display for GraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Label => "graph-label",
+            Self::Pads => "graph-pads",
+            Self::Dangling => "graph-dangling",
+        })
+    }
+}
+
+impl std::error::Error for GraphError {}
+
+/// The graph as records: one `media` line, then an `entity` line per
+/// entity, then one `node`, `link` or `ancillary` line per link, in
+/// topology order. Port of `graph_records`, `lab_contract.cpp:385-449`.
+///
+/// # Errors
+///
+/// [`GraphError`] when an object has no record form.
+pub fn graph_records(top: &Topology) -> Result<Vec<String>, GraphError> {
+    let driver = String::from_utf8_lossy(c_bytes(&top.info.driver)).into_owned();
+    let role = role_for_driver(&driver);
+    let model = label(&top.info.model).ok_or(GraphError::Label)?;
+    let mut out = vec![format!("media {role} {driver} {model}")];
+    let entity_name = |id: u32| -> Result<String, GraphError> {
+        let entity = top.entities.iter().find(|e| e.id == id);
+        entity
+            .and_then(|e| label(&e.name))
+            .ok_or(GraphError::Dangling)
+    };
+    let pad = |id: u32| top.pads.iter().find(|p| p.id == id);
+    for e in &top.entities {
+        let name = label(&e.name).ok_or(GraphError::Label)?;
+        let mut pads: Vec<&MediaV2Pad> = top.pads.iter().filter(|p| p.entity_id == e.id).collect();
+        pads.sort_by_key(|p| p.index);
+        let mut line = format!("entity {role} {name} 0x{:x}", e.function);
+        for (i, p) in pads.iter().enumerate() {
+            if p.index as usize != i {
+                return Err(GraphError::Pads);
+            }
+            // The record names a pad sink or source only, so any other
+            // flag cannot be compared.
+            line.push_str(match p.flags {
+                MEDIA_PAD_FL_SINK => " sink",
+                MEDIA_PAD_FL_SOURCE => " source",
+                _ => return Err(GraphError::Pads),
+            });
+        }
+        out.push(line);
+    }
+    for l in &top.links {
+        let kind = l.flags & MEDIA_LNK_FL_LINK_TYPE;
+        if kind == MEDIA_LNK_FL_INTERFACE_LINK {
+            let intf = top.interfaces.iter().rev().find(|i| i.id == l.source_id);
+            let intf = intf.ok_or(GraphError::Dangling)?;
+            let name = entity_name(l.sink_id)?;
+            let node = match intf.intf_type {
+                MEDIA_INTF_T_V4L_VIDEO => "video".to_string(),
+                MEDIA_INTF_T_V4L_SUBDEV => "subdev".to_string(),
+                other => format!("0x{other:x}"),
+            };
+            out.push(format!("node {name} {node}"));
+        } else if kind == MEDIA_LNK_FL_DATA_LINK {
+            let (Some(src), Some(sink)) = (pad(l.source_id), pad(l.sink_id)) else {
+                return Err(GraphError::Dangling);
+            };
+            let (a, b) = (entity_name(src.entity_id)?, entity_name(sink.entity_id)?);
+            out.push(format!(
+                "link {role} {a}:{} {b}:{} 0x{:x}",
+                src.index, sink.index, l.flags
+            ));
+        } else {
+            let (a, b) = (entity_name(l.source_id)?, entity_name(l.sink_id)?);
+            out.push(format!("ancillary {role} {a} {b} 0x{:x}", l.flags));
+        }
+    }
+    Ok(out)
+}
+
+/// The route a binding check refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingError {
+    /// The `front` route.
+    Front,
+    /// The `ir` route.
+    Ir,
+}
+
+impl fmt::Display for BindingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Front => "front-binding",
+            Self::Ir => "ir-binding",
+        })
+    }
+}
+
+impl std::error::Error for BindingError {}
+
+/// An `entity` record: role, function and pad directions.
+struct EntityRecord<'a> {
+    role: &'a str,
+    function: &'a str,
+    pads: Vec<&'a str>,
+}
+
+/// The `entity` and `link` records of a reservation's graph.
+struct Graph<'a> {
+    entities: BTreeMap<&'a str, EntityRecord<'a>>,
+    links: Vec<Vec<&'a str>>,
+}
+
+impl<'a> Graph<'a> {
+    fn new(records: &'a [String]) -> Self {
+        let mut entities = BTreeMap::new();
+        let mut links = Vec::new();
+        for record in records {
+            let t: Vec<&str> = record.split(' ').collect();
+            match t.first() {
+                Some(&"entity") if t.len() >= 4 => {
+                    let entity = EntityRecord {
+                        role: t[1],
+                        function: t[3],
+                        pads: t[4..].to_vec(),
+                    };
+                    entities.insert(t[2], entity);
+                }
+                Some(&"link") if t.len() == 5 => links.push(t),
+                _ => {}
+            }
+        }
+        Self { entities, links }
+    }
+
+    fn is(&self, name: &str, role: &str, function: &str) -> bool {
+        self.entities
+            .get(name)
+            .is_some_and(|e| e.role == role && e.function == function)
+    }
+
+    fn pad_is(&self, name: &str, index: usize, direction: &str) -> bool {
+        self.entities
+            .get(name)
+            .and_then(|e| e.pads.get(index))
+            .is_some_and(|&p| p == direction)
+    }
+
+    /// The rules of `check_front` (`lab_contract.cpp:591-625`) for one
+    /// sensor, CSI-2 receiver and video node, plus the pads those rules use:
+    /// the sensor's pad 0 is a source, the receiver's pad 0 a sink and pad 1
+    /// a source, the video node's pad 0 a sink.
+    fn route_ok(&self, sensor: &str, csi2: &str, video: &str) -> bool {
+        const CSI2: &str = "ipu3-csi2_";
+        const VIDEO: &str = "ipu3-cio2_";
+        let same_port = match (csi2.strip_prefix(CSI2), video.strip_prefix(VIDEO)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        let shaped = self.is(sensor, "cio2", "0x20001")
+            && self.is(csi2, "cio2", "0x5002")
+            && self.is(video, "cio2", "0x10001")
+            && same_port
+            && self.pad_is(sensor, 0, "source")
+            && self.pad_is(csi2, 0, "sink")
+            && self.pad_is(csi2, 1, "source")
+            && self.pad_is(video, 0, "sink");
+        let (sink, source, into_video) = (
+            format!("{csi2}:0"),
+            format!("{sensor}:0"),
+            format!("{video}:0"),
+        );
+        let out_of_csi2 = format!("{csi2}:1");
+        let mut into_sink = 0;
+        let (mut from_sensor, mut to_video) = (false, false);
+        for t in &self.links {
+            if t[1] == "cio2" && t[3] == sink {
+                into_sink += 1;
+                from_sensor = t[2] == source;
+            }
+            if t[1] == "cio2" && t[2] == out_of_csi2 && t[3] == into_video {
+                to_video = true;
+            }
+        }
+        shaped && into_sink == 1 && from_sensor && to_video
+    }
+}
+
+/// Applies the binding rules of `check_front` to `front` and to `ir` over
+/// the reservation's graph records.
+///
+/// # Errors
+///
+/// The first route, `front` then `ir`, that breaks a rule.
+pub fn check_binding(
+    reservation: &Reservation,
+    front: &Front,
+    ir: &IrRoute,
+) -> Result<(), BindingError> {
+    let graph = Graph::new(&reservation.graph);
+    let imgu_ok = graph.is(&front.imgu, "imgu", "0x4006") && front.imgu.starts_with("ipu3-imgu_");
+    if !(imgu_ok && graph.route_ok(&front.sensor, &front.csi2, &front.video)) {
+        return Err(BindingError::Front);
+    }
+    if !graph.route_ok(&ir.sensor, &ir.csi2, &ir.video) {
+        return Err(BindingError::Ir);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dev::fake::{Call, FailMode, Sim};
+    use crate::dev::{NodeFactory, NodeIo, TopologyBufs};
+    use crate::reservation::{parse_reservation, Reservation};
+    use crate::testing::{FakeClock, Timeline};
+    use crate::uapi::{MediaDeviceInfo, MediaV2Topology};
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, PoisonError};
+
+    const LAB: &str = include_str!("../fixtures/reservation/valid-lab.txt");
+
+    fn lab() -> Reservation {
+        parse_reservation(LAB).expect("the lab reservation parses")
+    }
+
+    fn count(timeline: &Timeline, line: &str) -> usize {
+        timeline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|l| *l == line)
+            .count()
+    }
+
+    /// A media node whose next count call (`bufs` is `None`) reports a
+    /// moved graph: a later version, or one link more than there is.
+    struct Moving {
+        inner: Box<dyn NodeIo>,
+        bump_version: AtomicU32,
+        extra_link: AtomicU32,
+    }
+
+    impl NodeIo for Moving {
+        fn device_info(&self, info: &mut MediaDeviceInfo) -> io::Result<()> {
+            self.inner.device_info(info)
+        }
+
+        fn topology(
+            &self,
+            top: &mut MediaV2Topology,
+            bufs: Option<TopologyBufs<'_>>,
+        ) -> io::Result<()> {
+            let counting = bufs.is_none();
+            self.inner.topology(top, bufs)?;
+            if counting && self.bump_version.swap(0, Ordering::SeqCst) == 1 {
+                top.topology_version += 1;
+            }
+            if counting && self.extra_link.swap(0, Ordering::SeqCst) == 1 {
+                top.num_links += 1;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn topology_retries_on_enospc_or_a_changed_version_and_gives_up_after_four() {
+        let timeline = Timeline::default();
+        let sim = Sim::lab(Arc::clone(&timeline), FakeClock::new());
+        let r = lab();
+        let bind = r.media.iter().find(|m| m.role == "cio2").expect("cio2");
+        let media = sim.open_media(bind).expect("media");
+        let calls = || count(&timeline, "dev topology");
+
+        // Any other error returns at once.
+        sim.fail_nth(Call::Topology, 1, FailMode::Before, libc::EIO);
+        let error = read_topology(&*media).map(|_| ()).expect_err("EIO");
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert_eq!(calls(), 1);
+
+        // ENOSPC on the fill call starts the next pair.
+        sim.fail_nth(Call::Topology, 3, FailMode::Before, libc::ENOSPC);
+        let top = read_topology(&*media).expect("second pair");
+        assert_eq!(calls(), 5);
+        assert_eq!(top.version, bind.version);
+        assert_eq!(top.entities.len(), 11);
+
+        // A version or a count that moved between the two calls starts the
+        // next pair too.
+        for moved in [(1, 0), (0, 1)] {
+            let moving = Moving {
+                inner: sim.open_media(bind).expect("media"),
+                bump_version: AtomicU32::new(moved.0),
+                extra_link: AtomicU32::new(moved.1),
+            };
+            let before = calls();
+            let again = read_topology(&moving).expect("second pair");
+            assert_eq!(calls() - before, 4);
+            assert_eq!(again.version, bind.version);
+            assert_eq!(again.links.len(), top.links.len());
+        }
+        assert_eq!(calls(), 13);
+
+        // Four failed pairs give up with EAGAIN.
+        for n in [15, 17, 19, 21] {
+            sim.fail_nth(Call::Topology, n, FailMode::After, libc::ENOSPC);
+        }
+        let error = read_topology(&*media).map(|_| ()).expect_err("EAGAIN");
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+        assert_eq!(calls(), 21);
+        assert_eq!(count(&timeline, "dev device-info"), 5);
+
+        assert!(!sim.armed_outside_stream());
+        assert_eq!(sim.strobe(), (0, 0));
+    }
+
+    #[test]
+    fn graph_records_match_the_contract_records() {
+        let sim = Sim::lab(Timeline::default(), FakeClock::new());
+        let r = lab();
+        let mut rendered = BTreeSet::new();
+        for bind in &r.media {
+            let media = sim.open_media(bind).expect("media");
+            let top = read_topology(&*media).expect("topology");
+            assert_eq!(top.version, bind.version);
+            let records = graph_records(&top).expect("records");
+            let unique: BTreeSet<String> = records.iter().cloned().collect();
+            assert_eq!(unique.len(), records.len(), "a repeated record");
+            rendered.extend(unique);
+        }
+        let contract: BTreeSet<String> = r.graph.iter().cloned().collect();
+        assert_eq!(rendered, contract);
+
+        // Every bound node's devnode is its interface's.
+        for bind in &r.media {
+            let media = sim.open_media(bind).expect("media");
+            let top = read_topology(&*media).expect("topology");
+            for node in &r.nodes {
+                let Some(entity) = top.entities.iter().find(|e| e.id == node.entity_id) else {
+                    continue;
+                };
+                assert_eq!(label(&entity.name).as_deref(), Some(node.entity.as_str()));
+                let (major, minor, _) = devnode(&top, node.entity_id).expect("devnode");
+                assert_eq!((major, minor), (node.major, node.minor), "{}", node.entity);
+            }
+        }
+
+        assert!(!sim.armed_outside_stream());
+        assert_eq!(sim.strobe(), (0, 0));
+    }
+
+    #[test]
+    fn binding_check_refuses_a_wrong_ir_route() {
+        let sim = Sim::lab(Timeline::default(), FakeClock::new());
+        let r = lab();
+        assert_eq!(check_binding(&r, &r.front, &r.ir), Ok(()));
+
+        let edited = |from: &str, to: Option<&str>| {
+            let mut changed = r.clone();
+            let at = changed
+                .graph
+                .iter()
+                .position(|g| g == from)
+                .expect("record to edit");
+            match to {
+                Some(to) => changed.graph[at] = to.to_string(),
+                None => {
+                    changed.graph.remove(at);
+                }
+            }
+            changed
+        };
+
+        let not_a_sensor = edited(
+            "entity cio2 ov7251_4-0060 0x20001 source",
+            Some("entity cio2 ov7251_4-0060 0x20002 source"),
+        );
+        let no_source_pad = edited(
+            "entity cio2 ipu3-csi2_1 0x5002 sink source",
+            Some("entity cio2 ipu3-csi2_1 0x5002 sink"),
+        );
+        let mut second_link = r.clone();
+        second_link
+            .graph
+            .push("link cio2 ov8865_3-0010:0 ipu3-csi2_1:0 0x0".to_string());
+        for wrong in [&not_a_sensor, &no_source_pad, &second_link] {
+            assert_eq!(
+                check_binding(wrong, &wrong.front, &wrong.ir),
+                Err(BindingError::Ir)
+            );
+        }
+
+        // The same rules hold the front route.
+        let front_moved = edited(
+            "entity cio2 ov5693_2-0036 0x20001 source",
+            Some("entity cio2 ov5693_2-0036 0x20002 source"),
+        );
+        assert_eq!(
+            check_binding(&front_moved, &front_moved.front, &front_moved.ir),
+            Err(BindingError::Front)
+        );
+
+        assert!(!sim.armed_outside_stream());
+        assert_eq!(sim.strobe(), (0, 0));
+    }
+}

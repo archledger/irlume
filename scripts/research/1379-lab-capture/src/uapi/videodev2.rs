@@ -12,9 +12,24 @@ pub const V4L2_BUF_FLAG_DONE: u32 = 0x0000_0004;
 pub const V4L2_BUF_FLAG_ERROR: u32 = 0x0000_0040;
 pub const V4L2_FIELD_NONE: u32 = 1;
 pub const V4L2_MEMORY_MMAP: u32 = 1;
+pub const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
 pub const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
 /// `v4l2_fourcc('i', 'p', '3', 'y')`.
 pub const V4L2_PIX_FMT_IPU3_Y10: u32 = 0x7933_7069;
+/// `v4l2_fourcc('i', 'p', '3', 'b')`.
+pub const V4L2_PIX_FMT_IPU3_SBGGR10: u32 = 0x6233_7069;
+/// `v4l2_fourcc('i', 'p', '3', 'g')`.
+pub const V4L2_PIX_FMT_IPU3_SGBRG10: u32 = 0x6733_7069;
+/// `v4l2_fourcc('i', 'p', '3', 'G')`.
+pub const V4L2_PIX_FMT_IPU3_SGRBG10: u32 = 0x4733_7069;
+/// `v4l2_fourcc('i', 'p', '3', 'r')`.
+pub const V4L2_PIX_FMT_IPU3_SRGGB10: u32 = 0x7233_7069;
+
+pub const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
+pub const V4L2_CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x0000_1000;
+pub const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
+pub const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+pub const V4L2_BUF_FLAG_MAPPED: u32 = 0x0000_0001;
 
 pub const V4L2_CID_EXPOSURE: u32 = 0x0098_0911;
 pub const V4L2_CID_GAIN: u32 = 0x0098_0913;

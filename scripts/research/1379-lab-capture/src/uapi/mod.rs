@@ -136,6 +136,7 @@ mod tests {
             "V4L2_CID_GAIN" => V4L2_CID_GAIN,
             "V4L2_CID_ANALOGUE_GAIN" => V4L2_CID_ANALOGUE_GAIN,
             "V4L2_CTRL_TYPE_BOOLEAN" => V4L2_CTRL_TYPE_BOOLEAN,
+            "V4L2_CTRL_TYPE_INTEGER" => V4L2_CTRL_TYPE_INTEGER,
             "MEDIA_ENT_F_CAM_SENSOR" => MEDIA_ENT_F_CAM_SENSOR,
             "MEDIA_ENT_F_VID_IF_BRIDGE" => MEDIA_ENT_F_VID_IF_BRIDGE,
             "MEDIA_ENT_F_IO_V4L" => MEDIA_ENT_F_IO_V4L,
@@ -150,6 +151,21 @@ mod tests {
             "MEDIA_INTF_T_V4L_SUBDEV" => MEDIA_INTF_T_V4L_SUBDEV,
             "MEDIA_BUS_FMT_Y10_1X10" => MEDIA_BUS_FMT_Y10_1X10,
             "V4L2_PIX_FMT_IPU3_Y10" => V4L2_PIX_FMT_IPU3_Y10,
+            "V4L2_PIX_FMT_IPU3_SBGGR10" => V4L2_PIX_FMT_IPU3_SBGGR10,
+            "V4L2_PIX_FMT_IPU3_SGBRG10" => V4L2_PIX_FMT_IPU3_SGBRG10,
+            "V4L2_PIX_FMT_IPU3_SGRBG10" => V4L2_PIX_FMT_IPU3_SGRBG10,
+            "V4L2_PIX_FMT_IPU3_SRGGB10" => V4L2_PIX_FMT_IPU3_SRGGB10,
+            "MEDIA_BUS_FMT_SBGGR10_1X10" => MEDIA_BUS_FMT_SBGGR10_1X10,
+            "MEDIA_BUS_FMT_SGBRG10_1X10" => MEDIA_BUS_FMT_SGBRG10_1X10,
+            "MEDIA_BUS_FMT_SGRBG10_1X10" => MEDIA_BUS_FMT_SGRBG10_1X10,
+            "MEDIA_BUS_FMT_SRGGB10_1X10" => MEDIA_BUS_FMT_SRGGB10_1X10,
+            "V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE" => V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+            "V4L2_CAP_VIDEO_CAPTURE_MPLANE" => V4L2_CAP_VIDEO_CAPTURE_MPLANE,
+            "V4L2_CAP_STREAMING" => V4L2_CAP_STREAMING,
+            "V4L2_CAP_DEVICE_CAPS" => V4L2_CAP_DEVICE_CAPS,
+            "V4L2_BUF_FLAG_MAPPED" => V4L2_BUF_FLAG_MAPPED,
+            "MEDIA_LNK_FL_LINK_TYPE" => MEDIA_LNK_FL_LINK_TYPE,
+            "MEDIA_LNK_FL_DATA_LINK" => MEDIA_LNK_FL_DATA_LINK,
             _ => return None,
         }))
     }
@@ -208,7 +224,7 @@ mod tests {
             assert_eq!(got, want, "{line}");
             counts[slot] += 1;
         }
-        assert_eq!(counts, [22, 14, 25, 20], "witness line counts");
+        assert_eq!(counts, [22, 14, 41, 20], "witness line counts");
 
         assert_eq!(core::mem::size_of::<V4l2Buffer>(), 88);
         assert_eq!(core::mem::offset_of!(V4l2Buffer, sequence), 56);

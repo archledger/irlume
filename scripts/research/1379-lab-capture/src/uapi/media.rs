@@ -39,6 +39,10 @@ pub const fn media_iowr(nr: u8, size: usize) -> u32 {
 /// its ZERO value, so link kinds are told apart by mask-and-compare, never by
 /// testing a bit.
 pub const MEDIA_LNK_FL_INTERFACE_LINK: u32 = 1 << 28;
+/// The link-type field; the header's `(0xf << 28)` is a signed `int`, and
+/// this is its bit pattern in the `__u32` flags word.
+pub const MEDIA_LNK_FL_LINK_TYPE: u32 = 0xf << 28;
+pub const MEDIA_LNK_FL_DATA_LINK: u32 = 0;
 
 // The C structs from include/uapi/linux/media.h. They are declared packed
 // there, but every field already sits at its natural alignment (the

@@ -10,6 +10,10 @@ use super::{iocr, iocwr};
 
 pub const V4L2_SUBDEV_FORMAT_ACTIVE: u32 = 1;
 pub const MEDIA_BUS_FMT_Y10_1X10: u32 = 0x200a;
+pub const MEDIA_BUS_FMT_SBGGR10_1X10: u32 = 0x3007;
+pub const MEDIA_BUS_FMT_SGBRG10_1X10: u32 = 0x300e;
+pub const MEDIA_BUS_FMT_SGRBG10_1X10: u32 = 0x300a;
+pub const MEDIA_BUS_FMT_SRGGB10_1X10: u32 = 0x300f;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

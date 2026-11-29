@@ -8,7 +8,8 @@
 //! header length 64, contract id, frames written, width, height, Y stride,
 //! UV stride, bytes per frame, 16 zero bytes), then per frame a 64-byte
 //! record (sequence, status, `CLOCK_MONOTONIC` timestamp in nanoseconds, 16
-//! zero bytes, SHA-256 of the frame bytes) followed by the NV12 frame.
+//! zero bytes, SHA-256 of the frame bytes) followed by the NV12 frame. In
+//! file order each frame's sequence is greater than the one before it.
 
 use std::ffi::CStr;
 use std::fs::File;
@@ -168,7 +169,9 @@ impl OutputMemfd {
     ///
     /// `InvalidData` when the size, a header field, the frame count (0 or
     /// above the budget), a record's status or zero bytes, or a digest
-    /// differs from what `contract` makes; the error of a read.
+    /// differs from what `contract` makes, or when a frame's sequence is
+    /// not greater than the one before it in file order (gaps are allowed
+    /// and timestamps are not compared); the error of a read.
     pub fn parse(self, contract: &HelperContract) -> io::Result<Vec<Frame>> {
         if self.size != contract.total_bytes() || self.file.metadata()?.len() != self.size as u64 {
             return Err(invalid("size"));
@@ -203,7 +206,7 @@ impl OutputMemfd {
             return Err(invalid("header reserved bytes"));
         }
         let mut bytes = vec![0; bytes_per_frame];
-        let mut frames = Vec::with_capacity(written as usize);
+        let mut frames: Vec<Frame> = Vec::with_capacity(written as usize);
         for index in 0..written as usize {
             let at = contract.record_offset(index);
             let mut record = [0; RECORD_LEN];
@@ -220,8 +223,12 @@ impl OutputMemfd {
             if record[32..] != digest {
                 return Err(invalid("frame digest"));
             }
+            let sequence = u32_at(&record, 0);
+            if frames.last().is_some_and(|last| sequence <= last.sequence) {
+                return Err(invalid("sequence"));
+            }
             frames.push(Frame {
-                sequence: u32_at(&record, 0),
+                sequence,
                 timestamp: u64_at(&record, 8),
                 digest,
             });
@@ -359,6 +366,50 @@ mod tests {
         };
         let error = image(&one, 2, |_| {}).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    }
+
+    #[test]
+    fn frame_sequences_must_increase_in_file_order() {
+        let le = |value: u32| value.to_le_bytes();
+        let first = CONTRACT.record_offset(0);
+        let second = CONTRACT.record_offset(1);
+
+        // Equal neighbours and a falling sequence are malformed output.
+        for (name, a, b) in [
+            ("equal", 5, 5),
+            ("falling", 5, 3),
+            ("zero after max", u32::MAX, 0),
+        ] {
+            let error = image(&CONTRACT, 2, |file| {
+                put(file, first, &le(a));
+                put(file, second, &le(b));
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{name}: {error}");
+            assert!(error.to_string().contains("sequence"), "{name}: {error}");
+        }
+
+        // Gaps are allowed, and the first sequence may be any value.
+        let frames = image(&CONTRACT, 2, |file| {
+            put(file, first, &le(7));
+            put(file, second, &le(100));
+        })
+        .unwrap();
+        assert_eq!(
+            frames.iter().map(|f| f.sequence).collect::<Vec<_>>(),
+            [7, 100]
+        );
+
+        // Timestamps are not compared: equal ones are accepted.
+        let frames = image(&CONTRACT, 2, |file| {
+            put(file, first + 8, &42u64.to_le_bytes());
+            put(file, second + 8, &42u64.to_le_bytes());
+        })
+        .unwrap();
+        assert_eq!(
+            frames.iter().map(|f| f.timestamp).collect::<Vec<_>>(),
+            [42, 42]
+        );
     }
 
     #[test]

@@ -1460,6 +1460,8 @@ mod run_tests {
         Good,
         /// Exits 0 with a frame whose record digest is wrong.
         WrongDigest,
+        /// Exits 0 with two good frames that carry the same sequence.
+        RepeatedSequence,
         /// Exits with `code` and an unwritten output.
         Exit(u8),
         Signalled,
@@ -1496,8 +1498,14 @@ mod run_tests {
         }
     }
 
-    /// Writes a header and one frame holding [`MARKER`] into `output`.
-    fn write_frame(output: &OutputMemfd, contract: &HelperContract, good: bool) {
+    /// Writes a header and one frame holding [`MARKER`] per entry of
+    /// `sequences`, each record carrying that sequence, into `output`.
+    fn write_frames(
+        output: &OutputMemfd,
+        contract: &HelperContract,
+        sequences: &[u32],
+        good: bool,
+    ) {
         let file = File::from(output.as_fd().try_clone_to_owned().expect("dup memfd"));
         let bytes_per_frame = contract.bytes_per_frame();
         let mut header = [0u8; HEADER_LEN];
@@ -1505,7 +1513,8 @@ mod run_tests {
         header[8..12].copy_from_slice(&VERSION.to_le_bytes());
         header[12..16].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
         header[16..24].copy_from_slice(&contract.id.to_le_bytes());
-        header[24..28].copy_from_slice(&1u32.to_le_bytes());
+        let written = u32::try_from(sequences.len()).unwrap();
+        header[24..28].copy_from_slice(&written.to_le_bytes());
         for (i, value) in contract.dimensions().into_iter().enumerate() {
             header[28 + 4 * i..32 + 4 * i].copy_from_slice(&value.to_le_bytes());
         }
@@ -1513,16 +1522,19 @@ mod run_tests {
         file.write_all_at(&header, 0).unwrap();
         let mut frame: Vec<u8> = (0..bytes_per_frame).map(|i| (i % 251) as u8).collect();
         frame[..16].copy_from_slice(&MARKER);
-        let at = contract.record_offset(0);
-        file.write_all_at(&frame, (at + RECORD_LEN) as u64).unwrap();
-        let mut record = [0u8; RECORD_LEN];
-        record[8..16].copy_from_slice(&123_456_789u64.to_le_bytes());
         let mut sum = digest(&frame);
         if !good {
             sum[0] ^= 1;
         }
-        record[32..].copy_from_slice(&sum);
-        file.write_all_at(&record, at as u64).unwrap();
+        for (index, sequence) in sequences.iter().enumerate() {
+            let at = contract.record_offset(index);
+            file.write_all_at(&frame, (at + RECORD_LEN) as u64).unwrap();
+            let mut record = [0u8; RECORD_LEN];
+            record[..4].copy_from_slice(&sequence.to_le_bytes());
+            record[8..16].copy_from_slice(&123_456_789u64.to_le_bytes());
+            record[32..].copy_from_slice(&sum);
+            file.write_all_at(&record, at as u64).unwrap();
+        }
     }
 
     impl HelperRunner for ScriptedHelper {
@@ -1554,9 +1566,18 @@ mod run_tests {
             let play = self.plays.pop_front().expect("a play for every run");
             let output = || OutputMemfd::create(contract);
             Ok(match play {
-                Play::Good | Play::WrongDigest => {
+                Play::Good | Play::WrongDigest | Play::RepeatedSequence => {
                     let memfd = output()?;
-                    write_frame(&memfd, contract, matches!(play, Play::Good));
+                    let sequences: &[u32] = match play {
+                        Play::RepeatedSequence => &[4, 4],
+                        _ => &[0],
+                    };
+                    write_frames(
+                        &memfd,
+                        contract,
+                        sequences,
+                        !matches!(play, Play::WrongDigest),
+                    );
                     HelperOutcome::Exited {
                         code: 0,
                         output: memfd,
@@ -2268,6 +2289,21 @@ mod run_tests {
             .exit();
         assert_held(&lab, exit, "helper-malformed-output", 2);
         assert_eq!(lab.count("wrk> phase-end"), 0);
+    }
+
+    #[test]
+    fn repeated_helper_sequence_holds_as_malformed_output() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([expect("phase-begin 1"), expect("hold")]);
+        let exit = lab
+            .run(script, ScriptedHelper::new(vec![Play::RepeatedSequence]))
+            .exit();
+        assert_held(&lab, exit, "helper-malformed-output", 2);
+        assert_eq!(lab.count("wrk> phase-end"), 0);
+        assert_eq!(lab.count("wrk> complete"), 0);
+        assert!(lab.exists("attempt.unresolved"));
     }
 
     #[test]

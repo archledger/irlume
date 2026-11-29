@@ -337,7 +337,9 @@ a memfd created without an exec flag when `vm.memfd_noexec` is 1 or more
 version 1, header length 64, contract id, frames written, width, height,
 Y and UV strides, bytes per frame, zeros), then per frame a 64-byte record
 (sequence, status, `CLOCK_MONOTONIC` timestamp in ns, zeros, SHA-256 of the
-frame) and the NV12 frame.
+frame) and the NV12 frame. In file order each frame's sequence must be
+greater than the one before it; gaps are allowed and timestamps are not
+compared, and any other order is malformed output (`helper-malformed-output`).
 
 ### Journal records
 
@@ -500,5 +502,6 @@ plan must resolve.
 - A `clear` that arrives at once arms the burst before any pre-arm frame
   exists, as the plan's own test specifies; if the supervisor must see
   pre-arm frames before it clears, that is the supervisor's rule.
-- `OutputMemfd::parse` does not require the frame sequences to increase;
-  the Formats section is silent on it.
+- The helper's frame sequences must strictly increase, as the IR rule
+  requires; gaps are lost frames and timestamps are not compared (the
+  owner's decision, recorded in the design).

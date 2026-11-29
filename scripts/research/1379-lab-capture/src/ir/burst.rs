@@ -302,9 +302,10 @@ impl IrPhase {
     /// Sends `arm-request` and waits for this ordinal's `clear` within
     /// `clearance-ms` on the phase clock, reading the channel without
     /// blocking between polls of at most [`CLEAR_POLL_SLICE`]. A frame that
-    /// arrives is validated, counted as `pre_arm` and requeued. After the
-    /// `clear`, no other line may be waiting, and the token must be in no
-    /// `arm.*` record. Returns the token.
+    /// arrives is validated, counted as `pre_arm` and requeued. A `clear`
+    /// read once `clearance-ms` or the frame deadline has lapsed refuses.
+    /// After the `clear`, no other line may be waiting, and the token must
+    /// be in no `arm.*` record. Returns the token.
     fn clearance(
         &self,
         io: &PhaseIo<'_>,
@@ -346,6 +347,16 @@ impl IrPhase {
                 self.requeue(taken.index)?;
             }
         };
+        // A clear read at or after a lapsed deadline does not count: late
+        // for `clearance-ms`, and for the frame deadline a stream with no
+        // frame, or a stalled one, is never armed.
+        let now = io.clock.now();
+        if now >= deadline {
+            return Err(Stop::refused(step, None));
+        }
+        if now >= run.due() {
+            return Err(invalid());
+        }
         match channel.recv(Duration::ZERO) {
             Ok(None) => {}
             Ok(Some(_)) => return Err(Stop::held(step, None)),
@@ -1821,6 +1832,105 @@ mod tests {
         assert_eq!(rig.closes(), 0);
         assert!(!rig.sim.armed_outside_stream());
         drop(parked);
+    }
+
+    /// No arm record, no `arm-recorded` and no strobe write anywhere in the
+    /// timeline: checked before the outcome, so a breach shows as one.
+    fn no_arming(rig: &Rig) {
+        let lines = rig.lines();
+        assert!(
+            !lines.iter().any(|l| l.starts_with("jrn write arm.")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("wrk> arm-recorded")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with(&format!("dev s-ctrl {STROBE}"))),
+            "{lines:?}"
+        );
+        assert!(!rig.case.join("arm.2").exists());
+    }
+
+    /// The checks of a refusal during the clearance wait: nothing armed,
+    /// the drain completed.
+    fn never_armed(rig: &Rig, mark: usize) {
+        no_arming(rig);
+        assert!(rig.view(mark).ends_with(&drain()));
+        awaits_evidence(rig);
+    }
+
+    #[test]
+    fn clear_at_the_first_frame_deadline_never_arms() {
+        // The first frame completes at 33 ms; the first-frame deadline and
+        // the clear both fall at 20 ms, so the stream has delivered nothing.
+        let rig = Rig::new();
+        let short = BurstPlan {
+            first_frame: Duration::from_millis(20),
+            ..plan()
+        };
+        let (phase, result, mark) = run(&rig, answered(2, CLEAR, 20), true, &short);
+        no_arming(&rig);
+        let fault = refused(result, IrStep::Capture);
+        assert_eq!(fault.errno, None);
+        let mut expected = setup();
+        expected.extend(s(&["wrk> arm-request 2", &format!("wrk< {CLEAR}")]));
+        expected.extend(drain());
+        assert_eq!(rig.view(mark), expected);
+        never_armed(&rig, mark);
+        drop(phase);
+    }
+
+    #[test]
+    fn clear_at_the_clearance_deadline_is_late() {
+        let rig = Rig::new();
+        let short = BurstPlan {
+            clearance: Duration::from_millis(100),
+            ..plan()
+        };
+        let (phase, result, mark) = run(&rig, answered(2, CLEAR, 100), true, &short);
+        no_arming(&rig);
+        let fault = refused(result, IrStep::Clearance);
+        assert_eq!(fault.errno, None);
+        let mut expected = setup();
+        expected.push("wrk> arm-request 2".into());
+        expected.extend(dqbufs(0..=2));
+        expected.push(format!("wrk< {CLEAR}"));
+        expected.extend(drain());
+        assert_eq!(rig.view(mark), expected);
+        never_armed(&rig, mark);
+        drop(phase);
+    }
+
+    #[test]
+    fn first_frame_deadline_refuses_a_stream_that_delivers_nothing() {
+        // The first frame completes at 33 ms, after the deadline.
+        let short = BurstPlan {
+            first_frame: Duration::from_millis(20),
+            ..plan()
+        };
+        let mut stalled = vec![ScriptStep::Stall {
+            prefix: "arm-request 2".into(),
+        }];
+        stalled.extend(idle());
+        for (armed, script) in [(false, idle()), (true, stalled)] {
+            let rig = Rig::new();
+            let (phase, result, mark) = run(&rig, script, armed, &short);
+            let fault = refused(result, IrStep::Capture);
+            assert_eq!(fault.errno, None);
+            let mut expected = setup();
+            if armed {
+                expected.push("wrk> arm-request 2".into());
+            }
+            expected.extend(drain());
+            assert_eq!(rig.view(mark), expected, "armed {armed}");
+            assert!(!rig.lines().iter().any(|l| l.starts_with("dev dqbuf")));
+            never_armed(&rig, mark);
+            drop(phase);
+        }
     }
 
     #[test]

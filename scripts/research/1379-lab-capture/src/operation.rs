@@ -3358,6 +3358,10 @@ mod run_tests {
         use crate::channel::Channel;
         use crate::testing::pipe;
         use std::io::Write;
+        // The end-of-file case expects `channel-error` within 50 ms of the
+        // write end's close, so no child of another test may hold a copy of
+        // that write end meanwhile.
+        let _children = crate::testing::child_lock();
         for case in ["timeout", "unexpected", "end-of-file"] {
             let lab = Lab::new(&[]);
             let (worker_read, mut supervisor_write) = {

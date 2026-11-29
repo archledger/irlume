@@ -1126,6 +1126,10 @@ mod tests {
 
     #[test]
     fn quiet_consumes_and_refuses_anything_waiting() {
+        // Its zero-timeout read expects the end of file as soon as
+        // `to_worker` is dropped, so no child of another test may hold a
+        // copy of that write end meanwhile.
+        let _children = crate::testing::child_lock();
         let (mut channel, _from_worker, mut to_worker) = channel();
         channel.quiet().expect("nothing waiting");
 

@@ -479,6 +479,17 @@ struct Queue {
     sequence: u32,
 }
 
+impl Queue {
+    /// The service time of a completion whose own lag would put it at
+    /// `at`: no earlier than that of the filled buffer before it. A buffer
+    /// already on the done list was serviced by an earlier `process`, so
+    /// before any tick still to complete; `filled` empties with the rest
+    /// of the queue.
+    fn service_after(&self, at: Duration) -> Duration {
+        self.filled.back().map_or(at, |(last, _)| at.max(*last))
+    }
+}
+
 /// `cio2_bytesperline`: 64 bytes for every 50 pixels.
 fn bytesperline(width: u32) -> u32 {
     width.div_ceil(50) * 64
@@ -629,17 +640,20 @@ impl SimState {
             queue.next_tick = tick + FRAME;
             let sequence = queue.sequence;
             queue.sequence = queue.sequence.wrapping_add(1);
+            // cio2_buffer_done stamps the buffer with the time it services
+            // the interrupt (ipu3-cio2.c:558, :586) and only then hands it
+            // to vb2 (:593), whose done list a poll reads
+            // (videobuf2-core.c:1207): the stamp is never later than the
+            // moment the buffer becomes pollable. It services the ready
+            // buffers in ring order (:565-598), so a completion is never
+            // serviced before the one before it, even when the lag fell
+            // between the two.
+            let serviced = queue.service_after(tick.saturating_add(self.interrupt_lag));
             let buffer = &mut queue.buffers[index as usize];
             for (i, byte) in buffer.data.iter_mut().enumerate() {
                 *byte = (sequence as u8).wrapping_add(i as u8);
             }
             buffer.state = BufState::Done;
-            // cio2_buffer_done stamps the buffer with the time it services
-            // the interrupt (ipu3-cio2.c:558, :586) and only then hands it
-            // to vb2 (:593), whose done list a poll reads
-            // (videobuf2-core.c:1207): the stamp is never later than the
-            // moment the buffer becomes pollable.
-            let serviced = tick.saturating_add(self.interrupt_lag);
             let tick_ns = u64::try_from(serviced.as_nanos()).unwrap_or(u64::MAX);
             let script = self.frames.pop_front();
             let frame = match script {
@@ -683,12 +697,13 @@ impl SimState {
 
     /// When the next buffer reaches vb2's done list if nothing is queued
     /// meanwhile: the first filled buffer's service, or the service of
-    /// the next tick's completion when a buffer is queued for it.
+    /// the next tick's completion when a buffer is queued for it, which is
+    /// no earlier than the last filled buffer's.
     fn next_ready(&self) -> Option<Duration> {
         let queue = &self.queue;
         let filled = queue.filled.front().map(|(at, _)| *at);
         let next = (queue.started && !queue.queued.is_empty())
-            .then(|| queue.next_tick.saturating_add(self.interrupt_lag));
+            .then(|| queue.service_after(queue.next_tick.saturating_add(self.interrupt_lag)));
         match (filled, next) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -907,8 +922,11 @@ impl Sim {
     /// tick, from the buffer then first in the queue, but reaches vb2's
     /// done list, and so a poll or a dequeue, only at the tick plus `lag`,
     /// stamped with that later time (`ktime_get_ns()` at ipu3-cio2.c:558,
-    /// written at :586, handed over at :593). A scripted timestamp is kept
-    /// as written.
+    /// written at :586, handed over at :593). The driver services buffers
+    /// in ring order (:565-598), so a completion is never serviced before
+    /// the one before it: after a lower `lag`, a completion waits for the
+    /// service of the one still pending before it and takes its time. A
+    /// scripted timestamp is kept as written.
     pub fn interrupt_lag(&self, lag: Duration) {
         self.lock().interrupt_lag = lag;
     }
@@ -1869,6 +1887,39 @@ mod tests {
         assert_eq!(sim_a.lock().queue.buffers[0].mapped, 1);
         video_a.munmap(mapping).expect("munmap");
         assert_eq!(sim_a.lock().queue.buffers[0].mapped, 0);
+    }
+
+    #[test]
+    fn a_completion_is_never_serviced_before_the_one_before_it() {
+        // ipu3-cio2.c L553-L598: cio2_buffer_done services the ready
+        // buffers from bufs_first in ring order with one stamp, so a later
+        // completion is never handed to vb2 before an earlier one. A lag
+        // lowered between two completions must not let the second overtake
+        // the first, nor wake a poll for it before it is serviced.
+        let r = lab();
+        let clock = FakeClock::new();
+        let sim = Sim::lab(Timeline::default(), clock.clone());
+        let video = sim.open_node(node_bind(&r, &r.ir.video)).expect("video");
+        assert_eq!(video.reqbufs(2).expect("reqbufs"), 2);
+        video.qbuf(0).expect("qbuf");
+        video.qbuf(1).expect("qbuf");
+        video.streamon().expect("streamon");
+        sim.interrupt_lag(Duration::from_millis(100));
+        let first = sim.lock().queue.next_tick;
+        clock
+            .advance_to(first)
+            .expect("advance to the first completion");
+        assert!(!video.poll(Duration::ZERO).expect("poll at the completion"));
+        sim.interrupt_lag(Duration::ZERO);
+        let serviced = first + Duration::from_millis(100);
+        assert!(video.poll(POLL).expect("poll for the second completion"));
+        assert_eq!(clock.now(), serviced);
+        let a = video.dqbuf().expect("the first frame");
+        let b = video.dqbuf().expect("the second frame, serviced with it");
+        assert_eq!((a.sequence, b.sequence), (0, 1));
+        assert_eq!((a.index, b.index), (0, 1));
+        assert_eq!(u128::from(a.timestamp), serviced.as_nanos());
+        assert_eq!(u128::from(b.timestamp), serviced.as_nanos());
     }
 
     #[test]

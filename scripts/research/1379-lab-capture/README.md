@@ -378,8 +378,16 @@ environment is exactly `LIBCAMERA_PIPELINES_MATCH_LIST=ipu3`,
 `XDG_CONFIG_HOME=<journal>/helper-home.<ordinal>`. Before each spawn the
 operation creates that directory, empty and mode `0700`, through the
 journal's held directory descriptor (`mkdirat`); one per RGB phase.
-The file and its directory must be owned by `helper-uid`, the file regular
-with mode `0755` and the directory `0755`. In the child, fds 0 and 1 are
+`check_helper` reads every name on the helper's path with
+`fstatat(AT_SYMLINK_NOFOLLOW)`. First every directory above the helper's
+own, from `/` down, must be a directory (a symlink is refused), owned by
+root or `helper-uid`, and either not writable by group or others or
+sticky; the first that fails is refused by name. A sticky directory such
+as a `1777` `/tmp` is safe here because only an entry's owner or the
+directory's owner may remove or replace the entry, and the walk has
+checked both. Then the file and its directory must be owned by
+`helper-uid`, the file regular with mode `0755` and the directory `0755`.
+In the child, fds 0 and 1 are
 `/dev/null`, 2 the stderr pipe, 3 the control `SOCK_SEQPACKET` socket and
 4 the output memfd; nothing else survives. Exit 0 is a complete burst, 2 a
 refusal before any effect, 3 a stop after an effect; anything else is

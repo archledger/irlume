@@ -113,9 +113,16 @@ enum Failure {
     Io(io::Error),
 }
 
-/// Checks, without following a final symlink, that the helper is a regular
-/// file and its directory a directory, both owned by `spec.uid` with mode
-/// exactly `0755`.
+/// Checks, without following a final symlink, every directory on the
+/// helper's path, then the helper and its directory.
+///
+/// First each ancestor of the helper's directory, from `/` down: a
+/// directory, owned by uid 0 or `spec.uid`, and either not writable by group
+/// or others or carrying the sticky bit; the first that fails is refused,
+/// by name. Then the helper is a regular file and its directory a
+/// directory, both owned by `spec.uid` with mode exactly `0755`. Together
+/// these keep every name on the path from being replaced by any user but
+/// root and `spec.uid` between this check and the `execve` that follows it.
 ///
 /// # Errors
 ///
@@ -133,12 +140,17 @@ pub fn check_helper(spec: &HelperSpec) -> io::Result<()> {
                 format!("helper {} is not an absolute file path", program.display()),
             )
         })?;
+    let mut ancestors: Vec<&Path> = directory.ancestors().skip(1).collect();
+    ancestors.reverse();
+    for ancestor in ancestors {
+        require_ancestor(ancestor, spec.uid)?;
+    }
     require(program, libc::S_IFREG, spec.uid)?;
     require(directory, libc::S_IFDIR, spec.uid)
 }
 
-/// `path`'s type is `kind`, its owner `uid` and its mode [`HELPER_MODE`].
-fn require(path: &Path, kind: libc::mode_t, uid: u32) -> io::Result<()> {
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` of `path`.
+fn lstat(path: &Path) -> io::Result<libc::stat> {
     let name = CString::new(path.as_os_str().as_bytes())?;
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `name` is NUL-terminated and `stat` a writable stat buffer, as
@@ -155,21 +167,72 @@ fn require(path: &Path, kind: libc::mode_t, uid: u32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: fstatat succeeded, so it filled `stat`.
-    let stat = unsafe { stat.assume_init() };
-    let denied = |what: String| {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("helper check: {} {what}", path.display()),
-        ))
-    };
+    Ok(unsafe { stat.assume_init() })
+}
+
+fn denied(path: &Path, what: String) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("helper check: {} {what}", path.display()),
+    ))
+}
+
+/// `path`, a directory above the helper's own, is a directory (a symlink
+/// is refused), owned by uid 0 or `uid`, and not writable by group or
+/// others unless it is sticky.
+///
+/// A sticky directory, such as a `/tmp` of mode `1777`, lets other users
+/// create names in it but not remove or rename onto one they do not own:
+/// only the entry's owner, the directory's owner or a holder of
+/// `CAP_FOWNER` may (`__check_sticky` and `may_delete_dentry`,
+/// `fs/namei.c:3645-3655` and `:3703-3706` at `988117cc`). The directory's
+/// owner is checked here, and the entry below it is the next component of
+/// the path, whose owner this same walk, or the check of the helper's
+/// directory, requires to be root or `uid`; so no other user can replace
+/// it.
+fn require_ancestor(path: &Path, uid: u32) -> io::Result<()> {
+    let stat = lstat(path)?;
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return denied(
+            path,
+            format!("has file type {:o}", stat.st_mode & libc::S_IFMT),
+        );
+    }
+    if stat.st_uid != 0 && stat.st_uid != uid {
+        return denied(
+            path,
+            format!("is owned by uid {}, not 0 or {uid}", stat.st_uid),
+        );
+    }
+    if stat.st_mode & 0o022 != 0 && stat.st_mode & libc::S_ISVTX == 0 {
+        return denied(
+            path,
+            format!(
+                "has mode {:o}, writable by group or others and not sticky",
+                stat.st_mode & 0o7777
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// `path`'s type is `kind`, its owner `uid` and its mode [`HELPER_MODE`].
+fn require(path: &Path, kind: libc::mode_t, uid: u32) -> io::Result<()> {
+    let stat = lstat(path)?;
     if stat.st_mode & libc::S_IFMT != kind {
-        return denied(format!("has file type {:o}", stat.st_mode & libc::S_IFMT));
+        return denied(
+            path,
+            format!("has file type {:o}", stat.st_mode & libc::S_IFMT),
+        );
     }
     if stat.st_uid != uid {
-        return denied(format!("is owned by uid {}, not {uid}", stat.st_uid));
+        return denied(path, format!("is owned by uid {}, not {uid}", stat.st_uid));
     }
     if stat.st_mode & 0o7777 != HELPER_MODE {
-        return denied(format!("has mode {:o}, not 0755", stat.st_mode & 0o7777));
+        return denied(
+            path,
+            format!("has mode {:o}, not 0755", stat.st_mode & 0o7777),
+        );
     }
     Ok(())
 }
@@ -820,7 +883,7 @@ mod tests {
     use std::fs::{self, DirBuilder, File, Permissions};
     use std::io;
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -1024,5 +1087,82 @@ mod tests {
 
         let error = check_helper(&spec(Path::new("bin/helper"), uid)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// `<under>/bin/helper`: a `0755` script in a `0755` directory, `under`
+    /// itself created when missing and made `0755`.
+    fn helper_under(under: &Path) -> std::path::PathBuf {
+        let dir = under.join("bin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(under, Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        let helper = dir.join("helper");
+        fs::write(&helper, b"#!/bin/false\n").unwrap();
+        fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
+        helper
+    }
+
+    #[test]
+    fn every_directory_above_the_helper_is_checked() {
+        // SAFETY: getuid takes no arguments and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let case = CaseDir::new();
+
+        // A symlink above the helper's directory.
+        let real = case.join("real");
+        DirBuilder::new().mode(0o755).create(&real).unwrap();
+        let helper = helper_under(&real);
+        check_helper(&spec(&helper, uid)).unwrap();
+        let link = case.join("link");
+        symlink(&real, &link).unwrap();
+        let error = refused(&spec(&link.join("bin/helper"), uid));
+        let text = error.to_string();
+        assert!(text.contains(&format!("{} ", link.display())), "{text}");
+        assert!(text.contains("file type"), "{text}");
+
+        // A directory above it that others can write, without the sticky
+        // bit; with it, the same directory passes.
+        let open = case.join("open");
+        DirBuilder::new().mode(0o755).create(&open).unwrap();
+        let helper = helper_under(&open);
+        fs::set_permissions(&open, Permissions::from_mode(0o777)).unwrap();
+        let text = refused(&spec(&helper, uid)).to_string();
+        assert!(text.contains(&format!("{} ", open.display())), "{text}");
+        assert!(text.contains("writable"), "{text}");
+        fs::set_permissions(&open, Permissions::from_mode(0o775)).unwrap();
+        refused(&spec(&helper, uid));
+        fs::set_permissions(&open, Permissions::from_mode(0o1777)).unwrap();
+        check_helper(&spec(&helper, uid)).unwrap();
+        fs::set_permissions(&open, Permissions::from_mode(0o755)).unwrap();
+        check_helper(&spec(&helper, uid)).unwrap();
+    }
+
+    #[test]
+    fn an_ancestor_owned_by_another_uid_is_refused_first() {
+        let case = CaseDir::new();
+        let helper = helper_under(&case.join("owned"));
+        // A uid that owns nothing here: the first directory on the path not
+        // owned by root is the first refusal, before the file's own owner.
+        let nobody = u32::MAX - 1;
+        let first = helper
+            .parent()
+            .unwrap()
+            .ancestors()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .find(|dir| fs::symlink_metadata(dir).unwrap().uid() != 0)
+            .expect("the case directory is not owned by root")
+            .to_owned();
+        let text = refused(&spec(&helper, nobody)).to_string();
+        let owner = fs::symlink_metadata(&first).unwrap().uid();
+        assert_eq!(
+            text,
+            format!(
+                "helper check: {} is owned by uid {owner}, not 0 or {nobody}",
+                first.display()
+            )
+        );
     }
 }

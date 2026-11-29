@@ -16,6 +16,10 @@ use crate::journal::{Journal, LinkState};
 use crate::reservation::BindNode;
 
 mod bind;
+mod burst;
+mod finish;
+
+pub use burst::{Burst, BurstPlan, IrFrame};
 
 /// What one IR phase binds and sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +160,9 @@ pub struct IrPhase {
     /// The link's graph object id.
     link_id: u32,
     ordinal: u8,
+    /// The frame size `bind` set, which `burst` checks the video format
+    /// and every frame against.
+    geometry: Geometry,
     /// Set when a refusal before any stream already restored the link.
     link_restored: bool,
 }

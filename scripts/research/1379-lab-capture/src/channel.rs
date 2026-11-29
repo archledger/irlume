@@ -310,6 +310,12 @@ pub struct Channel {
     tape: Option<Timeline>,
     #[cfg(test)]
     send_hook: Option<SendHook>,
+    /// The `send` call to fail and its errno, counting from 1.
+    #[cfg(test)]
+    fail_send: Option<(u32, i32)>,
+    /// The `send` calls so far.
+    #[cfg(test)]
+    sends: u32,
 }
 
 /// Called by `send` with a line's text before the line is written.
@@ -341,6 +347,10 @@ impl Channel {
             tape: None,
             #[cfg(test)]
             send_hook: None,
+            #[cfg(test)]
+            fail_send: None,
+            #[cfg(test)]
+            sends: 0,
         })
     }
 
@@ -351,6 +361,15 @@ impl Channel {
     /// `Malformed` from [`format_worker_line`], or the `write` error; a
     /// supervisor that closed its end gives `BrokenPipe`.
     pub fn send(&mut self, line: &WorkerLine) -> Result<(), ProtocolError> {
+        #[cfg(test)]
+        {
+            self.sends += 1;
+            if let Some((n, errno)) = self.fail_send {
+                if n == self.sends {
+                    return Err(ProtocolError::Io(io::Error::from_raw_os_error(errno)));
+                }
+            }
+        }
         let text = format_worker_line(line)?;
         #[cfg(test)]
         if let Some(hook) = self.send_hook.as_mut() {
@@ -469,6 +488,14 @@ impl Channel {
     #[cfg(test)]
     pub(crate) fn set_send_hook(&mut self, hook: SendHook) {
         self.send_hook = Some(hook);
+    }
+
+    /// Makes the `n`th `send`, counting from 1, fail with `errno` before
+    /// the send hook runs and before anything is written: no tape line, no
+    /// script step taken, no gate armed.
+    #[cfg(test)]
+    pub(crate) fn fail_nth_send(&mut self, n: u32, errno: i32) {
+        self.fail_send = Some((n, errno));
     }
 
     #[cfg(test)]
@@ -993,6 +1020,37 @@ mod tests {
             Some(SupervisorLine::PhaseConfirmed { ordinal: 1 })
         );
         supervisor.finish(channel);
+    }
+
+    #[test]
+    fn nth_send_fails_before_the_hook_and_the_write() {
+        let clock = FakeClock::new();
+        let (supervisor, mut channel) = ScriptedSupervisor::start(
+            vec![
+                ScriptStep::Expect("ports-query".into()),
+                ScriptStep::Reply("ports-idle".into()),
+            ],
+            clock,
+        )
+        .expect("supervisor");
+        let tape = Timeline::default();
+        channel.set_tape(tape.clone());
+        channel.fail_nth_send(1, libc::EPIPE);
+        match channel.send(&WorkerLine::PortsQuery) {
+            Err(ProtocolError::Io(error)) => assert_eq!(error.raw_os_error(), Some(libc::EPIPE)),
+            other => panic!("failed send: {other:?}"),
+        }
+        assert!(lines(&tape).is_empty());
+        // The failed line took no step: the next one satisfies it.
+        channel.send(&WorkerLine::PortsQuery).expect("second send");
+        assert_eq!(
+            channel.recv(WAIT).expect("reply"),
+            Some(SupervisorLine::PortsIdle)
+        );
+        assert_eq!(lines(&tape), ["wrk> ports-query", "wrk< ports-idle"]);
+        let log = supervisor.log();
+        supervisor.finish(channel);
+        assert_eq!(log, ["sup ports-query"]);
     }
 
     #[test]

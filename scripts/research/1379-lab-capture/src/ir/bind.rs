@@ -35,14 +35,14 @@ const GAINS: [u32; 2] = [V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN];
 /// Why a step stopped. [`IrPhase::bind`] turns it into an [`IrFault`],
 /// parking the nodes on a hold.
 #[derive(Debug, Clone, Copy)]
-struct Stop {
-    step: IrStep,
-    errno: Option<i32>,
-    outcome: FaultOutcome,
+pub(super) struct Stop {
+    pub(super) step: IrStep,
+    pub(super) errno: Option<i32>,
+    pub(super) outcome: FaultOutcome,
 }
 
 impl Stop {
-    fn refused(step: IrStep, errno: Option<i32>) -> Stop {
+    pub(super) fn refused(step: IrStep, errno: Option<i32>) -> Stop {
         Stop {
             step,
             errno,
@@ -50,7 +50,7 @@ impl Stop {
         }
     }
 
-    fn held(step: IrStep, errno: Option<i32>) -> Stop {
+    pub(super) fn held(step: IrStep, errno: Option<i32>) -> Stop {
         Stop {
             step,
             errno,
@@ -59,12 +59,12 @@ impl Stop {
     }
 }
 
-fn errno(error: &io::Error) -> Option<i32> {
+pub(super) fn errno(error: &io::Error) -> Option<i32> {
     error.raw_os_error()
 }
 
 /// A refusal at `step` for a failed call.
-fn refuse(step: IrStep) -> impl Fn(io::Error) -> Stop {
+pub(super) fn refuse(step: IrStep) -> impl Fn(io::Error) -> Stop {
     move |error| Stop::refused(step, errno(&error))
 }
 
@@ -149,7 +149,7 @@ fn bound(top: &Topology, spec: &IrSpec, route: &Route) -> bool {
 /// # Errors
 ///
 /// The [`read_graph`] error; `InvalidData` for a graph without the link.
-fn link_flags(media: &dyn NodeIo, id: u32) -> io::Result<u32> {
+pub(super) fn link_flags(media: &dyn NodeIo, id: u32) -> io::Result<u32> {
     let top = read_graph(media)?;
     top.links
         .iter()
@@ -165,7 +165,7 @@ fn mbus_is(f: &V4l2MbusFramefmt, code: u32, geometry: Geometry) -> bool {
 
 /// Whether a capture format is one-plane `ip3y` at `geometry` with the
 /// driver's line length and image size.
-fn video_is(f: &V4l2PixFormatMplane, geometry: Geometry) -> bool {
+pub(super) fn video_is(f: &V4l2PixFormatMplane, geometry: Geometry) -> bool {
     let plane = &f.plane_fmt[0];
     f.pixelformat == V4L2_PIX_FMT_IPU3_Y10
         && f.num_planes == 1
@@ -229,6 +229,7 @@ impl IrPhase {
             link: route.link,
             link_id: route.link_id,
             ordinal: spec.ordinal,
+            geometry: spec.geometry,
             link_restored: false,
         };
         match phase.configure(spec, io) {

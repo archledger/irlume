@@ -36,10 +36,10 @@ use crate::uapi::{
     MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DYNAMIC, MEDIA_LNK_FL_ENABLED, MEDIA_LNK_FL_IMMUTABLE,
     MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE, V4L2_BUF_FLAG_DONE,
     V4L2_BUF_FLAG_MAPPED, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE_MPLANE,
-    V4L2_CID_ANALOGUE_GAIN, V4L2_CID_EXPOSURE, V4L2_CID_FLASH_STROBE_OE, V4L2_CID_VBLANK,
-    V4L2_CTRL_TYPE_BOOLEAN, V4L2_CTRL_TYPE_INTEGER, V4L2_FIELD_NONE, V4L2_PIX_FMT_IPU3_SBGGR10,
-    V4L2_PIX_FMT_IPU3_SGBRG10, V4L2_PIX_FMT_IPU3_SGRBG10, V4L2_PIX_FMT_IPU3_SRGGB10,
-    V4L2_PIX_FMT_IPU3_Y10, V4L2_SUBDEV_FORMAT_ACTIVE,
+    V4L2_CID_ANALOGUE_GAIN, V4L2_CID_EXPOSURE, V4L2_CID_FLASH_STROBE_OE, V4L2_CID_GAIN,
+    V4L2_CID_VBLANK, V4L2_CTRL_TYPE_BOOLEAN, V4L2_CTRL_TYPE_INTEGER, V4L2_FIELD_NONE,
+    V4L2_PIX_FMT_IPU3_SBGGR10, V4L2_PIX_FMT_IPU3_SGBRG10, V4L2_PIX_FMT_IPU3_SGRBG10,
+    V4L2_PIX_FMT_IPU3_SRGGB10, V4L2_PIX_FMT_IPU3_Y10, V4L2_SUBDEV_FORMAT_ACTIVE,
 };
 
 const LAB: &str = include_str!("../../fixtures/reservation/valid-lab.txt");
@@ -820,6 +820,34 @@ impl Sim {
         }
     }
 
+    /// Makes the sensor offer exactly the gain controls in `ids`, of
+    /// `V4L2_CID_ANALOGUE_GAIN` (the backport's, offered by default) and
+    /// `V4L2_CID_GAIN` (mainline's), each with the backport's range.
+    pub fn gain_controls(&self, ids: &[u32]) {
+        let mut state = self.lock();
+        let gains = [V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN];
+        state.controls.retain(|c| !gains.contains(&c.id));
+        for &id in ids.iter().filter(|id| gains.contains(id)) {
+            let name = if id == V4L2_CID_GAIN {
+                "Gain"
+            } else {
+                "Analogue Gain"
+            };
+            let gain = Control::new(id, name, V4L2_CTRL_TYPE_INTEGER, (16, 1023, 1), GAIN_DEF);
+            state.controls.push(gain);
+        }
+    }
+
+    /// Makes the strobe control's `QUERYCTRL` answer report `kind`,
+    /// `maximum` and `default`; its value is untouched.
+    pub fn strobe_query(&self, kind: u32, maximum: i32, default: i32) {
+        if let Some(c) = self.lock().control(V4L2_CID_FLASH_STROBE_OE) {
+            c.kind = kind;
+            c.maximum = maximum;
+            c.default = default;
+        }
+    }
+
     /// Values the next strobe `G_CTRL` calls return, in order, before the
     /// cached value again.
     pub fn strobe_readback(&self, values: Vec<i32>) {
@@ -1090,6 +1118,7 @@ impl NodeIo for FakeNode {
             chosen.field = V4L2_FIELD_NONE;
             state.write_control(V4L2_CID_EXPOSURE, EXPOSURE_DEF);
             state.write_control(V4L2_CID_ANALOGUE_GAIN, GAIN_DEF);
+            state.write_control(V4L2_CID_GAIN, GAIN_DEF);
             state.write_control(V4L2_CID_VBLANK, SENSOR_VTS - SENSOR_HEIGHT as i32);
             state.formats.insert((self.name.clone(), 0), chosen);
         } else if pad == 1 {

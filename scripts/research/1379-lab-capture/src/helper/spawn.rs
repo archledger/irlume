@@ -113,14 +113,15 @@ enum Failure {
     Io(io::Error),
 }
 
-/// Checks, without following a final symlink, every directory on the
-/// helper's path, then the helper and its directory.
+/// Checks, without following a final symlink, the helper and its
+/// directory, then every directory above them.
 ///
-/// First each ancestor of the helper's directory, from `/` down: a
-/// directory, owned by uid 0 or `spec.uid`, and either not writable by group
-/// or others or carrying the sticky bit; the first that fails is refused,
-/// by name. Then the helper is a regular file and its directory a
-/// directory, both owned by `spec.uid` with mode exactly `0755`. Together
+/// First the helper is a regular file and its directory a directory, both
+/// owned by `spec.uid` with mode exactly `0755`. Then each ancestor of the
+/// helper's directory, from `/` down: a directory, owned by uid 0 or
+/// `spec.uid`, and either not writable by group or others or carrying the
+/// sticky bit (`ancestor_refusal`); the first that fails is refused, by
+/// name. Together
 /// these keep every name on the path from being replaced by any user but
 /// root and `spec.uid` between this check and the `execve` that follows it.
 ///
@@ -140,13 +141,14 @@ pub fn check_helper(spec: &HelperSpec) -> io::Result<()> {
                 format!("helper {} is not an absolute file path", program.display()),
             )
         })?;
+    require(program, libc::S_IFREG, spec.uid)?;
+    require(directory, libc::S_IFDIR, spec.uid)?;
     let mut ancestors: Vec<&Path> = directory.ancestors().skip(1).collect();
     ancestors.reverse();
     for ancestor in ancestors {
         require_ancestor(ancestor, spec.uid)?;
     }
-    require(program, libc::S_IFREG, spec.uid)?;
-    require(directory, libc::S_IFDIR, spec.uid)
+    Ok(())
 }
 
 /// `fstatat(AT_SYMLINK_NOFOLLOW)` of `path`.
@@ -177,9 +179,19 @@ fn denied(path: &Path, what: String) -> io::Result<()> {
     ))
 }
 
-/// `path`, a directory above the helper's own, is a directory (a symlink
-/// is refused), owned by uid 0 or `uid`, and not writable by group or
-/// others unless it is sticky.
+/// `path`, a directory above the helper's own, passes [`ancestor_refusal`]
+/// on its `fstatat(AT_SYMLINK_NOFOLLOW)`.
+fn require_ancestor(path: &Path, uid: u32) -> io::Result<()> {
+    match ancestor_refusal(&lstat(path)?, uid) {
+        Some(what) => denied(path, what),
+        None => Ok(()),
+    }
+}
+
+/// Why a directory above the helper's own, of `stat`, is refused, or
+/// `None` when it passes: it must be a directory (a symlink is refused),
+/// owned by uid 0 or `uid`, and not writable by group or others unless it
+/// is sticky.
 ///
 /// A sticky directory, such as a `/tmp` of mode `1777`, lets other users
 /// create names in it but not remove or rename onto one they do not own:
@@ -190,30 +202,20 @@ fn denied(path: &Path, what: String) -> io::Result<()> {
 /// the path, whose owner this same walk, or the check of the helper's
 /// directory, requires to be root or `uid`; so no other user can replace
 /// it.
-fn require_ancestor(path: &Path, uid: u32) -> io::Result<()> {
-    let stat = lstat(path)?;
+fn ancestor_refusal(stat: &libc::stat, uid: u32) -> Option<String> {
     if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        return denied(
-            path,
-            format!("has file type {:o}", stat.st_mode & libc::S_IFMT),
-        );
+        return Some(format!("has file type {:o}", stat.st_mode & libc::S_IFMT));
     }
     if stat.st_uid != 0 && stat.st_uid != uid {
-        return denied(
-            path,
-            format!("is owned by uid {}, not 0 or {uid}", stat.st_uid),
-        );
+        return Some(format!("is owned by uid {}, not 0 or {uid}", stat.st_uid));
     }
     if stat.st_mode & 0o022 != 0 && stat.st_mode & libc::S_ISVTX == 0 {
-        return denied(
-            path,
-            format!(
-                "has mode {:o}, writable by group or others and not sticky",
-                stat.st_mode & 0o7777
-            ),
-        );
+        return Some(format!(
+            "has mode {:o}, writable by group or others and not sticky",
+            stat.st_mode & 0o7777
+        ));
     }
-    Ok(())
+    None
 }
 
 /// `path`'s type is `kind`, its owner `uid` and its mode [`HELPER_MODE`].
@@ -876,14 +878,15 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_helper, pidfd_open, pipe, poll, reap_within, seqpacket_pair, HelperSpec, Reader,
+        ancestor_refusal, check_helper, pidfd_open, pipe, poll, reap_within, seqpacket_pair,
+        HelperSpec, Reader,
     };
     use crate::testing::{child_lock, CaseDir};
     use std::env;
     use std::fs::{self, DirBuilder, File, Permissions};
     use std::io;
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -1064,7 +1067,16 @@ mod tests {
         fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
         check_helper(&spec(&helper, uid)).unwrap();
 
-        refused(&spec(&helper, uid + 1));
+        // The file's own owner is checked before any directory above it.
+        let text = refused(&spec(&helper, uid + 1)).to_string();
+        assert_eq!(
+            text,
+            format!(
+                "helper check: {} is owned by uid {uid}, not {}",
+                helper.display(),
+                uid + 1
+            )
+        );
 
         let link = dir.join("link");
         symlink(&helper, &link).unwrap();
@@ -1137,32 +1149,56 @@ mod tests {
         check_helper(&spec(&helper, uid)).unwrap();
     }
 
+    /// A synthetic `lstat` result of `mode` (type and permission bits)
+    /// owned by `owner`, every other field zero.
+    fn stat_of(mode: libc::mode_t, owner: u32) -> libc::stat {
+        // SAFETY: `libc::stat` is plain integers, for which all zero bytes
+        // are a valid value.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        stat.st_mode = mode;
+        stat.st_uid = owner;
+        stat
+    }
+
     #[test]
-    fn an_ancestor_owned_by_another_uid_is_refused_first() {
-        let case = CaseDir::new();
-        let helper = helper_under(&case.join("owned"));
-        // A uid that owns nothing here: the first directory on the path not
-        // owned by root is the first refusal, before the file's own owner.
-        let nobody = u32::MAX - 1;
-        let first = helper
-            .parent()
-            .unwrap()
-            .ancestors()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .find(|dir| fs::symlink_metadata(dir).unwrap().uid() != 0)
-            .expect("the case directory is not owned by root")
-            .to_owned();
-        let text = refused(&spec(&helper, nobody)).to_string();
-        let owner = fs::symlink_metadata(&first).unwrap().uid();
+    fn an_ancestor_owned_by_another_uid_is_refused() {
+        // With the helper and its directory checked first, a directory of
+        // another owner above them cannot be reached through `check_helper`
+        // by a test that is not root, so the walk's judgement is tested on
+        // synthetic `lstat` results, with no such directory on disk.
+        let uid = 1000;
+        let dir = libc::S_IFDIR;
         assert_eq!(
-            text,
-            format!(
-                "helper check: {} is owned by uid {owner}, not 0 or {nobody}",
-                first.display()
-            )
+            ancestor_refusal(&stat_of(dir | 0o755, 1234), uid).as_deref(),
+            Some("is owned by uid 1234, not 0 or 1000")
         );
+        assert_eq!(ancestor_refusal(&stat_of(dir | 0o755, 0), uid), None);
+        assert_eq!(ancestor_refusal(&stat_of(dir | 0o755, uid), uid), None);
+        // Neither the sticky bit nor any mode clears another owner.
+        assert!(ancestor_refusal(&stat_of(dir | 0o1777, 1234), uid).is_some());
+        assert!(ancestor_refusal(&stat_of(dir | 0o700, 1234), uid).is_some());
+
+        // The other two rules, judged the same way.
+        assert_eq!(
+            ancestor_refusal(&stat_of(libc::S_IFLNK | 0o777, 0), uid).as_deref(),
+            Some("has file type 120000")
+        );
+        for mode in [0o777, 0o775, 0o757, 0o2777] {
+            assert_eq!(
+                ancestor_refusal(&stat_of(dir | mode, 0), uid).as_deref(),
+                Some(
+                    format!("has mode {mode:o}, writable by group or others and not sticky")
+                        .as_str()
+                ),
+                "{mode:o}"
+            );
+        }
+        for mode in [0o1777, 0o1775, 0o555, 0o2755] {
+            assert_eq!(
+                ancestor_refusal(&stat_of(dir | mode, uid), uid),
+                None,
+                "{mode:o}"
+            );
+        }
     }
 }

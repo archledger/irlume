@@ -379,15 +379,15 @@ environment is exactly `LIBCAMERA_PIPELINES_MATCH_LIST=ipu3`,
 operation creates that directory, empty and mode `0700`, through the
 journal's held directory descriptor (`mkdirat`); one per RGB phase.
 `check_helper` reads every name on the helper's path with
-`fstatat(AT_SYMLINK_NOFOLLOW)`. First every directory above the helper's
-own, from `/` down, must be a directory (a symlink is refused), owned by
-root or `helper-uid`, and either not writable by group or others or
-sticky; the first that fails is refused by name. A sticky directory such
-as a `1777` `/tmp` is safe here because only an entry's owner, the
-directory's owner or a holder of `CAP_FOWNER` may remove or replace the
-entry, and the walk has checked both owners. Then the file and its directory must be owned by
-`helper-uid`, the file regular with mode `0755` and the directory `0755`.
-In the child, fds 0 and 1 are
+`fstatat(AT_SYMLINK_NOFOLLOW)`. First the file and its directory must be
+owned by `helper-uid`, the file regular with mode `0755` and the directory
+`0755`. Then every directory above the helper's own, from `/` down, must
+be a directory (a symlink is refused), owned by root or `helper-uid`, and
+either not writable by group or others or sticky; the first that fails is
+refused by name. A sticky directory such as a `1777` `/tmp` is safe here
+because only an entry's owner, the directory's owner or a holder of
+`CAP_FOWNER` may remove or replace the entry, and the walk has checked
+both owners. In the child, fds 0 and 1 are
 `/dev/null`, 2 the stderr pipe, 3 the control `SOCK_SEQPACKET` socket and
 4 the output memfd; nothing else survives. Exit 0 is a complete burst, 2 a
 refusal before any effect, 3 a stop after an effect; anything else is

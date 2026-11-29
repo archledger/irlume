@@ -450,7 +450,9 @@ impl IrPhase {
     /// Judges the window ([`IrPhase::window`]), writes and syncs
     /// `arm.<ordinal>`, sends `arm-recorded`, judges the window again,
     /// services the completions the driver already holds
-    /// ([`IrPhase::service_pending`]), judges the window a third time, then
+    /// ([`IrPhase::service_pending`]), holds at `Clearance` when a
+    /// supervisor line is waiting ([`Channel::quiet`]), judges the window a
+    /// third time, then
     /// writes the strobe 1 while streaming and reads it back. The first
     /// judgement leaves no arm record for a burst that cannot arm; the
     /// last, immediately before the strobe write, is the one that binds.
@@ -479,6 +481,11 @@ impl IrPhase {
         // `Clearance` before a late frame could refuse at `Capture`.
         self.window(io, run)?;
         self.service_pending(io, run)?;
+        // A second answer, sent while the record was written or the line
+        // sent, holds as at `Clearance`, before any strobe write.
+        channel
+            .quiet()
+            .map_err(|e| Stop::held(IrStep::Clearance, protocol_errno(&e)))?;
         self.window(io, run)?;
         // Issued from here on, even when the call fails: a stop disarms.
         run.armed = true;
@@ -1312,6 +1319,34 @@ mod tests {
         assert_eq!(fault.errno, Some(libc::EPIPE));
         let mut expected = setup();
         expected.extend(arming(&rig, 2, CLEAR).into_iter().take(5));
+        expected.extend(drain());
+        assert_eq!(rig.view(mark), expected);
+        drained_hold(&rig, mark, phase);
+    }
+
+    #[test]
+    fn second_clear_after_arm_recorded_holds_without_arming() {
+        // The second answer arrives once arm-recorded is sent: the
+        // zero-timeout poll before the strobe write reaches its gate, so
+        // the line is waiting when the worker checks the channel.
+        let rig = Rig::new();
+        let mut script = answered(2, CLEAR, 0);
+        script.insert(
+            1,
+            ScriptStep::GatedReply {
+                prefix: "arm-recorded 2".into(),
+                reply: "clear 2 0000000000000008".into(),
+                after: Duration::ZERO,
+            },
+        );
+        let (phase, result, mark) = run(&rig, script, true, &plan());
+        assert!(strobe_writes(&rig, mark).is_empty(), "{:?}", rig.raw(mark));
+        let fault = held(result, IrStep::Clearance);
+        assert_eq!(fault.errno, None);
+        assert!(!fault.armed);
+        let mut expected = setup();
+        expected.extend(arming(&rig, 2, CLEAR).into_iter().take(6));
+        expected.push("wrk< clear 2 0000000000000008".into());
         expected.extend(drain());
         assert_eq!(rig.view(mark), expected);
         drained_hold(&rig, mark, phase);

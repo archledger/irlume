@@ -289,15 +289,20 @@ The rules of the IR fault policy as the crate applies them:
 - After a `clear`, a second waiting answer or a token already in an `arm.*`
   record holds before the clearance and frame deadlines are judged, so a
   late `clear` that also breaks either rule holds instead of refusing.
+- After `arm-recorded` is sent, a supervisor line already waiting before
+  the strobe write, such as a second `clear` sent while the arm record
+  was written, holds at `clearance` without writing the strobe; the drain
+  follows.
 - A frame dequeued at or after the deadline that applied before its
   dequeue is late and refuses at `capture`, even when `poll` reported it
   ready at that instant; this holds in the clearance wait too.
 - The clearance window (`arm-request` plus `clearance-ms`) and the frame
-  deadline are judged on the phase clock twice: before the arm record is
-  written, and again after `arm-recorded` is sent, immediately before the
-  strobe write. A closed window refuses at `clearance` and a lapsed frame
-  deadline at `capture`, without writing the strobe; at the second check
-  the arm record stays and the receipt says `armed 0`. The drain then runs
+  deadline are judged on the phase clock before the arm record is
+  written, again after `arm-recorded` is sent, and once more after the
+  pending completions are serviced, immediately before the strobe write.
+  A closed window refuses at `clearance` and a lapsed frame deadline at
+  `capture`, without writing the strobe; at the later checks the arm
+  record stays and the receipt says `armed 0`. The drain then runs
   as for any capture fault.
 
 The reasons `run_operation` sends as `hold <reason>` (from

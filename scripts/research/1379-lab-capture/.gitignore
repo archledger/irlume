@@ -1,0 +1,2 @@
+# Build output of a plain cargo command run inside this crate.
+/target/

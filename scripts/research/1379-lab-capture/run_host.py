@@ -31,6 +31,7 @@ from run_isolated import PREFLIGHT, _scratch_path, sandbox_run  # noqa: E402
 
 from guards import (  # noqa: E402
     changes_outside_allowlist,
+    git_env,
     no_environment_reads,
     no_lab_types_in_product,
     no_workspace_dependency,
@@ -54,19 +55,6 @@ VERDICTS = ("valid", "invalid", "cpp-unknown")
 CARGO_CONFIGS = ("config.toml", "config")
 # Compilers and the oracle see no ambient include path, flag or locale.
 TOOL_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
-
-
-def git_env() -> dict[str, str]:
-    """The whole environment of every git call of the runner: TOOL_ENV, and
-    the caller's HOME when set, where git reads its global configuration (a
-    `safe.directory` entry among it). No GIT_DIR, GIT_WORK_TREE,
-    GIT_INDEX_FILE or GIT_OBJECT_DIRECTORY of the caller's reaches git, so
-    every call reads the repository it names with `-C`."""
-    env = dict(TOOL_ENV)
-    if os.environ.get("HOME"):
-        env["HOME"] = os.environ["HOME"]
-    return env
-
 RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
 RESULT = re.compile(
     r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; "

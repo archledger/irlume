@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from guards import (
     changes_outside_allowlist,
@@ -134,6 +135,30 @@ class GuardTests(unittest.TestCase):
         })
         self.fixture.commit("inside")
         self.assertEqual(changes_outside_allowlist(self.fixture.root, "base"), [])
+
+    def test_git_dir_in_the_environment_does_not_redirect_the_guard(self):
+        # A GIT_DIR (with or without GIT_WORK_TREE) in the caller's
+        # environment would point the guard's git calls at another
+        # repository. The guard passes git an environment of its own, so it
+        # reports the change of the repository it was given and nothing of
+        # the other's.
+        self.fixture.write({"crates/x/src/lib.rs": "pub fn changed() {}\n"})
+        self.fixture.commit("outside")
+        other = Fixture()
+        self.addCleanup(other.close)
+        other.write({"flake.lock": "other\n", "kcm/CMakeLists.txt": "other\n"})
+        other.commit("other outside")
+        cases = {
+            "GIT_DIR": {"GIT_DIR": str(other.root / ".git")},
+            "GIT_DIR and GIT_WORK_TREE": {"GIT_DIR": str(other.root / ".git"),
+                                          "GIT_WORK_TREE": str(other.root)},
+        }
+        for name, ambient in cases.items():
+            with self.subTest(name), mock.patch.dict(os.environ, ambient):
+                self.assertEqual(
+                    changes_outside_allowlist(self.fixture.root, "base"),
+                    ["changed outside the allowlist: crates/x/src/lib.rs"],
+                )
 
     def test_missing_base_ref_is_an_error(self):
         with self.assertRaises(subprocess.CalledProcessError):

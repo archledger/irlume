@@ -5,6 +5,7 @@ that cannot run (a missing base ref, a failing cargo) raises instead.
 """
 
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -44,10 +45,23 @@ RAW_STR = re.compile(r'[bc]?r(#*)"')
 CHAR_LIT = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'])'")
 
 
+def git_env() -> dict[str, str]:
+    """The whole environment of every git call of the guards and of the
+    host runner: `PATH=/usr/bin`, `LC_ALL=C`, and the caller's HOME when
+    set, where git reads its global configuration (a `safe.directory`
+    entry among it). No GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or
+    GIT_OBJECT_DIRECTORY of the caller's reaches git, so every call reads
+    the repository it names with `-C`."""
+    env = {"PATH": "/usr/bin", "LC_ALL": "C"}
+    if os.environ.get("HOME"):
+        env["HOME"] = os.environ["HOME"]
+    return env
+
+
 def _git(repo, *args):
     return subprocess.run(
         ("git", "-C", str(repo), *args),
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True, text=True, env=git_env(),
     ).stdout
 
 

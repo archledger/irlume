@@ -78,10 +78,11 @@ stderr and exit status 1:
 
 1. `commit`: `git status --porcelain --untracked-files=all` must be empty,
    else the run is refused with the changed paths; `HEAD` is recorded in
-   `summary.txt`. Commit before running it. The runner's own `git` calls
+   `summary.txt`. Commit before running it. Every `git` call of the runner
    (the repository root, this gate's, the merge base, `export` and
-   `tree-end`) run with an explicit environment too: `PATH=/usr/bin`, `LC_ALL=C` and the caller's
-   `HOME` when set, so no `GIT_DIR`, `GIT_WORK_TREE` or other `GIT_*`
+   `tree-end`) and of guards 1 and 3 runs with an explicit environment
+   too, from `git_env` in `guards.py`: `PATH=/usr/bin`, `LC_ALL=C` and the
+   caller's `HOME` when set, so no `GIT_DIR`, `GIT_WORK_TREE` or other `GIT_*`
    variable of the caller's points it at another repository.
 2. `guards`: the four guards of `guards.py`, with the base resolved as
    `git merge-base HEAD origin/main`, else `main`. Any finding, or a guard

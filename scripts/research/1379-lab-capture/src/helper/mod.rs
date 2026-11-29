@@ -17,7 +17,7 @@ mod tests {
     use super::memfd::{
         HelperContract, OutputMemfd, CONTRACT_ID, HEADER_LEN, MAGIC, RECORD_LEN, SEALS, VERSION,
     };
-    use super::protocol::{encode, Message, KIND_FRAMES};
+    use super::protocol::{encode, Message, KIND_FRAMES, KIND_STAGE};
     use super::spawn::{parent_is, run_helper, HelperOutcome, HelperSpec};
     use crate::operation::RgbMode;
     use crate::sha256::digest;
@@ -27,10 +27,11 @@ mod tests {
     use std::fs::{self, DirBuilder, File};
     use std::io;
     use std::mem::{ManuallyDrop, MaybeUninit};
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
     use std::path::{Path, PathBuf};
     use std::process;
+    use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -226,6 +227,15 @@ mod tests {
         assert_eq!(sent, 32, "{}", io::Error::last_os_error());
     }
 
+    /// Runs `writer` on four threads, forever.
+    fn flood(writer: fn()) -> i32 {
+        for _ in 0..3 {
+            thread::spawn(writer);
+        }
+        writer();
+        unreachable!("the flood ended");
+    }
+
     /// Runs `scenario` and returns the exit code it ends with.
     fn run_scenario(fake: &FakeArgs) -> i32 {
         match fake.scenario.as_str() {
@@ -265,6 +275,50 @@ mod tests {
             "hang" => loop {
                 thread::sleep(Duration::from_secs(60));
             },
+            "flood-stderr" => {
+                // A 1 MiB pipe and four writers, so the pipe never empties.
+                // SAFETY: F_SETPIPE_SZ takes an int; a refusal leaves the
+                // default size, and the flood still runs.
+                unsafe { libc::fcntl(2, libc::F_SETPIPE_SZ, 1 << 20) };
+                flood(|| {
+                    let chunk = vec![b'x'; 64 * 1024];
+                    loop {
+                        // SAFETY: `chunk` is that many readable bytes and
+                        // descriptor 2 is the stderr pipe. The result is
+                        // ignored: the flood runs until the launcher kills it.
+                        unsafe { libc::write(2, chunk.as_ptr().cast(), chunk.len()) };
+                    }
+                })
+            }
+            "flood-control" => {
+                let size: libc::c_int = 1 << 22;
+                // SAFETY: `size` is a readable int of the length given; a
+                // refusal leaves the default buffer, and the flood still runs.
+                unsafe {
+                    libc::setsockopt(
+                        3,
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        (&raw const size).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                flood(|| {
+                    let bytes = encode(&Message {
+                        kind: KIND_STAGE,
+                        code: 0,
+                        arg: 1,
+                    });
+                    loop {
+                        // SAFETY: `bytes` is 32 readable bytes and descriptor
+                        // 3 is the control socket. The result is ignored: the
+                        // flood runs until the launcher kills it.
+                        unsafe {
+                            libc::send(3, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL)
+                        };
+                    }
+                })
+            }
             other => panic!("fake helper scenario: {other}"),
         }
     }
@@ -358,7 +412,8 @@ mod tests {
             HelperOutcome::Killed { stderr, .. } => ("Killed".to_owned(), &stderr[..]),
             HelperOutcome::Unreaped => ("Unreaped".to_owned(), &[][..]),
         };
-        format!("{name}: {}", String::from_utf8_lossy(stderr))
+        let shown = &stderr[..stderr.len().min(512)];
+        format!("{name}: {}", String::from_utf8_lossy(shown))
     }
 
     #[test]
@@ -414,6 +469,99 @@ mod tests {
             show(&outcome)
         );
         assert!(!ran(&spec));
+        assert_eq!(children(), []);
+    }
+
+    /// Runs `run_helper` on its own thread. When it has not returned within
+    /// `bound`, kills this process's children so that the thread can end,
+    /// and fails: the launcher was held past the deadline.
+    fn run_bounded(
+        spec: &HelperSpec,
+        contract: HelperContract,
+        bound: Duration,
+    ) -> (io::Result<HelperOutcome>, Duration) {
+        let (done, outcome) = mpsc::channel();
+        let spec = spec.clone();
+        let started = Instant::now();
+        let runner = thread::spawn(move || {
+            let outcome = run_helper(&spec, &contract, STDERR_CAP);
+            done.send((outcome, started.elapsed())).unwrap();
+        });
+        let Ok((outcome, elapsed)) = outcome.recv_timeout(bound) else {
+            for pid in children() {
+                // SAFETY: kill takes a pid and a signal; each pid is a child
+                // of this process that is not yet reaped.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let (outcome, elapsed) = outcome.recv().unwrap();
+            runner.join().unwrap();
+            panic!(
+                "run_helper held past the deadline: returned after {elapsed:?}, bound {bound:?}, {:?}",
+                outcome.as_ref().map(show)
+            );
+        };
+        runner.join().unwrap();
+        (outcome, elapsed)
+    }
+
+    #[test]
+    fn flooding_helper_is_killed_at_the_deadline() {
+        let _children = child_lock();
+        let deadline = Duration::from_millis(200);
+        // A correct launcher returns by the deadline plus KILL_WAIT_MS at
+        // the latest (then as Unreaped); 15 s leaves 10 s of slack for a
+        // loaded machine.
+        let bound = Duration::from_secs(15);
+        let case = CaseDir::new();
+        let stderr = spec(&case, "flood-stderr", worker());
+        let (outcome, elapsed) = run_bounded(&stderr, contract(8, deadline), bound);
+        let outcome = outcome.unwrap();
+        assert!(
+            matches!(outcome, HelperOutcome::Killed { .. }),
+            "{}",
+            show(&outcome)
+        );
+        assert!(elapsed >= deadline, "{elapsed:?}");
+        assert!(!ran(&stderr));
+        assert_eq!(children(), []);
+
+        // More than 1024 messages is malformed, reported once the child the
+        // deadline killed is reaped.
+        let case = CaseDir::new();
+        let control = spec(&case, "flood-control", worker());
+        let (outcome, elapsed) = run_bounded(&control, contract(8, deadline), bound);
+        let error = outcome.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(elapsed >= deadline, "{elapsed:?}");
+        assert!(!ran(&control));
+        assert_eq!(children(), []);
+    }
+
+    #[test]
+    fn foreign_descriptor_does_not_reach_the_helper() {
+        let _children = child_lock();
+        let case = CaseDir::new();
+        let file = File::create(case.join("foreign")).unwrap();
+        // SAFETY: F_DUPFD takes an int and no pointers; its copy is not
+        // close-on-exec.
+        let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 5) };
+        assert!(raw >= 5, "{}", io::Error::last_os_error());
+        // SAFETY: F_DUPFD returned a new descriptor that nothing else owns.
+        let foreign = unsafe { OwnedFd::from_raw_fd(raw) };
+        assert!(raw <= 64, "fd {raw} is beyond the fake helper's check");
+        // SAFETY: F_GETFD takes no argument and changes nothing.
+        let flags = unsafe { libc::fcntl(foreign.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, 0, "fd {raw} is close-on-exec");
+
+        let spec = spec(&case, "complete", worker());
+        let outcome = run_helper(&spec, &contract(8, GENEROUS), STDERR_CAP).unwrap();
+        assert!(
+            matches!(outcome, HelperOutcome::Exited { code: 0, .. }),
+            "fd {raw}: {}",
+            show(&outcome)
+        );
+        assert!(ran(&spec));
+        drop(foreign);
         assert_eq!(children(), []);
     }
 

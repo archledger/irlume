@@ -36,6 +36,15 @@ pub const EXIT_BEFORE_EXEC: i32 = 127;
 pub const HELPER_MODE: u32 = 0o755;
 /// The control messages one run may send.
 const MAX_MESSAGES: usize = 1024;
+/// The datagrams, and the 4 KiB stderr chunks, read per poll wake, so that
+/// a helper that floods either cannot keep the deadline from being checked.
+const READS_PER_WAKE: usize = 16;
+/// The stderr chunks read after the reap: 1 MiB, the default
+/// `pipe-max-size`, so a descendant that keeps writing cannot hold it.
+const DRAIN_STDERR_CHUNKS: usize = 256;
+/// The datagrams read after the reap: one past the cap, so an overflow is
+/// still seen.
+const DRAIN_MESSAGES: usize = MAX_MESSAGES + 1;
 /// The child's descriptors 2, 3 and 4, in this order.
 const CHILD_FDS: [RawFd; 3] = [2, 3, 4];
 /// The first descriptor the child closes.
@@ -505,10 +514,10 @@ impl Reader {
                 Err(error) => return Err(error),
             }
             if fds[1].revents != 0 {
-                self.read_control();
+                self.read_control(READS_PER_WAKE);
             }
             if fds[2].revents != 0 {
-                self.read_stderr();
+                self.read_stderr(READS_PER_WAKE);
             }
             if fds[0].revents != 0 {
                 return Ok(true);
@@ -516,20 +525,24 @@ impl Reader {
         }
     }
 
-    /// Reads what is left once the child has exited.
+    /// Reads what is left once the child has exited, within a fixed
+    /// budget: a descendant may still hold descriptors 2 and 3.
     fn drain(&mut self) {
-        self.read_control();
-        self.read_stderr();
+        self.read_control(DRAIN_MESSAGES);
+        self.read_stderr(DRAIN_STDERR_CHUNKS);
     }
 
     fn fail(&mut self, error: io::Error) {
         self.failure.get_or_insert(error);
     }
 
-    /// Reads every waiting control message; a message of another length
-    /// than 32 bytes is malformed.
-    fn read_control(&mut self) {
-        while self.control_open {
+    /// Reads at most `budget` waiting control messages; a message of
+    /// another length than 32 bytes is malformed.
+    fn read_control(&mut self, budget: usize) {
+        for _ in 0..budget {
+            if !self.control_open {
+                return;
+            }
             let mut bytes = [0; protocol::LEN];
             // SAFETY: `bytes` is LEN writable bytes; MSG_TRUNC makes recv
             // return the datagram's real length without writing past them.
@@ -576,10 +589,14 @@ impl Reader {
         }
     }
 
-    /// Reads every waiting stderr byte, keeping the first `stderr_cap`.
-    fn read_stderr(&mut self) {
+    /// Reads at most `budget` chunks of waiting stderr, keeping the first
+    /// `stderr_cap` bytes.
+    fn read_stderr(&mut self, budget: usize) {
         let mut chunk = [0; 4096];
-        while self.stderr_open {
+        for _ in 0..budget {
+            if !self.stderr_open {
+                return;
+            }
             match self.stderr.read(&mut chunk) {
                 Ok(0) => self.stderr_open = false,
                 Ok(got) => {

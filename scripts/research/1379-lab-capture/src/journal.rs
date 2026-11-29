@@ -415,9 +415,11 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// `AlreadyExists` when `name` is there, `InvalidInput` for a name with
-    /// a NUL byte, or the open, write or sync error.
+    /// `AlreadyExists` when `name` is there, `InvalidInput` for a name
+    /// that is not one path component (empty, `.`, `..`, or holding a `/`)
+    /// or holds a NUL byte, or the open, write or sync error.
     pub fn create_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        component(name)?;
         self.write_synced(name, name, bytes)
     }
 
@@ -432,9 +434,11 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// `AlreadyExists` when `name` is there, `InvalidInput` for a name with
-    /// a NUL byte, or the `mkdirat` or `fchmodat` error.
+    /// `AlreadyExists` when `name` is there, `InvalidInput` for a name
+    /// that is not one path component (empty, `.`, `..`, or holding a `/`)
+    /// or holds a NUL byte, or the `mkdirat` or `fchmodat` error.
     pub fn create_dir(&self, name: &str, mode: libc::mode_t) -> io::Result<()> {
+        component(name)?;
         let c = c_name(name)?;
         // SAFETY: `self.dir` is an open directory descriptor this journal
         // owns and `c` is a NUL-terminated string that outlives the call.
@@ -762,6 +766,21 @@ fn check_nonce(nonce: &str) -> io::Result<()> {
     }
 }
 
+/// Refuses a `name` that is not one path component of the held
+/// directory: an empty name, `.`, `..`, or one holding a `/`, which
+/// `openat` and `mkdirat` would resolve outside the directory or to it.
+/// The two creators of caller-named files check it; [`c_name`] does not,
+/// because the listing opens `.` through it.
+fn component(name: &str) -> io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a journal name must be one path component",
+        ));
+    }
+    Ok(())
+}
+
 fn c_name(name: &str) -> io::Result<CString> {
     CString::new(name).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
@@ -902,6 +921,43 @@ mod tests {
         let err = journal.create_file("receipt.2", b"x").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert!(!aside.join("target").exists());
+    }
+
+    #[test]
+    fn a_name_other_than_one_path_component_is_refused() {
+        // The journal sits in a case directory, which is its parent; `a`
+        // exists in it, so `a/b` would otherwise be made below the
+        // journal's own directory.
+        let case = CaseDir::new();
+        let dir = case.join("journal");
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        fs::create_dir(dir.join("a")).unwrap();
+        let journal = Journal::open(&dir).unwrap();
+        let names = |path: &Path| {
+            let mut names: Vec<String> = fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        for name in ["../receipt", "a/b", ".", "..", ""] {
+            let err = journal.create_file(name, b"receipt v1\n").unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "file {name:?}: {err}"
+            );
+            let err = journal.create_dir(name, 0o700).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "dir {name:?}: {err}"
+            );
+            assert_eq!(names(&case), ["journal"], "{name:?}");
+            assert_eq!(names(&dir), ["a"], "{name:?}");
+            assert_eq!(names(&dir.join("a")), Vec::<String>::new(), "{name:?}");
+        }
     }
 
     #[test]

@@ -12,13 +12,14 @@
 
 use crate::operation::Route;
 use crate::sha256::hex;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(test)]
 use crate::testing::Timeline;
@@ -110,10 +111,11 @@ pub struct UndoRecord {
     pub strobe: i32,
 }
 
-/// One operation's journal directory, held open for directory syncs.
+/// One operation's journal directory, held open. Every file operation goes
+/// through this descriptor, never the path again, so a directory renamed or
+/// replaced after `open` cannot split the records between two directories.
 #[derive(Debug)]
 pub struct Journal {
-    path: PathBuf,
     dir: File,
     #[cfg(test)]
     tape: Mutex<Option<Timeline>>,
@@ -142,7 +144,6 @@ impl Journal {
             ));
         }
         Ok(Self {
-            path: dir.to_path_buf(),
             dir: held,
             #[cfg(test)]
             tape: Mutex::new(None),
@@ -253,11 +254,12 @@ impl Journal {
                 continue;
             }
             let mut text = String::new();
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(self.path.join(&name))?
-                .read_to_string(&mut text)?;
+            File::from(self.open_at(
+                &name,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0,
+            )?)
+            .read_to_string(&mut text)?;
             if clearance_in(&text)? == token {
                 return Ok(true);
             }
@@ -296,7 +298,12 @@ impl Journal {
     /// The unlink or sync error; `NotFound` when the record is not there.
     pub fn clear_undo(&self, ordinal: u8) -> io::Result<()> {
         let name = format!("undo.{ordinal}");
-        fs::remove_file(self.path.join(&name))?;
+        let c = c_name(&name)?;
+        // SAFETY: `self.dir` is an open directory descriptor this journal
+        // owns, and `c` is a NUL-terminated string that outlives the call.
+        if unsafe { libc::unlinkat(self.dir.as_raw_fd(), c.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         self.note(format_args!("jrn remove {name}"));
         self.dir.sync_all()
     }
@@ -365,16 +372,13 @@ impl Journal {
     )]
     fn note(&self, _line: fmt::Arguments<'_>) {}
 
-    /// Creates `name` with `create_new` and mode `0600`, writes `body`,
-    /// syncs the file, then the directory. `label` names the record on the
-    /// tape.
+    /// Creates `name` in the held directory with `create_new`
+    /// (`O_CREAT | O_EXCL`) and mode `0600`, writes `body`, syncs the file,
+    /// then the directory. `label` names the record on the tape.
     fn write_record(&self, name: &str, label: &str, body: &str) -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.path.join(name))?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut file = File::from(self.open_at(name, flags, 0o600)?);
         // The umask can only narrow the creation mode; make it exact.
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(body.as_bytes())?;
@@ -386,25 +390,105 @@ impl Journal {
         Ok(())
     }
 
-    /// The UTF-8 names in the directory, sorted. A name that is not UTF-8 is
-    /// none of this journal's records.
+    /// `openat` relative to the held directory.
+    fn open_at(&self, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
+        let c = c_name(name)?;
+        // SAFETY: `self.dir` is an open directory descriptor this journal
+        // owns, `c` is a NUL-terminated string that outlives the call, and
+        // `mode` is the `mode_t` that `O_CREAT` reads.
+        let fd = unsafe { libc::openat(self.dir.as_raw_fd(), c.as_ptr(), flags, mode) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` just returned `fd` and nothing else owns it.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// The UTF-8 names in the held directory, sorted. A name that is not
+    /// UTF-8 is none of this journal's records.
+    ///
+    /// The listing reads a fresh descriptor opened as `.` relative to the
+    /// held one: the same directory, with its own read offset, so listings
+    /// never share or move the held descriptor's position.
     fn names(&self) -> io::Result<Vec<String>> {
+        let fd = self
+            .open_at(".", libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0)?
+            .into_raw_fd();
+        // SAFETY: `fd` is an open directory descriptor this function owns;
+        // on success the stream takes it over.
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so `fd` is still open and ours.
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
+        let stream = DirStream(stream);
         let mut names = Vec::new();
-        for entry in fs::read_dir(&self.path)? {
-            if let Ok(name) = entry?.file_name().into_string() {
-                names.push(name);
+        loop {
+            // SAFETY: `__errno_location` returns this thread's errno; it is
+            // cleared so that the end of the stream and an error differ.
+            unsafe { *libc::__errno_location() = 0 };
+            // SAFETY: `stream.0` is an open stream owned by `stream` and used
+            // only on this thread.
+            let entry = unsafe { libc::readdir(stream.0) };
+            if entry.is_null() {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(0) {
+                    break;
+                }
+                return Err(error);
+            }
+            // SAFETY: `entry` is the dirent `readdir` just returned; its
+            // `d_name` is NUL-terminated and valid until the next `readdir`
+            // or `closedir` on this stream, and is copied before either.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if let Ok(name) = name.to_str() {
+                if name != "." && name != ".." {
+                    names.push(name.to_owned());
+                }
             }
         }
         names.sort();
         Ok(names)
     }
 
+    /// Whether `name` exists in the held directory, without following a
+    /// symlink.
     fn exists(&self, name: &str) -> io::Result<bool> {
-        match fs::symlink_metadata(self.path.join(name)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
+        let c = c_name(name)?;
+        let mut stat = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `self.dir` is an open directory descriptor this journal
+        // owns, `c` outlives the call, and `stat` is writable storage for
+        // one `struct stat`.
+        let rc = unsafe {
+            libc::fstatat(
+                self.dir.as_raw_fd(),
+                c.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
         }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+}
+
+/// A `DIR` stream from `fdopendir`, closed on drop.
+struct DirStream(*mut libc::DIR);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open stream from `fdopendir` that nothing
+        // else closes.
+        unsafe { libc::closedir(self.0) };
     }
 }
 
@@ -627,6 +711,51 @@ mod tests {
             assert_eq!(fs::read_dir(&*case).unwrap().count(), 1);
             assert!(lines(&tape).is_empty());
         }
+    }
+
+    #[test]
+    fn records_follow_the_held_directory_after_its_path_is_replaced() {
+        let case = CaseDir::new();
+        let aside = CaseDir::new();
+        let (journal, tape) = taped(&case);
+        let held = aside.join("held");
+        fs::rename(&*case, &held).unwrap();
+        DirBuilder::new().mode(0o700).create(&*case).unwrap();
+        fs::write(
+            case.join("arm.1"),
+            b"journal v1\nclearance 0000000000000007\n",
+        )
+        .unwrap();
+
+        assert_eq!(journal.unresolved().unwrap(), None);
+        assert!(!journal.used().unwrap());
+        assert!(!journal.clearance_used(7).unwrap());
+        journal.begin(NONCE, Route::IrRgbIr, &operation()).unwrap();
+        journal.write_undo(NONCE, 2, &undo_record()).unwrap();
+        journal.write_arm(3, NONCE, 9, &operation()).unwrap();
+        assert!(held.join("attempt.unresolved").is_file());
+        assert!(held.join("undo.2").is_file());
+        assert!(held.join("arm.3").is_file());
+        assert_eq!(journal.unresolved().unwrap(), Some(Unresolved::Attempt));
+        assert!(journal.clearance_used(9).unwrap());
+        journal.clear_undo(2).unwrap();
+        assert!(!held.join("undo.2").exists());
+        journal.resolve(Disposition::Complete).unwrap();
+        assert!(held.join("attempt.complete").is_file());
+        assert_eq!(journal.unresolved().unwrap(), Some(Unresolved::Arm(3)));
+        let mut replaced: Vec<_> = fs::read_dir(&*case)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        replaced.sort();
+        assert_eq!(replaced, ["arm.1"]);
+        assert_eq!(
+            lines(&tape)
+                .iter()
+                .filter(|line| *line == "jrn dirsync")
+                .count(),
+            4
+        );
     }
 
     #[test]

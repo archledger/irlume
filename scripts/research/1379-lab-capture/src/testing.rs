@@ -5,13 +5,18 @@
 
 //! Test support shared by every module's tests.
 
-use std::fs::{self, DirBuilder};
-use std::io;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::channel::Channel;
 
 /// The shared test timeline: one line per recorded event (`dev`, `wrk>`,
 /// `wrk<`, `jrn`, `sup`), in the order the events happened.
@@ -72,5 +77,466 @@ impl SplitMix64 {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
+    }
+}
+
+/// A `pipe2(O_CLOEXEC)` pair: the read end, then the write end.
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` is two writable ints, as pipe2 requires.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pipe2 succeeded, so both descriptors are open and nothing else
+    // owns them.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// How long `advance_to` waits for one reached gate to be released.
+pub const WATCHDOG: Duration = Duration::from_secs(30);
+/// How often the script thread's line read checks its stop flag.
+const STOP_POLL: Duration = Duration::from_millis(10);
+
+/// A gate armed on a [`FakeClock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateId(usize);
+
+#[derive(Debug)]
+struct Gate {
+    due: Duration,
+    reached: bool,
+    released: bool,
+}
+
+#[derive(Debug)]
+struct ClockState {
+    now: Duration,
+    watchdog: Duration,
+    gates: Vec<Gate>,
+    /// Per script step of every supervisor on this clock, the gate its
+    /// worker line armed; a supervisor owns a run of slots from its base.
+    step_gates: Vec<Option<GateId>>,
+}
+
+impl ClockState {
+    fn arm(&mut self, due: Duration) -> GateId {
+        self.gates.push(Gate {
+            due,
+            reached: false,
+            released: false,
+        });
+        GateId(self.gates.len() - 1)
+    }
+}
+
+/// The shared state behind every handle of one [`FakeClock`].
+#[derive(Debug)]
+pub struct FakeClockInner {
+    state: Mutex<ClockState>,
+    changed: Condvar,
+}
+
+/// Test time that moves only when a test calls [`FakeClock::advance_to`],
+/// and stops at each gate until the thread that owns it releases it.
+#[derive(Debug, Clone)]
+pub struct FakeClock(Arc<FakeClockInner>);
+
+impl FakeClock {
+    /// A clock at zero with the [`WATCHDOG`] watchdog.
+    pub fn new() -> Self {
+        Self(Arc::new(FakeClockInner {
+            state: Mutex::new(ClockState {
+                now: Duration::ZERO,
+                watchdog: WATCHDOG,
+                gates: Vec::new(),
+                step_gates: Vec::new(),
+            }),
+            changed: Condvar::new(),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ClockState> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The accumulated time.
+    pub fn now(&self) -> Duration {
+        self.lock().now
+    }
+
+    /// Sets how long `advance_to` waits for one gate's release.
+    pub fn set_watchdog(&self, watchdog: Duration) {
+        self.lock().watchdog = watchdog;
+    }
+
+    /// A gate that `advance_to` stops at once the clock would reach `due`.
+    pub fn arm_gate(&self, due: Duration) -> GateId {
+        self.lock().arm(due)
+    }
+
+    /// Releases `id`, letting a waiting `advance_to` go on.
+    ///
+    /// # Panics
+    ///
+    /// When `id` is not a gate of this clock.
+    pub fn release(&self, id: GateId) {
+        self.lock().gates[id.0].released = true;
+        self.0.changed.notify_all();
+    }
+
+    /// Marks every unreleased gate due at or before `target` reached, in
+    /// order of due time, and waits for each to be released; then moves the
+    /// clock to `target`. A `target` before now leaves the time unchanged.
+    ///
+    /// # Errors
+    ///
+    /// `TimedOut` when a reached gate is not released within the watchdog;
+    /// the clock then stays where it was.
+    pub fn advance_to(&self, target: Duration) -> io::Result<()> {
+        let mut state = self.lock();
+        loop {
+            let next = state
+                .gates
+                .iter()
+                .enumerate()
+                .filter(|(_, gate)| !gate.released && gate.due <= target)
+                .min_by_key(|(id, gate)| (gate.due, *id))
+                .map(|(id, _)| id);
+            let Some(id) = next else { break };
+            state.gates[id].reached = true;
+            self.0.changed.notify_all();
+            let start = Instant::now();
+            let watchdog = state.watchdog;
+            while !state.gates[id].released {
+                let remaining = watchdog.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("gate {id} not released within {watchdog:?}"),
+                    ));
+                }
+                state = self
+                    .0
+                    .changed
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+        state.now = state.now.max(target);
+        Ok(())
+    }
+}
+
+/// One step of a [`ScriptedSupervisor`]'s script.
+#[derive(Debug, Clone)]
+pub enum ScriptStep {
+    /// Read a worker line starting with this prefix.
+    Expect(String),
+    /// Write this text and a newline with one `write`; the text may hold
+    /// several lines.
+    Reply(String),
+    /// Read a worker line starting with `prefix`; once the gate that line
+    /// armed at `now + after` is reached, write `reply` with one `write`,
+    /// then release the gate.
+    GatedReply {
+        prefix: String,
+        reply: String,
+        after: Duration,
+    },
+    /// As `GatedReply`, but close the supervisor's write end instead.
+    GatedClose { prefix: String, after: Duration },
+    /// Read a worker line starting with `prefix` and write nothing: the step
+    /// for a line the worker may send without going on to a gate.
+    Stall { prefix: String },
+}
+
+/// The supervisor's side of a [`Channel`], played from a script on its own
+/// thread.
+pub struct ScriptedSupervisor {
+    thread: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    clock: FakeClock,
+    log: Timeline,
+}
+
+impl ScriptedSupervisor {
+    /// Starts the script thread over two fresh pipes and returns the
+    /// worker's [`Channel`], whose `send` arms the gate of the first unarmed
+    /// gated step whose prefix its line matches.
+    ///
+    /// # Errors
+    ///
+    /// The `pipe2`, `fcntl` or thread spawn error.
+    pub fn start(script: Vec<ScriptStep>, clock: FakeClock) -> io::Result<(Self, Channel)> {
+        let (worker_read, supervisor_write) = pipe()?;
+        let (supervisor_read, worker_write) = pipe()?;
+        let mut channel = Channel::from_fds(worker_read, worker_write)?;
+        let reader = LineReader::new(supervisor_read)?;
+
+        let base = {
+            let mut state = clock.lock();
+            let base = state.step_gates.len();
+            state.step_gates.resize(base + script.len(), None);
+            base
+        };
+        let gated: Vec<(usize, String, Duration)> = script
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| match step {
+                ScriptStep::GatedReply { prefix, after, .. }
+                | ScriptStep::GatedClose { prefix, after } => {
+                    Some((base + index, prefix.clone(), *after))
+                }
+                _ => None,
+            })
+            .collect();
+        let hook_clock = clock.clone();
+        channel.set_send_hook(Box::new(move |line| {
+            let mut state = hook_clock.lock();
+            let slot = gated.iter().find(|(slot, prefix, _)| {
+                state.step_gates[*slot].is_none() && line.starts_with(prefix.as_str())
+            });
+            if let Some((slot, _, after)) = slot {
+                let due = state.now + *after;
+                let id = state.arm(due);
+                state.step_gates[*slot] = Some(id);
+                hook_clock.0.changed.notify_all();
+            }
+        }));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let log = Timeline::default();
+        let mut run = ScriptRun {
+            reader,
+            write: Some(File::from(supervisor_write)),
+            stop: Arc::clone(&stop),
+            clock: clock.clone(),
+            base,
+            log: Arc::clone(&log),
+        };
+        let thread = thread::Builder::new()
+            .name("scripted-supervisor".into())
+            .spawn(move || run.play(&script))?;
+        Ok((
+            Self {
+                thread: Some(thread),
+                stop,
+                clock,
+                log,
+            },
+            channel,
+        ))
+    }
+
+    /// The thread's own `sup` and `sup!` lines so far.
+    pub fn log(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Drops `channel` so the thread sees end of file, stops the thread and
+    /// joins it.
+    ///
+    /// # Panics
+    ///
+    /// When the script thread panicked.
+    pub fn finish(mut self, channel: Channel) {
+        drop(channel);
+        if let Err(panic) = self.shut_down() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn shut_down(&mut self) -> thread::Result<()> {
+        self.stop.store(true, Ordering::SeqCst);
+        {
+            // Taken so the notification cannot fall between the thread's
+            // check of the flag and its wait.
+            let _state = self.clock.lock();
+            self.clock.0.changed.notify_all();
+        }
+        self.thread.take().map_or(Ok(()), JoinHandle::join)
+    }
+}
+
+impl Drop for ScriptedSupervisor {
+    fn drop(&mut self) {
+        let _ = self.shut_down();
+    }
+}
+
+/// The script thread's state.
+struct ScriptRun {
+    reader: LineReader,
+    write: Option<File>,
+    stop: Arc<AtomicBool>,
+    clock: FakeClock,
+    base: usize,
+    log: Timeline,
+}
+
+impl ScriptRun {
+    fn play(&mut self, script: &[ScriptStep]) {
+        for (index, step) in script.iter().enumerate() {
+            let going_on = match step {
+                ScriptStep::Expect(prefix) | ScriptStep::Stall { prefix } => self.expect(prefix),
+                ScriptStep::Reply(text) => self.reply(text),
+                ScriptStep::GatedReply { prefix, reply, .. } => {
+                    self.expect(prefix) && self.gated(index, Some(reply))
+                }
+                ScriptStep::GatedClose { prefix, .. } => {
+                    self.expect(prefix) && self.gated(index, None)
+                }
+            };
+            if !going_on {
+                break;
+            }
+        }
+        // Past the script, or off it: hold both ends open and log whatever
+        // else the worker sends until the end of file or the stop flag.
+        while let Some(line) = self.reader.read_line(&self.stop) {
+            self.note(format!("sup! {line}"));
+        }
+    }
+
+    fn note(&self, line: String) {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line);
+    }
+
+    /// Reads one worker line and checks its prefix.
+    fn expect(&mut self, prefix: &str) -> bool {
+        match self.reader.read_line(&self.stop) {
+            Some(line) if line.starts_with(prefix) => {
+                self.note(format!("sup {line}"));
+                true
+            }
+            Some(line) => {
+                self.note(format!("sup! {line}"));
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Writes `text` and a newline with one `write`.
+    fn reply(&mut self, text: &str) -> bool {
+        let bytes = format!("{text}\n");
+        let written = self
+            .write
+            .as_mut()
+            .map(|write| write.write(bytes.as_bytes()));
+        match written {
+            Some(Ok(n)) if n == bytes.len() => true,
+            other => {
+                self.note(format!("sup! reply not written: {other:?}"));
+                false
+            }
+        }
+    }
+
+    /// Waits until the worker's line for step `index` armed its gate and the
+    /// clock reached it, writes `reply` or closes the write end, then
+    /// releases the gate.
+    fn gated(&mut self, index: usize, reply: Option<&str>) -> bool {
+        let slot = self.base + index;
+        let id = {
+            let mut state = self.clock.lock();
+            loop {
+                if self.stop.load(Ordering::SeqCst) {
+                    return false;
+                }
+                if let Some(id) = state.step_gates[slot] {
+                    if state.gates[id.0].reached {
+                        break id;
+                    }
+                }
+                state = self
+                    .clock
+                    .0
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let going_on = match reply {
+            Some(text) => self.reply(text),
+            None => {
+                self.write = None;
+                true
+            }
+        };
+        self.clock.release(id);
+        going_on
+    }
+}
+
+/// The script thread's line reader on the worker's write pipe.
+struct LineReader {
+    read: File,
+    buffer: Vec<u8>,
+}
+
+impl LineReader {
+    fn new(read: OwnedFd) -> io::Result<Self> {
+        let fd = read.as_raw_fd();
+        // SAFETY: `fd` is owned by `read`, open for the whole call.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        // SAFETY: as above; F_SETFL takes an int flag argument.
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            read: File::from(read),
+            buffer: Vec::new(),
+        })
+    }
+
+    /// The next line, or `None` at end of file, on a read error or once
+    /// `stop` is set.
+    fn read_line(&mut self, stop: &AtomicBool) -> Option<String> {
+        loop {
+            if let Some(end) = self.buffer.iter().position(|&b| b == b'\n') {
+                let bytes: Vec<u8> = self.buffer.drain(..=end).take(end).collect();
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            if stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let millis = libc::c_int::try_from(STOP_POLL.as_millis()).unwrap_or(libc::c_int::MAX);
+            // SAFETY: `pfd` is one valid pollfd for the whole call and the
+            // descriptor is owned by `self.read`.
+            match unsafe { libc::poll(&mut pfd, 1, millis) } {
+                0 => continue,
+                ready if ready < 0 => {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+            let mut chunk = [0u8; 4096];
+            match self.read.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
     }
 }

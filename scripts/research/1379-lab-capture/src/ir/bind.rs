@@ -144,13 +144,22 @@ fn bound(top: &Topology, spec: &IrSpec, route: &Route) -> bool {
 }
 
 /// The flags of link `id`, read with [`read_graph`]: no
-/// `MEDIA_IOC_DEVICE_INFO` call.
+/// `MEDIA_IOC_DEVICE_INFO` call. The read must report topology `version`,
+/// the one the phase reserved, since an id of another version may name
+/// another link.
 ///
 /// # Errors
 ///
-/// The [`read_graph`] error; `InvalidData` for a graph without the link.
-pub(super) fn link_flags(media: &dyn NodeIo, id: u32) -> io::Result<u32> {
+/// The [`read_graph`] error; `InvalidData` for a topology of another
+/// version, or a graph without the link.
+pub(super) fn link_flags(media: &dyn NodeIo, id: u32, version: u64) -> io::Result<u32> {
     let top = read_graph(media)?;
+    if top.version != version {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the media topology changed: its version is not the reserved one",
+        ));
+    }
     top.links
         .iter()
         .find(|l| l.id == id)
@@ -183,8 +192,9 @@ fn format_state(f: &V4l2MbusFramefmt) -> FormatState {
 }
 
 impl IrPhase {
-    /// Steps 1 to 5 of design section 4: reads the topology, binds the
-    /// sensor, receiver and video nodes, preflights the strobe, exposure
+    /// Steps 1 to 5 of design section 4: reads the topology, which must
+    /// report the version the spec reserved, binds the sensor, receiver
+    /// and video nodes, preflights the strobe, exposure
     /// and gain controls, writes `undo.<ordinal>`, enables the sensor link,
     /// then sets the sensor's ACTIVE format, the receiver's sink format,
     /// reads back the receiver's source pad, writes the exposure and gain,
@@ -193,7 +203,9 @@ impl IrPhase {
     /// # Errors
     ///
     /// An [`IrFault`] with the outcome of the IR fault policy's row for
-    /// its step. A fault of the exposure or gain write is a
+    /// its step: a refusal at [`IrStep::Topology`], before any node is
+    /// opened, for a topology of another version than
+    /// [`IrSpec::topology_version`]. A fault of the exposure or gain write is a
     /// [`IrStep::SensorFormat`] fault. On a hold, [`IrFault::parked`] holds
     /// the three nodes; on a refusal they are closed.
     pub fn bind(
@@ -211,6 +223,10 @@ impl IrPhase {
         };
         let top = read_topology(io.media)
             .map_err(|e| into_fault(Stop::refused(IrStep::Topology, errno(&e))))?;
+        // Ids of another topology version may name other objects.
+        if top.version != spec.topology_version {
+            return Err(into_fault(Stop::refused(IrStep::Topology, None)));
+        }
         let route =
             route(&top, spec).ok_or_else(|| into_fault(Stop::refused(IrStep::Topology, None)))?;
         if !bound(&top, spec, &route) {
@@ -230,6 +246,7 @@ impl IrPhase {
             video,
             link: route.link,
             link_id: route.link_id,
+            version: spec.topology_version,
             ordinal: spec.ordinal,
             geometry: spec.geometry,
             link_restored: false,
@@ -370,13 +387,14 @@ impl IrPhase {
 
     /// Design step 4, the link: enables it and reads it back. On a fault
     /// the link is read again: still the prior flags refuses after removing
-    /// the undo record, anything else holds. A failed removal holds at
+    /// the undo record, anything else holds, a readback of another topology
+    /// version among it. A failed removal holds at
     /// `ClearUndo`, the cleanup's step.
     fn enable_link(&self, io: &PhaseIo<'_>) -> Result<(), Stop> {
         let step = IrStep::EnableLink;
         let enabled = self.link.flags | MEDIA_LNK_FL_ENABLED;
         let result = self.setup(io, enabled);
-        match (result, link_flags(io.media, self.link_id)) {
+        match (result, link_flags(io.media, self.link_id, self.version)) {
             (Ok(()), Ok(flags)) if flags == enabled => Ok(()),
             (result, Ok(flags)) if flags == self.link.flags => {
                 io.journal
@@ -448,16 +466,28 @@ impl IrPhase {
         Ok(())
     }
 
-    /// Restores the sensor link to its prior flags, reads it back, removes
-    /// the undo record and notes that the link is restored: the cleanup of
-    /// a refusal before any stream, and of `finish`. `Err` is a hold at the
-    /// failed call's own step: `RestoreLink` for `MEDIA_IOC_SETUP_LINK` or
-    /// its readback (errno `None` for a readback that differs), `ClearUndo`
-    /// for the journal's removal of the undo record.
+    /// The cleanup of a refusal before any stream: reads the topology,
+    /// which must still report the reserved version, then
+    /// [`IrPhase::put_link_back`]. `Err` is a hold at the failed call's own
+    /// step: `RestoreLink` for the read (errno `None` for another version),
+    /// else as [`IrPhase::put_link_back`] says.
     pub(super) fn restore_link(&mut self, io: &PhaseIo<'_>) -> Result<(), Stop> {
+        link_flags(io.media, self.link_id, self.version)
+            .map_err(|e| Stop::held(IrStep::RestoreLink, errno(&e)))?;
+        self.put_link_back(io)
+    }
+
+    /// Restores the sensor link to its prior flags, reads it back, removes
+    /// the undo record and notes that the link is restored. The caller has
+    /// just read the topology at the reserved version: [`IrPhase::restore_link`]
+    /// and `finish` do. `Err` is a hold at the failed call's own step:
+    /// `RestoreLink` for `MEDIA_IOC_SETUP_LINK` or its readback (errno
+    /// `None` for a readback that differs or reports another version),
+    /// `ClearUndo` for the journal's removal of the undo record.
+    pub(super) fn put_link_back(&mut self, io: &PhaseIo<'_>) -> Result<(), Stop> {
         let restore = |e: io::Error| Stop::held(IrStep::RestoreLink, errno(&e));
         self.setup(io, self.link.flags).map_err(restore)?;
-        let flags = link_flags(io.media, self.link_id).map_err(restore)?;
+        let flags = link_flags(io.media, self.link_id, self.version).map_err(restore)?;
         if flags != self.link.flags {
             return Err(Stop::held(IrStep::RestoreLink, None));
         }
@@ -523,8 +553,12 @@ mod tests {
         "dev g-fmt",
     ];
 
-    /// The tail of every refusal that restores the IR link.
-    const RESTORED: [&str; 4] = [
+    /// The tail of every refusal that restores the IR link: the
+    /// restore's read at the reserved topology version, the write, its
+    /// readback and the undo record's removal.
+    const RESTORED: [&str; 6] = [
+        "dev topology",
+        "dev topology",
         "dev setup-link 0x0",
         "dev topology",
         "dev topology",
@@ -574,6 +608,7 @@ mod tests {
                 sensor: node(&r, &r.ir.sensor),
                 csi2: node(&r, &r.ir.csi2),
                 video: node(&r, &r.ir.video),
+                topology_version: cio2(&r).version,
                 code: r.ir.code,
                 geometry: Geometry::new(640, 480).expect("geometry"),
                 ordinal: 2,
@@ -849,6 +884,51 @@ mod tests {
         rig.spec.video = node(&lab(), "ipu3-cio2_0");
         refused(rig.bind(), IrStep::Topology);
         no_effect(&rig, 0);
+    }
+
+    #[test]
+    fn topology_version_other_than_reserved_refuses_before_any_open() {
+        // A re-registered graph can render the same records with other
+        // identities: the bind's read must report the reserved version
+        // before any id from it is used.
+        let rig = Rig::new();
+        rig.sim.bump_topology_version("cio2");
+        let mark = rig.lines().len();
+        let fault = refused(rig.bind(), IrStep::Topology);
+        assert_eq!(fault.errno, None);
+        assert_eq!(
+            rig.lines()[mark..],
+            ["dev device-info", "dev topology", "dev topology"]
+        );
+        no_effect(&rig, 0);
+    }
+
+    #[test]
+    fn restore_after_a_changed_topology_version_holds_before_its_write() {
+        // A format fault, then the restore: of the TOPOLOGY calls, bind
+        // makes 2 and the enable's readback 2, so the 5th is the restore's
+        // read, which finds another version and writes nothing by id.
+        let rig = Rig::new();
+        rig.sim
+            .fail_nth(Call::SubdevSFmt, 1, FailMode::Before, libc::EIO);
+        rig.sim
+            .bump_topology_version_before_nth(Call::Topology, 5, "cio2");
+        let fault = held(rig.bind(), IrStep::RestoreLink);
+        assert_eq!(fault.errno, None);
+        let lines = rig.lines();
+        assert!(
+            lines.ends_with(&["dev topology".to_owned(), "dev topology".to_owned()]),
+            "{lines:?}"
+        );
+        assert_eq!(
+            rig.writes(0),
+            ["dev setup-link 0x1", "dev subdev-s-fmt ov7251_4-0060 0"]
+        );
+        assert!(rig.undo().is_some());
+        drop(fault);
+        assert_eq!(rig.closes(), 3);
+        assert_eq!(rig.link(SENSOR, 0), MEDIA_LNK_FL_ENABLED);
+        rig.unarmed();
     }
 
     /// Refuses to open a node whose inode differs from its `bind-node`

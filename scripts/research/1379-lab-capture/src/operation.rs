@@ -1151,6 +1151,7 @@ fn ir_spec(reservation: &Reservation, op: &Operation) -> Option<IrSpec> {
         sensor: node(&ir.sensor)?,
         csi2: node(&ir.csi2)?,
         video: node(&ir.video)?,
+        topology_version: reservation.media.iter().find(|m| m.role == "cio2")?.version,
         code: ir.code,
         geometry: Geometry::new(IR_WIDTH, IR_HEIGHT).ok()?,
         ordinal: 1,
@@ -2316,6 +2317,56 @@ mod run_tests {
         assert_held(&lab, exit, "graph-mismatch", 2);
         assert_eq!(lab.count("wrk> phase-begin"), 1);
         assert!(!lab.exists("receipt.1"));
+    }
+
+    #[test]
+    fn topology_version_changed_before_the_ir_bind_refuses_at_topology() {
+        // Of the TOPOLOGY calls, the opening makes 4 and phase 1's
+        // after-phase check 4: the 9th is the IR bind's read, which finds
+        // another version than the one reserved and opens nothing.
+        let lab = Lab::new(&[]);
+        lab.sim
+            .bump_topology_version_before_nth(Call::Topology, 9, "cio2");
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, false, None));
+        script.extend([
+            expect("phase-begin 2"),
+            expect("phase-end 2"),
+            reply("phase-confirmed 2"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        let begin = lab.position("wrk> phase-begin 2 ir");
+        let end = lab.position("wrk> phase-end 2 ir refused-at-topology");
+        assert_eq!(
+            lab.lines()[begin + 1..end],
+            ["dev device-info", "dev topology", "dev topology"]
+        );
+        // The after-phase check finds the version too.
+        assert_held(&lab, exit, "graph-mismatch", 2);
+        assert!(!lab.exists("undo.2"));
+        assert!(!lab.exists("receipt.2"));
+    }
+
+    #[test]
+    fn topology_version_changed_before_finish_holds_without_a_link_write() {
+        // Of the TOPOLOGY calls, the opening makes 4, phase 1's after-phase
+        // check 4, bind 2 and its enable's readback 2, phase 2's
+        // after-phase check 4: the 17th is finish's read.
+        let lab = Lab::new(&[]);
+        lab.sim
+            .bump_topology_version_before_nth(Call::Topology, 17, "cio2");
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let exit = lab
+            .run(held_after_phase_2(&line), ScriptedHelper::good())
+            .exit();
+        let mark = lab.position("wrk< phase-confirmed 2");
+        assert_eq!(lab.writes_after(mark), Vec::<String>::new());
+        assert_eq!(lab.count("dev setup-link 0x0"), 0);
+        assert_held(&lab, exit, "ir-held-at-restore-link", 5);
+        assert!(lab.exists("undo.2"));
+        assert!(!lab.exists("receipt.2"));
     }
 
     #[test]

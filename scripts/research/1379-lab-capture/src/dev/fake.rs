@@ -547,6 +547,9 @@ struct SimState {
     counts: BTreeMap<Call, u32>,
     faults: Vec<Fault>,
     link_changes: Vec<LinkChange>,
+    /// The media devices whose topology version advances just before the
+    /// `n`th call of a call: `(call, n, role)`.
+    version_bumps: Vec<(Call, u32, String)>,
 }
 
 impl SimState {
@@ -596,10 +599,29 @@ impl SimState {
         for change in due {
             self.set_link(&change.source, change.source_pad, change.flags);
         }
+        let bumps: Vec<String> = self
+            .version_bumps
+            .iter()
+            .filter(|(c, at, _)| *c == call && *at == n)
+            .map(|(_, _, role)| role.clone())
+            .collect();
+        for role in bumps {
+            self.bump_version(&role);
+        }
         self.faults
             .iter()
             .find(|f| f.call == call && f.n == n)
             .map(|f| (f.mode, f.errno))
+    }
+
+    /// Advances the topology version of the media device of `role` by one.
+    fn bump_version(&mut self, role: &str) {
+        let device = self
+            .devices
+            .iter_mut()
+            .find(|d| d.role == role)
+            .expect("media device of the lab graph");
+        device.version += 1;
     }
 
     /// Sets the flags of the data link out of `source:source_pad`.
@@ -872,6 +894,7 @@ impl Sim {
             counts: BTreeMap::new(),
             faults: Vec::new(),
             link_changes: Vec::new(),
+            version_bumps: Vec::new(),
         };
         Sim(Arc::new(SimInner {
             timeline,
@@ -975,13 +998,19 @@ impl Sim {
     ///
     /// When the lab graph has no media device of `role`.
     pub fn bump_topology_version(&self, role: &str) {
-        let mut state = self.lock();
-        let device = state
-            .devices
-            .iter_mut()
-            .find(|d| d.role == role)
-            .expect("media device of the lab graph");
-        device.version += 1;
+        self.lock().bump_version(role);
+    }
+
+    /// Advances the topology version of the media device of `role` by one
+    /// just before the `n`th call of `call`, counting from 1 over every
+    /// node, as [`Sim::fail_nth`] counts.
+    ///
+    /// # Panics
+    ///
+    /// The `n`th call of `call` panics when the lab graph has no media
+    /// device of `role`.
+    pub fn bump_topology_version_before_nth(&self, call: Call, n: u32, role: &str) {
+        self.lock().version_bumps.push((call, n, role.to_owned()));
     }
 
     /// Sets the strobe control's cached value, as an earlier user left it;

@@ -302,6 +302,14 @@ The rules of the IR fault policy as the crate applies them:
   `release` or the link restore's step; for the restore after a format
   fault, after a failed link enable and in `finish`, `restore-link` for the
   link setup or its readback and `clear-undo` for removing the undo record.
+- Every topology read of the IR phase must report the version the CIO2
+  `bind-media` record reserved before an id from it is used: a
+  re-registered graph can render the same records with other identities.
+  `bind` compares it when it reads the topology and refuses at `topology`
+  before opening any node. The enable's readback, the read the restore
+  after a refusal makes before its write, and `finish`'s read hold on
+  another version (`ir-held-at-enable-link`, `ir-held-at-restore-link`),
+  so no `MEDIA_IOC_SETUP_LINK` follows a changed version.
 - Control preflight reads the strobe's value as soon as its control answers
   `QUERYCTRL`, before judging the control's shape. Any value other than 0
   holds (`ir-held-at-control-preflight`); a misshaped control that reads 0

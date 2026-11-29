@@ -771,6 +771,7 @@ pub(super) mod rig {
                 sensor: node(&r, &r.ir.sensor),
                 csi2: node(&r, &r.ir.csi2),
                 video: node(&r, &r.ir.video),
+                topology_version: cio2(&r).version,
                 code: r.ir.code,
                 geometry: Geometry::new(640, 480).expect("geometry"),
                 ordinal,
@@ -913,8 +914,12 @@ mod tests {
     const SIZE_IMAGE: usize = 399_360;
     const CLEAR: &str = "clear 2 0000000000000007";
 
-    /// The tail of every refusal before a stream that restores the link.
-    const RESTORED: [&str; 4] = [
+    /// The tail of every refusal before a stream that restores the link: the
+    /// restore's read at the reserved topology version, the write, its
+    /// readback and the undo record's removal.
+    const RESTORED: [&str; 6] = [
+        "dev topology",
+        "dev topology",
         "dev setup-link 0x0",
         "dev topology",
         "dev topology",

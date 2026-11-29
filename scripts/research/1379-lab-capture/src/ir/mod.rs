@@ -30,6 +30,11 @@ pub struct IrSpec {
     pub csi2: BindNode,
     /// The CIO2 capture node.
     pub video: BindNode,
+    /// The topology version the CIO2 media node's `bind-media` record
+    /// reserved. Every topology read of the phase must report it before
+    /// any id from that read is used: a re-registered graph can render the
+    /// same records with other identities.
+    pub topology_version: u64,
     /// The sensor's media bus code, from the `ir` record.
     pub code: u32,
     /// The frame size: 640x480 for the lab sensor.
@@ -182,8 +187,11 @@ pub struct IrPhase {
     /// The sensor-to-receiver link: its pads and the flags before the
     /// phase enabled it.
     link: LinkState,
-    /// The link's graph object id.
+    /// The link's graph object id, in topology `version`.
     link_id: u32,
+    /// The topology version reserved for the CIO2 media node, which every
+    /// later read must report before `link_id` is used.
+    version: u64,
     ordinal: u8,
     /// The frame size `bind` set, which `burst` checks the video format
     /// and every frame against.
@@ -212,6 +220,7 @@ impl fmt::Debug for IrPhase {
         f.debug_struct("IrPhase")
             .field("link", &self.link)
             .field("link_id", &self.link_id)
+            .field("version", &self.version)
             .field("ordinal", &self.ordinal)
             .field("link_restored", &self.link_restored)
             .finish_non_exhaustive()

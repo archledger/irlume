@@ -78,7 +78,11 @@ stderr and exit status 1:
 
 1. `commit`: `git status --porcelain --untracked-files=all` must be empty,
    else the run is refused with the changed paths; `HEAD` is recorded in
-   `summary.txt`. Commit before running it.
+   `summary.txt`. Commit before running it. The runner's own `git` calls
+   (the repository root, this gate's, the merge base, `export` and
+   `tree-end`) run with an explicit environment too: `PATH=/usr/bin`, `LC_ALL=C` and the caller's
+   `HOME` when set, so no `GIT_DIR`, `GIT_WORK_TREE` or other `GIT_*`
+   variable of the caller's points it at another repository.
 2. `guards`: the four guards of `guards.py`, with the base resolved as
    `git merge-base HEAD origin/main`, else `main`. Any finding, or a guard
    that cannot run, stops the run before anything is built. Guard 1 reports
@@ -330,7 +334,7 @@ The rules of the IR fault policy as the crate applies them:
   written, and again once `arm-recorded` is sent and the channel is found
   quiet, immediately before the strobe write.
   A closed window refuses at `clearance` and a lapsed frame deadline at
-  `capture`, without writing the strobe; at the later checks the arm
+  `capture`, without writing the strobe; at the later check the arm
   record stays and the receipt says `armed 0`. The drain then runs
   as for any capture fault.
 

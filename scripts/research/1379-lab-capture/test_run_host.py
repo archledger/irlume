@@ -385,6 +385,19 @@ class RunHostTests(Case):
                 self.assertIn("names no Cargo home", str(result))
                 self.assertFalse(ran)
 
+    def test_a_directory_where_cargo_should_be_refuses(self):
+        # A directory passes os.access(X_OK); the gate refuses it as it does
+        # a missing or non-executable cargo, before anything runs.
+        home = self.root / "cargo-home"
+        (home / "bin" / "cargo").mkdir(parents=True)
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        crate = Path(tempfile.mkdtemp(dir=self.root))
+        with mock.patch.dict(os.environ, {"CARGO_HOME": str(home)}), \
+                self.assertRaisesRegex(run_host.GateFailure,
+                                       f"{home / 'bin' / 'cargo'} is not an executable"):
+            run_host.build_tests(work, crate)
+        self.assertFalse((work / "rust-target").exists())
+
     def test_cargo_runs_with_an_explicit_environment(self):
         # Nothing of the runner's own environment but HOME, CARGO_HOME and
         # RUSTUP_HOME reaches Cargo: a RUSTFLAGS, RUSTC_WRAPPER or CARGO_*
@@ -474,9 +487,9 @@ class RunHostTests(Case):
                 else:
                     self.assertIn("x.rs", err)
 
-    def git_repo(self, files=None) -> Path:
-        """A repository whose one commit holds tracked.txt and `files`."""
-        repo = self.root / "repo"
+    def git_repo(self, files=None, name: str = "repo") -> Path:
+        """A repository at `name` whose one commit holds tracked.txt and `files`."""
+        repo = self.root / name
         env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@invalid",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@invalid",
@@ -640,6 +653,48 @@ class RunHostTests(Case):
         self.assertIn("untracked.txt", err)
         for guard in guards:
             self.assertFalse(guard.called)
+
+    def test_git_runs_with_an_explicit_environment(self):
+        # A GIT_DIR and GIT_WORK_TREE in the runner's own environment would
+        # point every git call at another repository: the run would record
+        # its commit and export its files. The runner passes git an
+        # environment of its own, so the run stays on the repository given.
+        repo = self.git_repo(self.export_files())
+        head = self.head_of(repo)
+        other = self.git_repo({f"{run_host.CRATE}/Cargo.toml": "other manifest\n"}, "other")
+        self.assertNotEqual(self.head_of(other), head)
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        toplevel = subprocess.run(
+            ("git", "-C", str(run_host.HERE), "rev-parse", "--show-toplevel"),
+            check=True, capture_output=True, text=True, env=clean).stdout.strip()
+        ambient = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}
+        self.patch("resolve_base", return_value="base")
+        for guard in run_host.GUARDS:
+            self.patch(guard, return_value=[])
+        binary, marker = fake_test_binary(self.root)
+        self.patch("check_uapi_source", return_value=None)
+        self.patch("check_witness", return_value=None)
+        self.patch("build_oracle", return_value=self.root / "oracle")
+        self.patch("check_oracle", return_value=(4, 3))
+        self.patch("build_tests", return_value=binary)
+        self.patch("check_isolation", return_value=SANDBOXED.splitlines())
+        self.patch("sandbox_run",
+                   return_value=subprocess.CompletedProcess(("/lab-test",), 0, GOOD_RUN, ""))
+        with mock.patch.dict(os.environ, ambient):
+            self.assertEqual(run_host.repo_root(), Path(toplevel))
+            with mock.patch.object(run_host, "repo_root", return_value=repo):
+                code, out, err = run_main(self.scratch, self.uapi)
+        self.assertEqual((code, err), (0, ""))
+        self.assertFalse(marker.exists())
+        work, = self.scratch.glob("run-host.*")
+        summary = (work / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn(f"commit {head} with a clean tree\n", summary)
+        self.assertIn(f"tree-end commit {head} with a clean tree", summary)
+        export = work / "export"
+        self.assertEqual((export / run_host.CRATE / "Cargo.toml").read_text(encoding="utf-8"),
+                         "committed manifest\n")
+        self.assertEqual((export / run_host.CRATE / "x.txt").read_text(encoding="utf-8"),
+                         f"committed {run_host.CRATE}\n")
 
     def test_should_panic_test_line_counts_as_passing(self):
         run = GOOD_RUN.replace("test b::three ... ok", "test b::three - should panic ... ok")

@@ -54,6 +54,19 @@ VERDICTS = ("valid", "invalid", "cpp-unknown")
 CARGO_CONFIGS = ("config.toml", "config")
 # Compilers and the oracle see no ambient include path, flag or locale.
 TOOL_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
+
+
+def git_env() -> dict[str, str]:
+    """The whole environment of every git call of the runner: TOOL_ENV, and
+    the caller's HOME when set, where git reads its global configuration (a
+    `safe.directory` entry among it). No GIT_DIR, GIT_WORK_TREE,
+    GIT_INDEX_FILE or GIT_OBJECT_DIRECTORY of the caller's reaches git, so
+    every call reads the repository it names with `-C`."""
+    env = dict(TOOL_ENV)
+    if os.environ.get("HOME"):
+        env["HOME"] = os.environ["HOME"]
+    return env
+
 RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
 RESULT = re.compile(
     r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; "
@@ -85,7 +98,7 @@ def _tail(text: str, lines: int = 20) -> str:
 def repo_root() -> Path:
     out = subprocess.run(
         ("git", "-C", str(HERE), "rev-parse", "--show-toplevel"),
-        check=True, capture_output=True, text=True, timeout=30,
+        check=True, capture_output=True, text=True, env=git_env(), timeout=30,
     ).stdout
     return Path(out.strip())
 
@@ -94,7 +107,7 @@ def resolve_base(repo: Path) -> str:
     """`git merge-base HEAD origin/main`, else `main`."""
     run = subprocess.run(
         ("git", "-C", str(repo), "merge-base", "HEAD", "origin/main"),
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, env=git_env(), timeout=30,
     )
     return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() else "main"
 
@@ -108,14 +121,14 @@ def check_tree(repo: Path) -> str:
     """
     status = subprocess.run(
         ("git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"),
-        check=True, capture_output=True, text=True, timeout=60,
+        check=True, capture_output=True, text=True, env=git_env(), timeout=60,
     ).stdout
     if status.strip():
         paths = [line[3:] for line in status.splitlines() if line]
         raise GateFailure("the tree has uncommitted changes: " + ", ".join(paths))
     return subprocess.run(
         ("git", "-C", str(repo), "rev-parse", "HEAD"),
-        check=True, capture_output=True, text=True, timeout=30,
+        check=True, capture_output=True, text=True, env=git_env(), timeout=30,
     ).stdout.strip()
 
 
@@ -131,7 +144,8 @@ def export_tree(repo: Path, head: str, work: Path) -> Path:
     subprocess.run(
         ("git", "-C", str(repo), "archive", "--format=tar", f"--output={archive}",
          head, "--", *EXPORTED),
-        stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True, timeout=120,
+        stdin=subprocess.DEVNULL, check=True, capture_output=True, text=True,
+        env=git_env(), timeout=120,
     )
     subprocess.run(
         ("tar", "-x", "--no-same-owner", "-f", str(archive), "-C", str(export)),
@@ -328,7 +342,7 @@ def build_tests(work: Path, crate: Path) -> Path:
     home = cargo_home()
     check_cargo_configs(crate, home)
     cargo = home / "bin" / "cargo"
-    if not os.access(cargo, os.X_OK):
+    if not (cargo.is_file() and os.access(cargo, os.X_OK)):
         raise GateFailure(f"{cargo} is not an executable; the test build runs rustup's cargo"
                           " from the Cargo home")
     target = work / "rust-target"

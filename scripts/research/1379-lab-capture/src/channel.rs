@@ -407,6 +407,32 @@ impl Channel {
         }
     }
 
+    /// Proves that no supervisor line is waiting, before the worker sends a
+    /// request: reads with a zero timeout. A line that is waiting, or the
+    /// bytes of one not yet ended by its newline, are consumed.
+    ///
+    /// # Errors
+    ///
+    /// `Malformed("unexpected-line")` when anything was waiting, and the
+    /// errors of [`Channel::recv`] with a zero timeout: `Io(UnexpectedEof)`
+    /// when the supervisor's end is closed, another `Io`, or `Malformed`.
+    pub fn quiet(&mut self) -> Result<(), ProtocolError> {
+        if self.recv(Duration::ZERO)?.is_some() {
+            return malformed("unexpected-line");
+        }
+        if !self.buffer.is_empty() {
+            self.buffer.clear();
+            return malformed("unexpected-line");
+        }
+        Ok(())
+    }
+
+    /// Whether supervisor bytes are waiting within `timeout`, read nothing.
+    #[cfg(test)]
+    pub(crate) fn await_input(&self, timeout: Duration) -> bool {
+        !self.buffer.is_empty() || self.wait_readable(timeout).unwrap_or(false)
+    }
+
     /// Removes and returns the first whole line in the buffer.
     fn take_line(&mut self) -> Result<Option<String>, ProtocolError> {
         let Some(end) = self.buffer.iter().position(|&b| b == b'\n') else {
@@ -1020,6 +1046,37 @@ mod tests {
             Some(SupervisorLine::PhaseConfirmed { ordinal: 1 })
         );
         supervisor.finish(channel);
+    }
+
+    #[test]
+    fn quiet_consumes_and_refuses_anything_waiting() {
+        let (mut channel, _from_worker, mut to_worker) = channel();
+        channel.quiet().expect("nothing waiting");
+
+        to_worker.write_all(b"ports-idle\n").expect("write");
+        assert!(channel.await_input(WAIT));
+        match channel.quiet() {
+            Err(ProtocolError::Malformed(reason)) => assert_eq!(reason, "unexpected-line"),
+            other => panic!("a waiting line: {other:?}"),
+        }
+        channel.quiet().expect("the waiting line was consumed");
+
+        // The bytes of a line without its newline are waiting too.
+        to_worker.write_all(b"released").expect("write");
+        assert!(channel.await_input(WAIT));
+        match channel.quiet() {
+            Err(ProtocolError::Malformed(reason)) => assert_eq!(reason, "unexpected-line"),
+            other => panic!("a partial line: {other:?}"),
+        }
+        channel.quiet().expect("the partial line was consumed");
+
+        drop(to_worker);
+        match channel.quiet() {
+            Err(ProtocolError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            }
+            other => panic!("end of file: {other:?}"),
+        }
     }
 
     #[test]

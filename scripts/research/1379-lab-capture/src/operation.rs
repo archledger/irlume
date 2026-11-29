@@ -523,6 +523,15 @@ impl Run<'_> {
         self.channel.send(line).map_err(|_| hold("protocol"))
     }
 
+    /// Sends a line the supervisor answers, once [`Channel::quiet`] shows
+    /// that no supervisor line, a `hold` among them, is already waiting:
+    /// every supervisor line answers a request, so one that came first is
+    /// out of order.
+    fn request(&mut self, line: &WorkerLine) -> Result<(), End> {
+        self.channel.quiet().map_err(|_| hold("protocol"))?;
+        self.send(line)
+    }
+
     fn operate(&mut self) -> Result<Exit, End> {
         let op = self.op;
         // Step 1, the second half: `go`.
@@ -576,7 +585,7 @@ impl Run<'_> {
                 kind: phase.kind,
                 outcome: result.outcome.clone(),
             };
-            if let Err(error) = self.send(&end) {
+            if let Err(error) = self.request(&end) {
                 // A live phase is parked, never dropped.
                 return Err(match result.phase {
                     Some(ir) => hold_with("protocol", ir.park()),
@@ -593,7 +602,7 @@ impl Run<'_> {
         self.restore(&reservation)?;
         self.send(&WorkerLine::GraphRestored)?;
         // Step 8: release once, then resolve.
-        self.send(&WorkerLine::ReleaseRequest)?;
+        self.request(&WorkerLine::ReleaseRequest)?;
         match self.channel.recv(ms(op.control_ms)) {
             Ok(Some(SupervisorLine::Released)) => {}
             Ok(Some(SupervisorLine::Hold { .. })) => return Err(hold("supervisor-hold")),
@@ -1930,6 +1939,70 @@ mod run_tests {
         assert_eq!(lab.count("wrk> graph-restored"), 0);
         assert_eq!(lab.count("wrk> release-request"), 0);
         assert!(lab.exists("attempt.unresolved"));
+    }
+
+    /// Checks a hold at a quiet check: `protocol`, no `complete`, and the
+    /// request that would have followed never sent.
+    fn assert_answered_early(lab: &Lab, exit: Exit, unsent: &str, nodes: usize) {
+        assert_held(lab, exit, "protocol", nodes);
+        assert_eq!(lab.count("wrk> complete"), 0);
+        assert_eq!(lab.count(unsent), 0, "{unsent}");
+        assert!(lab.exists("attempt.unresolved"));
+    }
+
+    #[test]
+    fn phase_confirmed_waiting_before_phase_end_holds() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            expect("ports-query"),
+            reply("ports-idle\nphase-confirmed 1"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(lab.lines().contains(&"wrk< phase-confirmed 1".to_owned()));
+        // The media nodes and the IR phase's three, its link still enabled.
+        assert_answered_early(&lab, exit, "wrk> phase-end", 5);
+        assert!(lab.exists("undo.1"));
+        assert_eq!(lab.count("dev setup-link 0x0"), 0);
+    }
+
+    #[test]
+    fn released_waiting_before_release_request_holds() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend(phase(1, false, None));
+        script.extend(phase(2, true, None));
+        script.extend([
+            expect("phase-begin 3"),
+            expect("phase-end 3"),
+            reply("phase-confirmed 3\nreleased"),
+            expect("graph-restored"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(lab.lines().contains(&"wrk< released".to_owned()));
+        assert_answered_early(&lab, exit, "wrk> release-request", 2);
+    }
+
+    #[test]
+    fn supervisor_hold_waiting_before_a_request_holds_protocol() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            expect("ports-query"),
+            reply("ports-idle\nhold observer-lost"),
+            expect("hold"),
+        ]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(lab.lines().contains(&"wrk< hold observer-lost".to_owned()));
+        assert_answered_early(&lab, exit, "wrk> phase-end", 5);
+        assert!(lab.exists("undo.1"));
     }
 
     #[test]

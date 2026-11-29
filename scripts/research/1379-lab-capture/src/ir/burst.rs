@@ -315,7 +315,9 @@ impl IrPhase {
         Ok(())
     }
 
-    /// Sends `arm-request` and waits for this ordinal's `clear` within
+    /// Holds when a supervisor line is already waiting
+    /// ([`Channel::quiet`]); else sends `arm-request` and waits for this
+    /// ordinal's `clear` within
     /// `clearance-ms` on the phase clock, reading the channel without
     /// blocking between polls of at most [`CLEAR_POLL_SLICE`]. A frame that
     /// arrives is validated, counted as `pre_arm` and requeued. A `clear`
@@ -330,6 +332,8 @@ impl IrPhase {
     ) -> Result<u64, Stop> {
         let step = IrStep::Clearance;
         let lost = |e: &ProtocolError| Stop::held(step, protocol_errno(e));
+        // An answer already waiting was not given to this request.
+        channel.quiet().map_err(|e| lost(&e))?;
         channel
             .send(&WorkerLine::ArmRequest {
                 ordinal: self.ordinal,
@@ -520,11 +524,13 @@ impl IrPhase {
         }
     }
 
-    /// `ports-query`, then, only after `ports-idle` within `ports-ms` in
+    /// A quiet channel ([`Channel::quiet`]) and `ports-query`, then, only
+    /// after `ports-idle` within `ports-ms` in
     /// real time, `STREAMOFF`, `munmap` of every buffer, `REQBUFS(0)` and a
     /// strobe readback of 0. Anything else holds and writes nothing more.
     fn drain(&self, channel: &mut Channel, run: &mut Run<'_>) -> Result<(), Stop> {
         let ports = |e: &ProtocolError| Stop::held(IrStep::PortsIdle, protocol_errno(e));
+        channel.quiet().map_err(|e| ports(&e))?;
         channel
             .send(&WorkerLine::PortsQuery)
             .map_err(|e| ports(&e))?;
@@ -1121,10 +1127,10 @@ mod tests {
         }];
         let (phase, result, mark) = run(&rig, script, true, &short);
         held(result, IrStep::Clearance);
+        // The drain's quiet check finds the end of file: no `ports-query`.
         let mut expected = setup();
         expected.push("wrk> arm-request 2".into());
         expected.extend(dqbufs(0..=2));
-        expected.push("wrk> ports-query".into());
         assert_eq!(rig.view(mark), expected);
         assert!(strobe_writes(&rig, mark).is_empty());
         assert_eq!(rig.sim.strobe(), (0, 0));
@@ -1191,6 +1197,61 @@ mod tests {
         expected.extend(drain());
         assert_eq!(rig.view(mark), expected);
         drained_hold(&rig, mark, phase);
+    }
+
+    /// Runs a burst on a channel that already holds the first `Reply` of
+    /// `script` when `burst` starts.
+    fn run_answered_early(
+        rig: &Rig,
+        script: Vec<ScriptStep>,
+        armed: bool,
+    ) -> (crate::ir::IrPhase, Result<Burst, IrFault>, usize) {
+        let mut phase = rig.bind();
+        let mark = rig.mark();
+        let (supervisor, mut channel) = rig.supervisor(script);
+        assert!(
+            channel.await_input(Duration::from_secs(5)),
+            "the early line"
+        );
+        let result = phase.burst(&mut rig.io(), &mut channel, armed, &plan());
+        supervisor.finish(channel);
+        (phase, result, mark)
+    }
+
+    #[test]
+    fn clear_buffered_before_the_request_holds_without_arming() {
+        let rig = Rig::new();
+        let mut script = vec![ScriptStep::Reply(CLEAR.into())];
+        script.extend(idle());
+        let (phase, result, mark) = run_answered_early(&rig, script, true);
+        no_arming(&rig);
+        let fault = held(result, IrStep::Clearance);
+        assert_eq!(fault.errno, None);
+        assert!(!fault.armed);
+        let mut expected = setup();
+        expected.push(format!("wrk< {CLEAR}"));
+        expected.extend(drain());
+        assert_eq!(rig.view(mark), expected);
+        assert!(!rig.lines().contains(&"wrk> arm-request 2".to_owned()));
+        drained_hold(&rig, mark, phase);
+    }
+
+    #[test]
+    fn ports_idle_before_the_request_holds() {
+        let rig = Rig::new();
+        let (phase, result, mark) =
+            run_answered_early(&rig, vec![ScriptStep::Reply("ports-idle".into())], false);
+        let fault = held(result, IrStep::PortsIdle);
+        assert_eq!(fault.errno, None);
+        let mut expected = setup();
+        expected.extend(dqbufs(0..=7));
+        expected.extend(s(&["dev g-fmt", "wrk< ports-idle"]));
+        assert_eq!(rig.view(mark), expected);
+        assert!(!rig.lines().iter().any(|l| l == "dev streamoff"));
+        assert!(!rig.lines().iter().any(|l| l == "wrk> ports-query"));
+        assert!(rig.sim.streaming());
+        assert_eq!(rig.sim.strobe(), (0, 0));
+        rig.park(phase);
     }
 
     #[test]

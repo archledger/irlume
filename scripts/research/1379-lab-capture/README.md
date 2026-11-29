@@ -194,6 +194,12 @@ one trailing newline. A `reason` matches `[a-z0-9-]{1,64}`. An ordinal is 1,
   `[a-z0-9-]{1,64}`; the worker writes an `IrStep` name in kebab case there
   (for example `refused-at-video-format`), or `helper-2` or `helper-3` for
   an RGB phase whose helper refused.
+- Before each request the supervisor answers (`arm-request`,
+  `ports-query`, `phase-end` and `release-request`) the worker reads the
+  channel without waiting; any supervisor line already waiting, a `hold`
+  among them, is consumed and held as out of order: `ir-held-at-clearance`
+  before `arm-request`, `ir-held-at-ports-idle` before `ports-query`, and
+  `protocol` before the other two.
 - Timeouts: the operation line, `go` and `released` within `control-ms`;
   `clear` within `clearance-ms`; `ports-idle` within `ports-ms`;
   `phase-confirmed` within `phase-confirm-ms`.

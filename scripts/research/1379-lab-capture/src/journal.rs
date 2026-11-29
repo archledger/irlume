@@ -19,7 +19,6 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 #[cfg(test)]
 use crate::testing::Timeline;
@@ -116,8 +115,6 @@ pub struct UndoRecord {
 pub struct Journal {
     path: PathBuf,
     dir: File,
-    /// The nonce of the attempt this journal began, for the undo records.
-    nonce: OnceLock<String>,
     #[cfg(test)]
     tape: Mutex<Option<Timeline>>,
 }
@@ -147,7 +144,6 @@ impl Journal {
         Ok(Self {
             path: dir.to_path_buf(),
             dir: held,
-            nonce: OnceLock::new(),
             #[cfg(test)]
             tape: Mutex::new(None),
         })
@@ -185,7 +181,7 @@ impl Journal {
     pub fn begin(&self, nonce: &str, route: Route, digest: &[u8; 32]) -> io::Result<()> {
         check_nonce(nonce)?;
         let names = self.names()?;
-        if self.nonce.get().is_some() || unresolved_in(&names)?.is_some() || used_in(&names) {
+        if unresolved_in(&names)?.is_some() || used_in(&names) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "journal directory already holds an operation",
@@ -199,23 +195,18 @@ impl Journal {
             "{VERSION}\nnonce {nonce}\nroute {route}\noperation {}\n",
             hex(digest)
         );
-        self.write_record(ATTEMPT, "attempt", &body)?;
-        self.nonce
-            .set(nonce.to_owned())
-            .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "attempt already begun"))
+        self.write_record(ATTEMPT, "attempt", &body)
     }
 
-    /// Writes and syncs `undo.<ordinal>` with the nonce of the attempt this
-    /// journal began.
+    /// Writes and syncs `undo.<ordinal>`, before `MEDIA_IOC_SETUP_LINK` of
+    /// an IR phase.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` when this journal has not begun an attempt,
+    /// `InvalidInput` for a nonce that is not 32 lowercase hex digits,
     /// `AlreadyExists` when the record is there, or the write or sync error.
-    pub fn write_undo(&self, ordinal: u8, record: &UndoRecord) -> io::Result<()> {
-        let nonce = self.nonce.get().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "undo record before begin")
-        })?;
+    pub fn write_undo(&self, nonce: &str, ordinal: u8, record: &UndoRecord) -> io::Result<()> {
+        check_nonce(nonce)?;
         let UndoRecord {
             link,
             sensor,
@@ -655,11 +646,7 @@ mod tests {
     fn undo_record_holds_its_lines_and_clears_with_a_remove() {
         let case = CaseDir::new();
         let (journal, tape) = taped(&case);
-        assert!(journal.write_undo(2, &undo_record()).is_err());
-        assert!(lines(&tape).is_empty());
-        journal.begin(NONCE, Route::IrRgbIr, &operation()).unwrap();
-        tape.lock().unwrap().clear();
-        journal.write_undo(2, &undo_record()).unwrap();
+        journal.write_undo(NONCE, 2, &undo_record()).unwrap();
         let path = case.join("undo.2");
         assert_eq!(mode(&path), 0o600);
         assert_eq!(
@@ -674,13 +661,18 @@ mod tests {
             lines(&tape),
             ["jrn write undo.2", "jrn sync undo.2", "jrn dirsync"]
         );
-        let err = journal.write_undo(2, &undo_record()).unwrap_err();
+        let err = journal.write_undo(NONCE, 2, &undo_record()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         tape.lock().unwrap().clear();
         journal.clear_undo(2).unwrap();
         assert!(!path.exists());
         assert_eq!(lines(&tape), ["jrn remove undo.2"]);
-        assert_eq!(journal.unresolved().unwrap(), Some(Unresolved::Attempt));
+        assert_eq!(journal.unresolved().unwrap(), None);
+        let err = journal
+            .write_undo("not-a-nonce", 2, &undo_record())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!path.exists());
     }
 
     #[test]

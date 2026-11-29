@@ -130,7 +130,7 @@ pub enum FailMode {
 
 /// One scripted frame. `None` fields take the normal value: the running
 /// sequence, the completion time in nanoseconds, and `bytes_used` the
-/// payload plus `data_offset`. `plane_count` is reported as written.
+/// payload plus `data_offset`, saturating at `usize::MAX`. `plane_count` is reported as written.
 /// `error` completes the buffer in vb2's error state, so its dequeue
 /// carries `V4L2_BUF_FLAG_ERROR`; the other flags are those of every
 /// dequeued buffer ([`DEQUEUED_FLAGS`]).
@@ -636,7 +636,11 @@ impl SimState {
                     timestamp: s.timestamp.unwrap_or(tick_ns),
                     flags: 0,
                     plane_count: s.plane_count,
-                    bytes_used: s.bytes_used.unwrap_or(buffer.payload + s.data_offset),
+                    // Computed only without a scripted extent; an offset no
+                    // extent can follow saturates, which no buffer passes.
+                    bytes_used: s
+                        .bytes_used
+                        .unwrap_or_else(|| buffer.payload.saturating_add(s.data_offset)),
                     data_offset: s.data_offset,
                 },
                 None => Dequeued {

@@ -597,18 +597,26 @@ mod tests {
         let contract: BTreeSet<String> = r.graph.iter().cloned().collect();
         assert_eq!(rendered, contract);
 
-        // Every bound node's devnode is its interface's.
-        for bind in &r.media {
-            let media = sim.open_media(bind).expect("media");
-            let top = read_topology(&*media).expect("topology");
-            for node in &r.nodes {
-                let Some(entity) = top.entities.iter().find(|e| e.id == node.entity_id) else {
-                    continue;
-                };
-                assert_eq!(label(&entity.name).as_deref(), Some(node.entity.as_str()));
-                let (major, minor, _) = devnode(&top, node.entity_id).expect("devnode");
-                assert_eq!((major, minor), (node.major, node.minor), "{}", node.entity);
-            }
+        // Every reserved node is in exactly one of the graphs, with its
+        // entity id and label, and its devnode is its interface's.
+        let tops: Vec<Topology> = r
+            .media
+            .iter()
+            .map(|bind| read_topology(&*sim.open_media(bind).expect("media")).expect("topology"))
+            .collect();
+        for node in &r.nodes {
+            let found: Vec<&Topology> = tops
+                .iter()
+                .filter(|top| {
+                    top.entities.iter().any(|e| {
+                        e.id == node.entity_id
+                            && label(&e.name).as_deref() == Some(node.entity.as_str())
+                    })
+                })
+                .collect();
+            assert_eq!(found.len(), 1, "{} in one graph", node.entity);
+            let (major, minor, _) = devnode(found[0], node.entity_id).expect("devnode");
+            assert_eq!((major, minor), (node.major, node.minor), "{}", node.entity);
         }
 
         assert!(!sim.armed_outside_stream());

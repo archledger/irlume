@@ -1853,6 +1853,23 @@ mod tests {
                 per_frame: lab,
             },
             CaptureCase {
+                // A data offset no payload extent can follow: the worker
+                // refuses it, the fake must not panic computing a default.
+                name: "offset-max",
+                apply: |sim, _| {
+                    sim.frames(bad(|f| {
+                        f.data_offset = usize::MAX;
+                        f.bytes_used = Some(5);
+                    }))
+                },
+                per_frame: lab,
+            },
+            CaptureCase {
+                name: "offset-max-default-extent",
+                apply: |sim, _| sim.frames(bad(|f| f.data_offset = usize::MAX)),
+                per_frame: lab,
+            },
+            CaptureCase {
                 name: "poll-timeout",
                 apply: |_, _| {},
                 per_frame: Duration::from_millis(20),

@@ -2718,6 +2718,37 @@ mod run_tests {
         );
         assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 0);
         assert_eq!(armed_line(&lab, 1), "armed 0");
+
+        // An armed burst whose clearance window closes while arm-recorded
+        // is sent: the arm record stays, the strobe is never written.
+        let lab = Lab::new(&[]);
+        let line = lab.line("ir-rgb-ir", "1", &[]);
+        let mut script = opening(&line);
+        script.extend([
+            expect("phase-begin 1"),
+            ScriptStep::GatedReply {
+                prefix: "arm-request 1".into(),
+                reply: "clear 1 00000000000000b4".into(),
+                after: Duration::from_millis(100),
+            },
+            ScriptStep::Advance {
+                prefix: "arm-recorded 1".into(),
+                by: Duration::from_millis(1000),
+            },
+            expect("ports-query"),
+            reply("ports-idle"),
+            expect("phase-end 1"),
+            reply("phase-confirmed 1"),
+        ]);
+        script.extend(closing("refused"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert!(
+            matches!(&exit, Exit::Refused(r) if r == "refused-at-clearance"),
+            "{exit:?}"
+        );
+        assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 0);
+        assert_eq!(armed_line(&lab, 1), "armed 0");
+        assert!(lab.exists("arm.1"));
     }
 
     #[test]

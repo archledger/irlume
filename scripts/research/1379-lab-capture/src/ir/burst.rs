@@ -91,6 +91,9 @@ struct Run<'p> {
     /// The strobe write of 1 was issued; set once, never cleared.
     issued: bool,
     streamon: Duration,
+    /// When the clearance window closes: `arm-request` sent plus
+    /// `clearance-ms`, on the phase clock; `None` before `arm-request`.
+    clearance_deadline: Option<Duration>,
     /// When the strobe write of 1 read back 1.
     armed_at: Option<Duration>,
     /// When the last buffer was dequeued; `None` before the first.
@@ -140,7 +143,8 @@ impl IrPhase {
     /// maps four buffers, queues them, reads the video format back and
     /// streams. An `armed` burst then asks the supervisor for clearance,
     /// writes and syncs `arm.<ordinal>`, sends `arm-recorded` and writes the
-    /// strobe 1 while streaming. Every dequeued buffer is validated; the
+    /// strobe 1 while streaming, each write only while the clearance window
+    /// of `clearance-ms` from `arm-request` is still open. Every dequeued buffer is validated; the
     /// first after the strobe write is `partial`, then `plan.frames` frames
     /// are the burst. The stop disarms an armed burst while streaming,
     /// reads the format back, asks whether the ports are idle, then stops,
@@ -171,6 +175,7 @@ impl IrPhase {
             armed: false,
             issued: false,
             streamon: Duration::ZERO,
+            clearance_deadline: None,
             armed_at: None,
             last_dequeue: None,
             last_sequence: None,
@@ -325,9 +330,9 @@ impl IrPhase {
     /// blocking between polls of at most [`CLEAR_POLL_SLICE`]. A frame that
     /// arrives is validated, counted as `pre_arm` and requeued. After the
     /// `clear`, no other line may be waiting and the token must be in no
-    /// `arm.*` record, else it holds; only then does a `clear` read once
-    /// `clearance-ms` or the frame deadline has lapsed refuse. Returns the
-    /// token.
+    /// `arm.*` record, else it holds. Returns the token; [`IrPhase::arm`]
+    /// then judges whether the clearance window and the frame deadline are
+    /// still open.
     fn clearance(
         &self,
         io: &PhaseIo<'_>,
@@ -344,6 +349,7 @@ impl IrPhase {
             })
             .map_err(|e| lost(&e))?;
         let deadline = io.clock.now() + run.plan.clearance;
+        run.clearance_deadline = Some(deadline);
         let token = loop {
             match channel.recv(Duration::ZERO) {
                 Ok(None) => {}
@@ -383,21 +389,35 @@ impl IrPhase {
             Ok(true) => return Err(Stop::held(step, None)),
             Err(e) => return Err(Stop::held(step, errno(&e))),
         }
-        // A clear read at or after a lapsed deadline does not count: late
-        // for `clearance-ms`, and for the frame deadline a stream with no
-        // frame, or a stalled one, is never armed.
+        Ok(token)
+    }
+
+    /// Whether the burst may still arm, on the phase clock: the clearance
+    /// window (`arm-request` plus `clearance-ms`) must still be open, else
+    /// a refusal at `Clearance`; and the frame deadline must not have
+    /// lapsed, else the capture refusal: a stream with no frame, or a
+    /// stalled one, is never armed. A time at a deadline is past it.
+    fn window(&self, io: &PhaseIo<'_>, run: &Run<'_>) -> Result<(), Stop> {
         let now = io.clock.now();
-        if now >= deadline {
-            return Err(Stop::refused(step, None));
+        if run
+            .clearance_deadline
+            .is_none_or(|deadline| now >= deadline)
+        {
+            return Err(Stop::refused(IrStep::Clearance, None));
         }
         if now >= run.due() {
             return Err(invalid());
         }
-        Ok(token)
+        Ok(())
     }
 
-    /// Writes and syncs `arm.<ordinal>`, sends `arm-recorded`, then writes
-    /// the strobe 1 while streaming and reads it back.
+    /// Judges the window ([`IrPhase::window`]), writes and syncs
+    /// `arm.<ordinal>`, sends `arm-recorded`, judges the window again, then
+    /// writes the strobe 1 while streaming and reads it back. The first
+    /// judgement leaves no arm record for a burst that cannot arm; the
+    /// second, immediately before the strobe write, is the one that binds.
+    /// A window that closed at the second leaves the arm record, writes
+    /// nothing to the sensor, and the burst is not armed.
     fn arm(
         &self,
         io: &PhaseIo<'_>,
@@ -405,6 +425,7 @@ impl IrPhase {
         run: &mut Run<'_>,
         token: u64,
     ) -> Result<(), Stop> {
+        self.window(io, run)?;
         let step = IrStep::ArmRecord;
         io.journal
             .write_arm(self.ordinal, io.nonce, token, &io.digest)
@@ -415,6 +436,7 @@ impl IrPhase {
                 digest: io.digest,
             })
             .map_err(|e| Stop::held(step, protocol_errno(&e)))?;
+        self.window(io, run)?;
         // Issued from here on, even when the call fails: a stop disarms.
         run.armed = true;
         run.issued = true;
@@ -2068,6 +2090,82 @@ mod tests {
         expected.extend(drain());
         assert_eq!(rig.view(mark), expected);
         never_armed(&rig, mark);
+        drop(phase);
+    }
+
+    /// `CLEAR` at once on `arm-request 2`, the clock moved `by` ms while
+    /// `arm-recorded 2` is sent, then a completed drain.
+    fn advanced_on_record(by: u64) -> Vec<ScriptStep> {
+        let mut script = answered(2, CLEAR, 0);
+        script.insert(
+            1,
+            ScriptStep::Advance {
+                prefix: "arm-recorded 2".into(),
+                by: Duration::from_millis(by),
+            },
+        );
+        script
+    }
+
+    /// The checks of a burst that recorded its arm and then refused before
+    /// the strobe write: `arm.2` stays, no strobe write, never armed.
+    fn recorded_not_armed(rig: &Rig, mark: usize, fault: &IrFault) {
+        assert!(!fault.armed);
+        assert!(rig.case.join("arm.2").exists());
+        assert!(rig
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("wrk> arm-recorded 2")));
+        assert!(strobe_writes(rig, mark).is_empty(), "{:?}", rig.raw(mark));
+        assert!(rig.view(mark).ends_with(&drain()));
+        awaits_evidence(rig);
+    }
+
+    #[test]
+    fn clearance_window_closed_at_the_strobe_write_refuses_without_arming() {
+        // The frame deadline stays far off, so only the window closes.
+        let rig = Rig::new();
+        let far = BurstPlan {
+            first_frame: Duration::from_millis(5000),
+            ..plan()
+        };
+        let (phase, result, mark) = run(&rig, advanced_on_record(1000), true, &far);
+        let fault = refused(result, IrStep::Clearance);
+        assert_eq!(fault.errno, None);
+        recorded_not_armed(&rig, mark, &fault);
+        drop(phase);
+    }
+
+    #[test]
+    fn frame_deadline_lapsed_at_the_strobe_write_refuses_without_arming() {
+        // The clearance window stays open; the first-frame deadline of
+        // 500 ms passes while arm-recorded is sent.
+        let rig = Rig::new();
+        let open = BurstPlan {
+            clearance: Duration::from_millis(5000),
+            ..plan()
+        };
+        let (phase, result, mark) = run(&rig, advanced_on_record(600), true, &open);
+        let fault = refused(result, IrStep::Capture);
+        assert_eq!(fault.errno, None);
+        recorded_not_armed(&rig, mark, &fault);
+        drop(phase);
+    }
+
+    #[test]
+    fn clearance_window_still_open_at_the_strobe_write_arms() {
+        let rig = Rig::new();
+        let (phase, result, mark) = run(&rig, advanced_on_record(100), true, &plan());
+        let burst = result.expect("burst");
+        assert!(burst.armed);
+        assert_eq!(
+            strobe_writes(&rig, mark),
+            [
+                format!("dev s-ctrl {STROBE} 1 arm-record-present=true"),
+                format!("dev s-ctrl {STROBE} 0"),
+            ]
+        );
+        awaits_evidence(&rig);
         drop(phase);
     }
 

@@ -273,6 +273,22 @@ pub enum ScriptStep {
     /// Read a worker line starting with `prefix` and write nothing: the step
     /// for a line the worker may send without going on to a gate.
     Stall { prefix: String },
+    /// Read a worker line starting with `prefix`; its `send` moves the
+    /// clock forward by `by` (through any gate due on the way, as
+    /// [`FakeClock::advance_to`] does) before the line is written, so the
+    /// worker sees the later time as soon as `send` returns.
+    Advance { prefix: String, by: Duration },
+}
+
+/// What the send hook does with a line one script step takes.
+#[derive(Debug, Clone, Copy)]
+enum Take {
+    /// `Expect` or `Stall`: only takes it.
+    Line,
+    /// A gated step: arms its gate this long after now.
+    Gate(Duration),
+    /// `Advance`: moves the clock this far.
+    Advance(Duration),
 }
 
 /// The supervisor's side of a [`Channel`], played from a script on its own
@@ -308,37 +324,55 @@ impl ScriptedSupervisor {
             state.step_gates.resize(base + script.len(), StepMark::Open);
             base
         };
-        // Per step that reads a line: its slot, prefix, and the delay of its
-        // gate (`None` for `Expect` and `Stall`). `Reply` reads nothing.
-        let readers: Vec<(usize, String, Option<Duration>)> = script
+        // Per step that reads a line: its slot, prefix, and what the send
+        // hook does with the line. `Reply` reads nothing.
+        let readers: Vec<(usize, String, Take)> = script
             .iter()
             .enumerate()
             .filter_map(|(index, step)| match step {
                 ScriptStep::GatedReply { prefix, after, .. }
                 | ScriptStep::GatedClose { prefix, after } => {
-                    Some((base + index, prefix.clone(), Some(*after)))
+                    Some((base + index, prefix.clone(), Take::Gate(*after)))
                 }
                 ScriptStep::Expect(prefix) | ScriptStep::Stall { prefix } => {
-                    Some((base + index, prefix.clone(), None))
+                    Some((base + index, prefix.clone(), Take::Line))
+                }
+                ScriptStep::Advance { prefix, by } => {
+                    Some((base + index, prefix.clone(), Take::Advance(*by)))
                 }
                 ScriptStep::Reply(_) => None,
             })
             .collect();
         let hook_clock = clock.clone();
         channel.set_send_hook(Box::new(move |line| {
-            let mut state = hook_clock.lock();
-            let step = readers.iter().find(|(slot, prefix, _)| {
-                state.step_gates[*slot] == StepMark::Open && line.starts_with(prefix.as_str())
-            });
-            match step {
-                Some((slot, _, Some(after))) => {
-                    let due = state.now + *after;
-                    let id = state.arm(due);
-                    state.step_gates[*slot] = StepMark::Armed(id);
-                    hook_clock.0.changed.notify_all();
+            let target = {
+                let mut state = hook_clock.lock();
+                let step = readers.iter().find(|(slot, prefix, _)| {
+                    state.step_gates[*slot] == StepMark::Open && line.starts_with(prefix.as_str())
+                });
+                match step {
+                    Some((slot, _, Take::Gate(after))) => {
+                        let due = state.now + *after;
+                        let id = state.arm(due);
+                        state.step_gates[*slot] = StepMark::Armed(id);
+                        hook_clock.0.changed.notify_all();
+                        None
+                    }
+                    Some((slot, _, Take::Line)) => {
+                        state.step_gates[*slot] = StepMark::Satisfied;
+                        None
+                    }
+                    Some((slot, _, Take::Advance(by))) => {
+                        state.step_gates[*slot] = StepMark::Satisfied;
+                        Some(state.now + *by)
+                    }
+                    None => None,
                 }
-                Some((slot, _, None)) => state.step_gates[*slot] = StepMark::Satisfied,
-                None => {}
+            };
+            if let Some(target) = target {
+                hook_clock
+                    .advance_to(target)
+                    .expect("an Advance step moves the clock");
             }
         }));
 
@@ -419,7 +453,9 @@ impl ScriptRun {
     fn play(&mut self, script: &[ScriptStep]) {
         for (index, step) in script.iter().enumerate() {
             let going_on = match step {
-                ScriptStep::Expect(prefix) | ScriptStep::Stall { prefix } => self.expect(prefix),
+                ScriptStep::Expect(prefix)
+                | ScriptStep::Stall { prefix }
+                | ScriptStep::Advance { prefix, .. } => self.expect(prefix),
                 ScriptStep::Reply(text) => self.reply(text),
                 ScriptStep::GatedReply { prefix, reply, .. } => {
                     self.expect(prefix) && self.gated(index, Some(reply))

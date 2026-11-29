@@ -238,7 +238,9 @@ one trailing newline. A `reason` matches `[a-z0-9-]{1,64}`. An ordinal is 1,
 - Timeouts: the operation line within the bound the caller of
   `accept_operation` supplies; `go` and `released` within `control-ms`;
   `clear` within `clearance-ms`; `ports-idle` within `ports-ms`;
-  `phase-confirmed` within `phase-confirm-ms`.
+  `phase-confirmed` within `phase-confirm-ms`. The clearance window of
+  `clearance-ms` from `arm-request` must still be open when the arm record
+  is written and again when the strobe is written.
 
 The operation is two functions. `accept_operation` sends `ready`, receives
 and parses the operation line within a bound the caller supplies, and
@@ -278,6 +280,13 @@ Three rules of the IR fault policy as the crate applies them:
 - After a `clear`, a second waiting answer or a token already in an `arm.*`
   record holds before the clearance and frame deadlines are judged, so a
   late `clear` that also breaks either rule holds instead of refusing.
+- The clearance window (`arm-request` plus `clearance-ms`) and the frame
+  deadline are judged on the phase clock twice: before the arm record is
+  written, and again after `arm-recorded` is sent, immediately before the
+  strobe write. A closed window refuses at `clearance` and a lapsed frame
+  deadline at `capture`, without writing the strobe; at the second check
+  the arm record stays and the receipt says `armed 0`. The drain then runs
+  as for any capture fault.
 
 The reasons `run_operation` sends as `hold <reason>` (from
 `src/operation.rs`):
@@ -496,9 +505,10 @@ plan must resolve.
   (`src/helper/spawn.rs:273-275`), so the hold owns no handle on a helper
   that may still hold camera nodes. Rung 2 carries the pidfd inside the
   hold.
-- `clearance-ms` is a wait bound, not a validity lifetime: no deadline is
-  rechecked between the `clear` and the strobe write, across two syncs and a
-  send.
+- A clearance expires with `clearance-ms`: the window from `arm-request`
+  must still be open when the arm record is written and again when the
+  strobe is written, else the burst refuses without arming (the owner's
+  decision, recorded in the design).
 - A `clear` that arrives at once arms the burst before any pre-arm frame
   exists, as the plan's own test specifies; if the supervisor must see
   pre-arm frames before it clears, that is the supervisor's rule.

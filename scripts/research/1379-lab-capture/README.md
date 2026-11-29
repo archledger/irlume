@@ -466,7 +466,9 @@ plan must resolve.
   `setrlimit`, `close_range`, `fsync`, `renameat2`, `unlinkat`, `mkdirat`
   and the `chmod` family (`fchmod` through `set_permissions` in
   `write_synced`, which `write_record` and `create_file` share, and
-  `fchmodat` in `create_dir` of `src/journal.rs`), and its ioctl list
+  `fchmodat2` in `create_dir` of `src/journal.rs`, which glibc issues for
+  `fchmodat` with `AT_SYMLINK_NOFOLLOW`; the pinned kernel has it at
+  `fs/open.c:741`), and its ioctl list
   needs the capture requests. The
   helper's own syscall and ioctl set is still to be enumerated, as the
   design's open items say.

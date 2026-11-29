@@ -820,6 +820,7 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::ptr;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -849,11 +850,37 @@ mod tests {
             .unwrap()
     }
 
+    /// Kills and reaps the child `pid` when dropped, unless the test marked
+    /// it reaped, so no failure path, a panic in another thread included,
+    /// leaves the child alive.
+    struct KillOnDrop {
+        pid: libc::pid_t,
+        reaped: bool,
+    }
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if self.reaped {
+                return;
+            }
+            // SAFETY: kill and waitpid take plain integers and a status
+            // pointer that may be null; the pid is this test's own child,
+            // not yet reaped, so it cannot name another process.
+            unsafe {
+                libc::kill(self.pid, libc::SIGKILL);
+                libc::waitpid(self.pid, ptr::null_mut(), 0);
+            }
+        }
+    }
+
     #[test]
     fn reap_without_a_pidfd_is_bounded() {
         let _children = child_lock();
         let mut sleeper = child(&["--sleep-child"]);
-        let pid = libc::pid_t::try_from(sleeper.id()).unwrap();
+        let mut guard = KillOnDrop {
+            pid: libc::pid_t::try_from(sleeper.id()).unwrap(),
+            reaped: false,
+        };
         let budget = Duration::from_millis(100);
         let bound = Duration::from_secs(5);
         let (done, result) = mpsc::channel();
@@ -864,24 +891,22 @@ mod tests {
             sleeper
         });
         let Ok((got, elapsed)) = result.recv_timeout(bound) else {
-            // SAFETY: kill takes a pid and a signal; the pid is the
-            // sleeper's, not yet reaped.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            let late = result.recv().unwrap();
-            let mut killed = reaper.join().unwrap();
-            let _ = killed.wait();
-            panic!("reap_within held past its budget of {budget:?}: {late:?}");
+            // No report within the bound, or the reaper panicked first: the
+            // guard kills and reaps the sleeper before anything else.
+            drop(guard);
+            let late = result.recv();
+            let _ = reaper.join();
+            panic!("reap_within did not report within {bound:?}: {late:?}");
         };
         let mut sleeper = reaper.join().unwrap();
 
         // Killed, the child is reaped within the budget. Both results are
-        // taken before any assertion, so a failed one never leaves the
-        // sleeper alive behind this test.
+        // taken before any assertion; a reap that did not happen is left to
+        // the guard.
         let killed = sleeper.kill();
         let status = reap_within(&mut sleeper, bound);
-        if !matches!(status, Ok(Some(_))) {
-            let _ = sleeper.wait();
-        }
+        guard.reaped = matches!(got, Ok(true)) || matches!(status, Ok(Some(_)));
+        drop(guard);
         assert!(matches!(got, Ok(false)), "{got:?}");
         assert!(elapsed >= budget && elapsed < bound, "{elapsed:?}");
         killed.unwrap();

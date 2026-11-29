@@ -126,6 +126,10 @@ pub struct Journal {
     /// The errno the next `begin` fails with before writing anything.
     #[cfg(test)]
     fail_begin: Mutex<Option<i32>>,
+    /// The target of a symlink the next `create_dir` puts at its name in
+    /// place of the directory `mkdirat` made, before the mode is set.
+    #[cfg(test)]
+    swap_after_mkdir: Mutex<Option<CString>>,
 }
 
 impl Journal {
@@ -156,6 +160,8 @@ impl Journal {
             tape: Mutex::new(None),
             #[cfg(test)]
             fail_begin: Mutex::new(None),
+            #[cfg(test)]
+            swap_after_mkdir: Mutex::new(None),
         })
     }
 
@@ -417,10 +423,12 @@ impl Journal {
 
     /// Creates the directory `name` in the held directory with mode
     /// exactly `mode`: `mkdirat`, which fails on an existing name, then
-    /// `fchmodat` of that name, since the umask can only narrow the
-    /// creation mode. The directory is never opened, so a umask that drops
-    /// the owner's read bit cannot stop the mode being made exact; the name
-    /// is not a symlink, because `mkdirat` refused any existing name.
+    /// `fchmodat` of that name with `AT_SYMLINK_NOFOLLOW`, since the umask
+    /// can only narrow the creation mode. The directory is never opened,
+    /// so a umask that drops the owner's read bit cannot stop the mode
+    /// being made exact; a symlink put at the name between the two calls is
+    /// not followed, and the kernel refuses to change a symlink's mode
+    /// (`EOPNOTSUPP`, fs/attr.c:457 at Linux `988117cc`).
     ///
     /// # Errors
     ///
@@ -433,11 +441,51 @@ impl Journal {
         if unsafe { libc::mkdirat(self.dir.as_raw_fd(), c.as_ptr(), mode) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        #[cfg(test)]
+        self.swap_in_symlink(&c)?;
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
         // SAFETY: as for `mkdirat`; `fchmodat` takes plain integer flags.
-        if unsafe { libc::fchmodat(self.dir.as_raw_fd(), c.as_ptr(), mode, 0) } != 0 {
+        if unsafe { libc::fchmodat(self.dir.as_raw_fd(), c.as_ptr(), mode, flags) } != 0 {
             return Err(io::Error::last_os_error());
         }
         self.note(format_args!("jrn mkdir {name}"));
+        Ok(())
+    }
+
+    /// Makes the next `create_dir` find a symlink to `target` at its name
+    /// once `mkdirat` has made the directory, as a rename racing the call
+    /// would leave it, before the mode is set.
+    #[cfg(test)]
+    pub(crate) fn swap_next_mkdir(&self, target: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let target = CString::new(target.as_os_str().as_bytes()).expect("a path without NUL");
+        *self
+            .swap_after_mkdir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+    }
+
+    /// The swap [`Journal::swap_next_mkdir`] asked for, if any.
+    #[cfg(test)]
+    fn swap_in_symlink(&self, name: &CStr) -> io::Result<()> {
+        let target = self
+            .swap_after_mkdir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let dir = self.dir.as_raw_fd();
+        // SAFETY: `dir` is this journal's open directory and `name` is
+        // NUL-terminated and outlives the call.
+        if unsafe { libc::unlinkat(dir, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: as for `unlinkat`; `target` is NUL-terminated too.
+        if unsafe { libc::symlinkat(target.as_ptr(), dir, name.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     }
 
@@ -854,6 +902,32 @@ mod tests {
         let err = journal.create_file("receipt.2", b"x").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert!(!aside.join("target").exists());
+    }
+
+    #[test]
+    fn a_symlink_at_the_helper_home_name_is_left_untouched() {
+        let case = CaseDir::new();
+        let aside = CaseDir::new();
+        let target = aside.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let journal = Journal::open(&case).unwrap();
+
+        // A symlink already at the name: mkdirat refuses it.
+        std::os::unix::fs::symlink(&target, case.join("helper-home.1")).unwrap();
+        let err = journal.create_dir("helper-home.1", 0o700).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(mode(&target), 0o755);
+
+        // A symlink swapped in after mkdirat made the directory: the mode
+        // change does not follow it (EOPNOTSUPP, fs/attr.c:457 at Linux
+        // `988117cc`), and the target keeps its mode.
+        journal.swap_next_mkdir(&target);
+        let err = journal.create_dir("helper-home.2", 0o700).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP), "{err}");
+        assert_eq!(mode(&target), 0o755);
+        let swapped = fs::symlink_metadata(case.join("helper-home.2")).unwrap();
+        assert!(swapped.file_type().is_symlink());
     }
 
     #[test]

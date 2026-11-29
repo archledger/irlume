@@ -280,10 +280,18 @@ pub enum ScriptStep {
     /// [`FakeClock::advance_to`] does) before the line is written, so the
     /// worker sees the later time as soon as `send` returns.
     Advance { prefix: String, by: Duration },
+    /// Read a worker line starting with `prefix`; its `send` writes `reply`
+    /// and a newline to the worker with one `write` before the line is
+    /// written, so the reply is waiting as soon as `send` returns. For a
+    /// line the worker sends without moving the clock before it reads the
+    /// channel again. A reply the pipe does not take whole fails that
+    /// `send` with a panic in the test. A script with this step holds a
+    /// second handle on the write end, so it must not use `GatedClose`.
+    ReplyOnSend { prefix: String, reply: String },
 }
 
 /// What the send hook does with a line one script step takes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Take {
     /// `Expect` or `Stall`: only takes it.
     Line,
@@ -291,6 +299,8 @@ enum Take {
     Gate(Duration),
     /// `Advance`: moves the clock this far.
     Advance(Duration),
+    /// `ReplyOnSend`: writes these bytes to the worker.
+    Reply(Vec<u8>),
 }
 
 /// The supervisor's side of a [`Channel`], played from a script on its own
@@ -326,6 +336,17 @@ impl ScriptedSupervisor {
         let mut channel = Channel::from_fds(worker_read, worker_write)?;
         let reader = LineReader::new(supervisor_read)?;
         set_nonblocking(&supervisor_write)?;
+        // The send hook's own handle on the write end, only for a script
+        // with a `ReplyOnSend` step: it keeps the write end open, so a
+        // `GatedClose` in such a script would not end the worker's file.
+        let hook_write = if script
+            .iter()
+            .any(|step| matches!(step, ScriptStep::ReplyOnSend { .. }))
+        {
+            Some(File::from(supervisor_write.try_clone()?))
+        } else {
+            None
+        };
         // SAFETY: `supervisor_write` is open for the call; F_GETPIPE_SZ
         // takes no argument.
         let capacity = unsafe { libc::fcntl(supervisor_write.as_raw_fd(), libc::F_GETPIPE_SZ) };
@@ -353,6 +374,11 @@ impl ScriptedSupervisor {
                 ScriptStep::Advance { prefix, by } => {
                     Some((base + index, prefix.clone(), Take::Advance(*by)))
                 }
+                ScriptStep::ReplyOnSend { prefix, reply } => Some((
+                    base + index,
+                    prefix.clone(),
+                    Take::Reply(format!("{reply}\n").into_bytes()),
+                )),
                 ScriptStep::Reply(_) => None,
             })
             .collect();
@@ -360,7 +386,7 @@ impl ScriptedSupervisor {
         let hook_clock = clock.clone();
         let hook_stop = Arc::clone(&stop);
         channel.set_send_hook(Box::new(move |line| {
-            let target = {
+            let (target, reply) = {
                 let mut state = hook_clock.lock();
                 // Checked under the clock lock that `shut_down` takes after
                 // setting the flag to cancel gates: a hook that sees it
@@ -369,10 +395,11 @@ impl ScriptedSupervisor {
                 if hook_stop.load(Ordering::SeqCst) {
                     return;
                 }
+                let mut reply = None;
                 let step = readers.iter().find(|(slot, prefix, _)| {
                     state.step_gates[*slot] == StepMark::Open && line.starts_with(prefix.as_str())
                 });
-                match step {
+                let target = match step {
                     Some((slot, _, Take::Gate(after))) => {
                         let due = state.now + *after;
                         let id = state.arm(due);
@@ -388,9 +415,26 @@ impl ScriptedSupervisor {
                         state.step_gates[*slot] = StepMark::Satisfied;
                         Some(state.now + *by)
                     }
+                    Some((slot, _, Take::Reply(bytes))) => {
+                        state.step_gates[*slot] = StepMark::Satisfied;
+                        reply = Some(bytes);
+                        None
+                    }
                     None => None,
-                }
+                };
+                (target, reply)
             };
+            if let (Some(bytes), Some(write)) = (reply, hook_write.as_ref()) {
+                // At most `PIPE_BUF` bytes are written whole or not at all.
+                assert!(
+                    bytes.len() <= libc::PIPE_BUF,
+                    "a ReplyOnSend reply is one atomic write"
+                );
+                let written = (&*write)
+                    .write(bytes)
+                    .expect("a ReplyOnSend reply is written");
+                assert_eq!(written, bytes.len(), "a ReplyOnSend reply is written whole");
+            }
             if let Some(target) = target {
                 hook_clock
                     .advance_to(target)
@@ -502,7 +546,8 @@ impl ScriptRun {
             let going_on = match step {
                 ScriptStep::Expect(prefix)
                 | ScriptStep::Stall { prefix }
-                | ScriptStep::Advance { prefix, .. } => self.expect(prefix),
+                | ScriptStep::Advance { prefix, .. }
+                | ScriptStep::ReplyOnSend { prefix, .. } => self.expect(prefix),
                 ScriptStep::Reply(text) => self.reply(text),
                 ScriptStep::GatedReply { prefix, reply, .. } => {
                     self.expect(prefix) && self.gated(index, Some(reply))
@@ -815,6 +860,29 @@ mod tests {
             })
         );
         second.finish(second_channel);
+    }
+
+    #[test]
+    fn reply_on_send_is_waiting_when_send_returns() {
+        let clock = FakeClock::new();
+        let script = vec![ScriptStep::ReplyOnSend {
+            prefix: "arm-request 1".into(),
+            reply: "clear 1 0000000000000001".into(),
+        }];
+        let (supervisor, mut channel) = ScriptedSupervisor::start(script, clock.clone()).unwrap();
+        channel
+            .send(&WorkerLine::ArmRequest { ordinal: 1 })
+            .unwrap();
+        // A zero-timeout read finds it at once, and the clock did not move.
+        assert_eq!(
+            channel.recv(Duration::ZERO).unwrap(),
+            Some(SupervisorLine::Clear {
+                ordinal: 1,
+                token: 1
+            })
+        );
+        assert_eq!(clock.now(), Duration::ZERO);
+        supervisor.finish(channel);
     }
 
     #[test]

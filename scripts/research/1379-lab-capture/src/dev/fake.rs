@@ -470,6 +470,10 @@ struct Queue {
     /// STREAMOFF, cleared by QBUF.
     waiting: bool,
     queued: VecDeque<u32>,
+    /// Buffers the hardware filled whose interrupt is not yet serviced,
+    /// with the time it will be: not on vb2's done list, so no poll or
+    /// dequeue sees them.
+    filled: VecDeque<(Duration, Done)>,
     done: VecDeque<Done>,
     next_tick: Duration,
     sequence: u32,
@@ -524,8 +528,8 @@ struct SimState {
     substitute: Option<u32>,
     drift: bool,
     frames: VecDeque<FrameScript>,
-    /// Added to every stamp taken from the clock at a completion.
-    stamp_lag: Duration,
+    /// The time from a frame's completion to the service of its interrupt.
+    interrupt_lag: Duration,
     journal: Option<PathBuf>,
     counts: BTreeMap<Call, u32>,
     faults: Vec<Fault>,
@@ -602,7 +606,8 @@ impl SimState {
         link.flags = flags;
     }
 
-    /// Completes every frame due by `now`.
+    /// Completes every frame due by `now`, then hands vb2 every filled
+    /// buffer whose interrupt is serviced by `now`.
     fn process(&mut self, now: Duration) {
         let queue = &mut self.queue;
         if !queue.started {
@@ -629,8 +634,13 @@ impl SimState {
                 *byte = (sequence as u8).wrapping_add(i as u8);
             }
             buffer.state = BufState::Done;
-            let stamp = tick.saturating_add(self.stamp_lag);
-            let tick_ns = u64::try_from(stamp.as_nanos()).unwrap_or(u64::MAX);
+            // cio2_buffer_done stamps the buffer with the time it services
+            // the interrupt (ipu3-cio2.c:558, :586) and only then hands it
+            // to vb2 (:593), whose done list a poll reads
+            // (videobuf2-core.c:1207): the stamp is never later than the
+            // moment the buffer becomes pollable.
+            let serviced = tick.saturating_add(self.interrupt_lag);
+            let tick_ns = u64::try_from(serviced.as_nanos()).unwrap_or(u64::MAX);
             let script = self.frames.pop_front();
             let frame = match script {
                 Some(s) => Dequeued {
@@ -656,10 +666,32 @@ impl SimState {
                     data_offset: 0,
                 },
             };
-            queue.done.push_back(Done {
-                frame,
-                error: script.is_some_and(|s| s.error),
-            });
+            queue.filled.push_back((
+                serviced,
+                Done {
+                    frame,
+                    error: script.is_some_and(|s| s.error),
+                },
+            ));
+        }
+        while queue.filled.front().is_some_and(|(at, _)| *at <= now) {
+            if let Some((_, done)) = queue.filled.pop_front() {
+                queue.done.push_back(done);
+            }
+        }
+    }
+
+    /// When the next buffer reaches vb2's done list if nothing is queued
+    /// meanwhile: the first filled buffer's service, or the service of
+    /// the next tick's completion when a buffer is queued for it.
+    fn next_ready(&self) -> Option<Duration> {
+        let queue = &self.queue;
+        let filled = queue.filled.front().map(|(at, _)| *at);
+        let next = (queue.started && !queue.queued.is_empty())
+            .then(|| queue.next_tick.saturating_add(self.interrupt_lag));
+        match (filled, next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -667,6 +699,7 @@ impl SimState {
     fn cancel(&mut self) {
         let queue = &mut self.queue;
         queue.queued.clear();
+        queue.filled.clear();
         queue.done.clear();
         for buffer in &mut queue.buffers {
             buffer.state = BufState::Dequeued;
@@ -809,6 +842,7 @@ impl Sim {
                 started: false,
                 waiting: false,
                 queued: VecDeque::new(),
+                filled: VecDeque::new(),
                 done: VecDeque::new(),
                 next_tick: Duration::ZERO,
                 sequence: 0,
@@ -816,7 +850,7 @@ impl Sim {
             substitute: None,
             drift: false,
             frames: VecDeque::new(),
-            stamp_lag: Duration::ZERO,
+            interrupt_lag: Duration::ZERO,
             journal: None,
             counts: BTreeMap::new(),
             faults: Vec::new(),
@@ -868,13 +902,15 @@ impl Sim {
         self.lock().frames.extend(frames);
     }
 
-    /// Adds `lag` to the stamp of every later completion that takes its
-    /// stamp from the clock, as an interrupt serviced `lag` after the frame
-    /// completed stamps it: `cio2_buffer_done` takes one `ktime_get_ns()`
-    /// when it runs and gives it to every buffer it completes
-    /// (ipu3-cio2.c:558 and :586). A scripted timestamp is kept as written.
-    pub fn stamp_lag(&self, lag: Duration) {
-        self.lock().stamp_lag = lag;
+    /// Services the interrupt of every later completion `lag` after the
+    /// frame completed, as the driver does: the buffer is filled at its
+    /// tick, from the buffer then first in the queue, but reaches vb2's
+    /// done list, and so a poll or a dequeue, only at the tick plus `lag`,
+    /// stamped with that later time (`ktime_get_ns()` at ipu3-cio2.c:558,
+    /// written at :586, handed over at :593). A scripted timestamp is kept
+    /// as written.
+    pub fn interrupt_lag(&self, lag: Duration) {
+        self.lock().interrupt_lag = lag;
     }
 
     /// Sets the flags of the data link out of `source:source_pad` behind
@@ -1568,14 +1604,15 @@ impl NodeIo for FakeNode {
             }
             let now = clock.now();
             state.process(now);
-            let queue = &state.queue;
-            let target = if !queue.done.is_empty() {
+            let target = if !state.queue.done.is_empty() {
                 None
-            } else if queue.started && !queue.queued.is_empty() && queue.next_tick <= now + timeout
-            {
-                Some(queue.next_tick)
             } else {
-                Some(now + timeout)
+                Some(
+                    state
+                        .next_ready()
+                        .filter(|at| *at <= now + timeout)
+                        .unwrap_or(now + timeout),
+                )
             };
             (fault, target)
         };
@@ -2000,6 +2037,22 @@ mod tests {
         video.qbuf(0).expect("qbuf");
         assert!(video.poll(POLL).expect("poll"));
         assert_eq!(video.dqbuf().expect("dqbuf").sequence, 4);
+
+        // ipu3-cio2.c L558, L586 and L593, videobuf2-core.c L1207:
+        // cio2_buffer_done takes the stamp when it services the interrupt
+        // and only then hands the buffer to vb2, whose done list a poll
+        // reads. A frame whose interrupt is serviced late is not pollable
+        // before that service and carries its time as the stamp.
+        let lag = Duration::from_millis(50);
+        sim.interrupt_lag(lag);
+        video.qbuf(0).expect("qbuf");
+        let filled = sim.lock().queue.next_tick;
+        clock.advance_to(filled).expect("advance to the completion");
+        assert!(!video.poll(Duration::ZERO).expect("poll at the completion"));
+        assert!(video.poll(POLL).expect("poll"));
+        assert_eq!(clock.now(), filled + lag);
+        let serviced = video.dqbuf().expect("dqbuf");
+        assert_eq!(u128::from(serviced.timestamp), (filled + lag).as_nanos());
         video.streamoff().expect("streamoff");
         assert_eq!(video.reqbufs(0).expect("reqbufs"), 0);
         let mut restore = link(&*media, "ov7251_4-0060", 0, "ipu3-csi2_1", 0, 0);

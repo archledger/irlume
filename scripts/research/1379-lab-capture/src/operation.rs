@@ -2880,19 +2880,20 @@ mod run_tests {
         assert!(matches!(exit, Exit::Complete), "{exit:?}");
         assert_eq!(armed_line(&lab, 1), "armed 1");
         assert_eq!(armed_line(&lab, 3), "armed 0");
-        // The clearance wait requeued three frames and the fourth dequeue
-        // is the partial frame after the strobe write, so the fifth dequeue
+        // The clearance wait requeued three frames; after the strobe write
+        // the four frames from buffers queued before it are pre-arm too and
+        // the eighth dequeue is the partial frame, so the ninth dequeue
         // below is the burst's first frame, inside the armed window.
         let receipt = fs::read_to_string(lab.journal_dir.join("receipt.1")).unwrap();
-        for want in ["pre-arm 3", "partial 1"] {
+        for want in ["pre-arm 7", "partial 1"] {
             assert!(receipt.lines().any(|l| l == want), "{want}: {receipt}");
         }
 
         // An armed burst whose capture fails after the strobe write of 1,
-        // at the fifth dequeue (see the counts above).
+        // at the ninth dequeue (see the counts above).
         let lab = Lab::new(&[]);
         lab.sim
-            .fail_nth(Call::Dqbuf, 5, FailMode::Before, libc::EIO);
+            .fail_nth(Call::Dqbuf, 9, FailMode::Before, libc::EIO);
         let line = lab.line("ir-rgb-ir", "1", &[]);
         let mut script = opening(&line);
         script.extend(phase(1, true, Some("00000000000000b3")));
@@ -2905,10 +2906,10 @@ mod run_tests {
         assert_eq!(lab.count("dev s-ctrl 0x9c090e 1"), 1);
         assert_eq!(armed_line(&lab, 1), "armed 1");
         assert!(lab.exists("arm.1"));
-        // The refusal's receipt reports what the burst observed: the three
+        // The refusal's receipt reports what the burst observed: the seven
         // pre-arm frames and the partial frame.
         let receipt = fs::read_to_string(lab.journal_dir.join("receipt.1")).unwrap();
-        for want in ["pre-arm 3", "partial 1", "gaps 0"] {
+        for want in ["pre-arm 7", "partial 1", "gaps 0"] {
             assert!(receipt.lines().any(|l| l == want), "{want}: {receipt}");
         }
 
@@ -3268,11 +3269,11 @@ mod run_tests {
     #[test]
     fn failed_disarm_after_a_capture_fault_holds_at_disarm() {
         let lab = Lab::new(&[]);
-        // The fifth dequeue is the burst's first frame (see
+        // The ninth dequeue is the burst's first frame (see
         // receipt_armed_line_reports_the_strobe_write); the fourth s-ctrl
         // is the disarm after exposure, gain and the strobe write of 1.
         lab.sim
-            .fail_nth(Call::Dqbuf, 5, FailMode::Before, libc::EIO);
+            .fail_nth(Call::Dqbuf, 9, FailMode::Before, libc::EIO);
         lab.sim
             .fail_nth(Call::SCtrl, 4, FailMode::Before, libc::EIO);
         let line = lab.line("ir-rgb-ir", "1", &[]);

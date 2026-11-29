@@ -116,7 +116,9 @@ stderr and exit status 1:
 6. `test-build`: `cargo +1.88.0 test --locked --offline --no-run
    --message-format=json` of the export's `Cargo.toml`, run in the export's
    crate directory (so no Cargo configuration of the working tree applies),
-   into a target directory under `SCRATCH`. Of every
+   into a target directory under `SCRATCH`. Cargo searches that directory and
+   every ancestor up to `/`, so the gate first refuses, naming the file, when
+   any of them holds `.cargo/config.toml` or `.cargo/config`. Of every
    `compiler-artifact` with `profile.test` true and an executable, of any
    target, there must be exactly one, and it must be the library
    `irlume_book2_lab_capture` (target kind `lib`): an integration test or a

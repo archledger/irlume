@@ -293,6 +293,58 @@ class RunHostTests(Case):
             with self.subTest(name), self.assertRaisesRegex(run_host.GateFailure, named):
                 self.build_with_fake_cargo(artifacts)
 
+    def build_in_scratch(self, config: str | None):
+        """build_tests of a crate in an export under the scratch directory,
+        with `.cargo/<config>` in the scratch directory, against a fake
+        cargo that leaves a marker and reports the lab's test executable.
+
+        Returns the build's result or its refusal, and whether cargo ran.
+        """
+        work = self.scratch / "run-host.test"
+        subprocess.run(("rm", "-rf", "--", str(self.scratch / ".cargo"), str(work)), check=True)
+        crate = work / "export" / run_host.CRATE
+        crate.mkdir(parents=True)
+        if config is not None:
+            write(self.scratch / ".cargo" / config, '[build]\nrustflags = ["-Cdebuginfo=0"]\n')
+        bin_dir = Path(tempfile.mkdtemp(dir=self.root))
+        marker = self.root / "cargo-ran"
+        artifact = json.dumps({
+            "reason": "compiler-artifact", "profile": {"test": True},
+            "target": {"name": "irlume_book2_lab_capture", "kind": ["lib"]},
+            "executable": "@T@/debug/deps/irlume_book2_lab_capture-0123456789abcdef",
+        })
+        write(bin_dir / "cargo", (
+            f'#!/bin/sh\nset -e\ntouch "{marker}"\nT=$CARGO_TARGET_DIR\n'
+            'mkdir -p "$T/debug/deps"\n'
+            'f="$T/debug/deps/irlume_book2_lab_capture-0123456789abcdef"\n'
+            'printf "#!/bin/sh\\n" >"$f"; chmod 755 "$f"\n'
+            f"echo '{artifact}' | sed \"s|@T@|$T|g\"\n"), 0o755)
+        path = f"{bin_dir}:{os.environ.get('PATH', '/usr/bin')}"
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            try:
+                result = run_host.build_tests(work, crate)
+            except run_host.GateFailure as error:
+                result = error
+        return result, marker.exists()
+
+    def test_a_cargo_configuration_above_the_export_refuses(self):
+        # Cargo, run in the export's crate directory, reads `.cargo/config.toml`
+        # and `.cargo/config` from that directory and every ancestor, so one
+        # in the scratch directory would shape the build from outside the
+        # commit: the runner refuses before cargo starts, naming the file.
+        for name in ("config.toml", "config"):
+            with self.subTest(name):
+                result, ran = self.build_in_scratch(name)
+                self.assertIsInstance(result, run_host.GateFailure)
+                self.assertIn(str(self.scratch / ".cargo" / name), str(result))
+                self.assertFalse(ran)
+
+    def test_no_cargo_configuration_above_the_export_builds(self):
+        result, ran = self.build_in_scratch(None)
+        self.assertNotIsInstance(result, run_host.GateFailure)
+        self.assertTrue(ran)
+        self.assertTrue(result.name.startswith("irlume_book2_lab_capture-"))
+
     def test_nonzero_test_count_is_recorded(self):
         binary, marker = fake_test_binary(self.root)
         self.pass_gates_before_isolation(binary)

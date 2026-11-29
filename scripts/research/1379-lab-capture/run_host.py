@@ -50,6 +50,8 @@ GUARDS = (
     "no_lab_types_in_product", "no_environment_reads",
 )
 VERDICTS = ("valid", "invalid", "cpp-unknown")
+# The names Cargo reads under each `.cargo` directory it searches.
+CARGO_CONFIGS = ("config.toml", "config")
 # Compilers and the oracle see no ambient include path, flag or locale.
 TOOL_ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
 RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
@@ -248,10 +250,29 @@ def check_oracle(oracle: Path, fixtures: Path) -> tuple[int, int]:
     return compared, unknown
 
 
+def check_cargo_configs(crate: Path) -> None:
+    """Refuses when Cargo, run in `crate`, would read a configuration file.
+
+    Cargo reads `.cargo/config.toml` and `.cargo/config` from its working
+    directory and every ancestor up to `/`, so a file in the scratch
+    directory or above it would shape the test build without being in the
+    commit. The search starts at `crate`, so one inside the export refuses
+    too. Anything at either path, file or not, refuses, named.
+    """
+    for directory in (crate, *crate.parents):
+        for name in CARGO_CONFIGS:
+            path = directory / ".cargo" / name
+            if os.path.lexists(path):
+                raise GateFailure(f"Cargo would read {path} into the test build; "
+                                  "remove it before the run")
+
+
 def build_tests(work: Path, crate: Path) -> Path:
     """The one test executable of the crate at `crate`, built into work, with
     its receipt. Cargo runs in `crate`, so no Cargo configuration of the
-    working tree applies."""
+    working tree applies, and [check_cargo_configs] first refuses one in
+    `crate` or any of its ancestors."""
+    check_cargo_configs(crate)
     target = work / "rust-target"
     target.mkdir()
     log = work / "cargo-test-build.log"

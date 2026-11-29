@@ -619,8 +619,16 @@ class RunHostTests(Case):
                              lab / "lab_contract.cpp", lab],
             "build_tests": [crate / "Cargo.toml"],
         }
+        # build_tests refuses a Cargo configuration in the Cargo home and
+        # needs rustup's cargo there before it runs anything: give it a home
+        # of its own, with no configuration and an executable stub, so the
+        # developer's own Cargo home plays no part.
+        cargo_home = Path(tempfile.mkdtemp(dir=self.root))
+        write(cargo_home / "bin" / "cargo", "#!/bin/sh\nexit 1\n", 0o755)
+        environ = {"build_tests": {"CARGO_HOME": str(cargo_home)}}
         for name, step in steps.items():
-            with self.subTest(name), mock.patch.object(run_host.subprocess, "run", refuse):
+            with self.subTest(name), mock.patch.object(run_host.subprocess, "run", refuse), \
+                    mock.patch.dict(os.environ, environ.get(name, {})):
                 argvs.clear()
                 work = Path(tempfile.mkdtemp(dir=self.root))
                 with self.assertRaises(run_host.GateFailure):
@@ -630,6 +638,8 @@ class RunHostTests(Case):
                     self.assertIn(str(source), argv)
                 # Cargo reads its configuration from its directory upward.
                 self.assertEqual(cwd, crate if name == "build_tests" else work)
+                if name == "build_tests":
+                    self.assertEqual(argv[0], str(cargo_home / "bin" / "cargo"))
                 for arg in (*argv, cwd):
                     self.assertFalse(str(arg).startswith(str(tree)), f"{name}: {arg}")
 

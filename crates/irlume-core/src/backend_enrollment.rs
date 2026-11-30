@@ -1067,13 +1067,17 @@ mod tests {
         let journal = multi_camera::commit::intent_path_for(&secondary);
         let store = stale_secondary(USER);
         let plaintext = serde_json::to_vec(&store).unwrap();
-        let envelope = serde_json::to_vec(&serde_json::json!({
-            "format_version": multi_camera::SECONDARY_ENC_ENVELOPE_VERSION,
-            "key_id": irlume_common::sha256_hex(RETAINED_KEY),
-            "enc": base64::engine::general_purpose::STANDARD
-                .encode(crate::crypto::encrypt(RETAINED_KEY, &plaintext).unwrap()),
-        }))
-        .unwrap();
+        let encrypted = |store: &multi_camera::SecondaryStore| {
+            let plaintext = serde_json::to_vec(store).unwrap();
+            serde_json::to_vec(&serde_json::json!({
+                "format_version": multi_camera::SECONDARY_ENC_ENVELOPE_VERSION,
+                "key_id": irlume_common::sha256_hex(RETAINED_KEY),
+                "enc": base64::engine::general_purpose::STANDARD
+                    .encode(crate::crypto::encrypt(RETAINED_KEY, &plaintext).unwrap()),
+            }))
+            .unwrap()
+        };
+        let envelope = encrypted(&store);
         let intent = |payload: &[u8]| {
             serde_json::to_vec(&multi_camera::commit::CommitIntent {
                 format_version: multi_camera::commit::INTENT_FORMAT_VERSION,
@@ -1092,6 +1096,21 @@ mod tests {
             assert!(
                 error.contains("secondary store journal: binding could not be verified"),
                 "{error}"
+            );
+        }
+        // A decrypting payload must still agree with its journal and name
+        // this account.
+        let mut disagreeing = stale_secondary(USER);
+        disagreeing.primary_snapshot_sha256 = irlume_common::sha256_hex(b"another primary");
+        for payload in [disagreeing, stale_secondary("another-account")] {
+            plant(journal.clone(), &intent(&encrypted(&payload)));
+            let error = confirm_with_key(hybrid, Some(RETAINED_KEY))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("secondary store journal: binding could not be verified"),
+                "{}: {error}",
+                payload.owner
             );
         }
     }

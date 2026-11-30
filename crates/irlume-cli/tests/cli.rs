@@ -5870,6 +5870,10 @@ fn backend_delete_all_refuses_any_other_argument_before_contacting_daemon() {
         &["profiles", "delete", "--all", "--user", "alice", "bob"],
         &["profiles", "--user", "alice", "delete", "--all", "bob"],
         &["profiles", "delete", "--all=all"],
+        // The command words in their places only: a repeated one names no account.
+        &["profiles", "delete", "--all", "delete"],
+        &["profiles", "delete", "--all", "--user", "alice", "delete"],
+        &["profiles", "profiles", "delete", "--all"],
     ] {
         let (code, _, err) = run(&mut sb.cmd(args));
         let requests = log.lock().unwrap();

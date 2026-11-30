@@ -366,8 +366,11 @@ Section 5 is unchanged: an explicit LiteRT selection keeps permitting
 `IRLUME_STATE_DIR`, `IRLUME_TEMPLATE_KEY_DIR`, `IRLUME_KEYRING_DIR` and
 `IRLUME_RECOVERY_DIR` (5.2). They locate enrollment data, not the inference
 payload; only root can set them for the daemon, through a unit drop-in, and
-the daemon journals them by name. `EnrollmentStore::require_layout` keeps
-checking that the LiteRT directories are directories. The privacy of the
-state root stays with its ownership: `/var/lib/irlume` is 0700 root,
-provisioned by systemd-tmpfiles (`packaging/tmpfiles.d/irlume.conf`)
-(#1453).
+the daemon journals them by name. The LiteRT store keeps its template-key
+and recovery directories under `IRLUME_STATE_DIR/litert-v1`, so
+`IRLUME_TEMPLATE_KEY_DIR` and `IRLUME_RECOVERY_DIR` do not move LiteRT
+data. For LiteRT, `EnrollmentStore::require_layout` keeps accepting each
+of its directories only when it is absent or a real directory, not a
+symlink. The privacy of the state root stays with its ownership:
+`/var/lib/irlume` is root-owned and at most 0700, provisioned by
+systemd-tmpfiles (`packaging/tmpfiles.d/irlume.conf`) (#1453).

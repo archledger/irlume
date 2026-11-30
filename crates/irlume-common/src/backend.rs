@@ -117,7 +117,9 @@ impl Drop for BackendLease {
 ///
 /// Both engine modes lock the same file. The writer lock is independent so an
 /// admin can wait for a new daemon without blocking its shared engine lease.
-/// Lock files are never removed or replaced by Irlume. One with another
+/// A missing lock file is created root-owned with mode 0600 and one link,
+/// and appears under its name only so, whatever the umask. Lock files are
+/// never removed or replaced by Irlume. One with another
 /// owner, link count or mode is refused; the repair is to remove it as root
 /// while `irlumed` is stopped, and the next acquirer creates it again.
 ///
@@ -143,7 +145,73 @@ fn try_backend_lease_from(
     owner: u32,
     kind: BackendLeaseKind,
 ) -> Result<Option<BackendLease>, SelectionError> {
-    try_backend_lease_with(base, selector, owner, kind, open_at)
+    try_backend_lease_with(base, selector, owner, kind, create_lock_file)
+}
+
+/// Create the missing lock file `name` in `dir` with mode 0600 and publish
+/// it under its name only then: an unnamed `O_TMPFILE` inode gets its mode
+/// on the descriptor and is linked in without replacing anything, so no
+/// acquirer ever sees it with another mode or a second link, whatever the
+/// umask. A taken name is `AlreadyExists`. Where the filesystem or kernel
+/// refuses `O_TMPFILE`, the file is created by name and its mode set after.
+fn create_lock_file(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+    create_lock_file_with(dir, name, flags, open_at)
+}
+
+fn create_lock_file_with(
+    dir: &File,
+    name: &CStr,
+    flags: libc::c_int,
+    open: fn(&File, &CStr, libc::c_int, libc::mode_t) -> io::Result<File>,
+) -> io::Result<File> {
+    // O_TMPFILE takes no O_CREAT, O_EXCL (which would forbid the link) or O_NOFOLLOW.
+    let unnamed = (flags & !libc::O_NOFOLLOW) | libc::O_TMPFILE;
+    match open(dir, c".", unnamed, 0o600) {
+        Ok(file) => {
+            // The umask or an inherited ACL narrowed the creation mode.
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            link_unnamed(&file, dir, name)?;
+            Ok(file)
+        }
+        Err(error) if tmpfile_unsupported(&error) => {
+            let file = open(dir, name, flags | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            Ok(file)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// open(2): `EOPNOTSUPP` from a filesystem without `O_TMPFILE`, `EISDIR`
+/// from a kernel without it; `EINVAL` and `EPERM` from some filesystems.
+fn tmpfile_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL | libc::EPERM)
+    )
+}
+
+/// Give the unnamed inode `file` the name `name` in `dir`. `linkat` never
+/// replaces an entry: a taken name is `EEXIST`. Linking through
+/// `/proc/self/fd` needs no `CAP_DAC_READ_SEARCH`, unlike `AT_EMPTY_PATH`.
+fn link_unnamed(file: &File, dir: &File, name: &CStr) -> io::Result<()> {
+    let source = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: both descriptors stay live for the call, and both paths are
+    // NUL-terminated strings that outlive it.
+    let linked = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    };
+    if linked != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `create` makes a lock file that is missing. A test supplies one that
@@ -153,7 +221,7 @@ fn try_backend_lease_with(
     selector: &Path,
     owner: u32,
     kind: BackendLeaseKind,
-    create: fn(&File, &CStr, libc::c_int, libc::mode_t) -> io::Result<File>,
+    create: fn(&File, &CStr, libc::c_int) -> io::Result<File>,
 ) -> Result<Option<BackendLease>, SelectionError> {
     let Some(dir) = open_selection_dir(base, selector, owner)? else {
         return Ok(None);
@@ -188,13 +256,8 @@ fn try_backend_lease_with(
     };
     let file = match probe()? {
         Some(expected) => open_probed(expected)?,
-        None => match create(&dir, name, flags | libc::O_CREAT | libc::O_EXCL, 0o600) {
-            Ok(file) => {
-                // Do not let the creating process's umask or inherited ACL keep
-                // future commands from acquiring the same trusted lock.
-                file.set_permissions(Permissions::from_mode(0o600))?;
-                file
-            }
+        None => match create(&dir, name, flags) {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 // Another first acquirer created the file between the probe and
                 // this call. Open and re-verify theirs; only the lock decides.
@@ -928,45 +991,152 @@ mod tests {
 
     /// Make the lock file exactly as the production creation does.
     fn create_winner(dir: &File, name: &CStr) -> File {
-        let winner = open_at(
-            dir,
-            name,
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-            0o600,
-        )
-        .unwrap();
-        winner
-            .set_permissions(Permissions::from_mode(0o600))
-            .unwrap();
-        winner
+        create_lock_file(dir, name, libc::O_RDWR).unwrap()
     }
 
     /// The other first acquirer, in a race it does not lock: it makes the
-    /// file, keeps its descriptor and reports that the name was taken.
-    fn win_without_a_lock(
-        dir: &File,
-        name: &CStr,
-        _flags: libc::c_int,
-        _mode: libc::mode_t,
-    ) -> io::Result<File> {
+    /// file and keeps its descriptor, and the real creation then meets the
+    /// taken name.
+    fn win_without_a_lock(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
         stash(create_winner(dir, name));
-        Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        create_lock_file(dir, name, flags)
     }
 
     /// The other first acquirer, holding the file exclusively, as a writer
     /// does across its publication.
-    fn win_and_hold(
-        dir: &File,
-        name: &CStr,
-        _flags: libc::c_int,
-        _mode: libc::mode_t,
-    ) -> io::Result<File> {
+    fn win_and_hold(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
         let winner = create_winner(dir, name);
         // SAFETY: the live file owns its descriptor; flock takes flags only.
         let held = unsafe { libc::flock(winner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(held, 0);
         stash(winner);
-        Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        create_lock_file(dir, name, flags)
+    }
+
+    /// Run `f` on a thread with its own umask `mask`. The umask is shared by
+    /// every thread of the process, and a process-wide one made a concurrent
+    /// test's fixture unreadable; `CLONE_FS` gives that thread its own.
+    fn with_private_umask<T: Send>(mask: libc::mode_t, f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    // SAFETY: unshare takes flags only; CLONE_FS copies this
+                    // thread's umask, root and working directory for it alone.
+                    let unshared = unsafe { libc::unshare(libc::CLONE_FS) };
+                    assert_eq!(unshared, 0, "{}", io::Error::last_os_error());
+                    // SAFETY: umask takes a mode and no pointers; it cannot fail.
+                    unsafe { libc::umask(mask) };
+                    f()
+                })
+                .join()
+                .unwrap()
+        })
+    }
+
+    /// What a concurrent acquirer saw under the lock file's name: nothing,
+    /// or whether it was a regular file, its mode and its link count.
+    type Seen = Option<(bool, u32, u64)>;
+
+    thread_local! {
+        static PROBED: std::cell::Cell<Option<Seen>> = const { std::cell::Cell::new(None) };
+        static OPENS: std::cell::RefCell<Vec<libc::c_int>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    /// The real creation, then a look at the name as another first acquirer
+    /// would take it, before the lease code can touch the file.
+    fn create_then_probe(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+        let created = create_lock_file(dir, name, flags);
+        let seen = match open_at(dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0) {
+            Ok(entry) => {
+                let meta = entry.metadata()?;
+                Some((meta.is_file(), meta.mode() & 0o7777, meta.nlink()))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        PROBED.with(|slot| slot.set(Some(seen)));
+        created
+    }
+
+    /// An `open_at` on a filesystem that refuses `O_TMPFILE`.
+    fn open_without_tmpfile(
+        dir: &File,
+        name: &CStr,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+    ) -> io::Result<File> {
+        OPENS.with(|opens| opens.borrow_mut().push(flags));
+        if flags & libc::O_TMPFILE == libc::O_TMPFILE {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
+        open_at(dir, name, flags, mode)
+    }
+
+    fn create_without_tmpfile(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+        create_lock_file_with(dir, name, flags, open_without_tmpfile)
+    }
+
+    #[test]
+    fn backend_leases_publish_a_new_lock_file_only_with_its_final_mode() {
+        let _env = crate::testenv::lock();
+        let fixture = Fixture::new();
+        let (lease, seen) = with_private_umask(0o777, || {
+            let lease = try_backend_lease_with(
+                &fixture.base,
+                Path::new(RECORD),
+                fixture.uid,
+                BackendLeaseKind::EngineShared,
+                create_then_probe,
+            );
+            (lease, PROBED.with(std::cell::Cell::take))
+        });
+        let seen = seen.expect("the creation ran");
+        assert!(
+            matches!(seen, None | Some((true, 0o600, 1))),
+            "a concurrent acquirer saw {seen:?} under an owner-masking umask"
+        );
+        assert!(lease.unwrap().is_some());
+    }
+
+    #[test]
+    fn backend_leases_create_the_lock_file_without_o_tmpfile_too() {
+        let fixture = Fixture::new();
+        let lock = fixture
+            .path
+            .join("etc/irlume/inference-backend-engine.lock");
+        OPENS.with(|opens| opens.borrow_mut().clear());
+        let lease = try_backend_lease_with(
+            &fixture.base,
+            Path::new(RECORD),
+            fixture.uid,
+            BackendLeaseKind::EngineShared,
+            create_without_tmpfile,
+        )
+        .unwrap()
+        .expect("the fallback acquires");
+        let opens = OPENS.with(|opens| opens.borrow().clone());
+        assert_eq!(opens.len(), 2, "{opens:?}");
+        assert_eq!(opens[0] & libc::O_TMPFILE, libc::O_TMPFILE, "{opens:?}");
+        assert_eq!(
+            opens[1] & (libc::O_CREAT | libc::O_EXCL | libc::O_TMPFILE),
+            libc::O_CREAT | libc::O_EXCL,
+            "{opens:?}"
+        );
+        let meta = fs::symlink_metadata(&lock).unwrap();
+        assert!(meta.is_file());
+        assert_eq!((meta.mode() & 0o7777, meta.nlink()), (0o600, 1));
+        // The file the fallback made is one the production path accepts.
+        let other = try_backend_lease_from(
+            &fixture.base,
+            Path::new(RECORD),
+            fixture.uid,
+            BackendLeaseKind::EngineShared,
+        )
+        .unwrap()
+        .expect("a second shared lease on the same file");
+        drop((lease, other));
     }
 
     #[test]

@@ -352,7 +352,10 @@ Limits of the simulator:
   each stream numbers its frames from 0 and fills slots 2 to 5.
 - A fault fires at a driver event, never at a time, and each case arms
   faults on one receiver only.
-- The ImgU still mirrors B03's graph without buffers or streaming.
+- The ImgU streams through a behavioral model, not the pinned driver: its
+  output and viewfinder frames are a fixed synthetic transform of the
+  input, its statistics are constants, and it has no firmware, so it never
+  refuses a format for want of a firmware binary as the driver can.
 - Three checks can only refuse a correct run, never pass a wrong one, and
   each such refusal is a recorded rerun, never an edit of the expectation:
   `sensor-stop-fail` when a frame record lands between the refused standby

@@ -24,7 +24,6 @@ inline constexpr DiscoveryRequest kCaptureRequests[] = {
     {VIDIOC_STREAMOFF, RequestClass::ListedEffect, "VIDIOC_STREAMOFF"},
     {VIDIOC_EXPBUF, RequestClass::PerFile, "VIDIOC_EXPBUF"},
     {VIDIOC_SUBSCRIBE_EVENT, RequestClass::PerFile, "VIDIOC_SUBSCRIBE_EVENT"},
-    {VIDIOC_UNSUBSCRIBE_EVENT, RequestClass::PerFile, "VIDIOC_UNSUBSCRIBE_EVENT"},
     {VIDIOC_DQEVENT, RequestClass::PerFile, "VIDIOC_DQEVENT"},
     {VIDIOC_S_CTRL, RequestClass::ListedEffect, "VIDIOC_S_CTRL"},
     {VIDIOC_G_CTRL, RequestClass::ReadOnly, "VIDIOC_G_CTRL"},

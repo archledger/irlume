@@ -1253,6 +1253,16 @@ int main()
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         self.assertIn("whole_words(frame, used, s)", worker)
 
+    def test_the_capture_allowlist_names_only_requests_the_worker_sends(self):
+        # VIDIOC_S_EXT_CTRLS is also in the discovery list, which the filter matches first.
+        header = (rd.HERE / "lab" / "stream_requests.h").read_text()
+        listed = re.findall(r"\{(VIDIOC_[A-Z_]+), RequestClass", header.split("kCaptureRequests[] = {", 1)[1].split("};")[0])
+        self.assertIn("VIDIOC_EXPBUF", listed)
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        for name in listed:
+            if name != "VIDIOC_S_EXT_CTRLS":
+                self.assertRegex(worker, rf"\b{name}\b", name)
+
     def test_a_reported_streamon_is_measured(self):
         # A report's streamon= field is the result STREAMON gave, never a literal that a failure would
         # have to throw before reaching.

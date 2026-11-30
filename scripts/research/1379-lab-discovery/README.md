@@ -289,7 +289,8 @@ case says so, launches `/lab/stream-worker <case>` under a capture ioctl
 allowlist and prints the worker's one report line. `verify_stream.py`
 compares the report, the stage records and every other record exactly
 with `contract/expected-stream.txt`, and judges frame records by that
-file's rule lines. "The IR setup" is the IR sensor's link, a 640x480
+file's rule lines. Release records compare as a multiset and must follow
+the worker's last other record. "The IR setup" is the IR sensor's link, a 640x480
 `Y10_1X10` format, `VBLANK` 3000 (a 55.7 ms frame period), the
 `IPU3_Y10` video format of 399360 bytes and four buffers queued before
 `STREAMON`, which dequeue as sequences 2 to 5.

@@ -304,6 +304,25 @@ class StreamVerifierTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected effect records"):
             vs.check_stream(serial("stream-ir", rest + frames()), NONCE, "stream-ir", 0)
 
+    # Releases compare as a multiset, but the worker releases its nodes only after its last other record.
+    TERMINAL = "1 worker stage cio2 1 1 terminal 0x1555"
+    RELEASES = ("1 worker release ov7251_4-0060", "1 worker release ipu3-csi2_1", "1 worker release ipu3-cio2_1")
+
+    def test_a_stop_stage_after_the_releases_fails(self):
+        good = records("stream-ir", frames())
+        late = after(without(good, self.TERMINAL), self.RELEASES[-1], self.TERMINAL)
+        self.assertEqual(late[-4:], [*self.RELEASES, self.TERMINAL])
+        with self.assertRaisesRegex(ValueError, "worker record after a release for stream-ir: worker stage cio2"):
+            vs.check_stream(serial("stream-ir", late), NONCE, "stream-ir", 0)
+        # The releases among themselves may come in any order.
+        vs.check_stream(serial("stream-ir", exchange(good, self.RELEASES[0], self.RELEASES[2])), NONCE, "stream-ir", 0)
+
+    def test_a_stop_stage_between_two_releases_fails(self):
+        between = after(without(records("stream-ir", frames()), self.TERMINAL), self.RELEASES[0], self.TERMINAL)
+        self.assertEqual(between[-4:], [self.RELEASES[0], self.TERMINAL, *self.RELEASES[1:]])
+        with self.assertRaisesRegex(ValueError, "worker record after a release for stream-ir: worker stage cio2"):
+            vs.check_stream(serial("stream-ir", between), NONCE, "stream-ir", 0)
+
     def test_the_fault_before_frame_1_fails_empty_entry(self):
         good = records("empty-entry", empty_entry_dma())
         fault = "1 kernel fault dma-empty-entry fired"

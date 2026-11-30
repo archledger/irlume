@@ -1,5 +1,6 @@
 # Effect records per stream case: "<role> <text>", all of instance 1, compared in
-# order; release records compare as a multiset. "kernel" is a record no process
+# order; release records follow the worker's last other record and compare as a
+# multiset. "kernel" is a record no process
 # wrote: the DMA model writes its records in interrupt context. A "rule dma port"
 # line replaces every "dma <port> frame" record of that port (verify_stream.py).
 # The same rule line may stand again for its port: each occurrence is a block of

@@ -210,9 +210,13 @@ def expected_stream(case: str) -> tuple[str, ...]:
     return sections[case]
 
 
+def _is_release(record):
+    return record.split(" ")[1:2] == ["release"]
+
+
 def _split_releases(records):
-    ordered = tuple(r for r in records if r.split(" ")[1:2] != ["release"])
-    return ordered, Counter(r for r in records if r.split(" ")[1:2] == ["release"])
+    ordered = tuple(r for r in records if not _is_release(r))
+    return ordered, Counter(r for r in records if _is_release(r))
 
 
 def _token(port: int) -> str:
@@ -330,6 +334,16 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
             rest.append(record)
     if _split_releases(rest) != _split_releases(exact):
         raise ValueError(f"unexpected effect records for {case}: {tuple(rest)}")
+    # The comparison takes the releases as a multiset; the worker still releases its nodes only after its
+    # last other record.
+    released = False
+    for record in records:
+        if record.partition(" ")[0] != "worker":
+            continue
+        if _is_release(record):
+            released = True
+        elif released:
+            raise ValueError(f"worker record after a release for {case}: {record}")
     # The comparison matched each port's blocks to its occurrences, in order.
     for port, marks in ends.items():
         for block, (_, end) in zip(blocks[port], marks, strict=True):

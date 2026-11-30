@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,55 @@ import verify_stream as vs
 NONCE = "0123456789abcdef0123456789abcdef"
 IR = "ov7251_4-0060"
 BYTES = 399360
+# The proof directory whose receipts are re-verified, by default this host's first proof on the shared
+# ledger; the per-task receipts lie beside it. Elsewhere the tests that read them skip.
+PROOF = Path(os.environ.get("BOOK2_LAB_PROOF",
+                            "/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a/final"))
+IPA_ROUTE = re.compile(r"IPA_ROUTE threaded ([0-9a-f]{64})")
+
+
+def reverify_receipt(directory):
+    """Re-verifies the receipt in DIRECTORY, named for its case, through the runner's two calls, and compares
+    the verdict with its verified.txt. Returns the receipt's judged-by line, or None if it has none."""
+    case = directory.name
+    lines = (directory / "verified.txt").read_text().splitlines()
+    header = re.fullmatch(r"([0-9a-f]{32}) " + re.escape(case), lines[0]) if lines else None
+    if header is None:
+        raise ValueError(f"{directory}: verified.txt does not open with the nonce line of {case}")
+    judges, body = None, lines[1:]
+    if body and rd.parse_judged_by(body[0]) is not None:
+        judges, body = body[0], body[1:]
+    text = rd.read_serial(directory / "serial.log")
+    if case in rd.CASES:
+        # The digest stands in the receipt's own IPA_ROUTE event, where the expected events hold {ipa}.
+        digests = {match[1] for line in body if (match := IPA_ROUTE.fullmatch(line))}
+        if len(digests) > 1:
+            raise ValueError(f"{directory}: two IPA digests")
+        verdict = rd.check_discovery(text, header[1], case, 0, digests.pop() if digests else "0" * 64)
+    else:
+        verdict = vs.check_stream(text, header[1], case, 0)
+    if list(verdict.events + verdict.effects) != body:
+        raise ValueError(f"{directory}: the verdict differs from its verified.txt")
+    return judges
+
+
+def reverify_proof(proof, current=False):
+    """Re-verifies every receipt of every round under PROOF. The receipts of one round are judged by one set
+    of files, named in each or in none; with CURRENT, they must name this checkout's files."""
+    rounds = sorted(p for p in proof.iterdir() if p.is_dir() and re.fullmatch(r"round[0-9]+", p.name))
+    if not rounds:
+        raise ValueError(f"{proof}: no round directory")
+    cases = []
+    for round_ in rounds:
+        receipts = sorted(p for p in round_.iterdir() if p.is_dir())
+        judges = {reverify_receipt(receipt) for receipt in receipts}
+        if len(judges) != 1:
+            raise ValueError(f"{round_}: receipts judged by different files, or named by some only: {judges}")
+        if current and judges != {rd.judged_by()}:
+            raise ValueError(f"{round_}: not judged by the current files: {judges}")
+        cases.append([receipt.name for receipt in receipts])
+    if any(names != cases[0] for names in cases):
+        raise ValueError(f"{proof}: the rounds hold different cases")
 
 
 def code_of(source):
@@ -1141,9 +1191,9 @@ class StreamVerifierTests(unittest.TestCase):
         # so the first run's two ImgU receipts no longer meet it. Each task's cases are named, so a
         # receipt missing from its share fails. The receipts of Tasks 5 and 6 predate the stage records and no
         # longer meet the contract.
-        artifacts = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a")
+        artifacts = PROOF.parent
         if not (artifacts / "task-7" / "cases").is_dir():
-            self.skipTest(f"no shared receipts at {artifacts / 'task-7'}")
+            self.skipTest(f"no shared receipts at {artifacts / 'task-7'}: set BOOK2_LAB_PROOF to a proof beside them")
         task_7 = ("stream-ir", "empty-entry", "stream-front", "try-fmt", "link-validate", "shared-channel")
         task_8 = task_7 + ("halt-late", "halt-never", "receiver-stuck", "sensor-start-fail", "sensor-stop-fail")
         task_9 = task_8 + ("frame-faults", "frame-repeat")
@@ -1163,6 +1213,94 @@ class StreamVerifierTests(unittest.TestCase):
                 self.assertEqual(len(first), 1, case)
                 nonce = first[0].split(" ")[0]
                 vs.check_stream(rd.read_serial(share / case / "serial.log"), nonce, case, 0)
+
+
+class ProofTests(unittest.TestCase):
+    """The re-verification of a proof directory, on receipts made here."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.proof = Path(temp.name)
+
+    def receipt(self, round_, case, judges, nonce=NONCE):
+        serials = {"stream-ir": lambda: stream_ir(nonce=nonce),
+                   "stream-front": lambda: serial("stream-front", records(
+                       "stream-front", frames(port=0, size=lambda seq: 6469632)), nonce=nonce)}
+        directory = self.proof / round_ / case
+        directory.mkdir(parents=True)
+        (directory / "serial.log").write_text(serials[case]())
+        verdict = vs.check_stream(serials[case](), nonce, case, 0)
+        lines = [f"{nonce} {case}"] + ([judges] if judges else []) + list(verdict.events + verdict.effects)
+        (directory / "verified.txt").write_text("\n".join(lines) + "\n")
+        return directory
+
+    def proof_of(self, judges, other=None):
+        for round_ in ("round1", "round2"):
+            self.receipt(round_, "stream-ir", judges)
+            self.receipt(round_, "stream-front", judges if other is None else other)
+
+    def test_receipts_with_or_without_the_judges_line_verify(self):
+        self.proof_of(None)
+        reverify_proof(self.proof)
+        shutil.rmtree(self.proof / "round1")
+        shutil.rmtree(self.proof / "round2")
+        self.proof_of(rd.judged_by())
+        reverify_proof(self.proof, current=True)
+
+    def test_a_round_judged_by_two_sets_of_files_fails(self):
+        other = rd.judged_by()[:-1] + ("0" if rd.judged_by()[-1] != "0" else "1")
+        self.proof_of(rd.judged_by(), other)
+        with self.assertRaisesRegex(ValueError, "judged by"):
+            reverify_proof(self.proof)
+
+    def test_a_round_with_one_receipt_unnamed_fails(self):
+        self.proof_of(rd.judged_by(), "")
+        with self.assertRaisesRegex(ValueError, "judged by"):
+            reverify_proof(self.proof)
+
+    def test_other_judges_than_the_current_files_fail_only_when_asked(self):
+        other = rd.judged_by()[:-1] + ("0" if rd.judged_by()[-1] != "0" else "1")
+        self.proof_of(other)
+        reverify_proof(self.proof)
+        with self.assertRaisesRegex(ValueError, "current files"):
+            reverify_proof(self.proof, current=True)
+        shutil.rmtree(self.proof / "round1")
+        shutil.rmtree(self.proof / "round2")
+        self.proof_of(None)
+        with self.assertRaisesRegex(ValueError, "current files"):
+            reverify_proof(self.proof, current=True)
+
+    def test_a_verdict_other_than_its_verified_txt_fails(self):
+        self.proof_of(None)
+        path = self.proof / "round2" / "stream-ir" / "verified.txt"
+        lines = path.read_text().splitlines()
+        for name, changed in (("a record dropped", lines[:-1]), ("two records exchanged", lines[:-2] + lines[:-3:-1]),
+                              ("another nonce", ["f" * 32 + " stream-ir"] + lines[1:]),
+                              ("another case", [lines[0].replace("stream-ir", "stream-front")] + lines[1:]),
+                              ("a development stamp first", ["development run of stream-ir: not evidence"] + lines)):
+            path.write_text("\n".join(changed) + "\n")
+            with self.assertRaises(ValueError, msg=name):
+                reverify_proof(self.proof)
+        path.write_text("\n".join(lines) + "\n")
+        reverify_proof(self.proof)
+
+    def test_rounds_of_other_cases_fail(self):
+        self.proof_of(None)
+        shutil.rmtree(self.proof / "round2" / "stream-front")
+        with self.assertRaisesRegex(ValueError, "cases"):
+            reverify_proof(self.proof)
+
+    def test_no_round_fails(self):
+        with self.assertRaisesRegex(ValueError, "round"):
+            reverify_proof(self.proof)
+
+    def test_the_proof_receipts_still_verify(self):
+        # Every receipt of every round of the proof under PROOF, through the runner's two calls, equals its
+        # verified.txt. With BOOK2_LAB_PROOF_CURRENT set, the files that judged them must be this checkout's.
+        if not PROOF.is_dir():
+            self.skipTest(f"no proof directory at {PROOF}: set BOOK2_LAB_PROOF to one")
+        reverify_proof(PROOF, current=bool(os.environ.get("BOOK2_LAB_PROOF_CURRENT")))
 
 
 # Compiles the worker into a host harness whose ioctl hands out FRAME_SYNC events, and runs its event

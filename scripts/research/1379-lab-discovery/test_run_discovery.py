@@ -719,6 +719,26 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(out[-1], f"Development run of stream-ir, not evidence: {receipt / rd.DEVELOPMENT_STAMP}")
         self.assertTrue((receipt / "verified.txt").is_file())
 
+    def test_a_development_receipt_names_itself_in_its_first_line(self):
+        # verified.txt travels without the stamp file, so it carries the stamp's line first.
+        build = self.build(("bzImage", "sim.cpio"))
+        receipt = self.root / "receipt"
+        self.assertEqual(self.main("--development", str(build), str(receipt), "stream-ir")[0], 0)
+        lines = (receipt / "verified.txt").read_text().splitlines()
+        self.assertEqual(lines[0], (receipt / rd.DEVELOPMENT_STAMP).read_text().rstrip("\n"))
+        self.assertEqual(lines[0], f"development run of stream-ir from {build}: not evidence")
+        self.assertRegex(lines[1], r"^[0-9a-f]{32} stream-ir$")
+
+    def test_an_evidence_receipt_keeps_its_form(self):
+        build = self.build(rd.EVIDENCE_IMAGES)
+        receipt = self.root / "receipt"
+        self.assertEqual(self.main(str(build), str(receipt), "stream-ir")[0], 0)
+        lines = (receipt / "verified.txt").read_text().splitlines()
+        self.assertRegex(lines[0], r"^[0-9a-f]{32} stream-ir$")
+        self.assertEqual(tuple(lines[1:]), rd._stream().STREAM_CASES["stream-ir"].events + tuple(
+            line for line in lines[1:] if line.startswith("1 ")))
+        self.assertFalse(any("evelopment" in line for line in lines))
+
     def test_full_build_needs_no_switch_and_gets_no_stamp(self):
         build = self.build(rd.EVIDENCE_IMAGES)
         receipt = self.root / "receipt"

@@ -125,6 +125,10 @@ def _split_releases(records):
     return ordered, Counter(r for r in records if r.split(" ")[1:2] == ["release"])
 
 
+def _token(port: int) -> str:
+    return f"rule dma-port-{port}-frames"
+
+
 def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receipt:
     if case not in STREAM_CASES:
         raise ValueError(f"unknown stream case {case!r}")
@@ -174,6 +178,8 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
             raise ValueError(f"dma port {frame[1]}: frame record after the halt: {record}")
         if halt := HALTED.match(text_):
             halted.add(halt[1])
+    # A rule line stands where its port's frame records stand: they must be contiguous, at the
+    # rule line's place among the exact lines, so each block becomes one token in the comparison.
     rules, exact = {}, []
     for line in expected_stream(case):
         if line.startswith("rule "):
@@ -181,6 +187,7 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
             if rule.port in rules:
                 raise ValueError(f"two rules for dma port {rule.port}")
             rules[rule.port] = rule
+            exact.append(_token(rule.port))
         else:
             exact.append(line)
     judged = {port: [] for port in rules}
@@ -189,8 +196,13 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
         frame = FRAME.match(record.split(" ", 1)[1])
         if frame and int(frame[1]) in judged:
             judged[int(frame[1])].append(record)
+            if not rest or rest[-1] != _token(int(frame[1])):
+                rest.append(_token(int(frame[1])))
         else:
             rest.append(record)
+    for port, rule in rules.items():
+        if rule.ignore and not judged[port]:
+            exact.remove(_token(port))
     if _split_releases(rest) != _split_releases(exact):
         raise ValueError(f"unexpected effect records for {case}: {tuple(rest)}")
     for port, rule in rules.items():

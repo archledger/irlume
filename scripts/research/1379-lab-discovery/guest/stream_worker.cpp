@@ -264,8 +264,11 @@ void ir_setup(Route &r)
     must(r.video, VIDIOC_STREAMON, &type, "streamon");
 }
 
-// What the frames and events showed: sequences, sizes, words and FRAME_SYNC sequences.
+// What the frames and events showed: sequences, sizes, words and FRAME_SYNC sequences up to LAST,
+// the case's last frame; a later event, which a delayed worker may read, is ignored.
 struct Capture {
+    explicit Capture(unsigned last_sync) : last(last_sync) {}
+    unsigned last;
     std::vector<unsigned> seq;
     std::set<unsigned> sync, bytes;
     bool words = true;
@@ -289,7 +292,7 @@ void drain_events(const Route &r, Capture &c)
                 return;
             failed("dqevent", errno);
         }
-        if (ev.type == V4L2_EVENT_FRAME_SYNC)
+        if (ev.type == V4L2_EVENT_FRAME_SYNC && ev.u.frame_sync.frame_sequence <= c.last)
             c.sync.insert(ev.u.frame_sync.frame_sequence);
     }
 }
@@ -382,7 +385,7 @@ std::string stream_ir()
 {
     Route r = open_ir();
     ir_setup(r);
-    Capture c;
+    Capture c(5);
     for (unsigned i = 0; i < kBuffers; i++)
         if (int e = dequeue(r, c))
             failed("dqbuf", e);
@@ -396,7 +399,7 @@ std::string empty_entry()
     ask("arm dma-empty-entry 4", "armed");
     Route r = open_ir();
     ir_setup(r);
-    Capture c;
+    Capture c(4);
     for (unsigned i = 0; i < 2; i++)
         if (int e = dequeue(r, c))
             failed("dqbuf", e);

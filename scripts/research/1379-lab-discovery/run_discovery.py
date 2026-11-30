@@ -325,8 +325,9 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     serial = receipt / "serial.log"
     args = qemu_args(kernel, initramfs, serial, case, nonce)
     receipt.mkdir(mode=0o700)
+    stamp = f"development run of {case} from {build}: not evidence\n" if development else ""
     if development:
-        (receipt / DEVELOPMENT_STAMP).write_text(f"development run of {case} from {build}: not evidence\n")
+        (receipt / DEVELOPMENT_STAMP).write_text(stamp)
     env = {"PATH": "/usr/bin", "LC_ALL": "C", "HOME": str(receipt)}
     opts = dict(stdin=subprocess.DEVNULL, close_fds=True, env=env)
     version = subprocess.run((run_guest.QEMU, "--version"), capture_output=True, text=True,
@@ -343,8 +344,9 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
+    # A development receipt opens with the stamp's line, so it stays marked when copied alone.
     (receipt / "verified.txt").write_text(
-        f"{nonce} {case}\n" + "\n".join(verified.events + verified.effects) + "\n")
+        stamp + f"{nonce} {case}\n" + "\n".join(verified.events + verified.effects) + "\n")
     return verified
 
 

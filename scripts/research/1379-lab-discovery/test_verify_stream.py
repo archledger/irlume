@@ -1,3 +1,8 @@
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
 import unittest
 
 import run_discovery as rd
@@ -187,6 +192,143 @@ class StreamVerifierTests(unittest.TestCase):
                               ("frame after the halt", after_halt), ("no fault", without_fault)):
             with self.assertRaises(ValueError, msg=name):
                 vs.check_stream(serial("empty-entry", effects), NONCE, "empty-entry", 0)
+
+    # A rule line stands where the port's frame records stand: contiguous, at its position among the exact lines.
+    def test_frame_records_after_standby_fail(self):
+        good = records("stream-ir", frames(done=6, start_only=False))
+        standby = good.index(f"1 worker sensor {IR} standby")
+        # Frames 0 to 5 in place and frame 6 delivered after the sensor's standby: in sequence, out of place.
+        late = good[:standby + 1] + ["1 kernel dma 1 frame 6 start",
+                                     f"1 kernel dma 1 frame 6 done slot 6 bytes {BYTES}"] + good[standby + 1:]
+        vs.check_stream(serial("stream-ir", records("stream-ir", frames(done=7, start_only=False))), NONCE,
+                        "stream-ir", 0)
+        moved = [r for r in good if " dma 1 frame " not in r]
+        moved[moved.index(f"1 worker sensor {IR} standby") + 1:1] = frames()
+        for name, effects in (("one frame after standby", late), ("every frame after standby", moved)):
+            with self.assertRaisesRegex(ValueError, "unexpected effect records", msg=name):
+                vs.check_stream(serial("stream-ir", effects), NONCE, "stream-ir", 0)
+
+    def test_frame_records_before_the_canary_fail(self):
+        rest = [r for r in records("stream-ir", frames()) if " dma 1 frame " not in r]
+        with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+            vs.check_stream(serial("stream-ir", frames() + rest), NONCE, "stream-ir", 0)
+
+    def test_frame_records_after_the_releases_fail(self):
+        rest = [r for r in records("stream-ir", frames()) if " dma 1 frame " not in r]
+        with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+            vs.check_stream(serial("stream-ir", rest + frames()), NONCE, "stream-ir", 0)
+
+    def test_the_fault_before_frame_1_fails_empty_entry(self):
+        good = records("empty-entry", empty_entry_dma())
+        fault = "1 kernel fault dma-empty-entry fired"
+        early = [r for r in good if r != fault]
+        early.insert(early.index("1 kernel dma 1 frame 1 start"), fault)
+        with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+            vs.check_stream(serial("empty-entry", early), NONCE, "empty-entry", 0)
+        vs.check_stream(serial("empty-entry", good), NONCE, "empty-entry", 0)
+
+    def test_the_shared_receipts_still_verify(self):
+        share = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a/task-5/cases")
+        if not share.is_dir():
+            self.skipTest(f"no shared receipts at {share}")
+        for case in vs.STREAM_CASES:
+            first = [line for line in (share / case / "verified.txt").read_text().splitlines()
+                     if re.fullmatch(r"[0-9a-f]{32} " + re.escape(case), line)]
+            self.assertEqual(len(first), 1, case)
+            nonce = first[0].split(" ")[0]
+            vs.check_stream(rd.read_serial(share / case / "serial.log"), nonce, case, 0)
+
+
+# Compiles the worker into a host harness whose ioctl hands out FRAME_SYNC events, and runs its event
+# drain and report: the real code of both drains, with no guest.
+HARNESS = r"""
+#include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <deque>
+#define ioctl fake_ioctl
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+#undef ioctl
+
+static std::deque<unsigned> pending;
+
+extern "C" int fake_ioctl(int, unsigned long request, ...) noexcept
+{
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (request != VIDIOC_DQEVENT) {
+        errno = ENOTTY;
+        return -1;
+    }
+    if (pending.empty()) {
+        errno = ENOENT;
+        return -1;
+    }
+    v4l2_event *ev = static_cast<v4l2_event *>(arg);
+    *ev = {};
+    ev->type = V4L2_EVENT_FRAME_SYNC;
+    ev->u.frame_sync.frame_sequence = pending.front();
+    pending.pop_front();
+    return 0;
+}
+
+// Each argument is one drain: a comma-separated list of the sequences pending at that drain.
+int main(int argc, char **argv)
+{
+    Route r;
+    Capture c(static_cast<unsigned>(std::atoi(argv[1])));
+    for (int i = 2; i < argc; i++) {
+        char *p = argv[i];
+        while (*p) {
+            pending.push_back(static_cast<unsigned>(std::strtoul(p, &p, 10)));
+            if (*p == ',')
+                p++;
+        }
+        drain_events(r, c);
+    }
+    std::printf("%s\n", summary(c).c_str());
+    return 0;
+}
+"""
+
+
+class StreamWorkerTests(unittest.TestCase):
+    def harness(self, last, *drains):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+            source, binary = Path(temp) / "harness.cpp", Path(temp) / "harness"
+            source.write_text(HARNESS)
+            build = subprocess.run(
+                ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1",
+                 "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(source), "-o", str(binary)),
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run((str(binary), str(last), *drains), capture_output=True, text=True, timeout=10,
+                                 env={"PATH": os.environ.get("PATH", "/usr/bin")})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return re.search(r"sync=(\S+)", run.stdout)[1]
+
+    def test_stream_ir_ignores_an_event_after_frame_5(self):
+        # The drain inside a dequeue reads 6 with the rest, then the final drain reads it alone.
+        self.assertEqual(self.harness(5, "0,1,2,3,4,5,6"), "0-5")
+        self.assertEqual(self.harness(5, "0,1,2", "3,4,5", "6"), "0-5")
+        self.assertEqual(self.harness(5, "0,1,2,3,4", "6"), "0-4")
+
+    def test_empty_entry_ignores_an_event_after_frame_4(self):
+        self.assertEqual(self.harness(4, "0,1,2,3,4,5"), "0-4")
+        self.assertEqual(self.harness(4, "0,1", "2,3,4", "5"), "0-4")
+
+    def test_each_case_bounds_its_events(self):
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        cases = {name: worker.split(f"std::string {name}()", 1)[1].split("\n}\n", 1)[0]
+                 for name in ("stream_ir", "empty_entry")}
+        self.assertIn("Capture c(5);", cases["stream_ir"])
+        self.assertIn("Capture c(4);", cases["empty_entry"])
+        # Both drains, in each dequeue and after the last, add to that one capture.
+        self.assertEqual(worker.count("drain_events(r, c);"), 4)
 
 
 if __name__ == "__main__":

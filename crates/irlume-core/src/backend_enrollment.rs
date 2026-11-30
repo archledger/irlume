@@ -797,7 +797,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let fixture = Fixture::new("backend-remove-all-retry");
+        let _fixture = Fixture::new("backend-remove-all-retry");
         let _account = account::remember(USER, UID);
         let hybrid = EnrollmentStore::for_backend(Backend::Hybrid);
         hybrid.save(&enrollment("embed:retry-fixture")).unwrap();

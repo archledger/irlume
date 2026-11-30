@@ -108,12 +108,13 @@ def passive(nobody=False):
     return run(*argv).stdout
 
 
-# MainPID and NRestarts of the daemon that last reported ready.
+# MainPID, NRestarts and main-process start time of the daemon that last
+# reported ready. The start time catches a reused PID that NRestarts misses.
 READY = None
 
 
 def daemon_identity():
-    return {key: int(service(key)) for key in ("MainPID", "NRestarts")}
+    return {key: int(service(key)) for key in ("MainPID", "NRestarts", "ExecMainStartTimestampMonotonic")}
 
 
 def require_same_daemon(case):
@@ -653,20 +654,21 @@ def profile_negative_control():
         raise RuntimeError("missing second LiteRT result was accepted")
 
 
-def restart_negative_control():
-    # systemd restarted the daemon after both passive probes; the PID was reused.
-    state = {"MainPID": "4242", "NRestarts": "0"}
+def restart_negative_control(field, new, what):
+    # The daemon changed after both passive probes; only `field` shows it.
+    state = {"MainPID": "4242", "NRestarts": "0", "ExecMainStartTimestampMonotonic": "1000"}
+    old = state[field]
 
     def fake_passive(nobody=False):
         if nobody:
-            state["NRestarts"] = "1"
+            state[field] = new
         return "Active: LiteRT (engine ready, not authentication qualification)\n"
 
     class FakeProc:
         def read_text(self):
             return "irlumed (enforce)\n"
 
-    real = {"service": service, "passive": passive, "Path": Path}
+    real = {"service": service, "passive": passive, "Path": Path, "READY": READY}
     samefile = os.path.samefile
     globals().update(service=lambda name, unit="irlumed.service": state[name], passive=fake_passive,
                      Path=lambda p: FakeProc() if str(p).startswith("/proc/4242/") else real["Path"](p))
@@ -674,11 +676,11 @@ def restart_negative_control():
     try:
         ready_for("LiteRT")
     except RuntimeError as error:
-        require(str(error) == "LiteRT readiness: the daemon that reported ready changed (NRestarts 0 -> 1)",
-                f"restart refused for the wrong reason: {error}")
-        print("daemon restart after readiness refused (fixture only; no guest claim)")
+        require(str(error) == f"LiteRT readiness: the daemon that reported ready changed ({field} {old} -> {new})",
+                f"{what} refused for the wrong reason: {error}")
+        print(f"{what} after readiness refused (fixture only; no guest claim)")
     else:
-        raise RuntimeError("daemon restart after readiness was credited to the ready daemon")
+        raise RuntimeError(f"{what} after readiness was credited to the ready daemon")
     finally:
         globals().update(real)
         os.path.samefile = samefile
@@ -687,7 +689,10 @@ def restart_negative_control():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         profile_negative_control()
-        restart_negative_control()
+        restart_negative_control("NRestarts", "1", "daemon restart with a reused PID")
+        restart_negative_control("ExecMainStartTimestampMonotonic", "2000",
+                                 "daemon start outside the restart counter with a reused PID")
+        restart_negative_control("MainPID", "4343", "daemon replacement")
     elif len(sys.argv) == 4 and sys.argv[1] == "--validate":
         validate_matrix(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1:] == ["--filter"]:

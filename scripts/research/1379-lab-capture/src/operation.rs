@@ -2387,6 +2387,28 @@ mod run_tests {
     }
 
     #[test]
+    fn plain_sink_record_on_a_must_connect_pad_holds() {
+        // The fake follows the unedited reservation, so its receiver and
+        // video sink pads report SINK | MUST_CONNECT; the reservation file
+        // names them plain `sink`, which parses and passes the route check.
+        let lab = Lab::with_text(&[], |t| {
+            assert!(t.contains(" must-connect-sink"));
+            t.replace(" must-connect-sink", " sink")
+        });
+        assert!(fs::read_to_string(&lab.reservation_file)
+            .unwrap()
+            .lines()
+            .any(|l| l.starts_with("entity cio2 ipu3-csi2_0 0x5002 sink source")));
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.push(expect("hold"));
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "graph-mismatch", 2);
+        assert_eq!(lab.writes_after(0), Vec::<String>::new());
+        assert_eq!(lab.count("wrk> phase-begin"), 0);
+    }
+
+    #[test]
     fn topology_version_other_than_reserved_holds() {
         // At the baseline read, before any phase.
         let lab = Lab::new(&[]);

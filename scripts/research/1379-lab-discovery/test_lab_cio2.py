@@ -322,7 +322,7 @@ class PatchTests(unittest.TestCase):
 
     @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
     def test_hooks_sit_in_their_functions_in_the_materialized_file(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as tmp:
             lc.materialize(LINUX, Path(tmp))
             text = (Path(tmp) / "ipu3-cio2.c").read_text()
             self.assertEqual(lc.check_hooks(text), [])
@@ -341,7 +341,7 @@ class PatchTests(unittest.TestCase):
         self.assertIn("#define mutex_destroy(lock) do { } while (0)", added)
         if not HAVE_LINUX:
             self.skipTest(f"pinned Linux tree not at {LINUX}: patch-level checks only")
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as tmp:
             lc.materialize(LINUX, Path(tmp))
             text = (Path(tmp) / "ipu3-cio2.c").read_text()
         uses = [i for i, line in enumerate(text.splitlines()) if "mutex_destroy(" in line]

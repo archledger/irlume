@@ -336,7 +336,7 @@ class VerifierTests(unittest.TestCase):
         script = (rd.HERE / "build_discovery_guest.sh").read_text()
         start = script.index("needed_gate() {")
         gate = script[start:script.index("\n}\n", start) + 3]
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
             stage, record = Path(temp) / "stage", Path(temp) / "record.txt"
             lib = stage / "usr" / "lib"
             lib.mkdir(parents=True)
@@ -421,7 +421,7 @@ class VerifierTests(unittest.TestCase):
         self.assertIn("for round in 1 2; do\n", text)
         loop = text.split("for round in 1 2; do\n", 1)[1].split("; do\n", 1)[0]
         listed = loop.replace("\\\n", " ").split("for case in", 1)[1].split()
-        self.assertEqual(sorted(listed), sorted(rd.CASES))
+        self.assertEqual(sorted(listed), sorted([*rd.CASES, *rd._stream().STREAM_CASES]))
 
     def test_readme_case_tables_are_unbroken(self):
         text = (rd.HERE / "README.md").read_text()
@@ -430,7 +430,7 @@ class VerifierTests(unittest.TestCase):
         for i in rows:
             self.assertTrue(lines[i - 1].startswith("|"), f"README line {i + 1} is a table row after a break")
         prose = {"topology", "sim-controls", "stock-baseline"}
-        self.assertEqual({lines[i].split("`")[1] for i in rows}, set(rd.CASES) - prose)
+        self.assertEqual({lines[i].split("`")[1] for i in rows}, {*rd.CASES, *rd._stream().STREAM_CASES} - prose)
         for name in prose:
             self.assertIn(f"`{name}`", text)
 

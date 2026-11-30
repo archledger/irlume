@@ -1056,7 +1056,7 @@ class StreamWorkerTests(unittest.TestCase):
         if guard.returncode != 1:
             self.skipTest(f"a virtual machine runs on this host (pgrep {guard.returncode}: {guard.stdout.split()}); "
                           "the worker harness is not compiled beside it")
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
             source, binary = Path(temp) / "harness.cpp", Path(temp) / "harness"
             source.write_text(HARNESS)
             build = subprocess.run(

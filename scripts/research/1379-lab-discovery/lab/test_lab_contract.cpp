@@ -651,6 +651,29 @@ void plain_sink_still_parses()
     CHECK(parse_reservation(reservation_text(text)).has_value());
 }
 
+// cio2_graph()'s receiver and video sink pads carry MUST_CONNECT, so a
+// record that names them plain sink parses but does not match them.
+void plain_sink_record_refuses_a_must_connect_pad()
+{
+    std::string text = contract_with("0x5002 must-connect-sink source", "0x5002 sink source");
+    text = contract_with_text(text, "0x10001 must-connect-sink\n", "0x10001 sink\n");
+    CHECK(text.find("must-connect") == std::string::npos);
+    auto r = parse_reservation(reservation_text(text));
+    CHECK(r.has_value());
+    if (r) {
+        EffectLedger ledger;
+        Verdict v = compare_graph(*r, Role::Cio2, cio2_graph(), ledger);
+        CHECK(!v.ok && v.reason == "pad-set");
+        CHECK(compare_graph(*r, Role::Imgu, imgu_graph(), ledger).ok);
+    }
+    auto contract = parse_contract(text);
+    CHECK(contract.has_value());
+    if (contract) {
+        Verdict v = match_contract_graph(*contract, {cio2_graph(), imgu_graph()});
+        CHECK(!v.ok && v.reason == "contract-graph");
+    }
+}
+
 // A control or format target listed more than once must name one value;
 // otherwise the order of the two effects would decide the final state.
 void contract_refuses_one_target_with_two_values()
@@ -909,6 +932,7 @@ int main()
         {"other_pad_flags_still_refuse", other_pad_flags_still_refuse},
         {"must_connect_tokens_parse", must_connect_tokens_parse},
         {"plain_sink_still_parses", plain_sink_still_parses},
+        {"plain_sink_record_refuses_a_must_connect_pad", plain_sink_record_refuses_a_must_connect_pad},
         {"contract_refuses_one_target_with_two_values", contract_refuses_one_target_with_two_values},
         {"settle_slot_belongs_to_the_admitting_thread", settle_slot_belongs_to_the_admitting_thread},
         {"fmt_effect_requires_result_code", fmt_effect_requires_result_code},

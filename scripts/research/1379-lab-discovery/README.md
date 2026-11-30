@@ -9,7 +9,9 @@ its four receivers and four video nodes come from the pinned `ipu3-cio2`
 driver itself, ported to a platform device by `cio2-port.patch` and bound
 to a simulated register block. The sensors and the ImgU mirror what the
 pinned drivers publish (names, entity functions, pads, link flags,
-capabilities and control ids) without buffers or streaming. The ported
+capabilities and control ids); the sensors stream through the ported
+driver in the [stream cases](#stream-cases), and the ImgU has no buffers
+or streaming. The ported
 driver's receiver and video sink pads carry `MEDIA_PAD_FL_MUST_CONNECT`,
 as the pinned driver's do, and a graph record names such a pad
 `must-connect-sink`. Sensor names,
@@ -220,7 +222,8 @@ proxy after the sensor effects. Only the worker's seccomp filter, which
 refuses the proxy's socket pair, then keeps the proxy process from
 starting.
 
-Run the complete set twice, each case in a fresh emulator instance:
+Run the complete set twice, B03's cases and the [stream cases](#stream-cases),
+each case in a fresh emulator instance:
 
 ```sh
 for round in 1 2; do
@@ -229,18 +232,120 @@ for round in 1 2; do
         effect-unlisted-ctrl effect-unlisted-fmt replace-before-discovery \
         generation-during-discovery hotplug-during-discovery replace-during-discovery \
         replace-after-discovery worker-cgroup-sibling ipa-bad-signature ipa-force-isolation \
-        ipa-env-override ipa-identity-mismatch ipa-replaced-before-factory; do
+        ipa-env-override ipa-identity-mismatch ipa-replaced-before-factory \
+        stream-ir empty-entry stream-front try-fmt link-validate shared-channel \
+        halt-late halt-never receiver-stuck sensor-start-fail sensor-stop-fail \
+        frame-faults frame-repeat strobe-idle-then-stream strobe-left-armed \
+        cutoff-missing detector-absent detector-uncalibrated; do
         python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/r$round-$case" "$case" || exit 1
     done
 done
 ```
 
 Every run needs a new receipt directory and uses its own nonce. B03 passes
-only when every case passes in both rounds, and the five B01/B02 cases in
-`scripts/research/1379-lab-boot` still pass on an image built from the same
-revision. Keep `build.sha256`, `inputs.sha256`, `guest.config` and each
-case's serial log and verifier output with the signed source revision and
-tool versions. Do not attach a guest image to a support issue.
+only when each of its 22 cases passes in both rounds, and the five B01/B02
+cases in `scripts/research/1379-lab-boot` still pass on an image built from
+the same revision; the stream cases pass only when each of the 18 passes in
+both rounds from the same build. Keep `build.sha256`, `inputs.sha256`,
+`guest.config` and each case's serial log and verifier output with the
+signed source revision and tool versions. Do not attach a guest image to a
+support issue.
+
+## Stream cases
+
+The CIO2 driver in this guest is the pinned `ipu3-cio2.c` and `ipu3-cio2.h`,
+produced at build time by `lab_cio2.py` from the pinned tree and the two
+patches in `kernel/book2-lab-sim/`. `cio2-port.patch` changes only the
+hardware access layer: register access, the base address, the interrupt
+line, the platform device in place of PCI, and three lifecycle lines (a
+device reference that is never released, a `mutex_destroy` that does
+nothing, and a `kzalloc` probe that enables runtime power management).
+`cio2-instrumentation.patch` adds the stage records at the stop seams. The
+produced files are never in the repository, and `lab_cio2.py
+check-pristine` shows that the instrumentation patch still applies to the
+pristine pinned files. The driver keeps its pad flags,
+`MEDIA_PAD_FL_MUST_CONNECT` included.
+
+Behind the driver, each sensor runs one hard frame timer, and a frame is
+delivered in its callback. The DMA owns no timer: it walks the driver's
+own FBPT and LOP tables from its read pointer, halts at an entry without
+`VALID`, writes the frame's synthetic words and raises the simulated
+interrupt. Every 8-byte word of a frame carries the sensor's frame number
+and the word's offset, so a repeated or short frame differs from a fresh
+one. Kernel producers write `dma`, `sensor`, `stage`, `fault` and
+`model-optics` records into the effects log; a record no process wrote
+carries the role `kernel`. Records carry metadata only, never pixel bytes.
+
+Each stream case boots `sim.cpio`. The supervisor grants the case's routes
+to the worker, arms the case's faults through the root-only `control` file
+before the `STREAMON` they belong to, calibrates the detector where the
+case says so, launches `/lab/stream-worker <case>` under a capture ioctl
+allowlist and prints the worker's one report line. `verify_stream.py`
+compares the report, the stage records and every other record exactly
+with `contract/expected-stream.txt`, and judges frame records by that
+file's rule lines. "The IR setup" is the IR sensor's link, a 640x480
+`Y10_1X10` format, `VBLANK` 3000 (a 55.7 ms frame period), the
+`IPU3_Y10` video format of 399360 bytes and four buffers queued before
+`STREAMON`, which dequeue as sequences 2 to 5.
+
+| Case | Change | Required result |
+| --- | --- | --- |
+| `stream-ir` | none: the IR setup, four dequeues, `STREAMOFF` | sequences 2 to 5, a `FRAME_SYNC` event for each of 0 to 5, every stop stage in the pinned driver's order |
+| `empty-entry` | `dma-empty-entry 4` | the DMA halts on an entry without `VALID`: two buffers complete, the third dequeue times out, the halt poll still succeeds |
+| `stream-front` | the front sensor at 2592x1944, `VBLANK` at its maximum | a 6469632-byte frame filled through two LOP pages |
+| `try-fmt` | six `TRY_FMT` calls on the video node | the pinned `try_fmt` rules, read from the report |
+| `link-validate` | four starts that must fail, then the IR setup | `ENOLINK`, `EPIPE`, `EINVAL`, `EINVAL`, then a fifth start that streams |
+| `shared-channel` | the front and IR queues share the one DMA channel | no IR buffer completes after the front queue starts or after it stops |
+| `halt-late` | `dma-halt-late` | the halt poll succeeds: `dma-halt ok` |
+| `halt-never` | `dma-halt-never` | `dma-halt timeout`; `STREAMOFF` still returns 0, and the driver logs `can not be halted` |
+| `receiver-stuck` | `receiver-disable-stuck` | `receiver-readback stuck` with `mipibe=1` |
+| `sensor-start-fail` | `sensor-start-fail` | `STREAMON` returns `EIO`, the buffers return queued, no frame and no `standby` record |
+| `sensor-stop-fail` | `sensor-stop-fail` | `STREAMOFF` returns 0; only `standby failed` and the missing `standby` show the sensor still streams |
+| `frame-faults` | `frame-drop 2`, `frame-short 5`, `frame-stall 7` | as [Frame faults](#frame-faults) says |
+| `frame-repeat` | `frame-repeat 2` | as [Frame faults](#frame-faults) says |
+| `strobe-idle-then-stream` | strobe 1 while idle, 0 while streaming | as [the strobe section](#the-ov7251-strobe-and-the-optics-model) says |
+| `strobe-left-armed` | two streams, a cutoff in each | as the strobe section says |
+| `cutoff-missing` | `cutoff-missing` | as the strobe section says |
+| `detector-absent` | `detector-absent` | as the strobe section says |
+| `detector-uncalibrated` | no calibration | as the strobe section says |
+
+Development modes, never evidence:
+
+- `build_discovery_guest.sh --kernel-only` builds the kernel and
+  `sim.cpio` without libcamera.
+- `BOOK2_LAB_INCREMENTAL=1` reuses the tree copy and the kernel build
+  directory beside an existing build directory and marks the new one
+  `DEVELOPMENT-ONLY`; the runner refuses such a build directory.
+- `run_discovery.py --development` admits a build whose record lists fewer
+  than the four images (`bzImage`, `sim.cpio`, `lab.cpio`,
+  `stock.cpio`), today a kernel-only one. It stamps the run three times:
+  a `DEVELOPMENT-RUN` file in the receipt directory, the receipt's first
+  line and the runner's final line.
+
+Without the switch the runner accepts only a build whose record lists all
+four images. Evidence is a fresh scratch, a full build, and both rounds
+from it.
+
+Limits of the simulator:
+
+- It runs on one vCPU under TCG, with the timing of an emulator, not of the
+  hardware. Exposure is not modeled, and a frame starts and ends by the
+  sensor's line time alone.
+- With two receivers enabled, every frame goes through the one channel in
+  the order the frames end. That is a lab decision, not a hardware fact.
+- The DMA's read pointer across a re-enable is not known. The model returns
+  it to 0 at each disable, and every stream begins with `REQBUFS` 0, so
+  each stream numbers its frames from 0 and fills slots 2 to 5.
+- A fault fires at a driver event, never at a time, and each case arms
+  faults on one receiver only.
+- The ImgU still mirrors B03's graph without buffers or streaming.
+- Three checks can only refuse a correct run, never pass a wrong one, and
+  each such refusal is a recorded rerun, never an edit of the expectation:
+  `sensor-stop-fail` when a frame record lands between the refused standby
+  and the receiver's disable; the three cases with a step during a stream
+  (`strobe-idle-then-stream`, `strobe-left-armed`, `cutoff-missing`), whose
+  step must come within about 48 ms; and `strobe-left-armed` when a
+  frame-start event left from its first stream ends its second wait.
 
 ## Frame faults
 
@@ -398,8 +503,9 @@ What the model leaves out:
 light is emitted or measured. The emitter, the cutoff and the detector stand
 for what a consumer must check, not for what a real camera does.
 
-These results concern the simulated graph in this guest only. They say
-nothing about the real Book 2 graph, its drivers' effects, teardown,
+These results, B03's and the stream cases', concern the simulated graph
+and its modeled hardware in this guest only. They say nothing about the
+real Book 2: its graph, its drivers' effects, its streaming, teardown,
 optical state or authentication. B04 through B11 need their own plan and
 B12 remains a separate attended-device decision; no hardware run or
 reporter contact follows from this result.

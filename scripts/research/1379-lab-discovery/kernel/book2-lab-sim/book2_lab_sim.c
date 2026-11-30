@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Guest-only simulated IPU3 media graph for the irlume Book 2 discovery lab.
  *
@@ -35,12 +35,12 @@
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-subdev.h>
 
+#include "book2_lab_log.h"
+
 #define SIM_PORTS 4
 #define SIM_PIPES 2
 #define SIM_IMGU_NODES 5
 #define SIM_SENSORS 3
-#define SIM_LOG_SIZE 8192
-#define SIM_TEXT 112
 
 /* From the pinned staging uapi header intel-ipu3.h. */
 #define SIM_CID_INTEL_IPU3_MODE (V4L2_CID_USER_BASE + 0x10c0 + 1)
@@ -51,27 +51,11 @@ static unsigned int front_port;
 module_param(front_port, uint, 0444);
 MODULE_PARM_DESC(front_port, "CSI-2 port of the simulated front sensor (0 or 3)");
 
-struct sim_record {
-	u64 seq;
-	u32 instance;
-	pid_t tgid;
-	char text[SIM_TEXT];
-};
-
-static struct {
-	spinlock_t lock;
-	u64 count;
-	u64 dropped;
-	struct sim_record rec[SIM_LOG_SIZE];
-} sim_log = { .lock = __SPIN_LOCK_UNLOCKED(sim_log.lock) };
-
 struct sim_instance;
 
 struct sim_node {
+	struct book2_lab_node lab;
 	struct sim_instance *inst;
-	char name[48];
-	atomic_t opens;
-	struct list_head list;
 };
 
 struct sim_handler {
@@ -140,8 +124,6 @@ struct sim_instance {
 
 static struct sim_instance *sim_current;
 static DEFINE_MUTEX(sim_control_lock);
-static LIST_HEAD(sim_nodes);
-static DEFINE_MUTEX(sim_nodes_lock);
 static atomic_t sim_bump_armed = ATOMIC_INIT(0);
 static atomic_t sim_media_armed = ATOMIC_INIT(0);
 /* Serializes the extra media device; taken under the control lock or a subdev state lock. */
@@ -157,87 +139,24 @@ static atomic_t sim_pause_point = ATOMIC_INIT(SIM_PAUSE_NONE);
 static DECLARE_WAIT_QUEUE_HEAD(sim_pause_wq);
 static bool sim_paused;
 
-static __printf(2, 3) void sim_record(u32 instance, const char *fmt, ...)
-{
-	char text[SIM_TEXT];
-	unsigned long flags;
-	va_list ap;
-	int len;
-
-	va_start(ap, fmt);
-	len = vsnprintf(text, sizeof(text), fmt, ap);
-	va_end(ap);
-
-	spin_lock_irqsave(&sim_log.lock, flags);
-	if (len < 0 || len >= (int)sizeof(text) || sim_log.count >= SIM_LOG_SIZE) {
-		sim_log.dropped++;
-	} else {
-		struct sim_record *r = &sim_log.rec[sim_log.count];
-
-		r->seq = sim_log.count + 1;
-		r->instance = instance;
-		r->tgid = task_tgid_nr(current);
-		strscpy(r->text, text, sizeof(r->text));
-		sim_log.count++;
-	}
-	spin_unlock_irqrestore(&sim_log.lock, flags);
-}
-
 /* Hold the calling worker, once per arming, until the supervisor writes resume or 20 s pass. */
 static void sim_pause(u32 instance, int point)
 {
 	if (atomic_cmpxchg(&sim_pause_point, point, SIM_PAUSE_NONE) != point)
 		return;
 	WRITE_ONCE(sim_paused, true);
-	sim_record(instance, "control paused");
+	book2_lab_record_instance(instance, "control paused");
 	if (wait_event_timeout(sim_pause_wq, !READ_ONCE(sim_paused), 20 * HZ))
-		sim_record(instance, "control resumed");
+		book2_lab_record_instance(instance, "control resumed");
 	else
-		sim_record(instance, "control pause-timeout");
+		book2_lab_record_instance(instance, "control pause-timeout");
 	WRITE_ONCE(sim_paused, false);
-}
-
-static void sim_label(char *out, size_t size, const char *name)
-{
-	size_t i;
-
-	strscpy(out, name, size);
-	for (i = 0; out[i]; i++)
-		if (out[i] == ' ')
-			out[i] = '_';
-}
-
-static __printf(3, 4) void sim_node_record(struct sim_node *node, const char *kind,
-					   const char *fmt, ...)
-{
-	char label[sizeof(node->name)], rest[SIM_TEXT];
-	va_list ap;
-	int len;
-
-	sim_label(label, sizeof(label), node->name);
-	va_start(ap, fmt);
-	len = vsnprintf(rest, sizeof(rest), fmt, ap);
-	va_end(ap);
-	if (len < 0 || len >= (int)sizeof(rest)) {
-		unsigned long flags;
-
-		/* Too long to record exactly: count it as dropped. */
-		spin_lock_irqsave(&sim_log.lock, flags);
-		sim_log.dropped++;
-		spin_unlock_irqrestore(&sim_log.lock, flags);
-		return;
-	}
-	sim_record(node->inst->id, "%s %s%s%s", kind, label, rest[0] ? " " : "", rest);
 }
 
 static void sim_node_init(struct sim_node *node, struct sim_instance *inst, const char *name)
 {
 	node->inst = inst;
-	strscpy(node->name, name, sizeof(node->name));
-	atomic_set(&node->opens, 0);
-	mutex_lock(&sim_nodes_lock);
-	list_add_tail(&node->list, &sim_nodes);
-	mutex_unlock(&sim_nodes_lock);
+	book2_lab_node_init(&node->lab, inst->id, name);
 }
 
 /* Sensors, mirroring the pinned drivers' control ids and read-only flags. */
@@ -304,7 +223,7 @@ static int sim_try_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct sim_handler *h = container_of(ctrl->handler, struct sim_handler, hdl);
 
-	sim_node_record(h->node, "ctrl", "0x%x=%d", ctrl->id, ctrl->val);
+	book2_lab_node_record(&h->node->lab, "ctrl", "0x%x=%d", ctrl->id, ctrl->val);
 	return 0;
 }
 
@@ -322,8 +241,8 @@ static int sim_sd_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
 	struct sim_node *node = v4l2_get_subdevdata(sd);
 
-	atomic_inc(&node->opens);
-	sim_node_record(node, "open", "%s", "");
+	atomic_inc(&node->lab.opens);
+	book2_lab_node_record(&node->lab, "open", "%s", "");
 	return 0;
 }
 
@@ -331,8 +250,8 @@ static int sim_sd_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 {
 	struct sim_node *node = v4l2_get_subdevdata(sd);
 
-	sim_node_record(node, "release", "%s", "");
-	atomic_dec(&node->opens);
+	book2_lab_node_record(&node->lab, "release", "%s", "");
+	atomic_dec(&node->lab.opens);
 	return 0;
 }
 
@@ -391,17 +310,18 @@ static int sim_sensor_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	format->format = *fmt;
-	sim_node_record(&s->node, "fmt", "%u %s 0x%x %ux%u", format->pad,
+	book2_lab_node_record(&s->node.lab, "fmt", "%u %s 0x%x %ux%u", format->pad,
 			format->which == V4L2_SUBDEV_FORMAT_ACTIVE ? "active" : "try",
 			fmt->code, fmt->width, fmt->height);
 	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && s->front &&
 	    atomic_xchg(&sim_bump_armed, 0)) {
-		sim_record(s->node.inst->id, "control bump-fired");
+		book2_lab_record_instance(s->node.inst->id, "control bump-fired");
 		sim_extra_register(s->node.inst);
 	}
 	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && s->front &&
 	    atomic_xchg(&sim_media_armed, 0))
-		sim_record(s->node.inst->id, "control media-%s", sim_add_media() ? "failed" : "fired");
+		book2_lab_record_instance(s->node.inst->id, "control media-%s",
+					  sim_add_media() ? "failed" : "fired");
 	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && s->front)
 		sim_pause(s->node.inst->id, SIM_PAUSE_FRONT_FMT);
 	return 0;
@@ -468,7 +388,7 @@ static int sim_bridge_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *
 	struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(state, format->pad);
 
 	*fmt = format->format;
-	sim_node_record(node, "fmt", "%u %s 0x%x %ux%u", format->pad,
+	book2_lab_node_record(&node->lab, "fmt", "%u %s 0x%x %ux%u", format->pad,
 			format->which == V4L2_SUBDEV_FORMAT_ACTIVE ? "active" : "try",
 			fmt->code, fmt->width, fmt->height);
 	return 0;
@@ -479,7 +399,7 @@ static int sim_bridge_set_selection(struct v4l2_subdev *sd, struct v4l2_subdev_s
 {
 	struct sim_node *node = v4l2_get_subdevdata(sd);
 
-	sim_node_record(node, "sel", "%u 0x%x %d,%d,%ux%u", sel->pad, sel->target,
+	book2_lab_node_record(&node->lab, "sel", "%u 0x%x %d,%d,%ux%u", sel->pad, sel->target,
 			sel->r.left, sel->r.top, sel->r.width, sel->r.height);
 	return 0;
 }
@@ -529,8 +449,8 @@ static int sim_video_open(struct file *file)
 
 	if (ret)
 		return ret;
-	atomic_inc(&node->opens);
-	sim_node_record(node, "open", "%s", "");
+	atomic_inc(&node->lab.opens);
+	book2_lab_node_record(&node->lab, "open", "%s", "");
 	return 0;
 }
 
@@ -538,8 +458,8 @@ static int sim_video_release(struct file *file)
 {
 	struct sim_node *node = video_drvdata(file);
 
-	sim_node_record(node, "release", "%s", "");
-	atomic_dec(&node->opens);
+	book2_lab_node_record(&node->lab, "release", "%s", "");
+	atomic_dec(&node->lab.opens);
 	return v4l2_fh_release(file);
 }
 
@@ -621,18 +541,12 @@ static const struct v4l2_ioctl_ops sim_ioctl_ops = {
 
 /* Links. */
 
-static int sim_link_notify(struct media_link *link, u32 flags, unsigned int notification)
+/* The log's link notifier calls this after it records the change. */
+void book2_lab_sim_link_changed(struct media_link *link, u32 flags)
 {
 	struct media_device *mdev = link->graph_obj.mdev;
 	struct sim_instance *inst = dev_get_drvdata(mdev->dev);
-	char source[48], sink[48];
 
-	if (notification != MEDIA_DEV_NOTIFY_POST_LINK_CH)
-		return 0;
-	sim_label(source, sizeof(source), link->source->entity->name);
-	sim_label(sink, sizeof(sink), link->sink->entity->name);
-	sim_record(inst->id, "%s %s:%u %s:%u 0x%x", link->flags == flags ? "link" : "link-failed",
-		   source, link->source->index, sink, link->sink->index, flags);
 	/*
 	 * Only sensor entities are sim_sensor subdevs; the pause follows the front
 	 * link enable. This notifier runs under the CIO2 graph lock, so reading the
@@ -643,10 +557,7 @@ static int sim_link_notify(struct media_link *link, u32 flags, unsigned int noti
 	    link->source->entity->function == MEDIA_ENT_F_CAM_SENSOR &&
 	    container_of(media_entity_to_v4l2_subdev(link->source->entity), struct sim_sensor, sd)->front)
 		sim_pause(inst->id, SIM_PAUSE_FRONT_LINK);
-	return 0;
 }
-
-static const struct media_device_ops sim_media_ops = { .link_notify = sim_link_notify };
 
 /* Registration. */
 
@@ -658,7 +569,7 @@ static int sim_media_init(struct media_device *mdev, struct platform_device *pde
 	strscpy(mdev->model, model, sizeof(mdev->model));
 	snprintf(mdev->bus_info, sizeof(mdev->bus_info), "platform:%s", dev_name(&pdev->dev));
 	mdev->hw_revision = 0;
-	mdev->ops = &sim_media_ops;
+	mdev->ops = &book2_lab_media_ops;
 	media_device_init(mdev);
 	return 0;
 }
@@ -990,37 +901,7 @@ static int sim_add_media(void)
 	return media_device_register(&sim_extra_mdev);
 }
 
-/* debugfs: effects and open counts (read), control (write). Root only. */
-
-static int sim_effects_show(struct seq_file *m, void *unused)
-{
-	unsigned long flags;
-	u64 i;
-
-	spin_lock_irqsave(&sim_log.lock, flags);
-	seq_printf(m, "dropped %llu\n", sim_log.dropped);
-	for (i = 0; i < sim_log.count; i++)
-		seq_printf(m, "%llu %u %d %s\n", sim_log.rec[i].seq, sim_log.rec[i].instance,
-			   sim_log.rec[i].tgid, sim_log.rec[i].text);
-	spin_unlock_irqrestore(&sim_log.lock, flags);
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(sim_effects);
-
-static int sim_open_counts_show(struct seq_file *m, void *unused)
-{
-	struct sim_node *node;
-	char label[48];
-
-	mutex_lock(&sim_nodes_lock);
-	list_for_each_entry(node, &sim_nodes, list) {
-		sim_label(label, sizeof(label), node->name);
-		seq_printf(m, "%u %s %d\n", node->inst->id, label, atomic_read(&node->opens));
-	}
-	mutex_unlock(&sim_nodes_lock);
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(sim_open_counts);
+/* debugfs: control (write), root only; effects and open_counts are the log's. */
 
 static ssize_t sim_control_write(struct file *file, const char __user *ubuf, size_t len,
 				 loff_t *ppos)
@@ -1041,7 +922,7 @@ static ssize_t sim_control_write(struct file *file, const char __user *ubuf, siz
 	if (!sim_current) {
 		ret = -ENODEV;
 	} else if (!strcmp(cmd, "replace")) {
-		sim_record(sim_current->id, "control replace");
+		book2_lab_record_instance(sim_current->id, "control replace");
 		sim_instance_unregister(sim_current);
 		next = sim_instance_create(sim_current->id + 1);
 		if (IS_ERR(next)) {
@@ -1051,28 +932,28 @@ static ssize_t sim_control_write(struct file *file, const char __user *ubuf, siz
 			sim_current = next;
 		}
 	} else if (!strcmp(cmd, "add-entity")) {
-		sim_record(sim_current->id, "control add-entity");
+		book2_lab_record_instance(sim_current->id, "control add-entity");
 		sim_extra_register(sim_current);
 		ret = sim_current->extra_registered ? 0 : -EIO;
 	} else if (!strcmp(cmd, "add-media")) {
-		sim_record(sim_current->id, "control add-media");
+		book2_lab_record_instance(sim_current->id, "control add-media");
 		ret = sim_add_media();
 	} else if (!strcmp(cmd, "bump-on-front-fmt")) {
-		sim_record(sim_current->id, "control bump-on-front-fmt");
+		book2_lab_record_instance(sim_current->id, "control bump-on-front-fmt");
 		atomic_set(&sim_bump_armed, 1);
 	} else if (!strcmp(cmd, "add-media-on-front-fmt")) {
-		sim_record(sim_current->id, "control add-media-on-front-fmt");
+		book2_lab_record_instance(sim_current->id, "control add-media-on-front-fmt");
 		atomic_set(&sim_media_armed, 1);
 	} else if (!strcmp(cmd, "canary")) {
-		sim_record(sim_current->id, "control canary");
+		book2_lab_record_instance(sim_current->id, "control canary");
 	} else if (!strcmp(cmd, "pause-on-front-link")) {
-		sim_record(sim_current->id, "control pause-on-front-link");
+		book2_lab_record_instance(sim_current->id, "control pause-on-front-link");
 		atomic_set(&sim_pause_point, SIM_PAUSE_FRONT_LINK);
 	} else if (!strcmp(cmd, "pause-on-front-fmt")) {
-		sim_record(sim_current->id, "control pause-on-front-fmt");
+		book2_lab_record_instance(sim_current->id, "control pause-on-front-fmt");
 		atomic_set(&sim_pause_point, SIM_PAUSE_FRONT_FMT);
 	} else if (!strcmp(cmd, "resume")) {
-		sim_record(sim_current->id, "control resume");
+		book2_lab_record_instance(sim_current->id, "control resume");
 		WRITE_ONCE(sim_paused, false);
 		wake_up(&sim_pause_wq);
 	} else {
@@ -1128,8 +1009,7 @@ static int __init sim_init(void)
 	}
 	sim_current = inst;
 	dir = debugfs_create_dir("book2_lab_sim", NULL);
-	debugfs_create_file("effects", 0400, dir, NULL, &sim_effects_fops);
-	debugfs_create_file("open_counts", 0400, dir, NULL, &sim_open_counts_fops);
+	book2_lab_log_debugfs(dir);
 	debugfs_create_file("control", 0200, dir, NULL, &sim_control_fops);
 	return 0;
 }

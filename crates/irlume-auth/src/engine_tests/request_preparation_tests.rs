@@ -72,6 +72,76 @@ fn fixture_split_binding() -> storage::CameraBinding {
 }
 
 #[test]
+fn backend_request_preparation_round_trip_keeps_both_profiles() {
+    use irlume_common::backend::{Backend, Selection};
+    use irlume_core::backend_enrollment::EnrollmentStore;
+    let _env = env_guard();
+    let mut shared = shared();
+    let _fixture = Fixture::new(false);
+    let user = "backend-request-fixture";
+    let _account = irlume_core::account::remember(user, 4042);
+    let stable = EnrollmentStore::HYBRID;
+    let lite = EnrollmentStore::for_backend(Backend::LiteRt);
+    let model = shared.engine.embed_space().to_owned();
+    let enrollment = |name: &str, space: &str| {
+        let mut enrollment = storage::Enrollment::new(user);
+        enrollment.profiles.push(storage::FaceProfile {
+            name: "same profile".into(),
+            scans: vec![storage::FaceScan {
+                name: name.into(),
+                rgb: vec![],
+                ir: None,
+                embed_space: Some(space.into()),
+                ir_space: None,
+                ir_center_edge_ratio: 0.0,
+                ir_brightness: 0.0,
+                pitch: 0.0,
+                captured_at: None,
+            }],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        });
+        enrollment
+    };
+    stable.save(&enrollment("stable scan", &model)).unwrap();
+    shared.engine.set_fixture_profile_selection(Selection {
+        backend: Backend::LiteRt,
+        generation: [1; 16],
+    });
+    let window = || AuthenticationWindow::new(GRACE_WINDOW_MS);
+    assert!(shared
+        .engine
+        .load_request_enrollment(user, window(), false, None)
+        .unwrap()
+        .is_none());
+    lite.save(&enrollment("LiteRT scan", "embed:different-fixture"))
+        .unwrap();
+    for (backend, scan, compatible) in [
+        (Backend::Hybrid, "stable scan", 1),
+        (Backend::LiteRt, "LiteRT scan", 0),
+        (Backend::Hybrid, "stable scan", 1),
+        (Backend::LiteRt, "LiteRT scan", 0),
+    ] {
+        shared.engine.set_fixture_profile_selection(Selection {
+            backend,
+            generation: [2; 16],
+        });
+        let snapshot = shared
+            .engine
+            .load_request_enrollment(user, window(), false, None)
+            .unwrap()
+            .unwrap();
+        let profile = &snapshot.enrollment.profiles[0];
+        assert_eq!(profile.scans[0].name, scan);
+        assert_eq!(profile.scans_in(&model), compatible);
+    }
+    shared.engine.set_fixture_profile_selection(Selection {
+        backend: Backend::Hybrid,
+        generation: [0; 16],
+    });
+}
+
+#[test]
 fn guarded_split_preparation_keeps_whole_binding_and_restores_without_camera_work() {
     let _env = env_guard();
     let mut shared = shared();
@@ -814,6 +884,7 @@ fn guarded_split_secondary_real_intent_is_issued_only_after_retained_machine_adm
         let called = Cell::new(false);
         let result = publish_camera_group_with(
             CameraGroupPublication {
+                namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
                 user: &enrollment.user,
                 pair: &pair,
                 group_id: &group,
@@ -1598,6 +1669,7 @@ fn operation_choice_group_refusal_after_preparation_cannot_recover_forward() {
     let called = Cell::new(false);
     let result = publish_camera_group_with(
         CameraGroupPublication {
+            namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
             user: &enrollment.user,
             pair: &pair,
             group_id: "cam-1234-0001-ordinary",
@@ -1640,6 +1712,7 @@ fn operation_choice_group_refusal_after_preparation_cannot_recover_forward() {
     let request = shared.engine.prepare_enrollment_camera(&current).unwrap();
     let published = publish_camera_group_with(
         CameraGroupPublication {
+            namespace: irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
             user: &enrollment.user,
             pair: &pair,
             group_id: "cam-1234-0001-ordinary",

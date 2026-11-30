@@ -1,0 +1,681 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Admission of the loaded units, pure over what the manager answered.
+//!
+//! This is the list of ADR-0043 §6: the platform, both units, the manager,
+//! the service and socket properties and the display manager, each checked
+//! against the stock Debian 12 layout the fixture captured. A refusal names
+//! the property. Nothing here reads anything: the adapter reads, this decides.
+
+use irlume_common::backend::Backend;
+use irlume_common::backend_activation::PlatformReason;
+use irlume_common::backend_env::payload_relevant;
+use irlume_common::backend_receipt::{DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH, STOCK_EXEC_ENV};
+use irlume_common::SOCKET_PATH;
+use std::collections::BTreeMap;
+
+/// A file's identity on this machine: its device and inode.
+pub(crate) type Identity = (u64, u64);
+
+/// The service unit the stock package installs.
+pub(crate) const SERVICE_UNIT: &str = "irlumed.service";
+/// The socket unit the stock package installs.
+pub(crate) const SOCKET_UNIT: &str = "irlumed.socket";
+/// The display manager version 1 supports.
+pub(crate) const LIGHTDM: &str = "lightdm.service";
+/// The alias systemd resolves to the installed display manager.
+pub(crate) const DISPLAY_MANAGER: &str = "display-manager.service";
+/// The directories a unit's drop-ins may be loaded from.
+const UNIT_ROOTS: [&str; 3] = [
+    "/etc/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
+
+/// What the manager says about itself.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Manager {
+    pub version: String,
+    pub architecture: String,
+    pub n_jobs: u32,
+    pub jobs: usize,
+}
+
+/// One loaded unit file as the manager reports it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct UnitFile {
+    pub id: String,
+    pub load_state: String,
+    pub unit_file_state: String,
+    pub fragment_path: String,
+    /// The file `fragment_path` names, once it was opened through trusted
+    /// directories. `None` when that could not be done.
+    pub fragment: Option<Identity>,
+    /// Each drop-in with the file it names, which is `None` when that file
+    /// is not a root-owned regular file that group and others cannot write.
+    pub drop_ins: Vec<(String, Option<Identity>)>,
+    /// `Unit.Conditions` and `Unit.Asserts`: empty in the stock layout.
+    pub conditions: Vec<Condition>,
+    pub asserts: Vec<Condition>,
+    pub transient: bool,
+    pub need_daemon_reload: bool,
+}
+
+/// One row of `Unit.Conditions` or `Unit.Asserts`: the setting, whether it
+/// is a triggering one, whether it is negated, and its parameter. The
+/// result of the last evaluation is not kept.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Condition {
+    pub kind: String,
+    pub trigger: bool,
+    pub negate: bool,
+    pub parameter: String,
+}
+
+impl UnitFile {
+    /// Whether the administrator masked the unit.
+    pub(crate) fn masked(&self) -> bool {
+        self.load_state == "masked" || self.unit_file_state.starts_with("masked")
+    }
+}
+
+/// What the manager says about one unit right now. None of it is
+/// configuration: a stop or a start changes every field.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct State {
+    pub active: String,
+    pub sub: String,
+    pub job: Option<(u32, String)>,
+    pub main_pid: Option<u32>,
+}
+
+impl State {
+    /// The unit is running.
+    pub(crate) fn active(&self) -> bool {
+        self.active == "active"
+    }
+
+    /// The unit is stopped, with nothing pending and no process left.
+    pub(crate) fn dead(&self) -> bool {
+        self.active == "inactive"
+            && self.sub == "dead"
+            && self.job.is_none()
+            && self.main_pid.unwrap_or(0) == 0
+    }
+
+    /// The unit stopped and could not be started, as the manager reports it.
+    pub(crate) fn failed(&self) -> bool {
+        self.active == "failed"
+    }
+}
+
+/// One command row of a unit's `Exec*` list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ExecRow {
+    pub path: String,
+    pub argv: Vec<String>,
+    pub flags: Vec<String>,
+}
+
+/// The service's configuration, as the stock layout fixes it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ServiceConfig {
+    pub exec_start: Vec<ExecRow>,
+    /// Row counts of every other `Exec*Ex` list, by property name.
+    pub other_exec: BTreeMap<&'static str, usize>,
+    pub environment: Vec<String>,
+    pub environment_files: Vec<(String, bool)>,
+    pub pass_environment: Vec<String>,
+    pub unset_environment: Vec<String>,
+    pub user: String,
+    pub group: String,
+    pub working_directory: String,
+    pub root_directory: String,
+    pub root_image: String,
+    pub dynamic_user: bool,
+    pub configuration_directory: Vec<String>,
+    pub configuration_directory_mode: u32,
+    pub runtime_directory: Vec<String>,
+    pub state_directory: Vec<String>,
+    pub cache_directory: Vec<String>,
+    pub logs_directory: Vec<String>,
+    pub private_tmp: bool,
+    pub private_mounts: bool,
+    pub bind_paths: Vec<Bind>,
+    pub bind_read_only_paths: Vec<Bind>,
+    pub read_write_paths: Vec<String>,
+    pub read_only_paths: Vec<String>,
+    pub inaccessible_paths: Vec<String>,
+    pub service_type: String,
+    pub restart: String,
+    pub notify_access: String,
+}
+
+/// One row of a `BindPaths=` or `BindReadOnlyPaths=` list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Bind {
+    pub source: String,
+    pub destination: String,
+    pub ignore: bool,
+    pub flags: u64,
+}
+
+/// The socket's configuration, as the stock layout fixes it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SocketConfig {
+    pub listen: Vec<(String, String)>,
+    pub accept: bool,
+    pub remove_on_stop: bool,
+    pub socket_mode: u32,
+    /// Row counts of each socket `Exec*` list, by property name.
+    pub exec: BTreeMap<&'static str, usize>,
+    /// The `Service` property, which systemd 252's socket interface does not
+    /// have: `None` is "not available", never a guess.
+    pub service: Option<String>,
+}
+
+/// The service unit: its file, its state and its interface's configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Service {
+    pub file: UnitFile,
+    pub state: State,
+    pub config: ServiceConfig,
+}
+
+/// The socket unit: its file, its state and its interface's configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Socket {
+    pub file: UnitFile,
+    pub state: State,
+    pub config: SocketConfig,
+}
+
+/// Everything one admission read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Snapshot {
+    pub manager: Manager,
+    pub requires: [Vec<String>; 2],
+    pub service: Service,
+    pub socket: Socket,
+    /// The object paths `lightdm.service` and `display-manager.service`
+    /// resolved to, when the manager has both loaded.
+    pub display_manager: Option<(String, String)>,
+    /// What `dpkg --print-architecture` printed, when it answered.
+    pub dpkg_architecture: Option<String>,
+}
+
+/// The installed files a valid receipt names, by identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Packaged {
+    pub daemon: Identity,
+    pub service: Identity,
+    pub socket: Identity,
+}
+
+/// What admission established, in the terms a recheck compares.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Admitted {
+    pub manager_version: String,
+    pub daemon: Identity,
+    pub requires: [Vec<String>; 2],
+    pub service: (UnitFile, ServiceConfig),
+    pub socket: (UnitFile, SocketConfig),
+    /// The eight stock assignments, each as the typed unit `Environment`
+    /// gave it.
+    pub stock_environment: Vec<(String, String)>,
+    /// The socket's `Service` property: not available on systemd 252.
+    pub socket_service: Option<String>,
+}
+
+/// A refusal: its typed reason, the property it names and what was seen.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Refusal {
+    pub reason: PlatformReason,
+    pub property: String,
+    pub detail: String,
+}
+
+impl Refusal {
+    pub(crate) fn new(reason: PlatformReason, property: &str, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            property: property.to_owned(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Whether an `Environment=` key is one the dynamic loader or the command
+/// search reads. Such a key can change what runs, whatever its value.
+pub(crate) fn loader_relevant(key: &str) -> bool {
+    key.starts_with("LD_") || key == "GLIBC_TUNABLES" || key == "PATH"
+}
+
+/// Admit a loaded layout for LiteRT. Every property that fails names itself.
+pub(crate) fn admit(
+    snapshot: &Snapshot,
+    packaged: Packaged,
+    require_paired: bool,
+    target: Backend,
+) -> Result<Admitted, Refusal> {
+    use PlatformReason::{Busy, Unsupported, Unverified};
+    let refuse =
+        |reason, property: &str, detail: String| Err(Refusal::new(reason, property, detail));
+
+    // The platform.
+    if !snapshot.manager.version.starts_with("252") {
+        return refuse(
+            Unsupported,
+            "Manager.Version",
+            snapshot.manager.version.clone(),
+        );
+    }
+    if snapshot.manager.architecture != "x86-64" {
+        return refuse(
+            Unsupported,
+            "Manager.Architecture",
+            snapshot.manager.architecture.clone(),
+        );
+    }
+    if snapshot.dpkg_architecture.as_deref() != Some("amd64") {
+        return refuse(
+            Unsupported,
+            "dpkg --print-architecture",
+            snapshot
+                .dpkg_architecture
+                .clone()
+                .unwrap_or_else(|| "no answer".to_owned()),
+        );
+    }
+    if snapshot.manager.jobs != 0 {
+        return refuse(Busy, "Manager.ListJobs", "a job is queued".to_owned());
+    }
+    if snapshot.manager.n_jobs != 0 {
+        return refuse(Busy, "Manager.NJobs", snapshot.manager.n_jobs.to_string());
+    }
+
+    // Both units.
+    for (unit, state, name, fragment, packaged_file) in [
+        (
+            &snapshot.service.file,
+            &snapshot.service.state,
+            SERVICE_UNIT,
+            SERVICE_PATH,
+            packaged.service,
+        ),
+        (
+            &snapshot.socket.file,
+            &snapshot.socket.state,
+            SOCKET_UNIT,
+            SOCKET_UNIT_PATH,
+            packaged.socket,
+        ),
+    ] {
+        if unit.masked() {
+            return refuse(
+                Unsupported,
+                "Unit.LoadState",
+                format!("{name} is masked: unmask irlumed first"),
+            );
+        }
+        if unit.id != name {
+            return refuse(
+                Unverified,
+                "Unit.Id",
+                format!("the object names {} where {name} was asked for", unit.id),
+            );
+        }
+        if unit.load_state != "loaded" {
+            return refuse(
+                Unsupported,
+                "Unit.LoadState",
+                format!("{name}: {}", unit.load_state),
+            );
+        }
+        if unit.transient {
+            return refuse(
+                Unsupported,
+                "Unit.Transient",
+                format!("{name} is transient"),
+            );
+        }
+        if unit.need_daemon_reload {
+            return refuse(
+                Busy,
+                "Unit.NeedDaemonReload",
+                format!("{name} needs a daemon reload"),
+            );
+        }
+        if state.job.is_some() {
+            return refuse(Busy, "Unit.Job", format!("{name} has a job"));
+        }
+        // A condition or an assert lets the manager skip or fail the start
+        // while the unit still looks admitted.
+        for (property, rows) in [
+            ("Unit.Conditions", &unit.conditions),
+            ("Unit.Asserts", &unit.asserts),
+        ] {
+            if let Some(first) = rows.first() {
+                return refuse(
+                    Unsupported,
+                    property,
+                    format!("{name}: not empty, the first is {}", first.kind),
+                );
+            }
+        }
+        // The fragment names the packaged file, by inode and never by its
+        // printed path.
+        if unit.fragment != Some(packaged_file) {
+            return refuse(
+                Unverified,
+                "Unit.FragmentPath",
+                format!(
+                    "{name}: {} is not the packaged file {fragment}",
+                    unit.fragment_path
+                ),
+            );
+        }
+        // Every drop-in is a trusted file under this unit's own `.d`
+        // directory, in one of the three unit roots.
+        let directory = format!("/{name}.d/");
+        for (path, identity) in &unit.drop_ins {
+            let in_root = UNIT_ROOTS
+                .iter()
+                .any(|root| path.starts_with(&format!("{root}/")));
+            let located = UNIT_ROOTS
+                .iter()
+                .any(|root| path.starts_with(&format!("{root}{directory}")));
+            let below = path.rsplit_once(&directory).is_some_and(|(_, rest)| {
+                !rest.is_empty()
+                    && !rest
+                        .split('/')
+                        .any(|part| part.is_empty() || part == ".." || part == ".")
+            });
+            if !located || !below {
+                return refuse(
+                    if in_root { Unverified } else { Unsupported },
+                    "Unit.DropInPaths",
+                    format!(
+                        "{name}: {path} is not under this unit's .d directory in /etc, /usr/lib or /lib"
+                    ),
+                );
+            }
+            if identity.is_none() {
+                return refuse(
+                    Unverified,
+                    "Unit.DropInPaths",
+                    format!(
+                        "{name}: {path} is not a root-owned regular file that group and others cannot write"
+                    ),
+                );
+            }
+        }
+    }
+
+    // Both units are running, or both are stopped. One running and one not,
+    // or a failed or transitioning unit, is an unsupported state.
+    if require_paired {
+        paired(&snapshot.service.state, &snapshot.socket.state)?;
+    }
+
+    // The service.
+    let config = &snapshot.service.config;
+    let stock = [ExecRow {
+        path: DAEMON_PATH.to_owned(),
+        argv: vec![DAEMON_PATH.to_owned()],
+        flags: Vec::new(),
+    }];
+    if config.exec_start.as_slice() != stock {
+        return refuse(
+            Unsupported,
+            "Service.ExecStartEx",
+            match config.exec_start.first() {
+                None => "no command".to_owned(),
+                Some(row) => format!(
+                    "{} rows, the first for {}",
+                    config.exec_start.len(),
+                    row.path
+                ),
+            },
+        );
+    }
+    if let Some((property, rows)) = config.other_exec.iter().find(|(_, rows)| **rows != 0) {
+        return refuse(Unsupported, property, format!("{rows} rows"));
+    }
+    for (property, empty) in [
+        (
+            "Service.EnvironmentFiles",
+            config.environment_files.is_empty(),
+        ),
+        (
+            "Service.PassEnvironment",
+            config.pass_environment.is_empty(),
+        ),
+        (
+            "Service.UnsetEnvironment",
+            config.unset_environment.is_empty(),
+        ),
+        ("Service.User", config.user.is_empty()),
+        ("Service.Group", config.group.is_empty()),
+        (
+            "Service.WorkingDirectory",
+            config.working_directory.is_empty(),
+        ),
+        ("Service.RootDirectory", config.root_directory.is_empty()),
+        ("Service.RootImage", config.root_image.is_empty()),
+        (
+            "Service.RuntimeDirectory",
+            config.runtime_directory.is_empty(),
+        ),
+        ("Service.StateDirectory", config.state_directory.is_empty()),
+        ("Service.CacheDirectory", config.cache_directory.is_empty()),
+        ("Service.LogsDirectory", config.logs_directory.is_empty()),
+        ("Service.BindPaths", config.bind_paths.is_empty()),
+        (
+            "Service.BindReadOnlyPaths",
+            config.bind_read_only_paths.is_empty(),
+        ),
+        ("Service.ReadWritePaths", config.read_write_paths.is_empty()),
+        ("Service.ReadOnlyPaths", config.read_only_paths.is_empty()),
+        (
+            "Service.InaccessiblePaths",
+            config.inaccessible_paths.is_empty(),
+        ),
+    ] {
+        if !empty {
+            return refuse(Unsupported, property, "not empty".to_owned());
+        }
+    }
+    if config.dynamic_user {
+        return refuse(Unsupported, "Service.DynamicUser", "true".to_owned());
+    }
+    if config.configuration_directory.as_slice() != ["irlume"] {
+        return refuse(
+            Unsupported,
+            "Service.ConfigurationDirectory",
+            config.configuration_directory.join(" "),
+        );
+    }
+    if config.configuration_directory_mode != 0o755 {
+        return refuse(
+            Unsupported,
+            "Service.ConfigurationDirectoryMode",
+            format!("{:04o}", config.configuration_directory_mode),
+        );
+    }
+    if !config.private_tmp {
+        return refuse(Unsupported, "Service.PrivateTmp", "false".to_owned());
+    }
+    if config.private_mounts {
+        return refuse(Unsupported, "Service.PrivateMounts", "true".to_owned());
+    }
+    for (property, value, stock_value) in [
+        ("Service.Type", &config.service_type, "simple"),
+        ("Service.Restart", &config.restart, "on-failure"),
+        ("Service.NotifyAccess", &config.notify_access, "main"),
+    ] {
+        if value != stock_value {
+            return refuse(Unsupported, property, value.clone());
+        }
+    }
+    let stock_environment = environment(&config.environment, target)?;
+
+    // The socket.
+    let config = &snapshot.socket.config;
+    if config.listen.as_slice() != [("Stream".to_owned(), SOCKET_PATH.to_owned())] {
+        return refuse(
+            Unsupported,
+            "Socket.Listen",
+            config
+                .listen
+                .iter()
+                .map(|(kind, path)| format!("{kind} {path}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    if config.accept {
+        return refuse(Unsupported, "Socket.Accept", "true".to_owned());
+    }
+    if config.remove_on_stop {
+        return refuse(Unsupported, "Socket.RemoveOnStop", "true".to_owned());
+    }
+    if config.socket_mode != 0o666 {
+        return refuse(
+            Unsupported,
+            "Socket.SocketMode",
+            format!("{:04o}", config.socket_mode),
+        );
+    }
+    if let Some((property, rows)) = config.exec.iter().find(|(_, rows)| **rows != 0) {
+        return refuse(Unsupported, property, format!("{rows} rows"));
+    }
+    // Not available on systemd 252, so not a refusal; where the manager has
+    // it, it names this service.
+    if config
+        .service
+        .as_deref()
+        .is_some_and(|service| service != SERVICE_UNIT)
+    {
+        return refuse(
+            Unsupported,
+            "Socket.Service",
+            config.service.clone().unwrap_or_default(),
+        );
+    }
+
+    // The display manager.
+    match (&snapshot.display_manager, target) {
+        (_, Backend::Hybrid) => {}
+        (Some((lightdm, alias)), Backend::LiteRt) if lightdm == alias => {}
+        (Some((lightdm, alias)), Backend::LiteRt) => {
+            return refuse(
+                Unsupported,
+                DISPLAY_MANAGER,
+                format!("resolves to {alias}, not to {LIGHTDM} at {lightdm}"),
+            )
+        }
+        (None, Backend::LiteRt) => {
+            return refuse(
+                Unsupported,
+                LIGHTDM,
+                "not loaded, or the alias does not resolve to it".to_owned(),
+            )
+        }
+    }
+
+    Ok(Admitted {
+        manager_version: snapshot.manager.version.clone(),
+        daemon: packaged.daemon,
+        requires: snapshot.requires.clone(),
+        service: (
+            snapshot.service.file.clone(),
+            snapshot.service.config.clone(),
+        ),
+        socket: (snapshot.socket.file.clone(), snapshot.socket.config.clone()),
+        stock_environment,
+        socket_service: config.service.clone(),
+    })
+}
+
+/// Whether the two units are both running or both stopped. One running and
+/// one not is an unsupported state. The answer says whether they run.
+pub(crate) fn paired(service: &State, socket: &State) -> Result<bool, Refusal> {
+    if service.active() != socket.active() {
+        return Err(Refusal::new(
+            PlatformReason::Unsupported,
+            "Unit.ActiveState",
+            format!(
+                "unpaired units: {SOCKET_UNIT} is {} {}, {SERVICE_UNIT} is {} {}",
+                socket.active, socket.sub, service.active, service.sub
+            ),
+        ));
+    }
+    if !(service.active() || service.dead() && socket.dead()) {
+        return Err(Refusal::new(
+            PlatformReason::Unsupported,
+            "Unit.ActiveState",
+            format!(
+                "{SERVICE_UNIT} is {} {}, {SOCKET_UNIT} is {} {}",
+                service.active, service.sub, socket.active, socket.sub
+            ),
+        ));
+    }
+    Ok(service.active())
+}
+
+/// The eight stock assignments, each once with its stock value, and nothing
+/// else that the payload or the loader reads. A refusal names a key and
+/// never a value.
+fn environment(entries: &[String], target: Backend) -> Result<Vec<(String, String)>, Refusal> {
+    let refuse = |detail: String| {
+        Err(Refusal::new(
+            PlatformReason::Unsupported,
+            "Service.Environment",
+            detail,
+        ))
+    };
+    let mut stock: Vec<Option<(String, String)>> = vec![None; STOCK_EXEC_ENV.len()];
+    for entry in entries {
+        let Some((key, value)) = entry.split_once('=') else {
+            return refuse("an entry without `=`".to_owned());
+        };
+        match STOCK_EXEC_ENV.iter().position(|(name, _)| *name == key) {
+            Some(index) => {
+                let (name, expected) = STOCK_EXEC_ENV[index];
+                if stock[index].is_some() {
+                    return refuse(format!("the stock key {name} appears more than once"));
+                }
+                if value != expected {
+                    return refuse(format!("the stock key {name} does not have its stock value"));
+                }
+                stock[index] = Some((name.to_owned(), value.to_owned()));
+            }
+            None if matches!(target, Backend::Hybrid)
+                && matches!(key, "IRLUME_IR_ADAPTER" | "IRLUME_PAD_IR" | "IRLUME_PAD_VIT") => {}
+            None if payload_relevant(key) => {
+                return refuse(format!(
+                    "an entry with the payload-relevant key {key}, which the LiteRT contract constrains"
+                ))
+            }
+            None if loader_relevant(key) => {
+                return refuse(format!("an entry with the loader-relevant key {key}"))
+            }
+            None => {}
+        }
+    }
+    let mut all = Vec::with_capacity(stock.len());
+    for (index, found) in stock.into_iter().enumerate() {
+        match found {
+            Some(entry) => all.push(entry),
+            None => {
+                return refuse(format!(
+                    "the stock key {} is missing",
+                    STOCK_EXEC_ENV[index].0
+                ))
+            }
+        }
+    }
+    Ok(all)
+}

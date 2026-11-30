@@ -21,15 +21,22 @@ pub enum SystemCommand {
     Semodule,
     Systemctl,
     Restorecon,
+    /// The typed D-Bus client a backend transaction reads the loaded units
+    /// with.
+    Busctl,
+    /// The package database's own tool, asked for its architecture.
+    Dpkg,
 }
 
 impl SystemCommand {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Loginctl,
         Self::GnomeShell,
         Self::Semodule,
         Self::Systemctl,
         Self::Restorecon,
+        Self::Busctl,
+        Self::Dpkg,
     ];
 
     const fn basename(self) -> &'static str {
@@ -39,6 +46,8 @@ impl SystemCommand {
             Self::Semodule => "semodule",
             Self::Systemctl => "systemctl",
             Self::Restorecon => "restorecon",
+            Self::Busctl => "busctl",
+            Self::Dpkg => "dpkg",
         }
     }
 
@@ -528,6 +537,43 @@ mod tests {
             assert_eq!(system_command_path_in(&root, malformed), None);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn busctl_and_dpkg_are_fixed_location_tools_named_by_their_binary() {
+        // The backend transaction runs both as root. They resolve like the
+        // other tools, from the fixed prefixes and never from PATH, and
+        // `/usr/bin` is the first of those: where the packaged file exists it
+        // is the one that runs.
+        for (command, name) in [
+            (SystemCommand::Busctl, "busctl"),
+            (SystemCommand::Dpkg, "dpkg"),
+        ] {
+            assert_eq!(command.basename(), name);
+            assert!(SystemCommand::ALL.contains(&command));
+            let root = std::env::temp_dir().join(format!(
+                "irlume-system-command-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let packaged = root.join("usr/bin").join(name);
+            std::fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+            std::fs::write(&packaged, b"fixture").unwrap();
+            std::fs::set_permissions(&packaged, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(command.path_in(&root), Some(packaged.clone()), "{name}");
+            // A later prefix with the same name never wins.
+            let later = root.join("usr/local/bin").join(name);
+            std::fs::create_dir_all(later.parent().unwrap()).unwrap();
+            std::fs::write(&later, b"fixture").unwrap();
+            std::fs::set_permissions(&later, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(command.path_in(&root), Some(packaged), "{name}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        assert_eq!(
+            SystemCommand::ALL.len(),
+            7,
+            "each fixed-location tool is listed once"
+        );
     }
 
     #[test]

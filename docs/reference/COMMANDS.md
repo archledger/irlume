@@ -45,6 +45,36 @@ Conventions that apply everywhere:
 | `irlume version` | print the installed version (`--version` / `-V` also work); `version --json` uses the public [machine API](MACHINE-API.md) |
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | inspect or select the machine-wide face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores the default. `preflight` is camera-free and reports prerequisites only, never capture success, login readiness, or qualification |
 | `irlume auth consent <status\|required\|hands-free --yes>` | privileged-prompt consent policy (ADR-0018): `required` (default) asks for the literal `yes` before a face attempt on sudo/polkit-class services; `hands-free --yes` is the root-only owner opt-out that waives it |
+| `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches. Any user can run it; it never starts the daemon. Readiness is not authentication qualification |
+| `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on a supported Debian 12 amd64 LightDM install. No cameras, selector writes or unit actions |
+| `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
+| `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal, but no LiteRT payload or receipt |
+
+### Inference backend
+
+The LiteRT commands require the matching capable Debian base and optional
+payload for selection. They do not make the payload publicly available.
+See [qualification and downgrade checks](../security/LITERT_OPT_IN_QUALIFICATION.md).
+
+[TUI Preferences](TUI.md#inference-backend) shows the same passive status
+and runs the matching CLI's fixed `auth backend set <target> --yes` after
+administrator confirmation. Use the CLI from the same Irlume version as the
+installed daemon. On an older daemon, a missing or mismatched reply does not
+confirm the active backend. If the TUI cannot read the selection or offer
+the change, run `irlume auth backend status` and choose an explicit admin
+command from the table. `set hybrid --yes` does not need a responsive LiteRT
+engine. Use password sign-in while the engine is unconfirmed or until the
+account has a valid profile for the selected backend.
+
+Backend changes do not alter PAM or unit enablement. If the units were
+stopped, the command saves the selection and leaves them stopped. Hybrid
+recovery leaves masked or disabled units stopped. If the selector was
+removed but an automatic restart could not be verified, the command reports
+the reason and the current unit observations. Inspect or repair the units
+and start the known service and socket through the system manager. A saved
+selection without a verified ready reply is not a confirmation of face sign-in.
+If durability is uncertain, the command reports the backend and generation
+it reads back, or that readback failed. It does not start the units or retry.
 
 ## Enrollment and profiles
 
@@ -56,9 +86,17 @@ Conventions that apply everywhere:
 | `irlume profiles remove-camera --group ID` | remove one enrolled camera group (its store and scans); the primary enrollment and other groups are untouched. Find the group ID in `profiles list`, which shows every enrolled camera |
 | `irlume profiles rename --profile P [--scan S] --name N` | rename a profile, or one scan inside it |
 | `irlume profiles delete --profile P [--scan S]` | delete a profile, or one scan inside it |
+| `irlume profiles delete --all` | remove this account's face data from both backend stores |
 | `irlume profiles forget-model <model>` | remove one recognizer's scans (and the calibrations fitted from them) from every profile of a user. `<model>` is `shipped` or an `embed:<sha256>` tag as `profiles list` prints it (used to clean scans left by the removed third-party lane, ADR-0015). A profile left with no scans is deleted with them |
 | `irlume profiles eyes-open off` | one-release migration command: clear a stored legacy eyes-open blocker. It cannot be turned on |
 | `irlume identify` | 1:N "who is this?"; as root it checks all users, otherwise scoped to you |
+
+On a standard installation with no activation receipt, profile changes use
+the stock route when the client can confirm there is no selector. If the
+client cannot search the configuration directory, it cannot tell whether a
+selector exists and does not use that route. A capable base still requires
+a trusted selector path, and an explicit selection needs a matching profile
+listing generation.
 
 ## Keyring, TPM, and recovery
 
@@ -354,7 +392,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 6353064b35cd25bddf9b78a00f35836beee34e5a667f43709c792bc8397fcbe7 -->
+<!-- parser option inventory sha256: 46dd33343912128f8284c1bc6ab59fa6603b900f5ce709a4efaf76963e7c3187 -->
 
 ```text
 irlume - local face authentication
@@ -392,6 +430,7 @@ ENROLLMENT & AUTH
   profiles [list|add-scan|remove-camera|rename|delete|forget-model|eyes-open off]   manage profiles
                         (one-release migration only: clears the retired gate;
                         it cannot be turned on, see issue #386)
+  profiles delete --all [--user U]            remove both face enrollment stores for one account
   identify              1:N "who is this?" (all users as root; else scoped to you)
 KEYRING / TPM
   keyring <arm|status|forget>     TPM-sealed secret so a login opens your wallet
@@ -442,6 +481,10 @@ SYSTEM INTEGRATION
   models list --json           machine model listing; all other models
                         subcommands are removed (ADR-0015) and answer with a notice
   auth consent [status]         show privileged face-confirmation policy
+  auth backend status           show configured and confirmed active inference
+  auth backend preflight litert check LiteRT without changing units (root)
+  auth backend set litert --yes select LiteRT for every account (root)
+  auth backend set hybrid --yes restore the default backend (root)
   auth sensor status            show the saved/daemon-observed face sensor policy
   auth sensor preflight [--user U]  camera-free experimental IR prerequisites
   auth sensor dual              restore dual sensors (sudo; no PAM changes)
@@ -551,6 +594,15 @@ Deleting individual scans and renaming profiles/scans keep their existing behavi
 a profile's final scan cannot be deleted individually. Root retains administrative
 access. These approval checks require the updated daemon; an older daemon does not
 enforce them even when called by a newer client.
+
+Use `irlume profiles delete --all` to remove both face stores for the selected
+account, including their camera groups, template keys and recovery envelopes.
+The command cannot be combined with `--profile` or `--scan`. It requires a
+running daemon that supports the request and the same OS approval as whole-profile
+removal for a non-root account owner. It does not change keyring or retry state.
+If the daemon reports an interruption after removal began, correct the reported
+problem and repeat this same authorized command. Neither face store can be used
+while the removal is pending.
 
 Setting, replacing or erasing a recovery passphrase (`recovery setup` and
 `recovery forget`) also requires OS authorization for non-root users, including

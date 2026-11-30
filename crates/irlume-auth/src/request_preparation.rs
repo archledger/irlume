@@ -1105,7 +1105,9 @@ impl Engine {
         {
             return Ok(());
         }
-        let enrollment = irlume_core::storage::load_unmoved(user)?
+        let enrollment = self
+            .enrollment_store
+            .load_unmoved(user)?
             .unwrap_or_else(|| irlume_core::storage::Enrollment::new(user));
         self.validate_operation_primary(&enrollment, replace)
     }

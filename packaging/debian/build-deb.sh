@@ -12,13 +12,71 @@ ORT_SHA256="${ORT_SHA256:-2529aef968d0ad0603365054bc46ebefa7f0fe3bc12f28c5f729c9
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 STAGE="$REPO/.deb-staging"
 cd "$REPO"
+# Staging paths this run created; never the published package.
+cleanup=()
+trap 'rm -rf -- "${cleanup[@]}"' EXIT
 
 command -v nfpm >/dev/null || { echo "need nfpm (https://nfpm.goreleaser.com)"; exit 1; }
 
-# Real model weights (from the models-v1 release, not Git LFS).
-bash "$REPO/scripts/fetch-models.sh"
+mode=standard
+donor=
+case $# in
+    0) ;;
+    2)
+        case "$1" in
+            --offline) donor=$(realpath -e -- "$2") ;;
+            --litert-capable) mode=capable; donor=$(realpath -e -- "$2") ;;
+            *) exit 2 ;;
+        esac ;;
+    *) echo "usage: $0 [--offline|--litert-capable VERIFIED-STABLE.deb]" >&2; exit 2 ;;
+esac
 
-cargo build --release --locked
+# Name the artifact after the irlume version (from nfpm.yaml), NOT the bundled
+# onnxruntime version; irlume_1.28.1.deb read like irlume itself was 1.28.1.
+PKG_VER="$(sed -n 's/^version:[[:space:]]*v\{0,1\}\([0-9][^[:space:]]*\).*/\1/p' packaging/debian/nfpm.yaml)"
+target="$REPO/irlume_${PKG_VER}_amd64.deb"
+# Refuse an existing package before building anything; ln below still decides.
+if [[ -z "$PKG_VER" ]]; then
+    echo "refusing: no package version readable from packaging/debian/nfpm.yaml; fix its version: line first" >&2
+    exit 1
+fi
+if [[ -e "$target" || -L "$target" ]]; then
+    echo "refusing: $target exists; remove or move it first" >&2
+    exit 1
+fi
+
+if [[ -n "$donor" ]]; then
+    # The released 0.16.0 Debian package is an offline donor for the unchanged
+    # Hybrid runtime files and models, not for any executable or unit.
+    grep -Fxq ID=debian /usr/lib/os-release
+    grep -Fxq 'VERSION_ID="12"' /usr/lib/os-release
+    [[ $(dpkg --print-architecture) == amd64 && $(rustc --version) == 'rustc 1.88.0 '* ]]
+    printf '3279d09a2f4e37a08a524172ee141993f9b21a3feba5fb0ae769c7c60d4bb171  %s\n' \
+        "$donor" | sha256sum --strict -c -
+    # Private build output, never a pre-existing staging tree.
+    mkdir -m 0700 "$STAGE"
+    cleanup+=("$STAGE")
+    dpkg-deb -x "$donor" "$STAGE/donor"
+    while read -r _ model; do
+        input="$STAGE/donor/usr/share/irlume/models/$model"
+        if [[ -e "models/$model" || -L "models/$model" ]]; then
+            [[ -f "models/$model" && ! -L "models/$model" ]]
+        else
+            install -m 0644 "$input" "models/$model"
+        fi
+    done < models/SHA256SUMS
+    (cd models && sha256sum --strict -c SHA256SUMS)
+    features=()
+    if [[ "$mode" == capable ]]; then
+        features=(--features irlume-daemon/litert-backend)
+    fi
+    # The packaging manifest consumes this checkout's target directory.
+    CARGO_TARGET_DIR="$REPO/target" cargo build --offline --release --locked "${features[@]}"
+else
+    # Real model weights (from the models-v1 release, not Git LFS).
+    bash "$REPO/scripts/fetch-models.sh"
+    cargo build --release --locked
+fi
 
 # The libc6 floor declared in nfpm.yaml must cover what the binaries really
 # require. Building on a newer base silently raises the requirement (the .deb
@@ -35,6 +93,12 @@ if [ "$(printf '%s\n%s\n' "$actual" "$declared" | sort -V | tail -n1)" != "$decl
 fi
 echo "glibc floor ok: binaries need $actual, package declares >= $declared"
 
+if [[ -n "$donor" ]]; then
+    mv "$STAGE/donor/opt/irlume/onnxruntime" "$STAGE/onnxruntime"
+    mkdir -p "$STAGE/tflite/lib"
+    mv "$STAGE/donor/usr/share/irlume/tflite/libtensorflowlite_c.so" "$STAGE/tflite/lib/"
+    mv "$STAGE/donor/usr/share/irlume/tflite/"{LICENSE.tensorflow,PROVENANCE} "$STAGE/tflite/"
+else
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 # Bundle onnxruntime.
 if [ "$ORT_VER" = 1.28.1 ]; then
@@ -54,11 +118,12 @@ tar -xzf "$STAGE/ort.tgz" -C "$STAGE/onnxruntime" --strip-components=1
 TFLITE_VER="v2.19.0"
 TFLITE_SHA256="dd3abcdbc0f35a9466a682358955ac3826a9a81590cd6b8abcf98548e17bd311"
 curl -fsSL -o "$STAGE/tflite.tgz" \
-  "https://github.com/archledger/irlume/releases/download/tflite-runtime-v2.19.0/libtensorflowlite_c-v2.19.0-linux-x64.tar.gz"
+  "https://github.com/archledger/irlume/releases/download/tflite-runtime-${TFLITE_VER}/libtensorflowlite_c-${TFLITE_VER}-linux-x64.tar.gz"
 echo "$TFLITE_SHA256  $STAGE/tflite.tgz" | sha256sum -c - \
   || { echo "tflite runtime tarball failed sha256 check; refusing to bundle."; exit 1; }
 mkdir -p "$STAGE/tflite"
 tar -xzf "$STAGE/tflite.tgz" -C "$STAGE/tflite" --strip-components=1
+fi
 # The bundled runtime must respect the package's own declared floor: the
 # first published build (made on a current Fedora) needed GLIBC_2.43 and
 # could not load on the very systems this package declares (#297 review).
@@ -70,15 +135,28 @@ tflite_glibcxx=$(objdump -T "$TFLITE_SO" | grep -o 'GLIBCXX_[0-9.]*' | sed 's/GL
 [ "$(printf '%s\n%s\n' "$tflite_glibcxx" "3.4.30" | sort -V | tail -n1)" = "3.4.30" ] \
   || { echo "tflite runtime needs GLIBCXX_$tflite_glibcxx > GCC-12-era floor; refusing."; exit 1; }
 
-# Unit override pointing ORT_DYLIB_PATH at the bundled lib.
-cat > "$STAGE/10-ort.conf" <<EOF
-[Service]
-Environment="ORT_DYLIB_PATH=/opt/irlume/onnxruntime/lib/libonnxruntime.so"
-EOF
-
 cd "$REPO/packaging/debian"
-# Name the artifact after the irlume version (from nfpm.yaml), NOT the bundled
-# onnxruntime version; irlume_1.28.1.deb read like irlume itself was 1.28.1.
-PKG_VER="$(sed -n 's/^version:[[:space:]]*v\{0,1\}\([0-9][^[:space:]]*\).*/\1/p' nfpm.yaml)"
-nfpm package --packager deb --target "$REPO/irlume_${PKG_VER}_amd64.deb"
-echo "built irlume_${PKG_VER}_amd64.deb in $REPO"
+# nFPM writes its target in place: publish only a complete package, never
+# over an existing one.
+partial="$STAGE/irlume.deb"
+cleanup+=("$partial")
+if [[ "$mode" == capable ]]; then
+    # Strip only the copy that nFPM will package; leave the Cargo output alone.
+    install -m 0755 "$REPO/target/release/irlumed" "$STAGE/irlumed"
+    strip --strip-unneeded "$STAGE/irlumed"
+    hash() { sha256sum < "$1" | cut -d ' ' -f1; }
+    receipt="$STAGE/backend-activation-v1.json"
+    cat > "$receipt" <<EOF
+{"version":1,"daemon_sha256":"$(hash "$STAGE/irlumed")","service_sha256":"$(hash ../systemd/irlumed.service)","socket_sha256":"$(hash ../systemd/irlumed.socket)","ort_drop_in_sha256":"$(hash 10-ort.conf)"}
+EOF
+    capability="irlume-backend-activation-v1-$(hash "$receipt")"
+    sed -e "/^contents:\$/i provides:\\n  - $capability\\n" \
+        -e '/^contents:$/r capable-base-contents.yaml' \
+        -e 's@src: ../../target/release/irlumed$@src: ../../.deb-staging/irlumed@' \
+        nfpm.yaml > "$STAGE/nfpm-capable.yaml"
+    nfpm package --config "$STAGE/nfpm-capable.yaml" --packager deb --target "$partial"
+else
+    nfpm package --packager deb --target "$partial"
+fi
+ln -- "$partial" "$target"
+echo "built $target"

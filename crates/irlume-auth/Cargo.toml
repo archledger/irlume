@@ -10,6 +10,7 @@ license.workspace = true
 
 [features]
 default = []
+litert-backend = ["irlume-vision/litert-backend"]
 ir-only-evaluation = ["dep:libc", "irlume-camera/capture-timing", "irlume-core/ir-only-evaluation"]
 # Downstream tests only. This fixture supplies assessments, never admission.
 test-support = []

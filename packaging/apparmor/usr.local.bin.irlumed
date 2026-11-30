@@ -139,6 +139,18 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
   # read + executable-map, and a missing rule silently kills native .tflite
   # detection on every AppArmor-enforcing install (#297 review).
 
+  # Fixed paths for the packaged backend receipt and the verified LiteRT payload.
+  /usr/lib/ r,
+  /usr/lib/os-release r,
+  /usr/lib/irlume/ r,
+  /usr/lib/irlume/litert-v1/ r,
+  /usr/lib/irlume/litert-v1/libtensorflowlite_c.so r,
+  /usr/share/ r,
+  /usr/share/irlume/ r,
+  /usr/share/irlume/backend-activation-v1.json r,
+  /usr/share/irlume/litert-v1/ r,
+  /usr/share/irlume/litert-v1/{payload-abi,blaze_face_short_range_float32.tflite,face_detection_yunet_2023mar_float32.tflite,face_landmarks_detector.tflite,flir_float32.tflite,glintr100_float32.tflite,liveness_vit_float32.tflite} r,
+
   # Models: packaged location or a hand-installed repo checkout.
   /usr/share/irlume/models/*.onnx r,
   /usr/share/irlume/models/*.tflite r,
@@ -196,6 +208,10 @@ profile irlumed /usr/local/bin/irlumed flags=(attach_disconnected) {
 
   # IPC socket (thin PAM module and CLI connect here; SO_PEERCRED authz).
   /run/irlume.sock rw,
+  # Passive backend status: bind a PID-specific name, then publish it by rename.
+  /run/ r,
+  /run/irlume-backend-status-v1.sock rw,
+  /run/irlume-backend-status-v1.sock.[0-9]* rw,
 
   # TPM (template-key sealing, keyring unlock).
   # Emitter locks: the undo-journal per-camera flock under the setgid

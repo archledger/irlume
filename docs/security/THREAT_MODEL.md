@@ -388,6 +388,38 @@ request is what applies. `packaging/apparmor/usr.local.bin.irlumed` is a
 profile for that install's `/usr/local/bin/irlumed`, which an administrator
 installs and loads by hand.
 
+### Inference backend observation
+
+The passive backend status endpoint is separate from the socket-activated
+authentication listener. It accepts only a bounded, read-only request and
+returns no enrollment or account data. A connection takes a slot at accept,
+with a cap for each account and slots reserved for root, so no local peer
+can delay an administrator's read. The CLI verifies the daemon's root socket
+credentials and compares its ready generation with the trusted selector.
+Absent, stale, or unmatched evidence is not an active claim (ADR-0043 §8).
+
+Only the private LiteRT-capable Debian base installs the activation receipt.
+On the stock socket as root, the daemon checks for that receipt. Without
+one, it takes no lease and checks for a selector entry without a trusted
+walk. Only ENOENT keeps stock Hybrid; a present entry, including a dangling
+final symlink, or any other lookup error does not. CLI and TUI profile
+changes also require known receipt and selector absence to skip the trusted
+walk. An unprivileged client may get a permission error where the root daemon
+sees absence, and does not use the legacy route in that case.
+
+With a receipt, even a host that has never selected LiteRT takes the shared
+engine lease where the configuration directory exists and reads the selector
+through trusted directories. It holds the lease through process exit.
+An absent selector keeps Hybrid without reading the receipt contents or
+checking the platform, units, packaged image or payload environment. An
+explicit LiteRT selection must prove the receipt valid for the platform
+and layout, the running image the one it names, the listener the packaged
+one, and the environment within the payload contract. An explicit Hybrid
+record binds its generation under the default path's checks alone.
+Startup and rebuild use the same selection. A required LiteRT backend
+that fails to load or revalidate does not retry with Hybrid or keep using
+the earlier engine. The password is still available (ADR-0043 §2, §4, §5).
+
 ## Side channels
 
 - **No early-out in matching.** Every enrolled scan is scored: fixed-length

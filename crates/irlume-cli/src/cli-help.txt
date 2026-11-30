@@ -33,6 +33,7 @@ ENROLLMENT & AUTH
   profiles [list|add-scan|remove-camera|rename|delete|forget-model|eyes-open off]   manage profiles
                         (one-release migration only: clears the retired gate;
                         it cannot be turned on, see issue #386)
+  profiles delete --all [--user U]            remove both face enrollment stores for one account
   identify              1:N "who is this?" (all users as root; else scoped to you)
 KEYRING / TPM
   keyring <arm|status|forget>     TPM-sealed secret so a login opens your wallet
@@ -83,6 +84,10 @@ SYSTEM INTEGRATION
   models list --json           machine model listing; all other models
                         subcommands are removed (ADR-0015) and answer with a notice
   auth consent [status]         show privileged face-confirmation policy
+  auth backend status           show configured and confirmed active inference
+  auth backend preflight litert check LiteRT without changing units (root)
+  auth backend set litert --yes select LiteRT for every account (root)
+  auth backend set hybrid --yes restore the default backend (root)
   auth sensor status            show the saved/daemon-observed face sensor policy
   auth sensor preflight [--user U]  camera-free experimental IR prerequisites
   auth sensor dual              restore dual sensors (sudo; no PAM changes)

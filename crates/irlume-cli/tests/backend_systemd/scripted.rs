@@ -1,0 +1,819 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! A system manager that answers from the published capture.
+//!
+//! Every tool call goes through the same fixed arguments the adapter
+//! production code sends, and is answered with the typed reply the capture
+//! recorded, as `busctl --json=short` prints it. No real `busctl`, `systemctl`
+//! or `dpkg` runs. A test mutates one reply, scripts one refusal, and reads
+//! the log of everything the adapter asked for, in order.
+
+use irlume_common::backend::{
+    BackendLeaseKind, Selection, SelectionError, ENGINE_LOCK_PATH, SELECTION_PATH,
+};
+use irlume_common::backend_receipt::VerifiedInstall;
+use irlume_common::backend_status::BackendStatus;
+use irlume_common::AtomicWrite;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::PathBuf;
+use std::process::{ExitStatus, Output};
+use std::time::{Duration, Instant};
+
+use super::backend_systemd::admit::{Identity, LIGHTDM, SERVICE_UNIT, SOCKET_UNIT};
+use super::backend_systemd::{Tool, BUS, CHECKER_FLAG, MANAGER};
+
+/// The two states the capture holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Phase {
+    Running,
+    Stopped,
+}
+
+/// The two lease lock files in the configuration directory.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Lock {
+    Writer,
+    Engine,
+}
+
+/// What one test decides in advance.
+#[derive(Default)]
+pub(super) struct Script {
+    /// Lock files with another type, owner, link count or mode.
+    pub malformed: BTreeSet<Lock>,
+    /// Replies a test replaced, by unit, interface and property, in both
+    /// states: what a changed unit configuration looks like.
+    pub replaced: BTreeMap<(&'static str, &'static str, &'static str), serde_json::Value>,
+    /// Replies replaced while the unit is running.
+    pub running: BTreeMap<(&'static str, &'static str, &'static str), serde_json::Value>,
+    /// Replies replaced while the unit is stopped.
+    pub stopped: BTreeMap<(&'static str, &'static str, &'static str), serde_json::Value>,
+    /// Properties a test made the manager not answer.
+    pub missing: BTreeSet<(&'static str, &'static str, &'static str)>,
+    pub socket_service_error: Option<&'static str>,
+    pub socket_service_timeout: bool,
+    /// Raw standard output a test hands back for a property, typed or not.
+    pub raw: BTreeMap<(&'static str, &'static str, &'static str), &'static str>,
+    /// Manager properties a test replaced.
+    pub manager: BTreeMap<&'static str, serde_json::Value>,
+    /// What `dpkg --print-architecture` prints; `None` fails the call.
+    pub dpkg: Option<&'static str>,
+    /// The manager has no unit of this name loaded.
+    pub unloaded: BTreeSet<&'static str>,
+    /// A stop of this unit is refused, as a failed job is.
+    pub stop_refused: BTreeSet<&'static str>,
+    /// A stop of this unit is accepted and changes nothing.
+    pub stop_ignored: BTreeSet<&'static str>,
+    /// A start of this unit fails.
+    pub start_refused: BTreeSet<&'static str>,
+    /// Units in the start-limit state until reset-failed clears it.
+    pub failed_units: BTreeSet<&'static str>,
+    /// The start job succeeds, but the service then reaches its start limit.
+    pub fail_after_start: bool,
+    /// Each status query's answer, in order; past the last one the socket
+    /// does not exist.
+    pub status: VecDeque<Result<(u32, BackendStatus), io::ErrorKind>>,
+    /// Which processes run the verified daemon, every other pid running
+    /// something else.
+    pub daemon_pids: BTreeSet<u32>,
+    /// The units a `systemctl` action finds masked.
+    pub masked: BTreeSet<&'static str>,
+    /// A file the manager names is not the one it is bound to.
+    pub foreign_file: BTreeSet<&'static str>,
+    /// Trusted local drop-ins that are not in the released package.
+    pub local_drop_ins: BTreeSet<&'static str>,
+    /// Tools that resolve elsewhere or not at all, by their short name.
+    pub tools_missing: BTreeSet<&'static str>,
+    pub tool_elsewhere: BTreeSet<&'static str>,
+    /// `display-manager.service` resolves to another unit.
+    pub alias_elsewhere: bool,
+    pub lightdm_load_state: Option<&'static str>,
+    /// The receipt is not installed.
+    pub no_receipt: bool,
+    /// Whether this process is root.
+    pub root: bool,
+    /// Once its scripted answers are used, the status socket answers ready
+    /// with the published selection from this pid.
+    pub confirm: Option<u32>,
+    /// The manager reports a queued job while the units are stopped.
+    pub manager_busy_when_stopped: bool,
+    pub manager_settles_after: Option<Duration>,
+    pub manager_stays_busy: bool,
+    pub manager_busy_after_checker: bool,
+    /// What the kernel's socket table says once the socket unit is stopped.
+    pub bound_after_stop: Option<bool>,
+    /// The socket stops while the verified checker is running.
+    pub checker_unpairs_units: bool,
+    pub checker_replaces_daemon: bool,
+}
+
+pub(super) struct Scripted {
+    pub fixture: serde_json::Value,
+    pub phase: BTreeMap<&'static str, Phase>,
+    pub script: Script,
+    /// Everything the adapter asked for, in order.
+    pub log: Vec<String>,
+    /// A private directory and its stand-ins for the installed files.
+    pub dir: PathBuf,
+    files: BTreeMap<&'static str, File>,
+    pub record: Result<Selection, SelectionError>,
+    pub published: Vec<Option<Selection>>,
+    pub write: Result<AtomicWrite, SelectionError>,
+    pub removal: Result<AtomicWrite, SelectionError>,
+    pub contended: BTreeSet<&'static str>,
+    pub directory: bool,
+    pub missing_fence: bool,
+    /// The package locks a test scripts; `None` admits two, as the stock
+    /// host has both files.
+    pub package_locks: Option<Result<usize, irlume_common::backend::PackageLockError>>,
+    pub packages_released: usize,
+    pub checker: Option<Output>,
+    pub checker_environment: Vec<(OsString, OsString)>,
+    pub installed: Option<(&'static str, io::ErrorKind)>,
+    /// The `installed` call, counted from one, that fails as an invalid receipt.
+    pub installed_fails_at: Option<usize>,
+    pub changed_daemon_at: Option<usize>,
+    installed_calls: usize,
+    pub bound: bool,
+    clock: Instant,
+    /// How much time the adapter has waited on this host's clock.
+    pub(super) paused: Duration,
+}
+
+impl Scripted {
+    /// The capture as published, both units running.
+    pub(super) fn running() -> Self {
+        Self::at(Phase::Running)
+    }
+
+    pub(super) fn at(phase: Phase) -> Self {
+        let template = std::env::temp_dir().join("irlume-backend-systemd-XXXXXX");
+        let mut template = template.into_os_string().into_vec();
+        template.push(0);
+        // SAFETY: mkdtemp receives a writable, NUL-terminated template.
+        let made = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+        assert!(!made.is_null(), "{}", io::Error::last_os_error());
+        let dir = PathBuf::from(OsString::from_vec(template[..template.len() - 1].to_vec()));
+        let mut files = BTreeMap::new();
+        for name in ["daemon", "service", "socket", "drop-in"] {
+            files.insert(
+                name,
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(dir.join(name))
+                    .unwrap(),
+            );
+        }
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/backend-bookworm-252.json")).unwrap();
+        assert_eq!(fixture["dpkg_architecture"], "amd64");
+        let script = Script {
+            root: true,
+            dpkg: Some("amd64"),
+            ..Script::default()
+        };
+        Self {
+            fixture,
+            phase: BTreeMap::from([(SERVICE_UNIT, phase), (SOCKET_UNIT, phase)]),
+            script,
+            log: Vec::new(),
+            dir,
+            files,
+            record: Ok(Selection::default()),
+            published: Vec::new(),
+            write: Ok(AtomicWrite::Durable),
+            removal: Ok(AtomicWrite::Durable),
+            contended: BTreeSet::new(),
+            directory: true,
+            missing_fence: false,
+            package_locks: None,
+            packages_released: 0,
+            checker: Some(success(b"")),
+            checker_environment: Vec::new(),
+            installed: None,
+            installed_fails_at: None,
+            changed_daemon_at: None,
+            installed_calls: 0,
+            bound: true,
+            clock: Instant::now(),
+            paused: Duration::ZERO,
+        }
+    }
+
+    /// The identity of one stand-in file.
+    pub(super) fn identity(&self, name: &str) -> Identity {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = self.files[name].metadata().unwrap();
+        (meta.dev(), meta.ino())
+    }
+
+    /// The stand-in a path the manager prints is bound to, from the capture.
+    fn bound_to(&self, path: &str) -> Option<&'static str> {
+        match self.fixture["files"][path]["canonical"].as_str()? {
+            "/usr/lib/systemd/system/irlumed.service" => Some("service"),
+            "/usr/lib/systemd/system/irlumed.socket" => Some("socket"),
+            "/usr/lib/systemd/system/irlumed.service.d/10-ort.conf" => Some("drop-in"),
+            "/usr/bin/irlumed" => Some("daemon"),
+            _ => None,
+        }
+    }
+
+    /// The stand-in for a manager path, or an error when the path is none of
+    /// the capture's files.
+    fn stand_in(&self, path: &str) -> io::Result<&'static str> {
+        self.bound_to(path)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+
+    /// Whether `event` was asked for before `later` was.
+    pub(super) fn before(&self, event: &str, later: &str) -> bool {
+        let at = |needle: &str| {
+            self.log
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} was never asked for: {:?}", self.log))
+        };
+        at(event) < at(later)
+    }
+
+    /// The units a start was asked for, in order.
+    pub(super) fn started_units(&self) -> Vec<&str> {
+        self.log
+            .iter()
+            .filter_map(|line| line.strip_prefix("run:Systemctl --system start "))
+            .collect()
+    }
+
+    /// The socket listening and the service stopped, as socket activation
+    /// leaves them before the first connection.
+    pub(super) fn listening() -> Self {
+        let mut host = Self::running();
+        host.phase.insert(SERVICE_UNIT, Phase::Stopped);
+        host.script.running.insert(
+            (SOCKET_UNIT, "Unit", "SubState"),
+            serde_json::json!({"type": "s", "data": "listening"}),
+        );
+        host
+    }
+
+    /// The service running and the socket stopped.
+    pub(super) fn service_only() -> Self {
+        let mut host = Self::running();
+        host.phase.insert(SOCKET_UNIT, Phase::Stopped);
+        host
+    }
+
+    pub(super) fn asked(&self, needle: &str) -> bool {
+        self.log.iter().any(|line| line.contains(needle))
+    }
+
+    fn systemctl(&mut self, args: &[&str]) -> Output {
+        assert_eq!(
+            args[0], "--system",
+            "systemctl is asked for the system manager"
+        );
+        let (action, unit) = (args[1], args[2]);
+        assert_eq!(args.len(), 3, "{args:?}");
+        let unit: &'static str = if unit == SERVICE_UNIT {
+            SERVICE_UNIT
+        } else if unit == SOCKET_UNIT {
+            SOCKET_UNIT
+        } else {
+            panic!("only the two units are acted on: {args:?}")
+        };
+        assert!(
+            ["stop", "start", "reset-failed"].contains(&action),
+            "{args:?}"
+        );
+        if action == "start" && self.script.start_refused.contains(unit) {
+            return failure(&format!(
+                "Job for {unit} failed because a fatal signal was delivered.\n"
+            ));
+        }
+        if action == "start" && unit == SERVICE_UNIT && self.script.fail_after_start {
+            self.script.running.insert(
+                (SERVICE_UNIT, "Unit", "ActiveState"),
+                serde_json::json!({"type": "s", "data": "failed"}),
+            );
+        }
+        if action == "stop" {
+            if self.script.stop_refused.contains(unit) {
+                return failure(&format!("Job for {unit} canceled.\n"));
+            }
+            if self.script.stop_ignored.contains(unit) {
+                return success(b"");
+            }
+        }
+        if action == "reset-failed" {
+            self.script.failed_units.remove(unit);
+            return success(b"");
+        }
+        self.phase.insert(
+            unit,
+            match action {
+                "stop" => Phase::Stopped,
+                _ => Phase::Running,
+            },
+        );
+        // The captured service `Wants=irlumed.socket`: its start pulls the
+        // socket in.
+        if (action, unit) == ("start", SERVICE_UNIT) {
+            self.phase.insert(SOCKET_UNIT, Phase::Running);
+            self.bound = true;
+        }
+        if unit == SOCKET_UNIT {
+            self.bound = match (action, self.script.bound_after_stop) {
+                ("stop", Some(bound)) => bound,
+                _ => action != "stop",
+            };
+        }
+        success(b"")
+    }
+
+    fn phase(&self, unit: &str) -> Phase {
+        self.phase[unit]
+    }
+
+    fn unit(&self, path: &str) -> Option<&'static str> {
+        [SERVICE_UNIT, SOCKET_UNIT]
+            .into_iter()
+            .find(|unit| self.fixture["RUNNING"][unit]["object_path"] == path)
+    }
+
+    /// One property as `busctl` prints it.
+    fn property(&mut self, unit: &'static str, interface: &str, property: &str) -> Output {
+        let keyed =
+            |key: &(&'static str, &'static str, &'static str)| *key == (unit, interface, property);
+        if let Some((_, raw)) = self.script.raw.iter().find(|(key, _)| keyed(key)) {
+            return success(raw.as_bytes());
+        }
+        if self.script.missing.iter().any(keyed) {
+            return failure("Unknown property.\n");
+        }
+        if self.script.failed_units.contains(unit) {
+            match (interface, property) {
+                ("Unit", "ActiveState") => return success(br#"{"type":"s","data":"failed"}"#),
+                ("Unit", "SubState") => return success(br#"{"type":"s","data":"failed"}"#),
+                ("Service", "MainPID") => return success(br#"{"type":"u","data":0}"#),
+                _ => {}
+            }
+        }
+        let phase = match self.phase(unit) {
+            Phase::Running => "RUNNING",
+            Phase::Stopped => "STOPPED",
+        };
+        let while_in = match self.phase(unit) {
+            Phase::Running => &self.script.running,
+            Phase::Stopped => &self.script.stopped,
+        };
+        let replacement = self
+            .script
+            .replaced
+            .iter()
+            .chain(while_in.iter())
+            .find(|(key, _)| keyed(key));
+        if let Some((_, replaced)) = replacement {
+            return success(replaced.to_string().as_bytes());
+        }
+        match self.fixture[phase][unit][interface].get(property) {
+            Some(value) => success(value.to_string().as_bytes()),
+            None if (unit, interface, property) == (SOCKET_UNIT, "Socket", "Service") => {
+                failure(self.script.socket_service_error.unwrap_or(
+                    "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\n",
+                ))
+            }
+            None => failure("Unknown property.\n"),
+        }
+    }
+
+    fn busctl(&mut self, args: &[&str]) -> Output {
+        assert_eq!(
+            &args[..3],
+            ["--system", "--auto-start=no", "--json=short"],
+            "busctl is asked for the system manager, without starting anything, in JSON: {args:?}"
+        );
+        match args[3] {
+            "get-property" => {
+                assert_eq!(args[4], BUS, "{args:?}");
+                let (path, interface, property) = (args[5], args[6], args[7]);
+                assert_eq!(args.len(), 8, "{args:?}");
+                if path == MANAGER {
+                    assert_eq!(interface, format!("{BUS}.Manager"));
+                    if property == "Version" || property == "Architecture" || property == "NJobs" {
+                        if let Some(replaced) = self.script.manager.get(property) {
+                            return success(replaced.to_string().as_bytes());
+                        }
+                    }
+                    if property == "NJobs"
+                        && self.script.manager_busy_when_stopped
+                        && self.phase(SERVICE_UNIT) == Phase::Stopped
+                    {
+                        self.script.manager_busy_when_stopped = false;
+                        return success(br#"{"type":"u","data":1}"#);
+                    }
+                    if property == "NJobs"
+                        && ((self.phase(SERVICE_UNIT) == Phase::Stopped
+                            && (self.script.manager_stays_busy
+                                || self
+                                    .script
+                                    .manager_settles_after
+                                    .is_some_and(|end| self.paused < end)))
+                            || (self.script.manager_busy_after_checker && self.checker.is_none()))
+                    {
+                        return success(br#"{"type":"u","data":1}"#);
+                    }
+                    return match self.fixture["manager"].get(property) {
+                        Some(value) => success(value.to_string().as_bytes()),
+                        None => failure("Unknown property.\n"),
+                    };
+                }
+                if self.fixture["lightdm_service"] == path {
+                    assert_eq!(interface, format!("{BUS}.Unit"));
+                    return match property {
+                        "Id" => success(br#"{"type":"s","data":"lightdm.service"}"#),
+                        "LoadState" => success(serde_json::json!({
+                            "type": "s", "data": self.script.lightdm_load_state.unwrap_or("loaded")
+                        }).to_string().as_bytes()),
+                        _ => failure("Unknown property.\n"),
+                    };
+                }
+                let Some(unit) = self.unit(path) else {
+                    return failure("Unknown object.\n");
+                };
+                let interface = interface
+                    .strip_prefix(&format!("{BUS}."))
+                    .expect("a systemd interface");
+                if self.script.unloaded.contains(unit) {
+                    return failure("Unit is not loaded.\n");
+                }
+                if property == "UnitFileState" && self.script.masked.contains(unit) {
+                    return success(br#"{"type":"s","data":"masked"}"#);
+                }
+                self.property(unit, interface, property)
+            }
+            "call" => {
+                assert_eq!(
+                    &args[4..7],
+                    [BUS, MANAGER, &format!("{BUS}.Manager")],
+                    "{args:?}"
+                );
+                match &args[7..] {
+                    ["GetUnit", "s", name] => {
+                        if self.script.unloaded.contains(name) {
+                            return failure(&format!("Unit {name} not loaded.\n"));
+                        }
+                        let path = if [SERVICE_UNIT, SOCKET_UNIT].contains(name) {
+                            self.fixture["RUNNING"][name]["object_path"].as_str()
+                        } else if *name == LIGHTDM {
+                            self.fixture["lightdm_service"].as_str()
+                        } else if self.script.alias_elsewhere {
+                            Some("/org/freedesktop/systemd1/unit/gdm_2eservice")
+                        } else {
+                            self.fixture["loaded_aliases"][name].as_str()
+                        };
+                        match path {
+                            Some(path) => {
+                                success(format!(r#"{{"type":"o","data":["{path}"]}}"#).as_bytes())
+                            }
+                            None => failure(&format!("Unit {name} not loaded.\n")),
+                        }
+                    }
+                    ["ListJobs"] => {
+                        let jobs = self
+                            .script
+                            .manager
+                            .get("ListJobs")
+                            .unwrap_or(&self.fixture["manager"]["ListJobs"]);
+                        success(jobs.to_string().as_bytes())
+                    }
+                    other => panic!("a method outside the contract: {other:?}"),
+                }
+            }
+            other => panic!("a verb outside the contract: {other}"),
+        }
+    }
+
+    /// A descriptor of its own for each acquisition, as the installed lease
+    /// opens one, so that a lock lives exactly as long as its holder.
+    fn lease_file(&self, path: &'static str) -> File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join(path))
+            .unwrap()
+    }
+}
+
+fn success(stdout: &[u8]) -> Output {
+    Output {
+        status: ExitStatus::from_raw(0),
+        stdout: stdout.to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
+fn failure(stderr: &str) -> Output {
+    Output {
+        status: ExitStatus::from_raw(1 << 8),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    }
+}
+
+impl super::backend_systemd::Host for Scripted {
+    type Lease = File;
+
+    fn tool(&mut self, tool: Tool) -> Option<PathBuf> {
+        let short = tool.packaged().rsplit('/').next().unwrap_or_default();
+        if self.script.tools_missing.contains(short) {
+            return None;
+        }
+        if self.script.tool_elsewhere.contains(short) {
+            return Some(PathBuf::from(format!("/usr/local/bin/{short}")));
+        }
+        Some(PathBuf::from(tool.packaged()))
+    }
+
+    fn root(&self) -> bool {
+        self.script.root
+    }
+
+    fn run(&mut self, tool: Tool, args: &[&str], _deadline: Instant) -> io::Result<Output> {
+        self.log.push(format!("run:{tool:?} {}", args.join(" ")));
+        if tool == Tool::Busctl
+            && self.script.socket_service_timeout
+            && args
+                .get(6)
+                .is_some_and(|interface| *interface == "org.freedesktop.systemd1.Socket")
+            && args.get(7) == Some(&"Service")
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let output = match tool {
+            Tool::Busctl => self.busctl(args),
+            Tool::Systemctl => self.systemctl(args),
+            Tool::Dpkg => {
+                assert_eq!(args, ["--print-architecture"], "{args:?}");
+                match self.script.dpkg {
+                    Some(architecture) => success(format!("{architecture}\n").as_bytes()),
+                    None => failure("dpkg: error: cannot open database\n"),
+                }
+            }
+        };
+        Ok(output)
+    }
+
+    fn check(
+        &mut self,
+        daemon: &File,
+        arguments: &[&str],
+        environment: &[(OsString, OsString)],
+    ) -> io::Result<Output> {
+        use std::os::unix::fs::MetadataExt as _;
+        self.log.push("check".to_owned());
+        assert_eq!(arguments, [CHECKER_FLAG], "{arguments:?}");
+        // The descriptor is the one the receipt verified.
+        let (a, b) = (
+            daemon.metadata().unwrap(),
+            self.files["daemon"].metadata().unwrap(),
+        );
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+        self.checker_environment = environment.to_vec();
+        if self.script.checker_unpairs_units {
+            self.phase.insert(SOCKET_UNIT, Phase::Stopped);
+            self.bound = false;
+        }
+        if self.script.checker_replaces_daemon {
+            self.changed_daemon_at = Some(self.installed_calls + 1);
+        }
+        Ok(self.checker.take().expect("the checker runs once"))
+    }
+
+    fn status(&mut self, _deadline: Instant) -> io::Result<(u32, BackendStatus)> {
+        self.log.push("status".to_owned());
+        match self.script.status.pop_front() {
+            Some(answer) => answer.map_err(io::Error::from),
+            None => match (self.script.confirm, self.record.as_ref().copied()) {
+                (Some(pid), Ok(selection)) => Ok((pid, BackendStatus::ready(selection))),
+                _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+            },
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.clock + self.paused
+    }
+
+    fn pause(&mut self, time: Duration) {
+        self.paused += time;
+    }
+
+    fn installed(&mut self) -> io::Result<Option<VerifiedInstall>> {
+        self.log.push("installed".to_owned());
+        self.installed_calls += 1;
+        if let Some(calls) = self.installed_fails_at {
+            if self.installed_calls == calls {
+                self.log.push("refused:receipt".to_owned());
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+        }
+        if let Some((what, kind)) = self.installed {
+            self.log.push(format!("refused:{what}"));
+            return Err(io::Error::from(kind));
+        }
+        if self.script.no_receipt {
+            return Ok(None);
+        }
+        let file = |name: &'static str| self.files[name].try_clone().unwrap();
+        Ok(Some(VerifiedInstall {
+            daemon: if self.changed_daemon_at == Some(self.installed_calls) {
+                file("service")
+            } else {
+                file("daemon")
+            },
+            service: file("service"),
+            socket: file("socket"),
+            drop_in: file("drop-in"),
+        }))
+    }
+
+    fn stock_daemon(&mut self) -> io::Result<File> {
+        self.log.push("stock-daemon".to_owned());
+        Ok(self.files["daemon"].try_clone().unwrap())
+    }
+
+    fn named(&mut self, path: &str) -> io::Result<super::backend_systemd::admit::Identity> {
+        self.log.push(format!("named:{path}"));
+        if self.script.local_drop_ins.contains(path) {
+            return Ok(self.identity("drop-in"));
+        }
+        // A path outside the capture is not a trusted file.
+        let name = self.stand_in(path)?;
+        if self.script.foreign_file.contains(name) {
+            // Another file stands where this one should be.
+            return Ok(self.identity("daemon"));
+        }
+        Ok(self.identity(name))
+    }
+
+    fn lease(&mut self, kind: BackendLeaseKind) -> Result<Option<File>, SelectionError> {
+        let name = match kind {
+            BackendLeaseKind::Writer => "Writer",
+            BackendLeaseKind::EngineShared => "EngineShared",
+            BackendLeaseKind::EngineExclusive => "EngineExclusive",
+        };
+        self.log.push(format!("lease:{name}"));
+        if !self.directory || (kind == BackendLeaseKind::EngineExclusive && self.missing_fence) {
+            return Ok(None);
+        }
+        if self.contended.contains(name) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
+        // The installed lease names the refused lock file beside the record.
+        let lock = match kind {
+            BackendLeaseKind::Writer => Lock::Writer,
+            BackendLeaseKind::EngineShared | BackendLeaseKind::EngineExclusive => Lock::Engine,
+        };
+        if self.script.malformed.contains(&lock) {
+            return Err(SelectionError::MalformedLockFile {
+                path: match lock {
+                    Lock::Writer => PathBuf::from(SELECTION_PATH)
+                        .with_file_name("inference-backend-writer.lock"),
+                    Lock::Engine => PathBuf::from(ENGINE_LOCK_PATH),
+                },
+            });
+        }
+        // Both engine modes share one lock file, as the installed fences do.
+        let (path, mode) = match kind {
+            BackendLeaseKind::Writer => ("Writer", libc::LOCK_EX),
+            BackendLeaseKind::EngineExclusive => ("Engine", libc::LOCK_EX),
+            BackendLeaseKind::EngineShared => ("Engine", libc::LOCK_SH),
+        };
+        let file = self.lease_file(path);
+        // SAFETY: the live file owns its descriptor; flock takes no pointers.
+        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Some(file))
+    }
+
+    fn selection(&mut self) -> Result<Selection, SelectionError> {
+        self.log.push("selection".to_owned());
+        match self.record.as_ref() {
+            Ok(selection) => Ok(*selection),
+            Err(SelectionError::Invalid) => Err(SelectionError::Invalid),
+            Err(SelectionError::Untrusted) => Err(SelectionError::Untrusted),
+            Err(SelectionError::MalformedLockFile { path }) => {
+                Err(SelectionError::MalformedLockFile { path: path.clone() })
+            }
+            Err(SelectionError::Io(error)) => Err(io::Error::from(error.kind()).into()),
+        }
+    }
+
+    fn publish(&mut self, selection: Selection) -> Result<AtomicWrite, SelectionError> {
+        self.log
+            .push(format!("publish:{}", label(selection.backend)));
+        self.published.push(Some(selection));
+        self.record = Ok(selection);
+        std::mem::replace(&mut self.write, Ok(AtomicWrite::Durable))
+    }
+
+    fn remove(&mut self) -> Result<AtomicWrite, SelectionError> {
+        self.log.push("remove".to_owned());
+        self.published.push(None);
+        self.record = Ok(Selection::default());
+        std::mem::replace(&mut self.removal, Ok(AtomicWrite::Durable))
+    }
+
+    fn package_locks(&mut self) -> Result<usize, irlume_common::backend::PackageLockError> {
+        self.log.push("package-locks".to_owned());
+        self.package_locks.take().unwrap_or(Ok(2))
+    }
+
+    fn release_packages(&mut self) {
+        self.log.push("package-locks-released".to_owned());
+        self.packages_released += 1;
+    }
+
+    fn executable(&mut self, pid: u32) -> io::Result<super::backend_systemd::admit::Identity> {
+        self.log.push(format!("executable:{pid}"));
+        Ok(if self.script.daemon_pids.contains(&pid) {
+            self.identity("daemon")
+        } else {
+            self.identity("service")
+        })
+    }
+
+    fn bound(&mut self, path: &str) -> io::Result<bool> {
+        self.log.push(format!("bound:{path}"));
+        assert_eq!(path, "/run/irlume.sock");
+        Ok(self.bound)
+    }
+}
+
+impl Drop for Scripted {
+    fn drop(&mut self) {
+        self.files.clear();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn a_shared_engine_holder_blocks_an_exclusive_engine_request() {
+    use super::backend_systemd::Host as _;
+    let mut host = Scripted::running();
+    let shared = host
+        .lease(BackendLeaseKind::EngineShared)
+        .unwrap()
+        .expect("a shared engine lease");
+    let refused = host.lease(BackendLeaseKind::EngineExclusive);
+    assert!(
+        matches!(&refused, Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock),
+        "{refused:?}"
+    );
+    // The holder's descriptor is the only one: once it drops, the lock is
+    // free. The release is not always visible at once: a child process that
+    // another test of this target is starting still holds a copy of the
+    // descriptor table between fork and exec, so the request is retried,
+    // within a bound.
+    drop(shared);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exclusive = loop {
+        match host.lease(BackendLeaseKind::EngineExclusive) {
+            Ok(Some(file)) => break file,
+            Ok(None) => panic!("the engine fence vanished"),
+            Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "free once the shared holder lets go"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    };
+    let shared = host.lease(BackendLeaseKind::EngineShared);
+    assert!(
+        matches!(&shared, Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock),
+        "{shared:?}"
+    );
+    drop(exclusive);
+}
+
+fn label(backend: irlume_common::backend::Backend) -> &'static str {
+    match backend {
+        irlume_common::backend::Backend::Hybrid => "hybrid",
+        irlume_common::backend::Backend::LiteRt => "litert",
+    }
+}

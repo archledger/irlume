@@ -84,6 +84,8 @@ pub enum Class {
 pub fn classify(req: &Request) -> Class {
     use Request::*;
     match req {
+        BackendProfileMutation { mutation, .. } => classify(&mutation.clone().into_legacy_operation()),
+        DeleteAllFaceData { .. } => Class::Plain,
         Authenticate { .. } | UnsealPassword { .. } | UnsealKeyring { .. } => Class::Auth,
         // Answerable from memory and path checks alone. ListProfiles is
         // here because its ANSWER comes from the worker-published summary
@@ -95,6 +97,7 @@ pub fn classify(req: &Request) -> Class {
         Ping
         | Health
         | PreferencesStatus
+        | BackendStatus
         | SealedStorage
         | LastAttempts { .. }
         | FaceSensorStatus { user: None }
@@ -790,6 +793,7 @@ mod tests {
                 user: "u".into(),
                 structured_errors: true,
                 handles: false,
+                report_backend_generation: false,
             }),
             Class::Status
         );

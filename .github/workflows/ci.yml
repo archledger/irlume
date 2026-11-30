@@ -247,6 +247,18 @@ jobs:
       - name: clippy (warnings are errors)
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Optional LiteRT checks (no LiteRT assets)
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          cargo clippy --locked -p irlume-vision -p irlume-auth -p irlume-daemon --features irlume-daemon/litert-backend --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p irlume-vision -p irlume-auth -p irlume-daemon --features irlume-daemon/litert-backend --no-deps --document-private-items
+          ./scripts/run-tests-guarded.sh --require backend_payload::tests::backend_litert_requires_supported_and_pinned_assets,backend_payload::tests::backend_litert_worker_rebuild_refusal_exits_instead_of_retaining_the_engine -- cargo test --locked -p irlume-daemon --features litert-backend --bin irlumed backend_payload::tests::backend_litert_
+          ./scripts/run-tests-guarded.sh \
+            --require litert::tests::payload_rejects_wrong_abi_same_length_runtime_and_missing_or_short_model \
+            --require litert::tests::payload_rejects_untrusted_roots_and_members \
+            -- cargo test --locked -p irlume-vision --features litert-backend --lib litert::tests::payload_rejects_
+
       # Required-feature examples and cfg-gated library code are skipped by the
       # default workspace checks. Exercise the non-granting diagnostic explicitly.
       - name: Optional IR diagnostic checks (no camera)
@@ -533,7 +545,27 @@ jobs:
           ./scripts/run-tests-guarded.sh --min 19 -- cargo test -p irlume-camera -p irlume-auth -p irlume-daemon --locked -- --ignored loopback_ --test-threads=1
           ./scripts/run-tests-guarded.sh --min 6 -- cargo test -p irlume-cli --test cli_capture --locked -- --ignored loopback_ --test-threads=1
           ./scripts/run-tests-guarded.sh --min 5 -- cargo test -p irlume-cli --test cli_bench --locked -- --ignored bench_ --test-threads=1
-          ./scripts/run-tests-guarded.sh --min 1 -- cargo test -p irlume-daemon --test shutdown --locked -- --ignored --test-threads=1
+          ./scripts/run-tests-guarded.sh \
+            --require daemon_exits_promptly_on_sigterm \
+            --require backend_startup::legacy_install_without_a_receipt_runs_the_stock_engine \
+            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_group_writable_configuration_directory \
+            --require backend_startup::legacy_install_without_a_receipt_starts_on_a_symlinked_configuration_directory \
+            --require backend_startup::receipt_without_a_selector_holds_the_lease_and_runs_the_default_engine \
+            --require backend_startup::receipt_without_a_selector_refuses_a_group_writable_configuration_directory \
+            --require backend_startup::receipt_on_another_platform_without_a_selector_runs_the_default_engine \
+            --require backend_startup::mismatched_receipt_without_a_selector_runs_the_default_engine \
+            --require backend_startup::development_socket_keeps_the_stock_path \
+            --require backend_startup::hybrid_record_binds_its_generation_without_the_litert_gates \
+            --require backend_startup::invalid_selector_fails_closed \
+            --require backend_startup::untrusted_selector_fails_closed \
+            --require backend_startup::an_exclusive_engine_fence_precedes_the_selector_read \
+            --require backend_startup::litert_record_without_the_base_package_fails_closed \
+            --require backend_startup::hybrid_record_without_the_base_package_fails_closed \
+            --require backend_startup::litert_record_on_a_self_bound_socket_fails_closed \
+            --require backend_startup::litert_record_on_a_build_without_litert_fails_closed \
+            --require backend_startup::litert_record_with_a_pad_switch_off_fails_closed \
+            --require backend_startup::litert_record_with_a_socket_override_is_refused \
+            -- cargo test -p irlume-daemon --test shutdown --locked -- --ignored --test-threads=1 --skip backend_startup::guest_child
 
       # IRLUME_REQUIRE_PAM_TOOLS makes a missing pamtester or pam_wrapper fail
       # each pamwrap test instead of skipping it; a pamwrap test checks that
@@ -693,6 +725,9 @@ jobs:
           # this loads (same step the check and stable lanes already run).
           bash scripts/ci-bubblewrap.sh
           ./scripts/check-packaging-parity.sh
+
+      - name: LiteRT Debian packaging contracts (asset-free)
+        run: python3 -B packaging/debian/test-litert-backend-package.py
 
       # Nothing validated the AppArmor profiles until 0.9.0, and they are the
       # only confinement on the Debian/Ubuntu lane. A profile that fails to

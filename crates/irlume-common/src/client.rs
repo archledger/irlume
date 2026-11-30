@@ -327,7 +327,14 @@ fn enrollment_session_with_connect(
     mut event: impl FnMut(crate::EnrollmentEvent) -> io::Result<Option<bool>>,
     connect: impl FnOnce() -> io::Result<UnixStream>,
 ) -> io::Result<Response> {
-    if !matches!(req, Request::EnrollmentSession { .. }) {
+    if !matches!(
+        req,
+        Request::EnrollmentSession { .. }
+            | Request::BackendProfileMutation {
+                mutation: crate::BackendProfileMutation::EnrollmentSession { .. },
+                ..
+            }
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected enrollment session",
@@ -1139,6 +1146,7 @@ mod tests {
             user: "alice".into(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         })
         .expect("round trip");
         match resp {

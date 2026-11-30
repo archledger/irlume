@@ -1,0 +1,1268 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Admission: the stock capture is admitted, and each refusal of the list
+//! names the property that failed.
+
+use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
+use super::backend_systemd::Systemd;
+use super::scripted::{Phase, Scripted};
+use irlume_common::backend::Backend;
+use irlume_common::backend_activation::{ActivationOps as _, PlatformReason};
+use irlume_common::backend_receipt::STOCK_EXEC_ENV;
+use serde_json::{json, Value};
+
+type Mutation = Box<dyn FnOnce(&mut Scripted)>;
+type UnitMutation = Box<dyn FnMut(&mut Scripted, &'static str)>;
+type RefusalCase<N, M> = (N, M, &'static str, PlatformReason);
+
+/// A reply as `busctl --json=short` prints it.
+fn typed(signature: &str, data: Value) -> Value {
+    json!({"type": signature, "data": data})
+}
+
+fn service(
+    interface: &'static str,
+    property: &'static str,
+    value: Value,
+) -> impl FnOnce(&mut Scripted) {
+    move |host: &mut Scripted| {
+        host.script
+            .replaced
+            .insert((SERVICE_UNIT, interface, property), value);
+    }
+}
+
+fn socket(
+    interface: &'static str,
+    property: &'static str,
+    value: Value,
+) -> impl FnOnce(&mut Scripted) {
+    move |host: &mut Scripted| {
+        host.script
+            .replaced
+            .insert((SOCKET_UNIT, interface, property), value);
+    }
+}
+
+/// The same replacement on both units.
+fn both(
+    interface: &'static str,
+    property: &'static str,
+    value: Value,
+) -> impl FnOnce(&mut Scripted) {
+    move |host: &mut Scripted| {
+        for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+            host.script
+                .replaced
+                .insert((unit, interface, property), value.clone());
+        }
+    }
+}
+
+/// A command row the stock service does not have.
+fn row(path: &str, argv: &[&str], flags: &[&str]) -> Value {
+    typed(
+        "a(sasasttttuii)",
+        json!([[path, argv, flags, 0, 0, 0, 0, 0, 0, 0]]),
+    )
+}
+
+fn admit(host: Scripted) -> (Result<(), PlatformReason>, Systemd<Scripted>) {
+    let mut adapter = Systemd::new(host, Backend::LiteRt);
+    (adapter.supported_platform(), adapter)
+}
+
+/// Admit a host a test has prepared, and return what refused: the property,
+/// what was seen, and the typed reason.
+fn refused_with(
+    name: &str,
+    prepare: impl FnOnce(&mut Scripted),
+) -> (String, String, PlatformReason) {
+    let mut host = Scripted::running();
+    prepare(&mut host);
+    let (outcome, adapter) = admit(host);
+    let reason = outcome.expect_err(name);
+    let (property, detail) = adapter
+        .report()
+        .refusal
+        .clone()
+        .expect("a refusal names its property");
+    (property, detail, reason)
+}
+
+#[test]
+fn the_stock_capture_is_admitted_in_both_states_and_admitted_twice_around_the_locks() {
+    for phase in [Phase::Running, Phase::Stopped] {
+        let mut host = Scripted::at(phase);
+        host.script.status.clear();
+        let (outcome, mut adapter) = admit(host);
+        outcome.expect("the stock layout is admitted");
+        adapter.prepare().expect("admitted under package locks");
+        let report = adapter.report();
+        assert_eq!(report.package_locks, Some(2));
+        let admitted = report.admitted.as_ref().expect("admission recorded");
+        // The checker's environment is the eight stock assignments as the
+        // unit gave them.
+        assert_eq!(
+            admitted.stock_environment,
+            STOCK_EXEC_ENV
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<Vec<_>>()
+        );
+        // systemd 252 has no `Socket.Service`: not available, not a guess.
+        assert_eq!(admitted.socket_service, None);
+        assert_eq!(admitted.manager_version, "252.39-1~deb12u2");
+        assert!(report.refusal.is_none(), "{report:?}");
+
+        let host = &adapter.host;
+        // Admission, the package locks, admission again: the locks are held
+        // before the second read of every property.
+        assert!(host.before("installed", "package-locks"));
+        let locked = host
+            .log
+            .iter()
+            .position(|line| line == "package-locks")
+            .unwrap();
+        assert!(host.log[locked + 1..]
+            .iter()
+            .any(|line| line == "named:/usr/lib/systemd/system/irlumed.service.d/10-ort.conf"));
+        assert_eq!(
+            host.log
+                .iter()
+                .filter(|line| line.contains("installed"))
+                .count(),
+            2,
+            "{:?}",
+            host.log
+        );
+        // Every property was read through the fixed arguments, and the two
+        // units were bound to the packaged files by inode.
+        assert!(host.log.iter().any(|line| line.contains(
+            "run:Busctl --system --auto-start=no --json=short get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/irlumed_2eservice org.freedesktop.systemd1.Service ExecStartEx"
+        )));
+        assert!(host.asked("named:/lib/systemd/system/irlumed.service"));
+        assert!(host.asked("named:/lib/systemd/system/irlumed.socket"));
+        assert!(host.asked("run:Dpkg --print-architecture"));
+        assert!(host.asked("call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s lightdm.service"));
+        assert!(host.asked("GetUnit s display-manager.service"));
+        assert!(host.asked("Manager ListJobs"));
+        // Admission reads; it acts on nothing.
+        assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+        assert!(!host.asked("check"));
+        assert!(!host.asked("lease:"));
+    }
+}
+
+#[test]
+fn name_arrays_are_compared_as_sets() {
+    // The eight stock assignments in another order, with two documented
+    // settings added, are the same unit.
+    let mut host = Scripted::running();
+    let mut environment: Vec<String> = STOCK_EXEC_ENV
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    environment.extend(["IRLUME_LOG=debug", "IRLUME_TCTI=device:/dev/tpmrm0"].map(String::from));
+    environment.reverse();
+    service(
+        "Unit",
+        "Wants",
+        typed("as", json!(["tmp.mount", "irlumed.socket"])),
+    )(&mut host);
+    let list = typed(
+        "as",
+        Value::Array(
+            environment
+                .iter()
+                .map(|e| Value::String(e.clone()))
+                .collect(),
+        ),
+    );
+    service("Service", "Environment", list)(&mut host);
+    let (outcome, _) = admit(host);
+    outcome.expect("order is not a change");
+}
+
+#[test]
+fn bookworm_socket_service_absence_requires_the_exact_diagnostic_and_typed_socket() {
+    const ABSENT: &str = "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\n";
+    let mut host = Scripted::running();
+    host.script.socket_service_error = Some(ABSENT);
+    let (result, adapter) = admit(host);
+    result.expect("stock systemd 252 has no Socket.Service");
+    assert_eq!(
+        adapter.report().admitted.as_ref().unwrap().socket_service,
+        None
+    );
+    assert!(adapter.host.before("Socket Accept", "Socket Service"));
+
+    for error in [
+        "Unknown property.\n",
+        "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\nAdditional diagnostic\n",
+        "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Access denied\n",
+        "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Transport endpoint is not connected\n",
+        "Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Listen.\n",
+    ] {
+        let (property, _, reason) = refused_with(error, |host| host.script.socket_service_error = Some(error));
+        assert_eq!((property.as_str(), reason), ("Socket.Service", PlatformReason::Unverified));
+    }
+
+    let (property, _, _) = refused_with("no typed sibling", |host| {
+        host.script.socket_service_error = Some(ABSENT);
+        host.script.raw.insert(
+            (SOCKET_UNIT, "Socket", "Accept"),
+            r#"{"type":"s","data":"false"}"#,
+        );
+    });
+    assert_eq!(property, "Socket.Accept");
+
+    let (property, _, reason) = refused_with("timed out", |host| {
+        host.script.socket_service_timeout = true
+    });
+    assert_eq!(
+        (property.as_str(), reason),
+        ("Socket.Service", PlatformReason::Busy)
+    );
+    let (property, _, reason) = refused_with(
+        "malformed success",
+        socket("Socket", "Service", typed("b", json!(true))),
+    );
+    assert_eq!(
+        (property.as_str(), reason),
+        ("Socket.Service", PlatformReason::Unverified)
+    );
+
+    let mut host = Scripted::running();
+    socket("Socket", "Service", typed("s", json!(SERVICE_UNIT)))(&mut host);
+    let (outcome, adapter) = admit(host);
+    outcome.unwrap();
+    assert_eq!(
+        adapter
+            .report()
+            .admitted
+            .as_ref()
+            .unwrap()
+            .socket_service
+            .as_deref(),
+        Some(SERVICE_UNIT)
+    );
+}
+
+#[test]
+fn stock_requires_allows_mount_ancestors_but_not_unrelated_units() {
+    let mut host = Scripted::running();
+    let mounts = vec![
+        "-.mount",
+        "var.mount",
+        "var-tmp.mount",
+        "sysinit.target",
+        "system.slice",
+    ];
+    service("Unit", "Requires", typed("as", json!(mounts)))(&mut host);
+    socket(
+        "Unit",
+        "Requires",
+        typed(
+            "as",
+            json!(["-.mount", "run.mount", "sysinit.target", "system.slice"]),
+        ),
+    )(&mut host);
+    admit(host)
+        .0
+        .expect("stock paths can be on separate mounts");
+    for extra in ["var-lib.mount", "run.mount", "home.mount", "x.service"] {
+        let mut requires = mounts.clone();
+        requires.push(extra);
+        let (property, _, reason) = refused_with(
+            extra,
+            service("Unit", "Requires", typed("as", json!(requires))),
+        );
+        assert_eq!(
+            (property.as_str(), reason),
+            ("Unit.Requires", PlatformReason::Unsupported)
+        );
+    }
+}
+
+#[test]
+fn effective_units_cannot_start_stop_or_trigger_another_service() {
+    for (unit, property, value) in [
+        (
+            SERVICE_UNIT,
+            "Wants",
+            json!(["tmp.mount", "irlumed.socket", "x.service"]),
+        ),
+        (
+            SERVICE_UNIT,
+            "Conflicts",
+            json!(["lightdm.service", "shutdown.target"]),
+        ),
+        (
+            SERVICE_UNIT,
+            "RequiresMountsFor",
+            json!(["/var/tmp", "/etc/irlume", "/mnt/other"]),
+        ),
+        (SOCKET_UNIT, "OnFailure", json!(["x.service"])),
+        (SOCKET_UNIT, "Triggers", json!(["x.service"])),
+    ] {
+        let name = format!("{unit} {property}");
+        let (found, _, reason) = refused_with(&name, |host| {
+            host.script
+                .replaced
+                .insert((unit, "Unit", property), typed("as", value));
+        });
+        assert_eq!(found, format!("Unit.{property}"), "{name}");
+        assert_eq!(reason, PlatformReason::Unsupported, "{name}");
+    }
+}
+
+/// One `Condition*=` or `Assert*=` row, as `Unit.Conditions` and
+/// `Unit.Asserts` print it.
+fn condition(kind: &str) -> Value {
+    typed(
+        "a(sbbsi)",
+        json!([[kind, false, false, "/etc/irlume/skip", 0]]),
+    )
+}
+
+#[test]
+fn a_condition_or_an_assert_on_either_unit_refuses() {
+    for (unit, property, kind) in [
+        (SERVICE_UNIT, "Conditions", "ConditionPathExists"),
+        (SOCKET_UNIT, "Conditions", "ConditionPathExists"),
+        (SERVICE_UNIT, "Asserts", "AssertPathExists"),
+        (SOCKET_UNIT, "Asserts", "AssertPathExists"),
+    ] {
+        let name = format!("{unit} {property}");
+        let (found, detail, reason) = refused_with(&name, |host| {
+            host.script
+                .replaced
+                .insert((unit, "Unit", property), condition(kind));
+        });
+        assert_eq!(found, format!("Unit.{property}"), "{name}: {detail}");
+        assert_eq!(reason, PlatformReason::Unsupported, "{name}: {detail}");
+    }
+}
+
+#[test]
+fn a_condition_or_an_assert_that_appears_after_admission_is_a_changed_unit() {
+    use irlume_common::backend_activation::{
+        ActivationError, RecheckReason, UnitsAfterFailedResume,
+    };
+    for (unit, property, kind) in [
+        (SERVICE_UNIT, "Conditions", "ConditionPathExists"),
+        (SOCKET_UNIT, "Asserts", "AssertPathExists"),
+    ] {
+        let name = format!("{unit} {property}");
+        let mut host = Scripted::running();
+        host.script.confirm = Some(4242);
+        host.script.daemon_pids.insert(4242);
+        // Admitted with empty lists while running; the entry is there once
+        // the units are stopped, at the recheck before the commit.
+        host.script
+            .stopped
+            .insert((unit, "Unit", property), condition(kind));
+        let mut adapter = Systemd::new(host, Backend::LiteRt);
+        let outcome = adapter.change(true);
+        // The resume reads the entry again too, so nothing is started and
+        // both units are proven stopped.
+        assert!(
+            matches!(
+                &outcome,
+                Err(ActivationError::ResumeFailed {
+                    refused,
+                    units: UnitsAfterFailedResume::Stopped,
+                    ..
+                }) if matches!(**refused, ActivationError::Recheck(RecheckReason::UnitsChanged))
+            ),
+            "{name}: {outcome:?}"
+        );
+        assert!(adapter.host.published.is_empty(), "{name}");
+        assert!(adapter.host.started_units().is_empty(), "{name}");
+        let (found, _) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(found, format!("Unit.{property}"), "{name}");
+    }
+}
+
+#[test]
+fn a_reverse_edge_that_carries_a_stop_outward_refuses() {
+    for property in [
+        "ConsistsOf",
+        "RequiredBy",
+        "BoundBy",
+        "RequisiteOf",
+        "PropagatesStopTo",
+    ] {
+        for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+            let name = format!("{unit} {property}");
+            let (found, detail, reason) = refused_with(&name, |host| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", property), typed("as", json!(["x.service"])));
+            });
+            assert_eq!(found, format!("Unit.{property}"), "{name}: {detail}");
+            assert_eq!(reason, PlatformReason::Unsupported, "{name}: {detail}");
+        }
+    }
+}
+
+#[test]
+fn a_display_manager_object_that_is_not_loaded_is_refused() {
+    let (property, _, reason) = refused_with("LightDM LoadState", |host| {
+        host.script.lightdm_load_state = Some("not-found");
+    });
+    assert_eq!(property, "lightdm.service");
+    assert_eq!(reason, PlatformReason::Unsupported);
+}
+
+#[test]
+fn an_untrusted_drop_in_directory_refuses_even_when_the_unit_is_otherwise_stock() {
+    // A drop-in at a path outside the three unit roots.
+    let (property, detail, reason) = refused_with("outside unit roots", |host| {
+        both(
+            "Unit",
+            "DropInPaths",
+            typed(
+                "as",
+                json!(["/run/systemd/system/irlumed.service.d/10-ort.conf"]),
+            ),
+        )(host);
+    });
+    assert_eq!(property, "Unit.DropInPaths");
+    assert_eq!(reason, PlatformReason::Unsupported);
+    assert!(detail.contains("/etc, /usr/lib or /lib"), "{detail}");
+}
+
+#[test]
+fn every_admission_refusal_names_its_property() {
+    use PlatformReason::{Busy, Unsupported, Unverified};
+    let manager = |property: &'static str, value: Value| {
+        move |host: &mut Scripted| {
+            host.script.manager.insert(property, value);
+        }
+    };
+    let cases: Vec<RefusalCase<&str, Mutation>> = vec![
+        // The platform.
+        (
+            "manager version",
+            Box::new(manager("Version", typed("s", json!("253.3-1")))),
+            "Manager.Version",
+            Unsupported,
+        ),
+        (
+            "manager version prefix",
+            Box::new(manager("Version", typed("s", json!("25")))),
+            "Manager.Version",
+            Unsupported,
+        ),
+        (
+            "manager architecture",
+            Box::new(manager("Architecture", typed("s", json!("arm64")))),
+            "Manager.Architecture",
+            Unsupported,
+        ),
+        (
+            "dpkg architecture",
+            Box::new(|host| host.script.dpkg = Some("arm64")),
+            "dpkg --print-architecture",
+            Unsupported,
+        ),
+        (
+            "dpkg fails",
+            Box::new(|host| host.script.dpkg = None),
+            "dpkg --print-architecture",
+            Unsupported,
+        ),
+        (
+            "a job is queued",
+            Box::new(|host| {
+                host.script.manager.insert(
+                    "ListJobs",
+                    typed(
+                        "a(usssoo)",
+                        json!([[[
+                            7,
+                            "x.service",
+                            "start",
+                            "waiting",
+                            "/org/freedesktop/systemd1/job/7",
+                            "/org/freedesktop/systemd1/unit/x_2eservice"
+                        ]]]),
+                    ),
+                );
+            }),
+            "Manager.ListJobs",
+            Busy,
+        ),
+        (
+            "a job count",
+            Box::new(manager("NJobs", typed("u", json!(1)))),
+            "Manager.NJobs",
+            Busy,
+        ),
+        (
+            "manager version with another type",
+            Box::new(|host| {
+                host.script
+                    .manager
+                    .insert("Version", typed("u", json!(252)));
+            }),
+            "Manager.Version",
+            Unverified,
+        ),
+        (
+            "a missing tool",
+            Box::new(|host| {
+                host.script.tools_missing.insert("busctl");
+            }),
+            "/usr/bin/busctl",
+            Unsupported,
+        ),
+        (
+            "a tool elsewhere",
+            Box::new(|host| {
+                host.script.tool_elsewhere.insert("busctl");
+            }),
+            "/usr/bin/busctl",
+            Unsupported,
+        ),
+        // The display manager.
+        (
+            "lightdm not loaded",
+            Box::new(|host| {
+                host.script.unloaded.insert("lightdm.service");
+            }),
+            "lightdm.service",
+            Unsupported,
+        ),
+        (
+            "alias not loaded",
+            Box::new(|host| {
+                host.script.unloaded.insert("display-manager.service");
+            }),
+            "lightdm.service",
+            Unsupported,
+        ),
+        (
+            "alias elsewhere",
+            Box::new(|host| host.script.alias_elsewhere = true),
+            "display-manager.service",
+            Unsupported,
+        ),
+        // The receipt.
+        (
+            "receipt invalid",
+            Box::new(|host| host.installed = Some(("receipt", std::io::ErrorKind::InvalidData))),
+            "receipt",
+            Unverified,
+        ),
+        (
+            "receipt absent",
+            Box::new(|host| host.script.no_receipt = true),
+            "receipt",
+            Unverified,
+        ),
+        (
+            "another platform",
+            Box::new(|host| host.installed = Some(("os-release", std::io::ErrorKind::Unsupported))),
+            "receipt",
+            Unsupported,
+        ),
+        // The state.
+        (
+            "unpaired",
+            Box::new(|host| {
+                host.phase.insert(SERVICE_UNIT, Phase::Stopped);
+            }),
+            "Unit.ActiveState",
+            Unsupported,
+        ),
+        (
+            "failed",
+            Box::new(service("Unit", "ActiveState", typed("s", json!("failed")))),
+            "Unit.ActiveState",
+            Unsupported,
+        ),
+        // The service.
+        (
+            "two commands",
+            Box::new(service(
+                "Service",
+                "ExecStartEx",
+                json!({"type":"a(sasasttttuii)","data":[["/usr/bin/irlumed",["/usr/bin/irlumed"],[],0,0,0,0,0,0,0],["/bin/true",["/bin/true"],[],0,0,0,0,0,0,0]]}),
+            )),
+            "Service.ExecStartEx",
+            Unsupported,
+        ),
+        (
+            "an argument",
+            Box::new(service(
+                "Service",
+                "ExecStartEx",
+                row("/usr/bin/irlumed", &["/usr/bin/irlumed", "--verbose"], &[]),
+            )),
+            "Service.ExecStartEx",
+            Unsupported,
+        ),
+        (
+            "another image",
+            Box::new(service(
+                "Service",
+                "ExecStartEx",
+                row("/usr/local/bin/irlumed", &["/usr/local/bin/irlumed"], &[]),
+            )),
+            "Service.ExecStartEx",
+            Unsupported,
+        ),
+        (
+            "a command flag",
+            Box::new(service(
+                "Service",
+                "ExecStartEx",
+                row(
+                    "/usr/bin/irlumed",
+                    &["/usr/bin/irlumed"],
+                    &["ignore-errors"],
+                ),
+            )),
+            "Service.ExecStartEx",
+            Unsupported,
+        ),
+        (
+            "no command",
+            Box::new(service(
+                "Service",
+                "ExecStartEx",
+                typed("a(sasasttttuii)", json!([])),
+            )),
+            "Service.ExecStartEx",
+            Unsupported,
+        ),
+        (
+            "an environment file",
+            Box::new(service(
+                "Service",
+                "EnvironmentFiles",
+                typed("a(sb)", json!([["/etc/default/irlume", false]])),
+            )),
+            "Service.EnvironmentFiles",
+            Unsupported,
+        ),
+        (
+            "pass environment",
+            Box::new(service(
+                "Service",
+                "PassEnvironment",
+                typed("as", json!(["HOME"])),
+            )),
+            "Service.PassEnvironment",
+            Unsupported,
+        ),
+        (
+            "unset environment",
+            Box::new(service(
+                "Service",
+                "UnsetEnvironment",
+                typed("as", json!(["IRLUME_MODEL"])),
+            )),
+            "Service.UnsetEnvironment",
+            Unsupported,
+        ),
+        (
+            "a user",
+            Box::new(service("Service", "User", typed("s", json!("irlume")))),
+            "Service.User",
+            Unsupported,
+        ),
+        (
+            "a group",
+            Box::new(service("Service", "Group", typed("s", json!("irlume")))),
+            "Service.Group",
+            Unsupported,
+        ),
+        (
+            "a working directory",
+            Box::new(service(
+                "Service",
+                "WorkingDirectory",
+                typed("s", json!("/")),
+            )),
+            "Service.WorkingDirectory",
+            Unsupported,
+        ),
+        (
+            "a root directory",
+            Box::new(service(
+                "Service",
+                "RootDirectory",
+                typed("s", json!("/srv/chroot")),
+            )),
+            "Service.RootDirectory",
+            Unsupported,
+        ),
+        (
+            "a root image",
+            Box::new(service(
+                "Service",
+                "RootImage",
+                typed("s", json!("/srv/root.img")),
+            )),
+            "Service.RootImage",
+            Unsupported,
+        ),
+        (
+            "a dynamic user",
+            Box::new(service("Service", "DynamicUser", typed("b", json!(true)))),
+            "Service.DynamicUser",
+            Unsupported,
+        ),
+        (
+            "another configuration directory",
+            Box::new(service(
+                "Service",
+                "ConfigurationDirectory",
+                typed("as", json!(["other"])),
+            )),
+            "Service.ConfigurationDirectory",
+            Unsupported,
+        ),
+        (
+            "a configuration directory mode",
+            Box::new(service(
+                "Service",
+                "ConfigurationDirectoryMode",
+                typed("u", json!(420)),
+            )),
+            "Service.ConfigurationDirectoryMode",
+            Unsupported,
+        ),
+        (
+            "a runtime directory",
+            Box::new(service(
+                "Service",
+                "RuntimeDirectory",
+                typed("as", json!(["irlume"])),
+            )),
+            "Service.RuntimeDirectory",
+            Unsupported,
+        ),
+        (
+            "a state directory",
+            Box::new(service(
+                "Service",
+                "StateDirectory",
+                typed("as", json!(["irlume"])),
+            )),
+            "Service.StateDirectory",
+            Unsupported,
+        ),
+        (
+            "a cache directory",
+            Box::new(service(
+                "Service",
+                "CacheDirectory",
+                typed("as", json!(["irlume"])),
+            )),
+            "Service.CacheDirectory",
+            Unsupported,
+        ),
+        (
+            "a logs directory",
+            Box::new(service(
+                "Service",
+                "LogsDirectory",
+                typed("as", json!(["irlume"])),
+            )),
+            "Service.LogsDirectory",
+            Unsupported,
+        ),
+        (
+            "no private tmp",
+            Box::new(service("Service", "PrivateTmp", typed("b", json!(false)))),
+            "Service.PrivateTmp",
+            Unsupported,
+        ),
+        (
+            "private mounts",
+            Box::new(service("Service", "PrivateMounts", typed("b", json!(true)))),
+            "Service.PrivateMounts",
+            Unsupported,
+        ),
+        (
+            "a bind path",
+            Box::new(service(
+                "Service",
+                "BindPaths",
+                typed("a(ssbt)", json!([["/a", "/b", false, 0]])),
+            )),
+            "Service.BindPaths",
+            Unsupported,
+        ),
+        (
+            "a read-only bind path",
+            Box::new(service(
+                "Service",
+                "BindReadOnlyPaths",
+                typed("a(ssbt)", json!([["/a", "/b", false, 0]])),
+            )),
+            "Service.BindReadOnlyPaths",
+            Unsupported,
+        ),
+        (
+            "a writable path",
+            Box::new(service(
+                "Service",
+                "ReadWritePaths",
+                typed("as", json!(["/srv"])),
+            )),
+            "Service.ReadWritePaths",
+            Unsupported,
+        ),
+        (
+            "a read-only path",
+            Box::new(service(
+                "Service",
+                "ReadOnlyPaths",
+                typed("as", json!(["/srv"])),
+            )),
+            "Service.ReadOnlyPaths",
+            Unsupported,
+        ),
+        (
+            "an inaccessible path",
+            Box::new(service(
+                "Service",
+                "InaccessiblePaths",
+                typed("as", json!(["/srv"])),
+            )),
+            "Service.InaccessiblePaths",
+            Unsupported,
+        ),
+        (
+            "another type",
+            Box::new(service("Service", "Type", typed("s", json!("notify")))),
+            "Service.Type",
+            Unsupported,
+        ),
+        (
+            "another restart",
+            Box::new(service("Service", "Restart", typed("s", json!("always")))),
+            "Service.Restart",
+            Unsupported,
+        ),
+        (
+            "another notify access",
+            Box::new(service(
+                "Service",
+                "NotifyAccess",
+                typed("s", json!("none")),
+            )),
+            "Service.NotifyAccess",
+            Unsupported,
+        ),
+        // The environment: keys, never values.
+        (
+            "a stock key missing",
+            Box::new(service(
+                "Service",
+                "Environment",
+                typed(
+                    "as",
+                    json!(STOCK_EXEC_ENV
+                        .iter()
+                        .skip(1)
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()),
+                ),
+            )),
+            "Service.Environment",
+            Unsupported,
+        ),
+        (
+            "a stock key twice",
+            Box::new(service(
+                "Service",
+                "Environment",
+                typed(
+                    "as",
+                    json!(STOCK_EXEC_ENV
+                        .iter()
+                        .chain(STOCK_EXEC_ENV.iter().take(1))
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()),
+                ),
+            )),
+            "Service.Environment",
+            Unsupported,
+        ),
+        (
+            "a stock key with another value",
+            Box::new(service(
+                "Service",
+                "Environment",
+                typed(
+                    "as",
+                    json!(STOCK_EXEC_ENV
+                        .iter()
+                        .map(|(k, v)| if *k == "IRLUME_SOCKET" {
+                            format!("{k}=/run/other.sock")
+                        } else {
+                            format!("{k}={v}")
+                        })
+                        .collect::<Vec<_>>()),
+                ),
+            )),
+            "Service.Environment",
+            Unsupported,
+        ),
+        (
+            "an entry without an equals sign",
+            Box::new(service(
+                "Service",
+                "Environment",
+                typed("as", json!(["IRLUME_MODEL"])),
+            )),
+            "Service.Environment",
+            Unsupported,
+        ),
+        // The socket.
+        (
+            "another listener",
+            Box::new(socket(
+                "Socket",
+                "Listen",
+                typed("a(ss)", json!([["Stream", "/run/other.sock"]])),
+            )),
+            "Socket.Listen",
+            Unsupported,
+        ),
+        (
+            "a datagram listener",
+            Box::new(socket(
+                "Socket",
+                "Listen",
+                typed("a(ss)", json!([["Datagram", "/run/irlume.sock"]])),
+            )),
+            "Socket.Listen",
+            Unsupported,
+        ),
+        (
+            "accept",
+            Box::new(socket("Socket", "Accept", typed("b", json!(true)))),
+            "Socket.Accept",
+            Unsupported,
+        ),
+        (
+            "remove on stop",
+            Box::new(socket("Socket", "RemoveOnStop", typed("b", json!(true)))),
+            "Socket.RemoveOnStop",
+            Unsupported,
+        ),
+        (
+            "another socket mode",
+            Box::new(socket("Socket", "SocketMode", typed("u", json!(420)))),
+            "Socket.SocketMode",
+            Unsupported,
+        ),
+        (
+            "another socket service",
+            Box::new(socket(
+                "Socket",
+                "Service",
+                typed("s", json!("other.service")),
+            )),
+            "Socket.Service",
+            Unsupported,
+        ),
+    ];
+    // Every other `Exec*Ex` list, alone.
+    let mut others: Vec<RefusalCase<String, Mutation>> = Vec::new();
+    for property in [
+        "Service.ExecConditionEx",
+        "Service.ExecStartPreEx",
+        "Service.ExecStartPostEx",
+        "Service.ExecReloadEx",
+        "Service.ExecStopEx",
+        "Service.ExecStopPostEx",
+    ] {
+        let value = typed(
+            "a(sasasttttuii)",
+            json!([["/bin/true", ["/bin/true"], [], 0, 0, 0, 0, 0, 0, 0]]),
+        );
+        others.push((
+            format!("{property} has a row"),
+            Box::new(move |host: &mut Scripted| {
+                let (interface, name) = property.split_once('.').expect("interface and property");
+                assert_eq!(interface, "Service");
+                host.script
+                    .replaced
+                    .insert((SERVICE_UNIT, "Service", name), value.clone());
+            }),
+            property,
+            Unsupported,
+        ));
+    }
+    for property in [
+        "Socket.ExecStartPre",
+        "Socket.ExecStartPost",
+        "Socket.ExecStopPre",
+        "Socket.ExecStopPost",
+    ] {
+        let value = typed(
+            "a(sasbttttuii)",
+            json!([["/bin/true", ["/bin/true"], false, 0, 0, 0, 0, 0, 0, 0]]),
+        );
+        others.push((
+            format!("{property} has a row"),
+            Box::new(move |host: &mut Scripted| {
+                let name = property.split_once('.').expect("interface and property").1;
+                host.script
+                    .replaced
+                    .insert((SOCKET_UNIT, "Socket", name), value.clone());
+            }),
+            property,
+            Unsupported,
+        ));
+    }
+    // The environment extras, each refused by key and never by value.
+    let mut extras = Vec::new();
+    for (key, value) in [
+        ("IRLUME_PAD_VIT", "SENSITIVE-VALUE-ONE"),
+        ("IRLUME_MODEL", "/etc/irlume/custom.onnx"),
+        ("IRLUME_IR_ADAPTER", "SENSITIVE-VALUE-TWO"),
+        ("IRLUME_TFLITE_LIB", "/tmp/runtime"),
+        ("IRLUME_CONFIG_DIR", "/fixture"),
+        ("LD_PRELOAD", "SENSITIVE-VALUE-THREE.so"),
+        ("LD_LIBRARY_PATH", "/SENSITIVE-VALUE-FOUR"),
+        ("GLIBC_TUNABLES", "glibc.mallocSENSITIVE-VALUE-FIVE"),
+        ("PATH", "/SENSITIVE-VALUE-SIX"),
+    ] {
+        extras.push((
+            format!("an extra {key}"),
+            Box::new(move |host: &mut Scripted| {
+                let mut entries: Vec<String> = STOCK_EXEC_ENV
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                entries.push(format!("{key}={value}"));
+                service("Service", "Environment", typed("as", json!(entries)))(host);
+            }),
+            key,
+        ));
+    }
+    for (name, prepare, property, reason) in cases {
+        let (found, detail, found_reason) = refused_with(name, prepare);
+        assert_eq!(found, property, "{name}: {detail}");
+        assert_eq!(found_reason, reason, "{name}: {detail}");
+    }
+    for (name, prepare, property, reason) in others {
+        let (found, detail, found_reason) = refused_with(&name, prepare);
+        assert_eq!(found, property, "{name}: {detail}");
+        assert_eq!(found_reason, reason, "{name}: {detail}");
+    }
+    for (name, prepare, key) in extras {
+        let (found, detail, _reason) = refused_with(&name, prepare);
+        assert_eq!(found, "Service.Environment", "{name}: {detail}");
+        assert!(detail.contains(&format!("key {key}")), "{name}: {detail}");
+        assert!(!detail.contains("SENSITIVE-VALUE"), "{name}: {detail}");
+        assert!(
+            !detail.contains("/etc/irlume/custom.onnx")
+                && !detail.contains("/tmp/runtime")
+                && !detail.contains("/fixture"),
+            "{name}: a value reached the refusal: {detail}"
+        );
+    }
+}
+
+#[test]
+fn each_unit_is_checked_on_its_own() {
+    use PlatformReason::{Busy, Unsupported, Unverified};
+    let cases: Vec<RefusalCase<&str, UnitMutation>> = vec![
+        (
+            "not found",
+            Box::new(|host, unit| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "LoadState"), typed("s", json!("not-found")));
+            }),
+            "Unit.LoadState",
+            Unsupported,
+        ),
+        (
+            "masked",
+            Box::new(|host, unit| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "LoadState"), typed("s", json!("masked")));
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "UnitFileState"), typed("s", json!("masked")));
+            }),
+            "Unit.LoadState",
+            Unsupported,
+        ),
+        (
+            "transient",
+            Box::new(|host, unit| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "Transient"), typed("b", json!(true)));
+            }),
+            "Unit.Transient",
+            Unsupported,
+        ),
+        (
+            "reload needed",
+            Box::new(|host, unit| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "NeedDaemonReload"), typed("b", json!(true)));
+            }),
+            "Unit.NeedDaemonReload",
+            Busy,
+        ),
+        (
+            "a job",
+            Box::new(|host, unit| {
+                host.script.replaced.insert(
+                    (unit, "Unit", "Job"),
+                    typed("(uo)", json!([5, "/org/freedesktop/systemd1/job/5"])),
+                );
+            }),
+            "Unit.Job",
+            Busy,
+        ),
+        (
+            "fragment elsewhere",
+            Box::new(|host, unit| {
+                host.script.replaced.insert(
+                    (unit, "Unit", "FragmentPath"),
+                    typed("s", json!(format!("/etc/systemd/system/{unit}"))),
+                );
+            }),
+            "Unit.FragmentPath",
+            Unverified,
+        ),
+        (
+            "another file at the fragment",
+            Box::new(|host, unit| {
+                host.script.foreign_file.insert(if unit == SERVICE_UNIT {
+                    "service"
+                } else {
+                    "socket"
+                });
+            }),
+            "Unit.FragmentPath",
+            Unverified,
+        ),
+        (
+            "drop-in in the wrong unit's directory",
+            Box::new(|host, unit| {
+                let other = if unit == SERVICE_UNIT {
+                    SOCKET_UNIT
+                } else {
+                    SERVICE_UNIT
+                };
+                host.script.replaced.insert(
+                    (unit, "Unit", "DropInPaths"),
+                    typed(
+                        "as",
+                        json!([format!("/etc/systemd/system/{other}.d/10-x.conf")]),
+                    ),
+                );
+            }),
+            "Unit.DropInPaths",
+            Unverified,
+        ),
+        (
+            "an untrusted drop-in",
+            Box::new(|host, unit| {
+                host.script.replaced.insert(
+                    (unit, "Unit", "DropInPaths"),
+                    typed(
+                        "as",
+                        json!([format!("/etc/systemd/system/{unit}.d/50-untrusted.conf")]),
+                    ),
+                );
+            }),
+            "Unit.DropInPaths",
+            Unverified,
+        ),
+        (
+            "a missing property",
+            Box::new(|host, unit| {
+                host.script.missing.insert((unit, "Unit", "Transient"));
+            }),
+            "Unit.Transient",
+            Unverified,
+        ),
+        (
+            "a wrong signature",
+            Box::new(|host, unit| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "Transient"), typed("s", json!("false")));
+            }),
+            "Unit.Transient",
+            Unverified,
+        ),
+        (
+            "a wrong shape",
+            Box::new(|host, unit| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "Job"), typed("(uo)", json!(["/"])));
+            }),
+            "Unit.Job",
+            Unverified,
+        ),
+        (
+            "a reply that is not one document",
+            Box::new(|host, unit| {
+                host.script.raw.insert(
+                    (unit, "Unit", "Transient"),
+                    "{\"type\":\"b\"} {\"type\":\"b\"}",
+                );
+            }),
+            "Unit.Transient",
+            Unverified,
+        ),
+        (
+            "a reply that is not an object",
+            Box::new(|host, unit| {
+                host.script
+                    .raw
+                    .insert((unit, "Unit", "Transient"), "[true]");
+            }),
+            "Unit.Transient",
+            Unverified,
+        ),
+        (
+            "not loaded",
+            Box::new(|host, unit| {
+                host.script.unloaded.insert(unit);
+            }),
+            "Unit.LoadState",
+            Unsupported,
+        ),
+    ];
+    for (name, mut prepare, property, reason) in cases {
+        for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+            let mut host = Scripted::running();
+            prepare(&mut host, unit);
+            let (outcome, adapter) = admit(host);
+            let found_reason = outcome.expect_err(name);
+            let (found, detail) = adapter.report().refusal.clone().expect(name);
+            assert_eq!(found, property, "{name} on {unit}: {detail}");
+            assert_eq!(found_reason, reason, "{name} on {unit}: {detail}");
+            if name == "masked" {
+                assert!(
+                    detail.contains(&format!("{unit} is masked: unmask irlumed first")),
+                    "{detail}"
+                );
+            }
+        }
+    }
+}

@@ -305,6 +305,10 @@ cached state. Removal cancels or invalidates in-flight use; it does not
 claim to undo a grant already issued or terminate an existing login
 session.
 
+Amended 2026-11-30: account-wide removal proves a secondary store's
+ownership by the retained template key, not its primary digest (see
+"Amendment 2026-11-30: deletion ownership of a secondary store").
+
 #### 4.3 Backup, recovery, and keys
 
 Managed backup and recovery cover both stores and their snapshot relationship.
@@ -439,3 +443,12 @@ remain disabled for secondary authentication.
   by old readers remains the simpler fallback if the two-store lifecycle
   contract cannot meet its tests; it must not be replaced by an unsafe
   compatibility shortcut.
+
+## Amendment 2026-11-30: deletion ownership of a secondary store
+
+For account-wide removal (`irlume profiles delete --all`), a secondary store
+or secondary store journal that names the account and decrypts with the
+account's retained template key is the account's, whatever primary digest it
+records. The digest stays the activation binding of §1.1: such a store is
+still `InactivePrimaryChanged` and never grants. A plaintext secondary whose
+only evidence is the user name is still refused when its digest differs (#1450).

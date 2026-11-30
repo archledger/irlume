@@ -18,6 +18,33 @@ All notable changes to irlume are documented here. This project adheres to
   from frames the daemon already assesses, without sending webcam
   images or facial landmarks.
 
+- Stage a private optional Debian LiteRT payload tied to the exact capable
+  base receipt. Standard packages ship Hybrid without the receipt. The legacy
+  downgrade check refuses unconfirmed Hybrid, retained LiteRT state, or
+  pending account-wide removal (ADR-0043 §4, §7).
+
+- TUI Preferences shows the configured and confirmed active inference
+  backend and lets an administrator select LiteRT or restore Hybrid after
+  machine-wide confirmation (ADR-0043 §6, §8).
+
+- `irlume auth backend preflight litert` checks the supported Debian 12
+  install and LiteRT payload without using a camera or changing units.
+  `irlume auth backend set litert --yes` selects LiteRT for every account;
+  `set hybrid --yes` restores the default without deleting either backend's
+  enrollments (ADR-0043 §6, §7).
+
+- `irlume auth backend status` shows the configured inference backend and
+  confirms an active engine only when the running daemon reports a matching
+  selection. Reading status never starts the daemon (ADR-0043 §8). The
+  private LiteRT-capable base requires the trusted selector path and, where
+  the configuration directory exists, a shared engine lease even when the
+  selector is absent. Ordinary packages with no selector keep the stock
+  start-up (ADR-0043 §2, §3).
+
+- `irlume profiles delete --all` removes both face enrollment stores for one
+  account with whole-profile approval, without changing retry or wallet state.
+  Named profile and scan operations keep their single-store scope (ADR-0024).
+
 - `irlume trace explain` summarizes recorded IR face-region clipping,
   distinguishing above-limit saturation, measurements within the limit,
   and insufficient evidence. It does not test exposure controls
@@ -285,6 +312,69 @@ All notable changes to irlume are documented here. This project adheres to
   report contract, #1329).
 
 ### Fixed
+
+- `irlume auth backend set` names a malformed writer or engine lock file
+  and gives the removal repair, as the daemon does; contention and an
+  untrusted directory give none (ADR-0043 §3.1, #1449).
+
+- Class an equivalent spelling of the stock socket path, such as
+  `/run/./irlume.sock` or `//run/irlume.sock`, as the stock socket when
+  `irlumed` inherits no listener, so a root daemon serving it takes the
+  engine lease and reads the selector. A path with `..` stays private
+  (ADR-0043 §2, #1453).
+
+- Advise removing the engine lock file only when that file itself is
+  malformed (another type, owner, link count or mode). An untrusted
+  configuration directory still names the lock file but no longer gives the
+  removal repair, which would not fix it (ADR-0043 §3.1, #1449).
+
+- Create a missing backend lock file unnamed with `O_TMPFILE`, set its mode
+  to 0600 and only then link it into place, so an owner-masking umask no
+  longer publishes a mode-0000 file that a concurrent or later start refuses
+  as malformed. Filesystems without `O_TMPFILE`, and hosts where a
+  confinement profile refuses that link, among them the shipped AppArmor
+  profile, keep the previous create-then-chmod path (ADR-0043 §3.3 and its
+  amendment "a missing lock file is published with its final mode", #1449).
+
+- A Hybrid restore that stopped a listening socket whose service was
+  idle starts only the socket again, after a refusal and after the
+  selection is saved, and leaves the service to socket activation. The
+  reply then says the selection is saved and not confirmed active
+  (ADR-0043 §6.6, §6.7 and the amendment "each unit resumes its own
+  state", #1448).
+
+- LiteRT admission refuses a unit with a `Condition*=` or `Assert*=`
+  setting, or with a reverse edge that carries a stop to another unit
+  (`ConsistsOf`, `RequiredBy`, `BoundBy`, `RequisiteOf`,
+  `PropagatesStopTo`), and every recheck reads them again. The same pins
+  apply to the restart check of a Hybrid switch: such a unit leaves the
+  record removed and both units stopped
+  (ADR-0043 §6.3, §7 and the amendment "conditions, asserts and reverse
+  stop edges are pinned", #1448).
+
+- Count the backend status in the TUI Preferences header's observation age:
+  a stale or unavailable backend read now shows "some observations
+  unavailable", and F4 lists Backend status (ADR-0030 §1.9, #1451).
+
+- Open the TUI's new-profile name prompt after a daemon start only once the
+  restarted daemon's face profile list loads, so the enrollment carries that
+  listing's generation instead of being refused; a failed load drops the
+  paused enrollment (ADR-0043 §2, #1450).
+
+- Let `irlume profiles delete --all` remove an added-camera store, or its
+  interrupted-publication journal, that decrypts with the account's template
+  key after a legacy writer changed the primary enrollment; a plaintext store
+  that names only the account is still refused (ADR-0024 amendment
+  2026-11-30, #1450).
+
+- A face-mesh crop so large that its samples pass the 32-bit pixel range
+  no longer panics a debug build, and its landmarks are refused because
+  those samples no longer represent the frame (#1452).
+
+- Keep stock CLI and TUI profile changes available on ordinary installations
+  with a symlinked or group-writable configuration directory when no
+  activation receipt is installed and no selector entry is found
+  (ADR-0043 §2).
 
 - Leave RGB backlight compensation unchanged when the camera does not
   advertise Irlume's optional tuning value.

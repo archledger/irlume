@@ -163,6 +163,24 @@ pub fn prepare_with_intent(
     new_store: &SecondaryStore,
     primary_snapshot_sha256: &str,
 ) -> Result<PreparedSecondaryCommit, CommitError> {
+    prepare_in(
+        crate::backend_enrollment::EnrollmentStore::HYBRID,
+        secondary_path,
+        new_store,
+        primary_snapshot_sha256,
+    )
+}
+
+/// Prepare a secondary transaction for an explicit enrollment namespace.
+///
+/// # Errors
+/// Returns context, key or serialization errors before publishing an intent.
+pub fn prepare_in(
+    store: crate::backend_enrollment::EnrollmentStore,
+    secondary_path: &Path,
+    new_store: &SecondaryStore,
+    primary_snapshot_sha256: &str,
+) -> Result<PreparedSecondaryCommit, CommitError> {
     // Production key resolution: the account template key of the store's
     // owner (the file stem), mirroring the primary store's at-write
     // resolution. Journal and store both carry the ENCRYPTED bytes, so no
@@ -171,17 +189,23 @@ pub fn prepare_with_intent(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .ok_or_else(|| CommitError::Io("secondary path has no file stem".into()))?;
-    if crate::template_key::tpm_available() {
-        return crate::template_key::with_camera_store_key(
+    store
+        .require_available(&user)
+        .map_err(|error| CommitError::Io(error.to_string()))?;
+    let prepared = if crate::template_key::tpm_available() {
+        crate::template_key::with_camera_store_key(
+            store,
             &user,
-            &crate::storage::key_is_another_accounts,
+            &|user, key, account| {
+                crate::storage::key_is_another_accounts_in(store, user, key, account)
+            },
             |key, state| {
                 Ok(prepare_with_key_context(
                     secondary_path,
                     new_store,
                     primary_snapshot_sha256,
                     &key,
-                    &user,
+                    &store.key_path(&user),
                     state,
                 ))
             },
@@ -190,9 +214,14 @@ pub fn prepare_with_intent(
             CommitError::Store(SecondaryStoreError::Invalid(format!(
                 "the account template key is unavailable: {error}"
             )))
-        })?;
-    }
-    prepare_with_intent_key(secondary_path, new_store, primary_snapshot_sha256, None)
+        })??
+    } else {
+        prepare_with_intent_key(secondary_path, new_store, primary_snapshot_sha256, None)?
+    };
+    Ok(PreparedSecondaryCommit {
+        namespace: store,
+        ..prepared
+    })
 }
 
 /// [`publish_with_intent`] with an explicit key: `Some` journals and writes
@@ -260,6 +289,7 @@ fn prepare_with_intent_key(
     );
     let intent_path = intent_path_for(secondary_path);
     Ok(PreparedSecondaryCommit {
+        namespace: crate::backend_enrollment::EnrollmentStore::HYBRID,
         owner: new_store.owner.clone(),
         secondary_path: secondary_path.to_owned(),
         intent_path,
@@ -274,7 +304,7 @@ fn prepare_with_key_context(
     new_store: &SecondaryStore,
     primary_snapshot_sha256: &str,
     key: &[u8],
-    user: &str,
+    path: &Path,
     _state: &crate::template_key::UserStateLock,
 ) -> Result<PreparedSecondaryCommit, CommitError> {
     let mut prepared = prepare_with_intent_key(
@@ -283,9 +313,8 @@ fn prepare_with_key_context(
         primary_snapshot_sha256,
         Some(key),
     )?;
-    let path = crate::template_key::key_path(user);
-    let envelope = std::fs::read(&path).map_err(|error| CommitError::Io(error.to_string()))?;
-    prepared.key_context = Some((path, irlume_common::sha256_hex(&envelope)));
+    let envelope = std::fs::read(path).map_err(|error| CommitError::Io(error.to_string()))?;
+    prepared.key_context = Some((path.to_owned(), irlume_common::sha256_hex(&envelope)));
     Ok(prepared)
 }
 
@@ -293,6 +322,7 @@ fn prepare_with_key_context(
 /// It is neither cloneable nor printable, retains no key, and zeroizes its payloads.
 /// Documented no-TPM publication retains plaintext bytes under owner-only protection.
 pub struct PreparedSecondaryCommit {
+    namespace: crate::backend_enrollment::EnrollmentStore,
     owner: String,
     secondary_path: std::path::PathBuf,
     intent_path: std::path::PathBuf,
@@ -340,15 +370,15 @@ impl PreparedSecondaryCommit {
         if Path::new(user).file_name() != Some(std::ffi::OsStr::new(user))
             || user.contains('\0')
             || self.owner != user
-            || self.secondary_path != super::secondary_store_path(user)
+            || self.secondary_path != self.namespace.secondary_path(user)
         {
             return Err(irlume_common::Error::Policy(
                 "prepared secondary publication does not belong to the target account store".into(),
             ));
         }
-        let state = crate::template_key::UserStateLock::acquire(user)?;
+        let state = crate::template_key::UserStateLock::acquire_in(self.namespace, user, false)?;
         if let Some((path, digest)) = &self.key_context {
-            let unchanged = path == &crate::template_key::key_path(user)
+            let unchanged = path == &self.namespace.key_path(user)
                 && std::fs::read(path)
                     .is_ok_and(|bytes| irlume_common::sha256_hex(&bytes) == *digest);
             if !unchanged {
@@ -410,6 +440,21 @@ impl AccountSecondaryPublication<'_> {
 /// caller must refuse affected secondary groups, never guess) or the
 /// completion writes fail.
 pub fn resolve_commit(secondary_path: &Path) -> Result<CommitResolution, CommitError> {
+    use crate::backend_enrollment::EnrollmentStore;
+    if let Some(user) = secondary_path.file_stem().and_then(std::ffi::OsStr::to_str) {
+        for store in [
+            EnrollmentStore::HYBRID,
+            EnrollmentStore::for_backend(irlume_common::backend::Backend::LiteRt),
+        ] {
+            if secondary_path == store.secondary_path(user) {
+                return resolve_in(store, user);
+            }
+        }
+    }
+    resolve_at(secondary_path)
+}
+
+fn resolve_at(secondary_path: &Path) -> Result<CommitResolution, CommitError> {
     let intent_path = intent_path_for(secondary_path);
     let journal = match std::fs::read(&intent_path) {
         Ok(bytes) => bytes,
@@ -484,6 +529,72 @@ pub fn resolve_commit(secondary_path: &Path) -> Result<CommitResolution, CommitE
     std::fs::remove_file(&intent_path).map_err(|e| CommitError::Io(e.to_string()))?;
     fsync_dir(intent_path.parent().unwrap_or_else(|| Path::new(".")))?;
     Ok(CommitResolution::Completed)
+}
+
+/// Resolve a pending intent only under the shared account lock and only
+/// while account-wide removal is not pending.
+///
+/// # Errors
+/// Returns lock, namespace, pending removal or journal errors.
+pub fn resolve_in(
+    store: crate::backend_enrollment::EnrollmentStore,
+    user: &str,
+) -> Result<CommitResolution, CommitError> {
+    store
+        .require_available(user)
+        .map_err(|error| CommitError::Io(error.to_string()))?;
+    let path = store.secondary_path(user);
+    match std::fs::symlink_metadata(intent_path_for(&path)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CommitResolution::Clean),
+        Err(error) => Err(CommitError::Io(error.to_string())),
+        Ok(_) => {
+            let _state = crate::template_key::UserStateLock::acquire_in(store, user, true)
+                .map_err(|error| CommitError::Io(error.to_string()))?;
+            resolve_at(&path)
+        }
+    }
+}
+
+pub(crate) fn confirm_for_removal(
+    path: &Path,
+    user: &str,
+    primary_bytes: &[u8],
+    key: Option<&[u8]>,
+) -> Result<(), CommitError> {
+    use base64::Engine as _;
+    let invalid = |error: &dyn std::fmt::Display| CommitError::Io(error.to_string());
+    let journal = zeroize::Zeroizing::new(
+        crate::envelope::read_bounded(path, (2 * super::MAX_STORE_BYTES) as u64)
+            .map_err(|error| invalid(&error))?,
+    );
+    let intent: CommitIntent = serde_json::from_slice(&journal).map_err(|error| invalid(&error))?;
+    let bytes = zeroize::Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(&intent.new_secondary_b64)
+            .map_err(|error| invalid(&error))?,
+    );
+    if intent.format_version != INTENT_FORMAT_VERSION {
+        return Err(CommitError::Io(
+            "journal does not bind to the account's primary snapshot".into(),
+        ));
+    }
+    let (store, decrypted) = super::parse_store_bytes_decrypting(&bytes, key)?;
+    // A payload the retained key decrypts proves ownership whatever primary
+    // it was recorded against (ADR-0024 §4.2 amendment 2026-11-30).
+    if !decrypted && intent.primary_snapshot_sha256 != irlume_common::sha256_hex(primary_bytes) {
+        return Err(CommitError::Io(
+            "journal does not bind to the account's primary snapshot".into(),
+        ));
+    }
+    if store.owner != user
+        || store.generation != intent.generation
+        || store.primary_snapshot_sha256 != intent.primary_snapshot_sha256
+    {
+        return Err(CommitError::Io(
+            "journal payload is not bound to the verified account".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// What an authentication attempt pinned at its start.
@@ -1240,7 +1351,12 @@ mod tests {
         let prepared = fixture.prepare("alice", 2);
         {
             let _state = crate::template_key::UserStateLock::acquire("alice").unwrap();
-            crate::replacement::begin("alice", None).unwrap();
+            crate::replacement::begin(
+                crate::backend_enrollment::EnrollmentStore::HYBRID,
+                "alice",
+                None,
+            )
+            .unwrap();
             std::fs::write(&primary, b"visible replacement primary bytes").unwrap();
         }
         let path = super::super::secondary_store_path("alice");
@@ -1302,7 +1418,7 @@ mod tests {
             &store_for(&digest, 2),
             &digest,
             &key,
-            user,
+            &crate::template_key::key_path(user),
             &state,
         )
         .unwrap();

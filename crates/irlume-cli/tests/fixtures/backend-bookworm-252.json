@@ -1,0 +1,1539 @@
+{
+ "_provenance": {
+  "source": "bookworm-systemd-fixture/fixture-attempt.VNh6Sy/typed-serial.json",
+  "source_sha256": "c37a10e6542bb9e1938ee9c1f66dc11b77bb4faac760aca4d2554288d6ec2d2f",
+  "capture": "released Irlume 0.16.0 on Debian 12, systemd 252.39-1~deb12u2, first boot",
+  "trimmed": "the two Irlume units in both states, the manager, the files the admission binds and the dpkg architecture; Unit.Conditions, Unit.Asserts, Unit.ConsistsOf, Unit.RequiredBy, Unit.BoundBy, Unit.RequisiteOf and Unit.PropagatesStopTo of both units in both states were added on 2026-11-30 from a second capture of the same pinned inputs (see added_from); its recipe differs only by these seven properties in the unit list, their a(sbbsi) shape check, longer time bounds and the scratch path; every other value is from source",
+  "removed": "the daemon pid, every exec row start and stop time and pid, the environment redaction counters, archives, failed units, environment sources, process digests and confinement",
+  "added_from": {
+   "source": "bookworm-systemd-fixture/second-capture-20261130-OZ9ppL/typed-serial.json",
+   "source_sha256": "7f838e31c184a5c45aa192b6bdae21d9cdade1cb86ab89df6836e8c686105bd1",
+   "agreement": "every other unit property it shares with the source agrees, order aside, apart from the volatile fields the fixture removes"
+  }
+ },
+ "RUNNING": {
+  "irlumed.service": {
+   "Service": {
+    "BindPaths": {
+     "data": [],
+     "type": "a(ssbt)"
+    },
+    "BindReadOnlyPaths": {
+     "data": [],
+     "type": "a(ssbt)"
+    },
+    "BusName": {
+     "data": "",
+     "type": "s"
+    },
+    "CacheDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "ConfigurationDirectory": {
+     "data": [
+      "irlume"
+     ],
+     "type": "as"
+    },
+    "ConfigurationDirectoryMode": {
+     "data": 493,
+     "type": "u"
+    },
+    "ControlPID": {
+     "data": 0,
+     "type": "u"
+    },
+    "DynamicUser": {
+     "data": false,
+     "type": "b"
+    },
+    "Environment": {
+     "data": [
+      "IRLUME_DET_MODEL=/usr/share/irlume/models/face_detection_yunet_2023mar.onnx",
+      "IRLUME_MODEL=/usr/share/irlume/models/glintr100.onnx",
+      "IRLUME_MESH_MODEL=/usr/share/irlume/models/face_landmarks_detector.tflite",
+      "IRLUME_BLAZE_MODEL=/usr/share/irlume/models/blaze_face_short_range.onnx",
+      "IRLUME_VIT_PAD_MODEL=/usr/share/irlume/models/liveness_vit.onnx",
+      "IRLUME_PAD_IR_MODEL=/usr/share/irlume/models/flir.onnx",
+      "IRLUME_SOCKET=/run/irlume.sock",
+      "ORT_DYLIB_PATH=/opt/irlume/onnxruntime/lib/libonnxruntime.so"
+     ],
+     "type": "as"
+    },
+    "EnvironmentFiles": {
+     "data": [],
+     "type": "a(sb)"
+    },
+    "ExecConditionEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecReloadEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStartEx": {
+     "data": [
+      [
+       "/usr/bin/irlumed",
+       [
+        "/usr/bin/irlumed"
+       ],
+       [],
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ]
+     ],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStartPostEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStartPreEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStopEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStopPostEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "Group": {
+     "data": "",
+     "type": "s"
+    },
+    "InaccessiblePaths": {
+     "data": [],
+     "type": "as"
+    },
+    "LogsDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "MainPID": {
+     "data": 0,
+     "type": "u"
+    },
+    "NRestarts": {
+     "data": 0,
+     "type": "u"
+    },
+    "NotifyAccess": {
+     "data": "main",
+     "type": "s"
+    },
+    "PIDFile": {
+     "data": "",
+     "type": "s"
+    },
+    "PassEnvironment": {
+     "data": [],
+     "type": "as"
+    },
+    "PrivateMounts": {
+     "data": false,
+     "type": "b"
+    },
+    "PrivateTmp": {
+     "data": true,
+     "type": "b"
+    },
+    "ReadOnlyPaths": {
+     "data": [],
+     "type": "as"
+    },
+    "ReadWritePaths": {
+     "data": [],
+     "type": "as"
+    },
+    "Restart": {
+     "data": "on-failure",
+     "type": "s"
+    },
+    "Result": {
+     "data": "success",
+     "type": "s"
+    },
+    "RootDirectory": {
+     "data": "",
+     "type": "s"
+    },
+    "RootImage": {
+     "data": "",
+     "type": "s"
+    },
+    "RuntimeDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "StateDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "Type": {
+     "data": "simple",
+     "type": "s"
+    },
+    "UnsetEnvironment": {
+     "data": [],
+     "type": "as"
+    },
+    "User": {
+     "data": "",
+     "type": "s"
+    },
+    "WorkingDirectory": {
+     "data": "",
+     "type": "s"
+    }
+   },
+   "Unit": {
+    "ActiveState": {
+     "data": "active",
+     "type": "s"
+    },
+    "After": {
+     "data": [
+      "systemd-journald.socket",
+      "tmp.mount",
+      "-.mount",
+      "basic.target",
+      "systemd-tmpfiles-setup.service",
+      "irlumed.socket",
+      "sysinit.target",
+      "system.slice"
+     ],
+     "type": "as"
+    },
+    "Before": {
+     "data": [
+      "irlume-reconcile.service",
+      "shutdown.target",
+      "multi-user.target"
+     ],
+     "type": "as"
+    },
+    "BindsTo": {
+     "data": [],
+     "type": "as"
+    },
+    "ConflictedBy": {
+     "data": [],
+     "type": "as"
+    },
+    "Conflicts": {
+     "data": [
+      "shutdown.target"
+     ],
+     "type": "as"
+    },
+    "DropInPaths": {
+     "data": [
+      "/usr/lib/systemd/system/irlumed.service.d/10-ort.conf"
+     ],
+     "type": "as"
+    },
+    "FragmentPath": {
+     "data": "/lib/systemd/system/irlumed.service",
+     "type": "s"
+    },
+    "Id": {
+     "data": "irlumed.service",
+     "type": "s"
+    },
+    "Job": {
+     "data": [
+      0,
+      "/"
+     ],
+     "type": "(uo)"
+    },
+    "LoadState": {
+     "data": "loaded",
+     "type": "s"
+    },
+    "Names": {
+     "data": [
+      "irlumed.service"
+     ],
+     "type": "as"
+    },
+    "NeedDaemonReload": {
+     "data": false,
+     "type": "b"
+    },
+    "OnFailure": {
+     "data": [],
+     "type": "as"
+    },
+    "OnSuccess": {
+     "data": [],
+     "type": "as"
+    },
+    "Requires": {
+     "data": [
+      "-.mount",
+      "system.slice",
+      "sysinit.target"
+     ],
+     "type": "as"
+    },
+    "RequiresMountsFor": {
+     "data": [
+      "/var/tmp",
+      "/etc/irlume"
+     ],
+     "type": "as"
+    },
+    "Requisite": {
+     "data": [],
+     "type": "as"
+    },
+    "SourcePath": {
+     "data": "",
+     "type": "s"
+    },
+    "SubState": {
+     "data": "running",
+     "type": "s"
+    },
+    "Transient": {
+     "data": false,
+     "type": "b"
+    },
+    "TriggeredBy": {
+     "data": [
+      "irlumed.socket"
+     ],
+     "type": "as"
+    },
+    "Triggers": {
+     "data": [],
+     "type": "as"
+    },
+    "UnitFileState": {
+     "data": "enabled",
+     "type": "s"
+    },
+    "Upholds": {
+     "data": [],
+     "type": "as"
+    },
+    "Wants": {
+     "data": [
+      "irlumed.socket",
+      "tmp.mount"
+     ],
+     "type": "as"
+    },
+    "Conditions": {
+     "data": [],
+     "type": "a(sbbsi)"
+    },
+    "Asserts": {
+     "data": [],
+     "type": "a(sbbsi)"
+    },
+    "ConsistsOf": {
+     "data": [],
+     "type": "as"
+    },
+    "RequiredBy": {
+     "data": [],
+     "type": "as"
+    },
+    "BoundBy": {
+     "data": [],
+     "type": "as"
+    },
+    "RequisiteOf": {
+     "data": [],
+     "type": "as"
+    },
+    "PropagatesStopTo": {
+     "data": [],
+     "type": "as"
+    }
+   },
+   "not_available": {
+    "Service": [],
+    "Unit": []
+   },
+   "object_path": "/org/freedesktop/systemd1/unit/irlumed_2eservice"
+  },
+  "irlumed.socket": {
+   "Socket": {
+    "Accept": {
+     "data": false,
+     "type": "b"
+    },
+    "BindPaths": {
+     "data": [],
+     "type": "a(ssbt)"
+    },
+    "BindReadOnlyPaths": {
+     "data": [],
+     "type": "a(ssbt)"
+    },
+    "CacheDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "ConfigurationDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "ConfigurationDirectoryMode": {
+     "data": 493,
+     "type": "u"
+    },
+    "ControlPID": {
+     "data": 0,
+     "type": "u"
+    },
+    "DynamicUser": {
+     "data": false,
+     "type": "b"
+    },
+    "Environment": {
+     "data": [],
+     "type": "as"
+    },
+    "EnvironmentFiles": {
+     "data": [],
+     "type": "a(sb)"
+    },
+    "ExecStartPost": {
+     "data": [],
+     "type": "a(sasbttttuii)"
+    },
+    "ExecStartPre": {
+     "data": [],
+     "type": "a(sasbttttuii)"
+    },
+    "ExecStopPost": {
+     "data": [],
+     "type": "a(sasbttttuii)"
+    },
+    "ExecStopPre": {
+     "data": [],
+     "type": "a(sasbttttuii)"
+    },
+    "Group": {
+     "data": "",
+     "type": "s"
+    },
+    "InaccessiblePaths": {
+     "data": [],
+     "type": "as"
+    },
+    "Listen": {
+     "data": [
+      [
+       "Stream",
+       "/run/irlume.sock"
+      ]
+     ],
+     "type": "a(ss)"
+    },
+    "LogsDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "NAccepted": {
+     "data": 0,
+     "type": "u"
+    },
+    "NConnections": {
+     "data": 0,
+     "type": "u"
+    },
+    "NRefused": {
+     "data": 0,
+     "type": "u"
+    },
+    "PassEnvironment": {
+     "data": [],
+     "type": "as"
+    },
+    "PrivateMounts": {
+     "data": false,
+     "type": "b"
+    },
+    "PrivateTmp": {
+     "data": false,
+     "type": "b"
+    },
+    "ReadOnlyPaths": {
+     "data": [],
+     "type": "as"
+    },
+    "ReadWritePaths": {
+     "data": [],
+     "type": "as"
+    },
+    "RemoveOnStop": {
+     "data": false,
+     "type": "b"
+    },
+    "Result": {
+     "data": "success",
+     "type": "s"
+    },
+    "RootDirectory": {
+     "data": "",
+     "type": "s"
+    },
+    "RootImage": {
+     "data": "",
+     "type": "s"
+    },
+    "RuntimeDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "SocketGroup": {
+     "data": "",
+     "type": "s"
+    },
+    "SocketMode": {
+     "data": 438,
+     "type": "u"
+    },
+    "SocketUser": {
+     "data": "",
+     "type": "s"
+    },
+    "StateDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "UnsetEnvironment": {
+     "data": [],
+     "type": "as"
+    },
+    "User": {
+     "data": "",
+     "type": "s"
+    },
+    "WorkingDirectory": {
+     "data": "",
+     "type": "s"
+    }
+   },
+   "Unit": {
+    "ActiveState": {
+     "data": "active",
+     "type": "s"
+    },
+    "After": {
+     "data": [
+      "system.slice",
+      "-.mount",
+      "sysinit.target"
+     ],
+     "type": "as"
+    },
+    "Before": {
+     "data": [
+      "shutdown.target",
+      "irlumed.service",
+      "sockets.target"
+     ],
+     "type": "as"
+    },
+    "BindsTo": {
+     "data": [],
+     "type": "as"
+    },
+    "ConflictedBy": {
+     "data": [],
+     "type": "as"
+    },
+    "Conflicts": {
+     "data": [
+      "shutdown.target"
+     ],
+     "type": "as"
+    },
+    "DropInPaths": {
+     "data": [],
+     "type": "as"
+    },
+    "FragmentPath": {
+     "data": "/lib/systemd/system/irlumed.socket",
+     "type": "s"
+    },
+    "Id": {
+     "data": "irlumed.socket",
+     "type": "s"
+    },
+    "Job": {
+     "data": [
+      0,
+      "/"
+     ],
+     "type": "(uo)"
+    },
+    "LoadState": {
+     "data": "loaded",
+     "type": "s"
+    },
+    "Names": {
+     "data": [
+      "irlumed.socket"
+     ],
+     "type": "as"
+    },
+    "NeedDaemonReload": {
+     "data": false,
+     "type": "b"
+    },
+    "OnFailure": {
+     "data": [],
+     "type": "as"
+    },
+    "OnSuccess": {
+     "data": [],
+     "type": "as"
+    },
+    "Requires": {
+     "data": [
+      "system.slice",
+      "-.mount",
+      "sysinit.target"
+     ],
+     "type": "as"
+    },
+    "RequiresMountsFor": {
+     "data": [
+      "/run/irlume.sock"
+     ],
+     "type": "as"
+    },
+    "Requisite": {
+     "data": [],
+     "type": "as"
+    },
+    "SourcePath": {
+     "data": "",
+     "type": "s"
+    },
+    "SubState": {
+     "data": "running",
+     "type": "s"
+    },
+    "Transient": {
+     "data": false,
+     "type": "b"
+    },
+    "TriggeredBy": {
+     "data": [],
+     "type": "as"
+    },
+    "Triggers": {
+     "data": [
+      "irlumed.service"
+     ],
+     "type": "as"
+    },
+    "UnitFileState": {
+     "data": "enabled",
+     "type": "s"
+    },
+    "Upholds": {
+     "data": [],
+     "type": "as"
+    },
+    "Wants": {
+     "data": [],
+     "type": "as"
+    },
+    "Conditions": {
+     "data": [],
+     "type": "a(sbbsi)"
+    },
+    "Asserts": {
+     "data": [],
+     "type": "a(sbbsi)"
+    },
+    "ConsistsOf": {
+     "data": [],
+     "type": "as"
+    },
+    "RequiredBy": {
+     "data": [],
+     "type": "as"
+    },
+    "BoundBy": {
+     "data": [],
+     "type": "as"
+    },
+    "RequisiteOf": {
+     "data": [],
+     "type": "as"
+    },
+    "PropagatesStopTo": {
+     "data": [],
+     "type": "as"
+    }
+   },
+   "not_available": {
+    "Socket": [
+     "Service"
+    ],
+    "Unit": []
+   },
+   "object_path": "/org/freedesktop/systemd1/unit/irlumed_2esocket"
+  }
+ },
+ "STOPPED": {
+  "irlumed.service": {
+   "Service": {
+    "BindPaths": {
+     "data": [],
+     "type": "a(ssbt)"
+    },
+    "BindReadOnlyPaths": {
+     "data": [],
+     "type": "a(ssbt)"
+    },
+    "BusName": {
+     "data": "",
+     "type": "s"
+    },
+    "CacheDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "ConfigurationDirectory": {
+     "data": [
+      "irlume"
+     ],
+     "type": "as"
+    },
+    "ConfigurationDirectoryMode": {
+     "data": 493,
+     "type": "u"
+    },
+    "ControlPID": {
+     "data": 0,
+     "type": "u"
+    },
+    "DynamicUser": {
+     "data": false,
+     "type": "b"
+    },
+    "Environment": {
+     "data": [
+      "IRLUME_DET_MODEL=/usr/share/irlume/models/face_detection_yunet_2023mar.onnx",
+      "IRLUME_MODEL=/usr/share/irlume/models/glintr100.onnx",
+      "IRLUME_MESH_MODEL=/usr/share/irlume/models/face_landmarks_detector.tflite",
+      "IRLUME_BLAZE_MODEL=/usr/share/irlume/models/blaze_face_short_range.onnx",
+      "IRLUME_VIT_PAD_MODEL=/usr/share/irlume/models/liveness_vit.onnx",
+      "IRLUME_PAD_IR_MODEL=/usr/share/irlume/models/flir.onnx",
+      "IRLUME_SOCKET=/run/irlume.sock",
+      "ORT_DYLIB_PATH=/opt/irlume/onnxruntime/lib/libonnxruntime.so"
+     ],
+     "type": "as"
+    },
+    "EnvironmentFiles": {
+     "data": [],
+     "type": "a(sb)"
+    },
+    "ExecConditionEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecReloadEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStartEx": {
+     "data": [
+      [
+       "/usr/bin/irlumed",
+       [
+        "/usr/bin/irlumed"
+       ],
+       [],
+       0,
+       0,
+       0,
+       0,
+       0,
+       2,
+       15
+      ]
+     ],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStartPostEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStartPreEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStopEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "ExecStopPostEx": {
+     "data": [],
+     "type": "a(sasasttttuii)"
+    },
+    "Group": {
+     "data": "",
+     "type": "s"
+    },
+    "InaccessiblePaths": {
+     "data": [],
+     "type": "as"
+    },
+    "LogsDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "MainPID": {
+     "data": 0,
+     "type": "u"
+    },
+    "NRestarts": {
+     "data": 0,
+     "type": "u"
+    },
+    "NotifyAccess": {
+     "data": "main",
+     "type": "s"
+    },
+    "PIDFile": {
+     "data": "",
+     "type": "s"
+    },
+    "PassEnvironment": {
+     "data": [],
+     "type": "as"
+    },
+    "PrivateMounts": {
+     "data": false,
+     "type": "b"
+    },
+    "PrivateTmp": {
+     "data": true,
+     "type": "b"
+    },
+    "ReadOnlyPaths": {
+     "data": [],
+     "type": "as"
+    },
+    "ReadWritePaths": {
+     "data": [],
+     "type": "as"
+    },
+    "Restart": {
+     "data": "on-failure",
+     "type": "s"
+    },
+    "Result": {
+     "data": "success",
+     "type": "s"
+    },
+    "RootDirectory": {
+     "data": "",
+     "type": "s"
+    },
+    "RootImage": {
+     "data": "",
+     "type": "s"
+    },
+    "RuntimeDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "StateDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "Type": {
+     "data": "simple",
+     "type": "s"
+    },
+    "UnsetEnvironment": {
+     "data": [],
+     "type": "as"
+    },
+    "User": {
+     "data": "",
+     "type": "s"
+    },
+    "WorkingDirectory": {
+     "data": "",
+     "type": "s"
+    }
+   },
+   "Unit": {
+    "ActiveState": {
+     "data": "inactive",
+     "type": "s"
+    },
+    "After": {
+     "data": [
+      "systemd-journald.socket",
+      "tmp.mount",
+      "-.mount",
+      "basic.target",
+      "systemd-tmpfiles-setup.service",
+      "irlumed.socket",
+      "sysinit.target",
+      "system.slice"
+     ],
+     "type": "as"
+    },
+    "Before": {
+     "data": [
+      "irlume-reconcile.service",
+      "shutdown.target",
+      "multi-user.target"
+     ],
+     "type": "as"
+    },
+    "BindsTo": {
+     "data": [],
+     "type": "as"
+    },
+    "ConflictedBy": {
+     "data": [],
+     "type": "as"
+    },
+    "Conflicts": {
+     "data": [
+      "shutdown.target"
+     ],
+     "type": "as"
+    },
+    "DropInPaths": {
+     "data": [
+      "/usr/lib/systemd/system/irlumed.service.d/10-ort.conf"
+     ],
+     "type": "as"
+    },
+    "FragmentPath": {
+     "data": "/lib/systemd/system/irlumed.service",
+     "type": "s"
+    },
+    "Id": {
+     "data": "irlumed.service",
+     "type": "s"
+    },
+    "Job": {
+     "data": [
+      0,
+      "/"
+     ],
+     "type": "(uo)"
+    },
+    "LoadState": {
+     "data": "loaded",
+     "type": "s"
+    },
+    "Names": {
+     "data": [
+      "irlumed.service"
+     ],
+     "type": "as"
+    },
+    "NeedDaemonReload": {
+     "data": false,
+     "type": "b"
+    },
+    "OnFailure": {
+     "data": [],
+     "type": "as"
+    },
+    "OnSuccess": {
+     "data": [],
+     "type": "as"
+    },
+    "Requires": {
+     "data": [
+      "-.mount",
+      "system.slice",
+      "sysinit.target"
+     ],
+     "type": "as"
+    },
+    "RequiresMountsFor": {
+     "data": [
+      "/var/tmp",
+      "/etc/irlume"
+     ],
+     "type": "as"
+    },
+    "Requisite": {
+     "data": [],
+     "type": "as"
+    },
+    "SourcePath": {
+     "data": "",
+     "type": "s"
+    },
+    "SubState": {
+     "data": "dead",
+     "type": "s"
+    },
+    "Transient": {
+     "data": false,
+     "type": "b"
+    },
+    "TriggeredBy": {
+     "data": [
+      "irlumed.socket"
+     ],
+     "type": "as"
+    },
+    "Triggers": {
+     "data": [],
+     "type": "as"
+    },
+    "UnitFileState": {
+     "data": "enabled",
+     "type": "s"
+    },
+    "Upholds": {
+     "data": [],
+     "type": "as"
+    },
+    "Wants": {
+     "data": [
+      "irlumed.socket",
+      "tmp.mount"
+     ],
+     "type": "as"
+    },
+    "Conditions": {
+     "data": [],
+     "type": "a(sbbsi)"
+    },
+    "Asserts": {
+     "data": [],
+     "type": "a(sbbsi)"
+    },
+    "ConsistsOf": {
+     "data": [],
+     "type": "as"
+    },
+    "RequiredBy": {
+     "data": [],
+     "type": "as"
+    },
+    "BoundBy": {
+     "data": [],
+     "type": "as"
+    },
+    "RequisiteOf": {
+     "data": [],
+     "type": "as"
+    },
+    "PropagatesStopTo": {
+     "data": [],
+     "type": "as"
+    }
+   },
+   "not_available": {
+    "Service": [],
+    "Unit": []
+   },
+   "object_path": "/org/freedesktop/systemd1/unit/irlumed_2eservice"
+  },
+  "irlumed.socket": {
+   "Socket": {
+    "Accept": {
+     "data": false,
+     "type": "b"
+    },
+    "BindPaths": {
+     "data": [],
+     "type": "a(ssbt)"
+    },
+    "BindReadOnlyPaths": {
+     "data": [],
+     "type": "a(ssbt)"
+    },
+    "CacheDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "ConfigurationDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "ConfigurationDirectoryMode": {
+     "data": 493,
+     "type": "u"
+    },
+    "ControlPID": {
+     "data": 0,
+     "type": "u"
+    },
+    "DynamicUser": {
+     "data": false,
+     "type": "b"
+    },
+    "Environment": {
+     "data": [],
+     "type": "as"
+    },
+    "EnvironmentFiles": {
+     "data": [],
+     "type": "a(sb)"
+    },
+    "ExecStartPost": {
+     "data": [],
+     "type": "a(sasbttttuii)"
+    },
+    "ExecStartPre": {
+     "data": [],
+     "type": "a(sasbttttuii)"
+    },
+    "ExecStopPost": {
+     "data": [],
+     "type": "a(sasbttttuii)"
+    },
+    "ExecStopPre": {
+     "data": [],
+     "type": "a(sasbttttuii)"
+    },
+    "Group": {
+     "data": "",
+     "type": "s"
+    },
+    "InaccessiblePaths": {
+     "data": [],
+     "type": "as"
+    },
+    "Listen": {
+     "data": [
+      [
+       "Stream",
+       "/run/irlume.sock"
+      ]
+     ],
+     "type": "a(ss)"
+    },
+    "LogsDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "NAccepted": {
+     "data": 0,
+     "type": "u"
+    },
+    "NConnections": {
+     "data": 0,
+     "type": "u"
+    },
+    "NRefused": {
+     "data": 0,
+     "type": "u"
+    },
+    "PassEnvironment": {
+     "data": [],
+     "type": "as"
+    },
+    "PrivateMounts": {
+     "data": false,
+     "type": "b"
+    },
+    "PrivateTmp": {
+     "data": false,
+     "type": "b"
+    },
+    "ReadOnlyPaths": {
+     "data": [],
+     "type": "as"
+    },
+    "ReadWritePaths": {
+     "data": [],
+     "type": "as"
+    },
+    "RemoveOnStop": {
+     "data": false,
+     "type": "b"
+    },
+    "Result": {
+     "data": "success",
+     "type": "s"
+    },
+    "RootDirectory": {
+     "data": "",
+     "type": "s"
+    },
+    "RootImage": {
+     "data": "",
+     "type": "s"
+    },
+    "RuntimeDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "SocketGroup": {
+     "data": "",
+     "type": "s"
+    },
+    "SocketMode": {
+     "data": 438,
+     "type": "u"
+    },
+    "SocketUser": {
+     "data": "",
+     "type": "s"
+    },
+    "StateDirectory": {
+     "data": [],
+     "type": "as"
+    },
+    "UnsetEnvironment": {
+     "data": [],
+     "type": "as"
+    },
+    "User": {
+     "data": "",
+     "type": "s"
+    },
+    "WorkingDirectory": {
+     "data": "",
+     "type": "s"
+    }
+   },
+   "Unit": {
+    "ActiveState": {
+     "data": "inactive",
+     "type": "s"
+    },
+    "After": {
+     "data": [
+      "system.slice",
+      "-.mount",
+      "sysinit.target"
+     ],
+     "type": "as"
+    },
+    "Before": {
+     "data": [
+      "shutdown.target",
+      "irlumed.service",
+      "sockets.target"
+     ],
+     "type": "as"
+    },
+    "BindsTo": {
+     "data": [],
+     "type": "as"
+    },
+    "ConflictedBy": {
+     "data": [],
+     "type": "as"
+    },
+    "Conflicts": {
+     "data": [
+      "shutdown.target"
+     ],
+     "type": "as"
+    },
+    "DropInPaths": {
+     "data": [],
+     "type": "as"
+    },
+    "FragmentPath": {
+     "data": "/lib/systemd/system/irlumed.socket",
+     "type": "s"
+    },
+    "Id": {
+     "data": "irlumed.socket",
+     "type": "s"
+    },
+    "Job": {
+     "data": [
+      0,
+      "/"
+     ],
+     "type": "(uo)"
+    },
+    "LoadState": {
+     "data": "loaded",
+     "type": "s"
+    },
+    "Names": {
+     "data": [
+      "irlumed.socket"
+     ],
+     "type": "as"
+    },
+    "NeedDaemonReload": {
+     "data": false,
+     "type": "b"
+    },
+    "OnFailure": {
+     "data": [],
+     "type": "as"
+    },
+    "OnSuccess": {
+     "data": [],
+     "type": "as"
+    },
+    "Requires": {
+     "data": [
+      "system.slice",
+      "-.mount",
+      "sysinit.target"
+     ],
+     "type": "as"
+    },
+    "RequiresMountsFor": {
+     "data": [
+      "/run/irlume.sock"
+     ],
+     "type": "as"
+    },
+    "Requisite": {
+     "data": [],
+     "type": "as"
+    },
+    "SourcePath": {
+     "data": "",
+     "type": "s"
+    },
+    "SubState": {
+     "data": "dead",
+     "type": "s"
+    },
+    "Transient": {
+     "data": false,
+     "type": "b"
+    },
+    "TriggeredBy": {
+     "data": [],
+     "type": "as"
+    },
+    "Triggers": {
+     "data": [
+      "irlumed.service"
+     ],
+     "type": "as"
+    },
+    "UnitFileState": {
+     "data": "enabled",
+     "type": "s"
+    },
+    "Upholds": {
+     "data": [],
+     "type": "as"
+    },
+    "Wants": {
+     "data": [],
+     "type": "as"
+    },
+    "Conditions": {
+     "data": [],
+     "type": "a(sbbsi)"
+    },
+    "Asserts": {
+     "data": [],
+     "type": "a(sbbsi)"
+    },
+    "ConsistsOf": {
+     "data": [],
+     "type": "as"
+    },
+    "RequiredBy": {
+     "data": [],
+     "type": "as"
+    },
+    "BoundBy": {
+     "data": [],
+     "type": "as"
+    },
+    "RequisiteOf": {
+     "data": [],
+     "type": "as"
+    },
+    "PropagatesStopTo": {
+     "data": [],
+     "type": "as"
+    }
+   },
+   "not_available": {
+    "Socket": [
+     "Service"
+    ],
+    "Unit": []
+   },
+   "object_path": "/org/freedesktop/systemd1/unit/irlumed_2esocket"
+  }
+ },
+ "manager": {
+  "Version": {
+   "data": "252.39-1~deb12u2",
+   "type": "s"
+  },
+  "Architecture": {
+   "data": "x86-64",
+   "type": "s"
+  },
+  "NJobs": {
+   "data": 0,
+   "type": "u"
+  },
+  "ListJobs": {
+   "data": [
+    []
+   ],
+   "type": "a(usssoo)"
+  }
+ },
+ "loaded_aliases": {
+  "display-manager.service": "/org/freedesktop/systemd1/unit/lightdm_2eservice"
+ },
+ "lightdm_service": "/org/freedesktop/systemd1/unit/lightdm_2eservice",
+ "daemon_executable": "/usr/bin/irlumed",
+ "authentication_socket": {
+  "path": "/run/irlume.sock",
+  "bound_RUNNING": true,
+  "bound_STOPPED": false
+ },
+ "files": {
+  "/lib": {
+   "canonical": "/usr/lib",
+   "type": "symlink",
+   "link": "usr/lib",
+   "mode": "0o777",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    306
+   ]
+  },
+  "/lib/systemd/system/irlumed.service": {
+   "canonical": "/usr/lib/systemd/system/irlumed.service",
+   "type": "file",
+   "link": null,
+   "mode": "0o644",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    29904
+   ]
+  },
+  "/lib/systemd/system/irlumed.socket": {
+   "canonical": "/usr/lib/systemd/system/irlumed.socket",
+   "type": "file",
+   "link": null,
+   "mode": "0o644",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    29905
+   ]
+  },
+  "/lib/systemd/system/irlumed.service.d/10-ort.conf": {
+   "canonical": "/usr/lib/systemd/system/irlumed.service.d/10-ort.conf",
+   "type": "file",
+   "link": null,
+   "mode": "0o644",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    139939
+   ]
+  },
+  "/usr/lib/systemd/system/irlumed.service": {
+   "canonical": "/usr/lib/systemd/system/irlumed.service",
+   "type": "file",
+   "link": null,
+   "mode": "0o644",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    29904
+   ]
+  },
+  "/usr/lib/systemd/system/irlumed.socket": {
+   "canonical": "/usr/lib/systemd/system/irlumed.socket",
+   "type": "file",
+   "link": null,
+   "mode": "0o644",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    29905
+   ]
+  },
+  "/usr/lib/systemd/system/irlumed.service.d/10-ort.conf": {
+   "canonical": "/usr/lib/systemd/system/irlumed.service.d/10-ort.conf",
+   "type": "file",
+   "link": null,
+   "mode": "0o644",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    139939
+   ]
+  },
+  "/usr/bin/busctl": {
+   "canonical": "/usr/bin/busctl",
+   "type": "file",
+   "link": null,
+   "mode": "0o755",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    6933
+   ]
+  },
+  "/usr/bin/dpkg": {
+   "canonical": "/usr/bin/dpkg",
+   "type": "file",
+   "link": null,
+   "mode": "0o755",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    1195
+   ]
+  },
+  "/usr/bin/irlumed": {
+   "canonical": "/usr/bin/irlumed",
+   "type": "file",
+   "link": null,
+   "mode": "0o755",
+   "uid": 0,
+   "gid": 0,
+   "target_device_inode": [
+    65025,
+    29893
+   ]
+  }
+ },
+ "dpkg_architecture": "amd64"
+}

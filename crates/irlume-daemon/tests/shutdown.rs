@@ -9,6 +9,14 @@
 //!
 //! Gated: needs the ONNX models and libonnxruntime to boot the daemon. CI
 //! provides both; without them the test returns early.
+//!
+//! `backend_startup` boots the daemon on the installed paths for the
+//! inference backend record. Its cases live in a subdirectory file of this
+//! target, not a target of their own, so the lane that runs this target
+//! with `--ignored` runs them once.
+
+#[path = "backend_startup/cases.rs"]
+mod backend_startup;
 
 use std::io::ErrorKind;
 use std::path::PathBuf;

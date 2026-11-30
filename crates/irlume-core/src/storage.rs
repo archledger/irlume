@@ -523,7 +523,7 @@ fn migrate(old: LegacyProfile) -> Enrollment {
     }
 }
 
-fn state_dir() -> PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     if let Ok(d) = std::env::var("IRLUME_STATE_DIR") {
         return PathBuf::from(d);
     }
@@ -567,8 +567,11 @@ fn sudo_writing_into_user_home(home: &str) -> bool {
     euid.is_some_and(|euid| privileged_with_foreign_home(euid, home))
 }
 
+use crate::backend_enrollment::EnrollmentStore;
+const HYBRID: EnrollmentStore = EnrollmentStore::HYBRID;
+
 pub fn profile_path(user: &str) -> PathBuf {
-    state_dir().join(format!("{user}.json"))
+    HYBRID.primary_path(user)
 }
 
 /// On-disk wrapper for an encrypted enrollment (historical version 2 or current
@@ -693,14 +696,16 @@ fn deserialize_enrollment_or(
 /// (plaintext fallback so dev boxes still work). `account` is the save's view
 /// of the account.
 fn save_key(
+    store: EnrollmentStore,
     user: &str,
     account: &mut Account<'_>,
 ) -> irlume_common::Result<Option<template_key::WriteKey>> {
     if template_key::tpm_available() {
         Ok(Some(template_key::ensure_enrollment_key_unlocked(
+            store,
             user,
             account,
-            &key_is_another_accounts,
+            &|user, key, account| key_is_another_accounts_in(store, user, key, account),
         )?))
     } else {
         Ok(None)
@@ -731,9 +736,20 @@ pub(crate) fn key_is_another_accounts(
     key: &[u8],
     account: &mut Account<'_>,
 ) -> irlume_common::Result<bool> {
-    match account.owner(stored_enrollment_uid(user, Some(key))) {
+    key_is_another_accounts_in(HYBRID, user, key, account)
+}
+
+pub(crate) fn key_is_another_accounts_in(
+    store: EnrollmentStore,
+    user: &str,
+    key: &[u8],
+    account: &mut Account<'_>,
+) -> irlume_common::Result<bool> {
+    match account.owner(stored_enrollment_uid_in(store, user, Some(key))) {
         Owner::Other { .. } => Ok(true),
-        Owner::Unrecorded => template_key::unbound_key_has_another_accounts_recovery(user, account),
+        Owner::Unrecorded => {
+            template_key::unbound_key_has_another_accounts_recovery(store, user, account)
+        }
         Owner::Current | Owner::Unknown { .. } => Ok(false),
     }
 }
@@ -746,24 +762,33 @@ pub(crate) fn key_is_another_accounts(
 /// not have gets its handler's "not enrolled". An encrypted enrollment whose
 /// key records no uid cannot be told apart here and counts as present.
 pub fn has_enrollment_for(user: &str) -> bool {
-    if !profile_path(user).exists() {
-        return false;
+    HYBRID.has_enrollment_for(user)
+}
+
+impl EnrollmentStore {
+    /// Camera-free, conservative probe used to decide whether a seal preflight is needed.
+    #[must_use]
+    pub fn has_enrollment_for(self, user: &str) -> bool {
+        if self.require_available(user).is_err() || !self.primary_path(user).exists() {
+            return false;
+        }
+        let mut account = Account::new(user);
+        !stored_enrollment_is_another_accounts(self, user, None, &mut account)
+            && !template_key::key_is_for_another_account(self, user, &mut account)
     }
-    let mut account = Account::new(user);
-    !stored_enrollment_is_another_accounts(user, None, &mut account)
-        && !template_key::key_is_for_another_account(user, &mut account)
 }
 
 /// Whether the enrollment stored for `user`, read with `key` (`None`: only a
 /// plaintext one reads), records a uid that `account` resolves as another
 /// account's. `false` when no enrollment is stored or `key` does not read it.
 fn stored_enrollment_is_another_accounts(
+    store: EnrollmentStore,
     user: &str,
     key: Option<&[u8]>,
     account: &mut Account<'_>,
 ) -> bool {
     matches!(
-        account.owner(stored_enrollment_uid(user, key)),
+        account.owner(stored_enrollment_uid_in(store, user, key)),
         Owner::Other { .. }
     )
 }
@@ -771,8 +796,12 @@ fn stored_enrollment_is_another_accounts(
 /// The uid the enrollment stored for `user` records, read with `key`
 /// (`None`: only a plaintext one reads). `None` when no enrollment is
 /// stored, `key` does not read it, or it records no uid.
-pub(crate) fn stored_enrollment_uid(user: &str, key: Option<&[u8]>) -> Option<u32> {
-    let data = fs::read(profile_path(user)).ok()?;
+pub(crate) fn stored_enrollment_uid_in(
+    store: EnrollmentStore,
+    user: &str,
+    key: Option<&[u8]>,
+) -> Option<u32> {
+    let data = Zeroizing::new(fs::read(store.primary_path(user)).ok()?);
     deserialize_enrollment(&data, key).ok()?.uid
 }
 
@@ -804,14 +833,15 @@ const RECOVERY_KEY_MISMATCH: &str = "the recovery file holds a different templat
 /// once, the primary up to [`RECOVERY_PRIMARY_MAX_BYTES`] and the added-camera
 /// store up to [`crate::multi_camera::MAX_STORE_BYTES`], the limit its own
 /// loader has. A refusal names the store and its path.
-pub(crate) fn inspect_recovery_enrollment(
+pub(crate) fn inspect_recovery_enrollment_in(
+    store: EnrollmentStore,
     user: &str,
     key: &[u8],
 ) -> irlume_common::Result<RecoveryEnrollment> {
-    let path = profile_path(user);
+    let path = store.primary_path(user);
     let primary = inspect_recovery_primary(user, key, &path)
         .map_err(|error| in_recovery_store("stored enrollment", &path, error))?;
-    let path = crate::multi_camera::secondary_store_path(user);
+    let path = store.secondary_path(user);
     inspect_recovery_secondary(user, key, &path)
         .map_err(|error| in_recovery_store("added-camera store", &path, error))?;
     Ok(primary)
@@ -949,7 +979,7 @@ fn publication_result(
 
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn save(e: &Enrollment) -> irlume_common::Result<()> {
-    save_with_key(e, save_key)
+    HYBRID.save(e)
 }
 
 /// Save using a late atomic publisher after state locking and key preparation.
@@ -962,7 +992,7 @@ pub fn save_with_publisher(
     e: &Enrollment,
     publish: impl FnOnce(&Path, &[u8]) -> irlume_common::Result<irlume_common::AtomicWrite>,
 ) -> irlume_common::Result<()> {
-    save_with_key_and_publisher(e, save_key, publish)
+    HYBRID.save_with_publisher(e, publish)
 }
 
 /// Publish a replacement enrollment, preserving an existing template key and
@@ -987,19 +1017,70 @@ pub fn save_replacement_with_publisher(
     e: &Enrollment,
     publish: impl FnOnce(&Path, &[u8]) -> irlume_common::Result<irlume_common::AtomicWrite>,
 ) -> irlume_common::Result<()> {
-    save_with_key_and_publisher(
-        e,
-        |user, account| {
-            replacement_key(
-                user,
-                account,
-                template_key::load_key_unmoved_as,
-                template_key::move_kept_key,
-                save_key,
-            )
-        },
-        publish,
-    )
+    HYBRID.save_replacement_with_publisher(e, publish)
+}
+
+impl EnrollmentStore {
+    /// Save only this backend's primary enrollment and template key.
+    ///
+    /// # Errors
+    /// Returns account, key, pending removal or persistence errors.
+    pub fn save(&self, e: &Enrollment) -> irlume_common::Result<()> {
+        self.save_with_publisher(e, |path, bytes| {
+            persist_enrollment(path, bytes)
+                .map_err(|error| irlume_common::Error::Io(error.to_string()))
+        })
+    }
+
+    /// Save using a late publisher while the account lock is held.
+    ///
+    /// # Errors
+    /// As [`save_with_publisher`].
+    pub fn save_with_publisher(
+        self,
+        e: &Enrollment,
+        publish: impl FnOnce(&Path, &[u8]) -> irlume_common::Result<irlume_common::AtomicWrite>,
+    ) -> irlume_common::Result<()> {
+        save_in(
+            self,
+            e,
+            |user, account| save_key(self, user, account),
+            publish,
+        )
+    }
+
+    /// Replace only this backend's primary enrollment, retaining its recovery key.
+    ///
+    /// # Errors
+    /// As [`save_replacement_with_publisher`].
+    pub fn save_replacement_with_publisher(
+        self,
+        e: &Enrollment,
+        publish: impl FnOnce(&Path, &[u8]) -> irlume_common::Result<irlume_common::AtomicWrite>,
+    ) -> irlume_common::Result<()> {
+        save_in(
+            self,
+            e,
+            |user, account| {
+                replacement_key_in(
+                    self,
+                    user,
+                    account,
+                    |user, account| {
+                        template_key::load_in(
+                            self,
+                            user,
+                            account,
+                            template_key::KeyLoadPolicy::Keep,
+                        )
+                    },
+                    |user, key| template_key::move_kept_in(self, user, key),
+                    |user, account| save_key(self, user, account),
+                )
+            },
+            publish,
+        )
+    }
 }
 
 /// The key a replacement enrollment is written under; `account` is the
@@ -1008,7 +1089,22 @@ pub fn save_replacement_with_publisher(
 /// (`move_kept`) only once the write keeps it: a write refused over the key
 /// leaves the key file as it was, and `first_save` sets aside a key it
 /// replaces as it was.
+#[cfg(test)]
 fn replacement_key(
+    user: &str,
+    account: &mut Account<'_>,
+    load_existing: impl FnOnce(&str, &mut Account<'_>) -> irlume_common::Result<Zeroizing<Vec<u8>>>,
+    move_kept: impl FnOnce(&str, &[u8]),
+    first_save: impl FnOnce(
+        &str,
+        &mut Account<'_>,
+    ) -> irlume_common::Result<Option<template_key::WriteKey>>,
+) -> irlume_common::Result<Option<template_key::WriteKey>> {
+    replacement_key_in(HYBRID, user, account, load_existing, move_kept, first_save)
+}
+
+fn replacement_key_in(
+    store: EnrollmentStore,
     user: &str,
     account: &mut Account<'_>,
     load_existing: impl FnOnce(&str, &mut Account<'_>) -> irlume_common::Result<Zeroizing<Vec<u8>>>,
@@ -1020,15 +1116,15 @@ fn replacement_key(
 ) -> irlume_common::Result<Option<template_key::WriteKey>> {
     // Probe first even when a key exists: the probe admits the stored format,
     // and short-circuiting it would let replacement overwrite a future schema.
-    let encrypted_store = store_is_encrypted(user)? == Some(true);
+    let encrypted_store = store.store_is_encrypted(user)? == Some(true);
     // A key sealed for another uid protects that account's enrollment, which
     // this one replaces: the first-save path gives the account its own key
     // (`template_key::ensure_enrollment_key_unlocked`) and never unseals the
     // other.
-    if template_key::key_is_for_another_account(user, account) {
+    if template_key::key_is_for_another_account(store, user, account) {
         return first_save(user, account);
     }
-    if template_key::has_key(user) || encrypted_store {
+    if store.key_path(user).exists() || encrypted_store {
         // Never mint a replacement key or fall back to plaintext on unseal
         // failure. The user can restore recovery or explicitly delete state.
         let key = load_existing(user, account)?;
@@ -1038,7 +1134,7 @@ fn replacement_key(
         // account's key: the first-save path replaces it, as it does a key
         // sealed for another uid. A recovery envelope that cannot be read
         // refuses the write.
-        if key_is_another_accounts(user, &key, account)? {
+        if key_is_another_accounts_in(store, user, &key, account)? {
             return first_save(user, account);
         }
         move_kept(user, &key);
@@ -1048,6 +1144,7 @@ fn replacement_key(
     }
 }
 
+#[cfg(test)]
 fn save_with_key(
     e: &Enrollment,
     resolve_key: impl FnOnce(
@@ -1060,6 +1157,7 @@ fn save_with_key(
     })
 }
 
+#[cfg(test)]
 fn save_with_key_and_publisher(
     e: &Enrollment,
     resolve_key: impl FnOnce(
@@ -1068,10 +1166,22 @@ fn save_with_key_and_publisher(
     ) -> irlume_common::Result<Option<template_key::WriteKey>>,
     publish: impl FnOnce(&Path, &[u8]) -> irlume_common::Result<irlume_common::AtomicWrite>,
 ) -> irlume_common::Result<()> {
-    let _state = template_key::UserStateLock::acquire(&e.user)?;
-    let dir = state_dir();
+    save_in(HYBRID, e, resolve_key, publish)
+}
+
+fn save_in(
+    store: EnrollmentStore,
+    e: &Enrollment,
+    resolve_key: impl FnOnce(
+        &str,
+        &mut Account<'_>,
+    ) -> irlume_common::Result<Option<template_key::WriteKey>>,
+    publish: impl FnOnce(&Path, &[u8]) -> irlume_common::Result<irlume_common::AtomicWrite>,
+) -> irlume_common::Result<()> {
+    let _state = template_key::UserStateLock::acquire_in(store, &e.user, false)?;
+    let dir = store.primary_dir();
     fs::create_dir_all(&dir).map_err(|er| irlume_common::Error::Io(er.to_string()))?;
-    let path = profile_path(&e.user);
+    let path = store.primary_path(&e.user);
     // The uid this enrollment belongs to: the one it records, or else the uid
     // of the account its load was for (`loaded_for`). The write keeps it, and
     // is refused with nothing written when the name now resolves to another
@@ -1082,6 +1192,7 @@ fn save_with_key_and_publisher(
     // not written. The key is chosen against the same resolution.
     let mut account = Account::new(&e.user);
     let uid = account.uid_to_record(Record::Enrollment, e.uid.or(e.loaded_for))?;
+    validate_scope(store, &e.user, e, uid)?;
     let key = resolve_key(&e.user, &mut account)?;
     // Whether this write replaces another account's enrollment: its key was
     // replaced as another uid's (the replacement is recorded already), or
@@ -1091,9 +1202,9 @@ fn save_with_key_and_publisher(
         .as_ref()
         .is_some_and(template_key::WriteKey::replaces_another);
     let replaces_other =
-        key_replaces || stored_enrollment_is_another_accounts(&e.user, None, &mut account);
+        key_replaces || stored_enrollment_is_another_accounts(store, &e.user, None, &mut account);
     if replaces_other && !key_replaces {
-        crate::replacement::begin(&e.user, None)?;
+        crate::replacement::begin(store, &e.user, None)?;
     }
     let stamped;
     let e = if uid == e.uid {
@@ -1116,14 +1227,35 @@ fn save_with_key_and_publisher(
     let settled = match key {
         Some(key) if key_replaces => key.settle(published),
         _ if replaces_other => match published {
-            Some(irlume_common::AtomicWrite::Durable) => crate::replacement::finish(&e.user),
+            Some(irlume_common::AtomicWrite::Durable) => crate::replacement::finish(store, &e.user),
             Some(irlume_common::AtomicWrite::VisibleNotDurable(_)) => Ok(()),
-            None => crate::replacement::undo(&e.user),
+            None => crate::replacement::undo(store, &e.user),
         },
         _ => Ok(()),
     };
     settled?;
     publication_result(Ok(written??))
+}
+
+fn validate_scope(
+    store: EnrollmentStore,
+    user: &str,
+    e: &Enrollment,
+    uid: Option<u32>,
+) -> irlume_common::Result<()> {
+    if store != HYBRID
+        && (uid.is_none()
+            || e.user != user
+            || e.profiles
+                .iter()
+                .flat_map(|profile| &profile.scans)
+                .any(|scan| scan.embed_space.as_deref().is_none_or(str::is_empty)))
+    {
+        return Err(irlume_common::Error::Policy(
+            "LiteRT enrollment must name its account UID and recognizer".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Load an enrollment, transparently decrypting v2/v3 and migrating the legacy
@@ -1132,12 +1264,7 @@ fn save_with_key_and_publisher(
 /// falling back to the password, if the seal can no longer be satisfied).
 #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
 pub fn load(user: &str) -> irlume_common::Result<Option<Enrollment>> {
-    load_with(
-        user,
-        template_key::UserStateLock::acquire_for_load,
-        template_key::load_key_as,
-    )
-    .map(|loaded| loaded.map(|(enrollment, _)| enrollment))
+    HYBRID.load(user)
 }
 
 /// Load an enrollment before a possible write without moving its sealed key
@@ -1147,12 +1274,7 @@ pub fn load(user: &str) -> irlume_common::Result<Option<Enrollment>> {
 /// # Errors
 /// As [`load`].
 pub fn load_unmoved(user: &str) -> irlume_common::Result<Option<Enrollment>> {
-    load_with(
-        user,
-        template_key::UserStateLock::acquire_for_load,
-        template_key::load_key_unmoved_as,
-    )
-    .map(|loaded| loaded.map(|(enrollment, _)| enrollment))
+    HYBRID.load_unmoved(user)
 }
 
 /// An enrollment together with the template key its load unsealed (`None`
@@ -1168,11 +1290,9 @@ pub type LoadedEnrollment = (Enrollment, Option<Zeroizing<Vec<u8>>>);
 /// # Errors
 /// As [`load`].
 pub fn load_with_key(user: &str) -> irlume_common::Result<Option<LoadedEnrollment>> {
-    load_with(
-        user,
-        template_key::UserStateLock::acquire_for_load,
-        template_key::load_key_for_authentication_as,
-    )
+    HYBRID
+        .load_snapshot(user)
+        .map(|loaded| loaded.map(|snapshot| (snapshot.enrollment, snapshot.key)))
 }
 
 /// Load an enrollment without writing enrollment, key, recovery, or lock files
@@ -1183,12 +1303,9 @@ pub fn load_with_key(user: &str) -> irlume_common::Result<Option<LoadedEnrollmen
 /// Returns an error if the existing user lock is absent, or on a read, unseal,
 /// or decryption failure. This diagnostic path does not initialize state.
 pub fn load_read_only(user: &str) -> irlume_common::Result<Option<Enrollment>> {
-    load_with(
-        user,
-        template_key::UserStateLock::acquire_read_only,
-        template_key::load_key_read_only_as,
-    )
-    .map(|loaded| loaded.map(|(enrollment, _)| enrollment))
+    HYBRID
+        .load_snapshot_read_only(user)
+        .map(|loaded| loaded.map(|snapshot| snapshot.enrollment))
 }
 
 /// A primary enrollment together with the key its load unsealed and the
@@ -1209,11 +1326,7 @@ pub struct PrimarySnapshot {
 /// # Errors
 /// As [`load_with_key`].
 pub fn load_snapshot(user: &str) -> irlume_common::Result<Option<PrimarySnapshot>> {
-    load_snapshot_with(
-        user,
-        template_key::UserStateLock::acquire_for_load,
-        template_key::load_key_for_authentication_as,
-    )
+    HYBRID.load_snapshot(user)
 }
 
 /// [`load_read_only`] as a [`PrimarySnapshot`], keeping the key it unsealed.
@@ -1221,13 +1334,70 @@ pub fn load_snapshot(user: &str) -> irlume_common::Result<Option<PrimarySnapshot
 /// # Errors
 /// As [`load_read_only`].
 pub fn load_snapshot_read_only(user: &str) -> irlume_common::Result<Option<PrimarySnapshot>> {
-    load_snapshot_with(
-        user,
-        template_key::UserStateLock::acquire_read_only,
-        template_key::load_key_read_only_as,
-    )
+    HYBRID.load_snapshot_read_only(user)
 }
 
+impl EnrollmentStore {
+    /// Read only this store's primary, with the normal key-upgrade policy.
+    ///
+    /// # Errors
+    /// As [`load`].
+    pub fn load(self, user: &str) -> irlume_common::Result<Option<Enrollment>> {
+        self.snapshot_in(user, template_key::KeyLoadPolicy::Upgrade)
+            .map(|snapshot| snapshot.map(|snapshot| snapshot.enrollment))
+    }
+
+    /// Read only this store's primary without moving the sealed key.
+    ///
+    /// # Errors
+    /// As [`load_unmoved`].
+    pub fn load_unmoved(&self, user: &str) -> irlume_common::Result<Option<Enrollment>> {
+        self.load_snapshot(user)
+            .map(|snapshot| snapshot.map(|snapshot| snapshot.enrollment))
+    }
+
+    /// Snapshot only this store's primary and adopt the request's one unseal.
+    ///
+    /// # Errors
+    /// As [`load_snapshot`], including a pending account-wide removal.
+    pub fn load_snapshot(&self, user: &str) -> irlume_common::Result<Option<PrimarySnapshot>> {
+        self.snapshot_in(user, template_key::KeyLoadPolicy::Keep)
+    }
+
+    /// Snapshot without creating state, settling a replacement or persisting a TPM key.
+    ///
+    /// # Errors
+    /// As [`load_snapshot_read_only`].
+    pub fn load_snapshot_read_only(
+        self,
+        user: &str,
+    ) -> irlume_common::Result<Option<PrimarySnapshot>> {
+        self.snapshot_in(user, template_key::KeyLoadPolicy::ReadOnly)
+    }
+
+    fn snapshot_in(
+        self,
+        user: &str,
+        policy: template_key::KeyLoadPolicy,
+    ) -> irlume_common::Result<Option<PrimarySnapshot>> {
+        let _state = if policy == template_key::KeyLoadPolicy::ReadOnly {
+            template_key::UserStateLock::read_only_in(self, user)?
+        } else {
+            template_key::UserStateLock::acquire_in(self, user, true)?
+        };
+        let path = self.primary_path(user);
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(irlume_common::Error::Io(error.to_string())),
+        };
+        parse_snapshot_in(self, user, data, |user, account| {
+            template_key::load_in(self, user, account, policy)
+        })
+    }
+}
+
+#[cfg(test)]
 fn load_with(
     user: &str,
     acquire_lock: impl FnOnce(&str) -> irlume_common::Result<template_key::UserStateLock>,
@@ -1237,6 +1407,7 @@ fn load_with(
         .map(|loaded| loaded.map(|snapshot| (snapshot.enrollment, snapshot.key)))
 }
 
+#[cfg(test)]
 fn load_snapshot_with(
     user: &str,
     acquire_lock: impl FnOnce(&str) -> irlume_common::Result<template_key::UserStateLock>,
@@ -1262,7 +1433,17 @@ pub(crate) fn snapshot_locked(
     parse_snapshot_with(user, data, load_key)
 }
 
+#[cfg(any(test, feature = "ir-only-evaluation"))]
 fn parse_snapshot_with(
+    user: &str,
+    data: Vec<u8>,
+    load_key: impl FnOnce(&str, &mut Account<'_>) -> irlume_common::Result<Zeroizing<Vec<u8>>>,
+) -> irlume_common::Result<Option<PrimarySnapshot>> {
+    parse_snapshot_in(HYBRID, user, data, load_key)
+}
+
+fn parse_snapshot_in(
+    store: EnrollmentStore,
     user: &str,
     data: Vec<u8>,
     load_key: impl FnOnce(&str, &mut Account<'_>) -> irlume_common::Result<Zeroizing<Vec<u8>>>,
@@ -1288,6 +1469,7 @@ fn parse_snapshot_with(
         None
     };
     let mut enrollment = deserialize_enrollment(&data, key.as_ref().map(|k| k.as_slice()))?;
+    validate_scope(store, user, &enrollment, enrollment.uid)?;
     let checked = account.require(Record::Enrollment, enrollment.uid);
     if account.absent_if_other(checked)?.is_none() {
         return Ok(None);
@@ -1303,6 +1485,22 @@ fn parse_snapshot_with(
         key,
         bytes: std::mem::take(&mut *data),
     }))
+}
+
+/// Ownership preflight under the raw account lock. No replacement recovery
+/// or key rewrite may take place before the removal is authorized.
+pub(crate) fn snapshot_for_removal(
+    store: EnrollmentStore,
+    user: &str,
+) -> irlume_common::Result<Option<PrimarySnapshot>> {
+    let Some(mut data) =
+        read_recovery_store(&store.primary_path(user), RECOVERY_PRIMARY_MAX_BYTES)?
+    else {
+        return Ok(None);
+    };
+    parse_snapshot_in(store, user, std::mem::take(&mut *data), |user, account| {
+        template_key::load_in(store, user, account, template_key::KeyLoadPolicy::ReadOnly)
+    })
 }
 
 /// Parses the enrollment at an explicit path WITHOUT acquiring the user
@@ -1390,14 +1588,25 @@ pub fn load_path_with_source(
 /// # Errors
 /// `Io` when a store exists but cannot be read.
 pub fn store_is_encrypted(user: &str) -> irlume_common::Result<Option<bool>> {
-    let path = profile_path(user);
-    match fs::read(&path) {
-        Ok(data) => match serde_json::from_slice::<serde_json::Value>(&data) {
-            Ok(value) => is_encrypted_enrollment(&value).map(Some),
-            Err(_) => Ok(Some(false)),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(irlume_common::Error::Io(e.to_string())),
+    HYBRID.store_is_encrypted(user)
+}
+
+impl EnrollmentStore {
+    /// Inspect the on-disk encryption indication in this namespace.
+    ///
+    /// # Errors
+    /// As [`store_is_encrypted`].
+    pub fn store_is_encrypted(self, user: &str) -> irlume_common::Result<Option<bool>> {
+        self.require_available(user)?;
+        let path = self.primary_path(user);
+        match fs::read(&path) {
+            Ok(data) => match serde_json::from_slice::<serde_json::Value>(&data) {
+                Ok(value) => is_encrypted_enrollment(&value).map(Some),
+                Err(_) => Ok(Some(false)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(irlume_common::Error::Io(e.to_string())),
+        }
     }
 }
 
@@ -1436,15 +1645,47 @@ fn delete_with(
     user: &str,
     mut sync_dir: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> irlume_common::Result<Deleted> {
-    let _state = template_key::UserStateLock::acquire(user)?;
-    let camera_store = delete_camera_store_unlocked(user, &mut sync_dir)?;
-    let path = profile_path(user);
+    delete_in(HYBRID, user, &mut sync_dir, || Ok(()))
+}
+
+impl EnrollmentStore {
+    /// Remove one namespace only, preserving the historical scoped deletion semantics.
+    ///
+    /// # Errors
+    /// As [`delete`].
+    pub fn delete(self, user: &str) -> irlume_common::Result<Deleted> {
+        self.delete_with_guard(user, || Ok(()))
+    }
+
+    /// Remove one namespace with a final guard under the shared account lock.
+    ///
+    /// # Errors
+    /// As [`delete`], or the guard's refusal before removing any file.
+    pub fn delete_with_guard(
+        self,
+        user: &str,
+        check: impl FnOnce() -> irlume_common::Result<()>,
+    ) -> irlume_common::Result<Deleted> {
+        delete_in(self, user, &mut sync_directory, check)
+    }
+}
+
+fn delete_in(
+    store: EnrollmentStore,
+    user: &str,
+    sync_dir: &mut impl FnMut(&Path) -> std::io::Result<()>,
+    check: impl FnOnce() -> irlume_common::Result<()>,
+) -> irlume_common::Result<Deleted> {
+    let _state = template_key::UserStateLock::acquire_in(store, user, false)?;
+    check()?;
+    let camera_store = delete_camera_store_unlocked(store, user, sync_dir)?;
+    let path = store.primary_path(user);
     let existed = path.exists();
     if existed {
         fs::remove_file(&path).map_err(|e| irlume_common::Error::Io(e.to_string()))?;
     }
-    template_key::forget_key_unlocked(user)?;
-    template_key::forget_recovery_unlocked(user)?;
+    template_key::forget_key_in(store, user)?;
+    template_key::forget_recovery_in(store, user)?;
     Ok(Deleted {
         enrollment: existed,
         camera_store,
@@ -1462,10 +1703,11 @@ fn delete_with(
 /// sync, and the primary enrollment must not go while a power loss could
 /// still bring that file back. Only a missing directory skips the sync.
 fn delete_camera_store_unlocked(
+    namespace: EnrollmentStore,
     user: &str,
     sync_dir: &mut impl FnMut(&Path) -> std::io::Result<()>,
 ) -> irlume_common::Result<bool> {
-    let store = crate::multi_camera::secondary_store_path(user);
+    let store = namespace.secondary_path(user);
     let dir = store.parent().unwrap_or_else(|| Path::new("."));
     let mut paths = vec![
         crate::multi_camera::commit::intent_path_for(&store),
@@ -1499,7 +1741,7 @@ fn delete_camera_store_unlocked(
 }
 
 /// Makes the removals in `dir` durable.
-fn sync_directory(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
@@ -1508,7 +1750,10 @@ fn sync_directory(dir: &Path) -> std::io::Result<()> {
 /// or failed write keeps the new store bytes there
 /// ([`crate::multi_camera::is_staging_file_of`]). A missing directory has
 /// none.
-fn camera_staging_files(store: &Path, dir: &Path) -> irlume_common::Result<Vec<PathBuf>> {
+pub(crate) fn camera_staging_files(
+    store: &Path,
+    dir: &Path,
+) -> irlume_common::Result<Vec<PathBuf>> {
     let list_error =
         |e: std::io::Error| irlume_common::Error::Io(format!("list {}: {e}", dir.display()));
     let entries = match fs::read_dir(dir) {
@@ -1543,27 +1788,38 @@ fn camera_staging_files(store: &Path, dir: &Path) -> irlume_common::Result<Vec<P
 /// security decision reads it. Its absence costs a slow startup, never a wrong
 /// answer.
 pub fn retag_done_for(space: &str) -> bool {
-    fs::read_to_string(retag_marker_path())
-        .map(|s| s.trim() == space)
-        .unwrap_or(false)
+    HYBRID.retag_done_for(space)
+}
+
+impl EnrollmentStore {
+    /// Has this store already completed its notice-only compatibility sweep?
+    #[must_use]
+    pub fn retag_done_for(self, space: &str) -> bool {
+        fs::read_to_string(self.primary_dir().join(".ir-retag-space"))
+            .map(|s| s.trim() == space)
+            .unwrap_or(false)
+    }
 }
 
 /// Record that the sweep finished for `space`. Best-effort: failing to write it
 /// costs a repeated sweep next boot, which is the pre-existing behaviour.
 pub fn mark_retag_done(space: &str) {
-    let path = retag_marker_path();
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    // 0600 like every other state file: the content is only a space tag, but
-    // a state-dir override can point at a looser directory than production's
-    // root-only /var/lib/irlume, and a plain `fs::write` lands 0644 there
-    // (found by the 2026-09-17 sandbox battery).
-    let _ = irlume_common::write_0600_atomic(&path, format!("{space}\n").as_bytes());
+    HYBRID.mark_retag_done(space);
 }
 
-fn retag_marker_path() -> PathBuf {
-    state_dir().join(".ir-retag-space")
+impl EnrollmentStore {
+    /// Mark only this store's notice-only compatibility sweep as complete.
+    pub fn mark_retag_done(self, space: &str) {
+        let path = self.primary_dir().join(".ir-retag-space");
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        // 0600 like every other state file: the content is only a space tag, but
+        // a state-dir override can point at a looser directory than production's
+        // root-only /var/lib/irlume, and a plain `fs::write` lands 0644 there
+        // (found by the 2026-09-17 sandbox battery).
+        let _ = irlume_common::write_0600_atomic(&path, format!("{space}\n").as_bytes());
+    }
 }
 
 /// Every OS user with an enrollment on this host (the `<user>.json` stems in the
@@ -2985,7 +3241,7 @@ mod tests {
         plant_camera_store(user);
         {
             let _state = template_key::UserStateLock::acquire(user).unwrap();
-            crate::replacement::begin(user, None).unwrap();
+            crate::replacement::begin(HYBRID, user, None).unwrap();
         }
         fs::write(
             profile_path(user),
@@ -3735,8 +3991,17 @@ mod tests {
             .split_once("/// An enrollment together with the template key")
             .expect("the loader ends before the next public API")
             .0;
-        assert!(loader.contains("template_key::load_key_unmoved_as"));
-        assert!(!loader.contains("template_key::load_key_as,"));
+        assert!(loader.contains("HYBRID.load_unmoved(user)"));
+        let scoped = source
+            .split_once("pub fn load_unmoved(&self, user: &str)")
+            .expect("the scoped read-before-write loader exists")
+            .1
+            .split_once("/// Snapshot without creating state")
+            .expect("the loader ends before the diagnostic-only API")
+            .0;
+        assert!(scoped.contains("self.load_snapshot(user)"));
+        assert!(scoped.contains("self.snapshot_in(user, template_key::KeyLoadPolicy::Keep)"));
+        assert!(!scoped.contains("KeyLoadPolicy::Upgrade"));
     }
 
     /// A write moves an existing template key to a stronger TPM policy only

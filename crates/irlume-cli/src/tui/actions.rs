@@ -27,6 +27,21 @@ pub(super) struct Invocation {
     pub values: Vec<String>,
 }
 
+pub(super) fn backend_set_args(target: irlume_common::backend::Backend) -> [&'static str; 6] {
+    use irlume_common::backend::Backend;
+    [
+        "irlume",
+        "auth",
+        "backend",
+        "set",
+        match target {
+            Backend::Hybrid => "hybrid",
+            Backend::LiteRt => "litert",
+        },
+        "--yes",
+    ]
+}
+
 impl Invocation {
     pub fn args(&self, user: &str) -> Vec<String> {
         let mut args: Vec<String> = self.action.args.iter().map(|v| (*v).into()).collect();

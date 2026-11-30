@@ -208,6 +208,7 @@ mod split_runtime_gates {
             user: user.into(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         }
     }
 
@@ -486,6 +487,63 @@ mod split_runtime_gates {
             wire(&other)
         );
         engine.set_devices(NO_RGB, NO_IR);
+    }
+
+    #[test]
+    fn task2_review_split_group_pending_removal_does_not_open_the_inactive_secondary() {
+        use irlume_common::backend::{Backend, Selection};
+        use irlume_core::backend_enrollment::EnrollmentStore;
+        let _guard = env_lock();
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let mut engine = engine();
+        let sb = sandbox("split-group-selected-removal");
+        let _environment = Environment::clear();
+        engine.set_devices(NO_RGB, NO_IR);
+        let user = users::name_for_uid(0).unwrap();
+        let stable = EnrollmentStore::HYBRID;
+        let lite = EnrollmentStore::for_backend(Backend::LiteRt);
+        let stable_path = stable.secondary_path(&user);
+        std::fs::create_dir_all(stable_path.parent().unwrap()).unwrap();
+        std::fs::write(&stable_path, b"inactive synthetic non-store").unwrap();
+        let lite_dir = sb.dir.join("litert-v1");
+        std::fs::create_dir(&lite_dir).unwrap();
+        let mut enrollment = primary(&user, "AddSplitCameraGroupOn", false);
+        enrollment.uid = Some(0);
+        enrollment.profiles[0].scans[0].embed_space = Some(engine.embed_space().into());
+        write_enrollment(&lite_dir, &enrollment);
+        let recorder = fixture();
+        let _admitted = recorder.admit_split_trust(&[CameraOperationKind::Enrollment]);
+        authorize();
+        let selected = Selection { backend: Backend::LiteRt, generation: [4; 16] };
+        engine.set_fixture_profile_selection(selected);
+        let request = || serde_json::from_value::<Request>(
+            serde_json::to_value(choice(&user, "AddSplitCameraGroupOn", false)
+                .bind_profile_generation(selected.generation)).unwrap(),
+        ).unwrap();
+        let marker = sb.dir.join(format!(".face-removal-{}", irlume_common::sha256_hex(user.as_bytes())));
+        std::fs::write(&marker, b"synthetic pending marker").unwrap();
+        let denied = dispatch(request(), &peer(0), &mut engine);
+        let before = recorder.calls();
+        std::fs::remove_file(marker).unwrap();
+        let attempted = dispatch(request(), &peer(0), &mut engine);
+        let after = recorder.calls();
+        engine.set_fixture_profile_selection(Selection { backend: Backend::Hybrid, generation: [0; 16] });
+        assert!(matches!(denied, Response::Error(reason) if reason.contains("removal is pending")));
+        assert!(before.is_empty(), "pending removal must precede any camera lease");
+        assert!(matches!(attempted, Response::Error(_)), "the private recorder refuses capture");
+        assert_eq!(after, vec![split_lease(), Call::OpenRgb(RGB.into())]);
+        assert_eq!(std::fs::read(stable_path).unwrap(), b"inactive synthetic non-store");
+        assert!(!lite.secondary_path(&user).exists());
+    }
+
+    #[test]
+    fn task2_review_split_group_preflight_reads_the_fenced_selection() {
+        let production = include_str!("main.rs")
+            .split_once("fn split_group_authorization(").unwrap().1
+            .split_once("\n}\n").unwrap().0;
+        let compact: String = production.split_whitespace().collect();
+        assert!(compact.contains("engine.enrollment_store().load_secondary(user)"));
+        assert!(!compact.contains("secondary_store_path(user)"));
     }
 
     #[test]

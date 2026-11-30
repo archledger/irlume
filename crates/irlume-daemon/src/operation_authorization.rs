@@ -38,6 +38,10 @@ pub(super) fn required(req: &Request, peer: &Peer) -> bool {
 // approval without a compiler error.
 fn approval_operation(req: &Request) -> Option<(&'static str, &'static str)> {
     Some(match req {
+        Request::BackendProfileMutation { mutation, .. } => {
+            return approval_operation(&mutation.clone().into_legacy_operation())
+        }
+        Request::DeleteAllFaceData { .. } => (ACTION, "delete all face data for this account"),
         Request::Enroll { reset: true, .. }
         | Request::EnrollOn { reset: true, .. }
         | Request::EnrollSplitOn { reset: true, .. } => (ACTION, "replace enrolled faces"),
@@ -88,6 +92,7 @@ fn approval_operation(req: &Request) -> Option<(&'static str, &'static str)> {
         | Request::LastAttempts { .. }
         | Request::IdentifyFor { .. }
         | Request::PreferencesStatus
+        | Request::BackendStatus
         | Request::SealedStorage
         | Request::TpmReadiness
         | Request::TpmEndorsement

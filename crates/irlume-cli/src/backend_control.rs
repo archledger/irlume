@@ -1,0 +1,757 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+use crate::backend_systemd::{Installed, Report, Systemd, MANUAL_STOP};
+use irlume_common::{
+    backend::{read_selection, Backend, Selection, SelectionError, SELECTION_PATH},
+    backend_activation::{ActivationError, ActivationOps, PendingReason, UnitsAfterFailedResume},
+    backend_receipt::{trusted_open, verify_platform, Receipt},
+    backend_status::{self, BackendReadiness, BackendStatus},
+};
+use std::{
+    io,
+    path::Path,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug)]
+pub(crate) struct BackendObservation {
+    pub(crate) configured: Result<Selection, SelectionError>,
+    pub(crate) selection_stable: bool,
+    pub(crate) active: Option<Selection>,
+    pub(crate) starting: bool,
+    pub(crate) query_error: Option<io::ErrorKind>,
+    pub(crate) reported: Option<BackendStatus>,
+}
+
+pub(crate) fn read_backend_observation() -> BackendObservation {
+    observe(
+        || read_selection(Path::new(SELECTION_PATH)),
+        || {
+            backend_status::query(Instant::now() + Duration::from_millis(500))
+                .map(|(_, reply)| reply)
+                .map_err(|error| error.kind())
+        },
+    )
+}
+
+fn observe(
+    mut read: impl FnMut() -> Result<Selection, SelectionError>,
+    query: impl FnOnce() -> Result<BackendStatus, io::ErrorKind>,
+) -> BackendObservation {
+    let before = read();
+    let query = query();
+    let response = query.ok();
+    let configured = read();
+    let stable = configured
+        .as_ref()
+        .is_ok_and(|value| before.as_ref().ok() == Some(value));
+    let active = if stable {
+        configured
+            .as_ref()
+            .ok()
+            .copied()
+            .filter(|selected| response.is_some_and(|reply| reply.confirmed(*selected)))
+    } else {
+        None
+    };
+    let starting = stable
+        && response.is_some_and(|reply| {
+            reply.readiness == BackendReadiness::Starting && reply.active.is_none()
+        });
+    BackendObservation {
+        configured,
+        selection_stable: stable,
+        active,
+        starting,
+        query_error: query.err(),
+        reported: response,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LiteRtEligibility {
+    Unsupported,
+    MissingPayload,
+    Unconfirmed,
+    NeedsPreflight,
+}
+
+/// A negative-only hint for Preferences. Neither a receipt nor readable
+/// files prove package pairing, effective unit eligibility or payload bytes.
+pub(crate) fn read_litert_eligibility() -> LiteRtEligibility {
+    // Default installs can lack both the base receipt and the passive status
+    // endpoint. Establish that absence even when the OS release is unreadable.
+    match Receipt::present() {
+        Ok(true) => {}
+        Ok(false) => return LiteRtEligibility::Unsupported,
+        Err(_) => return LiteRtEligibility::Unconfirmed,
+    }
+    match verify_platform() {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return LiteRtEligibility::Unsupported;
+        }
+        Err(_) => return LiteRtEligibility::Unconfirmed,
+    }
+    match Receipt::installed() {
+        Ok(Some(_)) => {}
+        Ok(None) => return LiteRtEligibility::Unsupported,
+        Err(_) => return LiteRtEligibility::Unconfirmed,
+    }
+    litert_presence(|path| trusted_open(Path::new(path)).map(drop))
+}
+
+fn litert_presence(check: impl Fn(&str) -> io::Result<()>) -> LiteRtEligibility {
+    // Only an absence hint for the v1 paths. The daemon checker owns the
+    // actual payload contract, including the pinned bytes and model loading.
+    const MEMBERS: [&str; 8] = [
+        "/usr/lib/irlume/litert-v1/libtensorflowlite_c.so",
+        "/usr/share/irlume/litert-v1/payload-abi",
+        "/usr/share/irlume/litert-v1/face_detection_yunet_2023mar_float32.tflite",
+        "/usr/share/irlume/litert-v1/glintr100_float32.tflite",
+        "/usr/share/irlume/litert-v1/face_landmarks_detector.tflite",
+        "/usr/share/irlume/litert-v1/blaze_face_short_range_float32.tflite",
+        "/usr/share/irlume/litert-v1/liveness_vit_float32.tflite",
+        "/usr/share/irlume/litert-v1/flir_float32.tflite",
+    ];
+    let mut result = LiteRtEligibility::NeedsPreflight;
+    for path in MEMBERS {
+        match check(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return LiteRtEligibility::MissingPayload;
+            }
+            Err(_) => result = LiteRtEligibility::Unconfirmed,
+        }
+    }
+    result
+}
+
+fn label(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Hybrid => "Hybrid (ONNX Runtime and TFLite)",
+        Backend::LiteRt => "LiteRT",
+    }
+}
+
+pub(crate) fn run_backend(args: &[String]) -> ExitCode {
+    match args {
+        [status] if status == "status" => {
+            print_status();
+            ExitCode::SUCCESS
+        }
+        [preflight, target] if preflight == "preflight" && target == "litert" => preflight_litert(),
+        [set, target] if set == "set" && matches!(target.as_str(), "litert" | "hybrid") => {
+            acknowledge(target)
+        }
+        [set, target, yes] if set == "set" && yes == "--yes" => match target.as_str() {
+            "litert" => change(Backend::LiteRt),
+            "hybrid" => change(Backend::Hybrid),
+            _ => usage(),
+        },
+        _ => usage(),
+    }
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: irlume auth backend <status|preflight litert|set litert --yes|set hybrid --yes>"
+    );
+    ExitCode::from(2)
+}
+
+fn print_status() {
+    let observation = read_backend_observation();
+    match observation.configured {
+        Ok(selection) => println!("Configured: {}", label(selection.backend)),
+        Err(SelectionError::Invalid) => println!("Configured: invalid selection"),
+        Err(
+            SelectionError::Untrusted
+            | SelectionError::MalformedLockFile { .. }
+            | SelectionError::Io(_),
+        ) => {
+            println!("Configured: unconfirmed")
+        }
+    }
+    match (observation.active, observation.starting, observation.query_error, observation.reported) {
+        (Some(selection), _, _, _) => {
+            println!(
+                "Active: {} (engine ready, not authentication qualification)",
+                label(selection.backend)
+            );
+        }
+        (None, true, _, _) => println!("Active: unconfirmed (engine starting)"),
+        (None, false, Some(_), _) => {
+            let receipt = if matches!(Receipt::present(), Ok(false)) {
+                "; base package receipt absent"
+            } else {
+                ""
+            };
+            println!(
+                "Active: unconfirmed (daemon not reporting: absent, still starting, older build, or unsupported install{receipt})"
+            );
+        }
+        (None, false, None, Some(reply)) => match reply.active {
+            Some(selected) => println!(
+                "Active: unconfirmed (daemon reports {}, but the reply does not confirm the configured selection)",
+                label(selected.backend)
+            ),
+            None => println!("Active: unconfirmed (daemon has not reported a ready engine)"),
+        },
+        (None, false, None, None) => println!("Active: unconfirmed"),
+    }
+}
+
+fn acknowledge(target: &str) -> ExitCode {
+    eprintln!("This changes face sign-in for every account on this machine and can interrupt it while the daemon restarts.");
+    eprintln!("Enrollments are kept for their own backend. Accounts without an enrollment for the selected backend need their password.");
+    eprintln!("Verify password sign-in and administrator recovery before running: sudo irlume auth backend set {target} --yes");
+    ExitCode::from(2)
+}
+
+fn preflight_litert() -> ExitCode {
+    if !crate::is_root() {
+        eprintln!("LiteRT preflight requires root");
+        return ExitCode::FAILURE;
+    }
+    let mut adapter = Systemd::new(Installed::default(), Backend::LiteRt);
+    let result = adapter
+        .supported_platform()
+        .map_err(ActivationError::UnsupportedPlatform)
+        .and_then(|()| adapter.prepare().map_err(ActivationError::Preparation))
+        .and_then(|()| {
+            adapter
+                .check_litert_payload()
+                .map_err(ActivationError::Preflight)
+        });
+    adapter.release();
+    if let Err(error) = result {
+        eprintln!("{error}");
+        for line in report_details(adapter.report()) {
+            eprintln!("{line}");
+        }
+        return ExitCode::FAILURE;
+    }
+    println!("LiteRT preflight passed. No units were changed. This does not qualify face sign-in.");
+    if adapter
+        .report()
+        .admitted
+        .as_ref()
+        .is_some_and(|admitted| admitted.socket_service.is_none())
+    {
+        println!("Socket.Service: not available on this manager.");
+    }
+    ExitCode::SUCCESS
+}
+
+fn report_details(report: &Report) -> impl Iterator<Item = String> + '_ {
+    report
+        .refusal
+        .iter()
+        .map(|(property, detail)| format!("{property}: {detail}"))
+        .chain(report.checker.iter().cloned())
+}
+
+fn change(target: Backend) -> ExitCode {
+    let mut adapter = Systemd::new(Installed::default(), target);
+    let result = adapter.change(true);
+    let reply = change_reply(target, &result, adapter.report());
+    for line in reply.stdout {
+        println!("{line}");
+    }
+    for line in reply.stderr {
+        eprintln!("{line}");
+    }
+    if reply.passive_status {
+        print_status();
+    }
+    if reply.success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[derive(Default)]
+struct ChangeReply {
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+    success: bool,
+    passive_status: bool,
+}
+
+fn change_reply(
+    target: Backend,
+    result: &Result<Selection, ActivationError>,
+    report: &Report,
+) -> ChangeReply {
+    let mut reply = ChangeReply::default();
+    match result {
+        Ok(selection)
+            if target == Backend::Hybrid
+                && *selection == Selection::default()
+                && report.were_active.is_none() =>
+        {
+            reply
+                .stdout
+                .push("Already the default backend; no units changed.".to_owned());
+            reply.passive_status = true;
+            reply.success = true;
+        }
+        Ok(selection) => {
+            reply.stdout.push(format!(
+                "Saved and confirmed engine ready: {}. This does not qualify face sign-in.",
+                label(selection.backend)
+            ));
+            reply.success = true;
+        }
+        Err(ActivationError::Pending {
+            selection,
+            reason: PendingReason::NotConfirmed,
+        }) if report.kept_stopped && report.stopped && !report.started => {
+            reply.stdout.push(format!(
+                "Saved: {}. Both units are stopped; no active engine was confirmed.",
+                label(selection.backend)
+            ));
+            reply.stdout.extend(held_unit_policy(report));
+            reply.success = true;
+        }
+        Err(error) => {
+            reply.stderr.push(error.to_string());
+            if let Some(path) = malformed_lock(error) {
+                reply.stderr.push(format!(
+                    "A lock file with another type, owner, link count or mode is refused. Repair: as root, while irlumed is stopped and no other backend change runs, remove {}; it is created again when next needed.",
+                    path.display()
+                ));
+            }
+            match error {
+                ActivationError::Pending { selection, reason } => {
+                    reply
+                        .stderr
+                        .push(format!("Saved: {}.", label(selection.backend)));
+                    if report.stopped {
+                        reply.stderr.push("Both units are stopped.".to_owned());
+                    } else if socket_only(*reason, report) {
+                        reply.stderr.push(
+                            "Only the socket was started, as before the switch; the service is left to socket activation, so the selection is not confirmed active."
+                                .to_owned(),
+                        );
+                        reply.stderr.extend(unit_observation(report));
+                    } else {
+                        reply
+                            .stderr
+                            .push("One or both units may still be running.".to_owned());
+                        reply.stderr.extend(unit_observation(report));
+                    }
+                    reply.stderr.extend(held_unit_policy(report));
+                    if target == Backend::Hybrid
+                        && matches!(reason, PendingReason::InstallChanged(_))
+                    {
+                        reply.stderr.push(
+                            "Use password sign-in. As root, inspect or repair the units before starting the known pair with `systemctl start irlumed.socket` and `systemctl start irlumed.service`."
+                                .to_owned(),
+                        );
+                    }
+                }
+                ActivationError::VisibleNotDurable { observed, .. } => {
+                    match observed {
+                        Ok(selection) => {
+                            let generation = selection
+                                .generation
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect::<String>();
+                            reply.stderr.push(format!(
+                                "Observed selector: {} (generation {generation}).",
+                                label(selection.backend)
+                            ));
+                        }
+                        Err(_) => reply
+                            .stderr
+                            .push("Observed selector: unconfirmed.".to_owned()),
+                    }
+                    reply
+                        .stderr
+                        .push("No units were started; no retry was attempted.".to_owned());
+                }
+                ActivationError::ResumeFailed {
+                    units: UnitsAfterFailedResume::Unproven,
+                    ..
+                } => {
+                    reply.stderr.extend(unit_observation(report));
+                }
+                _ => {}
+            }
+            let unproven_stop = match error {
+                ActivationError::Quiescence(_) => true,
+                ActivationError::ResumeFailed { refused, .. } => {
+                    matches!(**refused, ActivationError::Quiescence(_))
+                }
+                _ => false,
+            };
+            if unproven_stop && target == Backend::Hybrid {
+                reply.stderr.push(format!(
+                    "Before retrying recovery, stop both units: {} and {}.",
+                    MANUAL_STOP[0], MANUAL_STOP[1]
+                ));
+            }
+            reply.stderr.extend(report_details(report));
+        }
+    }
+    reply
+}
+
+/// The switch started the socket alone because the service was idle
+/// before it, and that is what was last observed.
+fn socket_only(reason: PendingReason, report: &Report) -> bool {
+    reason == PendingReason::NotConfirmed
+        && report.started
+        && report.kept_stopped
+        && report
+            .settled
+            .as_ref()
+            .is_some_and(|[socket, service]| socket == "active" && service == "inactive")
+}
+
+/// The lock file a writer or engine lease refused as malformed, also when
+/// the refusal was followed by a failed resume.
+fn malformed_lock(error: &ActivationError) -> Option<&std::path::Path> {
+    match error {
+        ActivationError::Writer(SelectionError::MalformedLockFile { path })
+        | ActivationError::EngineFence(SelectionError::MalformedLockFile { path }) => Some(path),
+        ActivationError::ResumeFailed { refused, .. } => malformed_lock(refused),
+        _ => None,
+    }
+}
+
+fn unit_observation(report: &Report) -> Option<String> {
+    report.settled.as_ref().map(|[socket, service]| {
+        format!("Last observed: irlumed.socket {socket}; irlumed.service {service}.")
+    })
+}
+
+fn held_unit_policy(report: &Report) -> impl Iterator<Item = String> {
+    ["irlumed.socket", "irlumed.service"]
+        .into_iter()
+        .zip(report.masked)
+        .filter(|(_, masked)| *masked)
+        .map(|(unit, _)| format!("{unit} was left masked."))
+        .chain(
+            report.disabled.then(|| {
+                "Unit enablement was left unchanged; the pair was not restarted.".to_owned()
+            }),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irlume_common::backend_activation::{RecheckReason, ResumeReason};
+
+    fn pending(selection: Selection, reason: PendingReason) -> Result<Selection, ActivationError> {
+        Err(ActivationError::Pending { selection, reason })
+    }
+
+    #[test]
+    fn change_reply_distinguishes_ready_already_default_and_intentionally_stopped() {
+        let default = Selection::default();
+        let ready = Report {
+            were_active: Some(true),
+            started: true,
+            ..Report::default()
+        };
+        let reply = change_reply(Backend::Hybrid, &Ok(default), &ready);
+        assert!(reply.success && !reply.passive_status && reply.stderr.is_empty());
+        assert!(reply.stdout.join("\n").contains("confirmed engine ready"));
+
+        let reply = change_reply(Backend::Hybrid, &Ok(default), &Report::default());
+        assert!(reply.success && reply.passive_status && reply.stderr.is_empty());
+        assert!(reply.stdout.join("\n").contains("Already the default"));
+        assert!(!reply.stdout.join("\n").contains("confirmed"));
+
+        let stopped = Report {
+            were_active: Some(true),
+            stopped: true,
+            kept_stopped: true,
+            masked: [true, false],
+            disabled: true,
+            ..Report::default()
+        };
+        let reply = change_reply(
+            Backend::Hybrid,
+            &pending(default, PendingReason::NotConfirmed),
+            &stopped,
+        );
+        assert!(reply.success && !reply.passive_status && reply.stderr.is_empty());
+        let text = reply.stdout.join("\n");
+        for fragment in [
+            "Saved:",
+            "Both units are stopped",
+            "irlumed.socket was left masked",
+            "pair was not restarted",
+        ] {
+            assert!(text.contains(fragment), "{text}");
+        }
+        assert!(!text.contains("confirmed engine ready"));
+
+        let reply = change_reply(
+            Backend::Hybrid,
+            &pending(default, PendingReason::NotConfirmed),
+            &ready,
+        );
+        assert!(!reply.success && !reply.passive_status);
+        let text = reply.stderr.join("\n");
+        assert!(
+            text.contains("saved but not confirmed active")
+                && !text.contains("confirmed engine ready"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn change_reply_says_only_the_socket_came_back_when_the_service_was_idle() {
+        let socket_only = Report {
+            were_active: Some(true),
+            started: true,
+            kept_stopped: true,
+            settled: Some(["active".to_owned(), "inactive".to_owned()]),
+            ..Report::default()
+        };
+        let reply = change_reply(
+            Backend::Hybrid,
+            &pending(Selection::default(), PendingReason::NotConfirmed),
+            &socket_only,
+        );
+        assert!(!reply.success && !reply.passive_status);
+        let text = reply.stderr.join("\n");
+        for fragment in [
+            "Saved: Hybrid",
+            "Only the socket was started, as before the switch",
+            "left to socket activation",
+            "irlumed.socket active; irlumed.service inactive",
+        ] {
+            assert!(text.contains(fragment), "{fragment}: {text}");
+        }
+        assert!(!text.contains("may still be running"), "{text}");
+
+        // Both were started and the service went idle: the hedge stays.
+        let both = Report {
+            kept_stopped: false,
+            ..socket_only
+        };
+        let reply = change_reply(
+            Backend::Hybrid,
+            &pending(Selection::default(), PendingReason::NotConfirmed),
+            &both,
+        );
+        let text = reply.stderr.join("\n");
+        assert!(text.contains("may still be running"), "{text}");
+        assert!(!text.contains("Only the socket was started"), "{text}");
+    }
+
+    #[test]
+    fn change_reply_reports_the_recovery_reason_and_fresh_stop_state() {
+        for stopped in [true, false] {
+            let report = Report {
+                stopped,
+                settled: Some([
+                    "inactive".to_owned(),
+                    if stopped { "inactive" } else { "activating" }.to_owned(),
+                ]),
+                refusal: Some((
+                    "Service.ExecStartEx".to_owned(),
+                    "not the stock layout".to_owned(),
+                )),
+                ..Report::default()
+            };
+            let result = pending(
+                Selection::default(),
+                PendingReason::InstallChanged(RecheckReason::LayoutUnverified),
+            );
+            let reply = change_reply(Backend::Hybrid, &result, &report);
+            assert!(!reply.success && !reply.passive_status);
+            let text = reply.stderr.join("\n");
+            for fragment in [
+                "Saved: Hybrid",
+                "Service.ExecStartEx",
+                "inspect or repair",
+                "systemctl start irlumed.socket",
+                "systemctl start irlumed.service",
+            ] {
+                assert!(text.contains(fragment), "{fragment}: {text}");
+            }
+            assert_eq!(text.contains("Both units are stopped"), stopped, "{text}");
+            assert_eq!(text.contains("may still be running"), !stopped, "{text}");
+            assert!(
+                !text.contains("confirmed engine ready") && !text.contains("daemon changed"),
+                "{text}"
+            );
+        }
+        for units in [
+            UnitsAfterFailedResume::Stopped,
+            UnitsAfterFailedResume::Unproven,
+        ] {
+            let error = ActivationError::ResumeFailed {
+                refused: Box::new(ActivationError::Recheck(RecheckReason::ManagerBusy)),
+                reason: ResumeReason::StartFailed,
+                units,
+            };
+            let report = Report {
+                settled: Some(["active".to_owned(), "inactive".to_owned()]),
+                ..Report::default()
+            };
+            let reply = change_reply(Backend::LiteRt, &Err(error), &report);
+            assert!(!reply.success);
+            let text = reply.stderr.join("\n");
+            assert_eq!(
+                text.contains("socket and daemon are stopped"),
+                units == UnitsAfterFailedResume::Stopped,
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("irlumed.socket active; irlumed.service inactive"),
+                units == UnitsAfterFailedResume::Unproven,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn change_reply_names_a_malformed_lock_file_and_its_removal() {
+        let malformed = |path: &str| SelectionError::MalformedLockFile {
+            path: std::path::PathBuf::from(path),
+        };
+        let writer = "/etc/irlume/inference-backend-writer.lock";
+        let engine = irlume_common::backend::ENGINE_LOCK_PATH;
+        for (error, path) in [
+            (ActivationError::Writer(malformed(writer)), writer),
+            (ActivationError::EngineFence(malformed(engine)), engine),
+            (
+                ActivationError::ResumeFailed {
+                    refused: Box::new(ActivationError::EngineFence(malformed(engine))),
+                    reason: ResumeReason::StartFailed,
+                    units: UnitsAfterFailedResume::Stopped,
+                },
+                engine,
+            ),
+        ] {
+            let reply = change_reply(Backend::LiteRt, &Err(error), &Report::default());
+            assert!(!reply.success && !reply.passive_status);
+            let text = reply.stderr.join("\n");
+            assert!(text.contains(path), "{text}");
+            assert!(
+                text.contains(&format!("Repair: as root, while irlumed is stopped and no other backend change runs, remove {path}")),
+                "{text}"
+            );
+        }
+        // Contention names no repair.
+        let busy = ActivationError::Writer(io::Error::from(io::ErrorKind::WouldBlock).into());
+        let reply = change_reply(Backend::LiteRt, &Err(busy), &Report::default());
+        assert!(!reply.stderr.join("\n").contains("Repair:"));
+    }
+
+    #[test]
+    fn change_reply_uses_only_the_observed_generation_on_uncertain_durability() {
+        let observed = Selection {
+            backend: Backend::LiteRt,
+            generation: [0xa9; 16],
+        };
+        for readback in [Ok(observed), Err(SelectionError::Untrusted)] {
+            let known = readback.is_ok();
+            let result = Err(ActivationError::VisibleNotDurable {
+                observed: readback,
+                sync: io::Error::other("sync failed"),
+            });
+            let reply = change_reply(Backend::Hybrid, &result, &Report::default());
+            assert!(!reply.success && !reply.passive_status);
+            let text = reply.stderr.join("\n");
+            assert_eq!(
+                text.contains("LiteRT (generation a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9)"),
+                known,
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("Observed selector: unconfirmed"),
+                !known,
+                "{text}"
+            );
+            assert!(
+                text.contains("durability is unconfirmed") && text.contains("no retry"),
+                "{text}"
+            );
+            assert!(!text.contains("confirmed engine ready"), "{text}");
+        }
+    }
+
+    #[test]
+    fn backend_status_stale_or_legacy_is_not_an_active_claim() {
+        let default = Selection::default();
+        let selected = Selection {
+            backend: Backend::LiteRt,
+            generation: [9; 16],
+        };
+        for (first, last, answer, active) in [
+            (default, default, None, None),
+            (
+                selected,
+                selected,
+                Some(BackendStatus::ready(default)),
+                None,
+            ),
+            (default, selected, Some(BackendStatus::ready(default)), None),
+            (
+                default,
+                selected,
+                Some(BackendStatus::ready(selected)),
+                None,
+            ),
+            (selected, selected, Some(BackendStatus::starting()), None),
+            (
+                selected,
+                selected,
+                Some(BackendStatus::ready(selected)),
+                Some(selected),
+            ),
+        ] {
+            let mut reads = [first, last].into_iter();
+            let observed = observe(
+                || Ok(reads.next().unwrap()),
+                || answer.ok_or(io::ErrorKind::NotFound),
+            );
+            assert_eq!(observed.active, active);
+            assert_eq!(observed.selection_stable, first == last);
+            assert_eq!(observed.configured.unwrap(), last);
+        }
+        let invalid = observe(
+            || Err(SelectionError::Invalid),
+            || Err(io::ErrorKind::ConnectionReset),
+        );
+        assert!(invalid.active.is_none());
+        assert!(!invalid.selection_stable);
+        assert_eq!(invalid.query_error, Some(io::ErrorKind::ConnectionReset));
+    }
+
+    #[test]
+    fn backend_payload_presence_never_replaces_preflight() {
+        assert_eq!(
+            litert_presence(|_| Ok(())),
+            LiteRtEligibility::NeedsPreflight
+        );
+        assert_eq!(
+            litert_presence(|_| Err(io::ErrorKind::PermissionDenied.into())),
+            LiteRtEligibility::Unconfirmed
+        );
+        assert_eq!(
+            litert_presence(|path| {
+                if path.ends_with("/flir_float32.tflite") {
+                    Err(io::ErrorKind::NotFound.into())
+                } else {
+                    Ok(())
+                }
+            }),
+            LiteRtEligibility::MissingPayload
+        );
+    }
+}

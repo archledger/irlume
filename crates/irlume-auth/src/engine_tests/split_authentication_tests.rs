@@ -377,6 +377,7 @@ fn route(engine: &Engine, primary: PrimarySnapshot) -> Result<ClassifiedChoice, 
         .as_ref()
         .expect("a prepared request");
     select_account_classified(
+        irlume_core::backend_enrollment::EnrollmentStore::HYBRID,
         USER,
         primary,
         selection,

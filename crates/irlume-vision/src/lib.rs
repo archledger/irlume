@@ -22,6 +22,8 @@ pub mod align;
 pub mod blaze_full;
 pub mod detect;
 pub mod light;
+#[cfg(feature = "litert-backend")]
+pub mod litert;
 pub mod moire;
 #[cfg(feature = "tflite")]
 pub mod tflite;
@@ -245,6 +247,30 @@ pub type Embedding = [f32; EMBED_DIM];
 mod onnx {
     use super::{Detection, Embedding, EMBED_DIM};
     use crate::align;
+    #[cfg(feature = "litert-backend")]
+    use crate::litert::{hardware as litert_error, ModelSession};
+
+    enum InferenceSession {
+        Onnx(Session),
+        #[cfg(feature = "litert-backend")]
+        LiteRt(ModelSession),
+    }
+
+    #[cfg(feature = "litert-backend")]
+    fn require_litert_frame(
+        w: u32,
+        h: u32,
+        channels: usize,
+        len: usize,
+    ) -> irlume_common::Result<()> {
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(channels));
+        if w == 0 || h == 0 || expected != Some(len) {
+            return Err(litert_error("invalid frame size"));
+        }
+        Ok(())
+    }
     use ort::session::builder::AutoDevicePolicy;
     use ort::session::{
         builder::{GraphOptimizationLevel, SessionBuilder},
@@ -778,6 +804,12 @@ mod onnx {
         build_or_small_pool(pool, |pool| build_session(model, pool))
     }
 
+    #[cfg(all(test, feature = "litert-backend"))]
+    pub(super) fn comparison_session(model: &[u8], heavy: bool) -> irlume_common::Result<Session> {
+        let pool = if heavy { heavy_pool() } else { SMALL_POOL };
+        build(model, &pool)
+    }
+
     /// The fallback of [`build`] over any session constructor.
     fn build_or_small_pool<T>(
         pool: &IntraPool,
@@ -835,10 +867,17 @@ mod onnx {
 
     /// AuraFace embedder (ONNX). Loaded once in the daemon.
     pub struct Embedder {
-        session: Session,
+        session: InferenceSession,
     }
 
     impl Embedder {
+        #[cfg(feature = "litert-backend")]
+        pub(crate) fn from_litert(session: ModelSession) -> Self {
+            Self {
+                session: InferenceSession::LiteRt(session),
+            }
+        }
+
         /// Each embedder session owns its thread pool and defaults to the
         /// shared settings for heavy models.
         ///
@@ -847,7 +886,7 @@ mod onnx {
         /// Returns an error if the runtime cannot initialize or load the model.
         pub fn load_from_memory(model: &[u8]) -> irlume_common::Result<Self> {
             Ok(Self {
-                session: build(model, &heavy_pool())?,
+                session: InferenceSession::Onnx(build(model, &heavy_pool())?),
             })
         }
 
@@ -860,7 +899,7 @@ mod onnx {
             pool: &IntraPool,
         ) -> irlume_common::Result<Self> {
             Ok(Self {
-                session: build_session(model, pool)?,
+                session: InferenceSession::Onnx(build_session(model, pool)?),
             })
         }
 
@@ -897,6 +936,11 @@ mod onnx {
         pub fn embed_tta(&mut self, chip_rgb: &[u8]) -> irlume_common::Result<Embedding> {
             let a = self.embed(chip_rgb)?;
             let b = self.embed(&crate::align::flip_h(chip_rgb))?;
+            #[cfg(feature = "litert-backend")]
+            if matches!(self.session, InferenceSession::LiteRt(_)) {
+                let fused: Embedding = std::array::from_fn(|i| a[i] + b[i]);
+                return litert_embedding(&fused).map(|(embedding, _)| embedding);
+            }
             Ok(tta_mean(&a, &b))
         }
 
@@ -911,6 +955,12 @@ mod onnx {
             &mut self,
             chip_rgb: &[u8],
         ) -> irlume_common::Result<(Embedding, f32)> {
+            #[cfg(feature = "litert-backend")]
+            if matches!(self.session, InferenceSession::LiteRt(_))
+                && chip_rgb.len() != 3 * align::OUT_SIZE.pow(2) as usize
+            {
+                return Err(litert_error("invalid aligned chip length"));
+            }
             let data = align::preprocess_arcface(chip_rgb);
             self.embed_preprocessed_with_norm(&data)
         }
@@ -928,6 +978,15 @@ mod onnx {
             &mut self,
             data: &[f32],
         ) -> irlume_common::Result<(Embedding, f32)> {
+            #[cfg(not(feature = "litert-backend"))]
+            let InferenceSession::Onnx(session) = &mut self.session;
+            #[cfg(feature = "litert-backend")]
+            let session = match &mut self.session {
+                InferenceSession::Onnx(session) => session,
+                InferenceSession::LiteRt(session) => {
+                    return litert_embedding(&session.run_single(data)?)
+                }
+            };
             let n = align::OUT_SIZE as i64;
             let expected = (3 * n * n) as usize;
             if data.len() != expected {
@@ -938,10 +997,19 @@ mod onnx {
             }
             let tensor = Tensor::from_array(([1i64, 3, n, n], data.to_vec())).map_err(err)?;
             // Positional input (single-input model); avoids needing the input name.
-            let outputs = self.session.run(ort::inputs![tensor]).map_err(err)?;
+            let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
             let (_shape, raw) = outputs[0].try_extract_tensor::<f32>().map_err(err)?;
             embedding_and_norm(raw)
         }
+    }
+
+    #[cfg(feature = "litert-backend")]
+    fn litert_embedding(raw: &[f32]) -> irlume_common::Result<(Embedding, f32)> {
+        let (embedding, norm) = embedding_and_norm(raw)?;
+        if !norm.is_finite() || norm <= 1e-12 {
+            return Err(litert_error("invalid embedding norm"));
+        }
+        Ok((embedding, norm))
     }
 
     /// The flip test-time augmentation: the renormalized sum of an embedding
@@ -1441,6 +1509,8 @@ mod onnx {
     enum MeshBackend {
         Onnx(Session),
         Tflite(crate::tflite::TfliteSession),
+        #[cfg(feature = "litert-backend")]
+        LiteRt(ModelSession),
     }
 
     /// The published face_landmarker.task's mesh: the ONLY `.tflite` the
@@ -1472,6 +1542,14 @@ mod onnx {
     pub const MESH_N_IRIS: usize = 478;
 
     impl FaceMesh {
+        #[cfg(feature = "litert-backend")]
+        pub(crate) fn from_litert(session: ModelSession) -> Self {
+            Self {
+                backend: MeshBackend::LiteRt(session),
+                input: 256,
+            }
+        }
+
         #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
         pub fn load_from_memory(model: &[u8]) -> irlume_common::Result<Self> {
             // TFLite flatbuffers carry the "TFL3" identifier at offset 4;
@@ -1553,6 +1631,13 @@ mod onnx {
             bbox: &[f32; 4],
             margin: f32,
         ) -> irlume_common::Result<Vec<(f32, f32)>> {
+            #[cfg(feature = "litert-backend")]
+            if matches!(self.backend, MeshBackend::LiteRt(_)) {
+                require_litert_frame(frame.width, frame.height, 3, frame.data.len())?;
+                if !margin.is_finite() || margin < 0.0 {
+                    return Err(litert_error("invalid mesh margin"));
+                }
+            }
             mesh_box_valid(bbox, frame.width, frame.height)
                 .map_err(|why| err(format!("mesh refused detector box {bbox:?}: {why}")))?;
             // Square crop centered on the box, expanded by `margin` on each side.
@@ -1560,6 +1645,12 @@ mod onnx {
             let half = 0.5 * (bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) * (1.0 + 2.0 * margin);
             let (x0, y0) = (cx - half, cy - half);
             let side = 2.0 * half;
+            #[cfg(feature = "litert-backend")]
+            if matches!(self.backend, MeshBackend::LiteRt(_))
+                && (!side.is_finite() || !x0.is_finite() || !y0.is_finite() || side <= 0.0)
+            {
+                return Err(litert_error("invalid mesh crop extent"));
+            }
             let n = self.input as usize;
             // NHWC, normalized to [0,1] (MediaPipe face_landmark expects [0,1]; flip
             // to (px/127.5−1) if landmarks come out garbage; the first thing to try).
@@ -1597,6 +1688,12 @@ mod onnx {
                     .into_iter()
                     .map(|(_, d)| d)
                     .find(|d| is_lm(d)),
+                #[cfg(feature = "litert-backend")]
+                MeshBackend::LiteRt(session) => {
+                    let [landmarks, _, _] = <[_; 3]>::try_from(session.run(&data)?)
+                        .map_err(|_| litert_error("unexpected mesh outputs"))?;
+                    Some(landmarks)
+                }
             };
             let raw =
                 raw.ok_or_else(|| err(format!("no {MESH_N}/{MESH_N_IRIS}-landmark output")))?;
@@ -1686,6 +1783,15 @@ mod onnx {
         y0: f32,
         side: f32,
     ) -> Result<(), String> {
+        // Past i32 the sampler's floor saturates and its weights cancel, so
+        // the model saw no faithful sample of the frame (#1452).
+        let range = -(i32::MAX as f32)..=i32::MAX as f32;
+        if ![x0, y0, x0 + side, y0 + side]
+            .iter()
+            .all(|v| range.contains(v))
+        {
+            return Err("sampled crop exceeds the sampler's range".into());
+        }
         if !lm.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
             return Err("non-finite landmarks".into());
         }
@@ -1730,7 +1836,7 @@ mod onnx {
 
     /// YuNet detector (ONNX). Loaded once in the daemon.
     pub struct Detector {
-        session: Session,
+        session: InferenceSession,
         /// Reused letterbox scratch (~4.9 MB at INPUT_SIZE 640). Every
         /// `detect_any` call clears and re-fills the whole buffer
         /// (letterbox bars included), so the allocation is reused but the
@@ -1739,10 +1845,18 @@ mod onnx {
     }
 
     impl Detector {
+        #[cfg(feature = "litert-backend")]
+        pub(crate) fn from_litert(session: ModelSession) -> Self {
+            Self {
+                session: InferenceSession::LiteRt(session),
+                input_scratch: Vec::new(),
+            }
+        }
+
         #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
         pub fn load_from_memory(model: &[u8]) -> irlume_common::Result<Self> {
             Ok(Self {
-                session: build(model, &SMALL_POOL)?,
+                session: InferenceSession::Onnx(build(model, &SMALL_POOL)?),
                 input_scratch: Vec::new(),
             })
         }
@@ -1775,14 +1889,47 @@ mod onnx {
             frame: &align::FrameView<'_>,
         ) -> irlume_common::Result<Vec<Detection>> {
             use crate::detect::{
-                decode_stride, letterbox_scale, nms, unletterbox, INPUT_SIZE, NMS_IOU,
-                SCORE_THRESHOLD, STRIDES,
+                decode_stride, letterbox_scale, INPUT_SIZE, SCORE_THRESHOLD, STRIDES,
             };
+            #[cfg(feature = "litert-backend")]
+            if matches!(self.session, InferenceSession::LiteRt(_)) {
+                match frame {
+                    align::FrameView::Rgb(view) => {
+                        require_litert_frame(view.width, view.height, 3, view.data.len())?
+                    }
+                    align::FrameView::Grey(view) => {
+                        require_litert_frame(view.width, view.height, 1, view.data.len())?
+                    }
+                }
+            }
             let scale = letterbox_scale(frame.width(), frame.height());
             let n = INPUT_SIZE;
             self.input_scratch.clear();
             self.input_scratch.resize(3 * n * n, 0.0);
             letterbox_bgr_into(frame, scale, n, &mut self.input_scratch);
+            #[cfg(not(feature = "litert-backend"))]
+            let InferenceSession::Onnx(session) = &mut self.session;
+            #[cfg(feature = "litert-backend")]
+            let session = match &mut self.session {
+                InferenceSession::Onnx(session) => session,
+                InferenceSession::LiteRt(session) => {
+                    let heads = <[_; 12]>::try_from(session.run(&self.input_scratch)?)
+                        .map_err(|_| litert_error("unexpected YuNet outputs"))?;
+                    let mut dets = Vec::new();
+                    for (i, stride) in STRIDES.into_iter().enumerate() {
+                        dets.extend(decode_stride(
+                            &heads[i],
+                            &heads[3 + i],
+                            &heads[6 + i],
+                            &heads[9 + i],
+                            stride,
+                            INPUT_SIZE / stride,
+                            SCORE_THRESHOLD,
+                        ));
+                    }
+                    return Ok(finish_yunet(dets, scale));
+                }
+            };
             let ni = n as i64;
             // Borrow the scratch: the tensor views our buffer, the session
             // reads it, and the buffer stays owned here for the next call.
@@ -1791,7 +1938,7 @@ mod onnx {
                 self.input_scratch.as_slice(),
             ))
             .map_err(err)?;
-            let outputs = self.session.run(ort::inputs![tensor]).map_err(err)?;
+            let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
 
             // Group output tensors by (channels, stride) using shape; decode
             // from the borrowed slices in place.
@@ -1834,17 +1981,20 @@ mod onnx {
                     SCORE_THRESHOLD,
                 ));
             }
-            let mut dets = nms(dets, NMS_IOU);
-            for d in &mut dets {
-                unletterbox(d, scale);
-            }
-            // A NaN score already fails the threshold comparison, but a NaN
-            // COORDINATE with a finite score survives decode and NMS, and one
-            // NaN landmark is enough to point a downstream cue at pixel (0,0)
-            // (see `detection_is_finite`).
-            dets.retain(crate::detection_is_finite);
-            Ok(dets)
+            Ok(finish_yunet(dets, scale))
         }
+    }
+
+    fn finish_yunet(dets: Vec<Detection>, scale: f32) -> Vec<Detection> {
+        use crate::detect::{nms, unletterbox, NMS_IOU};
+        let mut dets = nms(dets, NMS_IOU);
+        for d in &mut dets {
+            unletterbox(d, scale);
+        }
+        // A NaN score fails the threshold comparison, but a NaN coordinate
+        // with a finite score must not reach the downstream cues.
+        dets.retain(crate::detection_is_finite);
+        dets
     }
 
     /// BlazeFace short-range (Apache-2.0, Google MediaPipe): RESCUE detector
@@ -1862,7 +2012,7 @@ mod onnx {
     /// to anchor centers) + 896 logits (sigmoid, clipped +/-100). Anchors:
     /// 16x16 cells x2 (stride 8) then 8x8 x6 (stride 16), sizes 1.0.
     pub struct BlazeRescue {
-        session: Session,
+        session: InferenceSession,
         anchors: Vec<(f32, f32)>,
     }
 
@@ -1889,10 +2039,18 @@ mod onnx {
     }
 
     impl BlazeRescue {
+        #[cfg(feature = "litert-backend")]
+        pub(crate) fn from_litert(session: ModelSession) -> Self {
+            Self {
+                session: InferenceSession::LiteRt(session),
+                anchors: blaze_anchors(),
+            }
+        }
+
         #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
         pub fn load_from_memory(model: &[u8]) -> irlume_common::Result<Self> {
             Ok(Self {
-                session: build(model, &SMALL_POOL)?,
+                session: InferenceSession::Onnx(build(model, &SMALL_POOL)?),
                 anchors: blaze_anchors(),
             })
         }
@@ -1922,23 +2080,38 @@ mod onnx {
             frame: &align::RgbView,
             floor: f32,
         ) -> irlume_common::Result<Option<([f32; 4], f32)>> {
+            #[cfg(feature = "litert-backend")]
+            if matches!(self.session, InferenceSession::LiteRt(_)) {
+                require_litert_frame(frame.width, frame.height, 3, frame.data.len())?;
+            }
             let side = frame.width.max(frame.height) as f32;
             let data = blaze_letterbox_input(frame);
-            let s = BLAZE_INPUT as i64;
-            let tensor = Tensor::from_array(([1i64, s, s, 3], data)).map_err(err)?;
-            let outputs = self.session.run(ort::inputs![tensor]).map_err(err)?;
-            // Identify the two heads by length (order-agnostic).
-            let (mut reg, mut cls): (Option<Vec<f32>>, Option<Vec<f32>>) = (None, None);
-            for i in 0..outputs.len() {
-                let (_shape, raw) = outputs[i].try_extract_tensor::<f32>().map_err(err)?;
-                match raw.len() {
-                    l if l == 896 * 16 => reg = Some(raw.to_vec()),
-                    896 => cls = Some(raw.to_vec()),
-                    _ => {}
+            let (reg, cls) = match &mut self.session {
+                InferenceSession::Onnx(session) => {
+                    let s = BLAZE_INPUT as i64;
+                    let tensor = Tensor::from_array(([1i64, s, s, 3], data)).map_err(err)?;
+                    let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
+                    // Identify the two heads by length (order-agnostic).
+                    let (mut reg, mut cls): (Option<Vec<f32>>, Option<Vec<f32>>) = (None, None);
+                    for i in 0..outputs.len() {
+                        let (_shape, raw) = outputs[i].try_extract_tensor::<f32>().map_err(err)?;
+                        match raw.len() {
+                            l if l == 896 * 16 => reg = Some(raw.to_vec()),
+                            896 => cls = Some(raw.to_vec()),
+                            _ => {}
+                        }
+                    }
+                    let (Some(reg), Some(cls)) = (reg, cls) else {
+                        return Err(err("blaze: unexpected output tensors"));
+                    };
+                    (reg, cls)
                 }
-            }
-            let (Some(reg), Some(cls)) = (reg, cls) else {
-                return Err(err("blaze: unexpected output tensors"));
+                #[cfg(feature = "litert-backend")]
+                InferenceSession::LiteRt(session) => {
+                    let [reg, cls] = <[_; 2]>::try_from(session.run(&data)?)
+                        .map_err(|_| litert_error("unexpected BlazeFace outputs"))?;
+                    (reg, cls)
+                }
             };
             let Some((unit, score)) = decode_short_range_best(&reg, &cls, &self.anchors, floor)
             else {
@@ -2062,14 +2235,21 @@ mod onnx {
     /// preprocessing change are in
     /// docs/research/2026-10-06-pad-preprocessing-qualification-plan.md.
     pub struct PadVit {
-        session: Session,
+        session: InferenceSession,
     }
 
     impl PadVit {
+        #[cfg(feature = "litert-backend")]
+        pub(crate) fn from_litert(session: ModelSession) -> Self {
+            Self {
+                session: InferenceSession::LiteRt(session),
+            }
+        }
+
         #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
         pub fn load_from_memory(model: &[u8]) -> irlume_common::Result<Self> {
             Ok(Self {
-                session: build(model, &heavy_pool())?,
+                session: InferenceSession::Onnx(build(model, &heavy_pool())?),
             })
         }
 
@@ -2082,7 +2262,7 @@ mod onnx {
             pool: &IntraPool,
         ) -> irlume_common::Result<Self> {
             Ok(Self {
-                session: build_session(model, pool)?,
+                session: InferenceSession::Onnx(build_session(model, pool)?),
             })
         }
 
@@ -2099,9 +2279,22 @@ mod onnx {
             frame: &align::RgbView,
             bbox: &[f32; 4],
         ) -> irlume_common::Result<f32> {
+            #[cfg(not(feature = "litert-backend"))]
+            let InferenceSession::Onnx(session) = &mut self.session;
+            #[cfg(feature = "litert-backend")]
+            let session = match &mut self.session {
+                InferenceSession::Onnx(session) => session,
+                InferenceSession::LiteRt(session) => {
+                    require_litert_pad_crop(frame, bbox)?;
+                    if pad_vit_crop(bbox, frame.width, frame.height).is_none() {
+                        return Err(litert_error("empty ViT crop"));
+                    }
+                    return vit_p_spoof(&session.run_single(&pad_vit_input(frame, bbox, 224))?);
+                }
+            };
             let t = pad_vit_input(frame, bbox, 224);
             let tensor = Tensor::from_array(([1i64, 3, 224, 224], t)).map_err(err)?;
-            let outputs = self.session.run(ort::inputs![tensor]).map_err(err)?;
+            let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
             let (_shape, raw) = outputs[0].try_extract_tensor::<f32>().map_err(err)?;
             vit_p_spoof(raw)
         }
@@ -2779,14 +2972,21 @@ mod onnx {
     /// about its center, fill out-of-crop with 127 gray, resize to 128, take
     /// the center 112.
     pub struct PadIr {
-        session: Session,
+        session: InferenceSession,
     }
 
     impl PadIr {
+        #[cfg(feature = "litert-backend")]
+        pub(crate) fn from_litert(session: ModelSession) -> Self {
+            Self {
+                session: InferenceSession::LiteRt(session),
+            }
+        }
+
         #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
         pub fn load_from_memory(model: &[u8]) -> irlume_common::Result<Self> {
             Ok(Self {
-                session: build(model, &SMALL_POOL)?,
+                session: InferenceSession::Onnx(build(model, &SMALL_POOL)?),
             })
         }
 
@@ -2803,6 +3003,10 @@ mod onnx {
             frame: &align::RgbView,
             bbox: &[f32; 4],
         ) -> irlume_common::Result<f32> {
+            #[cfg(feature = "litert-backend")]
+            if matches!(self.session, InferenceSession::LiteRt(_)) {
+                require_litert_pad_crop(frame, bbox)?;
+            }
             const PAD: i64 = 16;
             let (fw, fh) = (frame.width as i64, frame.height as i64);
             let mut b = [
@@ -2863,11 +3067,30 @@ mod onnx {
                     t[2 * plane + o] = (p[2] - 127.5) * 0.007_812_5;
                 }
             }
+            #[cfg(not(feature = "litert-backend"))]
+            let InferenceSession::Onnx(session) = &mut self.session;
+            #[cfg(feature = "litert-backend")]
+            let session = match &mut self.session {
+                InferenceSession::Onnx(session) => session,
+                InferenceSession::LiteRt(session) => return ir_p_fake(&session.run_single(&t)?),
+            };
             let tensor = Tensor::from_array(([1i64, 3, 112, 112], t)).map_err(err)?;
-            let outputs = self.session.run(ort::inputs![tensor]).map_err(err)?;
+            let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
             let (_shape, raw) = outputs[0].try_extract_tensor::<f32>().map_err(err)?;
             ir_p_fake(raw)
         }
+    }
+
+    #[cfg(feature = "litert-backend")]
+    fn require_litert_pad_crop(
+        frame: &align::RgbView,
+        bbox: &[f32; 4],
+    ) -> irlume_common::Result<()> {
+        require_litert_frame(frame.width, frame.height, 3, frame.data.len())?;
+        if bbox.iter().any(|value| value.abs() > i32::MAX as f32) {
+            return Err(litert_error("invalid PAD crop bounds"));
+        }
+        mesh_box_valid(bbox, frame.width, frame.height).map_err(litert_error)
     }
 
     /// P(fake) from the FLIR PAD logits;
@@ -2986,6 +3209,21 @@ mod onnx {
                 p.1 = 240.0; // past side=200, inside the 50px slop
             }
             assert_eq!(mesh_output_plausible(&overshoot, 0.0, 0.0, 200.0), Ok(()));
+            // A crop past the sampler's integer range is refused whatever
+            // the points look like (#1452).
+            let huge = 1.6e10f32;
+            let scaled: Vec<(f32, f32)> = face
+                .iter()
+                .map(|&(x, y)| (x / 200.0 * huge - huge / 2.0, y / 200.0 * huge - huge / 2.0))
+                .collect();
+            assert_eq!(
+                mesh_output_plausible(&scaled, -huge / 2.0, -huge / 2.0, huge),
+                Err("sampled crop exceeds the sampler's range".into())
+            );
+            assert_eq!(
+                mesh_output_plausible(&face, 0.0, 0.0, f32::INFINITY),
+                Err("sampled crop exceeds the sampler's range".into())
+            );
         }
 
         #[test]
@@ -3692,6 +3930,28 @@ mod model_tests {
                 "wrong refusal for {bbox:?}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn facemesh_huge_margin_crop_does_not_overflow_the_sampler() {
+        // #1452: a finite margin this large puts samples past i32::MAX, where
+        // the sampler's `x0 + 1` overflowed (a debug-build panic).
+        let mut m = facemesh();
+        let (w, h) = (320u32, 240u32);
+        let frame = gradient_frame(w, h);
+        let view = align::RgbView {
+            data: &frame,
+            width: w,
+            height: h,
+        };
+        let e = m
+            .landmarks(&view, &[80.0, 40.0, 240.0, 200.0], 100_000_000.0)
+            .expect_err("a crop the frame barely occupies must be refused");
+        assert!(
+            e.to_string()
+                .contains("mesh output refused: sampled crop exceeds the sampler's range"),
+            "wrong refusal: {e}"
+        );
     }
 
     #[test]

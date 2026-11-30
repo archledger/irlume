@@ -13,6 +13,7 @@
 //! handle, and uninstall evicts it (`tpm::evict_da_exempt_srks`).
 
 use crate::{keyring, template_key, tpm};
+use irlume_common::backend::Backend;
 use irlume_common::tpm_readiness::{
     DaExemptKey, EnvelopeKind, KeyRefusal, OriginalKey, OriginalKeyEnvelope, OriginalKeyEnvelopes,
     RefusalReason, RetirementWait, MAX_NAMED_ENVELOPES,
@@ -127,10 +128,29 @@ struct RetirementAttempt {
 struct UnsettledMove {
     user: String,
     kind: EnvelopeKind,
+    /// Old template receipts lack a namespace. No scoped write can settle
+    /// one; it remains subject to the existing boot census rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backend: Option<Backend>,
     /// `None` when the boot ID could not be read, which may be any boot, so
     /// the entry is never dropped as another boot's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     boot_id: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EnvelopeScope {
+    Template(Backend),
+    Keyring,
+}
+
+impl EnvelopeScope {
+    fn record_fields(self) -> (EnvelopeKind, Option<Backend>) {
+        match self {
+            Self::Template(backend) => (EnvelopeKind::TemplateKey, Some(backend)),
+            Self::Keyring => (EnvelopeKind::KeyringSecret, None),
+        }
+    }
 }
 
 /// The key at the original key's handle, by its TPM name, and whether today's
@@ -638,6 +658,7 @@ pub(crate) fn on_original_key() -> Result<OriginalKeyEnvelopes> {
     let mut total = 0u32;
     for (dir, kind) in [
         (template_key::key_dir(), EnvelopeKind::TemplateKey),
+        (litert_key_dir(), EnvelopeKind::TemplateKey),
         (keyring::keyring_dir(), EnvelopeKind::KeyringSecret),
     ] {
         for path in envelope_paths(&dir)? {
@@ -715,13 +736,13 @@ fn ensure_keeping_use(
 /// [`SealedEnvelope::save_reporting`]: crate::envelope::SealedEnvelope::save_reporting
 pub(crate) fn publish_envelope(
     path: &Path,
-    kind: EnvelopeKind,
+    scope: EnvelopeScope,
     user: &str,
     next: &crate::envelope::SealedEnvelope,
 ) -> Result<irlume_common::AtomicWrite> {
-    publish_with(
+    publish_scoped_with(
         path,
-        kind,
+        scope,
         user,
         next,
         irlume_common::boot_id().as_deref(),
@@ -732,9 +753,9 @@ pub(crate) fn publish_envelope(
 
 /// [`publish_envelope`] in boot `boot`, with the record written by `save`
 /// and the envelope by `write`.
-fn publish_with(
+fn publish_scoped_with(
     path: &Path,
-    kind: EnvelopeKind,
+    scope: EnvelopeScope,
     user: &str,
     next: &crate::envelope::SealedEnvelope,
     boot: Option<&str>,
@@ -773,14 +794,17 @@ fn publish_with(
                 .into(),
         ));
     }
+    let (kind, backend) = scope.record_fields();
+    let is_this_envelope = |entry: &UnsettledMove| {
+        entry.user == user && entry.kind == kind && entry.backend == backend
+    };
     if off_original {
         record.unused_since = None;
-        record
-            .moves
-            .retain(|entry| !(entry.user == user && entry.kind == kind));
+        record.moves.retain(|entry| !is_this_envelope(entry));
         record.moves.push(UnsettledMove {
             user: user.to_owned(),
             kind,
+            backend,
             boot_id: boot.map(str::to_owned),
         });
         save(&record)?;
@@ -789,9 +813,7 @@ fn publish_with(
     if off_original && matches!(written, irlume_common::AtomicWrite::Durable) {
         // An entry left behind only delays the retirement by a boot.
         let before = record.moves.len();
-        record
-            .moves
-            .retain(|entry| !(entry.user == user && entry.kind == kind));
+        record.moves.retain(|entry| !is_this_envelope(entry));
         if record.moves.len() != before {
             let _ = save(&record);
         }
@@ -1115,6 +1137,7 @@ fn envelopes_naming(name: &str) -> Result<(OriginalKeyEnvelopes, bool)> {
     let mut unreadable = false;
     for (dir, kind) in [
         (template_key::key_dir(), EnvelopeKind::TemplateKey),
+        (litert_key_dir(), EnvelopeKind::TemplateKey),
         (keyring::keyring_dir(), EnvelopeKind::KeyringSecret),
     ] {
         for path in envelope_paths(&dir)? {
@@ -1296,7 +1319,11 @@ fn mark_with(record: &Record, in_use: bool, boot: Option<&str>) -> (Record, Cens
 /// one that records no parent, or one that cannot be read, whatever its file
 /// is named.
 fn any_under_original_key() -> Result<bool> {
-    for dir in [template_key::key_dir(), keyring::keyring_dir()] {
+    for dir in [
+        template_key::key_dir(),
+        litert_key_dir(),
+        keyring::keyring_dir(),
+    ] {
         if envelope_paths(&dir)?
             .iter()
             .any(|path| under_original_key(path))
@@ -1360,7 +1387,17 @@ pub enum RepointOutcome {
 /// When an envelope directory cannot be read, or the TPM cannot be opened or
 /// read. An envelope that cannot be rewritten is reported in the result.
 pub fn repoint_at_start() -> Result<Vec<Repointed>> {
-    let envelopes = recorded_parents()?;
+    repoint_at_start_in(crate::backend_enrollment::EnrollmentStore::HYBRID)
+}
+
+/// Repoint only the active face namespace's template keys at startup.
+///
+/// # Errors
+/// As [`repoint_at_start`].
+pub fn repoint_at_start_in(
+    store: crate::backend_enrollment::EnrollmentStore,
+) -> Result<Vec<Repointed>> {
+    let envelopes = recorded_parents_in(store)?;
     if envelopes.is_empty() {
         return Ok(Vec::new());
     }
@@ -1376,10 +1413,17 @@ pub(crate) type RecordedParent = (PathBuf, EnvelopeKind, String, crate::envelope
 /// Only a file named for an account name irlumed accepts is taken: irlume
 /// writes no other, and the state directory is untrusted where it is
 /// writable offline (§5). An envelope that cannot be parsed is left alone.
+#[cfg(test)]
 pub(crate) fn recorded_parents() -> Result<Vec<RecordedParent>> {
+    recorded_parents_in(crate::backend_enrollment::EnrollmentStore::HYBRID)
+}
+
+fn recorded_parents_in(
+    store: crate::backend_enrollment::EnrollmentStore,
+) -> Result<Vec<RecordedParent>> {
     let mut found = Vec::new();
     for (dir, kind) in [
-        (template_key::key_dir(), EnvelopeKind::TemplateKey),
+        (store.key_dir(), EnvelopeKind::TemplateKey),
         (keyring::keyring_dir(), EnvelopeKind::KeyringSecret),
     ] {
         for path in envelope_paths(&dir)? {
@@ -1461,7 +1505,15 @@ fn record_parent_handle(
     parent: &crate::envelope::ParentKey,
     handle: u32,
 ) -> Result<()> {
-    let _state = template_key::UserStateLock::acquire(user)?;
+    let litert = crate::backend_enrollment::EnrollmentStore::for_backend(
+        irlume_common::backend::Backend::LiteRt,
+    );
+    let store = if path == litert.key_path(user) {
+        litert
+    } else {
+        crate::backend_enrollment::EnrollmentStore::HYBRID
+    };
+    let _state = template_key::UserStateLock::acquire_in(store, user, false)?;
     let mut envelope = crate::envelope::SealedEnvelope::load(path)?;
     match envelope.parent.as_mut() {
         Some(recorded) if recorded.name == parent.name => recorded.handle = handle,
@@ -1968,7 +2020,11 @@ pub(crate) fn recorded_key() -> Option<(u32, Vec<u8>)> {
 /// blocks none of them. An envelope that cannot be parsed counts as not on
 /// any.
 pub(crate) fn every_envelope_on(names: &[&str]) -> Result<bool> {
-    for dir in [template_key::key_dir(), keyring::keyring_dir()] {
+    for dir in [
+        template_key::key_dir(),
+        litert_key_dir(),
+        keyring::keyring_dir(),
+    ] {
         for path in envelope_paths(&dir)? {
             // The bounded loader: an oversized, linked or unreadable file
             // counts as not on the key, and cannot exhaust irlumed's memory.
@@ -2024,7 +2080,14 @@ pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
 /// move, and envelopes on the DA-exempt key need it still there, so the
 /// start-up step runs while any exists.
 fn any_envelope() -> Result<bool> {
-    Ok(has_envelope(&template_key::key_dir())? || has_envelope(&keyring::keyring_dir())?)
+    Ok(has_envelope(&template_key::key_dir())?
+        || has_envelope(&litert_key_dir())?
+        || has_envelope(&keyring::keyring_dir())?)
+}
+
+fn litert_key_dir() -> PathBuf {
+    crate::backend_enrollment::EnrollmentStore::for_backend(irlume_common::backend::Backend::LiteRt)
+        .key_dir()
 }
 
 /// Whether `dir` holds an envelope. A missing directory holds none; any other
@@ -2695,6 +2758,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("storage-key-census");
         let dir = crate::test_tmp_dir("storage-key-census");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(format!("{dir}/keyring")).unwrap();
@@ -2751,6 +2815,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("storage-key-accounts");
         let dir = crate::test_tmp_dir("storage-key-named");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(format!("{dir}/keyring")).unwrap();
@@ -2825,6 +2890,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("storage-key-handle");
         let dir = crate::test_tmp_dir("storage-key-repoint");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(format!("{dir}/keyring")).unwrap();
@@ -3404,6 +3470,34 @@ mod tests {
         (user.to_owned(), kind, Some(boot.to_owned()))
     }
 
+    fn publish_with(
+        path: &Path,
+        kind: EnvelopeKind,
+        user: &str,
+        next: &crate::envelope::SealedEnvelope,
+        boot: Option<&str>,
+        save: impl FnMut(&Record) -> Result<()>,
+        write: impl FnOnce(
+            &crate::envelope::SealedEnvelope,
+            &Path,
+        ) -> Result<irlume_common::AtomicWrite>,
+    ) -> Result<irlume_common::AtomicWrite> {
+        use crate::backend_enrollment::EnrollmentStore;
+        let scope = match kind {
+            EnvelopeKind::TemplateKey => {
+                let lite = EnrollmentStore::for_backend(Backend::LiteRt);
+                EnvelopeScope::Template(if path == lite.key_path(user) {
+                    Backend::LiteRt
+                } else {
+                    Backend::Hybrid
+                })
+            }
+            EnvelopeKind::KeyringSecret => EnvelopeScope::Keyring,
+            EnvelopeKind::Unknown => panic!("fixtures name a known envelope kind"),
+        };
+        publish_scoped_with(path, scope, user, next, boot, save, write)
+    }
+
     /// Publishes `next` at `path` in `boot`, through the real record, with a
     /// write that answers `durable` or a visible write whose sync failed.
     /// Returns what the record held when the envelope was written, or `None`
@@ -3446,6 +3540,53 @@ mod tests {
     /// durable move of the same envelope removes it. A record write that
     /// fails stops the move. A write that is not a move off the key, or one
     /// with no DA-exempt key recorded, writes no record and takes no lock.
+    #[test]
+    fn task2_review_template_move_receipts_do_not_settle_the_other_backend() {
+        use crate::backend_enrollment::EnrollmentStore;
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _sandbox = Sandbox::new("backend-independent-move-receipts");
+        let kind = EnvelopeKind::TemplateKey;
+        let stable = template_key::key_path("alice");
+        let lite =
+            EnrollmentStore::for_backend(irlume_common::backend::Backend::LiteRt).key_path("alice");
+        std::fs::create_dir_all(lite.parent().unwrap()).unwrap();
+        for path in [&stable, &lite] {
+            envelope(false).save(path).unwrap();
+        }
+        let mut record = serde_json::to_value(persisted_record(0x8101_0003, b"ours")).unwrap();
+        record["moves"] = serde_json::json!([{"user": "alice", "kind": kind, "boot_id": BOOT}]);
+        save_record(&serde_json::from_value(record).unwrap()).unwrap();
+        assert!(matches!(
+            publish_in(&stable, kind, "alice", &envelope(true), BOOT, false).0,
+            Ok(irlume_common::AtomicWrite::VisibleNotDurable(_))
+        ));
+        assert!(matches!(
+            publish_in(&lite, kind, "alice", &envelope(true), BOOT, true).0,
+            Ok(irlume_common::AtomicWrite::Durable)
+        ));
+        let moves = serde_json::to_value(load_record()).unwrap();
+        let moves = moves["moves"].as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(
+            moves.len(),
+            2,
+            "the old ambiguous receipt and the unsettled Hybrid receipt must both survive"
+        );
+        assert!(moves.iter().any(|entry| entry["backend"] == "hybrid"));
+        assert!(moves.iter().any(|entry| entry.get("backend").is_none()));
+        // A retry after a crash may settle the known Hybrid receipt, but
+        // cannot infer the scope of the older receipt.
+        envelope(false).save(&stable).unwrap();
+        assert!(matches!(
+            publish_in(&stable, kind, "alice", &envelope(true), BOOT, true).0,
+            Ok(irlume_common::AtomicWrite::Durable)
+        ));
+        let remainder = load_record().moves;
+        assert_eq!(remainder.len(), 1);
+        assert_eq!(remainder[0].backend, None);
+    }
+
     #[test]
     fn a_move_off_the_original_key_is_recorded_before_it_publishes() {
         let _env = crate::testenv::ENV_LOCK
@@ -3611,7 +3752,7 @@ mod tests {
         let boot = irlume_common::boot_id().expect("this boot's ID");
 
         let unreadable = WithoutReadPermission::set(&keyring_dir);
-        let published = publish_envelope(&bob, EnvelopeKind::KeyringSecret, "bob", &envelope(true));
+        let published = publish_envelope(&bob, EnvelopeScope::Keyring, "bob", &envelope(true));
         let after = entries();
         let unused_since = load_record().unused_since;
         let parent = crate::envelope::SealedEnvelope::load(&bob).map(|env| env.parent);
@@ -3675,7 +3816,7 @@ mod tests {
         let boot = irlume_common::boot_id().expect("this boot's ID");
 
         let unreadable = WithoutReadPermission::set(&state_dir);
-        let published = publish_envelope(&bob, EnvelopeKind::KeyringSecret, "bob", &envelope(true));
+        let published = publish_envelope(&bob, EnvelopeScope::Keyring, "bob", &envelope(true));
         let bob_unchanged = std::fs::read(&bob).unwrap() == before;
         let after = entries();
         let unused_since = load_record().unused_since;
@@ -3801,6 +3942,7 @@ mod tests {
         let pending = |boot: Option<&str>| UnsettledMove {
             user: "bob".into(),
             kind,
+            backend: None,
             boot_id: boot.map(str::to_owned),
         };
         let with = |unused_since: Option<&str>, moves: Vec<UnsettledMove>| Record {
@@ -4429,6 +4571,7 @@ mod tests {
             moves: vec![UnsettledMove {
                 user: "dave".into(),
                 kind: keyring,
+                backend: None,
                 boot_id: Some(BOOT.into()),
             }],
             ..retiring_record(Some(BOOT))
@@ -4579,6 +4722,7 @@ mod tests {
         let entry = |user: &str, boot: Option<&str>| UnsettledMove {
             user: user.into(),
             kind: EnvelopeKind::KeyringSecret,
+            backend: None,
             boot_id: boot.map(str::to_owned),
         };
         let moving = with(&|r| {
@@ -5152,6 +5296,7 @@ mod tests {
         let pending = UnsettledMove {
             user: "bob".into(),
             kind: EnvelopeKind::KeyringSecret,
+            backend: None,
             boot_id: Some(BOOT.into()),
         };
         let record = Record {

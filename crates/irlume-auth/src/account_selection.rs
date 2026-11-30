@@ -76,6 +76,7 @@ impl SplitRouting<'_> {
 /// its own key: an unenrolled or absent pin denies, with no legacy or
 /// standing fallback. Nothing is reranked after a refusal.
 pub(super) fn select_account_classified(
+    namespace: irlume_core::backend_enrollment::EnrollmentStore,
     user: &str,
     primary: PrimarySnapshot,
     selection: &PreparedSelection,
@@ -95,6 +96,7 @@ pub(super) fn select_account_classified(
         SplitRouting::Closed
     };
     classify(
+        namespace,
         user,
         primary,
         selection.view(),
@@ -105,7 +107,9 @@ pub(super) fn select_account_classified(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify(
+    namespace: irlume_core::backend_enrollment::EnrollmentStore,
     user: &str,
     primary: PrimarySnapshot,
     view: &irlume_camera::ResolvedConnectedPairs,
@@ -130,7 +134,7 @@ fn classify(
         }
     }
     let pin = routing.pin();
-    let secondary_path = multi_camera::secondary_store_path(user);
+    let secondary_path = namespace.secondary_path(user);
     let secondary = if read_only {
         // A readiness query cannot recover-forward a pending journal.
         if multi_camera::commit::intent_path_for(&secondary_path).exists() {
@@ -139,7 +143,7 @@ fn classify(
             multi_camera::load_secondary_with_source(&secondary_path, keys).map_err(|_| ())
         }
     } else {
-        multi_camera::commit::resolve_commit(&secondary_path)
+        multi_camera::commit::resolve_in(namespace, user)
             .map_err(|_| ())
             .and_then(|_| {
                 multi_camera::load_secondary_with_source(&secondary_path, keys).map_err(|_| ())
@@ -259,7 +263,7 @@ fn classify(
                     .and_then(irlume_core::storage::CameraBinding::complete_key);
             }
             crate::ir_assessment::IrOnlyScope::Primary {
-                path: multi_camera::primary_enrollment_path(user),
+                path: namespace.primary_path(user),
                 digest: irlume_common::sha256_hex(&primary.bytes),
             }
         }
@@ -274,7 +278,7 @@ fn classify(
                 .pair
                 .complete_key()
                 .ok_or_else(|| unavailable("selected binding is incomplete"))?;
-            let primary_path = multi_camera::primary_enrollment_path(user);
+            let primary_path = namespace.primary_path(user);
             let context = SecondaryAuthContext::pin_key_from_loaded(
                 StrictPinStores {
                     user,

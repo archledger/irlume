@@ -1496,6 +1496,7 @@ pub fn status(args: &[String]) -> ExitCode {
         // Human output: keep the daemon's prose, it is written to be read.
         structured_errors: false,
         handles: false,
+        report_backend_generation: false,
     }) {
         Ok(Response::Enrollment {
             profiles,
@@ -1729,6 +1730,7 @@ pub fn detect(args: &[String]) -> ExitCode {
             user,
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         }),
         Ok(Response::Enrollment { ref profiles, .. }) if !profiles.is_empty()
     );
@@ -1948,7 +1950,7 @@ pub fn diag(args: &[String]) -> ExitCode {
     }
 
     let template_path = irlume_core::template_key::key_path(&user);
-    if !print_seal_diagnostics(
+    if !crate::profile_backend_record_absent() || !print_seal_diagnostics(
         "template seal",
         &template_path,
         "the face-template key can unseal",
@@ -2554,6 +2556,7 @@ pub fn setup(args: &[String]) -> ExitCode {
             user: user.clone(),
             structured_errors: false,
             handles: false,
+            report_backend_generation: false,
         }),
         Ok(Response::Enrollment { ref profiles, .. }) if !profiles.is_empty());
     if enrolled {

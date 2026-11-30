@@ -94,6 +94,8 @@ these plus the matching rows below.
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked -p irlume-vision -p irlume-auth -p irlume-daemon --features irlume-daemon/litert-backend --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked -p irlume-vision -p irlume-auth -p irlume-daemon --features irlume-daemon/litert-backend --no-deps --document-private-items
 cargo clippy --locked -p irlume-auth -p irlume-camera --features irlume-auth/ir-only-evaluation --all-targets -- -D warnings
 cargo test --locked -p irlume-auth --features ir-only-evaluation --lib --examples
 cargo test --locked -p irlume-camera --features capture-timing --lib
@@ -151,9 +153,9 @@ cargo build --release --locked
 - CI selects ignored tests by name substring (`loopback_`, `bench_`, `tpm_`,
   `pinned_`, `shared_greeter_real_daemon`), listed name (checked by
   `--require`, or `--exact` in `scripts/test-password-helper.sh`) or whole
-  target (`irlume-pam`, `irlume-daemon --test shutdown`), from `ci.yml`, the
-  hardware workflows and the scripts they call; a few ignored child tests run
-  in a fresh process from a parent test (`--ignored --exact <path>`, e.g.
+  target (`irlume-pam`), from `ci.yml`, the hardware workflows and the scripts
+  they call; a few ignored child tests run in a fresh process from a parent
+  test (`--ignored --exact <path>`, e.g.
   `wallet_stdin_child` in `crates/irlume-kwallet-init/src/main.rs`). No other
   ignored test runs in CI. A rename can pass silently (a `--min` lane may
   still meet its floor; a parent that checks only the exit status passes when

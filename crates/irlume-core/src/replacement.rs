@@ -24,7 +24,7 @@
 //! only files that are still as recorded, so it never removes a recovery
 //! envelope, store or journal written since.
 
-use crate::{multi_camera, storage, template_key};
+use crate::{backend_enrollment::EnrollmentStore, multi_camera};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use irlume_common::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -58,14 +58,19 @@ struct Record {
 /// directory, beside the state lock it is settled under
 /// (`template_key::UserStateLock`), under a name no listing reads.
 #[must_use]
+pub(crate) fn record_path_in(store: EnrollmentStore, user: &str) -> PathBuf {
+    store.key_dir().join(format!("{user}.replacing"))
+}
+
+#[cfg(any(test, feature = "ir-only-evaluation"))]
 pub(crate) fn record_path(user: &str) -> PathBuf {
-    template_key::key_dir().join(format!("{user}.replacing"))
+    record_path_in(EnrollmentStore::HYBRID, user)
 }
 
 /// SHA-256 of the file at `path`, or `None` when there is none. The files
 /// may hold plaintext templates (a host without a TPM), so they are hashed
 /// through one zeroized buffer, never copied whole.
-fn digest(path: &Path) -> Result<Option<String>> {
+pub(crate) fn digest(path: &Path) -> Result<Option<String>> {
     use sha2::{Digest as _, Sha256};
     use std::io::Read as _;
     let unreadable = |e: std::io::Error| Error::Io(format!("read {}: {e}", path.display()));
@@ -133,22 +138,22 @@ fn remove_if_recorded(path: &Path, recorded: Option<&String>) -> std::io::Result
 /// # Errors
 /// A file the record describes cannot be read, or the record cannot be
 /// written durably: the write is refused with nothing replaced.
-pub(crate) fn begin(user: &str, key: Option<&[u8]>) -> Result<()> {
+pub(crate) fn begin(store: EnrollmentStore, user: &str, key: Option<&[u8]>) -> Result<()> {
     let record = Record {
         version: VERSION,
         key: key.map(|key| STANDARD.encode(key)),
-        enrollment: digest(&storage::profile_path(user))?,
+        enrollment: digest(&store.primary_path(user))?,
         recovery: match key {
-            Some(_) => digest(&template_key::recovery_path(user))?,
+            Some(_) => digest(&store.recovery_path(user))?,
             None => None,
         },
-        camera_store: digest(&multi_camera::secondary_store_path(user))?,
+        camera_store: digest(&store.secondary_path(user))?,
         camera_journal: digest(&multi_camera::commit::intent_path_for(
-            &multi_camera::secondary_store_path(user),
+            &store.secondary_path(user),
         ))?,
     };
     let bytes = serde_json::to_vec(&record).map_err(|e| Error::Io(e.to_string()))?;
-    let path = record_path(user);
+    let path = record_path_in(store, user);
     let refused = |why: String| {
         Error::Io(format!(
             "the enrollment of '{user}' replaces another uid's, and the record of that \
@@ -161,7 +166,7 @@ pub(crate) fn begin(user: &str, key: Option<&[u8]>) -> Result<()> {
         // lock creates it on a host without a TPM): its own entry must last
         // too, or the record goes with it.
         Ok(irlume_common::AtomicWrite::Durable) => {
-            let dir = template_key::key_dir();
+            let dir = store.key_dir();
             sync_parent(&dir).map_err(|error| {
                 let _ = std::fs::remove_file(&path);
                 refused(error.to_string())
@@ -177,8 +182,8 @@ pub(crate) fn begin(user: &str, key: Option<&[u8]>) -> Result<()> {
     }
 }
 
-fn read(user: &str) -> Result<Option<Record>> {
-    let path = record_path(user);
+fn read(store: EnrollmentStore, user: &str) -> Result<Option<Record>> {
+    let path = record_path_in(store, user);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -206,8 +211,8 @@ fn unreadable(user: &str, path: &Path, why: &str) -> Error {
 }
 
 /// The record goes: the replacement is finished or undone.
-fn end(user: &str) -> Result<()> {
-    let path = record_path(user);
+fn end(store: EnrollmentStore, user: &str) -> Result<()> {
+    let path = record_path_in(store, user);
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -242,26 +247,24 @@ fn end(user: &str) -> Result<()> {
 /// The record cannot be read, the enrollment's directory cannot be synced
 /// (the enrollment might not survive a power loss yet), or a removal
 /// failed.
-pub(crate) fn finish(user: &str) -> Result<()> {
-    let Some(record) = read(user)? else {
+pub(crate) fn finish(namespace: EnrollmentStore, user: &str) -> Result<()> {
+    let Some(record) = read(namespace, user)? else {
         return Ok(());
     };
-    sync_parent(&storage::profile_path(user)).map_err(|e| {
+    sync_parent(&namespace.primary_path(user)).map_err(|e| {
         Error::Io(format!(
             "the enrollment of '{user}' replaced another uid's, but it may not survive a power \
              loss yet ({e}); the replaced key's recovery envelope and added-camera store are \
              kept until it does"
         ))
     })?;
-    remove_if_recorded(&template_key::recovery_path(user), record.recovery.as_ref()).map_err(
-        |e| {
-            Error::Io(format!(
-                "the enrollment of '{user}' was saved under a new template key, but the \
+    remove_if_recorded(&namespace.recovery_path(user), record.recovery.as_ref()).map_err(|e| {
+        Error::Io(format!(
+            "the enrollment of '{user}' was saved under a new template key, but the \
                  recovery envelope of the replaced key could not be removed: {e}"
-            ))
-        },
-    )?;
-    let store = multi_camera::secondary_store_path(user);
+        ))
+    })?;
+    let store = namespace.secondary_path(user);
     let journal = multi_camera::commit::intent_path_for(&store);
     let store_error = |e: std::io::Error| {
         Error::Io(format!(
@@ -284,7 +287,7 @@ pub(crate) fn finish(user: &str) -> Result<()> {
              to another uid"
         );
     }
-    end(user)
+    end(namespace, user)
 }
 
 /// Undo `user`'s replacement, which published nothing that stayed: put the
@@ -294,16 +297,16 @@ pub(crate) fn finish(user: &str) -> Result<()> {
 /// # Errors
 /// The record cannot be read, or the key cannot be put back durably: the
 /// record stays.
-pub(crate) fn undo(user: &str) -> Result<()> {
-    let Some(record) = read(user)? else {
+pub(crate) fn undo(store: EnrollmentStore, user: &str) -> Result<()> {
+    let Some(record) = read(store, user)? else {
         return Ok(());
     };
     if let Some(key) = &record.key {
-        let path = record_path(user);
+        let path = record_path_in(store, user);
         let replaced = STANDARD
             .decode(key)
             .map_err(|e| unreadable(user, &path, &e.to_string()))?;
-        let key_path = template_key::key_path(user);
+        let key_path = store.key_path(user);
         let put_back = |e: std::io::Error| {
             Error::Io(format!(
                 "the enrollment of '{user}' was not written, and the template key it replaced \
@@ -317,7 +320,7 @@ pub(crate) fn undo(user: &str) -> Result<()> {
         // renamed the key in without its directory reaching the disk.
         sync_parent(&key_path).map_err(put_back)?;
     }
-    end(user)
+    end(store, user)
 }
 
 /// Settle a replacement of `user`'s enrollment that a write left
@@ -332,14 +335,14 @@ pub(crate) fn undo(user: &str) -> Result<()> {
 /// As [`undo`] and [`finish`] (for a load, as [`undo`], or the record or
 /// enrollment cannot be read); the operation that took the lock is then
 /// refused, and the record stays for the next one.
-pub(crate) fn settle_interrupted(user: &str, loading: bool) -> Result<()> {
-    let Some(record) = read(user)? else {
+pub(crate) fn settle_interrupted(store: EnrollmentStore, user: &str, loading: bool) -> Result<()> {
+    let Some(record) = read(store, user)? else {
         return Ok(());
     };
-    if digest(&storage::profile_path(user))? == record.enrollment {
-        return undo(user);
+    if digest(&store.primary_path(user))? == record.enrollment {
+        return undo(store, user);
     }
-    match finish(user) {
+    match finish(store, user) {
         Err(error) if loading => {
             irlume_common::jout_warn!("irlume: {error}");
             Ok(())

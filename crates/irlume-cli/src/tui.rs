@@ -18,8 +18,10 @@ mod freshness;
 mod launch;
 mod polling;
 use attempts::AttemptsReply;
-use freshness::{Freshness, Source, Worker};
+use freshness::{Freshness, RefreshCycle, Source, Worker};
 
+use crate::backend_control::{BackendObservation, LiteRtEligibility};
+use irlume_common::backend::{Backend, SelectionError};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -345,6 +347,7 @@ enum Suspend {
     Biopolicy(bool),
     PrivilegedConsent(bool),
     FaceSensorPolicy(bool),
+    BackendSwitch(Backend),
     /// IR liveness self-test via `sudo irlume selftest liveness` (the daemon
     /// root-gates it; the raw measurements are a spoof-tuning oracle).
     SelfTestLiveness,
@@ -583,6 +586,7 @@ enum WMsg {
 /// confirmation, raised when scan 1 of a new-profile enroll merged. `remaining`
 /// is how many more scans to capture on confirm (capped at the 30-scan budget).
 struct MergeConfirm {
+    generation: Option<[u8; 16]>,
     profile: String,
     added_scans: Vec<String>,
     remaining: usize,
@@ -620,6 +624,7 @@ struct EnrollmentResultView {
 }
 
 struct EnrollUi {
+    generation: Option<[u8; 16]>,
     session_merge: Option<SessionMerge>,
     rx: mpsc::Receiver<WMsg>,
     stop: Arc<AtomicBool>,
@@ -725,6 +730,143 @@ fn receive_finished<T>(receiver: &Option<mpsc::Receiver<T>>) -> Option<Result<T,
     }
 }
 
+struct BackendSnapshot {
+    observation: BackendObservation,
+    litert: LiteRtEligibility,
+}
+
+#[derive(Default)]
+struct BackendPreferences {
+    snapshot: Option<(Instant, BackendSnapshot)>,
+    load: Option<mpsc::Receiver<(Instant, BackendSnapshot)>>,
+    cycle: RefreshCycle,
+    #[cfg(test)]
+    observe: Option<Arc<dyn Fn() -> BackendSnapshot + Send + Sync>>,
+}
+
+impl BackendPreferences {
+    const INTERVAL: Duration = Duration::from_secs(5);
+    const MAX_AGE: Duration = Duration::from_secs(10);
+    const ADMIN_HELP: &str = "Admin: run irlume auth backend for explicit set commands.";
+    const STATUS_HELP: &str = "Inspect with: irlume auth backend status.";
+
+    fn refresh(&mut self, now: Instant, invalidate: bool) {
+        if invalidate {
+            self.snapshot = None;
+            self.cycle.invalidate();
+        }
+        if !self.cycle.begin() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        #[cfg(test)]
+        let observe = self.observe.clone();
+        std::thread::spawn(move || {
+            let read = || BackendSnapshot {
+                litert: crate::backend_control::read_litert_eligibility(),
+                observation: crate::backend_control::read_backend_observation(),
+            };
+            #[cfg(test)]
+            let snapshot = observe.map_or_else(read, |mock| mock());
+            #[cfg(not(test))]
+            let snapshot = read();
+            let _ = tx.send((now, snapshot));
+        });
+        self.load = Some(rx);
+    }
+
+    fn poll(&mut self, now: Instant) {
+        if let Some(result) = receive_finished(&self.load) {
+            self.load = None;
+            if !self.cycle.finish(now)
+                || result
+                    .as_ref()
+                    .is_ok_and(|(checked, _)| Self::expired(now, *checked))
+            {
+                self.snapshot = None;
+                self.refresh(now, false);
+            } else {
+                self.snapshot = result.ok();
+            }
+        }
+    }
+
+    fn expired(now: Instant, checked: Instant) -> bool {
+        now.saturating_duration_since(checked) >= Self::MAX_AGE
+    }
+
+    fn current(&self, now: Instant) -> Result<&BackendSnapshot, &'static str> {
+        match &self.snapshot {
+            Some((checked, snapshot)) if !Self::expired(now, *checked) => Ok(snapshot),
+            Some(_) => Err("stale observation"),
+            None if self.load.is_some() || self.cycle.completed.is_none() => Err("checking"),
+            None => Err("unavailable"),
+        }
+    }
+
+    /// The age of the observation [`Self::current`] accepts, else `None`.
+    fn current_age(&self, now: Instant) -> Option<Duration> {
+        self.current(now).ok()?;
+        self.snapshot
+            .as_ref()
+            .map(|(checked, _)| now.saturating_duration_since(*checked))
+    }
+
+    /// The F4 line, worded as the other sources' observation ages.
+    fn describe(&self, now: Instant) -> String {
+        match (&self.snapshot, self.current_age(now)) {
+            (_, Some(age)) => format!("checked {}s ago", age.as_secs()),
+            (Some((checked, _)), None) => format!(
+                "unavailable; last successful check {}s ago{}",
+                now.saturating_duration_since(*checked).as_secs(),
+                if self.load.is_some() {
+                    "; updating"
+                } else {
+                    ""
+                }
+            ),
+            (None, None) if self.load.is_some() || self.cycle.completed.is_none() => {
+                "checking…".into()
+            }
+            (None, None) => "unavailable; not observed".into(),
+        }
+    }
+
+    fn target(&self, now: Instant) -> Result<Backend, &'static str> {
+        let Ok(snapshot) = self.current(now) else {
+            return Err("Backend status is not current. Refresh Preferences or use the admin CLI.");
+        };
+        let status = &snapshot.observation;
+        match &status.configured {
+            Ok(selected) if status.selection_stable => match selected.backend {
+                Backend::LiteRt => Ok(Backend::Hybrid),
+                Backend::Hybrid => match snapshot.litert {
+                    LiteRtEligibility::Unsupported => Err("LiteRT is unsupported on this install."),
+                    LiteRtEligibility::MissingPayload => Err("The optional LiteRT payload is missing."),
+                    LiteRtEligibility::Unconfirmed => Err("LiteRT eligibility is unconfirmed. Use the admin CLI preflight."),
+                    LiteRtEligibility::NeedsPreflight if status.active == Some(*selected) => {
+                        Ok(Backend::LiteRt)
+                    }
+                    LiteRtEligibility::NeedsPreflight => Err("Active Hybrid is unconfirmed. Check status with a matching CLI and daemon."),
+                },
+            },
+            _ if snapshot.litert == LiteRtEligibility::Unsupported => Err(Self::STATUS_HELP),
+            _ => Err(Self::ADMIN_HELP),
+        }
+    }
+}
+
+fn backend_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Hybrid => "Hybrid",
+        Backend::LiteRt => "LiteRT",
+    }
+}
+
+#[cfg(test)]
+type MockSudoStatus =
+    Box<dyn Fn(&std::process::Command) -> std::io::Result<std::process::ExitStatus>>;
+
 fn live_kind_label(kind: irlume_common::live::LiveOperationKind) -> &'static str {
     use irlume_common::live::LiveOperationKind as K;
     match kind {
@@ -771,6 +913,9 @@ struct CameraChoice {
 /// each key/tick, leaves the TUI, and runs the command. PageUp/PageDown
 /// scroll the Activity panel in every state except text entry.
 struct App {
+    backend: BackendPreferences,
+    #[cfg(test)]
+    mock_sudo_status: Option<MockSudoStatus>,
     user: String,
     freshness: Freshness,
     clock_override: Option<Instant>,
@@ -906,6 +1051,10 @@ struct App {
     /// Enrollment intent parked while the daemon fix runs; resumed (once) as
     /// soon as the daemon answers after the suspended sudo step.
     resume_enroll: Option<ResumeEnroll>,
+    resume_enroll_generation: Option<[u8; 16]>,
+    /// A resumed new enrollment waiting for the restarted daemon's profile
+    /// load, with the store generation recorded when it was parked.
+    resume_new_enroll_on_load: Option<Option<[u8; 16]>>,
     /// This session's last recognition test result, (recognized, words),
     /// shown under the Faces list.
     identify_result: Option<(bool, String)>,
@@ -992,6 +1141,8 @@ struct App {
     /// machine start another TPM-backed listing, and each one occupies the
     /// daemon worker, which a login then waits behind.
     profiles_loaded: bool,
+    profile_generation: Option<[u8; 16]>,
+    input_profile_generation: Option<[u8; 16]>,
     /// The last landed machine snapshot; see [`Probes`]. Draw and run_checks
     /// only ever READ it, so both stay off every external interface.
     probes: Probes,
@@ -1017,6 +1168,7 @@ struct App {
 /// What one background `ListProfiles` produced (see `App::profiles_load`).
 enum ProfilesOutcome {
     Loaded {
+        backend_generation: Option<[u8; 16]>,
         profiles: Vec<ProfileSummary>,
         camera_groups: Vec<irlume_common::CameraGroupSummary>,
         camera_store_error: Option<String>,
@@ -2164,6 +2316,12 @@ impl App {
             if let (Source::Wallet, Some(policy)) = (source, self.keyring_policy.as_deref()) {
                 lines.push(format!("Wallet seal policy: {}", printable(policy)));
             }
+            if matches!(source, Source::Preferences) {
+                lines.push(format!(
+                    "Backend status: {}",
+                    self.backend.describe(self.now())
+                ));
+            }
         }
         lines.push("\nSession action history is separate (L). PCR and recognition results are explicit historical checks, not live guarantees.".into());
         lines.join("\n")
@@ -2219,15 +2377,21 @@ impl App {
         // the observation age share this caption; the bottom line is the
         // Activity log alone.
         let daemon = self.daemon_state_label();
-        if sources.iter().any(|source| !self.source_usable(*source)) {
+        let now = self.now();
+        // The backend section keeps its own clock (`BackendPreferences::MAX_AGE`).
+        let backend_age = (self.screen == SC_SETTINGS).then(|| self.backend.current_age(now));
+        if sources.iter().any(|source| !self.source_usable(*source))
+            || backend_age.is_some_and(|age| age.is_none())
+        {
             format!("daemon {daemon} · some observations unavailable · F4 details")
         } else {
             let age = sources
                 .iter()
                 .filter_map(|source| self.freshness.observation(*source).last_success)
-                .map(|at| self.now().saturating_duration_since(at).as_secs())
+                .map(|at| now.saturating_duration_since(at))
+                .chain(backend_age.flatten())
                 .max()
-                .unwrap_or(0);
+                .map_or(0, |age| age.as_secs());
             format!("daemon {daemon} · observations ≤{age}s old · F4 details")
         }
     }
@@ -2279,6 +2443,9 @@ impl App {
     }
 
     fn refresh_due(&mut self, now: Instant) {
+        if self.screen == SC_SETTINGS && self.backend.cycle.due(now, BackendPreferences::INTERVAL) {
+            self.backend.refresh(now, false);
+        }
         if self
             .freshness
             .cycle(Worker::Live)
@@ -2456,6 +2623,8 @@ impl App {
             recovery: None,
             suspend: None,
             resume_enroll: None,
+            resume_enroll_generation: None,
+            resume_new_enroll_on_load: None,
             identify_result: None,
             repair: Vec::new(),
             repair_sel: 0,
@@ -2474,6 +2643,9 @@ impl App {
             enroll_error: None,
             health: None,
             preferences: None,
+            backend: BackendPreferences::default(),
+            #[cfg(test)]
+            mock_sudo_status: None,
             act_scroll: 0,
             activity_open: false,
             activity_history_open: false,
@@ -2488,6 +2660,8 @@ impl App {
             advanced: false,
             profiles_load: None,
             profiles_loaded: false,
+            profile_generation: None,
+            input_profile_generation: None,
             probes: Probes::default(),
             probes_load: None,
             probes_landed: false,
@@ -2826,16 +3000,19 @@ impl App {
                     user,
                     structured_errors: false,
                     handles: true,
+                    report_backend_generation: true,
                 },
                 std::time::Duration::from_secs(60),
             ) {
                 Ok(Response::Enrollment {
+                    backend_generation,
                     profiles,
                     camera_groups,
                     camera_store_error,
                     primary_camera,
                     ..
                 }) => ProfilesOutcome::Loaded {
+                    backend_generation,
                     profiles,
                     camera_groups,
                     camera_store_error,
@@ -3958,15 +4135,39 @@ impl App {
         req: Request,
         map: impl FnOnce(Response) -> (bool, String) + Send + 'static,
     ) {
+        let req = match self.profile_generation {
+            Some(generation) => req.bind_profile_generation(generation),
+            None => req,
+        };
+        self.start_async_observed(label, tag, req, map);
+    }
+
+    fn start_async_observed(
+        &mut self,
+        label: impl Into<String>,
+        tag: OpTag,
+        req: Request,
+        map: impl FnOnce(Response) -> (bool, String) + Send + 'static,
+    ) {
+        self.start_async_result(label, tag, req, move |result| {
+            result.map_or_else(|error| (false, error), map)
+        });
+    }
+
+    /// [`Self::start_async_observed`] for work whose message must also cover
+    /// a request that failed before any reply reached it.
+    fn start_async_result(
+        &mut self,
+        label: impl Into<String>,
+        tag: OpTag,
+        req: Request,
+        map: impl FnOnce(Result<Response, String>) -> (bool, String) + Send + 'static,
+    ) {
         let label = label.into();
         self.log('→', format!("daemon: {label}\n{}", request_effect(&req)));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let r = match crate::daemon_request(&req) {
-                Ok(resp) => map(resp),
-                Err(e) => (false, e),
-            };
-            let _ = tx.send(r);
+            let _ = tx.send(map(crate::daemon_request_observed(&req)));
         });
         self.op = Some(Op { label, tag, rx });
     }
@@ -4008,13 +4209,17 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (st, pn, addc) = (stop.clone(), profile.clone(), add.clone());
+        let generation = self.profile_generation;
         let viewfinder = !self.reduce_motion;
-        std::thread::spawn(move || enroll_worker(user, pn, addc, target, viewfinder, st, tx));
+        std::thread::spawn(move || {
+            enroll_worker_scoped(user, pn, addc, target, st, tx, generation, viewfinder)
+        });
         self.log(
             '→',
             format!("guided enroll → '{profile}' ({target} scan(s))"),
         );
         self.enroll = Some(EnrollUi {
+            generation,
             session_merge: None,
             rx,
             stop,
@@ -4037,6 +4242,10 @@ impl App {
     /// still has room and more scans were requested, capture the rest via
     /// AddScan targeting the resolved profile (never a new merge).
     fn confirm_enroll_merge(&mut self, mc: MergeConfirm) {
+        if mc.generation != self.profile_generation {
+            self.stale_saved_merge();
+            return;
+        }
         self.log(
             '·',
             format!("adding these scans to '{}' (already your face)", mc.profile),
@@ -4053,9 +4262,13 @@ impl App {
         let add = Some(mc.profile.clone());
         let base = mc.added_scans.len(); // the merged scan(s), for a continuous count
         let ambient_base = mc.ambient_lit;
+        let generation = mc.generation;
         let viewfinder = !self.reduce_motion;
-        std::thread::spawn(move || enroll_worker(user, pn, add, mc.remaining, viewfinder, st, tx));
+        std::thread::spawn(move || {
+            enroll_worker_scoped(user, pn, add, mc.remaining, st, tx, generation, viewfinder)
+        });
         self.enroll = Some(EnrollUi {
+            generation,
             session_merge: None,
             rx,
             stop,
@@ -4077,6 +4290,10 @@ impl App {
     /// User declined the merge: remove the scan(s) scan 1 already added, so the
     /// cancel leaves the existing profile exactly as it was.
     fn cancel_enroll_merge(&mut self, mc: MergeConfirm) {
+        if mc.generation != self.profile_generation {
+            self.stale_saved_merge();
+            return;
+        }
         self.log(
             '·',
             format!(
@@ -4088,20 +4305,37 @@ impl App {
         // scans:1). Undo it async so a slow/wedged daemon can't hitch the UI,
         // and so a delete failure surfaces instead of being silently ignored
         // (which would leave the scan on the profile).
+        // The scan was saved before the user declined its continuation, so an
+        // undo that fails for any reason must say what to check: a daemon
+        // refusal, and a request that never reached the daemon.
+        const UNDO_UNCONFIRMED: &str =
+            ". The undo was not confirmed. Check Faces on the original backend before trying to remove the scan.";
+        let undo = |outcome: Result<Response, String>| {
+            let (ok, message) = outcome.map_or_else(|error| (false, error), map_confirm);
+            if ok {
+                (ok, message)
+            } else {
+                (false, format!("{message}{UNDO_UNCONFIRMED}"))
+            }
+        };
         if let Some(scan) = mc.added_scans.into_iter().next() {
-            self.start_async(
-                "(undo merge)",
-                OpTag::Generic,
-                Request::DeleteScan {
-                    user: self.user.clone(),
-                    profile: mc.profile,
-                    scan,
-                },
-                map_confirm,
-            );
+            let req = Request::DeleteScan {
+                user: self.user.clone(),
+                profile: mc.profile,
+                scan,
+            };
+            let req = match mc.generation {
+                Some(generation) => req.bind_profile_generation(generation),
+                None => req,
+            };
+            self.start_async_result("(undo merge)", OpTag::Generic, req, undo);
         } else {
             self.refresh();
         }
+    }
+
+    fn stale_saved_merge(&mut self) {
+        self.set_error("The face store changed. No continuation or undo was sent. The scan was already saved on the original backend. To undo it, return to that backend, refresh Faces, and remove the saved scan there.");
     }
 
     /// How long the cached Bitwarden state may be reused before the poll
@@ -4133,6 +4367,7 @@ impl App {
 
     fn poll(&mut self) {
         let now = self.now();
+        self.backend.poll(now);
         self.poll_live_apps_and_cameras(now);
         if let Some(result) = receive_finished(&self.qualification_load) {
             self.qualification_load = None;
@@ -4268,16 +4503,38 @@ impl App {
                     .record(matches!(&outcome, ProfilesOutcome::Loaded { .. }), now);
                 match outcome {
                     ProfilesOutcome::Loaded {
+                        backend_generation,
                         profiles,
                         camera_groups,
                         camera_store_error,
                         primary_camera,
                     } => {
+                        // Compared against the generation held before this reply,
+                        // not only while a listing is loaded: a backend switch
+                        // restarts the daemon, which clears the listing and parks
+                        // the selected row, and the next listing is another
+                        // store's. A stock host is the all-zero generation.
+                        let changed_generation = self.profile_generation.unwrap_or([0; 16])
+                            != backend_generation.unwrap_or([0; 16]);
+                        self.profile_generation = backend_generation;
+                        if changed_generation {
+                            self.selected_profile_identity = None;
+                            self.faces_expanded.clear();
+                            self.faces_expanded_parked = None;
+                        }
                         let selected = self.selected_profile_identity.take().or_else(|| {
-                            (self.profiles_loaded || !self.profiles.is_empty())
-                                .then(|| self.selected_profile_row())
+                            (self.profiles_loaded || !self.profiles.is_empty()).then(|| {
+                                if changed_generation {
+                                    None
+                                } else {
+                                    self.selected_profile_row()
+                                }
+                            })
                         });
-                        let selection_cleared = matches!(selected, Some(None));
+                        // Another store's listing: a row index left in place would
+                        // act on whatever row now sits there.
+                        let selection_cleared =
+                            changed_generation || matches!(selected, Some(None));
                         let selected = selected.flatten();
                         self.profiles = profiles;
                         self.camera_groups = camera_groups;
@@ -4311,15 +4568,41 @@ impl App {
                         }
                         self.enroll_error = None;
                         self.profiles_loaded = true;
+                        if let Some(parked) = self.resume_new_enroll_on_load.take() {
+                            // Parked before any store was observed, the intent
+                            // names no store; otherwise it must be the same one.
+                            if self.screen != SC_PROFILES
+                                || self.dialog_open()
+                                || self.activity_history_open
+                                || self.more_actions.is_some()
+                                || self.sections.is_some()
+                                || self.op.is_some()
+                                || self.enroll.is_some()
+                            {
+                                // What the user opened in the gap wins; the
+                                // paused enrollment is dropped, not deferred.
+                                self.log('·', "paused enrollment not resumed: another page or action is open; begin enrollment again from Faces");
+                            } else if parked.is_none() || parked == self.profile_generation {
+                                self.begin_enroll();
+                            } else {
+                                self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
+                            }
+                        }
                     }
                     ProfilesOutcome::DaemonError(error) => {
                         self.clear_source(Source::Profiles);
                         self.enroll_error = Some(error);
+                        if self.resume_new_enroll_on_load.take().is_some() {
+                            self.log('·', "paused enrollment not resumed: the face list did not load; begin enrollment again from Faces");
+                        }
                     }
                     ProfilesOutcome::Transport(error) => {
                         self.clear_source(Source::Profiles);
                         self.enroll_error = None;
                         self.log('·', format!("profile list not refreshed: {error}"));
+                        if self.resume_new_enroll_on_load.take().is_some() {
+                            self.log('·', "paused enrollment not resumed: the face list did not load; begin enrollment again from Faces");
+                        }
                     }
                 }
                 self.recompute_checks();
@@ -4359,6 +4642,8 @@ impl App {
         }
         if let Some(e) = &self.enroll {
             let target = e.target;
+            let generation = e.generation;
+            let continuing_saved_merge = e.base != 0;
             let mut msgs = Vec::new();
             let disconnected = loop {
                 match e.rx.try_recv() {
@@ -4524,7 +4809,11 @@ impl App {
                             .as_ref()
                             .map(|e| e.result_view("Enrollment failed"));
                         let e = e.strip_prefix("hardware: ").unwrap_or(&e);
-                        self.set_error(format!("Enrollment failed: {e}"));
+                        if continuing_saved_merge {
+                            self.set_error(format!("Enrollment failed: {e}. Check Faces on the original backend for the scan saved before this continuation."));
+                        } else {
+                            self.set_error(format!("Enrollment failed: {e}"));
+                        }
                         finished = true;
                     }
                     WMsg::Unknown(e) => {
@@ -4532,7 +4821,11 @@ impl App {
                             .enroll
                             .as_ref()
                             .map(|e| e.result_view("Enrollment outcome unknown"));
-                        self.set_error(e);
+                        if continuing_saved_merge {
+                            self.set_error(format!("{e}. Check Faces on the original backend for the scan saved before this continuation."));
+                        } else {
+                            self.set_error(e);
+                        }
                         finished = true;
                     }
                     WMsg::MergePrompt {
@@ -4563,6 +4856,7 @@ impl App {
                             None => rest,
                         };
                         merge = Some(MergeConfirm {
+                            generation,
                             profile,
                             added_scans,
                             remaining,
@@ -4607,6 +4901,7 @@ impl App {
             self.refresh_due(self.now());
             // Interactive flows that need a cooked terminal: tear down, run, re-enter.
             if let Some(s) = self.suspend.take() {
+                let backend_switch = matches!(s, Suspend::BackendSwitch(_));
                 let _ = ratatui::crossterm::execute!(
                     std::io::stdout(),
                     ratatui::crossterm::event::DisableMouseCapture
@@ -4640,7 +4935,10 @@ impl App {
                     );
                 }
                 terminal.clear()?;
-                self.refresh();
+                self.refresh_after_suspend(backend_switch);
+                if backend_switch {
+                    continue;
+                }
                 // irlumed binds its socket only after loading the ONNX models;
                 // give a just-started daemon a bounded moment before judging.
                 if self.resume_enroll.is_some() && !self.daemon_up {
@@ -4652,26 +4950,40 @@ impl App {
                         }
                     }
                 }
-                // A parked enrollment resumes exactly once: only if the daemon
-                // now answers (the fix worked); otherwise drop it; the error
-                // banner from the failed sudo step explains what happened.
-                if let Some(r) = self.resume_enroll.take() {
-                    if self.daemon_up {
-                        self.screen = SC_PROFILES;
-                        self.log('✓', "daemon is up; continuing enrollment");
-                        match r {
-                            ResumeEnroll::New => self.begin_enroll(),
-                            ResumeEnroll::Add(p) => self.start_enroll(Some(p)),
-                            ResumeEnroll::Named(n) => self.start_enroll_named(n),
-                        }
-                    }
-                }
+                self.resume_parked_enrollment();
             }
         }
         if let Some(e) = &self.enroll {
             e.stop.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// A parked enrollment resumes exactly once: only if the daemon now
+    /// answers (the fix worked); otherwise drop it; the error banner from
+    /// the failed sudo step explains what happened.
+    fn resume_parked_enrollment(&mut self) {
+        if let Some(r) = self.resume_enroll.take() {
+            if self.daemon_up {
+                if matches!(r, ResumeEnroll::New) {
+                    // The name prompt binds the store the restarted daemon
+                    // lists, so it opens when that profile load lands (#1450).
+                    self.resume_new_enroll_on_load = Some(self.resume_enroll_generation.take());
+                    self.screen = SC_PROFILES;
+                    self.log('✓', "daemon is up; waiting for the face list");
+                } else if self.resume_enroll_generation.take() == self.profile_generation {
+                    self.screen = SC_PROFILES;
+                    self.log('✓', "daemon is up; continuing enrollment");
+                    match r {
+                        ResumeEnroll::New => self.begin_enroll(),
+                        ResumeEnroll::Add(p) => self.start_enroll(Some(p)),
+                        ResumeEnroll::Named(n) => self.start_enroll_named(n),
+                    }
+                } else {
+                    self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
+                }
+            }
+        }
     }
 
     /// Terminal boundary: keep hidden controls inactive until this exact size
@@ -4799,47 +5111,7 @@ impl App {
     }
 
     fn sudo_step_as(&mut self, what: &str, args: &[&str], already_root: bool) {
-        // Invoke OUR OWN binary as root, not whatever `irlume` PATH resolves
-        // to. Resolve the first "irlume" arg to the current exe; leave
-        // non-irlume commands (systemd-pcrlock, sh -c) as is.
-        let self_exe = Self::self_exe();
-        let resolved: Vec<String> = args
-            .iter()
-            .enumerate()
-            .map(|(i, &a)| match (i, a) {
-                (0, "irlume") => self_exe.clone(),
-                _ => a.to_string(),
-            })
-            .collect();
-        let args: Vec<&str> = resolved.iter().map(String::as_str).collect();
-        eprintln!(
-            "\n{what}; running: {}{}…",
-            if already_root { "" } else { "sudo " },
-            args.join(" ")
-        );
-        // In the cooked terminal, Ctrl-C goes to the whole foreground group:
-        // a user aborting the CHILD (a sudo prompt, the models license flow)
-        // must not also kill the TUI. Ignore SIGINT here while the child runs;
-        // the child gets the default disposition back pre-exec so Ctrl-C still
-        // cancels IT. (Found live: Ctrl-C in the license prompt took the whole
-        // TUI down.)
-        use std::os::unix::process::CommandExt;
-        let mut cmd = Self::privileged_cmd(&args, already_root);
-        // SAFETY: signal() is async-signal-safe; this runs in the forked child
-        // just before exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-                Ok(())
-            });
-        }
-        #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-        let old_int = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-        let status = cmd.status();
-        #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
-        unsafe {
-            libc::signal(libc::SIGINT, old_int)
-        };
+        let status = self.run_sudo_command(what, args, already_root);
         if status.is_ok() {
             // A child can change app policy before failing. Refresh after any
             // exit, since the exit status alone says nothing about rollback.
@@ -4867,12 +5139,91 @@ impl App {
         }
     }
 
+    fn run_sudo_command(
+        &self,
+        what: &str,
+        args: &[&str],
+        already_root: bool,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        // Invoke OUR OWN binary as root, not whatever `irlume` PATH resolves
+        // to. Resolve the first "irlume" arg to the current exe; leave
+        // non-irlume commands (systemd-pcrlock, sh -c) as is.
+        let self_exe = Self::self_exe();
+        let resolved: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| match (i, a) {
+                (0, "irlume") => self_exe.clone(),
+                _ => a.to_string(),
+            })
+            .collect();
+        let args: Vec<&str> = resolved.iter().map(String::as_str).collect();
+        eprintln!(
+            "\n{what}; running: {}{}…",
+            if already_root { "" } else { "sudo " },
+            args.join(" ")
+        );
+        // In the cooked terminal, Ctrl-C goes to the whole foreground group:
+        // a user aborting the CHILD (a sudo prompt, the models license flow)
+        // must not also kill the TUI. Ignore SIGINT here while the child runs;
+        // the child gets the default disposition back pre-exec so Ctrl-C still
+        // cancels IT. (Found live: Ctrl-C in the license prompt took the whole
+        // TUI down.)
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Self::privileged_cmd(&args, already_root);
+        #[cfg(test)]
+        if let Some(mock) = &self.mock_sudo_status {
+            return mock(&cmd);
+        }
+        // SAFETY: signal() is async-signal-safe; this runs in the forked child
+        // just before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
+        let old_int = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let status = cmd.status();
+        #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
+        unsafe {
+            libc::signal(libc::SIGINT, old_int)
+        };
+        status
+    }
+
+    fn refresh_after_suspend(&mut self, backend_switch: bool) {
+        if backend_switch {
+            // The command may have left the daemon stopped. Refresh only
+            // passive status, and supersede reads from before terminal return.
+            let now = self.now();
+            let had_load = self.backend.load.is_some();
+            self.backend.refresh(now, true);
+            if had_load {
+                // If the old worker has already finished, replace it now;
+                // otherwise the normal poll replaces it when it finishes.
+                self.backend.poll(now);
+            }
+        } else {
+            self.refresh();
+        }
+    }
+
     /// Run an interactive sub-flow outside the alt-screen via the CLI handlers
     /// (no-echo passphrase / fprintd prompts), then wait for the user to return.
     /// The arms that call a CLI handler returning `ExitCode` drop it
     /// (`let _ =`): the handler prints its result, failures included, above
     /// the Enter prompt below, and the TUI refreshes on return.
     fn run_suspended(&mut self, s: Suspend) {
+        self.run_suspended_action(s);
+        eprint!("\nPress Enter to return to the TUI… ");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+
+    fn run_suspended_action(&mut self, s: Suspend) {
         let none: [String; 0] = [];
         // The account this TUI is managing, for the steps that act on ONE user.
         // `irlume tui --user bob` shows bob everywhere and sends bob in every
@@ -5061,6 +5412,25 @@ impl App {
                     &["irlume", "auth", "sensor", "dual"]
                 },
             ),
+            Suspend::BackendSwitch(target) => {
+                let status = self.run_sudo_command(
+                    "change the machine-wide inference backend",
+                    &actions::backend_set_args(target),
+                    crate::is_root(),
+                );
+                match status {
+                    Ok(status) if status.success() => {
+                        self.log('✓', "Backend command finished; checking current status.");
+                    }
+                    Ok(status) => self.set_error(format!(
+                        "Backend command did not complete ({status}). The selection may have changed. Review its output and current status before retrying. If approval failed, ask an administrator to use the matching CLI."
+                    )),
+                    Err(error) => self.set_error(format!(
+                        "Could not start the backend command: {error}. {}",
+                        BackendPreferences::ADMIN_HELP
+                    )),
+                }
+            }
             Suspend::PrivilegedConsent(required) => self.sudo_step(
                 if required {
                     "require confirmation for privileged face authentication"
@@ -5130,10 +5500,6 @@ impl App {
                 );
             }
         }
-        eprint!("\nPress Enter to return to the TUI… ");
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
     }
 
     /// Jump to the Welcome/Overview hub. Shared by 'h' and by Esc-with-
@@ -5404,18 +5770,41 @@ impl App {
                         // result (✓/error banner) and refreshes. map_confirm
                         // handles the Ok acks and PasswordForgotten.
                         // Its replies name the group by id, which never shows.
-                        ConfirmAct::Daemon(req @ Request::RemoveCameraGroup { .. }) => {
-                            let Request::RemoveCameraGroup { group, .. } = &req else {
-                                unreachable!("matched above");
-                            };
-                            let group = group.clone();
-                            let map = move |resp| map_camera_removed(resp, &group);
-                            self.start_async("Remove Added Camera", OpTag::Generic, req, map)
-                        }
                         ConfirmAct::Daemon(req) => {
-                            self.start_async("(confirmed)", OpTag::Generic, req, map_confirm)
+                            let group = match &req {
+                                Request::RemoveCameraGroup { group, .. }
+                                | Request::BackendProfileMutation {
+                                    mutation:
+                                        irlume_common::BackendProfileMutation::RemoveCameraGroup {
+                                            group,
+                                            ..
+                                        },
+                                    ..
+                                } => Some(group.clone()),
+                                _ => None,
+                            };
+                            if let Some(group) = group {
+                                self.start_async_observed(
+                                    "Remove Added Camera",
+                                    OpTag::Generic,
+                                    req,
+                                    move |resp| map_camera_removed(resp, &group),
+                                );
+                            } else {
+                                self.start_async_observed(
+                                    "(confirmed)",
+                                    OpTag::Generic,
+                                    req,
+                                    map_confirm,
+                                );
+                            }
                         }
                         // Root op: leave the alt-screen and run it under sudo.
+                        ConfirmAct::Sus(Suspend::BackendSwitch(target))
+                            if self.backend.target(self.now()) != Ok(target) =>
+                        {
+                            self.log('·', "Backend status changed or expired. Check it before confirming again.");
+                        }
                         ConfirmAct::Sus(s) => self.suspend = Some(s),
                         ConfirmAct::CameraQualification => self.refresh_qualification(),
                     }
@@ -5565,7 +5954,17 @@ impl App {
             // of on_key so they also work mid-op and mid-enroll).
             KeyCode::Home => self.act_scroll = self.act_max(),
             KeyCode::End => self.act_scroll = 0,
-            _ => self.on_action(code),
+            _ => {
+                self.on_action(code);
+                if self.input.is_some() {
+                    self.input_profile_generation = self.profile_generation;
+                }
+                if let (Some(generation), Some((_, _, ConfirmAct::Daemon(req)))) =
+                    (self.profile_generation, self.confirm.as_mut())
+                {
+                    *req = req.clone().bind_profile_generation(generation);
+                }
+            }
         }
     }
 
@@ -5663,6 +6062,9 @@ impl App {
         }
         if self.screen == SC_WELCOME {
             self.refresh_attempts();
+        }
+        if self.screen == SC_SETTINGS {
+            self.backend.refresh(self.now(), true);
         }
         if self.screen == SC_REPAIR {
             self.repair_reveal.set(true);
@@ -5843,6 +6245,9 @@ impl App {
                 }
                 self.freshness.cycle_mut(Worker::Light).invalidate();
                 self.refresh_light();
+                if self.screen == SC_SETTINGS {
+                    self.backend.refresh(self.now(), true);
+                }
                 if self.screen == SC_KEYRING {
                     // The wallet page also shows the machine (TPM) row.
                     self.invalidate_source(Source::Machine);
@@ -6301,6 +6706,24 @@ impl App {
                 }
             }
             (SC_SETTINGS, KeyCode::Char('c')) => self.prepare_action(actions::Invocation { action: &actions::SENSOR_PREFLIGHT, values: Vec::new() }),
+            (SC_SETTINGS, KeyCode::Char('s')) => match self.backend.target(self.now()) {
+                Ok(target) => {
+                    let button = match target {
+                        Backend::Hybrid => "Restore Hybrid",
+                        Backend::LiteRt => "Select LiteRT",
+                    };
+                    self.confirm = Some((
+                        format!(
+                            "{button}? This affects every account on this machine and can interrupt face sign-in.\n\n\
+                             Existing enrollments stay with their own backend. Enroll again only if the profile for the selected backend is missing or invalid.\n\n\
+                             Verify password sign-in and administrator recovery before proceeding."
+                        ),
+                        button,
+                        ConfirmAct::Sus(Suspend::BackendSwitch(target)),
+                    ));
+                }
+                Err(reason) => self.log('·', reason),
+            },
             // Settings.
             (SC_SETTINGS, KeyCode::Char('p')) => {
                 if self.consent_override_active() {
@@ -6406,6 +6829,7 @@ impl App {
         self.repair_sel = 0; // the Daemon row is always first
         self.repair_reveal.set(true);
         self.resume_enroll = Some(resume);
+        self.resume_enroll_generation = self.profile_generation;
         self.confirm = Some((
             "Start Irlume and continue enrollment? This enables and restarts the daemon as administrator. Enrollment continues only if the command succeeds and the daemon answers.".into(),
             "Start", ConfirmAct::Sus(Suspend::RestartDaemon),
@@ -6430,6 +6854,7 @@ impl App {
             String::new(),
             Pending::EnrollName,
         ));
+        self.input_profile_generation = self.profile_generation;
     }
 
     /// The recognition test for the account the TUI shows (ADR-0030 §2):
@@ -6776,6 +7201,24 @@ impl App {
         // on drop, not left in swappable heap. The trimmed copy is computed only
         // in the non-secret arms so a password never leaves a plain-String copy.
         let buf = zeroize::Zeroizing::new(buf);
+        // A new name targets no saved profile. The first observation of the
+        // untouched hybrid store does not invalidate that prompt.
+        let new_name_learned_default = matches!(pending, Pending::EnrollName)
+            && self.input_profile_generation.is_none()
+            && self.profile_generation == Some([0; 16]);
+        if matches!(
+            pending,
+            Pending::EnrollName
+                | Pending::RenameProfile(_)
+                | Pending::RenameScan(..)
+                | Pending::RecoveryPw(_)
+                | Pending::RecoveryRestorePw
+        ) && self.input_profile_generation != self.profile_generation
+            && !new_name_learned_default
+        {
+            self.set_error("the face store changed; select the profile and confirm again");
+            return;
+        }
         match pending {
             Pending::ActionField(mut invocation) => {
                 let field = invocation.action.fields[invocation.values.len()];
@@ -6980,13 +7423,17 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (st, pn) = (stop.clone(), name.clone());
+        let generation = self.profile_generation;
         let viewfinder = !self.reduce_motion;
-        std::thread::spawn(move || enroll_worker(user, pn, None, ENROLL_SCANS, viewfinder, st, tx));
+        std::thread::spawn(move || {
+            enroll_worker_scoped(user, pn, None, ENROLL_SCANS, st, tx, generation, viewfinder)
+        });
         self.log(
             '→',
             format!("guided enroll → '{name}' ({ENROLL_SCANS} scans)"),
         );
         self.enroll = Some(EnrollUi {
+            generation,
             session_merge: None,
             rx,
             stop,
@@ -8550,6 +8997,7 @@ impl App {
             v.push(Line::raw(
                 "  Enabled policy does not guarantee readiness or a successful login.",
             ));
+            self.push_backend_preferences(&mut v, &mut page_actions);
             v.push(Line::raw(""));
             v.push(section("Face authentication at privileged prompts"));
             v.push(Line::raw(""));
@@ -8636,6 +9084,88 @@ impl App {
             v
         };
         self.draw_action_paragraph(f, area, lines, &page_actions);
+    }
+
+    fn push_backend_preferences(
+        &self,
+        lines: &mut Vec<Line<'_>>,
+        actions: &mut Vec<(usize, KeyCode)>,
+    ) {
+        lines.push(Line::raw(""));
+        lines.push(section("Inference backend (machine-wide)"));
+        let now = self.now();
+        let current = self.backend.current(now);
+        match current {
+            Ok(snapshot) => {
+                let status = &snapshot.observation;
+                let configured = match &status.configured {
+                    Ok(selected) if status.selection_stable => backend_name(selected.backend),
+                    Ok(_) => "unconfirmed (selection changed during check)",
+                    Err(SelectionError::Invalid) => "invalid selection",
+                    Err(_) => "unconfirmed",
+                };
+                let active = if let Some(selected) = status.active {
+                    format!(
+                        "{} (engine ready; not a face sign-in check)",
+                        backend_name(selected.backend)
+                    )
+                } else if status.starting {
+                    "unconfirmed (engine starting)".into()
+                } else if status.reported.is_some_and(|reply| reply.active.is_some()) {
+                    "unconfirmed (stale or mismatched report)".into()
+                } else {
+                    match status.query_error {
+                        Some(
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidData,
+                        ) => "unconfirmed (passive status refused)",
+                        _ if snapshot.litert == LiteRtEligibility::Unsupported
+                            && status.reported.is_none() =>
+                        {
+                            "unconfirmed (not reported on this install)"
+                        }
+                        Some(_) => "unconfirmed (daemon absent, older or not reporting)",
+                        None => "unconfirmed (no ready engine reported)",
+                    }
+                    .into()
+                };
+                lines.push(Line::raw(format!("  Configured: {configured}")));
+                lines.push(Line::raw(format!("  Active: {active}")));
+                lines.push(Line::raw(match snapshot.litert {
+                    LiteRtEligibility::Unsupported => {
+                        "  LiteRT: unsupported install (requires Debian 12 amd64 base package)."
+                    }
+                    LiteRtEligibility::MissingPayload => {
+                        "  LiteRT: optional payload missing (needs matching package)."
+                    }
+                    LiteRtEligibility::Unconfirmed => "  LiteRT: eligibility unconfirmed.",
+                    LiteRtEligibility::NeedsPreflight => {
+                        "  LiteRT: selection requires CLI preflight."
+                    }
+                }));
+            }
+            Err(reason) => {
+                lines.push(Line::raw(format!("  Configured: {reason}")));
+                lines.push(Line::raw("  Active: unconfirmed"));
+                lines.push(Line::raw("  LiteRT: eligibility not confirmed."));
+            }
+        }
+        let target = self.backend.target(now);
+        let label = match target {
+            Ok(Backend::Hybrid) => "Restore Hybrid (asks first)",
+            Ok(Backend::LiteRt) => "Select LiteRT (asks first)",
+            Err(_) => "Change unavailable (details)",
+        };
+        push_page_actions(lines, actions, &[("s", label)]);
+        if target.is_err() {
+            let help = if current
+                .is_ok_and(|snapshot| snapshot.litert == LiteRtEligibility::Unsupported)
+            {
+                BackendPreferences::STATUS_HELP
+            } else {
+                BackendPreferences::ADMIN_HELP
+            };
+            lines.push(Line::raw(format!("  {help}")));
+        }
     }
 
     /// Width of the right-hand details column on list pages (ADR-0030 §1.8).
@@ -10782,12 +11312,16 @@ impl App {
                 ("x", "Disconnect…"),
                 ("s", "Show Status"),
             ],
-            SC_SETTINGS if self.consent_override_active() => {
-                &[("o", "IR-only…"), ("c", "Readiness…"), ("b", "Biopolicy…")]
-            }
+            SC_SETTINGS if self.consent_override_active() => &[
+                ("o", "IR-only…"),
+                ("c", "Readiness…"),
+                ("s", "Inference backend…"),
+                ("b", "Biopolicy…"),
+            ],
             SC_SETTINGS => &[
                 ("o", "IR-only…"),
                 ("c", "Readiness…"),
+                ("s", "Inference backend…"),
                 ("p", "Privileged consent…"),
                 ("b", "Biopolicy…"),
             ],
@@ -11834,6 +12368,7 @@ fn tflite_fallback_check(
 /// records intent here; only the later response can establish an outcome.
 fn request_effect(request: &Request) -> &'static str {
     match request {
+        Request::BackendProfileMutation { mutation, .. } => request_effect(&mutation.clone().into_legacy_operation()),
         Request::IdentifyFor { .. } => {
             "Requests a camera capture and compares it with this account's enrolled faces only. This recognition test signs nothing in and does not change login wiring."
         }
@@ -12258,6 +12793,7 @@ fn enrollment_position_sample(request: &Request) -> Result<Response, String> {
 }
 
 /// One framing/countdown phase followed by one authorized batch connection.
+#[cfg(test)]
 fn enroll_worker(
     user: String,
     profile: String,
@@ -12267,9 +12803,32 @@ fn enroll_worker(
     stop: Arc<AtomicBool>,
     tx: mpsc::Sender<WMsg>,
 ) {
+    enroll_worker_scoped(user, profile, add, target, stop, tx, None, viewfinder);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the framing request joins the store generation"
+)]
+fn enroll_worker_scoped(
+    user: String,
+    profile: String,
+    add: Option<String>,
+    target: usize,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<WMsg>,
+    generation: Option<[u8; 16]>,
+    viewfinder: bool,
+) {
     use irlume_common::client::PositionSession;
 
     let send = |m| tx.send(m).is_ok();
+    if generation.is_none() && !crate::profile_backend_record_absent() {
+        let _ = send(WMsg::Err(
+            "refresh face profiles before enrolling on this backend".into(),
+        ));
+        return;
+    }
     let mut misses = 0;
     let connect = if viewfinder {
         PositionSession::connect_with_viewfinder
@@ -12321,6 +12880,10 @@ fn enroll_worker(
         scans: target,
         improve: add.is_some(),
         viewfinder,
+    };
+    let request = match generation {
+        Some(generation) => request.bind_profile_generation(generation),
+        None => request,
     };
     let mut started = false;
     let result = irlume_common::client::enrollment_session(&request, &stop, |event| {
@@ -12387,12 +12950,21 @@ fn enroll_worker(
         }
         // The old daemon answers an unknown request with exactly "bad request".
         // Only that pre-acceptance parse refusal permits the old path. Never repeat an accepted operation after a lost reply.
-        Ok(Response::Error(error)) if !started && error == "bad request" => {
+        Ok(Response::Error(error))
+            if generation.is_none()
+                && !started
+                && error == "bad request"
+                && crate::profile_backend_record_absent() =>
+        {
             let _ = send(WMsg::Stall("older daemon: using per-scan enrollment; update and restart irlumed for the faster flow".into()));
             legacy_enroll_worker(user, profile, add, target, stop, tx);
         }
         Ok(Response::Error(error)) => {
-            let _ = send(WMsg::Err(error));
+            let _ = send(WMsg::Err(if error == "bad request" {
+                "this operation needs a newer irlumed; restart it after the upgrade and list profiles again".into()
+            } else {
+                error
+            }));
         }
         Ok(_) => {
             let _ = send(WMsg::Err(unexpected_response()));
@@ -12420,6 +12992,12 @@ fn legacy_enroll_worker(
     // summed across captures and reported once at Done.
     let mut ambient_lit_total = 0usize;
     for i in 0..target {
+        if !crate::profile_backend_record_absent() {
+            let _ = send(WMsg::Err(
+                "the face store changed; refresh profiles before enrolling again".into(),
+            ));
+            return;
+        }
         // Consecutive guide misses for THIS scan, framing and countdown
         // together; only a successful sample resets it.
         let mut misses = 0u32;
@@ -13724,6 +14302,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Alice", &["a1", "a2"]), profile("Bob", &["b1"])],
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -13740,6 +14319,111 @@ mod tests {
     }
 
     #[test]
+    fn audit_an_undo_whose_request_fails_keeps_the_recovery_guidance() {
+        // The merge already saved the scan when the user declines its
+        // continuation, so an undo that fails for any reason must say what to
+        // check: a daemon refusal, and a request that never reached it.
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_PROFILES;
+        app.cancel_enroll_merge(MergeConfirm {
+            generation: None,
+            profile: "Alice".to_string(),
+            added_scans: vec!["extra".to_string()],
+            remaining: 0,
+            ambient_lit: 0,
+        });
+        wait_op_done(&mut app);
+        // The op's completion refreshes, which starts the live worker.
+        wait_live_done(&mut app);
+        let error = app.error.clone().unwrap_or_default();
+        assert!(
+            error.contains("The undo was not confirmed"),
+            "a failed undo must keep its guidance: {error:?}"
+        );
+        assert!(error.contains("original backend"), "{error}");
+    }
+
+    #[test]
+    fn audit_a_selection_parked_while_the_store_was_away_does_not_cross_to_another_backend() {
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.caps.rgb = true;
+        app.screen = SC_PROFILES;
+        app.profiles = vec![profile("Alice", &["a1"]), profile("Bob", &["b1"])];
+        app.faces_expanded = ["Alice".to_string()].into();
+        app.profile_generation = Some([1; 16]);
+        app.profiles_loaded = true;
+        for row in 0..app.rows().len() {
+            app.sel = row;
+            if app.sel_profile().as_deref() == Some("Bob") {
+                break;
+            }
+        }
+        assert_eq!(app.sel_profile().as_deref(), Some("Bob"));
+        // A backend switch restarts the daemon: the listing is cleared and the
+        // selected row parked while nothing is listed.
+        app.clear_source(Source::Profiles);
+        assert!(app.selected_profile_identity.is_some(), "the row is parked");
+        let (tx, rx) = mpsc::channel();
+        app.profiles_load = Some(rx);
+        tx.send(ProfilesOutcome::Loaded {
+            backend_generation: Some([2; 16]),
+            profiles: vec![profile("Alice", &["a1"]), profile("Bob", &["b1"])],
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        })
+        .unwrap();
+        app.poll();
+        app.begin_delete();
+        assert!(
+            app.confirm.is_none(),
+            "a row selected on the previous backend's store must not target this one's same-named profile"
+        );
+        assert_eq!(
+            app.sel,
+            app.rows().len(),
+            "no row stays selected on the other store's listing"
+        );
+        assert!(
+            app.faces_expanded.is_empty(),
+            "what was expanded on the previous store stays closed on the new one"
+        );
+    }
+
+    #[test]
+    fn audit_a_row_index_does_not_outlive_the_backend_switch() {
+        // The same profile name at the same row index in both stores: without
+        // the reset, `d` after the switch would open a deletion on the new
+        // store's profile although the selection was cleared.
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.caps.rgb = true;
+        app.screen = SC_PROFILES;
+        app.profiles = vec![profile("Alice", &["a1"])];
+        app.profile_generation = Some([1; 16]);
+        app.profiles_loaded = true;
+        app.sel = 0;
+        assert_eq!(app.sel_profile().as_deref(), Some("Alice"));
+        app.clear_source(Source::Profiles);
+        let (tx, rx) = mpsc::channel();
+        app.profiles_load = Some(rx);
+        tx.send(ProfilesOutcome::Loaded {
+            backend_generation: Some([2; 16]),
+            profiles: vec![profile("Alice", &["a1"])],
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        })
+        .unwrap();
+        app.poll();
+        app.begin_delete();
+        assert!(app.confirm.is_none(), "the row index must not carry over");
+        assert_eq!(app.sel, app.rows().len());
+    }
+
+    #[test]
     fn audit_removed_selection_cannot_silently_target_another_person() {
         let _guard = dead_socket();
         let mut app = live_test_app();
@@ -13750,6 +14434,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Alice", &["a1"]), profile("Carol", &["c1"])],
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -13762,6 +14447,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Alice", &["a1", "a2"]), profile("Carol", &["c1"])],
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -13931,6 +14617,13 @@ mod tests {
             rgb: false,
         };
         let mut app = App {
+            backend: BackendPreferences {
+                observe: Some(Arc::new(|| {
+                    backend_fixture(None, None, LiteRtEligibility::Unconfirmed)
+                })),
+                ..BackendPreferences::default()
+            },
+            mock_sudo_status: None,
             freshness: Freshness::default(),
             clock_override: None,
             wall_override: None,
@@ -13998,6 +14691,8 @@ mod tests {
             recovery: None,
             suspend: None,
             resume_enroll: None,
+            resume_enroll_generation: None,
+            resume_new_enroll_on_load: None,
             identify_result: None,
             repair: Vec::new(),
             repair_sel: 0,
@@ -14029,6 +14724,8 @@ mod tests {
             fp_known: true,
             profiles_load: None,
             profiles_loaded: false,
+            profile_generation: None,
+            input_profile_generation: None,
             probes: Probes::default(),
             probes_load: None,
             probes_landed: false,
@@ -14061,6 +14758,7 @@ mod tests {
         (
             tx,
             EnrollUi {
+                generation: None,
                 session_merge: None,
                 rx,
                 stop: Arc::new(AtomicBool::new(false)),
@@ -14166,6 +14864,7 @@ mod tests {
     fn drain_loads(app: &mut App) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while (app.light_load.is_some()
+            || app.backend.load.is_some()
             || app.probes_load.is_some()
             || app.profiles_load.is_some()
             || app.camera_load.is_some()
@@ -14179,6 +14878,7 @@ mod tests {
         }
         assert!(
             app.light_load.is_none()
+                && app.backend.load.is_none()
                 && app.probes_load.is_none()
                 && app.profiles_load.is_none()
                 && app.camera_load.is_none()
@@ -16612,6 +17312,7 @@ mod tests {
                 let (tx, rx) = mpsc::channel();
                 app.profiles_load = Some(rx);
                 tx.send(ProfilesOutcome::Loaded {
+                    backend_generation: None,
                     profiles: vec![profile("A", &["a1"])],
                     camera_groups: Vec::new(),
                     camera_store_error: None,
@@ -16848,6 +17549,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Bob", &["Alice"]), profile("Alice", &["a1"])],
             camera_groups: vec![camera_group("Bob", &[("Alice", 3)], None)],
             camera_store_error: None,
@@ -16904,6 +17606,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             app.profiles_load = Some(rx);
             tx.send(ProfilesOutcome::Loaded {
+                backend_generation: None,
                 profiles: vec![profile("A", &["a1"])],
                 camera_groups: landed,
                 camera_store_error: None,
@@ -17367,6 +18070,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             app.profiles_load = Some(rx);
             tx.send(ProfilesOutcome::Loaded {
+                backend_generation: None,
                 profiles,
                 camera_groups: Vec::new(),
                 camera_store_error: None,
@@ -18673,6 +19377,314 @@ mod tests {
         assert!(err.contains("Enrollment failed"), "got: {err}");
     }
 
+    fn profile_generation_fixture() -> (App, std::path::PathBuf) {
+        let mut app = test_app();
+        app.user = "tui-generation-fixture".into();
+        app.screen = SC_PROFILES;
+        app.caps.rgb = true;
+        app.reported_caps = app.caps;
+        app.daemon_up = true;
+        app.recompute_visible();
+        let path = std::env::temp_dir().join(format!(
+            "irlume-tui-profile-generation-{}.sock",
+            std::process::id()
+        ));
+        (app, path)
+    }
+
+    fn load_profile_generation(
+        app: &mut App,
+        path: &std::path::Path,
+        generation: Option<[u8; 16]>,
+        profiles: Vec<ProfileSummary>,
+    ) {
+        let server = serve_one(
+            path,
+            |request| {
+                matches!(
+                    request,
+                    Request::ListProfiles {
+                        user,
+                        report_backend_generation: true,
+                        ..
+                    } if user == "tui-generation-fixture"
+                )
+            },
+            Response::Enrollment {
+                profiles,
+                backend_generation: generation,
+                require_eyes_open: false,
+                closure_calibrated: false,
+                ir_ratio_calibrated: false,
+                camera_groups: vec![],
+                camera_store_error: None,
+                primary_camera: None,
+            },
+            Duration::ZERO,
+        );
+        app.refresh_profiles();
+        drain_loads(app);
+        wait_live_done(app);
+        server.join().unwrap();
+        assert!(app.profiles_loaded);
+        assert_eq!(app.profile_generation, generation);
+    }
+
+    fn assert_stale_profile_input_does_not_dispatch(app: &mut App, path: &std::path::Path) {
+        use std::io::ErrorKind;
+        use std::os::unix::net::UnixListener;
+
+        let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        app.on_key(KeyCode::Enter);
+        let staged = app.enroll.is_some() || app.op.is_some();
+        if !staged {
+            drain_loads(app);
+            wait_live_done(app);
+        }
+        let socket_error = listener.accept().err().map(|error| error.kind());
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+        // If a regression started work, disconnect it before driving poll.
+        wait_enroll_done(app);
+        wait_op_done(app);
+        wait_live_done(app);
+        assert!(!staged, "stale input must not stage a profile operation");
+        assert_eq!(
+            socket_error,
+            Some(ErrorKind::WouldBlock),
+            "unexpected daemon request"
+        );
+        assert!(app
+            .error
+            .as_ref()
+            .is_some_and(|error| error.contains("face store changed")));
+    }
+
+    #[test]
+    fn profile_generation_prompt_starts_default_enrollment_with_the_typed_name() {
+        let _sock = dead_socket();
+        let (mut app, path) = profile_generation_fixture();
+        assert!(!app.profiles_loaded);
+        app.on_key(KeyCode::Char('e'));
+        assert!(matches!(app.input, Some((_, _, Pending::EnrollName))));
+        assert_eq!(app.input_profile_generation, None);
+        for c in "First face".chars() {
+            app.on_key(KeyCode::Char(c));
+        }
+        load_profile_generation(&mut app, &path, Some([0; 16]), vec![]);
+
+        app.on_key(KeyCode::Enter);
+        let staged = app
+            .enroll
+            .as_ref()
+            .map(|enroll| (enroll.profile.clone(), enroll.generation, enroll.target));
+        let submit_error = app.error.clone();
+        wait_enroll_done(&mut app);
+        wait_live_done(&mut app);
+        assert!(app.input.is_none(), "one Enter must consume the prompt");
+        assert_eq!(
+            staged,
+            Some(("First face".into(), Some([0; 16]), ENROLL_SCANS)),
+            "the first default listing must not invalidate a new name: {submit_error:?}"
+        );
+    }
+
+    #[test]
+    fn profile_generation_prompt_rejects_stale_or_disappearing_enrollment_generation() {
+        let _sock = dead_socket();
+        for (opened, submitted) in [
+            (None, Some([7; 16])),
+            (Some([0; 16]), None),
+            (Some([7; 16]), Some([8; 16])),
+            (Some([7; 16]), Some([0; 16])),
+        ] {
+            let (mut app, path) = profile_generation_fixture();
+            if opened.is_some() {
+                load_profile_generation(&mut app, &path, opened, vec![]);
+            }
+            app.on_key(KeyCode::Char('e'));
+            assert!(matches!(app.input, Some((_, _, Pending::EnrollName))));
+            assert_eq!(app.input_profile_generation, opened);
+            app.on_key(KeyCode::Char('x'));
+            load_profile_generation(&mut app, &path, submitted, vec![]);
+            assert_stale_profile_input_does_not_dispatch(&mut app, &path);
+        }
+    }
+
+    #[test]
+    fn profile_generation_prompt_requires_an_exact_observation_for_a_named_profile() {
+        let _sock = dead_socket();
+        let (mut app, path) = profile_generation_fixture();
+        load_profile_generation(&mut app, &path, None, vec![profile("saved", &[])]);
+        app.on_key(KeyCode::Char('n'));
+        assert!(matches!(
+            app.input,
+            Some((_, _, Pending::RenameProfile(ref name))) if name == "saved"
+        ));
+        assert_eq!(app.input_profile_generation, None);
+        app.on_key(KeyCode::Char('x'));
+        load_profile_generation(&mut app, &path, Some([0; 16]), vec![profile("saved", &[])]);
+        assert_stale_profile_input_does_not_dispatch(&mut app, &path);
+    }
+
+    /// A new enrollment parked behind a daemon start, with no store observed
+    /// yet, as the daemon fix leaves it when the daemon answers again.
+    fn parked_new_enrollment_after_restart() -> (App, std::path::PathBuf) {
+        let (mut app, path) = profile_generation_fixture();
+        app.daemon_up = false;
+        app.on_key(KeyCode::Char('e'));
+        assert!(matches!(app.resume_enroll, Some(ResumeEnroll::New)));
+        app.confirm = None;
+        app.daemon_up = true;
+        app.resume_parked_enrollment();
+        (app, path)
+    }
+
+    #[test]
+    fn resumed_new_enrollment_waits_for_the_restarted_store() {
+        let _sock = dead_socket();
+        let (mut app, path) = parked_new_enrollment_after_restart();
+        assert!(
+            app.input.is_none(),
+            "the name prompt must wait for the profile load"
+        );
+        assert!(app
+            .activity
+            .iter()
+            .any(|(_, line)| line == "daemon is up; waiting for the face list"));
+        load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
+        assert!(matches!(app.input, Some((_, _, Pending::EnrollName))));
+        assert_eq!(app.input_profile_generation, Some([7; 16]));
+        for c in "First face".chars() {
+            app.on_key(KeyCode::Char(c));
+        }
+        app.on_key(KeyCode::Enter);
+        let staged = app
+            .enroll
+            .as_ref()
+            .map(|enroll| (enroll.profile.clone(), enroll.generation));
+        let submit_error = app.error.clone();
+        wait_enroll_done(&mut app);
+        wait_live_done(&mut app);
+        assert_eq!(
+            staged,
+            Some(("First face".into(), Some([7; 16]))),
+            "the resumed enrollment must carry the loaded store: {submit_error:?}"
+        );
+    }
+
+    #[test]
+    fn resumed_new_enrollment_is_dropped_when_the_store_load_fails() {
+        let _sock = dead_socket();
+        for daemon_error in [true, false] {
+            let (mut app, path) = parked_new_enrollment_after_restart();
+            if daemon_error {
+                let server = serve_one(
+                    &path,
+                    |request| matches!(request, Request::ListProfiles { .. }),
+                    Response::Error("enrollment is unreadable".into()),
+                    Duration::ZERO,
+                );
+                app.refresh_profiles();
+                drain_loads(&mut app);
+                wait_live_done(&mut app);
+                server.join().unwrap();
+                assert_eq!(
+                    app.enroll_error.as_deref(),
+                    Some("enrollment is unreadable")
+                );
+            } else {
+                std::env::set_var("IRLUME_SOCKET", "/nonexistent/irlume-test.sock");
+                app.refresh_profiles();
+                drain_loads(&mut app);
+                wait_live_done(&mut app);
+                assert!(app
+                    .activity
+                    .iter()
+                    .any(|(_, line)| line.starts_with("profile list not refreshed")));
+            }
+            assert!(app.input.is_none() && app.enroll.is_none());
+            assert!(
+                app.activity.iter().any(|(_, line)| line
+                    .starts_with("paused enrollment not resumed: the face list did not load")),
+                "the drop is visible in Activity"
+            );
+            assert!(!app
+                .activity
+                .iter()
+                .any(|(_, line)| line.contains("continuing enrollment")));
+            // A later good load must not revive the dropped intent.
+            load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
+            assert!(app.input.is_none(), "the failed load dropped the intent");
+        }
+    }
+
+    #[test]
+    fn resumed_new_enrollment_never_overrides_what_the_user_opened_meanwhile() {
+        let _sock = dead_socket();
+        for case in ["moved away", "own prompt", "confirmation", "F4", "help"] {
+            let (mut app, path) = parked_new_enrollment_after_restart();
+            assert_eq!(app.screen, SC_PROFILES, "{case}");
+            match case {
+                "moved away" => app.screen = SC_SETTINGS,
+                "own prompt" => {
+                    app.on_key(KeyCode::Char('e'));
+                    app.on_key(KeyCode::Char('x'));
+                }
+                "F4" => app.on_key(KeyCode::F(4)),
+                "help" => app.on_key(KeyCode::Char('?')),
+                _ => {
+                    app.confirm = Some((
+                        "Unrelated question?".into(),
+                        "Start",
+                        ConfirmAct::Sus(Suspend::RestartDaemon),
+                    ))
+                }
+            }
+            let screen = app.screen;
+            load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
+            assert_eq!(app.screen, screen, "{case}");
+            match case {
+                "own prompt" => assert!(
+                    matches!(app.input, Some((_, ref typed, Pending::EnrollName)) if typed == "x"),
+                    "{case}: the user's prompt must keep its text"
+                ),
+                _ => assert!(app.input.is_none(), "{case}"),
+            }
+            assert_eq!(app.confirm.is_some(), case == "confirmation", "{case}");
+            assert_eq!(app.show_live, case == "F4", "{case}");
+            assert_eq!(app.show_help, case == "help", "{case}");
+            assert!(
+                app.resume_new_enroll_on_load.is_none(),
+                "{case}: the intent is dropped"
+            );
+            assert!(app.enroll.is_none(), "{case}");
+        }
+    }
+
+    #[test]
+    fn resumed_new_enrollment_refuses_a_store_that_changed_while_paused() {
+        let _sock = dead_socket();
+        let (mut app, path) = profile_generation_fixture();
+        load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
+        app.daemon_up = false;
+        app.on_key(KeyCode::Char('e'));
+        assert_eq!(app.resume_enroll_generation, Some([7; 16]));
+        app.confirm = None;
+        app.daemon_up = true;
+        app.resume_parked_enrollment();
+        load_profile_generation(&mut app, &path, Some([8; 16]), vec![]);
+        assert!(app.input.is_none() && app.enroll.is_none());
+        assert!(
+            app.error
+                .as_ref()
+                .is_some_and(|error| error.contains("face store changed")),
+            "{:?}",
+            app.error
+        );
+    }
+
     #[test]
     fn enroll_name_submit_while_daemon_down_parks_the_named_intent() {
         let mut app = test_app();
@@ -19176,6 +20188,7 @@ mod tests {
     fn merge_modal_renders_the_resolved_profile() {
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: vec!["s".into()],
             remaining: 4,
@@ -19188,10 +20201,172 @@ mod tests {
     }
 
     #[test]
+    fn task2_review_stale_merge_never_sends_undo_to_the_refreshed_store() {
+        let _sock = dead_socket();
+        for (key, refresh_before_prompt) in [('y', false), ('n', true)] {
+            let mut app = test_app();
+            app.profile_generation = Some([9; 16]);
+            let (tx, enrollment) = fake_enroll_for_merge_review(app.profile_generation);
+            app.enroll = Some(enrollment);
+            if refresh_before_prompt {
+                app.profile_generation = Some([8; 16]);
+            }
+            tx.send(WMsg::MergePrompt {
+                profile: "Alice".into(),
+                added_scans: vec!["fixture scan".into()],
+                room: Some(3),
+                ambient_lit: None,
+            })
+            .unwrap();
+            app.poll();
+            app.profile_generation = Some([8; 16]);
+            app.on_key(KeyCode::Char(key));
+            assert!(app.op.is_none() && app.enroll.is_none());
+            wait_live_done(&mut app);
+            assert!(app
+                .activity
+                .iter()
+                .any(|(_, message)| message.contains("original backend")
+                    && message.contains("already saved")));
+        }
+    }
+
+    fn fake_enroll_for_merge_review(
+        generation: Option<[u8; 16]>,
+    ) -> (mpsc::Sender<WMsg>, EnrollUi) {
+        let (tx, mut enrollment) = fake_enroll(0, 4);
+        enrollment.generation = generation;
+        (tx, enrollment)
+    }
+
+    #[test]
+    fn task2_review_same_explicit_generation_can_continue_or_undo_a_merge() {
+        use irlume_common::BackendProfileMutation::{DeleteScan, EnrollmentSession};
+        use std::io::{BufRead, Write};
+        let _sock = dead_socket();
+        // Continue once with the framing guide and once under reduced motion,
+        // so the bound request is shown to carry the guide decision both ways.
+        for (key, reduced) in [('y', false), ('y', true), ('n', false)] {
+            let mut app = test_app();
+            app.reduce_motion = reduced;
+            app.user = "test-user".into();
+            app.profile_generation = Some([9; 16]);
+            let (tx, enrollment) = fake_enroll_for_merge_review(app.profile_generation);
+            app.enroll = Some(enrollment);
+            tx.send(WMsg::MergePrompt {
+                profile: "Alice".into(),
+                added_scans: vec!["fixture scan".into()],
+                room: Some(3),
+                ambient_lit: None,
+            })
+            .unwrap();
+            app.poll();
+            let path = std::env::temp_dir().join(format!(
+                "irlume-tui-merge-review-{}.sock",
+                std::process::id()
+            ));
+            let server = if key == 'n' {
+                serve_one(
+                    &path,
+                    |req| {
+                        matches!(
+                            req,
+                            Request::BackendProfileMutation {
+                                mutation: DeleteScan { .. },
+                                ..
+                            }
+                        )
+                    },
+                    Response::Ok("fixture scan removed".into()),
+                    Duration::ZERO,
+                )
+            } else {
+                let _ = std::fs::remove_file(&path);
+                let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+                std::env::set_var("IRLUME_SOCKET", &path);
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let (mut guide, mut reader, _) = accept_wanted(&listener, framing_start);
+                    writeln!(guide, "\"PositionSessionStarted\"").unwrap();
+                    let mut line = String::new();
+                    for _ in 0..6 {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                        assert_eq!(line.trim(), "\"Sample\"");
+                        writeln!(
+                            guide,
+                            "{}",
+                            serde_json::to_string(&Response::Position(good_report("Ready")))
+                                .unwrap()
+                        )
+                        .unwrap();
+                    }
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), "\"Finish\"");
+                    writeln!(guide, "\"PositionSessionEnded\"").unwrap();
+                    let (mut socket, _, line) = accept_wanted(&listener, |req| {
+                        enrollment_capture(req)
+                            || matches!(
+                                req,
+                                Request::BackendProfileMutation {
+                                    mutation: EnrollmentSession { .. },
+                                    ..
+                                }
+                            )
+                    });
+                    drop(listener);
+                    std::fs::remove_file(path).unwrap();
+                    let reply = Response::Enrolled {
+                        profile: "Alice".into(),
+                        created: false,
+                        added: 3,
+                        total: 4,
+                        room: Some(4),
+                        added_scans: vec![],
+                        ambient_lit: Some(0),
+                    };
+                    writeln!(socket, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                    serde_json::from_str(&line).unwrap()
+                })
+            };
+            let viewfinder = !app.reduce_motion;
+            app.on_key(KeyCode::Char(key));
+            if key == 'y' {
+                assert!(
+                    app.enroll.is_some(),
+                    "an unchanged explicit generation can continue"
+                );
+                assert_eq!(app.enroll.as_ref().unwrap().generation, Some([9; 16]));
+                wait_enroll_done(&mut app);
+                assert!(
+                    matches!(server.join().unwrap(), Request::BackendProfileMutation {
+                    generation, mutation: EnrollmentSession { profile: Some(profile), scans: 3, improve: true, viewfinder: requested, .. }
+                } if generation == [9; 16] && profile == "Alice" && requested == viewfinder)
+                );
+            } else {
+                assert!(
+                    app.op.is_some(),
+                    "an unchanged explicit generation can undo"
+                );
+                wait_op_done(&mut app);
+                assert!(
+                    matches!(server.join().unwrap(), Request::BackendProfileMutation {
+                    generation,
+                    mutation: DeleteScan { profile, scan, .. }
+                } if generation == [9; 16] && profile == "Alice" && scan == "fixture scan")
+                );
+            }
+            wait_live_done(&mut app);
+        }
+    }
+
+    #[test]
     fn merge_confirm_continues_with_the_base_offset() {
         let _sock = dead_socket();
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: vec!["s1".into()],
             remaining: 3,
@@ -19213,6 +20388,7 @@ mod tests {
         let _sock = dead_socket();
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: vec!["s1".into()],
             remaining: 0,
@@ -19236,6 +20412,7 @@ mod tests {
         let _sock = dead_socket();
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: vec!["scanZ".into()],
             remaining: 3,
@@ -19263,6 +20440,7 @@ mod tests {
         // With no scan recorded there is nothing to undo: no op is started.
         let mut app = test_app();
         app.enroll_merge = Some(MergeConfirm {
+            generation: None,
             profile: "Alice".into(),
             added_scans: Vec::new(),
             remaining: 3,
@@ -19400,6 +20578,26 @@ mod tests {
         // The terminal path refreshes daemon state. Finish those workers
         // before releasing the socket guard to the next test.
         drain_loads(&mut app);
+    }
+
+    #[test]
+    fn poll_unknown_keeps_the_continuation_hint_for_a_saved_merge() {
+        let _sock = dead_socket();
+        let message =
+            "enrollment connection ended: closed; refresh profiles before retrying".to_string();
+        let hinted = format!(
+            "{message}. Check Faces on the original backend for the scan saved before this continuation."
+        );
+        for (base, expected) in [(0_usize, message.clone()), (1, hinted)] {
+            let mut app = test_app();
+            let (tx, enroll) = fake_enroll(base, 4);
+            app.enroll = Some(enroll);
+            tx.send(WMsg::Unknown(message.clone())).unwrap();
+            app.poll();
+            assert!(app.enroll.is_none());
+            assert_eq!(app.error.as_deref(), Some(expected.as_str()), "base {base}");
+            drain_loads(&mut app);
+        }
     }
 
     /// Regression for #309: a framing guide that stops answering must not
@@ -21338,6 +22536,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: vec![profile("Alice", &["s1"])],
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -21397,6 +22596,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         app.profiles_load = Some(rx);
         tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
             profiles: Vec::new(),
             camera_groups: Vec::new(),
             camera_store_error: None,
@@ -23445,6 +24645,7 @@ mod tests {
         let mut app = test_app();
         app.screen = SC_PROFILES;
         app.enroll = Some(EnrollUi {
+            generation: None,
             rx: mpsc::channel().1,
             stop: Arc::new(AtomicBool::new(false)),
             profile: "BEN".into(),
@@ -25667,6 +26868,616 @@ mod tests {
         assert!(row_with(&text, "biopolicy").contains("● yes"), "{text}");
     }
 
+    fn backend_fixture(
+        selected: Option<Backend>,
+        reply: Option<irlume_common::backend_status::BackendStatus>,
+        litert: LiteRtEligibility,
+    ) -> BackendSnapshot {
+        let configured = selected.map(backend_selection);
+        let active = configured.filter(|selected| reply.is_some_and(|r| r.confirmed(*selected)));
+        BackendSnapshot {
+            observation: BackendObservation {
+                configured: configured.ok_or(SelectionError::Invalid),
+                selection_stable: configured.is_some(),
+                active,
+                starting: reply == Some(irlume_common::backend_status::BackendStatus::starting()),
+                query_error: reply.is_none().then_some(std::io::ErrorKind::NotFound),
+                reported: reply,
+            },
+            litert,
+        }
+    }
+
+    fn backend_selection(backend: Backend) -> irlume_common::backend::Selection {
+        match backend {
+            Backend::Hybrid => irlume_common::backend::Selection::default(),
+            Backend::LiteRt => irlume_common::backend::Selection {
+                backend,
+                generation: [7; 16],
+            },
+        }
+    }
+
+    #[test]
+    fn preferences_caption_counts_the_backend_observation() {
+        use irlume_common::backend_status::BackendStatus;
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let now = Instant::now();
+        app.clock_override = Some(now);
+        app.mark_fixture_observations_fresh(now - Duration::from_secs(2));
+        let snapshot = || {
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                LiteRtEligibility::NeedsPreflight,
+            )
+        };
+        app.backend.snapshot = Some((now - Duration::from_secs(4), snapshot()));
+        let caption = app.page_observation();
+        assert!(caption.contains("observations ≤4s old"), "{caption}");
+        assert!(
+            app.live_details()
+                .lines()
+                .any(|line| line == "Backend status: checked 4s ago"),
+            "{}",
+            app.live_details()
+        );
+
+        app.backend.snapshot = Some((now - Duration::from_secs(11), snapshot()));
+        let caption = app.page_observation();
+        assert!(
+            caption.contains("some observations unavailable") && !caption.contains('≤'),
+            "fresh preferences must not hide a stale backend row: {caption}"
+        );
+        assert!(
+            app.live_details()
+                .lines()
+                .any(|line| line == "Backend status: unavailable; last successful check 11s ago"),
+            "{}",
+            app.live_details()
+        );
+        // A stale read being replaced says so, as the other sources do.
+        let (_reading, load) = mpsc::channel();
+        app.backend.load = Some(load);
+        assert!(
+            app.live_details().lines().any(|line| line
+                == "Backend status: unavailable; last successful check 11s ago; updating"),
+            "{}",
+            app.live_details()
+        );
+        // The first read is still pending.
+        app.backend.snapshot = None;
+        let caption = app.page_observation();
+        assert!(
+            caption.contains("some observations unavailable") && !caption.contains('≤'),
+            "{caption}"
+        );
+        assert!(
+            app.live_details()
+                .lines()
+                .any(|line| line == "Backend status: checking…"),
+            "{}",
+            app.live_details()
+        );
+        // The backend clock belongs to Preferences alone.
+        app.screen = SC_PROFILES;
+        let caption = app.page_observation();
+        assert!(caption.contains("observations ≤2s old"), "{caption}");
+    }
+
+    fn backend_tui_key(app: &mut App, key: KeyCode, width: u16, height: u16) {
+        use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+        app.on_window_event(
+            Event::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+            Rect::new(0, 0, width, height),
+        );
+    }
+
+    fn backend_tui_frame(app: &App, width: u16, height: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| app.draw_window(frame)).unwrap();
+        rendered(&term)
+    }
+
+    #[test]
+    fn backend_tui_confirms_fixed_admin_invocation() {
+        use irlume_common::backend_status::BackendStatus;
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::sync::atomic::AtomicUsize;
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        app.user = "--user-not-an-argument".into();
+        app.preferences = Some(preference_fixture(false));
+        let old = backend_selection(Backend::Hybrid);
+        app.backend.snapshot = Some((
+            app.now(),
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(old)),
+                LiteRtEligibility::NeedsPreflight,
+            ),
+        ));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let calls = launches.clone();
+        app.mock_sudo_status = Some(Box::new(move |cmd| {
+            let exe = App::self_exe();
+            let args: Vec<_> = cmd.get_args().collect();
+            let fixed = ["auth", "backend", "set", "litert", "--yes"];
+            if crate::is_root() {
+                assert_eq!(cmd.get_program(), exe.as_str());
+                assert_eq!(args, fixed);
+            } else {
+                assert_eq!(cmd.get_program(), "sudo");
+                assert_eq!(args[0], exe.as_str());
+                assert_eq!(args[1..], fixed);
+            }
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(std::process::ExitStatus::from_raw(0))
+        }));
+        let (w, h) = (80, 24);
+        backend_tui_frame(&app, w, h);
+        backend_tui_key(&mut app, KeyCode::Enter, w, h);
+        assert!(app.confirm.is_none() && app.suspend.is_none());
+        backend_tui_key(&mut app, KeyCode::Char('?'), w, h);
+        assert!(app.help_body().contains("Inference backend"));
+        backend_tui_key(&mut app, KeyCode::Esc, w, h);
+
+        backend_tui_key(&mut app, KeyCode::F(6), w, h);
+        for _ in 0..8 {
+            if app.focused_action().is_some_and(|(key, _)| key == "s") {
+                break;
+            }
+            backend_tui_key(&mut app, KeyCode::Down, w, h);
+        }
+        assert_eq!(
+            app.focused_action().map(|(key, _)| key),
+            Some("s"),
+            "the backend action is missing from the Preferences keyboard walk"
+        );
+        let focused = backend_tui_frame(&app, w, h);
+        assert!(focused.contains("[s] Select LiteRT"), "{focused}");
+        eprintln!("80x24 focused action\n{focused}");
+        backend_tui_key(&mut app, KeyCode::Enter, w, h);
+        let dialog = backend_tui_frame(&app, w, h);
+        assert!(dialog.contains("every account"), "{dialog}");
+        assert!(dialog.contains("face sign-in"), "{dialog}");
+        assert!(dialog.contains("own backend"), "{dialog}");
+        assert!(dialog.contains("missing or invalid"), "{dialog}");
+        assert!(dialog.contains("Verify password sign-in"), "{dialog}");
+        eprintln!("80x24 confirmation\n{dialog}");
+        backend_tui_key(&mut app, KeyCode::Enter, w, h);
+        assert!(app.suspend.is_none());
+        backend_tui_key(&mut app, KeyCode::Esc, w, h);
+        assert!(app.confirm.is_none() && app.suspend.is_none());
+        assert_eq!(launches.load(Ordering::Relaxed), 0);
+
+        // A pre-action reply, even a ready reply, cannot land after the
+        // command. The replacement can report pending even on exit 0.
+        let (tx, rx) = mpsc::channel();
+        assert!(app.backend.cycle.begin());
+        app.backend.load = Some(rx);
+        app.backend.observe = Some(Arc::new(|| {
+            backend_fixture(
+                Some(Backend::LiteRt),
+                Some(BackendStatus::starting()),
+                LiteRtEligibility::NeedsPreflight,
+            )
+        }));
+        backend_tui_key(&mut app, KeyCode::Char(' '), w, h);
+        backend_tui_key(&mut app, KeyCode::Char('y'), w, h);
+        let action = app.suspend.take().expect("confirmed fixed action");
+        assert!(matches!(action, Suspend::BackendSwitch(Backend::LiteRt)));
+        assert_eq!(launches.load(Ordering::Relaxed), 0);
+        app.run_suspended_action(action);
+        app.refresh_after_suspend(true);
+        assert_eq!(launches.load(Ordering::Relaxed), 1);
+        let after = backend_tui_frame(&app, 120, 40);
+        assert!(after.contains("Configured: checking"), "{after}");
+        assert!(!after.contains("Active: Hybrid"), "{after}");
+        tx.send((
+            app.now(),
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(old)),
+                LiteRtEligibility::NeedsPreflight,
+            ),
+        ))
+        .unwrap();
+        app.poll();
+        assert!(app.backend.snapshot.is_none(), "discard the old reply");
+        drain_loads(&mut app);
+        let pending = backend_tui_frame(&app, 120, 40);
+        assert!(pending.contains("Configured: LiteRT"), "{pending}");
+        assert!(
+            pending.contains("Active: unconfirmed (engine starting)"),
+            "{pending}"
+        );
+        assert!(!pending.contains("Active: LiteRT"), "{pending}");
+        eprintln!("120x40 after successful command, restart pending\n{pending}");
+    }
+
+    #[test]
+    fn backend_tui_refreshes_after_delayed_successful_return() {
+        check_delayed_backend_reentry(0);
+    }
+
+    #[test]
+    fn backend_tui_refreshes_after_delayed_failed_return() {
+        check_delayed_backend_reentry(1);
+    }
+
+    fn check_delayed_backend_reentry(exit: i32) {
+        use irlume_common::backend_status::BackendStatus;
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let start = app.now();
+        app.clock_override = Some(start);
+        app.backend.snapshot = Some((
+            start,
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                LiteRtEligibility::NeedsPreflight,
+            ),
+        ));
+        app.backend.observe = Some(Arc::new(|| {
+            backend_fixture(
+                Some(Backend::LiteRt),
+                Some(BackendStatus::ready(backend_selection(Backend::LiteRt))),
+                LiteRtEligibility::NeedsPreflight,
+            )
+        }));
+        app.mock_sudo_status = Some(Box::new(move |cmd| {
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(
+                &args[args.len() - 5..],
+                ["auth", "backend", "set", "litert", "--yes"]
+            );
+            Ok(std::process::ExitStatus::from_raw(exit << 8))
+        }));
+        let (w, h) = (80, 24);
+        backend_tui_frame(&app, w, h);
+        backend_tui_key(&mut app, KeyCode::Char('s'), w, h);
+        backend_tui_key(&mut app, KeyCode::Char('y'), w, h);
+        let action = app.suspend.take().expect("explicit keyboard confirmation");
+        app.run_suspended_action(action);
+        let requested_while_cooked = app.backend.load.is_some();
+
+        // The cooked terminal waits for Enter after the child has exited.
+        // Move the clock past the full observation age before re-entry.
+        let returned = start + BackendPreferences::MAX_AGE + Duration::from_secs(2);
+        app.clock_override = Some(returned);
+        app.refresh_after_suspend(true);
+        assert!(app.light_load.is_none() && app.live_load.is_none() && app.profiles_load.is_none());
+        if exit != 0 {
+            assert!(app.error.is_some());
+            backend_tui_key(&mut app, KeyCode::Esc, w, h);
+        }
+        let checking = backend_tui_frame(&app, w, h);
+        assert!(checking.contains("Configured: checking"), "{checking}");
+        assert!(!checking.contains("engine ready"), "{checking}");
+        eprintln!("80x24 re-entry checking after exit {exit}\n{checking}");
+        drain_loads(&mut app);
+        let fresh = backend_tui_frame(&app, w, h);
+        assert!(fresh.contains("Configured: LiteRT"), "{fresh}");
+        assert!(
+            fresh.contains("Active: LiteRT (engine ready; not a face sign-in check)"),
+            "{fresh}"
+        );
+        assert_eq!(
+            app.backend.snapshot.as_ref().map(|(at, _)| *at),
+            Some(returned)
+        );
+        assert!(
+            !requested_while_cooked,
+            "the passive worker must wait for terminal re-entry"
+        );
+        eprintln!("80x24 re-entry fresh after exit {exit}\n{fresh}");
+    }
+
+    #[test]
+    fn backend_tui_discards_expired_ready_reply_and_reloads_without_waiting() {
+        use irlume_common::backend_status::BackendStatus;
+
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let started = app.now();
+        app.clock_override = Some(started + BackendPreferences::MAX_AGE);
+        let (tx, rx) = mpsc::channel();
+        assert!(app.backend.cycle.begin());
+        app.backend.load = Some(rx);
+        app.backend.observe = Some(Arc::new(|| {
+            backend_fixture(
+                Some(Backend::LiteRt),
+                Some(BackendStatus::starting()),
+                LiteRtEligibility::NeedsPreflight,
+            )
+        }));
+        tx.send((
+            started,
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                LiteRtEligibility::NeedsPreflight,
+            ),
+        ))
+        .unwrap();
+        app.poll();
+        assert!(
+            app.backend.load.is_some(),
+            "an expired result must start its replacement without waiting for the normal interval"
+        );
+        assert!(
+            app.backend.snapshot.is_none(),
+            "do not publish the expired ready result"
+        );
+        drain_loads(&mut app);
+        let fresh = backend_tui_frame(&app, 80, 24);
+        assert!(fresh.contains("Configured: LiteRT"), "{fresh}");
+        assert!(
+            fresh.contains("Active: unconfirmed (engine starting)"),
+            "{fresh}"
+        );
+        eprintln!("80x24 replacement for expired ready reply\n{fresh}");
+    }
+
+    #[test]
+    fn backend_tui_unsupported_without_reply_does_not_imply_daemon_failure() {
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        app.backend.snapshot = Some((
+            app.now(),
+            backend_fixture(Some(Backend::Hybrid), None, LiteRtEligibility::Unsupported),
+        ));
+        let (w, h) = (80, 24);
+        let initial = backend_tui_frame(&app, w, h);
+        assert!(initial.contains("Configured: Hybrid"), "{initial}");
+        assert!(
+            initial.contains("Active: unconfirmed (not reported on this install)"),
+            "{initial}"
+        );
+        assert!(!initial.contains("daemon absent, older"), "{initial}");
+        assert!(!initial.contains("Active: Hybrid"), "{initial}");
+        eprintln!("80x24 unsupported install without sideband\n{initial}");
+        backend_tui_key(&mut app, KeyCode::F(6), w, h);
+        for _ in 0..8 {
+            if app.focused_action().is_some_and(|(key, _)| key == "s") {
+                break;
+            }
+            backend_tui_key(&mut app, KeyCode::Down, w, h);
+        }
+        let focused = backend_tui_frame(&app, w, h);
+        assert!(focused.contains("LiteRT: unsupported install"), "{focused}");
+        assert!(focused.contains("[s] Change unavailable"), "{focused}");
+        assert!(!focused.contains("explicit set commands"), "{focused}");
+        backend_tui_key(&mut app, KeyCode::Enter, w, h);
+        assert!(app.confirm.is_none() && app.suspend.is_none());
+        let inspected = backend_tui_frame(&app, w, h);
+        assert!(
+            inspected.contains("LiteRT is unsupported on this install"),
+            "{inspected}"
+        );
+        eprintln!("80x24 unsupported details via focused Enter\n{inspected}");
+    }
+
+    #[test]
+    fn backend_tui_loading_is_visible_and_never_guesses_a_target() {
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        for (w, h) in [(80, 24), (120, 40)] {
+            let frame = backend_tui_frame(&app, w, h);
+            assert!(frame.contains("Inference backend"), "{frame}");
+            assert!(frame.contains("Configured: checking"), "{frame}");
+            assert!(frame.contains("Active: unconfirmed"), "{frame}");
+            eprintln!("{w}x{h} initial checking\n{frame}");
+            backend_tui_key(&mut app, KeyCode::Char('s'), w, h);
+            assert!(app.confirm.is_none() && app.suspend.is_none());
+        }
+    }
+
+    #[test]
+    fn backend_tui_disabled_states_and_stale_confirmations_do_not_schedule_a_switch() {
+        use irlume_common::backend_status::BackendStatus;
+        let _guard = dead_socket();
+        let hybrid = backend_selection(Backend::Hybrid);
+        let litert = backend_selection(Backend::LiteRt);
+        for (selected, reply, eligibility, expected) in [
+            (
+                None,
+                None,
+                LiteRtEligibility::NeedsPreflight,
+                "Configured: invalid selection",
+            ),
+            (
+                Some(Backend::Hybrid),
+                None,
+                LiteRtEligibility::NeedsPreflight,
+                "daemon absent, older or not reporting",
+            ),
+            (
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(litert)),
+                LiteRtEligibility::NeedsPreflight,
+                "stale or mismatched report",
+            ),
+            (
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(hybrid)),
+                LiteRtEligibility::Unsupported,
+                "LiteRT: unsupported install",
+            ),
+            (
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(hybrid)),
+                LiteRtEligibility::MissingPayload,
+                "LiteRT: optional payload missing",
+            ),
+            (
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(hybrid)),
+                LiteRtEligibility::Unconfirmed,
+                "LiteRT: eligibility unconfirmed",
+            ),
+        ] {
+            let mut app = test_app();
+            app.screen = SC_SETTINGS;
+            app.backend.snapshot = Some((app.now(), backend_fixture(selected, reply, eligibility)));
+            let frame = backend_tui_frame(&app, 120, 40);
+            assert!(frame.contains(expected), "{frame}");
+            assert!(frame.contains("Change unavailable"), "{frame}");
+            if eligibility == LiteRtEligibility::Unsupported {
+                assert!(frame.contains("irlume auth backend status"), "{frame}");
+                assert!(!frame.contains("explicit set commands"), "{frame}");
+            } else {
+                assert!(frame.contains("explicit set commands"), "{frame}");
+            }
+            assert!(!frame.contains("Select LiteRT (asks first)"), "{frame}");
+            backend_tui_key(&mut app, KeyCode::Char('s'), 120, 40);
+            assert!(app.confirm.is_none() && app.suspend.is_none(), "{expected}");
+            eprintln!("120x40 {expected}\n{frame}");
+        }
+
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let now = app.now();
+        let mut refused = backend_fixture(
+            Some(Backend::Hybrid),
+            None,
+            LiteRtEligibility::NeedsPreflight,
+        );
+        refused.observation.query_error = Some(std::io::ErrorKind::PermissionDenied);
+        app.backend.snapshot = Some((now, refused));
+        let frame = backend_tui_frame(&app, 80, 24);
+        assert!(
+            frame.contains("Active: unconfirmed (passive status refused)"),
+            "{frame}"
+        );
+        backend_tui_key(&mut app, KeyCode::Char('s'), 80, 24);
+        assert!(app.confirm.is_none() && app.suspend.is_none());
+        eprintln!("80x24 passive status refused\n{frame}");
+
+        app.clock_override = Some(now);
+        app.backend.snapshot = Some((
+            now,
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(hybrid)),
+                LiteRtEligibility::NeedsPreflight,
+            ),
+        ));
+        backend_tui_frame(&app, 80, 24);
+        backend_tui_key(&mut app, KeyCode::Char('s'), 80, 24);
+        assert!(app.confirm.is_some());
+        app.clock_override = Some(now + BackendPreferences::MAX_AGE);
+        backend_tui_key(&mut app, KeyCode::Char('y'), 80, 24);
+        assert!(app.confirm.is_none() && app.suspend.is_none());
+        let stale = backend_tui_frame(&app, 80, 24);
+        assert!(stale.contains("Configured: stale observation"), "{stale}");
+        assert!(stale.contains("Active: unconfirmed"), "{stale}");
+        assert!(!stale.contains("engine ready"), "{stale}");
+        eprintln!("80x24 expired previously confirmed Hybrid\n{stale}");
+    }
+
+    #[test]
+    fn backend_tui_restore_is_clickable_when_litert_is_down_and_refreshes_after_failure() {
+        use irlume_common::backend_status::BackendStatus;
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use std::os::unix::process::ExitStatusExt as _;
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let litert = backend_selection(Backend::LiteRt);
+        app.backend.snapshot = Some((
+            app.now(),
+            backend_fixture(
+                Some(Backend::LiteRt),
+                Some(BackendStatus::ready(litert)),
+                LiteRtEligibility::NeedsPreflight,
+            ),
+        ));
+        let ready = backend_tui_frame(&app, 120, 40);
+        assert!(
+            ready.contains("Active: LiteRT (engine ready; not a face sign-in check)"),
+            "{ready}"
+        );
+        eprintln!("120x40 confirmed LiteRT\n{ready}");
+
+        app.backend.snapshot = Some((
+            app.now(),
+            backend_fixture(
+                Some(Backend::LiteRt),
+                None,
+                LiteRtEligibility::MissingPayload,
+            ),
+        ));
+        let (w, h) = (120, 40);
+        let before = backend_tui_frame(&app, w, h);
+        assert!(before.contains("Configured: LiteRT"), "{before}");
+        assert!(before.contains("Active: unconfirmed"), "{before}");
+        assert!(before.contains("Restore Hybrid"), "{before}");
+        eprintln!("120x40 LiteRT down, restore available\n{before}");
+        let target = target_rect(&app, |click| {
+            matches!(click, Click::Key(KeyCode::Char('s')))
+        })
+        .expect("restore row hit target");
+        let click = |app: &mut App, target: Rect| {
+            app.on_window_event(
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: target.x,
+                    row: target.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                Rect::new(0, 0, w, h),
+            );
+        };
+        click(&mut app, target);
+        let modal = backend_tui_frame(&app, w, h);
+        assert!(modal.contains("Restore Hybrid?"), "{modal}");
+        assert!(app.suspend.is_none());
+        let approve = target_rect(&app, |click| {
+            matches!(click, Click::DialogKey(KeyCode::Char('y')))
+        })
+        .expect("confirmation hit target");
+        app.mock_sudo_status = Some(Box::new(|cmd| {
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(
+                &args[args.len() - 5..],
+                ["auth", "backend", "set", "hybrid", "--yes"]
+            );
+            Ok(std::process::ExitStatus::from_raw(1 << 8))
+        }));
+        app.backend.observe = Some(Arc::new(|| {
+            backend_fixture(
+                Some(Backend::Hybrid),
+                None,
+                LiteRtEligibility::MissingPayload,
+            )
+        }));
+        click(&mut app, approve);
+        let action = app.suspend.take().expect("clicked confirm");
+        assert!(matches!(action, Suspend::BackendSwitch(Backend::Hybrid)));
+        app.run_suspended_action(action);
+        app.refresh_after_suspend(true);
+        let failure = backend_tui_frame(&app, w, h);
+        assert!(failure.contains("selection may have changed"), "{failure}");
+        eprintln!("120x40 failed command\n{failure}");
+        drain_loads(&mut app);
+        backend_tui_key(&mut app, KeyCode::Esc, w, h);
+        let after = backend_tui_frame(&app, w, h);
+        assert!(after.contains("Configured: Hybrid"), "{after}");
+        assert!(after.contains("Active: unconfirmed"), "{after}");
+        assert!(!after.contains("Active: Hybrid"), "{after}");
+        eprintln!("120x40 refreshed after failure\n{after}");
+    }
+
     #[test]
     fn settings_sensor_policy_displays_observed_experimental_policy_without_writing() {
         let _guard = dead_socket();
@@ -26840,6 +28651,7 @@ mod tests {
         let mut app = test_app();
         let (_tx, rx) = mpsc::channel();
         app.enroll = Some(EnrollUi {
+            generation: None,
             session_merge: None,
             rx,
             stop: Arc::new(AtomicBool::new(false)),

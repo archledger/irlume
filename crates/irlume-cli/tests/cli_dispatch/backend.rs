@@ -73,7 +73,30 @@ fn auth_backend_usage_errors_and_passive_status_are_distinct() {
         "passive backend status",
     );
     assert_eq!(output.0, 0, "{output:?}");
-    assert!(output.1.contains("Configured: Hybrid"), "{output:?}");
+    // The record is read through a trusted walk from `/` (ADR-0042 §1), and this
+    // sandbox shows the host's root. An ordinary user's namespace shows that as
+    // owned by "nobody", so there the default cannot be established; only tests
+    // run as real root see it root-owned. Either way the line must be exact.
+    let owner = run(
+        &mut support::isolated_root_command(
+            &sb.root,
+            "/bin/sh",
+            &["-c", "test -O / && echo root-owned || echo other"],
+            &[],
+            &[],
+            &[],
+        ),
+        "owner of the sandbox root",
+    );
+    let configured = if owner.1.trim() == "root-owned" {
+        "Configured: Hybrid"
+    } else {
+        "Configured: unconfirmed"
+    };
+    assert!(
+        output.1.lines().any(|line| line.starts_with(configured)),
+        "{owner:?} {output:?}"
+    );
     let active = output
         .1
         .lines()

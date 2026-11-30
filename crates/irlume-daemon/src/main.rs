@@ -10839,13 +10839,15 @@ fn dispatch_after_authorization(
                 // copy of the key.
                 if matches!(store.store_is_encrypted(&user), Ok(Some(true))) {
                     let remedy = if store.recovery_path(&user).exists() {
-                        "restore it with the recovery passphrase: irlume recovery restore"
+                        "the recovery passphrase already set can restore it: \
+                         irlume recovery restore"
                     } else {
-                        "no recovery passphrase is set, so re-enroll to use face login again"
+                        "no recovery passphrase is set to restore it, so re-enroll to use face \
+                         login again"
                     };
                     return Response::Error(format!(
                         "the templates of '{user}' are sealed under a template key that is \
-                         missing, so no recovery passphrase was set; {remedy}"
+                         missing, and nothing was changed; {remedy}"
                     ));
                 }
                 let loaded = match store.load(&user) {
@@ -26703,6 +26705,8 @@ mod tests {
             Response::Error(msg) => {
                 assert!(msg.contains("template key that is missing"), "{msg}");
                 assert!(msg.contains("irlume recovery restore"), "{msg}");
+                assert!(msg.contains("recovery passphrase already set"), "{msg}");
+                assert!(!msg.contains("no recovery passphrase was set"), "{msg}");
             }
             other => panic!("setup over sealed templates without a key must Error, got {other:?}"),
         }

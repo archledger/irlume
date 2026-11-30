@@ -287,11 +287,11 @@ fn lease_refusal(error: SelectionError) -> io::Error {
             "the shared engine lease could not be taken ({error}): another process holds it, \
              so a backend change is in progress"
         ),
+        // The error names the lock file, from the path the check refused.
         SelectionError::MalformedLockFile { .. } => format!(
-            "the shared engine lease could not be taken ({error}). Its lock file is {}: one \
-             with another owner, link count or mode is refused, and the repair is to remove it \
-             as root while irlumed is stopped",
-            irlume_common::backend::ENGINE_LOCK_PATH
+            "the shared engine lease could not be taken ({error}): one with another owner, \
+             link count or mode is refused, and the repair is to remove it as root while \
+             irlumed is stopped"
         ),
         _ => format!(
             "the shared engine lease could not be taken ({error}). Its lock file is {}",
@@ -836,9 +836,12 @@ mod tests {
             path: Path::new(irlume_common::backend::ENGINE_LOCK_PATH).to_path_buf(),
         })
         .to_string();
-        assert!(
-            refusal.contains(irlume_common::backend::ENGINE_LOCK_PATH),
-            "{refusal}"
+        assert_eq!(
+            refusal
+                .matches(irlume_common::backend::ENGINE_LOCK_PATH)
+                .count(),
+            1,
+            "the lock file is named once: {refusal}"
         );
         assert!(refusal.contains("remove it as root"), "{refusal}");
         assert!(

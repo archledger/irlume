@@ -259,6 +259,35 @@ pub(crate) mod testenv {
         }
     }
 
+    /// Points `IRLUME_STATE_DIR` at a fresh directory until dropped. The pending
+    /// account-wide removal marker is read under the state root on every lock,
+    /// load and store check, and the LiteRT key directory is scanned under it,
+    /// so a test that leaves the root unset reads the installed system's: that
+    /// fails closed wherever the directory exists (seen on a developer host).
+    /// Take [`ENV_LOCK`] first.
+    pub(crate) struct StateRoot(String, Option<std::ffi::OsString>);
+
+    impl StateRoot {
+        pub(crate) fn set(tag: &str) -> Self {
+            let dir = crate::test_tmp_dir(&format!("{tag}-state-root"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create the state root");
+            let previous = std::env::var_os("IRLUME_STATE_DIR");
+            std::env::set_var("IRLUME_STATE_DIR", &dir);
+            Self(dir, previous)
+        }
+    }
+
+    impl Drop for StateRoot {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(previous) => std::env::set_var("IRLUME_STATE_DIR", previous),
+                None => std::env::remove_var("IRLUME_STATE_DIR"),
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// Holds a directory at mode 0300 (write and search, no read) and sets it
     /// to 0700 when dropped. Declare it after the guard that removes the
     /// directory, so it drops first. The probe fails the test where read

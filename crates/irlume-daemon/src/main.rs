@@ -18260,6 +18260,10 @@ mod tests {
         // `env_lock()`, so taking it again here would deadlock on a
         // non-reentrant mutex. See `env_lock`.
         let _summary_guard = enrollment_summary_test_lock();
+        // The listing's store check reads the pending account-wide removal
+        // marker under the state root: kept off this machine's, where it fails
+        // closed on an installed host.
+        let _sandbox = sandbox("listing-published-summary");
         #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
         let me = users::name_for_uid(unsafe { libc::getuid() }).unwrap_or_else(|| "root".into());
         let peer = Peer {

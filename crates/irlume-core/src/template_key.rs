@@ -1988,6 +1988,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         // Never the host TPM, even if the check were missing.
         let _tpm = crate::testenv::NoTpm::set();
+        let _state = crate::testenv::StateRoot::set("key-uid-reseal");
         let dir = PathBuf::from(crate::test_tmp_dir("key-uid-reseal"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2228,6 +2229,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         // Never the host TPM, even if the check were missing.
         let _tpm = crate::testenv::NoTpm::set();
+        let _state = crate::testenv::StateRoot::set("rec-uid");
         let rec = crate::test_tmp_dir("rec-uid");
         let tk = crate::test_tmp_dir("tk-uid");
         let _ = std::fs::remove_dir_all(&rec);
@@ -2407,6 +2409,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("readonly-lock");
         let dir = PathBuf::from(crate::test_tmp_dir("readonly-lock"));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", &dir);
@@ -2423,6 +2426,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("readonly-try-lock");
         let dir = PathBuf::from(crate::test_tmp_dir("readonly-try-lock"));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", &dir);
@@ -2488,6 +2492,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("template-state-lock");
         let dir = PathBuf::from(crate::test_tmp_dir("template-state-lock"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2525,6 +2530,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("template-state-lock-mode");
         let dir = PathBuf::from(crate::test_tmp_dir("template-state-lock-mode"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3218,6 +3224,7 @@ mod tests {
     #[test]
     fn recovery_restore_rejects_wrong_passphrase() {
         let _g = ENV_LOCK.lock().unwrap();
+        let _state = crate::testenv::StateRoot::set("rec-wrongpass");
         let rec = crate::test_tmp_dir("rec-wrongpass");
         let tk = crate::test_tmp_dir("tk-wrongpass");
         let _ = std::fs::remove_dir_all(&rec);
@@ -3250,6 +3257,7 @@ mod tests {
     #[test]
     fn setup_recovery_refuses_a_short_passphrase_and_keeps_the_envelope() {
         let _g = ENV_LOCK.lock().unwrap();
+        let _state = crate::testenv::StateRoot::set("rec-floor");
         let rec = crate::test_tmp_dir("rec-floor");
         let tk = crate::test_tmp_dir("tk-floor");
         let _ = std::fs::remove_dir_all(&rec);

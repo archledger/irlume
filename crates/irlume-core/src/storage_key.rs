@@ -2758,6 +2758,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("storage-key-census");
         let dir = crate::test_tmp_dir("storage-key-census");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(format!("{dir}/keyring")).unwrap();
@@ -2814,6 +2815,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("storage-key-accounts");
         let dir = crate::test_tmp_dir("storage-key-named");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(format!("{dir}/keyring")).unwrap();
@@ -2888,6 +2890,7 @@ mod tests {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _state = crate::testenv::StateRoot::set("storage-key-handle");
         let dir = crate::test_tmp_dir("storage-key-repoint");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(format!("{dir}/keyring")).unwrap();

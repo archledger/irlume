@@ -281,8 +281,8 @@ void video_format(const Route &r, uint32_t pixelformat, unsigned width, unsigned
         failed("video-fmt", EINVAL);
 }
 
-// REQBUFS COUNT and every buffer queued, mapped for reading where MAP says so.
-void queue_buffers(Route &r, unsigned count, bool map)
+// REQBUFS COUNT and every buffer mapped for reading and queued.
+void queue_buffers(Route &r, unsigned count)
 {
     reqbufs(r, count);
     for (unsigned i = 0; i < count; i++) {
@@ -294,13 +294,11 @@ void queue_buffers(Route &r, unsigned count, bool map)
         b.m.planes = &plane;
         b.length = 1;
         must(r.video, VIDIOC_QUERYBUF, &b, "querybuf");
-        if (map) {
-            void *p = mmap(nullptr, plane.length, PROT_READ, MAP_SHARED, r.video, plane.m.mem_offset);
-            if (p == MAP_FAILED)
-                failed("mmap", errno);
-            r.maps.push_back(static_cast<const uint8_t *>(p));
-            r.lengths.push_back(plane.length);
-        }
+        void *p = mmap(nullptr, plane.length, PROT_READ, MAP_SHARED, r.video, plane.m.mem_offset);
+        if (p == MAP_FAILED)
+            failed("mmap", errno);
+        r.maps.push_back(static_cast<const uint8_t *>(p));
+        r.lengths.push_back(plane.length);
         must(r.video, VIDIOC_QBUF, &b, "qbuf");
     }
 }
@@ -347,7 +345,7 @@ void prepare(Route &r, const Setup &s)
     v4l2_control control {V4L2_CID_VBLANK, vblank};
     must(r.sensor, VIDIOC_S_CTRL, &control, "vblank");
     video_format(r, s.pixelformat, s.width, s.height, s.bytesperline, s.sizeimage);
-    queue_buffers(r, kBuffers, true);
+    queue_buffers(r, kBuffers);
     v4l2_event_subscription sub {};
     sub.type = V4L2_EVENT_FRAME_SYNC;
     sub.id = 0;

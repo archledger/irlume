@@ -29,8 +29,10 @@ PORT_FREE = frozenset((
     "cio2_probe", "cio2_pci_probe", "cio2_remove", "cio2_pci_remove", "cio2_runtime_suspend",
     "cio2_runtime_resume", "cio2_suspend", "cio2_resume", "cio2_device", "cio2_pm_ops"))
 PORT_SUBSTITUTIONS = (("&cio2->pci_dev->dev", "cio2->dev"), ("cio2->pci_dev->irq", "cio2->irq"))
-PORT_BOUNDARY = frozenset((
+# The run the port adds right after the last #include of ipu3-cio2.c, line for line.
+PORT_INCLUDE_BLOCK = (
     '#include "book2_lab_hw.h"',
+    "",
     "/* lab: simulated MMIO; see book2_lab_hw.h */",
     "#undef readl",
     "#define readl(addr) book2_lab_cio2_readl(addr)",
@@ -39,9 +41,7 @@ PORT_BOUNDARY = frozenset((
     "/* lab: instances are never freed, so no lock is ever destroyed and a",
     " * descriptor that outlives the registration can still lock it. */",
     "#define mutex_destroy(lock) do { } while (0)",
-    "\tstruct device *dev;",
-    "\tint irq;",
-))
+)
 LAB_COMMENT = re.compile(r"\s*/\* lab:(?:(?!\*/).)*\*/$")
 COMMENT_LINE = re.compile(r"\s*/\*(?:(?!\*/).)*\*/\s*")
 
@@ -151,42 +151,88 @@ def _substitute(line: str) -> str:
     return line
 
 
-def check_port(text: str) -> list:
-    """Outside the free functions, each removed device or interrupt line must come back substituted.
+def _port_run(path: str, where: str, before, after, removed: list, added: list, counts: dict) -> list:
+    """Check one run of consecutive changed lines outside the free functions."""
+    sources = [line for line in removed if any(old in line for old, _ in PORT_SUBSTITUTIONS)]
+    if sources:
+        # Substitutions pair by position: the i-th removed line comes back as the i-th added line.
+        if len(sources) != len(removed) or len(added) != len(removed):
+            return [f"port run is not one substitution per line: {where}: removed {removed}, added {added}"]
+        problems = []
+        for old, new in zip(removed, added):
+            bare = LAB_COMMENT.sub("", new)
+            if bare == new or bare != _substitute(old):
+                problems.append(f"port substitution does not match its removed line: {where}: -{old} +{new}")
+        return problems
+    if removed == ["struct pci_dev;"]:
+        counts["declaration"] += 1
+        if path != "ipu3-cio2.h" or len(added) != 1 or not _lab_comment_line(added[0]):
+            return [f"port removes the forward declaration outside the header or without one lab comment: {where}"]
+        return []
+    if removed:
+        return [f"port removes a line outside the boundary: {where}: -{line}" for line in removed]
+    if tuple(added) == PORT_INCLUDE_BLOCK:
+        counts["include"] += 1
+        if path != "ipu3-cio2.c" or before is None or not before.startswith("#include ") or \
+                (after is not None and after.startswith("#include")):
+            return [f"port adds the include block anywhere but after the includes: {where}"]
+        return []
+    return [f"port adds a line outside the boundary: {where}: +{line}" for line in added
+            if line.strip() and (line in PORT_INCLUDE_BLOCK or not _lab_comment_line(line))]
+
+
+def _lab_comment_line(line: str) -> bool:
+    """A complete comment holding lab:, closed on its own line, with nothing after it."""
+    return COMMENT_LINE.fullmatch(line) is not None and "lab:" in line
+
+
+def check_port(text: str, complete: bool = False, pristine=None) -> list:
+    """Outside the free functions, the port changes only the boundary, each part in its own place.
 
     The free region comes only from the hunk header and from context and removed lines, never
-    from an added line. Outside it, the removed lines that hold an old form, substituted, must
-    equal one for one and in order the added lines that are not a boundary line, a blank line or a
-    comment line, each stripped of one trailing lab: comment.
+    from an added line. Outside it, each run of consecutive changed lines is one of: substitutions
+    paired by position, the header's forward declaration replaced by one lab comment, the include
+    block right after the last include, or complete lab comment lines. Each region appears at most
+    once; with COMPLETE, exactly once. With PRISTINE ({file name: text}), the include block must
+    follow the last #include line of the pinned ipu3-cio2.c.
     """
     problems = []
+    counts = {"include": 0, "declaration": 0}
     for f, h in _changed(text):
         current = defined_name(h.header, tables=True)
+        old_no = h.old_start - 1
+        before = before_no = None
         removed, added = [], []
-        for tag, line in h.lines:
-            if tag != "+":
-                current = defined_name(line) or current
-            if tag == " " or current in PORT_FREE:
+        start = None
+        for tag, line in h.lines + [(" ", None)]:
+            if tag == " ":
+                if removed or added:
+                    where = f"{f.path} @@ {h.header} (run at old line {start})"
+                    included = counts["include"]
+                    problems += _port_run(f.path, where, before, line, removed, added, counts)
+                    if pristine and counts["include"] > included:
+                        last = max(i + 1 for i, text_line in enumerate(pristine[f.path].splitlines())
+                                   if text_line.startswith("#include"))
+                        if before_no != last:
+                            problems.append(f"port include block follows old line {before_no}, "
+                                            f"not the last #include at {last}: {where}")
+                    removed, added, start = [], [], None
+                if line is not None:
+                    old_no += 1
+                    before, before_no = line, old_no
+                    current = defined_name(line) or current
                 continue
-            where = f"{f.path} @@ {h.header}: {tag}{line}"
             if tag == "-":
-                if any(old in line for old, _ in PORT_SUBSTITUTIONS):
-                    removed.append(_substitute(line))
-                elif line not in ("struct pci_dev;", "\tstruct pci_dev *pci_dev;"):
-                    problems.append(f"port removes a line outside the boundary: {where}")
-            elif line in PORT_BOUNDARY or LAB_COMMENT.sub("", line) in PORT_BOUNDARY or not line.strip():
+                old_no += 1
+                current = defined_name(line) or current
+            if start is None:
+                start = old_no + (0 if tag == "-" else 1)
+            if current in PORT_FREE:
                 continue
-            elif COMMENT_LINE.fullmatch(line):
-                if "lab:" not in line:
-                    problems.append(f"port adds a comment without lab: {where}")
-            else:
-                bare = LAB_COMMENT.sub("", line)
-                if bare == line:
-                    problems.append(f"port adds a line without a lab: comment: {where}")
-                added.append(bare)
-        if removed != added:
-            problems.append(f"port changes more than the device and interrupt lines: {f.path} @@ {h.header}: "
-                            f"removed {removed}, added {added}")
+            (removed if tag == "-" else added).append(line)
+    for region, count in counts.items():
+        if count > 1 or (complete and count != 1):
+            problems.append(f"port has the {region} region {count} times, expected once")
     return problems
 
 
@@ -389,7 +435,7 @@ def check_hooks(text: str) -> list:
 def check_patches() -> list:
     port = PORT_PATCH.read_text()
     instrumentation = INSTRUMENTATION_PATCH.read_text()
-    return (check_port(port) + check_lab_comments(port) + check_context(port) +
+    return (check_port(port, complete=True) + check_lab_comments(port) + check_context(port) +
             check_removals(instrumentation) + check_additions(instrumentation) + check_context(instrumentation))
 
 
@@ -432,6 +478,11 @@ def apply(pinned, out, patches, backups_ok: bool = False) -> None:
 
 
 def materialize(pinned, out) -> None:
+    source = Path(pinned) / DRIVER_DIR
+    problems = check_port(PORT_PATCH.read_text(), complete=True,
+                          pristine={name: (source / name).read_text() for name in FILES})
+    if problems:
+        raise LabError("\n".join(problems))
     apply(pinned, out, (PORT_PATCH, INSTRUMENTATION_PATCH))
     problems = check_hooks((Path(out) / "ipu3-cio2.c").read_text())
     if problems:

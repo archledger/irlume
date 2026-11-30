@@ -203,6 +203,59 @@ class PatchTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(lc.check_port(hunk_patch("ipu3-cio2.c", stop, lines)), name)
 
+    def test_port_check_binds_lines_to_positions_and_regions(self):
+        stop = "static void cio2_vb2_stop_streaming(struct vb2_queue *vq)"
+        real = lc.parse_patch(lc.PORT_PATCH.read_text())[0].hunks[0]
+        block = [tag + line for tag, line in real.lines if tag == "+"]
+        include_hunk = "".join(f"{tag}{line}\n" for tag, line in real.lines)
+        include_patch = f"--- a/ipu3-cio2.c\n+++ b/ipu3-cio2.c\n@@ -34,4 +34,14 @@\n{include_hunk}"
+        cases = {
+            "a substitution moved past a context line": hunk_patch("ipu3-cio2.c", stop, [
+                "+\tsynchronize_irq(cio2->irq); /* lab: simulated line */", " \tcio2_hw_exit(cio2, q);",
+                "-\tsynchronize_irq(cio2->pci_dev->irq);"]),
+            "a removed line split across two added lines": hunk_patch("ipu3-cio2.c", stop, [
+                "-\tstruct device *dev = &cio2->pci_dev->dev;", "+\tstruct device *dev = /* lab: a */",
+                "+\t\tcio2->dev; /* lab: b */"]),
+            "an unterminated comment opener before a pinned statement": hunk_patch("ipu3-cio2.c", stop, [
+                " \tint r;", "+/* lab: instances are never freed, so no lock is ever destroyed and a",
+                " \tcio2_hw_exit(cio2, q);"]),
+            "int irq outside the device struct": hunk_patch("ipu3-cio2.c", stop, [
+                " \tint r;", "+\tint irq;", " \tcio2_hw_exit(cio2, q);"]),
+            "int irq with a lab comment outside the device struct": hunk_patch("ipu3-cio2.c", stop, [
+                " \tint r;", "+\tint irq; /* lab: from book2_lab_cio2_irq() */", " \tcio2_hw_exit(cio2, q);"]),
+            "the forward declaration removed from the source file": hunk_patch("ipu3-cio2.c", "", [
+                "-struct pci_dev;", "+/* lab: the port names a platform device, not a PCI one */"]),
+            "the include block after a statement": hunk_patch("ipu3-cio2.c", stop, [" \tint r;"] + block +
+                                                              [" \tcio2_hw_exit(cio2, q);"]),
+            "the include block with a line twice": include_patch.replace(
+                "+#undef writel\n", "+#undef writel\n+#undef writel\n").replace("+14 @@", "+15 @@"),
+            "the include block twice": include_patch + include_patch.split("\n", 2)[2],
+        }
+        for line in ("#define readl(addr) book2_lab_cio2_readl(addr)", "#undef readl",
+                     "#define mutex_destroy(lock) do { } while (0)", '#include "book2_lab_hw.h"',
+                     "/* lab: simulated MMIO; see book2_lab_hw.h */"):
+            cases[f"{line} in a function"] = hunk_patch("ipu3-cio2.c", stop, [
+                " \tint r;", "+" + line, " \tcio2_hw_exit(cio2, q);"])
+        self.assertEqual(lc.check_port(include_patch), [])
+        for name, patch in cases.items():
+            with self.subTest(name):
+                self.assertTrue(lc.check_port(patch), name)
+
+    def test_port_check_requires_each_region_once(self):
+        self.assertEqual(lc.check_port(lc.PORT_PATCH.read_text(), complete=True), [])
+        self.assertTrue(lc.check_port(hunk_patch("ipu3-cio2.c", "static int cio2_probe(void)", [" {"]),
+                                      complete=True))
+
+    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+    def test_port_include_block_follows_the_last_pinned_include(self):
+        pristine = {name: (LINUX / lc.DRIVER_DIR / name).read_text() for name in lc.FILES}
+        text = lc.PORT_PATCH.read_text()
+        self.assertEqual(lc.check_port(text, complete=True, pristine=pristine), [])
+        early = dict(pristine)
+        early["ipu3-cio2.c"] = pristine["ipu3-cio2.c"].replace('#include "ipu3-cio2.h"\n',
+                                                               '#include "ipu3-cio2.h"\n#include <linux/x.h>\n')
+        self.assertTrue(lc.check_port(text, complete=True, pristine=early))
+
     def test_port_adds_the_19_substituted_lines(self):
         pairs = []
         for f in lc.parse_patch(lc.PORT_PATCH.read_text()):

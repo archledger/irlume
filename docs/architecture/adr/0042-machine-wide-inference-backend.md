@@ -344,3 +344,14 @@ and `PropagatesStopTo`, all empty in the stock layout. The 2026-11-30
 re-capture of the same released package records these values. Every
 recheck reads them again; an entry that appears after admission is a
 changed unit (#1448).
+
+## Amendment 2026-11-30: each unit resumes its own state
+
+Sections 6.6 and 6.7: the switch remembers each unit's own state from the
+read before the stop, and both the resume before publication and the
+start after it start only the units that were up then, socket first. A
+listening socket whose service was stopped comes back as a listening
+socket, and the service is left to socket activation. Nothing then
+confirms the selection, so the reply says it is saved and not confirmed
+active. Masked or disabled units and a pair that was stopped stay as they
+were (#1448).

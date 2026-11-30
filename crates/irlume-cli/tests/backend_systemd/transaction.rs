@@ -467,6 +467,131 @@ fn units_that_were_stopped_are_not_started() {
     }
 }
 
+/// A host that will run the transaction for `target`: Hybrid recovery
+/// needs a record to remove.
+fn for_target(mut host: Scripted, target: Backend) -> Scripted {
+    if target == Backend::Hybrid {
+        host.record = Err(SelectionError::Invalid);
+    }
+    host
+}
+
+#[test]
+fn a_listening_socket_with_an_idle_service_resumes_only_the_socket_after_a_refusal() {
+    let mut host = for_target(Scripted::listening(), Backend::Hybrid);
+    host.contended.insert("EngineExclusive");
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    assert!(
+        matches!(outcome, Err(ActivationError::EngineFence(_))),
+        "{outcome:?}"
+    );
+    let host = &adapter.host;
+    assert!(host.asked("run:Systemctl --system stop irlumed.socket"));
+    assert!(host.published.is_empty());
+    assert_eq!(host.started_units(), [SOCKET_UNIT], "{:?}", host.log);
+    assert_eq!(
+        adapter.report().settled,
+        Some(["active".to_owned(), "inactive".to_owned()])
+    );
+}
+
+#[test]
+fn a_listening_socket_with_an_idle_service_is_saved_with_only_the_socket_started() {
+    let mut host = for_target(Scripted::listening(), Backend::Hybrid);
+    serving(&mut host);
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    // The service is left to socket activation: nothing was there to
+    // confirm, so the selection is saved and not confirmed active.
+    assert!(
+        matches!(outcome, Err(ActivationError::Pending { selection, reason: PendingReason::NotConfirmed }) if selection == Selection::default()),
+        "{outcome:?}"
+    );
+    let host = &adapter.host;
+    assert_eq!(host.published, [None]);
+    assert_eq!(host.started_units(), [SOCKET_UNIT], "{:?}", host.log);
+    assert!(!host.asked("status"), "{:?}", host.log);
+    let report = adapter.report();
+    assert_eq!((report.were_active, report.started), (Some(true), true));
+    assert!(!report.stopped);
+    assert_eq!(
+        report.settled,
+        Some(["active".to_owned(), "inactive".to_owned()])
+    );
+}
+
+#[test]
+fn units_that_were_both_active_are_both_started_after_a_refusal_and_after_publication() {
+    for target in [Backend::LiteRt, Backend::Hybrid] {
+        for refused in [true, false] {
+            let mut host = for_target(Scripted::running(), target);
+            serving(&mut host);
+            if refused {
+                host.contended.insert("EngineExclusive");
+            }
+            let (outcome, adapter) = switch(host, target, true);
+            let name = format!("{target:?}, refused {refused}");
+            assert_eq!(outcome.is_ok(), !refused, "{name}: {outcome:?}");
+            assert_eq!(
+                adapter.host.started_units(),
+                [SOCKET_UNIT, SERVICE_UNIT],
+                "{name}: {:?}",
+                adapter.host.log
+            );
+        }
+    }
+}
+
+#[test]
+fn units_that_were_both_stopped_are_not_started_after_a_refusal_or_after_publication() {
+    for target in [Backend::LiteRt, Backend::Hybrid] {
+        for refused in [true, false] {
+            let mut host = for_target(Scripted::at(Phase::Stopped), target);
+            if refused {
+                host.contended.insert("EngineExclusive");
+            }
+            let (outcome, adapter) = switch(host, target, true);
+            let name = format!("{target:?}, refused {refused}");
+            assert!(outcome.is_err(), "{name}: nothing confirms a stopped pair");
+            assert!(
+                adapter.host.started_units().is_empty(),
+                "{name}: {:?}",
+                adapter.host.log
+            );
+        }
+    }
+}
+
+#[test]
+fn a_service_that_was_active_and_fails_to_start_after_publication_is_never_confirmed() {
+    for target in [Backend::LiteRt, Backend::Hybrid] {
+        let mut host = for_target(Scripted::running(), target);
+        serving(&mut host);
+        host.script.start_refused.insert(SERVICE_UNIT);
+        let (outcome, adapter) = switch(host, target, true);
+        assert!(
+            matches!(
+                outcome,
+                Err(ActivationError::Pending {
+                    reason: PendingReason::StartupFailed,
+                    ..
+                })
+            ),
+            "{target:?}: {outcome:?}"
+        );
+        let host = &adapter.host;
+        assert_eq!(host.published.len(), 1, "{target:?}");
+        assert_eq!(host.started_units(), [SOCKET_UNIT, SERVICE_UNIT]);
+        assert!(!host.asked("status"), "{target:?}: nothing was confirmed");
+        assert!(
+            adapter.report().refusal.as_ref().is_some_and(
+                |(_, detail)| detail.contains("systemctl start irlumed.service failed")
+            ),
+            "{target:?}: {:?}",
+            adapter.report()
+        );
+    }
+}
+
 #[test]
 fn nothing_is_removed_while_the_stop_is_unproven() {
     // The service does not stop.

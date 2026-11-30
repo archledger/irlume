@@ -313,6 +313,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- A backend switch that stopped a listening socket whose service was
+  idle starts only the socket again, after a refusal and after the
+  selection is saved, and leaves the service to socket activation. The
+  reply then says the selection is saved and not confirmed active
+  (ADR-0042 §6.6, §6.7, amendment 2026-11-30, #1448).
+
 - LiteRT admission refuses a unit with a `Condition*=` or `Assert*=`
   setting, or with a reverse edge that carries a stop to another unit
   (`ConsistsOf`, `RequiredBy`, `BoundBy`, `RequisiteOf`,

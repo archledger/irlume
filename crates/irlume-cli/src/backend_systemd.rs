@@ -270,6 +270,9 @@ pub(crate) struct Systemd<H> {
     packages_held: bool,
     checker_admitted: bool,
     stop_begun: bool,
+    /// Which units were up when the switch remembered them, the socket
+    /// first: the ones a resume or a start brings back.
+    resume: [bool; 2],
     restore_identity: Option<RecheckReason>,
     wait_until: Option<Instant>,
     report: Report,
@@ -286,6 +289,7 @@ impl<H: Host> Systemd<H> {
             packages_held: false,
             checker_admitted: false,
             stop_begun: false,
+            resume: [false; 2],
             restore_identity: None,
             wait_until: None,
             report: Report::default(),
@@ -1035,11 +1039,12 @@ impl<H: Host> Systemd<H> {
         }
     }
 
-    /// Clear a failed state on the two units only and start each one that
-    /// is not masked, the socket first. A masked unit is left masked.
-    fn raise(&mut self, masked: [bool; 2]) -> Result<(), String> {
-        for (unit, masked) in UNITS.into_iter().zip(masked) {
-            if masked {
+    /// Clear a failed state and start each unit of `start`, the socket
+    /// first. Starting the socket alone leaves the service to socket
+    /// activation; starting the service pulls the socket in (`Wants=`).
+    fn raise(&mut self, start: [bool; 2]) -> Result<(), String> {
+        for (unit, start) in UNITS.into_iter().zip(start) {
+            if !start {
                 continue;
             }
             // Clearing a failed state is the manager's to refuse; a start
@@ -1060,8 +1065,8 @@ impl<H: Host> Systemd<H> {
             let states = self.states().map_err(|error| error.detail())?;
             self.settled(&states);
             let running = [
-                states[0].active() || masked[1],
-                states[1].active() || masked[0],
+                states[0].active() || !start[1],
+                states[1].active() || !start[0],
             ];
             if running.iter().all(|running| *running) {
                 return Ok(());
@@ -1328,19 +1333,23 @@ impl<H: Host> ActivationOps for Systemd<H> {
             self.note("Unit.ActiveState", error.detail());
             QuiesceReason::Unverifiable
         })?;
-        let were_active = if self.target == Backend::LiteRt {
-            admit::paired(&states[0], &states[1]).map_err(|refusal| {
+        // Each unit is remembered on its own, the socket first.
+        let resume = if self.target == Backend::LiteRt {
+            let paired = admit::paired(&states[0], &states[1]).map_err(|refusal| {
                 self.record(refusal);
                 QuiesceReason::StateChanged
-            })?
+            })?;
+            [paired; 2]
         } else {
-            !states.iter().all(State::dead)
+            [!states[1].dead(), !states[0].dead()]
         };
+        let were_active = resume.contains(&true);
         if states.iter().any(|state| state.job.is_some()) {
             self.note("Unit.Job", "an inference unit has a pending job");
             return Err(QuiesceReason::StateChanged);
         }
         self.report.were_active = Some(were_active);
+        self.resume = resume;
         self.stop()
     }
 
@@ -1552,9 +1561,14 @@ impl<H: Host> Systemd<H> {
             self.report.kept_stopped = true;
             return Ok(None);
         }
-        if let Err(detail) = self.raise(masked) {
+        if let Err(detail) = self.raise(self.resume) {
             self.note("systemctl start", detail);
             return Err(PendingReason::StartupFailed);
+        }
+        if !self.resume[1] {
+            // The service is left to socket activation: nothing confirms the
+            // selection, which stays saved and not confirmed active.
+            return Ok(None);
         }
         self.observe(requested)
     }
@@ -1598,7 +1612,7 @@ impl<H: Host> Systemd<H> {
             self.report.disabled = true;
             return Err(ResumeReason::NotRunning);
         }
-        if let Err(detail) = self.raise(masked) {
+        if let Err(detail) = self.raise(self.resume) {
             self.note("systemctl start", detail);
             return Err(ResumeReason::StartFailed);
         }

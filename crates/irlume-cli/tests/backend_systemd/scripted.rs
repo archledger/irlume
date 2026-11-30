@@ -244,6 +244,18 @@ impl Scripted {
             .collect()
     }
 
+    /// The socket listening and the service stopped, as socket activation
+    /// leaves them before the first connection.
+    pub(super) fn listening() -> Self {
+        let mut host = Self::running();
+        host.phase.insert(SERVICE_UNIT, Phase::Stopped);
+        host.script.running.insert(
+            (SOCKET_UNIT, "Unit", "SubState"),
+            serde_json::json!({"type": "s", "data": "listening"}),
+        );
+        host
+    }
+
     pub(super) fn asked(&self, needle: &str) -> bool {
         self.log.iter().any(|line| line.contains(needle))
     }

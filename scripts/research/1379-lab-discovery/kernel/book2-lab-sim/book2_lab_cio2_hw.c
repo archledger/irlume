@@ -12,7 +12,10 @@
  * interrupt context. The DMA owns no timer, only state: it walks the driver's
  * frame buffer pointer table as the hardware does, writes each synthetic frame
  * through the table's list-of-pointers pages and raises the start and
- * completion interrupts on the simulated line.
+ * completion interrupts on the simulated line. Each port keeps its own frame
+ * in flight, so with two receivers enabled the frames of both go through the
+ * one channel into the latched table in the order they end; that is a lab
+ * decision, not a hardware fact.
  */
 
 #include <linux/bits.h>
@@ -57,8 +60,10 @@ struct book2_lab_cio2_hw {
 	unsigned int fbpt_entries;
 	unsigned int rp;
 	unsigned int delivered;		/* frame ends delivered since the DMA was enabled */
-	bool in_flight;			/* a frame has started and not ended */
-	unsigned int flight_port, flight_frame;
+	struct {
+		bool active;		/* the port's frame has started and not ended */
+		unsigned int frame;	/* its sensor frame number */
+	} flight[CIO2_NUM_PORTS];
 	int empty_entry;		/* dma-empty-entry: the sensor frame it fires at, or none */
 };
 
@@ -153,7 +158,7 @@ void book2_lab_cio2_removed(struct device *dev)
 	raw_spin_lock_irqsave(&hw->lock, flags);
 	hw->removed = true;
 	hw->dma_enabled = false;
-	hw->in_flight = false;
+	memset(hw->flight, 0, sizeof(hw->flight));
 	hw->rp = 0;
 	raw_spin_unlock_irqrestore(&hw->lock, flags);
 }
@@ -227,15 +232,15 @@ static void book2_lab_cio2_dma_control(struct book2_lab_cio2_hw *hw, u32 value)
 		hw->fbpt_entries = ((value >> CIO2_CDMAC0_FBPT_LEN_SHIFT) & 0xff) + 1;
 		hw->rp = 0;
 		hw->delivered = 0;
-		hw->in_flight = false;
+		memset(hw->flight, 0, sizeof(hw->flight));
 		hw->halt_reads = 0;
 		hw->dma_halted = false;
 		hw->dma_enabled = true;
 		return;
 	}
-	/* A disable abandons any frame in flight and stops delivering. */
+	/* A disable abandons every frame in flight and stops delivering. */
 	hw->dma_enabled = false;
-	hw->in_flight = false;
+	memset(hw->flight, 0, sizeof(hw->flight));
 	hw->rp = 0;
 	if (hw->dma_halted)
 		return;
@@ -442,22 +447,27 @@ void book2_lab_frame(struct lab_sensor *s, unsigned int frame, bool end)
 	bool raise = false;
 	int irq;
 
-	if (!hw)
+	if (!hw || s->port >= CIO2_NUM_PORTS)
 		return;
 	raw_spin_lock_irqsave(&hw->lock, flags);
 	if (!end) {
-		/* Lost, and unrecorded, unless the pipe and the DMA run. */
-		if (!hw->removed && hw->dma_enabled && !hw->dma_halted && !hw->in_flight &&
+		/*
+		 * Lost, and unrecorded, unless the pipe and the DMA run. Another
+		 * port's frame in flight does not stop it. The start names the
+		 * frames delivered so far: with two ports in flight, the number
+		 * its end gets depends on which frame ends first.
+		 */
+		if (!hw->removed && hw->dma_enabled && !hw->dma_halted && !hw->flight[s->port].active &&
 		    hw->regs[(pipe + CIO2_REG_CSIRX_ENABLE) / 4] == 1 &&
 		    hw->regs[(pipe + CIO2_REG_MIPIBE_ENABLE) / 4] == 1) {
-			hw->in_flight = true;
-			hw->flight_port = s->port;
-			hw->flight_frame = frame;
+			hw->flight[s->port].active = true;
+			hw->flight[s->port].frame = frame;
 			book2_lab_record(hw->dev, "dma %u frame %u start", s->port, hw->delivered);
 			raise = book2_lab_cio2_status(hw, CIO2_INT_IOS_IOLN(CIO2_DMA_CHAN));
 		}
-	} else if (hw->in_flight && hw->flight_port == s->port && hw->flight_frame == frame) {
-		hw->in_flight = false;
+	} else if (hw->flight[s->port].active && hw->flight[s->port].frame == frame) {
+		/* Frames are delivered in the order they end, each at the read pointer. */
+		hw->flight[s->port].active = false;
 		if (hw->dma_enabled && !hw->dma_halted)
 			raise = book2_lab_cio2_frame_end(hw, s, frame);
 	}

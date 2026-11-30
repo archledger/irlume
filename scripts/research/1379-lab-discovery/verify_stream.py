@@ -15,8 +15,14 @@ from run_guest import NON_PRINTABLE, receipt_lines
 
 ROLES = ("worker", "supervisor", "kernel")
 OPTICS_IDLE = "MODEL-OPTICS emitter dark detector off calibrated 0 cutoff released strobe 0"
-PORTS_AFTER_IR = ("PORTS 0 sensor=off receiver=0 backend=0", "PORTS 1 sensor=standby receiver=0 backend=0",
-                  "PORTS 2 sensor=off receiver=0 backend=0", "PORTS 3 sensor=off receiver=0 backend=0")
+
+def _ports(*standby: int) -> tuple[str, ...]:
+    """The PORTS lines after a case, with the sensors of STANDBY stopped and every receiver disabled."""
+    return tuple(f"PORTS {p} sensor={'standby' if p in standby else 'off'} receiver=0 backend=0" for p in range(4))
+
+
+# The front sensor is on port 0: no stream case sets book2_lab_sim.front_port.
+PORTS_IDLE, PORTS_AFTER_IR, PORTS_AFTER_FRONT, PORTS_AFTER_BOTH = _ports(), _ports(1), _ports(0), _ports(0, 1)
 RULE = re.compile(r"rule dma port ([0-3]) (?:(ignore)|done (>=|=)([0-9]+) bytes ([0-9]+) first ([0-9]+) "
                   r"slots ([0-9]+(?:,[0-9]+)*)((?: except [0-9]+ bytes [0-9]+)*))")
 EXCEPT = re.compile(r" except ([0-9]+) bytes ([0-9]+)")
@@ -46,6 +52,25 @@ STREAM_CASES = {
         "OK frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok streamoff=0", PORTS_AFTER_IR)),
     "empty-entry": StreamCase("sim.cpio", ("IR",), ("dma-empty-entry 4",), False, _events(
         "OK frames=2 seq=2,3 sync=0-4 bytes=399360 words=ok dqbuf=110 streamoff=0", PORTS_AFTER_IR)),
+    # The two-LOP fill: one front frame is 6469632 bytes.
+    "stream-front": StreamCase("sim.cpio", ("front",), (), False, _events(
+        "OK frames=4 seq=2,3,4,5 sync=0-5 bytes=6469632 words=ok streamoff=0", PORTS_AFTER_FRONT)),
+    # The six TRY_FMT rows of the pinned cio2_v4l2_try_fmt (ipu3-cio2.c:1095-1124), in order:
+    # fourcc/size/bytesperline/sizeimage of an unknown FourCC; size/bytesperline/sizeimage of
+    # IPU3_Y10 at 5000x4000, of 641x481 and of 0x0; the planes of a two-plane request; the field
+    # (V4L2_FIELD_NONE) and colorspace (V4L2_COLORSPACE_RAW) of a request with another field.
+    "try-fmt": StreamCase("sim.cpio", ("IR",), (), False, _events(
+        "OK unknown=0x47337069/640x480/832/399360 large=4224x3136/5440/17059840 odd=641x481/832/400192 "
+        "zero=0x0/0/0 planes=1 field=1 colorspace=11", PORTS_IDLE)),
+    # The errnos of the four refused starts in order, ENOLINK, EPIPE, EINVAL and EINVAL, then the
+    # fifth start's STREAMON result and its stream as stream-ir reports it.
+    "link-validate": StreamCase("sim.cpio", ("IR",), (), False, _events(
+        "OK disabled=67 default=32 size=22 code=22 streamon=0 frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 "
+        "words=ok streamoff=0", PORTS_AFTER_IR)),
+    # The one DMA channel: counts only, because the front queue's buffers hold whichever frames
+    # the channel delivered.
+    "shared-channel": StreamCase("sim.cpio", ("front", "IR"), (), False, _events(
+        "OK ir-after-start=0 ir-after-stop=0 front=4", PORTS_AFTER_BOTH)),
 }
 
 
@@ -173,13 +198,17 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
     records = [e.split(" ", 1)[1] for e in effects]
     halted = set()
     for record in records:
-        text_ = record.split(" ", 1)[1]
+        role, _, text_ = record.partition(" ")
+        if (FRAME.match(text_) or HALTED.match(text_)) and role != "kernel":
+            raise ValueError(f"a DMA record claimed by a process: {record}")
         if (frame := FRAME.match(text_)) and frame[1] in halted:
             raise ValueError(f"dma port {frame[1]}: frame record after the halt: {record}")
         if halt := HALTED.match(text_):
             halted.add(halt[1])
-    # A rule line stands where its port's frame records stand: they must be contiguous, at the
-    # rule line's place among the exact lines, so each block becomes one token in the comparison.
+    # A judging rule line stands where its port's frame records stand: they must be contiguous, at
+    # the rule line's place among the exact lines, so each block becomes one token in the
+    # comparison. An ignore rule claims nothing: it adds no token, and its port's frame records,
+    # wherever they stand, are left out of the comparison.
     rules, exact = {}, []
     for line in expected_stream(case):
         if line.startswith("rule "):
@@ -187,7 +216,8 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
             if rule.port in rules:
                 raise ValueError(f"two rules for dma port {rule.port}")
             rules[rule.port] = rule
-            exact.append(_token(rule.port))
+            if not rule.ignore:
+                exact.append(_token(rule.port))
         else:
             exact.append(line)
     judged = {port: [] for port in rules}
@@ -196,13 +226,12 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
         frame = FRAME.match(record.split(" ", 1)[1])
         if frame and int(frame[1]) in judged:
             judged[int(frame[1])].append(record)
+            if rules[int(frame[1])].ignore:
+                continue
             if not rest or rest[-1] != _token(int(frame[1])):
                 rest.append(_token(int(frame[1])))
         else:
             rest.append(record)
-    for port, rule in rules.items():
-        if rule.ignore and not judged[port]:
-            exact.remove(_token(port))
     if _split_releases(rest) != _split_releases(exact):
         raise ValueError(f"unexpected effect records for {case}: {tuple(rest)}")
     for port, rule in rules.items():

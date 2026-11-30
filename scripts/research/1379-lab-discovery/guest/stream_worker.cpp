@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <set>
@@ -36,8 +37,6 @@ namespace {
 
 constexpr int kControlFd = 4;
 constexpr int kReportFd = 5;
-constexpr unsigned kWidth = 640, kHeight = 480, kBytesPerLine = 832, kSizeImage = 399360;
-constexpr int kVblank = 3000;
 constexpr unsigned kBuffers = 4;
 constexpr long kDequeueMs = 10000;
 constexpr uint64_t kLow = 0xffffffffffULL;
@@ -132,22 +131,35 @@ int open_node(const char *variable, int flags = 0)
     return fd;
 }
 
-// The IR route: the CIO2 media device, ov7251 4-0060, ipu3-csi2 1 and ipu3-cio2 1.
+// A route: the CIO2 media device, a sensor, its receiver and the receiver's video node, named
+// by LAB_MEDIA and LAB_<route>_SENSOR, _RECEIVER and _VIDEO.
 struct Route {
     int media = -1, sensor = -1, receiver = -1, video = -1;
     std::vector<const uint8_t *> maps;
     std::vector<size_t> lengths;
 };
 
-Route open_ir()
+Route open_route(const std::string &name)
 {
     Route r;
     r.media = open_node("LAB_MEDIA");
-    r.sensor = open_node("LAB_IR_SENSOR");
+    r.sensor = open_node(("LAB_" + name + "_SENSOR").c_str());
     // Non-blocking: DQEVENT returns ENOENT when no event is pending, and the worker waits only in poll.
-    r.receiver = open_node("LAB_IR_RECEIVER", O_NONBLOCK);
-    r.video = open_node("LAB_IR_VIDEO", O_NONBLOCK);
+    r.receiver = open_node(("LAB_" + name + "_RECEIVER").c_str(), O_NONBLOCK);
+    r.video = open_node(("LAB_" + name + "_VIDEO").c_str(), O_NONBLOCK);
     return r;
+}
+
+// The IR route: ov7251 4-0060, ipu3-csi2 1 and ipu3-cio2 1. The front route: ov5693 2-0036,
+// the receiver its link names and that receiver's video node.
+Route open_ir()
+{
+    return open_route("IR");
+}
+
+Route open_front()
+{
+    return open_route("FRONT");
 }
 
 void reqbufs(const Route &r, unsigned count)
@@ -161,8 +173,8 @@ void reqbufs(const Route &r, unsigned count)
         failed("reqbufs", ENOMEM);
 }
 
-// Enables the one data link from SOURCE to SINK.
-void enable_link(const Route &r, const char *source, const char *sink)
+// Enables the one data link from SOURCE, the sensor, to its receiver.
+void enable_link(const Route &r, const char *source)
 {
     media_v2_topology t {};
     must(r.media, MEDIA_IOC_G_TOPOLOGY, &t, "topology");
@@ -186,17 +198,16 @@ void enable_link(const Route &r, const char *source, const char *sink)
                 return &p;
         return nullptr;
     };
-    const uint32_t src = entity(source), dst = entity(sink);
+    const uint32_t src = entity(source);
     for (const auto &l : links) {
         const media_v2_pad *a = pad(l.source_id), *b = pad(l.sink_id);
-        if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_DATA_LINK || !a || !b || a->entity_id != src ||
-            b->entity_id != dst)
+        if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_DATA_LINK || !a || !b || a->entity_id != src)
             continue;
         media_link_desc desc {};
         desc.source.entity = src;
         desc.source.index = static_cast<uint16_t>(a->index);
         desc.source.flags = MEDIA_PAD_FL_SOURCE;
-        desc.sink.entity = dst;
+        desc.sink.entity = b->entity_id;
         desc.sink.index = static_cast<uint16_t>(b->index);
         desc.sink.flags = MEDIA_PAD_FL_SINK;
         desc.flags = MEDIA_LNK_FL_ENABLED;
@@ -206,41 +217,65 @@ void enable_link(const Route &r, const char *source, const char *sink)
     failed("link", ENOENT);
 }
 
-// The IR setup: REQBUFS 0; enable the link; sensor format Y10_1X10 640x480 and the receiver's sink
-// format; VBLANK 3000; video format IPU3_Y10; REQBUFS 4; four buffers queued; FRAME_SYNC subscribed
-// on the receiver; then STREAMON.
-void ir_setup(Route &r)
+// A stream's formats: the sensor's, which the receiver's sink takes, its VBLANK, and the video
+// format the driver must answer with BYTESPERLINE and SIZEIMAGE.
+struct Setup {
+    const char *sensor;
+    uint32_t code;
+    unsigned width, height;
+    int vblank; // negative: the control's maximum
+    uint32_t pixelformat;
+    unsigned bytesperline, sizeimage;
+};
+
+// VBLANK 3000: a period of 55.7 ms.
+constexpr Setup kIr {"ov7251 4-0060", MEDIA_BUS_FMT_Y10_1X10, 640, 480, 3000, V4L2_PIX_FMT_IPU3_Y10, 832, 399360};
+// VBLANK at its maximum: a period of about 1.05 s for a 6469632-byte frame.
+constexpr Setup kFront {"ov5693 2-0036", MEDIA_BUS_FMT_SBGGR10_1X10, 2592, 1944, -1, V4L2_PIX_FMT_IPU3_SBGGR10,
+                        3328, 6469632};
+
+// The receiver's sink takes FORMAT; the receiver propagates it to its source.
+void receiver_format(const Route &r, const v4l2_subdev_format &format)
 {
-    reqbufs(r, 0);
-    enable_link(r, "ov7251 4-0060", "ipu3-csi2 1");
+    v4l2_subdev_format sink = format;
+    sink.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+    sink.pad = 0;
+    must(r.receiver, VIDIOC_SUBDEV_S_FMT, &sink, "receiver-fmt");
+}
+
+v4l2_subdev_format bus_format(uint32_t code, unsigned width, unsigned height)
+{
     v4l2_subdev_format f {};
     f.which = V4L2_SUBDEV_FORMAT_ACTIVE;
     f.pad = 0;
-    f.format.code = MEDIA_BUS_FMT_Y10_1X10;
-    f.format.width = kWidth;
-    f.format.height = kHeight;
+    f.format.code = code;
+    f.format.width = width;
+    f.format.height = height;
     f.format.field = V4L2_FIELD_NONE;
-    must(r.sensor, VIDIOC_SUBDEV_S_FMT, &f, "sensor-fmt");
-    if (f.format.code != MEDIA_BUS_FMT_Y10_1X10 || f.format.width != kWidth || f.format.height != kHeight)
-        failed("sensor-fmt", EINVAL);
-    v4l2_subdev_format sink = f;
-    sink.pad = 0;
-    must(r.receiver, VIDIOC_SUBDEV_S_FMT, &sink, "receiver-fmt");
-    // The sensor's active format reset VBLANK to its default, so the period is set after it.
-    v4l2_control vblank {V4L2_CID_VBLANK, kVblank};
-    must(r.sensor, VIDIOC_S_CTRL, &vblank, "vblank");
+    return f;
+}
+
+// Sets the video format and checks the driver's bytes per line and image size.
+void video_format(const Route &r, uint32_t pixelformat, unsigned width, unsigned height, unsigned bytesperline,
+                  unsigned sizeimage)
+{
     v4l2_format vf {};
     vf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    vf.fmt.pix_mp.width = kWidth;
-    vf.fmt.pix_mp.height = kHeight;
-    vf.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_IPU3_Y10;
+    vf.fmt.pix_mp.width = width;
+    vf.fmt.pix_mp.height = height;
+    vf.fmt.pix_mp.pixelformat = pixelformat;
     vf.fmt.pix_mp.field = V4L2_FIELD_NONE;
     vf.fmt.pix_mp.num_planes = 1;
     must(r.video, VIDIOC_S_FMT, &vf, "video-fmt");
-    if (vf.fmt.pix_mp.plane_fmt[0].bytesperline != kBytesPerLine || vf.fmt.pix_mp.plane_fmt[0].sizeimage != kSizeImage)
+    if (vf.fmt.pix_mp.plane_fmt[0].bytesperline != bytesperline || vf.fmt.pix_mp.plane_fmt[0].sizeimage != sizeimage)
         failed("video-fmt", EINVAL);
-    reqbufs(r, kBuffers);
-    for (unsigned i = 0; i < kBuffers; i++) {
+}
+
+// REQBUFS COUNT and every buffer queued, mapped for reading where MAP says so.
+void queue_buffers(Route &r, unsigned count, bool map)
+{
+    reqbufs(r, count);
+    for (unsigned i = 0; i < count; i++) {
         v4l2_plane plane {};
         v4l2_buffer b {};
         b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -249,19 +284,60 @@ void ir_setup(Route &r)
         b.m.planes = &plane;
         b.length = 1;
         must(r.video, VIDIOC_QUERYBUF, &b, "querybuf");
-        void *map = mmap(nullptr, plane.length, PROT_READ, MAP_SHARED, r.video, plane.m.mem_offset);
-        if (map == MAP_FAILED)
-            failed("mmap", errno);
-        r.maps.push_back(static_cast<const uint8_t *>(map));
-        r.lengths.push_back(plane.length);
+        if (map) {
+            void *p = mmap(nullptr, plane.length, PROT_READ, MAP_SHARED, r.video, plane.m.mem_offset);
+            if (p == MAP_FAILED)
+                failed("mmap", errno);
+            r.maps.push_back(static_cast<const uint8_t *>(p));
+            r.lengths.push_back(plane.length);
+        }
         must(r.video, VIDIOC_QBUF, &b, "qbuf");
     }
+}
+
+// STREAMON: 0, or the errno of a refused start.
+int streamon(const Route &r)
+{
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    return xioctl(r.video, VIDIOC_STREAMON, &type) == 0 ? 0 : errno;
+}
+
+// A stream's setup: REQBUFS 0; enable the sensor's link; the sensor format and the receiver's
+// sink format; VBLANK; the video format; REQBUFS 4; four buffers queued; FRAME_SYNC subscribed
+// on the receiver; then STREAMON. The sensor's active format reset VBLANK to its default, so
+// VBLANK is set after it.
+void setup(Route &r, const Setup &s)
+{
+    reqbufs(r, 0);
+    enable_link(r, s.sensor);
+    v4l2_subdev_format f = bus_format(s.code, s.width, s.height);
+    must(r.sensor, VIDIOC_SUBDEV_S_FMT, &f, "sensor-fmt");
+    if (f.format.code != s.code || f.format.width != s.width || f.format.height != s.height)
+        failed("sensor-fmt", EINVAL);
+    receiver_format(r, f);
+    int vblank = s.vblank;
+    if (vblank < 0) {
+        v4l2_query_ext_ctrl q {};
+        q.id = V4L2_CID_VBLANK;
+        must(r.sensor, VIDIOC_QUERY_EXT_CTRL, &q, "vblank");
+        vblank = static_cast<int>(q.maximum);
+    }
+    v4l2_control control {V4L2_CID_VBLANK, vblank};
+    must(r.sensor, VIDIOC_S_CTRL, &control, "vblank");
+    video_format(r, s.pixelformat, s.width, s.height, s.bytesperline, s.sizeimage);
+    queue_buffers(r, kBuffers, true);
     v4l2_event_subscription sub {};
     sub.type = V4L2_EVENT_FRAME_SYNC;
     sub.id = 0;
     must(r.receiver, VIDIOC_SUBSCRIBE_EVENT, &sub, "subscribe");
-    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    must(r.video, VIDIOC_STREAMON, &type, "streamon");
+    if (int e = streamon(r))
+        failed("streamon", e);
+}
+
+// The IR setup of the stream cases.
+void ir_setup(Route &r)
+{
+    setup(r, kIr);
 }
 
 // What the frames and events showed: sequences, sizes, words and FRAME_SYNC sequences up to LAST,
@@ -408,6 +484,205 @@ std::string empty_entry()
     return summary(c) + " dqbuf=" + std::to_string(third) + " streamoff=" + std::to_string(streamoff(r));
 }
 
+// The front setup, SBGGR10_1X10 2592x1944 with VBLANK at its maximum; otherwise as stream-ir.
+std::string stream_front()
+{
+    Route r = open_front();
+    setup(r, kFront);
+    Capture c(5);
+    for (unsigned i = 0; i < kBuffers; i++)
+        if (int e = dequeue(r, c))
+            failed("dqbuf", e);
+    drain_events(r, c);
+    return summary(c) + " streamoff=" + std::to_string(streamoff(r));
+}
+
+// One TRY_FMT call on the video node.
+v4l2_pix_format_mplane try_format(const Route &r, uint32_t pixelformat, unsigned width, unsigned height,
+                                  unsigned planes = 1, uint32_t field = V4L2_FIELD_NONE)
+{
+    v4l2_format vf {};
+    vf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    vf.fmt.pix_mp.width = width;
+    vf.fmt.pix_mp.height = height;
+    vf.fmt.pix_mp.pixelformat = pixelformat;
+    vf.fmt.pix_mp.field = field;
+    vf.fmt.pix_mp.colorspace = V4L2_COLORSPACE_SRGB;
+    vf.fmt.pix_mp.num_planes = static_cast<uint8_t>(planes);
+    must(r.video, VIDIOC_TRY_FMT, &vf, "try-fmt");
+    return vf.fmt.pix_mp;
+}
+
+std::string size_of(const v4l2_pix_format_mplane &f)
+{
+    return std::to_string(f.width) + "x" + std::to_string(f.height) + "/" +
+           std::to_string(f.plane_fmt[0].bytesperline) + "/" + std::to_string(f.plane_fmt[0].sizeimage);
+}
+
+// Six TRY_FMT calls, the pinned try_fmt rules: an unknown FourCC, IPU3_Y10 at 5000x4000, 641x481
+// and 0x0, a request with two planes and one with another field.
+std::string try_fmt()
+{
+    Route r = open_ir();
+    const v4l2_pix_format_mplane unknown = try_format(r, V4L2_PIX_FMT_YUYV, 640, 480);
+    const v4l2_pix_format_mplane large = try_format(r, V4L2_PIX_FMT_IPU3_Y10, 5000, 4000);
+    const v4l2_pix_format_mplane odd = try_format(r, V4L2_PIX_FMT_IPU3_Y10, 641, 481);
+    const v4l2_pix_format_mplane zero = try_format(r, V4L2_PIX_FMT_IPU3_Y10, 0, 0);
+    const v4l2_pix_format_mplane planes = try_format(r, V4L2_PIX_FMT_IPU3_Y10, 640, 480, 2);
+    const v4l2_pix_format_mplane field = try_format(r, V4L2_PIX_FMT_IPU3_Y10, 640, 480, 1, V4L2_FIELD_INTERLACED);
+    char fourcc[16];
+    std::snprintf(fourcc, sizeof(fourcc), "0x%08x", unknown.pixelformat);
+    return std::string("OK unknown=") + fourcc + "/" + size_of(unknown) + " large=" + size_of(large) +
+           " odd=" + size_of(odd) + " zero=" + size_of(zero) + " planes=" + std::to_string(planes.num_planes) +
+           " field=" + std::to_string(field.field) + " colorspace=" + std::to_string(field.colorspace);
+}
+
+// One start from REQBUFS 0 with one buffer queued: 0, or the errno of the refusal. REQBUFS 1
+// allocates at least min_queued_buffers + 1, two (videobuf2-core.c:920, 2638-2639); only the
+// first is queued, which the driver's min_queued_buffers of 1 allows to start (ipu3-cio2.c:1567).
+// A start that is not refused is stopped again, so the next start begins from a stopped queue.
+int one_start(Route &r)
+{
+    reqbufs(r, 0);
+    v4l2_requestbuffers rb {};
+    rb.count = 1;
+    rb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    rb.memory = V4L2_MEMORY_MMAP;
+    must(r.video, VIDIOC_REQBUFS, &rb, "reqbufs");
+    if (rb.count < 1)
+        failed("reqbufs", ENOMEM);
+    v4l2_plane plane {};
+    v4l2_buffer b {};
+    b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    b.memory = V4L2_MEMORY_MMAP;
+    b.index = 0;
+    b.m.planes = &plane;
+    b.length = 1;
+    must(r.video, VIDIOC_QBUF, &b, "qbuf");
+    const int e = streamon(r);
+    if (!e)
+        if (int stop = streamoff(r))
+            failed("streamoff", stop);
+    return e;
+}
+
+// Four refused starts, then the IR setup: link disabled; receiver at its default with the video
+// format at the receiver's default; receiver sink at the sensor's format with video 1296x972;
+// receiver sink SBGGR10 with both sizes 640x480 and video IPU3_Y10.
+std::string link_validate()
+{
+    Route r = open_ir();
+    const int disabled = one_start(r);
+    enable_link(r, kIr.sensor);
+    video_format(r, V4L2_PIX_FMT_IPU3_SGRBG10, 1936, 1096, 2496, 2735616);
+    const int receiver_default = one_start(r);
+    v4l2_subdev_format sensor {};
+    sensor.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+    sensor.pad = 0;
+    must(r.sensor, VIDIOC_SUBDEV_G_FMT, &sensor, "sensor-fmt");
+    receiver_format(r, sensor);
+    video_format(r, V4L2_PIX_FMT_IPU3_Y10, 1296, 972, 1664, 1617408);
+    const int size = one_start(r);
+    receiver_format(r, bus_format(MEDIA_BUS_FMT_SBGGR10_1X10, 640, 480));
+    video_format(r, V4L2_PIX_FMT_IPU3_Y10, 640, 480, 832, 399360);
+    const int code = one_start(r);
+    ir_setup(r);
+    Capture c(5);
+    for (unsigned i = 0; i < kBuffers; i++)
+        if (int e = dequeue(r, c))
+            failed("dqbuf", e);
+    drain_events(r, c);
+    return "OK disabled=" + std::to_string(disabled) + " default=" + std::to_string(receiver_default) +
+           " size=" + std::to_string(size) + " code=" + std::to_string(code) + " streamon=0 " + summary(c).substr(3) +
+           " streamoff=" + std::to_string(streamoff(r));
+}
+
+// Dequeues one buffer of R's video node, polling for up to MS: its index, or -1 when none came.
+// A zero MS takes only a buffer already done.
+int take(const Route &r, long ms)
+{
+    const long deadline = now_ms() + ms;
+    for (;;) {
+        v4l2_plane plane {};
+        v4l2_buffer b {};
+        b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        b.memory = V4L2_MEMORY_MMAP;
+        b.m.planes = &plane;
+        b.length = 1;
+        if (xioctl(r.video, VIDIOC_DQBUF, &b) == 0)
+            return static_cast<int>(b.index);
+        if (errno != EAGAIN)
+            failed("dqbuf", errno);
+        const long left = deadline - now_ms();
+        if (left <= 0)
+            return -1;
+        pollfd fd = {r.video, POLLIN, 0};
+        const int ready = poll(&fd, 1, static_cast<int>(left));
+        if (ready < 0 && errno != EINTR)
+            failed("poll", errno);
+        if (ready > 0 && (fd.revents & POLLERR))
+            failed("poll", EIO);
+    }
+}
+
+void requeue(const Route &r, int index)
+{
+    v4l2_plane plane {};
+    v4l2_buffer b {};
+    b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    b.memory = V4L2_MEMORY_MMAP;
+    b.index = static_cast<unsigned>(index);
+    b.m.planes = &plane;
+    b.length = 1;
+    must(r.video, VIDIOC_QBUF, &b, "qbuf");
+}
+
+// Drains R without blocking and queues every buffer the worker holds, then counts the buffers
+// that complete within MS, queueing each again.
+unsigned requeue_and_count(const Route &r, long ms)
+{
+    for (int index; (index = take(r, 0)) >= 0;)
+        requeue(r, index);
+    unsigned count = 0;
+    const long deadline = now_ms() + ms;
+    for (long left; (left = deadline - now_ms()) > 0;) {
+        const int index = take(r, left);
+        if (index < 0)
+            break;
+        count++;
+        requeue(r, index);
+    }
+    return count;
+}
+
+// The one DMA channel: the IR setup, requeueing each buffer as it is dequeued; the front setup,
+// which latches the front queue's table; no IR buffer may complete while the front queue streams
+// or after it stops. The front buffers are counted and not checked: they hold whichever frames
+// the channel delivered.
+std::string shared_channel()
+{
+    Route ir = open_ir(), front = open_front();
+    ir_setup(ir);
+    for (unsigned i = 0; i < kBuffers; i++) {
+        const int index = take(ir, kDequeueMs);
+        if (index < 0)
+            failed("dqbuf", ETIMEDOUT);
+        requeue(ir, index);
+    }
+    setup(front, kFront);
+    const unsigned after_start = requeue_and_count(ir, 2000);
+    unsigned taken = 0;
+    while (taken < kBuffers && take(front, kDequeueMs) >= 0)
+        taken++;
+    if (int e = streamoff(front))
+        failed("streamoff", e);
+    const unsigned after_stop = requeue_and_count(ir, 2000);
+    if (int e = streamoff(ir))
+        failed("streamoff", e);
+    return "OK ir-after-start=" + std::to_string(after_start) + " ir-after-stop=" + std::to_string(after_stop) +
+           " front=" + std::to_string(taken);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -423,6 +698,14 @@ int main(int argc, char **argv)
             line = stream_ir();
         else if (name == "empty-entry")
             line = empty_entry();
+        else if (name == "stream-front")
+            line = stream_front();
+        else if (name == "try-fmt")
+            line = try_fmt();
+        else if (name == "link-validate")
+            line = link_validate();
+        else if (name == "shared-channel")
+            line = shared_channel();
         else
             failed("case", EINVAL);
     } catch (const Failure &f) {

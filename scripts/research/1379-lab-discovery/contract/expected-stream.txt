@@ -44,3 +44,97 @@ worker sensor ov7251_4-0060 standby
 worker release ov7251_4-0060
 worker release ipu3-csi2_1
 worker release ipu3-cio2_1
+
+[stream-front]
+supervisor control canary
+# The front route: the sensor, the receiver its link names and that receiver's video node.
+worker open ov5693_2-0036
+worker open ipu3-csi2_0
+worker open ipu3-cio2_0
+worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+worker fmt ov5693_2-0036 0 active 0x3007 2592x1944
+worker fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+# VBLANK at its maximum, 0xffff - 1944: a period of about 1.05 s.
+worker ctrl ov5693_2-0036 0x9e0901=63591
+worker fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+worker sensor ov5693_2-0036 stream-on
+# Each 6469632-byte frame spans 1580 pages, two lists of pointers.
+rule dma port 0 done >=6 bytes 6469632 first 6 slots 0,1,2,3,4,5
+worker sensor ov5693_2-0036 standby
+worker release ov5693_2-0036
+worker release ipu3-csi2_0
+worker release ipu3-cio2_0
+
+[try-fmt]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+# Six TRY_FMT calls change no state and write no record; the report holds their results.
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[link-validate]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+# Start 1, the sensor link disabled: ENOLINK at the receiver's sink pad, which must connect.
+# Start 2, the link enabled and the receiver at its default, the video format at the receiver's
+# default: EPIPE at the sensor link.
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ipu3-cio2_1 video 0x47337069 1936x1096 2496 2735616
+# Start 3, the receiver's sink at the sensor's format and the video at 1296x972: EINVAL at the
+# video link, which validates first.
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker fmt ipu3-cio2_1 video 0x79337069 1296x972 1664 1617408
+# Start 4, the receiver's sink SBGGR10 640x480 and the video IPU3_Y10 640x480: EINVAL, the codes.
+worker fmt ipu3-csi2_1 0 active 0x3007 640x480
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# Start 5, the IR setup: its link write records nothing, because the flags do not change.
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+worker sensor ov7251_4-0060 standby
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[shared-channel]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker open ov5693_2-0036
+worker open ipu3-csi2_0
+worker open ipu3-cio2_0
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+# Both receivers feed the one channel, so neither port's frame records are judged: from the
+# front queue's start every frame lands in the front queue's table, in the order the frames end.
+rule dma port 1 ignore
+worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+worker fmt ov5693_2-0036 0 active 0x3007 2592x1944
+worker fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+worker ctrl ov5693_2-0036 0x9e0901=63591
+worker fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+worker sensor ov5693_2-0036 stream-on
+rule dma port 0 ignore
+worker sensor ov5693_2-0036 standby
+worker sensor ov7251_4-0060 standby
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+worker release ov5693_2-0036
+worker release ipu3-csi2_0
+worker release ipu3-cio2_0

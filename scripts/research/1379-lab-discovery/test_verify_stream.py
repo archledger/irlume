@@ -26,11 +26,13 @@ def frames(port=1, done=6, start_only=True, slot=lambda seq: seq % 32, size=lamb
 
 
 def records(case, dma):
-    """The expectation's exact lines as records of instance 1, with DMA where its rule line stands."""
+    """The expectation's exact lines as records of instance 1, with DMA where its rule line stands.
+
+    DMA is one port's records, or a dict of each port's records for a case with a rule per port."""
     out = []
     for line in vs.expected_stream(case):
         if line.startswith("rule "):
-            out += dma
+            out += dma.get(vs.parse_rule(line).port, []) if isinstance(dma, dict) else dma
         else:
             out.append("1 " + line)
     return out
@@ -227,16 +229,132 @@ class StreamVerifierTests(unittest.TestCase):
             vs.check_stream(serial("empty-entry", early), NONCE, "empty-entry", 0)
         vs.check_stream(serial("empty-entry", good), NONCE, "empty-entry", 0)
 
+    def test_disabled_link_refuses_streamon(self):
+        # The first refused start has no enabled sensor link: ENOLINK (67) and no other errno.
+        events = vs.STREAM_CASES["link-validate"].events
+        report = next(e for e in events if e.startswith("STREAM "))
+        self.assertTrue(report.startswith("STREAM OK disabled=67 default=32 size=22 code=22 streamon=0 "), report)
+        good = records("link-validate", frames())
+        vs.check_stream(serial("link-validate", good), NONCE, "link-validate", 0)
+        for errno in (0, 1, 22, 32, 19, 107, 110):
+            wrong = report.replace("disabled=67 ", f"disabled={errno} ", 1)
+            bad = tuple(wrong if e == report else e for e in events)
+            with self.assertRaisesRegex(ValueError, "unexpected receipt sequence", msg=errno):
+                vs.check_stream(serial("link-validate", good, events=bad), NONCE, "link-validate", 0)
+        # The refused starts write no sensor record: the only stream-on is the fifth start's.
+        stream_on = [line for line in vs.expected_stream("link-validate") if line.endswith(" stream-on")]
+        self.assertEqual(stream_on, [f"worker sensor {IR} stream-on"])
+
+    def test_a_mixed_queue_report_fails(self):
+        # The shared-channel report names counts only: IR completions after the front queue starts
+        # and after it stops, and the front buffers dequeued.
+        events = vs.STREAM_CASES["shared-channel"].events
+        report = "STREAM OK ir-after-start=0 ir-after-stop=0 front=4"
+        self.assertIn(report, events)
+        good = records("shared-channel", {})
+        vs.check_stream(serial("shared-channel", good), NONCE, "shared-channel", 0)
+        for wrong in ("STREAM OK ir-after-start=1 ir-after-stop=0 front=4",
+                      "STREAM OK ir-after-start=0 ir-after-stop=2 front=4",
+                      "STREAM OK ir-after-start=0 ir-after-stop=0 front=3",
+                      "STREAM OK ir-after-start=0 ir-after-stop=0 front=4 seq=2,3,4,5",
+                      "STREAM OK ir-after-start=0 ir-after-stop=0 front=4 bytes=mixed",
+                      "STREAM OK frames=4 seq=2,3,4,5 ir-after-start=0 ir-after-stop=0 front=4",
+                      "STREAM OK ir-after-start=0 ir-after-stop=0 front=4 words=ok"):
+            bad = tuple(wrong if e == report else e for e in events)
+            with self.assertRaisesRegex(ValueError, "unexpected receipt sequence", msg=wrong):
+                vs.check_stream(serial("shared-channel", good, events=bad), NONCE, "shared-channel", 0)
+
+    def test_ignore_claims_nothing_about_frame_records(self):
+        ir, front = frames(port=1, done=9), frames(port=0, done=3, size=lambda seq: 6469632)
+        rule = vs.parse_rule("rule dma port 1 ignore")
+        vs.judge_rule(rule, [r.split(" ", 1)[1] for r in ir])
+        placed = records("shared-channel", {1: ir, 0: front})
+        none = records("shared-channel", {})
+        # Interleaved: the two ports' records alternate and fall between exact lines, before and
+        # after the stops, as the one channel delivers them in the order the frames end.
+        mixed = list(none)
+        canary = mixed.index("1 supervisor control canary")
+        for i, r in enumerate(ir):
+            mixed.insert(canary + 1 + 2 * i, r)
+        stop = mixed.index("1 worker sensor ov5693_2-0036 standby")
+        for i, r in enumerate(front):
+            mixed.insert(stop - 6 + 2 * i, r)
+        self.assertNotEqual(mixed, placed)
+        # Out of their usual order too: a done without its start, sequences that do not count from 0.
+        odd = none[:3] + ["1 kernel dma 1 frame 7 done slot 9 bytes 1", "1 kernel dma 0 frame 3 start"] + none[3:]
+        for name, effects in (("in place", placed), ("no frames", none), ("interleaved", mixed), ("odd", odd)):
+            receipt = vs.check_stream(serial("shared-channel", effects), NONCE, "shared-channel", 0)
+            self.assertEqual(len(receipt.effects), len(effects), name)
+        # The exact lines around them are still compared in order.
+        on = [i for i, r in enumerate(mixed) if r.endswith(" stream-on")]
+        swapped = list(mixed)
+        swapped[on[0]], swapped[on[1]] = swapped[on[1]], swapped[on[0]]
+        missing = [r for r in mixed if r != "1 worker sensor ov5693_2-0036 standby"]
+        extra = mixed[:canary + 3] + ["1 worker sensor ov7251_4-0060 standby"] + mixed[canary + 3:]
+        for name, effects in (("swapped", swapped), ("missing", missing), ("extra", extra)):
+            with self.assertRaisesRegex(ValueError, "unexpected effect records", msg=name):
+                vs.check_stream(serial("shared-channel", effects), NONCE, "shared-channel", 0)
+        # An ignored port's frame record is still the kernel's: no process writes one.
+        claimed = [r.replace(" kernel ", " worker ", 1) if r == ir[4] else r for r in placed]
+        with self.assertRaisesRegex(ValueError, "claimed by a process"):
+            vs.check_stream(serial("shared-channel", claimed), NONCE, "shared-channel", 0)
+        # A halt still ends the port's frames.
+        halted = none[:3] + ["1 kernel dma 1 halted empty-entry", "1 kernel dma 1 frame 0 start"] + none[3:]
+        with self.assertRaisesRegex(ValueError, "after the halt"):
+            vs.check_stream(serial("shared-channel", halted), NONCE, "shared-channel", 0)
+
+    def test_the_new_cases_judge_their_records(self):
+        for case, dma in (("stream-front", frames(port=0, size=lambda seq: 6469632)), ("try-fmt", []),
+                          ("link-validate", frames())):
+            vs.check_stream(serial(case, records(case, dma)), NONCE, case, 0)
+        # stream-front's frames are on the front port with the front size.
+        with self.assertRaisesRegex(ValueError, "dma port 0"):
+            vs.check_stream(serial("stream-front", records("stream-front", frames(port=0))), NONCE, "stream-front", 0)
+        # try-fmt changes no state: any frame record or format record fails it.
+        for extra in ("1 kernel dma 1 frame 0 start", "1 worker fmt ipu3-cio2_1 video 0x47337069 640x480 832 399360"):
+            effects = records("try-fmt", [])
+            effects.insert(4, extra)
+            with self.assertRaises(ValueError, msg=extra):
+                vs.check_stream(serial("try-fmt", effects), NONCE, "try-fmt", 0)
+        self.assertEqual(next(e for e in vs.STREAM_CASES["try-fmt"].events if e.startswith("STREAM ")),
+                         "STREAM OK unknown=0x47337069/640x480/832/399360 large=4224x3136/5440/17059840 "
+                         "odd=641x481/832/400192 zero=0x0/0/0 planes=1 field=1 colorspace=11")
+        self.assertEqual(next(e for e in vs.STREAM_CASES["stream-front"].events if e.startswith("STREAM ")),
+                         "STREAM OK frames=4 seq=2,3,4,5 sync=0-5 bytes=6469632 words=ok streamoff=0")
+
+    def test_the_case_tables_agree(self):
+        # The supervisor's kStreamCases and STREAM_CASES name the same cases, routes, faults and calibration.
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        table = supervisor.split("const std::vector<StreamCase> kStreamCases = {", 1)[1].split("\n};\n", 1)[0]
+        row = re.compile(r'\{"([a-z0-9-]+)", \{((?:"[^"]*"(?:, )?)*)\}, \{((?:"[^"]*"(?:, )?)*)\}, (true|false), '
+                         r'(true|false)\},')
+        rows = row.findall(table)
+        self.assertEqual(len(rows), len([line for line in table.splitlines() if line.strip()]), table)
+        names = lambda text: tuple(re.findall(r'"([^"]*)"', text))
+        self.assertEqual({name: (names(routes), names(faults), calibrate == "true")
+                          for name, routes, faults, calibrate, _ in rows},
+                         {name: (c.routes, c.faults, c.calibrate) for name, c in vs.STREAM_CASES.items()})
+        # The worker runs every case of the table, and the expectation has a section for each.
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        for name in vs.STREAM_CASES:
+            self.assertIn(f'name == "{name}"', worker)
+            self.assertTrue(vs.expected_stream(name), name)
+
     def test_the_shared_receipts_still_verify(self):
-        share = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a/task-5/cases")
-        if not share.is_dir():
-            self.skipTest(f"no shared receipts at {share}")
-        for case in vs.STREAM_CASES:
-            first = [line for line in (share / case / "verified.txt").read_text().splitlines()
-                     if re.fullmatch(r"[0-9a-f]{32} " + re.escape(case), line)]
-            self.assertEqual(len(first), 1, case)
-            nonce = first[0].split(" ")[0]
-            vs.check_stream(rd.read_serial(share / case / "serial.log"), nonce, case, 0)
+        # Task 5's receipts of its two cases, and every stream case's receipt of Task 6 once it exists.
+        artifacts = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a")
+        if not (artifacts / "task-5" / "cases").is_dir():
+            self.skipTest(f"no shared receipts at {artifacts}")
+        runs = [(artifacts / "task-5" / "cases", ("stream-ir", "empty-entry"))]
+        if (artifacts / "task-6" / "cases").is_dir():
+            runs.append((artifacts / "task-6" / "cases", tuple(vs.STREAM_CASES)))
+        for share, cases in runs:
+            for case in cases:
+                first = [line for line in (share / case / "verified.txt").read_text().splitlines()
+                         if re.fullmatch(r"[0-9a-f]{32} " + re.escape(case), line)]
+                self.assertEqual(len(first), 1, case)
+                nonce = first[0].split(" ")[0]
+                vs.check_stream(rd.read_serial(share / case / "serial.log"), nonce, case, 0)
 
 
 # Compiles the worker into a host harness whose ioctl hands out FRAME_SYNC events, and runs its event
@@ -323,12 +441,22 @@ class StreamWorkerTests(unittest.TestCase):
 
     def test_each_case_bounds_its_events(self):
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
-        cases = {name: worker.split(f"std::string {name}()", 1)[1].split("\n}\n", 1)[0]
-                 for name in ("stream_ir", "empty_entry")}
+        functions = dict(re.findall(r"\n(?:std::string|int|void) ([a-z_]+)\([^)]*\)\n\{\n(.*?)\n\}\n", worker, re.S))
+        cases = {name: functions[name] for name in ("stream_ir", "empty_entry", "stream_front", "link_validate")}
         self.assertIn("Capture c(5);", cases["stream_ir"])
         self.assertIn("Capture c(4);", cases["empty_entry"])
-        # Both drains, in each dequeue and after the last, add to that one capture.
-        self.assertEqual(worker.count("drain_events(r, c);"), 4)
+        self.assertIn("Capture c(5);", cases["stream_front"])
+        self.assertIn("Capture c(5);", cases["link_validate"])
+        # Every drain, in a dequeue and after a case's last, adds to the one capture of its case:
+        # each case builds one Capture, and every call passes the route and that capture on.
+        calls = re.findall(r"drain_events\([^)]*\)", worker)
+        self.assertGreaterEqual(len(calls), 1 + len(cases) + 1)
+        self.assertEqual(set(calls), {"drain_events(const Route &r, Capture &c)", "drain_events(r, c)"})
+        users = {name for name, body in functions.items() if "drain_events(r, c)" in body or "dequeue(r, c)" in body}
+        self.assertTrue(set(cases) <= users, users)
+        for name in users - {"dequeue"}:
+            self.assertEqual(len(re.findall(r"Capture c\([0-9]+\);", functions[name])), 1, name)
+        self.assertEqual(re.findall(r"Capture [a-z_]+[({;]", worker), ["Capture c("] * len(users - {"dequeue"}))
 
 
 if __name__ == "__main__":

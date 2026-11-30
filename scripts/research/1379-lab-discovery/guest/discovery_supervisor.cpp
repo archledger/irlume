@@ -162,6 +162,10 @@ struct StreamCase {
 const std::vector<StreamCase> kStreamCases = {
     {"stream-ir", {"IR"}, {}, false, false},
     {"empty-entry", {"IR"}, {"dma-empty-entry 4"}, false, false},
+    {"stream-front", {"front"}, {}, false, false},
+    {"try-fmt", {"IR"}, {}, false, false},
+    {"link-validate", {"IR"}, {}, false, false},
+    {"shared-channel", {"front", "IR"}, {}, false, false},
 };
 
 const StreamCase *stream_case(const std::string &name)
@@ -1228,13 +1232,51 @@ void run_stream_case(const StreamCase &c, const std::vector<MediaNode> &media,
                 return d.path;
         fail("ROUTE_NODES");
     };
+    // The front sensor's receiver is the sink of its one data link, because front_port may be 3;
+    // its video node carries the receiver's port.
+    auto front_port = [&]() -> std::string {
+        const book2lab::Snapshot &t = tops[static_cast<size_t>(cio2 - media.data())];
+        auto entity_of = [&](uint32_t pad) -> const media_v2_entity * {
+            for (const auto &p : t.pads)
+                if (p.id == pad)
+                    for (const auto &e : t.entities)
+                        if (e.id == p.entity_id)
+                            return &e;
+            return nullptr;
+        };
+        std::string port;
+        for (const auto &l : t.links) {
+            if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_DATA_LINK)
+                continue;
+            const media_v2_entity *src = entity_of(l.source_id), *dst = entity_of(l.sink_id);
+            if (!src || !dst || std::string(src->name) != "ov5693 2-0036")
+                continue;
+            const std::string sink = dst->name;
+            if (!port.empty() || sink.rfind("ipu3-csi2 ", 0) != 0 || sink.size() != 11 || sink[10] < '0' || sink[10] > '3')
+                fail("FRONT_ROUTE");
+            port = sink.substr(10);
+        }
+        if (port.empty())
+            fail("FRONT_ROUTE");
+        return port;
+    };
     std::vector<std::string> paths = {cio2->path}, env = {"LAB_MEDIA=" + cio2->path};
     for (const auto &route : c.routes) {
-        if (route != "IR")
+        std::string prefix, sensor, receiver, video;
+        if (route == "IR") {
+            prefix = "LAB_IR_";
+            sensor = node("ov7251 4-0060"), receiver = node("ipu3-csi2 1"), video = node("ipu3-cio2 1");
+        } else if (route == "front") {
+            const std::string port = front_port();
+            prefix = "LAB_FRONT_";
+            sensor = node("ov5693 2-0036");
+            receiver = node(("ipu3-csi2 " + port).c_str());
+            video = node(("ipu3-cio2 " + port).c_str());
+        } else {
             fail("ROUTE");
-        const std::string sensor = node("ov7251 4-0060"), receiver = node("ipu3-csi2 1"), video = node("ipu3-cio2 1");
+        }
         paths.insert(paths.end(), {sensor, receiver, video});
-        env.insert(env.end(), {"LAB_IR_SENSOR=" + sensor, "LAB_IR_RECEIVER=" + receiver, "LAB_IR_VIDEO=" + video});
+        env.insert(env.end(), {prefix + "SENSOR=" + sensor, prefix + "RECEIVER=" + receiver, prefix + "VIDEO=" + video});
     }
     if (c.calibrate) {
         if (!write_file(std::string(kDebug) + "/control", "detector calibrate\n"))

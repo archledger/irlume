@@ -817,8 +817,13 @@ impl BackendPreferences {
         match (&self.snapshot, self.current_age(now)) {
             (_, Some(age)) => format!("checked {}s ago", age.as_secs()),
             (Some((checked, _)), None) => format!(
-                "unavailable; last successful check {}s ago",
-                now.saturating_duration_since(*checked).as_secs()
+                "unavailable; last successful check {}s ago{}",
+                now.saturating_duration_since(*checked).as_secs(),
+                if self.load.is_some() {
+                    "; updating"
+                } else {
+                    ""
+                }
             ),
             (None, None) if self.load.is_some() || self.cycle.completed.is_none() => {
                 "checking…".into()
@@ -26905,6 +26910,29 @@ mod tests {
             app.live_details()
                 .lines()
                 .any(|line| line == "Backend status: unavailable; last successful check 11s ago"),
+            "{}",
+            app.live_details()
+        );
+        // A stale read being replaced says so, as the other sources do.
+        let (_reading, load) = mpsc::channel();
+        app.backend.load = Some(load);
+        assert!(
+            app.live_details().lines().any(|line| line
+                == "Backend status: unavailable; last successful check 11s ago; updating"),
+            "{}",
+            app.live_details()
+        );
+        // The first read is still pending.
+        app.backend.snapshot = None;
+        let caption = app.page_observation();
+        assert!(
+            caption.contains("some observations unavailable") && !caption.contains('≤'),
+            "{caption}"
+        );
+        assert!(
+            app.live_details()
+                .lines()
+                .any(|line| line == "Backend status: checking…"),
             "{}",
             app.live_details()
         );

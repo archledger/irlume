@@ -3,7 +3,7 @@
 
 //! The payload environment contract is one table with three readers: the
 //! daemon's preflight, the daemon's start-up and the transaction's admission
-//! of the loaded units (ADR-0042 §5).
+//! of the loaded units (ADR-0043 §5).
 
 use irlume_common::backend_env::{
     check_payload_env, contract_keys, payload_relevant, unrelated_keys, Refusal,

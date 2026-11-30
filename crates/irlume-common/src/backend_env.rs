@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! The payload environment contract (ADR-0042 §5).
+//! The payload environment contract (ADR-0043 §5).
 //!
 //! One table is the LiteRT payload's contract and nothing else. Three readers
 //! share it: the daemon's camera-free preflight, the daemon's start-up under
@@ -50,7 +50,7 @@ const MODEL_PATHS: [(&str, &str, &str); 6] = [
 const LEGACY_RUNTIME: &str = "/usr/share/irlume/tflite/libtensorflowlite_c.so";
 
 /// One variable of the LiteRT payload's environment contract
-/// (ADR-0042 §5). The contract is the preflight's and nothing else: an
+/// (ADR-0043 §5). The contract is the preflight's and nothing else: an
 /// explicit LiteRT selection refuses a value outside its row and permits
 /// every other variable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

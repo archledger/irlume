@@ -1,4 +1,4 @@
-# ADR-0042: Machine-wide inference backend selection
+# ADR-0043: Machine-wide inference backend selection
 
 ## Status
 

@@ -2,7 +2,7 @@
 // Copyright the irlume contributors.
 
 //! The Debian 12 systemd 252 manager adapter of the backend transaction
-//! (ADR-0042 §6): the installed system behind [`ActivationOps`].
+//! (ADR-0043 §6): the installed system behind [`ActivationOps`].
 //!
 //! The adapter reads the loaded units as typed D-Bus properties through
 //! `busctl`, at its fixed path, and decides in [`admit::admit`]; it acts
@@ -1469,7 +1469,7 @@ impl<H: Host> Systemd<H> {
         UnitsAfterFailedResume::Unproven
     }
 
-    /// Read everything again and require the same admission (ADR-0042 §6).
+    /// Read everything again and require the same admission (ADR-0043 §6).
     fn recheck(&mut self, require_paired: bool) -> Result<(), RecheckReason> {
         let refused = match self.read_admission(require_paired) {
             Ok((admitted, _)) if self.admitted.as_ref() == Some(&admitted) => None,

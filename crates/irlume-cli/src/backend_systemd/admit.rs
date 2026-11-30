@@ -3,7 +3,7 @@
 
 //! Admission of the loaded units, pure over what the manager answered.
 //!
-//! This is the list of ADR-0042 §6: the platform, both units, the manager,
+//! This is the list of ADR-0043 §6: the platform, both units, the manager,
 //! the service and socket properties and the display manager, each checked
 //! against the stock Debian 12 layout the fixture captured. A refusal names
 //! the property. Nothing here reads anything: the adapter reads, this decides.

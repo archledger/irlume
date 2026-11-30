@@ -8,7 +8,7 @@
 //! The record is limited to 1024 bytes.
 //!
 //! An absent record is the default backend, and restoring the default
-//! removes the record (ADR-0042 §7): [`remove_selection`] is that
+//! removes the record (ADR-0043 §7): [`remove_selection`] is that
 //! publication. The engine lease and the writer lock are taken beside it.
 
 use crate::AtomicWrite;
@@ -164,7 +164,7 @@ fn try_backend_lease_from(
 /// refuses `O_TMPFILE`, or a confinement profile refuses the link, the file
 /// is created by name and its mode set right after creation. That is not
 /// atomic: a umask that masks owner bits shows the file with another mode
-/// until the fchmod (ADR-0042, amendment 2026-11-30).
+/// until the fchmod (ADR-0043, amendment 2026-11-30).
 fn create_lock_file(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
     create_lock_file_with(dir, name, flags, open_at, link_unnamed)
 }
@@ -330,7 +330,7 @@ fn same_lease_inode(left: &Metadata, right: &Metadata) -> bool {
 /// The package database's lock files, in the order dpkg takes them. A backend
 /// transaction holds write locks on the ones that exist from its admission to
 /// readiness, so no package operation replaces the daemon, a unit file or the
-/// payload under it (ADR-0042 §6).
+/// payload under it (ADR-0043 §6).
 pub const PACKAGE_LOCKS: [&str; 2] = ["/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"];
 
 /// A write lock on one package database file, held while the guard is live.

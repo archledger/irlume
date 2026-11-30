@@ -2,7 +2,7 @@
 // Copyright the irlume contributors.
 
 //! Backend activation ordering, independent of the installed service manager
-//! (ADR-0042 §6 and §7).
+//! (ADR-0043 §6 and §7).
 
 use crate::{
     backend::{Backend, Selection, SelectionError},

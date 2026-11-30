@@ -1421,7 +1421,7 @@ fn main() {
                 let diagnostic_state = std::sync::Arc::clone(&diagnostic_state);
                 let worker_ready = std::sync::Arc::clone(&engine_ready);
                 // The readiness gate belongs to an explicit selection alone
-                // (ADR-0042 §2): the default path stays as it was.
+                // (ADR-0043 §2): the default path stays as it was.
                 let status_lifetime = (selection != irlume_common::backend::Selection::default())
                     .then(|| {
                         backend_runtime::WorkerReadiness(std::sync::Arc::clone(&worker_ready))
@@ -16959,7 +16959,7 @@ mod tests {
         );
     }
 
-    /// Backend status has its own passive listener (ADR-0042 §8). On the
+    /// Backend status has its own passive listener (ADR-0043 §8). On the
     /// main socket the request is refused on the connection thread, for
     /// every peer, and never queues to the worker.
     #[test]

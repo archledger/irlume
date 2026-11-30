@@ -2,7 +2,7 @@
 // Copyright the irlume contributors.
 
 //! Process-lifetime selector binding and the independent passive status
-//! listener (ADR-0042 §2, §5 and §8).
+//! listener (ADR-0043 §2, §5 and §8).
 
 use crate::connection_slots::ConnectionSlots;
 use irlume_common::backend_env::{check_payload_env, unrelated_keys};
@@ -49,7 +49,7 @@ impl Drop for WorkerReadiness {
     }
 }
 
-/// The fixed facts a stock start-up binds, in the order ADR-0042 §2 fixes.
+/// The fixed facts a stock start-up binds, in the order ADR-0043 §2 fixes.
 /// The installed system answers through the production paths; a test
 /// records the order they are asked in.
 trait StartupOps {
@@ -279,7 +279,7 @@ impl StartupOps for Installed {
 /// the journal line says a backend change is in progress and names no
 /// repair, because removing the file then would let the next start lock a
 /// new inode while the transaction holds the old one. The removal repair
-/// belongs to a malformed lock file alone (ADR-0042 §3.1); any other
+/// belongs to a malformed lock file alone (ADR-0043 §3.1); any other
 /// failure, an untrusted directory included, names the lock file and no repair.
 fn lease_refusal(error: SelectionError) -> io::Error {
     let line = match &error {

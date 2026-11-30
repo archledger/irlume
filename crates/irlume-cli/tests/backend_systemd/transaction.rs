@@ -501,7 +501,7 @@ fn a_malformed_writer_lock_refuses_before_anything_is_read_or_stopped() {
 
 #[test]
 fn a_malformed_engine_lock_refuses_the_fence_and_resumes_the_prior_state() {
-    // ADR-0042 6.5 takes the exclusive engine lease after the stop, so the
+    // ADR-0043 6.5 takes the exclusive engine lease after the stop, so the
     // refusal comes after it and the prior state is resumed.
     for target in [Backend::LiteRt, Backend::Hybrid] {
         let mut host = for_target(Scripted::running(), target);

@@ -12,6 +12,9 @@ ORT_SHA256="${ORT_SHA256:-2529aef968d0ad0603365054bc46ebefa7f0fe3bc12f28c5f729c9
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 STAGE="$REPO/.deb-staging"
 cd "$REPO"
+# Staging paths this run created; never the published package.
+cleanup=()
+trap 'rm -rf -- "${cleanup[@]}"' EXIT
 
 command -v nfpm >/dev/null || { echo "need nfpm (https://nfpm.goreleaser.com)"; exit 1; }
 
@@ -41,7 +44,7 @@ if [[ -n "$donor" ]]; then
        ! -L "$REPO/irlume_${package_version}_amd64.deb" ]]
     # Private build output, never a pre-existing staging tree.
     mkdir -m 0700 "$STAGE"
-    trap 'rm -rf -- "$STAGE"' EXIT
+    cleanup+=("$STAGE")
     dpkg-deb -x "$donor" "$STAGE/donor"
     while read -r _ model; do
         input="$STAGE/donor/usr/share/irlume/models/$model"
@@ -126,6 +129,10 @@ cd "$REPO/packaging/debian"
 # onnxruntime version; irlume_1.28.1.deb read like irlume itself was 1.28.1.
 PKG_VER="$(sed -n 's/^version:[[:space:]]*v\{0,1\}\([0-9][^[:space:]]*\).*/\1/p' nfpm.yaml)"
 target="$REPO/irlume_${PKG_VER}_amd64.deb"
+# nFPM writes its target in place: publish only a complete package, never
+# over an existing one.
+partial="$STAGE/irlume.deb"
+cleanup+=("$partial")
 if [[ "$mode" == capable ]]; then
     # Strip only the copy that nFPM will package; leave the Cargo output alone.
     install -m 0755 "$REPO/target/release/irlumed" "$STAGE/irlumed"
@@ -140,8 +147,9 @@ EOF
         -e '/^contents:$/r capable-base-contents.yaml' \
         -e 's@src: ../../target/release/irlumed$@src: ../../.deb-staging/irlumed@' \
         nfpm.yaml > "$STAGE/nfpm-capable.yaml"
-    nfpm package --config "$STAGE/nfpm-capable.yaml" --packager deb --target "$target"
+    nfpm package --config "$STAGE/nfpm-capable.yaml" --packager deb --target "$partial"
 else
-    nfpm package --packager deb --target "$target"
+    nfpm package --packager deb --target "$partial"
 fi
+ln -- "$partial" "$target"
 echo "built $target"

@@ -319,7 +319,9 @@ the worker's last other record. "The IR setup" is the IR sensor's link, a 640x48
 Development modes, never evidence:
 
 - `build_discovery_guest.sh --kernel-only` builds the kernel and
-  `sim.cpio` without libcamera.
+  `sim.cpio` without building libcamera. It still takes the libcamera
+  checkout as its second operand and still checks it: clean, at its pin
+  and tagged `v0.8.0`.
 - `BOOK2_LAB_INCREMENTAL=1` reuses the tree copy and the kernel build
   directory beside an existing build directory and marks the new one
   `DEVELOPMENT-ONLY`; the runner refuses such a build directory.

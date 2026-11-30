@@ -835,12 +835,21 @@ static int imgu_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	return 0;
 }
 
+/*
+ * As the pinned imgu_fmt: a node other than the output whose link is disabled
+ * has no format to set (ipu3-v4l2.c:730-734, :770-773), and nothing is set
+ * while the input link, the pipe's, is disabled (ipu3-css.c:1746-1750).
+ */
 static int imgu_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
 	struct imgu_node *n = video_drvdata(file);
 	const struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
 
 	imgu_try_pix(n, &f->fmt.pix_mp);
+	if ((n->id != IMGU_OUT && !n->enabled) || !n->pipe->nodes[IMGU_IN].enabled) {
+		imgu_record(n->pipe, "fmt %s refused", imgu_node_descs[n->id].label);
+		return -EINVAL;
+	}
 	n->fmt.fmt.pix_mp = *pix;
 	book2_lab_node_record(&n->lab, "fmt", "video 0x%x %ux%u %u %u", pix->pixelformat, pix->width,
 			      pix->height, pix->plane_fmt[0].bytesperline, pix->plane_fmt[0].sizeimage);

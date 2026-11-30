@@ -309,7 +309,12 @@ def sealed_runtime(pid):
     require("/memfd:irlume-litert-runtime (deleted)" in maps and "libonnxruntime.so" not in maps,
             "unexpected LiteRT runtime mapping")
     for fd in Path(f"/proc/{pid}/fd").iterdir():
-        if os.readlink(fd) == "/memfd:irlume-litert-runtime (deleted)":
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            # The daemon's reply thread closes its socket as this probe returns.
+            continue
+        if target == "/memfd:irlume-litert-runtime (deleted)":
             with fd.open("rb") as runtime:
                 require(fcntl.fcntl(runtime, fcntl.F_GET_SEALS) & 0x0f == 0x0f, "runtime is not sealed")
                 return
@@ -353,6 +358,12 @@ def selected_startup_failure(pad, hidden):
             time.sleep(0.25)
         else:
             raise RuntimeError("selected daemon did not report the fresh missing PAD startup failure")
+        # Before anything is stopped: the refusal must be the daemon's own exit,
+        # not a state the stop below produces, and no engine may be reported ready.
+        require(service("ExecMainStatus") == "1" and service("Result") == "exit-code",
+                "selected daemon did not exit on the missing PAD startup failure")
+        require("(engine ready" not in passive(),
+                "selected daemon reported a ready engine without its PAD model")
         # Stock restart policy may be in auto-restart. Quiesce before
         # recovery; no unit overrides, fake selector or auth request.
         run("systemctl", "stop", *UNITS)
@@ -505,14 +516,19 @@ def matrix():
             "installed downgrade guard accepted retained LiteRT metadata")
     record("retained-metadata-blocks-downgrade")
     run("systemctl", "stop", *UNITS)
-    for backend, value in (("hybrid", hybrid), ("litert", litert)):
-        path = metadata_path(backend)
-        require(not path.is_symlink() and digest(path) == value[1], "fixture changed before cleanup")
-        path.unlink()  # Remove only our verified guest test files, not from the package guard.
+    # Only the LiteRT fixture goes: the guard must accept a retained Hybrid
+    # profile and leave its bytes alone.
+    path = metadata_path("litert")
+    require(not path.is_symlink() and digest(path) == litert[1], "fixture changed before cleanup")
+    path.unlink()  # Remove only our verified guest test file, not from the package guard.
     run("systemctl", "start", *UNITS)
     ready_for(HYBRID)
+    retained = metadata_path("hybrid")
+    require(not retained.is_symlink() and digest(retained) == hybrid[1], "Hybrid fixture changed")
     run(guard)
-    record("installed-legacy-downgrade-check", active="Hybrid")
+    require(digest(retained) == hybrid[1], "downgrade guard changed the retained Hybrid profile")
+    record("installed-legacy-downgrade-check", active="Hybrid", retained_hybrid_profile=True)
+    retained.unlink()  # Remove only our verified guest test file, not from the package guard.
     run("mount", "--bind", "/usr/share", "/usr/share")
     try:
         run("mount", "-o", "remount,bind,ro", "/usr/share")

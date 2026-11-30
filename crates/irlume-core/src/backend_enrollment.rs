@@ -1098,19 +1098,22 @@ mod tests {
                 "{error}"
             );
         }
-        // A decrypting payload must still agree with its journal and name
-        // this account.
+        // A decrypting payload must still agree with its journal (digest and
+        // generation) and name this account.
         let mut disagreeing = stale_secondary(USER);
         disagreeing.primary_snapshot_sha256 = irlume_common::sha256_hex(b"another primary");
-        for payload in [disagreeing, stale_secondary("another-account")] {
+        let mut regenerated = stale_secondary(USER);
+        regenerated.generation = 4;
+        for payload in [disagreeing, stale_secondary("another-account"), regenerated] {
             plant(journal.clone(), &intent(&encrypted(&payload)));
             let error = confirm_with_key(hybrid, Some(RETAINED_KEY))
                 .unwrap_err()
                 .to_string();
             assert!(
                 error.contains("secondary store journal: binding could not be verified"),
-                "{}: {error}",
-                payload.owner
+                "{} generation {}: {error}",
+                payload.owner,
+                payload.generation
             );
         }
     }

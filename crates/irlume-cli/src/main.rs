@@ -2114,7 +2114,10 @@ pub(crate) fn daemon_request(
 ) -> Result<irlume_common::Response, String> {
     use irlume_common::{Request, Response};
     let guarded;
-    let req = if let Some(user) = req.legacy_profile_mutation_user() {
+    let req = if let Some(user) = req
+        .legacy_profile_mutation_user()
+        .filter(|_| !chooses_no_profile(req))
+    {
         // An untouched host can use the legacy protocol. A configured host
         // must obtain an explicit generation from an authoritative listing.
         if !profile_backend_record_absent() {
@@ -2149,6 +2152,35 @@ pub(crate) fn daemon_request(
     daemon_request_observed(req)
 }
 
+/// A recovery restore or forget chooses no profile, so a configured host need
+/// not list the store for it: the store it repairs is one that cannot be listed.
+fn chooses_no_profile(req: &irlume_common::Request) -> bool {
+    matches!(
+        req,
+        irlume_common::Request::RecoveryRestore { .. }
+            | irlume_common::Request::RecoveryForget { .. }
+    )
+}
+
+/// The generation a recovery operation binds on a configured host: that of the
+/// configured selection, once the daemon confirms it serves exactly it. The
+/// daemon compares the generation on the mutation itself, so a stale one is
+/// still refused there.
+fn recovery_generation(
+    configured: Result<irlume_common::backend::Selection, irlume_common::backend::SelectionError>,
+    reply: std::io::Result<(u32, irlume_common::backend_status::BackendStatus)>,
+) -> Result<[u8; 16], String> {
+    let selected = configured.map_err(|error| error.to_string())?;
+    let (_, reply) =
+        reply.map_err(|error| format!("cannot confirm the active face store: {error}"))?;
+    if !reply.confirmed(selected) {
+        return Err(
+            "irlumed does not report the configured face store as active; run `irlume auth backend status` and restart irlumed if it is not ready".into(),
+        );
+    }
+    Ok(selected.generation)
+}
+
 pub(crate) fn profile_backend_record_absent() -> bool {
     profile_backend_record_absent_at(
         std::path::Path::new(irlume_common::backend::SELECTION_PATH),
@@ -2179,14 +2211,33 @@ pub(crate) fn daemon_request_observed(
     req: &irlume_common::Request,
 ) -> Result<irlume_common::Response, String> {
     use irlume_common::{Request, Response};
-    if (req.is_legacy_profile_mutation()
+    let bound;
+    let req = if (req.is_legacy_profile_mutation()
         || matches!(req, Request::BackendProfileMutation { generation, .. } if *generation == [0; 16]))
         && !profile_backend_record_absent()
     {
-        return Err(
-            "this face store needs a current profile listing; refresh and confirm again".into(),
-        );
-    }
+        // A recovery restore or forget chooses no profile, and the store it
+        // repairs is one that cannot be listed: its seal no longer opens. Those
+        // two bind the generation the daemon confirms it serves.
+        if chooses_no_profile(req) {
+            let generation = recovery_generation(
+                irlume_common::backend::read_selection(std::path::Path::new(
+                    irlume_common::backend::SELECTION_PATH,
+                )),
+                irlume_common::backend_status::query(
+                    std::time::Instant::now() + std::time::Duration::from_millis(500),
+                ),
+            )?;
+            bound = req.clone().bind_profile_generation(generation);
+            &bound
+        } else {
+            return Err(
+                "this face store needs a current profile listing; refresh and confirm again".into(),
+            );
+        }
+    } else {
+        req
+    };
     // Trust changes allow OS approval, queue admission and the worker budget.
     // Other operations keep their existing timeout, including authentication.
     let seconds = if matches!(
@@ -7403,6 +7454,80 @@ mod tests {
 
     fn selector_in(dir: &Path) -> std::path::PathBuf {
         dir.join(Path::new(SELECTION_PATH).file_name().unwrap())
+    }
+
+    fn selection(generation: u8) -> irlume_common::backend::Selection {
+        irlume_common::backend::Selection {
+            backend: irlume_common::backend::Backend::LiteRt,
+            generation: [generation; 16],
+        }
+    }
+
+    fn reported(
+        active: Option<irlume_common::backend::Selection>,
+    ) -> std::io::Result<(u32, irlume_common::backend_status::BackendStatus)> {
+        use irlume_common::backend_status::{BackendReadiness, BackendStatus};
+        let readiness = if active.is_some() {
+            BackendReadiness::Ready
+        } else {
+            BackendReadiness::Starting
+        };
+        Ok((0, BackendStatus { active, readiness }))
+    }
+
+    #[test]
+    fn a_recovery_operation_binds_the_generation_the_daemon_confirms() {
+        use super::recovery_generation;
+        let selected = selection(7);
+        assert_eq!(
+            recovery_generation(Ok(selected), reported(Some(selected))).unwrap(),
+            [7; 16]
+        );
+        // Another selection, none, a daemon that does not answer, or a record
+        // that cannot be read: nothing is bound, so nothing reaches the daemon.
+        assert!(recovery_generation(Ok(selected), reported(Some(selection(8)))).is_err());
+        assert!(recovery_generation(Ok(selected), reported(None)).is_err());
+        assert!(recovery_generation(
+            Ok(selected),
+            Err(std::io::Error::new(ErrorKind::NotFound, "no status socket"))
+        )
+        .is_err());
+        assert!(recovery_generation(
+            Err(irlume_common::backend::SelectionError::Untrusted),
+            reported(Some(selected))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn only_the_two_recovery_operations_need_no_profile_choice() {
+        use irlume_common::Request;
+        let passphrase = irlume_common::SecretBytes::new(b"correct horse battery".to_vec());
+        let alice = || "alice".to_owned();
+        assert!(super::chooses_no_profile(&Request::RecoveryRestore {
+            user: alice(),
+            passphrase: passphrase.clone(),
+        }));
+        assert!(super::chooses_no_profile(&Request::RecoveryForget {
+            user: alice()
+        }));
+        for binds in [
+            Request::DeleteProfile {
+                user: alice(),
+                profile: "P".into(),
+            },
+            Request::RecoverySetup {
+                user: alice(),
+                passphrase,
+            },
+            Request::RenameProfile {
+                user: alice(),
+                profile: "P".into(),
+                new_name: "Q".into(),
+            },
+        ] {
+            assert!(!super::chooses_no_profile(&binds));
+        }
     }
 
     #[test]

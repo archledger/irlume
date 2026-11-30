@@ -305,10 +305,12 @@ fn lease_refusal(error: SelectionError) -> io::Error {
 /// when there is one, whatever `IRLUME_SOCKET` names beside it, and otherwise
 /// the configured path. A daemon that inherits a private listener keeps the
 /// legacy path and reads nothing, as one does that names a private path.
+/// Paths compare by component, as [`stock_address`] compares them: `.` and
+/// repeated separators drop out, and a path with `..` stays private.
 fn serves_stock_socket(configured: &str, inherited: Option<bool>) -> bool {
     match inherited {
         Some(stock) => stock,
-        None => configured == irlume_common::SOCKET_PATH,
+        None => Path::new(configured) == Path::new(irlume_common::SOCKET_PATH),
     }
 }
 
@@ -806,6 +808,26 @@ mod tests {
         // A listener: what it is decides, beside whatever the variable names.
         assert!(serves_stock_socket(private, Some(true)));
         assert!(!serves_stock_socket(stock, Some(false)));
+    }
+
+    #[test]
+    fn an_equivalent_spelling_of_the_stock_socket_is_the_stock_socket() {
+        assert_eq!(irlume_common::SOCKET_PATH, "/run/irlume.sock");
+        for stock in [
+            "/run/./irlume.sock",
+            "//run/irlume.sock",
+            "/run//irlume.sock",
+        ] {
+            assert!(serves_stock_socket(stock, None), "{stock}");
+        }
+        for private in [
+            "/run/../run/irlume.sock",
+            "/run/irlume.sockx",
+            "/run/other/irlume.sock",
+            "run/irlume.sock",
+        ] {
+            assert!(!serves_stock_socket(private, None), "{private}");
+        }
     }
 
     #[test]

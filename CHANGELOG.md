@@ -313,6 +313,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Class an equivalent spelling of the stock socket path, such as
+  `/run/./irlume.sock` or `//run/irlume.sock`, as the stock socket when
+  `irlumed` inherits no listener, so a root daemon serving it takes the
+  engine lease and reads the selector. A path with `..` stays private
+  (ADR-0042 §2, #1453).
+
 - Advise removing the engine lock file only when that file itself is
   malformed (another type, owner, link count or mode). An untrusted
   configuration directory still names the lock file but no longer gives the

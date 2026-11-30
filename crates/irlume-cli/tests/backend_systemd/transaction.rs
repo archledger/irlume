@@ -512,6 +512,8 @@ fn a_listening_socket_with_an_idle_service_is_saved_with_only_the_socket_started
     assert!(!host.asked("status"), "{:?}", host.log);
     let report = adapter.report();
     assert_eq!((report.were_active, report.started), (Some(true), true));
+    // The service was kept as it was, which the reply reads.
+    assert!(report.kept_stopped);
     assert!(!report.stopped);
     assert_eq!(
         report.settled,

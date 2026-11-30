@@ -1568,6 +1568,7 @@ impl<H: Host> Systemd<H> {
         if !self.resume[1] {
             // The service is left to socket activation: nothing confirms the
             // selection, which stays saved and not confirmed active.
+            self.report.kept_stopped = true;
             return Ok(None);
         }
         self.observe(requested)

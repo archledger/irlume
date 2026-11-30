@@ -323,6 +323,12 @@ fn change_reply(
                         .push(format!("Saved: {}.", label(selection.backend)));
                     if report.stopped {
                         reply.stderr.push("Both units are stopped.".to_owned());
+                    } else if socket_only(*reason, report) {
+                        reply.stderr.push(
+                            "Only the socket was started, as before the switch; the service is left to socket activation, so the selection is not confirmed active."
+                                .to_owned(),
+                        );
+                        reply.stderr.extend(unit_observation(report));
                     } else {
                         reply
                             .stderr
@@ -385,6 +391,18 @@ fn change_reply(
         }
     }
     reply
+}
+
+/// The switch started the socket alone because the service was idle
+/// before it, and that is what was last observed.
+fn socket_only(reason: PendingReason, report: &Report) -> bool {
+    reason == PendingReason::NotConfirmed
+        && report.started
+        && report.kept_stopped
+        && report
+            .settled
+            .as_ref()
+            .is_some_and(|[socket, service]| socket == "active" && service == "inactive")
 }
 
 fn unit_observation(report: &Report) -> Option<String> {
@@ -469,6 +487,47 @@ mod tests {
                 && !text.contains("confirmed engine ready"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn change_reply_says_only_the_socket_came_back_when_the_service_was_idle() {
+        let socket_only = Report {
+            were_active: Some(true),
+            started: true,
+            kept_stopped: true,
+            settled: Some(["active".to_owned(), "inactive".to_owned()]),
+            ..Report::default()
+        };
+        let reply = change_reply(
+            Backend::Hybrid,
+            &pending(Selection::default(), PendingReason::NotConfirmed),
+            &socket_only,
+        );
+        assert!(!reply.success && !reply.passive_status);
+        let text = reply.stderr.join("\n");
+        for fragment in [
+            "Saved: Hybrid",
+            "Only the socket was started, as before the switch",
+            "left to socket activation",
+            "irlumed.socket active; irlumed.service inactive",
+        ] {
+            assert!(text.contains(fragment), "{fragment}: {text}");
+        }
+        assert!(!text.contains("may still be running"), "{text}");
+
+        // Both were started and the service went idle: the hedge stays.
+        let both = Report {
+            kept_stopped: false,
+            ..socket_only
+        };
+        let reply = change_reply(
+            Backend::Hybrid,
+            &pending(Selection::default(), PendingReason::NotConfirmed),
+            &both,
+        );
+        let text = reply.stderr.join("\n");
+        assert!(text.contains("may still be running"), "{text}");
+        assert!(!text.contains("Only the socket was started"), "{text}");
     }
 
     #[test]

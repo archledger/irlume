@@ -87,7 +87,8 @@ stderr and exit status 1:
 2. `guards`: the four guards of `guards.py`, with the base resolved as
    `git merge-base HEAD origin/main`, else `main`. Any finding, or a guard
    that cannot run, stops the run before anything is built. Guard 1 reports
-   a path outside the crate and `docs/superpowers/` that differs from the
+   a path outside the crate, `scripts/research/1379-lab-discovery/` and
+   `docs/superpowers/` that differs from the
    base in the working tree, in the index, in `HEAD`, or as an untracked
    file that is not ignored. Guard 2 runs `cargo +1.88.0 metadata
    --format-version 1 --no-deps --offline` on the root workspace, in the

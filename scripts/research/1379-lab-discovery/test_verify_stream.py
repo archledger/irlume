@@ -14,23 +14,41 @@ NONCE = "0123456789abcdef0123456789abcdef"
 IR = "ov7251_4-0060"
 BYTES = 399360
 # The proof directory whose receipts are re-verified, by default this host's first proof on the shared
-# ledger; the per-task receipts lie beside it. Elsewhere the tests that read them skip.
-PROOF = Path(os.environ.get("BOOK2_LAB_PROOF",
-                            "/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a/final"))
+# ledger; the per-task receipts lie beside it. On the default path the tests that read them skip where it is
+# absent; a path set in BOOK2_LAB_PROOF must exist.
+PROOF_EXPLICIT = bool(os.environ.get("BOOK2_LAB_PROOF"))
+PROOF = Path(os.environ.get("BOOK2_LAB_PROOF")
+             or "/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a/final")
 IPA_ROUTE = re.compile(r"IPA_ROUTE threaded ([0-9a-f]{64})")
+
+
+def proof_or_skip(test, path, explicit):
+    """PATH if it is a directory. Otherwise TEST skips when PATH is the default and fails when it was set."""
+    if path.is_dir():
+        return path
+    if explicit:
+        test.fail(f"BOOK2_LAB_PROOF names {path}, which is not a directory")
+    test.skipTest(f"no proof directory at {path}: set BOOK2_LAB_PROOF to one")
 
 
 def reverify_receipt(directory):
     """Re-verifies the receipt in DIRECTORY, named for its case, through the runner's two calls, and compares
-    the verdict with its verified.txt. Returns the receipt's judged-by line, or None if it has none."""
+    the verdict with its verified.txt. Returns the receipt's judged-by line, or None if it has none. A line
+    naming other files than the current list is refused as such, before the verdict."""
     case = directory.name
     lines = (directory / "verified.txt").read_text().splitlines()
     header = re.fullmatch(r"([0-9a-f]{32}) " + re.escape(case), lines[0]) if lines else None
     if header is None:
         raise ValueError(f"{directory}: verified.txt does not open with the nonce line of {case}")
     judges, body = None, lines[1:]
-    if body and rd.parse_judged_by(body[0]) is not None:
+    if body and (named := rd.parse_judged_by(body[0])) is not None:
         judges, body = body[0], body[1:]
+        names, current = set(named), set(rd.JUDGES)
+        if names != current:
+            kind = ("a subset of the judging files of" if names < current else
+                    "a superset of the judging files of" if names > current else "other judging files than")
+            raise ValueError(f"{directory}: the receipt names {kind} the current list "
+                             f"(missing {sorted(current - names)}, extra {sorted(names - current)})")
     text = rd.read_serial(directory / "serial.log")
     if case in rd.CASES:
         # The digest stands in the receipt's own IPA_ROUTE event, where the expected events hold {ipa}.
@@ -45,23 +63,33 @@ def reverify_receipt(directory):
     return judges
 
 
-def reverify_proof(proof, current=False):
-    """Re-verifies every receipt of every round under PROOF. The receipts of one round are judged by one set
-    of files, named in each or in none; with CURRENT, they must name this checkout's files."""
+def reverify_proof(proof, current=False, required=tuple(rd.CASES), count=None):
+    """Re-verifies every receipt of every round under PROOF. Each round holds every case of REQUIRED, by
+    default the runner's discovery table (the stream cases differ between the proofs), COUNT receipts if
+    given, and the same cases as the others. The receipts of all rounds are judged by one set of files, named
+    in each or in none; with CURRENT, a named set must be this checkout's."""
     rounds = sorted(p for p in proof.iterdir() if p.is_dir() and re.fullmatch(r"round[0-9]+", p.name))
     if not rounds:
         raise ValueError(f"{proof}: no round directory")
-    cases = []
+    cases, judged = [], []
     for round_ in rounds:
         receipts = sorted(p for p in round_.iterdir() if p.is_dir())
+        names = [receipt.name for receipt in receipts]
+        if missing := sorted(set(required) - set(names)):
+            raise ValueError(f"{round_}: the round lacks the cases {' '.join(missing)}")
+        if count is not None and len(receipts) != count:
+            raise ValueError(f"{round_}: {len(receipts)} receipts, not {count}")
         judges = {reverify_receipt(receipt) for receipt in receipts}
         if len(judges) != 1:
             raise ValueError(f"{round_}: receipts judged by different files, or named by some only: {judges}")
-        if current and judges != {rd.judged_by()}:
+        if current and judges != {None} and judges != {rd.judged_by()}:
             raise ValueError(f"{round_}: not judged by the current files: {judges}")
-        cases.append([receipt.name for receipt in receipts])
+        cases.append(names)
+        judged.append(judges)
     if any(names != cases[0] for names in cases):
         raise ValueError(f"{proof}: the rounds hold different cases")
+    if any(judges != judged[0] for judges in judged):
+        raise ValueError(f"{proof}: the rounds were judged by different files")
 
 
 def code_of(source):
@@ -1244,13 +1272,22 @@ class StreamVerifierTests(unittest.TestCase):
                 vs.check_stream(rd.read_serial(share / case / "serial.log"), nonce, case, 0)
 
 
+def other_digest(line):
+    """LINE with its last digest changed in its last digit."""
+    return line[:-1] + ("0" if line[-1] != "0" else "1")
+
+
 class ProofTests(unittest.TestCase):
-    """The re-verification of a proof directory, on receipts made here."""
+    """The re-verification of a proof directory, on receipts made here. These proofs hold two stream cases, so
+    they require no discovery case."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.proof = Path(temp.name)
+
+    def verify(self, **options):
+        reverify_proof(self.proof, **{"required": (), **options})
 
     def receipt(self, round_, case, judges, nonce=NONCE):
         serials = {"stream-ir": lambda: stream_ir(nonce=nonce),
@@ -1264,41 +1301,62 @@ class ProofTests(unittest.TestCase):
         (directory / "verified.txt").write_text("\n".join(lines) + "\n")
         return directory
 
-    def proof_of(self, judges, other=None):
+    def proof_of(self, judges, other=None, second=None):
+        """Two rounds of stream-ir and stream-front judged by JUDGES; stream-front by OTHER if given, and every
+        receipt of round 2 by SECOND if given."""
         for round_ in ("round1", "round2"):
-            self.receipt(round_, "stream-ir", judges)
-            self.receipt(round_, "stream-front", judges if other is None else other)
+            first = judges if second is None or round_ == "round1" else second
+            self.receipt(round_, "stream-ir", first)
+            self.receipt(round_, "stream-front", first if other is None else other)
+
+    def clear(self):
+        for round_ in ("round1", "round2"):
+            shutil.rmtree(self.proof / round_)
 
     def test_receipts_with_or_without_the_judges_line_verify(self):
         self.proof_of(None)
-        reverify_proof(self.proof)
-        shutil.rmtree(self.proof / "round1")
-        shutil.rmtree(self.proof / "round2")
+        self.verify()
+        # A proof without the line has nothing to compare with the current files.
+        self.verify(current=True)
+        self.clear()
         self.proof_of(rd.judged_by())
-        reverify_proof(self.proof, current=True)
+        self.verify(current=True)
 
     def test_a_round_judged_by_two_sets_of_files_fails(self):
-        other = rd.judged_by()[:-1] + ("0" if rd.judged_by()[-1] != "0" else "1")
-        self.proof_of(rd.judged_by(), other)
+        self.proof_of(rd.judged_by(), other_digest(rd.judged_by()))
         with self.assertRaisesRegex(ValueError, "judged by"):
-            reverify_proof(self.proof)
+            self.verify()
 
     def test_a_round_with_one_receipt_unnamed_fails(self):
         self.proof_of(rd.judged_by(), "")
         with self.assertRaisesRegex(ValueError, "judged by"):
-            reverify_proof(self.proof)
+            self.verify()
+
+    def test_two_rounds_judged_by_different_files_fail(self):
+        self.proof_of(rd.judged_by(), second=other_digest(rd.judged_by()))
+        with self.assertRaisesRegex(ValueError, "rounds were judged by different files"):
+            self.verify()
+        self.clear()
+        self.proof_of(rd.judged_by(), second="")
+        with self.assertRaisesRegex(ValueError, "rounds were judged by different files"):
+            self.verify()
 
     def test_other_judges_than_the_current_files_fail_only_when_asked(self):
-        other = rd.judged_by()[:-1] + ("0" if rd.judged_by()[-1] != "0" else "1")
-        self.proof_of(other)
-        reverify_proof(self.proof)
+        self.proof_of(other_digest(rd.judged_by()))
+        self.verify()
         with self.assertRaisesRegex(ValueError, "current files"):
-            reverify_proof(self.proof, current=True)
-        shutil.rmtree(self.proof / "round1")
-        shutil.rmtree(self.proof / "round2")
-        self.proof_of(None)
-        with self.assertRaisesRegex(ValueError, "current files"):
-            reverify_proof(self.proof, current=True)
+            self.verify(current=True)
+
+    def test_a_receipt_naming_other_files_is_reported_as_such(self):
+        line = rd.judged_by()
+        for named, message in ((line.rsplit(" ", 1)[0], "names a subset of the judging files"),
+                               (line + " contract/other.txt=" + "0" * 64, "names a superset of the judging files"),
+                               (line.rsplit(" ", 1)[0] + " contract/other.txt=" + "0" * 64,
+                                "names other judging files")):
+            self.proof_of(named)
+            with self.assertRaisesRegex(ValueError, message, msg=message):
+                self.verify()
+            self.clear()
 
     def test_a_verdict_other_than_its_verified_txt_fails(self):
         self.proof_of(None)
@@ -1310,26 +1368,53 @@ class ProofTests(unittest.TestCase):
                               ("a development stamp first", ["development run of stream-ir: not evidence"] + lines)):
             path.write_text("\n".join(changed) + "\n")
             with self.assertRaises(ValueError, msg=name):
-                reverify_proof(self.proof)
+                self.verify()
         path.write_text("\n".join(lines) + "\n")
-        reverify_proof(self.proof)
+        self.verify()
 
     def test_rounds_of_other_cases_fail(self):
         self.proof_of(None)
         shutil.rmtree(self.proof / "round2" / "stream-front")
         with self.assertRaisesRegex(ValueError, "cases"):
+            self.verify()
+
+    def test_a_round_without_a_required_case_fails(self):
+        self.proof_of(None)
+        self.verify(required=("stream-ir", "stream-front"))
+        with self.assertRaisesRegex(ValueError, "lacks the cases topology"):
+            self.verify(required=("stream-ir", "topology"))
+        # By default every case of the runner's discovery table is required.
+        with self.assertRaisesRegex(ValueError, "lacks the cases"):
             reverify_proof(self.proof)
+
+    def test_a_round_of_another_count_fails(self):
+        self.proof_of(None)
+        self.verify(count=2)
+        for count in (1, 3):
+            with self.assertRaisesRegex(ValueError, f"2 receipts, not {count}"):
+                self.verify(count=count)
 
     def test_no_round_fails(self):
         with self.assertRaisesRegex(ValueError, "round"):
-            reverify_proof(self.proof)
+            self.verify()
+
+    def test_an_absent_proof_skips_only_on_the_default_path(self):
+        absent = self.proof / "absent"
+        with self.assertRaises(unittest.SkipTest):
+            proof_or_skip(self, absent, explicit=False)
+        with self.assertRaisesRegex(self.failureException, "BOOK2_LAB_PROOF names"):
+            proof_or_skip(self, absent, explicit=True)
+        self.assertEqual(proof_or_skip(self, self.proof, explicit=True), self.proof)
 
     def test_the_proof_receipts_still_verify(self):
         # Every receipt of every round of the proof under PROOF, through the runner's two calls, equals its
-        # verified.txt. With BOOK2_LAB_PROOF_CURRENT set, the files that judged them must be this checkout's.
-        if not PROOF.is_dir():
-            self.skipTest(f"no proof directory at {PROOF}: set BOOK2_LAB_PROOF to one")
-        reverify_proof(PROOF, current=bool(os.environ.get("BOOK2_LAB_PROOF_CURRENT")))
+        # verified.txt; each round holds every discovery case, and BOOK2_LAB_PROOF_CASES receipts when it is
+        # set. With BOOK2_LAB_PROOF_CURRENT set, receipts that name their judging files must name this
+        # checkout's. The proof's boot/ receipts, of the boot guest's cases, are not read here.
+        proof = proof_or_skip(self, PROOF, explicit=PROOF_EXPLICIT)
+        count = os.environ.get("BOOK2_LAB_PROOF_CASES")
+        reverify_proof(proof, current=bool(os.environ.get("BOOK2_LAB_PROOF_CURRENT")),
+                       count=int(count) if count else None)
 
 
 # Compiles the worker into a host harness whose ioctl hands out FRAME_SYNC events, and runs its event

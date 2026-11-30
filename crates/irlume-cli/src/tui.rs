@@ -4105,15 +4105,25 @@ impl App {
         req: Request,
         map: impl FnOnce(Response) -> (bool, String) + Send + 'static,
     ) {
+        self.start_async_result(label, tag, req, move |result| {
+            result.map_or_else(|error| (false, error), map)
+        });
+    }
+
+    /// [`Self::start_async_observed`] for work whose message must also cover
+    /// a request that failed before any reply reached it.
+    fn start_async_result(
+        &mut self,
+        label: impl Into<String>,
+        tag: OpTag,
+        req: Request,
+        map: impl FnOnce(Result<Response, String>) -> (bool, String) + Send + 'static,
+    ) {
         let label = label.into();
         self.log('→', format!("daemon: {label}\n{}", request_effect(&req)));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let r = match crate::daemon_request_observed(&req) {
-                Ok(resp) => map(resp),
-                Err(e) => (false, e),
-            };
-            let _ = tx.send(r);
+            let _ = tx.send(map(crate::daemon_request_observed(&req)));
         });
         self.op = Some(Op { label, tag, rx });
     }
@@ -4251,6 +4261,19 @@ impl App {
         // scans:1). Undo it async so a slow/wedged daemon can't hitch the UI,
         // and so a delete failure surfaces instead of being silently ignored
         // (which would leave the scan on the profile).
+        // The scan was saved before the user declined its continuation, so an
+        // undo that fails for any reason must say what to check: a daemon
+        // refusal, and a request that never reached the daemon.
+        const UNDO_UNCONFIRMED: &str =
+            ". The undo was not confirmed. Check Faces on the original backend before trying to remove the scan.";
+        let undo = |outcome: Result<Response, String>| {
+            let (ok, message) = outcome.map_or_else(|error| (false, error), map_confirm);
+            if ok {
+                (ok, message)
+            } else {
+                (false, format!("{message}{UNDO_UNCONFIRMED}"))
+            }
+        };
         if let Some(scan) = mc.added_scans.into_iter().next() {
             let req = Request::DeleteScan {
                 user: self.user.clone(),
@@ -4261,19 +4284,7 @@ impl App {
                 Some(generation) => req.bind_profile_generation(generation),
                 None => req,
             };
-            self.start_async_observed(
-                "(undo merge)",
-                OpTag::Generic,
-                req,
-                |reply| {
-                    let (ok, message) = map_confirm(reply);
-                    if ok {
-                        (ok, message)
-                    } else {
-                        (false, format!("{message}. The undo was not confirmed. Check Faces on the original backend before trying to remove the scan."))
-                    }
-                },
-            );
+            self.start_async_result("(undo merge)", OpTag::Generic, req, undo);
         } else {
             self.refresh();
         }
@@ -14222,6 +14233,30 @@ mod tests {
         assert!(
             matches!(app.confirm, Some((_, _, ConfirmAct::Daemon(Request::DeleteScan { ref profile, ref scan, .. }))) if profile == "Bob" && scan == "b1")
         );
+    }
+
+    #[test]
+    fn audit_an_undo_whose_request_fails_keeps_the_recovery_guidance() {
+        // The merge already saved the scan when the user declines its
+        // continuation, so an undo that fails for any reason must say what to
+        // check: a daemon refusal, and a request that never reached it.
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_PROFILES;
+        app.cancel_enroll_merge(MergeConfirm {
+            generation: None,
+            profile: "Alice".to_string(),
+            added_scans: vec!["extra".to_string()],
+            remaining: 0,
+            ambient_lit: 0,
+        });
+        wait_op_done(&mut app);
+        let error = app.error.clone().unwrap_or_default();
+        assert!(
+            error.contains("The undo was not confirmed"),
+            "a failed undo must keep its guidance: {error:?}"
+        );
+        assert!(error.contains("original backend"), "{error}");
     }
 
     #[test]

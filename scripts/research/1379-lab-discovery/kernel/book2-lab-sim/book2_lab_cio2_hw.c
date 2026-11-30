@@ -25,6 +25,7 @@
  * decision, not a hardware fact.
  */
 
+#include <asm/barrier.h>
 #include <linux/bits.h>
 #include <linux/device.h>
 #include <linux/highmem.h>
@@ -528,10 +529,12 @@ static bool book2_lab_cio2_frame_end(struct book2_lab_cio2_hw *hw, struct lab_se
 	}
 	valid = entry[0].first_entry.ctrl & CIO2_FBPT_CTRL_VALID;
 	if (valid) {
-		entry[0].first_entry.ctrl &= ~CIO2_FBPT_CTRL_VALID;
 		bytes = book2_lab_cio2_write_frame(entry, lab_repeat ? frame - 1 : frame,
 						   lab_short ? length - 64 : length);
 		entry[1].second_entry.num_of_bytes = bytes;
+		/* The entry is handed back last, after the frame and its byte count. */
+		dma_wmb();
+		entry[0].first_entry.ctrl &= ~CIO2_FBPT_CTRL_VALID;
 	}
 	kunmap_local(table);
 	if (!valid) {

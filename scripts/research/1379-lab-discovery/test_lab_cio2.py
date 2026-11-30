@@ -416,6 +416,42 @@ class TighterInstrumentationTests(unittest.TestCase):
                                                  "+\tbook2_lab_record(NULL, \"x\");", " }"])
         self.assertEqual(lc.check_additions(good), [])
 
+    def test_an_added_comment_opens_and_closes_inside_its_added_run(self):
+        statement = " \tq->format.width = 0;"
+        refused = {
+            "opened before a pinned statement": [" {", "+\t/* lab_ note", statement, " \t/* pinned */", " }"],
+            "a pinned statement between two added lines": [" {", "+\t/* lab_ off", statement, "+\t lab_ */", " }"],
+            "a lab call that opens a comment": [" {", "+\tbook2_lab_record(NULL, \"x\"); /* note", statement,
+                                                " }"],
+            "closed from inside a pinned comment": [" * text", "+\t lab_ */ q->format.width = 0; /*", " * more"],
+            "closed with no context before it": ["+\t lab_ */ q->format.width = 0;", " }"],
+        }
+        for name, lines in refused.items():
+            with self.subTest(name):
+                self.assertTrue(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), name)
+        accepted = {
+            "a two-line comment closed inside its run": [" {", "+\t/* lab_ note", "+\t * lab_ more */",
+                                                         "+\tbook2_lab_record(NULL, \"x\");", statement, " }"],
+            "a closer inside a string": [" {", "+\tbook2_lab_record(NULL, \"*/ x /*\");", " }"],
+            "a line comment holding comment marks": [" {", "+\tbook2_lab_record(NULL, \"x\"); // a; b /* c",
+                                                     " }"],
+        }
+        for name, lines in accepted.items():
+            with self.subTest(name):
+                self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
+
+    def test_a_character_constant_is_neither_a_parenthesis_nor_a_semicolon(self):
+        bad = hunk_patch("ipu3-cio2.c", S_FMT,
+                         [" {", "+\tbook2_lab_record(NULL, \"%c\", '('); q->format.width = 0;", " }"])
+        self.assertTrue(lc.check_additions(bad))
+        # A parenthesis in a character constant does not open a call that the next added line continues.
+        follows = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+\tbook2_lab_record(NULL, \"%c\", '(');",
+                                                    "+\tq->format.width = 0;", " }"])
+        self.assertTrue(lc.check_additions(follows))
+        for line in ("\tq->lab_c = ';';", "\tq->lab_c = '\\'';"):
+            good = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+" + line, " }"])
+            self.assertEqual(lc.check_additions(good), [], line)
+
     def test_no_second_statement_follows_a_lab_call_on_its_line(self):
         bad = hunk_patch("ipu3-cio2.c", S_FMT,
                          [" {", "+\tbook2_lab_record(NULL, \"x\"); q->format.width = 0;", " }"])

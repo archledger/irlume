@@ -489,23 +489,32 @@ def check_removals(text: str) -> list:
             for f, h in _changed(text) for tag, line in h.lines if tag == "-" and not _neutral(line)]
 
 
+LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+
+
+def _blank_literals(line: str) -> str:
+    """LINE with each string literal and character constant emptied, so its characters count for nothing."""
+    return LITERAL.sub(lambda m: m.group(0)[0] * 2, line)
+
+
 def _balance(line: str) -> int:
-    line = re.sub(r'"(\\.|[^"\\])*"', '""', line)
+    line = _blank_literals(line)
     return line.count("(") - line.count(")")
 
 
 def _code(line: str, in_comment: bool = False) -> tuple:
-    """(LINE without its comments, whether a /* comment is still open at its end).
+    """(LINE without its comments, whether a /* comment is still open at its end, whether a */ closes no comment).
 
     Each /* */ comment becomes a space, an unclosed /* hides the rest of the line and stays open for the
     next one, a // ends the line. IN_COMMENT says a comment opened on an earlier line is still open.
     Strings and character constants are kept, so comment marks inside them stay text.
     """
     out, i, n = [], 0, len(line)
+    stray = False
     if in_comment:
         k = line.find("*/")
         if k < 0:
-            return "", True
+            return "", True, False
         i = k + 2
     while i < n:
         if line[i] in "\"'":
@@ -517,20 +526,25 @@ def _code(line: str, in_comment: bool = False) -> tuple:
         elif line.startswith("/*", i):
             k = line.find("*/", i + 2)
             if k < 0:
-                return "".join(out), True
+                return "".join(out), True, stray
             out.append(" ")
             i = k + 2
+        elif line.startswith("*/", i):
+            stray = True
+            out.append(" ")
+            i += 2
         elif line.startswith("//", i):
             break
         else:
             out.append(line[i])
             i += 1
-    return "".join(out), False
+    return "".join(out), False, stray
 
 
 def _after_statement(code: str) -> str:
-    """What follows the first semicolon outside parentheses and strings of the comment-free CODE."""
-    code = re.sub(r'"(\\.|[^"\\])*"', '""', code)
+    """What follows the first semicolon outside parentheses, strings and character constants of the comment-free
+    CODE."""
+    code = _blank_literals(code)
     depth = 0
     for i, char in enumerate(code):
         depth += {"(": 1, ")": -1}.get(char, 0)
@@ -541,7 +555,7 @@ def _after_statement(code: str) -> str:
 
 def _after_close(code: str, depth: int):
     """What follows the parenthesis that closes DEPTH open ones on the comment-free CODE, or None if none does."""
-    code = re.sub(r'"(\\.|[^"\\])*"', '""', code)
+    code = _blank_literals(code)
     for i, char in enumerate(code):
         depth += {"(": 1, ")": -1}.get(char, 0)
         if depth == 0:
@@ -562,9 +576,21 @@ def check_additions(text: str) -> list:
         open_call = 0
         function = None  # a function whose definition this hunk adds
         body = None
-        in_comment = False  # a /* comment opened on an earlier line of the hunk is still open
-        for tag, line in h.lines:
-            code, in_comment = _code(line, in_comment)
+        # A comment an added line opens must close within its run of added lines, and a */ on an added line
+        # must close a comment an added line of the same run opened. Removed lines are not in the new file.
+        in_comment = False
+        for tag, line in h.lines + [(" ", None)]:
+            if tag == "+":
+                code, in_comment, stray = _code(line, in_comment)
+                if stray:
+                    problems.append(f"instrumentation closes a comment no added line opened: {f.path} @@ "
+                                    f"{h.header}: +{line}")
+            elif tag == " " and in_comment:
+                problems.append(f"instrumentation leaves a comment open after its added lines: {f.path} @@ "
+                                f"{h.header}")
+                in_comment = False
+            if line is None:
+                break
             if tag != "+":
                 if function is not None:
                     problems.append(f"instrumentation splits the definition of {function}: {f.path}")

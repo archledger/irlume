@@ -178,15 +178,17 @@ static __printf(2, 3) void imgu_record(struct imgu_pipe *p, const char *fmt, ...
 /* Formats. */
 
 /*
- * The input: one of the packed Bayer formats, a packed line of 25 pixels in
- * 32 bytes; sizes clamped as the subdevice's sink pads. Output and viewfinder:
- * NV12, clamped to 32..4224 by 32..3136, made even, then rounded to 8 by 4 or
- * 2 by 1.
+ * Every queue's size is clamped to 32..4224 by 32..3136 and made even upwards,
+ * as the pinned imgu_css_queue_init does for each (ipu3-css.c:145-148). The
+ * input: one of the packed Bayer formats, a packed line of 25 pixels in 32
+ * bytes. Output and viewfinder: NV12, then rounded to 8 by 4 or 2 by 1.
  */
 static void imgu_try_pix(const struct imgu_node *n, struct v4l2_pix_format_mplane *pix)
 {
-	u32 width = pix->width, height = pix->height, bpl, size;
+	u32 width = ALIGN(clamp(pix->width, 32U, 4224U), 2);
+	u32 height = ALIGN(clamp(pix->height, 32U, 3136U), 2);
 	unsigned int i;
+	u32 bpl, size;
 
 	if (n->id == IMGU_IN) {
 		for (i = 0; i < ARRAY_SIZE(imgu_raw_formats); i++)
@@ -194,17 +196,12 @@ static void imgu_try_pix(const struct imgu_node *n, struct v4l2_pix_format_mplan
 				break;
 		if (i == ARRAY_SIZE(imgu_raw_formats))
 			pix->pixelformat = imgu_raw_formats[0];
-		width = min(width, 5120U);
-		height = min(height, 38404U);
 		bpl = DIV_ROUND_UP(width, 50) * 64;
 		size = height * bpl;
 	} else {
 		const u32 wa = n->id == IMGU_OUT ? 8 : 2, ha = n->id == IMGU_OUT ? 4 : 1;
 
 		pix->pixelformat = V4L2_PIX_FMT_NV12;
-		/* Made even upwards, as ipu3-css.c:145-148 aligns. */
-		width = ALIGN(clamp(width, 32U, 4224U), 2);
-		height = ALIGN(clamp(height, 32U, 3136U), 2);
 		width = DIV_ROUND_CLOSEST(max(32U, width), wa) * wa;
 		height = DIV_ROUND_CLOSEST(max(32U, height), ha) * ha;
 		bpl = ALIGN(width, 64);

@@ -36,7 +36,14 @@ esac
 PKG_VER="$(sed -n 's/^version:[[:space:]]*v\{0,1\}\([0-9][^[:space:]]*\).*/\1/p' packaging/debian/nfpm.yaml)"
 target="$REPO/irlume_${PKG_VER}_amd64.deb"
 # Refuse an existing package before building anything; ln below still decides.
-[[ -n "$PKG_VER" && ! -e "$target" && ! -L "$target" ]]
+if [[ -z "$PKG_VER" ]]; then
+    echo "refusing: no package version readable from packaging/debian/nfpm.yaml; fix its version: line first" >&2
+    exit 1
+fi
+if [[ -e "$target" || -L "$target" ]]; then
+    echo "refusing: $target exists; remove or move it first" >&2
+    exit 1
+fi
 
 if [[ -n "$donor" ]]; then
     # The released 0.16.0 Debian package is an offline donor for the unchanged

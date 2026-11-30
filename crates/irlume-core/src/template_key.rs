@@ -3149,6 +3149,9 @@ mod tests {
         forget_recovery_unlocked(user).unwrap();
         let reused = crate::multi_camera::production_key_for(user);
         *TPM_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Still under this test's directories: forgetting the key takes the
+        // account's state lock, which reads the pending-removal marker.
+        forget_key(user).unwrap();
         std::env::remove_var("IRLUME_STATE_DIR");
         let _ = std::fs::remove_dir_all(&state);
         let error = another_accounts.unwrap_err().to_string();
@@ -3160,7 +3163,6 @@ mod tests {
             Some(&second[..])
         );
 
-        forget_key(user).unwrap();
         std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
         std::env::remove_var("IRLUME_RECOVERY_DIR");
     }

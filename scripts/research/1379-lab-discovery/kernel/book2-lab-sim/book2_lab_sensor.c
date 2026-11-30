@@ -64,9 +64,11 @@ static enum hrtimer_restart book2_lab_sensor_tick(struct hrtimer *timer)
 
 	/*
 	 * A frame ends a readout after its start actually ran, so a late start
-	 * keeps its whole readout. The next start is a period after that start,
-	 * forwarded from now: an end that runs later than it skips the missed
-	 * starts, and the frame number does not count them.
+	 * keeps its whole readout. The next start is due a period after that
+	 * actual start, so callback latency accumulates and the starts drift
+	 * from a fixed grid. An end that runs later than the next start was due
+	 * is forwarded from now in steps of (period - readout), not of the
+	 * period: it skips those steps, and the frame number does not count them.
 	 */
 	if (!s->in_frame) {
 		s->in_frame = true;

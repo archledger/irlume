@@ -1,4 +1,10 @@
-"""Bounded launcher and receipt verifier for the Book 2 discovery guest (B03)."""
+"""Bounded launcher and receipt verifier for the Book 2 discovery guest (B03) and its stream cases.
+
+Evidence is a run from a full build: its manifest lists all four images. A development run
+(--development) admits a build with fewer images, today a kernel-only one; its receipt
+directory carries DEVELOPMENT-RUN and its final line says it is not evidence. A build marked
+DEVELOPMENT-ONLY (incremental) is refused either way.
+"""
 
 from collections import Counter
 from dataclasses import dataclass
@@ -30,8 +36,15 @@ WORKER_EFFECTS = ("ctrl", "link", "link-failed", "fmt", "sel")
 KERNEL_FAULT = re.compile(
     r"Kernel panic|\bOops\b|\bBUG:|\bWARNING:|\bKASAN\b|circular locking|INFO: possible|"
     r"INFO: trying to register|INFO: task .* blocked|general protection fault|Call Trace:")
-EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (worker|supervisor|other) (\S.*)")
+# Nothing boots while a virtual machine of any account runs here. The kernel truncates
+# process names to 15 characters, so the full command line is matched.
+PGREP = "/usr/bin/pgrep"
+PGREP_PATTERN = "(^|/)qemu-system-x86_64( |$)"
+# "kernel" is a record no process wrote (interrupt context or a kernel thread); only stream cases have them.
+EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (worker|supervisor|kernel|other) (\S.*)")
 END = re.compile(r"EFFECTS_END ([0-9]+) dropped=([0-9]+)")
+EVIDENCE_IMAGES = ("bzImage", "sim.cpio", "lab.cpio", "stock.cpio")
+DEVELOPMENT_STAMP = "DEVELOPMENT-RUN"
 
 
 @dataclass(frozen=True)
@@ -202,11 +215,15 @@ def check_discovery(text: str, nonce: str, case: str, returncode: int,
                 raise ValueError("effect sequence gap or duplicate")
             if match[3] == "other":
                 raise ValueError("effect from an unexpected process")
+            if match[3] == "kernel":
+                raise ValueError("effect from the kernel: no B03 case has one")
             effects.append(f"{match[2]} {match[3]} {match[4]}")
         elif match := END.fullmatch(body):
             if int(match[1]) != len(effects) or int(match[2]) != 0:
                 raise ValueError("effect log count mismatch or dropped records")
             ended = True
+        elif effects:
+            raise ValueError(f"event after the effect dump began: {body}")
         elif body.startswith("TOPOLOGY "):
             topology.append(body[len("TOPOLOGY "):])
         else:
@@ -228,17 +245,33 @@ def check_discovery(text: str, nonce: str, case: str, returncode: int,
     return Receipt(tuple(events), tuple(effects), tuple(topology))
 
 
+def _stream():
+    # verify_stream imports this module, so it is imported where a stream case is looked up.
+    import verify_stream
+
+    return verify_stream
+
+
+def case_image(case: str) -> tuple[str, tuple[str, ...]]:
+    """The image and kernel parameters of a B03 case or a stream case."""
+    if case in CASES:
+        return CASES[case].image, CASES[case].params
+    if case in _stream().STREAM_CASES:
+        return _stream().STREAM_CASES[case].image, ()
+    raise ValueError(f"unknown discovery case {case!r}")
+
+
 def qemu_args(kernel: Path, initramfs: Path, serial: Path, case: str, nonce: str) -> list[str]:
     for path in (kernel, initramfs, serial):
         if not path.is_relative_to("/tmp/opencode") or re.fullmatch(r"/[a-zA-Z0-9._/-]+", str(path)) is None:
             raise ValueError("QEMU input/output paths must be plain absolute scratch paths")
-    if case not in CASES or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
+    if (case not in CASES and case not in _stream().STREAM_CASES) or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError("invalid discovery case or nonce")
-    spec = CASES[case]
-    if initramfs.name != spec.image:
-        raise ValueError(f"{case} must boot {spec.image}")
+    image, params = case_image(case)
+    if initramfs.name != image:
+        raise ValueError(f"{case} must boot {image}")
     append = " ".join(("console=ttyS0", "rdinit=/init", "panic=-1", "panic_on_warn=1",
-                       "kasan.fault=panic", f"book2_case={case}", f"book2_nonce={nonce}") + spec.params)
+                       "kasan.fault=panic", f"book2_case={case}", f"book2_nonce={nonce}") + params)
     return [
         run_guest.QEMU, "-machine", "q35,accel=tcg", "-m", "1024", "-smp", "1",
         "-nodefaults", "-no-user-config", "-display", "none", "-monitor", "none", "-nic", "none",
@@ -247,7 +280,19 @@ def qemu_args(kernel: Path, initramfs: Path, serial: Path, case: str, nonce: str
     ]
 
 
-def verify_build(build: Path, image: str) -> tuple[Path, Path]:
+def vm_guard() -> None:
+    result = subprocess.run((PGREP, "-f", PGREP_PATTERN), capture_output=True, text=True, timeout=10,
+                            stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin", "LC_ALL": "C"})
+    if result.returncode == 0:
+        raise ValueError(f"another virtual machine runs on this host (process {' '.join(result.stdout.split())})")
+    if result.returncode != 1:
+        raise ValueError(f"could not check for another virtual machine (pgrep status {result.returncode})")
+
+
+def verify_build(build: Path, image: str, development: bool = False) -> tuple[Path, Path]:
+    """Without DEVELOPMENT, only a full build is admitted: its manifest lists all four images."""
+    if (build / "DEVELOPMENT-ONLY").exists() or (build / "DEVELOPMENT-ONLY").is_symlink():
+        raise ValueError("development-only build (incremental mode): make a full build for evidence")
     manifest = build / "build.sha256"
     if manifest.is_symlink() or not manifest.is_file():
         raise ValueError("missing build manifest")
@@ -259,6 +304,9 @@ def verify_build(build: Path, image: str) -> tuple[Path, Path]:
         listed[name] = digest
     if "bzImage" not in listed or image not in listed:
         raise ValueError(f"build manifest lacks bzImage or {image}")
+    if not development and not set(EVIDENCE_IMAGES) <= set(listed):
+        raise ValueError(f"build manifest lists {' '.join(sorted(listed))}, not the four images of a full build: "
+                         "evidence needs a full build (--development runs a development build, not evidence)")
     for name, digest in listed.items():
         path = build / name
         if path.is_symlink() or not path.is_file():
@@ -269,16 +317,19 @@ def verify_build(build: Path, image: str) -> tuple[Path, Path]:
     return build / "bzImage", build / image
 
 
-def run_discovery(build: Path, receipt: Path, case: str) -> Receipt:
+def run_discovery(build: Path, receipt: Path, case: str, development: bool = False) -> Receipt:
     if os.geteuid() == 0:
         raise ValueError("run as an ordinary host user")
-    if case not in CASES:
-        raise ValueError(f"unknown discovery case {case!r}")
-    kernel, initramfs = verify_build(build, CASES[case].image)
+    vm_guard()
+    image, _ = case_image(case)
+    kernel, initramfs = verify_build(build, image, development)
     nonce = secrets.token_hex(16)
     serial = receipt / "serial.log"
     args = qemu_args(kernel, initramfs, serial, case, nonce)
     receipt.mkdir(mode=0o700)
+    stamp = f"development run of {case} from {build}: not evidence\n" if development else ""
+    if development:
+        (receipt / DEVELOPMENT_STAMP).write_text(stamp)
     env = {"PATH": "/usr/bin", "LC_ALL": "C", "HOME": str(receipt)}
     opts = dict(stdin=subprocess.DEVNULL, close_fds=True, env=env)
     version = subprocess.run((run_guest.QEMU, "--version"), capture_output=True, text=True,
@@ -288,22 +339,39 @@ def run_discovery(build: Path, receipt: Path, case: str) -> Receipt:
     (receipt / "invocation.txt").write_text(version[0] + "\n" + "\n".join(args) + "\n")
     with (receipt / "qemu.log").open("w") as log:
         result = subprocess.run(args, timeout=TIMEOUT, stdout=log, stderr=log, **opts)
+    # The look before the boot cannot see a virtual machine that starts during the run: one still running when
+    # the guest exits refuses the run; one that starts and ends within the run is not seen.
+    vm_guard()
     if not serial.is_file() or serial.stat().st_size > MAX_SERIAL:
         raise ValueError("missing or oversized guest serial log")
-    digest = (build / "ipa_ipu3.sha256").read_text().strip() if (build / "ipa_ipu3.sha256").is_file() else "0" * 64
-    verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
+    if case in CASES:
+        digest = (build / "ipa_ipu3.sha256").read_text().strip() if (build / "ipa_ipu3.sha256").is_file() else "0" * 64
+        verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
+    else:
+        verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
+    # A development receipt opens with the stamp's line, so it stays marked when copied alone.
     (receipt / "verified.txt").write_text(
-        f"{nonce} {case}\n" + "\n".join(verified.events + verified.effects) + "\n")
+        stamp + f"{nonce} {case}\n" + "\n".join(verified.events + verified.effects) + "\n")
     return verified
 
 
-if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        sys.exit("usage: run_discovery.py BUILD_DIR NEW_RECEIPT_DIR CASE")
+def main(argv: list[str]) -> int:
+    development = argv[:1] == ["--development"]
+    args = argv[1:] if development else argv
+    if len(args) != 3:
+        print("usage: run_discovery.py [--development] BUILD_DIR NEW_RECEIPT_DIR CASE", file=sys.stderr)
+        return 1
     try:
-        result = run_discovery(run_guest.scratch_path(sys.argv[1], exists=True),
-                               run_guest.scratch_path(sys.argv[2], exists=False), sys.argv[3])
-        print(f"Verified discovery guest {sys.argv[3]}: {', '.join(result.events)}; "
-              f"{len(result.effects)} effect records")
+        receipt = run_guest.scratch_path(args[1], exists=False)
+        result = run_discovery(run_guest.scratch_path(args[0], exists=True), receipt, args[2], development)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        sys.exit(f"Discovery guest proof refused: {error}")
+        print(f"Discovery guest proof refused: {error}", file=sys.stderr)
+        return 1
+    print(f"Verified discovery guest {args[2]}: {', '.join(result.events)}; {len(result.effects)} effect records")
+    if development:
+        print(f"Development run of {args[2]}, not evidence: {receipt / DEVELOPMENT_STAMP}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

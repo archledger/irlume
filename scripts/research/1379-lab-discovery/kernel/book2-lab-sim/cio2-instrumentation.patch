@@ -1,0 +1,223 @@
+diff --git a/ipu3-cio2.c b/ipu3-cio2.c
+index 5dc8a57..db2450b 100644
+--- a/ipu3-cio2.c
++++ b/ipu3-cio2.c
+@@ -32,4 +32,5 @@
+ #include <media/v4l2-ioctl.h>
+ #include <media/videobuf2-dma-sg.h>
++#include "book2_lab_log.h"
+ 
+ #include "ipu3-cio2.h"
+@@ -531,4 +532,28 @@ static int cio2_hw_init(struct cio2_device *cio2, struct cio2_queue *q)
+ }
+ 
++static bool cio2_lab_receiver_off(struct cio2_queue *q, u32 *lab_v)
++{
++	lab_v[0] = readl(q->csi_rx_base + CIO2_REG_IRQCTRL_MASK);
++	lab_v[1] = readl(q->csi_rx_base + CIO2_REG_IRQCTRL_ENABLE);
++	lab_v[2] = readl(q->csi_rx_base + CIO2_REG_CSIRX_ENABLE);
++	lab_v[3] = readl(q->csi_rx_base + CIO2_REG_MIPIBE_ENABLE);
++	return !(lab_v[0] | lab_v[1] | lab_v[2] | lab_v[3]);
++}
++
++static bool cio2_lab_all_aborted(void __iomem *base, u32 *lab_v)
++{
++	bool aborted = true;
++	unsigned int i;
++
++	lab_v[CIO2_NUM_PORTS] = readl(base + CIO2_REG_PBM_FOPN_ABORT);
++	for (i = 0; i < CIO2_NUM_PORTS; i++) {
++		lab_v[i] = readl(base + CIO2_REG_PXM_FRF_CFG(i));
++		if (!(lab_v[i] & CIO2_PXM_FRF_CFG_ABORT) ||
++		    !(lab_v[CIO2_NUM_PORTS] & CIO2_PBM_FOPN_ABORT(i)))
++			aborted = false;
++	}
++	return aborted;
++}
++
+ static void cio2_hw_exit(struct cio2_device *cio2, struct cio2_queue *q)
+ {
+@@ -538,4 +563,8 @@ static void cio2_hw_exit(struct cio2_device *cio2, struct cio2_queue *q)
+ 	u32 value;
+ 	int ret;
++	u32 lab_v[CIO2_NUM_PORTS + 1];
++
++	q->lab_bitmap |= BIT(2);
++	book2_lab_record(dev, "stage cio2 %u %u receiver-disable enter", q->csi2.port, q->lab_gen);
+ 
+ 	/* Disable CSI receiver and MIPI backend devices */
+@@ -544,4 +573,10 @@ static void cio2_hw_exit(struct cio2_device *cio2, struct cio2_queue *q)
+ 	writel(0, q->csi_rx_base + CIO2_REG_CSIRX_ENABLE);
+ 	writel(0, q->csi_rx_base + CIO2_REG_MIPIBE_ENABLE);
++	q->lab_bitmap |= cio2_lab_receiver_off(q, lab_v) ? BIT(4) : BIT(5);
++	if (q->lab_bitmap & BIT(4))
++		book2_lab_record(dev, "stage cio2 %u %u receiver-readback ok", q->csi2.port, q->lab_gen);
++	if (q->lab_bitmap & BIT(5))
++		book2_lab_record(dev, "stage cio2 %u %u receiver-readback stuck irqmask=%u irqen=%u csirx=%u mipibe=%u",
++				 q->csi2.port, q->lab_gen, lab_v[0], lab_v[1], lab_v[2], lab_v[3]);
+ 
+ 	/* Halt DMA */
+@@ -552,4 +587,9 @@ static void cio2_hw_exit(struct cio2_device *cio2, struct cio2_queue *q)
+ 	if (ret)
+ 		dev_err(dev, "DMA %i can not be halted\n", CIO2_DMA_CHAN);
++	q->lab_bitmap |= ret ? BIT(7) : BIT(6);
++	if (q->lab_bitmap & BIT(6))
++		book2_lab_record(dev, "stage cio2 %u %u dma-halt ok", q->csi2.port, q->lab_gen);
++	if (q->lab_bitmap & BIT(7))
++		book2_lab_record(dev, "stage cio2 %u %u dma-halt timeout", q->csi2.port, q->lab_gen);
+ 
+ 	for (i = 0; i < CIO2_NUM_PORTS; i++) {
+@@ -559,4 +599,7 @@ static void cio2_hw_exit(struct cio2_device *cio2, struct cio2_queue *q)
+ 		       CIO2_PBM_FOPN_ABORT(i), base + CIO2_REG_PBM_FOPN_ABORT);
+ 	}
++	q->lab_bitmap |= cio2_lab_all_aborted(base, lab_v) ? BIT(8) : BIT(9);
++	book2_lab_record(dev, "stage cio2 %u %u all-port-abort frf=0x%x,0x%x,0x%x,0x%x fopn=0x%x", q->csi2.port,
++			 q->lab_gen, lab_v[0], lab_v[1], lab_v[2], lab_v[3], lab_v[CIO2_NUM_PORTS]);
+ }
+ 
+@@ -808,4 +851,8 @@ static void cio2_vb2_return_all_buffers(struct cio2_queue *q,
+ 	unsigned int i;
+ 
++	q->lab_bitmap |= BIT(10);
++	book2_lab_record(q->subdev.dev, "stage cio2 %u %u buffers-returned %d %s", q->csi2.port, q->lab_gen,
++			 atomic_read(&q->bufs_queued), state == VB2_BUF_STATE_QUEUED ? "queued" : "error");
++
+ 	for (i = 0; i < CIO2_MAX_BUFFERS; i++) {
+ 		if (q->bufs[i]) {
+@@ -1007,4 +1054,6 @@ static int cio2_vb2_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 	int r;
+ 
++	q->lab_gen++;
++	q->lab_bitmap = 0;
+ 	cio2->cur_queue = q;
+ 	atomic_set(&q->frame_sequence, 0);
+@@ -1028,4 +1077,5 @@ static int cio2_vb2_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 	if (r)
+ 		goto fail_csi2_subdev;
++	book2_lab_record(dev, "stage cio2 %u %u sensor-start ok", q->csi2.port, q->lab_gen);
+ 
+ 	cio2->streaming = true;
+@@ -1034,10 +1084,14 @@ static int cio2_vb2_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 
+ fail_csi2_subdev:
++	book2_lab_record(dev, "stage cio2 %u %u sensor-start error %d", q->csi2.port, q->lab_gen, r);
+ 	cio2_hw_exit(cio2, q);
+ fail_hw:
+ 	video_device_pipeline_stop(&q->vdev);
++	q->lab_bitmap |= BIT(12);
++	book2_lab_record(dev, "stage cio2 %u %u pipeline-stop", q->csi2.port, q->lab_gen);
+ fail_pipeline:
+ 	dev_dbg(dev, "failed to start streaming (%d)\n", r);
+ 	cio2_vb2_return_all_buffers(q, VB2_BUF_STATE_QUEUED);
++	book2_lab_record(dev, "stage cio2 %u %u terminal 0x%04x", q->csi2.port, q->lab_gen, q->lab_bitmap);
+ 	pm_runtime_put(dev);
+ 
+@@ -1053,4 +1107,6 @@ static void cio2_vb2_stop_streaming(struct vb2_queue *vq)
+ 	if (v4l2_subdev_call(q->sensor, video, s_stream, 0))
+ 		dev_err(dev, "failed to stop sensor streaming\n");
++	q->lab_bitmap |= BIT(0);
++	book2_lab_record(dev, "stage cio2 %u %u sensor-stop returned", q->csi2.port, q->lab_gen);
+ 
+ 	cio2_hw_exit(cio2, q);
+@@ -1059,5 +1115,8 @@ static void cio2_vb2_stop_streaming(struct vb2_queue *vq)
+ 	video_device_pipeline_stop(&q->vdev);
+ 	pm_runtime_put(dev);
++	q->lab_bitmap |= BIT(12);
++	book2_lab_record(dev, "stage cio2 %u %u pipeline-stop", q->csi2.port, q->lab_gen);
+ 	cio2->streaming = false;
++	book2_lab_record(dev, "stage cio2 %u %u terminal 0x%04x", q->csi2.port, q->lab_gen, q->lab_bitmap);
+ }
+ 
+@@ -1140,4 +1199,7 @@ static int cio2_v4l2_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
+ 	cio2_v4l2_try_fmt(file, fh, f);
+ 	q->format = f->fmt.pix_mp;
++	book2_lab_dev_record(q->vdev.dev.parent, q->vdev.name, "fmt", "video 0x%x %ux%u %u %u",
++			     q->format.pixelformat, q->format.width, q->format.height,
++			     q->format.plane_fmt[0].bytesperline, q->format.plane_fmt[0].sizeimage);
+ 
+ 	return 0;
+@@ -1170,9 +1232,27 @@ cio2_video_s_input(struct file *file, void *fh, unsigned int input)
+ }
+ 
++static int cio2_v4l2_open(struct file *file)
++{
++	struct video_device *vdev = video_devdata(file);
++	int r = v4l2_fh_open(file);
++
++	if (!r)
++		book2_lab_node_opened(vdev->dev.parent, vdev->name);
++	return r;
++}
++
++static int cio2_v4l2_release(struct file *file)
++{
++	struct video_device *vdev = video_devdata(file);
++
++	book2_lab_node_closed(vdev->dev.parent, vdev->name);
++	return vb2_fop_release(file);
++}
++
+ static const struct v4l2_file_operations cio2_v4l2_fops = {
+ 	.owner = THIS_MODULE,
+ 	.unlocked_ioctl = video_ioctl2,
+-	.open = v4l2_fh_open,
+-	.release = vb2_fop_release,
++	.open = cio2_v4l2_open,
++	.release = cio2_v4l2_release,
+ 	.poll = vb2_fop_poll,
+ 	.mmap = vb2_fop_mmap,
+@@ -1273,4 +1353,7 @@ static int cio2_subdev_set_fmt(struct v4l2_subdev *sd,
+ 	mbus = v4l2_subdev_state_get_format(sd_state, CIO2_PAD_SOURCE);
+ 	*mbus = fmt->format;
++	book2_lab_dev_record(sd->dev, sd->name, "fmt", "%u %s 0x%x %ux%u", fmt->pad,
++			     fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE ? "active" : "try",
++			     fmt->format.code, fmt->format.width, fmt->format.height);
+ 
+ 	return 0;
+@@ -1342,6 +1425,20 @@ static const struct v4l2_subdev_core_ops cio2_subdev_core_ops = {
+ };
+ 
++static int cio2_subdev_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	book2_lab_node_opened(sd->dev, sd->name);
++	return 0;
++}
++
++static int cio2_subdev_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	book2_lab_node_closed(sd->dev, sd->name);
++	return 0;
++}
++
+ static const struct v4l2_subdev_internal_ops cio2_subdev_internal_ops = {
+ 	.init_state = cio2_subdev_init_state,
++	.open = cio2_subdev_open,
++	.close = cio2_subdev_close,
+ };
+ 
+@@ -1608,4 +1705,7 @@ static int cio2_queue_init(struct cio2_device *cio2, struct cio2_queue *q)
+ 		goto fail_link;
+ 
++	book2_lab_node_new(q->subdev.dev, q->subdev.name);
++	book2_lab_node_new(vdev->dev.parent, vdev->name);
++
+ 	return 0;
+ 
+@@ -1719,4 +1819,5 @@ static int cio2_probe(struct platform_device *pdev)
+ 		sizeof(cio2->media_dev.model));
+ 	cio2->media_dev.hw_revision = 0;
++	cio2->media_dev.ops = &book2_lab_media_ops;
+ 
+ 	media_device_init(&cio2->media_dev);
+diff --git a/ipu3-cio2.h b/ipu3-cio2.h
+index c134ee5..095ce83 100644
+--- a/ipu3-cio2.h
++++ b/ipu3-cio2.h
+@@ -368,4 +368,7 @@ struct cio2_queue {
+ 	unsigned int bufs_next;	/* Index of the first unused entry */
+ 	atomic_t bufs_queued;
++	/* lab_gen counts the starts of this queue; lab_bitmap holds the stop stages its last start reached */
++	unsigned int lab_gen;
++	u32 lab_bitmap;
+ };
+ 

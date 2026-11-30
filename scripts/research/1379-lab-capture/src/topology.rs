@@ -17,7 +17,8 @@ use crate::reservation::{Front, IrRoute, Reservation};
 use crate::uapi::{
     MediaDeviceInfo, MediaV2Entity, MediaV2Interface, MediaV2Link, MediaV2Pad, MediaV2Topology,
     MEDIA_INTF_T_V4L_SUBDEV, MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DATA_LINK,
-    MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_LNK_FL_LINK_TYPE, MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE,
+    MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_LNK_FL_LINK_TYPE, MEDIA_PAD_FL_MUST_CONNECT,
+    MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE,
 };
 
 /// How many count-and-fill pairs [`read_topology`] tries.
@@ -223,11 +224,13 @@ pub fn graph_records(top: &Topology) -> Result<Vec<String>, GraphError> {
             if p.index as usize != i {
                 return Err(GraphError::Pads);
             }
-            // The record names a pad sink or source only, so any other
-            // flag cannot be compared.
+            // The record names a pad sink, source or must-connect-sink
+            // (the pinned ipu3-cio2's sink pads) only, so any other flag
+            // cannot be compared.
             line.push_str(match p.flags {
                 MEDIA_PAD_FL_SINK => " sink",
                 MEDIA_PAD_FL_SOURCE => " source",
+                f if f == MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT => " must-connect-sink",
                 _ => return Err(GraphError::Pads),
             });
         }
@@ -331,18 +334,22 @@ impl<'a> Graph<'a> {
             .is_some_and(|e| e.role == role && e.function == function)
     }
 
-    fn pad_is(&self, name: &str, index: usize, direction: &str) -> bool {
+    fn pad_is(&self, name: &str, index: usize, directions: &[&str]) -> bool {
         self.entities
             .get(name)
             .and_then(|e| e.pads.get(index))
-            .is_some_and(|&p| p == direction)
+            .is_some_and(|p| directions.contains(p))
     }
 
     /// The rules of `check_front` (`lab_contract.cpp:591-625`) for one
     /// sensor, CSI-2 receiver and video node, plus the pads those rules use:
     /// the sensor's pad 0 is a source, the receiver's pad 0 a sink and pad 1
-    /// a source, the video node's pad 0 a sink.
+    /// a source, the video node's pad 0 a sink. A sink is `sink` or
+    /// `must-connect-sink`; the live pad tokens are compared with the
+    /// reservation's records elsewhere, as strings.
     fn route_ok(&self, sensor: &str, csi2: &str, video: &str) -> bool {
+        const SINK: &[&str] = &["sink", "must-connect-sink"];
+        const SOURCE: &[&str] = &["source"];
         const CSI2: &str = "ipu3-csi2_";
         const VIDEO: &str = "ipu3-cio2_";
         let same_port = match (csi2.strip_prefix(CSI2), video.strip_prefix(VIDEO)) {
@@ -353,10 +360,10 @@ impl<'a> Graph<'a> {
             && self.is(csi2, "cio2", RECEIVER_FUNCTION)
             && self.is(video, "cio2", VIDEO_FUNCTION)
             && same_port
-            && self.pad_is(sensor, 0, "source")
-            && self.pad_is(csi2, 0, "sink")
-            && self.pad_is(csi2, 1, "source")
-            && self.pad_is(video, 0, "sink");
+            && self.pad_is(sensor, 0, SOURCE)
+            && self.pad_is(csi2, 0, SINK)
+            && self.pad_is(csi2, 1, SOURCE)
+            && self.pad_is(video, 0, SINK);
         let (sink, source, into_video) = (
             format!("{csi2}:0"),
             format!("{sensor}:0"),
@@ -649,8 +656,8 @@ mod tests {
             Some("entity cio2 ov7251_4-0060 0x20002 source"),
         );
         let no_source_pad = edited(
-            "entity cio2 ipu3-csi2_1 0x5002 sink source",
-            Some("entity cio2 ipu3-csi2_1 0x5002 sink"),
+            "entity cio2 ipu3-csi2_1 0x5002 must-connect-sink source",
+            Some("entity cio2 ipu3-csi2_1 0x5002 must-connect-sink"),
         );
         let mut second_link = r.clone();
         second_link
@@ -702,11 +709,11 @@ mod tests {
                 "entity cio2 ov7251_4-0060 0x20001 sink",
             ),
             (
-                "entity cio2 ipu3-csi2_1 0x5002 sink source",
+                "entity cio2 ipu3-csi2_1 0x5002 must-connect-sink source",
                 "entity cio2 ipu3-csi2_1 0x5002 source source",
             ),
             (
-                "entity cio2 ipu3-cio2_1 0x10001 sink",
+                "entity cio2 ipu3-cio2_1 0x10001 must-connect-sink",
                 "entity cio2 ipu3-cio2_1 0x10001 source",
             ),
         ] {
@@ -737,5 +744,121 @@ mod tests {
             .push("entity imgu imgu_1 0x4006 sink".to_string());
         renamed.front.imgu = "imgu_1".into();
         assert_eq!(ir(&renamed), Err(BindingError::Front));
+    }
+
+    /// A one-entity `ipu3-cio2` graph with one pad of each `flags` value.
+    fn one_entity(flags: &[u32]) -> Topology {
+        let mut info: MediaDeviceInfo = zeroed();
+        info.driver[..9].copy_from_slice(b"ipu3-cio2");
+        info.model[..15].copy_from_slice(b"Intel IPU3 CIO2");
+        let mut entity: MediaV2Entity = zeroed();
+        entity.id = 1;
+        entity.name[..11].copy_from_slice(b"ipu3-csi2 0");
+        entity.function = 0x5002;
+        let pads = (0u32..)
+            .zip(flags)
+            .map(|(index, &f)| {
+                let mut pad: MediaV2Pad = zeroed();
+                pad.id = 0x0100_0000 | (index + 1);
+                pad.entity_id = 1;
+                pad.index = index;
+                pad.flags = f;
+                pad
+            })
+            .collect();
+        Topology {
+            version: 1,
+            info,
+            entities: vec![entity],
+            interfaces: Vec::new(),
+            pads,
+            links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn graph_records_name_must_connect_pads() {
+        let must_connect_sink = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
+        assert_eq!(
+            graph_records(&one_entity(&[must_connect_sink, MEDIA_PAD_FL_SOURCE])),
+            Ok(vec![
+                "media cio2 ipu3-cio2 Intel_IPU3_CIO2".to_string(),
+                "entity cio2 ipu3-csi2_0 0x5002 must-connect-sink source".to_string(),
+            ])
+        );
+        assert_eq!(
+            graph_records(&one_entity(&[MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE])),
+            Ok(vec![
+                "media cio2 ipu3-cio2 Intel_IPU3_CIO2".to_string(),
+                "entity cio2 ipu3-csi2_0 0x5002 sink source".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn other_pad_flags_still_refuse() {
+        // The pinned media.h defines only SINK, SOURCE and MUST_CONNECT, so a record cannot name this flag.
+        const UNDEFINED_PAD_FLAG: u32 = 1 << 3;
+        assert_eq!(
+            graph_records(&one_entity(&[MEDIA_PAD_FL_SINK | UNDEFINED_PAD_FLAG])),
+            Err(GraphError::Pads)
+        );
+        assert_eq!(
+            graph_records(&one_entity(&[
+                MEDIA_PAD_FL_SOURCE | MEDIA_PAD_FL_MUST_CONNECT
+            ])),
+            Err(GraphError::Pads)
+        );
+        assert_eq!(
+            graph_records(&one_entity(&[MEDIA_PAD_FL_MUST_CONNECT])),
+            Err(GraphError::Pads)
+        );
+    }
+
+    #[test]
+    fn fake_reports_must_connect_pads() {
+        let sim = Sim::lab(Timeline::default(), FakeClock::new());
+        let r = lab();
+        let bind = r.media.iter().find(|m| m.role == "cio2").expect("cio2");
+        let top = read_topology(&*sim.open_media(bind).expect("media")).expect("topology");
+        let flags = |name: &str, index: u32| {
+            let entity = top
+                .entities
+                .iter()
+                .find(|e| label(&e.name).as_deref() == Some(name))
+                .expect("entity");
+            top.pads
+                .iter()
+                .find(|p| p.entity_id == entity.id && p.index == index)
+                .expect("pad")
+                .flags
+        };
+        let must_connect_sink = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
+        for n in 0..4 {
+            assert_eq!(flags(&format!("ipu3-csi2_{n}"), 0), must_connect_sink);
+            assert_eq!(flags(&format!("ipu3-csi2_{n}"), 1), MEDIA_PAD_FL_SOURCE);
+            assert_eq!(flags(&format!("ipu3-cio2_{n}"), 0), must_connect_sink);
+        }
+        assert_eq!(flags("ov5693_2-0036", 0), MEDIA_PAD_FL_SOURCE);
+
+        assert!(!sim.armed_outside_stream());
+        assert_eq!(sim.strobe(), (0, 0));
+    }
+
+    #[test]
+    fn binding_check_accepts_must_connect_or_plain_sinks() {
+        assert!(LAB.contains("entity cio2 ipu3-csi2_0 0x5002 must-connect-sink source\n"));
+        assert!(LAB.contains("entity cio2 ipu3-cio2_1 0x10001 must-connect-sink\n"));
+        let r = lab();
+        assert_eq!(check_binding(&r, &r.front, &r.ir), Ok(()));
+
+        let plain = parse_reservation(&LAB.replace("must-connect-sink", "sink"))
+            .expect("plain sinks parse");
+        assert_eq!(check_binding(&plain, &plain.front, &plain.ir), Ok(()));
+
+        assert!(
+            parse_reservation(&LAB.replace("must-connect-sink", "must-connect-source")).is_err()
+        );
+        assert!(parse_reservation(&LAB.replace("must-connect-sink", "must-connect")).is_err());
     }
 }

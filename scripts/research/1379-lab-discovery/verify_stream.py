@@ -1,0 +1,362 @@
+"""Receipt verifier for the stream cases of the Book 2 lab guest (sim.cpio).
+
+A stream case boots the simulator with the ported CIO2 driver, lets the stream worker capture
+frames through the driver's own buffers and judges what the guest printed: the event tuple
+exactly, and the effect records against contract/expected-stream.txt, where a rule line
+judges a port's DMA frame records as a whole. Records carry metadata only, never pixel bytes.
+"""
+
+from collections import Counter
+from dataclasses import dataclass, field
+import re
+
+import run_discovery as rd
+from run_guest import NON_PRINTABLE, receipt_lines
+
+ROLES = ("worker", "supervisor", "kernel")
+OPTICS_IDLE = "MODEL-OPTICS emitter dark detector off calibrated 0 cutoff released strobe 0"
+
+def _ports(*standby: int, streaming: tuple[int, ...] = (), backend: tuple[int, ...] = ()) -> tuple[str, ...]:
+    """The PORTS lines after a case, with the sensors of STANDBY stopped, those of STREAMING still streaming,
+    every receiver disabled and the backends of BACKEND left enabled."""
+    def sensor(p: int) -> str:
+        return "streaming" if p in streaming else "standby" if p in standby else "off"
+    return tuple(f"PORTS {p} sensor={sensor(p)} receiver=0 backend={1 if p in backend else 0}" for p in range(4))
+
+
+# The front sensor is on port 0: no stream case sets book2_lab_sim.front_port.
+PORTS_IDLE, PORTS_AFTER_IR, PORTS_AFTER_FRONT, PORTS_AFTER_BOTH = _ports(), _ports(1), _ports(0), _ports(0, 1)
+# The IR stream's report: four buffers with sequences 2 to 5, an event for each sequence 0 to 5, the
+# synthetic words, and STREAMOFF's result.
+IR_STREAM = "OK frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok streamoff=0"
+RULE = re.compile(r"rule dma port ([0-3]) (?:(ignore)|done (>=|=)([0-9]+) bytes ([0-9]+) first ([0-9]+) "
+                  r"slots ([0-9]+(?:,[0-9]+)*)((?: except [0-9]+ bytes [0-9]+)*))")
+EXCEPT = re.compile(r" except ([0-9]+) bytes ([0-9]+)")
+FRAME = re.compile(r"dma ([0-3]) frame ")
+START = re.compile(r"dma ([0-3]) frame ([0-9]+) start")
+DONE = re.compile(r"dma ([0-3]) frame ([0-9]+) done slot ([0-9]+) bytes ([0-9]+)")
+HALTED = re.compile(r"dma ([0-3]) halted ")
+# The suffix of a repeated rule's occurrence: the last frame record of its block.
+ENDS = re.compile(r"(rule .*) ends (start|done) ([0-9]+)")
+
+
+@dataclass(frozen=True)
+class StreamCase:
+    image: str
+    routes: tuple[str, ...]
+    faults: tuple[str, ...]
+    calibrate: bool
+    events: tuple[str, ...]
+
+
+def _events(report: str, ports: tuple[str, ...], calibrate: bool = False, optics: str = OPTICS_IDLE) -> tuple[str, ...]:
+    return rd.PREFIX + (("DETECTOR_CALIBRATED",) if calibrate else ()) + (
+        "WORKER_READY", "STREAM " + report, optics) + ports + ("WORKER_EXITED 0",)
+
+
+def _optics(calibrated: int, cutoff: str, strobe: int) -> str:
+    """The model's line after an optics case, its emitter dark and its detector off."""
+    return f"MODEL-OPTICS emitter dark detector off calibrated {calibrated} cutoff {cutoff} strobe {strobe}"
+
+
+# The strobe and optics cases' reports: the control's readback after the idle write of 1, the IR stream
+# as stream-ir reports it, the worker's step and STREAMOFF's result. strobe= is the readback after the
+# stop, where the cache stays. strobe-left-armed streams twice and reports each stream in one field,
+# <frames>:<sequences>:<FRAME_SYNC sequences>:<bytes>:<words>.
+IR_FRAMES = "frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok"
+IR_BRIEF = "4:2,3,4,5:0-5:399360:ok"
+
+
+# Each case is also a row of the supervisor's case table, with the same routes and faults.
+STREAM_CASES = {
+    "stream-ir": StreamCase("sim.cpio", ("IR",), (), False, _events(IR_STREAM, PORTS_AFTER_IR)),
+    "empty-entry": StreamCase("sim.cpio", ("IR",), ("dma-empty-entry 4",), False, _events(
+        "OK frames=2 seq=2,3 sync=0-4 bytes=399360 words=ok dqbuf=110 streamoff=0", PORTS_AFTER_IR)),
+    # The two-LOP fill: one front frame is 6469632 bytes.
+    "stream-front": StreamCase("sim.cpio", ("front",), (), False, _events(
+        "OK frames=4 seq=2,3,4,5 sync=0-5 bytes=6469632 words=ok streamoff=0", PORTS_AFTER_FRONT)),
+    # The six TRY_FMT rows of the pinned cio2_v4l2_try_fmt (ipu3-cio2.c:1095-1124), in order:
+    # fourcc/size/bytesperline/sizeimage of an unknown FourCC; size/bytesperline/sizeimage of
+    # IPU3_Y10 at 5000x4000, of 641x481 and of 0x0; the planes of a two-plane request; the field
+    # (V4L2_FIELD_NONE) and colorspace (V4L2_COLORSPACE_RAW) of a request with another field.
+    "try-fmt": StreamCase("sim.cpio", ("IR",), (), False, _events(
+        "OK unknown=0x47337069/640x480/832/399360 large=4224x3136/5440/17059840 odd=641x481/832/400192 "
+        "zero=0x0/0/0 planes=1 field=1 colorspace=11", PORTS_IDLE)),
+    # The errnos of the four refused starts in order, ENOLINK, EPIPE, EINVAL and EINVAL, then the
+    # fifth start's STREAMON result and its stream as stream-ir reports it.
+    "link-validate": StreamCase("sim.cpio", ("IR",), (), False, _events(
+        "OK disabled=67 default=32 size=22 code=22 streamon=0 frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 "
+        "words=ok streamoff=0", PORTS_AFTER_IR)),
+    # The one DMA channel: counts only, because the front queue's buffers hold whichever frames
+    # the channel delivered.
+    "shared-channel": StreamCase("sim.cpio", ("front", "IR"), (), False, _events(
+        "OK ir-after-start=0 ir-after-stop=0 front=4", PORTS_AFTER_BOTH)),
+    # The stop faults. Each streams as stream-ir does and its stop is judged from the records: the
+    # report says the capture was whole and STREAMOFF returned 0 however the stop went.
+    "halt-late": StreamCase("sim.cpio", ("IR",), ("dma-halt-late",), False, _events(IR_STREAM, PORTS_AFTER_IR)),
+    "halt-never": StreamCase("sim.cpio", ("IR",), ("dma-halt-never",), False, _events(IR_STREAM, PORTS_AFTER_IR)),
+    # The stuck MIPI backend stays enabled after the stop.
+    "receiver-stuck": StreamCase("sim.cpio", ("IR",), ("receiver-disable-stuck",), False, _events(
+        IR_STREAM, _ports(1, backend=(1,)))),
+    # STREAMON refused with EIO (5); the sensor stays in standby.
+    "sensor-start-fail": StreamCase("sim.cpio", ("IR",), ("sensor-start-fail",), False, _events(
+        "OK streamon=5", PORTS_AFTER_IR)),
+    # The refused standby leaves the sensor streaming after STREAMOFF.
+    "sensor-stop-fail": StreamCase("sim.cpio", ("IR",), ("sensor-stop-fail",), False, _events(
+        IR_STREAM, _ports(streaming=(1,)))),
+    # The frame faults, seen from outside: each dequeued frame's kernel sequence and the frame number
+    # in its first word. Frame 2 is dropped, so the word numbers run one ahead; frame 5 is short, so
+    # the buffer of sequence 4 keeps bytesused 399360 and a stale last word; from frame 7 no frame
+    # starts, so no FRAME_SYNC event past sequence 5 arrives by the end of the fifth dequeue's wait.
+    "frame-faults": StreamCase("sim.cpio", ("IR",), ("frame-drop 2", "frame-short 5", "frame-stall 7"), False,
+                               _events("OK frames=4 pairs=2:3,3:4,4:5,5:6 short=4 dq=110 stalled=1",
+                                       PORTS_AFTER_IR)),
+    # Frame 2 carries the words of frame 1: the word number of sequence 2 is one behind.
+    "frame-repeat": StreamCase("sim.cpio", ("IR",), ("frame-repeat 2",), False, _events(
+        "OK frames=4 pairs=2:1,3:3,4:4,5:5 repeat=2", PORTS_AFTER_IR)),
+    # The OV7251 strobe and the optics model. Strobe 1 is written while idle and cached; STREAMON
+    # reapplies it and lights the emitter; 0 written while streaming reaches the register.
+    "strobe-idle-then-stream": StreamCase("sim.cpio", ("IR",), (), True, _events(
+        f"OK idle-strobe=1 {IR_FRAMES} streaming-strobe=0 streamoff=0", PORTS_AFTER_IR, True,
+        _optics(1, "released", 0))),
+    # The cutoff ends emission in each stream; released in standby, it lets the cache light the second.
+    "strobe-left-armed": StreamCase("sim.cpio", ("IR",), (), True, _events(
+        f"OK idle-strobe=1 stream1={IR_BRIEF} engage1=done streamoff1=0 release=done strobe=1 "
+        f"stream2={IR_BRIEF} engage2=done streamoff2=0", PORTS_AFTER_IR, True, _optics(1, "engaged", 1))),
+    # The cutoff does not engage, so the emitter stays lit until the stop.
+    "cutoff-missing": StreamCase("sim.cpio", ("IR",), ("cutoff-missing",), True, _events(
+        f"OK idle-strobe=1 {IR_FRAMES} engage=done streamoff=0 strobe=1", PORTS_AFTER_IR, True,
+        _optics(1, "released", 1))),
+    # The emitter is lit and dark while the calibrated detector records nothing: a mismatch.
+    "detector-absent": StreamCase("sim.cpio", ("IR",), ("detector-absent",), True, _events(
+        f"OK idle-strobe=1 {IR_FRAMES} streamoff=0 strobe=1", PORTS_AFTER_IR, True, _optics(1, "released", 1))),
+    # No calibration: no detector record at all.
+    "detector-uncalibrated": StreamCase("sim.cpio", ("IR",), (), False, _events(
+        f"OK idle-strobe=1 {IR_FRAMES} streamoff=0 strobe=1", PORTS_AFTER_IR, False, _optics(0, "released", 1))),
+}
+# The sensor whose stream-on record begins a stream on each port. No stream case sets front_port.
+SENSOR_PORTS = {"ov5693_2-0036": 0, "ov7251_4-0060": 1}
+STREAM_ON = re.compile(r"(?:worker|supervisor|kernel) sensor (\S+) stream-on")
+
+
+@dataclass(frozen=True)
+class Rule:
+    port: int
+    ignore: bool
+    exact: bool = False
+    count: int = 0
+    size: int = 0
+    slots: tuple[int, ...] = ()
+    sizes: dict = field(default_factory=dict)
+
+
+def parse_rule(line: str) -> Rule:
+    match = RULE.fullmatch(line)
+    if match is None:
+        raise ValueError(f"malformed rule line: {line}")
+    port = int(match[1])
+    if match[2]:
+        return Rule(port, True)
+    count, first = int(match[4]), int(match[6])
+    slots = tuple(int(s) for s in match[7].split(","))
+    if first != len(slots) or first > count:
+        raise ValueError(f"rule lists {len(slots)} slots for its first {first} of {count} frames: {line}")
+    sizes = {}
+    for seq, size in EXCEPT.findall(match[8]):
+        if int(seq) in sizes:
+            raise ValueError(f"rule names frame {seq} twice: {line}")
+        sizes[int(seq)] = int(size)
+    return Rule(port, False, match[3] == "=", count, int(match[5]), slots, sizes)
+
+
+def judge_rule(rule: Rule, records: list[str]) -> None:
+    """Judges one port's frame records, each "<role> <text>" in log order."""
+    where = f"dma port {rule.port}"
+    if rule.ignore:
+        return
+    expected, open_start, done = 0, None, []
+    for record in records:
+        role, _, text = record.partition(" ")
+        if role != "kernel":
+            raise ValueError(f"{where}: a frame record claimed by a process: {record}")
+        if start := START.fullmatch(text):
+            seq = int(start[2])
+            if open_start is not None or seq != expected:
+                raise ValueError(f"{where}: start of frame {seq} where frame {expected} was due: {record}")
+            open_start = seq
+        elif end := DONE.fullmatch(text):
+            seq = int(end[2])
+            if open_start != seq:
+                raise ValueError(f"{where}: done of frame {seq} without its start: {record}")
+            open_start = None
+            expected += 1
+            done.append((seq, int(end[3]), int(end[4])))
+        else:
+            raise ValueError(f"{where}: malformed frame record: {record}")
+    if (len(done) != rule.count) if rule.exact else (len(done) < rule.count):
+        raise ValueError(f"{where}: {len(done)} frames done, {'=' if rule.exact else '>='}{rule.count} expected")
+    for seq, _, size in done:
+        if size != rule.sizes.get(seq, rule.size):
+            raise ValueError(f"{where}: frame {seq} done with {size} bytes")
+    slots = tuple(slot for _, slot, _ in done[:len(rule.slots)])
+    if slots != rule.slots:
+        raise ValueError(f"{where}: first slots {slots}, expected {rule.slots}")
+
+
+def expected_stream(case: str) -> tuple[str, ...]:
+    sections = rd._sections(rd.HERE / "contract" / "expected-stream.txt")
+    if case not in sections:
+        raise ValueError(f"no stream expectation for {case}")
+    return sections[case]
+
+
+def _is_release(record):
+    return record.split(" ")[1:2] == ["release"]
+
+
+def _split_releases(records):
+    ordered = tuple(r for r in records if not _is_release(r))
+    return ordered, Counter(r for r in records if _is_release(r))
+
+
+def _token(port: int) -> str:
+    return f"rule dma-port-{port}-frames"
+
+
+def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receipt:
+    if case not in STREAM_CASES:
+        raise ValueError(f"unknown stream case {case!r}")
+    if returncode != 0:
+        raise ValueError(f"guest failed ({returncode=})")
+    if rd.KERNEL_FAULT.search(text):
+        raise ValueError("kernel fault or warning report in serial log")
+    prefix = f"{rd.PROTOCOL} {nonce} "
+    events, effects = [], []
+    ended = False
+    for line in receipt_lines(text):
+        if not line.startswith("BOOK2_"):
+            continue
+        if NON_PRINTABLE.search(line):
+            raise ValueError("control character in receipt line")
+        if not line.startswith(prefix):
+            raise ValueError("unexpected receipt nonce or protocol")
+        if ended:
+            raise ValueError("record after the effect dump")
+        body = line[len(prefix):]
+        if match := rd.EFFECT.fullmatch(body):
+            if int(match[1]) != len(effects) + 1:
+                raise ValueError("effect sequence gap or duplicate")
+            if match[3] not in ROLES:
+                raise ValueError("effect from an unexpected process")
+            if match[2] != "1":
+                raise ValueError(f"effect of instance {match[2]}: a stream case runs on instance 1")
+            effects.append(f"{match[2]} {match[3]} {match[4]}")
+        elif match := rd.END.fullmatch(body):
+            if int(match[1]) != len(effects) or int(match[2]) != 0:
+                raise ValueError("effect log count mismatch or dropped records")
+            ended = True
+        elif effects:
+            raise ValueError(f"event after the effect dump began: {body}")
+        else:
+            events.append(body)
+    if not ended:
+        raise ValueError("missing effect dump")
+    for event in events:
+        if event.startswith("ERROR_"):
+            raise ValueError(f"guest refused the case: {event}")
+    if tuple(events) != STREAM_CASES[case].events:
+        raise ValueError(f"unexpected receipt sequence for {case}: {tuple(events)}")
+    records = [e.split(" ", 1)[1] for e in effects]
+    halted = set()
+    for record in records:
+        role, _, text_ = record.partition(" ")
+        if (FRAME.match(text_) or HALTED.match(text_)) and role != "kernel":
+            raise ValueError(f"a DMA record claimed by a process: {record}")
+        if (frame := FRAME.match(text_)) and frame[1] in halted:
+            raise ValueError(f"dma port {frame[1]}: frame record after the halt: {record}")
+        if halt := HALTED.match(text_):
+            halted.add(halt[1])
+    # A judging rule line stands where its port's frame records stand: they must be contiguous, at
+    # the rule line's place among the exact lines, so each block becomes one token in the
+    # comparison. The same rule line may stand again for that port: each occurrence is a block of
+    # its own, the exact lines between the blocks (a frame fault's record among them) keep their
+    # places, and the rule judges the blocks of each stream together, in order. A stream begins at
+    # the stream-on record of the port's sensor, so every stream numbers its frames from 0. An
+    # occurrence of a repeated rule may end "ends <start or done> <seq>", the last frame record of
+    # its block, and every occurrence but the last of its stream must: that pins the exact lines
+    # after the block to that frame event. The suffix is not part of the rule's identity. An ignore
+    # rule claims nothing: it adds no token, and its port's frame records, wherever they stand, are
+    # left out of the comparison.
+    rules, first, ends, exact, streams = {}, {}, {}, [], Counter()
+    for line in expected_stream(case):
+        if line.startswith("rule "):
+            suffix = ENDS.fullmatch(line)
+            base, end = (suffix[1], (suffix[2], int(suffix[3]))) if suffix else (line, None)
+            rule = parse_rule(base)
+            if rule.ignore and end:
+                raise ValueError(f"dma port {rule.port}: an ignore rule names no ends")
+            if rule.port in rules:
+                if rule.ignore or base != first[rule.port]:
+                    raise ValueError(f"two rules for dma port {rule.port}")
+                if exact[-1] == _token(rule.port):
+                    raise ValueError(f"dma port {rule.port}: a rule repeated with no exact line between")
+            rules[rule.port], first[rule.port] = rule, base
+            if not rule.ignore:
+                exact.append(_token(rule.port))
+                ends.setdefault(rule.port, []).append((streams[rule.port], end))
+        else:
+            if (on := STREAM_ON.fullmatch(line)) and on[1] in SENSOR_PORTS:
+                streams[SENSOR_PORTS[on[1]]] += 1
+            exact.append(line)
+    for port, marks in ends.items():
+        for (stream, end), (following, _) in zip(marks, marks[1:]):
+            if end is None and following == stream:
+                raise ValueError(f"dma port {port}: a repeated rule without its ends before the last occurrence "
+                                 "of its stream")
+    judged = {port: [] for port in rules}
+    blocks = {port: [] for port in rules}
+    rest = []
+    for record in records:
+        if (on := STREAM_ON.fullmatch(record)) and SENSOR_PORTS.get(on[1]) in judged:
+            judged[SENSOR_PORTS[on[1]]].append([])
+        frame = FRAME.match(record.split(" ", 1)[1])
+        if frame and int(frame[1]) in judged:
+            # A frame record before any stream-on of its port forms a stream of its own; the comparison
+            # refuses its place.
+            if not judged[int(frame[1])]:
+                judged[int(frame[1])].append([])
+            judged[int(frame[1])][-1].append(record)
+            if rules[int(frame[1])].ignore:
+                continue
+            if not rest or rest[-1] != _token(int(frame[1])):
+                rest.append(_token(int(frame[1])))
+                blocks[int(frame[1])].append([])
+            blocks[int(frame[1])][-1].append(record)
+        else:
+            rest.append(record)
+    if _split_releases(rest) != _split_releases(exact):
+        raise ValueError(f"unexpected effect records for {case}: {tuple(rest)}")
+    # The comparison takes the releases as a multiset; the worker still releases its nodes only after its
+    # last other record.
+    released = False
+    for record in records:
+        if record.partition(" ")[0] != "worker":
+            continue
+        if _is_release(record):
+            released = True
+        elif released:
+            raise ValueError(f"worker record after a release for {case}: {record}")
+    # The comparison matched each port's blocks to its occurrences, in order.
+    for port, marks in ends.items():
+        for block, (_, end) in zip(blocks[port], marks, strict=True):
+            if end is None:
+                continue
+            last = block[-1].split(" ", 1)[1]
+            match = START.fullmatch(last) if end[0] == "start" else DONE.fullmatch(last)
+            if match is None or int(match[2]) != end[1]:
+                raise ValueError(f"dma port {port}: a block ends with {block[-1]}, expected {end[0]} {end[1]}")
+    for port, rule in rules.items():
+        # A port with no stream at all is judged as one empty stream.
+        for stream in judged[port] or [[]]:
+            judge_rule(rule, stream)
+    return rd.Receipt(tuple(events), tuple(effects), ())

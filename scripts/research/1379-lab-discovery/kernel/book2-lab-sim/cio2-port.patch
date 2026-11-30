@@ -1,0 +1,336 @@
+diff --git a/ipu3-cio2.c b/ipu3-cio2.c
+index eb1824e..5dc8a57 100644
+--- a/ipu3-cio2.c
++++ b/ipu3-cio2.c
+@@ -34,4 +34,14 @@
+ 
+ #include "ipu3-cio2.h"
++#include "book2_lab_hw.h"
++
++/* lab: simulated MMIO; see book2_lab_hw.h */
++#undef readl
++#define readl(addr) book2_lab_cio2_readl(addr)
++#undef writel
++#define writel(value, addr) book2_lab_cio2_writel((value), (addr))
++/* lab: instances are never freed, so no lock is ever destroyed and a
++ * descriptor that outlives the registration can still lock it. */
++#define mutex_destroy(lock) do { } while (0)
+ 
+ struct ipu3_cio2_fmt {
+@@ -112,5 +122,5 @@ static inline u32 cio2_bytesperline(const unsigned int width)
+ static void cio2_fbpt_exit_dummy(struct cio2_device *cio2)
+ {
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 
+ 	if (cio2->dummy_lop) {
+@@ -128,5 +138,5 @@ static void cio2_fbpt_exit_dummy(struct cio2_device *cio2)
+ static int cio2_fbpt_init_dummy(struct cio2_device *cio2)
+ {
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	unsigned int i;
+ 
+@@ -230,5 +240,5 @@ static void cio2_fbpt_entry_init_buf(struct cio2_device *cio2,
+ static int cio2_fbpt_init(struct cio2_device *cio2, struct cio2_queue *q)
+ {
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 
+ 	q->fbpt = dma_alloc_coherent(dev, CIO2_FBPT_SIZE, &q->fbpt_bus_addr,
+@@ -309,5 +319,5 @@ static int cio2_csi2_calc_timing(struct cio2_device *cio2, struct cio2_queue *q,
+ 				 unsigned int bpp, unsigned int lanes)
+ {
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	struct media_pad *src_pad;
+ 	s64 freq;
+@@ -523,5 +533,5 @@ static int cio2_hw_init(struct cio2_device *cio2, struct cio2_queue *q)
+ static void cio2_hw_exit(struct cio2_device *cio2, struct cio2_queue *q)
+ {
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	void __iomem *const base = cio2->base;
+ 	unsigned int i;
+@@ -553,5 +563,5 @@ static void cio2_hw_exit(struct cio2_device *cio2, struct cio2_queue *q)
+ static void cio2_buffer_done(struct cio2_device *cio2, unsigned int dma_chan)
+ {
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	struct cio2_queue *q = cio2->cur_queue;
+ 	struct cio2_fbpt_entry *entry;
+@@ -671,5 +681,5 @@ static void cio2_irq_log_port_errs(struct device *dev, u8 port, u32 status)
+ static void cio2_irq_handle_once(struct cio2_device *cio2, u32 int_status)
+ {
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	void __iomem *const base = cio2->base;
+ 
+@@ -772,5 +782,5 @@ static irqreturn_t cio2_irq(int irq, void *cio2_ptr)
+ 	struct cio2_device *cio2 = cio2_ptr;
+ 	void __iomem *const base = cio2->base;
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	u32 int_status;
+ 
+@@ -815,5 +825,5 @@ static int cio2_vb2_queue_setup(struct vb2_queue *vq,
+ {
+ 	struct cio2_device *cio2 = vb2_get_drv_priv(vq);
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	struct cio2_queue *q = vb2q_to_cio2_queue(vq);
+ 	unsigned int i;
+@@ -848,5 +858,5 @@ static int cio2_vb2_buf_init(struct vb2_buffer *vb)
+ {
+ 	struct cio2_device *cio2 = vb2_get_drv_priv(vb->vb2_queue);
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	struct cio2_buffer *b = to_cio2_buffer(vb);
+ 	unsigned int pages = PFN_UP(vb->planes[0].length);
+@@ -903,5 +913,5 @@ static void cio2_vb2_buf_queue(struct vb2_buffer *vb)
+ {
+ 	struct cio2_device *cio2 = vb2_get_drv_priv(vb->vb2_queue);
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	struct cio2_queue *q =
+ 		container_of(vb->vb2_queue, struct cio2_queue, vbq);
+@@ -978,5 +988,5 @@ static void cio2_vb2_buf_cleanup(struct vb2_buffer *vb)
+ {
+ 	struct cio2_device *cio2 = vb2_get_drv_priv(vb->vb2_queue);
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	struct cio2_buffer *b = to_cio2_buffer(vb);
+ 	unsigned int i;
+@@ -994,5 +1004,5 @@ static int cio2_vb2_start_streaming(struct vb2_queue *vq, unsigned int count)
+ 	struct cio2_queue *q = vb2q_to_cio2_queue(vq);
+ 	struct cio2_device *cio2 = vb2_get_drv_priv(vq);
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	int r;
+ 
+@@ -1039,5 +1049,5 @@ static void cio2_vb2_stop_streaming(struct vb2_queue *vq)
+ 	struct cio2_queue *q = vb2q_to_cio2_queue(vq);
+ 	struct cio2_device *cio2 = vb2_get_drv_priv(vq);
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 
+ 	if (v4l2_subdev_call(q->sensor, video, s_stream, 0))
+@@ -1045,5 +1055,5 @@ static void cio2_vb2_stop_streaming(struct vb2_queue *vq)
+ 
+ 	cio2_hw_exit(cio2, q);
+-	synchronize_irq(cio2->pci_dev->irq);
++	synchronize_irq(cio2->irq); /* lab: simulated line */
+ 	cio2_vb2_return_all_buffers(q, VB2_BUF_STATE_ERROR);
+ 	video_device_pipeline_stop(&q->vdev);
+@@ -1300,5 +1310,5 @@ static int cio2_video_link_validate(struct media_link *link)
+ 	struct cio2_queue *q = container_of(vd, struct cio2_queue, vdev);
+ 	struct cio2_device *cio2 = video_get_drvdata(vd);
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	struct v4l2_subdev_format source_fmt;
+ 	int ret;
+@@ -1425,5 +1435,5 @@ static const struct v4l2_async_notifier_operations cio2_async_ops = {
+ static int cio2_parse_firmware(struct cio2_device *cio2)
+ {
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	unsigned int i;
+ 	int ret;
+@@ -1490,5 +1500,5 @@ static int cio2_queue_init(struct cio2_device *cio2, struct cio2_queue *q)
+ 	static const u32 default_width = 1936;
+ 	static const u32 default_height = 1096;
+-	struct device *dev = &cio2->pci_dev->dev;
++	struct device *dev = cio2->dev; /* lab: platform device */
+ 	struct video_device *vdev = &q->vdev;
+ 	struct vb2_queue *vbq = &q->vbq;
+@@ -1622,5 +1632,5 @@ static void cio2_queue_exit(struct cio2_device *cio2, struct cio2_queue *q)
+ 	v4l2_device_unregister_subdev(&q->subdev);
+ 	media_entity_cleanup(&q->subdev.entity);
+-	cio2_fbpt_exit(q, &cio2->pci_dev->dev);
++	cio2_fbpt_exit(q, cio2->dev); /* lab: platform device */
+ 	mutex_destroy(&q->lock);
+ }
+@@ -1655,8 +1665,8 @@ static void cio2_queues_exit(struct cio2_device *cio2)
+ /**************** PCI interface ****************/
+ 
+-static int cio2_pci_probe(struct pci_dev *pci_dev,
+-			  const struct pci_device_id *id)
++/* lab: probes the simulator's platform device; the PCI calls go */
++static int cio2_probe(struct platform_device *pdev)
+ {
+-	struct device *dev = &pci_dev->dev;
++	struct device *dev = &pdev->dev;
+ 	struct cio2_device *cio2;
+ 	int r;
+@@ -1671,19 +1681,11 @@ static int cio2_pci_probe(struct pci_dev *pci_dev,
+ 		return r;
+ 
+-	cio2 = devm_kzalloc(dev, sizeof(*cio2), GFP_KERNEL);
++	/* lab: never freed, so a descriptor that outlives the registration can still name it */
++	cio2 = kzalloc(sizeof(*cio2), GFP_KERNEL);
+ 	if (!cio2)
+ 		return -ENOMEM;
+-	cio2->pci_dev = pci_dev;
+-
+-	r = pcim_enable_device(pci_dev);
+-	if (r) {
+-		dev_err(dev, "failed to enable device (%d)\n", r);
+-		return r;
+-	}
+-
+-	dev_info(dev, "device 0x%x (rev: 0x%x)\n",
+-		 pci_dev->device, pci_dev->revision);
++	cio2->dev = dev;
+ 
+-	cio2->base = pcim_iomap_region(pci_dev, CIO2_PCI_BAR, CIO2_NAME);
++	cio2->base = book2_lab_cio2_base(dev);
+ 	r = PTR_ERR_OR_ZERO(cio2->base);
+ 	if (r) {
+@@ -1692,9 +1694,7 @@ static int cio2_pci_probe(struct pci_dev *pci_dev,
+ 	}
+ 
+-	pci_set_drvdata(pci_dev, cio2);
++	platform_set_drvdata(pdev, cio2);
+ 
+-	pci_set_master(pci_dev);
+-
+-	r = dma_set_mask(&pci_dev->dev, CIO2_DMA_MASK);
++	r = dma_set_mask(dev, CIO2_DMA_MASK); /* lab: the platform device */
+ 	if (r) {
+ 		dev_err(dev, "failed to set DMA mask (%d)\n", r);
+@@ -1702,8 +1702,9 @@ static int cio2_pci_probe(struct pci_dev *pci_dev,
+ 	}
+ 
+-	r = pci_enable_msi(pci_dev);
+-	if (r) {
+-		dev_err(dev, "failed to enable MSI (%d)\n", r);
+-		return r;
++	/* lab: the interrupt line of the simulated hardware */
++	cio2->irq = book2_lab_cio2_irq(dev);
++	if (cio2->irq < 0) {
++		dev_err(dev, "failed to create the interrupt line (%d)\n", cio2->irq);
++		return cio2->irq;
+ 	}
+ 
+@@ -1737,5 +1738,5 @@ static int cio2_pci_probe(struct pci_dev *pci_dev,
+ 	v4l2_async_nf_init(&cio2->notifier, &cio2->v4l2_dev);
+ 
+-	r = devm_request_irq(dev, pci_dev->irq, cio2_irq, IRQF_SHARED,
++	r = devm_request_irq(dev, cio2->irq, cio2_irq, IRQF_SHARED, /* lab: simulated line */
+ 			     CIO2_NAME, cio2);
+ 	if (r) {
+@@ -1749,4 +1750,6 @@ static int cio2_pci_probe(struct pci_dev *pci_dev,
+ 		goto fail_clean_notifier;
+ 
++	/* lab: a platform device starts with runtime power management disabled */
++	pm_runtime_enable(dev);
+ 	pm_runtime_put_noidle(dev);
+ 	pm_runtime_allow(dev);
+@@ -1770,8 +1773,11 @@ fail_mutex_destroy:
+ }
+ 
+-static void cio2_pci_remove(struct pci_dev *pci_dev)
++static void cio2_remove(struct platform_device *pdev)
+ {
+-	struct cio2_device *cio2 = pci_get_drvdata(pci_dev);
++	struct cio2_device *cio2 = platform_get_drvdata(pdev);
++	struct device *dev = &pdev->dev;
+ 
++	/* lab: stop the model before the tables and dummy pages are freed */
++	book2_lab_cio2_removed(dev);
+ 	media_device_unregister(&cio2->media_dev);
+ 	v4l2_async_nf_unregister(&cio2->notifier);
+@@ -1783,12 +1789,12 @@ static void cio2_pci_remove(struct pci_dev *pci_dev)
+ 	mutex_destroy(&cio2->lock);
+ 
+-	pm_runtime_forbid(&pci_dev->dev);
+-	pm_runtime_get_noresume(&pci_dev->dev);
++	pm_runtime_forbid(dev);
++	pm_runtime_get_noresume(dev);
++	pm_runtime_disable(dev); /* lab: enabled by the probe */
+ }
+ 
+ static int __maybe_unused cio2_runtime_suspend(struct device *dev)
+ {
+-	struct pci_dev *pci_dev = to_pci_dev(dev);
+-	struct cio2_device *cio2 = pci_get_drvdata(pci_dev);
++	struct cio2_device *cio2 = dev_get_drvdata(dev); /* lab: the device it is given */
+ 	void __iomem *const base = cio2->base;
+ 
+@@ -1801,6 +1807,5 @@ static int __maybe_unused cio2_runtime_suspend(struct device *dev)
+ static int __maybe_unused cio2_runtime_resume(struct device *dev)
+ {
+-	struct pci_dev *pci_dev = to_pci_dev(dev);
+-	struct cio2_device *cio2 = pci_get_drvdata(pci_dev);
++	struct cio2_device *cio2 = dev_get_drvdata(dev); /* lab: the device it is given */
+ 	void __iomem *const base = cio2->base;
+ 
+@@ -1893,6 +1898,5 @@ static void cio2_fbpt_rearrange(struct cio2_device *cio2, struct cio2_queue *q)
+ static int __maybe_unused cio2_suspend(struct device *dev)
+ {
+-	struct pci_dev *pci_dev = to_pci_dev(dev);
+-	struct cio2_device *cio2 = pci_get_drvdata(pci_dev);
++	struct cio2_device *cio2 = dev_get_drvdata(dev); /* lab: the device it is given */
+ 	struct cio2_queue *q = cio2->cur_queue;
+ 	int r;
+@@ -1910,5 +1914,5 @@ static int __maybe_unused cio2_suspend(struct device *dev)
+ 
+ 	cio2_hw_exit(cio2, q);
+-	synchronize_irq(pci_dev->irq);
++	synchronize_irq(cio2->irq); /* lab: simulated line */
+ 
+ 	pm_runtime_force_suspend(dev);
+@@ -1961,22 +1965,24 @@ static const struct dev_pm_ops cio2_pm_ops = {
+ };
+ 
+-static const struct pci_device_id cio2_pci_id_table[] = {
+-	{ PCI_VDEVICE(INTEL, CIO2_PCI_ID) },
++/* lab: a platform driver for the simulator's device, named as the PCI one */
++static const struct platform_device_id cio2_platform_ids[] = {
++	{ "book2-lab-cio2" },
+ 	{ }
+ };
+ 
+-MODULE_DEVICE_TABLE(pci, cio2_pci_id_table);
+-
+-static struct pci_driver cio2_pci_driver = {
+-	.name = CIO2_NAME,
+-	.id_table = cio2_pci_id_table,
+-	.probe = cio2_pci_probe,
+-	.remove = cio2_pci_remove,
++static struct platform_driver cio2_platform_driver = {
++	.id_table = cio2_platform_ids,
++	.probe = cio2_probe,
++	.remove = cio2_remove,
+ 	.driver = {
++		.name = CIO2_NAME,
+ 		.pm = &cio2_pm_ops,
+ 	},
+ };
+ 
+-module_pci_driver(cio2_pci_driver);
++int __init book2_lab_cio2_register(void)
++{
++	return platform_driver_register(&cio2_platform_driver);
++}
+ 
+ MODULE_AUTHOR("Tuukka Toivonen");
+diff --git a/ipu3-cio2.h b/ipu3-cio2.h
+index 1925819..c134ee5 100644
+--- a/ipu3-cio2.h
++++ b/ipu3-cio2.h
+@@ -23,5 +23,5 @@
+ 
+ struct cio2_fbpt_entry;		/* defined here, after the first usage */
+-struct pci_dev;
++/* lab: the port names a platform device, not a PCI one */
+ 
+ #define CIO2_NAME					"ipu3-cio2"
+@@ -371,5 +371,6 @@ struct cio2_queue {
+ 
+ struct cio2_device {
+-	struct pci_dev *pci_dev;
++	struct device *dev; /* lab: the simulator's platform device */
++	int irq; /* lab: from book2_lab_cio2_irq() */
+ 	void __iomem *base;
+ 	struct v4l2_device v4l2_dev;

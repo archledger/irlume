@@ -518,7 +518,9 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
                             && is_role(&t[1])
                             && is_name(&t[2])
                             && parse_u32(&t[3], true).is_some()
-                            && t[4..].iter().all(|p| p == "sink" || p == "source")
+                            && t[4..]
+                                .iter()
+                                .all(|p| p == "sink" || p == "source" || p == "must-connect-sink")
                     }
                     "node" => {
                         t.len() == 3 && is_name(&t[1]) && (t[2] == "video" || t[2] == "subdev")
@@ -791,6 +793,33 @@ mod tests {
         let mut lines: Vec<&str> = text.lines().collect();
         lines.insert(after, extra);
         lines.join("\n") + "\n"
+    }
+
+    #[test]
+    fn must_connect_pad_token_parses() {
+        let line = "entity cio2 ipu3-csi2_0 0x5002 must-connect-sink source";
+        let r = parse_reservation(VALID_LAB).expect("valid-lab.txt parses");
+        assert!(r.graph.iter().any(|g| g == line));
+        assert!(parse_contract(FRONT_CONTRACT)
+            .expect("front.contract parses")
+            .graph
+            .iter()
+            .any(|g| g == line));
+        let at = VALID_LAB
+            .lines()
+            .position(|l| l == line)
+            .expect("the receiver record")
+            + 1;
+        for token in ["must-connect-source", "must-connect", "sink-must-connect"] {
+            let text = VALID_LAB.replace(line, &line.replace("must-connect-sink", token));
+            assert_eq!(
+                parse_reservation(&text),
+                Err(refused(at, Refusal::Malformed)),
+                "{token}"
+            );
+        }
+        let plain = VALID_LAB.replace("must-connect-sink", "sink");
+        assert!(parse_reservation(&plain).is_ok());
     }
 
     #[test]

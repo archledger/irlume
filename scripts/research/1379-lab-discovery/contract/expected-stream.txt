@@ -1,0 +1,685 @@
+# Effect records per stream case: "<role> <text>", all of instance 1, compared in
+# order; release records follow the worker's last other record and compare as a
+# multiset. "kernel" is a record no process
+# wrote: the DMA model writes its records in interrupt context. A "rule dma port"
+# line replaces every "dma <port> frame" record of that port (verify_stream.py).
+# The same rule line may stand again for its port: each occurrence is a block of
+# that port's frame records at its place, and the rule judges all the blocks together.
+# Any occurrence of a rule may end "ends <start or done> <seq>", naming the last frame
+# record of its block, and every occurrence of a repeated rule but the last must: it pins
+# the exact lines after the block, a fault's record among them, to that frame event. The
+# suffix is checked per block and is not part of the rule's identity. A stream begins at
+# the stream-on record of the port's sensor: the rule judges each stream's blocks on
+# their own, from frame 0, and a stream's last block needs no suffix.
+[stream-ir]
+supervisor control canary
+# The IR setup: the worker opens the sensor, the receiver and the video node.
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+# VBLANK 3000 after the format, which reset it: a period of 55.7 ms.
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# STREAMON: the strobe register takes the cached value before the streaming bit; the driver
+# records the start of queue 1, generation 1, after s_stream(1) returns.
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 1 sensor-start ok
+# Two dummy entries, then the four buffers in slots 2 to 5, then dummies until the stop.
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+# STREAMOFF: every stop stage as expected. cio2_hw_init set port 1's PXM_FRF_CFG to 0x780 and
+# PBM_FOPN_ABORT to 0; the stop adds the abort bit to every port. The four buffers were dequeued.
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[empty-entry]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 1 sensor-start ok
+# Sequences 0 to 3 complete; frame 4 starts, and its entry is made VALID clear at its end.
+rule dma port 1 done =4 bytes 399360 first 4 slots 0,1,2,3 ends start 4
+kernel fault dma-empty-entry fired
+kernel dma 1 halted empty-entry
+# The DMA is already halted, so the halt poll succeeds; the two buffers behind the empty entry return.
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 2 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[stream-front]
+supervisor control canary
+# The front route: the sensor, the receiver its link names and that receiver's video node.
+worker open ov5693_2-0036
+worker open ipu3-csi2_0
+worker open ipu3-cio2_0
+worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+worker fmt ov5693_2-0036 0 active 0x3007 2592x1944
+worker fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+# VBLANK at its maximum, 0xffff - 1944: a period of about 1.05 s.
+worker ctrl ov5693_2-0036 0x9e0901=63591
+worker fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+worker sensor ov5693_2-0036 stream-on
+worker stage cio2 0 1 sensor-start ok
+# Each 6469632-byte frame spans 1580 pages, two lists of pointers.
+rule dma port 0 done >=6 bytes 6469632 first 6 slots 0,1,2,3,4,5
+worker sensor ov5693_2-0036 standby
+worker stage cio2 0 1 sensor-stop returned
+worker stage cio2 0 1 receiver-disable enter
+worker stage cio2 0 1 receiver-readback ok
+worker stage cio2 0 1 dma-halt ok
+worker stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+worker stage cio2 0 1 buffers-returned 0 error
+worker stage cio2 0 1 pipeline-stop
+worker stage cio2 0 1 terminal 0x1555
+worker release ov5693_2-0036
+worker release ipu3-csi2_0
+worker release ipu3-cio2_0
+
+[try-fmt]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+# Six TRY_FMT calls change no state and write no record; the report holds their results.
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[link-validate]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+# Start 1, the sensor link disabled: ENOLINK at the receiver's sink pad, which must connect.
+# Each refused start is its own generation; video_device_pipeline_start fails, so the one
+# queued buffer returns queued and only stage 5 is set.
+worker stage cio2 1 1 buffers-returned 1 queued
+worker stage cio2 1 1 terminal 0x0400
+# Start 2, the link enabled and the receiver at its default, the video format at the receiver's
+# default: EPIPE at the sensor link.
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ipu3-cio2_1 video 0x47337069 1936x1096 2496 2735616
+worker stage cio2 1 2 buffers-returned 1 queued
+worker stage cio2 1 2 terminal 0x0400
+# Start 3, the receiver's sink at the sensor's format and the video at 1296x972: EINVAL at the
+# video link, which validates first.
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker fmt ipu3-cio2_1 video 0x79337069 1296x972 1664 1617408
+worker stage cio2 1 3 buffers-returned 1 queued
+worker stage cio2 1 3 terminal 0x0400
+# Start 4, the receiver's sink SBGGR10 640x480 and the video IPU3_Y10 640x480: EINVAL, the codes.
+worker fmt ipu3-csi2_1 0 active 0x3007 640x480
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker stage cio2 1 4 buffers-returned 1 queued
+worker stage cio2 1 4 terminal 0x0400
+# Start 5, the IR setup: its link write records nothing, because the flags do not change.
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 5 sensor-start ok
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+# No refused start reached cio2_hw_init, so the fifth stop finds the registers as stream-ir's does.
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 5 sensor-stop returned
+worker stage cio2 1 5 receiver-disable enter
+worker stage cio2 1 5 receiver-readback ok
+worker stage cio2 1 5 dma-halt ok
+worker stage cio2 1 5 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 5 buffers-returned 0 error
+worker stage cio2 1 5 pipeline-stop
+worker stage cio2 1 5 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[shared-channel]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker open ov5693_2-0036
+worker open ipu3-csi2_0
+worker open ipu3-cio2_0
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 1 sensor-start ok
+# Both receivers feed the one channel, so neither port's frame records are judged: from the
+# front queue's start every frame lands in the front queue's table, in the order the frames end.
+rule dma port 1 ignore
+worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+worker fmt ov5693_2-0036 0 active 0x3007 2592x1944
+worker fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+worker ctrl ov5693_2-0036 0x9e0901=63591
+worker fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+worker sensor ov5693_2-0036 stream-on
+worker stage cio2 0 1 sensor-start ok
+rule dma port 0 ignore
+# The front stop: both starts set their port's PXM_FRF_CFG to 0x780, and all four front buffers
+# were dequeued. The IR stop finds every abort bit already set; its four buffers never completed.
+worker sensor ov5693_2-0036 standby
+worker stage cio2 0 1 sensor-stop returned
+worker stage cio2 0 1 receiver-disable enter
+worker stage cio2 0 1 receiver-readback ok
+worker stage cio2 0 1 dma-halt ok
+worker stage cio2 0 1 all-port-abort frf=0x784,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 0 1 buffers-returned 0 error
+worker stage cio2 0 1 pipeline-stop
+worker stage cio2 0 1 terminal 0x1555
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x784,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 4 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+worker release ov5693_2-0036
+worker release ipu3-csi2_0
+worker release ipu3-cio2_0
+
+[halt-late]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 1 sensor-start ok
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+# The stop's write that clears DMA_EN, in the worker's STREAMOFF: DMA_HALTED appears at the fourth
+# read of CDMAC0, within the poll's 2 s, so the stop is as stream-ir's.
+worker fault dma-halt-late fired
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[halt-never]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 1 sensor-start ok
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+# DMA_HALTED never appears: the poll times out after 2 s, the driver logs that the DMA can not be
+# halted and goes on, so stage 3 sets bit 7 and the stop returns 0.
+worker fault dma-halt-never fired
+worker stage cio2 1 1 dma-halt timeout
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1595
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[receiver-stuck]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 1 sensor-start ok
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+# The fourth disable write, 0 to MIPIBE_ENABLE, leaves the register at 1: stage 2 reads it back and
+# sets bit 5. The DMA halts at once as in stream-ir.
+worker fault receiver-disable-stuck fired
+worker stage cio2 1 1 receiver-readback stuck irqmask=0 irqen=0 csirx=0 mipibe=1
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1565
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[sensor-start-fail]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# STREAMON: s_stream(1) fails after the strobe register took the cached value. The sensor stays in
+# standby and its timer never starts, so no frame record and no standby record follow.
+worker fault sensor-start-fail fired
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on failed
+# The failed start's path (ipu3-cio2.c:1025-1031): cio2_hw_exit, as cio2_hw_init left the
+# registers; the pipeline stop; the four buffers return queued; stage 0 is never reached.
+worker stage cio2 1 1 sensor-start error -5
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 buffers-returned 4 queued
+worker stage cio2 1 1 terminal 0x1554
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[sensor-stop-fail]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 1 sensor-start ok
+# The sensor keeps streaming after the refused standby until cio2_hw_exit disables the receiver,
+# so a frame record between standby failed and receiver-disable enter is legal by the formats.
+# This expectation is tighter than they need: such a refusal is a recorded rerun, never an edit.
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+# STREAMOFF: the standby write is refused and the sensor keeps streaming. The core turns the failed
+# stop into 0 (v4l2-subdev.c:489-492), so the driver records a returned call and a full stop.
+worker fault sensor-stop-fail fired
+worker sensor ov7251_4-0060 standby failed
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[frame-faults]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 1 sensor-start ok
+# Sensor frames 0 and 1 are sequences 0 and 1, the dummy entries in slots 0 and 1.
+rule dma port 1 done =6 bytes 399360 first 6 slots 0,1,2,3,4,5 except 4 bytes 399296 ends done 1
+# Frame 2's start: neither its start nor its end is delivered, so sequence 2 is frame 3.
+kernel fault frame-drop fired
+# Sequences 2 and 3 are frames 3 and 4; sequence 4, frame 5, starts.
+rule dma port 1 done =6 bytes 399360 first 6 slots 0,1,2,3,4,5 except 4 bytes 399296 ends start 4
+# Frame 5's end: its last 64 bytes are not written, so its done carries 399296 bytes, the
+# bytes the DMA wrote, which the driver only logs against the 399360 payload.
+kernel fault frame-short fired
+# Sequence 4's done, then sequence 5, frame 6: exactly six done records.
+rule dma port 1 done =6 bytes 399360 first 6 slots 0,1,2,3,4,5 except 4 bytes 399296 ends done 5
+# Frame 7's start: no frame from 7 on until the queue stops, so no frame record follows.
+kernel fault frame-stall fired
+# STREAMOFF after the fifth dequeue's timeout: stream-ir's stop; all four buffers were dequeued.
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[frame-repeat]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+worker stage cio2 1 1 sensor-start ok
+# Sequences 0 and 1, then sequence 2, frame 2, starts.
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5 ends start 2
+# Frame 2's end: it carries the words of frame 1, whole, so its done is as any other.
+kernel fault frame-repeat fired
+# The last block ends where the stop finds the stream, which the formats leave open.
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[strobe-idle-then-stream]
+# The supervisor calibrates the detector before the canary.
+supervisor model-optics detector calibrated
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+# Strobe 1 while idle (V4L2_CID_FLASH_STROBE_OE, 0x9c090e): the control's record, then the
+# model caches the value and writes no register, so the emitter stays dark.
+worker ctrl ov7251_4-0060 0x9c090e=1
+worker sensor ov7251_4-0060 strobe cached=1 write=none
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# STREAMON: the register takes the cached 1 before the streaming bit; with the sensor
+# streaming and the cutoff released, the emitter lights.
+worker sensor ov7251_4-0060 strobe cached=1 write=on
+worker sensor ov7251_4-0060 stream-on
+worker model-optics emitter lit
+worker model-optics detector on
+worker stage cio2 1 1 sensor-start ok
+# The worker's step comes after its fourth dequeue, sequence 5's, about 48 ms before frame 6
+# starts; it then waits for frame 6's FRAME_SYNC, so frames go on after the step.
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5 ends done 5
+# Strobe 0 while streaming: the register takes it and the emitter goes dark.
+worker ctrl ov7251_4-0060 0x9c090e=0
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker model-optics emitter dark
+worker model-optics detector off
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+# STREAMOFF: the emitter is already dark, so the standby writes no optics record.
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[strobe-left-armed]
+# The supervisor calibrates the detector before the canary.
+supervisor model-optics detector calibrated
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+# Strobe 1 while idle (V4L2_CID_FLASH_STROBE_OE, 0x9c090e): the control's record, then the
+# model caches the value and writes no register, so the emitter stays dark.
+worker ctrl ov7251_4-0060 0x9c090e=1
+worker sensor ov7251_4-0060 strobe cached=1 write=none
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# STREAMON: the register takes the cached 1 before the streaming bit; with the sensor
+# streaming and the cutoff released, the emitter lights.
+worker sensor ov7251_4-0060 strobe cached=1 write=on
+worker sensor ov7251_4-0060 stream-on
+worker model-optics emitter lit
+worker model-optics detector on
+worker stage cio2 1 1 sensor-start ok
+# The worker's step comes after its fourth dequeue, sequence 5's, about 48 ms before frame 6
+# starts; it then waits for frame 6's FRAME_SYNC, so frames go on after the step.
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5 ends done 5
+# cutoff engage, the worker's request, written by the supervisor: the emitter goes dark while
+# the sensor streams.
+supervisor model-optics cutoff engaged
+supervisor model-optics emitter dark
+supervisor model-optics detector off
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+# STREAMOFF: the strobe register and the cache stay; the emitter is already dark.
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+# cutoff release with the sensor in standby: the emitter's natural state is dark, so no transition.
+supervisor model-optics cutoff released
+# The second stream: REQBUFS 0, then the IR setup again. Its link write records nothing, because the
+# flags do not change (mc-entity.c:1328-1329). Generation 2.
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# The cache, left at 1, arms this stream: the emitter lights again with no control write.
+worker sensor ov7251_4-0060 strobe cached=1 write=on
+worker sensor ov7251_4-0060 stream-on
+worker model-optics emitter lit
+worker model-optics detector on
+worker stage cio2 1 2 sensor-start ok
+# A stream of its own: frames number from 0 again and land in slots 0 to 5.
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5 ends done 5
+supervisor model-optics cutoff engaged
+supervisor model-optics emitter dark
+supervisor model-optics detector off
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+worker sensor ov7251_4-0060 standby
+worker stage cio2 1 2 sensor-stop returned
+worker stage cio2 1 2 receiver-disable enter
+worker stage cio2 1 2 receiver-readback ok
+worker stage cio2 1 2 dma-halt ok
+worker stage cio2 1 2 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 2 buffers-returned 0 error
+worker stage cio2 1 2 pipeline-stop
+worker stage cio2 1 2 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[cutoff-missing]
+# The supervisor calibrates the detector before the canary.
+supervisor model-optics detector calibrated
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+# Strobe 1 while idle (V4L2_CID_FLASH_STROBE_OE, 0x9c090e): the control's record, then the
+# model caches the value and writes no register, so the emitter stays dark.
+worker ctrl ov7251_4-0060 0x9c090e=1
+worker sensor ov7251_4-0060 strobe cached=1 write=none
+# cutoff-missing is armed here and writes no record until it fires.
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# STREAMON: the register takes the cached 1 before the streaming bit; with the sensor
+# streaming and the cutoff released, the emitter lights.
+worker sensor ov7251_4-0060 strobe cached=1 write=on
+worker sensor ov7251_4-0060 stream-on
+worker model-optics emitter lit
+worker model-optics detector on
+worker stage cio2 1 1 sensor-start ok
+# The worker's step comes after its fourth dequeue, sequence 5's, about 48 ms before frame 6
+# starts; it then waits for frame 6's FRAME_SYNC, so frames go on after the step.
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5 ends done 5
+# cutoff engage meets the fault: the cutoff does not engage and the emitter stays lit.
+supervisor fault cutoff-missing fired
+supervisor model-optics cutoff missing
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+# STREAMOFF: the standby darkens the emitter, which was lit until the stop.
+worker sensor ov7251_4-0060 standby
+worker model-optics emitter dark
+worker model-optics detector off
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[detector-absent]
+# The supervisor calibrates the detector before the canary.
+supervisor model-optics detector calibrated
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+# Strobe 1 while idle (V4L2_CID_FLASH_STROBE_OE, 0x9c090e): the control's record, then the
+# model caches the value and writes no register, so the emitter stays dark.
+worker ctrl ov7251_4-0060 0x9c090e=1
+worker sensor ov7251_4-0060 strobe cached=1 write=none
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# STREAMON: the emitter's first transition fires detector-absent, which lasts: from here on the
+# calibrated detector writes no record.
+worker sensor ov7251_4-0060 strobe cached=1 write=on
+worker sensor ov7251_4-0060 stream-on
+worker model-optics emitter lit
+worker fault detector-absent fired
+worker stage cio2 1 1 sensor-start ok
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+# STREAMOFF: the emitter goes dark, and again the detector records nothing.
+worker sensor ov7251_4-0060 standby
+worker model-optics emitter dark
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[detector-uncalibrated]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+# Strobe 1 while idle (V4L2_CID_FLASH_STROBE_OE, 0x9c090e): the control's record, then the
+# model caches the value and writes no register, so the emitter stays dark.
+worker ctrl ov7251_4-0060 0x9c090e=1
+worker sensor ov7251_4-0060 strobe cached=1 write=none
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# No calibration: the emitter's transitions are recorded and the detector writes nothing.
+worker sensor ov7251_4-0060 strobe cached=1 write=on
+worker sensor ov7251_4-0060 stream-on
+worker model-optics emitter lit
+worker stage cio2 1 1 sensor-start ok
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+worker sensor ov7251_4-0060 standby
+worker model-optics emitter dark
+worker stage cio2 1 1 sensor-stop returned
+worker stage cio2 1 1 receiver-disable enter
+worker stage cio2 1 1 receiver-readback ok
+worker stage cio2 1 1 dma-halt ok
+worker stage cio2 1 1 all-port-abort frf=0x4,0x784,0x4,0x4 fopn=0x1010101
+worker stage cio2 1 1 buffers-returned 0 error
+worker stage cio2 1 1 pipeline-stop
+worker stage cio2 1 1 terminal 0x1555
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1

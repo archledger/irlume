@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Trusted PID 1 supervisor for the Book 2 discovery guest (B03). Guest only:
-// it mounts, denies every device before inventory, reads the simulated graph
-// under a narrow scope and reports receipts on the serial console.
+// Trusted PID 1 supervisor for the Book 2 discovery guest (B03) and its stream
+// cases. Guest only: it mounts, denies every device before inventory, reads the
+// simulated graph under a narrow scope and reports receipts on the serial console.
 extern "C" {
 #include "lab.h"
 }
 
 #include "discovery_requests.h"
 #include "lab_contract.h"
+#include "stream_requests.h"
 
 #include <linux/audit.h>
 #include <linux/bpf.h>
@@ -27,6 +28,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,7 @@ constexpr const char *kDebug = "/sys/kernel/debug/book2_lab_sim";
 constexpr const char *kInventory = "/sys/fs/cgroup/inventory";
 constexpr const char *kWorkerGroup = "/sys/fs/cgroup/worker";
 constexpr const char *kWorkerPath = "/lab/discovery-worker";
+constexpr const char *kStreamWorkerPath = "/lab/stream-worker";
 constexpr const char *kWorkerLog = "/tmp/worker.log";
 constexpr unsigned kWorkerId = 65532;
 std::string nonce;
@@ -129,7 +132,9 @@ void dump_effects(pid_t worker)
             event("EFFECTS_MALFORMED");
             return;
         }
-        const char *role = tgid == 1 ? "supervisor" : (worker > 0 && tgid == worker ? "worker" : "other");
+        // The log writes tgid -1 for a record no process wrote: interrupt context or a kernel thread.
+        const char *role = tgid == -1 ? "kernel" :
+                           tgid == 1 ? "supervisor" : (worker > 0 && tgid == worker ? "worker" : "other");
         event("EFFECT " + std::to_string(seq) + " " + std::to_string(instance) + " " + role + " " +
               line.substr(static_cast<size_t>(used)));
         count++;
@@ -142,6 +147,45 @@ void dump_effects(pid_t worker)
     event("ERROR_" + what);
     dump_effects(g_worker);
     poweroff();
+}
+
+// The stream cases, each also a row of verify_stream.py's STREAM_CASES with the same routes and
+// faults. A fault the worker may ask the supervisor to arm is listed as its control text.
+struct StreamCase {
+    const char *name;
+    std::vector<std::string> routes;
+    std::vector<std::string> faults;
+    bool calibrate;
+    bool cutoff;
+};
+
+const std::vector<StreamCase> kStreamCases = {
+    {"stream-ir", {"IR"}, {}, false, false},
+    {"empty-entry", {"IR"}, {"dma-empty-entry 4"}, false, false},
+    {"stream-front", {"front"}, {}, false, false},
+    {"try-fmt", {"IR"}, {}, false, false},
+    {"link-validate", {"IR"}, {}, false, false},
+    {"shared-channel", {"front", "IR"}, {}, false, false},
+    {"halt-late", {"IR"}, {"dma-halt-late"}, false, false},
+    {"halt-never", {"IR"}, {"dma-halt-never"}, false, false},
+    {"receiver-stuck", {"IR"}, {"receiver-disable-stuck"}, false, false},
+    {"sensor-start-fail", {"IR"}, {"sensor-start-fail"}, false, false},
+    {"sensor-stop-fail", {"IR"}, {"sensor-stop-fail"}, false, false},
+    {"frame-faults", {"IR"}, {"frame-drop 2", "frame-short 5", "frame-stall 7"}, false, false},
+    {"frame-repeat", {"IR"}, {"frame-repeat 2"}, false, false},
+    {"strobe-idle-then-stream", {"IR"}, {}, true, false},
+    {"strobe-left-armed", {"IR"}, {}, true, true},
+    {"cutoff-missing", {"IR"}, {"cutoff-missing"}, true, true},
+    {"detector-absent", {"IR"}, {"detector-absent"}, true, false},
+    {"detector-uncalibrated", {"IR"}, {}, false, false},
+};
+
+const StreamCase *stream_case(const std::string &name)
+{
+    for (const auto &c : kStreamCases)
+        if (name == c.name)
+            return &c;
+    return nullptr;
 }
 
 bool read_scope()
@@ -174,7 +218,8 @@ bool read_scope()
                                         "hotplug-during-discovery", "effect-unlisted-ctrl", "effect-unlisted-fmt",
                                         "ipa-replaced-before-factory", "replace-during-discovery",
                                         "worker-cgroup-sibling"};
-    return !nonce.empty() && std::find(std::begin(known), std::end(known), lab_case) != std::end(known);
+    return !nonce.empty() &&
+           (std::find(std::begin(known), std::end(known), lab_case) != std::end(known) || stream_case(lab_case));
 }
 
 struct MediaNode {
@@ -381,8 +426,8 @@ bool grant(const std::vector<std::string> &paths, std::vector<device_rule> &rule
 }
 
 // First seccomp stage, installed before exec: deny by default, kill process
-// creation, allow threads, and admit ioctl only for the discovery requests.
-std::vector<sock_filter> worker_filter()
+// creation, allow threads, and admit ioctl only for the worker's requests.
+std::vector<sock_filter> worker_filter(std::span<const book2lab::DiscoveryRequest> requests)
 {
     static const int allowed[] = {
         SYS_read, SYS_write, SYS_close, SYS_fstat, SYS_stat, SYS_lstat, SYS_lseek, SYS_mmap,
@@ -418,10 +463,12 @@ std::vector<sock_filter> worker_filter()
         ret(SECCOMP_RET_ALLOW),
         ret(SECCOMP_RET_KILL_PROCESS),
     };
-    const size_t requests = std::size(book2lab::kDiscoveryRequests);
-    f.push_back(jeq(SYS_ioctl, 0, static_cast<uint8_t>(2 * requests + 2)));
+    // A conditional jump reaches at most 255 instructions ahead.
+    if (2 * requests.size() + 2 > 255)
+        return {};
+    f.push_back(jeq(SYS_ioctl, 0, static_cast<uint8_t>(2 * requests.size() + 2)));
     f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[1])));
-    for (const auto &r : book2lab::kDiscoveryRequests) {
+    for (const auto &r : requests) {
         f.push_back(jeq(static_cast<uint32_t>(r.request), 0, 1));
         f.push_back(ret(SECCOMP_RET_ALLOW));
     }
@@ -499,7 +546,10 @@ void print_worker_log()
     fail(what);
 }
 
-bool launch_worker(const std::vector<device_rule> &rules, const std::vector<std::string> &extra_env, Worker &w)
+// PROGRAM runs as the worker with ARGV; REQUESTS are the ioctl requests its filter admits.
+bool launch_worker(const std::vector<device_rule> &rules, const std::vector<std::string> &extra_env,
+                   const char *program, const std::vector<std::string> &argv,
+                   std::span<const book2lab::DiscoveryRequest> requests, Worker &w)
 {
     int verdict[2], control[2], report[2], input[2];
     if (!make_group(kWorkerGroup, rules) || pipe2(verdict, O_CLOEXEC) || pipe2(control, O_CLOEXEC) ||
@@ -508,7 +558,10 @@ bool launch_worker(const std::vector<device_rule> &rules, const std::vector<std:
     int log = open(kWorkerLog, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (log < 0)
         return false;
-    std::vector<sock_filter> filter = worker_filter();
+    std::vector<sock_filter> filter = worker_filter(requests);
+    std::vector<std::string> args = argv;
+    if (filter.empty() || args.empty())
+        return false;
     pid_t pid = fork();
     if (pid < 0)
         return false;
@@ -534,9 +587,11 @@ bool launch_worker(const std::vector<device_rule> &rules, const std::vector<std:
         for (auto &e : env)
             envp.push_back(e.data());
         envp.push_back(nullptr);
-        char name[] = "discovery-worker";
-        char *argv[] = {name, nullptr};
-        execve(kWorkerPath, argv, envp.data());
+        std::vector<char *> args_p;
+        for (auto &a : args)
+            args_p.push_back(a.data());
+        args_p.push_back(nullptr);
+        execve(program, args_p.data(), envp.data());
         _exit(24);
     }
     for (int fd : {verdict[1], control[0], report[1], input[0], input[1], log})
@@ -552,28 +607,9 @@ bool tell(int fd, const char *word)
     return write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
 }
 
-// READY, both seccomp stages present, go, report, release, bounded exit.
-void run_worker(Worker &w, const std::function<void()> &before_release = {},
-                const std::function<void()> &during_report = {})
+// release, then an exit within 30 s.
+void await_exit(Worker &w)
 {
-    std::string line, status;
-    if (!read_line(w.report, line, 30000) || line != "READY") {
-        int wstatus = 0;
-        std::string why = "running";
-        if (waitpid(w.pid, &wstatus, WNOHANG) == w.pid)
-            why = WIFEXITED(wstatus) ? "exit=" + std::to_string(WEXITSTATUS(wstatus)) :
-                                       "signal=" + std::to_string(WTERMSIG(wstatus));
-        worker_fail("WORKER_NOT_READY " + why);
-    }
-    if (!read_file("/proc/" + std::to_string(w.pid) + "/status", status) ||
-        status.find("\nSeccomp_filters:\t2\n") == std::string::npos)
-        worker_fail("SECCOMP_STAGES");
-    event("WORKER_READY");
-    if (!tell(w.control, "go") || !read_line(w.report, line, 100000, during_report))
-        worker_fail("NO_WORKER_REPORT");
-    event(book2lab::sanitize_report(line));
-    if (before_release)
-        before_release();
     if (!tell(w.control, "release"))
         worker_fail("RELEASE");
     int wstatus = 0;
@@ -589,6 +625,38 @@ void run_worker(Worker &w, const std::function<void()> &before_release = {},
     w.status = wstatus;
     event("WORKER_EXITED " + (WIFEXITED(wstatus) ? std::to_string(WEXITSTATUS(wstatus)) :
                               "signal=" + std::to_string(WTERMSIG(wstatus))));
+}
+
+// READY and both seccomp stages present.
+void await_ready(const Worker &w)
+{
+    std::string line, status;
+    if (!read_line(w.report, line, 30000) || line != "READY") {
+        int wstatus = 0;
+        std::string why = "running";
+        if (waitpid(w.pid, &wstatus, WNOHANG) == w.pid)
+            why = WIFEXITED(wstatus) ? "exit=" + std::to_string(WEXITSTATUS(wstatus)) :
+                                       "signal=" + std::to_string(WTERMSIG(wstatus));
+        worker_fail("WORKER_NOT_READY " + why);
+    }
+    if (!read_file("/proc/" + std::to_string(w.pid) + "/status", status) ||
+        status.find("\nSeccomp_filters:\t2\n") == std::string::npos)
+        worker_fail("SECCOMP_STAGES");
+    event("WORKER_READY");
+}
+
+// READY, both seccomp stages present, go, report, release, bounded exit.
+void run_worker(Worker &w, const std::function<void()> &before_release = {},
+                const std::function<void()> &during_report = {})
+{
+    std::string line;
+    await_ready(w);
+    if (!tell(w.control, "go") || !read_line(w.report, line, 100000, during_report))
+        worker_fail("NO_WORKER_REPORT");
+    event(book2lab::sanitize_report(line));
+    if (before_release)
+        before_release();
+    await_exit(w);
 }
 
 bool set_link(const MediaNode &media, const book2lab::Snapshot &t, const std::string &source, const std::string &sink,
@@ -649,7 +717,8 @@ void stock_baseline(const std::vector<MediaNode> &media, const std::vector<book2
         paths.push_back(n.path);
     std::vector<device_rule> rules;
     Worker w;
-    if (!grant(paths, rules) || !launch_worker(rules, {}, w))
+    if (!grant(paths, rules) ||
+        !launch_worker(rules, {}, kWorkerPath, {"discovery-worker"}, book2lab::kDiscoveryRequests, w))
         fail("LAUNCH");
     run_worker(w);
     if (!worker_record("open ov7251_4-0060"))
@@ -1058,7 +1127,8 @@ void lab_discovery(const std::vector<MediaNode> &media, const std::vector<book2l
         paths.push_back(n.path);
     std::vector<device_rule> rules;
     Worker w;
-    if (!grant(paths, rules) || !launch_worker(rules, extra_env, w))
+    if (!grant(paths, rules) || !launch_worker(rules, extra_env, kWorkerPath, {"discovery-worker"},
+                                               book2lab::kDiscoveryRequests, w))
         fail("LAUNCH");
     // While the worker is paused mid-discovery, change the IPA module or the graph, then resume it.
     bool resumed = false;
@@ -1098,6 +1168,148 @@ void lab_discovery(const std::vector<MediaNode> &media, const std::vector<book2l
         print_worker_log();
     event("GUARD " + verdict);
     finish_attempt(r, w, ipa);
+}
+
+// A stream worker's report, `OK <key=value> ...` or `FAIL <step> <errno>`, printable and bounded.
+std::string sanitize_stream_report(const std::string &line)
+{
+    if ((line.rfind("OK ", 0) != 0 && line.rfind("FAIL ", 0) != 0) || line.size() > 200)
+        return "REPORT_INVALID";
+    for (unsigned char c : line)
+        if (c < 0x20 || c > 0x7e)
+            return "REPORT_INVALID";
+    return line;
+}
+
+// Answer the worker's requests until its report line, within 120 s: `arm <fault>` for a fault
+// the case lists, `cutoff engage` or `cutoff release` where the case allows it.
+std::string answer_requests(const StreamCase &c, const Worker &w)
+{
+    const long deadline = now_ms() + 120000;
+    std::string line;
+    for (;;) {
+        const long left = deadline - now_ms();
+        if (left <= 0 || !read_line(w.report, line, static_cast<int>(left)))
+            worker_fail("NO_WORKER_REPORT");
+        if (line.rfind("arm ", 0) == 0) {
+            const std::string fault = line.substr(4);
+            if (std::find(c.faults.begin(), c.faults.end(), fault) == c.faults.end())
+                worker_fail("UNEXPECTED_REQUEST");
+            if (!write_file(std::string(kDebug) + "/control", "fault " + fault + "\n") || !tell(w.control, "armed"))
+                worker_fail("FAULT_ARM");
+        } else if (line == "cutoff engage" || line == "cutoff release") {
+            if (!c.cutoff)
+                worker_fail("UNEXPECTED_REQUEST");
+            if (!write_file(std::string(kDebug) + "/control", line + "\n") || !tell(w.control, "done"))
+                worker_fail("CUTOFF");
+        } else {
+            return line;
+        }
+    }
+}
+
+// The model's state after the report: MODEL-OPTICS without its seq, which frame records move,
+// and one PORTS line per port.
+void observe_model()
+{
+    std::string optics, ports;
+    if (!read_file(std::string(kDebug) + "/model-optics", optics) || optics.empty() || optics.back() != '\n')
+        worker_fail("MODEL_OPTICS");
+    optics.pop_back();
+    const size_t seq = optics.rfind(" seq ");
+    if (seq == std::string::npos || optics.find('\n') != std::string::npos)
+        worker_fail("MODEL_OPTICS");
+    event("MODEL-OPTICS " + optics.substr(0, seq));
+    if (!read_file(std::string(kDebug) + "/ports", ports) || ports.empty() || ports.back() != '\n')
+        worker_fail("PORTS");
+    size_t pos = 0;
+    while (pos < ports.size()) {
+        const size_t end = ports.find('\n', pos);
+        event("PORTS " + ports.substr(pos, end - pos));
+        pos = end + 1;
+    }
+}
+
+// Grant the case's routes, write canary, launch /lab/stream-worker <case> and answer it.
+void run_stream_case(const StreamCase &c, const std::vector<MediaNode> &media,
+                     const std::vector<book2lab::Snapshot> &tops)
+{
+    const MediaNode *cio2 = find_role(media, tops, "cio2");
+    if (!cio2)
+        fail("NO_CIO2");
+    const std::vector<DevNode> v4l2 = sysfs_v4l2();
+    auto node = [&](const char *name) {
+        for (const auto &d : v4l2)
+            if (d.name == name)
+                return d.path;
+        fail("ROUTE_NODES");
+    };
+    // The front sensor's receiver is the sink of its one data link, because front_port may be 3;
+    // its video node carries the receiver's port.
+    auto front_port = [&]() -> std::string {
+        const book2lab::Snapshot &t = tops[static_cast<size_t>(cio2 - media.data())];
+        auto entity_of = [&](uint32_t pad) -> const media_v2_entity * {
+            for (const auto &p : t.pads)
+                if (p.id == pad)
+                    for (const auto &e : t.entities)
+                        if (e.id == p.entity_id)
+                            return &e;
+            return nullptr;
+        };
+        std::string port;
+        for (const auto &l : t.links) {
+            if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_DATA_LINK)
+                continue;
+            const media_v2_entity *src = entity_of(l.source_id), *dst = entity_of(l.sink_id);
+            if (!src || !dst || std::string(src->name) != "ov5693 2-0036")
+                continue;
+            const std::string sink = dst->name;
+            if (!port.empty() || sink.rfind("ipu3-csi2 ", 0) != 0 || sink.size() != 11 || sink[10] < '0' || sink[10] > '3')
+                fail("FRONT_ROUTE");
+            port = sink.substr(10);
+        }
+        if (port.empty())
+            fail("FRONT_ROUTE");
+        return port;
+    };
+    std::vector<std::string> paths = {cio2->path}, env = {"LAB_MEDIA=" + cio2->path};
+    for (const auto &route : c.routes) {
+        std::string prefix, sensor, receiver, video;
+        if (route == "IR") {
+            prefix = "LAB_IR_";
+            sensor = node("ov7251 4-0060"), receiver = node("ipu3-csi2 1"), video = node("ipu3-cio2 1");
+        } else if (route == "front") {
+            const std::string port = front_port();
+            prefix = "LAB_FRONT_";
+            sensor = node("ov5693 2-0036");
+            receiver = node(("ipu3-csi2 " + port).c_str());
+            video = node(("ipu3-cio2 " + port).c_str());
+        } else {
+            fail("ROUTE");
+        }
+        paths.insert(paths.end(), {sensor, receiver, video});
+        env.insert(env.end(), {prefix + "SENSOR=" + sensor, prefix + "RECEIVER=" + receiver, prefix + "VIDEO=" + video});
+    }
+    if (c.calibrate) {
+        if (!write_file(std::string(kDebug) + "/control", "detector calibrate\n"))
+            fail("CONTROL_CALIBRATE");
+        event("DETECTOR_CALIBRATED");
+    }
+    // The last supervisor record before launch: proof the observer logs in this boot.
+    if (!write_file(std::string(kDebug) + "/control", "canary\n"))
+        fail("CONTROL_CANARY");
+    std::vector<device_rule> rules;
+    Worker w;
+    if (!grant(paths, rules) ||
+        !launch_worker(rules, env, kStreamWorkerPath, {"stream-worker", c.name}, book2lab::kStreamRequests, w))
+        fail("LAUNCH");
+    await_ready(w);
+    if (!tell(w.control, "go"))
+        worker_fail("GO");
+    const std::string report = answer_requests(c, w);
+    event("STREAM " + sanitize_stream_report(report));
+    observe_model();
+    await_exit(w);
 }
 
 } // namespace
@@ -1152,6 +1364,8 @@ int main()
         sim_controls(nodes, tops);
     } else if (lab_case == "stock-baseline") {
         stock_baseline(nodes, tops);
+    } else if (const StreamCase *c = stream_case(lab_case)) {
+        run_stream_case(*c, nodes, tops);
     } else {
         lab_discovery(nodes, tops);
     }

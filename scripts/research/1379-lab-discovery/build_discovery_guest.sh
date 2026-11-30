@@ -1,10 +1,37 @@
 #!/usr/bin/env bash
 # Build the disposable Book 2 discovery guest (B03) from verified inputs.
+
+# --kernel-only builds the kernel and sim.cpio alone. BOOK2_LAB_INCREMENTAL=1 reuses
+# linux-b03 and kbuild-b03 beside the build directory and marks the build DEVELOPMENT-ONLY.
+# Both are for development; evidence is a full build into a new scratch directory.
 set -euo pipefail
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
-[[ $# == 3 ]] || die "usage: build_discovery_guest.sh CLEAN_LINUX CLEAN_LIBCAMERA NEW_PRIVATE_BUILD_DIR"
+kernel_only=0
+if [[ ${1:-} == --kernel-only ]]; then
+    kernel_only=1
+    shift
+fi
+[[ $# == 3 ]] || die "usage: build_discovery_guest.sh [--kernel-only] CLEAN_LINUX CLEAN_LIBCAMERA NEW_PRIVATE_BUILD_DIR"
 (( EUID != 0 )) || die "build as an ordinary host user"
+case ${BOOK2_LAB_INCREMENTAL:-0} in
+0) incremental=0 ;;
+1) incremental=1 ;;
+*) die "BOOK2_LAB_INCREMENTAL must be 0 or 1" ;;
+esac
+
+# Nothing is built while a virtual machine of any account runs here. The kernel truncates
+# process names to 15 characters, so the full command line is matched.
+vm_guard() {
+    local pids rc=0
+    pids=$(pgrep -f '(^|/)qemu-system-x86_64( |$)') || rc=$?
+    if (( rc == 0 )); then
+        die "another virtual machine runs on this host (process ${pids//$'\n'/ }): build later"
+    elif (( rc != 1 )); then
+        die "could not check for another virtual machine (pgrep status $rc)"
+    fi
+}
+vm_guard
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 boot=$(cd -- "$here/../1379-lab-boot" && pwd -P)
 linux=$(realpath -e -- "$1")
@@ -46,6 +73,9 @@ for input in "$linux" "$libcamera"; do
     done
 done
 mkdir -- "$out"
+if (( incremental )); then
+    printf '%s\n' "incremental build: reuses $src and $kbuild; not evidence" >"$out/DEVELOPMENT-ONLY"
+fi
 export LC_ALL=C
 unset KCONFIG_CONFIG KBUILD_OUTPUT CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH KCFLAGS KCPPFLAGS
 
@@ -53,23 +83,31 @@ unset KCONFIG_CONFIG KBUILD_OUTPUT CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH KCFLA
 # the bytes the build used. From here on $here and $boot name the snapshot.
 snap="$out/inputs"
 mkdir -- "$snap" "$snap/1379-lab-discovery" "$snap/1379-lab-boot"
-(cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh kernel/book2-lab-sim/* \
-    guest/* lab/* libcamera/* contract/* "$snap/1379-lab-discovery/")
+(cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
+    kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* "$snap/1379-lab-discovery/")
 (cd -- "$boot" && cp --parents -- guest/cgroup_device.c guest/lab.h "$snap/1379-lab-boot/")
 here="$snap/1379-lab-discovery"
 boot="$snap/1379-lab-boot"
-(cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh kernel/book2-lab-sim/* guest/* \
-    lab/* libcamera/* contract/* >"$out/inputs.sha256")
+(cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
+    kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* >"$out/inputs.sha256")
 (cd -- "$boot" && sha256sum guest/cgroup_device.c guest/lab.h >>"$out/inputs.sha256")
 
 # Hardlinked copy of the pinned tree plus the guest-only driver. Changed
 # files are replaced by rename so the pinned checkout's inodes never change.
-rm -rf -- "$src"
-cp -al -- "$linux" "$src"
-rm -rf -- "$src/.git"
 tdir="$src/drivers/media/test-drivers"
+if (( incremental )) && [[ -d $src ]]; then
+    rm -rf -- "$tdir/book2-lab-sim"
+    for name in Kconfig Makefile; do
+        cp -- "$linux/drivers/media/test-drivers/$name" "$tdir/$name.new"
+        mv -- "$tdir/$name.new" "$tdir/$name"
+    done
+else
+    rm -rf -- "$src" "$kbuild"
+    cp -al -- "$linux" "$src"
+    rm -rf -- "$src/.git"
+fi
 mkdir -- "$tdir/book2-lab-sim"
-cp -- "$here"/kernel/book2-lab-sim/{book2_lab_sim.c,Kconfig,Makefile} "$tdir/book2-lab-sim/"
+cp -- "$here"/kernel/book2-lab-sim/* "$tdir/book2-lab-sim/"
 awk '{ print } /^source "drivers\/media\/test-drivers\/visl\/Kconfig"$/ {
     print "source \"drivers/media/test-drivers/book2-lab-sim/Kconfig\"" }' \
     "$tdir/Kconfig" >"$tdir/Kconfig.new"
@@ -77,15 +115,38 @@ mv -- "$tdir/Kconfig.new" "$tdir/Kconfig"
 # shellcheck disable=SC2016 # literal Makefile text
 { cat -- "$tdir/Makefile"; echo 'obj-$(CONFIG_VIDEO_BOOK2_LAB_SIM) += book2-lab-sim/'; } >"$tdir/Makefile.new"
 mv -- "$tdir/Makefile.new" "$tdir/Makefile"
+
+# The lab CIO2 driver: the pinned ipu3-cio2 files and the two patches, never edited by hand.
+# check reads the patch text; check-pristine needs the instrumentation to apply to the pinned
+# files; materialize proves the port boundary on the files it produces before installing them.
+python3 -B -I "$here/lab_cio2.py" check >"$out/lab-cio2.log" 2>&1 ||
+    { cat -- "$out/lab-cio2.log" >&2; die "lab_cio2.py check refused the patches"; }
+python3 -B -I "$here/lab_cio2.py" check-pristine "$src" "$out/lab-cio2-pristine" >>"$out/lab-cio2.log" 2>&1 ||
+    { cat -- "$out/lab-cio2.log" >&2; die "lab_cio2.py check-pristine refused the pinned driver"; }
+rm -rf -- "$out/lab-cio2-pristine"
+python3 -B -I "$here/lab_cio2.py" materialize "$src" "$tdir/book2-lab-sim" >>"$out/lab-cio2.log" 2>&1 ||
+    { cat -- "$out/lab-cio2.log" >&2; die "lab_cio2.py materialize refused the lab driver"; }
+(cd -- "$src" && sha256sum drivers/media/test-drivers/book2-lab-sim/ipu3-cio2.c \
+    drivers/media/test-drivers/book2-lab-sim/ipu3-cio2.h >"$out/lab-cio2.sha256")
+
+# The tree may differ from the pinned checkout only by the two edited files, every
+# snapshot file of kernel/book2-lab-sim/ and the two materialized ones. Ignored files
+# are listed too and count as untracked: the kernel's .gitignore covers *.patch.
+expected=$' M drivers/media/test-drivers/Kconfig\n M drivers/media/test-drivers/Makefile'
+while IFS= read -r name; do
+    expected+=$'\n'"?? drivers/media/test-drivers/book2-lab-sim/$name"
+done < <(cd -- "$here/kernel/book2-lab-sim" && printf '%s\n' * ipu3-cio2.c ipu3-cio2.h | sort)
 cp -- "$linux/.git/index" "$scratch/linux-b03.index"
 status=$(GIT_INDEX_FILE="$scratch/linux-b03.index" git --git-dir="$linux/.git" --work-tree="$src" \
-    status --porcelain --untracked-files=all)
-expected=$' M drivers/media/test-drivers/Kconfig\n M drivers/media/test-drivers/Makefile\n?? drivers/media/test-drivers/book2-lab-sim/Kconfig\n?? drivers/media/test-drivers/book2-lab-sim/Makefile\n?? drivers/media/test-drivers/book2-lab-sim/book2_lab_sim.c'
-[[ $status == "$expected" ]] || die "unexpected guest kernel tree changes: $status"
+    status --porcelain --untracked-files=all --ignored=traditional)
+# shellcheck disable=SC2001 # an anchored per-line rewrite
+[[ $(sed 's/^!! /?? /' <<<"$status" | sort) == "$expected" ]] || die "unexpected guest kernel tree changes: $status"
 printf '%s\n' "$status" >"$out/kernel-tree.status"
 
+vm_guard
 mkdir -p -- "$kbuild"
 make_args=(-C "$src" ARCH=x86 O="$kbuild")
+started=$SECONDS
 make "${make_args[@]}" x86_64_defconfig >"$out/config.log" 2>&1
 bash "$src/scripts/kconfig/merge_config.sh" -m -O "$kbuild" "$kbuild/.config" \
     "$here/kernel-discovery.config" >>"$out/config.log" 2>&1
@@ -100,6 +161,7 @@ while IFS= read -r setting; do
     fi
 done <"$here/kernel-discovery.config"
 make "${make_args[@]}" -j12 bzImage >"$out/kernel.log" 2>&1 || { tail -40 "$out/kernel.log" >&2; exit 1; }
+printf 'kernel %s s\n' "$((SECONDS - started))" >"$out/durations.txt"
 make "${make_args[@]}" INSTALL_HDR_PATH="$uapi" -j12 headers_install >"$out/uapi.log" 2>&1 ||
     { tail -25 "$out/uapi.log" >&2; exit 1; }
 status=$(git -C "$linux" status --porcelain) || die "could not recheck the pinned Linux checkout"
@@ -113,29 +175,34 @@ strict_cxx=(g++ -std=c++20 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 -isystem "$ua
 readelf -l -d "$out/supervisor" >"$out/supervisor-elf.txt"
 "${strict_c[@]}" -static "$here/guest/ir_stub.c" -o "$out/ir-stub"
 if grep -Eq 'INTERP|NEEDED' "$out/supervisor-elf.txt"; then die "supervisor is not static"; fi
+"${strict_cxx[@]}" -static -I "$here/lab" "$here/guest/stream_worker.cpp" -o "$out/stream-worker"
+readelf -l -d "$out/stream-worker" >"$out/stream-worker-elf.txt"
+if grep -Eq 'INTERP|NEEDED' "$out/stream-worker-elf.txt"; then die "stream worker is not static"; fi
 
-# libcamera sees only gnutls, yaml-0.1 and the .pc files they require.
-: "${MESON:?set MESON to the verified Meson 1.9.1 binary}"
-[[ $("$MESON" --version) == 1.9.1 ]] || die "Meson 1.9.1 required"
-for tool in ninja openssl readelf pacman pkg-config; do
-    command -v "$tool" >/dev/null || die "missing build tool: $tool"
-done
-rm -rf -- "$pkgview"
-mkdir -- "$pkgview"
-declare -A seen=()
-queue=(gnutls yaml-0.1)
-while ((${#queue[@]})); do
-    module=${queue[0]}
-    queue=("${queue[@]:1}")
-    [[ -z ${seen[$module]:-} ]] || continue
-    seen[$module]=1
-    pcdir=$(pkg-config --variable=pcfiledir "$module") || die "missing pkg-config module $module"
-    ln -s -- "$pcdir/$module.pc" "$pkgview/$module.pc"
-    while read -r dep _; do
-        [[ -z $dep ]] || queue+=("$dep")
-    done < <(pkg-config --print-requires --print-requires-private "$module")
-done
-ls "$pkgview" >"$out/pkgconfig-view.txt"
+if (( ! kernel_only )); then
+    # libcamera sees only gnutls, yaml-0.1 and the .pc files they require.
+    : "${MESON:?set MESON to the verified Meson 1.9.1 binary}"
+    [[ $("$MESON" --version) == 1.9.1 ]] || die "Meson 1.9.1 required"
+    for tool in ninja openssl readelf pacman pkg-config; do
+        command -v "$tool" >/dev/null || die "missing build tool: $tool"
+    done
+    rm -rf -- "$pkgview"
+    mkdir -- "$pkgview"
+    declare -A seen=()
+    queue=(gnutls yaml-0.1)
+    while ((${#queue[@]})); do
+        module=${queue[0]}
+        queue=("${queue[@]:1}")
+        [[ -z ${seen[$module]:-} ]] || continue
+        seen[$module]=1
+        pcdir=$(pkg-config --variable=pcfiledir "$module") || die "missing pkg-config module $module"
+        ln -s -- "$pcdir/$module.pc" "$pkgview/$module.pc"
+        while read -r dep _; do
+            [[ -z $dep ]] || queue+=("$dep")
+        done < <(pkg-config --print-requires --print-requires-private "$module")
+    done
+    ls "$pkgview" >"$out/pkgconfig-view.txt"
+fi
 # No CMake lookups and no libyuv probe, so no host library outside the view is found.
 printf '%s\n' '[binaries]' "cmake = 'false'" >"$native"
 needed_allow=(ld-linux-x86-64.so.2 libc.so.6 libcamera-base.so.0.8 libcamera.so.0.8 libgcc_s.so.1 libgnutls.so.30
@@ -173,7 +240,7 @@ PY
 
 build_libcamera() {
     local name=$1 source=$2
-    local bdir="$scratch/lc-$name-build" stage="$scratch/lc-$name-stage" lib
+    local bdir="$scratch/lc-$name-build" stage="$scratch/lc-$name-stage" lib started=$SECONDS
     rm -rf -- "$bdir" "$stage"
     PATH="$(dirname -- "$MESON"):$PATH" PKG_CONFIG_LIBDIR="$pkgview" PKG_CONFIG_PATH='' \
         "$MESON" setup "$bdir" "$source" --prefix=/usr --buildtype=debugoptimized --wrap-mode=nodownload \
@@ -194,31 +261,35 @@ build_libcamera() {
     [[ -f $lib && -f $stage/usr/lib/libcamera/ipa/ipa_ipu3.so.sign ]] || die "$name libcamera install incomplete"
     if readelf -dW "$lib" | grep -Eq '\((RUNPATH|RPATH)\)'; then die "$name libcamera keeps a build rpath"; fi
     needed_gate "$stage" "$out/lc-$name-dynamic.txt" "${needed_allow[@]}" || die "$name libcamera NEEDED gate refused"
+    printf 'libcamera-%s %s s\n' "$name" "$((SECONDS - started))" >>"$out/durations.txt"
     "${strict_cxx[@]}" -I "$stage/usr/include/libcamera" "$here/guest/discovery_worker.cpp" \
         -L "$stage/usr/lib" -lcamera -lcamera-base -o "$out/worker-$name"
 }
 
-rm -rf -- "$lc_stock"
-git clone -q --shared --no-checkout -- "$libcamera" "$lc_stock"
-git -C "$lc_stock" checkout -q --detach "$libcamera_pin"
-[[ $(git -C "$lc_stock" describe --exact-match HEAD) == v0.8.0 ]] || die "stock clone lost the v0.8.0 tag"
-build_libcamera stock "$lc_stock"
+if (( ! kernel_only )); then
+    vm_guard
+    rm -rf -- "$lc_stock"
+    git clone -q --shared --no-checkout -- "$libcamera" "$lc_stock"
+    git -C "$lc_stock" checkout -q --detach "$libcamera_pin"
+    [[ $(git -C "$lc_stock" describe --exact-match HEAD) == v0.8.0 ]] || die "stock clone lost the v0.8.0 tag"
+    build_libcamera stock "$lc_stock"
 
-# Lab libcamera: the pinned tree plus the lab files and one reviewed patch.
-rm -rf -- "$lc_lab"
-git clone -q --shared --no-checkout -- "$libcamera" "$lc_lab"
-git -C "$lc_lab" checkout -q --detach "$libcamera_pin"
-mkdir -- "$lc_lab/src/libcamera/lab"
-cp -- "$here"/lab/{lab_contract.h,lab_contract.cpp,discovery_requests.h} "$here"/libcamera/{lab_guard.h,lab_guard.cpp} \
-    "$lc_lab/src/libcamera/lab/"
-git -C "$lc_lab" apply -- "$here/libcamera/book2-lab.patch"
-status=$(git -C "$lc_lab" status --porcelain --untracked-files=all)
-expected=$' M include/libcamera/internal/ipa_manager.h\n M include/libcamera/internal/media_device.h\n M include/libcamera/internal/v4l2_device.h\n M src/libcamera/ipa_manager.cpp\n M src/libcamera/media_device.cpp\n M src/libcamera/media_object.cpp\n M src/libcamera/meson.build\n M src/libcamera/pipeline/ipu3/ipu3.cpp\n M src/libcamera/v4l2_device.cpp\n?? src/libcamera/lab/discovery_requests.h\n?? src/libcamera/lab/lab_contract.cpp\n?? src/libcamera/lab/lab_contract.h\n?? src/libcamera/lab/lab_guard.cpp\n?? src/libcamera/lab/lab_guard.h'
-[[ $status == "$expected" ]] || die "unexpected lab libcamera tree changes: $status"
-printf '%s\n' "$status" >"$out/libcamera-lab-tree.status"
-build_libcamera lab "$lc_lab"
-# The lab factory constructs only the threaded proxy; the isolated proxy binary is not shipped.
-rm -f -- "$scratch/lc-lab-stage/usr/libexec/libcamera/ipu3_ipa_proxy"
+    # Lab libcamera: the pinned tree plus the lab files and one reviewed patch.
+    rm -rf -- "$lc_lab"
+    git clone -q --shared --no-checkout -- "$libcamera" "$lc_lab"
+    git -C "$lc_lab" checkout -q --detach "$libcamera_pin"
+    mkdir -- "$lc_lab/src/libcamera/lab"
+    cp -- "$here"/lab/{lab_contract.h,lab_contract.cpp,discovery_requests.h} "$here"/libcamera/{lab_guard.h,lab_guard.cpp} \
+        "$lc_lab/src/libcamera/lab/"
+    git -C "$lc_lab" apply -- "$here/libcamera/book2-lab.patch"
+    status=$(git -C "$lc_lab" status --porcelain --untracked-files=all)
+    expected=$' M include/libcamera/internal/ipa_manager.h\n M include/libcamera/internal/media_device.h\n M include/libcamera/internal/v4l2_device.h\n M src/libcamera/ipa_manager.cpp\n M src/libcamera/media_device.cpp\n M src/libcamera/media_object.cpp\n M src/libcamera/meson.build\n M src/libcamera/pipeline/ipu3/ipu3.cpp\n M src/libcamera/v4l2_device.cpp\n?? src/libcamera/lab/discovery_requests.h\n?? src/libcamera/lab/lab_contract.cpp\n?? src/libcamera/lab/lab_contract.h\n?? src/libcamera/lab/lab_guard.cpp\n?? src/libcamera/lab/lab_guard.h'
+    [[ $status == "$expected" ]] || die "unexpected lab libcamera tree changes: $status"
+    printf '%s\n' "$status" >"$out/libcamera-lab-tree.status"
+    build_libcamera lab "$lc_lab"
+    # The lab factory constructs only the threaded proxy; the isolated proxy binary is not shipped.
+    rm -f -- "$scratch/lc-lab-stage/usr/libexec/libcamera/ipu3_ipa_proxy"
+fi
 
 # Runtime closure from NEEDED entries, resolved in /usr/lib without running anything.
 closure() {
@@ -300,23 +371,33 @@ record_host_libs() {
     done <"$list"
 }
 
-for name in stock lab; do
-    closure "$scratch/lc-$name-stage" "$out/worker-$name" >"$out/closure-$name.txt"
-    record_host_libs "$out/closure-$name.txt" >"$out/host-libs-$name.txt"
-done
-sha256sum -- "$scratch/lc-lab-stage/usr/lib/libcamera/ipa/ipa_ipu3.so" | cut -d' ' -f1 >"$out/ipa_ipu3.sha256"
+if (( ! kernel_only )); then
+    for name in stock lab; do
+        closure "$scratch/lc-$name-stage" "$out/worker-$name" >"$out/closure-$name.txt"
+        record_host_libs "$out/closure-$name.txt" >"$out/host-libs-$name.txt"
+    done
+    sha256sum -- "$scratch/lc-lab-stage/usr/lib/libcamera/ipa/ipa_ipu3.so" | cut -d' ' -f1 >"$out/ipa_ipu3.sha256"
+fi
 
 gcc -O2 "$linux/usr/gen_init_cpio.c" -o "$out/gen_init_cpio"
-image_list "$out/supervisor" "$out/worker-lab" "$scratch/lc-lab-stage" "$out/closure-lab.txt" >"$out/lab.list"
-printf '%s\n' "file /lab/front.contract $here/contract/front.contract 644 0 0" \
-    "file /lab/ipa_ipu3.sha256 $out/ipa_ipu3.sha256 644 0 0" "file /lab/ir-stub $out/ir-stub 755 0 0" \
-    >>"$out/lab.list"
-if grep -q ipa_proxy "$out/lab.list"; then die "lab image ships an isolated IPA proxy"; fi
-"$out/gen_init_cpio" "$out/lab.list" >"$out/lab.cpio"
-image_list "$out/supervisor" "$out/worker-stock" "$scratch/lc-stock-stage" "$out/closure-stock.txt" \
-    >"$out/stock.list"
-"$out/gen_init_cpio" "$out/stock.list" >"$out/stock.cpio"
+# The stream image: the supervisor as /init and the stream worker, no libcamera.
+image_list "$out/supervisor" - - - >"$out/sim.list"
+printf '%s\n' "dir /lab 755 0 0" "file /lab/stream-worker $out/stream-worker 755 0 0" >>"$out/sim.list"
+"$out/gen_init_cpio" "$out/sim.list" >"$out/sim.cpio"
+images=(bzImage sim.cpio)
+if (( ! kernel_only )); then
+    image_list "$out/supervisor" "$out/worker-lab" "$scratch/lc-lab-stage" "$out/closure-lab.txt" >"$out/lab.list"
+    printf '%s\n' "file /lab/front.contract $here/contract/front.contract 644 0 0" \
+        "file /lab/ipa_ipu3.sha256 $out/ipa_ipu3.sha256 644 0 0" "file /lab/ir-stub $out/ir-stub 755 0 0" \
+        >>"$out/lab.list"
+    if grep -q ipa_proxy "$out/lab.list"; then die "lab image ships an isolated IPA proxy"; fi
+    "$out/gen_init_cpio" "$out/lab.list" >"$out/lab.cpio"
+    image_list "$out/supervisor" "$out/worker-stock" "$scratch/lc-stock-stage" "$out/closure-stock.txt" \
+        >"$out/stock.list"
+    "$out/gen_init_cpio" "$out/stock.list" >"$out/stock.cpio"
+    images+=(lab.cpio stock.cpio)
+fi
 cp -- "$kbuild/arch/x86/boot/bzImage" "$out/bzImage"
 cp -- "$kbuild/.config" "$out/guest.config"
-(cd -- "$out" && sha256sum bzImage lab.cpio stock.cpio >build.sha256)
+(cd -- "$out" && sha256sum -- "${images[@]}" >build.sha256)
 cat "$out/build.sha256"

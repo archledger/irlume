@@ -87,7 +87,8 @@ stderr and exit status 1:
 2. `guards`: the four guards of `guards.py`, with the base resolved as
    `git merge-base HEAD origin/main`, else `main`. Any finding, or a guard
    that cannot run, stops the run before anything is built. Guard 1 reports
-   a path outside the crate and `docs/superpowers/` that differs from the
+   a path outside the crate, `scripts/research/1379-lab-discovery/` and
+   `docs/superpowers/` that differs from the
    base in the working tree, in the index, in `HEAD`, or as an untracked
    file that is not ignored. Guard 2 runs `cargo +1.88.0 metadata
    --format-version 1 --no-deps --offline` on the root workspace, in the
@@ -499,6 +500,15 @@ The Rust parser ports the C++ lab grammar and adds `ir <sensor> <csi2>
 <sink>:<pad> <0xflags>` and `state <ordinal> fmt <entity> <pad> <0xcode>
 <W>x<H>`.
 
+An `entity` graph record names each pad by its flags: `sink`, `source`,
+or `must-connect-sink` for `MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT`,
+which the pinned `ipu3-cio2` sets on its receiver and video sink pads
+(`src/topology.rs:227-235`). Any other flag has no record and refuses the
+graph. Both reservation parsers accept the three tokens, and the records
+compare as strings, so a record that names a must-connect pad plain `sink`
+does not match it and the operation holds `graph-mismatch`. The route
+check counts either sink token as a sink.
+
 ### Fake device tape
 
 Tests assert one timeline of `dev`, `wrk>`, `wrk<` and `jrn` lines, with the
@@ -617,10 +627,10 @@ plan must resolve.
   the Formats outcome table keys on the exit code and the frames. Rung 2
   decides who reads them and whether such a message refuses.
 - The pinned `ipu3-cio2.c` (lines 1518-1519 and 1529) marks its sink pads
-  `MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT`, and both reservation
-  parsers refuse any pad flag other than plain sink or source (the graph
-  record in `src/topology.rs:228-232`). Decide that rule for both parsers
-  before CIO2 is ported into the simulator.
+  `MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT`. Decided in rung 2's
+  stage A: both graph-record parsers name such a pad `must-connect-sink`,
+  and the ported driver keeps its pad flags; see "Reservation records this
+  rung adds".
 - Exposure and gain are never checked against their queried ranges, and the
   fake's exposure range is the backport's, 1 to 1704, while the lab
   simulator's is 1 to 32; only the fake's gain range is the lab's.

@@ -232,7 +232,7 @@ std::optional<Reservation> parse(std::string_view text, bool reservation)
             else if (kind == "entity")
                 ok = t.size() >= 4 && is_role(t[1]) && is_name(t[2]) && parse_u32(t[3], &value, true) &&
                      std::all_of(t.begin() + 4, t.end(), [](const std::string &p) {
-                         return p == "sink" || p == "source";
+                         return p == "sink" || p == "source" || p == "must-connect-sink";
                      });
             else if (kind == "node")
                 ok = t.size() == 3 && is_name(t[1]) && (t[2] == "video" || t[2] == "subdev");
@@ -412,10 +412,21 @@ bool graph_records(const Snapshot &t, std::vector<std::string> *out)
         for (size_t i = 0; i < pads.size(); i++) {
             if (pads[i]->index != i)
                 return false;
-            // The record names a pad sink or source only, so any other flag cannot be compared.
-            if (pads[i]->flags != MEDIA_PAD_FL_SINK && pads[i]->flags != MEDIA_PAD_FL_SOURCE)
+            // The record names a pad sink, source or must-connect-sink (the
+            // pinned ipu3-cio2's sink pads) only, so any other flag cannot be compared.
+            switch (pads[i]->flags) {
+            case MEDIA_PAD_FL_SINK:
+                line += " sink";
+                break;
+            case MEDIA_PAD_FL_SOURCE:
+                line += " source";
+                break;
+            case MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT:
+                line += " must-connect-sink";
+                break;
+            default:
                 return false;
-            line += pads[i]->flags == MEDIA_PAD_FL_SINK ? " sink" : " source";
+            }
         }
         out->push_back(line);
     }

@@ -144,6 +144,38 @@ class GuardTests(unittest.TestCase):
         self.fixture.commit("inside")
         self.assertEqual(changes_outside_allowlist(self.fixture.root, "base"), [])
 
+    def test_change_in_the_discovery_lab_is_not_a_finding(self):
+        # Rung 2 extends the discovery lab beside the crate.
+        self.fixture.write({
+            "scripts/research/1379-lab-discovery/contract/front.contract": "x\n",
+            "scripts/research/1379-lab-discovery/lab/lab_contract.cpp": "",
+        })
+        self.fixture.commit("discovery")
+        self.assertEqual(changes_outside_allowlist(self.fixture.root, "base"), [])
+
+    def test_change_elsewhere_in_scripts_is_still_a_finding(self):
+        changed = ("scripts/ci/x.sh", "scripts/research/other/x.py")
+        self.fixture.write({name: "x\n" for name in changed})
+        self.fixture.commit("elsewhere")
+        self.assertEqual(
+            changes_outside_allowlist(self.fixture.root, "base"),
+            [f"changed outside the allowlist: {name}" for name in changed],
+        )
+
+    def test_sibling_sharing_the_discovery_prefix_is_still_a_finding(self):
+        # The match is on the directory with its trailing slash, so a path
+        # that only begins with the directory's name is outside it.
+        changed = (
+            "scripts/research/1379-lab-discovery-extra/x",
+            "scripts/research/1379-lab-discovery-other.md",
+        )
+        self.fixture.write({name: "x\n" for name in changed})
+        self.fixture.commit("siblings")
+        self.assertEqual(
+            changes_outside_allowlist(self.fixture.root, "base"),
+            [f"changed outside the allowlist: {name}" for name in changed],
+        )
+
     def test_git_dir_in_the_environment_does_not_redirect_the_guard(self):
         # A GIT_DIR (with or without GIT_WORK_TREE) in the caller's
         # environment would point the guard's git calls at another

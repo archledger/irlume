@@ -37,9 +37,9 @@ const char *kContract = R"(BOOK2_LAB_CONTRACT_V1
 # test graph
 media cio2 ipu3-cio2 Intel_IPU3_CIO2
 media imgu ipu3-imgu ipu3-imgu
-entity cio2 ipu3-csi2_0 0x5002 sink source
-entity cio2 ipu3-csi2_1 0x5002 sink source
-entity cio2 ipu3-cio2_0 0x10001 sink
+entity cio2 ipu3-csi2_0 0x5002 must-connect-sink source
+entity cio2 ipu3-csi2_1 0x5002 must-connect-sink source
+entity cio2 ipu3-cio2_0 0x10001 must-connect-sink
 entity cio2 ov5693_2-0036 0x20001 source
 entity cio2 ov7251_4-0060 0x20001 source
 entity imgu ipu3-imgu_0 0x4006 sink
@@ -124,10 +124,12 @@ Snapshot cio2_graph(uint32_t ir_link_flags = 0, bool extra = false)
     uint32_t csi0 = g.entity("ipu3-csi2 0", 0x5002), csi1 = g.entity("ipu3-csi2 1", 0x5002);
     uint32_t front = g.entity("ov5693 2-0036", 0x20001), ir = g.entity("ov7251 4-0060", 0x20001);
     uint32_t video = g.entity("ipu3-cio2 0", 0x10001);
-    uint32_t csi0_sink = g.pad(csi0, 0, MEDIA_PAD_FL_SINK);
+    // The pinned ipu3-cio2 marks its receiver and video sink pads MUST_CONNECT.
+    const uint32_t must_sink = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
+    uint32_t csi0_sink = g.pad(csi0, 0, must_sink);
     uint32_t csi0_src = g.pad(csi0, 1, MEDIA_PAD_FL_SOURCE);
-    uint32_t video_sink = g.pad(video, 0, MEDIA_PAD_FL_SINK);
-    uint32_t csi1_sink = g.pad(csi1, 0, MEDIA_PAD_FL_SINK);
+    uint32_t video_sink = g.pad(video, 0, must_sink);
+    uint32_t csi1_sink = g.pad(csi1, 0, must_sink);
     g.pad(csi1, 1, MEDIA_PAD_FL_SOURCE);
     uint32_t front_src = g.pad(front, 0, MEDIA_PAD_FL_SOURCE);
     uint32_t ir_src = g.pad(ir, 0, MEDIA_PAD_FL_SOURCE);
@@ -534,26 +536,142 @@ void duplicate_live_link_refuses()
     CHECK(!v.ok && v.reason == "graph-duplicate");
 }
 
-// A graph record names each pad sink or source. Any other pad flag, such as
-// the MUST_CONNECT the pinned ipu3-cio2 sets, makes the graph unrepresentable.
-void pad_flags_beyond_sink_or_source_refuse()
+// One entity with a pad of each given flags value, as a one-device snapshot.
+Snapshot one_entity_graph(std::initializer_list<uint32_t> flags)
 {
+    GraphBuilder g;
+    std::snprintf(g.s.info.driver, sizeof(g.s.info.driver), "ipu3-cio2");
+    std::snprintf(g.s.info.model, sizeof(g.s.info.model), "Intel IPU3 CIO2");
+    uint32_t csi = g.entity("ipu3-csi2 0", 0x5002), index = 0;
+    for (uint32_t f : flags)
+        g.pad(csi, index++, f);
+    return g.s;
+}
+
+// The pinned ipu3-cio2 marks its sink pads SINK | MUST_CONNECT, and the
+// record names such a pad must-connect-sink.
+void graph_records_name_must_connect_pads()
+{
+    std::vector<std::string> records;
+    CHECK(graph_records(one_entity_graph({MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT, MEDIA_PAD_FL_SOURCE}),
+                        &records));
+    CHECK(records == std::vector<std::string>({"media cio2 ipu3-cio2 Intel_IPU3_CIO2",
+                                               "entity cio2 ipu3-csi2_0 0x5002 must-connect-sink source"}));
+    records.clear();
+    CHECK(graph_records(one_entity_graph({MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE}), &records));
+    CHECK(records.size() == 2 && records[1] == "entity cio2 ipu3-csi2_0 0x5002 sink source");
+}
+
+// Only sink, source and sink with MUST_CONNECT have a record form; any other
+// pad value makes the graph unrepresentable, so every check refuses it.
+void other_pad_flags_still_refuse()
+{
+    // The pinned media.h defines only SINK, SOURCE and MUST_CONNECT, so a record cannot name this flag.
+    constexpr uint32_t kUndefinedPadFlag = 1U << 3;
+    std::vector<std::string> records;
+    CHECK(!graph_records(one_entity_graph({MEDIA_PAD_FL_SINK | kUndefinedPadFlag}), &records));
+    CHECK(!graph_records(one_entity_graph({MEDIA_PAD_FL_SOURCE | MEDIA_PAD_FL_MUST_CONNECT}), &records));
+    CHECK(!graph_records(one_entity_graph({MEDIA_PAD_FL_MUST_CONNECT}), &records));
+
     auto contract = parse_contract(kContract);
     CHECK(contract.has_value());
     if (!contract)
         return;
     Reservation r = reserved();
     std::vector<Snapshot> tops = {cio2_graph(), imgu_graph()};
-    std::vector<std::string> records;
     CHECK(graph_records(tops[0], &records) && match_contract_graph(*contract, tops).ok);
     for (auto &p : tops[0].pads)
-        if (p.flags == MEDIA_PAD_FL_SINK) {
-            p.flags |= MEDIA_PAD_FL_MUST_CONNECT;
+        if (p.flags & MEDIA_PAD_FL_SINK) {
+            p.flags |= kUndefinedPadFlag;
             break;
         }
     CHECK(!graph_records(tops[0], &records));
     CHECK(!match_contract_graph(*contract, tops).ok);
     CHECK(!compare_graph(r, Role::Cio2, tops[0], EffectLedger {}).ok);
+}
+
+// `text` with every occurrence of `from` replaced by `to`.
+std::string contract_with_text(std::string text, const std::string &from, const std::string &to)
+{
+    for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
+        text.replace(at, from.size(), to);
+    return text;
+}
+
+std::string contract_with(const std::string &from, const std::string &to)
+{
+    return contract_with_text(kContract, from, to);
+}
+
+// The graph-kind lines of a contract, in order.
+std::vector<std::string> graph_lines(const std::string &text)
+{
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        std::string line = text.substr(pos, end - pos);
+        pos = end == std::string::npos ? text.size() : end + 1;
+        std::string kind = line.substr(0, line.find(' '));
+        if (kind == "media" || kind == "entity" || kind == "node" || kind == "link")
+            out.push_back(line);
+    }
+    return out;
+}
+
+void must_connect_tokens_parse()
+{
+    std::string text = contract_with("0x5002 sink source", "0x5002 must-connect-sink source");
+    text = contract_with_text(text, "0x10001 sink\n", "0x10001 must-connect-sink\n");
+    CHECK(text.find("ipu3-csi2_0 0x5002 must-connect-sink source\n") != std::string::npos);
+    CHECK(text.find("ipu3-csi2_1 0x5002 must-connect-sink source\n") != std::string::npos);
+    CHECK(text.find("ipu3-cio2_0 0x10001 must-connect-sink\n") != std::string::npos);
+    auto contract = parse_contract(text);
+    CHECK(contract.has_value());
+    if (contract)
+        CHECK(contract->graph == graph_lines(text));
+    auto reservation = parse_reservation(reservation_text(text));
+    CHECK(reservation.has_value());
+    if (reservation)
+        CHECK(reservation->graph == graph_lines(text));
+    CHECK(!parse_contract(contract_with_text(text, "must-connect-sink source", "must-connect-source source"))
+               .has_value());
+    CHECK(!parse_contract(contract_with_text(text, "must-connect-sink source", "must-connect source")).has_value());
+}
+
+void plain_sink_still_parses()
+{
+    std::string text = contract_with("0x5002 must-connect-sink source", "0x5002 sink source");
+    text = contract_with_text(text, "0x10001 must-connect-sink\n", "0x10001 sink\n");
+    CHECK(text.find("must-connect") == std::string::npos);
+    auto contract = parse_contract(text);
+    CHECK(contract.has_value());
+    if (contract)
+        CHECK(contract->graph == graph_lines(text));
+    CHECK(parse_reservation(reservation_text(text)).has_value());
+}
+
+// cio2_graph()'s receiver and video sink pads carry MUST_CONNECT, so a
+// record that names them plain sink parses but does not match them.
+void plain_sink_record_refuses_a_must_connect_pad()
+{
+    std::string text = contract_with("0x5002 must-connect-sink source", "0x5002 sink source");
+    text = contract_with_text(text, "0x10001 must-connect-sink\n", "0x10001 sink\n");
+    CHECK(text.find("must-connect") == std::string::npos);
+    auto r = parse_reservation(reservation_text(text));
+    CHECK(r.has_value());
+    if (r) {
+        EffectLedger ledger;
+        Verdict v = compare_graph(*r, Role::Cio2, cio2_graph(), ledger);
+        CHECK(!v.ok && v.reason == "pad-set");
+        CHECK(compare_graph(*r, Role::Imgu, imgu_graph(), ledger).ok);
+    }
+    auto contract = parse_contract(text);
+    CHECK(contract.has_value());
+    if (contract) {
+        Verdict v = match_contract_graph(*contract, {cio2_graph(), imgu_graph()});
+        CHECK(!v.ok && v.reason == "contract-graph");
+    }
 }
 
 // A control or format target listed more than once must name one value;
@@ -810,7 +928,11 @@ int main()
         {"duplicate_live_entity_refuses", duplicate_live_entity_refuses},
         {"duplicate_live_link_refuses", duplicate_live_link_refuses},
         {"contract_graph_duplicate_refuses", contract_graph_duplicate_refuses},
-        {"pad_flags_beyond_sink_or_source_refuse", pad_flags_beyond_sink_or_source_refuse},
+        {"graph_records_name_must_connect_pads", graph_records_name_must_connect_pads},
+        {"other_pad_flags_still_refuse", other_pad_flags_still_refuse},
+        {"must_connect_tokens_parse", must_connect_tokens_parse},
+        {"plain_sink_still_parses", plain_sink_still_parses},
+        {"plain_sink_record_refuses_a_must_connect_pad", plain_sink_record_refuses_a_must_connect_pad},
         {"contract_refuses_one_target_with_two_values", contract_refuses_one_target_with_two_values},
         {"settle_slot_belongs_to_the_admitting_thread", settle_slot_belongs_to_the_admitting_thread},
         {"fmt_effect_requires_result_code", fmt_effect_requires_result_code},

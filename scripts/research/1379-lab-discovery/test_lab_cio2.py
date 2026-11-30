@@ -383,6 +383,108 @@ class PatchTests(unittest.TestCase):
         self.assertEqual(list(lc.functions(text)), [("g", 6, 14)])
 
 
+FOPS = "static const struct v4l2_file_operations cio2_v4l2_fops = {"
+
+
+def wrapper_patch(body: list) -> str:
+    """An added cio2_v4l2_release whose body is BODY, each line a C line without its + tag."""
+    return hunk_patch("ipu3-cio2.c", "cio2_video_s_input(struct file *file, void *fh, unsigned int input)",
+                      [" }", "+static int cio2_v4l2_release(struct file *file)", "+{"] +
+                      ["+" + line for line in body] + ["+}"])
+
+
+class TighterInstrumentationTests(unittest.TestCase):
+    """The four added-line shapes the instrumentation check refused only after Task 3, and the hooks located on
+    the pristine driver."""
+
+    def test_a_lab_token_inside_a_comment_names_nothing(self):
+        for line in ("\tq->format.width = 0; /* lab_ */", "\tq->format.width = 0; // lab_",
+                     "\tq->format.width = 0; /* lab_", "\t/* lab_ */ q->format.width = 0;"):
+            bad = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+" + line, " }"])
+            self.assertTrue(lc.check_additions(bad), line)
+        # A lab token in the code still counts, beside a comment or with comment marks inside a string.
+        for line in ("\tbook2_lab_record(NULL, \"x\"); /* note */", "\tbook2_lab_record(NULL, \"/* x // y\");"):
+            good = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+" + line, " }"])
+            self.assertEqual(lc.check_additions(good), [], line)
+
+    def test_no_statement_follows_the_close_of_a_continued_call(self):
+        for closing in ("\t\t\t q->format.width); q->format.width = 0;",
+                        "\t\t\t q->format.width), q->format.width = 0;",
+                        "\t\t\t q->format.width); /* lab_ */ q->format.width = 0;"):
+            bad = hunk_patch("ipu3-cio2.c", S_FMT,
+                             [" {", "+\tbook2_lab_record(q->vdev.dev.parent, \"%u\",", "+" + closing, " }"])
+            self.assertTrue(lc.check_additions(bad), closing)
+        condition = hunk_patch("ipu3-cio2.c", S_FMT,
+                               [" {", "+\tif (lab_ready(q,", "+\t\t      1)) q->format.width = 0;", " }"])
+        self.assertTrue(lc.check_additions(condition))
+        # The close itself, with or without the semicolon of a call statement, is fine.
+        for closing in ("\t\t\t q->format.width);", "\t\t\t q->format.width); /* note */"):
+            good = hunk_patch("ipu3-cio2.c", S_FMT,
+                              [" {", "+\tbook2_lab_record(q->vdev.dev.parent, \"%u\",", "+" + closing, " }"])
+            self.assertEqual(lc.check_additions(good), [], closing)
+        good = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+\tif (lab_ready(q,", "+\t\t      1))",
+                                                 "+\t\tbook2_lab_record(NULL, \"x\");", " }"])
+        self.assertEqual(lc.check_additions(good), [])
+
+    def test_an_added_initializer_names_a_wrapper_or_a_lab_symbol(self):
+        for value in ("NULL", "vb2_fop_poll", "&cio2_v4l2_ioctl_ops", "cio2_v4l2_poll"):
+            bad = hunk_patch("ipu3-cio2.c", FOPS, [" \t.unlocked_ioctl = video_ioctl2,", "-\t.poll = vb2_fop_poll,",
+                                                   f"+\t.poll = {value},", " \t.mmap = vb2_fop_mmap,"])
+            self.assertTrue(lc.check_additions(bad), value)
+        for line in ("\t.open = cio2_v4l2_open,", "\t.close = cio2_subdev_close,",
+                     "\t.ops = &book2_lab_media_ops,"):
+            good = hunk_patch("ipu3-cio2.c", FOPS, [" \t.owner = THIS_MODULE,", "+" + line,
+                                                    " \t.unlocked_ioctl = video_ioctl2,"])
+            self.assertEqual(lc.check_additions(good), [], line)
+
+    def test_a_wrapper_does_nothing_but_its_two_calls(self):
+        log = "\tbook2_lab_node_closed(vdev->dev.parent, vdev->name);"
+        devdata = "\tstruct video_device *vdev = video_devdata(file);"
+        for extra in ("\tfile->private_data = NULL;", "\tvdev->queue = NULL;", "\tint r = 0;",
+                      "\tif (file->private_data)", "\treturn vb2_fop_release(file) ? 0 : 1;"):
+            bad = wrapper_patch([devdata, "", extra, log, "\treturn vb2_fop_release(file);"])
+            self.assertTrue(lc.check_additions(bad), extra)
+        good = wrapper_patch([devdata, "", log, "\treturn vb2_fop_release(file);"])
+        self.assertEqual(lc.check_additions(good), [])
+
+    def test_check_hooks_reads_the_pristine_probe_as_the_port_names_it(self):
+        hook = "cio2->media_dev.ops = &book2_lab_media_ops"
+        hooks = (("cio2_probe", hook),)
+        pristine = f"static int cio2_pci_probe(void)\n{{\n\t{hook};\n}}\n"
+        self.assertEqual(lc.check_hooks(pristine, hooks, aliases=lc.PRISTINE_NAMES), [])
+        self.assertTrue(lc.check_hooks(pristine, hooks))
+        other = f"static int cio2_pci_remove(void)\n{{\n\t{hook};\n}}\n"
+        self.assertTrue(lc.check_hooks(other, hooks, aliases=lc.PRISTINE_NAMES))
+
+    def test_check_pristine_locates_the_hooks(self):
+        with scratch() as tmp:
+            root = Path(tmp)
+            driver = root / "pinned" / lc.DRIVER_DIR
+            driver.mkdir(parents=True)
+            (driver / "ipu3-cio2.c").write_text("static int cio2_pci_probe(void)\n{\n\tone;\n}\n\n"
+                                                "static int other(void)\n{\n\ttwo;\n}\n")
+            (driver / "ipu3-cio2.h").write_text("header\n")
+            hooks = (("cio2_probe", "book2_lab_record(dev, \"x\""),)
+
+            def place(after: str, start: int) -> Path:
+                patch = root / f"{after}.patch"
+                patch.write_text("diff --git a/ipu3-cio2.c b/ipu3-cio2.c\n--- a/ipu3-cio2.c\n+++ b/ipu3-cio2.c\n"
+                                 f"@@ -{start},2 +{start},3 @@\n \t{after};\n+\tbook2_lab_record(dev, \"x\");\n }}\n")
+                return patch
+
+            lc.check_pristine(root / "pinned", root / "fits", instrumentation=place("one", 3), hooks=hooks)
+            self.assertEqual(sorted(os.listdir(root / "fits")), sorted(lc.FILES))
+            # The same hook applied in another function fits as a patch and is refused, leaving nothing.
+            with self.assertRaisesRegex(lc.LabError, "sits in other, not cio2_probe"):
+                lc.check_pristine(root / "pinned", root / "moved", instrumentation=place("two", 8), hooks=hooks)
+            self.assertEqual(os.listdir(root / "moved"), [])
+            if HAVE_LINUX:
+                lc.check_pristine(LINUX, root / "real")
+                self.assertEqual(sorted(os.listdir(root / "real")), sorted(lc.FILES))
+                self.assertEqual(lc.check_hooks((root / "real" / "ipu3-cio2.c").read_text(),
+                                                aliases=lc.PRISTINE_NAMES), [])
+
+
 STANDIN_C = """\
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/module.h>
@@ -1106,7 +1208,8 @@ class IsolationTests(unittest.TestCase):
         for name, text in (("exact", fit), ("at an offset", offset)):
             with self.subTest(name):
                 work = self.root / name.replace(" ", "-")
-                lc.check_pristine(pinned, work, instrumentation=self.write("i.patch", text))
+                # The fake file holds no hook; the real tree below is checked with the whole table.
+                lc.check_pristine(pinned, work, instrumentation=self.write("i.patch", text), hooks=())
                 self.assertEqual(sorted(os.listdir(work)), sorted(lc.FILES))
         if HAVE_LINUX:
             work = self.root / "real"

@@ -3,7 +3,8 @@
 materialize PINNED OUT    copy the pinned ipu3-cio2.c and .h into OUT, apply cio2-port.patch, then
                           cio2-instrumentation.patch, and require every hook in its function
 check                     the checks that need only the two patch files
-check-pristine PINNED WORK  require the instrumentation patch to apply to the pristine files in WORK
+check-pristine PINNED WORK  require the instrumentation patch to apply to the pristine files in WORK, with
+                          every hook in its function there
 
 PINNED is only read. Nothing edits a materialized file by hand. materialize proves the port boundary
 on the files the port patch produced, compared line by line with the pinned ones; check reads only the
@@ -71,6 +72,12 @@ WRAPPERS = {
     "cio2_v4l2_release": ("vb2_fop_release", "book2_lab_node_closed"),
 }
 WRAPPER_ACCESSORS = frozenset(("video_devdata",))
+# The only statements a wrapper body may hold: a declaration initialized by one call, a test of a plain
+# name, a call statement and a return of nothing, a name or one call; calls take arguments without calls.
+WRAPPER_LINE = re.compile(r"\s*(?:\{|(?:struct\s+)?\w+\s+\*?\w+\s*=\s*\w+\([^;()]*\);|if \(!?\w+\)|"
+                          r"\w+\([^;()]*\);|return(?: \w+| \w+\([^;()]*\))?;)?\s*")
+# An initializer line: the instrumentation may add one only when its value is a wrapper or a lab symbol.
+INITIALIZER = re.compile(r"\.\w+\s*=\s*&?(\w+),?")
 # Names that differ between the pristine and the ported driver; no instrumentation line uses them.
 PORT_ONLY = re.compile(r"pci_dev|\bpdev\b|cio2->dev\b|cio2->irq\b")
 
@@ -88,6 +95,8 @@ HOOKS = (
     ("cio2_v4l2_release", "book2_lab_node_closed(vdev->dev.parent, vdev->name"),
 )
 LOG_CALL = re.compile(r"\bbook2_lab_(?!cio2_)\w+")
+# check-pristine reads the pristine driver's names of the functions the port renames as the port names them.
+PRISTINE_NAMES = {"cio2_pci_probe": "cio2_probe"}
 
 
 class LabError(Exception):
@@ -469,6 +478,43 @@ def _balance(line: str) -> int:
     return line.count("(") - line.count(")")
 
 
+def _code(line: str) -> str:
+    """LINE without its comments: each /* */ comment becomes a space, an unclosed /* or a // ends the line.
+
+    Strings and character constants are kept, so comment marks inside them stay text.
+    """
+    out, i, n = [], 0, len(line)
+    while i < n:
+        if line[i] in "\"'":
+            k = i + 1
+            while k < n and line[k] != line[i]:
+                k += 2 if line[k] == "\\" else 1
+            out.append(line[i:k + 1])
+            i = k + 1
+        elif line.startswith("/*", i):
+            k = line.find("*/", i + 2)
+            if k < 0:
+                break
+            out.append(" ")
+            i = k + 2
+        elif line.startswith("//", i):
+            break
+        else:
+            out.append(line[i])
+            i += 1
+    return "".join(out)
+
+
+def _after_close(code: str, depth: int):
+    """What follows the parenthesis that closes DEPTH open ones on the comment-free CODE, or None if none does."""
+    code = re.sub(r'"(\\.|[^"\\])*"', '""', code)
+    for i, char in enumerate(code):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth == 0:
+            return code[i + 1:]
+    return None
+
+
 def _calls(lines) -> list:
     keywords = {"if", "return", "sizeof", "while", "for", "switch"}
     return [name for line in lines
@@ -505,15 +551,29 @@ def check_additions(text: str) -> list:
                 else:
                     body.append(line)
                 continue
+            code = _code(line)
             if open_call > 0:
-                open_call += _balance(line)
+                rest = _after_close(code, open_call)
+                if rest is None:
+                    open_call += _balance(code)
+                    continue
+                open_call = 0
+                if rest.strip() not in ("", ";"):
+                    problems.append(f"instrumentation adds a statement after a continued call: {where}")
+                continue
+            initializer = INITIALIZER.fullmatch(line.strip())
+            if initializer:
+                if initializer[1] not in WRAPPERS and "lab_" not in initializer[1]:
+                    problems.append(f"instrumentation adds an initializer naming neither a wrapper nor a lab "
+                                    f"symbol: {where}")
                 continue
             if _neutral(line):
                 continue
-            if "lab_" not in line:
+            # A whole comment line is judged as written; any other line by its code, outside its comments.
+            if "lab_" not in (code if code.strip() else line):
                 problems.append(f"instrumentation adds a line without a lab name: {where}")
                 continue
-            open_call = max(_balance(line), 0)
+            open_call = max(_balance(code), 0)
         if function is not None:
             problems.append(f"instrumentation leaves the definition of {function} open: {f.path}")
     return problems
@@ -521,6 +581,10 @@ def check_additions(text: str) -> list:
 
 def _check_wrapper(name: str, body: list, path: str) -> list:
     pinned, log = WRAPPERS[name]
+    shapes = [f"wrapper {name} in {path} does more than call: {line.strip()}" for line in body
+              if not WRAPPER_LINE.fullmatch(line)]
+    if shapes:
+        return shapes
     calls = _calls(line for line in body if line != "{")
     expected = sorted(c for c in (pinned, log) if c)
     made = sorted(c for c in calls if c not in WRAPPER_ACCESSORS)
@@ -620,8 +684,14 @@ def function_bodies(text: str):
         yield name, text[brace:end + 1]
 
 
-def check_hooks(text: str) -> list:
-    spans = list(functions(text))
+def check_hooks(text: str, hooks=None, aliases=None) -> list:
+    """Each log hook of HOOKS (default: the table) in its function, and no log call outside the table.
+
+    ALIASES maps a function's name in TEXT to the name the table uses.
+    """
+    hooks = HOOKS if hooks is None else hooks
+    aliases = aliases or {}
+    spans = [(aliases.get(name, name), first, last) for name, first, last in functions(text)]
     problems = []
 
     def enclosing(number):
@@ -629,7 +699,7 @@ def check_hooks(text: str) -> list:
         return inside[-1] if inside else None
 
     lines = text.split("\n")
-    for function, fragment in HOOKS:
+    for function, fragment in hooks:
         found = [i + 1 for i, line in enumerate(lines) if fragment in line]
         if len(found) != 1:
             problems.append(f"hook {fragment!r} found {len(found)} times")
@@ -637,7 +707,7 @@ def check_hooks(text: str) -> list:
             problems.append(f"hook {fragment!r} sits in {enclosing(found[0])}, not {function}")
     for i, code in enumerate(_blank_code(text).split("\n")):
         line = lines[i]
-        if LOG_CALL.search(code) and not any(fragment in line for _, fragment in HOOKS):
+        if LOG_CALL.search(code) and not any(fragment in line for _, fragment in hooks):
             problems.append(f"log call outside the hook table at line {i + 1}: {line.strip()}")
     return problems
 
@@ -736,17 +806,27 @@ def materialize(pinned, out, port=None, instrumentation=None) -> None:
     _produce(pinned, out, step)
 
 
-def check_pristine(pinned, work, instrumentation=None) -> None:
-    """Apply only the instrumentation to the pristine files: its context is what the port leaves alone.
+def check_pristine(pinned, work, instrumentation=None, hooks=None) -> None:
+    """Apply only the instrumentation to the pristine files, and require every hook in its function there.
 
-    The instrumentation is cut against the ported files, so on the pristine ones its hunks land at an
-    offset and patch keeps a backup; that backup is expected here and removed.
+    Its context is what the port leaves alone. The instrumentation is cut against the ported files, so on
+    the pristine ones its hunks land at an offset and patch keeps a backup; that backup is expected here and
+    removed. The hooks (HOOKS unless given) are located as check_hooks locates them in the materialized file,
+    with the pristine names of PRISTINE_NAMES read as the port's; a refusal leaves WORK empty.
     """
     work = Path(work)
     if work.exists() and (not work.is_dir() or any(work.iterdir())):
         raise LabError(f"{work} is not a new empty directory")
+    instrumentation = instrumentation or INSTRUMENTATION_PATCH
+    parse_patch(read_patch(instrumentation))
     work.mkdir(exist_ok=True)
-    apply(pinned, work, (instrumentation or INSTRUMENTATION_PATCH,), backups_ok=True)
+
+    def step(private):
+        _run_patch(private, instrumentation, backups_ok=True)
+        problems = check_hooks(read_source(private / "ipu3-cio2.c"), hooks, aliases=PRISTINE_NAMES)
+        if problems:
+            raise LabError("\n".join(problems))
+    _produce(pinned, work, step)
 
 
 def main(argv=None) -> int:

@@ -494,12 +494,19 @@ def _balance(line: str) -> int:
     return line.count("(") - line.count(")")
 
 
-def _code(line: str) -> str:
-    """LINE without its comments: each /* */ comment becomes a space, an unclosed /* or a // ends the line.
+def _code(line: str, in_comment: bool = False) -> tuple:
+    """(LINE without its comments, whether a /* comment is still open at its end).
 
+    Each /* */ comment becomes a space, an unclosed /* hides the rest of the line and stays open for the
+    next one, a // ends the line. IN_COMMENT says a comment opened on an earlier line is still open.
     Strings and character constants are kept, so comment marks inside them stay text.
     """
     out, i, n = [], 0, len(line)
+    if in_comment:
+        k = line.find("*/")
+        if k < 0:
+            return "", True
+        i = k + 2
     while i < n:
         if line[i] in "\"'":
             k = i + 1
@@ -510,7 +517,7 @@ def _code(line: str) -> str:
         elif line.startswith("/*", i):
             k = line.find("*/", i + 2)
             if k < 0:
-                break
+                return "".join(out), True
             out.append(" ")
             i = k + 2
         elif line.startswith("//", i):
@@ -518,7 +525,18 @@ def _code(line: str) -> str:
         else:
             out.append(line[i])
             i += 1
-    return "".join(out)
+    return "".join(out), False
+
+
+def _after_statement(code: str) -> str:
+    """What follows the first semicolon outside parentheses and strings of the comment-free CODE."""
+    code = re.sub(r'"(\\.|[^"\\])*"', '""', code)
+    depth = 0
+    for i, char in enumerate(code):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if char == ";" and depth <= 0:
+            return code[i + 1:]
+    return ""
 
 
 def _after_close(code: str, depth: int):
@@ -544,7 +562,9 @@ def check_additions(text: str) -> list:
         open_call = 0
         function = None  # a function whose definition this hunk adds
         body = None
+        in_comment = False  # a /* comment opened on an earlier line of the hunk is still open
         for tag, line in h.lines:
+            code, in_comment = _code(line, in_comment)
             if tag != "+":
                 if function is not None:
                     problems.append(f"instrumentation splits the definition of {function}: {f.path}")
@@ -567,7 +587,6 @@ def check_additions(text: str) -> list:
                 else:
                     body.append(line)
                 continue
-            code = _code(line)
             if open_call > 0:
                 rest = _after_close(code, open_call)
                 if rest is None:
@@ -588,6 +607,9 @@ def check_additions(text: str) -> list:
             # A whole comment line is judged as written; any other line by its code, outside its comments.
             if "lab_" not in (code if code.strip() else line):
                 problems.append(f"instrumentation adds a line without a lab name: {where}")
+                continue
+            if _after_statement(code).strip():
+                problems.append(f"instrumentation adds a second statement on one line: {where}")
                 continue
             open_call = max(_balance(code), 0)
         if function is not None:

@@ -408,6 +408,23 @@ class TighterInstrumentationTests(unittest.TestCase):
             good = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+" + line, " }"])
             self.assertEqual(lc.check_additions(good), [], line)
 
+    def test_a_lab_token_inside_a_two_line_comment_names_nothing(self):
+        bad = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+\t/* lab_ note", "+\t lab_ */ q->format.width = 0;", " }"])
+        self.assertTrue(lc.check_additions(bad))
+        # A comment that spans two added lines and holds no statement stays a comment.
+        good = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+\t/* lab_ note", "+\t * lab_ more */",
+                                                 "+\tbook2_lab_record(NULL, \"x\");", " }"])
+        self.assertEqual(lc.check_additions(good), [])
+
+    def test_no_second_statement_follows_a_lab_call_on_its_line(self):
+        bad = hunk_patch("ipu3-cio2.c", S_FMT,
+                         [" {", "+\tbook2_lab_record(NULL, \"x\"); q->format.width = 0;", " }"])
+        self.assertTrue(lc.check_additions(bad))
+        # Semicolons inside parentheses or a string are not a second statement.
+        for line in ("\tbook2_lab_record(NULL, \"a; b\");", "\tbook2_lab_record(NULL, \"x\"); /* a; b */"):
+            good = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+" + line, " }"])
+            self.assertEqual(lc.check_additions(good), [], line)
+
     def test_no_statement_follows_the_close_of_a_continued_call(self):
         for closing in ("\t\t\t q->format.width); q->format.width = 0;",
                         "\t\t\t q->format.width), q->format.width = 0;",

@@ -290,6 +290,10 @@ class StreamVerifierTests(unittest.TestCase):
                               ("frame after the halt", after_halt), ("no fault", without_fault)):
             with self.assertRaises(ValueError, msg=name):
                 vs.check_stream(serial("empty-entry", effects), NONCE, "empty-entry", 0)
+        # The fault fires at frame 4's start: a receipt without that start record fails.
+        unstarted = records("empty-entry", frames(done=4, start_only=False))
+        with self.assertRaisesRegex(ValueError, "expected start 4"):
+            vs.check_stream(serial("empty-entry", unstarted), NONCE, "empty-entry", 0)
 
     # A rule line stands where the port's frame records stand: contiguous, at its position among the exact lines.
     def test_frame_records_after_standby_fail(self):

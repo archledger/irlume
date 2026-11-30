@@ -5,9 +5,9 @@
 # line replaces every "dma <port> frame" record of that port (verify_stream.py).
 # The same rule line may stand again for its port: each occurrence is a block of
 # that port's frame records at its place, and the rule judges all the blocks together.
-# An occurrence of a repeated rule may end "ends <start or done> <seq>", naming the
-# last frame record of its block, and every occurrence but the last must: it pins the
-# exact lines after the block, a fault's record among them, to that frame event. The
+# Any occurrence of a rule may end "ends <start or done> <seq>", naming the last frame
+# record of its block, and every occurrence of a repeated rule but the last must: it pins
+# the exact lines after the block, a fault's record among them, to that frame event. The
 # suffix is checked per block and is not part of the rule's identity. A stream begins at
 # the stream-on record of the port's sensor: the rule judges each stream's blocks on
 # their own, from frame 0, and a stream's last block needs no suffix.
@@ -59,7 +59,7 @@ worker sensor ov7251_4-0060 strobe cached=0 write=off
 worker sensor ov7251_4-0060 stream-on
 worker stage cio2 1 1 sensor-start ok
 # Sequences 0 to 3 complete; frame 4 starts, and its entry is made VALID clear at its end.
-rule dma port 1 done =4 bytes 399360 first 4 slots 0,1,2,3
+rule dma port 1 done =4 bytes 399360 first 4 slots 0,1,2,3 ends start 4
 kernel fault dma-empty-entry fired
 kernel dma 1 halted empty-entry
 # The DMA is already halted, so the halt poll succeeds; the two buffers behind the empty entry return.

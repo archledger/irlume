@@ -772,20 +772,31 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(any("evelopment" in line for line in lines))
 
     def test_a_receipt_names_the_digests_of_the_files_that_judged_it(self):
-        # The verdict is bound to the checkout that ran: the verifier, the runner and the three contract files.
+        # The verdict is bound to the checkout that ran: the verifier, the runner, the three contract files and
+        # the boot runner's serial helpers, which both verifiers read the serial log through.
         build = self.build(rd.EVIDENCE_IMAGES)
         receipt = self.root / "receipt"
         self.assertEqual(self.main(str(build), str(receipt), "stream-ir")[0], 0)
         line = (receipt / "verified.txt").read_text().splitlines()[1]
         judges = rd.parse_judged_by(line)
         self.assertEqual(list(judges), ["verify_stream.py", "run_discovery.py", "contract/expected-stream.txt",
-                                       "contract/expected-effects.txt", "contract/front.contract"])
+                                       "contract/expected-effects.txt", "contract/front.contract",
+                                       "../1379-lab-boot/run_guest.py"])
+        self.assertEqual(list(judges), list(rd.JUDGES))
         for name, digest in judges.items():
             self.assertEqual(digest, hashlib.sha256((rd.HERE / name).read_bytes()).hexdigest(), name)
+        self.assertEqual((rd.HERE / "../1379-lab-boot/run_guest.py").resolve(),
+                         Path(rd.run_guest.__file__).resolve())
         # A line of another shape is no such line: a receipt of the first proof has none.
         for other in ("PID1", "0123456789abcdef0123456789abcdef stream-ir", line.replace("judged-by", "judged"),
-                      line + " extra", line.replace("=", "=0", 1), line.rsplit(" ", 1)[0]):
+                      line + " extra", line.replace("=", "=0", 1), "judged-by", "judged-by  " + line[10:],
+                      line.replace("verify_stream.py", "verify stream.py"), line + " " + line.split(" ")[1]):
             self.assertIsNone(rd.parse_judged_by(other), other)
+        # A line naming other files still parses, so a receipt judged under another list says which files.
+        fewer = rd.parse_judged_by(line.rsplit(" ", 1)[0])
+        self.assertEqual(list(fewer), list(rd.JUDGES[:-1]))
+        more = rd.parse_judged_by(line + " contract/other.txt=" + "0" * 64)
+        self.assertEqual(list(more), [*rd.JUDGES, "contract/other.txt"])
 
     def test_full_build_needs_no_switch_and_gets_no_stamp(self):
         build = self.build(rd.EVIDENCE_IMAGES)

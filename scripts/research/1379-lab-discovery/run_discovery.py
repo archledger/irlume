@@ -46,12 +46,14 @@ EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (worker|supervisor|kernel|other) 
 END = re.compile(r"EFFECTS_END ([0-9]+) dropped=([0-9]+)")
 EVIDENCE_IMAGES = ("bzImage", "sim.cpio", "lab.cpio", "stock.cpio")
 DEVELOPMENT_STAMP = "DEVELOPMENT-RUN"
-# The files of this checkout that judge a receipt, a stream case's or a discovery case's. Their digests
-# follow the receipt's nonce line, so a verdict names the rules it was judged by and a later
-# re-verification under other rules is told apart.
+# The files of this checkout that judge a receipt, a stream case's or a discovery case's, by their paths from
+# this directory: the boot runner's serial helpers are among them, because both verifiers read the serial log
+# through them. Their digests follow the receipt's nonce line, so a verdict names the rules it was judged by
+# and a later re-verification under other rules is told apart.
 JUDGES = ("verify_stream.py", "run_discovery.py", "contract/expected-stream.txt", "contract/expected-effects.txt",
-          "contract/front.contract")
-JUDGED_BY = re.compile("judged-by " + " ".join(re.escape(name) + "=([0-9a-f]{64})" for name in JUDGES))
+          "contract/front.contract", "../1379-lab-boot/run_guest.py")
+# Any list of files parses, so a receipt judged under another list says which files it names.
+JUDGED_BY = re.compile(r"judged-by((?: [^\s=]+=[0-9a-f]{64})+)")
 
 
 @dataclass(frozen=True)
@@ -303,9 +305,13 @@ def judged_by() -> str:
 
 
 def parse_judged_by(line: str) -> dict[str, str] | None:
-    """The digests a judged-by line names, by file in JUDGES order, or None for any other line."""
+    """The digests a judged-by line names, by file in its order, or None for any other line or a name named twice."""
     match = JUDGED_BY.fullmatch(line)
-    return dict(zip(JUDGES, match.groups())) if match else None
+    if match is None:
+        return None
+    pairs = [pair.split("=") for pair in match[1].split()]
+    names = [name for name, _ in pairs]
+    return dict(pairs) if len(set(names)) == len(names) else None
 
 
 def verify_build(build: Path, image: str, development: bool = False) -> tuple[Path, Path]:

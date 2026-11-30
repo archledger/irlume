@@ -440,6 +440,57 @@ class TighterInstrumentationTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
 
+    def test_no_added_line_changes_how_a_pinned_line_is_read(self):
+        statement = " \tq->format.width = 0;"
+        header_probe = ["+/* lab_ note", "+static void lab_x(void)", "+*/", "+{", "+\tq->format.width = 0;", "+}"]
+        lab_function = ["+static void lab_f(void)", "+{"]
+        refused = {
+            "a line comment continued onto a pinned line": [" {", "+\t// lab_ note \\", statement, " }"],
+            "a lab call with a continued line comment": [" {", "+\tbook2_lab_record(NULL, \"x\"); // note \\",
+                                                         statement, " }"],
+            "a function header inside an added comment": [" {"] + header_probe + [" }"],
+            "a function header inside a string literal": [" {", "+lab_s \"lab_x(void)\"", "+{",
+                                                          "+\tq->format.width = 0;", "+}", " }"],
+            "a function header inside a character constant": [" {", "+lab_s 'lab_x(' ", "+{",
+                                                              "+\tq->format.width = 0;", "+}", " }"],
+            "a continued define": [" {", "+#define lab_X \\", statement, " }"],
+            "a define": [" {", "+#define lab_X 1", " }"],
+            "a conditional around a pinned line": [" {", "+#ifdef lab_never", statement, "+#endif lab_never", " }"],
+            "a pragma": [" {", "+#pragma lab_x", " }"],
+            "a conditional spelled with the %: digraph": [" {", "+%:ifdef lab_never", statement,
+                                                          "+%:endif lab_never", " }"],
+            "a define spelled with the %: digraph": [" {", "+ %: define lab_X 1", " }"],
+            "a preprocessor line inside an added lab function": [" }"] + lab_function +
+                                                                ["+#undef lab_y", "+\tlab_v = 0;", "+}"],
+            "a comment a lab function leaves open": [" }"] + lab_function + ["+\t/* lab_ open", "+}", statement],
+            "a continued line comment inside a lab function": [" }"] + lab_function +
+                                                              ["+\tlab_v = 0; // lab_ \\", "+}", statement],
+            "a continued line inside a block comment": [" {", "+\t/* lab_ note \\", "+\t lab_ */", " }"],
+            "a backslash followed by spaces and a tab": [" {", "+\t// lab_ note \\  \t", statement, " }"],
+            "an include continued onto a pinned line": [" {", "+#include \"book2_lab_log.h\" \\", statement, " }"],
+        }
+        for name, lines in refused.items():
+            with self.subTest(name):
+                self.assertTrue(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), name)
+        accepted = {
+            "an include": [" #include <media/videobuf2-dma-sg.h>", "+#include \"book2_lab_log.h\"", " "],
+            "a backslash inside a string": [" {", "+\tbook2_lab_record(NULL, \"a\\\\\");", " }"],
+            "a backslash character constant": [" {", "+\tq->lab_c = '\\\\';", " }"],
+            "a lab function with a closed comment": [" }"] + lab_function +
+                                                    ["+\t/* lab_ a", "+\t * b */", "+\tlab_v = 0;", "+}"],
+        }
+        for name, lines in accepted.items():
+            with self.subTest(name):
+                self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
+
+    def test_removed_lines_carry_no_comment_state(self):
+        bad = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "-#include <a.h> /* x", "+\tq->format.width = 0; /* lab_ */",
+                                                " }"])
+        self.assertTrue(lc.check_additions(bad))
+        good = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "+/* lab_ a", "-\t*/", "+\tq->format.width = 0; /* lab_ */",
+                                                 " }"])
+        self.assertEqual(lc.check_additions(good), [])
+
     def test_a_character_constant_is_neither_a_parenthesis_nor_a_semicolon(self):
         bad = hunk_patch("ipu3-cio2.c", S_FMT,
                          [" {", "+\tbook2_lab_record(NULL, \"%c\", '('); q->format.width = 0;", " }"])

@@ -566,11 +566,22 @@ def _after_close(code: str, depth: int):
 def _calls(lines) -> list:
     keywords = {"if", "return", "sizeof", "while", "for", "switch"}
     return [name for line in lines
-            for name in re.findall(r"\b([A-Za-z_]\w*)\s*\(", re.sub(r'"(\\.|[^"\\])*"', '""', line))
+            for name in re.findall(r"\b([A-Za-z_]\w*)\s*\(", _blank_literals(line))
             if name not in keywords]
 
 
+# A preprocessor line, # or its digraph %: first.
+DIRECTIVE = re.compile(r"\s*(?:#|%:)\s*(\w*)")
+
+
 def check_additions(text: str) -> list:
+    """The added-line rule of the instrumentation patch.
+
+    Every added line is read by its code: comments stripped (a block comment must open and close within its
+    run of added lines) and, for its structure, string literals and character constants blanked. No added
+    line ends in a backslash or is a preprocessor line other than #include, so no added text changes how the
+    compiler reads a pinned line.
+    """
     problems = []
     for f, h in _changed(text):
         open_call = 0
@@ -599,19 +610,26 @@ def check_additions(text: str) -> list:
             where = f"{f.path} @@ {h.header}: +{line}"
             if PORT_ONLY.search(line):
                 problems.append(f"instrumentation names what only one source has: {where}")
-            name = defined_name(line)
-            if name is not None and function is None and not line.startswith("struct"):
+            if _blank_literals(line).rstrip().endswith("\\"):
+                problems.append(f"instrumentation continues a line onto the next: {where}")
+            directive = DIRECTIVE.match(code)
+            if directive and directive[1] != "include":
+                problems.append(f"instrumentation adds a preprocessor line other than #include: {where}")
+                continue
+            structure = _blank_literals(code)
+            name = defined_name(structure)
+            if name is not None and function is None and not structure.startswith("struct"):
                 function, body = name, []
                 if name not in WRAPPERS and "lab_" not in name:
                     problems.append(f"instrumentation defines a function without a lab name: {where}")
                 continue
             if function is not None:
-                if line == "}":
+                if structure.rstrip() == "}":
                     if function in WRAPPERS:
                         problems += _check_wrapper(function, body, f.path)
                     function = None
                 else:
-                    body.append(line)
+                    body.append(structure)
                 continue
             if open_call > 0:
                 rest = _after_close(code, open_call)
@@ -622,13 +640,15 @@ def check_additions(text: str) -> list:
                 if rest.strip() not in ("", ";"):
                     problems.append(f"instrumentation adds a statement after a continued call: {where}")
                 continue
-            initializer = INITIALIZER.fullmatch(line.strip())
+            if not line.strip():
+                continue
+            initializer = INITIALIZER.fullmatch(structure.strip())
             if initializer:
                 if initializer[1] not in WRAPPERS and "lab_" not in initializer[1]:
                     problems.append(f"instrumentation adds an initializer naming neither a wrapper nor a lab "
                                     f"symbol: {where}")
                 continue
-            if _neutral(line):
+            if structure.strip() and _neutral(code):
                 continue
             # A whole comment line is judged as written; any other line by its code, outside its comments.
             if "lab_" not in (code if code.strip() else line):

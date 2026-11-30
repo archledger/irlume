@@ -32,7 +32,9 @@ def records(case, dma):
     out = []
     for line in vs.expected_stream(case):
         if line.startswith("rule "):
-            out += dma.get(vs.parse_rule(line).port, []) if isinstance(dma, dict) else dma
+            # A repeated rule's ends suffix is not part of the rule, as the verifier strips it.
+            port = vs.parse_rule(line.split(" ends ", 1)[0]).port
+            out += dma.get(port, []) if isinstance(dma, dict) else dma
         else:
             out.append("1 " + line)
     return out
@@ -83,6 +85,41 @@ FAULT_BLOCKS = ([start(0), done(0), start(1), done(1)],
 # frame-repeat: sequences 0, 1 and the start of 2; frame 2 repeats frame 1 at its end; the stream goes on.
 REPEAT_BLOCKS = ([start(0), done(0), start(1), done(1), start(2)],
                  [done(2), start(3), done(3), start(4), done(4), start(5), done(5), start(6), done(6), start(7)])
+# The strobe and optics cases: sequences 0 to 5 until the worker's step after its fourth dequeue, then the
+# frame it waits for, until the stop. A case without a step streams one block, as stream-ir does.
+LIT = [r for seq in range(6) for r in (start(seq), done(seq))]
+AFTER = [start(6)]
+ONE_STREAM = (LIT + AFTER,)
+STEP_BLOCKS = (LIT, AFTER)
+# strobe-left-armed: two streams on port 1, each numbering its frames from 0.
+TWO_STREAMS = (LIT, AFTER, LIT, AFTER + [done(6), start(7)])
+OPTICS = "MODEL-OPTICS emitter dark detector off calibrated {} cutoff {} strobe {}"
+OPTICS_BLOCKS = {"strobe-idle-then-stream": STEP_BLOCKS, "strobe-left-armed": TWO_STREAMS,
+                 "cutoff-missing": STEP_BLOCKS, "detector-absent": ONE_STREAM, "detector-uncalibrated": ONE_STREAM}
+STROBE = "0x9c090e"  # V4L2_CID_FLASH_STROBE_OE, V4L2_CID_FLASH_CLASS_BASE + 14
+STREAM_ON = f"1 worker sensor {IR} stream-on"
+STANDBY = f"1 worker sensor {IR} standby"
+
+
+def swap(records, old, new):
+    assert old in records, old
+    return [new if r == old else r for r in records]
+
+
+def without(records, *gone):
+    assert all(g in records for g in gone), gone
+    return [r for r in records if r not in gone]
+
+
+def exchange(records, a, b):
+    """RECORDS with every A and every B in each other's places."""
+    assert a in records and b in records, (a, b)
+    return [b if r == a else a if r == b else r for r in records]
+
+
+def after(records, anchor, *new):
+    at = records.index(anchor) + 1
+    return records[:at] + list(new) + records[at:]
 
 
 def empty_entry_dma():
@@ -157,18 +194,24 @@ class StreamVerifierTests(unittest.TestCase):
             vs.check_stream(serial("stream-ir", stray), NONCE, "stream-ir", 0)
         # The stream expectation itself names no other process and no process frame record. A fault
         # that fires at a frame is the kernel's; one that fires at a driver call (a register write of
-        # the stop, an s_stream) is written in the worker's ioctl, so it is the worker's, and the
-        # supervisor never writes one.
+        # the stop, an s_stream, the emitter transition an s_stream makes) is written in the worker's
+        # ioctl, so it is the worker's. The supervisor writes only the one that fires at its own
+        # control write, cutoff-missing at "cutoff engage".
         at_a_call = ("dma-halt-late", "dma-halt-never", "receiver-disable-stuck", "sensor-start-fail",
-                     "sensor-stop-fail")
+                     "sensor-stop-fail", "detector-absent")
+        at_a_control = ("cutoff-missing",)
         for case in vs.STREAM_CASES:
             for line in vs.expected_stream(case):
                 role = line.split(" ", 1)[0]
                 self.assertIn(role, ("rule", "worker", "supervisor", "kernel"), line)
                 if role in ("worker", "supervisor"):
                     self.assertNotRegex(line, r"^\S+ dma ", line)
+                # The optics model writes from a process only: its records follow a call or a control write.
+                if line.split(" ")[1:2] == ["model-optics"]:
+                    self.assertIn(role, ("worker", "supervisor"), line)
                 if fault := re.fullmatch(r"(\S+) fault (\S+) fired", line):
-                    self.assertEqual(fault[1], "worker" if fault[2] in at_a_call else "kernel", line)
+                    self.assertEqual(fault[1], "worker" if fault[2] in at_a_call else
+                                     "supervisor" if fault[2] in at_a_control else "kernel", line)
                 else:
                     self.assertNotRegex(line, r"^\S+ fault ", line)
 
@@ -645,6 +688,240 @@ class StreamVerifierTests(unittest.TestCase):
             finally:
                 vs.expected_stream = original
 
+    def optics_case(self, case, dma=None, events=None):
+        return self.frame_case(case, OPTICS_BLOCKS[case] if dma is None else dma, events)
+
+    def optics_refused(self, case, variants):
+        for name, effects in variants.items():
+            with self.assertRaisesRegex(ValueError, "unexpected effect records|dma port", msg=name):
+                vs.check_stream(serial(case, effects), NONCE, case, 0)
+
+    def events_refused(self, case, replace):
+        events = vs.STREAM_CASES[case].events
+        for old, new in replace:
+            self.assertIn(old, events, old)
+            bad = tuple(x for e in events for x in ((new,) if e == old and new else () if e == old else (e,)))
+            self.report_refused_events(case, bad, f"{old} -> {new}")
+
+    def report_refused_events(self, case, events, name):
+        self.frame_refused(case, OPTICS_BLOCKS[case], name, events=events, message="unexpected receipt sequence")
+
+    def test_an_idle_write_writes_nothing(self):
+        case = "strobe-idle-then-stream"
+        receipt = self.optics_case(case)
+        good = blocks(case, OPTICS_BLOCKS[case])
+        idle_ctrl, idle = f"1 worker ctrl {IR} {STROBE}=1", f"1 worker sensor {IR} strobe cached=1 write=none"
+        on = good.index(STREAM_ON)
+        # Written while idle, the value is cached: the control's record, then the model's, with no register
+        # write and no emitter record before STREAMON.
+        self.assertEqual(good[good.index(idle_ctrl) + 1], idle)
+        self.assertLess(good.index(idle), on)
+        self.assertFalse([r for r in good[:on] if " model-optics " in r and not r.endswith(" calibrated")])
+        # STREAMON reapplies the cache before the streaming bit, then the emitter lights and the detector sees it.
+        self.assertEqual(good[on - 1], f"1 worker sensor {IR} strobe cached=1 write=on")
+        self.assertEqual(good[on + 1:on + 3], ["1 worker model-optics emitter lit", "1 worker model-optics detector on"])
+        # Written while streaming, the value reaches the register and darkens the emitter.
+        streaming = good.index(f"1 worker ctrl {IR} {STROBE}=0")
+        self.assertEqual(good[streaming + 1:streaming + 4], [f"1 worker sensor {IR} strobe cached=0 write=off",
+                                                             "1 worker model-optics emitter dark",
+                                                             "1 worker model-optics detector off"])
+        self.assertIn(OPTICS.format(1, "released", 0), receipt.events)
+        self.assertIn("STREAM OK idle-strobe=1 frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok "
+                      "streaming-strobe=0 streamoff=0", receipt.events)
+        lit = "1 worker model-optics emitter lit"
+        self.optics_refused(case, {
+            "a register write while idle": swap(good, idle, idle.replace("write=none", "write=on")),
+            "the emitter lit while idle": after(good, idle, lit),
+            "no record of the idle write": without(good, idle),
+            "a second record for the cached value": after(good, idle, idle),
+            "the cache not reapplied": swap(good, f"1 worker sensor {IR} strobe cached=1 write=on",
+                                            f"1 worker sensor {IR} strobe cached=0 write=off"),
+            "the emitter before the streaming bit": exchange(good, STREAM_ON, lit),
+            "the streaming write only cached": swap(good, f"1 worker sensor {IR} strobe cached=0 write=off",
+                                                    f"1 worker sensor {IR} strobe cached=0 write=none"),
+            "the emitter left lit by the streaming write": without(good, "1 worker model-optics emitter dark",
+                                                                   "1 worker model-optics detector off"),
+        })
+        # Each readback is the cached value.
+        report = next(e for e in receipt.events if e.startswith("STREAM "))
+        self.events_refused(case, ((report, report.replace("idle-strobe=1", "idle-strobe=0")),
+                                   (report, report.replace("streaming-strobe=0", "streaming-strobe=1")),
+                                   (OPTICS.format(1, "released", 0), OPTICS.format(1, "released", 1))))
+
+    def test_a_left_cache_lights_the_next_stream(self):
+        case = "strobe-left-armed"
+        receipt = self.optics_case(case)
+        good = blocks(case, TWO_STREAMS)
+        ons = [i for i, r in enumerate(good) if r == STREAM_ON]
+        self.assertEqual(len(ons), 2)
+        # One write, while idle; each STREAMON writes the cached 1 and lights the emitter.
+        self.assertEqual([r for r in good if f" {STROBE}=" in r], [f"1 worker ctrl {IR} {STROBE}=1"])
+        for on in ons:
+            self.assertEqual(good[on - 1], f"1 worker sensor {IR} strobe cached=1 write=on")
+            self.assertEqual(good[on + 1:on + 3], ["1 worker model-optics emitter lit", "1 worker model-optics detector on"])
+        self.assertEqual(good[ons[0] + 3], "1 worker stage cio2 1 1 sensor-start ok")
+        self.assertEqual(good[ons[1] + 3], "1 worker stage cio2 1 2 sensor-start ok")
+        self.assertEqual([r for r in good if " terminal " in r], ["1 worker stage cio2 1 1 terminal 0x1555",
+                                                                  "1 worker stage cio2 1 2 terminal 0x1555"])
+        self.assertEqual(next(e for e in receipt.events if e.startswith("MODEL-OPTICS ")), OPTICS.format(1, "engaged", 1))
+        # Each stream is judged from its own stream-on: its frames number from 0 and land in slots 0 to 5,
+        # where the first stream's numbering, carried on, would refuse the second.
+        rule = vs.parse_rule("rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5")
+        union = [r.split(" ", 1)[1] for block in TWO_STREAMS for r in block]
+        with self.assertRaisesRegex(ValueError, "start of frame 0 where frame 6 was due"):
+            vs.judge_rule(rule, union)
+
+        def lit(first):
+            return [r for seq in range(first, first + 6)
+                    for r in (start(seq), f"1 kernel dma 1 frame {seq} done slot {seq - first} bytes {BYTES}")]
+
+        a, b = LIT, AFTER
+        unfinished = [r for r in a if r != done(3)]
+        wrong = {
+            "the second stream numbered on from the first": (a, b, lit(7), [start(13)]),
+            "a start of the first stream left without its done": (unfinished, b, a, b),
+            "two starts left open at the first stop": (a, b + [start(7)], a, b),
+            "five frames in the second stream": (a, b, a[:-2], [start(5)]),
+            "the second stream in other slots": (a, b, [r.replace("slot 2 ", "slot 7 ") for r in a], b),
+        }
+        for name, dma in wrong.items():
+            self.frame_refused(case, dma, name, message="dma port 1")
+        # A stream's last block needs no ends; every other block names its last frame record.
+        ends = [line.split(" ends ", 1)[1:] for line in vs.expected_stream(case) if line.startswith("rule ")]
+        self.assertEqual(ends, [["done 5"], [], ["done 5"], []])
+        self.frame_refused(case, (a + b, [], a, b), "the cutoff after frame 6's start", message="unexpected|ends with")
+        self.frame_refused(case, (a[:-1], a[-1:] + b, a, b), "the cutoff before done 5", message="ends with")
+        # The second stream's first block still needs its ends: only a stream's last block goes without.
+        lines = list(vs.expected_stream(case))
+        third = [i for i, line in enumerate(lines) if line.startswith("rule ")][2]
+        bare = lines[:third] + [lines[third].split(" ends ", 1)[0]] + lines[third + 1:]
+        original = vs.expected_stream
+        vs.expected_stream = lambda name: tuple(bare)
+        try:
+            with self.assertRaisesRegex(ValueError, "without its ends"):
+                vs.check_stream(serial(case, good), NONCE, case, 0)
+        finally:
+            vs.expected_stream = original
+        # The second stream lights from the cache alone: dark, or written from 0, it fails.
+        second = ons[1]
+        self.optics_refused(case, {
+            "the second stream dark": good[:second + 1] + good[second + 3:],
+            "the second stream from a cache of 0": good[:second - 1] + [f"1 worker sensor {IR} strobe cached=0 write=off"] +
+            good[second:second + 1] + good[second + 3:],
+        })
+        report = next(e for e in receipt.events if e.startswith("STREAM "))
+        self.events_refused(case, ((report, report.replace(" strobe=1 ", " strobe=0 ")),
+                                   (report, report.replace("stream2=4:2,3,4,5:0-5", "stream2=4:8,9,10,11:6-11"))))
+
+    def test_the_cutoff_ends_emission_and_release_lets_it_return(self):
+        case = "strobe-left-armed"
+        good = blocks(case, TWO_STREAMS)
+        engaged, released = "1 supervisor model-optics cutoff engaged", "1 supervisor model-optics cutoff released"
+        dark, off = "1 supervisor model-optics emitter dark", "1 supervisor model-optics detector off"
+        at = [i for i, r in enumerate(good) if r == engaged]
+        self.assertEqual(len(at), 2)
+        # The cutoff darkens the emitter while the sensor streams: frame records follow it until the stop.
+        for i in at:
+            self.assertEqual(good[i + 1:i + 3], [dark, off])
+            self.assertEqual(good[i + 3], start(6))
+        standbys = [i for i, r in enumerate(good) if r == STANDBY]
+        for i in standbys:
+            self.assertNotIn("model-optics", good[i + 1])
+        # Released while the sensor is in standby, the emitter stays dark: the next optics record is the
+        # second stream's lit, after its stream-on.
+        rel = good.index(released)
+        self.assertLess(standbys[0], rel)
+        self.assertEqual(next(r for r in good[rel + 1:] if " model-optics " in r), "1 worker model-optics emitter lit")
+        first_dark = good.index(dark)
+        self.optics_refused(case, {
+            "the cutoff leaving the emitter lit": good[:first_dark] + good[first_dark + 2:standbys[0] + 1] +
+            ["1 worker model-optics emitter dark", "1 worker model-optics detector off"] + good[standbys[0] + 1:],
+            "the release lighting the emitter in standby": after(good, released, "1 supervisor model-optics emitter lit"),
+            "no release": without(good, released),
+            "a cutoff the worker wrote": [r.replace("1 supervisor model-optics cutoff", "1 worker model-optics cutoff")
+                                          for r in good],
+        })
+        self.events_refused(case, ((OPTICS.format(1, "engaged", 1), OPTICS.format(1, "released", 1)),
+                                   (OPTICS.format(1, "engaged", 1), OPTICS.format(1, "engaged", 1).replace("dark", "lit"))))
+
+    def test_a_missing_cutoff_keeps_the_emitter_lit(self):
+        case = "cutoff-missing"
+        receipt = self.optics_case(case)
+        good = blocks(case, OPTICS_BLOCKS[case])
+        fired, missing = "1 supervisor fault cutoff-missing fired", "1 supervisor model-optics cutoff missing"
+        self.assertEqual(good[good.index(fired) + 1], missing)
+        self.assertNotIn("1 supervisor model-optics cutoff engaged", good)
+        # Nothing darkens the emitter until the stop, while frames go on.
+        standby = good.index(STANDBY)
+        self.assertEqual(good[good.index(missing) + 1], start(6))
+        self.assertEqual([r for r in good if " emitter " in r], ["1 worker model-optics emitter lit",
+                                                                 "1 worker model-optics emitter dark"])
+        self.assertEqual(good[standby + 1:standby + 3], ["1 worker model-optics emitter dark",
+                                                         "1 worker model-optics detector off"])
+        self.assertEqual(next(e for e in receipt.events if e.startswith("MODEL-OPTICS ")),
+                         OPTICS.format(1, "released", 1))
+        self.optics_refused(case, {
+            "the cutoff engaged": swap(good, missing, "1 supervisor model-optics cutoff engaged"),
+            "the emitter darkened at the cutoff": after(without(good, "1 worker model-optics emitter dark",
+                                                                "1 worker model-optics detector off"),
+                                                        missing, "1 supervisor model-optics emitter dark",
+                                                        "1 supervisor model-optics detector off"),
+            "no fault record": without(good, fired),
+            "the fault after its effect": exchange(good, fired, missing),
+            "the emitter left lit after the stop": without(good, "1 worker model-optics emitter dark",
+                                                           "1 worker model-optics detector off"),
+        })
+        self.events_refused(case, ((OPTICS.format(1, "released", 1), OPTICS.format(1, "engaged", 1)),))
+
+    def test_an_absent_detector_leaves_a_mismatch(self):
+        case = "detector-absent"
+        receipt = self.optics_case(case)
+        good = blocks(case, OPTICS_BLOCKS[case])
+        calibrated = good.index("1 supervisor model-optics detector calibrated")
+        # The detector is calibrated and present until the emitter's first transition fires the fault; from then
+        # on the emitter is lit and dark with no detector record: a mismatch only the records show.
+        self.assertFalse([r for r in good[calibrated + 1:] if " model-optics detector " in r])
+        lit = good.index("1 worker model-optics emitter lit")
+        self.assertEqual(good[lit - 1], STREAM_ON)
+        self.assertEqual(good[lit + 1], "1 worker fault detector-absent fired")
+        self.assertEqual(good[good.index(STANDBY) + 1], "1 worker model-optics emitter dark")
+        optics = next(e for e in receipt.events if e.startswith("MODEL-OPTICS "))
+        self.assertTrue(optics.endswith("emitter dark detector off calibrated 1 cutoff released strobe 1"), optics)
+        self.optics_refused(case, {
+            "a detector record when lit": after(good, "1 worker fault detector-absent fired",
+                                                "1 worker model-optics detector on"),
+            "a detector record when dark": after(good, "1 worker model-optics emitter dark",
+                                                 "1 worker model-optics detector off"),
+            "no fault record": without(good, "1 worker fault detector-absent fired"),
+            "the fault before the emitter": exchange(good, good[lit], good[lit + 1]),
+            "no emitter": without(good, "1 worker model-optics emitter lit", "1 worker model-optics emitter dark"),
+        })
+        self.events_refused(case, ((optics, optics.replace("calibrated 1", "calibrated 0")),
+                                   ("DETECTOR_CALIBRATED", None)))
+
+    def test_an_uncalibrated_detector_records_nothing(self):
+        case = "detector-uncalibrated"
+        receipt = self.optics_case(case)
+        good = blocks(case, OPTICS_BLOCKS[case])
+        self.assertFalse(vs.STREAM_CASES[case].calibrate)
+        self.assertNotIn("DETECTOR_CALIBRATED", receipt.events)
+        self.assertFalse([r for r in good if " model-optics detector" in r])
+        self.assertEqual([r for r in good if " model-optics " in r], ["1 worker model-optics emitter lit",
+                                                                       "1 worker model-optics emitter dark"])
+        self.assertEqual(next(e for e in receipt.events if e.startswith("MODEL-OPTICS ")),
+                         OPTICS.format(0, "released", 1))
+        self.optics_refused(case, {
+            "a calibration": ["1 supervisor model-optics detector calibrated"] + good,
+            "a detector record when lit": after(good, "1 worker model-optics emitter lit",
+                                                "1 worker model-optics detector on"),
+            "a detector record when dark": after(good, "1 worker model-optics emitter dark",
+                                                 "1 worker model-optics detector off"),
+        })
+        events = vs.STREAM_CASES[case].events
+        ready = events.index("WORKER_READY")
+        self.report_refused_events(case, events[:ready] + ("DETECTOR_CALIBRATED",) + events[ready:], "a calibration")
+        self.events_refused(case, ((OPTICS.format(0, "released", 1), OPTICS.format(1, "released", 1)),))
+
     def test_the_case_tables_agree(self):
         # The supervisor's kStreamCases and STREAM_CASES name the same cases, routes, faults and calibration.
         supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
@@ -668,6 +945,18 @@ class StreamVerifierTests(unittest.TestCase):
         for name, faults in {**stop_faults, **frame_faults}.items():
             self.assertEqual(in_table.get(name), faults, name)
             self.assertEqual((vs.STREAM_CASES[name].routes, vs.STREAM_CASES[name].faults), (("IR",), faults), name)
+        # The strobe and optics cases: their faults, their calibration and the cutoff requests the supervisor
+        # answers. Only the stop and the cases above lack calibration and cutoff.
+        optics = {"strobe-idle-then-stream": ((), True, False), "strobe-left-armed": ((), True, True),
+                  "cutoff-missing": (("cutoff-missing",), True, True), "detector-absent": (("detector-absent",), True, False),
+                  "detector-uncalibrated": ((), False, False)}
+        in_rows = {name: (names(faults), calibrate == "true", cutoff == "true") for name, _, faults, calibrate, cutoff in rows}
+        for name, row in optics.items():
+            self.assertEqual(in_rows.get(name), row, name)
+            self.assertEqual((vs.STREAM_CASES[name].routes, vs.STREAM_CASES[name].faults, vs.STREAM_CASES[name].calibrate),
+                             (("IR",),) + row[:2], name)
+        self.assertEqual({name for name, row in in_rows.items() if row[1] or row[2]},
+                         {name for name, row in optics.items() if row[1] or row[2]})
         # The worker runs every case of the table, and the expectation has a section for each.
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         for name in vs.STREAM_CASES:
@@ -676,19 +965,23 @@ class StreamVerifierTests(unittest.TestCase):
 
     def test_the_shared_receipts_still_verify(self):
         # Every stream case's receipt of Task 7, the first with the stage records, and, once on the share,
-        # every stream case's receipt of Task 8, which adds the stop faults, and of Task 9, which adds the
-        # frame faults. The receipts of Tasks 5 and 6 predate the stage records and no longer meet the contract.
+        # every stream case's receipt of Task 8, which adds the stop faults, of Task 9, which adds the frame
+        # faults, and of Task 10, which adds the strobe and the optics. Each task's cases are named, so a
+        # receipt missing from its share fails. The receipts of Tasks 5 and 6 predate the stage records and no
+        # longer meet the contract.
         artifacts = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a")
         if not (artifacts / "task-7" / "cases").is_dir():
             self.skipTest(f"no shared receipts at {artifacts / 'task-7'}")
         task_7 = ("stream-ir", "empty-entry", "stream-front", "try-fmt", "link-validate", "shared-channel")
         task_8 = task_7 + ("halt-late", "halt-never", "receiver-stuck", "sensor-start-fail", "sensor-stop-fail")
+        task_9 = task_8 + ("frame-faults", "frame-repeat")
+        task_10 = task_9 + ("strobe-idle-then-stream", "strobe-left-armed", "cutoff-missing", "detector-absent",
+                            "detector-uncalibrated")
+        self.assertEqual(set(task_10), set(vs.STREAM_CASES))
         runs = [(artifacts / "task-7" / "cases", task_7)]
-        if (artifacts / "task-8" / "cases").is_dir():
-            runs.append((artifacts / "task-8" / "cases", task_8))
-        if (artifacts / "task-9" / "cases").is_dir():
-            runs.append((artifacts / "task-9" / "cases",
-                         tuple(c for c in vs.STREAM_CASES if (artifacts / "task-9" / "cases" / c).is_dir())))
+        for task, cases in (("task-8", task_8), ("task-9", task_9), ("task-10", task_10)):
+            if (artifacts / task / "cases").is_dir():
+                runs.append((artifacts / task / "cases", cases))
         for share, cases in runs:
             for case in cases:
                 first = [line for line in (share / case / "verified.txt").read_text().splitlines()
@@ -757,6 +1050,12 @@ int main(int argc, char **argv)
 
 class StreamWorkerTests(unittest.TestCase):
     def harness(self, last, *drains):
+        # The host is shared with a workstream that runs virtual machines: nothing compiles beside one.
+        guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
+                               timeout=10)
+        if guard.returncode != 1:
+            self.skipTest(f"a virtual machine runs on this host (pgrep {guard.returncode}: {guard.stdout.split()}); "
+                          "the worker harness is not compiled beside it")
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
             source, binary = Path(temp) / "harness.cpp", Path(temp) / "harness"
             source.write_text(HARNESS)

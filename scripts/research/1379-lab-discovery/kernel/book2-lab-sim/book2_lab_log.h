@@ -31,6 +31,8 @@ u32 book2_lab_instance(struct device *dev);
 
 __printf(2, 3) void book2_lab_record_instance(u32 instance, const char *fmt, ...);
 __printf(2, 3) void book2_lab_record(struct device *dev, const char *fmt, ...);
+/* As book2_lab_record, returning the record's sequence number, or 0 when it was dropped. */
+__printf(2, 3) u64 book2_lab_record_seq(struct device *dev, const char *fmt, ...);
 
 /* A name as one word: spaces become underscores. */
 void book2_lab_label(char *out, size_t size, const char *name);

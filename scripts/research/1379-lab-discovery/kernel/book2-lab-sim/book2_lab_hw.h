@@ -93,6 +93,19 @@ int book2_lab_sensor_stream(struct lab_sensor *s, bool on, u32 width, u32 height
 const char *book2_lab_sensor_power(struct device *cio2, unsigned int port);
 /* "emitter <lit or dark> detector <on or off> calibrated <0 or 1> cutoff <...> strobe <0 or 1> seq <n>" */
 void book2_lab_sensor_optics_show(struct seq_file *m);
+/*
+ * The s_ctrl of V4L2_CID_FLASH_STROBE_OE with a value that differs from the
+ * cache: cached, and written to the strobe register while streaming.
+ */
+void book2_lab_sensor_strobe(struct lab_sensor *s, bool on);
+/*
+ * The optics model (book2_lab_sensor.c), a model and not optics evidence:
+ * "cutoff engage", "cutoff release" or "detector calibrate"; -EINVAL for any
+ * other command.
+ */
+int book2_lab_optics_command(const char *cmd);
+/* Arms "cutoff-missing" or "detector-absent"; -EINVAL for any other name. */
+int book2_lab_optics_arm(const char *name);
 
 /* The one call the sensor makes into the DMA model: the start or the end of its frame FRAME. */
 void book2_lab_frame(struct lab_sensor *s, unsigned int frame, bool end);

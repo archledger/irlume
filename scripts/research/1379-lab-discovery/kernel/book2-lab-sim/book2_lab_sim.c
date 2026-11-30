@@ -266,8 +266,13 @@ static int sim_try_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
+/* The core calls this for a changed value only (v4l2-ctrls-core.c:2708-2711). */
 static int sim_s_ctrl(struct v4l2_ctrl *ctrl)
 {
+	struct sim_handler *lab_h = container_of(ctrl->handler, struct sim_handler, hdl);
+
+	if (ctrl->id == V4L2_CID_FLASH_STROBE_OE)
+		book2_lab_sensor_strobe(&container_of(lab_h, struct sim_sensor, ctrls)->lab, ctrl->val);
 	return 0;
 }
 
@@ -723,6 +728,9 @@ static void sim_sensor_controls(struct sim_sensor *s)
 				       V4L2_CAMERA_ORIENTATION_EXTERNAL, 0, d->orientation);
 		v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_CAMERA_SENSOR_ROTATION, 0, 0, 1, 0);
 	}
+	/* The OV7251 backport's strobe output (ov7251.c:1685-1687 at 0126416f): boolean, default 0. */
+	if (d->strobe)
+		v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_FLASH_STROBE_OE, 0, 1, 1, 0);
 	s->sd.ctrl_handler = hdl;
 }
 
@@ -1041,6 +1049,9 @@ static int sim_fault(struct sim_instance *inst, const char *text)
 	strscpy(buf, text, sizeof(buf));
 	name = strsep(&arg, " ");
 
+	/* The optics model's faults take no number. */
+	if (!strcmp(name, "cutoff-missing") || !strcmp(name, "detector-absent"))
+		return arg ? -EINVAL : book2_lab_optics_arm(name);
 	if (!arg)
 		return book2_lab_cio2_arm(&inst->cio2_pdev->dev, name, -1);
 	if (kstrtouint(arg, 10, &n) || n > INT_MAX)
@@ -1099,6 +1110,10 @@ static ssize_t sim_control_write(struct file *file, const char __user *ubuf, siz
 		atomic_set(&sim_pause_point, SIM_PAUSE_FRONT_FMT);
 	} else if (!strncmp(cmd, "fault ", 6)) {
 		ret = sim_fault(sim_current, cmd + 6);
+	} else if (!strcmp(cmd, "cutoff engage") || !strcmp(cmd, "cutoff release") ||
+		   !strcmp(cmd, "detector calibrate")) {
+		/* The optics model records each command itself, as model-optics. */
+		ret = book2_lab_optics_command(cmd);
 	} else if (!strcmp(cmd, "resume")) {
 		book2_lab_record_instance(sim_current->id, "control resume");
 		WRITE_ONCE(sim_paused, false);

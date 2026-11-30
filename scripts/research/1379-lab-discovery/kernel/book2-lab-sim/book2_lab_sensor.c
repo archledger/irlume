@@ -9,8 +9,21 @@
  * interrupt context, through book2_lab_frame(). Exposure is not modelled.
  * Two faults fire once in s_stream: sensor-start-fail refuses the streaming
  * bit after the strobe write, sensor-stop-fail refuses the standby write.
- * The strobe control arrives later: the cache stays 0, so the emitter stays
- * dark and the optics model holds its state before any record.
+ *
+ * The OV7251 strobe, V4L2_CID_FLASH_STROBE_OE as the backport registers it
+ * (ov7251.c:1685-1687 at 0126416f), keeps a cached value and a register bit:
+ * a write while idle is cached only, a write while streaming reaches the
+ * register, s_stream(1) writes the cached value before the streaming bit and
+ * s_stream(0) leaves both. A write of the cached value never reaches the model
+ * (v4l2-ctrls-core.c:2708-2711).
+ *
+ * The optics model around it is a model, not optics: an emitter lit exactly
+ * while the strobe sensor streams with its strobe register set and the cutoff
+ * released; an independent end-of-emission cutoff; and a detector that, once
+ * calibrated, records each emitter transition. Its records have the kind
+ * model-optics and are never optical evidence. Two faults: cutoff-missing
+ * refuses the next cutoff engage, detector-absent silences the detector from
+ * the next emitter transition until it is calibrated again.
  */
 
 #include <linux/hrtimer.h>
@@ -27,6 +40,17 @@
 static LIST_HEAD(book2_lab_sensors);
 static DEFINE_MUTEX(book2_lab_sensors_lock);	/* the list and the faults; sensors are never freed */
 static struct lab_sensor *book2_lab_strobe_sensor;	/* the last OV7251 registered */
+/*
+ * The optics model's state. Its lock is never taken with
+ * book2_lab_sensors_lock held, nor that lock under it, and it covers the
+ * strobe sensor's cache and register.
+ */
+static DEFINE_MUTEX(book2_lab_optics_lock);
+static struct {
+	bool lit, detector, calibrated, cutoff;
+	bool cutoff_missing, absent_armed, absent;	/* the two faults: armed, and fired and lasting */
+	u64 seq;	/* the last model-optics record */
+} book2_lab_optics;
 /* The armed sensor faults, for the sensors of one CIO2 device. */
 static struct {
 	struct device *cio2;
@@ -50,6 +74,8 @@ static enum hrtimer_restart book2_lab_sensor_tick(struct hrtimer *timer)
 	return HRTIMER_RESTART;
 }
 
+static void book2_lab_optics_settle(void);
+
 /*
  * The removal of CIO2's driver: nothing of the model may touch its tables
  * afterwards. A sensor whose timer stops no longer streams.
@@ -58,15 +84,18 @@ static void book2_lab_sensors_cancel(struct device *cio2)
 {
 	struct lab_sensor *s;
 
-	guard(mutex)(&book2_lab_sensors_lock);
-	list_for_each_entry(s, &book2_lab_sensors, list) {
-		if (s->cio2 != cio2)
-			continue;
-		hrtimer_cancel(&s->timer);
-		s->in_frame = false;
-		if (READ_ONCE(s->power) == LAB_SENSOR_STREAMING)
-			WRITE_ONCE(s->power, LAB_SENSOR_STANDBY);
+	scoped_guard(mutex, &book2_lab_sensors_lock) {
+		list_for_each_entry(s, &book2_lab_sensors, list) {
+			if (s->cio2 != cio2)
+				continue;
+			hrtimer_cancel(&s->timer);
+			s->in_frame = false;
+			if (READ_ONCE(s->power) == LAB_SENSOR_STREAMING)
+				WRITE_ONCE(s->power, LAB_SENSOR_STANDBY);
+		}
 	}
+	/* A strobe sensor that stopped streaming darkens the emitter. */
+	book2_lab_optics_settle();
 }
 
 int book2_lab_sensor_arm(struct device *cio2, const char *name)
@@ -118,7 +147,103 @@ void book2_lab_sensor_init(struct lab_sensor *s, struct device *dev, const char 
 	guard(mutex)(&book2_lab_sensors_lock);
 	list_add_tail(&s->list, &book2_lab_sensors);
 	if (strobe)
-		book2_lab_strobe_sensor = s;
+		WRITE_ONCE(book2_lab_strobe_sensor, s);
+}
+
+/*
+ * Called with the optics lock held, after a change of a sensor's streaming,
+ * the strobe register or the cutoff: records the emitter's transition, if
+ * any, and what the detector sees of it.
+ */
+static void book2_lab_optics_update(void)
+{
+	struct lab_sensor *lab_s = READ_ONCE(book2_lab_strobe_sensor);
+	struct device *lab_dev = lab_s ? lab_s->dev : NULL;
+	bool lab_lit = lab_s && READ_ONCE(lab_s->power) == LAB_SENSOR_STREAMING && lab_s->strobe_reg &&
+		       !book2_lab_optics.cutoff;
+
+	lockdep_assert_held(&book2_lab_optics_lock);
+	if (lab_lit == book2_lab_optics.lit)
+		return;
+	book2_lab_optics.lit = lab_lit;
+	book2_lab_optics.seq = book2_lab_record_seq(lab_dev, "model-optics emitter %s",
+						    lab_lit ? "lit" : "dark");
+	if (book2_lab_optics.absent_armed) {
+		/* detector-absent fires at this transition and lasts until the next calibration. */
+		book2_lab_optics.absent_armed = false;
+		book2_lab_optics.absent = true;
+		book2_lab_record(lab_dev, "fault detector-absent fired");
+	}
+	if (!book2_lab_optics.calibrated || book2_lab_optics.absent)
+		return;
+	book2_lab_optics.detector = lab_lit;
+	book2_lab_optics.seq = book2_lab_record_seq(lab_dev, "model-optics detector %s",
+						    lab_lit ? "on" : "off");
+}
+
+static void book2_lab_optics_settle(void)
+{
+	guard(mutex)(&book2_lab_optics_lock);
+	book2_lab_optics_update();
+}
+
+void book2_lab_sensor_strobe(struct lab_sensor *s, bool on)
+{
+	guard(mutex)(&book2_lab_optics_lock);
+	s->strobe_cached = on;
+	if (READ_ONCE(s->power) != LAB_SENSOR_STREAMING) {
+		/* Idle: the backport writes no register and keeps the value for the next s_stream(1). */
+		book2_lab_dev_record(s->dev, s->name, "sensor", "strobe cached=%d write=none", on);
+		return;
+	}
+	s->strobe_reg = on;
+	book2_lab_dev_record(s->dev, s->name, "sensor", "strobe cached=%d write=%s", on,
+			     on ? "on" : "off");
+	book2_lab_optics_update();
+}
+
+int book2_lab_optics_arm(const char *name)
+{
+	guard(mutex)(&book2_lab_optics_lock);
+	if (!strcmp(name, "cutoff-missing"))
+		book2_lab_optics.cutoff_missing = true;
+	else if (!strcmp(name, "detector-absent"))
+		book2_lab_optics.absent_armed = true;
+	else
+		return -EINVAL;
+	return 0;
+}
+
+int book2_lab_optics_command(const char *cmd)
+{
+	struct lab_sensor *lab_s = READ_ONCE(book2_lab_strobe_sensor);
+	struct device *lab_dev = lab_s ? lab_s->dev : NULL;
+
+	guard(mutex)(&book2_lab_optics_lock);
+	if (!strcmp(cmd, "cutoff engage")) {
+		if (book2_lab_optics.cutoff_missing) {
+			/* cutoff-missing: the cutoff does not engage, so the emitter keeps its state. */
+			book2_lab_optics.cutoff_missing = false;
+			book2_lab_record(lab_dev, "fault cutoff-missing fired");
+			book2_lab_optics.seq = book2_lab_record_seq(lab_dev, "model-optics cutoff missing");
+			return 0;
+		}
+		book2_lab_optics.cutoff = true;
+		book2_lab_optics.seq = book2_lab_record_seq(lab_dev, "model-optics cutoff engaged");
+	} else if (!strcmp(cmd, "cutoff release")) {
+		book2_lab_optics.cutoff = false;
+		book2_lab_optics.seq = book2_lab_record_seq(lab_dev, "model-optics cutoff released");
+	} else if (!strcmp(cmd, "detector calibrate")) {
+		/* A calibration ends a fired detector-absent. */
+		book2_lab_optics.calibrated = true;
+		book2_lab_optics.absent = false;
+		book2_lab_optics.seq = book2_lab_record_seq(lab_dev, "model-optics detector calibrated");
+		return 0;
+	} else {
+		return -EINVAL;
+	}
+	book2_lab_optics_update();
+	return 0;
 }
 
 int book2_lab_sensor_stream(struct lab_sensor *s, bool on, u32 width, u32 height, s32 hblank,
@@ -139,6 +264,8 @@ int book2_lab_sensor_stream(struct lab_sensor *s, bool on, u32 width, u32 height
 		/* The standby register only; the strobe register and its cache stay. */
 		WRITE_ONCE(s->power, LAB_SENSOR_STANDBY);
 		book2_lab_dev_record(s->dev, s->name, "sensor", "standby");
+		if (s->strobe)
+			book2_lab_optics_settle();
 		return 0;
 	}
 	if (pixel_rate <= 0 || hblank < 0 || vblank < 0)
@@ -160,7 +287,11 @@ int book2_lab_sensor_stream(struct lab_sensor *s, bool on, u32 width, u32 height
 	if (fail)
 		book2_lab_record(s->dev, "fault sensor-start-fail fired");
 	if (s->strobe) {
-		/* As the backport does: the strobe register takes the cached value first. */
+		/*
+		 * As the backport does (ov7251.c:1401-1410 at 0126416f): the strobe
+		 * register takes the cached value first.
+		 */
+		guard(mutex)(&book2_lab_optics_lock);
 		s->strobe_reg = s->strobe_cached;
 		book2_lab_dev_record(s->dev, s->name, "sensor", "strobe cached=%d write=%s",
 				     s->strobe_cached, s->strobe_reg ? "on" : "off");
@@ -173,6 +304,9 @@ int book2_lab_sensor_stream(struct lab_sensor *s, bool on, u32 width, u32 height
 	}
 	WRITE_ONCE(s->power, LAB_SENSOR_STREAMING);
 	book2_lab_dev_record(s->dev, s->name, "sensor", "stream-on");
+	/* The streaming bit lights the emitter if the strobe register is set and the cutoff released. */
+	if (s->strobe)
+		book2_lab_optics_settle();
 	/* The first frame starts one period later. */
 	hrtimer_start(&s->timer, s->period, HRTIMER_MODE_REL_HARD);
 	return 0;
@@ -195,10 +329,12 @@ const char *book2_lab_sensor_power(struct device *cio2, unsigned int port)
 
 void book2_lab_sensor_optics_show(struct seq_file *m)
 {
-	bool strobe;
+	struct lab_sensor *lab_s = READ_ONCE(book2_lab_strobe_sensor);
 
-	scoped_guard(mutex, &book2_lab_sensors_lock)
-		strobe = book2_lab_strobe_sensor && book2_lab_strobe_sensor->strobe_reg;
-	/* No optics record exists yet: the emitter is dark and seq names no record. */
-	seq_printf(m, "emitter dark detector off calibrated 0 cutoff released strobe %d seq 0\n", strobe);
+	guard(mutex)(&book2_lab_optics_lock);
+	/* seq is 0 until the first model-optics record. */
+	seq_printf(m, "emitter %s detector %s calibrated %d cutoff %s strobe %d seq %llu\n",
+		   book2_lab_optics.lit ? "lit" : "dark", book2_lab_optics.detector ? "on" : "off",
+		   book2_lab_optics.calibrated, book2_lab_optics.cutoff ? "engaged" : "released",
+		   lab_s && lab_s->strobe_reg, book2_lab_optics.seq);
 }

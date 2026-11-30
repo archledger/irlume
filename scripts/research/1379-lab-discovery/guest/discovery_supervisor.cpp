@@ -173,6 +173,11 @@ const std::vector<StreamCase> kStreamCases = {
     {"sensor-stop-fail", {"IR"}, {"sensor-stop-fail"}, false, false},
     {"frame-faults", {"IR"}, {"frame-drop 2", "frame-short 5", "frame-stall 7"}, false, false},
     {"frame-repeat", {"IR"}, {"frame-repeat 2"}, false, false},
+    {"strobe-idle-then-stream", {"IR"}, {}, true, false},
+    {"strobe-left-armed", {"IR"}, {}, true, true},
+    {"cutoff-missing", {"IR"}, {"cutoff-missing"}, true, true},
+    {"detector-absent", {"IR"}, {"detector-absent"}, true, false},
+    {"detector-uncalibrated", {"IR"}, {}, false, false},
 };
 
 const StreamCase *stream_case(const std::string &name)

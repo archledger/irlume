@@ -3,7 +3,8 @@
 // `/lab/stream-worker <case>`. The trusted supervisor starts it with fd 4
 // (control pipe) and fd 5 (report pipe) and grants it the case's routes,
 // whose nodes it names in the environment. It writes READY, waits for go,
-// may ask the supervisor to arm a fault, and reports one line: `OK
+// may ask the supervisor to arm a fault or to engage or release the modeled
+// cutoff, and reports one line: `OK
 // <key=value> ...` or `FAIL <step> <errno>`. The report is an event the host
 // compares exactly; every stop is judged from the driver's records. It reads
 // two words of each synthetic frame and reports no pixel bytes, only frame
@@ -304,12 +305,24 @@ int streamon(const Route &r)
     return xioctl(r.video, VIDIOC_STREAMON, &type) == 0 ? 0 : errno;
 }
 
+// Unmaps the buffers of a stream before the next stream's REQBUFS 0 frees them, so the next
+// stream's maps are indexed by its own buffers.
+void unmap(Route &r)
+{
+    for (size_t i = 0; i < r.maps.size(); i++)
+        if (munmap(const_cast<uint8_t *>(r.maps[i]), r.lengths[i]) != 0)
+            failed("munmap", errno);
+    r.maps.clear();
+    r.lengths.clear();
+}
+
 // A stream's setup up to STREAMON: REQBUFS 0; enable the sensor's link; the sensor format and the
 // receiver's sink format; VBLANK; the video format; REQBUFS 4; four buffers queued; FRAME_SYNC
 // subscribed on the receiver. The sensor's active format reset VBLANK to its default, so VBLANK is
 // set after it.
 void prepare(Route &r, const Setup &s)
 {
+    unmap(r);
     reqbufs(r, 0);
     enable_link(r, s.sensor);
     v4l2_subdev_format f = bus_format(s.code, s.width, s.height);
@@ -481,18 +494,30 @@ std::string pairs(const Capture &c)
 }
 
 // Every frame complete but for an unwritten tail, at the format's size: the driver keeps bytesused
-// at the payload whatever the DMA wrote (ipu3-cio2.c:584-588), so a short frame shows only in its words.
+// at the payload whatever the DMA wrote, reading the bytes received (ipu3-cio2.c:578) only to compare
+// them with the payload and warn (:589-592), so a short frame shows only in its words.
 void whole_frames(const Capture &c)
 {
     if (!c.framed || c.pairs.size() != c.seq.size() || c.bytes != std::set<unsigned> {kIr.sizeimage})
         failed("frame", EINVAL);
 }
 
+std::string bytes_of(const Capture &c)
+{
+    return c.bytes.size() == 1 ? std::to_string(*c.bytes.begin()) : c.bytes.empty() ? "none" : "mixed";
+}
+
 std::string summary(const Capture &c)
 {
-    const std::string bytes = c.bytes.size() == 1 ? std::to_string(*c.bytes.begin()) : c.bytes.empty() ? "none" : "mixed";
     return "OK frames=" + std::to_string(c.seq.size()) + " seq=" + join(c.seq) + " sync=" + sync_range(c.sync) +
-           " bytes=" + bytes + " words=" + (c.words && !c.seq.empty() ? "ok" : "bad");
+           " bytes=" + bytes_of(c) + " words=" + (c.words && !c.seq.empty() ? "ok" : "bad");
+}
+
+// The summary's fields in one: <frames>:<sequences>:<FRAME_SYNC sequences>:<bytes>:<words>.
+std::string brief(const Capture &c)
+{
+    return std::to_string(c.seq.size()) + ":" + join(c.seq) + ":" + sync_range(c.sync) + ":" + bytes_of(c) + ":" +
+           (c.words && !c.seq.empty() ? "ok" : "bad");
 }
 
 // The IR setup; four dequeues with poll; every FRAME_SYNC event read; STREAMOFF.
@@ -819,6 +844,115 @@ std::string frame_repeat()
     return "OK frames=" + std::to_string(c.seq.size()) + " pairs=" + pairs(c) + " repeat=" + join(behind);
 }
 
+// The OV7251 strobe, V4L2_CID_FLASH_STROBE_OE on the sensor: its readback is the model's cached value.
+int strobe_readback(const Route &r)
+{
+    v4l2_control control {V4L2_CID_FLASH_STROBE_OE, -1};
+    must(r.sensor, VIDIOC_G_CTRL, &control, "strobe");
+    return control.value;
+}
+
+// Writes VALUE to the strobe control and returns its readback.
+int strobe(const Route &r, int value)
+{
+    v4l2_control control {V4L2_CID_FLASH_STROBE_OE, value};
+    must(r.sensor, VIDIOC_S_CTRL, &control, "strobe");
+    return strobe_readback(r);
+}
+
+// A lit IR stream after its setup: four dequeues with poll and every FRAME_SYNC event read, then the
+// case's STEP, "strobe-off" (strobe 0 while streaming) or "cutoff" (the supervisor engages the modeled
+// cutoff), then STREAMOFF. After a step the worker waits for the FRAME_SYNC event of a frame after
+// sequence 5, so frames go on past the step and the records show the sensor still streaming. TAG
+// numbers the fields of one of several streams, which report in brief.
+std::string lit_stream(Route &r, const std::string &step, const std::string &tag)
+{
+    Capture c(5);
+    for (unsigned i = 0; i < kBuffers; i++)
+        if (int e = dequeue(r, c))
+            failed("dqbuf", e);
+    drain_events(r, c);
+    std::string line = tag.empty() ? summary(c).substr(3) : "stream" + tag + "=" + brief(c);
+    if (step == "strobe-off") {
+        line += " streaming-strobe" + tag + "=" + std::to_string(strobe(r, 0));
+    } else if (step == "cutoff") {
+        ask("cutoff engage", "done");
+        line += " engage" + tag + "=done";
+    } else if (!step.empty()) {
+        failed("step", EINVAL);
+    }
+    const long deadline = now_ms() + kDequeueMs;
+    while (!step.empty() && !c.later) {
+        const long left = deadline - now_ms();
+        if (left <= 0)
+            failed("frame", ETIMEDOUT);
+        pollfd fd = {r.receiver, POLLPRI, 0};
+        if (poll(&fd, 1, static_cast<int>(left)) < 0 && errno != EINTR)
+            failed("poll", errno);
+        drain_events(r, c);
+    }
+    return line + " streamoff" + tag + "=" + std::to_string(streamoff(r));
+}
+
+// Strobe 1 while idle; the IR setup; strobe 0 while streaming; STREAMOFF.
+std::string strobe_idle_then_stream()
+{
+    Route r = open_ir();
+    const int idle = strobe(r, 1);
+    ir_setup(r);
+    return "OK idle-strobe=" + std::to_string(idle) + " " + lit_stream(r, "strobe-off", "");
+}
+
+// Strobe 1 while idle; the IR setup; cutoff engage while lit; STREAMOFF; cutoff release; the second
+// stream, from REQBUFS 0 through the IR setup again, lit by the cache; cutoff engage; STREAMOFF.
+std::string strobe_left_armed()
+{
+    Route r = open_ir();
+    const int idle = strobe(r, 1);
+    ir_setup(r);
+    const std::string first = lit_stream(r, "cutoff", "1");
+    ask("cutoff release", "done");
+    const int armed = strobe_readback(r);
+    ir_setup(r);
+    const std::string second = lit_stream(r, "cutoff", "2");
+    return "OK idle-strobe=" + std::to_string(idle) + " " + first + " release=done strobe=" + std::to_string(armed) +
+           " " + second;
+}
+
+// Strobe 1 while idle; cutoff-missing; the IR setup; cutoff engage; STREAMOFF. strobe= is the readback
+// after the stop, where the cache stays.
+std::string cutoff_missing()
+{
+    Route r = open_ir();
+    const int idle = strobe(r, 1);
+    ask("arm cutoff-missing", "armed");
+    ir_setup(r);
+    const std::string stream = lit_stream(r, "cutoff", "");
+    return "OK idle-strobe=" + std::to_string(idle) + " " + stream + " strobe=" + std::to_string(strobe_readback(r));
+}
+
+// detector-absent; strobe 1 while idle; the IR setup; STREAMOFF. The worker sees what any capture
+// client sees; the mismatch shows only in the records.
+std::string detector_absent()
+{
+    ask("arm detector-absent", "armed");
+    Route r = open_ir();
+    const int idle = strobe(r, 1);
+    ir_setup(r);
+    const std::string stream = lit_stream(r, "", "");
+    return "OK idle-strobe=" + std::to_string(idle) + " " + stream + " strobe=" + std::to_string(strobe_readback(r));
+}
+
+// Strobe 1 while idle; the IR setup; STREAMOFF, with the detector never calibrated.
+std::string detector_uncalibrated()
+{
+    Route r = open_ir();
+    const int idle = strobe(r, 1);
+    ir_setup(r);
+    const std::string stream = lit_stream(r, "", "");
+    return "OK idle-strobe=" + std::to_string(idle) + " " + stream + " strobe=" + std::to_string(strobe_readback(r));
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -856,6 +990,16 @@ int main(int argc, char **argv)
             line = frame_faults();
         else if (name == "frame-repeat")
             line = frame_repeat();
+        else if (name == "strobe-idle-then-stream")
+            line = strobe_idle_then_stream();
+        else if (name == "strobe-left-armed")
+            line = strobe_left_armed();
+        else if (name == "cutoff-missing")
+            line = cutoff_missing();
+        else if (name == "detector-absent")
+            line = detector_absent();
+        else if (name == "detector-uncalibrated")
+            line = detector_uncalibrated();
         else
             failed("case", EINVAL);
     } catch (const Failure &f) {

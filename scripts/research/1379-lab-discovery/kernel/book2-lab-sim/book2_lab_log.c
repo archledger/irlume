@@ -56,10 +56,12 @@ static void book2_lab_drop(void)
 	raw_spin_unlock_irqrestore(&book2_lab_log.lock, flags);
 }
 
-static __printf(2, 0) void book2_lab_vrecord(u32 instance, const char *fmt, va_list ap)
+/* Returns the record's sequence number, or 0 when it was dropped. */
+static __printf(2, 0) u64 book2_lab_vrecord(u32 instance, const char *fmt, va_list ap)
 {
 	char text[BOOK2_LAB_TEXT];
 	unsigned long flags;
+	u64 lab_seq = 0;
 	int len;
 
 	len = vsnprintf(text, sizeof(text), fmt, ap);
@@ -75,8 +77,10 @@ static __printf(2, 0) void book2_lab_vrecord(u32 instance, const char *fmt, va_l
 		r->tgid = !in_task() || (current->flags & PF_KTHREAD) ? -1 : task_tgid_nr(current);
 		strscpy(r->text, text, sizeof(r->text));
 		book2_lab_log.count++;
+		lab_seq = r->seq;
 	}
 	raw_spin_unlock_irqrestore(&book2_lab_log.lock, flags);
+	return lab_seq;
 }
 
 void book2_lab_record_instance(u32 instance, const char *fmt, ...)
@@ -95,6 +99,17 @@ void book2_lab_record(struct device *dev, const char *fmt, ...)
 	va_start(ap, fmt);
 	book2_lab_vrecord(book2_lab_instance(dev), fmt, ap);
 	va_end(ap);
+}
+
+u64 book2_lab_record_seq(struct device *dev, const char *fmt, ...)
+{
+	va_list ap;
+	u64 lab_seq;
+
+	va_start(ap, fmt);
+	lab_seq = book2_lab_vrecord(book2_lab_instance(dev), fmt, ap);
+	va_end(ap);
+	return lab_seq;
 }
 
 void book2_lab_label(char *out, size_t size, const char *name)

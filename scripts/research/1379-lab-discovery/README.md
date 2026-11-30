@@ -305,6 +305,99 @@ Notes on the stream cases:
 - **Two receivers.** A `start` record names the deliveries so far, and its
   `done` may carry one more.
 
+## The OV7251 strobe and the optics model
+
+The simulated OV7251 has `V4L2_CID_FLASH_STROBE_OE` (`0x9c090e`) on its
+control handler, as the sensor driver's backport registers it: boolean, 0
+to 1, default 0. The model keeps the control's cached value and the strobe
+register bit, and the control reads back the cached value.
+
+| Input | State | Model |
+| --- | --- | --- |
+| a write of a new value | not streaming | cached, no register write: `strobe cached=<v> write=none` |
+| a write of a new value | streaming | the register takes it: `strobe cached=<v> write=<on or off>` |
+| a write of the cached value | either | no strobe record; the control's `ctrl` record is still written |
+| the call `s_stream(1)` | either | the register takes the cached value before the streaming bit |
+| the call `s_stream(0)` | streaming | the standby register only; the strobe register and the cache stay |
+
+Around the sensor, the lab models the camera's optics:
+
+- **Emitter.** It is lit exactly while the sensor streams with the strobe
+  register set and the cutoff released. Each transition records
+  `model-optics emitter <lit or dark>`.
+- **Cutoff.** An independent end-of-emission cutoff. The control commands
+  `cutoff engage` and `cutoff release` record
+  `model-optics cutoff <engaged or released>`. Engaged, it darkens the
+  emitter. Released, it lets the emitter return to its natural state.
+- **Detector.** After `detector calibrate`, which records
+  `model-optics detector calibrated`, it records
+  `model-optics detector <on or off>` at each emitter transition.
+  Uncalibrated, it records nothing.
+- **Faults.** `cutoff-missing` fires at the next `cutoff engage`: it
+  records `model-optics cutoff missing`, and the cutoff does not engage.
+  `detector-absent` fires at the next emitter transition and lasts: the
+  detector records nothing until the next `detector calibrate`.
+
+The worker asks for the cutoff with `cutoff engage` and `cutoff release`
+requests, which the supervisor performs and answers `done`. After the report
+the supervisor prints the `model-optics` file's one line as `MODEL-OPTICS`,
+without its `seq`.
+
+Five stream cases use the model, each with its own report line:
+
+- `strobe-idle-then-stream`: the idle write is cached, `STREAMON` reapplies
+  it, and the write while streaming reaches the register. It reports
+  `OK idle-strobe=1 frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok streaming-strobe=0 streamoff=0`.
+- `strobe-left-armed`: the cutoff ends emission in each stream, and the
+  cache, left at 1, lights the second stream. It reports
+  `OK idle-strobe=1 stream1=4:2,3,4,5:0-5:399360:ok engage1=done streamoff1=0 release=done strobe=1 stream2=4:2,3,4,5:0-5:399360:ok engage2=done streamoff2=0`.
+- `cutoff-missing`: the emitter stays lit until the stop. It reports
+  `OK idle-strobe=1 frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok engage=done streamoff=0 strobe=1`.
+- `detector-absent`: the emitter is lit and dark while the calibrated
+  detector records nothing. It reports
+  `OK idle-strobe=1 frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok streamoff=0 strobe=1`.
+- `detector-uncalibrated`: no detector record at all. It reports the same
+  line as `detector-absent`.
+
+The report fields:
+
+- `idle-strobe`, `streaming-strobe` and `strobe`: the control's readback
+  after the idle write, after the write while streaming, and after a stop.
+- `stream1` and `stream2`: one field per stream,
+  `<frames>:<sequences>:<FRAME_SYNC sequences>:<bytes>:<words>`.
+- `engage` and `release`: the supervisor's answer to the cutoff request.
+
+The worker cannot see the emitter or the detector. The records show them,
+and the verifier judges them. `detector-absent` and `detector-uncalibrated`
+report the same line: only the records tell a lit emitter with a silent,
+calibrated detector, the mismatch a consumer must catch, from a detector
+that was never calibrated.
+
+A worker's step during a stream (a strobe write, a cutoff request) comes
+after its fourth dequeue, sequence 5's. The worker then waits for the
+`FRAME_SYNC` event of frame 6, so the records show frames going on after
+the step. Frame 6 starts about 48 ms after sequence 5's end. The step's
+records are pinned after `done 5`, so a step slower than that fails the
+case, and such a refusal is a recorded rerun.
+
+`strobe-left-armed` is the first case with two streams on one port. A stream
+begins at the `stream-on` record of the port's sensor, and the rule judges
+each stream on its own. Each stream begins with `REQBUFS` 0, so its frames
+number from 0 and land in slots 2 to 5. A stream's last block needs no
+`ends` suffix.
+
+What the model leaves out:
+
+- The backport's `0xaa` pattern, which lights alternate frames: the modeled
+  emitter is lit for the whole stream.
+- The backport's 1 s autosuspend.
+- A failed strobe write.
+- System resume.
+
+`model-optics` records are a model's. They are never optical evidence: no
+light is emitted or measured. The emitter, the cutoff and the detector stand
+for what a consumer must check, not for what a real camera does.
+
 These results concern the simulated graph in this guest only. They say
 nothing about the real Book 2 graph, its drivers' effects, teardown,
 optical state or authentication. B04 through B11 need their own plan and

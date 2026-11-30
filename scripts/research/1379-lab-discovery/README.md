@@ -279,7 +279,9 @@ own FBPT and LOP tables from its read pointer, halts at an entry without
 `VALID`, writes the frame's synthetic words and raises the simulated
 interrupt. Every 8-byte word of a frame carries the sensor's frame number
 and the word's offset, so a repeated or short frame differs from a fresh
-one. Kernel producers write `dma`, `sensor`, `stage`, `fault` and
+one; a report's `words=ok` says every word of every frame the worker
+dequeued is its frame's, with the frame number of the buffer's sequence.
+Kernel producers write `dma`, `sensor`, `stage`, `fault` and
 `model-optics` records into the effects log; a record no process wrote
 carries the role `kernel`. Records carry metadata only, never pixel bytes.
 

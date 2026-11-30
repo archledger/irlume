@@ -1204,6 +1204,55 @@ class StreamWorkerTests(unittest.TestCase):
         self.assertEqual(self.harness(4, "0,1,2,3,4,5"), "0-4")
         self.assertEqual(self.harness(4, "0,1", "2,3,4", "5"), "0-4")
 
+    def test_words_ok_checks_every_word(self):
+        # The worker's frame check on a synthetic frame of frame number 3, 64 words: whole, with one middle
+        # word changed, with the last word changed, and of another frame number.
+        words = r"""
+#include <cerrno>
+#include <cstdio>
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+
+int main()
+{
+    std::vector<uint8_t> f(512);
+    auto put = [&](size_t i, uint64_t w) {
+        for (unsigned b = 0; b < 8; b++)
+            f[8 * i + b] = static_cast<uint8_t>(w >> (8 * b));
+    };
+    for (size_t i = 0; i < 64; i++)
+        put(i, 3ULL << 40 | ((i * 0x9e3779b97f4a7c15ULL) & kLow));
+    const bool whole = whole_words(f.data(), f.size(), 3), other = whole_words(f.data(), f.size(), 4);
+    put(31, 0);
+    const bool middle = whole_words(f.data(), f.size(), 3);
+    put(31, 3ULL << 40 | ((31 * 0x9e3779b97f4a7c15ULL) & kLow));
+    put(63, 0);
+    const bool last = whole_words(f.data(), f.size(), 3);
+    std::printf("%d %d %d %d\n", whole, middle, last, other);
+    return 0;
+}
+"""
+        guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
+                               timeout=10)
+        if guard.returncode != 1:
+            self.skipTest(f"a virtual machine runs on this host (pgrep {guard.returncode}: {guard.stdout.split()}); "
+                          "the worker harness is not compiled beside it")
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
+            source, binary = Path(temp) / "words.cpp", Path(temp) / "words"
+            source.write_text(words)
+            build = subprocess.run(
+                ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1",
+                 "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(source), "-o", str(binary)),
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10,
+                                 env={"PATH": os.environ.get("PATH", "/usr/bin")})
+            self.assertEqual(run.stdout.split(), ["1", "0", "0", "0"])
+        # The dequeue's words= takes that check of every word.
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        self.assertIn("whole_words(frame, used, s)", worker)
+
     def test_a_reported_streamon_is_measured(self):
         # A report's streamon= field is the result STREAMON gave, never a literal that a failure would
         # have to throw before reaching.

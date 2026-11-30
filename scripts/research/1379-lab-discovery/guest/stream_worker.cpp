@@ -392,6 +392,18 @@ uint64_t word(const uint8_t *frame, size_t offset)
     return w;
 }
 
+// Whether every word of the USED bytes of FRAME is frame S's: S in the top bits, and the word's
+// index times 0x9e3779b97f4a7c15 in the low 40, as the DMA model writes them.
+bool whole_words(const uint8_t *frame, size_t used, uint64_t s)
+{
+    if (used < 8 || used % 8)
+        return false;
+    for (size_t i = 0; i < used / 8; i++)
+        if (word(frame, 8 * i) != (s << 40 | ((i * 0x9e3779b97f4a7c15ULL) & kLow)))
+            return false;
+    return true;
+}
+
 // Each event is dequeued as it arrives: FRAME_SYNC keeps one event per subscriber.
 void drain_events(const Route &r, Capture &c)
 {
@@ -457,7 +469,8 @@ int dequeue(const Route &r, Capture &c)
         } else {
             const uint64_t s = word(frame, 0) >> 40, last = (used - 8) / 8;
             const bool tail = word(frame, used - 8) == (s << 40 | ((last * 0x9e3779b97f4a7c15ULL) & kLow));
-            c.words = c.words && s == b.sequence && (word(frame, 0) & kLow) == 0 && tail;
+            // words= covers every word; the first and last words alone still tell a short frame.
+            c.words = c.words && s == b.sequence && whole_words(frame, used, s);
             c.framed = c.framed && (word(frame, 0) & kLow) == 0;
             c.pairs.emplace_back(b.sequence, static_cast<unsigned>(s));
             if (!tail)

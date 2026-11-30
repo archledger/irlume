@@ -4590,15 +4590,19 @@ impl App {
                         }
                     }
                     ProfilesOutcome::DaemonError(error) => {
-                        self.resume_new_enroll_on_load = None;
                         self.clear_source(Source::Profiles);
                         self.enroll_error = Some(error);
+                        if self.resume_new_enroll_on_load.take().is_some() {
+                            self.log('·', "paused enrollment not resumed: the face list did not load; begin enrollment again from Faces");
+                        }
                     }
                     ProfilesOutcome::Transport(error) => {
-                        self.resume_new_enroll_on_load = None;
                         self.clear_source(Source::Profiles);
                         self.enroll_error = None;
                         self.log('·', format!("profile list not refreshed: {error}"));
+                        if self.resume_new_enroll_on_load.take().is_some() {
+                            self.log('·', "paused enrollment not resumed: the face list did not load; begin enrollment again from Faces");
+                        }
                     }
                 }
                 self.recompute_checks();
@@ -4966,7 +4970,7 @@ impl App {
                     // lists, so it opens when that profile load lands (#1450).
                     self.resume_new_enroll_on_load = Some(self.resume_enroll_generation.take());
                     self.screen = SC_PROFILES;
-                    self.log('✓', "daemon is up; continuing enrollment");
+                    self.log('✓', "daemon is up; waiting for the face list");
                 } else if self.resume_enroll_generation.take() == self.profile_generation {
                     self.screen = SC_PROFILES;
                     self.log('✓', "daemon is up; continuing enrollment");
@@ -19545,6 +19549,10 @@ mod tests {
             app.input.is_none(),
             "the name prompt must wait for the profile load"
         );
+        assert!(app
+            .activity
+            .iter()
+            .any(|(_, line)| line == "daemon is up; waiting for the face list"));
         load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
         assert!(matches!(app.input, Some((_, _, Pending::EnrollName))));
         assert_eq!(app.input_profile_generation, Some([7; 16]));
@@ -19597,6 +19605,15 @@ mod tests {
                     .any(|(_, line)| line.starts_with("profile list not refreshed")));
             }
             assert!(app.input.is_none() && app.enroll.is_none());
+            assert!(
+                app.activity.iter().any(|(_, line)| line
+                    .starts_with("paused enrollment not resumed: the face list did not load")),
+                "the drop is visible in Activity"
+            );
+            assert!(!app
+                .activity
+                .iter()
+                .any(|(_, line)| line.contains("continuing enrollment")));
             // A later good load must not revive the dropped intent.
             load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
             assert!(app.input.is_none(), "the failed load dropped the intent");

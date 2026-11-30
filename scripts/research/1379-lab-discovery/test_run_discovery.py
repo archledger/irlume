@@ -751,6 +751,19 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in receipt.iterdir()),
                          ["invocation.txt", "qemu.log", "serial.log", "verified.txt"])
 
+    def test_a_virtual_machine_running_when_the_guest_exits_refuses_the_run(self):
+        # The fake pgrep finds nothing on its first call, before the boot, and process 4242 from its second.
+        seen = self.root / "pgrep.seen"
+        pgrep = self.root / "pgrep"
+        pgrep.write_text(f"#!/bin/sh\n[ \"$#\" = 2 ] && [ \"$1\" = -f ] && [ \"$2\" = '{rd.PGREP_PATTERN}' ] || exit 1\n"
+                         f"if [ -e '{seen}' ]; then echo 4242; exit 0; fi\n: >'{seen}'\nexit 1\n")
+        build = self.build(rd.EVIDENCE_IMAGES)
+        receipt = self.root / "receipt"
+        with self.assertRaisesRegex(ValueError, "another virtual machine runs on this host.*4242"):
+            rd.run_discovery(build, receipt, "stream-ir")
+        self.assertTrue((receipt / "qemu.log").is_file())
+        self.assertFalse((receipt / "verified.txt").exists())
+
     def test_development_only_build_is_refused_with_the_switch(self):
         for images in (("bzImage", "sim.cpio"), rd.EVIDENCE_IMAGES):
             build = self.build(images, marker=True)

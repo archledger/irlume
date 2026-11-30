@@ -337,6 +337,9 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     (receipt / "invocation.txt").write_text(version[0] + "\n" + "\n".join(args) + "\n")
     with (receipt / "qemu.log").open("w") as log:
         result = subprocess.run(args, timeout=TIMEOUT, stdout=log, stderr=log, **opts)
+    # The look before the boot cannot see a virtual machine that starts during the run: one still running when
+    # the guest exits refuses the run; one that starts and ends within the run is not seen.
+    vm_guard()
     if not serial.is_file() or serial.stat().st_size > MAX_SERIAL:
         raise ValueError("missing or oversized guest serial log")
     if case in CASES:

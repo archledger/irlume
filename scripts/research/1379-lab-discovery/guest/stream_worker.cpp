@@ -1196,9 +1196,20 @@ bool transformed(const uint8_t *frame, size_t used, const uint8_t *in, size_t in
     return true;
 }
 
-// The sequences the ImgU gave, per node, and whether every frame was the input's transform.
+// Whether T, in microseconds, is not before LAST, a node's previous timestamp; LAST becomes T.
+bool not_before(uint64_t &last, const timeval &t)
+{
+    const uint64_t us = static_cast<uint64_t>(t.tv_sec) * 1000000 + static_cast<uint64_t>(t.tv_usec);
+    const bool ok = us >= last;
+    last = us;
+    return ok;
+}
+
+// The sequences the ImgU gave, per node, each capture node's last timestamp, and whether every
+// frame was the input's transform.
 struct ImguFrames {
     std::vector<unsigned> in, out, vf, stat;
+    uint64_t last_out = 0, last_vf = 0, last_stat = 0;
     unsigned params = 0;
     bool words = true;
 };
@@ -1215,6 +1226,10 @@ void imgu_frame(const Imgu &g, ImguFrames &f, unsigned index, const uint8_t *con
     const Buffer vf = dequeue_imgu(g.nodes[kVf], kImguTypes[kVf]);
     const Buffer stat = dequeue_imgu(g.nodes[kStat], kImguTypes[kStat]);
     const Buffer input = dequeue_imgu(g.nodes[kIn], kImguTypes[kIn], dmabuf < 0 ? V4L2_MEMORY_MMAP : V4L2_MEMORY_DMABUF);
+    // A capture node's timestamps do not decrease from frame to frame.
+    if (!not_before(f.last_out, out.b.timestamp) || !not_before(f.last_vf, vf.b.timestamp) ||
+        !not_before(f.last_stat, stat.b.timestamp))
+        failed("imgu-stamp", EINVAL);
     f.out.push_back(out.b.sequence);
     f.vf.push_back(vf.b.sequence);
     f.stat.push_back(stat.b.sequence);

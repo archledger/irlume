@@ -1337,6 +1337,33 @@ int main()
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         self.assertIn("if (!stamped_as_pinned(buf.b))", worker)
 
+    def test_capture_timestamps_do_not_decrease(self):
+        # Each capture node's timestamps, frame after frame: equal or later passes, earlier fails.
+        source = r"""
+#include <cstdio>
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+
+int main()
+{
+    uint64_t last = 0;
+    timeval t {5, 10};
+    const bool first = not_before(last, t);
+    const bool same = not_before(last, t);
+    t.tv_usec = 9;
+    const bool earlier = not_before(last, t);
+    t = {6, 0};
+    const bool later = not_before(last, t);
+    std::printf("%d %d %d %d\n", first, same, earlier, later);
+    return 0;
+}
+"""
+        self.assertEqual(run_worker_harness(self, source).split(), ["1", "1", "0", "1"])
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        for node in ("out", "vf", "stat"):
+            self.assertIn(f"not_before(f.last_{node}, {node}.b.timestamp)", code_of(worker), node)
+
     def test_a_reported_streamon_is_measured(self):
         # A report's streamon= field is the result STREAMON gave, never a literal that a failure would
         # have to throw before reaching.

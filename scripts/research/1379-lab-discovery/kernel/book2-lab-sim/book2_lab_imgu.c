@@ -202,8 +202,9 @@ static void imgu_try_pix(const struct imgu_node *n, struct v4l2_pix_format_mplan
 		const u32 wa = n->id == IMGU_OUT ? 8 : 2, ha = n->id == IMGU_OUT ? 4 : 1;
 
 		pix->pixelformat = V4L2_PIX_FMT_NV12;
-		width = clamp(width, 32U, 4224U) & ~1U;
-		height = clamp(height, 32U, 3136U) & ~1U;
+		/* Made even upwards, as ipu3-css.c:145-148 aligns. */
+		width = ALIGN(clamp(width, 32U, 4224U), 2);
+		height = ALIGN(clamp(height, 32U, 3136U), 2);
 		width = DIV_ROUND_CLOSEST(max(32U, width), wa) * wa;
 		height = DIV_ROUND_CLOSEST(max(32U, height), ha) * ha;
 		bpl = ALIGN(width, 64);

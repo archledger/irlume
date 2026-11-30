@@ -483,6 +483,58 @@ class TighterInstrumentationTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
 
+    def test_added_calls_pragmas_and_function_bodies_stay_in_their_run(self):
+        statement = " \tq->format.width = 0;"
+        lab_function = ["+static void lab_f(void)", "+{"]
+        pragma = "instrumentation adds a pragma"
+        open_call = "instrumentation leaves a call open after its added lines"
+        continued = "instrumentation adds a line to a continued pinned line"
+        no_lab = "instrumentation adds a line without a lab name"
+        refused = {
+            "a pragma operator before a lab statement": ([" {", "+\t_Pragma(\"pack(1)\") lab_x = 1;", " }"], pragma),
+            "a pragma operator inside a lab function": ([" }"] + lab_function + ["+\t_Pragma(\"pack(1)\")", "+}"],
+                                                        pragma),
+            "a storage order pragma operator": ([" {", "+\t_Pragma(\"scalar_storage_order big-endian\") lab_x = 1;",
+                                                 " }"], pragma),
+            "a pragma operator after a comment": ([" {", "+\t/* lab_ */ _Pragma(\"pack(1)\")", " }"], pragma),
+            "a macro argument open across a pinned line": ([" {", "+\tbook2_lab_record(NULL, __stringify(",
+                                                            statement, "+\t));", " }"], open_call),
+            "a call open before pinned lines only": ([" {", "+\tlab_s = __stringify(", statement, " }"], open_call),
+            "a call open behind a character constant": ([" {", "+\tlab_s = __stringify('", statement, " }"],
+                                                         open_call),
+            "a call open at the end of the hunk": ([" {", "+\tlab_s = __stringify("], open_call),
+            "a call closed by an added line after a context line": ([" {", "+\tbook2_lab_record(NULL, \"%u\",",
+                                                                     statement, "+\t\t\t q->format.width);", " }"],
+                                                                    open_call),
+            "a line added to a continued pinned define": ([" #define CIO2_X(a) \\", "+lab_z", " \t(a + 1)"],
+                                                          continued),
+            "a line added after spaces behind the backslash": ([" #define CIO2_X(a) \\  ", "+lab_z", " \t(a + 1)"],
+                                                               continued),
+            "a removed line between": ([" #define CIO2_X(a) \\", "-\t(a)", "+lab_z", " \t(a + 1)"], continued),
+            "an empty nested function": ([" {", "+void lab_x(void)", "+{", "+\t}", "+\tq->format.width = 0;", "+\t{",
+                                          "+}", " }"], no_lab),
+        }
+        for name, (lines, message) in refused.items():
+            with self.subTest(name):
+                problems = lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines))
+                self.assertTrue(any(message in p for p in problems), (name, problems))
+        accepted = {
+            "a call closed on the last added line": [" {", "+\tbook2_lab_record(NULL, \"%u\",",
+                                                     "+\t\t\t q->format.width);", statement, " }"],
+            "a call over three added lines": [" {", "+\tbook2_lab_record(NULL, \"%u %u\",", "+\t\t\t q->format.width,",
+                                              "+\t\t\t q->format.height);", " }"],
+            "parentheses in literals of a continued call": [" {", "+\tbook2_lab_record(NULL, \"(%c\",",
+                                                            "+\t\t\t ')');", statement, " }"],
+            "a pragma operator in a comment": [" {", "+\tlab_v = 0; /* _Pragma(\"pack(1)\") */", " }"],
+            "a pragma operator in a string": [" {", "+\tbook2_lab_record(NULL, \"_Pragma(x)\");", " }"],
+            "a function body with nested braces": [" }"] + lab_function + [
+                "+\tif (lab_v) {", "+\t\tlab_v = 0;", "+\t}", "+\tstruct lab_s s = { 1, 2 };",
+                "+\t/* } { */", "+\tbook2_lab_record(NULL, \"}\");", "+}", "+", "+\tlab_after = 1;"],
+        }
+        for name, lines in accepted.items():
+            with self.subTest(name):
+                self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
+
     def test_removed_lines_carry_no_comment_state(self):
         bad = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "-#include <a.h> /* x", "+\tq->format.width = 0; /* lab_ */",
                                                 " }"])

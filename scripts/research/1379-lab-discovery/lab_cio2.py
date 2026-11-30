@@ -572,6 +572,8 @@ def _calls(lines) -> list:
 
 # A preprocessor line, # or its digraph %: first.
 DIRECTIVE = re.compile(r"\s*(?:#|%:)\s*(\w*)")
+# The pragma operator, a preprocessor line without a #.
+PRAGMA = re.compile(r"\b_Pragma\b")
 
 
 def check_additions(text: str) -> list:
@@ -579,14 +581,18 @@ def check_additions(text: str) -> list:
 
     Every added line is read by its code: comments stripped (a block comment must open and close within its
     run of added lines) and, for its structure, string literals and character constants blanked. No added
-    line ends in a backslash or is a preprocessor line other than #include, so no added text changes how the
-    compiler reads a pinned line.
+    line ends in a backslash, follows a pinned line that does, or is a preprocessor line other than #include
+    (the pragma operator included). A call an added line opens closes within its run of added lines, and an
+    added function ends at the brace that closes its body. So no added text changes how the compiler reads a
+    pinned line.
     """
     problems = []
     for f, h in _changed(text):
         open_call = 0
         function = None  # a function whose definition this hunk adds
         body = None
+        depth = 0  # the brace depth inside that function's definition
+        continued = False  # the last context line ends in a backslash
         # A comment an added line opens must close within its run of added lines, and a */ on an added line
         # must close a comment an added line of the same run opened. Removed lines are not in the new file.
         in_comment = False
@@ -600,14 +606,23 @@ def check_additions(text: str) -> list:
                 problems.append(f"instrumentation leaves a comment open after its added lines: {f.path} @@ "
                                 f"{h.header}")
                 in_comment = False
+            if tag == " " and open_call > 0:
+                problems.append(f"instrumentation leaves a call open after its added lines: {f.path} @@ "
+                                f"{h.header}")
+                open_call = 0
             if line is None:
                 break
+            if tag == " ":
+                continued = _blank_literals(line).rstrip().endswith("\\")
             if tag != "+":
                 if function is not None:
                     problems.append(f"instrumentation splits the definition of {function}: {f.path}")
                     function = None
                 continue
             where = f"{f.path} @@ {h.header}: +{line}"
+            if continued:
+                problems.append(f"instrumentation adds a line to a continued pinned line: {where}")
+                continued = False
             if PORT_ONLY.search(line):
                 problems.append(f"instrumentation names what only one source has: {where}")
             if _blank_literals(line).rstrip().endswith("\\"):
@@ -617,17 +632,30 @@ def check_additions(text: str) -> list:
                 problems.append(f"instrumentation adds a preprocessor line other than #include: {where}")
                 continue
             structure = _blank_literals(code)
+            if PRAGMA.search(structure):
+                problems.append(f"instrumentation adds a pragma: {where}")
+                continue
             name = defined_name(structure)
             if name is not None and function is None and not structure.startswith("struct"):
-                function, body = name, []
+                function, body, depth = name, [], 0
                 if name not in WRAPPERS and "lab_" not in name:
                     problems.append(f"instrumentation defines a function without a lab name: {where}")
                 continue
             if function is not None:
-                if structure.rstrip() == "}":
-                    if function in WRAPPERS:
-                        problems += _check_wrapper(function, body, f.path)
-                    function = None
+                # The body runs from its opening brace to the brace that returns the depth to zero.
+                opened = depth > 0
+                for i, char in enumerate(structure):
+                    depth += {"{": 1, "}": -1}.get(char, 0)
+                    opened = opened or depth > 0
+                    if opened and depth == 0:
+                        if structure[:i].strip():
+                            body.append(structure[:i])
+                        if structure[i + 1:].strip():
+                            problems.append(f"instrumentation adds text after the body of {function}: {where}")
+                        if function in WRAPPERS:
+                            problems += _check_wrapper(function, body, f.path)
+                        function = None
+                        break
                 else:
                     body.append(structure)
                 continue
@@ -669,7 +697,7 @@ def _check_wrapper(name: str, body: list, path: str) -> list:
               if not WRAPPER_LINE.fullmatch(line)]
     if shapes:
         return shapes
-    calls = _calls(line for line in body if line != "{")
+    calls = _calls(line for line in body if line.strip() != "{")
     expected = sorted(c for c in (pinned, log) if c)
     made = sorted(c for c in calls if c not in WRAPPER_ACCESSORS)
     if made != expected:

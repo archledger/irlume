@@ -2,8 +2,11 @@
 /*
  * Guest-only simulated IPU3 media graph for the irlume Book 2 discovery lab.
  *
- * Built only into the disposable QEMU guest kernel; never for a host. It
- * mirrors what the pinned ipu3-cio2, ipu3-imgu, ov5693, ov8865 and ov7251
+ * Built only into the disposable QEMU guest kernel; never for a host. The
+ * CIO2 side is the pinned ipu3-cio2 driver, ported to a platform device
+ * (cio2-port.patch), bound to a device this file registers with a firmware
+ * graph of software nodes, as ipu-bridge builds one from ACPI. The sensors
+ * and the ImgU mirror what the pinned ipu3-imgu, ov5693, ov8865 and ov7251
  * drivers publish (names, entity functions, pads, link flags, capabilities
  * and control ids) without hardware, buffers or streaming. Sensor names,
  * port order, control ranges and sizes marked synthetic are not Book 2
@@ -19,6 +22,7 @@
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -26,18 +30,21 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
+#include <media/ipu-bridge.h>
 #include <media/media-device.h>
 #include <media/media-entity.h>
+#include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-dev.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fh.h>
+#include <media/v4l2-fwnode.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-subdev.h>
 
+#include "book2_lab_hw.h"
 #include "book2_lab_log.h"
 
-#define SIM_PORTS 4
 #define SIM_PIPES 2
 #define SIM_IMGU_NODES 5
 #define SIM_SENSORS 3
@@ -81,9 +88,30 @@ struct sim_sensor_desc {
 	s32 orientation;
 };
 
+/* A port@<p> node with its endpoint@0, as include/media/ipu-bridge.h:27-44 build them. */
+struct sim_fw_port {
+	char name[16];
+	struct software_node port, endpoint;
+	struct property_entry props[4];
+	struct software_node_ref_args remote[1];
+};
+
+/*
+ * A root software node with its ports. The nodes are kobjects of one kset, so
+ * every root's name ends in the instance id: a duplicate prints a stack trace.
+ * The nodes of a replaced instance stay registered, like the instance.
+ */
+struct sim_fw_root {
+	char name[32];
+	struct software_node root;
+};
+
 struct sim_sensor {
 	struct sim_node node;
 	const struct sim_sensor_desc *desc;
+	struct sim_fw_root fw;
+	struct sim_fw_port fw_port;
+	const struct software_node *fw_group[4];
 	struct platform_device *pdev;
 	struct v4l2_subdev sd;
 	struct media_pad pad;
@@ -109,11 +137,13 @@ struct sim_video {
 
 struct sim_instance {
 	u32 id;
+	/* The CIO2 device; the pinned driver, ported, owns its media graph. */
+	struct sim_fw_root cio2_fw;
+	struct sim_fw_port cio2_fw_ports[SIM_SENSORS];
+	const struct software_node *cio2_fw_group[2 + 2 * SIM_SENSORS];
 	struct platform_device *cio2_pdev, *imgu_pdev;
-	struct media_device cio2_mdev, imgu_mdev;
-	struct v4l2_device cio2_v4l2, imgu_v4l2;
-	struct sim_subdev csi2[SIM_PORTS];
-	struct sim_video cio2_video[SIM_PORTS];
+	struct media_device imgu_mdev;
+	struct v4l2_device imgu_v4l2;
 	struct sim_sensor sensors[SIM_SENSORS];
 	struct sim_subdev imgu[SIM_PIPES];
 	struct sim_video imgu_video[SIM_PIPES][SIM_IMGU_NODES];
@@ -430,10 +460,6 @@ static const struct v4l2_subdev_internal_ops sim_bridge_internal_ops = {
 
 /* Video nodes: query and enumeration only, no buffers. */
 
-static const u32 cio2_formats[] = {
-	V4L2_PIX_FMT_IPU3_SGRBG10, V4L2_PIX_FMT_IPU3_SGBRG10, V4L2_PIX_FMT_IPU3_SBGGR10,
-	V4L2_PIX_FMT_IPU3_SRGGB10, V4L2_PIX_FMT_IPU3_Y10,
-};
 static const u32 imgu_raw_formats[] = {
 	V4L2_PIX_FMT_IPU3_SGRBG10, V4L2_PIX_FMT_IPU3_SGBRG10, V4L2_PIX_FMT_IPU3_SBGGR10,
 	V4L2_PIX_FMT_IPU3_SRGGB10,
@@ -473,10 +499,9 @@ static const struct v4l2_file_operations sim_video_fops = {
 static int sim_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
 {
 	struct sim_video *v = video_drvdata(file);
-	bool cio2 = v->buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && v->formats == cio2_formats;
 
-	strscpy(cap->driver, cio2 ? "ipu3-cio2" : "ipu3-imgu", sizeof(cap->driver));
-	strscpy(cap->card, cio2 ? "Intel IPU3 CIO2" : "ipu3-imgu", sizeof(cap->card));
+	strscpy(cap->driver, "ipu3-imgu", sizeof(cap->driver));
+	strscpy(cap->card, "ipu3-imgu", sizeof(cap->card));
 	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:book2-lab-sim.%u", v->node.inst->id);
 	return 0;
 }
@@ -651,6 +676,33 @@ static void sim_sensor_controls(struct sim_sensor *s)
 	s->sd.ctrl_handler = hdl;
 }
 
+/* A record's instance is the platform device's id, so every device carries the instance id. */
+static struct platform_device *sim_device_register(const char *name, u32 id,
+						   const struct software_node *swnode)
+{
+	const struct platform_device_info info = { .name = name, .id = id, .swnode = swnode };
+
+	return platform_device_register_full(&info);
+}
+
+static const u32 sim_data_lanes[] = { 1, 2 };
+
+/* The CIO2 side needs data-lanes too: without it the driver programs zero lanes. */
+static void sim_fw_port_init(struct sim_fw_port *p, const struct software_node *parent,
+			     unsigned int port, const struct software_node *remote, bool sensor)
+{
+	unsigned int n = 0;
+
+	snprintf(p->name, sizeof(p->name), "port@%u", port);
+	p->port = NODE_PORT(p->name, parent);
+	if (sensor)
+		p->props[n++] = PROPERTY_ENTRY_U32("bus-type", V4L2_FWNODE_BUS_TYPE_CSI2_DPHY);
+	p->props[n++] = PROPERTY_ENTRY_U32_ARRAY("data-lanes", sim_data_lanes);
+	p->remote[0] = SOFTWARE_NODE_REFERENCE(remote);
+	p->props[n++] = PROPERTY_ENTRY_REF_ARRAY("remote-endpoint", p->remote);
+	p->endpoint = NODE_ENDPOINT("endpoint@0", &p->port, p->props);
+}
+
 static int sim_sensor_register(struct sim_sensor *s, struct sim_instance *inst,
 			       const struct sim_sensor_desc *desc, bool front)
 {
@@ -658,14 +710,17 @@ static int sim_sensor_register(struct sim_sensor *s, struct sim_instance *inst,
 
 	s->desc = desc;
 	s->front = front;
-	s->pdev = platform_device_register_simple(desc->pdev_name, inst->id, NULL, 0);
+	s->pdev = sim_device_register(desc->pdev_name, inst->id, &s->fw.root);
 	if (IS_ERR(s->pdev))
 		return PTR_ERR(s->pdev);
+	/* Never released: a descriptor of the sensor can outlive its registration. */
+	get_device(&s->pdev->dev);
 	sim_node_init(&s->node, inst, desc->name);
 	v4l2_subdev_init(&s->sd, &sim_sensor_ops);
 	s->sd.internal_ops = &sim_sensor_internal_ops;
 	s->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	s->sd.owner = THIS_MODULE;
+	/* sd.fwnode stays NULL: the async core takes the device's node, the root. */
 	s->sd.dev = &s->pdev->dev;
 	strscpy(s->sd.name, desc->name, sizeof(s->sd.name));
 	s->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
@@ -680,7 +735,8 @@ static int sim_sensor_register(struct sim_sensor *s, struct sim_instance *inst,
 	ret = v4l2_subdev_init_finalize(&s->sd);
 	if (ret)
 		return ret;
-	return v4l2_device_register_subdev(&inst->cio2_v4l2, &s->sd);
+	/* The CIO2 driver's notifier binds it and, with the last sensor, links and publishes all. */
+	return v4l2_async_register_subdev_sensor(&s->sd);
 }
 
 static int sim_video_register(struct sim_video *v, struct sim_instance *inst,
@@ -793,14 +849,50 @@ static int sim_imgu_links(struct sim_instance *inst, unsigned int pipe)
 	return 0;
 }
 
+/* The CIO2 driver's media device, through the front sensor it bound; NULL before that. */
+static struct media_device *sim_cio2_media(struct sim_instance *inst)
+{
+	return inst->sensors[SENSOR_FRONT].sd.entity.graph_obj.mdev;
+}
+
+/* The firmware graph: a CIO2 port per sensor, each endpoint naming the other. */
+static int sim_fw_register(struct sim_instance *inst, const unsigned int *ports)
+{
+	unsigned int i, n = 0;
+	int ret;
+
+	snprintf(inst->cio2_fw.name, sizeof(inst->cio2_fw.name), "book2-lab-cio2-%u", inst->id);
+	inst->cio2_fw.root = NODE_SENSOR(inst->cio2_fw.name, NULL);
+	inst->cio2_fw_group[n++] = &inst->cio2_fw.root;
+	for (i = 0; i < SIM_SENSORS; i++) {
+		struct sim_sensor *s = &inst->sensors[i];
+
+		snprintf(s->fw.name, sizeof(s->fw.name), "%s-%u", sim_sensor_descs[i].pdev_name, inst->id);
+		s->fw.root = NODE_SENSOR(s->fw.name, NULL);
+		sim_fw_port_init(&inst->cio2_fw_ports[i], &inst->cio2_fw.root, ports[i],
+				 &s->fw_port.endpoint, false);
+		sim_fw_port_init(&s->fw_port, &s->fw.root, 0, &inst->cio2_fw_ports[i].endpoint, true);
+		inst->cio2_fw_group[n++] = &inst->cio2_fw_ports[i].port;
+		inst->cio2_fw_group[n++] = &inst->cio2_fw_ports[i].endpoint;
+		s->fw_group[0] = &s->fw.root;
+		s->fw_group[1] = &s->fw_port.port;
+		s->fw_group[2] = &s->fw_port.endpoint;
+	}
+	/* The sensors' nodes first: the CIO2 probe follows its endpoints to them. */
+	for (i = 0; i < SIM_SENSORS; i++) {
+		ret = software_node_register_node_group(inst->sensors[i].fw_group);
+		if (ret)
+			return ret;
+	}
+	return software_node_register_node_group(inst->cio2_fw_group);
+}
+
 static struct sim_instance *sim_instance_create(u32 id)
 {
-	static const unsigned long csi2_pads[2] = { MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE };
 	const unsigned int ports[SIM_SENSORS] = {
 		[SENSOR_FRONT] = front_port, [SENSOR_IR] = 1, [SENSOR_REAR] = 2,
 	};
 	struct sim_instance *inst;
-	char name[48];
 	unsigned int i;
 	int ret;
 
@@ -808,80 +900,65 @@ static struct sim_instance *sim_instance_create(u32 id)
 	if (!inst)
 		return ERR_PTR(-ENOMEM);
 	inst->id = id;
-	inst->cio2_pdev = platform_device_register_simple("book2-lab-cio2", id, NULL, 0);
-	inst->imgu_pdev = platform_device_register_simple("book2-lab-imgu", id, NULL, 0);
+	ret = sim_fw_register(inst, ports);
+	if (ret)
+		return ERR_PTR(ret);
+	/* The ported driver probes here and registers its media device first, as before. */
+	inst->cio2_pdev = sim_device_register("book2-lab-cio2", id, &inst->cio2_fw.root);
+	inst->imgu_pdev = sim_device_register("book2-lab-imgu", id, NULL);
 	if (IS_ERR(inst->cio2_pdev) || IS_ERR(inst->imgu_pdev) ||
 	    !inst->cio2_pdev->dev.driver || !inst->imgu_pdev->dev.driver)
 		return ERR_PTR(-ENODEV);
-	platform_set_drvdata(inst->cio2_pdev, inst);
 	platform_set_drvdata(inst->imgu_pdev, inst);
-	sim_media_init(&inst->cio2_mdev, inst->cio2_pdev, "ipu3-cio2", "Intel IPU3 CIO2");
 	sim_media_init(&inst->imgu_mdev, inst->imgu_pdev, "ipu3-imgu", "ipu3-imgu");
-	ret = sim_v4l2_init(&inst->cio2_v4l2, &inst->cio2_mdev, inst->cio2_pdev);
-	if (!ret)
-		ret = sim_v4l2_init(&inst->imgu_v4l2, &inst->imgu_mdev, inst->imgu_pdev);
-	for (i = 0; !ret && i < SIM_PORTS; i++) {
-		snprintf(name, sizeof(name), "ipu3-csi2 %u", i);
-		ret = sim_subdev_register(&inst->csi2[i], inst, &inst->cio2_v4l2, name,
-					  MEDIA_ENT_F_VID_IF_BRIDGE, csi2_pads, 2);
-		if (ret)
-			break;
-		snprintf(name, sizeof(name), "ipu3-cio2 %u", i);
-		ret = sim_video_register(&inst->cio2_video[i], inst, &inst->cio2_v4l2, name,
-					 V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-					 V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING,
-					 cio2_formats, ARRAY_SIZE(cio2_formats));
-	}
+	ret = sim_v4l2_init(&inst->imgu_v4l2, &inst->imgu_mdev, inst->imgu_pdev);
 	for (i = 0; !ret && i < SIM_SENSORS; i++)
 		ret = sim_sensor_register(&inst->sensors[i], inst, &sim_sensor_descs[i],
 					  i == SENSOR_FRONT);
+	/* The last sensor completed the CIO2 notifier: links and device nodes exist. */
+	for (i = 0; !ret && i < SIM_SENSORS; i++)
+		if (!inst->sensors[i].sd.devnode || !sim_cio2_media(inst))
+			ret = -ENODEV;
 	for (i = 0; !ret && i < SIM_PIPES; i++)
 		ret = sim_imgu_register(inst, i);
 	if (!ret)
-		ret = v4l2_device_register_subdev_nodes(&inst->cio2_v4l2);
-	if (!ret)
 		ret = v4l2_device_register_subdev_nodes(&inst->imgu_v4l2);
-	for (i = 0; !ret && i < SIM_PORTS; i++)
-		ret = media_create_pad_link(&inst->csi2[i].sd.entity, 1,
-					    &inst->cio2_video[i].vdev.entity, 0,
-					    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
-	for (i = 0; !ret && i < SIM_SENSORS; i++)
-		ret = media_create_pad_link(&inst->sensors[i].sd.entity, 0,
-					    &inst->csi2[ports[i]].sd.entity, 0, 0);
 	for (i = 0; !ret && i < SIM_PIPES; i++)
 		ret = sim_imgu_links(inst, i);
-	if (!ret)
-		ret = media_device_register(&inst->cio2_mdev);
 	if (!ret)
 		ret = media_device_register(&inst->imgu_mdev);
 	return ret ? ERR_PTR(ret) : inst;
 }
 
+/* The sensors leave the CIO2 graph, then the CIO2 device goes, which runs the driver's removal. */
 static void sim_instance_unregister(struct sim_instance *inst)
 {
 	unsigned int i, j;
 
-	media_device_unregister(&inst->cio2_mdev);
+	for (i = 0; i < SIM_SENSORS; i++) {
+		v4l2_async_unregister_subdev(&inst->sensors[i].sd);
+		platform_device_unregister(inst->sensors[i].pdev);
+	}
+	platform_device_unregister(inst->cio2_pdev);
 	media_device_unregister(&inst->imgu_mdev);
-	for (i = 0; i < SIM_PORTS; i++)
-		video_unregister_device(&inst->cio2_video[i].vdev);
 	for (i = 0; i < SIM_PIPES; i++)
 		for (j = 0; j < SIM_IMGU_NODES; j++)
 			video_unregister_device(&inst->imgu_video[i][j].vdev);
-	v4l2_device_unregister(&inst->cio2_v4l2);
 	v4l2_device_unregister(&inst->imgu_v4l2);
 }
 
 static void sim_extra_register(struct sim_instance *inst)
 {
-	if (inst->extra_registered)
+	struct media_device *mdev = sim_cio2_media(inst);
+
+	if (inst->extra_registered || !mdev)
 		return;
 	/* A lens appearing late, as a VCM would; a defined function avoids a core warning. */
 	inst->extra.name = "book2-lab-extra";
 	inst->extra.function = MEDIA_ENT_F_LENS;
 	inst->extra_pad.flags = MEDIA_PAD_FL_SINK;
 	if (media_entity_pads_init(&inst->extra, 1, &inst->extra_pad) ||
-	    media_device_register_entity(&inst->cio2_mdev, &inst->extra))
+	    media_device_register_entity(mdev, &inst->extra))
 		return;
 	inst->extra_registered = true;
 }
@@ -980,7 +1057,7 @@ static int sim_platform_probe(struct platform_device *pdev)
 }
 
 static const struct platform_device_id sim_platform_ids[] = {
-	{ "book2-lab-cio2" }, { "book2-lab-imgu" }, { "book2-lab-extra" }, { }
+	{ "book2-lab-imgu" }, { "book2-lab-extra" }, { }
 };
 
 static struct platform_driver sim_platform_driver = {
@@ -1000,6 +1077,8 @@ static int __init sim_init(void)
 		return -EINVAL;
 	}
 	ret = platform_driver_register(&sim_platform_driver);
+	if (!ret)
+		ret = book2_lab_cio2_register();
 	if (ret)
 		return ret;
 	inst = sim_instance_create(1);

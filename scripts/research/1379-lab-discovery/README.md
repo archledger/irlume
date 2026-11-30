@@ -4,13 +4,15 @@ This disposable QEMU guest has no physical device, disk or network;
 `-no-user-config` keeps a host `qemu.conf` from adding one. A
 guest-only kernel driver publishes a simulated IPU3 graph: two media
 devices named like the pinned `ipu3-cio2` and `ipu3-imgu` drivers, four
-CSI-2 receivers, two ImgU pipes and three sensors. It mirrors what the
+CSI-2 receivers, two ImgU pipes and three sensors. The CIO2 media device,
+its four receivers and four video nodes come from the pinned `ipu3-cio2`
+driver itself, ported to a platform device by `cio2-port.patch` and bound
+to a simulated register block. The sensors and the ImgU mirror what the
 pinned drivers publish (names, entity functions, pads, link flags,
-capabilities and control ids) without buffers or streaming, with one
-exception: the pinned `ipu3-cio2` marks its receiver and video sink pads
-`MUST_CONNECT`, and the simulated pads carry no such flag. A graph record
-names each pad only sink or source, so a pad with any other flag makes
-the graph unrepresentable and refuses discovery. Sensor names,
+capabilities and control ids) without buffers or streaming. The ported
+driver's receiver and video sink pads carry `MEDIA_PAD_FL_MUST_CONNECT`,
+as the pinned driver's do, and a graph record names such a pad
+`must-connect-sink`. Sensor names,
 port order, control ranges and frame sizes are synthetic until an approved
 passive inventory of the exact Book 2 exists. The driver logs the
 operations through which discovery can change its state (subdevice and

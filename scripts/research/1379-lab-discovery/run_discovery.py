@@ -30,6 +30,10 @@ WORKER_EFFECTS = ("ctrl", "link", "link-failed", "fmt", "sel")
 KERNEL_FAULT = re.compile(
     r"Kernel panic|\bOops\b|\bBUG:|\bWARNING:|\bKASAN\b|circular locking|INFO: possible|"
     r"INFO: trying to register|INFO: task .* blocked|general protection fault|Call Trace:")
+# Nothing boots while a virtual machine of any account runs here. The kernel truncates
+# process names to 15 characters, so the full command line is matched.
+PGREP = "/usr/bin/pgrep"
+PGREP_PATTERN = "(^|/)qemu-system-x86_64( |$)"
 EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (worker|supervisor|other) (\S.*)")
 END = re.compile(r"EFFECTS_END ([0-9]+) dropped=([0-9]+)")
 
@@ -247,7 +251,18 @@ def qemu_args(kernel: Path, initramfs: Path, serial: Path, case: str, nonce: str
     ]
 
 
+def vm_guard() -> None:
+    result = subprocess.run((PGREP, "-f", PGREP_PATTERN), capture_output=True, text=True, timeout=10,
+                            stdin=subprocess.DEVNULL, env={"PATH": "/usr/bin", "LC_ALL": "C"})
+    if result.returncode == 0:
+        raise ValueError(f"another virtual machine runs on this host (process {' '.join(result.stdout.split())})")
+    if result.returncode != 1:
+        raise ValueError(f"could not check for another virtual machine (pgrep status {result.returncode})")
+
+
 def verify_build(build: Path, image: str) -> tuple[Path, Path]:
+    if (build / "DEVELOPMENT-ONLY").exists() or (build / "DEVELOPMENT-ONLY").is_symlink():
+        raise ValueError("development-only build (incremental mode): make a full build for evidence")
     manifest = build / "build.sha256"
     if manifest.is_symlink() or not manifest.is_file():
         raise ValueError("missing build manifest")
@@ -272,6 +287,7 @@ def verify_build(build: Path, image: str) -> tuple[Path, Path]:
 def run_discovery(build: Path, receipt: Path, case: str) -> Receipt:
     if os.geteuid() == 0:
         raise ValueError("run as an ordinary host user")
+    vm_guard()
     if case not in CASES:
         raise ValueError(f"unknown discovery case {case!r}")
     kernel, initramfs = verify_build(build, CASES[case].image)

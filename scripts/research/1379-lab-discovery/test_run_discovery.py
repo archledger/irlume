@@ -6,30 +6,106 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 
 import run_discovery as rd
 
 
 NONCE = "0123456789abcdef0123456789abcdef"
 BOOT_INPUTS = ("guest/cgroup_device.c", "guest/lab.h")
+LINUX = Path(os.environ.get("IRLUME_LAB_LINUX", "/tmp/opencode/irlume-r1-kernel"))
+HAVE_LINUX = (LINUX / "drivers/media/pci/intel/ipu3/ipu3-cio2.c").is_file()
+SIM_DIR = "drivers/media/test-drivers/book2-lab-sim"
+
+# The work-tree form of git reports the real contents of the lab directory, as git would.
+FAKE_GIT = """#!/bin/sh
+case "$1" in
+--git-dir=*)
+    tree=${2#--work-tree=}
+    echo ' M drivers/media/test-drivers/Kconfig'
+    echo ' M drivers/media/test-drivers/Makefile'
+    [ "$*" = "$1 $2 status --porcelain --untracked-files=all --ignored=traditional" ] || exit 1
+    # The kernel's .gitignore covers *.patch: git lists those last, as ignored.
+    (cd "$tree" && find drivers/media/test-drivers/book2-lab-sim -type f ! -name '*.patch' | LC_ALL=C sort | sed 's/^/?? /')
+    [ -z "$FAKE_EXTRA_UNTRACKED" ] || echo "?? $FAKE_EXTRA_UNTRACKED"
+    (cd "$tree" && find drivers/media/test-drivers/book2-lab-sim -type f -name '*.patch' | LC_ALL=C sort | sed 's/^/!! /')
+    exit 0;;
+-C) ;;
+*) exit 1;;
+esac
+case "$3" in
+rev-parse) [ "$2" = '@LINUX@' ] && echo 988117cc1bb17338c586a4e21ade88b5397eac33 || echo df8e348d64b4932a0676256ed24f0da3ee9438bc;;
+status) ;;
+describe) echo v0.8.0;;
+*) exit 1;;
+esac
+"""
+
+# Records each target with whether the lab driver is already materialized in the tree.
+FAKE_MAKE = """#!/bin/sh
+src= kbuild= hdr= target=
+for a in "$@"; do
+    case "$a" in
+    O=*) kbuild=${a#O=};;
+    INSTALL_HDR_PATH=*) hdr=${a#INSTALL_HDR_PATH=};;
+    -C|ARCH=*|-j*) ;;
+    *) [ -n "$src" ] || { [ -d "$a" ] && src=$a && continue; }; target=$a;;
+    esac
+done
+c="$src/drivers/media/test-drivers/book2-lab-sim/ipu3-cio2.c"
+if [ -f "$c" ]; then state="materialized $(sha256sum "$c" | cut -d' ' -f1)"; else state=absent; fi
+echo "$target $state" >>"$FAKE_MAKE_LOG"
+case "$target" in
+x86_64_defconfig) : >"$kbuild/.config";;
+bzImage) mkdir -p "$kbuild/arch/x86/boot" && echo kernel >"$kbuild/arch/x86/boot/bzImage";;
+headers_install) mkdir -p "$hdr/include";;
+esac
+"""
+
+FAKE_MERGE = """#!/bin/sh
+# merge_config.sh -m -O DIR BASE FRAGMENT
+cat "$5" >>"$4"
+"""
 
 
-def run_build(root: Path, linux: Path, libcamera: Path, out: Path) -> subprocess.CompletedProcess:
-    """Run the build script with a fake git that reports clean pinned checkouts."""
+def fake_tools(root: Path, linux: Path, pgrep_pid: str = "") -> Path:
     tools = root / "bin"
     tools.mkdir(exist_ok=True)
-    git = tools / "git"
-    git.write_text(
-        "#!/bin/sh\n[ \"$1\" = -C ] || exit 1\ncase \"$3\" in\n"
-        f"rev-parse) [ \"$2\" = '{linux}' ] && echo 988117cc1bb17338c586a4e21ade88b5397eac33 ||"
-        " echo df8e348d64b4932a0676256ed24f0da3ee9438bc;;\n"
-        "status) ;;\ndescribe) echo v0.8.0;;\n*) exit 1;;\nesac\n")
-    (tools / "bc").write_text("#!/bin/sh\n")
-    for tool in (git, tools / "bc"):
-        tool.chmod(0o700)
+    pgrep = f"#!/bin/sh\necho {pgrep_pid}\nexit 0\n" if pgrep_pid else "#!/bin/sh\nexit 1\n"
+    for name, text in (("git", FAKE_GIT.replace("@LINUX@", str(linux))), ("bc", "#!/bin/sh\n"),
+                       ("make", FAKE_MAKE), ("pgrep", pgrep)):
+        (tools / name).write_text(text)
+        (tools / name).chmod(0o700)
+    return tools
+
+
+def run_build(root: Path, linux: Path, libcamera: Path, out: Path, *options: str, env=None, pgrep_pid: str = "",
+              timeout: int = 20) -> subprocess.CompletedProcess:
+    """Run the build script with fake git, make, bc and pgrep; git reports clean pinned checkouts."""
+    tools = fake_tools(root, linux, pgrep_pid)
     return subprocess.run(
-        ("/usr/bin/bash", str(rd.HERE / "build_discovery_guest.sh"), str(linux), str(libcamera), str(out)),
-        text=True, capture_output=True, timeout=20, env={**os.environ, "PATH": f"{tools}:/usr/bin"})
+        ("/usr/bin/bash", str(rd.HERE / "build_discovery_guest.sh"), *options, str(linux), str(libcamera), str(out)),
+        text=True, capture_output=True, timeout=timeout,
+        env={**os.environ, "PATH": f"{tools}:/usr/bin", "FAKE_MAKE_LOG": str(root / "make.log"), **(env or {})})
+
+
+def fake_linux(root: Path, linux_name: str = "linux") -> Path:
+    """A tree with the files the build reads from the pinned checkout: the two driver files,
+    the test-driver Kconfig and Makefile, merge_config.sh, gen_init_cpio.c and a git index."""
+    linux = root / linux_name
+    for rel in ("drivers/media/pci/intel/ipu3/ipu3-cio2.c", "drivers/media/pci/intel/ipu3/ipu3-cio2.h",
+                "drivers/media/test-drivers/Kconfig", "drivers/media/test-drivers/Makefile", "usr/gen_init_cpio.c"):
+        (linux / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(LINUX / rel, linux / rel)
+    (linux / "scripts/kconfig").mkdir(parents=True)
+    (linux / "scripts/kconfig/merge_config.sh").write_text(FAKE_MERGE)
+    (linux / ".git").mkdir()
+    (linux / ".git/index").write_bytes(b"")
+    return linux
+
+
+def sim_files() -> list[str]:
+    return sorted(p.name for p in (rd.HERE / "kernel" / "book2-lab-sim").iterdir() if p.is_file())
 
 
 def serial(case, events, effects=(), topology=(), nonce=NONCE, dropped=0, count=None):
@@ -311,7 +387,7 @@ class VerifierTests(unittest.TestCase):
             self.assertTrue((out / "inputs.sha256").is_file(), result.stderr)
             boot = rd.HERE.parent / "1379-lab-boot"
             lab = sorted(str(p.relative_to(rd.HERE)) for pattern in (
-                "kernel-discovery.config", "build_discovery_guest.sh", "kernel/book2-lab-sim/*", "guest/*",
+                "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "kernel/book2-lab-sim/*", "guest/*",
                 "lab/*", "libcamera/*", "contract/*") for p in rd.HERE.glob(pattern))
             listed = [line.split("  ", 1) for line in (out / "inputs.sha256").read_text().splitlines()]
             self.assertEqual(sorted(name for _, name in listed[:len(lab)]), lab)
@@ -378,6 +454,179 @@ class VerifierTests(unittest.TestCase):
                 rd.qemu_args(build / "bzImage", build / "lab.cpio", serial_path, bad, NONCE)
         with self.assertRaises(ValueError):
             rd.qemu_args(build / "bzImage", build / "stock.cpio", serial_path, "topology", NONCE)
+
+
+class BuildTests(unittest.TestCase):
+    """The build script with fake git, make and pgrep; the lab tool, compilers and cpio tools are real."""
+
+    def scratch(self) -> Path:
+        temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
+        self.addCleanup(temp.cleanup)
+        return Path(temp.name).resolve()
+
+    def make_log(self, root: Path) -> list[str]:
+        log = root / "make.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_build_refuses_beside_another_virtual_machine(self):
+        root = self.scratch()
+        for name in ("linux", "libcamera"):
+            (root / name).mkdir()
+        result = run_build(root, root / "linux", root / "libcamera", root / "build", pgrep_pid="4242")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("another virtual machine", result.stderr)
+        self.assertIn("4242", result.stderr)
+        self.assertFalse((root / "build").exists())
+        self.assertEqual(self.make_log(root), [])
+
+    def test_runner_refuses_beside_another_virtual_machine(self):
+        root = self.scratch()
+        pgrep = root / "pgrep"
+        pgrep.write_text("#!/bin/sh\necho 4242\nexit 0\n")
+        pgrep.chmod(0o700)
+        receipt = root / "receipt"
+        with unittest.mock.patch.object(rd, "PGREP", str(pgrep)):
+            with self.assertRaisesRegex(ValueError, "another virtual machine.*4242"):
+                rd.run_discovery(root / "build", receipt, "topology")
+        self.assertFalse(receipt.exists())
+        # A failed check refuses too; no match lets the runner go on to its build checks.
+        pgrep.write_text("#!/bin/sh\nexit 2\n")
+        with unittest.mock.patch.object(rd, "PGREP", str(pgrep)):
+            with self.assertRaisesRegex(ValueError, "could not check for another virtual machine"):
+                rd.run_discovery(root / "build", receipt, "topology")
+        pgrep.write_text("#!/bin/sh\nexit 1\n")
+        with unittest.mock.patch.object(rd, "PGREP", str(pgrep)):
+            with self.assertRaisesRegex(ValueError, "missing build manifest"):
+                rd.run_discovery(root / "build", receipt, "topology")
+        self.assertFalse(receipt.exists())
+        self.assertEqual(rd.PGREP_PATTERN, "(^|/)qemu-system-x86_64( |$)")
+
+    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+    def test_build_checks_the_pristine_driver_before_materializing(self):
+        script = (rd.HERE / "build_discovery_guest.sh").read_text()
+        check = script.index('lab_cio2.py" check ')
+        pristine = script.index('lab_cio2.py" check-pristine')
+        materialize = script.index('lab_cio2.py" materialize')
+        self.assertLess(check, pristine)
+        self.assertLess(pristine, materialize)
+        self.assertLess(materialize, script.index('make "${make_args[@]}"'))
+        root = self.scratch()
+        linux = fake_linux(root)
+        (root / "libcamera").mkdir()
+        # One context line of the instrumentation patch no longer matches the pinned file.
+        c = linux / "drivers/media/pci/intel/ipu3/ipu3-cio2.c"
+        c.write_text(c.read_text().replace("#include <media/videobuf2-dma-sg.h>\n", "", 1))
+        result = run_build(root, linux, root / "libcamera", root / "build", "--kernel-only", timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("check-pristine refused", result.stderr)
+        self.assertFalse((root / "linux-b03" / SIM_DIR / "ipu3-cio2.c").exists())
+        self.assertFalse((root / "build" / "lab-cio2.sha256").exists())
+        self.assertEqual(self.make_log(root), [])
+
+    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+    def test_build_materializes_the_lab_driver_before_compiling(self):
+        root = self.scratch()
+        linux = fake_linux(root)
+        (root / "libcamera").mkdir()
+        out = root / "build"
+        result = run_build(root, linux, root / "libcamera", out, "--kernel-only", timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tree = root / "linux-b03" / SIM_DIR
+        digests = {}
+        for line in (out / "lab-cio2.sha256").read_text().splitlines():
+            digest, name = line.split("  ", 1)
+            digests[name] = digest
+        self.assertEqual(sorted(digests), [f"{SIM_DIR}/ipu3-cio2.c", f"{SIM_DIR}/ipu3-cio2.h"])
+        for name, digest in digests.items():
+            self.assertEqual(hashlib.sha256((root / "linux-b03" / name).read_bytes()).hexdigest(), digest)
+        log = self.make_log(root)
+        self.assertEqual([line.split()[0] for line in log], ["x86_64_defconfig", "olddefconfig", "bzImage",
+                                                              "headers_install"])
+        for line in log:
+            self.assertEqual(line.split()[1:], ["materialized", digests[f"{SIM_DIR}/ipu3-cio2.c"]], line)
+        # The materialized driver is the port of the pinned file, never the pinned file itself.
+        self.assertNotEqual((tree / "ipu3-cio2.c").read_bytes(),
+                            (linux / "drivers/media/pci/intel/ipu3/ipu3-cio2.c").read_bytes())
+        self.assertIn("book2_lab_cio2_register", (tree / "ipu3-cio2.c").read_text())
+
+    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+    def test_build_lists_every_simulator_file_in_its_tree_status(self):
+        root = self.scratch()
+        linux = fake_linux(root)
+        (root / "libcamera").mkdir()
+        out = root / "build"
+        result = run_build(root, linux, root / "libcamera", out, "--kernel-only", timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = sorted(sim_files() + ["ipu3-cio2.c", "ipu3-cio2.h"])
+        want = [" M drivers/media/test-drivers/Kconfig", " M drivers/media/test-drivers/Makefile"] + [
+            f"?? {SIM_DIR}/{name}" for name in listed if not name.endswith(".patch")] + [
+            f"!! {SIM_DIR}/{name}" for name in listed if name.endswith(".patch")]
+        self.assertEqual((out / "kernel-tree.status").read_text().splitlines(), want)
+        self.assertEqual(sum(name.endswith(".patch") for name in listed), 2)
+        for name in sim_files():
+            self.assertEqual((root / "linux-b03" / SIM_DIR / name).read_bytes(),
+                             (rd.HERE / "kernel" / "book2-lab-sim" / name).read_bytes(), name)
+        # One file more than the snapshot and the materialized pair is refused before any compile.
+        shutil.rmtree(root / "linux-b03")
+        (root / "make.log").unlink()
+        result = run_build(root, linux, root / "libcamera", root / "build2", "--kernel-only",
+                           env={"FAKE_EXTRA_UNTRACKED": f"{SIM_DIR}/stray.c"}, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected guest kernel tree changes", result.stderr)
+        self.assertEqual(self.make_log(root), [])
+
+    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+    def test_kernel_only_build_lists_sim_cpio_alone(self):
+        root = self.scratch()
+        linux = fake_linux(root)
+        (root / "libcamera").mkdir()
+        out = root / "build"
+        # No Meson: the kernel-only build reaches none of the libcamera steps.
+        result = run_build(root, linux, root / "libcamera", out, "--kernel-only", env={"MESON": ""}, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = sorted(line.split("  ", 1)[1] for line in (out / "build.sha256").read_text().splitlines())
+        self.assertEqual(names, ["bzImage", "sim.cpio"])
+        rd.verify_build(out, "sim.cpio")
+        for absent in ("lab.cpio", "stock.cpio", "worker-lab", "worker-stock"):
+            self.assertFalse((out / absent).exists(), absent)
+        files = [line.split()[1] for line in (out / "sim.list").read_text().splitlines() if line.startswith("file ")]
+        self.assertEqual(files, ["/init"])
+        self.assertIn(f"file /init {out / 'supervisor'} 755 0 0", (out / "sim.list").read_text().splitlines())
+        self.assertFalse((out / "DEVELOPMENT-ONLY").exists())
+        # Any other option is refused before anything is built.
+        result = run_build(root, linux, root / "libcamera", root / "other", "--kernel", timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("usage:", result.stderr)
+        self.assertFalse((root / "other").exists())
+
+    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+    def test_incremental_mode_is_not_evidence(self):
+        root = self.scratch()
+        linux = fake_linux(root)
+        (root / "libcamera").mkdir()
+        incremental = {"BOOK2_LAB_INCREMENTAL": "1"}
+        first = run_build(root, linux, root / "libcamera", root / "dev1", "--kernel-only", env=incremental,
+                          timeout=120)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        # The second incremental build reuses the tree and the object directory beside it.
+        (root / "kbuild-b03" / "kept").write_text("object\n")
+        (root / "linux-b03" / "kept").write_text("source\n")
+        second = run_build(root, linux, root / "libcamera", root / "dev2", "--kernel-only", env=incremental,
+                           timeout=120)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertTrue((root / "kbuild-b03" / "kept").is_file())
+        self.assertTrue((root / "linux-b03" / "kept").is_file())
+        for out in (root / "dev1", root / "dev2"):
+            self.assertTrue((out / "DEVELOPMENT-ONLY").is_file())
+            with self.assertRaisesRegex(ValueError, "development-only build"):
+                rd.verify_build(out, "sim.cpio")
+        # A build without the mode starts from a fresh tree and object directory, and is accepted.
+        result = run_build(root, linux, root / "libcamera", root / "fresh", "--kernel-only", timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((root / "kbuild-b03" / "kept").exists())
+        self.assertFalse((root / "linux-b03" / "kept").exists())
+        self.assertFalse((root / "fresh" / "DEVELOPMENT-ONLY").exists())
+        rd.verify_build(root / "fresh", "sim.cpio")
 
 
 if __name__ == "__main__":

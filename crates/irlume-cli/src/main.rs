@@ -872,6 +872,32 @@ fn profiles(sub: Option<&str>, args: &[String]) -> std::process::ExitCode {
                     eprintln!("[profiles] specify --all once, without a value");
                     return std::process::ExitCode::from(2);
                 }
+                // An account is chosen with `--user` only. A bare name or an
+                // unknown option beside `--all` used to be dropped silently,
+                // and the removal then went to the fallback user: the
+                // administrator's own account under sudo, or `root` in a plain
+                // root shell, with nothing removed and success reported. Same
+                // shape as the dangling `--user` resolved above.
+                let mut user_value = false;
+                let mut all_seen = false;
+                for arg in args {
+                    if user_value {
+                        user_value = false;
+                        continue;
+                    }
+                    match arg.as_str() {
+                        "profiles" | "delete" => {}
+                        "--user" => user_value = true,
+                        "--all" if !all_seen => all_seen = true,
+                        other if other.starts_with("--user=") => {}
+                        other => {
+                            eprintln!(
+                                "[profiles] unexpected argument `{other}` beside --all; an account is chosen with --user"
+                            );
+                            return std::process::ExitCode::from(2);
+                        }
+                    }
+                }
                 return delete_all_face_data(user);
             }
             // A `--scan` with no value must not widen the deletion from one

@@ -5855,6 +5855,56 @@ fn backend_delete_all_rejects_mixed_scope_before_contacting_daemon() {
 }
 
 #[test]
+fn backend_delete_all_refuses_any_other_argument_before_contacting_daemon() {
+    // An account is chosen with `--user` only. A bare name or an unknown option
+    // beside `--all` used to be dropped, and the removal then went to the
+    // fallback user: the administrator's own account under sudo, or `root` in a
+    // plain root shell, with nothing removed and success reported.
+    let sb = Sandbox::new("stray-argument-face-removal");
+    let log = serve(&sock(&sb), |_| Response::Ok("must not be reached".into()));
+    for args in [
+        &["profiles", "delete", "--all", "alice"][..],
+        &["profiles", "delete", "alice", "--all"],
+        &["profiles", "delete", "--all", "--bogus"],
+        &["profiles", "delete", "--all", "--json"],
+        &["profiles", "delete", "--all", "--user", "alice", "bob"],
+        &["profiles", "--user", "alice", "delete", "--all", "bob"],
+        &["profiles", "delete", "--all=all"],
+    ] {
+        let (code, _, err) = run(&mut sb.cmd(args));
+        let requests = log.lock().unwrap();
+        assert!(
+            code == 2 && requests.is_empty(),
+            "{}: expected a usage error and no request, got {code}, {requests:?}: {err}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn backend_delete_all_sends_the_named_account_in_every_documented_form() {
+    let sb = Sandbox::new("documented-face-removal");
+    let log = serve(&sock(&sb), |_| Response::Error("bad request".into()));
+    for args in [
+        &["profiles", "delete", "--all", "--user", "alice"][..],
+        &["profiles", "--user", "alice", "delete", "--all"],
+        &["profiles", "delete", "--user=alice", "--all"],
+    ] {
+        log.lock().unwrap().clear();
+        let (_, _, _) = run(&mut sb.cmd(args));
+        assert!(
+            matches!(
+                log.lock().unwrap().as_slice(),
+                [Request::DeleteAllFaceData { user }] if user == "alice"
+            ),
+            "{}: {:?}",
+            args.join(" "),
+            log.lock().unwrap()
+        );
+    }
+}
+
+#[test]
 fn backend_delete_all_never_falls_back_on_an_older_daemon() {
     let sb = Sandbox::new("older-daemon-face-removal");
     let log = serve(&sock(&sb), |_| Response::Error("bad request".into()));

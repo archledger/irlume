@@ -782,12 +782,27 @@ fn a_shared_engine_holder_blocks_an_exclusive_engine_request() {
         matches!(&refused, Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock),
         "{refused:?}"
     );
-    // The holder's descriptor is the only one: once it drops, the lock is free.
+    // The holder's descriptor is the only one: once it drops, the lock is
+    // free. The release is not always visible at once: a child process that
+    // another test of this target is starting still holds a copy of the
+    // descriptor table between fork and exec, so the request is retried,
+    // within a bound.
     drop(shared);
-    let exclusive = host
-        .lease(BackendLeaseKind::EngineExclusive)
-        .unwrap()
-        .expect("free once the shared holder lets go");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let exclusive = loop {
+        match host.lease(BackendLeaseKind::EngineExclusive) {
+            Ok(Some(file)) => break file,
+            Ok(None) => panic!("the engine fence vanished"),
+            Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "free once the shared holder lets go"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    };
     let shared = host.lease(BackendLeaseKind::EngineShared);
     assert!(
         matches!(&shared, Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock),

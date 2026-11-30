@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -19,6 +20,18 @@ BOOT_INPUTS = ("guest/cgroup_device.c", "guest/lab.h")
 LINUX = Path(os.environ.get("IRLUME_LAB_LINUX", "/tmp/opencode/irlume-r1-kernel"))
 HAVE_LINUX = (LINUX / "drivers/media/pci/intel/ipu3/ipu3-cio2.c").is_file()
 SIM_DIR = "drivers/media/test-drivers/book2-lab-sim"
+SCRATCH = Path("/tmp/opencode")
+
+
+def lab_scratch(test) -> Path:
+    """A private directory under SCRATCH, removed after TEST. Where SCRATCH is absent TEST skips: the build
+    script and the runner refuse any other scratch by the plan's rule, so no other directory can stand in."""
+    if not SCRATCH.is_dir():
+        test.skipTest(f"no {SCRATCH}: the build script and the runner refuse any scratch outside it, "
+                      "by the plan's rule")
+    temp = tempfile.TemporaryDirectory(dir=SCRATCH)
+    test.addCleanup(temp.cleanup)
+    return Path(temp.name).resolve()
 
 # The work-tree form of git reports the real contents of the lab directory, as git would.
 FAKE_GIT = """#!/bin/sh
@@ -380,45 +393,43 @@ class VerifierTests(unittest.TestCase):
         self.assertIn('grep -q ipa_proxy "$out/lab.list"', script)
 
     def test_build_refuses_inputs_overlapping_its_workspaces(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
-            root = Path(temp).resolve()
-            (root / "libcamera").mkdir()
-            inside = root / "linux-b03"
-            inside.mkdir()
-            (inside / "marker").write_text("pinned checkout\n")
-            result = run_build(root, inside, root / "libcamera", root / "build")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("overlaps build workspace", result.stderr)
-            self.assertTrue((inside / "marker").is_file())
-            self.assertFalse((root / "build").exists())
-            (root / "linux").mkdir()
-            result = run_build(root, root / "linux", root, root / "build")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("overlaps build workspace", result.stderr)
-            self.assertFalse((root / "build").exists())
+        root = lab_scratch(self)
+        (root / "libcamera").mkdir()
+        inside = root / "linux-b03"
+        inside.mkdir()
+        (inside / "marker").write_text("pinned checkout\n")
+        result = run_build(root, inside, root / "libcamera", root / "build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("overlaps build workspace", result.stderr)
+        self.assertTrue((inside / "marker").is_file())
+        self.assertFalse((root / "build").exists())
+        (root / "linux").mkdir()
+        result = run_build(root, root / "linux", root, root / "build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("overlaps build workspace", result.stderr)
+        self.assertFalse((root / "build").exists())
 
     def test_build_hashes_the_input_snapshot_before_building(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
-            root = Path(temp).resolve()
-            for name in ("linux", "libcamera"):
-                (root / name).mkdir()
-            out = root / "build"
-            result = run_build(root, root / "linux", root / "libcamera", out)
-            # The empty Linux tree stops the build at its first kernel step.
-            self.assertNotEqual(result.returncode, 0)
-            self.assertTrue((out / "inputs.sha256").is_file(), result.stderr)
-            boot = rd.HERE.parent / "1379-lab-boot"
-            lab = sorted(str(p.relative_to(rd.HERE)) for pattern in (
-                "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "verify_stream.py",
-                "kernel/book2-lab-sim/*", "guest/*", "lab/*", "libcamera/*", "contract/*") for p in rd.HERE.glob(pattern))
-            listed = [line.split("  ", 1) for line in (out / "inputs.sha256").read_text().splitlines()]
-            self.assertEqual(sorted(name for _, name in listed[:len(lab)]), lab)
-            self.assertEqual([name for _, name in listed[len(lab):]], list(BOOT_INPUTS))
-            for i, (digest, name) in enumerate(listed):
-                source = (boot if i >= len(lab) else rd.HERE) / name
-                copy = out / "inputs" / source.relative_to(rd.HERE.parent)
-                self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), digest, name)
-                self.assertEqual(copy.read_bytes(), source.read_bytes(), name)
+        root = lab_scratch(self)
+        for name in ("linux", "libcamera"):
+            (root / name).mkdir()
+        out = root / "build"
+        result = run_build(root, root / "linux", root / "libcamera", out)
+        # The empty Linux tree stops the build at its first kernel step.
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((out / "inputs.sha256").is_file(), result.stderr)
+        boot = rd.HERE.parent / "1379-lab-boot"
+        lab = sorted(str(p.relative_to(rd.HERE)) for pattern in (
+            "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "verify_stream.py",
+            "kernel/book2-lab-sim/*", "guest/*", "lab/*", "libcamera/*", "contract/*") for p in rd.HERE.glob(pattern))
+        listed = [line.split("  ", 1) for line in (out / "inputs.sha256").read_text().splitlines()]
+        self.assertEqual(sorted(name for _, name in listed[:len(lab)]), lab)
+        self.assertEqual([name for _, name in listed[len(lab):]], list(BOOT_INPUTS))
+        for i, (digest, name) in enumerate(listed):
+            source = (boot if i >= len(lab) else rd.HERE) / name
+            copy = out / "inputs" / source.relative_to(rd.HERE.parent)
+            self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), digest, name)
+            self.assertEqual(copy.read_bytes(), source.read_bytes(), name)
 
     def test_build_reads_inputs_only_from_the_snapshot(self):
         script = (rd.HERE / "build_discovery_guest.sh").read_text()
@@ -478,13 +489,22 @@ class VerifierTests(unittest.TestCase):
             rd.qemu_args(build / "bzImage", build / "stock.cpio", serial_path, "topology", NONCE)
 
 
+class ScratchTests(unittest.TestCase):
+    def test_a_test_needing_the_scratch_skips_where_it_is_absent(self):
+        with unittest.mock.patch.object(sys.modules[__name__], "SCRATCH", Path("/nonexistent/opencode")):
+            with self.assertRaisesRegex(unittest.SkipTest, "refuse any scratch outside it, by the plan's rule"):
+                lab_scratch(self)
+        if SCRATCH.is_dir():
+            work = lab_scratch(self)
+            self.assertTrue(work.is_dir())
+            self.assertEqual(work.parent, SCRATCH.resolve())
+
+
 class BuildTests(unittest.TestCase):
     """The build script with fake git, make and pgrep; the lab tool, compilers and cpio tools are real."""
 
     def scratch(self) -> Path:
-        temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
-        self.addCleanup(temp.cleanup)
-        return Path(temp.name).resolve()
+        return lab_scratch(self)
 
     def make_log(self, root: Path) -> list[str]:
         log = root / "make.log"
@@ -677,9 +697,7 @@ class EvidenceTests(unittest.TestCase):
     """The owner's rule: evidence is a full build; a development switch admits fewer images and stamps the run."""
 
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
+        self.root = lab_scratch(self)
         template = self.root / "serial.template"
         template.write_text(stream_ir(nonce="@NONCE@"))
         qemu = self.root / "qemu"

@@ -242,6 +242,69 @@ revision. Keep `build.sha256`, `inputs.sha256`, `guest.config` and each
 case's serial log and verifier output with the signed source revision and
 tool versions. Do not attach a guest image to a support issue.
 
+## Frame faults
+
+Four faults damage frames on purpose. Each is armed by a supervisor write
+naming the sensor's frame number, which counts from 0 at each
+`s_stream(1)`, and fires in the frame timer's callback. The frame then
+reaches the worker through the real driver's own buffer path.
+
+- `frame-drop <s>`: frame `s` delivers neither a start nor an end.
+- `frame-short <s>`: the last 64 bytes of frame `s` are not written.
+- `frame-repeat <s>`: frame `s` carries the words of frame `s - 1`.
+- `frame-stall <s>`: no frame starts from `s` on, until the stop.
+
+`frame-faults` arms `frame-drop 2`, `frame-short 5` and `frame-stall 7`
+and reports `OK frames=4 pairs=2:3,3:4,4:5,5:6 short=4 dq=110 stalled=1`.
+`frame-repeat` arms `frame-repeat 2` and reports
+`OK frames=4 pairs=2:1,3:3,4:4,5:5 repeat=2`. The report fields:
+
+- `pairs`: each dequeued buffer's kernel sequence, with the frame number
+  its first word carries.
+- `short`: the sequences whose last word the DMA did not write.
+- `repeat`: the sequences whose frame number is behind the kernel's.
+- `dq`: the result of the fifth dequeue.
+- `stalled=1`: no frame-start event (`FRAME_SYNC`) arrived during the
+  fifth dequeue's 10 s wait. Without the stall, the next start would have
+  arrived about 48 ms in.
+
+`dq=110` alone proves nothing, because no buffer is queued then. The
+records prove the stall: exactly six `done` records, and none after
+sequence 5's.
+
+Each fault's record stands among the port's frame records. The expectation
+therefore repeats the port's rule line around it, and the rule judges every
+block together.
+
+The finding for the adapter: `bytesused` cannot show a short frame on this
+driver. `cio2_buffer_done` compares the bytes the DMA received with the
+plane payload and only logs
+`payload length is 399360, received 399296`. It completes the buffer
+`DONE` with `bytesused` left at the format's 399360. The DMA record says
+`bytes 399296`, but a consumer of the buffer sees a short frame only
+because its tail does not match the frame's words. The driver sets
+`ERROR` on no frame, so a consumer cannot rely on that flag either.
+
+Notes on the stream cases:
+
+- **`shared-channel`.** Its serial log holds four driver warnings
+  `payload length is 6469632, received 399360`, because IR frames fill the
+  front buffers. The formats allow this, and the front buffers are counted,
+  not checked.
+- **`sensor-stop-fail`.** Its serial log holds the kernel core's own
+  `disabling streaming failed (-5)`, a `dev_warn` on the failed-stop path.
+  The sensor keeps streaming until the receiver is disabled, so a frame
+  record up to that disable is legal. The expectation is tighter than the
+  formats need, and such a refusal is a recorded rerun, never an edit of
+  the expectation.
+- **Ports.** A stage record's port is the queue's CSI2 port. It equals the
+  queue's index only for a queue with a bound sensor.
+- **Single-port faults.** The fault commands name no port, and the
+  `dma-empty-entry` fault matches a frame number alone. No case arms a
+  fault with two receivers.
+- **Two receivers.** A `start` record names the deliveries so far, and its
+  `done` may carry one more.
+
 These results concern the simulated graph in this guest only. They say
 nothing about the real Book 2 graph, its drivers' effects, teardown,
 optical state or authentication. B04 through B11 need their own plan and

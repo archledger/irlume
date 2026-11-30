@@ -89,6 +89,16 @@ STREAM_CASES = {
     # The refused standby leaves the sensor streaming after STREAMOFF.
     "sensor-stop-fail": StreamCase("sim.cpio", ("IR",), ("sensor-stop-fail",), False, _events(
         IR_STREAM, _ports(streaming=(1,)))),
+    # The frame faults, seen from outside: each dequeued frame's kernel sequence and the frame number
+    # in its first word. Frame 2 is dropped, so the word numbers run one ahead; frame 5 is short, so
+    # the buffer of sequence 4 keeps bytesused 399360 and a stale last word; from frame 7 no frame
+    # starts, so the fifth dequeue times out with no FRAME_SYNC event during its wait.
+    "frame-faults": StreamCase("sim.cpio", ("IR",), ("frame-drop 2", "frame-short 5", "frame-stall 7"), False,
+                               _events("OK frames=4 pairs=2:3,3:4,4:5,5:6 short=4 dq=110 stalled=1",
+                                       PORTS_AFTER_IR)),
+    # Frame 2 carries the words of frame 1: the word number of sequence 2 is one behind.
+    "frame-repeat": StreamCase("sim.cpio", ("IR",), ("frame-repeat 2",), False, _events(
+        "OK frames=4 pairs=2:1,3:3,4:4,5:5 repeat=2", PORTS_AFTER_IR)),
 }
 
 
@@ -225,15 +235,21 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
             halted.add(halt[1])
     # A judging rule line stands where its port's frame records stand: they must be contiguous, at
     # the rule line's place among the exact lines, so each block becomes one token in the
-    # comparison. An ignore rule claims nothing: it adds no token, and its port's frame records,
-    # wherever they stand, are left out of the comparison.
-    rules, exact = {}, []
+    # comparison. The same rule line may stand again for that port: each occurrence is a block of
+    # its own, the exact lines between the blocks (a frame fault's record among them) keep their
+    # places, and the rule judges the union of the blocks in order. An ignore rule claims nothing:
+    # it adds no token, and its port's frame records, wherever they stand, are left out of the
+    # comparison.
+    rules, first, exact = {}, {}, []
     for line in expected_stream(case):
         if line.startswith("rule "):
             rule = parse_rule(line)
             if rule.port in rules:
-                raise ValueError(f"two rules for dma port {rule.port}")
-            rules[rule.port] = rule
+                if rule.ignore or line != first[rule.port]:
+                    raise ValueError(f"two rules for dma port {rule.port}")
+                if exact[-1] == _token(rule.port):
+                    raise ValueError(f"dma port {rule.port}: a rule repeated with no exact line between")
+            rules[rule.port], first[rule.port] = rule, line
             if not rule.ignore:
                 exact.append(_token(rule.port))
         else:

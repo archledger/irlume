@@ -53,6 +53,38 @@ def stream_ir(dma=None, **kwargs):
     return serial("stream-ir", records("stream-ir", frames() if dma is None else dma), **kwargs)
 
 
+def blocks(case, dma):
+    """CASE's exact lines as records of instance 1, with DMA[i], one list of frame records, at the i-th rule line."""
+    out, at = [], 0
+    for line in vs.expected_stream(case):
+        if line.startswith("rule "):
+            out += dma[at]
+            at += 1
+        else:
+            out.append("1 " + line)
+    assert at == len(dma), (case, at, len(dma))
+    return out
+
+
+def start(seq):
+    return f"1 kernel dma 1 frame {seq} start"
+
+
+def done(seq, size=BYTES):
+    return f"1 kernel dma 1 frame {seq} done slot {seq} bytes {size}"
+
+
+SHORT = BYTES - 64
+# frame-faults: sequences 0 and 1; frame 2 dropped; sequences 2, 3 and the start of 4; frame 5 short at its
+# end; sequence 4's done and sequence 5; frame 7 stalls.
+FAULT_BLOCKS = ([start(0), done(0), start(1), done(1)],
+                [start(2), done(2), start(3), done(3), start(4)],
+                [done(4, SHORT), start(5), done(5)])
+# frame-repeat: sequences 0, 1 and the start of 2; frame 2 repeats frame 1 at its end; the stream goes on.
+REPEAT_BLOCKS = ([start(0), done(0), start(1), done(1), start(2)],
+                 [done(2), start(3), done(3), start(4), done(4), start(5), done(5), start(6), done(6), start(7)])
+
+
 def empty_entry_dma():
     return frames(done=4, start_only=False) + ["1 kernel dma 1 frame 4 start"]
 
@@ -438,6 +470,140 @@ class StreamVerifierTests(unittest.TestCase):
         bad = tuple(e.replace("sensor=streaming", "sensor=standby") for e in events)
         self.refused("sensor-stop-fail", good, "a sensor in standby", events=bad, message="unexpected receipt sequence")
 
+    def frame_case(self, case, dma, events=None):
+        return vs.check_stream(serial(case, blocks(case, dma), events=events), NONCE, case, 0)
+
+    def frame_refused(self, case, dma, name, events=None, message="unexpected|dma port"):
+        with self.assertRaisesRegex(ValueError, message, msg=name):
+            self.frame_case(case, dma, events)
+
+    def report_refused(self, case, wrong, dma):
+        events = vs.STREAM_CASES[case].events
+        report = next(e for e in events if e.startswith("STREAM "))
+        bad = tuple(wrong if e == report else e for e in events)
+        self.frame_refused(case, dma, wrong, events=bad, message="unexpected receipt sequence")
+
+    def test_short_frame_keeps_bytesused(self):
+        # The short frame is sequence 4. Its buffer keeps bytesused 399360, the format's size, because the
+        # driver only logs the bytes received (ipu3-cio2.c:584-588); the worker refuses any other bytesused,
+        # so the short frame shows only as a last word the DMA never wrote.
+        receipt = self.frame_case("frame-faults", FAULT_BLOCKS)
+        report = next(e for e in receipt.events if e.startswith("STREAM "))
+        self.assertIn(" short=4 ", report)
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        body = worker.split("std::string frame_faults()", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("whole_frames(c)", body)
+        self.assertIn("c.bytes != std::set<unsigned> {kIr.sizeimage}", worker)
+        # The done record carries the bytes the DMA wrote, 399296; every other frame keeps 399360.
+        rule = next(line for line in vs.expected_stream("frame-faults") if line.startswith("rule "))
+        self.assertTrue(rule.endswith(f" bytes {BYTES} first 6 slots 0,1,2,3,4,5 except 4 bytes {SHORT}"), rule)
+        full = (FAULT_BLOCKS[0], FAULT_BLOCKS[1], [done(4)] + FAULT_BLOCKS[2][1:])
+        other = (FAULT_BLOCKS[0], FAULT_BLOCKS[1][:-2] + [done(3, SHORT), start(4)], FAULT_BLOCKS[2])
+        self.frame_refused("frame-faults", full, "a whole frame 5")
+        self.frame_refused("frame-faults", other, "another frame short")
+        for wrong in ("short=none", "short=5", "short=4,5", "short=4 bytes=399296"):
+            self.report_refused("frame-faults", report.replace("short=4", wrong), FAULT_BLOCKS)
+
+    def test_a_dropped_frame_shows_in_the_words(self):
+        good = blocks("frame-faults", FAULT_BLOCKS)
+        drop = "1 kernel fault frame-drop fired"
+        self.assertEqual(good[good.index(drop) - 1:good.index(drop) + 2], [done(1), drop, start(2)])
+        report = next(e for e in vs.STREAM_CASES["frame-faults"].events if e.startswith("STREAM "))
+        self.assertIn(" pairs=2:3,3:4,4:5,5:6 ", report)
+        for wrong in ("pairs=2:2,3:3,4:4,5:5", "pairs=2:3,3:4,4:5,5:5", "pairs=3:3,4:4,5:5,6:6"):
+            self.report_refused("frame-faults", report.replace("pairs=2:3,3:4,4:5,5:6", wrong), FAULT_BLOCKS)
+        # The drop stands between the first two blocks of frame records, before the short frame's record: a
+        # drop record after the short one, after the stall, with no frame record before it, or missing fails.
+        short = "1 kernel fault frame-short fired"
+        swapped = [short if r == drop else drop if r == short else r for r in good]
+        merged = blocks("frame-faults", (FAULT_BLOCKS[0] + FAULT_BLOCKS[1], [], FAULT_BLOCKS[2]))
+        first = blocks("frame-faults", ([], FAULT_BLOCKS[0] + FAULT_BLOCKS[1], FAULT_BLOCKS[2]))
+        no_drop = [r for r in good if r != drop]
+        stall = good.index("1 kernel fault frame-stall fired")
+        after_stall = [r for r in good[:stall + 1] if r != drop] + [drop] + good[stall + 1:]
+        for name, effects in (("the drop after the short", swapped), ("no frame between the drop and the short", merged),
+                              ("no frame before the drop", first), ("no drop record", no_drop),
+                              ("the drop after the stall", after_stall)):
+            with self.assertRaisesRegex(ValueError, "unexpected effect records", msg=name):
+                vs.check_stream(serial("frame-faults", effects), NONCE, "frame-faults", 0)
+
+    def test_a_repeated_frame_shows_in_the_words(self):
+        receipt = self.frame_case("frame-repeat", REPEAT_BLOCKS)
+        report = next(e for e in receipt.events if e.startswith("STREAM "))
+        self.assertEqual(report, "STREAM OK frames=4 pairs=2:1,3:3,4:4,5:5 repeat=2")
+        for wrong in ("OK frames=4 pairs=2:2,3:3,4:4,5:5 repeat=none", "OK frames=4 pairs=2:1,3:3,4:4,5:5 repeat=none",
+                      "OK frames=4 pairs=2:1,3:3,4:4,5:5 repeat=3", "OK frames=4 pairs=2:3,3:3,4:4,5:5 repeat=2"):
+            self.report_refused("frame-repeat", "STREAM " + wrong, REPEAT_BLOCKS)
+        # The repeat stands between two blocks of frame records, during the stream: before the first frame
+        # record, after the standby, or missing, it fails.
+        good = blocks("frame-repeat", REPEAT_BLOCKS)
+        fault = "1 kernel fault frame-repeat fired"
+        rest = [r for r in good if r != fault]
+        standby = rest.index(f"1 worker sensor {IR} standby")
+        for name, effects in (("before every frame", blocks("frame-repeat", ([], REPEAT_BLOCKS[0] + REPEAT_BLOCKS[1]))),
+                              ("after every frame", blocks("frame-repeat", (REPEAT_BLOCKS[0] + REPEAT_BLOCKS[1], []))),
+                              ("after the standby", rest[:standby + 1] + [fault] + rest[standby + 1:]),
+                              ("no repeat record", rest)):
+            with self.assertRaisesRegex(ValueError, "unexpected effect records", msg=name):
+                vs.check_stream(serial("frame-repeat", effects), NONCE, "frame-repeat", 0)
+        # The repeated frame is whole: a short done fails it.
+        self.frame_refused("frame-repeat", (REPEAT_BLOCKS[0], [done(2, SHORT)] + REPEAT_BLOCKS[1][1:]), "short")
+
+    def test_a_stalled_frame_times_out(self):
+        good = blocks("frame-faults", FAULT_BLOCKS)
+        stall = "1 kernel fault frame-stall fired"
+        self.assertEqual(good[good.index(stall) - 1], done(5))
+        self.assertEqual(good[good.index(stall) + 1], f"1 worker sensor {IR} standby")
+        self.assertEqual(sum(" done " in r for r in good), 6)
+        # Exactly six done records, nothing after sequence 5's: a seventh done fails, and so does any frame
+        # record after the stall record.
+        self.frame_refused("frame-faults", (FAULT_BLOCKS[0], FAULT_BLOCKS[1], FAULT_BLOCKS[2] + [start(6), done(6)]),
+                           "a seventh frame")
+        self.frame_refused("frame-faults", (FAULT_BLOCKS[0], FAULT_BLOCKS[1], FAULT_BLOCKS[2][:-2]), "five frames")
+        after = good[:good.index(stall) + 1] + [start(6)] + good[good.index(stall) + 1:]
+        with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+            vs.check_stream(serial("frame-faults", after), NONCE, "frame-faults", 0)
+        no_stall = [r for r in good if r != stall]
+        with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+            vs.check_stream(serial("frame-faults", no_stall), NONCE, "frame-faults", 0)
+        # The report: the fifth dequeue timed out (110) and no FRAME_SYNC event came during its wait. The
+        # timeout alone proves nothing, because no buffer is queued; the records prove the stall.
+        report = next(e for e in vs.STREAM_CASES["frame-faults"].events if e.startswith("STREAM "))
+        self.assertTrue(report.endswith(" dq=110 stalled=1"), report)
+        for wrong in (" dq=110 stalled=0", " dq=0 stalled=1", " dq=110"):
+            self.report_refused("frame-faults", report.replace(" dq=110 stalled=1", wrong), FAULT_BLOCKS)
+
+    def test_a_repeated_rule_resumes_the_port(self):
+        # Every frame record lies in one of the port's blocks: one outside all of them fails.
+        good = blocks("frame-faults", FAULT_BLOCKS)
+        canary, standby = good.index("1 supervisor control canary"), good.index(f"1 worker sensor {IR} standby")
+        moved = [r for r in good if r != done(5)]
+        for name, effects in (("before the canary", moved[:canary] + [done(5)] + moved[canary:]),
+                              ("after the standby", moved[:standby] + [done(5)] + moved[standby:]),
+                              ("between the releases", moved[:-1] + [done(5)] + moved[-1:])):
+            with self.assertRaisesRegex(ValueError, "unexpected effect records", msg=name):
+                vs.check_stream(serial("frame-faults", effects), NONCE, "frame-faults", 0)
+        # The rule judges the union of the blocks: the count, the slots and the starts span them.
+        self.frame_refused("frame-faults", (FAULT_BLOCKS[0], FAULT_BLOCKS[1][:-1], FAULT_BLOCKS[2]),
+                           "a done without its start in the block before")
+        # A second rule for the port must repeat the first line exactly, and stand apart from it.
+        rule = "rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5"
+        base = list(vs.expected_stream("stream-ir"))
+        at = base.index(rule)
+        bad = {
+            "another rule": base[:at + 1] + ["kernel fault frame-drop fired", rule.replace(">=6", "=6")] + base[at + 1:],
+            "an ignore": base[:at + 1] + ["kernel fault frame-drop fired", "rule dma port 1 ignore"] + base[at + 1:],
+            "no line between": base[:at + 1] + [rule] + base[at + 1:],
+        }
+        original = vs.expected_stream
+        for name, lines in bad.items():
+            vs.expected_stream = lambda case, lines=lines: tuple(lines)
+            try:
+                with self.assertRaisesRegex(ValueError, "two rules|no exact line between", msg=name):
+                    vs.check_stream(stream_ir(), NONCE, "stream-ir", 0)
+            finally:
+                vs.expected_stream = original
+
     def test_the_case_tables_agree(self):
         # The supervisor's kStreamCases and STREAM_CASES name the same cases, routes, faults and calibration.
         supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
@@ -455,7 +621,10 @@ class StreamVerifierTests(unittest.TestCase):
                        "receiver-stuck": ("receiver-disable-stuck",), "sensor-start-fail": ("sensor-start-fail",),
                        "sensor-stop-fail": ("sensor-stop-fail",)}
         in_table = {name: names(faults) for name, _, faults, _, _ in rows}
-        for name, faults in stop_faults.items():
+        # The frame faults likewise, each with the frame number it names.
+        frame_faults = {"frame-faults": ("frame-drop 2", "frame-short 5", "frame-stall 7"),
+                        "frame-repeat": ("frame-repeat 2",)}
+        for name, faults in {**stop_faults, **frame_faults}.items():
             self.assertEqual(in_table.get(name), faults, name)
             self.assertEqual((vs.STREAM_CASES[name].routes, vs.STREAM_CASES[name].faults), (("IR",), faults), name)
         # The worker runs every case of the table, and the expectation has a section for each.
@@ -466,15 +635,19 @@ class StreamVerifierTests(unittest.TestCase):
 
     def test_the_shared_receipts_still_verify(self):
         # Every stream case's receipt of Task 7, the first with the stage records, and, once on the share,
-        # every stream case's receipt of Task 8, which adds the stop faults. The receipts of Tasks 5 and 6
-        # predate the stage records and no longer meet the contract.
+        # every stream case's receipt of Task 8, which adds the stop faults, and of Task 9, which adds the
+        # frame faults. The receipts of Tasks 5 and 6 predate the stage records and no longer meet the contract.
         artifacts = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a")
         if not (artifacts / "task-7" / "cases").is_dir():
             self.skipTest(f"no shared receipts at {artifacts / 'task-7'}")
         task_7 = ("stream-ir", "empty-entry", "stream-front", "try-fmt", "link-validate", "shared-channel")
+        task_8 = task_7 + ("halt-late", "halt-never", "receiver-stuck", "sensor-start-fail", "sensor-stop-fail")
         runs = [(artifacts / "task-7" / "cases", task_7)]
         if (artifacts / "task-8" / "cases").is_dir():
-            runs.append((artifacts / "task-8" / "cases", tuple(vs.STREAM_CASES)))
+            runs.append((artifacts / "task-8" / "cases", task_8))
+        if (artifacts / "task-9" / "cases").is_dir():
+            runs.append((artifacts / "task-9" / "cases",
+                         tuple(c for c in vs.STREAM_CASES if (artifacts / "task-9" / "cases" / c).is_dir())))
         for share, cases in runs:
             for case in cases:
                 first = [line for line in (share / case / "verified.txt").read_text().splitlines()

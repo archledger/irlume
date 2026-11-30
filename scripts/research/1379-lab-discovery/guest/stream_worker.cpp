@@ -6,7 +6,8 @@
 // may ask the supervisor to arm a fault, and reports one line: `OK
 // <key=value> ...` or `FAIL <step> <errno>`. The report is an event the host
 // compares exactly; every stop is judged from the driver's records. It reads
-// two words of each synthetic frame and reports no pixel bytes.
+// two words of each synthetic frame and reports no pixel bytes, only frame
+// numbers.
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/media.h>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -347,13 +349,20 @@ void ir_setup(Route &r)
 }
 
 // What the frames and events showed: sequences, sizes, words and FRAME_SYNC sequences up to LAST,
-// the case's last frame; a later event, which a delayed worker may read, is ignored.
+// the case's last frame; a later event, which a delayed worker may read, is ignored except that
+// LATER notes it. For the frame faults: each frame's kernel sequence with the frame number in its
+// first word, the sequences whose last word the DMA did not write, and whether every frame was
+// whole but for that (no ERROR flag, a size of whole words, a first word that names a frame).
 struct Capture {
     explicit Capture(unsigned last_sync) : last(last_sync) {}
     unsigned last;
     std::vector<unsigned> seq;
     std::set<unsigned> sync, bytes;
     bool words = true;
+    std::vector<std::pair<unsigned, unsigned>> pairs;
+    std::vector<unsigned> shorts;
+    bool framed = true;
+    bool later = false;
 };
 
 uint64_t word(const uint8_t *frame, size_t offset)
@@ -376,6 +385,8 @@ void drain_events(const Route &r, Capture &c)
         }
         if (ev.type == V4L2_EVENT_FRAME_SYNC && ev.u.frame_sync.frame_sequence <= c.last)
             c.sync.insert(ev.u.frame_sync.frame_sequence);
+        else if (ev.type == V4L2_EVENT_FRAME_SYNC)
+            c.later = true;
     }
 }
 
@@ -422,10 +433,15 @@ int dequeue(const Route &r, Capture &c)
         const size_t used = plane.bytesused;
         if ((b.flags & V4L2_BUF_FLAG_ERROR) || used < 8 || used > r.lengths[b.index] || used % 8) {
             c.words = false;
+            c.framed = false;
         } else {
             const uint64_t s = word(frame, 0) >> 40, last = (used - 8) / 8;
-            c.words = c.words && s == b.sequence && (word(frame, 0) & kLow) == 0 &&
-                      word(frame, used - 8) == (s << 40 | ((last * 0x9e3779b97f4a7c15ULL) & kLow));
+            const bool tail = word(frame, used - 8) == (s << 40 | ((last * 0x9e3779b97f4a7c15ULL) & kLow));
+            c.words = c.words && s == b.sequence && (word(frame, 0) & kLow) == 0 && tail;
+            c.framed = c.framed && (word(frame, 0) & kLow) == 0;
+            c.pairs.emplace_back(b.sequence, static_cast<unsigned>(s));
+            if (!tail)
+                c.shorts.push_back(b.sequence);
         }
         drain_events(r, c);
         return 0;
@@ -453,6 +469,23 @@ std::string sync_range(const std::set<unsigned> &sync)
     while (sync.count(n))
         n++;
     return n ? "0-" + std::to_string(n - 1) : "none";
+}
+
+// "<sequence>:<frame number>" for each frame, in the order dequeued.
+std::string pairs(const Capture &c)
+{
+    std::string out;
+    for (const auto &[seq, s] : c.pairs)
+        out += (out.empty() ? "" : ",") + std::to_string(seq) + ":" + std::to_string(s);
+    return out.empty() ? "none" : out;
+}
+
+// Every frame complete but for an unwritten tail, at the format's size: the driver keeps bytesused
+// at the payload whatever the DMA wrote (ipu3-cio2.c:584-588), so a short frame shows only in its words.
+void whole_frames(const Capture &c)
+{
+    if (!c.framed || c.pairs.size() != c.seq.size() || c.bytes != std::set<unsigned> {kIr.sizeimage})
+        failed("frame", EINVAL);
 }
 
 std::string summary(const Capture &c)
@@ -739,6 +772,53 @@ std::string sensor_start_fail()
     return "OK streamon=" + std::to_string(streamon(r));
 }
 
+// frame-drop 2, frame-short 5 and frame-stall 7, then the IR setup; four dequeues; the fifth times
+// out, because no buffer is queued, so it proves nothing; stalled=1 says no frame started (no
+// FRAME_SYNC event) during its wait, where the next start would have come about 48 ms in. STREAMOFF.
+std::string frame_faults()
+{
+    ask("arm frame-drop 2", "armed");
+    ask("arm frame-short 5", "armed");
+    ask("arm frame-stall 7", "armed");
+    Route r = open_ir();
+    ir_setup(r);
+    Capture c(5);
+    for (unsigned i = 0; i < kBuffers; i++)
+        if (int e = dequeue(r, c))
+            failed("dqbuf", e);
+    const int fifth = dequeue(r, c);
+    drain_events(r, c);
+    whole_frames(c);
+    if (int e = streamoff(r))
+        failed("streamoff", e);
+    return "OK frames=" + std::to_string(c.seq.size()) + " pairs=" + pairs(c) + " short=" + join(c.shorts) +
+           " dq=" + std::to_string(fifth) + " stalled=" + (c.later ? "0" : "1");
+}
+
+// frame-repeat 2, then the IR setup; four dequeues; STREAMOFF. repeat names the sequences whose
+// frame number is behind the kernel's; no frame may be short.
+std::string frame_repeat()
+{
+    ask("arm frame-repeat 2", "armed");
+    Route r = open_ir();
+    ir_setup(r);
+    Capture c(5);
+    for (unsigned i = 0; i < kBuffers; i++)
+        if (int e = dequeue(r, c))
+            failed("dqbuf", e);
+    drain_events(r, c);
+    whole_frames(c);
+    if (!c.shorts.empty())
+        failed("frame", EINVAL);
+    std::vector<unsigned> behind;
+    for (const auto &[seq, s] : c.pairs)
+        if (s < seq)
+            behind.push_back(seq);
+    if (int e = streamoff(r))
+        failed("streamoff", e);
+    return "OK frames=" + std::to_string(c.seq.size()) + " pairs=" + pairs(c) + " repeat=" + join(behind);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -772,6 +852,10 @@ int main(int argc, char **argv)
             line = sensor_start_fail();
         else if (name == "sensor-stop-fail")
             line = sensor_stop_fail();
+        else if (name == "frame-faults")
+            line = frame_faults();
+        else if (name == "frame-repeat")
+            line = frame_repeat();
         else
             failed("case", EINVAL);
     } catch (const Failure &f) {

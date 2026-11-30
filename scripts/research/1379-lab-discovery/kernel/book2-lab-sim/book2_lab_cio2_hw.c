@@ -9,6 +9,11 @@
  * Devices and their blocks are never freed. Three faults fire once in the
  * accessors: dma-halt-late and dma-halt-never at the write that clears
  * DMA_EN of CDMAC0, receiver-disable-stuck at a write of 0 to MIPIBE_ENABLE.
+ * Four frame faults fire in the frame path at the sensor's frame number they
+ * name: frame-drop at its start (nothing of it is delivered), frame-short at
+ * its end (its last 64 bytes are not written), frame-repeat at its end (it
+ * carries the words of the frame before) and frame-stall at its start (no
+ * frame from it on until the stop's write that clears DMA_EN).
  *
  * Frames come from the sensors' timers through book2_lab_frame(), in hard
  * interrupt context. The DMA owns no timer, only state: it walks the driver's
@@ -69,6 +74,9 @@ struct book2_lab_cio2_hw {
 	int empty_entry;		/* dma-empty-entry: the sensor frame it fires at, or none */
 	enum book2_lab_cio2_halt halt_fault;	/* dma-halt-late or -never armed, or AT_ONCE for none */
 	bool mipibe_stuck;		/* receiver-disable-stuck armed */
+	/* The frame faults: the sensor frame each fires at, or none. */
+	int frame_drop, frame_short, frame_repeat, frame_stall;
+	bool stalled;			/* frame-stall fired: no frame starts until the stop */
 };
 
 static DEFINE_MUTEX(book2_lab_cio2_lock);	/* assigns slots */
@@ -113,6 +121,10 @@ void __iomem *book2_lab_cio2_base(struct device *dev)
 	raw_spin_lock_init(&hw->lock);
 	hw->dma_halted = true;
 	hw->empty_entry = BOOK2_LAB_CIO2_NO_FRAME;
+	hw->frame_drop = BOOK2_LAB_CIO2_NO_FRAME;
+	hw->frame_short = BOOK2_LAB_CIO2_NO_FRAME;
+	hw->frame_repeat = BOOK2_LAB_CIO2_NO_FRAME;
+	hw->frame_stall = BOOK2_LAB_CIO2_NO_FRAME;
 	/* The accessors read the slot without the mutex. */
 	smp_store_release(&book2_lab_cio2_slots[slot], hw);
 	return book2_lab_cio2_mmio(slot);
@@ -250,6 +262,11 @@ static void book2_lab_cio2_dma_control(struct book2_lab_cio2_hw *hw, u32 value)
 	hw->dma_enabled = false;
 	memset(hw->flight, 0, sizeof(hw->flight));
 	hw->rp = 0;
+	/* The queue stops: a stall ends, and an armed stall no longer applies. */
+	if (clears) {
+		hw->frame_stall = BOOK2_LAB_CIO2_NO_FRAME;
+		hw->stalled = false;
+	}
 	/* An armed halt fault fires once; the halt selected before it applies to every later disable. */
 	if (clears && hw->halt_fault != BOOK2_LAB_CIO2_HALT_AT_ONCE) {
 		halt = hw->halt_fault;
@@ -321,19 +338,38 @@ static struct book2_lab_cio2_hw *book2_lab_cio2_lookup(struct device *dev)
 	return NULL;
 }
 
+/* The fault that NAME arms at a sensor frame number, or NULL. */
+static int *book2_lab_cio2_frame_fault(struct book2_lab_cio2_hw *hw, const char *name)
+{
+	if (!strcmp(name, "dma-empty-entry"))
+		return &hw->empty_entry;
+	if (!strcmp(name, "frame-drop"))
+		return &hw->frame_drop;
+	if (!strcmp(name, "frame-short"))
+		return &hw->frame_short;
+	if (!strcmp(name, "frame-repeat"))
+		return &hw->frame_repeat;
+	if (!strcmp(name, "frame-stall"))
+		return &hw->frame_stall;
+	return NULL;
+}
+
 int book2_lab_cio2_arm(struct device *dev, const char *name, int n)
 {
 	struct book2_lab_cio2_hw *hw = book2_lab_cio2_find(dev);
 	unsigned long flags;
+	int *lab_at;
 	int ret = 0;
 
 	if (!hw)
 		return -ENODEV;
-	if (!strcmp(name, "dma-empty-entry")) {
-		if (n < 0)
+	lab_at = book2_lab_cio2_frame_fault(hw, name);
+	if (lab_at) {
+		/* A frame fault names its frame; a repeat needs a frame before it. */
+		if (n < 0 || (lab_at == &hw->frame_repeat && n < 1))
 			return -EINVAL;
 		raw_spin_lock_irqsave(&hw->lock, flags);
-		hw->empty_entry = n;
+		*lab_at = n;
 		raw_spin_unlock_irqrestore(&hw->lock, flags);
 		return 0;
 	}
@@ -447,9 +483,25 @@ static bool book2_lab_cio2_status(struct book2_lab_cio2_hw *hw, u32 bit)
 	return hw->irq > 0;
 }
 
-/* Called with hw->lock held, at the end of the frame in flight. */
+/* Whether the frame fault at AT fires at FRAME; it disarms and records as it fires. Called with hw->lock held. */
+static bool book2_lab_cio2_fires(struct book2_lab_cio2_hw *hw, int *at, unsigned int frame, const char *name)
+{
+	if (*at != (int)frame)
+		return false;
+	*at = BOOK2_LAB_CIO2_NO_FRAME;
+	book2_lab_record(hw->dev, "fault %s fired", name);
+	return true;
+}
+
+/*
+ * Called with hw->lock held, at the end of the frame in flight. A short frame
+ * leaves its last 64 bytes unwritten; a repeated one carries the words of the
+ * frame before it. Either is written whole otherwise.
+ */
 static bool book2_lab_cio2_frame_end(struct book2_lab_cio2_hw *hw, struct lab_sensor *s, unsigned int frame)
 {
+	bool lab_short = book2_lab_cio2_fires(hw, &hw->frame_short, frame, "frame-short");
+	bool lab_repeat = book2_lab_cio2_fires(hw, &hw->frame_repeat, frame, "frame-repeat");
 	unsigned int index = hw->rp * CIO2_MAX_LOPS;
 	unsigned long pfn = hw->fbpt_pfn + index * sizeof(struct cio2_fbpt_entry) / PAGE_SIZE;
 	size_t at = index * sizeof(struct cio2_fbpt_entry) % PAGE_SIZE;
@@ -470,7 +522,8 @@ static bool book2_lab_cio2_frame_end(struct book2_lab_cio2_hw *hw, struct lab_se
 	valid = entry[0].first_entry.ctrl & CIO2_FBPT_CTRL_VALID;
 	if (valid) {
 		entry[0].first_entry.ctrl &= ~CIO2_FBPT_CTRL_VALID;
-		bytes = book2_lab_cio2_write_frame(entry, frame, length);
+		bytes = book2_lab_cio2_write_frame(entry, lab_repeat ? frame - 1 : frame,
+						   lab_short ? length - 64 : length);
 		entry[1].second_entry.num_of_bytes = bytes;
 	}
 	kunmap_local(table);
@@ -497,7 +550,13 @@ void book2_lab_frame(struct lab_sensor *s, unsigned int frame, bool end)
 	if (!hw || s->port >= CIO2_NUM_PORTS)
 		return;
 	raw_spin_lock_irqsave(&hw->lock, flags);
-	if (!end) {
+	if (!end && hw->dma_enabled && !hw->removed &&
+	    (hw->stalled || book2_lab_cio2_fires(hw, &hw->frame_stall, frame, "frame-stall"))) {
+		/* frame-stall: no frame from its number on, until the stop. */
+		hw->stalled = true;
+	} else if (!end && book2_lab_cio2_fires(hw, &hw->frame_drop, frame, "frame-drop")) {
+		/* frame-drop: neither the start nor the end of this frame is delivered. */
+	} else if (!end) {
 		/*
 		 * Lost, and unrecorded, unless the pipe and the DMA run. Another
 		 * port's frame in flight does not stop it. The start names the

@@ -171,6 +171,8 @@ const std::vector<StreamCase> kStreamCases = {
     {"receiver-stuck", {"IR"}, {"receiver-disable-stuck"}, false, false},
     {"sensor-start-fail", {"IR"}, {"sensor-start-fail"}, false, false},
     {"sensor-stop-fail", {"IR"}, {"sensor-stop-fail"}, false, false},
+    {"frame-faults", {"IR"}, {"frame-drop 2", "frame-short 5", "frame-stall 7"}, false, false},
+    {"frame-repeat", {"IR"}, {"frame-repeat 2"}, false, false},
 };
 
 const StreamCase *stream_case(const std::string &name)

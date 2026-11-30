@@ -291,6 +291,14 @@ Descriptors as the discovery worker has them: 4 control, 5 report. The worker wr
 
 `contract/expected-stream.txt` has one section per case. A line is an exact record, `<role> <text>`, in order, with `kernel` for records of no process. A line `rule dma port <p> done <cmp> <n> bytes <b> first <k> slots <list>` replaces every `dma <p> frame` record of that port: at least or exactly `<n>` `done` records as `<cmp>` says, each with `<b>` bytes, the first `<k>` with the listed slots in order, and every `done` after the `start` of its own sequence, with at most one `start` at the end of a stream that has no `done`, the frame a stop abandons. Zero or more suffixes `except <seq> bytes <b2>` name frames of another size. The `halted` record is an exact line, and so is every other record. `rule dma port <p> ignore` makes no claim about that port's frame records.
 
+## Delivery decisions of the owner (2026-11-30)
+
+The owner approved this plan and the design's amendment at `e1d0abaf` and decided:
+
+- Stage A is delivered in two pull requests. The first carries Tasks 1 to 10 and Task 12 with the ImgU work left out: its gates are the 23 B03 cases and the 18 stream cases of Tasks 5 to 10, each twice, the five B01 and B02 cases, the host tests, and the two READMEs as they stand there. The second is stacked on the first branch and carries Task 11 and Task 12 in full at its own head, all 20 stream cases included. Merging either is the owner's word.
+- The pad-flag rule stands as planned: both graph-record parsers name `must-connect-sink`, and the ported driver keeps its pad flags.
+- Archhost is free of the other workstream's guest. The virtual machine guard stays in the scripts.
+
 ## Stage B and C handoff
 
 - Stage B: the RGB helper; the libcamera patch extended to configure, start and stop; faults at each libcamera stage; B06's ImgU firmware and rollback fixtures; the supervisor launching the helper; the guard's environment entries; the helper's syscall set; an ImgU stop stage per node.
@@ -560,7 +568,7 @@ The instrumentation is not compiled on the pristine driver in this stage: `check
 
 - [ ] **Step 2: Update the two READMEs.** The lab README: the stream case table, the limits, the development modes, and that results of this guest say nothing about the real Book 2. The crate's README: the graph record names `must-connect` pads; its rung 2 handoff item on the pad flags is decided.
 
-- [ ] **Step 3: Run every case twice from one full build.** The 23 B03 cases and the 20 stream cases, each in a fresh emulator and a fresh receipt directory. Then the five B01 and B02 cases of `scripts/research/1379-lab-boot` from a build of the same revision. The README's case loop and its tables must stay unbroken (`test_readme_runs_every_case_in_both_rounds`).
+- [ ] **Step 3: Run every case twice from one full build.** At the first pull request's head the 23 B03 cases and the 18 stream cases of Tasks 5 to 10; at the second's all 20 stream cases; each in a fresh emulator and a fresh receipt directory. Then the five B01 and B02 cases of `scripts/research/1379-lab-boot` from a build of the same revision. The README's case loop and its tables must stay unbroken (`test_readme_runs_every_case_in_both_rounds`).
 
 - [ ] **Step 4: Run every host test**, `check-pristine` against the pinned tree, and the crate gates of Task 2.
 

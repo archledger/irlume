@@ -31,6 +31,13 @@ case $# in
     *) echo "usage: $0 [--offline|--litert-capable VERIFIED-STABLE.deb]" >&2; exit 2 ;;
 esac
 
+# Name the artifact after the irlume version (from nfpm.yaml), NOT the bundled
+# onnxruntime version; irlume_1.28.1.deb read like irlume itself was 1.28.1.
+PKG_VER="$(sed -n 's/^version:[[:space:]]*v\{0,1\}\([0-9][^[:space:]]*\).*/\1/p' packaging/debian/nfpm.yaml)"
+target="$REPO/irlume_${PKG_VER}_amd64.deb"
+# Refuse an existing package before building anything; ln below still decides.
+[[ -n "$PKG_VER" && ! -e "$target" && ! -L "$target" ]]
+
 if [[ -n "$donor" ]]; then
     # The released 0.16.0 Debian package is an offline donor for the unchanged
     # Hybrid runtime files and models, not for any executable or unit.
@@ -39,9 +46,6 @@ if [[ -n "$donor" ]]; then
     [[ $(dpkg --print-architecture) == amd64 && $(rustc --version) == 'rustc 1.88.0 '* ]]
     printf '3279d09a2f4e37a08a524172ee141993f9b21a3feba5fb0ae769c7c60d4bb171  %s\n' \
         "$donor" | sha256sum --strict -c -
-    package_version="$(sed -n 's/^version: \([0-9][0-9.]*\)$/\1/p' packaging/debian/nfpm.yaml)"
-    [[ -n "$package_version" && ! -e "$REPO/irlume_${package_version}_amd64.deb" &&
-       ! -L "$REPO/irlume_${package_version}_amd64.deb" ]]
     # Private build output, never a pre-existing staging tree.
     mkdir -m 0700 "$STAGE"
     cleanup+=("$STAGE")
@@ -125,10 +129,6 @@ tflite_glibcxx=$(objdump -T "$TFLITE_SO" | grep -o 'GLIBCXX_[0-9.]*' | sed 's/GL
   || { echo "tflite runtime needs GLIBCXX_$tflite_glibcxx > GCC-12-era floor; refusing."; exit 1; }
 
 cd "$REPO/packaging/debian"
-# Name the artifact after the irlume version (from nfpm.yaml), NOT the bundled
-# onnxruntime version; irlume_1.28.1.deb read like irlume itself was 1.28.1.
-PKG_VER="$(sed -n 's/^version:[[:space:]]*v\{0,1\}\([0-9][^[:space:]]*\).*/\1/p' nfpm.yaml)"
-target="$REPO/irlume_${PKG_VER}_amd64.deb"
 # nFPM writes its target in place: publish only a complete package, never
 # over an existing one.
 partial="$STAGE/irlume.deb"

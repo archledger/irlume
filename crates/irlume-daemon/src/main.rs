@@ -10827,10 +10827,60 @@ fn dispatch_after_authorization(
             // If templates are still plaintext (pre-encryption enrollment), mint
             // and seal a template key now by re-saving; encryption takes effect
             // and there's a key for the recovery passphrase to wrap. A no-op when
-            // already encrypted or when the user isn't enrolled.
+            // already encrypted or when the user isn't enrolled. An enrollment
+            // that cannot be read, or no TPM device node to seal a key with,
+            // is reported here: skipping it left only "no template key
+            // sealed", which names neither cause (#1455). The template-key
+            // layer seals only when `tpm_available()` finds a node, so that
+            // is the gate here too: an explicit `IRLUME_TCTI` transport alone
+            // does not seal one, and the refusal says only what irlume finds.
             let store = engine.enrollment_store();
             if !store.key_path(&user).exists() {
-                if let Ok(Some(enr)) = store.load(&user) {
+                // Sealed templates whose key file is gone: a re-save cannot
+                // open them, and a new envelope would wrap no key that does.
+                // Nothing is written; an existing envelope may hold the only
+                // copy of the key.
+                if matches!(store.store_is_encrypted(&user), Ok(Some(true))) {
+                    let remedy = if store.recovery_path(&user).exists() {
+                        "the recovery passphrase already set can restore it: \
+                         irlume recovery restore"
+                    } else {
+                        "no recovery passphrase is set to restore it, so re-enroll to use face \
+                         login again"
+                    };
+                    return Response::Error(format!(
+                        "the templates of '{user}' are sealed under a template key that is \
+                         missing, and nothing was changed; {remedy}"
+                    ));
+                }
+                let loaded = match store.load(&user) {
+                    Ok(loaded) => loaded,
+                    // The reply is journaled too (`request_failure_line`). A
+                    // parse error can quote a value from the enrollment file,
+                    // so it is named, not quoted; the other kinds carry no
+                    // file content.
+                    Err(irlume_common::Error::Protocol(_)) => {
+                        return Response::Error(format!(
+                            "could not read the enrollment of '{user}' to seal a template key \
+                             for it, so no recovery passphrase was set: the enrollment file \
+                             does not parse"
+                        ));
+                    }
+                    Err(e) => {
+                        return Response::Error(format!(
+                            "could not read the enrollment of '{user}' to seal a template key \
+                             for it, so no recovery passphrase was set: {e}"
+                        ));
+                    }
+                };
+                if loaded.is_some() && !irlume_core::template_key::tpm_available() {
+                    return Response::Error(format!(
+                        "the templates of '{user}' are plaintext because irlume finds no TPM \
+                         on this host, so there is no sealed template key for a recovery \
+                         passphrase to wrap; nothing was changed"
+                    ));
+                }
+                if let Some(enr) = loaded {
                     if let Err(e) = engine.save_profile(&enr) {
                         return Response::Error(format!(
                             "could not encrypt existing templates: {e}"
@@ -26541,6 +26591,233 @@ mod tests {
             Response::Error(msg) => assert_eq!(msg, "not authorized to query 'ghost'"),
             other => panic!("foreign peer must be refused, got {other:?}"),
         }
+    }
+
+    /// #1455: status reads a primary that is not an encrypted envelope as
+    /// plaintext and points at `irlume recovery setup`. When that enrollment
+    /// cannot be loaded, setup must say so rather than skip the encryption
+    /// step without a word and report the template key it never sealed.
+    #[test]
+    fn recovery_setup_reports_an_enrollment_it_cannot_read() {
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("recovery-unreadable-enrollment");
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let root = peer(0);
+        let primary = sb.dir.join("ghost.json");
+        // A parse error quotes the value it rejects; that text is the file's
+        // and must reach neither the reply nor the journal line for it.
+        let marker = "MARKER-1455-from-the-file";
+        let text = format!(r#"{{"user":"ghost","profiles":"{marker}"}}"#);
+        let bytes = text.as_bytes();
+        std::fs::write(&primary, bytes).unwrap();
+        assert!(
+            irlume_core::backend_enrollment::EnrollmentStore::HYBRID
+                .load("ghost")
+                .err()
+                .is_some_and(|e| e.to_string().contains(marker)),
+            "the fixture's parse error must quote the marker for this test to mean anything"
+        );
+        match dispatch(
+            Request::RecoveryStatus {
+                user: "ghost".into(),
+            },
+            &root,
+            &mut e,
+        ) {
+            Response::RecoveryStatus {
+                encrypted,
+                recovery_set,
+                key_present,
+                ..
+            } => assert!(!encrypted && !recovery_set && !key_present),
+            other => panic!("expected RecoveryStatus, got {other:?}"),
+        }
+        let reply = dispatch(
+            Request::RecoverySetup {
+                user: "ghost".into(),
+                passphrase: irlume_common::SecretBytes::new(b"a longer phrase".to_vec()),
+            },
+            &root,
+            &mut e,
+        );
+        match &reply {
+            Response::Error(msg) => {
+                assert!(
+                    msg.starts_with(
+                        "could not read the enrollment of 'ghost' to seal a template key for it"
+                    ),
+                    "{msg}"
+                );
+                assert!(msg.contains("does not parse"), "{msg}");
+                assert!(!msg.contains("no template key sealed"), "{msg}");
+                assert!(!msg.contains(marker), "{msg}");
+            }
+            other => panic!("setup over an unreadable enrollment must Error, got {other:?}"),
+        }
+        // What the daemon journals for this reply (`RequestFailureNote`).
+        let line = request_failure_line("RecoverySetup", Some("ghost"), &reply)
+            .expect("a failed setup is journaled");
+        assert!(!line.contains(marker), "{line}");
+        assert_eq!(std::fs::read(&primary).unwrap(), bytes);
+        assert!(!sb.dir.join("template-keys").join("ghost.json").exists());
+        assert!(!sb.dir.join("recovery").join("ghost.json").exists());
+    }
+
+    /// #1455: templates sealed under a key whose file is gone cannot be
+    /// re-saved, and a new recovery envelope would wrap no key that opens
+    /// them. Setup names the remedy `irlume status` gives for that state,
+    /// and writes nothing: an existing envelope may hold the only copy of
+    /// the key.
+    #[test]
+    fn recovery_setup_over_sealed_templates_without_their_key_names_the_remedy() {
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("recovery-sealed-no-key");
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let root = peer(0);
+        let key = irlume_core::crypto::generate_key();
+        let sealed = irlume_core::storage::serialize_enrollment(
+            &enrollment_with("ghost", &["scan"]),
+            Some(key.as_slice()),
+        )
+        .unwrap();
+        let primary = sb.dir.join("ghost.json");
+        std::fs::write(&primary, &sealed).unwrap();
+        let recovery = sb.dir.join("recovery").join("ghost.json");
+        let setup = || Request::RecoverySetup {
+            user: "ghost".into(),
+            passphrase: irlume_common::SecretBytes::new(b"a longer phrase".to_vec()),
+        };
+        // No recovery envelope: nothing can restore the key.
+        match dispatch(setup(), &root, &mut e) {
+            Response::Error(msg) => {
+                assert!(msg.contains("template key that is missing"), "{msg}");
+                assert!(msg.contains("re-enroll"), "{msg}");
+                assert!(!msg.contains("could not read the enrollment"), "{msg}");
+            }
+            other => panic!("setup over sealed templates without a key must Error, got {other:?}"),
+        }
+        assert!(!recovery.exists());
+        // An envelope set up earlier restores the key.
+        let envelope = irlume_core::recovery::wrap(b"an earlier phrase", &key).unwrap();
+        let envelope_bytes = serde_json::to_vec(&envelope).unwrap();
+        std::fs::create_dir_all(recovery.parent().unwrap()).unwrap();
+        std::fs::write(&recovery, &envelope_bytes).unwrap();
+        match dispatch(setup(), &root, &mut e) {
+            Response::Error(msg) => {
+                assert!(msg.contains("template key that is missing"), "{msg}");
+                assert!(msg.contains("irlume recovery restore"), "{msg}");
+                assert!(msg.contains("recovery passphrase already set"), "{msg}");
+                assert!(!msg.contains("no recovery passphrase was set"), "{msg}");
+            }
+            other => panic!("setup over sealed templates without a key must Error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&primary).unwrap(), sealed);
+        assert_eq!(std::fs::read(&recovery).unwrap(), envelope_bytes);
+        assert!(!sb.dir.join("template-keys").join("ghost.json").exists());
+    }
+
+    /// #1455: on a host without a TPM templates stay plaintext and no
+    /// template key is ever sealed, so a recovery setup has nothing to wrap.
+    /// It says why, and neither rewrites the enrollment nor claims to have
+    /// encrypted it.
+    #[test]
+    fn recovery_setup_without_a_tpm_says_so_and_leaves_the_enrollment_alone() {
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("recovery-no-tpm");
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let user = users::name_for_uid(uid).expect("fixture user");
+        let mut enrollment = enrollment_with(&user, &["scan"]);
+        enrollment.uid = Some(uid);
+        write_enrollment(&sb.dir, &enrollment);
+        let primary = sb.dir.join(format!("{user}.json"));
+        let before = std::fs::read(&primary).unwrap();
+        match dispatch(
+            Request::RecoverySetup {
+                user: user.clone(),
+                passphrase: irlume_common::SecretBytes::new(b"a longer phrase".to_vec()),
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(msg) => {
+                assert!(msg.contains("irlume finds no TPM on this host"), "{msg}");
+                assert!(!msg.contains("no template key sealed"), "{msg}");
+            }
+            other => panic!("setup without a TPM must Error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&primary).unwrap(), before);
+        assert!(!sb
+            .dir
+            .join("template-keys")
+            .join(format!("{user}.json"))
+            .exists());
+        assert!(!sb
+            .dir
+            .join("recovery")
+            .join(format!("{user}.json"))
+            .exists());
+    }
+
+    /// #1455: an explicit transport (`IRLUME_TCTI`) without a device node
+    /// does not let a template key be sealed: the template-key layer seals
+    /// only when `tpm_available()` finds a node. The setup therefore refuses
+    /// as on a host without a TPM, in words that claim only what irlume
+    /// finds, and writes nothing. The transport here leads nowhere, and the
+    /// refusal comes before anything could open it.
+    #[test]
+    fn recovery_setup_with_only_an_explicit_tpm_transport_refuses_and_writes_nothing() {
+        struct Tcti(Option<std::ffi::OsString>);
+        impl Drop for Tcti {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => std::env::set_var("IRLUME_TCTI", previous),
+                    None => std::env::remove_var("IRLUME_TCTI"),
+                }
+            }
+        }
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("recovery-tcti-only");
+        let _tcti = Tcti(std::env::var_os("IRLUME_TCTI"));
+        std::env::set_var("IRLUME_TCTI", "swtpm:host=127.0.0.1,port=1");
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let user = users::name_for_uid(uid).expect("fixture user");
+        let mut enrollment = enrollment_with(&user, &["scan"]);
+        enrollment.uid = Some(uid);
+        write_enrollment(&sb.dir, &enrollment);
+        let primary = sb.dir.join(format!("{user}.json"));
+        let before = std::fs::read(&primary).unwrap();
+        match dispatch(
+            Request::RecoverySetup {
+                user: user.clone(),
+                passphrase: irlume_common::SecretBytes::new(b"a longer phrase".to_vec()),
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(msg) => assert_eq!(
+                msg,
+                format!(
+                    "the templates of '{user}' are plaintext because irlume finds no TPM on \
+                     this host, so there is no sealed template key for a recovery passphrase \
+                     to wrap; nothing was changed"
+                )
+            ),
+            other => panic!("setup with only a transport must Error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&primary).unwrap(), before);
+        assert!(!sb
+            .dir
+            .join("template-keys")
+            .join(format!("{user}.json"))
+            .exists());
     }
 
     #[test]

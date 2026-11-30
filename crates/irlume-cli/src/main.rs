@@ -6808,7 +6808,7 @@ fn doctor_run(
             encrypted,
             recovery_set,
             key_present,
-            ..
+            tpm_present,
         }) => {
             dout!(
                 report,
@@ -6822,6 +6822,10 @@ fn doctor_run(
                     "SET ✓"
                 } else if encrypted && !key_present {
                     "not set; no backup available"
+                } else if !encrypted && !tpm_present {
+                    // Nothing to wrap: irlumed seals no template key when
+                    // it finds no TPM device node (#1455).
+                    "not set (irlume finds no TPM on this host to seal a template key)"
                 } else {
                     "not set (run `irlume recovery setup`)"
                 },

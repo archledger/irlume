@@ -1580,6 +1580,37 @@ fn doctor_runs_fully_offline_with_a_source_origin() {
     assert!(out.contains("unknown (daemon not reachable"), "{out}");
 }
 
+/// #1455: on a host without a TPM no template key is sealed, so the doctor
+/// names the missing TPM instead of `irlume recovery setup`.
+#[test]
+fn doctor_without_a_tpm_does_not_point_at_recovery_setup() {
+    let sb = Sandbox::new("doctor-no-tpm");
+    for tool in ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"] {
+        sb.fake_tool(tool, "exit 1");
+    }
+    serve(&sock(&sb), |req| match req {
+        Request::RecoveryStatus { .. } => Response::RecoveryStatus {
+            encrypted: false,
+            recovery_set: false,
+            tpm_present: false,
+            key_present: false,
+        },
+        _ => Response::Error("fixture unavailable".into()),
+    });
+    let (code, out, _) = run(&mut sb.cmd_with_fakes(&["doctor", "--user", "tester"]));
+    assert_eq!(code, 0, "{out}");
+    let row = out
+        .lines()
+        .find(|line| line.starts_with("[doctor] templates (tester):"))
+        .unwrap_or_else(|| panic!("no templates row: {out}"));
+    assert!(row.contains("plaintext at rest"), "{row}");
+    assert!(
+        row.contains("irlume finds no TPM on this host to seal a template key"),
+        "{row}"
+    );
+    assert!(!row.contains("recovery setup"), "{row}");
+}
+
 fn pcrlock_diagnostic_lines(tag: &str, prediction: &serde_json::Value) -> Vec<String> {
     let sb = Sandbox::new(tag);
     for tool in ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"] {

@@ -560,6 +560,14 @@ It prompts for a passphrase separate from your login password, at least 12
 characters long; irlumed refuses a shorter one from any client, the TUI
 included. Store it somewhere safe (like a disk-encryption recovery key).
 
+If your templates are still plaintext (enrolled by a release that predates
+encryption), the setup first re-saves them under a new TPM-sealed key and
+then wraps that key. When irlume finds no TPM device on the host (an
+explicit `IRLUME_TCTI` transport alone does not count), templates stay
+plaintext and no key is sealed, so there is nothing to wrap: the setup says
+so, and `irlume status` shows
+`plaintext ⚠ (irlume finds no TPM on this host to seal them)`.
+
 ---
 
 ## face-sudo (optional)

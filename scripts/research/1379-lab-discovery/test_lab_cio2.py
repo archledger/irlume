@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import os
 import re
@@ -483,6 +484,92 @@ class TighterInstrumentationTests(unittest.TestCase):
                 self.assertEqual(sorted(os.listdir(root / "real")), sorted(lc.FILES))
                 self.assertEqual(lc.check_hooks((root / "real" / "ipu3-cio2.c").read_text(),
                                                 aliases=lc.PRISTINE_NAMES), [])
+
+
+# The record calls the instrumentation adds, as (function, record): the stage records of the plan's table,
+# one site each for stages 0, 1, 4 and 5, two outcomes each for stages 2 and 3, two sites each for stage 6
+# and the terminal record; the start's own record with its two outcomes; and the two fmt sites.
+START, STOP, EXIT = "cio2_vb2_start_streaming", "cio2_vb2_stop_streaming", "cio2_hw_exit"
+STAGE_SITES = sorted((
+    (STOP, "sensor-stop returned"),
+    (EXIT, "receiver-disable enter"),
+    (EXIT, "receiver-readback ok"), (EXIT, "receiver-readback stuck"),
+    (EXIT, "dma-halt ok"), (EXIT, "dma-halt timeout"),
+    (EXIT, "all-port-abort"),
+    ("cio2_vb2_return_all_buffers", "buffers-returned"),
+    (START, "pipeline-stop"), (STOP, "pipeline-stop"),
+    (START, "terminal"), (STOP, "terminal"),
+    (START, "sensor-start ok"), (START, "sensor-start error"),
+    ("cio2_subdev_set_fmt", "fmt"), ("cio2_v4l2_s_fmt", "fmt"),
+))
+RECORD_CALL = re.compile(r"\bbook2_lab_(?:dev_)?record\(")
+
+
+def record_sites(files: list) -> list:
+    """(function, record) of each record call the parsed patch FILES adds, the function read from its hunk's
+    header and from the definition lines the hunk holds before the call."""
+    sites = []
+    for f in files:
+        for h in f.hunks:
+            current = lc.defined_name(h.header, tables=True)
+            for tag, line in h.lines:
+                current = lc.defined_name(line) or current
+                if tag != "+" or not RECORD_CALL.search(line):
+                    continue
+                literal = re.search(r'"((?:\\.|[^"\\])*)"', line)
+                text = literal[1] if literal else ""
+                if text.startswith("stage cio2 %u %u "):
+                    words = []
+                    for word in text.split(" ")[4:]:
+                        if not re.fullmatch(r"[a-z-]+", word):
+                            break
+                        words.append(word)
+                    text = " ".join(words)
+                sites.append((current, text))
+    return sorted(sites)
+
+
+class StageRecordTests(unittest.TestCase):
+    def test_stage_hooks_sit_at_the_seams(self):
+        files = lc.parse_patch(lc.read_patch(lc.INSTRUMENTATION_PATCH))
+        self.assertEqual(record_sites(files), STAGE_SITES)
+
+        def stop_hunk(patched):
+            return next(h for f in patched for h in f.hunks
+                        if any("sensor-stop returned" in line for tag, line in h.lines if tag == "+"))
+        # A missing, an extra and a misplaced record call are each refused.
+        missing = copy.deepcopy(files)
+        hunk = stop_hunk(missing)
+        hunk.lines = [(tag, line) for tag, line in hunk.lines if "sensor-stop returned" not in line]
+        extra = copy.deepcopy(files)
+        hunk = stop_hunk(extra)
+        call = next(entry for entry in hunk.lines if "sensor-stop returned" in entry[1])
+        hunk.lines.insert(hunk.lines.index(call), call)
+        misplaced = copy.deepcopy(files)
+        stop_hunk(misplaced).header = "static void cio2_hw_exit(struct cio2_device *cio2, struct cio2_queue *q)"
+        for name, patched in (("missing", missing), ("extra", extra), ("misplaced", misplaced)):
+            with self.subTest(name):
+                self.assertNotEqual(record_sites(patched), STAGE_SITES)
+
+    def test_every_stage_record_is_a_hook_of_the_table(self):
+        stages = [site for site in STAGE_SITES if site[1] != "fmt"]
+        hooked = [(function, fragment) for function, fragment in lc.HOOKS if "stage cio2" in fragment]
+        self.assertEqual(len(hooked), len(stages))
+        for function, record in stages:
+            found = [fragment for f, fragment in hooked
+                     if f == function and re.search(f'"stage cio2 %u %u {re.escape(record)}\\b', fragment)]
+            self.assertEqual(len(found), 1, (function, record))
+
+    def test_a_fragment_listed_twice_sits_once_in_each_function(self):
+        fragment = 'book2_lab_record(dev, "y"'
+        hooks = (("f", fragment), ("g", fragment))
+
+        def source(*functions):
+            return "".join(f"static int {name}(void)\n{{\n\t{fragment});\n}}\n\n" for name in functions)
+        self.assertEqual(lc.check_hooks(source("f", "g"), hooks), [])
+        self.assertEqual(lc.check_hooks(source("g", "f"), hooks), [])
+        for placed in (("f", "f"), ("f",), ("f", "g", "g"), ("f", "h")):
+            self.assertTrue(lc.check_hooks(source(*placed), hooks), placed)
 
 
 STANDIN_C = """\

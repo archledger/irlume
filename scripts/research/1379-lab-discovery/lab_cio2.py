@@ -81,8 +81,9 @@ INITIALIZER = re.compile(r"\.\w+\s*=\s*&?(\w+),?")
 # Names that differ between the pristine and the ported driver; no instrumentation line uses them.
 PORT_ONLY = re.compile(r"pci_dev|\bpdev\b|cio2->dev\b|cio2->irq\b")
 
-# Where each log hook must sit in the materialized ipu3-cio2.c: (function, a fragment of its line).
-# Later stages extend this table with the stop-stage hooks.
+# Where each log hook must sit in the materialized ipu3-cio2.c: (function, a fragment of its line). A
+# fragment listed for several functions is found once in each.
+STAGE = 'book2_lab_record(dev, "stage cio2 %u %u '
 HOOKS = (
     ("cio2_subdev_set_fmt", 'book2_lab_dev_record(sd->dev, sd->name, "fmt"'),
     ("cio2_v4l2_s_fmt", 'book2_lab_dev_record(q->vdev.dev.parent, q->vdev.name, "fmt"'),
@@ -93,6 +94,21 @@ HOOKS = (
     ("cio2_subdev_close", "book2_lab_node_closed(sd->dev, sd->name"),
     ("cio2_v4l2_open", "book2_lab_node_opened(vdev->dev.parent, vdev->name"),
     ("cio2_v4l2_release", "book2_lab_node_closed(vdev->dev.parent, vdev->name"),
+    # The stage records of the start and the stop.
+    ("cio2_vb2_start_streaming", STAGE + 'sensor-start ok"'),
+    ("cio2_vb2_start_streaming", STAGE + "sensor-start error "),
+    ("cio2_vb2_stop_streaming", STAGE + 'sensor-stop returned"'),
+    ("cio2_hw_exit", STAGE + 'receiver-disable enter"'),
+    ("cio2_hw_exit", STAGE + 'receiver-readback ok"'),
+    ("cio2_hw_exit", STAGE + "receiver-readback stuck "),
+    ("cio2_hw_exit", STAGE + 'dma-halt ok"'),
+    ("cio2_hw_exit", STAGE + 'dma-halt timeout"'),
+    ("cio2_hw_exit", STAGE + "all-port-abort "),
+    ("cio2_vb2_return_all_buffers", 'book2_lab_record(q->subdev.dev, "stage cio2 %u %u buffers-returned '),
+    ("cio2_vb2_start_streaming", STAGE + 'pipeline-stop"'),
+    ("cio2_vb2_stop_streaming", STAGE + 'pipeline-stop"'),
+    ("cio2_vb2_start_streaming", STAGE + "terminal "),
+    ("cio2_vb2_stop_streaming", STAGE + "terminal "),
 )
 LOG_CALL = re.compile(r"\bbook2_lab_(?!cio2_)\w+")
 # check-pristine reads the pristine driver's names of the functions the port renames as the port names them.
@@ -699,12 +715,16 @@ def check_hooks(text: str, hooks=None, aliases=None) -> list:
         return inside[-1] if inside else None
 
     lines = text.split("\n")
+    wanted = {}
     for function, fragment in hooks:
+        wanted.setdefault(fragment, []).append(function)
+    for fragment, owners in wanted.items():
         found = [i + 1 for i, line in enumerate(lines) if fragment in line]
-        if len(found) != 1:
-            problems.append(f"hook {fragment!r} found {len(found)} times")
-        elif enclosing(found[0]) != function:
-            problems.append(f"hook {fragment!r} sits in {enclosing(found[0])}, not {function}")
+        if len(found) != len(owners):
+            problems.append(f"hook {fragment!r} found {len(found)} times, expected {len(owners)}")
+        elif sorted(map(str, map(enclosing, found))) != sorted(owners):
+            sites = ", ".join(map(str, map(enclosing, found)))
+            problems.append(f"hook {fragment!r} sits in {sites}, not {', '.join(owners)}")
     for i, code in enumerate(_blank_code(text).split("\n")):
         line = lines[i]
         if LOG_CALL.search(code) and not any(fragment in line for _, fragment in hooks):

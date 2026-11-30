@@ -341,13 +341,12 @@ class StreamVerifierTests(unittest.TestCase):
             self.assertTrue(vs.expected_stream(name), name)
 
     def test_the_shared_receipts_still_verify(self):
-        # Task 5's receipts of its two cases, and every stream case's receipt of Task 6 once it exists.
+        # Every stream case's receipt of Task 7, the first with the stage records. The receipts of Tasks 5 and
+        # 6 predate the stage records and no longer meet the contract.
         artifacts = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a")
-        if not (artifacts / "task-5" / "cases").is_dir():
-            self.skipTest(f"no shared receipts at {artifacts}")
-        runs = [(artifacts / "task-5" / "cases", ("stream-ir", "empty-entry"))]
-        if (artifacts / "task-6" / "cases").is_dir():
-            runs.append((artifacts / "task-6" / "cases", tuple(vs.STREAM_CASES)))
+        if not (artifacts / "task-7" / "cases").is_dir():
+            self.skipTest(f"no shared receipts at {artifacts / 'task-7'}")
+        runs = [(artifacts / "task-7" / "cases", tuple(vs.STREAM_CASES))]
         for share, cases in runs:
             for case in cases:
                 first = [line for line in (share / case / "verified.txt").read_text().splitlines()

@@ -1408,18 +1408,41 @@ fn guest(case: Case) {
                 assert_eq!(after.contains("engine ready"), status, "{name}: {after}");
                 evidence = "engine ready".into();
             } else {
-                // No engine on this host. The start-up gate must still have
-                // passed, and the stock socket been bound before the failure.
+                // No engine only where this host lacks one of the engine's
+                // inputs (the module doc). With all of them mounted a daemon
+                // that never became ready failed, whatever else it logged.
+                let present = |path: String| std::path::Path::new(&path).is_file();
+                let inputs = if expected["backend"] == "litert" {
+                    present(LITERT_RUNTIME.to_owned())
+                        && present(format!("{LITERT_MODELS}/liveness_vit_float32.tflite"))
+                } else {
+                    present(ORT.to_owned())
+                        && present(ORT_PROVIDERS.to_owned())
+                        && present(TFLITE.to_owned())
+                        && present(format!("{MODELS}/glintr100.onnx"))
+                };
+                assert!(
+                    !inputs,
+                    "{name}: the daemon served but never became ready with every engine input mounted; the last probe saw {}: {}",
+                    last.seen(),
+                    log()
+                );
+                // The start-up gate must still have passed, and the stock
+                // socket been bound before the one allowed failure, model load.
                 assert!(
                     exited,
                     "{name}: the daemon served but never became ready; the last probe saw {}: {}",
                     last.seen(),
                     log()
                 );
+                let log = log();
                 assert!(
-                    log().contains(&format!("socket ready at {}", served_socket(case))),
-                    "{name}: the daemon exited before it bound its socket: {}",
-                    log()
+                    log.contains(&format!("socket ready at {}", served_socket(case))),
+                    "{name}: the daemon exited before it bound its socket: {log}"
+                );
+                assert!(
+                    log.contains("failed to load models:"),
+                    "{name}: without an engine input the daemon must fail at model load, not before or elsewhere: {log}"
                 );
                 evidence = "gate passed; no engine on this host".into();
             }

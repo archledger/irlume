@@ -1660,7 +1660,7 @@ class LineSeparatorTests(unittest.TestCase):
     def test_the_refused_separators_are_those_splitlines_splits(self):
         splits = {c for c in map(chr, range(0x110000)) if len(f"a{c}b".splitlines()) == 2}
         self.assertEqual(splits - {"\n"}, set(lc.LINE_BREAKS))
-        self.assertEqual(set(lc.LINE_BREAKS), set("\r\x0b\x0c\x1c\x1d\x1e\x85  "))
+        self.assertEqual(set(lc.LINE_BREAKS), set("\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"))
 
     def test_a_patch_with_another_line_separator_is_refused(self):
         with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as tmp:

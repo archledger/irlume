@@ -4566,9 +4566,15 @@ impl App {
                         if let Some(parked) = self.resume_new_enroll_on_load.take() {
                             // Parked before any store was observed, the intent
                             // names no store; otherwise it must be the same one.
-                            if parked.is_none() || parked == self.profile_generation {
-                                self.screen = SC_PROFILES;
-                                self.log('✓', "daemon is up; continuing enrollment");
+                            if self.screen != SC_PROFILES
+                                || self.input.is_some()
+                                || self.confirm.is_some()
+                                || self.enroll.is_some()
+                            {
+                                // What the user opened in the gap wins; the
+                                // paused enrollment is dropped, not deferred.
+                                self.log('·', "paused enrollment not resumed: another page or action is open; begin enrollment again from Faces");
+                            } else if parked.is_none() || parked == self.profile_generation {
                                 self.begin_enroll();
                             } else {
                                 self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
@@ -4951,6 +4957,8 @@ impl App {
                     // The name prompt binds the store the restarted daemon
                     // lists, so it opens when that profile load lands (#1450).
                     self.resume_new_enroll_on_load = Some(self.resume_enroll_generation.take());
+                    self.screen = SC_PROFILES;
+                    self.log('✓', "daemon is up; continuing enrollment");
                 } else if self.resume_enroll_generation.take() == self.profile_generation {
                     self.screen = SC_PROFILES;
                     self.log('✓', "daemon is up; continuing enrollment");
@@ -19585,6 +19593,67 @@ mod tests {
             load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
             assert!(app.input.is_none(), "the failed load dropped the intent");
         }
+    }
+
+    #[test]
+    fn resumed_new_enrollment_never_overrides_what_the_user_opened_meanwhile() {
+        let _sock = dead_socket();
+        for case in ["moved away", "own prompt", "confirmation"] {
+            let (mut app, path) = parked_new_enrollment_after_restart();
+            assert_eq!(app.screen, SC_PROFILES, "{case}");
+            match case {
+                "moved away" => app.screen = SC_SETTINGS,
+                "own prompt" => {
+                    app.on_key(KeyCode::Char('e'));
+                    app.on_key(KeyCode::Char('x'));
+                }
+                _ => {
+                    app.confirm = Some((
+                        "Unrelated question?".into(),
+                        "Start",
+                        ConfirmAct::Sus(Suspend::RestartDaemon),
+                    ))
+                }
+            }
+            let screen = app.screen;
+            load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
+            assert_eq!(app.screen, screen, "{case}");
+            match case {
+                "own prompt" => assert!(
+                    matches!(app.input, Some((_, ref typed, Pending::EnrollName)) if typed == "x"),
+                    "{case}: the user's prompt must keep its text"
+                ),
+                _ => assert!(app.input.is_none(), "{case}"),
+            }
+            assert_eq!(app.confirm.is_some(), case == "confirmation", "{case}");
+            assert!(
+                app.resume_new_enroll_on_load.is_none(),
+                "{case}: the intent is dropped"
+            );
+            assert!(app.enroll.is_none(), "{case}");
+        }
+    }
+
+    #[test]
+    fn resumed_new_enrollment_refuses_a_store_that_changed_while_paused() {
+        let _sock = dead_socket();
+        let (mut app, path) = profile_generation_fixture();
+        load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
+        app.daemon_up = false;
+        app.on_key(KeyCode::Char('e'));
+        assert_eq!(app.resume_enroll_generation, Some([7; 16]));
+        app.confirm = None;
+        app.daemon_up = true;
+        app.resume_parked_enrollment();
+        load_profile_generation(&mut app, &path, Some([8; 16]), vec![]);
+        assert!(app.input.is_none() && app.enroll.is_none());
+        assert!(
+            app.error
+                .as_ref()
+                .is_some_and(|error| error.contains("face store changed")),
+            "{:?}",
+            app.error
+        );
     }
 
     #[test]

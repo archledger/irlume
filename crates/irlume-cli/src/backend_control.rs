@@ -320,6 +320,12 @@ fn change_reply(
         }
         Err(error) => {
             reply.stderr.push(error.to_string());
+            if let Some(path) = malformed_lock(error) {
+                reply.stderr.push(format!(
+                    "A lock file with another type, owner, link count or mode is refused. Repair: as root, while irlumed is stopped and no other backend change runs, remove {}; it is created again when next needed.",
+                    path.display()
+                ));
+            }
             match error {
                 ActivationError::Pending { selection, reason } => {
                     reply
@@ -407,6 +413,17 @@ fn socket_only(reason: PendingReason, report: &Report) -> bool {
             .settled
             .as_ref()
             .is_some_and(|[socket, service]| socket == "active" && service == "inactive")
+}
+
+/// The lock file a writer or engine lease refused as malformed, also when
+/// the refusal was followed by a failed resume.
+fn malformed_lock(error: &ActivationError) -> Option<&std::path::Path> {
+    match error {
+        ActivationError::Writer(SelectionError::MalformedLockFile { path })
+        | ActivationError::EngineFence(SelectionError::MalformedLockFile { path }) => Some(path),
+        ActivationError::ResumeFailed { refused, .. } => malformed_lock(refused),
+        _ => None,
+    }
 }
 
 fn unit_observation(report: &Report) -> Option<String> {
@@ -599,6 +616,40 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn change_reply_names_a_malformed_lock_file_and_its_removal() {
+        let malformed = |path: &str| SelectionError::MalformedLockFile {
+            path: std::path::PathBuf::from(path),
+        };
+        let writer = "/etc/irlume/inference-backend-writer.lock";
+        let engine = irlume_common::backend::ENGINE_LOCK_PATH;
+        for (error, path) in [
+            (ActivationError::Writer(malformed(writer)), writer),
+            (ActivationError::EngineFence(malformed(engine)), engine),
+            (
+                ActivationError::ResumeFailed {
+                    refused: Box::new(ActivationError::EngineFence(malformed(engine))),
+                    reason: ResumeReason::StartFailed,
+                    units: UnitsAfterFailedResume::Stopped,
+                },
+                engine,
+            ),
+        ] {
+            let reply = change_reply(Backend::LiteRt, &Err(error), &Report::default());
+            assert!(!reply.success && !reply.passive_status);
+            let text = reply.stderr.join("\n");
+            assert!(text.contains(path), "{text}");
+            assert!(
+                text.contains(&format!("Repair: as root, while irlumed is stopped and no other backend change runs, remove {path}")),
+                "{text}"
+            );
+        }
+        // Contention names no repair.
+        let busy = ActivationError::Writer(io::Error::from(io::ErrorKind::WouldBlock).into());
+        let reply = change_reply(Backend::LiteRt, &Err(busy), &Report::default());
+        assert!(!reply.stderr.join("\n").contains("Repair:"));
     }
 
     #[test]

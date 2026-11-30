@@ -313,6 +313,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- `irlume auth backend set` names a malformed writer or engine lock file
+  and gives the removal repair, as the daemon does; contention and an
+  untrusted directory give none (ADR-0042 §3.1, #1449).
+
 - Class an equivalent spelling of the stock socket path, such as
   `/run/./irlume.sock` or `//run/irlume.sock`, as the stock socket when
   `irlumed` inherits no listener, so a root daemon serving it takes the

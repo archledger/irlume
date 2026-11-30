@@ -4572,8 +4572,11 @@ impl App {
                             // Parked before any store was observed, the intent
                             // names no store; otherwise it must be the same one.
                             if self.screen != SC_PROFILES
-                                || self.input.is_some()
-                                || self.confirm.is_some()
+                                || self.dialog_open()
+                                || self.activity_history_open
+                                || self.more_actions.is_some()
+                                || self.sections.is_some()
+                                || self.op.is_some()
                                 || self.enroll.is_some()
                             {
                                 // What the user opened in the gap wins; the
@@ -19603,7 +19606,7 @@ mod tests {
     #[test]
     fn resumed_new_enrollment_never_overrides_what_the_user_opened_meanwhile() {
         let _sock = dead_socket();
-        for case in ["moved away", "own prompt", "confirmation"] {
+        for case in ["moved away", "own prompt", "confirmation", "F4", "help"] {
             let (mut app, path) = parked_new_enrollment_after_restart();
             assert_eq!(app.screen, SC_PROFILES, "{case}");
             match case {
@@ -19612,6 +19615,8 @@ mod tests {
                     app.on_key(KeyCode::Char('e'));
                     app.on_key(KeyCode::Char('x'));
                 }
+                "F4" => app.on_key(KeyCode::F(4)),
+                "help" => app.on_key(KeyCode::Char('?')),
                 _ => {
                     app.confirm = Some((
                         "Unrelated question?".into(),
@@ -19631,6 +19636,8 @@ mod tests {
                 _ => assert!(app.input.is_none(), "{case}"),
             }
             assert_eq!(app.confirm.is_some(), case == "confirmation", "{case}");
+            assert_eq!(app.show_live, case == "F4", "{case}");
+            assert_eq!(app.show_help, case == "help", "{case}");
             assert!(
                 app.resume_new_enroll_on_load.is_none(),
                 "{case}: the intent is dropped"

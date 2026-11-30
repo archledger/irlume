@@ -3,10 +3,10 @@
   "source": "bookworm-systemd-fixture/fixture-attempt.VNh6Sy/typed-serial.json",
   "source_sha256": "c37a10e6542bb9e1938ee9c1f66dc11b77bb4faac760aca4d2554288d6ec2d2f",
   "capture": "released Irlume 0.16.0 on Debian 12, systemd 252.39-1~deb12u2, first boot",
-  "trimmed": "the two Irlume units in both states, the manager, the files the admission binds and the dpkg architecture; on 2026-11-30 Unit.Conditions, Unit.Asserts, Unit.ConsistsOf, Unit.RequiredBy, Unit.BoundBy, Unit.RequisiteOf and Unit.PropagatesStopTo of both units in both states were added from a re-capture of the same pinned inputs with the same recipe, its unit property list extended by these seven",
+  "trimmed": "the two Irlume units in both states, the manager, the files the admission binds and the dpkg architecture; Unit.Conditions, Unit.Asserts, Unit.ConsistsOf, Unit.RequiredBy, Unit.BoundBy, Unit.RequisiteOf and Unit.PropagatesStopTo of both units in both states were added on 2026-11-30 from a second capture of the same pinned inputs (see added_from); its recipe differs only by these seven properties in the unit list, their a(sbbsi) shape check, longer time bounds and the scratch path; every other value is from source",
   "removed": "the daemon pid, every exec row start and stop time and pid, the environment redaction counters, archives, failed units, environment sources, process digests and confinement",
   "added_from": {
-   "source": "admission-capture/irlume-bookworm-typed-attempt.OZ9ppL/typed-serial.json",
+   "source": "bookworm-systemd-fixture/second-capture-20261130-OZ9ppL/typed-serial.json",
    "source_sha256": "7f838e31c184a5c45aa192b6bdae21d9cdade1cb86ab89df6836e8c686105bd1",
    "agreement": "every other unit property it shares with the source agrees, order aside, apart from the volatile fields the fixture removes"
   }

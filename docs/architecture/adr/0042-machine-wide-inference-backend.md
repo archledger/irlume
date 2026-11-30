@@ -374,3 +374,12 @@ of its directories only when it is absent or a real directory, not a
 symlink. The privacy of the state root stays with its ownership:
 `/var/lib/irlume` is root-owned and at most 0700, provisioned by
 systemd-tmpfiles (`packaging/tmpfiles.d/irlume.conf`) (#1453).
+
+## Amendment 2026-11-30: a missing lock file is published with its final mode
+
+Section 3.3 refined (#1449). A first acquirer creates a missing lock file unnamed, sets mode
+`0600` and links it into place without replacing anything, so no acquirer can see it with
+another mode or two links. Where the filesystem or a confinement profile refuses that (the
+shipped AppArmor profile cannot name an unnamed inode and refuses the link), the acquirer
+creates it by name and sets the mode at once, which the unit's umask of `0027` keeps at
+`0600`. In both cases only the lock decides.

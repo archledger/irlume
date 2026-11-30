@@ -161,33 +161,56 @@ fn try_backend_lease_from(
 /// on the descriptor and is linked in without replacing anything, so no
 /// acquirer ever sees it with another mode or a second link, whatever the
 /// umask. A taken name is `AlreadyExists`. Where the filesystem or kernel
-/// refuses `O_TMPFILE`, the file is created by name and its mode set after.
+/// refuses `O_TMPFILE`, or a confinement profile refuses the link, the file
+/// is created by name and its mode set at once.
 fn create_lock_file(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
-    create_lock_file_with(dir, name, flags, open_at)
+    create_lock_file_with(dir, name, flags, open_at, link_unnamed)
 }
 
+/// `open` and `link` are `open_at` and `link_unnamed`; a test supplies ones
+/// that fail as a filesystem or a confinement profile can.
 fn create_lock_file_with(
     dir: &File,
     name: &CStr,
     flags: libc::c_int,
     open: fn(&File, &CStr, libc::c_int, libc::mode_t) -> io::Result<File>,
+    link: fn(&File, &File, &CStr) -> io::Result<()>,
 ) -> io::Result<File> {
     // O_TMPFILE takes no O_CREAT, O_EXCL (which would forbid the link) or O_NOFOLLOW.
     let unnamed = (flags & !libc::O_NOFOLLOW) | libc::O_TMPFILE;
+    let by_name = || -> io::Result<File> {
+        let file = open(dir, name, flags | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        Ok(file)
+    };
     match open(dir, c".", unnamed, 0o600) {
         Ok(file) => {
             // The umask or an inherited ACL narrowed the creation mode.
             file.set_permissions(Permissions::from_mode(0o600))?;
-            link_unnamed(&file, dir, name)?;
-            Ok(file)
+            match link(&file, dir, name) {
+                Ok(()) => Ok(file),
+                // A confinement profile cannot name an unnamed inode and refuses
+                // the link, with ENOENT for the shipped one. The unit's UMask=0027
+                // never masks owner bits, so the fallback's window stays shut there.
+                Err(error) if link_refused(&error) => {
+                    drop(file);
+                    by_name()
+                }
+                Err(error) => Err(error),
+            }
         }
-        Err(error) if tmpfile_unsupported(&error) => {
-            let file = open(dir, name, flags | libc::O_CREAT | libc::O_EXCL, 0o600)?;
-            file.set_permissions(Permissions::from_mode(0o600))?;
-            Ok(file)
-        }
+        Err(error) if tmpfile_unsupported(&error) => by_name(),
         Err(error) => Err(error),
     }
+}
+
+/// The errors with which a confinement profile refuses linking the unnamed
+/// inode into place.
+fn link_refused(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT | libc::EACCES | libc::EPERM)
+    )
 }
 
 /// open(2): `EOPNOTSUPP` from a filesystem without `O_TMPFILE`, `EISDIR`
@@ -1089,7 +1112,104 @@ mod tests {
     }
 
     fn create_without_tmpfile(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
-        create_lock_file_with(dir, name, flags, open_without_tmpfile)
+        create_lock_file_with(dir, name, flags, open_without_tmpfile, link_unnamed)
+    }
+
+    /// An `open_at` that records the flags of every open.
+    fn open_recorded(
+        dir: &File,
+        name: &CStr,
+        flags: libc::c_int,
+        mode: libc::mode_t,
+    ) -> io::Result<File> {
+        OPENS.with(|opens| opens.borrow_mut().push(flags));
+        open_at(dir, name, flags, mode)
+    }
+
+    thread_local! {
+        static LINK_ERRNO: std::cell::Cell<libc::c_int> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A `link_unnamed` refused with `LINK_ERRNO`, as a confinement profile
+    /// that cannot name the unnamed inode refuses it.
+    fn refuse_link(_file: &File, _dir: &File, _name: &CStr) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(
+            LINK_ERRNO.with(std::cell::Cell::get),
+        ))
+    }
+
+    fn create_with_link_refused(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+        create_lock_file_with(dir, name, flags, open_recorded, refuse_link)
+    }
+
+    /// Acquire through a creation whose link fails with `errno`, and return
+    /// the result with the flags of every open it made.
+    fn acquire_with_link_refused(
+        fixture: &Fixture,
+        errno: libc::c_int,
+    ) -> (
+        Result<Option<BackendLease>, SelectionError>,
+        Vec<libc::c_int>,
+    ) {
+        LINK_ERRNO.with(|slot| slot.set(errno));
+        OPENS.with(|opens| opens.borrow_mut().clear());
+        let lease = try_backend_lease_with(
+            &fixture.base,
+            Path::new(RECORD),
+            fixture.uid,
+            BackendLeaseKind::EngineShared,
+            create_with_link_refused,
+        );
+        (lease, OPENS.with(|opens| opens.take()))
+    }
+
+    #[test]
+    fn backend_leases_create_by_name_when_the_link_is_refused() {
+        for errno in [libc::ENOENT, libc::EACCES, libc::EPERM] {
+            let fixture = Fixture::new();
+            let lock = fixture
+                .path
+                .join("etc/irlume/inference-backend-engine.lock");
+            let (lease, opens) = acquire_with_link_refused(&fixture, errno);
+            let lease = lease
+                .unwrap_or_else(|error| panic!("errno {errno}: {error}"))
+                .expect("the fallback acquires");
+            assert_eq!(opens.len(), 2, "errno {errno}: {opens:?}");
+            assert_eq!(opens[0] & libc::O_TMPFILE, libc::O_TMPFILE, "{opens:?}");
+            assert_eq!(
+                opens[1] & (libc::O_CREAT | libc::O_EXCL | libc::O_TMPFILE),
+                libc::O_CREAT | libc::O_EXCL,
+                "errno {errno}: {opens:?}"
+            );
+            let meta = fs::symlink_metadata(&lock).unwrap();
+            assert!(meta.is_file(), "errno {errno}");
+            assert_eq!(
+                (meta.mode() & 0o7777, meta.nlink()),
+                (0o600, 1),
+                "errno {errno}"
+            );
+            drop(lease);
+        }
+    }
+
+    #[test]
+    fn backend_leases_return_any_other_link_failure() {
+        for errno in [libc::EIO, libc::ENOSPC] {
+            let fixture = Fixture::new();
+            let lock = fixture
+                .path
+                .join("etc/irlume/inference-backend-engine.lock");
+            let (lease, opens) = acquire_with_link_refused(&fixture, errno);
+            assert!(
+                matches!(&lease, Err(SelectionError::Io(error)) if error.raw_os_error() == Some(errno)),
+                "errno {errno}: {lease:?}"
+            );
+            assert_eq!(opens.len(), 1, "errno {errno}: no fallback: {opens:?}");
+            assert!(
+                fs::symlink_metadata(&lock).is_err(),
+                "errno {errno}: no named file is left"
+            );
+        }
     }
 
     #[test]

@@ -245,18 +245,20 @@ done
 
 Every run needs a new receipt directory and uses its own nonce. The
 runner writes the receipt's verdict to `verified.txt`: the nonce and the
-case, then a line `judged-by <file>=<sha256> ...` naming the five files
-of the checkout that judge a receipt, `verify_stream.py`,
-`run_discovery.py`, `contract/expected-stream.txt`,
-`contract/expected-effects.txt` and `contract/front.contract`, then the
-events and the records. Receipts of the first proof predate that line. B03 passes
-only when each of its 22 cases passes in both rounds, and the five B01/B02
-cases in `scripts/research/1379-lab-boot` still pass on an image built from
-the same revision; the stream cases pass only when each of the 20 passes in
+case, then a line `judged-by <file>=<sha256> ...` naming the six files
+that judge a receipt, by their paths from this directory, as the
+checkout that ran holds them: `verify_stream.py`, `run_discovery.py`,
+`contract/expected-stream.txt`, `contract/expected-effects.txt`,
+`contract/front.contract` and `../1379-lab-boot/run_guest.py`, whose
+serial helpers both verifiers use. Then come the events and the records.
+Receipts of the first proof predate that line. B03 passes only when each
+of its 22 cases passes in both rounds, and the five B01/B02 cases in
+`scripts/research/1379-lab-boot` still pass on an image built from the
+same revision; the stream cases pass only when each of the 20 passes in
 both rounds from the same build. Keep `build.sha256`, `inputs.sha256`,
 `guest.config` and each case's serial log and verifier output with the
-signed source revision and tool versions. Do not attach a guest image to a
-support issue.
+signed source revision and tool versions. Do not attach a guest image to
+a support issue.
 
 ## Stream cases
 
@@ -355,10 +357,16 @@ For development on the host:
   host test re-verifies every receipt of its `round*` directories
   through the runner's two calls and compares each verdict with the
   receipt's `verified.txt`, and another re-verifies the per-task receipts
-  beside it; both skip where the directory is absent. The receipts of a
-  round must name one set of judging files, or none. With
-  `BOOK2_LAB_PROOF_CURRENT` set to any non-empty value, they must name the
-  files of the checkout that runs the test.
+  beside it. On the default path both skip where the directory is absent;
+  a path set in the variable must exist, or the first test fails. Each
+  round must hold every case of the runner's B03 table, and with
+  `BOOK2_LAB_PROOF_CASES` set, that many receipts. The rounds must hold
+  the same cases, and all their receipts must name one set of judging
+  files, or none; a receipt naming other files than the runner's current
+  list is refused as such. With `BOOK2_LAB_PROOF_CURRENT` set to any
+  non-empty value, receipts that name their judging files must name those
+  of the checkout that runs the test. The proof's `boot/` receipts are not
+  read.
 - The tests that run the build script or the runner skip where
   `/tmp/opencode` is absent, because both refuse any other scratch.
 
@@ -381,9 +389,9 @@ Limits of the simulator:
 - No case checks the statistics content: the reports carry only the
   statistics `buffersize`. No case reaches the ImgU's dummy capture buffer
   or a disabled capture node, nor an `S_FMT` the pinned driver refuses, a
-  short parameters payload (completed `ERROR`), an odd size (rounded up)
-  or an out-of-range one (clamped): each was read against the pinned code,
-  not exercised.
+  nonzero parameters payload short of the size (completed `ERROR`), an odd
+  size (rounded up) or an out-of-range one (clamped): each was read
+  against the pinned code, not exercised.
 - A registration of the ImgU that fails halfway unwinds nothing and leaves
   its earlier nodes registered, as the simulator's other failure paths do.
   No case reaches it.
@@ -484,8 +492,9 @@ Notes on the stream cases:
   as the formats list none for them: the video `fmt` record of an ImgU
   node, and among its `imgu <pipe>` records `fmt <node> refused`,
   `returned <node> <n> error` for the buffers a stop returns,
-  `streamon <node> busy`, `disabled` and `pipe-disabled`, `out=dummy` and
-  `vf=none` in a frame record, and `frame <n> error`. The report field
+  `streamon <node> busy`, `disabled` and `pipe-disabled`, `dummy` or
+  `none` in place of a capture node's sequence in a frame record, and
+  `frame <n> error`. The report field
   `statsize=` and the supervisor's route `ImgU pipe 0 input` are also the
   lab's choice.
 - **Ports.** A stage record's port is the queue's CSI2 port. It equals the

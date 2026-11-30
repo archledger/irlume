@@ -108,21 +108,39 @@ def passive(nobody=False):
     return run(*argv).stdout
 
 
-def confined_pid():
-    pid = int(service("MainPID"))
+# MainPID and NRestarts of the daemon that last reported ready.
+READY = None
+
+
+def daemon_identity():
+    return {key: int(service(key)) for key in ("MainPID", "NRestarts")}
+
+
+def require_same_daemon(case):
+    now = daemon_identity()
+    changed = [f"{key} {READY[key]} -> {now[key]}" for key in READY if now[key] != READY[key]]
+    require(not changed, f"{case}: the daemon that reported ready changed ({', '.join(changed)})")
+
+
+def confined_pid(case):
+    require_same_daemon(case)
+    pid = READY["MainPID"]
     require(pid > 1 and Path(f"/proc/{pid}/attr/current").read_text().strip() ==
             "irlumed (enforce)", "daemon not in packaged AppArmor enforce profile")
     require(os.path.samefile(f"/proc/{pid}/exe", DAEMON),
             "service executable does not match installed image")
+    require_same_daemon(case)
     return pid
 
 
 def standard_ready():
     # Ping returns Ok("starting") before engine_ready, and Pong afterwards.
     # Check the responding root process is the already-active systemd MainPID.
+    global READY
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         require(service("ActiveState") == "active", "standard service is not active")
+        before = daemon_identity()
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(1)
@@ -130,14 +148,15 @@ def standard_ready():
                 pid, uid, _ = struct.unpack("3i", client.getsockopt(
                     socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
                 # systemd bound this socket. Its SO_PEERCRED may name PID 1.
-                require(uid == 0 and pid in (1, int(service("MainPID"))),
+                require(uid == 0 and pid in (1, before["MainPID"]),
                         "standard readiness peer was not systemd or the packaged daemon")
                 client.sendall(b'"Ping"\n')
                 with client.makefile("rb") as stream:
                     reply = stream.readline(256)
                 if reply == b'"Pong"\n':
-                    confined_pid()
-                    require("libonnxruntime.so" in Path(f"/proc/{confined_pid()}/maps").read_text(),
+                    READY = before
+                    pid = confined_pid("standard readiness")
+                    require("libonnxruntime.so" in Path(f"/proc/{pid}/maps").read_text(),
                             "standard daemon did not map ONNX Runtime")
                     listing = run("dpkg-query", "-S", str(DAEMON)).stdout
                     require(listing.strip() == "irlume: /usr/bin/irlumed", "standard image owner mismatch")
@@ -147,6 +166,7 @@ def standard_ready():
                     with DAEMON.open("rb") as executable:
                         actual = hashlib.file_digest(executable, lambda: hashlib.md5(usedforsecurity=False))
                     require(actual.hexdigest() == expected, "standard installed image changed")
+                    require_same_daemon("standard-engine-ready")
                     record("standard-engine-ready", apparmor="enforce", engine="Hybrid",
                            probe="Pong", daemon_sha256=digest(DAEMON))
                     return
@@ -158,12 +178,16 @@ def standard_ready():
 
 
 def ready_for(backend):
+    global READY
     expected = f"Active: {backend} (engine ready, not authentication qualification)"
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        if expected in passive().splitlines():
+        # Read before the probes, so a restart after them cannot take the credit.
+        before = daemon_identity()
+        if before["MainPID"] > 1 and expected in passive().splitlines():
             require(expected in passive(nobody=True).splitlines(), "public passive status")
-            return confined_pid()
+            READY = before
+            return confined_pid(f"{backend} readiness")
         time.sleep(0.25)
     raise RuntimeError(f"passive readiness did not confirm {backend}: {passive().strip()}")
 
@@ -245,6 +269,7 @@ def record_profile(case, backend, expected):
                 "installed listing did not return the expected zero-scan metadata")
         value = (listed[0]["display_name"], digest(path))
         require(value == expected, "metadata file bytes changed")
+    require_same_daemon(case)
     record(case, backend=backend, metadata=value)
     return value
 
@@ -317,6 +342,7 @@ def sealed_runtime(pid):
         if target == "/memfd:irlume-litert-runtime (deleted)":
             with fd.open("rb") as runtime:
                 require(fcntl.fcntl(runtime, fcntl.F_GET_SEALS) & 0x0f == 0x0f, "runtime is not sealed")
+                require_same_daemon("sealed LiteRT runtime")
                 return
     raise RuntimeError("retained memfd not found")
 
@@ -384,6 +410,7 @@ def selected_startup_failure(pad, hidden):
         run("systemctl", "start", *UNITS)
         ready_for(HYBRID)
         require(not pad.exists(), "Hybrid recovery unexpectedly required a LiteRT PAD file")
+        require_same_daemon("hybrid-recovered")
         record("hybrid-recovered", active="Hybrid", litert_pad_present=False)
     finally:
         hidden.rename(pad)
@@ -448,6 +475,7 @@ def matrix():
         "ort_drop_in_sha256": "/usr/lib/systemd/system/irlumed.service.d/10-ort.conf",
     }.items():
         require(receipt[key] == digest(path), f"installed receipt mismatch: {key}")
+    require_same_daemon("capable-hybrid-ready")
     record("capable-hybrid-ready", receipt=receipt)
     cli("preflight-missing-payload", "preflight", "litert", check=False,
         reason="LiteRT open payload directory")
@@ -532,6 +560,7 @@ def matrix():
     require(not retained.is_symlink() and digest(retained) == hybrid[1], "Hybrid fixture changed")
     run(guard)
     require(digest(retained) == hybrid[1], "downgrade guard changed the retained Hybrid profile")
+    require_same_daemon("installed-legacy-downgrade-check")
     record("installed-legacy-downgrade-check", active="Hybrid", retained_hybrid_profile=True)
     retained.unlink()  # Remove only our verified guest test file, not from the package guard.
     run("mount", "--bind", "/usr/share", "/usr/share")
@@ -624,9 +653,41 @@ def profile_negative_control():
         raise RuntimeError("missing second LiteRT result was accepted")
 
 
+def restart_negative_control():
+    # systemd restarted the daemon after both passive probes; the PID was reused.
+    state = {"MainPID": "4242", "NRestarts": "0"}
+
+    def fake_passive(nobody=False):
+        if nobody:
+            state["NRestarts"] = "1"
+        return "Active: LiteRT (engine ready, not authentication qualification)\n"
+
+    class FakeProc:
+        def read_text(self):
+            return "irlumed (enforce)\n"
+
+    real = {"service": service, "passive": passive, "Path": Path}
+    samefile = os.path.samefile
+    globals().update(service=lambda name, unit="irlumed.service": state[name], passive=fake_passive,
+                     Path=lambda p: FakeProc() if str(p).startswith("/proc/4242/") else real["Path"](p))
+    os.path.samefile = lambda a, b: True
+    try:
+        ready_for("LiteRT")
+    except RuntimeError as error:
+        require(str(error) == "LiteRT readiness: the daemon that reported ready changed (NRestarts 0 -> 1)",
+                f"restart refused for the wrong reason: {error}")
+        print("daemon restart after readiness refused (fixture only; no guest claim)")
+    else:
+        raise RuntimeError("daemon restart after readiness was credited to the ready daemon")
+    finally:
+        globals().update(real)
+        os.path.samefile = samefile
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         profile_negative_control()
+        restart_negative_control()
     elif len(sys.argv) == 4 and sys.argv[1] == "--validate":
         validate_matrix(Path(sys.argv[2]), Path(sys.argv[3]))
     elif sys.argv[1:] == ["--filter"]:

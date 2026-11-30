@@ -9,7 +9,9 @@
 //! or `dpkg` runs. A test mutates one reply, scripts one refusal, and reads
 //! the log of everything the adapter asked for, in order.
 
-use irlume_common::backend::{BackendLeaseKind, Selection, SelectionError};
+use irlume_common::backend::{
+    BackendLeaseKind, Selection, SelectionError, ENGINE_LOCK_PATH, SELECTION_PATH,
+};
 use irlume_common::backend_receipt::VerifiedInstall;
 use irlume_common::backend_status::BackendStatus;
 use irlume_common::AtomicWrite;
@@ -34,9 +36,18 @@ pub(super) enum Phase {
     Stopped,
 }
 
+/// The two lease lock files in the configuration directory.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Lock {
+    Writer,
+    Engine,
+}
+
 /// What one test decides in advance.
 #[derive(Default)]
 pub(super) struct Script {
+    /// Lock files with another type, owner, link count or mode.
+    pub malformed: BTreeSet<Lock>,
     /// Replies a test replaced, by unit, interface and property, in both
     /// states: what a changed unit configuration looks like.
     pub replaced: BTreeMap<(&'static str, &'static str, &'static str), serde_json::Value>,
@@ -668,6 +679,20 @@ impl super::backend_systemd::Host for Scripted {
         }
         if self.contended.contains(name) {
             return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+        }
+        // The installed lease names the refused lock file beside the record.
+        let lock = match kind {
+            BackendLeaseKind::Writer => Lock::Writer,
+            BackendLeaseKind::EngineShared | BackendLeaseKind::EngineExclusive => Lock::Engine,
+        };
+        if self.script.malformed.contains(&lock) {
+            return Err(SelectionError::MalformedLockFile {
+                path: match lock {
+                    Lock::Writer => PathBuf::from(SELECTION_PATH)
+                        .with_file_name("inference-backend-writer.lock"),
+                    Lock::Engine => PathBuf::from(ENGINE_LOCK_PATH),
+                },
+            });
         }
         // Both engine modes share one lock file, as the installed fences do.
         let (path, mode) = match kind {

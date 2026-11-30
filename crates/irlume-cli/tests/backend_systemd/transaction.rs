@@ -6,7 +6,7 @@
 
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::{Systemd, MANUAL_STOP, STOCK_PATH};
-use super::scripted::{Phase, Scripted};
+use super::scripted::{Lock, Phase, Scripted};
 use irlume_common::backend::{Backend, Selection, SelectionError};
 use irlume_common::backend_activation::PlatformReason;
 use irlume_common::backend_activation::{
@@ -474,6 +474,64 @@ fn for_target(mut host: Scripted, target: Backend) -> Scripted {
         host.record = Err(SelectionError::Invalid);
     }
     host
+}
+
+#[test]
+fn a_malformed_writer_lock_refuses_before_anything_is_read_or_stopped() {
+    for target in [Backend::LiteRt, Backend::Hybrid] {
+        let mut host = for_target(Scripted::running(), target);
+        serving(&mut host);
+        host.script.malformed.insert(Lock::Writer);
+        let (outcome, adapter) = switch(host, target, true);
+        assert!(
+            matches!(
+                &outcome,
+                Err(ActivationError::Writer(SelectionError::MalformedLockFile { path }))
+                    if path == std::path::Path::new("/etc/irlume/inference-backend-writer.lock")
+            ),
+            "{target:?}: {outcome:?}"
+        );
+        let host = &adapter.host;
+        assert!(!host.asked("selection"), "{target:?}: {:?}", host.log);
+        assert!(!host.asked("run:Systemctl"), "{target:?}: {:?}", host.log);
+        assert!(host.published.is_empty(), "{target:?}");
+        assert!(!host.asked("lease:Engine"), "{target:?}");
+    }
+}
+
+#[test]
+fn a_malformed_engine_lock_refuses_the_fence_and_resumes_the_prior_state() {
+    // ADR-0042 6.5 takes the exclusive engine lease after the stop, so the
+    // refusal comes after it and the prior state is resumed.
+    for target in [Backend::LiteRt, Backend::Hybrid] {
+        let mut host = for_target(Scripted::running(), target);
+        serving(&mut host);
+        host.script.malformed.insert(Lock::Engine);
+        let (outcome, adapter) = switch(host, target, true);
+        assert!(
+            matches!(
+                &outcome,
+                Err(ActivationError::EngineFence(SelectionError::MalformedLockFile { path }))
+                    if path == std::path::Path::new(irlume_common::backend::ENGINE_LOCK_PATH)
+            ),
+            "{target:?}: {outcome:?}"
+        );
+        let host = &adapter.host;
+        assert!(host.published.is_empty(), "{target:?}");
+        assert!(
+            !host.asked("publish") && !host.asked("remove"),
+            "{target:?}"
+        );
+        assert!(host.before(
+            "run:Systemctl --system stop irlumed.service",
+            "lease:EngineExclusive"
+        ));
+        assert_eq!(
+            host.started_units(),
+            [SOCKET_UNIT, SERVICE_UNIT],
+            "{target:?}: the prior state is resumed"
+        );
+    }
 }
 
 #[test]

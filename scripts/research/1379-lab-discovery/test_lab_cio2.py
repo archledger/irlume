@@ -628,6 +628,35 @@ class TighterInstrumentationTests(unittest.TestCase):
                 self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
         self.assertEqual(lc.check_additions(lc.read_patch(lc.INSTRUMENTATION_PATCH)), [])
 
+    def test_labels_one_line_bodies_and_wrapper_headers_end_where_they_should(self):
+        st = " \tq->format.width = 0;"
+        label = "instrumentation ends its added lines with a label after an unfinished statement"
+        header = "instrumentation adds a function header that does not end at its parenthesis or its brace"
+        refused = {
+            "a label after an added if": ([" {", "+\tif (q->lab_gen)", "+lab_l:", st, " }"], label),
+            "a one-line body before a block": ([" }", "+void lab_f(void) { }", "+{ q->format.width = 0; }", " "],
+                                               header),
+            "a wrapper statement after the header brace": (
+                [" }", "+static int cio2_v4l2_open(struct file *file) { if (!(file->private_data = NULL))",
+                 "+\t\tbook2_lab_node_opened(NULL, NULL);", "+\treturn v4l2_fh_open(file);", "+}"], header),
+        }
+        for name, (lines, message) in refused.items():
+            with self.subTest(name):
+                problems = lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines))
+                self.assertTrue(any(message in p for p in problems), (name, problems))
+        accepted = {
+            "a label alone": [" \treturn 0;", "+lab_l:", st, " }"],
+            "a label after a whole statement": [" {", "+\tlab_x = 1;", "+lab_l:", st, " }"],
+            "a label after an added block": [" {", "+\tif (lab_x) {", "+\t\tlab_y = 1;", "+\t}", "+lab_l:", st, " }"],
+            "a header with its brace on the header line": [" }", "+static void lab_f(void) {", "+\tlab_v = 0;",
+                                                           "+}"],
+            "a header with its brace on the next line": [" }", "+static void lab_f(void)", "+{", "+\tlab_v = 0;",
+                                                         "+}"],
+        }
+        for name, lines in accepted.items():
+            with self.subTest(name):
+                self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
+
     def test_removed_lines_carry_no_comment_state(self):
         bad = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "-#include <a.h> /* x", "+\tq->format.width = 0; /* lab_ */",
                                                 " }"])

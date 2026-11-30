@@ -654,6 +654,13 @@ def check_additions(text: str) -> list:
                     last.rstrip().endswith((";", "{", "}")) or LABEL.fullmatch(last)):
                 problems.append(f"instrumentation leaves its added lines in an unfinished statement: {hunk}: "
                                 f"{last.strip()}")
+            # A label that ends the run labels the pinned statement after it, so the run must have ended its own
+            # statement before the label: otherwise that pinned statement completes an added one.
+            penultimate = run["penultimate"]
+            if last is not None and LABEL.fullmatch(last) and penultimate is not None and \
+                    not penultimate.rstrip().endswith((";", "{", "}")):
+                problems.append(f"instrumentation ends its added lines with a label after an unfinished statement: "
+                                f"{hunk}: {penultimate.strip()}")
 
         for tag, line in h.lines + [(" ", None)]:
             if tag == " " and run is not None:
@@ -682,7 +689,8 @@ def check_additions(text: str) -> list:
                 continue
             where = f"{hunk}: +{line}"
             if run is None:
-                run = {"parens": 0, "braces": 0, "outside": [], "last": None, "previous": previous}
+                run = {"parens": 0, "braces": 0, "outside": [], "last": None, "penultimate": None,
+                       "previous": previous}
             if continued:
                 problems.append(f"instrumentation adds a line to a continued pinned line: {where}")
                 continued = False
@@ -728,8 +736,16 @@ def check_additions(text: str) -> list:
                             and closed is None:
                         closed = i
             if structure.strip():
-                run["last"] = structure
+                run["penultimate"], run["last"] = run["last"], structure
             if header:
+                # A header line ends at its parameter list or at its opening brace; a body or a statement on the
+                # header line would escape the body checks below.
+                brace = structure.find("{")
+                if (not structure.rstrip().endswith(")")) if brace < 0 else structure[brace + 1:].strip():
+                    problems.append(f"instrumentation adds a function header that does not end at its parenthesis "
+                                    f"or its brace: {where}")
+                if closed is not None:
+                    function = None
                 continue
             if in_function:
                 if closed is None:

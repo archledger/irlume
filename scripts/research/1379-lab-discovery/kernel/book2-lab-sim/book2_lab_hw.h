@@ -45,8 +45,11 @@ int book2_lab_cio2_set_halt(struct device *dev, enum book2_lab_cio2_halt halt);
 void book2_lab_cio2_set_timer_cancel(void (*cancel)(struct device *cio2_dev));
 
 /*
- * Arms fault NAME of DEV's DMA model, firing at frame N (negative: none given):
- * "dma-empty-entry <s>". -EINVAL for any other fault, -ENODEV when DEV has no base.
+ * Arms fault NAME of DEV's models, firing at frame N (negative: none given):
+ * "dma-empty-entry <s>"; without a number "dma-halt-late", "dma-halt-never" and
+ * "receiver-disable-stuck" of the CIO2 model, "sensor-start-fail" and
+ * "sensor-stop-fail" of the sensor model. Each fires once. -EINVAL for any other
+ * fault or number, -ENODEV when DEV has no base.
  */
 int book2_lab_cio2_arm(struct device *dev, const char *name, int n);
 /* One "<port> sensor=<state> receiver=<0 or 1> backend=<0 or 1>" line per port of DEV. */
@@ -78,6 +81,11 @@ struct lab_sensor {
 void book2_lab_sensor_setup(void);
 void book2_lab_sensor_init(struct lab_sensor *s, struct device *dev, const char *name,
 			   struct device *cio2, unsigned int port, bool strobe);
+/*
+ * Arms "sensor-start-fail" or "sensor-stop-fail" for the next s_stream(1) or
+ * s_stream(0) of a sensor of CIO2; -EINVAL for any other name.
+ */
+int book2_lab_sensor_arm(struct device *cio2, const char *name);
 /* s_stream: the timer runs from the active format and the blanking and pixel rate controls. */
 int book2_lab_sensor_stream(struct lab_sensor *s, bool on, u32 width, u32 height, s32 hblank,
 			    s32 vblank, s64 pixel_rate);

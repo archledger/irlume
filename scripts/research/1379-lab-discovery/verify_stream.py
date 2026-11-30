@@ -16,13 +16,19 @@ from run_guest import NON_PRINTABLE, receipt_lines
 ROLES = ("worker", "supervisor", "kernel")
 OPTICS_IDLE = "MODEL-OPTICS emitter dark detector off calibrated 0 cutoff released strobe 0"
 
-def _ports(*standby: int) -> tuple[str, ...]:
-    """The PORTS lines after a case, with the sensors of STANDBY stopped and every receiver disabled."""
-    return tuple(f"PORTS {p} sensor={'standby' if p in standby else 'off'} receiver=0 backend=0" for p in range(4))
+def _ports(*standby: int, streaming: tuple[int, ...] = (), backend: tuple[int, ...] = ()) -> tuple[str, ...]:
+    """The PORTS lines after a case, with the sensors of STANDBY stopped, those of STREAMING still streaming,
+    every receiver disabled and the backends of BACKEND left enabled."""
+    def sensor(p: int) -> str:
+        return "streaming" if p in streaming else "standby" if p in standby else "off"
+    return tuple(f"PORTS {p} sensor={sensor(p)} receiver=0 backend={1 if p in backend else 0}" for p in range(4))
 
 
 # The front sensor is on port 0: no stream case sets book2_lab_sim.front_port.
 PORTS_IDLE, PORTS_AFTER_IR, PORTS_AFTER_FRONT, PORTS_AFTER_BOTH = _ports(), _ports(1), _ports(0), _ports(0, 1)
+# The IR stream's report: four buffers with sequences 2 to 5, an event for each sequence 0 to 5, the
+# synthetic words, and STREAMOFF's result.
+IR_STREAM = "OK frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok streamoff=0"
 RULE = re.compile(r"rule dma port ([0-3]) (?:(ignore)|done (>=|=)([0-9]+) bytes ([0-9]+) first ([0-9]+) "
                   r"slots ([0-9]+(?:,[0-9]+)*)((?: except [0-9]+ bytes [0-9]+)*))")
 EXCEPT = re.compile(r" except ([0-9]+) bytes ([0-9]+)")
@@ -48,8 +54,7 @@ def _events(report: str, ports: tuple[str, ...], calibrate: bool = False) -> tup
 
 # Each case is also a row of the supervisor's case table, with the same routes and faults.
 STREAM_CASES = {
-    "stream-ir": StreamCase("sim.cpio", ("IR",), (), False, _events(
-        "OK frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok streamoff=0", PORTS_AFTER_IR)),
+    "stream-ir": StreamCase("sim.cpio", ("IR",), (), False, _events(IR_STREAM, PORTS_AFTER_IR)),
     "empty-entry": StreamCase("sim.cpio", ("IR",), ("dma-empty-entry 4",), False, _events(
         "OK frames=2 seq=2,3 sync=0-4 bytes=399360 words=ok dqbuf=110 streamoff=0", PORTS_AFTER_IR)),
     # The two-LOP fill: one front frame is 6469632 bytes.
@@ -71,6 +76,19 @@ STREAM_CASES = {
     # the channel delivered.
     "shared-channel": StreamCase("sim.cpio", ("front", "IR"), (), False, _events(
         "OK ir-after-start=0 ir-after-stop=0 front=4", PORTS_AFTER_BOTH)),
+    # The stop faults. Each streams as stream-ir does and its stop is judged from the records: the
+    # report says the capture was whole and STREAMOFF returned 0 however the stop went.
+    "halt-late": StreamCase("sim.cpio", ("IR",), ("dma-halt-late",), False, _events(IR_STREAM, PORTS_AFTER_IR)),
+    "halt-never": StreamCase("sim.cpio", ("IR",), ("dma-halt-never",), False, _events(IR_STREAM, PORTS_AFTER_IR)),
+    # The stuck MIPI backend stays enabled after the stop.
+    "receiver-stuck": StreamCase("sim.cpio", ("IR",), ("receiver-disable-stuck",), False, _events(
+        IR_STREAM, _ports(1, backend=(1,)))),
+    # STREAMON refused with EIO (5); the sensor stays in standby.
+    "sensor-start-fail": StreamCase("sim.cpio", ("IR",), ("sensor-start-fail",), False, _events(
+        "OK streamon=5", PORTS_AFTER_IR)),
+    # The refused standby leaves the sensor streaming after STREAMOFF.
+    "sensor-stop-fail": StreamCase("sim.cpio", ("IR",), ("sensor-stop-fail",), False, _events(
+        IR_STREAM, _ports(streaming=(1,)))),
 }
 
 

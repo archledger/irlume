@@ -166,6 +166,11 @@ const std::vector<StreamCase> kStreamCases = {
     {"try-fmt", {"IR"}, {}, false, false},
     {"link-validate", {"IR"}, {}, false, false},
     {"shared-channel", {"front", "IR"}, {}, false, false},
+    {"halt-late", {"IR"}, {"dma-halt-late"}, false, false},
+    {"halt-never", {"IR"}, {"dma-halt-never"}, false, false},
+    {"receiver-stuck", {"IR"}, {"receiver-disable-stuck"}, false, false},
+    {"sensor-start-fail", {"IR"}, {"sensor-start-fail"}, false, false},
+    {"sensor-stop-fail", {"IR"}, {"sensor-stop-fail"}, false, false},
 };
 
 const StreamCase *stream_case(const std::string &name)

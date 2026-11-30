@@ -6,7 +6,9 @@
  * store what is written, except INT_STS (write one to clear), CDMAC0 of the
  * driver's DMA channel (enable latches the frame buffer pointer table; a
  * disable halts at once, late or never) and CDMARI (the read pointer).
- * Devices and their blocks are never freed.
+ * Devices and their blocks are never freed. Three faults fire once in the
+ * accessors: dma-halt-late and dma-halt-never at the write that clears
+ * DMA_EN of CDMAC0, receiver-disable-stuck at a write of 0 to MIPIBE_ENABLE.
  *
  * Frames come from the sensors' timers through book2_lab_frame(), in hard
  * interrupt context. The DMA owns no timer, only state: it walks the driver's
@@ -65,6 +67,8 @@ struct book2_lab_cio2_hw {
 		unsigned int frame;	/* its sensor frame number */
 	} flight[CIO2_NUM_PORTS];
 	int empty_entry;		/* dma-empty-entry: the sensor frame it fires at, or none */
+	enum book2_lab_cio2_halt halt_fault;	/* dma-halt-late or -never armed, or AT_ONCE for none */
+	bool mipibe_stuck;		/* receiver-disable-stuck armed */
 };
 
 static DEFINE_MUTEX(book2_lab_cio2_lock);	/* assigns slots */
@@ -222,8 +226,12 @@ u32 book2_lab_cio2_readl(const volatile void __iomem *addr)
 static void book2_lab_cio2_dma_control(struct book2_lab_cio2_hw *hw, u32 value)
 {
 	u32 base = hw->regs[CIO2_REG_CDMABA(CIO2_DMA_CHAN) / 4];
+	u32 *cdmac0 = &hw->regs[CIO2_REG_CDMAC0(CIO2_DMA_CHAN) / 4];
+	/* A write that takes DMA_EN from set to clear: the stop's, never cio2_hw_init()'s zero. */
+	bool clears = (*cdmac0 & CIO2_CDMAC0_DMA_EN) && !(value & CIO2_CDMAC0_DMA_EN);
+	enum book2_lab_cio2_halt halt = hw->halt;
 
-	hw->regs[CIO2_REG_CDMAC0(CIO2_DMA_CHAN) / 4] = value & ~CIO2_CDMAC0_DMA_HALTED;
+	*cdmac0 = value & ~CIO2_CDMAC0_DMA_HALTED;
 	if (value & CIO2_CDMAC0_DMA_EN) {
 		/* cio2_hw_init() writes a zero base first; a zero base is never latched. */
 		if (!base || hw->removed)
@@ -242,9 +250,16 @@ static void book2_lab_cio2_dma_control(struct book2_lab_cio2_hw *hw, u32 value)
 	hw->dma_enabled = false;
 	memset(hw->flight, 0, sizeof(hw->flight));
 	hw->rp = 0;
+	/* An armed halt fault fires once; the halt selected before it applies to every later disable. */
+	if (clears && hw->halt_fault != BOOK2_LAB_CIO2_HALT_AT_ONCE) {
+		halt = hw->halt_fault;
+		hw->halt_fault = BOOK2_LAB_CIO2_HALT_AT_ONCE;
+		book2_lab_record(hw->dev, "fault %s fired",
+				 halt == BOOK2_LAB_CIO2_HALT_LATE ? "dma-halt-late" : "dma-halt-never");
+	}
 	if (hw->dma_halted)
 		return;
-	switch (hw->halt) {
+	switch (halt) {
 	case BOOK2_LAB_CIO2_HALT_LATE:
 		hw->halt_reads = BOOK2_LAB_CIO2_LATE_READS;
 		break;
@@ -258,6 +273,13 @@ static void book2_lab_cio2_dma_control(struct book2_lab_cio2_hw *hw, u32 value)
 	}
 }
 
+/* Whether REG is the MIPIBE_ENABLE register of one of the four pipes. */
+static bool book2_lab_cio2_mipibe(u32 reg)
+{
+	return reg < CIO2_REG_PIPE_BASE(CIO2_NUM_PORTS) &&
+	       reg % CIO2_REG_PIPE_BASE(1) == CIO2_REG_MIPIBE_ENABLE;
+}
+
 void book2_lab_cio2_writel(u32 value, const volatile void __iomem *addr)
 {
 	struct book2_lab_cio2_hw *hw;
@@ -268,12 +290,18 @@ void book2_lab_cio2_writel(u32 value, const volatile void __iomem *addr)
 	if (!hw)
 		return;
 	raw_spin_lock_irqsave(&hw->lock, flags);
-	if (reg == CIO2_REG_INT_STS)
+	if (reg == CIO2_REG_INT_STS) {
 		hw->regs[reg / 4] &= ~value;
-	else if (reg == CIO2_REG_CDMAC0(CIO2_DMA_CHAN))
+	} else if (reg == CIO2_REG_CDMAC0(CIO2_DMA_CHAN)) {
 		book2_lab_cio2_dma_control(hw, value);
-	else
+	} else if (!value && hw->mipibe_stuck && book2_lab_cio2_mipibe(reg)) {
+		/* receiver-disable-stuck: this write of 0 is lost and the register keeps 1. */
+		hw->mipibe_stuck = false;
+		hw->regs[reg / 4] = 1;
+		book2_lab_record(hw->dev, "fault receiver-disable-stuck fired");
+	} else {
 		hw->regs[reg / 4] = value;
+	}
 	raw_spin_unlock_irqrestore(&hw->lock, flags);
 }
 
@@ -297,15 +325,34 @@ int book2_lab_cio2_arm(struct device *dev, const char *name, int n)
 {
 	struct book2_lab_cio2_hw *hw = book2_lab_cio2_find(dev);
 	unsigned long flags;
+	int ret = 0;
 
 	if (!hw)
 		return -ENODEV;
-	if (strcmp(name, "dma-empty-entry") || n < 0)
+	if (!strcmp(name, "dma-empty-entry")) {
+		if (n < 0)
+			return -EINVAL;
+		raw_spin_lock_irqsave(&hw->lock, flags);
+		hw->empty_entry = n;
+		raw_spin_unlock_irqrestore(&hw->lock, flags);
+		return 0;
+	}
+	/* The stop faults fire at the next matching call and take no number. */
+	if (n >= 0)
 		return -EINVAL;
+	if (!strcmp(name, "sensor-start-fail") || !strcmp(name, "sensor-stop-fail"))
+		return book2_lab_sensor_arm(dev, name);
 	raw_spin_lock_irqsave(&hw->lock, flags);
-	hw->empty_entry = n;
+	if (!strcmp(name, "dma-halt-late"))
+		hw->halt_fault = BOOK2_LAB_CIO2_HALT_LATE;
+	else if (!strcmp(name, "dma-halt-never"))
+		hw->halt_fault = BOOK2_LAB_CIO2_HALT_NEVER;
+	else if (!strcmp(name, "receiver-disable-stuck"))
+		hw->mipibe_stuck = true;
+	else
+		ret = -EINVAL;
 	raw_spin_unlock_irqrestore(&hw->lock, flags);
-	return 0;
+	return ret;
 }
 
 void book2_lab_cio2_ports_show(struct seq_file *m, struct device *dev)

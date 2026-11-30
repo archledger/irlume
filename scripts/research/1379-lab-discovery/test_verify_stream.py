@@ -123,13 +123,22 @@ class StreamVerifierTests(unittest.TestCase):
         stray = records("stream-ir", frames()) + [f"1 other open {IR}"]
         with self.assertRaisesRegex(ValueError, "unexpected process"):
             vs.check_stream(serial("stream-ir", stray), NONCE, "stream-ir", 0)
-        # The stream expectation itself names no other process and no process frame record.
+        # The stream expectation itself names no other process and no process frame record. A fault
+        # that fires at a frame is the kernel's; one that fires at a driver call (a register write of
+        # the stop, an s_stream) is written in the worker's ioctl, so it is the worker's, and the
+        # supervisor never writes one.
+        at_a_call = ("dma-halt-late", "dma-halt-never", "receiver-disable-stuck", "sensor-start-fail",
+                     "sensor-stop-fail")
         for case in vs.STREAM_CASES:
             for line in vs.expected_stream(case):
                 role = line.split(" ", 1)[0]
                 self.assertIn(role, ("rule", "worker", "supervisor", "kernel"), line)
                 if role in ("worker", "supervisor"):
-                    self.assertNotRegex(line, r"^\S+ (dma|fault) ", line)
+                    self.assertNotRegex(line, r"^\S+ dma ", line)
+                if fault := re.fullmatch(r"(\S+) fault (\S+) fired", line):
+                    self.assertEqual(fault[1], "worker" if fault[2] in at_a_call else "kernel", line)
+                else:
+                    self.assertNotRegex(line, r"^\S+ fault ", line)
 
     def test_b03_cases_refuse_the_kernel_role(self):
         effects = [(i + 1, e) for i, e in enumerate(rd.expected_effects("sim-controls"))]
@@ -322,6 +331,113 @@ class StreamVerifierTests(unittest.TestCase):
         self.assertEqual(next(e for e in vs.STREAM_CASES["stream-front"].events if e.startswith("STREAM ")),
                          "STREAM OK frames=4 seq=2,3,4,5 sync=0-5 bytes=6469632 words=ok streamoff=0")
 
+    def faulted(self, case, effects=None, events=None):
+        """CASE's receipt with EFFECTS, by default its expectation with a full IR stream where its rule stands."""
+        effects = records(case, frames()) if effects is None else effects
+        return vs.check_stream(serial(case, effects, events=events), NONCE, case, 0)
+
+    def refused(self, case, effects, name, events=None, message="unexpected"):
+        with self.assertRaisesRegex(ValueError, message, msg=name):
+            self.faulted(case, effects, events)
+
+    def test_a_timeout_record_with_streamoff_zero_passes(self):
+        good = records("halt-never", frames())
+        receipt = self.faulted("halt-never", good)
+        self.assertIn("STREAM OK frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok streamoff=0", receipt.events)
+        timeout = good.index("1 worker stage cio2 1 1 dma-halt timeout")
+        self.assertEqual(good[timeout - 1], "1 worker fault dma-halt-never fired")
+        self.assertIn("1 worker stage cio2 1 1 terminal 0x1595", good)
+        # The late halt is a halt: its poll succeeds, and its stop is stream-ir's but for the fault record.
+        late = records("halt-late", frames())
+        self.faulted("halt-late", late)
+        self.assertEqual([r for r in late if " fault " not in r], records("stream-ir", frames()))
+        ok = [r.replace("dma-halt timeout", "dma-halt ok") for r in good]
+        full = [r.replace("terminal 0x1595", "terminal 0x1555") for r in good]
+        silent = [r for r in good if " fault " not in r]
+        for name, effects in (("an ok halt", ok), ("a full bitmap", full), ("no fault record", silent)):
+            self.refused("halt-never", effects, name)
+        self.refused("halt-late", [r.replace("dma-halt ok", "dma-halt timeout") for r in late], "a late timeout")
+        # STREAMOFF returns 0 although the DMA never halted: any other result fails the case.
+        events = vs.STREAM_CASES["halt-never"].events
+        for streamoff in ("110", "5"):
+            bad = tuple(e.replace("streamoff=0", f"streamoff={streamoff}") for e in events)
+            self.refused("halt-never", good, streamoff, events=bad, message="unexpected receipt sequence")
+
+    def test_a_stuck_readback_passes_only_with_its_stuck_line(self):
+        stuck = "1 worker stage cio2 1 1 receiver-readback stuck irqmask=0 irqen=0 csirx=0 mipibe=1"
+        good = records("receiver-stuck", frames())
+        self.faulted("receiver-stuck", good)
+        self.assertEqual(good[good.index(stuck) - 1], "1 worker fault receiver-disable-stuck fired")
+        self.assertIn("1 worker stage cio2 1 1 terminal 0x1565", good)
+        variants = {
+            "a readback ok": stuck.replace("stuck irqmask=0 irqen=0 csirx=0 mipibe=1", "ok"),
+            "the backend read as 0": stuck.replace("mipibe=1", "mipibe=0"),
+            "the receiver stuck instead": stuck.replace("csirx=0 mipibe=1", "csirx=1 mipibe=0"),
+            "hexadecimal values": stuck.replace("mipibe=1", "mipibe=0x1"),
+        }
+        for name, line in variants.items():
+            self.refused("receiver-stuck", [line if r == stuck else r for r in good], name)
+        self.refused("receiver-stuck", [r.replace("terminal 0x1565", "terminal 0x1555") for r in good],
+                     "a full bitmap")
+        self.refused("receiver-stuck", [r for r in good if r != stuck], "no readback")
+        # The stuck backend shows in the PORTS line after the case, and stream-ir's line fails it.
+        events = vs.STREAM_CASES["receiver-stuck"].events
+        self.assertIn("PORTS 1 sensor=standby receiver=0 backend=1", events)
+        bad = tuple(e.replace("backend=1", "backend=0") for e in events)
+        self.refused("receiver-stuck", good, "a disabled backend", events=bad, message="unexpected receipt sequence")
+
+    def test_sensor_start_fail_requires_no_standby(self):
+        good = records("sensor-start-fail", [])
+        receipt = self.faulted("sensor-start-fail", good)
+        self.assertIn("STREAM OK streamon=5", receipt.events)
+        order = [r for r in good if " stage " in r]
+        self.assertEqual(order[0], "1 worker stage cio2 1 1 sensor-start error -5")
+        self.assertEqual(order[-2:], ["1 worker stage cio2 1 1 buffers-returned 4 queued",
+                                      "1 worker stage cio2 1 1 terminal 0x1554"])
+        self.assertFalse([r for r in good if r.endswith((" standby", " sensor-start ok", " stream-on"))])
+        failed = good.index(f"1 worker sensor {IR} stream-on failed")
+        error = good.index("1 worker stage cio2 1 1 sensor-start error -5")
+        variants = {
+            "a standby after the failed start": good[:error] + [f"1 worker sensor {IR} standby"] + good[error:],
+            "a standby at the end": good[:-3] + [f"1 worker sensor {IR} standby"] + good[-3:],
+            "a started sensor": [r.replace("stream-on failed", "stream-on") for r in good],
+            "a start recorded ok": [r.replace("sensor-start error -5", "sensor-start ok") for r in good],
+            "a frame record": good[:failed + 1] + ["1 kernel dma 1 frame 0 start"] + good[failed + 1:],
+            "the strobe after the failure": good[:failed - 1] + [good[failed], good[failed - 1]] + good[failed + 1:],
+            "buffers returned as errors": [r.replace("4 queued", "4 error") for r in good],
+            "a stop's stage 0": [r.replace("terminal 0x1554", "terminal 0x1555") for r in good],
+        }
+        for name, effects in variants.items():
+            self.refused("sensor-start-fail", effects, name)
+        events = vs.STREAM_CASES["sensor-start-fail"].events
+        for wrong in ("STREAM OK streamon=0", "STREAM FAIL streamon 5", vs.IR_STREAM):
+            bad = tuple(wrong if e == "STREAM OK streamon=5" else e for e in events)
+            self.refused("sensor-start-fail", good, wrong, events=bad, message="unexpected receipt sequence")
+
+    def test_sensor_stop_fail_requires_the_failed_record(self):
+        failed, returned = f"1 worker sensor {IR} standby failed", "1 worker stage cio2 1 1 sensor-stop returned"
+        good = records("sensor-stop-fail", frames())
+        self.faulted("sensor-stop-fail", good)
+        self.assertEqual(good.index(failed) + 1, good.index(returned))
+        self.assertNotIn(f"1 worker sensor {IR} standby", good)
+        self.assertIn("1 worker stage cio2 1 1 terminal 0x1555", good)
+        at = good.index(failed)
+        variants = {
+            "a standby instead": [r.replace("standby failed", "standby") for r in good],
+            "no failed record": [r for r in good if r != failed],
+            "a standby beside it": good[:at + 1] + [f"1 worker sensor {IR} standby"] + good[at + 1:],
+            "the failure after the return": good[:at] + [returned, failed] + good[at + 2:],
+            "no fault record": [r for r in good if " fault " not in r],
+        }
+        for name, effects in variants.items():
+            self.refused("sensor-stop-fail", effects, name)
+        # The driver's returned call alone, as stream-ir records it, is not this case's stop.
+        self.refused("sensor-stop-fail", records("stream-ir", frames()), "stream-ir's records")
+        events = vs.STREAM_CASES["sensor-stop-fail"].events
+        self.assertIn("PORTS 1 sensor=streaming receiver=0 backend=0", events)
+        bad = tuple(e.replace("sensor=streaming", "sensor=standby") for e in events)
+        self.refused("sensor-stop-fail", good, "a sensor in standby", events=bad, message="unexpected receipt sequence")
+
     def test_the_case_tables_agree(self):
         # The supervisor's kStreamCases and STREAM_CASES name the same cases, routes, faults and calibration.
         supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
@@ -334,6 +450,14 @@ class StreamVerifierTests(unittest.TestCase):
         self.assertEqual({name: (names(routes), names(faults), calibrate == "true")
                           for name, routes, faults, calibrate, _ in rows},
                          {name: (c.routes, c.faults, c.calibrate) for name, c in vs.STREAM_CASES.items()})
+        # The stop faults are rows of both tables, each with its one fault.
+        stop_faults = {"halt-late": ("dma-halt-late",), "halt-never": ("dma-halt-never",),
+                       "receiver-stuck": ("receiver-disable-stuck",), "sensor-start-fail": ("sensor-start-fail",),
+                       "sensor-stop-fail": ("sensor-stop-fail",)}
+        in_table = {name: names(faults) for name, _, faults, _, _ in rows}
+        for name, faults in stop_faults.items():
+            self.assertEqual(in_table.get(name), faults, name)
+            self.assertEqual((vs.STREAM_CASES[name].routes, vs.STREAM_CASES[name].faults), (("IR",), faults), name)
         # The worker runs every case of the table, and the expectation has a section for each.
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         for name in vs.STREAM_CASES:
@@ -341,12 +465,16 @@ class StreamVerifierTests(unittest.TestCase):
             self.assertTrue(vs.expected_stream(name), name)
 
     def test_the_shared_receipts_still_verify(self):
-        # Every stream case's receipt of Task 7, the first with the stage records. The receipts of Tasks 5 and
-        # 6 predate the stage records and no longer meet the contract.
+        # Every stream case's receipt of Task 7, the first with the stage records, and, once on the share,
+        # every stream case's receipt of Task 8, which adds the stop faults. The receipts of Tasks 5 and 6
+        # predate the stage records and no longer meet the contract.
         artifacts = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a")
         if not (artifacts / "task-7" / "cases").is_dir():
             self.skipTest(f"no shared receipts at {artifacts / 'task-7'}")
-        runs = [(artifacts / "task-7" / "cases", tuple(vs.STREAM_CASES))]
+        task_7 = ("stream-ir", "empty-entry", "stream-front", "try-fmt", "link-validate", "shared-channel")
+        runs = [(artifacts / "task-7" / "cases", task_7)]
+        if (artifacts / "task-8" / "cases").is_dir():
+            runs.append((artifacts / "task-8" / "cases", tuple(vs.STREAM_CASES)))
         for share, cases in runs:
             for case in cases:
                 first = [line for line in (share / case / "verified.txt").read_text().splitlines()

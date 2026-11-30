@@ -302,11 +302,11 @@ int streamon(const Route &r)
     return xioctl(r.video, VIDIOC_STREAMON, &type) == 0 ? 0 : errno;
 }
 
-// A stream's setup: REQBUFS 0; enable the sensor's link; the sensor format and the receiver's
-// sink format; VBLANK; the video format; REQBUFS 4; four buffers queued; FRAME_SYNC subscribed
-// on the receiver; then STREAMON. The sensor's active format reset VBLANK to its default, so
-// VBLANK is set after it.
-void setup(Route &r, const Setup &s)
+// A stream's setup up to STREAMON: REQBUFS 0; enable the sensor's link; the sensor format and the
+// receiver's sink format; VBLANK; the video format; REQBUFS 4; four buffers queued; FRAME_SYNC
+// subscribed on the receiver. The sensor's active format reset VBLANK to its default, so VBLANK is
+// set after it.
+void prepare(Route &r, const Setup &s)
 {
     reqbufs(r, 0);
     enable_link(r, s.sensor);
@@ -330,6 +330,12 @@ void setup(Route &r, const Setup &s)
     sub.type = V4L2_EVENT_FRAME_SYNC;
     sub.id = 0;
     must(r.receiver, VIDIOC_SUBSCRIBE_EVENT, &sub, "subscribe");
+}
+
+// A stream's setup, then STREAMON.
+void setup(Route &r, const Setup &s)
+{
+    prepare(r, s);
     if (int e = streamon(r))
         failed("streamon", e);
 }
@@ -683,6 +689,56 @@ std::string shared_channel()
            " front=" + std::to_string(taken);
 }
 
+// A stop fault armed before the IR setup, then the stream as stream-ir runs it: four dequeues with
+// poll, every FRAME_SYNC event read, STREAMOFF. The capture is whole and STREAMOFF returns 0 however
+// the stop went; the stop is judged from the records.
+std::string armed_stream(const std::string &fault)
+{
+    ask("arm " + fault, "armed");
+    Route r = open_ir();
+    ir_setup(r);
+    Capture c(5);
+    for (unsigned i = 0; i < kBuffers; i++)
+        if (int e = dequeue(r, c))
+            failed("dqbuf", e);
+    drain_events(r, c);
+    return summary(c) + " streamoff=" + std::to_string(streamoff(r));
+}
+
+// DMA_HALTED at the fourth read of CDMAC0 after the stop's disable write.
+std::string halt_late()
+{
+    return armed_stream("dma-halt-late");
+}
+
+// DMA_HALTED never: the driver's poll times out and the stop goes on.
+std::string halt_never()
+{
+    return armed_stream("dma-halt-never");
+}
+
+// MIPIBE_ENABLE keeps 1 after the stop's write of 0.
+std::string receiver_stuck()
+{
+    return armed_stream("receiver-disable-stuck");
+}
+
+// The sensor's standby write refused at the stop: it keeps streaming.
+std::string sensor_stop_fail()
+{
+    return armed_stream("sensor-stop-fail");
+}
+
+// sensor-start-fail, then the IR setup: the sensor's s_stream(1) fails, so STREAMON is refused
+// and its errno, EIO, is the report.
+std::string sensor_start_fail()
+{
+    ask("arm sensor-start-fail", "armed");
+    Route r = open_ir();
+    prepare(r, kIr);
+    return "OK streamon=" + std::to_string(streamon(r));
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -706,6 +762,16 @@ int main(int argc, char **argv)
             line = link_validate();
         else if (name == "shared-channel")
             line = shared_channel();
+        else if (name == "halt-late")
+            line = halt_late();
+        else if (name == "halt-never")
+            line = halt_never();
+        else if (name == "receiver-stuck")
+            line = receiver_stuck();
+        else if (name == "sensor-start-fail")
+            line = sensor_start_fail();
+        else if (name == "sensor-stop-fail")
+            line = sensor_stop_fail();
         else
             failed("case", EINVAL);
     } catch (const Failure &f) {

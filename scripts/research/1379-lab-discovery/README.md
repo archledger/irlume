@@ -27,7 +27,23 @@ and libcamera `v0.8.0`
 fetched with the real tag) as an ordinary user, with a verified `bc` on
 `PATH`, `MESON` set to a verified Meson 1.9.1 binary, QEMU x86-64 11.1.3
 with TCG, Python 3.11 or newer and a fresh scratch directory under
-`/tmp/opencode`:
+`/tmp/opencode`.
+
+Private prerequisites need no root and no system install. For `bc`, take
+the URL from `pacman -Sp bc` and the digest from `%SHA256SUM%` in the
+local sync database, download the package and its `.sig`, check them with
+`gpgv --keyring /etc/pacman.d/gnupg/pubring.gpg`, require equal digests,
+extract only `usr/bin/bc` into a private directory on `PATH` and check
+that `printf '8^2\n' | bc` prints 64. For Meson, make a venv, download
+the `meson==1.9.1`, `Jinja2`, `MarkupSafe`, `ply` and `PyYAML` wheels
+with `pip download --only-binary=:all: --no-deps`, compare each sha256
+with `digests.sha256` from `https://pypi.org/pypi/<name>/<version>/json`,
+install with `--no-index --require-hashes`, and point `MESON` at the
+venv's `meson`, which must print `1.9.1`. The venv breaks when the host
+Python is upgraded. The build hardlinks the Linux tree into the scratch,
+so that tree must sit on the scratch's filesystem; keep a master copy
+elsewhere and clone it back after a reboot. Keep the record of a restore
+(commands, versions, digests, signer) with the run's evidence. Then:
 
 ```sh
 lab=scripts/research/1379-lab-discovery

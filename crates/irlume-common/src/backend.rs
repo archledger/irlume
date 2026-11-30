@@ -125,7 +125,7 @@ impl Drop for BackendLease {
 /// admin can wait for a new daemon without blocking its shared engine lease.
 /// A missing lock file is created root-owned with mode 0600 and one link,
 /// and appears under its name only so, whatever the umask. Lock files are
-/// never removed or replaced by Irlume. One with another
+/// never removed or replaced by Irlume. One with another type,
 /// owner, link count or mode is refused; the repair is to remove it as root
 /// while `irlumed` is stopped, and the next acquirer creates it again.
 ///
@@ -162,7 +162,9 @@ fn try_backend_lease_from(
 /// acquirer ever sees it with another mode or a second link, whatever the
 /// umask. A taken name is `AlreadyExists`. Where the filesystem or kernel
 /// refuses `O_TMPFILE`, or a confinement profile refuses the link, the file
-/// is created by name and its mode set at once.
+/// is created by name and its mode set right after creation. That is not
+/// atomic: a umask that masks owner bits shows the file with another mode
+/// until the fchmod (ADR-0042, amendment 2026-11-30).
 fn create_lock_file(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
     create_lock_file_with(dir, name, flags, open_at, link_unnamed)
 }

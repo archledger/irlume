@@ -289,9 +289,9 @@ fn lease_refusal(error: SelectionError) -> io::Error {
         ),
         // The error names the lock file, from the path the check refused.
         SelectionError::MalformedLockFile { .. } => format!(
-            "the shared engine lease could not be taken ({error}): one with another owner, \
-             link count or mode is refused, and the repair is to remove it as root while \
-             irlumed is stopped"
+            "the shared engine lease could not be taken ({error}): one with another type, \
+             owner, link count or mode is refused, and the repair is to remove it as root \
+             while irlumed is stopped"
         ),
         _ => format!(
             "the shared engine lease could not be taken ({error}). Its lock file is {}",
@@ -844,6 +844,10 @@ mod tests {
             "the lock file is named once: {refusal}"
         );
         assert!(refusal.contains("remove it as root"), "{refusal}");
+        assert!(
+            refusal.contains("another type, owner, link count or mode"),
+            "{refusal}"
+        );
         assert!(
             refusal.contains("malformed inference backend lock file"),
             "{refusal}"

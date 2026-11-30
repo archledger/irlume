@@ -382,4 +382,8 @@ Section 3.3 refined (#1449). A first acquirer creates a missing lock file unname
 another mode or two links. Where the filesystem or a confinement profile refuses that (the
 shipped AppArmor profile cannot name an unnamed inode and refuses the link), the acquirer
 creates it by name and sets the mode at once, which the unit's umask of `0027` keeps at
-`0600`. In both cases only the lock decides.
+`0600`. In both cases only the lock decides. A daemon started outside the shipped unit with
+a umask that masks owner bits can publish the file with another mode until its fchmod, and
+a concurrent acquirer then refuses it as malformed. Under the shipped AppArmor profile the
+daemon's first creation logs two refused link operations in the audit log; that is
+expected, because the profile cannot name an unnamed inode.

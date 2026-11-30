@@ -329,7 +329,7 @@ All notable changes to irlume are documented here. This project adheres to
   longer publishes a mode-0000 file that a concurrent or later start refuses
   as untrusted. Filesystems without `O_TMPFILE`, and hosts where a
   confinement profile refuses that link, among them the shipped AppArmor
-  profile, keep the previous create-then-chmod path (ADR-0042 §3, #1449).
+  profile, keep the previous create-then-chmod path (ADR-0042 §3.3, #1449).
 
 - A backend switch that stopped a listening socket whose service was
   idle starts only the socket again, after a refusal and after the

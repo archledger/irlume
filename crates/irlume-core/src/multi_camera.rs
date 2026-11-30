@@ -858,19 +858,7 @@ pub(crate) fn load_secondary_proving_key(
             "store larger than {MAX_STORE_BYTES} bytes"
         )));
     }
-    let decrypted = key.is_some() && declares_encrypted_envelope(&bytes);
-    parse_store_bytes(&bytes, key).map(|store| Some((store, decrypted)))
-}
-
-/// Whether persisted store bytes declare the encrypted envelope format.
-pub(crate) fn declares_encrypted_envelope(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
-        .and_then(|doc| {
-            doc.get("format_version")
-                .and_then(serde_json::Value::as_u64)
-        })
-        == Some(SECONDARY_ENC_ENVELOPE_VERSION)
+    parse_store_bytes_decrypting(&bytes, key).map(Some)
 }
 
 /// Parses persisted store bytes: legacy plaintext v1, or the encrypted v2
@@ -879,14 +867,23 @@ pub(crate) fn parse_store_bytes(
     bytes: &[u8],
     key: Option<&[u8]>,
 ) -> Result<SecondaryStore, SecondaryStoreError> {
+    parse_store_bytes_decrypting(bytes, key).map(|(store, _)| store)
+}
+
+/// [`parse_store_bytes`], also saying whether `key` decrypted the store:
+/// `false` for a legacy plaintext store, which reads under any key.
+pub(crate) fn parse_store_bytes_decrypting(
+    bytes: &[u8],
+    key: Option<&[u8]>,
+) -> Result<(SecondaryStore, bool), SecondaryStoreError> {
     let version: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| SecondaryStoreError::Corrupt(error.to_string()))?;
     let declared = version
         .get("format_version")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| SecondaryStoreError::Corrupt("no format_version".into()))?;
-    let store_bytes = match declared {
-        v if v == u64::from(SECONDARY_STORE_VERSION) => bytes.to_vec(),
+    let (store_bytes, decrypted) = match declared {
+        v if v == u64::from(SECONDARY_STORE_VERSION) => (bytes.to_vec(), false),
         v if v == SECONDARY_ENC_ENVELOPE_VERSION => {
             let key = key.ok_or_else(|| {
                 SecondaryStoreError::Invalid(
@@ -920,11 +917,12 @@ pub(crate) fn parse_store_bytes(
                 .map_err(|error| {
                     SecondaryStoreError::Corrupt(format!("enc is not base64: {error}"))
                 })?;
-            crypto::decrypt(key, &blob)
+            let plaintext = crypto::decrypt(key, &blob)
                 .map_err(|error| {
                     SecondaryStoreError::Corrupt(format!("store failed to decrypt: {error}"))
                 })?
-                .to_vec()
+                .to_vec();
+            (plaintext, true)
         }
         other => {
             return Err(SecondaryStoreError::IncompatibleVersion(
@@ -935,7 +933,7 @@ pub(crate) fn parse_store_bytes(
     let store: SecondaryStore = serde_json::from_slice(&store_bytes)
         .map_err(|error| SecondaryStoreError::Corrupt(error.to_string()))?;
     store.validate()?;
-    Ok(store)
+    Ok((store, decrypted))
 }
 
 /// [`save_secondary`] with a key resolver (production passes

@@ -573,18 +573,19 @@ pub(crate) fn confirm_for_removal(
             .decode(&intent.new_secondary_b64)
             .map_err(|error| invalid(&error))?,
     );
-    // A payload the retained key decrypts proves ownership whatever primary
-    // it was recorded against (ADR-0024 §4.2 amendment 2026-11-30).
-    let decrypted = key.is_some() && super::declares_encrypted_envelope(&bytes);
-    if intent.format_version != INTENT_FORMAT_VERSION
-        || (!decrypted
-            && intent.primary_snapshot_sha256 != irlume_common::sha256_hex(primary_bytes))
-    {
+    if intent.format_version != INTENT_FORMAT_VERSION {
         return Err(CommitError::Io(
             "journal does not bind to the account's primary snapshot".into(),
         ));
     }
-    let store = super::parse_store_bytes(&bytes, key)?;
+    let (store, decrypted) = super::parse_store_bytes_decrypting(&bytes, key)?;
+    // A payload the retained key decrypts proves ownership whatever primary
+    // it was recorded against (ADR-0024 §4.2 amendment 2026-11-30).
+    if !decrypted && intent.primary_snapshot_sha256 != irlume_common::sha256_hex(primary_bytes) {
+        return Err(CommitError::Io(
+            "journal does not bind to the account's primary snapshot".into(),
+        ));
+    }
     if store.owner != user
         || store.generation != intent.generation
         || store.primary_snapshot_sha256 != intent.primary_snapshot_sha256

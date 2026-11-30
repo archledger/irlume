@@ -26,13 +26,14 @@
 //! start-up gate, bind the stock socket and fail only later, at model load.
 //!
 //! The private LiteRT payload is read from `/opt/litert-test`, or from the
-//! directory `IRLUME_TEST_LITERT_PAYLOAD` names, laid out as the add-on
-//! package installs it: `runtime/libtensorflowlite_c.so` beside a `models/`
-//! that holds the six models and `payload-abi`. The add-on build's input
-//! directory lacks that last file, and the engine refuses it. That lane
-//! runs this test unprivileged: a process
-//! that is root only inside a user namespace cannot create the namespace
-//! these cases need.
+//! directory `IRLUME_TEST_LITERT_PAYLOAD` names, laid out as
+//! `packaging/debian/build-litert-backend.sh` stages it:
+//! `runtime/libtensorflowlite_c.so` beside a `models/` that holds the six
+//! models and `payload-abi`, whose one line is `irlume-litert-v1 <version>`
+//! with the workspace version of the build under test. The add-on build's
+//! input directory lacks that last file, and the engine refuses it. That lane
+//! runs this test unprivileged: a process that is root only inside a user
+//! namespace cannot create the namespace these cases need.
 
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder, File, OpenOptions};

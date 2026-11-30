@@ -83,13 +83,13 @@ unset KCONFIG_CONFIG KBUILD_OUTPUT CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH KCFLA
 # the bytes the build used. From here on $here and $boot name the snapshot.
 snap="$out/inputs"
 mkdir -- "$snap" "$snap/1379-lab-discovery" "$snap/1379-lab-boot"
-(cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh lab_cio2.py \
+(cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
     kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* "$snap/1379-lab-discovery/")
 (cd -- "$boot" && cp --parents -- guest/cgroup_device.c guest/lab.h "$snap/1379-lab-boot/")
 here="$snap/1379-lab-discovery"
 boot="$snap/1379-lab-boot"
-(cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py kernel/book2-lab-sim/* \
-    guest/* lab/* libcamera/* contract/* >"$out/inputs.sha256")
+(cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
+    kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* >"$out/inputs.sha256")
 (cd -- "$boot" && sha256sum guest/cgroup_device.c guest/lab.h >>"$out/inputs.sha256")
 
 # Hardlinked copy of the pinned tree plus the guest-only driver. Changed
@@ -175,6 +175,9 @@ strict_cxx=(g++ -std=c++20 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 -isystem "$ua
 readelf -l -d "$out/supervisor" >"$out/supervisor-elf.txt"
 "${strict_c[@]}" -static "$here/guest/ir_stub.c" -o "$out/ir-stub"
 if grep -Eq 'INTERP|NEEDED' "$out/supervisor-elf.txt"; then die "supervisor is not static"; fi
+"${strict_cxx[@]}" -static -I "$here/lab" "$here/guest/stream_worker.cpp" -o "$out/stream-worker"
+readelf -l -d "$out/stream-worker" >"$out/stream-worker-elf.txt"
+if grep -Eq 'INTERP|NEEDED' "$out/stream-worker-elf.txt"; then die "stream worker is not static"; fi
 
 if (( ! kernel_only )); then
     # libcamera sees only gnutls, yaml-0.1 and the .pc files they require.
@@ -377,8 +380,9 @@ if (( ! kernel_only )); then
 fi
 
 gcc -O2 "$linux/usr/gen_init_cpio.c" -o "$out/gen_init_cpio"
-# The stream image: the supervisor alone as /init, no libcamera.
+# The stream image: the supervisor as /init and the stream worker, no libcamera.
 image_list "$out/supervisor" - - - >"$out/sim.list"
+printf '%s\n' "dir /lab 755 0 0" "file /lab/stream-worker $out/stream-worker 755 0 0" >>"$out/sim.list"
 "$out/gen_init_cpio" "$out/sim.list" >"$out/sim.cpio"
 images=(bzImage sim.cpio)
 if (( ! kernel_only )); then

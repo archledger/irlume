@@ -1,0 +1,46 @@
+# Effect records per stream case: "<role> <text>", all of instance 1, compared in
+# order; release records compare as a multiset. "kernel" is a record no process
+# wrote: the DMA model writes its records in interrupt context. A "rule dma port"
+# line replaces every "dma <port> frame" record of that port (verify_stream.py).
+[stream-ir]
+supervisor control canary
+# The IR setup: the worker opens the sensor, the receiver and the video node.
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+# VBLANK 3000 after the format, which reset it: a period of 55.7 ms.
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+# STREAMON: the strobe register takes the cached value before the streaming bit.
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+# Two dummy entries, then the four buffers in slots 2 to 5, then dummies until the stop.
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+worker sensor ov7251_4-0060 standby
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1
+
+[empty-entry]
+supervisor control canary
+worker open ov7251_4-0060
+worker open ipu3-csi2_1
+worker open ipu3-cio2_1
+worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1
+worker fmt ov7251_4-0060 0 active 0x200a 640x480
+worker fmt ipu3-csi2_1 0 active 0x200a 640x480
+worker ctrl ov7251_4-0060 0x9e0901=3000
+worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360
+worker sensor ov7251_4-0060 strobe cached=0 write=off
+worker sensor ov7251_4-0060 stream-on
+# Sequences 0 to 3 complete; frame 4 starts, and its entry is made VALID clear at its end.
+rule dma port 1 done =4 bytes 399360 first 4 slots 0,1,2,3
+kernel fault dma-empty-entry fired
+kernel dma 1 halted empty-entry
+worker sensor ov7251_4-0060 standby
+worker release ov7251_4-0060
+worker release ipu3-csi2_1
+worker release ipu3-cio2_1

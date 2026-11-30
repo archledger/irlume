@@ -8,7 +8,8 @@
  * graph of software nodes, as ipu-bridge builds one from ACPI. The sensors
  * and the ImgU mirror what the pinned ipu3-imgu, ov5693, ov8865 and ov7251
  * drivers publish (names, entity functions, pads, link flags, capabilities
- * and control ids) without hardware, buffers or streaming. Sensor names,
+ * and control ids) without hardware. The sensors stream through the sensor
+ * model (book2_lab_sensor.c); the ImgU has no buffers. Sensor names,
  * port order, control ranges and sizes marked synthetic are not Book 2
  * facts. Every state change userspace causes is appended to a root-only
  * debugfs log. Instances are never freed: the guest powers off after one
@@ -18,6 +19,8 @@
 #include <linux/atomic.h>
 #include <linux/debugfs.h>
 #include <linux/init.h>
+#include <linux/kstrtox.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
@@ -68,6 +71,7 @@ struct sim_node {
 struct sim_handler {
 	struct v4l2_ctrl_handler hdl;
 	struct sim_node *node;
+	bool quiet;	/* under the handler's lock: a reset the driver makes, not a set to record */
 };
 
 struct sim_sensor_desc {
@@ -86,6 +90,7 @@ struct sim_sensor_desc {
 	const char *const *patterns;
 	unsigned int n_patterns;
 	s32 orientation;
+	bool strobe;	/* the OV7251: the strobe output, and an active format resets controls */
 };
 
 /* A port@<p> node with its endpoint@0, as include/media/ipu-bridge.h:27-44 build them. */
@@ -116,6 +121,8 @@ struct sim_sensor {
 	struct v4l2_subdev sd;
 	struct media_pad pad;
 	struct sim_handler ctrls;
+	struct v4l2_ctrl *exposure, *gain, *hblank, *vblank, *pixel_rate;
+	struct lab_sensor lab;
 	bool front;
 };
 
@@ -231,6 +238,7 @@ static const struct sim_sensor_desc sim_sensor_descs[SIM_SENSORS] = {
 		.hblank = 128, .vblank_min = 20, .vblank_max = 0xffff - 480, .vblank_def = 1244,
 		.patterns = ov7251_patterns, .n_patterns = ARRAY_SIZE(ov7251_patterns),
 		.orientation = V4L2_CAMERA_ORIENTATION_FRONT,
+		.strobe = true,
 	},
 	[SENSOR_REAR] = {
 		.pdev_name = "book2-lab-ov8865", .name = "ov8865 3-0010",
@@ -253,7 +261,8 @@ static int sim_try_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct sim_handler *h = container_of(ctrl->handler, struct sim_handler, hdl);
 
-	book2_lab_node_record(&h->node->lab, "ctrl", "0x%x=%d", ctrl->id, ctrl->val);
+	if (!h->quiet)
+		book2_lab_node_record(&h->node->lab, "ctrl", "0x%x=%d", ctrl->id, ctrl->val);
 	return 0;
 }
 
@@ -325,6 +334,16 @@ static int sim_sensor_enum_frame_size(struct v4l2_subdev *sd, struct v4l2_subdev
 	return 0;
 }
 
+/* Sets CTRL to its default without a ctrl record, as a driver's own write is not userspace's. */
+static void sim_ctrl_reset(struct sim_sensor *s, struct v4l2_ctrl *ctrl)
+{
+	v4l2_ctrl_lock(ctrl);
+	s->ctrls.quiet = true;
+	__v4l2_ctrl_s_ctrl(ctrl, ctrl->default_value);
+	s->ctrls.quiet = false;
+	v4l2_ctrl_unlock(ctrl);
+}
+
 static int sim_sensor_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
 			      struct v4l2_subdev_format *format)
 {
@@ -354,6 +373,12 @@ static int sim_sensor_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *
 					  sim_add_media() ? "failed" : "fired");
 	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && s->front)
 		sim_pause(s->node.inst->id, SIM_PAUSE_FRONT_FMT);
+	/* As the OV7251 backport's set_fmt does (ov7251.c:1270-1296 at 0126416f); the others only re-range. */
+	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE && d->strobe) {
+		sim_ctrl_reset(s, s->exposure);
+		sim_ctrl_reset(s, s->gain);
+		sim_ctrl_reset(s, s->vblank);
+	}
 	return 0;
 }
 
@@ -386,7 +411,32 @@ static const struct v4l2_subdev_pad_ops sim_sensor_pad_ops = {
 	.get_selection = sim_sensor_get_selection,
 };
 
-static const struct v4l2_subdev_ops sim_sensor_ops = { .pad = &sim_sensor_pad_ops };
+/* The core calls this once per level (v4l2-subdev.c:484-485); the sensor model streams. */
+static int sim_sensor_s_stream(struct v4l2_subdev *sd, int enable)
+{
+	struct sim_sensor *s = container_of(sd, struct sim_sensor, sd);
+	struct v4l2_subdev_state *state;
+	u32 width = 0, height = 0;
+
+	if (enable) {
+		const struct v4l2_mbus_framefmt *fmt;
+
+		state = v4l2_subdev_lock_and_get_active_state(sd);
+		fmt = v4l2_subdev_state_get_format(state, 0);
+		width = fmt->width;
+		height = fmt->height;
+		v4l2_subdev_unlock_state(state);
+	}
+	return book2_lab_sensor_stream(&s->lab, enable, width, height, v4l2_ctrl_g_ctrl(s->hblank),
+				       v4l2_ctrl_g_ctrl(s->vblank), v4l2_ctrl_g_ctrl_int64(s->pixel_rate));
+}
+
+static const struct v4l2_subdev_video_ops sim_sensor_video_ops = { .s_stream = sim_sensor_s_stream };
+
+static const struct v4l2_subdev_ops sim_sensor_ops = {
+	.video = &sim_sensor_video_ops,
+	.pad = &sim_sensor_pad_ops,
+};
 
 static const struct v4l2_subdev_internal_ops sim_sensor_internal_ops = {
 	.init_state = sim_sensor_init_state,
@@ -646,12 +696,12 @@ static void sim_sensor_controls(struct sim_sensor *s)
 	ctrl = v4l2_ctrl_new_int_menu(hdl, NULL, V4L2_CID_LINK_FREQ, 0, 0, link_freq);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE, d->pixel_rate, d->pixel_rate, 1,
-			  d->pixel_rate);
-	v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_EXPOSURE, d->exp_min, d->exp_max, 1,
-			  d->exp_def);
-	v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, d->gain_id, d->gain_min, d->gain_max, d->gain_step,
-			  d->gain_def);
+	s->pixel_rate = v4l2_ctrl_new_std(hdl, NULL, V4L2_CID_PIXEL_RATE, d->pixel_rate,
+					  d->pixel_rate, 1, d->pixel_rate);
+	s->exposure = v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_EXPOSURE, d->exp_min,
+					d->exp_max, 1, d->exp_def);
+	s->gain = v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, d->gain_id, d->gain_min, d->gain_max,
+				    d->gain_step, d->gain_def);
 	if (d->digital_gain)
 		v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_DIGITAL_GAIN, 1, 4095, 1, 1024);
 	if (d->white_balance) {
@@ -660,12 +710,12 @@ static void sim_sensor_controls(struct sim_sensor *s)
 	}
 	v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
-	ctrl = v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_HBLANK, d->hblank, d->hblank, 1,
-				 d->hblank);
-	if (ctrl)
-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_VBLANK, d->vblank_min, d->vblank_max, 1,
-			  d->vblank_def);
+	s->hblank = v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_HBLANK, d->hblank, d->hblank, 1,
+				      d->hblank);
+	if (s->hblank)
+		s->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	s->vblank = v4l2_ctrl_new_std(hdl, &sim_ctrl_ops, V4L2_CID_VBLANK, d->vblank_min,
+				      d->vblank_max, 1, d->vblank_def);
 	v4l2_ctrl_new_std_menu_items(hdl, &sim_ctrl_ops, V4L2_CID_TEST_PATTERN,
 				     d->n_patterns - 1, 0, 0, d->patterns);
 	if (d->fwnode_props) {
@@ -704,7 +754,7 @@ static void sim_fw_port_init(struct sim_fw_port *p, const struct software_node *
 }
 
 static int sim_sensor_register(struct sim_sensor *s, struct sim_instance *inst,
-			       const struct sim_sensor_desc *desc, bool front)
+			       const struct sim_sensor_desc *desc, bool front, unsigned int port)
 {
 	int ret;
 
@@ -715,6 +765,8 @@ static int sim_sensor_register(struct sim_sensor *s, struct sim_instance *inst,
 		return PTR_ERR(s->pdev);
 	/* Never released: a descriptor of the sensor can outlive its registration. */
 	get_device(&s->pdev->dev);
+	book2_lab_sensor_init(&s->lab, &s->pdev->dev, desc->name, &inst->cio2_pdev->dev, port,
+			      desc->strobe);
 	sim_node_init(&s->node, inst, desc->name);
 	v4l2_subdev_init(&s->sd, &sim_sensor_ops);
 	s->sd.internal_ops = &sim_sensor_internal_ops;
@@ -914,7 +966,7 @@ static struct sim_instance *sim_instance_create(u32 id)
 	ret = sim_v4l2_init(&inst->imgu_v4l2, &inst->imgu_mdev, inst->imgu_pdev);
 	for (i = 0; !ret && i < SIM_SENSORS; i++)
 		ret = sim_sensor_register(&inst->sensors[i], inst, &sim_sensor_descs[i],
-					  i == SENSOR_FRONT);
+					  i == SENSOR_FRONT, ports[i]);
 	/* The last sensor completed the CIO2 notifier: links and device nodes exist. */
 	for (i = 0; !ret && i < SIM_SENSORS; i++)
 		if (!inst->sensors[i].sd.devnode || !sim_cio2_media(inst))
@@ -980,6 +1032,22 @@ static int sim_add_media(void)
 
 /* debugfs: control (write), root only; effects and open_counts are the log's. */
 
+/* "fault <name>" or "fault <name> <n>": arms a fault of the models; it records when it fires. */
+static int sim_fault(struct sim_instance *inst, const char *text)
+{
+	char buf[32], *arg = buf, *name;
+	unsigned int n;
+
+	strscpy(buf, text, sizeof(buf));
+	name = strsep(&arg, " ");
+
+	if (!arg)
+		return book2_lab_cio2_arm(&inst->cio2_pdev->dev, name, -1);
+	if (kstrtouint(arg, 10, &n) || n > INT_MAX)
+		return -EINVAL;
+	return book2_lab_cio2_arm(&inst->cio2_pdev->dev, name, n);
+}
+
 static ssize_t sim_control_write(struct file *file, const char __user *ubuf, size_t len,
 				 loff_t *ppos)
 {
@@ -1029,6 +1097,8 @@ static ssize_t sim_control_write(struct file *file, const char __user *ubuf, siz
 	} else if (!strcmp(cmd, "pause-on-front-fmt")) {
 		book2_lab_record_instance(sim_current->id, "control pause-on-front-fmt");
 		atomic_set(&sim_pause_point, SIM_PAUSE_FRONT_FMT);
+	} else if (!strncmp(cmd, "fault ", 6)) {
+		ret = sim_fault(sim_current, cmd + 6);
 	} else if (!strcmp(cmd, "resume")) {
 		book2_lab_record_instance(sim_current->id, "control resume");
 		WRITE_ONCE(sim_paused, false);
@@ -1045,6 +1115,25 @@ static const struct file_operations sim_control_fops = {
 	.write = sim_control_write,
 	.llseek = noop_llseek,
 };
+
+/* debugfs: ports and model-optics, the models' state, root only. */
+
+static int sim_ports_show(struct seq_file *m, void *unused)
+{
+	guard(mutex)(&sim_control_lock);
+	if (!sim_current)
+		return -ENODEV;
+	book2_lab_cio2_ports_show(m, &sim_current->cio2_pdev->dev);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sim_ports);
+
+static int sim_model_optics_show(struct seq_file *m, void *unused)
+{
+	book2_lab_sensor_optics_show(m);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sim_model_optics);
 
 /*
  * Media and V4L2 cores expect the media device's parent to be bound to a
@@ -1076,6 +1165,7 @@ static int __init sim_init(void)
 		pr_err("book2_lab_sim: front_port must be 0 or 3\n");
 		return -EINVAL;
 	}
+	book2_lab_sensor_setup();
 	ret = platform_driver_register(&sim_platform_driver);
 	if (!ret)
 		ret = book2_lab_cio2_register();
@@ -1090,6 +1180,8 @@ static int __init sim_init(void)
 	dir = debugfs_create_dir("book2_lab_sim", NULL);
 	book2_lab_log_debugfs(dir);
 	debugfs_create_file("control", 0200, dir, NULL, &sim_control_fops);
+	debugfs_create_file("ports", 0400, dir, NULL, &sim_ports_fops);
+	debugfs_create_file("model-optics", 0400, dir, NULL, &sim_model_optics_fops);
 	return 0;
 }
 device_initcall(sim_init);

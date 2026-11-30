@@ -1,0 +1,198 @@
+"""Receipt verifier for the stream cases of the Book 2 lab guest (sim.cpio).
+
+A stream case boots the simulator with the ported CIO2 driver, lets the stream worker capture
+frames through the driver's own buffers and judges what the guest printed: the event tuple
+exactly, and the effect records against contract/expected-stream.txt, where a rule line
+judges a port's DMA frame records as a whole. Records carry metadata only, never pixel bytes.
+"""
+
+from collections import Counter
+from dataclasses import dataclass, field
+import re
+
+import run_discovery as rd
+from run_guest import NON_PRINTABLE, receipt_lines
+
+ROLES = ("worker", "supervisor", "kernel")
+OPTICS_IDLE = "MODEL-OPTICS emitter dark detector off calibrated 0 cutoff released strobe 0"
+PORTS_AFTER_IR = ("PORTS 0 sensor=off receiver=0 backend=0", "PORTS 1 sensor=standby receiver=0 backend=0",
+                  "PORTS 2 sensor=off receiver=0 backend=0", "PORTS 3 sensor=off receiver=0 backend=0")
+RULE = re.compile(r"rule dma port ([0-3]) (?:(ignore)|done (>=|=)([0-9]+) bytes ([0-9]+) first ([0-9]+) "
+                  r"slots ([0-9]+(?:,[0-9]+)*)((?: except [0-9]+ bytes [0-9]+)*))")
+EXCEPT = re.compile(r" except ([0-9]+) bytes ([0-9]+)")
+FRAME = re.compile(r"dma ([0-3]) frame ")
+START = re.compile(r"dma ([0-3]) frame ([0-9]+) start")
+DONE = re.compile(r"dma ([0-3]) frame ([0-9]+) done slot ([0-9]+) bytes ([0-9]+)")
+HALTED = re.compile(r"dma ([0-3]) halted ")
+
+
+@dataclass(frozen=True)
+class StreamCase:
+    image: str
+    routes: tuple[str, ...]
+    faults: tuple[str, ...]
+    calibrate: bool
+    events: tuple[str, ...]
+
+
+def _events(report: str, ports: tuple[str, ...], calibrate: bool = False) -> tuple[str, ...]:
+    return rd.PREFIX + (("DETECTOR_CALIBRATED",) if calibrate else ()) + (
+        "WORKER_READY", "STREAM " + report, OPTICS_IDLE) + ports + ("WORKER_EXITED 0",)
+
+
+# Each case is also a row of the supervisor's case table, with the same routes and faults.
+STREAM_CASES = {
+    "stream-ir": StreamCase("sim.cpio", ("IR",), (), False, _events(
+        "OK frames=4 seq=2,3,4,5 sync=0-5 bytes=399360 words=ok streamoff=0", PORTS_AFTER_IR)),
+    "empty-entry": StreamCase("sim.cpio", ("IR",), ("dma-empty-entry 4",), False, _events(
+        "OK frames=2 seq=2,3 sync=0-4 bytes=399360 words=ok dqbuf=110 streamoff=0", PORTS_AFTER_IR)),
+}
+
+
+@dataclass(frozen=True)
+class Rule:
+    port: int
+    ignore: bool
+    exact: bool = False
+    count: int = 0
+    size: int = 0
+    slots: tuple[int, ...] = ()
+    sizes: dict = field(default_factory=dict)
+
+
+def parse_rule(line: str) -> Rule:
+    match = RULE.fullmatch(line)
+    if match is None:
+        raise ValueError(f"malformed rule line: {line}")
+    port = int(match[1])
+    if match[2]:
+        return Rule(port, True)
+    count, first = int(match[4]), int(match[6])
+    slots = tuple(int(s) for s in match[7].split(","))
+    if first != len(slots) or first > count:
+        raise ValueError(f"rule lists {len(slots)} slots for its first {first} of {count} frames: {line}")
+    sizes = {}
+    for seq, size in EXCEPT.findall(match[8]):
+        if int(seq) in sizes:
+            raise ValueError(f"rule names frame {seq} twice: {line}")
+        sizes[int(seq)] = int(size)
+    return Rule(port, False, match[3] == "=", count, int(match[5]), slots, sizes)
+
+
+def judge_rule(rule: Rule, records: list[str]) -> None:
+    """Judges one port's frame records, each "<role> <text>" in log order."""
+    where = f"dma port {rule.port}"
+    if rule.ignore:
+        return
+    expected, open_start, done = 0, None, []
+    for record in records:
+        role, _, text = record.partition(" ")
+        if role != "kernel":
+            raise ValueError(f"{where}: a frame record claimed by a process: {record}")
+        if start := START.fullmatch(text):
+            seq = int(start[2])
+            if open_start is not None or seq != expected:
+                raise ValueError(f"{where}: start of frame {seq} where frame {expected} was due: {record}")
+            open_start = seq
+        elif end := DONE.fullmatch(text):
+            seq = int(end[2])
+            if open_start != seq:
+                raise ValueError(f"{where}: done of frame {seq} without its start: {record}")
+            open_start = None
+            expected += 1
+            done.append((seq, int(end[3]), int(end[4])))
+        else:
+            raise ValueError(f"{where}: malformed frame record: {record}")
+    if (len(done) != rule.count) if rule.exact else (len(done) < rule.count):
+        raise ValueError(f"{where}: {len(done)} frames done, {'=' if rule.exact else '>='}{rule.count} expected")
+    for seq, _, size in done:
+        if size != rule.sizes.get(seq, rule.size):
+            raise ValueError(f"{where}: frame {seq} done with {size} bytes")
+    slots = tuple(slot for _, slot, _ in done[:len(rule.slots)])
+    if slots != rule.slots:
+        raise ValueError(f"{where}: first slots {slots}, expected {rule.slots}")
+
+
+def expected_stream(case: str) -> tuple[str, ...]:
+    sections = rd._sections(rd.HERE / "contract" / "expected-stream.txt")
+    if case not in sections:
+        raise ValueError(f"no stream expectation for {case}")
+    return sections[case]
+
+
+def _split_releases(records):
+    ordered = tuple(r for r in records if r.split(" ")[1:2] != ["release"])
+    return ordered, Counter(r for r in records if r.split(" ")[1:2] == ["release"])
+
+
+def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receipt:
+    if case not in STREAM_CASES:
+        raise ValueError(f"unknown stream case {case!r}")
+    if returncode != 0:
+        raise ValueError(f"guest failed ({returncode=})")
+    if rd.KERNEL_FAULT.search(text):
+        raise ValueError("kernel fault or warning report in serial log")
+    prefix = f"{rd.PROTOCOL} {nonce} "
+    events, effects = [], []
+    ended = False
+    for line in receipt_lines(text):
+        if not line.startswith("BOOK2_"):
+            continue
+        if NON_PRINTABLE.search(line):
+            raise ValueError("control character in receipt line")
+        if not line.startswith(prefix):
+            raise ValueError("unexpected receipt nonce or protocol")
+        if ended:
+            raise ValueError("record after the effect dump")
+        body = line[len(prefix):]
+        if match := rd.EFFECT.fullmatch(body):
+            if int(match[1]) != len(effects) + 1:
+                raise ValueError("effect sequence gap or duplicate")
+            if match[3] not in ROLES:
+                raise ValueError("effect from an unexpected process")
+            if match[2] != "1":
+                raise ValueError(f"effect of instance {match[2]}: a stream case runs on instance 1")
+            effects.append(f"{match[2]} {match[3]} {match[4]}")
+        elif match := rd.END.fullmatch(body):
+            if int(match[1]) != len(effects) or int(match[2]) != 0:
+                raise ValueError("effect log count mismatch or dropped records")
+            ended = True
+        else:
+            events.append(body)
+    if not ended:
+        raise ValueError("missing effect dump")
+    for event in events:
+        if event.startswith("ERROR_"):
+            raise ValueError(f"guest refused the case: {event}")
+    if tuple(events) != STREAM_CASES[case].events:
+        raise ValueError(f"unexpected receipt sequence for {case}: {tuple(events)}")
+    records = [e.split(" ", 1)[1] for e in effects]
+    halted = set()
+    for record in records:
+        text_ = record.split(" ", 1)[1]
+        if (frame := FRAME.match(text_)) and frame[1] in halted:
+            raise ValueError(f"dma port {frame[1]}: frame record after the halt: {record}")
+        if halt := HALTED.match(text_):
+            halted.add(halt[1])
+    rules, exact = {}, []
+    for line in expected_stream(case):
+        if line.startswith("rule "):
+            rule = parse_rule(line)
+            if rule.port in rules:
+                raise ValueError(f"two rules for dma port {rule.port}")
+            rules[rule.port] = rule
+        else:
+            exact.append(line)
+    judged = {port: [] for port in rules}
+    rest = []
+    for record in records:
+        frame = FRAME.match(record.split(" ", 1)[1])
+        if frame and int(frame[1]) in judged:
+            judged[int(frame[1])].append(record)
+        else:
+            rest.append(record)
+    if _split_releases(rest) != _split_releases(exact):
+        raise ValueError(f"unexpected effect records for {case}: {tuple(rest)}")
+    for port, rule in rules.items():
+        judge_rule(rule, judged[port])
+    return rd.Receipt(tuple(events), tuple(effects), ())

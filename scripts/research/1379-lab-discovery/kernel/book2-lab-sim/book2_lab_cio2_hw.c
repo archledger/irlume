@@ -6,20 +6,33 @@
  * store what is written, except INT_STS (write one to clear), CDMAC0 of the
  * driver's DMA channel (enable latches the frame buffer pointer table; a
  * disable halts at once, late or never) and CDMARI (the read pointer).
- * Frames do not exist yet. Devices and their blocks are never freed.
+ * Devices and their blocks are never freed.
+ *
+ * Frames come from the sensors' timers through book2_lab_frame(), in hard
+ * interrupt context. The DMA owns no timer, only state: it walks the driver's
+ * frame buffer pointer table as the hardware does, writes each synthetic frame
+ * through the table's list-of-pointers pages and raises the start and
+ * completion interrupts on the simulated line.
  */
 
 #include <linux/bits.h>
 #include <linux/device.h>
+#include <linux/highmem.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/irq.h>
 #include <linux/irq_sim.h>
 #include <linux/irqdomain.h>
+#include <linux/kernel.h>
+#include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/unaligned.h>
 
 #include "book2_lab_hw.h"
+#include "book2_lab_log.h"
 #include "ipu3-cio2.h"
 
 #define BOOK2_LAB_CIO2_REGS 0x1800
@@ -28,10 +41,11 @@
 /* Non-canonical on x86-64, so a dereference faults instead of reaching memory. */
 #define BOOK2_LAB_CIO2_MMIO 0xb2a0000000000000UL
 #define BOOK2_LAB_CIO2_LATE_READS 4
+#define BOOK2_LAB_CIO2_NO_FRAME (-1)
 
 struct book2_lab_cio2_hw {
 	struct device *dev;
-	spinlock_t lock;		/* everything below */
+	raw_spinlock_t lock;	/* everything below; taken in the hard frame timer */
 	u32 regs[BOOK2_LAB_CIO2_REGS / 4];
 	int irq;
 	enum book2_lab_cio2_halt halt;
@@ -42,6 +56,10 @@ struct book2_lab_cio2_hw {
 	u32 fbpt_pfn;
 	unsigned int fbpt_entries;
 	unsigned int rp;
+	unsigned int delivered;		/* frame ends delivered since the DMA was enabled */
+	bool in_flight;			/* a frame has started and not ended */
+	unsigned int flight_port, flight_frame;
+	int empty_entry;		/* dma-empty-entry: the sensor frame it fires at, or none */
 };
 
 static DEFINE_MUTEX(book2_lab_cio2_lock);	/* assigns slots */
@@ -83,8 +101,9 @@ void __iomem *book2_lab_cio2_base(struct device *dev)
 	 * names the device after the video device drops its last reference.
 	 */
 	hw->dev = get_device(dev);
-	spin_lock_init(&hw->lock);
+	raw_spin_lock_init(&hw->lock);
 	hw->dma_halted = true;
+	hw->empty_entry = BOOK2_LAB_CIO2_NO_FRAME;
 	/* The accessors read the slot without the mutex. */
 	smp_store_release(&book2_lab_cio2_slots[slot], hw);
 	return book2_lab_cio2_mmio(slot);
@@ -115,9 +134,9 @@ int book2_lab_cio2_irq(struct device *dev)
 	ret = devm_add_action_or_reset(dev, book2_lab_cio2_dispose, (void *)(uintptr_t)irq);
 	if (ret)
 		return ret;
-	spin_lock_irqsave(&hw->lock, flags);
+	raw_spin_lock_irqsave(&hw->lock, flags);
 	hw->irq = irq;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	raw_spin_unlock_irqrestore(&hw->lock, flags);
 	return irq;
 }
 
@@ -131,11 +150,12 @@ void book2_lab_cio2_removed(struct device *dev)
 		cancel(dev);
 	if (!hw)
 		return;
-	spin_lock_irqsave(&hw->lock, flags);
+	raw_spin_lock_irqsave(&hw->lock, flags);
 	hw->removed = true;
 	hw->dma_enabled = false;
+	hw->in_flight = false;
 	hw->rp = 0;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	raw_spin_unlock_irqrestore(&hw->lock, flags);
 }
 
 int book2_lab_cio2_set_halt(struct device *dev, enum book2_lab_cio2_halt halt)
@@ -145,9 +165,9 @@ int book2_lab_cio2_set_halt(struct device *dev, enum book2_lab_cio2_halt halt)
 
 	if (!hw)
 		return -ENODEV;
-	spin_lock_irqsave(&hw->lock, flags);
+	raw_spin_lock_irqsave(&hw->lock, flags);
 	hw->halt = halt;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	raw_spin_unlock_irqrestore(&hw->lock, flags);
 	return 0;
 }
 
@@ -178,7 +198,7 @@ u32 book2_lab_cio2_readl(const volatile void __iomem *addr)
 	hw = book2_lab_cio2_decode(addr, &reg);
 	if (!hw)
 		return 0;
-	spin_lock_irqsave(&hw->lock, flags);
+	raw_spin_lock_irqsave(&hw->lock, flags);
 	value = hw->regs[reg / 4];
 	if (reg == CIO2_REG_CDMAC0(CIO2_DMA_CHAN)) {
 		if (hw->halt_reads && !--hw->halt_reads)
@@ -189,7 +209,7 @@ u32 book2_lab_cio2_readl(const volatile void __iomem *addr)
 	} else if (reg == CIO2_REG_CDMARI(CIO2_DMA_CHAN)) {
 		value = (value & ~0xffU) | (hw->rp & 0xff);
 	}
-	spin_unlock_irqrestore(&hw->lock, flags);
+	raw_spin_unlock_irqrestore(&hw->lock, flags);
 	return value;
 }
 
@@ -206,12 +226,16 @@ static void book2_lab_cio2_dma_control(struct book2_lab_cio2_hw *hw, u32 value)
 		hw->fbpt_pfn = base;
 		hw->fbpt_entries = ((value >> CIO2_CDMAC0_FBPT_LEN_SHIFT) & 0xff) + 1;
 		hw->rp = 0;
+		hw->delivered = 0;
+		hw->in_flight = false;
 		hw->halt_reads = 0;
 		hw->dma_halted = false;
 		hw->dma_enabled = true;
 		return;
 	}
+	/* A disable abandons any frame in flight and stops delivering. */
 	hw->dma_enabled = false;
+	hw->in_flight = false;
 	hw->rp = 0;
 	if (hw->dma_halted)
 		return;
@@ -238,12 +262,207 @@ void book2_lab_cio2_writel(u32 value, const volatile void __iomem *addr)
 	hw = book2_lab_cio2_decode(addr, &reg);
 	if (!hw)
 		return;
-	spin_lock_irqsave(&hw->lock, flags);
+	raw_spin_lock_irqsave(&hw->lock, flags);
 	if (reg == CIO2_REG_INT_STS)
 		hw->regs[reg / 4] &= ~value;
 	else if (reg == CIO2_REG_CDMAC0(CIO2_DMA_CHAN))
 		book2_lab_cio2_dma_control(hw, value);
 	else
 		hw->regs[reg / 4] = value;
-	spin_unlock_irqrestore(&hw->lock, flags);
+	raw_spin_unlock_irqrestore(&hw->lock, flags);
+}
+
+/* The slots are only ever appended and never freed, so the frame path reads them without the mutex. */
+static struct book2_lab_cio2_hw *book2_lab_cio2_lookup(struct device *dev)
+{
+	unsigned int slot;
+
+	for (slot = 0; slot < BOOK2_LAB_CIO2_SLOTS; slot++) {
+		struct book2_lab_cio2_hw *hw = smp_load_acquire(&book2_lab_cio2_slots[slot]);
+
+		if (!hw)
+			break;
+		if (hw->dev == dev)
+			return hw;
+	}
+	return NULL;
+}
+
+int book2_lab_cio2_arm(struct device *dev, const char *name, int n)
+{
+	struct book2_lab_cio2_hw *hw = book2_lab_cio2_find(dev);
+	unsigned long flags;
+
+	if (!hw)
+		return -ENODEV;
+	if (strcmp(name, "dma-empty-entry") || n < 0)
+		return -EINVAL;
+	raw_spin_lock_irqsave(&hw->lock, flags);
+	hw->empty_entry = n;
+	raw_spin_unlock_irqrestore(&hw->lock, flags);
+	return 0;
+}
+
+void book2_lab_cio2_ports_show(struct seq_file *m, struct device *dev)
+{
+	struct book2_lab_cio2_hw *hw = book2_lab_cio2_find(dev);
+	unsigned int port;
+
+	for (port = 0; port < CIO2_NUM_PORTS; port++) {
+		u32 pipe = CIO2_REG_PIPE_BASE(port), receiver = 0, backend = 0;
+		unsigned long flags;
+
+		if (hw) {
+			raw_spin_lock_irqsave(&hw->lock, flags);
+			receiver = hw->regs[(pipe + CIO2_REG_CSIRX_ENABLE) / 4];
+			backend = hw->regs[(pipe + CIO2_REG_MIPIBE_ENABLE) / 4];
+			raw_spin_unlock_irqrestore(&hw->lock, flags);
+		}
+		seq_printf(m, "%u sensor=%s receiver=%u backend=%u\n", port, book2_lab_sensor_power(dev, port),
+			   receiver ? 1 : 0, backend ? 1 : 0);
+	}
+}
+
+/* Every little-endian word of frame S is (u64)S << 40 | ((word index * 0x9e3779b97f4a7c15) & 0xffffffffff). */
+static u64 book2_lab_cio2_word(unsigned int s, size_t word)
+{
+	return (u64)s << 40 | (((u64)word * 0x9e3779b97f4a7c15ULL) & 0xffffffffffULL);
+}
+
+static void book2_lab_cio2_fill(u8 *dst, size_t at, size_t n, unsigned int s)
+{
+	size_t i = 0;
+
+	while (i < n) {
+		size_t o = at + i;
+		u64 word = book2_lab_cio2_word(s, o >> 3);
+
+		if (!(o & 7) && n - i >= 8) {
+			put_unaligned_le64(word, dst + i);
+			i += 8;
+		} else {
+			dst[i++] = (u8)(word >> ((o & 7) * 8));
+		}
+	}
+}
+
+/*
+ * Writes LENGTH bytes of frame S through ENTRY's pages: from first_page_offset,
+ * through the num_of_pages pages its lists of pointers name, in order and
+ * never beyond that count. A page named twice in a row, as a dummy entry names
+ * one page throughout, is written once. Returns the bytes delivered.
+ */
+static size_t book2_lab_cio2_write_frame(struct cio2_fbpt_entry *entry, unsigned int s, size_t length)
+{
+	unsigned int pages = entry[1].second_entry.num_of_pages, i;
+	size_t done = 0, start = entry[0].first_entry.first_page_offset;
+	unsigned long last = 0;
+
+	if (start >= PAGE_SIZE)
+		return 0;
+	for (i = 0; i < pages && done < length; i++) {
+		unsigned int lop = i / CIO2_LOP_ENTRIES;
+		size_t n = min_t(size_t, PAGE_SIZE - start, length - done);
+		unsigned long pfn;
+		u32 *pointers;
+		u8 *page;
+
+		if (lop >= CIO2_MAX_LOPS || !pfn_valid(entry[lop].lop_page_addr))
+			break;
+		pointers = kmap_local_pfn(entry[lop].lop_page_addr);
+		pfn = pointers[i % CIO2_LOP_ENTRIES];
+		kunmap_local(pointers);
+		if (!pfn_valid(pfn))
+			break;
+		if (pfn != last) {
+			page = kmap_local_pfn(pfn);
+			book2_lab_cio2_fill(page + start, done, n, s);
+			kunmap_local(page);
+			last = pfn;
+		}
+		done += n;
+		start = 0;
+	}
+	return done;
+}
+
+/* Called with hw->lock held: sets BIT in INT_STS when INT_EN has it; true to raise the line. */
+static bool book2_lab_cio2_status(struct book2_lab_cio2_hw *hw, u32 bit)
+{
+	if (!(hw->regs[CIO2_REG_INT_EN / 4] & bit))
+		return false;
+	hw->regs[CIO2_REG_INT_STS / 4] |= bit;
+	return hw->irq > 0;
+}
+
+/* Called with hw->lock held, at the end of the frame in flight. */
+static bool book2_lab_cio2_frame_end(struct book2_lab_cio2_hw *hw, struct lab_sensor *s, unsigned int frame)
+{
+	unsigned int index = hw->rp * CIO2_MAX_LOPS;
+	unsigned long pfn = hw->fbpt_pfn + index * sizeof(struct cio2_fbpt_entry) / PAGE_SIZE;
+	size_t at = index * sizeof(struct cio2_fbpt_entry) % PAGE_SIZE;
+	size_t length = DIV_ROUND_UP(s->width, 50) * 64 * s->height, bytes = 0;
+	struct cio2_fbpt_entry *entry;
+	bool valid;
+	u8 *table;
+
+	if (!pfn_valid(pfn))
+		return false;
+	table = kmap_local_pfn(pfn);
+	entry = (struct cio2_fbpt_entry *)(table + at);
+	if (hw->empty_entry == (int)frame) {
+		hw->empty_entry = BOOK2_LAB_CIO2_NO_FRAME;
+		entry[0].first_entry.ctrl &= ~CIO2_FBPT_CTRL_VALID;
+		book2_lab_record(hw->dev, "fault dma-empty-entry fired");
+	}
+	valid = entry[0].first_entry.ctrl & CIO2_FBPT_CTRL_VALID;
+	if (valid) {
+		entry[0].first_entry.ctrl &= ~CIO2_FBPT_CTRL_VALID;
+		bytes = book2_lab_cio2_write_frame(entry, frame, length);
+		entry[1].second_entry.num_of_bytes = bytes;
+	}
+	kunmap_local(table);
+	if (!valid) {
+		hw->dma_halted = true;
+		book2_lab_record(hw->dev, "dma %u halted empty-entry", s->port);
+		return false;
+	}
+	book2_lab_record(hw->dev, "dma %u frame %u done slot %u bytes %zu", s->port, hw->delivered,
+			 hw->rp, bytes);
+	hw->delivered++;
+	hw->rp = (hw->rp + 1) % hw->fbpt_entries;
+	return book2_lab_cio2_status(hw, CIO2_INT_IOC(CIO2_DMA_CHAN));
+}
+
+void book2_lab_frame(struct lab_sensor *s, unsigned int frame, bool end)
+{
+	struct book2_lab_cio2_hw *hw = book2_lab_cio2_lookup(s->cio2);
+	u32 pipe = CIO2_REG_PIPE_BASE(s->port);
+	unsigned long flags;
+	bool raise = false;
+	int irq;
+
+	if (!hw)
+		return;
+	raw_spin_lock_irqsave(&hw->lock, flags);
+	if (!end) {
+		/* Lost, and unrecorded, unless the pipe and the DMA run. */
+		if (!hw->removed && hw->dma_enabled && !hw->dma_halted && !hw->in_flight &&
+		    hw->regs[(pipe + CIO2_REG_CSIRX_ENABLE) / 4] == 1 &&
+		    hw->regs[(pipe + CIO2_REG_MIPIBE_ENABLE) / 4] == 1) {
+			hw->in_flight = true;
+			hw->flight_port = s->port;
+			hw->flight_frame = frame;
+			book2_lab_record(hw->dev, "dma %u frame %u start", s->port, hw->delivered);
+			raise = book2_lab_cio2_status(hw, CIO2_INT_IOS_IOLN(CIO2_DMA_CHAN));
+		}
+	} else if (hw->in_flight && hw->flight_port == s->port && hw->flight_frame == frame) {
+		hw->in_flight = false;
+		if (hw->dma_enabled && !hw->dma_halted)
+			raise = book2_lab_cio2_frame_end(hw, s, frame);
+	}
+	irq = hw->irq;
+	raw_spin_unlock_irqrestore(&hw->lock, flags);
+	if (raise)
+		irq_set_irqchip_state(irq, IRQCHIP_STATE_PENDING, true);
 }

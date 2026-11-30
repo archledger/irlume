@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +11,7 @@ import unittest
 import unittest.mock
 
 import run_discovery as rd
+from test_verify_stream import stream_ir
 
 
 NONCE = "0123456789abcdef0123456789abcdef"
@@ -68,10 +71,17 @@ cat "$5" >>"$4"
 """
 
 
+# A fake pgrep that answers only the guard's own query, so a query that can never match fails the guard tests.
+def fake_pgrep(status: int, pid: str = "") -> str:
+    found = f"echo {pid}\n" if pid else ""
+    return (f"#!/bin/sh\n[ \"$#\" = 2 ] && [ \"$1\" = -f ] && [ \"$2\" = '{rd.PGREP_PATTERN}' ] || exit 1\n"
+            f"{found}exit {status}\n")
+
+
 def fake_tools(root: Path, linux: Path, pgrep_pid: str = "") -> Path:
     tools = root / "bin"
     tools.mkdir(exist_ok=True)
-    pgrep = f"#!/bin/sh\necho {pgrep_pid}\nexit 0\n" if pgrep_pid else "#!/bin/sh\nexit 1\n"
+    pgrep = fake_pgrep(0, pgrep_pid) if pgrep_pid else "#!/bin/sh\nexit 1\n"
     for name, text in (("git", FAKE_GIT.replace("@LINUX@", str(linux))), ("bc", "#!/bin/sh\n"),
                        ("make", FAKE_MAKE), ("pgrep", pgrep)):
         (tools / name).write_text(text)
@@ -387,8 +397,8 @@ class VerifierTests(unittest.TestCase):
             self.assertTrue((out / "inputs.sha256").is_file(), result.stderr)
             boot = rd.HERE.parent / "1379-lab-boot"
             lab = sorted(str(p.relative_to(rd.HERE)) for pattern in (
-                "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "kernel/book2-lab-sim/*", "guest/*",
-                "lab/*", "libcamera/*", "contract/*") for p in rd.HERE.glob(pattern))
+                "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "verify_stream.py",
+                "kernel/book2-lab-sim/*", "guest/*", "lab/*", "libcamera/*", "contract/*") for p in rd.HERE.glob(pattern))
             listed = [line.split("  ", 1) for line in (out / "inputs.sha256").read_text().splitlines()]
             self.assertEqual(sorted(name for _, name in listed[:len(lab)]), lab)
             self.assertEqual([name for _, name in listed[len(lab):]], list(BOOT_INPUTS))
@@ -482,15 +492,17 @@ class BuildTests(unittest.TestCase):
     def test_runner_refuses_beside_another_virtual_machine(self):
         root = self.scratch()
         pgrep = root / "pgrep"
-        pgrep.write_text("#!/bin/sh\necho 4242\nexit 0\n")
+        pgrep.write_text(fake_pgrep(0, "4242"))
         pgrep.chmod(0o700)
+        # Any other query, such as the never-matching `pgrep -x qemu-system-x86_64`, finds nothing.
+        self.assertEqual(subprocess.run((str(pgrep), "-x", "qemu-system-x86_64")).returncode, 1)
         receipt = root / "receipt"
         with unittest.mock.patch.object(rd, "PGREP", str(pgrep)):
             with self.assertRaisesRegex(ValueError, "another virtual machine.*4242"):
                 rd.run_discovery(root / "build", receipt, "topology")
         self.assertFalse(receipt.exists())
         # A failed check refuses too; no match lets the runner go on to its build checks.
-        pgrep.write_text("#!/bin/sh\nexit 2\n")
+        pgrep.write_text(fake_pgrep(2))
         with unittest.mock.patch.object(rd, "PGREP", str(pgrep)):
             with self.assertRaisesRegex(ValueError, "could not check for another virtual machine"):
                 rd.run_discovery(root / "build", receipt, "topology")
@@ -586,12 +598,18 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         names = sorted(line.split("  ", 1)[1] for line in (out / "build.sha256").read_text().splitlines())
         self.assertEqual(names, ["bzImage", "sim.cpio"])
-        rd.verify_build(out, "sim.cpio")
+        # Fewer than the four images: a development build, admitted only by the development switch.
+        rd.verify_build(out, "sim.cpio", development=True)
+        with self.assertRaisesRegex(ValueError, "not the four images"):
+            rd.verify_build(out, "sim.cpio")
         for absent in ("lab.cpio", "stock.cpio", "worker-lab", "worker-stock"):
             self.assertFalse((out / absent).exists(), absent)
         files = [line.split()[1] for line in (out / "sim.list").read_text().splitlines() if line.startswith("file ")]
-        self.assertEqual(files, ["/init"])
-        self.assertIn(f"file /init {out / 'supervisor'} 755 0 0", (out / "sim.list").read_text().splitlines())
+        self.assertEqual(files, ["/init", "/lab/stream-worker"])
+        listed = (out / "sim.list").read_text().splitlines()
+        self.assertIn(f"file /init {out / 'supervisor'} 755 0 0", listed)
+        self.assertIn(f"file /lab/stream-worker {out / 'stream-worker'} 755 0 0", listed)
+        self.assertNotRegex((out / "stream-worker-elf.txt").read_text(), "INTERP|NEEDED")
         self.assertFalse((out / "DEVELOPMENT-ONLY").exists())
         # Any other option is refused before anything is built.
         result = run_build(root, linux, root / "libcamera", root / "other", "--kernel", timeout=120)
@@ -626,7 +644,103 @@ class BuildTests(unittest.TestCase):
         self.assertFalse((root / "kbuild-b03" / "kept").exists())
         self.assertFalse((root / "linux-b03" / "kept").exists())
         self.assertFalse((root / "fresh" / "DEVELOPMENT-ONLY").exists())
-        rd.verify_build(root / "fresh", "sim.cpio")
+        rd.verify_build(root / "fresh", "sim.cpio", development=True)
+
+
+# Answers --version as the pinned QEMU, and writes a valid stream-ir serial log with the nonce it is given.
+FAKE_QEMU = """#!/bin/sh
+if [ "$1" = --version ]; then echo 'QEMU emulator version 11.1.3'; exit 0; fi
+serial= nonce=
+for a in "$@"; do
+    case "$a" in
+    file:*) serial=${a#file:};;
+    *book2_nonce=*) nonce=$(printf '%s\\n' "$a" | sed 's/.*book2_nonce=\\([0-9a-f]*\\).*/\\1/');;
+    esac
+done
+sed "s/@NONCE@/$nonce/g" '@TEMPLATE@' >"$serial"
+"""
+
+
+class EvidenceTests(unittest.TestCase):
+    """The owner's rule: evidence is a full build; a development switch admits fewer images and stamps the run."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        template = self.root / "serial.template"
+        template.write_text(stream_ir(nonce="@NONCE@"))
+        qemu = self.root / "qemu"
+        qemu.write_text(FAKE_QEMU.replace("@TEMPLATE@", str(template)))
+        pgrep = self.root / "pgrep"
+        pgrep.write_text("#!/bin/sh\nexit 1\n")
+        for tool in (qemu, pgrep):
+            tool.chmod(0o700)
+        for patch in (unittest.mock.patch.object(rd.run_guest, "QEMU", str(qemu)),
+                      unittest.mock.patch.object(rd, "PGREP", str(pgrep))):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def build(self, images, marker=False) -> Path:
+        out = self.root / "build"
+        out.mkdir()
+        lines = []
+        for name in images:
+            (out / name).write_text(f"{name}\n")
+            lines.append(f"{hashlib.sha256((out / name).read_bytes()).hexdigest()}  {name}\n")
+        (out / "build.sha256").write_text("".join(lines))
+        if marker:
+            (out / "DEVELOPMENT-ONLY").write_text("incremental build: not evidence\n")
+        return out
+
+    def main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = rd.main(list(args))
+        return status, out.getvalue().splitlines(), err.getvalue()
+
+    def test_kernel_only_build_is_refused_without_the_switch(self):
+        build = self.build(("bzImage", "sim.cpio"))
+        receipt = self.root / "receipt"
+        status, out, err = self.main(str(build), str(receipt), "stream-ir")
+        self.assertEqual(status, 1)
+        self.assertIn("not the four images of a full build", err)
+        self.assertEqual(out, [])
+        self.assertFalse(receipt.exists())
+
+    def test_development_switch_runs_a_kernel_only_build_and_stamps_it(self):
+        build = self.build(("bzImage", "sim.cpio"))
+        receipt = self.root / "receipt"
+        status, out, err = self.main("--development", str(build), str(receipt), "stream-ir")
+        self.assertEqual((status, err), (0, ""))
+        self.assertIn("development run of stream-ir", (receipt / rd.DEVELOPMENT_STAMP).read_text())
+        self.assertIn("not evidence", (receipt / rd.DEVELOPMENT_STAMP).read_text())
+        self.assertTrue(out[0].startswith("Verified discovery guest stream-ir: "), out)
+        self.assertEqual(out[-1], f"Development run of stream-ir, not evidence: {receipt / rd.DEVELOPMENT_STAMP}")
+        self.assertTrue((receipt / "verified.txt").is_file())
+
+    def test_full_build_needs_no_switch_and_gets_no_stamp(self):
+        build = self.build(rd.EVIDENCE_IMAGES)
+        receipt = self.root / "receipt"
+        status, out, err = self.main(str(build), str(receipt), "stream-ir")
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].startswith("Verified discovery guest stream-ir: "), out)
+        self.assertNotIn("evelopment", out[0])
+        self.assertFalse((receipt / rd.DEVELOPMENT_STAMP).exists())
+        self.assertEqual(sorted(p.name for p in receipt.iterdir()),
+                         ["invocation.txt", "qemu.log", "serial.log", "verified.txt"])
+
+    def test_development_only_build_is_refused_with_the_switch(self):
+        for images in (("bzImage", "sim.cpio"), rd.EVIDENCE_IMAGES):
+            build = self.build(images, marker=True)
+            receipt = self.root / "receipt"
+            for args in ((), ("--development",)):
+                status, out, err = self.main(*args, str(build), str(receipt), "stream-ir")
+                self.assertEqual(status, 1, (images, args))
+                self.assertIn("development-only build", err)
+                self.assertFalse(receipt.exists())
+            shutil.rmtree(build)
 
 
 if __name__ == "__main__":

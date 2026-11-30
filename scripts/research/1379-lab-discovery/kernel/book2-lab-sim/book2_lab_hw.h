@@ -2,17 +2,22 @@
 /*
  * The simulated hardware the lab port of the pinned ipu3-cio2 driver calls
  * (cio2-port.patch): its register accessors, its base and interrupt line,
- * and the call that stops the model when the driver is removed.
+ * and the call that stops the model when the driver is removed. Also the
+ * sensor model, whose frame timers drive the DMA model through
+ * book2_lab_frame().
  */
 #ifndef BOOK2_LAB_HW_H
 #define BOOK2_LAB_HW_H
 
 #include <linux/compiler_types.h>
+#include <linux/hrtimer.h>
 #include <linux/init.h>
+#include <linux/list.h>
 #include <linux/platform_device.h>
 #include <linux/types.h>
 
 struct device;
+struct seq_file;
 
 u32 book2_lab_cio2_readl(const volatile void __iomem *addr);
 void book2_lab_cio2_writel(u32 value, const volatile void __iomem *addr);
@@ -38,5 +43,50 @@ enum book2_lab_cio2_halt {
 int book2_lab_cio2_set_halt(struct device *dev, enum book2_lab_cio2_halt halt);
 /* Registered by the sensor model: cancels the frame timers of the sensors of CIO2_DEV. */
 void book2_lab_cio2_set_timer_cancel(void (*cancel)(struct device *cio2_dev));
+
+/*
+ * Arms fault NAME of DEV's DMA model, firing at frame N (negative: none given):
+ * "dma-empty-entry <s>". -EINVAL for any other fault, -ENODEV when DEV has no base.
+ */
+int book2_lab_cio2_arm(struct device *dev, const char *name, int n);
+/* One "<port> sensor=<state> receiver=<0 or 1> backend=<0 or 1>" line per port of DEV. */
+void book2_lab_cio2_ports_show(struct seq_file *m, struct device *dev);
+
+/* The sensor model (book2_lab_sensor.c). */
+
+enum lab_sensor_power { LAB_SENSOR_OFF, LAB_SENSOR_STANDBY, LAB_SENSOR_STREAMING };
+
+/* One simulated sensor's streaming state; the simulator embeds one in each sensor. */
+struct lab_sensor {
+	struct device *dev;		/* the sensor's platform device, whose id is the instance */
+	char name[48];			/* the entity name, labelled in its records */
+	struct device *cio2;		/* the CIO2 device whose port receives the frames */
+	unsigned int port;
+	bool strobe;			/* has the OV7251 strobe output */
+	bool strobe_cached, strobe_reg;
+	enum lab_sensor_power power;
+	/* Set before the timer starts; then read by the timer and the DMA model only. */
+	unsigned int width, height;
+	ktime_t period, readout;
+	unsigned int frame;		/* the sensor's frame number s: frames started since s_stream(1) */
+	bool in_frame;			/* frame - 1 has started and not ended */
+	struct hrtimer timer;
+	struct list_head list;
+};
+
+/* Registers the sensor's timer cancel with the CIO2 model; called once, before any sensor. */
+void book2_lab_sensor_setup(void);
+void book2_lab_sensor_init(struct lab_sensor *s, struct device *dev, const char *name,
+			   struct device *cio2, unsigned int port, bool strobe);
+/* s_stream: the timer runs from the active format and the blanking and pixel rate controls. */
+int book2_lab_sensor_stream(struct lab_sensor *s, bool on, u32 width, u32 height, s32 hblank,
+			    s32 vblank, s64 pixel_rate);
+/* "streaming", "standby" or "off" for the sensor on PORT of CIO2; "off" when none is. */
+const char *book2_lab_sensor_power(struct device *cio2, unsigned int port);
+/* "emitter <lit or dark> detector <on or off> calibrated <0 or 1> cutoff <...> strobe <0 or 1> seq <n>" */
+void book2_lab_sensor_optics_show(struct seq_file *m);
+
+/* The one call the sensor makes into the DMA model: the start or the end of its frame FRAME. */
+void book2_lab_frame(struct lab_sensor *s, unsigned int frame, bool end);
 
 #endif

@@ -33,11 +33,11 @@ struct book2_lab_rec {
 };
 
 static struct {
-	spinlock_t lock;
+	raw_spinlock_t lock;	/* taken in the hard frame timer of the sensor model */
 	u64 count;
 	u64 dropped;
 	struct book2_lab_rec rec[BOOK2_LAB_LOG_SIZE];
-} book2_lab_log = { .lock = __SPIN_LOCK_UNLOCKED(book2_lab_log.lock) };
+} book2_lab_log = { .lock = __RAW_SPIN_LOCK_UNLOCKED(book2_lab_log.lock) };
 
 static LIST_HEAD(book2_lab_nodes);
 static DEFINE_MUTEX(book2_lab_nodes_lock);
@@ -51,9 +51,9 @@ static void book2_lab_drop(void)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&book2_lab_log.lock, flags);
+	raw_spin_lock_irqsave(&book2_lab_log.lock, flags);
 	book2_lab_log.dropped++;
-	spin_unlock_irqrestore(&book2_lab_log.lock, flags);
+	raw_spin_unlock_irqrestore(&book2_lab_log.lock, flags);
 }
 
 static __printf(2, 0) void book2_lab_vrecord(u32 instance, const char *fmt, va_list ap)
@@ -64,7 +64,7 @@ static __printf(2, 0) void book2_lab_vrecord(u32 instance, const char *fmt, va_l
 
 	len = vsnprintf(text, sizeof(text), fmt, ap);
 
-	spin_lock_irqsave(&book2_lab_log.lock, flags);
+	raw_spin_lock_irqsave(&book2_lab_log.lock, flags);
 	if (len < 0 || len >= (int)sizeof(text) || book2_lab_log.count >= BOOK2_LAB_LOG_SIZE) {
 		book2_lab_log.dropped++;
 	} else {
@@ -76,7 +76,7 @@ static __printf(2, 0) void book2_lab_vrecord(u32 instance, const char *fmt, va_l
 		strscpy(r->text, text, sizeof(r->text));
 		book2_lab_log.count++;
 	}
-	spin_unlock_irqrestore(&book2_lab_log.lock, flags);
+	raw_spin_unlock_irqrestore(&book2_lab_log.lock, flags);
 }
 
 void book2_lab_record_instance(u32 instance, const char *fmt, ...)
@@ -213,12 +213,12 @@ static int book2_lab_effects_show(struct seq_file *m, void *unused)
 	unsigned long flags;
 	u64 i;
 
-	spin_lock_irqsave(&book2_lab_log.lock, flags);
+	raw_spin_lock_irqsave(&book2_lab_log.lock, flags);
 	seq_printf(m, "dropped %llu\n", book2_lab_log.dropped);
 	for (i = 0; i < book2_lab_log.count; i++)
 		seq_printf(m, "%llu %u %d %s\n", book2_lab_log.rec[i].seq, book2_lab_log.rec[i].instance,
 			   book2_lab_log.rec[i].tgid, book2_lab_log.rec[i].text);
-	spin_unlock_irqrestore(&book2_lab_log.lock, flags);
+	raw_spin_unlock_irqrestore(&book2_lab_log.lock, flags);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(book2_lab_effects);

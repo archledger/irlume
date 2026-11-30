@@ -279,15 +279,15 @@ impl StartupOps for Installed {
 /// the journal line says a backend change is in progress and names no
 /// repair, because removing the file then would let the next start lock a
 /// new inode while the transaction holds the old one. The removal repair
-/// belongs to an untrusted path or lock file alone; any other failure names
-/// the lock file and no repair.
+/// belongs to a malformed lock file alone (ADR-0042 §3.1); any other
+/// failure, an untrusted directory included, names the lock file and no repair.
 fn lease_refusal(error: SelectionError) -> io::Error {
     let line = match &error {
         SelectionError::Io(cause) if cause.kind() == io::ErrorKind::WouldBlock => format!(
             "the shared engine lease could not be taken ({error}): another process holds it, \
              so a backend change is in progress"
         ),
-        SelectionError::Untrusted => format!(
+        SelectionError::MalformedLockFile { .. } => format!(
             "the shared engine lease could not be taken ({error}). Its lock file is {}: one \
              with another owner, link count or mode is refused, and the repair is to remove it \
              as root while irlumed is stopped",
@@ -810,16 +810,34 @@ mod tests {
 
     #[test]
     fn backend_lease_refusal_names_the_lock_file_and_the_repair() {
-        let refusal = lease_refusal(SelectionError::Untrusted).to_string();
+        let refusal = lease_refusal(SelectionError::MalformedLockFile {
+            path: Path::new(irlume_common::backend::ENGINE_LOCK_PATH).to_path_buf(),
+        })
+        .to_string();
         assert!(
             refusal.contains(irlume_common::backend::ENGINE_LOCK_PATH),
             "{refusal}"
         );
         assert!(refusal.contains("remove it as root"), "{refusal}");
         assert!(
+            refusal.contains("malformed inference backend lock file"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn backend_lease_refusal_for_an_untrusted_directory_names_no_repair() {
+        // Removing the lock file does not repair the directory above it.
+        let refusal = lease_refusal(SelectionError::Untrusted).to_string();
+        assert!(
+            refusal.contains(irlume_common::backend::ENGINE_LOCK_PATH),
+            "{refusal}"
+        );
+        assert!(
             refusal.contains("untrusted inference backend selection"),
             "{refusal}"
         );
+        assert!(!refusal.contains("remove it"), "{refusal}");
     }
 
     #[test]

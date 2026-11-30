@@ -28,9 +28,9 @@ const RECORD_NAME: &CStr = c"inference-backend-v1.json";
 const WRITER_LOCK: &CStr = c"inference-backend-writer.lock";
 const ENGINE_LOCK: &CStr = c"inference-backend-engine.lock";
 /// The engine lease's lock file, in the record's directory. A daemon that
-/// cannot take the lease names it in the journal. Only a refusal for an
-/// untrusted path or lock file also states the repair; contention means a
-/// backend change is in progress and names none.
+/// cannot take the lease names it in the journal. Only a refusal for a
+/// malformed lock file also states the repair; contention means a backend
+/// change is in progress and names none.
 pub const ENGINE_LOCK_PATH: &str = "/etc/irlume/inference-backend-engine.lock";
 const ROOT_UID: u32 = 0;
 const RECORD_VERSION: u8 = 1;
@@ -77,6 +77,12 @@ pub enum SelectionError {
     /// A path component failed the ownership, permission, or file-type check.
     #[error("untrusted inference backend selection path")]
     Untrusted,
+    /// A lease lock file is not a regular root-owned 0600 file with one link.
+    #[error("malformed inference backend lock file {}", path.display())]
+    MalformedLockFile {
+        /// The lock file, from the root the lookup started at.
+        path: std::path::PathBuf,
+    },
     /// A filesystem operation failed before a selection could be read or published.
     #[error("inference backend selection I/O: {0}")]
     Io(#[from] io::Error),
@@ -124,8 +130,10 @@ impl Drop for BackendLease {
 /// while `irlumed` is stopped, and the next acquirer creates it again.
 ///
 /// # Errors
-/// Returns [`SelectionError::Untrusted`] for unsafe paths or lock files and
-/// [`SelectionError::Io`] for non-root callers, lock contention and
+/// Returns [`SelectionError::MalformedLockFile`] for a lock file with another
+/// type, owner, link count or mode, [`SelectionError::Untrusted`] for an
+/// unsafe directory on the way to it or an entry replaced while it was
+/// opened, and [`SelectionError::Io`] for non-root callers, lock contention and
 /// filesystem failures. A missing selector directory is `Ok(None)`, not an
 /// error: a directory nothing has provisioned holds no lease.
 pub fn try_backend_lease(kind: BackendLeaseKind) -> Result<Option<BackendLease>, SelectionError> {
@@ -240,9 +248,15 @@ fn try_backend_lease_with(
             Err(error) => return Err(path_error(error)),
         };
         let meta = file.metadata()?;
-        verify_record(&meta, owner)?;
-        if meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 {
-            return Err(SelectionError::Untrusted);
+        if verify_record(&meta, owner).is_err()
+            || meta.nlink() != 1
+            || meta.mode() & 0o7777 != 0o600
+        {
+            return Err(SelectionError::MalformedLockFile {
+                path: Path::new("/")
+                    .join(selector)
+                    .with_file_name(std::ffi::OsStr::from_bytes(name.to_bytes())),
+            });
         }
         Ok(Some(meta))
     };
@@ -1257,8 +1271,12 @@ mod tests {
             seed_record(&name, b"");
             fs::set_permissions(&name, Permissions::from_mode(mode)).unwrap();
             assert!(
-                matches!(acquire(), Err(SelectionError::Untrusted)),
-                "mode {mode:o} must be refused"
+                matches!(
+                    acquire(),
+                    Err(SelectionError::MalformedLockFile { path })
+                        if path == Path::new("/etc/irlume/inference-backend-engine.lock")
+                ),
+                "mode {mode:o} must be refused as a malformed lock file"
             );
         }
         fs::remove_file(&name).unwrap();
@@ -1281,21 +1299,35 @@ mod tests {
         let name = root.join("inference-backend-writer.lock");
         seed_record(&innocent, b"unrelated data");
         fs::set_permissions(&innocent, Permissions::from_mode(0o600)).unwrap();
+        // The lock file itself is malformed: a symlink, a second link, a
+        // group-writable mode. The refusal names it.
+        let malformed = || {
+            matches!(
+                acquire(),
+                Err(SelectionError::MalformedLockFile { path })
+                    if path == Path::new("/etc/irlume/inference-backend-writer.lock")
+            )
+        };
         symlink(&innocent, &name).unwrap();
-        assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
+        assert!(malformed());
         fs::remove_file(&name).unwrap();
         fs::hard_link(&innocent, &name).unwrap();
-        assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
+        assert!(malformed());
         fs::remove_file(&name).unwrap();
         assert_eq!(fs::read(&innocent).unwrap(), b"unrelated data");
 
         seed_record(&name, b"");
         fs::set_permissions(&name, Permissions::from_mode(0o620)).unwrap();
-        assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
+        assert!(malformed());
         fs::remove_file(&name).unwrap();
+        // An untrusted directory is not the lock file's fault, even with a
+        // malformed lock file beneath it.
         fs::set_permissions(&root, Permissions::from_mode(0o770)).unwrap();
         assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
         assert!(!name.exists());
+        seed_record(&name, b"");
+        fs::set_permissions(&name, Permissions::from_mode(0o620)).unwrap();
+        assert!(matches!(acquire(), Err(SelectionError::Untrusted)));
     }
 
     /// The child modes of the package lock test, each one other process for

@@ -689,6 +689,9 @@ impl super::backend_systemd::Host for Scripted {
             Ok(selection) => Ok(*selection),
             Err(SelectionError::Invalid) => Err(SelectionError::Invalid),
             Err(SelectionError::Untrusted) => Err(SelectionError::Untrusted),
+            Err(SelectionError::MalformedLockFile { path }) => {
+                Err(SelectionError::MalformedLockFile { path: path.clone() })
+            }
             Err(SelectionError::Io(error)) => Err(io::Error::from(error.kind()).into()),
         }
     }

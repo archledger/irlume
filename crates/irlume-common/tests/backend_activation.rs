@@ -211,6 +211,9 @@ impl ActivationOps for Fixture {
             Ok(value) => Ok(value),
             Err(SelectionError::Invalid) => Err(SelectionError::Invalid),
             Err(SelectionError::Untrusted) => Err(SelectionError::Untrusted),
+            Err(SelectionError::MalformedLockFile { ref path }) => {
+                Err(SelectionError::MalformedLockFile { path: path.clone() })
+            }
             Err(SelectionError::Io(ref error)) => Err(io::Error::from(error.kind()).into()),
         }
     }

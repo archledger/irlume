@@ -167,7 +167,11 @@ fn print_status() {
     match observation.configured {
         Ok(selection) => println!("Configured: {}", label(selection.backend)),
         Err(SelectionError::Invalid) => println!("Configured: invalid selection"),
-        Err(SelectionError::Untrusted | SelectionError::Io(_)) => {
+        Err(
+            SelectionError::Untrusted
+            | SelectionError::MalformedLockFile { .. }
+            | SelectionError::Io(_),
+        ) => {
             println!("Configured: unconfirmed")
         }
     }

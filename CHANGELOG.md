@@ -313,6 +313,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Advise removing the engine lock file only when that file itself is
+  malformed (another type, owner, link count or mode). An untrusted
+  configuration directory still names the lock file but no longer gives the
+  removal repair, which would not fix it (ADR-0042 §3.1, #1449).
+
 - Create a missing backend lock file unnamed with `O_TMPFILE`, set its mode
   to 0600 and only then link it into place, so an owner-masking umask no
   longer publishes a mode-0000 file that a concurrent or later start refuses

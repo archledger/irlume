@@ -911,6 +911,53 @@ fn verified_hybrid_restart_does_not_require_lightdm_or_a_litert_payload_configur
 }
 
 #[test]
+fn a_hybrid_restart_is_unverified_with_a_condition_an_assert_or_a_reverse_stop_edge() {
+    for (unit, property, value) in [
+        (
+            SERVICE_UNIT,
+            "Conditions",
+            typed(
+                "a(sbbsi)",
+                json!([["ConditionPathExists", false, false, "/etc/irlume/skip", 0]]),
+            ),
+        ),
+        (
+            SOCKET_UNIT,
+            "Asserts",
+            typed(
+                "a(sbbsi)",
+                json!([["AssertPathExists", false, false, "/etc/irlume/skip", 0]]),
+            ),
+        ),
+        (
+            SERVICE_UNIT,
+            "RequiredBy",
+            typed("as", json!(["x.service"])),
+        ),
+    ] {
+        let name = format!("{unit} {property}");
+        let mut host = for_target(Scripted::running(), Backend::Hybrid);
+        serving(&mut host);
+        host.script.replaced.insert((unit, "Unit", property), value);
+        let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+        // The removal is saved; the restart was not verified, so nothing
+        // starts and the units stay stopped.
+        assert!(
+            matches!(outcome, Err(ActivationError::Pending { selection, reason: PendingReason::InstallChanged(RecheckReason::LayoutUnverified) }) if selection == Selection::default()),
+            "{name}: {outcome:?}"
+        );
+        assert_eq!(adapter.host.published, [None], "{name}");
+        assert!(adapter.host.started_units().is_empty(), "{name}");
+        assert!(adapter.report().stopped, "{name}");
+        assert_eq!(
+            adapter.report().refusal.as_ref().unwrap().0,
+            format!("Unit.{property}"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_failed_recheck_before_the_start_leaves_the_selection_saved_and_unstarted() {
     let mut host = Scripted::running();
     serving(&mut host);

@@ -343,7 +343,9 @@ reaches another unit: `ConsistsOf`, `RequiredBy`, `BoundBy`, `RequisiteOf`
 and `PropagatesStopTo`, all empty in the stock layout. The 2026-11-30
 re-capture of the same released package records these values. Every
 recheck reads them again; an entry that appears after admission is a
-changed unit (#1448).
+changed unit. The same pins apply to the restart check of a Hybrid
+switch (section 7): such a unit makes the restart unverified, so the
+record is removed and both units stay stopped (#1448).
 
 ## Amendment 2026-11-30: each unit resumes its own state
 

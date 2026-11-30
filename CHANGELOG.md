@@ -322,7 +322,9 @@ All notable changes to irlume are documented here. This project adheres to
 - LiteRT admission refuses a unit with a `Condition*=` or `Assert*=`
   setting, or with a reverse edge that carries a stop to another unit
   (`ConsistsOf`, `RequiredBy`, `BoundBy`, `RequisiteOf`,
-  `PropagatesStopTo`), and every recheck reads them again
+  `PropagatesStopTo`), and every recheck reads them again. The same pins
+  apply to the restart check of a Hybrid switch: such a unit leaves the
+  record removed and both units stopped
   (ADR-0042 §6.3, amendment 2026-11-30, #1448).
 
 - Count the backend status in the TUI Preferences header's observation age:

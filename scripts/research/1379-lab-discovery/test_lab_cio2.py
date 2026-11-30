@@ -657,6 +657,36 @@ class TighterInstrumentationTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
 
+    def test_a_header_is_judged_by_the_text_before_its_brace(self):
+        header = "instrumentation adds a function header that does not end at its parenthesis or its brace"
+        refused = {
+            "a wrapper return after the header brace": [
+                " }", "+static int cio2_v4l2_open(struct file *lab_file) { return v4l2_fh_open(lab_file) + "
+                "(lab_file->private_data = NULL, 0);", "+}"],
+            "a wrapper assignment after the header brace": [
+                " }", "+static int cio2_v4l2_open(struct file *lab_file) { lab_file->private_data = NULL;",
+                "+\tbook2_lab_node_opened(NULL, NULL);", "+}"],
+            "a function without a lab name, its statement after the brace": [
+                " }", "+static void evil(struct cio2_queue *lab_q) { lab_q->format.width = 0;", "+}"],
+        }
+        for name, lines in refused.items():
+            with self.subTest(name):
+                problems = lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines))
+                self.assertTrue(any(header in p for p in problems), (name, problems))
+        evil = lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, refused[
+            "a function without a lab name, its statement after the brace"]))
+        self.assertTrue(any("defines a function without a lab name" in p for p in evil), evil)
+        # The control: the same statement as the first line of a wrapper's body.
+        control = lc.check_additions(wrapper_patch(["\tfile->private_data = NULL;",
+                                                    "\treturn vb2_fop_release(file);"]))
+        self.assertTrue(any("does more than call" in p for p in control), control)
+        # A wrapper header whose brace is followed only by a comment stays accepted.
+        good = hunk_patch("ipu3-cio2.c", S_FMT, [
+            " }", "+static int cio2_v4l2_release(struct file *file) { /* lab: the node closes */",
+            "+\tstruct video_device *vdev = video_devdata(file);", "+",
+            "+\tbook2_lab_node_closed(vdev->dev.parent, vdev->name);", "+\treturn vb2_fop_release(file);", "+}"])
+        self.assertEqual(lc.check_additions(good), [])
+
     def test_removed_lines_carry_no_comment_state(self):
         bad = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "-#include <a.h> /* x", "+\tq->format.width = 0; /* lab_ */",
                                                 " }"])

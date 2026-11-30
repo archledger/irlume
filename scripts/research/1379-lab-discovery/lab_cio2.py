@@ -711,9 +711,12 @@ def check_additions(text: str) -> list:
                 problems.append(f"instrumentation adds a line between the header of {function} and its brace: "
                                 f"{where}")
                 function, awaiting = None, False
-            header = function is None and defined_name(structure) is not None and not structure.startswith("struct")
+            # A header is read from the text before its brace, so a statement after the brace cannot hide it.
+            opening = structure.find("{")
+            head = structure[:opening] if opening >= 0 and structure[:opening].rstrip().endswith(")") else structure
+            header = function is None and defined_name(head) is not None and not structure.startswith("struct")
             if header:
-                function, body, base, awaiting = defined_name(structure), [], run["braces"], True
+                function, body, base, awaiting = defined_name(head), [], run["braces"], True
                 if function not in WRAPPERS and "lab_" not in function:
                     problems.append(f"instrumentation defines a function without a lab name: {where}")
             in_function = function is not None and not header

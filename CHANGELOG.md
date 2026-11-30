@@ -313,6 +313,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- A face-mesh crop so large that its samples pass the 32-bit pixel range
+  no longer panics a debug build, and its landmarks are refused because
+  those samples no longer represent the frame (#1452).
+
 - Keep stock CLI and TUI profile changes available on ordinary installations
   with a symlinked or group-writable configuration directory when no
   activation receipt is installed and no selector entry is found

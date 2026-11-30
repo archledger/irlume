@@ -177,9 +177,9 @@ impl RgbView<'_> {
         let (x0, y0) = (x.floor() as i32, y.floor() as i32);
         let (dx, dy) = (x - x0 as f32, y - y0 as f32);
         let p00 = self.pixel(x0, y0);
-        let p10 = self.pixel(x0 + 1, y0);
-        let p01 = self.pixel(x0, y0 + 1);
-        let p11 = self.pixel(x0 + 1, y0 + 1);
+        let p10 = self.pixel(x0.saturating_add(1), y0);
+        let p01 = self.pixel(x0, y0.saturating_add(1));
+        let p11 = self.pixel(x0.saturating_add(1), y0.saturating_add(1));
         let mut out = [0.0f32; 3];
         for c in 0..3 {
             let top = p00[c] * (1.0 - dx) + p10[c] * dx;
@@ -218,9 +218,9 @@ impl Grey8View<'_> {
         let (x0, y0) = (x.floor() as i32, y.floor() as i32);
         let (dx, dy) = (x - x0 as f32, y - y0 as f32);
         let p00 = self.luma(x0, y0);
-        let p10 = self.luma(x0 + 1, y0);
-        let p01 = self.luma(x0, y0 + 1);
-        let p11 = self.luma(x0 + 1, y0 + 1);
+        let p10 = self.luma(x0.saturating_add(1), y0);
+        let p01 = self.luma(x0, y0.saturating_add(1));
+        let p11 = self.luma(x0.saturating_add(1), y0.saturating_add(1));
         let top = p00 * (1.0 - dx) + p10 * dx;
         let bot = p01 * (1.0 - dx) + p11 * dx;
         top * (1.0 - dy) + bot * dy
@@ -535,6 +535,27 @@ mod tests {
             height: 48,
         };
         assert_eq!(short.sample_bilinear(40.0, 30.0), [0.0; 3]);
+    }
+
+    #[test]
+    fn sampling_past_i32_does_not_overflow_either_view() {
+        // #1452: floor() saturates at i32::MAX and the right-hand neighbour
+        // `x0 + 1` overflowed (a debug-build panic).
+        let rgb = RgbView {
+            data: &[7; 2 * 2 * 3],
+            width: 2,
+            height: 2,
+        };
+        let grey = Grey8View {
+            data: &[7; 2 * 2],
+            width: 2,
+            height: 2,
+        };
+        let far = 1.0e10f32;
+        for (x, y) in [(far, 0.5), (0.5, far), (far, far)] {
+            let _ = rgb.sample_bilinear(x, y);
+            let _ = grey.sample_bilinear(x, y);
+        }
     }
 
     #[test]

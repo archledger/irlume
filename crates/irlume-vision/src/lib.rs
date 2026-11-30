@@ -1783,6 +1783,15 @@ mod onnx {
         y0: f32,
         side: f32,
     ) -> Result<(), String> {
+        // Past i32 the sampler's floor saturates and its weights cancel, so
+        // the model saw no faithful sample of the frame (#1452).
+        let range = -(i32::MAX as f32)..=i32::MAX as f32;
+        if ![x0, y0, x0 + side, y0 + side]
+            .iter()
+            .all(|v| range.contains(v))
+        {
+            return Err("sampled crop exceeds the sampler's range".into());
+        }
         if !lm.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
             return Err("non-finite landmarks".into());
         }
@@ -3200,6 +3209,21 @@ mod onnx {
                 p.1 = 240.0; // past side=200, inside the 50px slop
             }
             assert_eq!(mesh_output_plausible(&overshoot, 0.0, 0.0, 200.0), Ok(()));
+            // A crop past the sampler's integer range is refused whatever
+            // the points look like (#1452).
+            let huge = 1.6e10f32;
+            let scaled: Vec<(f32, f32)> = face
+                .iter()
+                .map(|&(x, y)| (x / 200.0 * huge - huge / 2.0, y / 200.0 * huge - huge / 2.0))
+                .collect();
+            assert_eq!(
+                mesh_output_plausible(&scaled, -huge / 2.0, -huge / 2.0, huge),
+                Err("sampled crop exceeds the sampler's range".into())
+            );
+            assert_eq!(
+                mesh_output_plausible(&face, 0.0, 0.0, f32::INFINITY),
+                Err("sampled crop exceeds the sampler's range".into())
+            );
         }
 
         #[test]
@@ -3906,6 +3930,28 @@ mod model_tests {
                 "wrong refusal for {bbox:?}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn facemesh_huge_margin_crop_does_not_overflow_the_sampler() {
+        // #1452: a finite margin this large puts samples past i32::MAX, where
+        // the sampler's `x0 + 1` overflowed (a debug-build panic).
+        let mut m = facemesh();
+        let (w, h) = (320u32, 240u32);
+        let frame = gradient_frame(w, h);
+        let view = align::RgbView {
+            data: &frame,
+            width: w,
+            height: h,
+        };
+        let e = m
+            .landmarks(&view, &[80.0, 40.0, 240.0, 200.0], 100_000_000.0)
+            .expect_err("a crop the frame barely occupies must be refused");
+        assert!(
+            e.to_string()
+                .contains("mesh output refused: sampled crop exceeds the sampler's range"),
+            "wrong refusal: {e}"
+        );
     }
 
     #[test]

@@ -3,14 +3,14 @@ BOOK2_LAB_RESERVATION_V1 0123456789ABCDEF0123456789ABCDEF
 # port order are synthetic until an approved Book 2 passive inventory exists.
 media cio2 ipu3-cio2 Intel_IPU3_CIO2
 media imgu ipu3-imgu ipu3-imgu
-entity cio2 ipu3-csi2_0 0x5002 sink source
-entity cio2 ipu3-cio2_0 0x10001 sink
-entity cio2 ipu3-csi2_1 0x5002 sink source
-entity cio2 ipu3-cio2_1 0x10001 sink
-entity cio2 ipu3-csi2_2 0x5002 sink source
-entity cio2 ipu3-cio2_2 0x10001 sink
-entity cio2 ipu3-csi2_3 0x5002 sink source
-entity cio2 ipu3-cio2_3 0x10001 sink
+entity cio2 ipu3-csi2_0 0x5002 must-connect-sink source
+entity cio2 ipu3-cio2_0 0x10001 must-connect-sink
+entity cio2 ipu3-csi2_1 0x5002 must-connect-sink source
+entity cio2 ipu3-cio2_1 0x10001 must-connect-sink
+entity cio2 ipu3-csi2_2 0x5002 must-connect-sink source
+entity cio2 ipu3-cio2_2 0x10001 must-connect-sink
+entity cio2 ipu3-csi2_3 0x5002 must-connect-sink source
+entity cio2 ipu3-cio2_3 0x10001 must-connect-sink
 entity cio2 ov5693_2-0036 0x20001 source
 entity cio2 ov7251_4-0060 0x20001 source
 entity cio2 ov8865_3-0010 0x20001 source

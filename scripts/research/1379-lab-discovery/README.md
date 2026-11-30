@@ -318,8 +318,8 @@ the worker's last other record. "The IR setup" is the IR sensor's link, a 640x48
 | `cutoff-missing` | `cutoff-missing` | as the strobe section says |
 | `detector-absent` | `detector-absent` | as the strobe section says |
 | `detector-uncalibrated` | no calibration | as the strobe section says |
-| `imgu-pipe` | the ImgU's five nodes of pipe 1 stream two inputs; a `STREAMON` on pipe 0's input node while they stream | nothing starts until every enabled node streams; `EBUSY` for the second pipe; one frame per input, each node's sequences from 1; a held buffer returns with `ERROR` |
-| `imgu-import` | one front frame exported with `EXPBUF` and queued on the ImgU input with `DMABUF` | the import libcamera makes: one frame from the imported buffer |
+| `imgu-pipe` | the ImgU's five nodes of pipe 1 stream two inputs; a `STREAMON` on pipe 0's input node while they stream | nothing starts until every enabled node streams; `EBUSY` for the second pipe; one frame per input; each capture node's sequences from 1, the input and parameters buffers unstamped (sequence 0, timestamp 0) as the pinned driver leaves them; a held buffer returns with `ERROR` |
+| `imgu-import` | one front frame exported with `EXPBUF` and queued on the ImgU input with `DMABUF` | the import libcamera makes: one frame from the imported buffer, its input unstamped |
 
 Development modes, never evidence:
 

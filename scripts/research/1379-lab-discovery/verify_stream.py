@@ -134,15 +134,16 @@ STREAM_CASES = {
     "detector-uncalibrated": StreamCase("sim.cpio", ("IR",), (), False, _events(
         f"OK idle-strobe=1 {IR_FRAMES} streamoff=0 strobe=1", PORTS_AFTER_IR, False, _optics(0, "released", 1))),
     # The ImgU model. busy is the errno of a STREAMON on pipe 0's input node while pipe 1 streams, EBUSY; the
-    # sequences are each node's, from 1, for two inputs; params counts the parameters buffers done; statsize
+    # sequences are each node's for two inputs, from 1 on the capture nodes and 0 on the input, which the
+    # pinned driver does not stamp; params counts the parameters buffers done; statsize
     # is the statistics buffersize the driver gave, sizeof(struct ipu3_uapi_stats_3a) of the pinned header;
     # words=ok says every word of each output and viewfinder frame is the input's transform.
     "imgu-pipe": StreamCase("sim.cpio", ("ImgU", "ImgU pipe 0 input"), (), False, _events(
-        "OK busy=16 frames=2 in=1,2 out=1,2 vf=1,2 stat=1,2 params=1 statsize=125664 words=ok streamoff=0",
+        "OK busy=16 frames=2 in=0,0 out=1,2 vf=1,2 stat=1,2 params=1 statsize=125664 words=ok streamoff=0",
         PORTS_IDLE)),
     # A front frame imported into the ImgU input with DMABUF: front is the CIO2 sequence exported.
     "imgu-import": StreamCase("sim.cpio", ("front", "ImgU"), (), False, _events(
-        "OK front=2 frames=1 in=1 out=1 vf=1 stat=1 params=0 statsize=125664 words=ok streamoff=0",
+        "OK front=2 frames=1 in=0 out=1 vf=1 stat=1 params=0 statsize=125664 words=ok streamoff=0",
         PORTS_AFTER_FRONT)),
 }
 # The sensor whose stream-on record begins a stream on each port. No stream case sets front_port.

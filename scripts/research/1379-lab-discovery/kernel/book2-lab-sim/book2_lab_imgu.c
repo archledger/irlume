@@ -110,7 +110,7 @@ struct imgu_node {
 	struct mutex lock;	/* the queue's and the device node's */
 	struct v4l2_format fmt;
 	bool enabled;		/* its link's state */
-	u32 sequence;		/* under the ImgU's lock */
+	u32 sequence;		/* under the ImgU's lock; the input's numbers its frames' records only */
 	struct list_head bufs;	/* held buffers, under the ImgU's lock */
 };
 
@@ -483,12 +483,18 @@ static bool imgu_write_stats(struct imgu_buf *stat)
 	return true;
 }
 
-static void imgu_done(struct imgu_buf *b, u64 timestamp, u32 sequence, bool ok)
+static void imgu_done(struct imgu_buf *b, bool ok)
+{
+	vb2_buffer_done(&b->vb.vb2_buf, ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
+}
+
+/* Only a capture buffer is stamped, as the pinned driver does (ipu3.c:555-563). */
+static void imgu_capture_done(struct imgu_buf *b, u64 timestamp, u32 sequence, bool ok)
 {
 	b->vb.vb2_buf.timestamp = timestamp;
 	b->vb.sequence = sequence;
 	b->vb.field = V4L2_FIELD_NONE;
-	vb2_buffer_done(&b->vb.vb2_buf, ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
+	imgu_done(b, ok);
 }
 
 /* One frame, in the work item: the input's pages are read and the capture buffers' written. */
@@ -531,8 +537,8 @@ static void imgu_frame(struct book2_lab_imgu *imgu, struct imgu_buf *in)
 		imgu_record(p, "frame %u error", in_seq);
 	for (k = 0; k < IMGU_CAPTURES; k++)
 		if (in->to[k])
-			imgu_done(in->to[k], timestamp, sequence[k], ok);
-	imgu_done(in, timestamp, in_seq, ok);
+			imgu_capture_done(in->to[k], timestamp, sequence[k], ok);
+	imgu_done(in, ok);
 }
 
 static void imgu_work(struct work_struct *work)
@@ -591,7 +597,7 @@ static void imgu_submit(struct book2_lab_imgu *imgu, struct imgu_pipe *p)
 		list_add_tail(&in->list, &imgu->frames);
 		spin_unlock_irqrestore(&imgu->lock, flags);
 		if (params)
-			imgu_done(params, ktime_get_ns(), 0, true);
+			imgu_done(params, true);
 		queue_work(system_dfl_wq, &imgu->work);
 	}
 }

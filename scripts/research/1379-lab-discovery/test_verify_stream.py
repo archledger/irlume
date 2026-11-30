@@ -14,6 +14,28 @@ IR = "ov7251_4-0060"
 BYTES = 399360
 
 
+def run_worker_harness(test, source):
+    """Compiles SOURCE, which includes the stream worker, and returns its standard output; skips beside a
+    virtual machine, as the host is shared with a workstream that runs them."""
+    guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
+                           timeout=10)
+    if guard.returncode != 1:
+        test.skipTest(f"a virtual machine runs on this host (pgrep {guard.returncode}: {guard.stdout.split()}); "
+                      "the worker harness is not compiled beside it")
+    with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
+        path, binary = Path(temp) / "harness.cpp", Path(temp) / "harness"
+        path.write_text(source)
+        build = subprocess.run(
+            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1",
+             "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(path), "-o", str(binary)),
+            capture_output=True, text=True, timeout=120)
+        test.assertEqual(build.returncode, 0, build.stderr)
+        run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10,
+                             env={"PATH": os.environ.get("PATH", "/usr/bin")})
+        test.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+
 def frames(port=1, done=6, start_only=True, slot=lambda seq: seq % 32, size=lambda seq: BYTES):
     """The DMA records of one stream: start and done for each delivered frame, then one abandoned start."""
     records = []
@@ -1005,15 +1027,18 @@ class StreamVerifierTests(unittest.TestCase):
     def test_imgu_frame_sequences_start_at_one(self):
         pipe = records("imgu-pipe", [])
         report = next(e for e in vs.STREAM_CASES["imgu-pipe"].events if e.startswith("STREAM "))[len("STREAM "):]
-        self.assertIn(" in=1,2 out=1,2 vf=1,2 stat=1,2 ", report)
+        # The capture nodes count from 1; the pinned driver stamps no output-type buffer (ipu3.c:555-563), so
+        # the input reads back sequence 0.
+        self.assertIn(" in=0,0 out=1,2 vf=1,2 stat=1,2 ", report)
         imported = next(e for e in vs.STREAM_CASES["imgu-import"].events if e.startswith("STREAM "))[len("STREAM "):]
-        self.assertIn(" in=1 out=1 vf=1 stat=1 ", imported)
+        self.assertIn(" in=0 out=1 vf=1 stat=1 ", imported)
         # Sequences that start at 0, in the records or in the report, fail the case.
         zero = swap(swap(pipe, "1 kernel imgu 1 frame 1 out=1 vf=1 stat=1", "1 kernel imgu 1 frame 0 out=0 vf=0 stat=0"),
                     "1 kernel imgu 1 frame 2 out=2 vf=2 stat=2", "1 kernel imgu 1 frame 1 out=1 vf=1 stat=1")
         with self.assertRaisesRegex(ValueError, "unexpected effect records"):
             self.imgu_receipt("imgu-pipe", zero)
-        for wrong in (report.replace(" in=1,2 ", " in=0,1 "), report.replace(" out=1,2 ", " out=0,1 "),
+        for wrong in (report.replace(" in=0,0 ", " in=1,2 "), report.replace(" in=0,0 ", " in=0,1 "),
+                      report.replace(" out=1,2 ", " out=0,1 "),
                       report.replace(" vf=1,2 ", " vf=0,1 "), report.replace(" stat=1,2 ", " stat=0,1 "),
                       report.replace(" out=1,2 ", " out=1,1 ")):
             self.assertNotEqual(wrong, report)
@@ -1089,8 +1114,9 @@ class StreamVerifierTests(unittest.TestCase):
     def test_the_shared_receipts_still_verify(self):
         # Every stream case's receipt of Task 7, the first with the stage records, and, once on the share,
         # every stream case's receipt of Task 8, which adds the stop faults, of Task 9, which adds the frame
-        # faults, of Task 10, which adds the strobe and the optics, and of Task 11, which adds the ImgU. Each
-        # task's cases are named, so a
+        # faults, of Task 10, which adds the strobe and the optics, and of Task 11, which adds the ImgU: the
+        # first run's other cases, and every case of its fix wave, whose contract leaves the input unstamped,
+        # so the first run's two ImgU receipts no longer meet it. Each task's cases are named, so a
         # receipt missing from its share fails. The receipts of Tasks 5 and 6 predate the stage records and no
         # longer meet the contract.
         artifacts = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a")
@@ -1101,10 +1127,11 @@ class StreamVerifierTests(unittest.TestCase):
         task_9 = task_8 + ("frame-faults", "frame-repeat")
         task_10 = task_9 + ("strobe-idle-then-stream", "strobe-left-armed", "cutoff-missing", "detector-absent",
                             "detector-uncalibrated")
-        task_11 = ("imgu-pipe", "imgu-import")
-        self.assertEqual(set(task_10 + task_11), set(vs.STREAM_CASES))
+        task_11 = task_10 + ("imgu-pipe", "imgu-import")
+        self.assertEqual(set(task_11), set(vs.STREAM_CASES))
         runs = [(artifacts / "task-7" / "cases", task_7)]
-        for task, cases in (("task-8", task_8), ("task-9", task_9), ("task-10", task_10), ("task-11", task_11)):
+        for task, cases in (("task-8", task_8), ("task-9", task_9), ("task-10", task_10), ("task-11", task_10),
+                            ("task-11/fix-wave-1", task_11)):
             if (artifacts / task / "cases").is_dir():
                 runs.append((artifacts / task / "cases", cases))
         for share, cases in runs:
@@ -1233,22 +1260,7 @@ int main()
     return 0;
 }
 """
-        guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
-                               timeout=10)
-        if guard.returncode != 1:
-            self.skipTest(f"a virtual machine runs on this host (pgrep {guard.returncode}: {guard.stdout.split()}); "
-                          "the worker harness is not compiled beside it")
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
-            source, binary = Path(temp) / "words.cpp", Path(temp) / "words"
-            source.write_text(words)
-            build = subprocess.run(
-                ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1",
-                 "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(source), "-o", str(binary)),
-                capture_output=True, text=True, timeout=120)
-            self.assertEqual(build.returncode, 0, build.stderr)
-            run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10,
-                                 env={"PATH": os.environ.get("PATH", "/usr/bin")})
-            self.assertEqual(run.stdout.split(), ["1", "0", "0", "0"])
+        self.assertEqual(run_worker_harness(self, words).split(), ["1", "0", "0", "0"])
         # The dequeue's words= takes that check of every word.
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         self.assertIn("whole_words(frame, used, s)", worker)
@@ -1262,6 +1274,39 @@ int main()
         for name in listed:
             if name != "VIDIOC_S_EXT_CTRLS":
                 self.assertRegex(worker, rf"\b{name}\b", name)
+
+    def test_only_capture_buffers_are_stamped(self):
+        # The pinned driver stamps a capture buffer and leaves an output-type buffer's sequence and timestamp
+        # at 0 (ipu3.c:555-563; videobuf2-v4l2.c:152 copies no timestamp for a monotonic queue). The worker
+        # requires exactly that of each buffer it dequeues.
+        source = r"""
+#include <cstdio>
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+
+int main()
+{
+    for (uint32_t type : {V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_BUF_TYPE_META_OUTPUT,
+                          V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_BUF_TYPE_META_CAPTURE}) {
+        v4l2_buffer b {};
+        b.type = type;
+        b.flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+        const bool none = stamped_as_pinned(b);
+        b.sequence = 1;
+        b.timestamp.tv_usec = 5;
+        const bool stamped = stamped_as_pinned(b);
+        b.flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+        const bool copied = stamped_as_pinned(b);
+        std::printf("%d%d%d ", none, stamped, copied);
+    }
+    std::printf("\n");
+    return 0;
+}
+"""
+        self.assertEqual(run_worker_harness(self, source).split(), ["100", "100", "010", "010"])
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        self.assertIn("if (!stamped_as_pinned(buf.b))", worker)
 
     def test_a_reported_streamon_is_measured(self):
         # A report's streamon= field is the result STREAMON gave, never a literal that a failure would

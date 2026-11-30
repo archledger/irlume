@@ -1073,18 +1073,28 @@ void queue(int fd, uint32_t type, unsigned index, unsigned bytesused = 0, int dm
     must(fd, VIDIOC_QBUF, &buf.b, "qbuf");
 }
 
-// Dequeues one buffer of TYPE on FD, polling for up to 10 s; ERROR, a timestamp that is not
-// monotonic or none fails the step.
+// Whether B carries what the pinned driver gives it: a capture buffer a monotonic timestamp, and an
+// output-type buffer, which the driver does not stamp (ipu3.c:555-563), sequence 0 and timestamp 0.
+bool stamped_as_pinned(const v4l2_buffer &b)
+{
+    const bool zero = !b.timestamp.tv_sec && !b.timestamp.tv_usec;
+    if (b.type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE || b.type == V4L2_BUF_TYPE_META_OUTPUT)
+        return !b.sequence && zero;
+    return (b.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC && !zero;
+}
+
+// Dequeues one buffer of TYPE on FD, polling for up to 10 s; ERROR, or a sequence and timestamp
+// other than the pinned driver's, fails the step.
 Buffer dequeue_imgu(int fd, uint32_t type, uint32_t memory = V4L2_MEMORY_MMAP)
 {
     const long deadline = now_ms() + kDequeueMs;
     for (;;) {
         Buffer buf = buffer_of(type, memory, 0);
         if (xioctl(fd, VIDIOC_DQBUF, &buf.b) == 0) {
-            if ((buf.b.flags & V4L2_BUF_FLAG_ERROR) ||
-                (buf.b.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) != V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC ||
-                (!buf.b.timestamp.tv_sec && !buf.b.timestamp.tv_usec))
+            if (buf.b.flags & V4L2_BUF_FLAG_ERROR)
                 failed("imgu-dqbuf", EIO);
+            if (!stamped_as_pinned(buf.b))
+                failed("imgu-stamp", EINVAL);
             return buf;
         }
         if (errno != EAGAIN)

@@ -721,7 +721,8 @@ worker imgu 1 streamon 3a_stat waiting 0
 worker imgu 1 start
 # The device streams, so a STREAMON on pipe 0's input node is refused before its link is looked at.
 worker imgu 0 streamon input busy
-# One frame per input, each node's sequences from 1; the first takes the one parameters buffer.
+# One frame per input, numbered from 1, each capture node's sequences from 1; the first takes the one
+# parameters buffer.
 kernel imgu 1 frame 1 out=1 vf=1 stat=1
 kernel imgu 1 frame 2 out=2 vf=2 stat=2
 # The first STREAMOFF, the output node's, stops the device; each node's own returns its held buffers.

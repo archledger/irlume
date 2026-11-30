@@ -340,6 +340,14 @@ impl EnrollmentStore {
                 files.extend(store.confirm_removal(user, uid)?);
             }
             if files.is_empty() {
+                // Nothing of the account's is left, and no marker is. The
+                // marker may be gone already from an attempt whose final
+                // directory sync failed: settle that directory now, so a
+                // crash cannot bring the marker back over a removal that was
+                // reported complete.
+                if marker.parent().is_some_and(|dir| dir.exists()) {
+                    sync(&marker).map_err(|_| marker_refusal(RemovalCause::Durability))?;
+                }
                 return Ok(());
             }
             let record = Removal {
@@ -764,6 +772,36 @@ mod tests {
         ] {
             assert!(!path.exists(), "legacy path exists: {}", path.display());
         }
+    }
+
+    #[test]
+    fn backend_empty_removal_retry_settles_the_marker_directory() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new("backend-remove-all-retry");
+        let _account = account::remember(USER, UID);
+        let hybrid = EnrollmentStore::for_backend(Backend::Hybrid);
+        hybrid.save(&enrollment("embed:retry-fixture")).unwrap();
+        hybrid.delete_account_enrollments(USER).unwrap();
+        let marker = super::marker_path(USER);
+        assert!(!marker.exists(), "the removal took its marker");
+
+        // A retry finds nothing to remove and must still settle the marker's
+        // directory: an injected failure there is reported, not swallowed.
+        let error = hybrid
+            .delete_all_with(USER, |_| {
+                Err(irlume_common::Error::Io(
+                    "injected retry sync failure".into(),
+                ))
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("durability could not be confirmed"),
+            "{error}"
+        );
+        hybrid.delete_all_with(USER, |_| Ok(())).unwrap();
     }
 
     #[test]

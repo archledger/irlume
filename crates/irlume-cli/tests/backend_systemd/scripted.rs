@@ -112,7 +112,6 @@ pub(super) struct Scripted {
     /// A private directory and its stand-ins for the installed files.
     pub dir: PathBuf,
     files: BTreeMap<&'static str, File>,
-    locks: BTreeMap<&'static str, File>,
     pub record: Result<Selection, SelectionError>,
     pub published: Vec<Option<Selection>>,
     pub write: Result<AtomicWrite, SelectionError>,
@@ -178,7 +177,6 @@ impl Scripted {
             log: Vec::new(),
             dir,
             files,
-            locks: BTreeMap::new(),
             record: Ok(Selection::default()),
             published: Vec::new(),
             write: Ok(AtomicWrite::Durable),
@@ -480,18 +478,16 @@ impl Scripted {
         }
     }
 
-    fn lease_file(&mut self, kind: &'static str) -> io::Result<&mut File> {
-        if !self.locks.contains_key(kind) {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(self.dir.join(kind))
-                .unwrap();
-            self.locks.insert(kind, file);
-        }
-        Ok(self.locks.get_mut(kind).expect("just inserted"))
+    /// A descriptor of its own for each acquisition, as the installed lease
+    /// opens one, so that a lock lives exactly as long as its holder.
+    fn lease_file(&self, path: &'static str) -> File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join(path))
+            .unwrap()
     }
 }
 
@@ -660,15 +656,18 @@ impl super::backend_systemd::Host for Scripted {
         if self.contended.contains(name) {
             return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
         }
-        let file = self.lease_file(name)?;
-        let mode = match kind {
-            BackendLeaseKind::Writer | BackendLeaseKind::EngineExclusive => libc::LOCK_EX,
-            BackendLeaseKind::EngineShared => libc::LOCK_SH,
+        // Both engine modes share one lock file, as the installed fences do.
+        let (path, mode) = match kind {
+            BackendLeaseKind::Writer => ("Writer", libc::LOCK_EX),
+            BackendLeaseKind::EngineExclusive => ("Engine", libc::LOCK_EX),
+            BackendLeaseKind::EngineShared => ("Engine", libc::LOCK_SH),
         };
+        let file = self.lease_file(path);
         // SAFETY: the live file owns its descriptor; flock takes no pointers.
-        let result = unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) };
-        assert_eq!(result, 0, "the scripted lease is free: {name}");
-        Ok(Some(file.try_clone().unwrap()))
+        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Some(file))
     }
 
     fn selection(&mut self) -> Result<Selection, SelectionError> {
@@ -724,10 +723,36 @@ impl super::backend_systemd::Host for Scripted {
 
 impl Drop for Scripted {
     fn drop(&mut self) {
-        self.locks.clear();
         self.files.clear();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[test]
+fn a_shared_engine_holder_blocks_an_exclusive_engine_request() {
+    use super::backend_systemd::Host as _;
+    let mut host = Scripted::running();
+    let shared = host
+        .lease(BackendLeaseKind::EngineShared)
+        .unwrap()
+        .expect("a shared engine lease");
+    let refused = host.lease(BackendLeaseKind::EngineExclusive);
+    assert!(
+        matches!(&refused, Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock),
+        "{refused:?}"
+    );
+    // The holder's descriptor is the only one: once it drops, the lock is free.
+    drop(shared);
+    let exclusive = host
+        .lease(BackendLeaseKind::EngineExclusive)
+        .unwrap()
+        .expect("free once the shared holder lets go");
+    let shared = host.lease(BackendLeaseKind::EngineShared);
+    assert!(
+        matches!(&shared, Err(SelectionError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock),
+        "{shared:?}"
+    );
+    drop(exclusive);
 }
 
 fn label(backend: irlume_common::backend::Backend) -> &'static str {

@@ -638,6 +638,17 @@ static int imgu_queue_setup(struct vb2_queue *q, unsigned int *num_buffers, unsi
 	return 0;
 }
 
+/*
+ * The frame work reaches a buffer from its first page, so a user pointer that
+ * does not start a page is refused rather than written from the page's start.
+ */
+static int imgu_buf_prepare(struct vb2_buffer *vb)
+{
+	struct sg_table *sgt = vb2_dma_sg_plane_desc(vb, 0);
+
+	return sgt && sgt->sgl && sgt->sgl->offset ? -EINVAL : 0;
+}
+
 /* The plane's payload is forced to the format's size; a frame starts at each input while streaming. */
 static void imgu_buf_queue(struct vb2_buffer *vb)
 {
@@ -763,6 +774,7 @@ static void imgu_stop_streaming(struct vb2_queue *q)
 
 static const struct vb2_ops imgu_vb2_ops = {
 	.queue_setup = imgu_queue_setup,
+	.buf_prepare = imgu_buf_prepare,
 	.buf_queue = imgu_buf_queue,
 	.start_streaming = imgu_start_streaming,
 	.stop_streaming = imgu_stop_streaming,

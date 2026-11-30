@@ -485,7 +485,8 @@ class StreamVerifierTests(unittest.TestCase):
 
     def test_short_frame_keeps_bytesused(self):
         # The short frame is sequence 4. Its buffer keeps bytesused 399360, the format's size, because the
-        # driver only logs the bytes received (ipu3-cio2.c:584-588); the worker refuses any other bytesused,
+        # driver reads the bytes received (ipu3-cio2.c:578) only to compare them with the payload and warn
+        # (:589-592); the worker refuses any other bytesused,
         # so the short frame shows only as a last word the DMA never wrote.
         receipt = self.frame_case("frame-faults", FAULT_BLOCKS)
         report = next(e for e in receipt.events if e.startswith("STREAM "))
@@ -495,7 +496,7 @@ class StreamVerifierTests(unittest.TestCase):
         self.assertIn("whole_frames(c)", body)
         self.assertIn("c.bytes != std::set<unsigned> {kIr.sizeimage}", worker)
         # The done record carries the bytes the DMA wrote, 399296; every other frame keeps 399360.
-        rule = next(line for line in vs.expected_stream("frame-faults") if line.startswith("rule "))
+        rule = next(line for line in vs.expected_stream("frame-faults") if line.startswith("rule ")).split(" ends ")[0]
         self.assertTrue(rule.endswith(f" bytes {BYTES} first 6 slots 0,1,2,3,4,5 except 4 bytes {SHORT}"), rule)
         full = (FAULT_BLOCKS[0], FAULT_BLOCKS[1], [done(4)] + FAULT_BLOCKS[2][1:])
         other = (FAULT_BLOCKS[0], FAULT_BLOCKS[1][:-2] + [done(3, SHORT), start(4)], FAULT_BLOCKS[2])
@@ -507,7 +508,11 @@ class StreamVerifierTests(unittest.TestCase):
     def test_a_dropped_frame_shows_in_the_words(self):
         good = blocks("frame-faults", FAULT_BLOCKS)
         drop = "1 kernel fault frame-drop fired"
-        self.assertEqual(good[good.index(drop) - 1:good.index(drop) + 2], [done(1), drop, start(2)])
+        # The drop one frame early, at frame 1's start, gives the same report: sequences 0 and 1 go to dummy
+        # entries the worker never sees. Only the first block's end, done 1, refuses it.
+        self.frame_case("frame-faults", FAULT_BLOCKS)
+        early = ([start(0), done(0)], [start(1), done(1)] + FAULT_BLOCKS[1], FAULT_BLOCKS[2])
+        self.frame_refused("frame-faults", early, "the drop at frame 1", message="ends with")
         report = next(e for e in vs.STREAM_CASES["frame-faults"].events if e.startswith("STREAM "))
         self.assertIn(" pairs=2:3,3:4,4:5,5:6 ", report)
         for wrong in ("pairs=2:2,3:3,4:4,5:5", "pairs=2:3,3:4,4:5,5:5", "pairs=3:3,4:4,5:5,6:6"):
@@ -566,12 +571,39 @@ class StreamVerifierTests(unittest.TestCase):
         no_stall = [r for r in good if r != stall]
         with self.assertRaisesRegex(ValueError, "unexpected effect records"):
             vs.check_stream(serial("frame-faults", no_stall), NONCE, "frame-faults", 0)
-        # The report: the fifth dequeue timed out (110) and no FRAME_SYNC event came during its wait. The
-        # timeout alone proves nothing, because no buffer is queued; the records prove the stall.
+        # The report: the fifth dequeue timed out (110) and no FRAME_SYNC event past sequence 5 arrived by
+        # its end. The timeout alone proves nothing, because no buffer is queued; the records prove the stall.
         report = next(e for e in vs.STREAM_CASES["frame-faults"].events if e.startswith("STREAM "))
         self.assertTrue(report.endswith(" dq=110 stalled=1"), report)
         for wrong in (" dq=110 stalled=0", " dq=0 stalled=1", " dq=110"):
             self.report_refused("frame-faults", report.replace(" dq=110 stalled=1", wrong), FAULT_BLOCKS)
+
+    def test_each_block_ends_where_its_rule_says(self):
+        # Each occurrence of a repeated rule names the last frame record of its block, so a fault record is pinned
+        # to the frame event before it.
+        ends = [line.split(" ends ", 1)[1] for line in vs.expected_stream("frame-faults") if line.startswith("rule ")]
+        self.assertEqual(ends, ["done 1", "start 4", "done 5"])
+        ends = [line.split(" ends ", 1)[1:] for line in vs.expected_stream("frame-repeat") if line.startswith("rule ")]
+        self.assertEqual(ends, [["start 2"], []])
+        self.frame_case("frame-faults", FAULT_BLOCKS)
+        self.frame_case("frame-repeat", REPEAT_BLOCKS)
+        a, b, c = FAULT_BLOCKS
+        wrong_faults = {
+            "the drop between start 1 and done 1": (a[:-1], a[-1:] + b, c),
+            "the drop after start 2": (a + b[:1], b[1:], c),
+            "the drop after done 2": (a + b[:2], b[2:], c),
+            "the short after done 4": (a, b + c[:1], c[1:]),
+            "the short before start 4": (a, b[:-1], b[-1:] + c),
+        }
+        for name, dma in wrong_faults.items():
+            self.frame_refused("frame-faults", dma, name, message="ends with")
+        r0, r1 = REPEAT_BLOCKS
+        wrong_repeats = {
+            "the repeat after done 2": (r0 + r1[:1], r1[1:]),
+            "the repeat after done 1": (r0[:-1], r0[-1:] + r1),
+        }
+        for name, dma in wrong_repeats.items():
+            self.frame_refused("frame-repeat", dma, name, message="ends with")
 
     def test_a_repeated_rule_resumes_the_port(self):
         # Every frame record lies in one of the port's blocks: one outside all of them fails.
@@ -586,20 +618,29 @@ class StreamVerifierTests(unittest.TestCase):
         # The rule judges the union of the blocks: the count, the slots and the starts span them.
         self.frame_refused("frame-faults", (FAULT_BLOCKS[0], FAULT_BLOCKS[1][:-1], FAULT_BLOCKS[2]),
                            "a done without its start in the block before")
-        # A second rule for the port must repeat the first line exactly, and stand apart from it.
+        # A second rule for the port must repeat the first line exactly but for its ends suffix, stand apart
+        # from it, and every occurrence but the last must say where its block ends.
         rule = "rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5"
         base = list(vs.expected_stream("stream-ir"))
         at = base.index(rule)
+
+        def twice(first, second, between=("kernel fault frame-drop fired",)):
+            return base[:at] + [first, *between, second] + base[at + 1:]
+
         bad = {
-            "another rule": base[:at + 1] + ["kernel fault frame-drop fired", rule.replace(">=6", "=6")] + base[at + 1:],
-            "an ignore": base[:at + 1] + ["kernel fault frame-drop fired", "rule dma port 1 ignore"] + base[at + 1:],
-            "no line between": base[:at + 1] + [rule] + base[at + 1:],
+            "another rule": twice(rule + " ends done 1", rule.replace(">=6", "=6")),
+            "another rule, both with ends": twice(rule + " ends done 1", rule.replace(">=6", "=6") + " ends done 5"),
+            "an ignore": twice(rule + " ends done 1", "rule dma port 1 ignore"),
+            "an ignore with ends": twice("rule dma port 1 ignore ends done 1", "rule dma port 1 ignore"),
+            "no line between": twice(rule + " ends done 1", rule, between=()),
+            "no ends on the first": twice(rule, rule),
+            "a malformed ends": twice(rule + " ends stop 1", rule),
         }
         original = vs.expected_stream
         for name, lines in bad.items():
             vs.expected_stream = lambda case, lines=lines: tuple(lines)
             try:
-                with self.assertRaisesRegex(ValueError, "two rules|no exact line between", msg=name):
+                with self.assertRaisesRegex(ValueError, "two rules|no exact line between|ends|malformed", msg=name):
                     vs.check_stream(stream_ir(), NONCE, "stream-ir", 0)
             finally:
                 vs.expected_stream = original

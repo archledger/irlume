@@ -4,6 +4,10 @@
 # line replaces every "dma <port> frame" record of that port (verify_stream.py).
 # The same rule line may stand again for its port: each occurrence is a block of
 # that port's frame records at its place, and the rule judges all the blocks together.
+# An occurrence of a repeated rule may end "ends <start or done> <seq>", naming the
+# last frame record of its block, and every occurrence but the last must: it pins the
+# exact lines after the block, a fault's record among them, to that frame event. The
+# suffix is checked per block and is not part of the rule's identity.
 [stream-ir]
 supervisor control canary
 # The IR setup: the worker opens the sensor, the receiver and the video node.
@@ -378,16 +382,16 @@ worker sensor ov7251_4-0060 strobe cached=0 write=off
 worker sensor ov7251_4-0060 stream-on
 worker stage cio2 1 1 sensor-start ok
 # Sensor frames 0 and 1 are sequences 0 and 1, the dummy entries in slots 0 and 1.
-rule dma port 1 done =6 bytes 399360 first 6 slots 0,1,2,3,4,5 except 4 bytes 399296
+rule dma port 1 done =6 bytes 399360 first 6 slots 0,1,2,3,4,5 except 4 bytes 399296 ends done 1
 # Frame 2's start: neither its start nor its end is delivered, so sequence 2 is frame 3.
 kernel fault frame-drop fired
 # Sequences 2 and 3 are frames 3 and 4; sequence 4, frame 5, starts.
-rule dma port 1 done =6 bytes 399360 first 6 slots 0,1,2,3,4,5 except 4 bytes 399296
+rule dma port 1 done =6 bytes 399360 first 6 slots 0,1,2,3,4,5 except 4 bytes 399296 ends start 4
 # Frame 5's end: its last 64 bytes are not written, so its done carries 399296 bytes, the
 # bytes the DMA wrote, which the driver only logs against the 399360 payload.
 kernel fault frame-short fired
 # Sequence 4's done, then sequence 5, frame 6: exactly six done records.
-rule dma port 1 done =6 bytes 399360 first 6 slots 0,1,2,3,4,5 except 4 bytes 399296
+rule dma port 1 done =6 bytes 399360 first 6 slots 0,1,2,3,4,5 except 4 bytes 399296 ends done 5
 # Frame 7's start: no frame from 7 on until the queue stops, so no frame record follows.
 kernel fault frame-stall fired
 # STREAMOFF after the fifth dequeue's timeout: stream-ir's stop; all four buffers were dequeued.
@@ -418,9 +422,10 @@ worker sensor ov7251_4-0060 strobe cached=0 write=off
 worker sensor ov7251_4-0060 stream-on
 worker stage cio2 1 1 sensor-start ok
 # Sequences 0 and 1, then sequence 2, frame 2, starts.
-rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
+rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5 ends start 2
 # Frame 2's end: it carries the words of frame 1, whole, so its done is as any other.
 kernel fault frame-repeat fired
+# The last block ends where the stop finds the stream, which the formats leave open.
 rule dma port 1 done >=6 bytes 399360 first 6 slots 0,1,2,3,4,5
 worker sensor ov7251_4-0060 standby
 worker stage cio2 1 1 sensor-stop returned

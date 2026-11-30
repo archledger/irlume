@@ -264,9 +264,9 @@ and reports `OK frames=4 pairs=2:3,3:4,4:5,5:6 short=4 dq=110 stalled=1`.
 - `short`: the sequences whose last word the DMA did not write.
 - `repeat`: the sequences whose frame number is behind the kernel's.
 - `dq`: the result of the fifth dequeue.
-- `stalled=1`: no frame-start event (`FRAME_SYNC`) arrived during the
-  fifth dequeue's 10 s wait. Without the stall, the next start would have
-  arrived about 48 ms in.
+- `stalled=1`: no frame-start event (`FRAME_SYNC`) past sequence 5
+  arrived by the end of the fifth dequeue's 10 s wait. Without the stall,
+  the next start would have arrived about 48 ms in.
 
 `dq=110` alone proves nothing, because no buffer is queued then. The
 records prove the stall: exactly six `done` records, and none after

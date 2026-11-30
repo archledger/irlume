@@ -36,6 +36,8 @@ FRAME = re.compile(r"dma ([0-3]) frame ")
 START = re.compile(r"dma ([0-3]) frame ([0-9]+) start")
 DONE = re.compile(r"dma ([0-3]) frame ([0-9]+) done slot ([0-9]+) bytes ([0-9]+)")
 HALTED = re.compile(r"dma ([0-3]) halted ")
+# The suffix of a repeated rule's occurrence: the last frame record of its block.
+ENDS = re.compile(r"(rule .*) ends (start|done) ([0-9]+)")
 
 
 @dataclass(frozen=True)
@@ -92,7 +94,7 @@ STREAM_CASES = {
     # The frame faults, seen from outside: each dequeued frame's kernel sequence and the frame number
     # in its first word. Frame 2 is dropped, so the word numbers run one ahead; frame 5 is short, so
     # the buffer of sequence 4 keeps bytesused 399360 and a stale last word; from frame 7 no frame
-    # starts, so the fifth dequeue times out with no FRAME_SYNC event during its wait.
+    # starts, so no FRAME_SYNC event past sequence 5 arrives by the end of the fifth dequeue's wait.
     "frame-faults": StreamCase("sim.cpio", ("IR",), ("frame-drop 2", "frame-short 5", "frame-stall 7"), False,
                                _events("OK frames=4 pairs=2:3,3:4,4:5,5:6 short=4 dq=110 stalled=1",
                                        PORTS_AFTER_IR)),
@@ -237,24 +239,35 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
     # the rule line's place among the exact lines, so each block becomes one token in the
     # comparison. The same rule line may stand again for that port: each occurrence is a block of
     # its own, the exact lines between the blocks (a frame fault's record among them) keep their
-    # places, and the rule judges the union of the blocks in order. An ignore rule claims nothing:
-    # it adds no token, and its port's frame records, wherever they stand, are left out of the
-    # comparison.
-    rules, first, exact = {}, {}, []
+    # places, and the rule judges the union of the blocks in order. An occurrence of a repeated
+    # rule may end "ends <start or done> <seq>", the last frame record of its block, and every
+    # occurrence but the last must: that pins the exact lines after the block to that frame event.
+    # The suffix is not part of the rule's identity. An ignore rule claims nothing: it adds no
+    # token, and its port's frame records, wherever they stand, are left out of the comparison.
+    rules, first, ends, exact = {}, {}, {}, []
     for line in expected_stream(case):
         if line.startswith("rule "):
-            rule = parse_rule(line)
+            suffix = ENDS.fullmatch(line)
+            base, end = (suffix[1], (suffix[2], int(suffix[3]))) if suffix else (line, None)
+            rule = parse_rule(base)
+            if rule.ignore and end:
+                raise ValueError(f"dma port {rule.port}: an ignore rule names no ends")
             if rule.port in rules:
-                if rule.ignore or line != first[rule.port]:
+                if rule.ignore or base != first[rule.port]:
                     raise ValueError(f"two rules for dma port {rule.port}")
                 if exact[-1] == _token(rule.port):
                     raise ValueError(f"dma port {rule.port}: a rule repeated with no exact line between")
-            rules[rule.port], first[rule.port] = rule, line
+            rules[rule.port], first[rule.port] = rule, base
             if not rule.ignore:
                 exact.append(_token(rule.port))
+                ends.setdefault(rule.port, []).append(end)
         else:
             exact.append(line)
+    for port, marks in ends.items():
+        if None in marks[:-1]:
+            raise ValueError(f"dma port {port}: a repeated rule without its ends before the last occurrence")
     judged = {port: [] for port in rules}
+    blocks = {port: [] for port in rules}
     rest = []
     for record in records:
         frame = FRAME.match(record.split(" ", 1)[1])
@@ -264,10 +277,21 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
                 continue
             if not rest or rest[-1] != _token(int(frame[1])):
                 rest.append(_token(int(frame[1])))
+                blocks[int(frame[1])].append([])
+            blocks[int(frame[1])][-1].append(record)
         else:
             rest.append(record)
     if _split_releases(rest) != _split_releases(exact):
         raise ValueError(f"unexpected effect records for {case}: {tuple(rest)}")
+    # The comparison matched each port's blocks to its occurrences, in order.
+    for port, marks in ends.items():
+        for block, end in zip(blocks[port], marks, strict=True):
+            if end is None:
+                continue
+            last = block[-1].split(" ", 1)[1]
+            match = START.fullmatch(last) if end[0] == "start" else DONE.fullmatch(last)
+            if match is None or int(match[2]) != end[1]:
+                raise ValueError(f"dma port {port}: a block ends with {block[-1]}, expected {end[0]} {end[1]}")
     for port, rule in rules.items():
         judge_rule(rule, judged[port])
     return rd.Receipt(tuple(events), tuple(effects), ())

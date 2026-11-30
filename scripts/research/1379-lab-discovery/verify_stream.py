@@ -259,7 +259,7 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
     prefix = f"{rd.PROTOCOL} {nonce} "
     events, effects = [], []
     ended = False
-    for line in receipt_lines(text):
+    for line in lines:
         if not line.startswith("BOOK2_"):
             continue
         if NON_PRINTABLE.search(line):

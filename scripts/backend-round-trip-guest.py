@@ -360,8 +360,13 @@ def selected_startup_failure(pad, hidden):
             raise RuntimeError("selected daemon did not report the fresh missing PAD startup failure")
         # Before anything is stopped: the refusal must be the daemon's own exit,
         # not a state the stop below produces, and no engine may be reported ready.
-        require(service("ExecMainStatus") == "1" and service("Result") == "exit-code",
-                "selected daemon did not exit on the missing PAD startup failure")
+        # The daemon writes that line before it exits, and systemd records the
+        # exit a moment later: wait for the record, within a bound.
+        deadline = time.monotonic() + 10
+        while service("ExecMainStatus") != "1" or service("Result") != "exit-code":
+            if time.monotonic() >= deadline:
+                raise RuntimeError("selected daemon did not exit on the missing PAD startup failure")
+            time.sleep(0.1)
         require("(engine ready" not in passive(),
                 "selected daemon reported a ready engine without its PAD model")
         # Stock restart policy may be in auto-restart. Quiesce before

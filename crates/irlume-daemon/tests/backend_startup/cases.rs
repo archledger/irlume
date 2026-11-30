@@ -1414,11 +1414,15 @@ fn guest(case: Case) {
                 let present = |path: String| std::path::Path::new(&path).is_file();
                 let inputs = if expected["backend"] == "litert" {
                     present(LITERT_RUNTIME.to_owned())
+                        && present(format!(
+                            "{LITERT_MODELS}/face_detection_yunet_2023mar_float32.tflite"
+                        ))
                         && present(format!("{LITERT_MODELS}/liveness_vit_float32.tflite"))
                 } else {
                     present(ORT.to_owned())
                         && present(ORT_PROVIDERS.to_owned())
                         && present(TFLITE.to_owned())
+                        && present(format!("{MODELS}/face_detection_yunet_2023mar.onnx"))
                         && present(format!("{MODELS}/glintr100.onnx"))
                 };
                 assert!(
@@ -1441,8 +1445,9 @@ fn guest(case: Case) {
                     "{name}: the daemon exited before it bound its socket: {log}"
                 );
                 assert!(
-                    log.contains("failed to load models:"),
-                    "{name}: without an engine input the daemon must fail at model load, not before or elsewhere: {log}"
+                    log.contains("failed to load models:")
+                        && log.contains("No such file or directory"),
+                    "{name}: without an engine input the daemon must fail at model load on the missing input, not before or elsewhere: {log}"
                 );
                 evidence = "gate passed; no engine on this host".into();
             }

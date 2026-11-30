@@ -1129,13 +1129,52 @@ mod tests {
         open_at(dir, name, flags, mode)
     }
 
+    type OpenFn = fn(&File, &CStr, libc::c_int, libc::mode_t) -> io::Result<File>;
+
+    /// Whether the fixture's selector directory takes an unnamed inode. An
+    /// open of its own asks, not the creation's first open: a flag regression
+    /// there (a dropped O_RDWR gives EINVAL) must fail, not read as no support.
+    /// `open` is `open_at`; a test can stand in a filesystem without O_TMPFILE.
+    fn tmpfile_supported(fixture: &Fixture, open: OpenFn) -> bool {
+        let dir = File::open(fixture.path.join("etc/irlume")).unwrap();
+        match open(&dir, c".", libc::O_RDWR | libc::O_TMPFILE, 0o600) {
+            Ok(_) => true,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EISDIR)) => {
+                eprintln!(
+                    "{}: no O_TMPFILE ({error}): the unnamed path was not exercised",
+                    fixture.path.display()
+                );
+                false
+            }
+            Err(error) => panic!("O_TMPFILE probe: {error}"),
+        }
+    }
+
+    /// Assert the creation took the by-name fallback: an unnamed open first,
+    /// then a create by name.
+    fn assert_by_name(opens: &[libc::c_int], context: &str) {
+        assert_eq!(opens.len(), 2, "{context}: {opens:?}");
+        assert_eq!(
+            opens[0] & libc::O_TMPFILE,
+            libc::O_TMPFILE,
+            "{context}: {opens:?}"
+        );
+        assert_eq!(
+            opens[1] & (libc::O_CREAT | libc::O_EXCL | libc::O_TMPFILE),
+            libc::O_CREAT | libc::O_EXCL,
+            "{context}: {opens:?}"
+        );
+    }
+
     thread_local! {
         static LINK_ERRNO: std::cell::Cell<libc::c_int> = const { std::cell::Cell::new(0) };
+        static LINKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// A `link_unnamed` refused with `LINK_ERRNO`, as a confinement profile
     /// that cannot name the unnamed inode refuses it.
     fn refuse_link(_file: &File, _dir: &File, _name: &CStr) -> io::Result<()> {
+        LINKS.with(|links| links.set(links.get() + 1));
         Err(io::Error::from_raw_os_error(
             LINK_ERRNO.with(std::cell::Cell::get),
         ))
@@ -1155,6 +1194,7 @@ mod tests {
         Vec<libc::c_int>,
     ) {
         LINK_ERRNO.with(|slot| slot.set(errno));
+        LINKS.with(|links| links.set(0));
         OPENS.with(|opens| opens.borrow_mut().clear());
         let lease = try_backend_lease_with(
             &fixture.base,
@@ -1173,17 +1213,20 @@ mod tests {
             let lock = fixture
                 .path
                 .join("etc/irlume/inference-backend-engine.lock");
+            let unnamed = tmpfile_supported(&fixture, open_at);
             let (lease, opens) = acquire_with_link_refused(&fixture, errno);
             let lease = lease
                 .unwrap_or_else(|error| panic!("errno {errno}: {error}"))
                 .expect("the fallback acquires");
-            assert_eq!(opens.len(), 2, "errno {errno}: {opens:?}");
-            assert_eq!(opens[0] & libc::O_TMPFILE, libc::O_TMPFILE, "{opens:?}");
-            assert_eq!(
-                opens[1] & (libc::O_CREAT | libc::O_EXCL | libc::O_TMPFILE),
-                libc::O_CREAT | libc::O_EXCL,
-                "errno {errno}: {opens:?}"
-            );
+            // Without O_TMPFILE the creation never reaches the link.
+            let links = LINKS.with(std::cell::Cell::get);
+            if unnamed {
+                assert_eq!(links, 1, "errno {errno}: the link was tried once");
+            } else {
+                assert_eq!(links, 0, "errno {errno}");
+                eprintln!("errno {errno}: the refused link was not exercised");
+            }
+            assert_by_name(&opens, &format!("errno {errno}"));
             let meta = fs::symlink_metadata(&lock).unwrap();
             assert!(meta.is_file(), "errno {errno}");
             assert_eq!(
@@ -1202,7 +1245,16 @@ mod tests {
             let lock = fixture
                 .path
                 .join("etc/irlume/inference-backend-engine.lock");
+            if !tmpfile_supported(&fixture, open_at) {
+                // The creation takes the by-name path and never reaches the link.
+                let (lease, opens) = acquire_with_link_refused(&fixture, errno);
+                assert!(matches!(lease, Ok(Some(_))), "errno {errno}: {lease:?}");
+                assert_by_name(&opens, &format!("errno {errno}"));
+                eprintln!("errno {errno}: the failed link was not exercised");
+                continue;
+            }
             let (lease, opens) = acquire_with_link_refused(&fixture, errno);
+            assert_eq!(LINKS.with(std::cell::Cell::get), 1, "errno {errno}");
             assert!(
                 matches!(&lease, Err(SelectionError::Io(error)) if error.raw_os_error() == Some(errno)),
                 "errno {errno}: {lease:?}"
@@ -1219,6 +1271,7 @@ mod tests {
     fn backend_leases_publish_a_new_lock_file_only_with_its_final_mode() {
         let _env = crate::testenv::lock();
         let fixture = Fixture::new();
+        let unnamed = tmpfile_supported(&fixture, open_at);
         let (lease, seen, opens) = with_private_umask(0o777, || {
             OPENS.with(|opens| opens.borrow_mut().clear());
             let lease = try_backend_lease_with(
@@ -1234,11 +1287,14 @@ mod tests {
                 OPENS.with(|opens| opens.take()),
             )
         });
-        // The temporary directory supports O_TMPFILE (tmpfs here, ext4 on CI):
-        // one unnamed open, and no create by name that a later chmod repairs.
-        assert_eq!(opens.len(), 1, "{opens:?}");
-        assert_eq!(opens[0] & libc::O_TMPFILE, libc::O_TMPFILE, "{opens:?}");
-        assert_eq!(opens[0] & libc::O_CREAT, 0, "{opens:?}");
+        if unnamed {
+            // One unnamed open, and no create by name that a later chmod repairs.
+            assert_eq!(opens.len(), 1, "{opens:?}");
+            assert_eq!(opens[0] & libc::O_TMPFILE, libc::O_TMPFILE, "{opens:?}");
+            assert_eq!(opens[0] & libc::O_CREAT, 0, "{opens:?}");
+        } else {
+            assert_by_name(&opens, "without O_TMPFILE");
+        }
         let seen = seen.expect("the creation ran");
         assert_eq!(
             seen,

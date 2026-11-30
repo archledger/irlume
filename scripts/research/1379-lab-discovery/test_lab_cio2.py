@@ -681,7 +681,7 @@ class ProducedFileTests(unittest.TestCase):
         self.assertTrue(lc.check_port(blanked))
         self.assertEqual(lc.check_ported(STANDIN, self.ported(blanked)), problems)
 
-    def test_context_and_removed_lines_must_equal_the_pinned_lines(self):
+    def test_a_hand_built_misplaced_include_block_or_definition_is_refused(self):
         block = "".join(line + "\n" for line in lc.PORT_INCLUDE_BLOCK)
         self.refused(dict(STANDIN, **{"ipu3-cio2.c": STANDIN_C.replace(
             "#include <linux/pci.h>\n", "#include <linux/pci.h>\n" + block)}),
@@ -770,8 +770,10 @@ class ProducedFileTests(unittest.TestCase):
                 (out / "Makefile").write_text("kept\n")
                 (out / "ipu3-cio2.c.keep").write_text("kept\n")
                 before = snapshot(out)
+                listing = sorted(os.listdir(out))
                 with self.assertRaises(lc.LabError):
                     lc.materialize(pinned, out, port=p, instrumentation=i)
+                self.assertEqual(sorted(os.listdir(out)), listing, name)
                 self.assertEqual(snapshot(out), before, name)
 
 
@@ -839,11 +841,37 @@ MALFORMED = {
                                           "inside a hunk"),
     "a \\ line that ends no hunk": (H_SECTION + "\\ No newline at end of file\n\\ No newline at end of file\n",
                                     "ends no hunk"),
+    "a diff --git line naming two different files": (
+        "diff --git a/ipu3-cio2.c b/ipu3-cio2.h\n" + GOOD_SECTION, "diff --git line"),
+    "a diff --git line naming a file outside the two": (
+        "diff --git a/Makefile b/Makefile\n" + GOOD_SECTION.replace("ipu3-cio2.c", "Makefile"), "diff --git line"),
+    "a bare diff --git section for another file": (
+        H_SECTION + "diff --git a/Makefile b/Makefile\n@@ -1,3 +1,4 @@\n a\n+b\n c\n d\n", "diff --git line"),
+    "a diff --git line followed by a pair naming another file": (
+        "diff --git a/ipu3-cio2.h b/ipu3-cio2.h\n" + GOOD_SECTION, "after diff --git"),
+    "a bare diff --git line before a hunk": (
+        H_SECTION + "diff --git a/ipu3-cio2.c b/ipu3-cio2.c\n" + GOOD_SECTION.split("\n", 2)[2], "before its section"),
+    "an index line followed by a hunk header": (
+        "diff --git a/ipu3-cio2.c b/ipu3-cio2.c\nindex eb1824e..5dc8a57 100644\n" + GOOD_SECTION.split("\n", 2)[2],
+        "before its section"),
+    "a hunk header at the start of a patch": (GOOD_SECTION.split("\n", 2)[2], "before its section"),
+    "a diff --git line at the end": (H_SECTION + "diff --git a/ipu3-cio2.c b/ipu3-cio2.c\n", "ends inside"),
+    "a section without a hunk": ("--- a/ipu3-cio2.c\n+++ b/ipu3-cio2.c\n" + H_SECTION, "without a hunk"),
+    "an index line after the pair": ("--- a/ipu3-cio2.c\n+++ b/ipu3-cio2.c\nindex 1..2\n" +
+                                     GOOD_SECTION.split("\n", 2)[2], "without a hunk"),
+    "a malformed index line": ("diff --git a/ipu3-cio2.c b/ipu3-cio2.c\nindex x\n" + GOOD_SECTION, "index line"),
+    "a git extended header": ("diff --git a/ipu3-cio2.c b/ipu3-cio2.c\nnew file mode 100644\n" + GOOD_SECTION,
+                              "outside any hunk"),
 }
 
 
 class ParserTests(unittest.TestCase):
     def test_the_good_sections_parse(self):
+        git = ("diff --git a/ipu3-cio2.c b/ipu3-cio2.c\nindex eb1824e..5dc8a57 100644\n" + GOOD_SECTION +
+               "diff --git a/ipu3-cio2.h b/ipu3-cio2.h\n" + H_SECTION)
+        self.assertEqual([f.path for f in lc.parse_patch(git)], list(lc.FILES))
+        self.assertEqual(len(lc.parse_patch(GOOD_SECTION + GOOD_SECTION.split("\n", 2)[2].replace("2,3", "6,3"))[0]
+                             .hunks), 2)
         files = lc.parse_patch(GOOD_SECTION + H_SECTION)
         self.assertEqual([f.path for f in files], list(lc.FILES))
         ended = lc.parse_patch(GOOD_SECTION + "\\ No newline at end of file\n" + H_SECTION)
@@ -961,6 +989,169 @@ class RealTreeTests(unittest.TestCase):
         with self.assertRaisesRegex(lc.LabError, "udelay"):
             lc.materialize(LINUX, out, port=port)
         self.assertEqual(list(out.iterdir()), [])
+
+
+def makefile_probe(base: str) -> str:
+    return base + "diff --git a/Makefile b/Makefile\n@@ -1,3 +1,4 @@\n a\n+evil\n b\n c\n"
+
+
+def hidden_second_section() -> str:
+    probe, _ = two_section_probe()
+    pair = "--- a/ipu3-cio2.c\n+++ b/ipu3-cio2.c\n@@ -1909 +1909,2 @@"
+    assert probe.count(pair) == 1
+    return probe.replace(pair, "diff --git a/ipu3-cio2.c b/ipu3-cio2.c\n@@ -1909 +1909,2 @@")
+
+
+@unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+class BareDiffLineTests(unittest.TestCase):
+    """patch starts a section at a bare diff --git line; the parser refuses one that no --- and +++ follow."""
+
+    def setUp(self):
+        self.tmp = scratch()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def out_with_makefile(self, name: str) -> Path:
+        out = self.root / name
+        out.mkdir()
+        (out / "Makefile").write_bytes(b"a\nb\nc\n")
+        return out
+
+    def test_a_bare_diff_section_for_another_file_is_refused(self):
+        for which, base in (("port", lc.PORT_PATCH), ("instrumentation", lc.INSTRUMENTATION_PATCH)):
+            with self.subTest(which):
+                bad = self.root / f"{which}.patch"
+                bad.write_bytes(makefile_probe(lc.read_patch(base)).encode())
+                with self.assertRaisesRegex(lc.LabError, "diff --git line"):
+                    lc.check_patches(**{which: bad})
+                out = self.out_with_makefile(f"apply-{which}")
+                before = snapshot(out)
+                with mock.patch.object(lc.subprocess, "run", side_effect=AssertionError("patch ran")):
+                    with self.assertRaisesRegex(lc.LabError, "diff --git line"):
+                        lc.apply(LINUX, out, (bad,))
+                self.assertEqual(snapshot(out), before)
+                out = self.out_with_makefile(f"materialize-{which}")
+                before = snapshot(out)
+                with self.assertRaisesRegex(lc.LabError, "diff --git line"):
+                    lc.materialize(LINUX, out, **{which: bad})
+                self.assertEqual(snapshot(out), before)
+                work = self.root / f"work-{which}"
+                with self.assertRaisesRegex(lc.LabError, "diff --git line"):
+                    lc.check_pristine(LINUX, work, instrumentation=bad)
+                self.assertEqual(list(work.iterdir()) if work.exists() else [], [])
+
+    def test_a_hidden_second_section_is_refused(self):
+        bad = self.root / "hidden.patch"
+        bad.write_bytes(hidden_second_section().encode())
+        with self.assertRaisesRegex(lc.LabError, "before its section"):
+            lc.check_patches(port=bad)
+        out = self.out_with_makefile("out")
+        before = snapshot(out)
+        with self.assertRaisesRegex(lc.LabError, "before its section"):
+            lc.materialize(LINUX, out, port=bad)
+        self.assertEqual(snapshot(out), before)
+
+
+class IsolationTests(unittest.TestCase):
+    """patch runs in a private directory holding only the two files; tested with the parser bypassed."""
+
+    def setUp(self):
+        self.tmp = scratch()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def unparsed(self):
+        return mock.patch.object(lc, "parse_patch", lambda text: [])
+
+    def test_patch_cannot_touch_another_file_of_the_output_directory(self):
+        pinned = fake_tree(self.root / "pinned")
+        cases = {
+            "a change to the Makefile": makefile_probe(PORT),
+            "a new file": PORT + ("diff --git a/new.c b/new.c\nnew file mode 100644\n--- /dev/null\n+++ b/new.c\n"
+                                  "@@ -0,0 +1 @@\n+x\n"),
+            "a new file beside the two": PORT + "--- /dev/null\n+++ b/Kbuild\n@@ -0,0 +1 @@\n+obj-y += x.o\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                bad = self.root / "bad.patch"
+                bad.write_bytes(text.encode())
+                out = self.root / name.replace(" ", "-")
+                out.mkdir()
+                (out / "Makefile").write_bytes(b"a\nb\nc\n")
+                with self.unparsed():
+                    with self.assertRaises(lc.LabError):
+                        lc.apply(pinned, out, (bad,))
+                self.assertEqual((out / "Makefile").read_bytes(), b"a\nb\nc\n")
+                self.assertEqual(sorted(os.listdir(out)), ["Makefile"])
+
+    def test_the_private_directory_is_removed_on_success(self):
+        pinned = fake_tree(self.root / "pinned")
+        out = self.root / "out"
+        out.mkdir()
+        (out / "Makefile").write_bytes(b"kept\n")
+        lc.apply(pinned, out, (self.write("port.patch", PORT), self.write("instr.patch", INSTRUMENTATION)))
+        self.assertEqual(sorted(os.listdir(out)), sorted(lc.FILES + ("Makefile",)))
+        self.assertEqual((out / "Makefile").read_bytes(), b"kept\n")
+
+    def test_check_pristine_leaves_exactly_the_two_files(self):
+        pinned = fake_tree(self.root / "pinned")
+        fit = "diff --git a/ipu3-cio2.c b/ipu3-cio2.c\n--- a/ipu3-cio2.c\n+++ b/ipu3-cio2.c\n" \
+              "@@ -3,3 +3,3 @@\n three\n-four\n+four lab\n five\n"
+        # Offset by one line on the pristine file, as the real instrumentation is: patch keeps a backup.
+        offset = fit.replace("@@ -3,3 +3,3 @@", "@@ -2,3 +2,3 @@")
+        for name, text in (("exact", fit), ("at an offset", offset)):
+            with self.subTest(name):
+                work = self.root / name.replace(" ", "-")
+                lc.check_pristine(pinned, work, instrumentation=self.write("i.patch", text))
+                self.assertEqual(sorted(os.listdir(work)), sorted(lc.FILES))
+        if HAVE_LINUX:
+            work = self.root / "real"
+            lc.check_pristine(LINUX, work)
+            self.assertEqual(sorted(os.listdir(work)), sorted(lc.FILES))
+
+    def write(self, name: str, text: str) -> Path:
+        path = self.root / name
+        path.write_bytes(text.encode())
+        return path
+
+
+@unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+class FinalNewlineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = scratch()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_lost_final_newline_is_refused(self):
+        pinned = pinned_files()
+        lines = lc.lines_of(pinned["ipu3-cio2.c"])
+        self.assertEqual(len(lines), 1989)
+        last = (f"@@ -1988,2 +1988,2 @@\n {lines[1987]}\n-{lines[1988]}\n+{lines[1988]}\n"
+                "\\ No newline at end of file\n")
+        c_part, h_part = lc.read_patch(lc.PORT_PATCH).split("diff --git a/ipu3-cio2.h", 1)
+        probe = c_part + last + "diff --git a/ipu3-cio2.h" + h_part
+        lc.parse_patch(probe)
+        ported = patched(pinned, probe, self.root)
+        self.assertFalse(ported["ipu3-cio2.c"].endswith("\n"))
+        problems = lc.check_ported(pinned, ported, complete=True)
+        self.assertTrue(any("final newline" in p for p in problems), problems)
+        port = self.root / "probe.patch"
+        port.write_bytes(probe.encode())
+        out = self.root / "out"
+        out.mkdir()
+        with self.assertRaisesRegex(lc.LabError, "final newline"):
+            lc.materialize(LINUX, out, port=port)
+        self.assertEqual(list(out.iterdir()), [])
+        # The other way: a final newline added where the pinned file has none.
+        bare = dict(pinned, **{"ipu3-cio2.h": pinned["ipu3-cio2.h"].rstrip("\n")})
+        self.assertTrue(lc.check_ported(bare, pinned))
+        self.assertEqual(lc.check_ported(bare, bare), [])
 
 
 class LineSeparatorTests(unittest.TestCase):

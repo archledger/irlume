@@ -15,8 +15,10 @@ import argparse
 import difflib
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 SIM = HERE / "kernel" / "book2-lab-sim"
@@ -48,7 +50,8 @@ PORT_INCLUDE_BLOCK = (
 # Where the produced files may differ freely from the pinned ones: these definitions of
 # ipu3-cio2.c from the line that names each to its closing brace, the driver tail from the line
 # that begins cio2_pci_id_table through the module_pci_driver line, and struct cio2_device of
-# ipu3-cio2.h. Each must be in the pinned file exactly once.
+# ipu3-cio2.h. Each must be in the pinned file exactly once. The guarantee is about text: a line
+# inside a free region (a #define, a brace that closes the function early) still reaches the code after it.
 PINNED_FREE_FUNCTIONS = ("cio2_pci_probe", "cio2_pci_remove", "cio2_runtime_suspend", "cio2_runtime_resume",
                          "cio2_suspend", "cio2_resume")
 PINNED_TAIL = ("cio2_pci_id_table", "module_pci_driver(cio2_pci_driver);")
@@ -144,17 +147,33 @@ def _section_file(line: str, number: int) -> str:
     return name
 
 
-def parse_patch(text: str) -> list:
-    """Files and hunks, refused unless well formed in the ways that bound what patch may do.
+INDEX = re.compile(r"index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?")
 
-    A hunk holds exactly the lines its header counts, and an old count of zero is refused. A section is a
-    --- line followed by a +++ line naming the same pinned file, and each file has at most one section,
-    since patch applies a second one to the file the first already changed. A \\ line may only end a hunk.
+
+def _diff_git_file(line: str, number: int) -> str:
+    """The pinned file a diff --git line names, as exactly diff --git a/F b/F."""
+    for name in FILES:
+        if line == f"diff --git a/{name} b/{name}":
+            return name
+    raise LabError(f"patch line {number}: a diff --git line that is not diff --git a/F b/F for one of "
+                   f"{', '.join(FILES)}: {line!r}")
+
+
+def parse_patch(text: str) -> list:
+    """Files and hunks, refused unless the patch keeps to one grammar, so that patch reads it one way.
+
+    A section is: an optional diff --git a/F b/F line, an optional index line, --- a/F, +++ b/F, then one
+    or more hunks, with F the same pinned file throughout (after -p1 removes the first path component).
+    Each file has at most one section, since patch applies a second one to the file the first already
+    changed. A hunk holds exactly the lines its header counts, an old count of zero is refused, and a \\
+    line may only end a hunk. Any other line is refused.
     """
     files = []
     hunk = None
     old_left = new_left = 0
-    pending = None  # the file a --- line named, until its +++ line
+    # Where the section header stands: None between sections (or in hunks), "diff" after a diff --git
+    # line, "index" after its index line, "old" after ---, "new" after +++ until the first hunk.
+    state, named = None, None
     ended = False  # the previous line was the last line of a hunk
     for number, line in enumerate(lines_of(text), 1):
         if hunk is not None and (old_left or new_left):
@@ -172,16 +191,16 @@ def parse_patch(text: str) -> list:
             hunk.lines.append((tag, line[1:]))
             ended = not (old_left or new_left)
             continue
-        if pending is not None:
+        if state == "old":
             if not line.startswith("+++ "):
                 raise LabError(f"patch line {number - 1}: a --- line without a +++ line after it")
             name = _section_file(line, number)
-            if name != pending:
-                raise LabError(f"patch line {number}: --- and +++ name different files: {pending}, {name}")
+            if name != named:
+                raise LabError(f"patch line {number}: --- and +++ name different files: {named}, {name}")
             if any(f.path == name for f in files):
                 raise LabError(f"patch line {number}: a second section for {name}")
             files.append(FileDiff(name))
-            pending = None
+            state = "new"
             continue
         if line.startswith("\\"):
             if not ended:
@@ -189,16 +208,11 @@ def parse_patch(text: str) -> list:
             ended = False
             continue
         ended = False
-        if line.startswith("diff --git ") or line.startswith("index "):
-            hunk = None
-        elif line.startswith("--- "):
-            pending = _section_file(line, number)
-            hunk = None
-        elif line.startswith("+++ "):
-            raise LabError(f"patch line {number}: a +++ line without a --- line before it")
-        elif line.startswith("@@"):
+        if line.startswith("@@"):
+            if state in ("diff", "index") or not files:
+                raise LabError(f"patch line {number}: a hunk header before its section's --- and +++ lines")
             m = HUNK.match(line)
-            if not m or not files:
+            if not m:
                 raise LabError(f"patch line {number}: malformed hunk header: {line}")
             old_left = 1 if m.group(2) is None else int(m.group(2))
             new_left = 1 if m.group(4) is None else int(m.group(4))
@@ -206,11 +220,35 @@ def parse_patch(text: str) -> list:
                 raise LabError(f"patch line {number}: a hunk with an old count of zero: {line}")
             hunk = Hunk(m.group(5), int(m.group(1)), int(m.group(3)))
             files[-1].hunks.append(hunk)
+            state = None
+            continue
+        if state == "new":
+            raise LabError(f"patch line {number - 1}: a section without a hunk")
+        if line.startswith("diff --git "):
+            if state is not None:
+                raise LabError(f"patch line {number}: a diff --git line ends a section header without --- and +++")
+            state, named = "diff", _diff_git_file(line, number)
+            hunk = None
+        elif line.startswith("index "):
+            if state != "diff" or not INDEX.fullmatch(line):
+                raise LabError(f"patch line {number}: an index line that does not follow a diff --git line or "
+                               f"is malformed: {line!r}")
+            state = "index"
+        elif line.startswith("--- "):
+            name = _section_file(line, number)
+            if state in ("diff", "index") and name != named:
+                raise LabError(f"patch line {number}: --- names {name} after diff --git named {named}")
+            state, named = "old", name
+            hunk = None
+        elif line.startswith("+++ "):
+            raise LabError(f"patch line {number}: a +++ line without a --- line before it")
         else:
             raise LabError(f"patch line {number}: a line outside any hunk (more lines than a header counts?): "
                            f"{line!r}")
-    if pending is not None:
+    if state == "old":
         raise LabError("the patch ends with a --- line without a +++ line after it")
+    if state is not None:
+        raise LabError("the patch ends inside a section header")
     if hunk is not None and (old_left or new_left):
         raise LabError(f"the hunk at -{hunk.old_start} holds fewer lines than its header counts")
     return files
@@ -382,7 +420,10 @@ def check_ported(pinned: dict, ported: dict, complete: bool = False) -> list:
     counts = {"include": 0, "declaration": 0}
     for path in FILES:
         old, new = lines_of(pinned[path]), lines_of(ported[path])
+        if pinned[path].endswith("\n") != ported[path].endswith("\n"):
+            problems.append(f"{path}: the produced file's final newline differs from the pinned file's")
         last_include = max((i + 1 for i, line in enumerate(old) if line.startswith("#include")), default=None)
+        # A change that closes a free function early may be paired with the pinned brace and refused: it fails closed.
         matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
         for tag, i1, i2, j1, j2 in matcher.get_opcodes():
             if tag == "equal":
@@ -608,30 +649,26 @@ def check_patches(port=None, instrumentation=None) -> list:
             check_removals(instrumentation) + check_additions(instrumentation) + check_context(instrumentation))
 
 
-def _cleanup(out: Path):
-    for name in FILES:
-        for suffix in ("", ".orig", ".rej"):
-            (out / (name + suffix)).unlink(missing_ok=True)
-
-
-def _run_patch(out: Path, patch, backups_ok: bool = False) -> None:
+def _run_patch(private: Path, patch, backups_ok: bool = False) -> None:
+    """Run patch in PRIVATE, which afterwards may hold only the two files (and, with BACKUPS_OK, backups)."""
     run = subprocess.run(
-        ("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(out), "-i", str(Path(patch).resolve())),
+        ("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(private), "-i", str(Path(patch).resolve())),
         capture_output=True, text=True, timeout=60)
-    stray = sorted(p.name for p in out.iterdir() if p.suffix == ".rej" or (p.suffix == ".orig" and not backups_ok))
-    if run.returncode or stray:
-        raise LabError(f"{Path(patch).name} did not apply exactly (status {run.returncode}, left {stray}):\n"
-                       f"{run.stdout}{run.stderr}")
+    allowed = set(FILES) | ({name + ".orig" for name in FILES} if backups_ok else set())
+    stray = sorted(p.name for p in private.iterdir() if p.name not in allowed or p.is_symlink() or not p.is_file())
+    missing = sorted(name for name in FILES if not (private / name).is_file())
+    if run.returncode or stray or missing:
+        raise LabError(f"{Path(patch).name} did not apply exactly (status {run.returncode}, left {stray}, "
+                       f"missing {missing}):\n{run.stdout}{run.stderr}")
     if backups_ok:
         for name in FILES:
-            (out / (name + ".orig")).unlink(missing_ok=True)
+            (private / (name + ".orig")).unlink(missing_ok=True)
 
 
-def apply(pinned, out, patches, backups_ok: bool = False) -> None:
-    """Copy the two pristine files from PINNED into OUT and apply PATCHES in order; never write PINNED.
-
-    Every patch is read and parsed first, so a malformed one is refused before anything is written or run.
-    """
+def _produce(pinned, out, step) -> None:
+    """Copy the two pristine files from PINNED into a private directory created in OUT, call STEP on it, then
+    install the two files into OUT. patch only ever runs in the private directory, which is removed on every
+    exit, so a refusal leaves OUT as it was; PINNED is never written."""
     src = Path(pinned).resolve() / DRIVER_DIR
     out = Path(out).resolve()
     if not out.is_dir():
@@ -640,24 +677,45 @@ def apply(pinned, out, patches, backups_ok: bool = False) -> None:
         for suffix in ("", ".orig", ".rej"):
             if (out / (name + suffix)).exists():
                 raise LabError(f"{out / (name + suffix)} already exists")
-    for patch in patches:
-        parse_patch(read_patch(patch))
+    private = Path(tempfile.mkdtemp(prefix=".lab-cio2-", dir=out))
+    installed = []
     try:
         for name in FILES:
             data = (src / name).read_bytes()
-            with open(out / name, "xb") as target:
+            with open(private / name, "xb") as target:
                 target.write(data)
-        for patch in patches:
-            _run_patch(out, patch, backups_ok)
+        step(private)
+        for name in FILES:
+            data = (private / name).read_bytes()
+            with open(out / name, "xb") as target:
+                installed.append(name)
+                target.write(data)
     except BaseException:
-        _cleanup(out)
+        for name in installed:
+            (out / name).unlink(missing_ok=True)
         raise
+    finally:
+        shutil.rmtree(private)
+
+
+def apply(pinned, out, patches, backups_ok: bool = False) -> None:
+    """Copy the two pristine files from PINNED into OUT and apply PATCHES in order; never write PINNED.
+
+    Every patch is read and parsed first, so a malformed one is refused before anything is written or run.
+    """
+    for patch in patches:
+        parse_patch(read_patch(patch))
+
+    def step(private):
+        for patch in patches:
+            _run_patch(private, patch, backups_ok)
+    _produce(pinned, out, step)
 
 
 def materialize(pinned, out, port=None, instrumentation=None) -> None:
     """Port, prove the boundary on the produced files, instrument, and require every hook in its function.
 
-    Any refusal leaves OUT as it was: the two files and any backup or reject are removed.
+    Any refusal leaves OUT as it was: nothing is installed into it before every check has passed.
     """
     port = port or PORT_PATCH
     instrumentation = instrumentation or INSTRUMENTATION_PATCH
@@ -665,19 +723,17 @@ def materialize(pinned, out, port=None, instrumentation=None) -> None:
         parse_patch(read_patch(patch))
     source = Path(pinned) / DRIVER_DIR
     pristine = {name: read_source(source / name) for name in FILES}
-    apply(pinned, out, (port,))
-    out = Path(out).resolve()
-    try:
-        problems = check_ported(pristine, {name: read_source(out / name) for name in FILES}, complete=True)
+
+    def step(private):
+        _run_patch(private, port)
+        problems = check_ported(pristine, {name: read_source(private / name) for name in FILES}, complete=True)
         if problems:
             raise LabError("\n".join(problems))
-        _run_patch(out, instrumentation)
-        problems = check_hooks(read_source(out / "ipu3-cio2.c"))
+        _run_patch(private, instrumentation)
+        problems = check_hooks(read_source(private / "ipu3-cio2.c"))
         if problems:
             raise LabError("\n".join(problems))
-    except BaseException:
-        _cleanup(out)
-        raise
+    _produce(pinned, out, step)
 
 
 def check_pristine(pinned, work, instrumentation=None) -> None:

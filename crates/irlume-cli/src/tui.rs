@@ -4487,7 +4487,10 @@ impl App {
                                 }
                             })
                         });
-                        let selection_cleared = matches!(selected, Some(None));
+                        // Another store's listing: a row index left in place would
+                        // act on whatever row now sits there.
+                        let selection_cleared =
+                            changed_generation || matches!(selected, Some(None));
                         let selected = selected.flatten();
                         self.profiles = profiles;
                         self.camera_groups = camera_groups;
@@ -14251,6 +14254,8 @@ mod tests {
             ambient_lit: 0,
         });
         wait_op_done(&mut app);
+        // The op's completion refreshes, which starts the live worker.
+        wait_live_done(&mut app);
         let error = app.error.clone().unwrap_or_default();
         assert!(
             error.contains("The undo was not confirmed"),
@@ -14296,10 +14301,46 @@ mod tests {
             app.confirm.is_none(),
             "a row selected on the previous backend's store must not target this one's same-named profile"
         );
+        assert_eq!(
+            app.sel,
+            app.rows().len(),
+            "no row stays selected on the other store's listing"
+        );
         assert!(
             app.faces_expanded.is_empty(),
             "what was expanded on the previous store stays closed on the new one"
         );
+    }
+
+    #[test]
+    fn audit_a_row_index_does_not_outlive_the_backend_switch() {
+        // The same profile name at the same row index in both stores: without
+        // the reset, `d` after the switch would open a deletion on the new
+        // store's profile although the selection was cleared.
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.caps.rgb = true;
+        app.screen = SC_PROFILES;
+        app.profiles = vec![profile("Alice", &["a1"])];
+        app.profile_generation = Some([1; 16]);
+        app.profiles_loaded = true;
+        app.sel = 0;
+        assert_eq!(app.sel_profile().as_deref(), Some("Alice"));
+        app.clear_source(Source::Profiles);
+        let (tx, rx) = mpsc::channel();
+        app.profiles_load = Some(rx);
+        tx.send(ProfilesOutcome::Loaded {
+            backend_generation: Some([2; 16]),
+            profiles: vec![profile("Alice", &["a1"])],
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        })
+        .unwrap();
+        app.poll();
+        app.begin_delete();
+        assert!(app.confirm.is_none(), "the row index must not carry over");
+        assert_eq!(app.sel, app.rows().len());
     }
 
     #[test]

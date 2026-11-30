@@ -355,3 +355,15 @@ socket, and the service is left to socket activation. Nothing then
 confirms the selection, so the reply says it is saved and not confirmed
 active. Masked or disabled units and a pair that was stopped stay as they
 were (#1448).
+
+## Amendment 2026-11-30: the directory overrides stay outside the payload environment contract
+
+Section 5 is unchanged: an explicit LiteRT selection keeps permitting
+`IRLUME_STATE_DIR`, `IRLUME_TEMPLATE_KEY_DIR`, `IRLUME_KEYRING_DIR` and
+`IRLUME_RECOVERY_DIR` (5.2). They locate enrollment data, not the inference
+payload; only root can set them for the daemon, through a unit drop-in, and
+the daemon journals them by name. `EnrollmentStore::require_layout` keeps
+checking that the LiteRT directories are directories. The privacy of the
+state root stays with its ownership: `/var/lib/irlume` is 0700 root,
+provisioned by systemd-tmpfiles (`packaging/tmpfiles.d/irlume.conf`)
+(#1453).

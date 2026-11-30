@@ -3,7 +3,8 @@
 Evidence is a run from a full build: its manifest lists all four images. A development run
 (--development) admits a build with fewer images, today a kernel-only one; its receipt
 directory carries DEVELOPMENT-RUN and its final line says it is not evidence. A build marked
-DEVELOPMENT-ONLY (incremental) is refused either way.
+DEVELOPMENT-ONLY (incremental) is refused either way. Each receipt's verified.txt names, after
+its nonce line, the SHA-256 of the files that judged it.
 """
 
 from collections import Counter
@@ -45,6 +46,10 @@ EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (worker|supervisor|kernel|other) 
 END = re.compile(r"EFFECTS_END ([0-9]+) dropped=([0-9]+)")
 EVIDENCE_IMAGES = ("bzImage", "sim.cpio", "lab.cpio", "stock.cpio")
 DEVELOPMENT_STAMP = "DEVELOPMENT-RUN"
+# The files of this checkout that judge a receipt. Their digests follow the receipt's nonce line, so a
+# verdict names the rules it was judged by and a later re-verification under other rules is told apart.
+JUDGES = ("verify_stream.py", "run_discovery.py", "contract/expected-stream.txt")
+JUDGED_BY = re.compile("judged-by " + " ".join(re.escape(name) + "=([0-9a-f]{64})" for name in JUDGES))
 
 
 @dataclass(frozen=True)
@@ -289,6 +294,18 @@ def vm_guard() -> None:
         raise ValueError(f"could not check for another virtual machine (pgrep status {result.returncode})")
 
 
+def judged_by() -> str:
+    """The receipt line naming the SHA-256 of each file that judges a receipt, as this checkout holds them."""
+    return "judged-by " + " ".join(
+        f"{name}={hashlib.sha256((HERE / name).read_bytes()).hexdigest()}" for name in JUDGES)
+
+
+def parse_judged_by(line: str) -> dict[str, str] | None:
+    """The digests a judged-by line names, by file in JUDGES order, or None for any other line."""
+    match = JUDGED_BY.fullmatch(line)
+    return dict(zip(JUDGES, match.groups())) if match else None
+
+
 def verify_build(build: Path, image: str, development: bool = False) -> tuple[Path, Path]:
     """Without DEVELOPMENT, only a full build is admitted: its manifest lists all four images."""
     if (build / "DEVELOPMENT-ONLY").exists() or (build / "DEVELOPMENT-ONLY").is_symlink():
@@ -349,9 +366,10 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
-    # A development receipt opens with the stamp's line, so it stays marked when copied alone.
+    # A development receipt opens with the stamp's line, so it stays marked when copied alone. The judging
+    # files' digests follow the nonce line.
     (receipt / "verified.txt").write_text(
-        stamp + f"{nonce} {case}\n" + "\n".join(verified.events + verified.effects) + "\n")
+        stamp + f"{nonce} {case}\n" + judged_by() + "\n" + "\n".join(verified.events + verified.effects) + "\n")
     return verified
 
 

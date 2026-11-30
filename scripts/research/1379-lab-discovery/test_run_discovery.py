@@ -740,6 +740,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(lines[0], (receipt / rd.DEVELOPMENT_STAMP).read_text().rstrip("\n"))
         self.assertEqual(lines[0], f"development run of stream-ir from {build}: not evidence")
         self.assertRegex(lines[1], r"^[0-9a-f]{32} stream-ir$")
+        self.assertEqual(lines[2], rd.judged_by())
 
     def test_an_evidence_receipt_keeps_its_form(self):
         build = self.build(rd.EVIDENCE_IMAGES)
@@ -747,9 +748,25 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.main(str(build), str(receipt), "stream-ir")[0], 0)
         lines = (receipt / "verified.txt").read_text().splitlines()
         self.assertRegex(lines[0], r"^[0-9a-f]{32} stream-ir$")
-        self.assertEqual(tuple(lines[1:]), rd._stream().STREAM_CASES["stream-ir"].events + tuple(
-            line for line in lines[1:] if line.startswith("1 ")))
+        self.assertEqual(lines[1], rd.judged_by())
+        self.assertEqual(tuple(lines[2:]), rd._stream().STREAM_CASES["stream-ir"].events + tuple(
+            line for line in lines[2:] if line.startswith("1 ")))
         self.assertFalse(any("evelopment" in line for line in lines))
+
+    def test_a_receipt_names_the_digests_of_the_files_that_judged_it(self):
+        # The verdict is bound to the checkout that ran: the verifier, the runner and the stream contract.
+        build = self.build(rd.EVIDENCE_IMAGES)
+        receipt = self.root / "receipt"
+        self.assertEqual(self.main(str(build), str(receipt), "stream-ir")[0], 0)
+        line = (receipt / "verified.txt").read_text().splitlines()[1]
+        judges = rd.parse_judged_by(line)
+        self.assertEqual(list(judges), ["verify_stream.py", "run_discovery.py", "contract/expected-stream.txt"])
+        for name, digest in judges.items():
+            self.assertEqual(digest, hashlib.sha256((rd.HERE / name).read_bytes()).hexdigest(), name)
+        # A line of another shape is no such line: a receipt of the first proof has none.
+        for other in ("PID1", "0123456789abcdef0123456789abcdef stream-ir", line.replace("judged-by", "judged"),
+                      line + " extra", line.replace("=", "=0", 1), line.rsplit(" ", 1)[0]):
+            self.assertIsNone(rd.parse_judged_by(other), other)
 
     def test_full_build_needs_no_switch_and_gets_no_stamp(self):
         build = self.build(rd.EVIDENCE_IMAGES)

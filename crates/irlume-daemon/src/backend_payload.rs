@@ -456,9 +456,12 @@ mod tests {
         );
         expect(&runtime, foreign_root, "not a root-owned direct path");
         let write_abi = |value: &str| fs::write(models.join("payload-abi"), value).unwrap();
-        write_abi("irlume-litert-v9 0.16.0\n");
+        // The application's own ABI text, so the rows keep their meaning after
+        // a version bump; only the marker differs in the refused one.
+        let abi = irlume_auth::litert::PAYLOAD_ABI;
+        write_abi(&abi.replacen("-v1 ", "-v9 ", 1));
         expect(&runtime, &models, "application ABI mismatch");
-        write_abi("irlume-litert-v1 0.16.0\n");
+        write_abi(abi);
 
         let foreign = runtime.join("libtensorflowlite_c.so");
         fs::File::create(&foreign)

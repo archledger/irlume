@@ -327,15 +327,17 @@ All notable changes to irlume are documented here. This project adheres to
 - Create a missing backend lock file unnamed with `O_TMPFILE`, set its mode
   to 0600 and only then link it into place, so an owner-masking umask no
   longer publishes a mode-0000 file that a concurrent or later start refuses
-  as untrusted. Filesystems without `O_TMPFILE`, and hosts where a
+  as malformed. Filesystems without `O_TMPFILE`, and hosts where a
   confinement profile refuses that link, among them the shipped AppArmor
-  profile, keep the previous create-then-chmod path (ADR-0042 §3.3, #1449).
+  profile, keep the previous create-then-chmod path (ADR-0042 §3.3 and its
+  amendment "a missing lock file is published with its final mode", #1449).
 
-- A backend switch that stopped a listening socket whose service was
+- A Hybrid restore that stopped a listening socket whose service was
   idle starts only the socket again, after a refusal and after the
   selection is saved, and leaves the service to socket activation. The
   reply then says the selection is saved and not confirmed active
-  (ADR-0042 §6.6, §6.7, amendment 2026-11-30, #1448).
+  (ADR-0042 §6.6, §6.7 and the amendment "each unit resumes its own
+  state", #1448).
 
 - LiteRT admission refuses a unit with a `Condition*=` or `Assert*=`
   setting, or with a reverse edge that carries a stop to another unit
@@ -343,7 +345,8 @@ All notable changes to irlume are documented here. This project adheres to
   `PropagatesStopTo`), and every recheck reads them again. The same pins
   apply to the restart check of a Hybrid switch: such a unit leaves the
   record removed and both units stopped
-  (ADR-0042 §6.3, §7, amendment 2026-11-30, #1448).
+  (ADR-0042 §6.3, §7 and the amendment "conditions, asserts and reverse
+  stop edges are pinned", #1448).
 
 - Count the backend status in the TUI Preferences header's observation age:
   a stale or unavailable backend read now shows "some observations

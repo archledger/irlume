@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import lab_cio2 as lc
 
@@ -247,16 +248,6 @@ class PatchTests(unittest.TestCase):
         self.assertTrue(lc.check_port(hunk_patch("ipu3-cio2.c", "static int cio2_probe(void)", [" {"]),
                                       complete=True))
 
-    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
-    def test_port_include_block_follows_the_last_pinned_include(self):
-        pristine = {name: lc.read_source(LINUX / lc.DRIVER_DIR / name) for name in lc.FILES}
-        text = lc.read_patch(lc.PORT_PATCH)
-        self.assertEqual(lc.check_port(text, complete=True, pristine=pristine), [])
-        early = dict(pristine)
-        early["ipu3-cio2.c"] = pristine["ipu3-cio2.c"].replace('#include "ipu3-cio2.h"\n',
-                                                               '#include "ipu3-cio2.h"\n#include <linux/x.h>\n')
-        self.assertTrue(lc.check_port(text, complete=True, pristine=early))
-
     def test_port_adds_the_19_substituted_lines(self):
         pairs = []
         for f in lc.parse_patch(lc.read_patch(lc.PORT_PATCH)):
@@ -496,25 +487,88 @@ def insertion(path: str, after: str, added: list, header: str = "") -> str:
     return hunk_at(path, n, [" " + after] + ["+" + a for a in added] + [" " + lines[n]], header)
 
 
-class AnchoredPortTests(unittest.TestCase):
-    """With the pinned files, every position comes from the pinned text, never from the patch."""
+def scratch() -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None)
 
-    def refused(self, patch: str, name: str):
+
+def patched(files: dict, patch: str, root: Path) -> dict:
+    """FILES ({name: text}) after the real patch applies PATCH in a new directory under ROOT, without the tool."""
+    work = Path(tempfile.mkdtemp(dir=root))
+    target = work / "files"
+    target.mkdir()
+    for name, text in files.items():
+        (target / name).write_bytes(text.encode())
+    (work / "p.patch").write_bytes(patch.encode())
+    run = subprocess.run(("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(target), "-i",
+                          str(work / "p.patch")), capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    return {name: (target / name).read_bytes().decode() for name in files}
+
+
+def standin_tree(root: Path) -> Path:
+    pinned = root / "pinned"
+    (pinned / lc.DRIVER_DIR).mkdir(parents=True)
+    for name, text in STANDIN.items():
+        (pinned / lc.DRIVER_DIR / name).write_bytes(text.encode())
+    return pinned
+
+
+def pinned_files() -> dict:
+    return {name: lc.read_source(LINUX / lc.DRIVER_DIR / name) for name in lc.FILES}
+
+
+def two_section_probe() -> tuple:
+    """The port patch with 24 blank lines added in cio2_runtime_resume, then a second section for ipu3-cio2.c
+    whose one hunk, read against the pinned file, sits in cio2_suspend. Returns (patch, the pinned line after
+    which patch actually puts the added udelay)."""
+    real = lc.read_patch(lc.PORT_PATCH)
+    c_part, h_part = real.split("diff --git a/ipu3-cio2.h", 1)
+    head = ("@@ -1801,6 +1807,5 @@ static int __maybe_unused cio2_runtime_suspend(struct device *dev)\n"
+            " static int __maybe_unused cio2_runtime_resume(struct device *dev)\n {\n")
+    assert c_part.count(head) == 1
+    c_part = c_part.replace(head, head.replace("+1807,5", "+1807,29") + "+\n" * 24)
+
+    def shift(m):
+        old, new = int(m.group(1)), int(m.group(3))
+        return f"@@ -{old},{m.group(2)} +{new + 24 if old > 1801 else new},"
+    c_part = re.sub(r"^@@ -(\d+),(\d+) \+(\d+),", shift, c_part, flags=re.M)
+    second = "--- a/ipu3-cio2.c\n+++ b/ipu3-cio2.c\n@@ -1909 +1909,2 @@\n-\t}\n+\t}\n+\tudelay(2); /* lab: EVIL */\n"
+    probe = c_part + "diff --git a/ipu3-cio2.h" + h_part + second
+    # Section 1 moves every pinned line after cio2_runtime_resume by the port's own net count there plus 24.
+    port_delta = int(re.search(r"^@@ -1893,\d+ \+(\d+),", real, flags=re.M).group(1)) - 1893
+    return probe, 1909 - port_delta - 24
+
+
+class ProducedFileTests(unittest.TestCase):
+    """The port boundary proved on the produced files: nothing is read from the patch."""
+
+    def setUp(self):
+        self.tmp = scratch()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def ported(self, patch: str) -> dict:
+        return patched(STANDIN, patch, self.root)
+
+    def refused(self, ported: dict, name: str):
         with self.subTest(name):
-            self.assertTrue(lc.check_port(patch, pristine=STANDIN), name)
+            self.assertTrue(lc.check_ported(STANDIN, ported), name)
 
     def test_the_stand_in_accepts_the_boundary(self):
         exit_line = "\tcio2_hw_exit(cio2, q);"
         good = hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", exit_line), [
             " " + exit_line, "-\tsynchronize_irq(cio2->pci_dev->irq);",
             "+\tsynchronize_irq(cio2->irq); /* lab: simulated line */", " }"])
-        self.assertEqual(lc.check_port(good, pristine=STANDIN), [])
+        self.assertEqual(lc.check_ported(STANDIN, self.ported(good)), [])
         inside = insertion("ipu3-cio2.c", "\tint r;", ["\tpm_runtime_enable(dev);"])
-        self.assertEqual(lc.check_port(inside, pristine=STANDIN), [])
+        self.assertEqual(lc.check_ported(STANDIN, self.ported(inside)), [])
         field = hunk_at("ipu3-cio2.h", at("ipu3-cio2.h", "struct cio2_device {"), [
             " struct cio2_device {", "-\tstruct pci_dev *pci_dev;", "+\tstruct device *dev;", "+\tint irq;",
             " \tvoid __iomem *base;"])
-        self.assertEqual(lc.check_port(field, pristine=STANDIN), [])
+        self.assertEqual(lc.check_ported(STANDIN, self.ported(field)), [])
+        self.assertEqual(lc.check_ported(STANDIN, dict(STANDIN)), [])
         regions = lc.free_regions(STANDIN)
         self.assertEqual(regions["ipu3-cio2.c"], [
             (at("ipu3-cio2.c", "static int cio2_pci_probe(struct pci_dev *pci_dev,"), at("ipu3-cio2.c", "\treturn r;") + 1),
@@ -528,37 +582,132 @@ class AnchoredPortTests(unittest.TestCase):
         self.assertEqual(regions["ipu3-cio2.h"], [(at("ipu3-cio2.h", "struct cio2_device {"),
                                                    at("ipu3-cio2.h", "struct cio2_device {") + 3)])
 
+    def test_the_round_1_and_2_refusals_hold_on_the_produced_file(self):
+        stop = "\tcio2_hw_exit(cio2, q);"
+        device = "\tstruct device *dev = &cio2->pci_dev->dev;"
+        irq = "\tsynchronize_irq(cio2->pci_dev->irq);"
+        cases = {
+            "a removal replaced by a comment": (irq, ["\t/* lab: gone */"]),
+            "a removal riding on a device line": (device, ["\tstruct device *dev = cio2->dev; evil(); /* lab: */"]),
+            "code after a lab comment": (stop, [stop, "\t/* lab: x */ udelay(2);"]),
+            "code between two lab comments": (device, ["\tstruct device *dev = cio2->dev; /* lab: a */ udelay(2); "
+                                                       "/* lab: b */"]),
+            "an added definition of a free name": (stop, [stop, "static int cio2_probe(struct platform_device *pdev) "
+                                                          "/* lab: */", "\tudelay(2);"]),
+            "a substitution without its removal": (stop, [stop, "\tstruct device *dev = cio2->dev; /* lab: */"]),
+            "a substitution without its lab comment": (irq, ["\tsynchronize_irq(cio2->irq);"]),
+            "a substitution renamed": (device, ["\tstruct device *dev = cio2->parent; /* lab: */"]),
+            "a removed line split across two added lines": (device, ["\tstruct device *dev = /* lab: a */",
+                                                                    "\t\tcio2->dev; /* lab: b */"]),
+            "an unterminated comment opener": (stop, [stop, "/* lab: instances are never freed, so no lock is ever "
+                                                      "destroyed and a"]),
+            "int irq outside the device struct": (stop, [stop, "\tint irq;"]),
+            "int irq with a lab comment outside the device struct": (stop, [stop, "\tint irq; /* lab: irq */"]),
+            "a statement removed": (stop, []),
+        }
+        for line in ("#define readl(addr) book2_lab_cio2_readl(addr)", "#undef readl",
+                     "#define mutex_destroy(lock) do { } while (0)", '#include "book2_lab_hw.h"',
+                     "/* lab: simulated MMIO; see book2_lab_hw.h */"):
+            cases[f"{line} in a function"] = (stop, [stop, line])
+        for name, (old, new) in cases.items():
+            ported = dict(STANDIN, **{"ipu3-cio2.c": STANDIN_C.replace(old + "\n", "".join(n + "\n" for n in new), 1)})
+            self.assertNotEqual(ported, STANDIN, name)
+            self.refused(ported, name)
+        # A substitution moved past an unchanged line, built by the real patch.
+        moved = hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", stop), [
+            "+\tsynchronize_irq(cio2->irq); /* lab: simulated line */", " " + stop, "-" + irq, " }"])
+        self.refused(self.ported(moved), "a substitution moved past a context line")
+
+    def test_the_header_and_declaration_regions(self):
+        h = "ipu3-cio2.h"
+        decl = STANDIN_H.replace("struct pci_dev;\n", "/* lab: no PCI device */\n")
+        self.assertEqual(lc.check_ported(STANDIN, dict(STANDIN, **{h: decl})), [])
+        for name, text in (("the declaration without a lab comment", STANDIN_H.replace("struct pci_dev;\n", "")),
+                           ("the declaration replaced by code", STANDIN_H.replace("struct pci_dev;\n", "int x;\n")),
+                           ("the declaration removed from the source file", None)):
+            if text is None:
+                c = STANDIN_C.replace("struct ipu3_cio2_fmt {\n", "struct pci_dev;\nstruct ipu3_cio2_fmt {\n")
+                ported = {"ipu3-cio2.c": c.replace("struct pci_dev;\n", "/* lab: no PCI device */\n"),
+                          h: STANDIN_H}
+                pinned = dict(STANDIN, **{"ipu3-cio2.c": c})
+                with self.subTest(name):
+                    self.assertTrue(lc.check_ported(pinned, ported), name)
+                continue
+            self.refused(dict(STANDIN, **{h: text}), name)
+        twice = decl.replace("#define CIO2_QUEUES 4\n", "#define CIO2_QUEUES 4\nstruct pci_dev;\n")
+        pinned = dict(STANDIN, **{h: STANDIN_H.replace("#define CIO2_QUEUES 4\n", "#define CIO2_QUEUES 4\nstruct pci_dev;\n")})
+        ported = dict(STANDIN, **{h: twice.replace("4\nstruct pci_dev;\n", "4\n/* lab: again */\n")})
+        self.assertTrue(lc.check_ported(pinned, ported), "the declaration region twice")
+        self.assertTrue(lc.check_ported(STANDIN, dict(STANDIN), complete=True), "no declaration with complete")
+
+    def test_the_include_block_follows_the_last_pinned_include(self):
+        block = "".join(line + "\n" for line in lc.PORT_INCLUDE_BLOCK)
+        last = '#include "ipu3-cio2.h"\n'
+        good = STANDIN_C.replace(last, last + block)
+        self.assertEqual(lc.check_ported(STANDIN, dict(STANDIN, **{"ipu3-cio2.c": good})), [])
+        cases = {
+            "the include block after an earlier include": STANDIN_C.replace(
+                "#include <linux/module.h>\n", "#include <linux/module.h>\n" + block),
+            "the include block after a statement": STANDIN_C.replace(
+                "\tcio2_hw_exit(cio2, q);\n", "\tcio2_hw_exit(cio2, q);\n" + block),
+            "the include block with a line twice": STANDIN_C.replace(
+                last, last + block.replace("#undef writel\n", "#undef writel\n#undef writel\n")),
+            "the include block twice": STANDIN_C.replace(last, last + block + block),
+            "the include block after the last include, then another include": STANDIN_C.replace(
+                last, last + block + "#include <linux/x.h>\n"),
+        }
+        for name, text in cases.items():
+            self.refused(dict(STANDIN, **{"ipu3-cio2.c": text}), name)
+        # The last include is the pinned file's: a pinned file with a later one moves it.
+        later = STANDIN_C.replace(last, last + "#include <linux/x.h>\n")
+        self.assertTrue(lc.check_ported(dict(STANDIN, **{"ipu3-cio2.c": later}), {
+            "ipu3-cio2.c": later.replace(last, last + block), "ipu3-cio2.h": STANDIN_H}))
+        self.assertTrue(lc.check_ported(STANDIN, dict(STANDIN), complete=True), "no include block with complete")
+
     def test_a_header_naming_a_free_definition_frees_nothing(self):
         for name, line in (("udelay", "\tudelay(2);"), ("int irq", "\tint irq;"), ("a define", "#define CIO2_X 2"),
                            ("a comment opener", "/* lab: instances are never freed, so no lock is ever destroyed and a")):
             forged = insertion("ipu3-cio2.c", "\tcio2_hw_exit(cio2, q);", [line], PROBE_HEADER)
-            self.refused(forged, f"{name} under a forged header")
-            if name == "udelay":
-                # Without the pinned files, check keeps the plan's header rule.
-                self.assertEqual(lc.check_port(forged), [])
+            self.refused(self.ported(forged), f"{name} under a forged header")
+
+    def test_the_text_check_and_the_produced_file_check_are_independent(self):
+        # The plan's header rule accepts what the produced files refuse: the two checks share no position.
+        forged = insertion("ipu3-cio2.c", "\tcio2_hw_exit(cio2, q);", ["\tudelay(2);"], PROBE_HEADER)
+        self.assertEqual(lc.check_port(forged), [])
+        problems = lc.check_ported(STANDIN, self.ported(forged))
+        self.assertTrue(any("udelay(2);" in p for p in problems), problems)
+        # Blanking the header changes the text check's verdict and not the produced file's.
+        blanked = forged.replace(PROBE_HEADER, "")
+        self.assertTrue(lc.check_port(blanked))
+        self.assertEqual(lc.check_ported(STANDIN, self.ported(blanked)), problems)
 
     def test_context_and_removed_lines_must_equal_the_pinned_lines(self):
-        real = lc.parse_patch(lc.read_patch(lc.PORT_PATCH))[0].hunks[0]
-        block = ["+" + line for tag, line in real.lines if tag == "+"]
-        self.refused(hunk_at("ipu3-cio2.c", 35, [" ", " #include <linux/other.h>"] + block + [" struct ipu3_cio2_fmt {"]),
-                     "the include block claimed after a different include")
-        self.refused(hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", "\tcio2_hw_exit(cio2, q);"), [
-            "-static int cio2_pci_probe(struct pci_dev *pci_dev,", "+static int cio2_probe(struct platform_device *pdev)"]),
-            "a removed probe definition placed in another function")
+        block = "".join(line + "\n" for line in lc.PORT_INCLUDE_BLOCK)
+        self.refused(dict(STANDIN, **{"ipu3-cio2.c": STANDIN_C.replace(
+            "#include <linux/pci.h>\n", "#include <linux/pci.h>\n" + block)}),
+            "the include block after an include that is not the last")
+        self.refused(dict(STANDIN, **{"ipu3-cio2.c": STANDIN_C.replace(
+            "\tcio2_hw_exit(cio2, q);\n", "static int cio2_probe(struct platform_device *pdev)\n")}),
+            "a probe definition placed in another function")
 
     def test_the_free_region_ends_with_its_definition(self):
-        self.refused(insertion("ipu3-cio2.h", "};", ["#define CIO2_MAX_LOPS 1"], "struct cio2_device {"),
+        self.refused(self.ported(insertion("ipu3-cio2.h", "};", ["#define CIO2_MAX_LOPS 1"], "struct cio2_device {")),
                      "a define after the device struct")
         probe = "static int cio2_pci_probe(struct pci_dev *pci_dev,"
         closing = STANDIN_C.split("\n")[at("ipu3-cio2.c", "\treturn r;")]
         self.assertEqual(closing, "}")
-        self.refused(hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", "\treturn r;"), [
-            " \treturn r;", " }", "+\tudelay(2);", " "], PROBE_HEADER), "an insertion after the probe's closing brace")
-        self.refused(hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", probe) - 1, [
-            " ", "+\tudelay(2);", " " + probe], PROBE_HEADER), "an insertion before the probe's definition line")
-        self.refused(hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", "\treturn r;"), [
+        self.refused(self.ported(hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", "\treturn r;"), [
+            " \treturn r;", " }", "+\tudelay(2);", " ", " static void cio2_pci_remove(struct pci_dev *pci_dev)"],
+            PROBE_HEADER)), "an insertion after the probe's closing brace")
+        self.refused(self.ported(hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", probe) - 1, [
+            " ", "+\tudelay(2);", " " + probe], PROBE_HEADER)), "an insertion before the probe's definition line")
+        self.refused(self.ported(hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", "\treturn r;"), [
             " \treturn r;", "-}", "-", "+}", "+\tudelay(2);", " static void cio2_pci_remove(struct pci_dev *pci_dev)"],
-            PROBE_HEADER), "a run from inside the probe past its closing brace")
+            PROBE_HEADER)), "a run from inside the probe past its closing brace")
+        # A run from one free region into the next is not inside one region.
+        self.refused(dict(STANDIN, **{"ipu3-cio2.c": STANDIN_C.replace(
+            "\treturn r;\n}\n\nstatic void cio2_pci_remove", "\treturn 0;\n}\n\tudelay(2);\nstatic void cio2_remove")}),
+            "a run across two free regions")
 
     def test_hunk_counts_must_match_the_lines(self):
         good = insertion("ipu3-cio2.c", "\tint r;", ["\tpm_runtime_enable(dev);"])
@@ -569,30 +718,249 @@ class AnchoredPortTests(unittest.TestCase):
                 with self.assertRaises(lc.LabError):
                     lc.parse_patch(patch)
                 with self.assertRaises(lc.LabError):
-                    lc.check_port(patch, pristine=STANDIN)
+                    lc.check_port(patch)
+                port = self.root / "port.patch"
+                port.write_bytes(patch.encode())
+                out = self.root / "out"
+                out.mkdir()
+                with self.assertRaises(lc.LabError):
+                    lc.materialize(standin_tree(Path(tempfile.mkdtemp(dir=self.root))), out, port=port)
+                self.assertEqual(list(out.iterdir()), [])
+                out.rmdir()
+
+    def test_materialize_refuses_a_port_outside_the_boundary_and_leaves_nothing(self):
+        pinned = standin_tree(self.root)
+        port = self.root / "port.patch"
+        port.write_bytes(insertion("ipu3-cio2.c", "\tcio2_hw_exit(cio2, q);", ["\tudelay(2);"],
+                                   PROBE_HEADER).encode())
+        out = self.root / "out"
+        out.mkdir()
+        with self.assertRaisesRegex(lc.LabError, "udelay"):
+            lc.materialize(pinned, out, port=port)
+        self.assertEqual(list(out.iterdir()), [])
+
+    def test_materialize_leaves_the_output_directory_as_it_found_it(self):
+        # A port that passes the produced-file check on the stand-in: the include block and the declaration.
+        last = '#include "ipu3-cio2.h"'
+        port_text = (hunk_at("ipu3-cio2.c", at("ipu3-cio2.c", last), [" " + last] +
+                             ["+" + line for line in lc.PORT_INCLUDE_BLOCK] + [" "]) +
+                     hunk_at("ipu3-cio2.h", at("ipu3-cio2.h", "struct cio2_fbpt_entry;"), [
+                         " struct cio2_fbpt_entry;", "-struct pci_dev;", "+/* lab: no PCI device */", " "]))
+        ported = patched(STANDIN, port_text, self.root)
+        self.assertEqual(lc.check_ported(STANDIN, ported, complete=True), [])
+        pinned = standin_tree(self.root)
+        port = self.root / "port.patch"
+        port.write_bytes(port_text.encode())
+        unfit = self.root / "unfit.patch"
+        unfit.write_bytes(hunk_at("ipu3-cio2.c", 2, [" absent", "+/* lab: x */", " #include <linux/pci.h>"]).encode())
+        hookless = self.root / "hookless.patch"
+        hookless.write_bytes(hunk_at("ipu3-cio2.c", 1, [" // SPDX-License-Identifier: GPL-2.0", "+/* lab: x */",
+                                                  " #include <linux/module.h>"]).encode())
+        outside = self.root / "outside.patch"
+        outside.write_bytes(insertion("ipu3-cio2.c", "\tcio2_hw_exit(cio2, q);", ["\tudelay(2);"]).encode())
+        cases = {
+            "the port outside the boundary": (outside, hookless),
+            "the instrumentation does not apply": (port, unfit),
+            "the hooks are missing": (port, hookless),
+        }
+        for name, (p, i) in cases.items():
+            with self.subTest(name):
+                out = self.root / name.replace(" ", "-")
+                out.mkdir()
+                (out / "Makefile").write_text("kept\n")
+                (out / "ipu3-cio2.c.keep").write_text("kept\n")
+                before = snapshot(out)
+                with self.assertRaises(lc.LabError):
+                    lc.materialize(pinned, out, port=p, instrumentation=i)
+                self.assertEqual(snapshot(out), before, name)
+
+
+class TwoSectionTests(unittest.TestCase):
+    """A second section for a file applies to the file the first one changed, not to the pinned file."""
+
+    def setUp(self):
+        self.tmp = scratch()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
 
     @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
-    def test_the_real_patch_passes_with_its_headers_blanked(self):
-        pristine = {name: lc.read_source(LINUX / lc.DRIVER_DIR / name) for name in lc.FILES}
-        blanked = re.sub(r"^(@@ [^@]* @@).*$", r"\1", lc.read_patch(lc.PORT_PATCH), flags=re.M)
-        self.assertNotEqual(blanked, lc.read_patch(lc.PORT_PATCH))
-        self.assertEqual(lc.check_port(blanked, complete=True, pristine=pristine), [])
+    def test_materialize_refuses_the_two_section_probe(self):
+        probe, _ = two_section_probe()
+        port = self.root / "probe.patch"
+        port.write_bytes(probe.encode())
+        out = self.root / "out"
+        out.mkdir()
+        with self.assertRaises(lc.LabError):
+            lc.materialize(LINUX, out, port=port)
+        self.assertEqual(list(out.iterdir()), [])
 
-    def test_materialize_refuses_an_unanchored_port_before_writing(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as tmp:
+    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+    def test_the_produced_file_check_refuses_the_two_section_probe_without_the_parser(self):
+        probe, landed = two_section_probe()
+        pinned = pinned_files()
+        pinned_c = lc.lines_of(pinned["ipu3-cio2.c"])
+        spans = {name: (first, last) for name, first, last in lc.functions(pinned["ipu3-cio2.c"])}
+        # Read against the pinned file the hunk sits in cio2_suspend, a free region.
+        self.assertEqual(pinned_c[1909 - 1], "\t}")
+        self.assertTrue(spans["cio2_suspend"][0] <= 1909 <= spans["cio2_suspend"][1])
+        # patch puts it after a line of cio2_fbpt_rearrange, which is not free.
+        self.assertEqual(pinned_c[landed - 1], "\t}")
+        self.assertTrue(spans["cio2_fbpt_rearrange"][0] <= landed <= spans["cio2_fbpt_rearrange"][1])
+        ported = patched(pinned, probe, self.root)
+        produced = ported["ipu3-cio2.c"]
+        at_line = [i + 1 for i, line in enumerate(lc.lines_of(produced)) if "EVIL" in line]
+        self.assertEqual(len(at_line), 1)
+        inside = [name for name, first, last in lc.functions(produced) if first <= at_line[0] <= last]
+        self.assertEqual(inside, ["cio2_fbpt_rearrange"])
+        problems = lc.check_ported(pinned, ported, complete=True)
+        self.assertTrue(any(f"after pinned line {landed}" in p and "udelay(2);" in p for p in problems), problems)
+
+
+GOOD_SECTION = "--- a/ipu3-cio2.c\n+++ b/ipu3-cio2.c\n@@ -2,3 +2,3 @@\n two\n-three\n+THREE\n four\n"
+H_SECTION = "--- a/ipu3-cio2.h\n+++ b/ipu3-cio2.h\n@@ -1,2 +1,2 @@\n-header\n+HEADER\n end\n"
+MALFORMED = {
+    "one file in two sections": (GOOD_SECTION + GOOD_SECTION.replace("2,3", "4,3"), "second section"),
+    "one file in two sections around another": (GOOD_SECTION + H_SECTION + GOOD_SECTION.replace("2,3", "4,3"),
+                                                "second section"),
+    "--- and +++ naming different files": (GOOD_SECTION.replace("+++ b/ipu3-cio2.c", "+++ b/ipu3-cio2.h"),
+                                           "different files"),
+    "a --- without a +++": (H_SECTION + "--- a/ipu3-cio2.c\n" + "@@ -1,2 +1,2 @@\n-x\n+y\n z\n", "without a \\+\\+\\+"),
+    "a --- at the end": (H_SECTION + "--- a/ipu3-cio2.c\n", "without a \\+\\+\\+"),
+    "a +++ without a ---": (GOOD_SECTION.replace("--- a/ipu3-cio2.c\n", ""), "without a ---"),
+    "a section naming Makefile": (GOOD_SECTION.replace("ipu3-cio2.c", "Makefile"), "not one of"),
+    "a section naming /dev/null": (GOOD_SECTION.replace("a/ipu3-cio2.c", "/dev/null").replace(
+        "b/ipu3-cio2.c", "/dev/null"), "not one of"),
+    "a section naming another directory": (GOOD_SECTION.replace("/ipu3-cio2.c", "/x/ipu3-cio2.c"), "not one of"),
+    "a section naming a file without a directory": (GOOD_SECTION.replace("a/ipu3-cio2.c", "ipu3-cio2.c").replace(
+        "b/ipu3-cio2.c", "ipu3-cio2.c"), "not one of"),
+    "a \\ line in the middle of a hunk": (GOOD_SECTION.replace(" two\n", " two\n\\ No newline at end of file\n"),
+                                          "inside a hunk"),
+    "a \\ line that ends no hunk": (H_SECTION + "\\ No newline at end of file\n\\ No newline at end of file\n",
+                                    "ends no hunk"),
+}
+
+
+class ParserTests(unittest.TestCase):
+    def test_the_good_sections_parse(self):
+        files = lc.parse_patch(GOOD_SECTION + H_SECTION)
+        self.assertEqual([f.path for f in files], list(lc.FILES))
+        ended = lc.parse_patch(GOOD_SECTION + "\\ No newline at end of file\n" + H_SECTION)
+        self.assertEqual(ended[0].hunks[0].lines[-1], (" ", "four"))
+        self.assertEqual(lc.parse_patch("--- a/ipu3-cio2.c\t2026-01-01\n+++ b/ipu3-cio2.c\t2026-01-01\n" +
+                                        GOOD_SECTION.split("\n", 2)[2])[0].path, "ipu3-cio2.c")
+
+    def test_each_malformed_patch_is_refused(self):
+        for name, (patch, message) in MALFORMED.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(lc.LabError, message):
+                    lc.parse_patch(patch)
+                with self.assertRaisesRegex(lc.LabError, message):
+                    lc.check_port(patch)
+
+    def test_check_refuses_each_malformed_patch(self):
+        with scratch() as tmp:
+            for name, (patch, message) in MALFORMED.items():
+                bad = Path(tmp) / "bad.patch"
+                bad.write_bytes(patch.encode())
+                for which in ("port", "instrumentation"):
+                    with self.subTest(f"{name} as the {which} patch"):
+                        with self.assertRaisesRegex(lc.LabError, message):
+                            lc.check_patches(**{which: bad})
+
+    def test_apply_refuses_each_malformed_patch_before_running_patch(self):
+        with scratch() as tmp:
             root = Path(tmp)
-            pinned = root / "pinned"
-            (pinned / lc.DRIVER_DIR).mkdir(parents=True)
-            for name, text in STANDIN.items():
-                (pinned / lc.DRIVER_DIR / name).write_bytes(text.encode())
-            port = root / "port.patch"
-            port.write_bytes(insertion("ipu3-cio2.c", "\tcio2_hw_exit(cio2, q);", ["\tudelay(2);"],
-                                       PROBE_HEADER).encode())
-            out = root / "out"
-            out.mkdir()
-            with self.assertRaises(lc.LabError):
-                lc.materialize(pinned, out, port=port)
-            self.assertEqual(list(out.iterdir()), [])
+            pinned = fake_tree(root / "pinned")
+            for name, (patch, message) in MALFORMED.items():
+                with self.subTest(name):
+                    bad = root / "bad.patch"
+                    bad.write_bytes(patch.encode())
+                    out = root / "out"
+                    out.mkdir()
+                    with mock.patch.object(lc.subprocess, "run", side_effect=AssertionError("patch ran")):
+                        with self.assertRaisesRegex(lc.LabError, message):
+                            lc.apply(pinned, out, (bad,))
+                        with self.assertRaisesRegex(lc.LabError, message):
+                            lc.materialize(pinned, out, instrumentation=bad)
+                    self.assertEqual(list(out.iterdir()), [])
+                    out.rmdir()
+            # One case through check-pristine: the work directory is left without the two files.
+            bad = root / "bad.patch"
+            bad.write_bytes(MALFORMED["one file in two sections"][0].encode())
+            work = root / "work"
+            with mock.patch.object(lc.subprocess, "run", side_effect=AssertionError("patch ran")):
+                with self.assertRaisesRegex(lc.LabError, "second section"):
+                    lc.check_pristine(pinned, work, instrumentation=bad)
+            self.assertEqual([p.name for p in work.iterdir()] if work.exists() else [], [])
+
+    def test_a_patch_that_is_not_utf8_is_refused_with_the_tools_message(self):
+        with scratch() as tmp:
+            bad = Path(tmp) / "bad.patch"
+            bad.write_bytes(GOOD_SECTION.encode().replace(b"THREE", b"TH\xffREE"))
+            with self.assertRaisesRegex(lc.LabError, "not valid UTF-8"):
+                lc.read_patch(bad)
+            for command in ("PORT_PATCH", "INSTRUMENTATION_PATCH"):
+                with self.subTest(command):
+                    code = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import lab_cio2 as lc; "
+                            f"lc.{command} = Path(sys.argv[2]); sys.exit(lc.main(['check']))")
+                    run = subprocess.run((sys.executable, "-B", "-c", code, str(lc.HERE), str(bad)),
+                                         capture_output=True, text=True, timeout=60)
+                    self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                    self.assertTrue(run.stderr.startswith("lab_cio2: "), run.stderr)
+                    self.assertIn("not valid UTF-8", run.stderr)
+                    self.assertNotIn("Traceback", run.stderr)
+
+
+@unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+class RealTreeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = scratch()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_real_port_passes_the_produced_file_check(self):
+        out = self.root / "ported"
+        out.mkdir()
+        lc.apply(LINUX, out, (lc.PORT_PATCH,))
+        ported = {name: lc.read_source(out / name) for name in lc.FILES}
+        self.assertEqual(lc.check_ported(pinned_files(), ported, complete=True), [])
+        self.assertEqual(ported, patched(pinned_files(), lc.read_patch(lc.PORT_PATCH), self.root))
+
+    def test_the_real_patch_passes_with_its_headers_blanked(self):
+        text = lc.read_patch(lc.PORT_PATCH)
+        blanked = re.sub(r"^(@@ [^@]* @@).*$", r"\1", text, flags=re.M)
+        self.assertNotEqual(blanked, text)
+        ported = patched(pinned_files(), blanked, self.root)
+        self.assertEqual(ported, patched(pinned_files(), text, self.root))
+        self.assertEqual(lc.check_ported(pinned_files(), ported, complete=True), [])
+
+    def test_the_include_block_follows_the_last_pinned_include(self):
+        last = '#include "ipu3-cio2.h"\n'
+        pinned = pinned_files()
+        ported = patched(pinned, lc.read_patch(lc.PORT_PATCH), self.root)
+        later = dict(pinned, **{"ipu3-cio2.c": pinned["ipu3-cio2.c"].replace(last, last + "#include <linux/x.h>\n")})
+        moved = dict(ported, **{"ipu3-cio2.c": ported["ipu3-cio2.c"].replace(
+            "#define mutex_destroy(lock) do { } while (0)\n",
+            "#define mutex_destroy(lock) do { } while (0)\n#include <linux/x.h>\n")})
+        self.assertNotEqual(moved, ported)
+        self.assertTrue(lc.check_ported(later, moved, complete=True))
+
+    def test_materialize_refuses_the_reviewers_forged_header(self):
+        text = lc.read_patch(lc.PORT_PATCH)
+        head = re.search(r"^@@ -1045,5 \+1055,5 @@ .*$", text, flags=re.M).group(0)
+        forged = text.replace(head, "@@ -1045,5 +1055,6 @@ static int cio2_probe(struct platform_device *pdev)\n+\tudelay(2);")
+        port = self.root / "forged.patch"
+        port.write_bytes(forged.encode())
+        self.assertEqual(lc.check_port(lc.read_patch(port), complete=True), [])
+        out = self.root / "out"
+        out.mkdir()
+        with self.assertRaisesRegex(lc.LabError, "udelay"):
+            lc.materialize(LINUX, out, port=port)
+        self.assertEqual(list(out.iterdir()), [])
 
 
 class LineSeparatorTests(unittest.TestCase):

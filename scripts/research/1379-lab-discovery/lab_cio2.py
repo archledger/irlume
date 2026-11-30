@@ -5,11 +5,14 @@ materialize PINNED OUT    copy the pinned ipu3-cio2.c and .h into OUT, apply cio
 check                     the checks that need only the two patch files
 check-pristine PINNED WORK  require the instrumentation patch to apply to the pristine files in WORK
 
-PINNED is only read. Nothing edits a materialized file by hand.
+PINNED is only read. Nothing edits a materialized file by hand. materialize proves the port boundary
+on the files the port patch produced, compared line by line with the pinned ones; check reads only the
+patch text and trusts its hunk headers, as the plan defines it.
 """
 
 from dataclasses import dataclass, field
 import argparse
+import difflib
 from pathlib import Path
 import re
 import subprocess
@@ -42,7 +45,7 @@ PORT_INCLUDE_BLOCK = (
     " * descriptor that outlives the registration can still lock it. */",
     "#define mutex_destroy(lock) do { } while (0)",
 )
-# Where the pinned files may change freely when the port check has them: these definitions of
+# Where the produced files may differ freely from the pinned ones: these definitions of
 # ipu3-cio2.c from the line that names each to its closing brace, the driver tail from the line
 # that begins cio2_pci_id_table through the module_pci_driver line, and struct cio2_device of
 # ipu3-cio2.h. Each must be in the pinned file exactly once.
@@ -107,7 +110,11 @@ HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)")
 
 def read_source(path) -> str:
     """A file's text, decoded from its bytes as UTF-8, so neither the locale nor newline translation decides."""
-    return Path(path).read_bytes().decode("utf-8")
+    data = Path(path).read_bytes()
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise LabError(f"{path}: not valid UTF-8 (byte {e.start})") from None
 
 
 def lines_of(text: str) -> list:
@@ -127,15 +134,32 @@ def read_patch(path) -> str:
     return text
 
 
+def _section_file(line: str, number: int) -> str:
+    """The file a --- or +++ line names once patch -p1 removes its first path component."""
+    path = line[4:].split("\t")[0]
+    name = path.split("/", 1)[1] if "/" in path else None
+    if name not in FILES:
+        raise LabError(f"patch line {number}: {line[:3]} names {path!r}, not one of {', '.join(FILES)} under a "
+                       f"first directory")
+    return name
+
+
 def parse_patch(text: str) -> list:
-    """Files and hunks; a hunk must hold exactly the lines its header counts, and an old count of zero is refused."""
+    """Files and hunks, refused unless well formed in the ways that bound what patch may do.
+
+    A hunk holds exactly the lines its header counts, and an old count of zero is refused. A section is a
+    --- line followed by a +++ line naming the same pinned file, and each file has at most one section,
+    since patch applies a second one to the file the first already changed. A \\ line may only end a hunk.
+    """
     files = []
     hunk = None
     old_left = new_left = 0
+    pending = None  # the file a --- line named, until its +++ line
+    ended = False  # the previous line was the last line of a hunk
     for number, line in enumerate(lines_of(text), 1):
         if hunk is not None and (old_left or new_left):
             if line.startswith("\\"):
-                continue
+                raise LabError(f"patch line {number}: a \\ line inside a hunk, at -{hunk.old_start}")
             tag = line[:1] or " "
             if tag not in " -+":
                 raise LabError(f"patch line {number}: the hunk at -{hunk.old_start} holds fewer lines than its "
@@ -146,15 +170,32 @@ def parse_patch(text: str) -> list:
                 raise LabError(f"patch line {number}: the hunk at -{hunk.old_start} holds more lines than its "
                                f"header counts")
             hunk.lines.append((tag, line[1:]))
+            ended = not (old_left or new_left)
+            continue
+        if pending is not None:
+            if not line.startswith("+++ "):
+                raise LabError(f"patch line {number - 1}: a --- line without a +++ line after it")
+            name = _section_file(line, number)
+            if name != pending:
+                raise LabError(f"patch line {number}: --- and +++ name different files: {pending}, {name}")
+            if any(f.path == name for f in files):
+                raise LabError(f"patch line {number}: a second section for {name}")
+            files.append(FileDiff(name))
+            pending = None
             continue
         if line.startswith("\\"):
+            if not ended:
+                raise LabError(f"patch line {number}: a \\ line that ends no hunk")
+            ended = False
             continue
-        if line.startswith("diff --git ") or line.startswith("index ") or line.startswith("--- "):
+        ended = False
+        if line.startswith("diff --git ") or line.startswith("index "):
+            hunk = None
+        elif line.startswith("--- "):
+            pending = _section_file(line, number)
             hunk = None
         elif line.startswith("+++ "):
-            path = line[4:].split("\t")[0]
-            files.append(FileDiff(path[2:] if path.startswith("b/") else path))
-            hunk = None
+            raise LabError(f"patch line {number}: a +++ line without a --- line before it")
         elif line.startswith("@@"):
             m = HUNK.match(line)
             if not m or not files:
@@ -168,6 +209,8 @@ def parse_patch(text: str) -> list:
         else:
             raise LabError(f"patch line {number}: a line outside any hunk (more lines than a header counts?): "
                            f"{line!r}")
+    if pending is not None:
+        raise LabError("the patch ends with a --- line without a +++ line after it")
     if hunk is not None and (old_left or new_left):
         raise LabError(f"the hunk at -{hunk.old_start} holds fewer lines than its header counts")
     return files
@@ -282,33 +325,19 @@ def free_regions(pristine: dict) -> dict:
     return _find_free_regions(pristine)[0]
 
 
-def check_port(text: str, complete: bool = False, pristine=None) -> list:
-    """Outside the free places, the port changes only the boundary, each part in its own place.
+def check_port(text: str, complete: bool = False) -> list:
+    """The plan's text check: outside the free functions, the port changes only the boundary.
 
-    Outside the free places, each run of consecutive changed lines is one of: substitutions paired
-    by position, the header's forward declaration replaced by one lab comment, the include block
-    right after the last include, or complete lab comment lines. Each region appears at most once;
-    with COMPLETE, exactly once.
-
-    With PRISTINE ({file name: pinned text}) the patch's description of itself counts for nothing:
-    every context and removed line must equal the pinned line at its position, a run is free only
-    when the pinned positions it touches lie in one free region of the pinned file, and the include
-    block must follow the pinned file's last #include. The hunk header is not read.
+    Outside a hunk whose header (or a definition line within it) names a free function, each run of
+    consecutive changed lines is one of: substitutions paired by position, the header's forward
+    declaration replaced by one lab comment, the include block right after an include, or complete lab
+    comment lines. Each region appears at most once; with COMPLETE, exactly once.
     """
     problems = []
     counts = {"include": 0, "declaration": 0}
-    regions = None
-    if pristine is not None:
-        regions, problems = _find_free_regions(pristine)
     for f, h in _changed(text):
-        if pristine is not None:
-            if f.path not in pristine:
-                problems.append(f"port names {f.path}, which is not a pinned file")
-                continue
-            problems += _check_anchored_hunk(f.path, h, lines_of(pristine[f.path]), regions[f.path], counts)
-            continue
-        # Without the pinned files the free region comes from the hunk header, which patch never
-        # checks; materialize proves every position against the pinned files.
+        # The free region comes from the hunk header, which patch never checks: this check cannot tell a
+        # forged header. materialize proves the boundary on the produced files, where no header is read.
         current = defined_name(h.header, tables=True)
         old_no = h.old_start - 1
         before = None
@@ -333,48 +362,47 @@ def check_port(text: str, complete: bool = False, pristine=None) -> list:
             if current in PORT_FREE:
                 continue
             (removed if tag == "-" else added).append(line)
-    for region, count in counts.items():
-        if count > 1 or (complete and count != 1):
-            problems.append(f"port has the {region} region {count} times, expected once")
-    return problems
+    return problems + _region_counts(counts, complete)
 
 
-def _check_anchored_hunk(path: str, h: Hunk, pinned: list, regions: list, counts: dict) -> list:
-    problems = []
-    last_include = max((i + 1 for i, line in enumerate(pinned) if line.startswith("#include")), default=None)
-    pos = h.old_start  # the next pinned line this hunk consumes
-    before = before_no = None
-    removed, added, removed_at = [], [], []
-    run_at = None
-    for tag, line in h.lines + [(" ", None)]:
-        if tag in " -" and line is not None:
-            if pos > len(pinned) or pinned[pos - 1] != line:
-                problems.append(f"{path} hunk at -{h.old_start}: {'context' if tag == ' ' else 'removed'} line "
-                                f"{line!r} differs from pinned line {pos}")
-        if tag == " ":
-            if removed or added:
-                first, last = (removed_at[0], removed_at[-1]) if removed_at else (run_at - 1, run_at)
-                if not any(start <= first and last <= end for start, end in regions):
-                    where = f"{path} hunk at -{h.old_start} (run at pinned line {run_at})"
-                    included = counts["include"]
-                    problems += _port_run(path, where, before, line, removed, added, counts)
-                    if counts["include"] > included and before_no != last_include:
-                        problems.append(f"port include block follows pinned line {before_no}, not the last "
-                                        f"#include at {last_include}: {where}")
-                removed, added, removed_at, run_at = [], [], [], None
-            if line is not None:
-                before, before_no = line, pos
-                pos += 1
-            continue
-        if run_at is None:
-            run_at = pos
-        if tag == "-":
-            removed.append(line)
-            removed_at.append(pos)
-            pos += 1
-        else:
-            added.append(line)
-    return problems
+def _region_counts(counts: dict, complete: bool) -> list:
+    return [f"port has the {region} region {count} times, expected once" for region, count in counts.items()
+            if count > 1 or (complete and count != 1)]
+
+
+def check_ported(pinned: dict, ported: dict, complete: bool = False) -> list:
+    """The port boundary proved on the produced files ({file name: text}), with nothing read from a patch.
+
+    Each file is aligned with its pinned original line by line. A run of lines that differ is free only
+    when the pinned lines it touches lie inside one free region of the pinned file: its first and last
+    removed lines, or for an insertion the pinned lines on both sides. Any other run must be one the
+    boundary allows (see _port_run); the include block must follow the pinned file's last #include.
+    """
+    regions, problems = _find_free_regions(pinned)
+    counts = {"include": 0, "declaration": 0}
+    for path in FILES:
+        old, new = lines_of(pinned[path]), lines_of(ported[path])
+        last_include = max((i + 1 for i, line in enumerate(old) if line.startswith("#include")), default=None)
+        matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            if i2 > i1:
+                first, last = i1 + 1, i2
+                where = f"{path} pinned lines {first}-{last}"
+            else:
+                first, last = i1, i1 + 1
+                where = f"{path} after pinned line {i1}"
+            if any(start <= first and last <= end for start, end in regions[path]):
+                continue
+            before = old[i1 - 1] if i1 > 0 else None
+            after = old[i2] if i2 < len(old) else None
+            included = counts["include"]
+            problems += _port_run(path, where, before, after, old[i1:i2], new[j1:j2], counts)
+            if counts["include"] > included and (i2 > i1 or i1 != last_include):
+                problems.append(f"port include block follows pinned line {i1}, not the last #include at "
+                                f"{last_include}: {where}")
+    return problems + _region_counts(counts, complete)
 
 
 def check_lab_comments(text: str) -> list:
@@ -573,9 +601,9 @@ def check_hooks(text: str) -> list:
     return problems
 
 
-def check_patches(port=PORT_PATCH, instrumentation=INSTRUMENTATION_PATCH) -> list:
-    port = read_patch(port)
-    instrumentation = read_patch(instrumentation)
+def check_patches(port=None, instrumentation=None) -> list:
+    port = read_patch(port or PORT_PATCH)
+    instrumentation = read_patch(instrumentation or INSTRUMENTATION_PATCH)
     return (check_port(port, complete=True) + check_lab_comments(port) + check_context(port) +
             check_removals(instrumentation) + check_additions(instrumentation) + check_context(instrumentation))
 
@@ -586,8 +614,24 @@ def _cleanup(out: Path):
             (out / (name + suffix)).unlink(missing_ok=True)
 
 
+def _run_patch(out: Path, patch, backups_ok: bool = False) -> None:
+    run = subprocess.run(
+        ("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(out), "-i", str(Path(patch).resolve())),
+        capture_output=True, text=True, timeout=60)
+    stray = sorted(p.name for p in out.iterdir() if p.suffix == ".rej" or (p.suffix == ".orig" and not backups_ok))
+    if run.returncode or stray:
+        raise LabError(f"{Path(patch).name} did not apply exactly (status {run.returncode}, left {stray}):\n"
+                       f"{run.stdout}{run.stderr}")
+    if backups_ok:
+        for name in FILES:
+            (out / (name + ".orig")).unlink(missing_ok=True)
+
+
 def apply(pinned, out, patches, backups_ok: bool = False) -> None:
-    """Copy the two pristine files from PINNED into OUT and apply PATCHES in order; never write PINNED."""
+    """Copy the two pristine files from PINNED into OUT and apply PATCHES in order; never write PINNED.
+
+    Every patch is read and parsed first, so a malformed one is refused before anything is written or run.
+    """
     src = Path(pinned).resolve() / DRIVER_DIR
     out = Path(out).resolve()
     if not out.is_dir():
@@ -597,43 +641,46 @@ def apply(pinned, out, patches, backups_ok: bool = False) -> None:
             if (out / (name + suffix)).exists():
                 raise LabError(f"{out / (name + suffix)} already exists")
     for patch in patches:
-        read_patch(patch)
+        parse_patch(read_patch(patch))
     try:
         for name in FILES:
             data = (src / name).read_bytes()
             with open(out / name, "xb") as target:
                 target.write(data)
         for patch in patches:
-            run = subprocess.run(
-                ("patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(out), "-i", str(Path(patch).resolve())),
-                capture_output=True, text=True, timeout=60)
-            stray = sorted(p.name for p in out.iterdir() if p.suffix == ".rej" or
-                           (p.suffix == ".orig" and not backups_ok))
-            if run.returncode or stray:
-                raise LabError(f"{Path(patch).name} did not apply exactly (status {run.returncode}, left {stray}):\n"
-                               f"{run.stdout}{run.stderr}")
-            if backups_ok:
-                for name in FILES:
-                    (out / (name + ".orig")).unlink(missing_ok=True)
+            _run_patch(out, patch, backups_ok)
     except BaseException:
         _cleanup(out)
         raise
 
 
-def materialize(pinned, out, port=PORT_PATCH, instrumentation=INSTRUMENTATION_PATCH) -> None:
+def materialize(pinned, out, port=None, instrumentation=None) -> None:
+    """Port, prove the boundary on the produced files, instrument, and require every hook in its function.
+
+    Any refusal leaves OUT as it was: the two files and any backup or reject are removed.
+    """
+    port = port or PORT_PATCH
+    instrumentation = instrumentation or INSTRUMENTATION_PATCH
+    for patch in (port, instrumentation):
+        parse_patch(read_patch(patch))
     source = Path(pinned) / DRIVER_DIR
-    problems = check_port(read_patch(port), complete=True,
-                          pristine={name: read_source(source / name) for name in FILES})
-    if problems:
-        raise LabError("\n".join(problems))
-    apply(pinned, out, (port, instrumentation))
-    problems = check_hooks(read_source(Path(out) / "ipu3-cio2.c"))
-    if problems:
-        _cleanup(Path(out).resolve())
-        raise LabError("\n".join(problems))
+    pristine = {name: read_source(source / name) for name in FILES}
+    apply(pinned, out, (port,))
+    out = Path(out).resolve()
+    try:
+        problems = check_ported(pristine, {name: read_source(out / name) for name in FILES}, complete=True)
+        if problems:
+            raise LabError("\n".join(problems))
+        _run_patch(out, instrumentation)
+        problems = check_hooks(read_source(out / "ipu3-cio2.c"))
+        if problems:
+            raise LabError("\n".join(problems))
+    except BaseException:
+        _cleanup(out)
+        raise
 
 
-def check_pristine(pinned, work) -> None:
+def check_pristine(pinned, work, instrumentation=None) -> None:
     """Apply only the instrumentation to the pristine files: its context is what the port leaves alone.
 
     The instrumentation is cut against the ported files, so on the pristine ones its hunks land at an
@@ -643,7 +690,7 @@ def check_pristine(pinned, work) -> None:
     if work.exists() and (not work.is_dir() or any(work.iterdir())):
         raise LabError(f"{work} is not a new empty directory")
     work.mkdir(exist_ok=True)
-    apply(pinned, work, (INSTRUMENTATION_PATCH,), backups_ok=True)
+    apply(pinned, work, (instrumentation or INSTRUMENTATION_PATCH,), backups_ok=True)
 
 
 def main(argv=None) -> int:

@@ -115,7 +115,7 @@ impl AppliedSelection {
     pub(super) fn load(socket: &str, inherited: Option<&UnixListener>) -> io::Result<Self> {
         // SAFETY: geteuid takes no arguments and does not change credentials.
         let stock = unsafe { libc::geteuid() } == 0
-            && (socket == irlume_common::SOCKET_PATH || inherited.is_some_and(stock_address));
+            && serves_stock_socket(socket, inherited.map(stock_address));
         if !stock {
             return Ok(Self::legacy());
         }
@@ -144,12 +144,16 @@ impl AppliedSelection {
         listener.set_nonblocking(true)?;
         let selected = self.selection;
         let answer = move |stream: UnixStream| {
-            let status = observe_ready(
-                selected,
-                ready.load(Ordering::Acquire),
-                crate::ACTIVE_FACE_SELECTION.get().copied(),
-            );
-            let _ = backend_status::answer(&stream, Instant::now() + STATUS_BUDGET, || status);
+            // Observed once the request frame is read, not at accept: a LiteRT
+            // panic rebuild clears readiness in between, and a reply that
+            // carries the earlier Ready would outlive it.
+            let _ = backend_status::answer(&stream, Instant::now() + STATUS_BUDGET, || {
+                observe_ready(
+                    selected,
+                    ready.load(Ordering::Acquire),
+                    crate::ACTIVE_FACE_SELECTION.get().copied(),
+                )
+            });
         };
         std::thread::Builder::new()
             .name("irlume-backend-status".into())
@@ -295,6 +299,17 @@ fn lease_refusal(error: SelectionError) -> io::Error {
         ),
     };
     io::Error::other(line)
+}
+
+/// Whether the daemon serves the stock socket: the listener it inherited
+/// when there is one, whatever `IRLUME_SOCKET` names beside it, and otherwise
+/// the configured path. A daemon that inherits a private listener keeps the
+/// legacy path and reads nothing, as one does that names a private path.
+fn serves_stock_socket(configured: &str, inherited: Option<bool>) -> bool {
+    match inherited {
+        Some(stock) => stock,
+        None => configured == irlume_common::SOCKET_PATH,
+    }
 }
 
 fn observe_ready(selected: Selection, ready: bool, built: Option<Selection>) -> BackendStatus {
@@ -782,6 +797,18 @@ mod tests {
     }
 
     #[test]
+    fn an_inherited_listener_decides_whether_the_daemon_serves_the_stock_socket() {
+        let stock = irlume_common::SOCKET_PATH;
+        let private = "/run/irlume-private.sock";
+        // No listener: the configured path decides.
+        assert!(serves_stock_socket(stock, None));
+        assert!(!serves_stock_socket(private, None));
+        // A listener: what it is decides, beside whatever the variable names.
+        assert!(serves_stock_socket(private, Some(true)));
+        assert!(!serves_stock_socket(stock, Some(false)));
+    }
+
+    #[test]
     fn backend_lease_refusal_names_the_lock_file_and_the_repair() {
         let refusal = lease_refusal(SelectionError::Untrusted).to_string();
         assert!(
@@ -930,6 +957,8 @@ mod tests {
         path: PathBuf,
         done: Arc<AtomicBool>,
         server: Option<std::thread::JoinHandle<()>>,
+        /// The loop's own pool, so a test can wait for a slot to be free.
+        slots: Arc<ConnectionSlots>,
     }
 
     impl Served {
@@ -947,6 +976,7 @@ mod tests {
                 STATUS_ROOT_RESERVED,
                 STATUS_PER_ACCOUNT,
             ));
+            let served_slots = Arc::clone(&slots);
             let server = std::thread::Builder::new()
                 .name("status-test-server".into())
                 .spawn(move || {
@@ -969,6 +999,7 @@ mod tests {
                 path,
                 done,
                 server: Some(server),
+                slots: served_slots,
             }
         }
 
@@ -1234,6 +1265,9 @@ mod tests {
         peers.let_go();
         until(|| peers.left.load(Ordering::SeqCst) == cap + 1);
         drop(held);
+        // A reply thread counts itself out inside its callback and frees its
+        // slot only after that returns: wait for the pool, not the counter.
+        until(|| served.slots.take(Some(1)).is_ok());
         assert!(
             served
                 .ask()

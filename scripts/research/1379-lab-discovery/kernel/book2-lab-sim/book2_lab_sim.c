@@ -9,7 +9,8 @@
  * and the ImgU mirror what the pinned ipu3-imgu, ov5693, ov8865 and ov7251
  * drivers publish (names, entity functions, pads, link flags, capabilities
  * and control ids) without hardware. The sensors stream through the sensor
- * model (book2_lab_sensor.c); the ImgU has no buffers. Sensor names,
+ * model (book2_lab_sensor.c); the ImgU is the behavioral model of
+ * book2_lab_imgu.c, registered on this file's ImgU device. Sensor names,
  * port order, control ranges and sizes marked synthetic are not Book 2
  * facts. Every state change userspace causes is appended to a root-only
  * debugfs log. Instances are never freed: the guest powers off after one
@@ -48,14 +49,7 @@
 #include "book2_lab_hw.h"
 #include "book2_lab_log.h"
 
-#define SIM_PIPES 2
-#define SIM_IMGU_NODES 5
 #define SIM_SENSORS 3
-
-/* From the pinned staging uapi header intel-ipu3.h. */
-#define SIM_CID_INTEL_IPU3_MODE (V4L2_CID_USER_BASE + 0x10c0 + 1)
-#define SIM_META_FMT_IPU3_PARAMS v4l2_fourcc('i', 'p', '3', 'p')
-#define SIM_META_FMT_IPU3_STAT_3A v4l2_fourcc('i', 'p', '3', 's')
 
 static unsigned int front_port;
 module_param(front_port, uint, 0444);
@@ -126,22 +120,6 @@ struct sim_sensor {
 	bool front;
 };
 
-struct sim_subdev {
-	struct sim_node node;
-	struct v4l2_subdev sd;
-	struct media_pad pads[SIM_IMGU_NODES];
-	struct sim_handler ctrls;
-};
-
-struct sim_video {
-	struct sim_node node;
-	struct video_device vdev;
-	struct media_pad pad;
-	const u32 *formats;
-	unsigned int n_formats;
-	u32 buf_type;
-};
-
 struct sim_instance {
 	u32 id;
 	/* The CIO2 device; the pinned driver, ported, owns its media graph. */
@@ -152,8 +130,7 @@ struct sim_instance {
 	struct media_device imgu_mdev;
 	struct v4l2_device imgu_v4l2;
 	struct sim_sensor sensors[SIM_SENSORS];
-	struct sim_subdev imgu[SIM_PIPES];
-	struct sim_video imgu_video[SIM_PIPES][SIM_IMGU_NODES];
+	struct book2_lab_imgu *imgu;
 	struct media_entity extra;
 	struct media_pad extra_pad;
 	bool extra_registered;
@@ -449,176 +426,6 @@ static const struct v4l2_subdev_internal_ops sim_sensor_internal_ops = {
 	.close = sim_sd_close,
 };
 
-/* CSI-2 receivers and ImgU pipes: formats and selections are recorded only. */
-
-static int sim_bridge_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *state)
-{
-	unsigned int pad;
-
-	for (pad = 0; pad < sd->entity.num_pads; pad++) {
-		struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(state, pad);
-
-		fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
-		fmt->width = 1936;
-		fmt->height = 1096;
-		fmt->field = V4L2_FIELD_NONE;
-	}
-	return 0;
-}
-
-static int sim_bridge_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
-			      struct v4l2_subdev_format *format)
-{
-	struct sim_node *node = v4l2_get_subdevdata(sd);
-	struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(state, format->pad);
-
-	*fmt = format->format;
-	book2_lab_node_record(&node->lab, "fmt", "%u %s 0x%x %ux%u", format->pad,
-			format->which == V4L2_SUBDEV_FORMAT_ACTIVE ? "active" : "try",
-			fmt->code, fmt->width, fmt->height);
-	return 0;
-}
-
-static int sim_bridge_set_selection(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
-				    struct v4l2_subdev_selection *sel)
-{
-	struct sim_node *node = v4l2_get_subdevdata(sd);
-
-	book2_lab_node_record(&node->lab, "sel", "%u 0x%x %d,%d,%ux%u", sel->pad, sel->target,
-			sel->r.left, sel->r.top, sel->r.width, sel->r.height);
-	return 0;
-}
-
-static int sim_bridge_get_selection(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
-				    struct v4l2_subdev_selection *sel)
-{
-	struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(state, sel->pad);
-
-	sel->r = (struct v4l2_rect){ 0, 0, fmt->width, fmt->height };
-	return 0;
-}
-
-static const struct v4l2_subdev_pad_ops sim_bridge_pad_ops = {
-	.get_fmt = v4l2_subdev_get_fmt,
-	.set_fmt = sim_bridge_set_fmt,
-	.get_selection = sim_bridge_get_selection,
-	.set_selection = sim_bridge_set_selection,
-};
-
-static const struct v4l2_subdev_ops sim_bridge_ops = { .pad = &sim_bridge_pad_ops };
-
-static const struct v4l2_subdev_internal_ops sim_bridge_internal_ops = {
-	.init_state = sim_bridge_init_state,
-	.open = sim_sd_open,
-	.close = sim_sd_close,
-};
-
-/* Video nodes: query and enumeration only, no buffers. */
-
-static const u32 imgu_raw_formats[] = {
-	V4L2_PIX_FMT_IPU3_SGRBG10, V4L2_PIX_FMT_IPU3_SGBRG10, V4L2_PIX_FMT_IPU3_SBGGR10,
-	V4L2_PIX_FMT_IPU3_SRGGB10,
-};
-static const u32 imgu_yuv_formats[] = { V4L2_PIX_FMT_NV12 };
-static const u32 imgu_params_formats[] = { SIM_META_FMT_IPU3_PARAMS };
-static const u32 imgu_stat_formats[] = { SIM_META_FMT_IPU3_STAT_3A };
-
-static int sim_video_open(struct file *file)
-{
-	struct sim_node *node = video_drvdata(file);
-	int ret = v4l2_fh_open(file);
-
-	if (ret)
-		return ret;
-	atomic_inc(&node->lab.opens);
-	book2_lab_node_record(&node->lab, "open", "%s", "");
-	return 0;
-}
-
-static int sim_video_release(struct file *file)
-{
-	struct sim_node *node = video_drvdata(file);
-
-	book2_lab_node_record(&node->lab, "release", "%s", "");
-	atomic_dec(&node->lab.opens);
-	return v4l2_fh_release(file);
-}
-
-static const struct v4l2_file_operations sim_video_fops = {
-	.owner = THIS_MODULE,
-	.open = sim_video_open,
-	.release = sim_video_release,
-	.unlocked_ioctl = video_ioctl2,
-};
-
-static int sim_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
-{
-	struct sim_video *v = video_drvdata(file);
-
-	strscpy(cap->driver, "ipu3-imgu", sizeof(cap->driver));
-	strscpy(cap->card, "ipu3-imgu", sizeof(cap->card));
-	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:book2-lab-sim.%u", v->node.inst->id);
-	return 0;
-}
-
-static int sim_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
-{
-	struct sim_video *v = video_drvdata(file);
-
-	if (f->type != v->buf_type || f->index >= v->n_formats)
-		return -EINVAL;
-	f->pixelformat = v->formats[f->index];
-	/* The core has no names for the private IPU3 metadata formats. */
-	if (f->pixelformat == SIM_META_FMT_IPU3_PARAMS)
-		strscpy(f->description, "IPU3 processing parameters", sizeof(f->description));
-	else if (f->pixelformat == SIM_META_FMT_IPU3_STAT_3A)
-		strscpy(f->description, "IPU3 3A statistics", sizeof(f->description));
-	return 0;
-}
-
-static int sim_g_fmt_mplane(struct file *file, void *fh, struct v4l2_format *f)
-{
-	struct sim_video *v = video_drvdata(file);
-	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
-	bool yuv = v->formats == imgu_yuv_formats;
-
-	if (f->type != v->buf_type)
-		return -EINVAL;
-	memset(pix, 0, sizeof(*pix));
-	pix->width = yuv ? 1920 : 1936;
-	pix->height = yuv ? 1080 : 1096;
-	pix->pixelformat = v->formats[0];
-	pix->field = V4L2_FIELD_NONE;
-	pix->num_planes = 1;
-	pix->plane_fmt[0].bytesperline = yuv ? 1920 : DIV_ROUND_UP(1936, 50) * 64;
-	pix->plane_fmt[0].sizeimage = pix->plane_fmt[0].bytesperline * pix->height * (yuv ? 3 : 2) / 2;
-	return 0;
-}
-
-static int sim_g_fmt_meta(struct file *file, void *fh, struct v4l2_format *f)
-{
-	struct sim_video *v = video_drvdata(file);
-
-	if (f->type != v->buf_type)
-		return -EINVAL;
-	memset(&f->fmt.meta, 0, sizeof(f->fmt.meta));
-	f->fmt.meta.dataformat = v->formats[0];
-	f->fmt.meta.buffersize = 0x10000; /* synthetic */
-	return 0;
-}
-
-static const struct v4l2_ioctl_ops sim_ioctl_ops = {
-	.vidioc_querycap = sim_querycap,
-	.vidioc_enum_fmt_vid_cap = sim_enum_fmt,
-	.vidioc_enum_fmt_vid_out = sim_enum_fmt,
-	.vidioc_enum_fmt_meta_cap = sim_enum_fmt,
-	.vidioc_enum_fmt_meta_out = sim_enum_fmt,
-	.vidioc_g_fmt_vid_cap_mplane = sim_g_fmt_mplane,
-	.vidioc_g_fmt_vid_out_mplane = sim_g_fmt_mplane,
-	.vidioc_g_fmt_meta_cap = sim_g_fmt_meta,
-	.vidioc_g_fmt_meta_out = sim_g_fmt_meta,
-};
-
 /* Links. */
 
 /* The log's link notifier calls this after it records the change. */
@@ -660,33 +467,6 @@ static int sim_v4l2_init(struct v4l2_device *v4l2, struct media_device *mdev,
 	snprintf(v4l2->name, sizeof(v4l2->name), "book2-lab %s", dev_name(&pdev->dev));
 	v4l2->mdev = mdev;
 	return v4l2_device_register(&pdev->dev, v4l2);
-}
-
-static int sim_subdev_register(struct sim_subdev *sub, struct sim_instance *inst,
-			       struct v4l2_device *v4l2, const char *name, u32 function,
-			       const unsigned long *pad_flags, unsigned int n_pads)
-{
-	unsigned int i;
-	int ret;
-
-	sim_node_init(&sub->node, inst, name);
-	v4l2_subdev_init(&sub->sd, &sim_bridge_ops);
-	sub->sd.internal_ops = &sim_bridge_internal_ops;
-	sub->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
-	sub->sd.owner = THIS_MODULE;
-	sub->sd.dev = v4l2->dev;
-	strscpy(sub->sd.name, name, sizeof(sub->sd.name));
-	sub->sd.entity.function = function;
-	v4l2_set_subdevdata(&sub->sd, &sub->node);
-	for (i = 0; i < n_pads; i++)
-		sub->pads[i].flags = pad_flags[i];
-	ret = media_entity_pads_init(&sub->sd.entity, n_pads, sub->pads);
-	if (ret)
-		return ret;
-	ret = v4l2_subdev_init_finalize(&sub->sd);
-	if (ret)
-		return ret;
-	return v4l2_device_register_subdev(v4l2, &sub->sd);
 }
 
 static void sim_sensor_controls(struct sim_sensor *s)
@@ -799,116 +579,6 @@ static int sim_sensor_register(struct sim_sensor *s, struct sim_instance *inst,
 	return v4l2_async_register_subdev_sensor(&s->sd);
 }
 
-static int sim_video_register(struct sim_video *v, struct sim_instance *inst,
-			      struct v4l2_device *v4l2, const char *name, u32 buf_type,
-			      u32 caps, const u32 *formats, unsigned int n_formats)
-{
-	bool output = buf_type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ||
-		      buf_type == V4L2_BUF_TYPE_META_OUTPUT;
-	int ret;
-
-	sim_node_init(&v->node, inst, name);
-	v->formats = formats;
-	v->n_formats = n_formats;
-	v->buf_type = buf_type;
-	strscpy(v->vdev.name, name, sizeof(v->vdev.name));
-	v->vdev.fops = &sim_video_fops;
-	v->vdev.ioctl_ops = &sim_ioctl_ops;
-	v->vdev.v4l2_dev = v4l2;
-	v->vdev.release = video_device_release_empty;
-	v->vdev.vfl_dir = output ? VFL_DIR_TX : VFL_DIR_RX;
-	v->vdev.device_caps = caps;
-	v->pad.flags = output ? MEDIA_PAD_FL_SOURCE : MEDIA_PAD_FL_SINK;
-	ret = media_entity_pads_init(&v->vdev.entity, 1, &v->pad);
-	if (ret)
-		return ret;
-	/* video_drvdata() returns this sim_video, whose first member is the node. */
-	video_set_drvdata(&v->vdev, v);
-	return video_register_device(&v->vdev, VFL_TYPE_VIDEO, -1);
-}
-
-static const struct {
-	const char *suffix;
-	u32 buf_type;
-	u32 caps;
-	const u32 *formats;
-	unsigned int n_formats;
-	bool immutable;
-} sim_imgu_nodes[SIM_IMGU_NODES] = {
-	{ "input", V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_CAP_VIDEO_OUTPUT_MPLANE,
-	  imgu_raw_formats, ARRAY_SIZE(imgu_raw_formats), false },
-	{ "parameters", V4L2_BUF_TYPE_META_OUTPUT, V4L2_CAP_META_OUTPUT,
-	  imgu_params_formats, ARRAY_SIZE(imgu_params_formats), false },
-	{ "output", V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_CAP_VIDEO_CAPTURE_MPLANE,
-	  imgu_yuv_formats, ARRAY_SIZE(imgu_yuv_formats), true },
-	{ "viewfinder", V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_CAP_VIDEO_CAPTURE_MPLANE,
-	  imgu_yuv_formats, ARRAY_SIZE(imgu_yuv_formats), false },
-	{ "3a stat", V4L2_BUF_TYPE_META_CAPTURE, V4L2_CAP_META_CAPTURE,
-	  imgu_stat_formats, ARRAY_SIZE(imgu_stat_formats), false },
-};
-
-static const char *const sim_imgu_modes[] = { "Video mode", "Still mode" };
-
-static int sim_imgu_register(struct sim_instance *inst, unsigned int pipe)
-{
-	static const unsigned long pads[SIM_IMGU_NODES] = {
-		MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE,
-		MEDIA_PAD_FL_SOURCE, MEDIA_PAD_FL_SOURCE,
-	};
-	const struct v4l2_ctrl_config mode = {
-		.ops = &sim_ctrl_ops, .id = SIM_CID_INTEL_IPU3_MODE, .name = "IPU3 Pipe Mode",
-		.type = V4L2_CTRL_TYPE_MENU, .max = ARRAY_SIZE(sim_imgu_modes) - 1, .def = 0,
-		.qmenu = sim_imgu_modes,
-	};
-	struct sim_subdev *sub = &inst->imgu[pipe];
-	char name[48];
-	unsigned int i;
-	int ret;
-
-	snprintf(name, sizeof(name), "ipu3-imgu %u", pipe);
-	sub->ctrls.node = &sub->node;
-	v4l2_ctrl_handler_init(&sub->ctrls.hdl, 1);
-	v4l2_ctrl_new_custom(&sub->ctrls.hdl, &mode, NULL);
-	if (sub->ctrls.hdl.error)
-		return sub->ctrls.hdl.error;
-	sub->sd.ctrl_handler = &sub->ctrls.hdl;
-	ret = sim_subdev_register(sub, inst, &inst->imgu_v4l2, name,
-				  MEDIA_ENT_F_PROC_VIDEO_STATISTICS, pads, SIM_IMGU_NODES);
-	if (ret)
-		return ret;
-	for (i = 0; i < SIM_IMGU_NODES; i++) {
-		snprintf(name, sizeof(name), "ipu3-imgu %u %s", pipe, sim_imgu_nodes[i].suffix);
-		ret = sim_video_register(&inst->imgu_video[pipe][i], inst, &inst->imgu_v4l2, name,
-					 sim_imgu_nodes[i].buf_type,
-					 sim_imgu_nodes[i].caps | V4L2_CAP_STREAMING | V4L2_CAP_IO_MC,
-					 sim_imgu_nodes[i].formats, sim_imgu_nodes[i].n_formats);
-		if (ret)
-			return ret;
-	}
-	return 0;
-}
-
-static int sim_imgu_links(struct sim_instance *inst, unsigned int pipe)
-{
-	struct media_entity *sd = &inst->imgu[pipe].sd.entity;
-	unsigned int i;
-	int ret;
-
-	for (i = 0; i < SIM_IMGU_NODES; i++) {
-		struct media_entity *vdev = &inst->imgu_video[pipe][i].vdev.entity;
-		u32 flags = sim_imgu_nodes[i].immutable ?
-			    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE : 0;
-
-		if (inst->imgu_video[pipe][i].pad.flags & MEDIA_PAD_FL_SOURCE)
-			ret = media_create_pad_link(vdev, 0, sd, i, flags);
-		else
-			ret = media_create_pad_link(sd, i, vdev, 0, flags);
-		if (ret)
-			return ret;
-	}
-	return 0;
-}
-
 /* The CIO2 driver's media device, through the front sensor it bound; NULL before that. */
 static struct media_device *sim_cio2_media(struct sim_instance *inst)
 {
@@ -979,12 +649,11 @@ static struct sim_instance *sim_instance_create(u32 id)
 	for (i = 0; !ret && i < SIM_SENSORS; i++)
 		if (!inst->sensors[i].sd.devnode || !sim_cio2_media(inst))
 			ret = -ENODEV;
-	for (i = 0; !ret && i < SIM_PIPES; i++)
-		ret = sim_imgu_register(inst, i);
-	if (!ret)
-		ret = v4l2_device_register_subdev_nodes(&inst->imgu_v4l2);
-	for (i = 0; !ret && i < SIM_PIPES; i++)
-		ret = sim_imgu_links(inst, i);
+	if (!ret) {
+		inst->imgu = book2_lab_imgu_register(&inst->imgu_v4l2, inst->id);
+		if (IS_ERR(inst->imgu))
+			ret = PTR_ERR(inst->imgu);
+	}
 	if (!ret)
 		ret = media_device_register(&inst->imgu_mdev);
 	return ret ? ERR_PTR(ret) : inst;
@@ -993,7 +662,7 @@ static struct sim_instance *sim_instance_create(u32 id)
 /* The sensors leave the CIO2 graph, then the CIO2 device goes, which runs the driver's removal. */
 static void sim_instance_unregister(struct sim_instance *inst)
 {
-	unsigned int i, j;
+	unsigned int i;
 
 	for (i = 0; i < SIM_SENSORS; i++) {
 		v4l2_async_unregister_subdev(&inst->sensors[i].sd);
@@ -1001,9 +670,7 @@ static void sim_instance_unregister(struct sim_instance *inst)
 	}
 	platform_device_unregister(inst->cio2_pdev);
 	media_device_unregister(&inst->imgu_mdev);
-	for (i = 0; i < SIM_PIPES; i++)
-		for (j = 0; j < SIM_IMGU_NODES; j++)
-			video_unregister_device(&inst->imgu_video[i][j].vdev);
+	book2_lab_imgu_unregister(inst->imgu);
 	v4l2_device_unregister(&inst->imgu_v4l2);
 }
 

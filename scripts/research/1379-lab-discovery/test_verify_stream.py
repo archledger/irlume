@@ -957,6 +957,94 @@ class StreamVerifierTests(unittest.TestCase):
         self.report_refused_events(case, events[:ready] + ("DETECTOR_CALIBRATED",) + events[ready:], "a calibration")
         self.events_refused(case, ((OPTICS.format(0, "released", 1), OPTICS.format(1, "released", 1)),))
 
+    def imgu_receipt(self, case, effects=None, report=None):
+        """CASE's receipt with EFFECTS, by default its expectation with the front frames imgu-import captures,
+        and with REPORT in place of its report line."""
+        dma = frames(port=0, done=3, size=lambda seq: 6469632) if case == "imgu-import" else []
+        effects = records(case, dma) if effects is None else effects
+        events = vs.STREAM_CASES[case].events
+        if report is not None:
+            events = tuple("STREAM " + report if e.startswith("STREAM ") else e for e in events)
+        return vs.check_stream(serial(case, effects, events=events), NONCE, case, 0)
+
+    def test_imgu_records_are_exact(self):
+        for case in ("imgu-pipe", "imgu-import"):
+            good = records(case, frames(port=0, done=3, size=lambda seq: 6469632) if case == "imgu-import" else [])
+            self.imgu_receipt(case, good)
+            imgu = [r for r in good if r.split(" ")[2:3] == ["imgu"]]
+            # Every streamon waits for the nodes still stopped, the fifth starts the pipe, the first STREAMOFF
+            # stops it and each node's own STREAMOFF returns its held buffers with ERROR.
+            for line in ("1 worker imgu 1 streamon input waiting 4", "1 worker imgu 1 streamon 3a_stat waiting 0",
+                         "1 worker imgu 1 start", "1 worker imgu 1 stop", "1 worker imgu 1 enable input 1",
+                         "1 worker imgu 1 returned 3a_stat 0 error"):
+                self.assertIn(line, imgu, (case, line))
+            self.assertLess(good.index("1 worker imgu 1 start"), good.index("1 kernel imgu 1 frame 1 out=1 vf=1 stat=1"))
+            self.assertLess(good.index("1 kernel imgu 1 frame 1 out=1 vf=1 stat=1"), good.index("1 worker imgu 1 stop"))
+            # Each record missing, doubled, moved past its neighbour or written by another role fails the case.
+            for i, record in enumerate(imgu):
+                variants = {"missing": without(good, record), "doubled": after(good, record, record),
+                            "claimed": swap(good, record, record.replace(" worker ", " supervisor ", 1)
+                                            .replace(" kernel ", " worker ", 1))}
+                if i + 1 < len(imgu):
+                    variants["moved"] = exchange(good, record, imgu[i + 1])
+                for name, effects in variants.items():
+                    with self.assertRaisesRegex(ValueError, "unexpected effect records", msg=(case, name, record)):
+                        self.imgu_receipt(case, effects)
+            # A record of the other pipe is not the route's.
+            other = swap(good, "1 worker imgu 1 start", "1 worker imgu 0 start")
+            with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                self.imgu_receipt(case, other)
+        # One input drives one frame: imgu-import queues one input and sees one frame.
+        frames_of = lambda case: [line for line in vs.expected_stream(case) if " frame " in line and " imgu " in line]
+        self.assertEqual(frames_of("imgu-pipe"), ["kernel imgu 1 frame 1 out=1 vf=1 stat=1",
+                                                  "kernel imgu 1 frame 2 out=2 vf=2 stat=2"])
+        self.assertEqual(frames_of("imgu-import"), ["kernel imgu 1 frame 1 out=1 vf=1 stat=1"])
+        # The output buffer held at the stop returns with ERROR.
+        self.assertIn("worker imgu 1 returned output 1 error", vs.expected_stream("imgu-pipe"))
+
+    def test_imgu_frame_sequences_start_at_one(self):
+        pipe = records("imgu-pipe", [])
+        report = next(e for e in vs.STREAM_CASES["imgu-pipe"].events if e.startswith("STREAM "))[len("STREAM "):]
+        self.assertIn(" in=1,2 out=1,2 vf=1,2 stat=1,2 ", report)
+        imported = next(e for e in vs.STREAM_CASES["imgu-import"].events if e.startswith("STREAM "))[len("STREAM "):]
+        self.assertIn(" in=1 out=1 vf=1 stat=1 ", imported)
+        # Sequences that start at 0, in the records or in the report, fail the case.
+        zero = swap(swap(pipe, "1 kernel imgu 1 frame 1 out=1 vf=1 stat=1", "1 kernel imgu 1 frame 0 out=0 vf=0 stat=0"),
+                    "1 kernel imgu 1 frame 2 out=2 vf=2 stat=2", "1 kernel imgu 1 frame 1 out=1 vf=1 stat=1")
+        with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+            self.imgu_receipt("imgu-pipe", zero)
+        for wrong in (report.replace(" in=1,2 ", " in=0,1 "), report.replace(" out=1,2 ", " out=0,1 "),
+                      report.replace(" vf=1,2 ", " vf=0,1 "), report.replace(" stat=1,2 ", " stat=0,1 "),
+                      report.replace(" out=1,2 ", " out=1,1 ")):
+            self.assertNotEqual(wrong, report)
+            with self.assertRaisesRegex(ValueError, "unexpected receipt sequence", msg=wrong):
+                self.imgu_receipt("imgu-pipe", pipe, wrong)
+        self.imgu_receipt("imgu-pipe", pipe, report)
+
+    def test_a_second_streamon_while_streaming_is_ebusy(self):
+        # After the pipe starts, a STREAMON on pipe 0's input node, which has a buffer and a disabled link,
+        # meets the device-wide streaming flag first: EBUSY (16), recorded between the start and the stop.
+        good = records("imgu-pipe", [])
+        busy = "1 worker imgu 0 streamon input busy"
+        self.assertLess(good.index("1 worker imgu 1 start"), good.index(busy))
+        self.assertLess(good.index(busy), good.index("1 worker imgu 1 stop"))
+        report = next(e for e in vs.STREAM_CASES["imgu-pipe"].events if e.startswith("STREAM "))[len("STREAM "):]
+        self.assertTrue(report.startswith("OK busy=16 "), report)
+        self.imgu_receipt("imgu-pipe", good, report)
+        # Without the record, or with it after the stop, the case fails.
+        stop = "1 worker imgu 1 stop"
+        for name, effects in (("missing", without(good, busy)), ("late", after(without(good, busy), stop, busy)),
+                              ("waiting", swap(good, busy, "1 worker imgu 0 streamon input waiting 0"))):
+            with self.assertRaisesRegex(ValueError, "unexpected effect records", msg=name):
+                self.imgu_receipt("imgu-pipe", effects, report)
+        # Without the field, or with any other result, the case fails.
+        for wrong in (report.replace("busy=16 ", "", 1), report.replace("busy=16 ", "busy=0 ", 1),
+                      report.replace("busy=16 ", "busy=22 ", 1), report.replace("busy=16 ", "busy=32 ", 1)):
+            with self.assertRaisesRegex(ValueError, "unexpected receipt sequence", msg=wrong):
+                self.imgu_receipt("imgu-pipe", good, wrong)
+        # Only imgu-pipe is granted pipe 0's input node.
+        self.assertEqual({name for name, c in vs.STREAM_CASES.items() if "ImgU pipe 0 input" in c.routes}, {"imgu-pipe"})
+
     def test_the_case_tables_agree(self):
         # The supervisor's kStreamCases and STREAM_CASES name the same cases, routes, faults and calibration.
         supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
@@ -1001,7 +1089,8 @@ class StreamVerifierTests(unittest.TestCase):
     def test_the_shared_receipts_still_verify(self):
         # Every stream case's receipt of Task 7, the first with the stage records, and, once on the share,
         # every stream case's receipt of Task 8, which adds the stop faults, of Task 9, which adds the frame
-        # faults, and of Task 10, which adds the strobe and the optics. Each task's cases are named, so a
+        # faults, of Task 10, which adds the strobe and the optics, and of Task 11, which adds the ImgU. Each
+        # task's cases are named, so a
         # receipt missing from its share fails. The receipts of Tasks 5 and 6 predate the stage records and no
         # longer meet the contract.
         artifacts = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a")
@@ -1012,9 +1101,10 @@ class StreamVerifierTests(unittest.TestCase):
         task_9 = task_8 + ("frame-faults", "frame-repeat")
         task_10 = task_9 + ("strobe-idle-then-stream", "strobe-left-armed", "cutoff-missing", "detector-absent",
                             "detector-uncalibrated")
-        self.assertEqual(set(task_10), set(vs.STREAM_CASES))
+        task_11 = ("imgu-pipe", "imgu-import")
+        self.assertEqual(set(task_10 + task_11), set(vs.STREAM_CASES))
         runs = [(artifacts / "task-7" / "cases", task_7)]
-        for task, cases in (("task-8", task_8), ("task-9", task_9), ("task-10", task_10)):
+        for task, cases in (("task-8", task_8), ("task-9", task_9), ("task-10", task_10), ("task-11", task_11)):
             if (artifacts / task / "cases").is_dir():
                 runs.append((artifacts / task / "cases", cases))
         for share, cases in runs:

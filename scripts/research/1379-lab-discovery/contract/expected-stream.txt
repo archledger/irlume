@@ -683,3 +683,128 @@ worker stage cio2 1 1 terminal 0x1555
 worker release ov7251_4-0060
 worker release ipu3-csi2_1
 worker release ipu3-cio2_1
+
+[imgu-pipe]
+supervisor control canary
+# The ImgU route: pipe 1's subdevice and its five nodes, and pipe 0's input node for the refused start.
+worker open ipu3-imgu_1
+worker open ipu3-imgu_1_input
+worker open ipu3-imgu_1_parameters
+worker open ipu3-imgu_1_output
+worker open ipu3-imgu_1_viewfinder
+worker open ipu3-imgu_1_3a_stat
+worker open ipu3-imgu_0_input
+# Four links; the output link is enabled and immutable. Enabling the input link enables the pipe.
+worker imgu 1 enable input 1
+worker link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+worker imgu 1 enable parameters 1
+worker link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+worker imgu 1 enable viewfinder 1
+worker link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+worker imgu 1 enable 3a_stat 1
+worker link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+# Formats and selections as libcamera sets them; the subdevice forces MEDIA_BUS_FMT_FIXED.
+worker fmt ipu3-imgu_1 0 active 0x1 640x480
+worker sel ipu3-imgu_1 0 0x0 0,0,640x480
+worker sel ipu3-imgu_1 0 0x100 0,0,640x480
+worker fmt ipu3-imgu_1 2 active 0x1 640x480
+worker fmt ipu3-imgu_1 3 active 0x1 640x480
+worker fmt ipu3-imgu_1_input video 0x47337069 640x480 832 399360
+worker fmt ipu3-imgu_1_output video 0x3231564e 640x480 640 460800
+worker fmt ipu3-imgu_1_viewfinder video 0x3231564e 640x480 640 460800
+# Nothing starts until every enabled node streams; the fifth STREAMON starts the pipe.
+worker imgu 1 streamon input waiting 4
+worker imgu 1 streamon parameters waiting 3
+worker imgu 1 streamon output waiting 2
+worker imgu 1 streamon viewfinder waiting 1
+worker imgu 1 streamon 3a_stat waiting 0
+worker imgu 1 start
+# The device streams, so a STREAMON on pipe 0's input node is refused before its link is looked at.
+worker imgu 0 streamon input busy
+# One frame per input, each node's sequences from 1; the first takes the one parameters buffer.
+kernel imgu 1 frame 1 out=1 vf=1 stat=1
+kernel imgu 1 frame 2 out=2 vf=2 stat=2
+# The first STREAMOFF, the output node's, stops the device; each node's own returns its held buffers.
+worker imgu 1 stop
+worker imgu 1 returned output 1 error
+worker imgu 1 returned input 0 error
+worker imgu 1 returned parameters 0 error
+worker imgu 1 returned viewfinder 0 error
+worker imgu 1 returned 3a_stat 0 error
+worker release ipu3-imgu_1
+worker release ipu3-imgu_1_input
+worker release ipu3-imgu_1_parameters
+worker release ipu3-imgu_1_output
+worker release ipu3-imgu_1_viewfinder
+worker release ipu3-imgu_1_3a_stat
+worker release ipu3-imgu_0_input
+
+[imgu-import]
+supervisor control canary
+worker open ov5693_2-0036
+worker open ipu3-csi2_0
+worker open ipu3-cio2_0
+worker open ipu3-imgu_1
+worker open ipu3-imgu_1_input
+worker open ipu3-imgu_1_parameters
+worker open ipu3-imgu_1_output
+worker open ipu3-imgu_1_viewfinder
+worker open ipu3-imgu_1_3a_stat
+# One front frame, as stream-front captures it; the worker exports the buffer of sequence 2 and stops.
+worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+worker fmt ov5693_2-0036 0 active 0x3007 2592x1944
+worker fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+worker ctrl ov5693_2-0036 0x9e0901=63591
+worker fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+worker sensor ov5693_2-0036 stream-on
+worker stage cio2 0 1 sensor-start ok
+rule dma port 0 done >=3 bytes 6469632 first 3 slots 0,1,2
+worker sensor ov5693_2-0036 standby
+worker stage cio2 0 1 sensor-stop returned
+worker stage cio2 0 1 receiver-disable enter
+worker stage cio2 0 1 receiver-readback ok
+worker stage cio2 0 1 dma-halt ok
+worker stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+worker stage cio2 0 1 buffers-returned 3 error
+worker stage cio2 0 1 pipeline-stop
+worker stage cio2 0 1 terminal 0x1555
+# The ImgU as in imgu-pipe, with the front frame's size on its input.
+worker imgu 1 enable input 1
+worker link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+worker imgu 1 enable parameters 1
+worker link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+worker imgu 1 enable viewfinder 1
+worker link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+worker imgu 1 enable 3a_stat 1
+worker link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+worker fmt ipu3-imgu_1 0 active 0x1 2592x1944
+worker sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+worker sel ipu3-imgu_1 0 0x100 0,0,2592x1944
+worker fmt ipu3-imgu_1 2 active 0x1 640x480
+worker fmt ipu3-imgu_1 3 active 0x1 640x480
+worker fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+worker fmt ipu3-imgu_1_output video 0x3231564e 640x480 640 460800
+worker fmt ipu3-imgu_1_viewfinder video 0x3231564e 640x480 640 460800
+worker imgu 1 streamon input waiting 4
+worker imgu 1 streamon parameters waiting 3
+worker imgu 1 streamon output waiting 2
+worker imgu 1 streamon viewfinder waiting 1
+worker imgu 1 streamon 3a_stat waiting 0
+worker imgu 1 start
+# The exported descriptor queued on the input node drives one frame, without a parameters buffer.
+kernel imgu 1 frame 1 out=1 vf=1 stat=1
+worker imgu 1 stop
+worker imgu 1 returned output 0 error
+worker imgu 1 returned input 0 error
+worker imgu 1 returned parameters 0 error
+worker imgu 1 returned viewfinder 0 error
+worker imgu 1 returned 3a_stat 0 error
+worker release ov5693_2-0036
+worker release ipu3-csi2_0
+worker release ipu3-cio2_0
+worker release ipu3-imgu_1
+worker release ipu3-imgu_1_input
+worker release ipu3-imgu_1_parameters
+worker release ipu3-imgu_1_output
+worker release ipu3-imgu_1_viewfinder
+worker release ipu3-imgu_1_3a_stat

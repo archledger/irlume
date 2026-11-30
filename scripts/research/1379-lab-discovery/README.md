@@ -10,8 +10,8 @@ driver itself, ported to a platform device by `cio2-port.patch` and bound
 to a simulated register block. The sensors and the ImgU mirror what the
 pinned drivers publish (names, entity functions, pads, link flags,
 capabilities and control ids); the sensors stream through the ported
-driver in the [stream cases](#stream-cases), and the ImgU has no buffers
-or streaming. The ported
+driver in the [stream cases](#stream-cases), and the ImgU is a behavioral
+model that streams in two of them. The ported
 driver's receiver and video sink pads carry `MEDIA_PAD_FL_MUST_CONNECT`,
 as the pinned driver's do, and a graph record names such a pad
 `must-connect-sink`. Sensor names,
@@ -236,7 +236,8 @@ for round in 1 2; do
         stream-ir empty-entry stream-front try-fmt link-validate shared-channel \
         halt-late halt-never receiver-stuck sensor-start-fail sensor-stop-fail \
         frame-faults frame-repeat strobe-idle-then-stream strobe-left-armed \
-        cutoff-missing detector-absent detector-uncalibrated; do
+        cutoff-missing detector-absent detector-uncalibrated \
+        imgu-pipe imgu-import; do
         python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/r$round-$case" "$case" || exit 1
     done
 done
@@ -245,7 +246,7 @@ done
 Every run needs a new receipt directory and uses its own nonce. B03 passes
 only when each of its 22 cases passes in both rounds, and the five B01/B02
 cases in `scripts/research/1379-lab-boot` still pass on an image built from
-the same revision; the stream cases pass only when each of the 18 passes in
+the same revision; the stream cases pass only when each of the 20 passes in
 both rounds from the same build. Keep `build.sha256`, `inputs.sha256`,
 `guest.config` and each case's serial log and verifier output with the
 signed source revision and tool versions. Do not attach a guest image to a
@@ -315,6 +316,8 @@ the worker's last other record. "The IR setup" is the IR sensor's link, a 640x48
 | `cutoff-missing` | `cutoff-missing` | as the strobe section says |
 | `detector-absent` | `detector-absent` | as the strobe section says |
 | `detector-uncalibrated` | no calibration | as the strobe section says |
+| `imgu-pipe` | the ImgU's five nodes of pipe 1 stream two inputs; a `STREAMON` on pipe 0's input node while they stream | nothing starts until every enabled node streams; `EBUSY` for the second pipe; one frame per input, each node's sequences from 1; a held buffer returns with `ERROR` |
+| `imgu-import` | one front frame exported with `EXPBUF` and queued on the ImgU input with `DMABUF` | the import libcamera makes: one frame from the imported buffer |
 
 Development modes, never evidence:
 

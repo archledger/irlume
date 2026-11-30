@@ -176,11 +176,11 @@ void reqbufs(const Route &r, unsigned count)
         failed("reqbufs", ENOMEM);
 }
 
-// Enables the one data link from SOURCE, the sensor, to its receiver.
-void enable_link(const Route &r, const char *source)
+// Enables the one data link from SOURCE to SINK on MEDIA, or from SOURCE to any sink when SINK is null.
+void enable_data_link(int media, const char *source, const char *sink)
 {
     media_v2_topology t {};
-    must(r.media, MEDIA_IOC_G_TOPOLOGY, &t, "topology");
+    must(media, MEDIA_IOC_G_TOPOLOGY, &t, "topology");
     std::vector<media_v2_entity> entities(t.num_entities);
     std::vector<media_v2_pad> pads(t.num_pads);
     std::vector<media_v2_link> links(t.num_links);
@@ -188,7 +188,7 @@ void enable_link(const Route &r, const char *source)
     t.ptr_pads = reinterpret_cast<uintptr_t>(pads.data());
     t.ptr_links = reinterpret_cast<uintptr_t>(links.data());
     t.ptr_interfaces = 0;
-    must(r.media, MEDIA_IOC_G_TOPOLOGY, &t, "topology");
+    must(media, MEDIA_IOC_G_TOPOLOGY, &t, "topology");
     auto entity = [&](const char *name) -> uint32_t {
         for (const auto &e : entities)
             if (!std::strncmp(e.name, name, sizeof(e.name)))
@@ -201,10 +201,11 @@ void enable_link(const Route &r, const char *source)
                 return &p;
         return nullptr;
     };
-    const uint32_t src = entity(source);
+    const uint32_t src = entity(source), dst = sink ? entity(sink) : 0;
     for (const auto &l : links) {
         const media_v2_pad *a = pad(l.source_id), *b = pad(l.sink_id);
-        if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_DATA_LINK || !a || !b || a->entity_id != src)
+        if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_DATA_LINK || !a || !b || a->entity_id != src ||
+            (sink && b->entity_id != dst))
             continue;
         media_link_desc desc {};
         desc.source.entity = src;
@@ -214,10 +215,16 @@ void enable_link(const Route &r, const char *source)
         desc.sink.index = static_cast<uint16_t>(b->index);
         desc.sink.flags = MEDIA_PAD_FL_SINK;
         desc.flags = MEDIA_LNK_FL_ENABLED;
-        must(r.media, MEDIA_IOC_SETUP_LINK, &desc, "link");
+        must(media, MEDIA_IOC_SETUP_LINK, &desc, "link");
         return;
     }
     failed("link", ENOENT);
+}
+
+// Enables the one data link from SOURCE, the sensor, to its receiver.
+void enable_link(const Route &r, const char *source)
+{
+    enable_data_link(r.media, source, nullptr);
 }
 
 // A stream's formats: the sensor's, which the receiver's sink takes, its VBLANK, and the video
@@ -361,15 +368,16 @@ void ir_setup(Route &r)
     setup(r, kIr);
 }
 
-// What the frames and events showed: sequences, sizes, words and FRAME_SYNC sequences up to LAST,
-// the case's last frame; a later event, which a delayed worker may read, is ignored except that
-// LATER notes it. For the frame faults: each frame's kernel sequence with the frame number in its
-// first word, the sequences whose last word the DMA did not write, and whether every frame was
-// whole but for that (no ERROR flag, a size of whole words, a first word that names a frame).
+// What the frames and events showed: sequences, buffer indices, sizes, words and FRAME_SYNC
+// sequences up to LAST, the case's last frame; a later event, which a delayed worker may read, is
+// ignored except that LATER notes it. For the frame faults: each frame's kernel sequence with the
+// frame number in its first word, the sequences whose last word the DMA did not write, and whether
+// every frame was whole but for that (no ERROR flag, a size of whole words, a first word that
+// names a frame).
 struct Capture {
     explicit Capture(unsigned last_sync) : last(last_sync) {}
     unsigned last;
-    std::vector<unsigned> seq;
+    std::vector<unsigned> seq, index;
     std::set<unsigned> sync, bytes;
     bool words = true;
     std::vector<std::pair<unsigned, unsigned>> pairs;
@@ -441,6 +449,7 @@ int dequeue(const Route &r, Capture &c)
         if (b.index >= r.maps.size())
             failed("dqbuf", EINVAL);
         c.seq.push_back(b.sequence);
+        c.index.push_back(b.index);
         c.bytes.insert(plane.bytesused);
         const uint8_t *frame = r.maps[b.index];
         const size_t used = plane.bytesused;
@@ -953,6 +962,338 @@ std::string detector_uncalibrated()
     return "OK idle-strobe=" + std::to_string(idle) + " " + stream + " strobe=" + std::to_string(strobe_readback(r));
 }
 
+// The ImgU route: the ImgU media device, the subdevice `ipu3-imgu 1` and its five nodes, named by
+// LAB_IMGU_MEDIA, LAB_IMGU_SUBDEV and LAB_IMGU_<node>.
+enum ImguNode { kIn, kParams, kOut, kVf, kStat, kImguNodes };
+constexpr const char *kImguVariables[kImguNodes] = {"LAB_IMGU_INPUT", "LAB_IMGU_PARAMETERS", "LAB_IMGU_OUTPUT",
+                                                    "LAB_IMGU_VIEWFINDER", "LAB_IMGU_STAT"};
+constexpr uint32_t kImguTypes[kImguNodes] = {V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_BUF_TYPE_META_OUTPUT,
+                                             V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                                             V4L2_BUF_TYPE_META_CAPTURE};
+// The output and viewfinder frames of both ImgU cases: NV12 640x480, 640 bytes per line.
+constexpr unsigned kImguWidth = 640, kImguHeight = 480, kImguLine = 640, kImguSize = 460800;
+
+struct Imgu {
+    int media = -1, subdev = -1;
+    int nodes[kImguNodes] = {-1, -1, -1, -1, -1};
+};
+
+Imgu open_imgu()
+{
+    Imgu g;
+    g.media = open_node("LAB_IMGU_MEDIA");
+    g.subdev = open_node("LAB_IMGU_SUBDEV");
+    for (unsigned i = 0; i < kImguNodes; i++)
+        g.nodes[i] = open_node(kImguVariables[i], O_NONBLOCK);
+    return g;
+}
+
+bool multiplanar(uint32_t type)
+{
+    return type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE || type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+}
+
+// A buffer as DQBUF or QUERYBUF gave it, with its one plane; b.m.planes is not kept across a copy.
+struct Buffer {
+    v4l2_buffer b {};
+    v4l2_plane plane {};
+    unsigned index() const { return b.index; }
+    unsigned bytesused() const { return multiplanar(b.type) ? plane.bytesused : b.bytesused; }
+};
+
+// A v4l2_buffer of TYPE and MEMORY for INDEX, its plane pointer set where TYPE is multiplanar.
+Buffer buffer_of(uint32_t type, uint32_t memory, unsigned index)
+{
+    Buffer buf;
+    buf.b.type = type;
+    buf.b.memory = memory;
+    buf.b.index = index;
+    if (multiplanar(type)) {
+        buf.b.m.planes = &buf.plane;
+        buf.b.length = 1;
+    }
+    return buf;
+}
+
+// REQBUFS COUNT of TYPE and MEMORY on FD: exactly COUNT, or the step fails.
+void request(int fd, uint32_t type, uint32_t memory, unsigned count)
+{
+    v4l2_requestbuffers rb {};
+    rb.count = count;
+    rb.type = type;
+    rb.memory = memory;
+    must(fd, VIDIOC_REQBUFS, &rb, "reqbufs");
+    if (rb.count != count)
+        failed("reqbufs", ENOMEM);
+}
+
+// Maps buffer INDEX of TYPE on FD: for writing on an output queue, for reading on a capture queue.
+uint8_t *map_buffer(int fd, uint32_t type, unsigned index, size_t &length)
+{
+    Buffer buf = buffer_of(type, V4L2_MEMORY_MMAP, index);
+    must(fd, VIDIOC_QUERYBUF, &buf.b, "querybuf");
+    const bool output = type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE || type == V4L2_BUF_TYPE_META_OUTPUT;
+    length = multiplanar(type) ? buf.plane.length : buf.b.length;
+    const off_t offset = multiplanar(type) ? buf.plane.m.mem_offset : buf.b.m.offset;
+    void *p = mmap(nullptr, length, output ? PROT_READ | PROT_WRITE : PROT_READ, MAP_SHARED, fd, offset);
+    if (p == MAP_FAILED)
+        failed("mmap", errno);
+    return static_cast<uint8_t *>(p);
+}
+
+// QBUF of buffer INDEX of TYPE on FD with BYTESUSED, from DMABUF when it is not negative.
+void queue(int fd, uint32_t type, unsigned index, unsigned bytesused = 0, int dmabuf = -1)
+{
+    Buffer buf = buffer_of(type, dmabuf < 0 ? V4L2_MEMORY_MMAP : V4L2_MEMORY_DMABUF, index);
+    if (multiplanar(type)) {
+        buf.plane.bytesused = bytesused;
+        // vb2 checks bytesused against the length userspace gives for an imported plane.
+        if (dmabuf >= 0) {
+            buf.plane.m.fd = dmabuf;
+            buf.plane.length = bytesused;
+        }
+    } else {
+        buf.b.bytesused = bytesused;
+    }
+    must(fd, VIDIOC_QBUF, &buf.b, "qbuf");
+}
+
+// Dequeues one buffer of TYPE on FD, polling for up to 10 s; ERROR, a timestamp that is not
+// monotonic or none fails the step.
+Buffer dequeue_imgu(int fd, uint32_t type, uint32_t memory = V4L2_MEMORY_MMAP)
+{
+    const long deadline = now_ms() + kDequeueMs;
+    for (;;) {
+        Buffer buf = buffer_of(type, memory, 0);
+        if (xioctl(fd, VIDIOC_DQBUF, &buf.b) == 0) {
+            if ((buf.b.flags & V4L2_BUF_FLAG_ERROR) ||
+                (buf.b.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) != V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC ||
+                (!buf.b.timestamp.tv_sec && !buf.b.timestamp.tv_usec))
+                failed("imgu-dqbuf", EIO);
+            return buf;
+        }
+        if (errno != EAGAIN)
+            failed("imgu-dqbuf", errno);
+        const long left = deadline - now_ms();
+        if (left <= 0)
+            failed("imgu-dqbuf", ETIMEDOUT);
+        pollfd p = {fd, POLLIN | POLLOUT, 0};
+        if (poll(&p, 1, static_cast<int>(left)) < 0 && errno != EINTR)
+            failed("poll", errno);
+    }
+}
+
+int stream(int fd, uint32_t type, unsigned long request)
+{
+    int t = static_cast<int>(type);
+    return xioctl(fd, request, &t) == 0 ? 0 : errno;
+}
+
+// The ImgU's links, formats and selections for an input of PIXELFORMAT and its bus size, as
+// libcamera sets them: the four mutable links, the input pad's format, crop and compose, the
+// output and viewfinder pads, then the video formats. Returns the statistics buffersize.
+unsigned imgu_configure(const Imgu &g, uint32_t pixelformat, unsigned width, unsigned height, unsigned bytesperline,
+                        unsigned sizeimage)
+{
+    enable_data_link(g.media, "ipu3-imgu 1 input", "ipu3-imgu 1");
+    enable_data_link(g.media, "ipu3-imgu 1 parameters", "ipu3-imgu 1");
+    enable_data_link(g.media, "ipu3-imgu 1", "ipu3-imgu 1 viewfinder");
+    enable_data_link(g.media, "ipu3-imgu 1", "ipu3-imgu 1 3a stat");
+    v4l2_subdev_format f = bus_format(MEDIA_BUS_FMT_FIXED, width, height);
+    must(g.subdev, VIDIOC_SUBDEV_S_FMT, &f, "imgu-fmt");
+    if (f.format.width != width || f.format.height != height)
+        failed("imgu-fmt", EINVAL);
+    for (uint32_t target : {V4L2_SEL_TGT_CROP, V4L2_SEL_TGT_COMPOSE}) {
+        v4l2_subdev_selection sel {};
+        sel.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+        sel.pad = 0;
+        sel.target = target;
+        sel.r = {0, 0, width, height};
+        must(g.subdev, VIDIOC_SUBDEV_S_SELECTION, &sel, "imgu-sel");
+    }
+    for (unsigned pad : {2U, 3U}) {
+        v4l2_subdev_format out = bus_format(MEDIA_BUS_FMT_FIXED, kImguWidth, kImguHeight);
+        out.pad = pad;
+        must(g.subdev, VIDIOC_SUBDEV_S_FMT, &out, "imgu-fmt");
+    }
+    for (unsigned i : {kIn, kOut, kVf}) {
+        v4l2_format vf {};
+        vf.type = kImguTypes[i];
+        vf.fmt.pix_mp.width = i == kIn ? width : kImguWidth;
+        vf.fmt.pix_mp.height = i == kIn ? height : kImguHeight;
+        vf.fmt.pix_mp.pixelformat = i == kIn ? pixelformat : V4L2_PIX_FMT_NV12;
+        vf.fmt.pix_mp.field = V4L2_FIELD_NONE;
+        vf.fmt.pix_mp.num_planes = 1;
+        must(g.nodes[i], VIDIOC_S_FMT, &vf, "imgu-video-fmt");
+        if (vf.fmt.pix_mp.plane_fmt[0].bytesperline != (i == kIn ? bytesperline : kImguLine) ||
+            vf.fmt.pix_mp.plane_fmt[0].sizeimage != (i == kIn ? sizeimage : kImguSize))
+            failed("imgu-video-fmt", EINVAL);
+    }
+    v4l2_format meta {};
+    meta.type = V4L2_BUF_TYPE_META_CAPTURE;
+    must(g.nodes[kStat], VIDIOC_G_FMT, &meta, "imgu-meta-fmt");
+    if (!meta.fmt.meta.buffersize)
+        failed("imgu-meta-fmt", EINVAL);
+    return meta.fmt.meta.buffersize;
+}
+
+// STREAMON on each of the five nodes in order; each must succeed.
+void imgu_streamon(const Imgu &g)
+{
+    for (unsigned i = 0; i < kImguNodes; i++)
+        if (int e = stream(g.nodes[i], kImguTypes[i], VIDIOC_STREAMON))
+            failed("imgu-streamon", e);
+}
+
+// The first STREAMOFF, the output node's, stops the device: its result; then the other four nodes.
+int imgu_streamoff(const Imgu &g)
+{
+    const int out = stream(g.nodes[kOut], kImguTypes[kOut], VIDIOC_STREAMOFF);
+    for (unsigned i : {kIn, kParams, kVf, kStat})
+        if (int e = stream(g.nodes[i], kImguTypes[i], VIDIOC_STREAMOFF))
+            failed("imgu-streamoff", e);
+    return out;
+}
+
+// Whether every word of an output or viewfinder frame is the transform of the input IN of
+// IN_SIZE bytes: in the Y plane the input's word at the same offset, or 0 past the input, xor
+// the word's index; in the UV plane 0x8080808080808080.
+bool transformed(const uint8_t *frame, size_t used, const uint8_t *in, size_t in_size)
+{
+    if (used != kImguSize)
+        return false;
+    const size_t y = static_cast<size_t>(kImguLine) * kImguHeight;
+    for (size_t o = 0; o < used; o += 8) {
+        const uint64_t want = o < y ? (o + 8 <= in_size ? word(in, o) : 0) ^ (o >> 3) : 0x8080808080808080ULL;
+        if (word(frame, o) != want)
+            return false;
+    }
+    return true;
+}
+
+// The sequences the ImgU gave, per node, and whether every frame was the input's transform.
+struct ImguFrames {
+    std::vector<unsigned> in, out, vf, stat;
+    unsigned params = 0;
+    bool words = true;
+};
+
+// The capture buffers of one frame, queued before its input, and the input itself; then the
+// frame's buffers dequeued and checked against the input IN.
+void imgu_frame(const Imgu &g, ImguFrames &f, unsigned index, const uint8_t *const maps[], unsigned statsize,
+                const uint8_t *in, size_t in_size, unsigned bytesused, int dmabuf)
+{
+    for (unsigned i : {kOut, kVf, kStat})
+        queue(g.nodes[i], kImguTypes[i], index);
+    queue(g.nodes[kIn], kImguTypes[kIn], dmabuf < 0 ? index : 0, bytesused, dmabuf);
+    const Buffer out = dequeue_imgu(g.nodes[kOut], kImguTypes[kOut]);
+    const Buffer vf = dequeue_imgu(g.nodes[kVf], kImguTypes[kVf]);
+    const Buffer stat = dequeue_imgu(g.nodes[kStat], kImguTypes[kStat]);
+    const Buffer input = dequeue_imgu(g.nodes[kIn], kImguTypes[kIn], dmabuf < 0 ? V4L2_MEMORY_MMAP : V4L2_MEMORY_DMABUF);
+    f.out.push_back(out.b.sequence);
+    f.vf.push_back(vf.b.sequence);
+    f.stat.push_back(stat.b.sequence);
+    f.in.push_back(input.b.sequence);
+    f.words = f.words && stat.bytesused() == statsize && out.index() == index && vf.index() == index &&
+              transformed(maps[0], out.bytesused(), in, in_size) && transformed(maps[1], vf.bytesused(), in, in_size);
+}
+
+std::string imgu_report(const ImguFrames &f, unsigned statsize)
+{
+    return "frames=" + std::to_string(f.in.size()) + " in=" + join(f.in) + " out=" + join(f.out) + " vf=" +
+           join(f.vf) + " stat=" + join(f.stat) + " params=" + std::to_string(f.params) + " statsize=" +
+           std::to_string(statsize) + " words=" + (f.words && !f.in.empty() ? "ok" : "bad");
+}
+
+// Four links; formats and selections; buffers on all five nodes; STREAMON each, the fifth starting
+// the pipe; a STREAMON on pipe 0's input node, refused while the device streams; two frames, the
+// first with the one parameters buffer; one output buffer held; STREAMOFF the output node, then
+// the others.
+std::string imgu_pipe()
+{
+    constexpr unsigned kFrames = 2, kInputSize = 399360;
+    const Imgu g = open_imgu();
+    const int pipe0 = open_node("LAB_IMGU0_INPUT", O_NONBLOCK);
+    const unsigned statsize = imgu_configure(g, V4L2_PIX_FMT_IPU3_SGRBG10, 640, 480, 832, kInputSize);
+    for (unsigned i = 0; i < kImguNodes; i++)
+        request(g.nodes[i], kImguTypes[i], V4L2_MEMORY_MMAP, i == kParams ? 1 : kFrames);
+    size_t length = 0;
+    uint8_t *inputs[kFrames], *params = map_buffer(g.nodes[kParams], kImguTypes[kParams], 0, length);
+    const size_t params_size = length;
+    const uint8_t *outputs[kFrames][2];
+    for (unsigned k = 0; k < kFrames; k++) {
+        inputs[k] = map_buffer(g.nodes[kIn], kImguTypes[kIn], k, length);
+        if (length < kInputSize)
+            failed("mmap", EINVAL);
+        outputs[k][0] = map_buffer(g.nodes[kOut], kImguTypes[kOut], k, length);
+        outputs[k][1] = map_buffer(g.nodes[kVf], kImguTypes[kVf], k, length);
+    }
+    imgu_streamon(g);
+    // vb2 calls the driver's start only for a queue with a buffer.
+    request(pipe0, kImguTypes[kIn], V4L2_MEMORY_MMAP, 1);
+    const int busy = stream(pipe0, kImguTypes[kIn], VIDIOC_STREAMON);
+    std::memset(params, 0, params_size);
+    queue(g.nodes[kParams], kImguTypes[kParams], 0, static_cast<unsigned>(params_size));
+    ImguFrames f;
+    for (unsigned k = 0; k < kFrames; k++) {
+        // A synthetic input: each word names its frame and its index.
+        for (size_t o = 0; o < kInputSize; o += 8) {
+            const uint64_t w = (static_cast<uint64_t>(k + 1) << 56) ^ ((o >> 3) * 0x9e3779b97f4a7c15ULL);
+            for (unsigned i = 0; i < 8; i++)
+                inputs[k][o + i] = static_cast<uint8_t>(w >> (8 * i));
+        }
+        imgu_frame(g, f, k, outputs[k], statsize, inputs[k], kInputSize, kInputSize, -1);
+        if (k == 0) {
+            dequeue_imgu(g.nodes[kParams], kImguTypes[kParams]);
+            f.params++;
+        }
+    }
+    // Held at the stop: no input is queued to take it.
+    queue(g.nodes[kOut], kImguTypes[kOut], 0);
+    const int off = imgu_streamoff(g);
+    return "OK busy=" + std::to_string(busy) + " " + imgu_report(f, statsize) + " streamoff=" + std::to_string(off);
+}
+
+// The front setup and one frame, dequeued and checked; EXPBUF of its buffer; STREAMOFF of the front
+// queue; the ImgU as in imgu-pipe, with the front frame's size on its input, which imports the
+// descriptor with DMABUF; one frame.
+std::string imgu_import()
+{
+    Route r = open_front();
+    const Imgu g = open_imgu();
+    setup(r, kFront);
+    Capture c(2);
+    if (int e = dequeue(r, c))
+        failed("dqbuf", e);
+    drain_events(r, c);
+    if (c.seq != std::vector<unsigned> {2} || !c.words)
+        failed("frame", EINVAL);
+    const unsigned index = c.index[0];
+    v4l2_exportbuffer eb {};
+    eb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    eb.index = index;
+    eb.plane = 0;
+    eb.flags = O_RDONLY | O_CLOEXEC;
+    must(r.video, VIDIOC_EXPBUF, &eb, "expbuf");
+    if (int e = streamoff(r))
+        failed("streamoff", e);
+    const unsigned statsize = imgu_configure(g, kFront.pixelformat, kFront.width, kFront.height, kFront.bytesperline,
+                                             kFront.sizeimage);
+    request(g.nodes[kIn], kImguTypes[kIn], V4L2_MEMORY_DMABUF, 1);
+    for (unsigned i : {kParams, kOut, kVf, kStat})
+        request(g.nodes[i], kImguTypes[i], V4L2_MEMORY_MMAP, 1);
+    size_t length = 0;
+    const uint8_t *outputs[2] = {map_buffer(g.nodes[kOut], kImguTypes[kOut], 0, length),
+                                 map_buffer(g.nodes[kVf], kImguTypes[kVf], 0, length)};
+    imgu_streamon(g);
+    ImguFrames f;
+    imgu_frame(g, f, 0, outputs, statsize, r.maps[index], kFront.sizeimage, kFront.sizeimage, eb.fd);
+    close(eb.fd);
+    const int off = imgu_streamoff(g);
+    return "OK front=" + std::to_string(c.seq[0]) + " " + imgu_report(f, statsize) + " streamoff=" +
+           std::to_string(off);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1000,6 +1341,10 @@ int main(int argc, char **argv)
             line = detector_absent();
         else if (name == "detector-uncalibrated")
             line = detector_uncalibrated();
+        else if (name == "imgu-pipe")
+            line = imgu_pipe();
+        else if (name == "imgu-import")
+            line = imgu_import();
         else
             failed("case", EINVAL);
     } catch (const Failure &f) {

@@ -162,8 +162,8 @@ impl RgbView<'_> {
         if self.width == 0 || self.height == 0 {
             return [0.0; 3];
         }
-        let x = x.clamp(0, self.width as i32 - 1) as usize;
-        let y = y.clamp(0, self.height as i32 - 1) as usize;
+        let x = x.clamp(0, i32::try_from(self.width).map_or(i32::MAX, |v| v - 1)) as usize;
+        let y = y.clamp(0, i32::try_from(self.height).map_or(i32::MAX, |v| v - 1)) as usize;
         let i = (y * self.width as usize + x) * 3;
         match self.data.get(i..i + 3) {
             Some(px) => [px[0] as f32, px[1] as f32, px[2] as f32],
@@ -206,8 +206,8 @@ impl Grey8View<'_> {
         if self.width == 0 || self.height == 0 {
             return 0.0;
         }
-        let x = x.clamp(0, self.width as i32 - 1) as usize;
-        let y = y.clamp(0, self.height as i32 - 1) as usize;
+        let x = x.clamp(0, i32::try_from(self.width).map_or(i32::MAX, |v| v - 1)) as usize;
+        let y = y.clamp(0, i32::try_from(self.height).map_or(i32::MAX, |v| v - 1)) as usize;
         let i = y * self.width as usize + x;
         self.data.get(i).map(|&p| p as f32).unwrap_or(0.0)
     }
@@ -555,6 +555,31 @@ mod tests {
         for (x, y) in [(far, 0.5), (0.5, far), (far, far)] {
             let _ = rgb.sample_bilinear(x, y);
             let _ = grey.sample_bilinear(x, y);
+        }
+    }
+
+    #[test]
+    fn sampling_a_frame_wider_than_i32_reads_black() {
+        // #1452: `width as i32 - 1` overflowed at 2^31 and gave an inverted
+        // clamp bound above it.
+        for (width, height) in [
+            (1u32 << 31, 1u32),
+            (u32::MAX, 1),
+            (1, 1 << 31),
+            (1, u32::MAX),
+        ] {
+            let rgb = RgbView {
+                data: &[],
+                width,
+                height,
+            };
+            let grey = Grey8View {
+                data: &[],
+                width,
+                height,
+            };
+            assert_eq!(rgb.sample_bilinear(3.0, 0.0), [0.0; 3]);
+            assert_eq!(grey.sample_bilinear(3.0, 0.0), [0.0; 3]);
         }
     }
 

@@ -41,7 +41,8 @@ HALTED = re.compile(r"dma ([0-3]) halted ")
 # sensor-stop-fail and in no other case.
 CANNOT_HALT = re.compile(r"\[ *[0-9]+\.[0-9]+\] ipu3-cio2 \S+: DMA [0-9]+ can not be halted")
 STOP_FAILED = re.compile(r"\[ *[0-9]+\.[0-9]+\] \S+ \S+: disabling streaming failed \(-5\)")
-# The suffix of a repeated rule's occurrence: the last frame record of its block.
+# The suffix any occurrence of a judging rule may carry, and every occurrence of a repeated rule but the
+# last of its stream must: the last frame record of its block.
 ENDS = re.compile(r"(rule .*) ends (start|done) ([0-9]+)")
 
 
@@ -306,12 +307,12 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
     # comparison. The same rule line may stand again for that port: each occurrence is a block of
     # its own, the exact lines between the blocks (a frame fault's record among them) keep their
     # places, and the rule judges the blocks of each stream together, in order. A stream begins at
-    # the stream-on record of the port's sensor, so every stream numbers its frames from 0. An
-    # occurrence of a repeated rule may end "ends <start or done> <seq>", the last frame record of
-    # its block, and every occurrence but the last of its stream must: that pins the exact lines
-    # after the block to that frame event. The suffix is not part of the rule's identity. An ignore
-    # rule claims nothing: it adds no token, and its port's frame records, wherever they stand, are
-    # left out of the comparison.
+    # the stream-on record of the port's sensor, so every stream numbers its frames from 0. Any
+    # occurrence of a judging rule may end "ends <start or done> <seq>", the last frame record of
+    # its block, and every occurrence of a repeated rule but the last of its stream must: that pins
+    # the exact lines after the block to that frame event. The suffix is not part of the rule's
+    # identity. An ignore rule claims nothing and names no ends: it adds no token, and its port's
+    # frame records, wherever they stand, are left out of the comparison.
     rules, first, ends, exact, streams = {}, {}, {}, [], Counter()
     for line in expected_stream(case):
         if line.startswith("rule "):

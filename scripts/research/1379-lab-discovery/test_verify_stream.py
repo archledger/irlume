@@ -1204,6 +1204,13 @@ class StreamWorkerTests(unittest.TestCase):
         self.assertEqual(self.harness(4, "0,1,2,3,4,5"), "0-4")
         self.assertEqual(self.harness(4, "0,1", "2,3,4", "5"), "0-4")
 
+    def test_a_reported_streamon_is_measured(self):
+        # A report's streamon= field is the result STREAMON gave, never a literal that a failure would
+        # have to throw before reaching.
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        self.assertNotRegex(worker, r'"[^"\n]*streamon=[0-9]')
+        self.assertIn('" streamon=" + std::to_string(started)', worker)
+
     def test_each_case_bounds_its_events(self):
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         functions = dict(re.findall(r"\n(?:std::string|int|void) ([a-z_]+)\([^)]*\)\n\{\n(.*?)\n\}\n", worker, re.S))

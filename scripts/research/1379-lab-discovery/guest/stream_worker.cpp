@@ -659,15 +659,19 @@ std::string link_validate()
     receiver_format(r, bus_format(MEDIA_BUS_FMT_SBGGR10_1X10, 640, 480));
     video_format(r, V4L2_PIX_FMT_IPU3_Y10, 640, 480, 832, 399360);
     const int code = one_start(r);
-    ir_setup(r);
+    prepare(r, kIr);
+    const int started = streamon(r);
+    const std::string starts = "OK disabled=" + std::to_string(disabled) + " default=" +
+                               std::to_string(receiver_default) + " size=" + std::to_string(size) + " code=" +
+                               std::to_string(code) + " streamon=" + std::to_string(started);
+    if (started)
+        return starts;
     Capture c(5);
     for (unsigned i = 0; i < kBuffers; i++)
         if (int e = dequeue(r, c))
             failed("dqbuf", e);
     drain_events(r, c);
-    return "OK disabled=" + std::to_string(disabled) + " default=" + std::to_string(receiver_default) +
-           " size=" + std::to_string(size) + " code=" + std::to_string(code) + " streamon=0 " + summary(c).substr(3) +
-           " streamoff=" + std::to_string(streamoff(r));
+    return starts + " " + summary(c).substr(3) + " streamoff=" + std::to_string(streamoff(r));
 }
 
 // Dequeues one buffer of R's video node, polling for up to MS: its index, or -1 when none came.

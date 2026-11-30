@@ -2996,6 +2996,7 @@ mod tests {
     fn the_template_key_moves_at_startup_not_during_authentication() {
         use crate::envelope::PolicyKind;
         let _g = ENV_LOCK.lock().unwrap();
+        let _state = crate::testenv::StateRoot::set("tk-move");
         let dir = crate::test_tmp_dir("tk-move");
         std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", &dir);
         let _ = std::fs::remove_dir_all(&dir);

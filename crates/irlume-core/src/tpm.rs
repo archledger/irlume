@@ -7695,7 +7695,14 @@ UV+HrKUsvUeCjP7HZkREwl0xt89H9c1TiNQqTpXicwE4D1NeDA5ountiSQ==
             !old_template.is_empty() && template_kept,
             "the template key's envelope keeps its bytes"
         );
-        let entry = |kind: &str| json!({ "user": "alice", "kind": kind, "boot_id": boot });
+        // A template key's receipt names the backend its store belongs to; a
+        // keyring secret is one store and its receipt does not.
+        let entry = |kind: &str| match kind {
+            "template_key" => {
+                json!({ "user": "alice", "kind": kind, "boot_id": boot, "backend": "hybrid" })
+            }
+            _ => json!({ "user": "alice", "kind": kind, "boot_id": boot }),
+        };
         assert_eq!(
             after_template,
             with_field(&before_moves, "moves", json!([entry("template_key")])),

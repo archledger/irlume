@@ -55,8 +55,22 @@ pub(crate) struct UnitFile {
     /// Each drop-in with the file it names, which is `None` when that file
     /// is not a root-owned regular file that group and others cannot write.
     pub drop_ins: Vec<(String, Option<Identity>)>,
+    /// `Unit.Conditions` and `Unit.Asserts`: empty in the stock layout.
+    pub conditions: Vec<Condition>,
+    pub asserts: Vec<Condition>,
     pub transient: bool,
     pub need_daemon_reload: bool,
+}
+
+/// One row of `Unit.Conditions` or `Unit.Asserts`: the setting, whether it
+/// is a triggering one, whether it is negated, and its parameter. The
+/// result of the last evaluation is not kept.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Condition {
+    pub kind: String,
+    pub trigger: bool,
+    pub negate: bool,
+    pub parameter: String,
 }
 
 impl UnitFile {
@@ -335,6 +349,20 @@ pub(crate) fn admit(
         }
         if state.job.is_some() {
             return refuse(Busy, "Unit.Job", format!("{name} has a job"));
+        }
+        // A condition or an assert lets the manager skip or fail the start
+        // while the unit still looks admitted.
+        for (property, rows) in [
+            ("Unit.Conditions", &unit.conditions),
+            ("Unit.Asserts", &unit.asserts),
+        ] {
+            if let Some(first) = rows.first() {
+                return refuse(
+                    Unsupported,
+                    property,
+                    format!("{name}: not empty, the first is {}", first.kind),
+                );
+            }
         }
         // The fragment names the packaged file, by inode and never by its
         // printed path.

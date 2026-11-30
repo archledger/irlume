@@ -10,7 +10,7 @@
 //! must have that shape, or the reply is refused. No reply text is ever
 //! parsed as output.
 
-use super::admit::{Bind, ExecRow};
+use super::admit::{Bind, Condition, ExecRow};
 use serde_json::Value as Json;
 use std::fmt;
 
@@ -195,6 +195,28 @@ impl Typed {
                     destination,
                     ignore,
                     flags,
+                })
+            })
+            .collect()
+    }
+
+    /// The rows of `Unit.Conditions` or `Unit.Asserts`: setting, trigger,
+    /// negation, parameter and the last result, which is not kept.
+    pub(crate) fn conditions(self) -> Result<Vec<Condition>, Shape> {
+        self.list()?
+            .into_iter()
+            .map(|row| {
+                let fields = row.row(5)?;
+                let mut fields = fields.into_iter();
+                let kind = fields.next().unwrap().text()?;
+                let trigger = fields.next().unwrap().boolean()?;
+                let negate = fields.next().unwrap().boolean()?;
+                let parameter = fields.next().unwrap().text()?;
+                Ok(Condition {
+                    kind,
+                    trigger,
+                    negate,
+                    parameter,
                 })
             })
             .collect()

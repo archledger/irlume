@@ -318,6 +318,96 @@ fn effective_units_cannot_start_stop_or_trigger_another_service() {
     }
 }
 
+/// One `Condition*=` or `Assert*=` row, as `Unit.Conditions` and
+/// `Unit.Asserts` print it.
+fn condition(kind: &str) -> Value {
+    typed(
+        "a(sbbsi)",
+        json!([[kind, false, false, "/etc/irlume/skip", 0]]),
+    )
+}
+
+#[test]
+fn a_condition_or_an_assert_on_either_unit_refuses() {
+    for (unit, property, kind) in [
+        (SERVICE_UNIT, "Conditions", "ConditionPathExists"),
+        (SOCKET_UNIT, "Conditions", "ConditionPathExists"),
+        (SERVICE_UNIT, "Asserts", "AssertPathExists"),
+        (SOCKET_UNIT, "Asserts", "AssertPathExists"),
+    ] {
+        let name = format!("{unit} {property}");
+        let (found, detail, reason) = refused_with(&name, |host| {
+            host.script
+                .replaced
+                .insert((unit, "Unit", property), condition(kind));
+        });
+        assert_eq!(found, format!("Unit.{property}"), "{name}: {detail}");
+        assert_eq!(reason, PlatformReason::Unsupported, "{name}: {detail}");
+    }
+}
+
+#[test]
+fn a_condition_or_an_assert_that_appears_after_admission_is_a_changed_unit() {
+    use irlume_common::backend_activation::{
+        ActivationError, RecheckReason, UnitsAfterFailedResume,
+    };
+    for (unit, property, kind) in [
+        (SERVICE_UNIT, "Conditions", "ConditionPathExists"),
+        (SOCKET_UNIT, "Asserts", "AssertPathExists"),
+    ] {
+        let name = format!("{unit} {property}");
+        let mut host = Scripted::running();
+        host.script.confirm = Some(4242);
+        host.script.daemon_pids.insert(4242);
+        // Admitted with empty lists while running; the entry is there once
+        // the units are stopped, at the recheck before the commit.
+        host.script
+            .stopped
+            .insert((unit, "Unit", property), condition(kind));
+        let mut adapter = Systemd::new(host, Backend::LiteRt);
+        let outcome = adapter.change(true);
+        // The resume reads the entry again too, so nothing is started and
+        // both units are proven stopped.
+        assert!(
+            matches!(
+                &outcome,
+                Err(ActivationError::ResumeFailed {
+                    refused,
+                    units: UnitsAfterFailedResume::Stopped,
+                    ..
+                }) if matches!(**refused, ActivationError::Recheck(RecheckReason::UnitsChanged))
+            ),
+            "{name}: {outcome:?}"
+        );
+        assert!(adapter.host.published.is_empty(), "{name}");
+        assert!(adapter.host.started_units().is_empty(), "{name}");
+        let (found, _) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(found, format!("Unit.{property}"), "{name}");
+    }
+}
+
+#[test]
+fn a_reverse_edge_that_carries_a_stop_outward_refuses() {
+    for property in [
+        "ConsistsOf",
+        "RequiredBy",
+        "BoundBy",
+        "RequisiteOf",
+        "PropagatesStopTo",
+    ] {
+        for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+            let name = format!("{unit} {property}");
+            let (found, detail, reason) = refused_with(&name, |host| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", property), typed("as", json!(["x.service"])));
+            });
+            assert_eq!(found, format!("Unit.{property}"), "{name}: {detail}");
+            assert_eq!(reason, PlatformReason::Unsupported, "{name}: {detail}");
+        }
+    }
+}
+
 #[test]
 fn a_display_manager_object_that_is_not_loaded_is_refused() {
     let (property, _, reason) = refused_with("LightDM LoadState", |host| {

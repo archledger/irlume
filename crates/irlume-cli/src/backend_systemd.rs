@@ -457,6 +457,17 @@ impl<H: Host> Systemd<H> {
             drop_ins.push((path, identity));
         }
         drop_ins.sort();
+        let mut checks = |property: &'static str| {
+            self.get(object, "Unit", property, "a(sbbsi)")
+                .and_then(|rows| rows.conditions().map_err(Unread::from))
+                .map(|mut rows| {
+                    rows.sort();
+                    rows
+                })
+                .map_err(|error| (property, error))
+        };
+        let conditions = checks("Unit.Conditions")?;
+        let asserts = checks("Unit.Asserts")?;
         Ok(UnitFile {
             id,
             load_state,
@@ -464,6 +475,8 @@ impl<H: Host> Systemd<H> {
             fragment_path,
             fragment: Some(fragment),
             drop_ins,
+            conditions,
+            asserts,
             transient: read!(self, object, "Unit", "Transient", "b", boolean)?,
             need_daemon_reload: read!(self, object, "Unit", "NeedDaemonReload", "b", boolean)?,
         })
@@ -603,6 +616,13 @@ impl<H: Host> Systemd<H> {
             ("Unit.Requisite", &[]),
             ("Unit.BindsTo", &[]),
             ("Unit.Upholds", &[]),
+            // The reverse edges along which a stop of this unit reaches
+            // another one, which the switch would not start again.
+            ("Unit.ConsistsOf", &[]),
+            ("Unit.RequiredBy", &[]),
+            ("Unit.BoundBy", &[]),
+            ("Unit.RequisiteOf", &[]),
+            ("Unit.PropagatesStopTo", &[]),
             ("Unit.OnFailure", &[]),
             ("Unit.OnSuccess", &[]),
             ("Unit.Triggers", triggers),
@@ -1459,6 +1479,21 @@ impl<H: Host> Systemd<H> {
                 "units".to_owned(),
                 "the loaded units or the package changed since the admission".to_owned(),
             )),
+            // The admission required both lists empty, so an entry is a change.
+            Err(refusal)
+                if self.admitted.is_some()
+                    && refusal.reason == PlatformReason::Unsupported
+                    && matches!(
+                        refusal.property.as_str(),
+                        "Unit.Conditions" | "Unit.Asserts"
+                    ) =>
+            {
+                Some((
+                    RecheckReason::UnitsChanged,
+                    refusal.property,
+                    refusal.detail,
+                ))
+            }
             Err(refusal) => Some((recheck_reason(&refusal), refusal.property, refusal.detail)),
         };
         match refused {

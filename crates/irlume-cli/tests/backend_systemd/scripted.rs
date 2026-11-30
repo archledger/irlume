@@ -236,6 +236,14 @@ impl Scripted {
         at(event) < at(later)
     }
 
+    /// The units a start was asked for, in order.
+    pub(super) fn started_units(&self) -> Vec<&str> {
+        self.log
+            .iter()
+            .filter_map(|line| line.strip_prefix("run:Systemctl --system start "))
+            .collect()
+    }
+
     pub(super) fn asked(&self, needle: &str) -> bool {
         self.log.iter().any(|line| line.contains(needle))
     }

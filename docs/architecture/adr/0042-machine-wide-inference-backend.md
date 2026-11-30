@@ -332,3 +332,15 @@ start the known socket and service through systemd.
 - `crates/irlume-cli/tests/backend_systemd.rs`: replay the Bookworm typed
   capture, mutate admission properties, order the locks and actions, and
   require authenticated readiness. No host manager commands run.
+
+## Amendment 2026-11-30: conditions, asserts and reverse stop edges are pinned
+
+Section 6.3 also pins `Unit.Conditions` and `Unit.Asserts` empty on both
+units: a trusted drop-in with `ConditionPathExists=` would otherwise let
+the manager skip the start while the unit still looks admitted. The pinned
+direct dependencies now include the reverse edges along which a stop
+reaches another unit: `ConsistsOf`, `RequiredBy`, `BoundBy`, `RequisiteOf`
+and `PropagatesStopTo`, all empty in the stock layout. The 2026-11-30
+re-capture of the same released package records these values. Every
+recheck reads them again; an entry that appears after admission is a
+changed unit (#1448).

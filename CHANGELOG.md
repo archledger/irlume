@@ -313,6 +313,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- LiteRT admission refuses a unit with a `Condition*=` or `Assert*=`
+  setting, or with a reverse edge that carries a stop to another unit
+  (`ConsistsOf`, `RequiredBy`, `BoundBy`, `RequisiteOf`,
+  `PropagatesStopTo`), and every recheck reads them again
+  (ADR-0042 §6.3, amendment 2026-11-30, #1448).
+
 - Count the backend status in the TUI Preferences header's observation age:
   a stale or unavailable backend read now shows "some observations
   unavailable", and F4 lists Backend status (ADR-0030 §1.9, #1451).

@@ -804,6 +804,29 @@ impl BackendPreferences {
         }
     }
 
+    /// The age of the observation [`Self::current`] accepts, else `None`.
+    fn current_age(&self, now: Instant) -> Option<Duration> {
+        self.current(now).ok()?;
+        self.snapshot
+            .as_ref()
+            .map(|(checked, _)| now.saturating_duration_since(*checked))
+    }
+
+    /// The F4 line, worded as the other sources' observation ages.
+    fn describe(&self, now: Instant) -> String {
+        match (&self.snapshot, self.current_age(now)) {
+            (_, Some(age)) => format!("checked {}s ago", age.as_secs()),
+            (Some((checked, _)), None) => format!(
+                "unavailable; last successful check {}s ago",
+                now.saturating_duration_since(*checked).as_secs()
+            ),
+            (None, None) if self.load.is_some() || self.cycle.completed.is_none() => {
+                "checking…".into()
+            }
+            (None, None) => "unavailable; not observed".into(),
+        }
+    }
+
     fn target(&self, now: Instant) -> Result<Backend, &'static str> {
         let Ok(snapshot) = self.current(now) else {
             return Err("Backend status is not current. Refresh Preferences or use the admin CLI.");
@@ -2288,6 +2311,12 @@ impl App {
             if let (Source::Wallet, Some(policy)) = (source, self.keyring_policy.as_deref()) {
                 lines.push(format!("Wallet seal policy: {}", printable(policy)));
             }
+            if matches!(source, Source::Preferences) {
+                lines.push(format!(
+                    "Backend status: {}",
+                    self.backend.describe(self.now())
+                ));
+            }
         }
         lines.push("\nSession action history is separate (L). PCR and recognition results are explicit historical checks, not live guarantees.".into());
         lines.join("\n")
@@ -2343,15 +2372,21 @@ impl App {
         // the observation age share this caption; the bottom line is the
         // Activity log alone.
         let daemon = self.daemon_state_label();
-        if sources.iter().any(|source| !self.source_usable(*source)) {
+        let now = self.now();
+        // The backend section keeps its own clock (`BackendPreferences::MAX_AGE`).
+        let backend_age = (self.screen == SC_SETTINGS).then(|| self.backend.current_age(now));
+        if sources.iter().any(|source| !self.source_usable(*source))
+            || backend_age.is_some_and(|age| age.is_none())
+        {
             format!("daemon {daemon} · some observations unavailable · F4 details")
         } else {
             let age = sources
                 .iter()
                 .filter_map(|source| self.freshness.observation(*source).last_success)
-                .map(|at| self.now().saturating_duration_since(at).as_secs())
+                .map(|at| now.saturating_duration_since(at))
+                .chain(backend_age.flatten())
                 .max()
-                .unwrap_or(0);
+                .map_or(0, |age| age.as_secs());
             format!("daemon {daemon} · observations ≤{age}s old · F4 details")
         }
     }
@@ -26763,6 +26798,51 @@ mod tests {
                 generation: [7; 16],
             },
         }
+    }
+
+    #[test]
+    fn preferences_caption_counts_the_backend_observation() {
+        use irlume_common::backend_status::BackendStatus;
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let now = Instant::now();
+        app.clock_override = Some(now);
+        app.mark_fixture_observations_fresh(now - Duration::from_secs(2));
+        let snapshot = || {
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                LiteRtEligibility::NeedsPreflight,
+            )
+        };
+        app.backend.snapshot = Some((now - Duration::from_secs(4), snapshot()));
+        let caption = app.page_observation();
+        assert!(caption.contains("observations ≤4s old"), "{caption}");
+        assert!(
+            app.live_details()
+                .lines()
+                .any(|line| line == "Backend status: checked 4s ago"),
+            "{}",
+            app.live_details()
+        );
+
+        app.backend.snapshot = Some((now - Duration::from_secs(11), snapshot()));
+        let caption = app.page_observation();
+        assert!(
+            caption.contains("some observations unavailable") && !caption.contains('≤'),
+            "fresh preferences must not hide a stale backend row: {caption}"
+        );
+        assert!(
+            app.live_details()
+                .lines()
+                .any(|line| line == "Backend status: unavailable; last successful check 11s ago"),
+            "{}",
+            app.live_details()
+        );
+        // The backend clock belongs to Preferences alone.
+        app.screen = SC_PROFILES;
+        let caption = app.page_observation();
+        assert!(caption.contains("observations ≤2s old"), "{caption}");
     }
 
     fn backend_tui_key(app: &mut App, key: KeyCode, width: u16, height: u16) {

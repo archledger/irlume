@@ -362,6 +362,11 @@ with their own backend. Enroll again only if the profile for the selected
 backend is missing or invalid. Preferences refreshes passive status when
 you return to the TUI, even after a failed command.
 
+The page header's observation age includes the backend status, which expires
+after 10 seconds: a stale or unavailable status shows "some observations
+unavailable". F4's **Current observations** lists it as **Backend status**
+under Preferences.
+
 ## Password Wallet and Recovery
 
 Password Wallet shows whether a secret is sealed for your login and which

@@ -313,6 +313,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Count the backend status in the TUI Preferences header's observation age:
+  a stale or unavailable backend read now shows "some observations
+  unavailable", and F4 lists Backend status (ADR-0030 §1.9, #1451).
+
 - Open the TUI's new-profile name prompt after a daemon start only once the
   restarted daemon's face profile list loads, so the enrollment carries that
   listing's generation instead of being refused; a failed load drops the

@@ -835,6 +835,19 @@ pub fn load_secondary_with_key(
     path: &Path,
     key: Option<&[u8]>,
 ) -> Result<Option<SecondaryStore>, SecondaryStoreError> {
+    load_secondary_proving_key(path, key).map(|loaded| loaded.map(|(store, _)| store))
+}
+
+/// [`load_secondary_with_key`], also saying whether `key` decrypted the
+/// store: `false` for a legacy plaintext store, which reads under any key.
+///
+/// # Errors
+///
+/// Same contract as [`load_secondary`].
+pub(crate) fn load_secondary_proving_key(
+    path: &Path,
+    key: Option<&[u8]>,
+) -> Result<Option<(SecondaryStore, bool)>, SecondaryStoreError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -845,7 +858,19 @@ pub fn load_secondary_with_key(
             "store larger than {MAX_STORE_BYTES} bytes"
         )));
     }
-    parse_store_bytes(&bytes, key).map(Some)
+    let decrypted = key.is_some() && declares_encrypted_envelope(&bytes);
+    parse_store_bytes(&bytes, key).map(|store| Some((store, decrypted)))
+}
+
+/// Whether persisted store bytes declare the encrypted envelope format.
+pub(crate) fn declares_encrypted_envelope(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|doc| {
+            doc.get("format_version")
+                .and_then(serde_json::Value::as_u64)
+        })
+        == Some(SECONDARY_ENC_ENVELOPE_VERSION)
 }
 
 /// Parses persisted store bytes: legacy plaintext v1, or the encrypted v2

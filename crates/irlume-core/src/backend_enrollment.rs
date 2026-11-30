@@ -451,6 +451,15 @@ impl EnrollmentStore {
     }
 
     fn confirm_removal(self, user: &str, uid: u32) -> Result<Vec<(PathBuf, String)>> {
+        self.confirm_removal_with(user, uid, storage::snapshot_for_removal)
+    }
+
+    fn confirm_removal_with(
+        self,
+        user: &str,
+        uid: u32,
+        snapshot_for_removal: impl FnOnce(Self, &str) -> Result<Option<storage::PrimarySnapshot>>,
+    ) -> Result<Vec<(PathBuf, String)>> {
         let paths = self.removal_paths(user);
         let mut files = paths
             .iter()
@@ -472,7 +481,7 @@ impl EnrollmentStore {
         if files.is_empty() && stages.is_empty() {
             return Ok(files);
         }
-        let Some(snapshot) = storage::snapshot_for_removal(self, user)
+        let Some(snapshot) = snapshot_for_removal(self, user)
             .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::Primary))?
         else {
             if artifact_present(&paths[3], Artifact::Primary)? {
@@ -527,14 +536,18 @@ impl EnrollmentStore {
             .map_err(|_| refusal(RemovalCause::Binding, Artifact::SecondaryJournal))?;
         }
         if artifact_present(&paths[1], Artifact::Secondary)? {
-            let secondary = crate::multi_camera::load_secondary_with_key(
+            let (secondary, decrypted) = crate::multi_camera::load_secondary_proving_key(
                 &paths[1],
                 snapshot.key.as_deref().map(Vec::as_slice),
             )
             .map_err(|_| refusal(RemovalCause::Unreadable, Artifact::Secondary))?
             .ok_or_else(|| refusal(RemovalCause::Unreadable, Artifact::Secondary))?;
+            // ADR-0024 §4.2 amendment 2026-11-30: the retained key proves
+            // ownership for deletion; the digest stays the activation binding.
             if secondary.owner != user
-                || secondary.primary_snapshot_sha256 != irlume_common::sha256_hex(&snapshot.bytes)
+                || (!decrypted
+                    && secondary.primary_snapshot_sha256
+                        != irlume_common::sha256_hex(&snapshot.bytes))
             {
                 return Err(refusal(RemovalCause::Binding, Artifact::Secondary));
             }
@@ -942,6 +955,145 @@ mod tests {
         assert!(!super::marker_path(USER).exists());
         assert_eq!(fs::read(lite.primary_path(USER)).unwrap(), bytes);
         assert_eq!(fs::read(hybrid.primary_path(USER)).unwrap(), snapshot);
+    }
+
+    const RETAINED_KEY: &[u8; 32] = b"synthetic retained template key.";
+
+    /// A secondary store recorded against a primary that has since changed.
+    fn stale_secondary(owner: &str) -> multi_camera::SecondaryStore {
+        multi_camera::SecondaryStore {
+            format_version: multi_camera::SECONDARY_STORE_VERSION,
+            owner: owner.into(),
+            generation: 3,
+            primary_snapshot_sha256: irlume_common::sha256_hex(b"previous primary bytes"),
+            groups: Vec::new(),
+        }
+    }
+
+    /// Confirms removal as if the primary had unsealed `key` as the
+    /// account's retained template key.
+    fn confirm_with_key(
+        store: EnrollmentStore,
+        key: Option<&[u8]>,
+    ) -> irlume_common::Result<Vec<(PathBuf, String)>> {
+        store.confirm_removal_with(USER, UID, |store, user| {
+            storage::snapshot_for_removal(store, user).map(|snapshot| {
+                snapshot.map(|mut snapshot| {
+                    snapshot.key = key.map(|key| zeroize::Zeroizing::new(key.to_vec()));
+                    snapshot
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn backend_removal_accepts_a_stale_secondary_that_decrypts_with_the_retained_key() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _fixture = Fixture::new("backend-removal-stale-keyed");
+        let _account = account::remember(USER, UID);
+        let hybrid = EnrollmentStore::HYBRID;
+        hybrid.save(&enrollment("embed:hybrid-fixture")).unwrap();
+        let secondary = hybrid.secondary_path(USER);
+        multi_camera::save_secondary_with_key(
+            &secondary,
+            &stale_secondary(USER),
+            Some(RETAINED_KEY),
+        )
+        .unwrap();
+        let files = confirm_with_key(hybrid, Some(RETAINED_KEY)).unwrap();
+        let listed: Vec<&PathBuf> = files.iter().map(|(path, _)| path).collect();
+        assert_eq!(listed, [&secondary, &hybrid.primary_path(USER)]);
+    }
+
+    #[test]
+    fn backend_removal_refuses_a_stale_secondary_without_key_proof() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _fixture = Fixture::new("backend-removal-stale-plain");
+        let _account = account::remember(USER, UID);
+        let hybrid = EnrollmentStore::HYBRID;
+        hybrid.save(&enrollment("embed:hybrid-fixture")).unwrap();
+        let secondary = hybrid.secondary_path(USER);
+        multi_camera::save_secondary_with_key(&secondary, &stale_secondary(USER), None).unwrap();
+        // No retained key, and a retained key that never decrypted the
+        // plaintext store: the user name is the only evidence either way.
+        for key in [None, Some(RETAINED_KEY.as_slice())] {
+            let error = confirm_with_key(hybrid, key).unwrap_err().to_string();
+            assert!(
+                error.contains("secondary store: binding could not be verified"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn backend_removal_refuses_a_stale_keyed_secondary_of_another_owner() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _fixture = Fixture::new("backend-removal-stale-owner");
+        let _account = account::remember(USER, UID);
+        let hybrid = EnrollmentStore::HYBRID;
+        hybrid.save(&enrollment("embed:hybrid-fixture")).unwrap();
+        multi_camera::save_secondary_with_key(
+            &hybrid.secondary_path(USER),
+            &stale_secondary("another-account"),
+            Some(RETAINED_KEY),
+        )
+        .unwrap();
+        let error = confirm_with_key(hybrid, Some(RETAINED_KEY))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("secondary store: binding could not be verified"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn backend_removal_accepts_a_stale_journal_only_when_its_payload_decrypts() {
+        use base64::Engine as _;
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _fixture = Fixture::new("backend-removal-stale-journal");
+        let _account = account::remember(USER, UID);
+        let hybrid = EnrollmentStore::HYBRID;
+        hybrid.save(&enrollment("embed:hybrid-fixture")).unwrap();
+        let secondary = hybrid.secondary_path(USER);
+        let journal = multi_camera::commit::intent_path_for(&secondary);
+        let store = stale_secondary(USER);
+        let plaintext = serde_json::to_vec(&store).unwrap();
+        let envelope = serde_json::to_vec(&serde_json::json!({
+            "format_version": multi_camera::SECONDARY_ENC_ENVELOPE_VERSION,
+            "key_id": irlume_common::sha256_hex(RETAINED_KEY),
+            "enc": base64::engine::general_purpose::STANDARD
+                .encode(crate::crypto::encrypt(RETAINED_KEY, &plaintext).unwrap()),
+        }))
+        .unwrap();
+        let intent = |payload: &[u8]| {
+            serde_json::to_vec(&multi_camera::commit::CommitIntent {
+                format_version: multi_camera::commit::INTENT_FORMAT_VERSION,
+                generation: store.generation,
+                primary_snapshot_sha256: store.primary_snapshot_sha256.clone(),
+                new_secondary_b64: base64::engine::general_purpose::STANDARD.encode(payload),
+            })
+            .unwrap()
+        };
+        plant(journal.clone(), &intent(&envelope));
+        let files = confirm_with_key(hybrid, Some(RETAINED_KEY)).unwrap();
+        assert!(files.iter().any(|(path, _)| path == &journal));
+        for key in [None, Some(RETAINED_KEY.as_slice())] {
+            plant(journal.clone(), &intent(&plaintext));
+            let error = confirm_with_key(hybrid, key).unwrap_err().to_string();
+            assert!(
+                error.contains("secondary store journal: binding could not be verified"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

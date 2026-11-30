@@ -313,6 +313,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Let `irlume profiles delete --all` remove an added-camera store, or its
+  interrupted-publication journal, that decrypts with the account's template
+  key after a legacy writer changed the primary enrollment; a plaintext store
+  that names only the account is still refused (ADR-0024 amendment
+  2026-11-30, #1450).
 - A face-mesh crop so large that its samples pass the 32-bit pixel range
   no longer panics a debug build, and its landmarks are refused because
   those samples no longer represent the frame (#1452).

@@ -1271,6 +1271,7 @@ mod tests {
 
     #[test]
     fn backend_leases_publish_a_new_lock_file_only_with_its_final_mode() {
+        // Fixture::new reads the environment (TMPDIR), which env tests change under this lock.
         let _env = crate::testenv::lock();
         let fixture = Fixture::new();
         let unnamed = tmpfile_supported(&fixture, open_at);
@@ -1308,6 +1309,8 @@ mod tests {
 
     #[test]
     fn backend_leases_create_the_lock_file_without_o_tmpfile_too() {
+        // Fixture::new reads the environment (TMPDIR), which env tests change under this lock.
+        let _env = crate::testenv::lock();
         let fixture = Fixture::new();
         let lock = fixture
             .path

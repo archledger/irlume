@@ -356,13 +356,16 @@ Limits of the simulator:
   output and viewfinder frames are a fixed synthetic transform of the
   input, its statistics are constants, and it has no firmware, so it never
   refuses a format for want of a firmware binary as the driver can.
-- Three checks can only refuse a correct run, never pass a wrong one, and
+- Four checks can only refuse a correct run, never pass a wrong one, and
   each such refusal is a recorded rerun, never an edit of the expectation:
   `sensor-stop-fail` when a frame record lands between the refused standby
   and the receiver's disable; the three cases with a step during a stream
   (`strobe-idle-then-stream`, `strobe-left-armed`, `cutoff-missing`), whose
-  step must come within about 48 ms; and `strobe-left-armed` when a
-  frame-start event left from its first stream ends its second wait.
+  step must come within about 48 ms; `strobe-left-armed` when a
+  frame-start event left from its first stream ends its second wait; and
+  `imgu-import` when a fourth front frame completes before its
+  `STREAMOFF`, about 1.05 s after the frame it exported, which gives
+  `buffers-returned 2 error`.
 
 ## Frame faults
 

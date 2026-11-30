@@ -316,7 +316,11 @@ All notable changes to irlume are documented here. This project adheres to
 - `irlume recovery setup` reports why it could not seal a template key for
   templates that are still plaintext: an enrollment it cannot read, or a
   host with no TPM, instead of skipping the step without a word and
-  answering only "no template key sealed". On a host without a TPM,
+  answering only "no template key sealed". Templates sealed under a key
+  whose file is gone get the remedy `irlume status` gives
+  (`irlume recovery restore`, or a re-enrollment), and nothing is
+  written. A parse error is named in the reply and the journal without
+  quoting the file. On a host without a TPM,
   `irlume status` and `irlume doctor` no longer point plaintext templates
   at that command (#1455).
 

@@ -262,6 +262,18 @@ class StreamVerifierTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown stream case"):
             vs.check_stream(stream_ir(), NONCE, "topology", 0)
 
+    def test_an_event_after_the_first_effect_record_fails(self):
+        # The supervisor emits the events, then the effect dump, then its end.
+        prefix = f"{rd.PROTOCOL} {NONCE} "
+        lines = stream_ir().splitlines()
+        ready, exited = lines.index(prefix + "WORKER_READY"), lines.index(prefix + "WORKER_EXITED 0")
+        first = lines.index(prefix + "EFFECT 1 " + records("stream-ir", frames())[0])
+        early = lines[:ready] + [lines[first]] + lines[ready:first] + lines[first + 1:]
+        late = lines[:exited] + lines[exited + 1:first + 1] + [lines[exited]] + lines[first + 1:]
+        for name, moved in (("effect 1 before WORKER_READY", early), ("WORKER_EXITED after effect 1", late)):
+            with self.assertRaisesRegex(ValueError, "event after the effect dump began", msg=name):
+                vs.check_stream("\n".join(moved) + "\n", NONCE, "stream-ir", 0)
+
     def test_empty_entry_is_judged_by_records(self):
         good = records("empty-entry", empty_entry_dma())
         receipt = vs.check_stream(serial("empty-entry", good), NONCE, "empty-entry", 0)

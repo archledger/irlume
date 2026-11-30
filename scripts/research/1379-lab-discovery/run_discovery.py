@@ -222,6 +222,8 @@ def check_discovery(text: str, nonce: str, case: str, returncode: int,
             if int(match[1]) != len(effects) or int(match[2]) != 0:
                 raise ValueError("effect log count mismatch or dropped records")
             ended = True
+        elif effects:
+            raise ValueError(f"event after the effect dump began: {body}")
         elif body.startswith("TOPOLOGY "):
             topology.append(body[len("TOPOLOGY "):])
         else:

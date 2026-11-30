@@ -255,6 +255,8 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
             if int(match[1]) != len(effects) or int(match[2]) != 0:
                 raise ValueError("effect log count mismatch or dropped records")
             ended = True
+        elif effects:
+            raise ValueError(f"event after the effect dump began: {body}")
         else:
             events.append(body)
     if not ended:

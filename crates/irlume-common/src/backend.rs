@@ -228,8 +228,9 @@ fn tmpfile_unsupported(error: &io::Error) -> bool {
 fn link_unnamed(file: &File, dir: &File, name: &CStr) -> io::Result<()> {
     let source = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    // SAFETY: both descriptors stay live for the call, and both paths are
-    // NUL-terminated strings that outlive it.
+    // SAFETY: `dir` and `file` stay live for the call (the source is AT_FDCWD
+    // plus a path naming `file`), and both paths are NUL-terminated strings
+    // that outlive it.
     let linked = unsafe {
         libc::linkat(
             libc::AT_FDCWD,
@@ -729,7 +730,8 @@ pub(crate) fn open_at(
     flags: libc::c_int,
     mode: libc::mode_t,
 ) -> io::Result<File> {
-    // SAFETY: `dir` stays live, `name` is NUL-terminated, and mode is provided for O_CREAT.
+    // SAFETY: `dir` stays live, `name` is NUL-terminated, and mode is provided
+    // for O_CREAT and O_TMPFILE, which both read it.
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),

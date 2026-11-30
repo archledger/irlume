@@ -644,8 +644,14 @@ static void imgu_buf_queue(struct vb2_buffer *vb)
 	struct imgu_node *n = imgu_node_of(vb->vb2_queue);
 	struct book2_lab_imgu *imgu = n->pipe->imgu;
 	const u32 size = imgu_size(n);
+	const unsigned long payload = vb2_get_plane_payload(vb, 0);
 	unsigned long flags;
 
+	/* A parameters buffer with a payload short of the size is refused (ipu3-v4l2.c:363-367). */
+	if (n->id == IMGU_PARAMS && payload && payload < size) {
+		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
+		return;
+	}
 	if (size > vb2_plane_size(vb, 0)) {
 		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
 		return;

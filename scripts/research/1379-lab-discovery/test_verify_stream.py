@@ -14,6 +14,28 @@ IR = "ov7251_4-0060"
 BYTES = 399360
 
 
+def code_of(source):
+    """C++ SOURCE without its comments, and with every string literal emptied."""
+    return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"',
+                  lambda m: '""' if m[0].startswith('"') else " ", source, flags=re.S)
+
+
+def uses(source, name):
+    """Whether NAME appears in SOURCE's code, outside comments and string literals."""
+    return re.search(rf"\b{name}\b", code_of(source)) is not None
+
+
+# A report field "<key>=" followed by std::to_string of something; the group is the argument.
+REPORT_VALUE = r'{key}=" \+ std::to_string\(((?:[^()]|\([^()]*\))*)\)'
+
+
+def report_values(source, key):
+    """The arguments of std::to_string after each literal ending in KEY=, and whether a literal itself holds
+    a value for KEY."""
+    literal = re.search(rf'"[^"\n]*\b{key}=[0-9]', source) is not None
+    return re.findall(REPORT_VALUE.format(key=key), source), literal
+
+
 def run_worker_harness(test, source):
     """Compiles SOURCE, which includes the stream worker, and returns its standard output; skips beside a
     virtual machine, as the host is shared with a workstream that runs them."""
@@ -1266,14 +1288,21 @@ int main()
         self.assertIn("whole_words(frame, used, s)", worker)
 
     def test_the_capture_allowlist_names_only_requests_the_worker_sends(self):
-        # VIDIOC_S_EXT_CTRLS is also in the discovery list, which the filter matches first.
+        # The table's entries, not its comments; VIDIOC_S_EXT_CTRLS is also in the discovery list, which the
+        # filter matches first.
         header = (rd.HERE / "lab" / "stream_requests.h").read_text()
-        listed = re.findall(r"\{(VIDIOC_[A-Z_]+), RequestClass", header.split("kCaptureRequests[] = {", 1)[1].split("};")[0])
+        table = code_of(header).split("kCaptureRequests[] = {", 1)[1].split("};")[0]
+        listed = re.findall(r"\{(VIDIOC_[A-Z_]+), RequestClass::", table)
+        self.assertEqual(len(listed), len(re.findall(r"\{", table)), table)
         self.assertIn("VIDIOC_EXPBUF", listed)
+        # A request the worker names only in a comment or a string is not one it sends.
+        self.assertFalse(uses("// VIDIOC_EXPBUF\nint x = 0; /* VIDIOC_DQBUF */ f(\"VIDIOC_QBUF\");", "VIDIOC_EXPBUF"))
+        self.assertFalse(uses('f("a // b"); // VIDIOC_QBUF', "VIDIOC_QBUF"))
+        self.assertTrue(uses("must(fd, VIDIOC_EXPBUF, &eb);", "VIDIOC_EXPBUF"))
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         for name in listed:
             if name != "VIDIOC_S_EXT_CTRLS":
-                self.assertRegex(worker, rf"\b{name}\b", name)
+                self.assertTrue(uses(worker, name), name)
 
     def test_only_capture_buffers_are_stamped(self):
         # The pinned driver stamps a capture buffer and leaves an output-type buffer's sequence and timestamp
@@ -1312,8 +1341,17 @@ int main()
         # A report's streamon= field is the result STREAMON gave, never a literal that a failure would
         # have to throw before reaching.
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
-        self.assertNotRegex(worker, r'"[^"\n]*streamon=[0-9]')
-        self.assertIn('" streamon=" + std::to_string(started)', worker)
+        values, literal = report_values(worker, "streamon")
+        self.assertFalse(literal)
+        # Both reports that carry the field: link-validate's fifth start and sensor-start-fail's.
+        self.assertEqual(len(values), 2, values)
+        for value in values:
+            self.assertNotRegex(value.strip(), r"^-?[0-9]+$", value)
+        # The check itself: a literal fails, under either form, and a measured value passes under any name.
+        self.assertTrue(report_values('"OK code=1 streamon=0 " + x', "streamon")[1])
+        self.assertEqual(report_values('" streamon=" + std::to_string(0)', "streamon")[0], ["0"])
+        for name in ("started", "streamon(r)", "result"):
+            self.assertEqual(report_values(f'" streamon=" + std::to_string({name})', "streamon"), ([name], False))
 
     def test_each_case_bounds_its_events(self):
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()

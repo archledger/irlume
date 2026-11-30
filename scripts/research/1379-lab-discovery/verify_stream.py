@@ -36,6 +36,11 @@ FRAME = re.compile(r"dma ([0-3]) frame ")
 START = re.compile(r"dma ([0-3]) frame ([0-9]+) start")
 DONE = re.compile(r"dma ([0-3]) frame ([0-9]+) done slot ([0-9]+) bytes ([0-9]+)")
 HALTED = re.compile(r"dma ([0-3]) halted ")
+# Two kernel lines of the serial log that the README states: the pinned CIO2 driver's dev_err when the
+# DMA does not halt, in halt-never; and the kernel core's dev_warn when a sensor's stop fails, in
+# sensor-stop-fail and in no other case.
+CANNOT_HALT = re.compile(r"\[ *[0-9]+\.[0-9]+\] ipu3-cio2 \S+: DMA [0-9]+ can not be halted")
+STOP_FAILED = re.compile(r"\[ *[0-9]+\.[0-9]+\] \S+ \S+: disabling streaming failed \(-5\)")
 # The suffix of a repeated rule's occurrence: the last frame record of its block.
 ENDS = re.compile(r"(rule .*) ends (start|done) ([0-9]+)")
 
@@ -242,6 +247,14 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
         raise ValueError(f"guest failed ({returncode=})")
     if rd.KERNEL_FAULT.search(text):
         raise ValueError("kernel fault or warning report in serial log")
+    lines = receipt_lines(text)
+    if case == "halt-never" and not any(CANNOT_HALT.fullmatch(line) for line in lines):
+        raise ValueError("halt-never: the driver's line 'can not be halted' is missing from the serial log")
+    if case == "sensor-stop-fail":
+        if not any(STOP_FAILED.fullmatch(line) for line in lines):
+            raise ValueError("sensor-stop-fail: the kernel's 'disabling streaming failed (-5)' is missing")
+    elif "disabling streaming failed" in text:
+        raise ValueError(f"{case}: 'disabling streaming failed' in the serial log of a case whose stop succeeds")
     prefix = f"{rd.PROTOCOL} {nonce} "
     events, effects = [], []
     ended = False

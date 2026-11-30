@@ -134,11 +134,19 @@ def records(case, dma):
     return out
 
 
-def serial(case, effects, events=None, nonce=NONCE, dropped=0):
+# The driver lines two fault cases print, as in the first proof's serial logs: the pinned CIO2 driver's
+# dev_err when the DMA does not halt, and the kernel core's dev_warn on the failed stop.
+HALT_LINE = "[   12.965429] ipu3-cio2 book2-lab-cio2.1: DMA 0 can not be halted"
+STOP_LINE = "[   10.964174] platform book2-lab-ov7251.1: disabling streaming failed (-5)"
+DRIVER_LINES = {"halt-never": (HALT_LINE,), "sensor-stop-fail": (STOP_LINE,)}
+
+
+def serial(case, effects, events=None, nonce=NONCE, dropped=0, driver=None):
     events = vs.STREAM_CASES[case].events if events is None else events
     prefix = f"{rd.PROTOCOL} {nonce} "
     lines = ["[    0.000000] Linux version 7.3.5 (guest)",
              "[    0.343733] rcu: \tRCU lockdep checking is enabled."]
+    lines += DRIVER_LINES.get(case, ()) if driver is None else driver
     lines += [prefix + event for event in events]
     lines += [prefix + f"EFFECT {seq} {effect}" for seq, effect in enumerate(effects, 1)]
     lines.append(prefix + f"EFFECTS_END {len(effects)} dropped={dropped}")
@@ -641,6 +649,27 @@ class StreamVerifierTests(unittest.TestCase):
         self.assertIn("PORTS 1 sensor=streaming receiver=0 backend=0", events)
         bad = tuple(e.replace("sensor=streaming", "sensor=standby") for e in events)
         self.refused("sensor-stop-fail", good, "a sensor in standby", events=bad, message="unexpected receipt sequence")
+
+    def test_halt_never_requires_the_drivers_halt_line(self):
+        good = records("halt-never", frames())
+        vs.check_stream(serial("halt-never", good), NONCE, "halt-never", 0)
+        for name, driver in (("no driver line", ()), ("the line in a process's text", ("can not be halted",)),
+                             ("another device's line", (HALT_LINE.replace("ipu3-cio2", "ipu3-imgu"),))):
+            with self.assertRaisesRegex(ValueError, "can not be halted", msg=name):
+                vs.check_stream(serial("halt-never", good, driver=driver), NONCE, "halt-never", 0)
+
+    def test_only_sensor_stop_fail_logs_a_failed_disable(self):
+        good = records("sensor-stop-fail", frames())
+        vs.check_stream(serial("sensor-stop-fail", good), NONCE, "sensor-stop-fail", 0)
+        for name, driver in (("no driver line", ()), ("another errno", (STOP_LINE.replace("-5", "-22"),)),
+                             ("the line in a process's text", ("disabling streaming failed (-5)",))):
+            with self.assertRaisesRegex(ValueError, "disabling streaming failed", msg=name):
+                vs.check_stream(serial("sensor-stop-fail", good, driver=driver), NONCE, "sensor-stop-fail", 0)
+        for case in ("stream-ir", "halt-never"):
+            for line in (STOP_LINE, "disabling streaming failed"):
+                with self.assertRaisesRegex(ValueError, "disabling streaming failed", msg=(case, line)):
+                    vs.check_stream(serial(case, records(case, frames()), driver=DRIVER_LINES.get(case, ()) + (line,)),
+                                    NONCE, case, 0)
 
     def frame_case(self, case, dma, events=None):
         return vs.check_stream(serial(case, blocks(case, dma), events=events), NONCE, case, 0)

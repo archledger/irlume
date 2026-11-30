@@ -46,9 +46,11 @@ EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (worker|supervisor|kernel|other) 
 END = re.compile(r"EFFECTS_END ([0-9]+) dropped=([0-9]+)")
 EVIDENCE_IMAGES = ("bzImage", "sim.cpio", "lab.cpio", "stock.cpio")
 DEVELOPMENT_STAMP = "DEVELOPMENT-RUN"
-# The files of this checkout that judge a receipt. Their digests follow the receipt's nonce line, so a
-# verdict names the rules it was judged by and a later re-verification under other rules is told apart.
-JUDGES = ("verify_stream.py", "run_discovery.py", "contract/expected-stream.txt")
+# The files of this checkout that judge a receipt, a stream case's or a discovery case's. Their digests
+# follow the receipt's nonce line, so a verdict names the rules it was judged by and a later
+# re-verification under other rules is told apart.
+JUDGES = ("verify_stream.py", "run_discovery.py", "contract/expected-stream.txt", "contract/expected-effects.txt",
+          "contract/front.contract")
 JUDGED_BY = re.compile("judged-by " + " ".join(re.escape(name) + "=([0-9a-f]{64})" for name in JUDGES))
 
 

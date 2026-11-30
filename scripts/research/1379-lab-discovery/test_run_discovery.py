@@ -772,13 +772,14 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(any("evelopment" in line for line in lines))
 
     def test_a_receipt_names_the_digests_of_the_files_that_judged_it(self):
-        # The verdict is bound to the checkout that ran: the verifier, the runner and the stream contract.
+        # The verdict is bound to the checkout that ran: the verifier, the runner and the three contract files.
         build = self.build(rd.EVIDENCE_IMAGES)
         receipt = self.root / "receipt"
         self.assertEqual(self.main(str(build), str(receipt), "stream-ir")[0], 0)
         line = (receipt / "verified.txt").read_text().splitlines()[1]
         judges = rd.parse_judged_by(line)
-        self.assertEqual(list(judges), ["verify_stream.py", "run_discovery.py", "contract/expected-stream.txt"])
+        self.assertEqual(list(judges), ["verify_stream.py", "run_discovery.py", "contract/expected-stream.txt",
+                                       "contract/expected-effects.txt", "contract/front.contract"])
         for name, digest in judges.items():
             self.assertEqual(digest, hashlib.sha256((rd.HERE / name).read_bytes()).hexdigest(), name)
         # A line of another shape is no such line: a receipt of the first proof has none.

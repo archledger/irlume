@@ -245,10 +245,11 @@ done
 
 Every run needs a new receipt directory and uses its own nonce. The
 runner writes the receipt's verdict to `verified.txt`: the nonce and the
-case, then a line `judged-by verify_stream.py=<sha256>
-run_discovery.py=<sha256> contract/expected-stream.txt=<sha256>` naming
-the files of the checkout that judged it, then the events and the
-records. Receipts of the first proof predate that line. B03 passes
+case, then a line `judged-by <file>=<sha256> ...` naming the five files
+of the checkout that judge a receipt, `verify_stream.py`,
+`run_discovery.py`, `contract/expected-stream.txt`,
+`contract/expected-effects.txt` and `contract/front.contract`, then the
+events and the records. Receipts of the first proof predate that line. B03 passes
 only when each of its 22 cases passes in both rounds, and the five B01/B02
 cases in `scripts/research/1379-lab-boot` still pass on an image built from
 the same revision; the stream cases pass only when each of the 20 passes in

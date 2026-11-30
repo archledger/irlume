@@ -55,7 +55,7 @@ MESON="$meson" bash "$lab/build_discovery_guest.sh" "$linux" "$libcamera" "$scra
 g++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     "$lab/lab/test_lab_contract.cpp" "$lab/lab/lab_contract.cpp" -o "$scratch/test_lab_contract"
 "$scratch/test_lab_contract"
-python3 -B -m unittest discover -s "$lab" -p test_run_discovery.py
+python3 -B -m unittest discover -s "$lab" -p 'test_*.py'
 ```
 
 The build refuses a pinned checkout that is, contains or lies inside a
@@ -260,8 +260,14 @@ hardware access layer: register access, the base address, the interrupt
 line, the platform device in place of PCI, and three lifecycle lines (a
 device reference that is never released, a `mutex_destroy` that does
 nothing, and a `kzalloc` probe that enables runtime power management).
-`cio2-instrumentation.patch` adds the stage records at the stop seams. The
-produced files are never in the repository, and `lab_cio2.py
+`cio2-instrumentation.patch` adds the stage records at the stop seams, and
+the hooks the lab had before them: the open and release wrappers of the
+video and subdevice nodes, the video and subdevice format records, the
+registration of each queue's two nodes with the lab and the media link
+notifier. Each start
+increments the queue's generation before the driver's runtime resume, so
+a start whose resume fails leaves a generation without a stage record; no
+case reaches that path. The produced files are never in the repository, and `lab_cio2.py
 check-pristine` shows that the instrumentation patch still applies to the
 pristine pinned files. The driver keeps its pad flags,
 `MEDIA_PAD_FL_MUST_CONNECT` included.
@@ -300,7 +306,7 @@ file's rule lines. "The IR setup" is the IR sensor's link, a 640x480
 | `halt-never` | `dma-halt-never` | `dma-halt timeout`; `STREAMOFF` still returns 0, and the driver logs `can not be halted` |
 | `receiver-stuck` | `receiver-disable-stuck` | `receiver-readback stuck` with `mipibe=1` |
 | `sensor-start-fail` | `sensor-start-fail` | `STREAMON` returns `EIO`, the buffers return queued, no frame and no `standby` record |
-| `sensor-stop-fail` | `sensor-stop-fail` | `STREAMOFF` returns 0; only `standby failed` and the missing `standby` show the sensor still streams |
+| `sensor-stop-fail` | `sensor-stop-fail` | `STREAMOFF` returns 0; of the driver's records, only `standby failed` and the missing `standby` show the sensor still streams |
 | `frame-faults` | `frame-drop 2`, `frame-short 5`, `frame-stall 7` | as [Frame faults](#frame-faults) says |
 | `frame-repeat` | `frame-repeat 2` | as [Frame faults](#frame-faults) says |
 | `strobe-idle-then-stream` | strobe 1 while idle, 0 while streaming | as [the strobe section](#the-ov7251-strobe-and-the-optics-model) says |

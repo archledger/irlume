@@ -357,8 +357,12 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     with (receipt / "qemu.log").open("w") as log:
         result = subprocess.run(args, timeout=TIMEOUT, stdout=log, stderr=log, **opts)
     # The look before the boot cannot see a virtual machine that starts during the run: one still running when
-    # the guest exits refuses the run; one that starts and ends within the run is not seen.
-    vm_guard()
+    # the guest exits refuses the run; one that starts and ends within the run is not seen. The refusal also
+    # states how the guest exited, so that a guest failure is not hidden behind it.
+    try:
+        vm_guard()
+    except ValueError as error:
+        raise ValueError(f"{error}; the guest exited with status {result.returncode}") from None
     if not serial.is_file() or serial.stat().st_size > MAX_SERIAL:
         raise ValueError("missing or oversized guest serial log")
     if case in CASES:

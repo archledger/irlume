@@ -811,6 +811,23 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue((receipt / "qemu.log").is_file())
         self.assertFalse((receipt / "verified.txt").exists())
 
+    def test_the_second_looks_refusal_states_how_the_guest_exited(self):
+        # A guest failure is not hidden behind the virtual machine's message: the refusal names both.
+        seen = self.root / "pgrep.seen"
+        pgrep = self.root / "pgrep"
+        pgrep.write_text(f"#!/bin/sh\nif [ -e '{seen}' ]; then echo 4242; exit 0; fi\n: >'{seen}'\nexit 1\n")
+        qemu = self.root / "qemu"
+        for status in (0, 3):
+            seen.unlink(missing_ok=True)
+            qemu.write_text(FAKE_QEMU.replace("@TEMPLATE@", str(self.root / "serial.template")) + f"exit {status}\n")
+            build = self.build(rd.EVIDENCE_IMAGES)
+            receipt = self.root / f"receipt{status}"
+            with self.assertRaisesRegex(ValueError, rf"another virtual machine runs on this host.*4242.*"
+                                                    rf"the guest exited with status {status}$"):
+                rd.run_discovery(build, receipt, "stream-ir")
+            self.assertFalse((receipt / "verified.txt").exists())
+            shutil.rmtree(build)
+
     def test_development_only_build_is_refused_with_the_switch(self):
         for images in (("bzImage", "sim.cpio"), rd.EVIDENCE_IMAGES):
             build = self.build(images, marker=True)

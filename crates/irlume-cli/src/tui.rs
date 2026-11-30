@@ -4454,8 +4454,13 @@ impl App {
                         camera_store_error,
                         primary_camera,
                     } => {
-                        let changed_generation =
-                            self.profiles_loaded && self.profile_generation != backend_generation;
+                        // Compared against the generation held before this reply,
+                        // not only while a listing is loaded: a backend switch
+                        // restarts the daemon, which clears the listing and parks
+                        // the selected row, and the next listing is another
+                        // store's. A stock host is the all-zero generation.
+                        let changed_generation = self.profile_generation.unwrap_or([0; 16])
+                            != backend_generation.unwrap_or([0; 16]);
                         self.profile_generation = backend_generation;
                         if changed_generation {
                             self.selected_profile_identity = None;
@@ -14216,6 +14221,49 @@ mod tests {
         app.begin_delete();
         assert!(
             matches!(app.confirm, Some((_, _, ConfirmAct::Daemon(Request::DeleteScan { ref profile, ref scan, .. }))) if profile == "Bob" && scan == "b1")
+        );
+    }
+
+    #[test]
+    fn audit_a_selection_parked_while_the_store_was_away_does_not_cross_to_another_backend() {
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.caps.rgb = true;
+        app.screen = SC_PROFILES;
+        app.profiles = vec![profile("Alice", &["a1"]), profile("Bob", &["b1"])];
+        app.faces_expanded = ["Alice".to_string()].into();
+        app.profile_generation = Some([1; 16]);
+        app.profiles_loaded = true;
+        for row in 0..app.rows().len() {
+            app.sel = row;
+            if app.sel_profile().as_deref() == Some("Bob") {
+                break;
+            }
+        }
+        assert_eq!(app.sel_profile().as_deref(), Some("Bob"));
+        // A backend switch restarts the daemon: the listing is cleared and the
+        // selected row parked while nothing is listed.
+        app.clear_source(Source::Profiles);
+        assert!(app.selected_profile_identity.is_some(), "the row is parked");
+        let (tx, rx) = mpsc::channel();
+        app.profiles_load = Some(rx);
+        tx.send(ProfilesOutcome::Loaded {
+            backend_generation: Some([2; 16]),
+            profiles: vec![profile("Alice", &["a1"]), profile("Bob", &["b1"])],
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        })
+        .unwrap();
+        app.poll();
+        app.begin_delete();
+        assert!(
+            app.confirm.is_none(),
+            "a row selected on the previous backend's store must not target this one's same-named profile"
+        );
+        assert!(
+            app.faces_expanded.is_empty(),
+            "what was expanded on the previous store stays closed on the new one"
         );
     }
 

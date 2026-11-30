@@ -1582,7 +1582,7 @@ pub fn status(args: &[String]) -> ExitCode {
         encrypted,
         recovery_set,
         key_present,
-        ..
+        tpm_present,
     }) = daemon_request(&Request::RecoveryStatus { user: user.clone() })
     {
         println!(
@@ -1595,7 +1595,12 @@ pub fn status(args: &[String]) -> ExitCode {
                     "encrypted, but the TEMPLATE KEY IS MISSING {WARN} ({})",
                     crate::recovery::missing_key_advice(recovery_set)
                 ),
-                (false, _) => format!("plaintext {WARN} (run `irlume recovery setup`)"),
+                (false, _) if tpm_present => {
+                    format!("plaintext {WARN} (run `irlume recovery setup`)")
+                }
+                // No template key is sealed without a TPM, so recovery
+                // setup has nothing to wrap there (#1455).
+                (false, _) => format!("plaintext {WARN} (no TPM on this host to seal them)"),
             }
         );
         println!(

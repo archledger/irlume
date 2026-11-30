@@ -532,6 +532,47 @@ fn status_eyes_open_unarmed_plaintext_and_biopolicy_enforcing() {
     assert!(out.contains("templates     : plaintext"), "{out}");
     assert!(out.contains("recovery pass : not set"), "{out}");
     assert!(out.contains("biopolicy     : ENFORCING"), "{out}");
+    assert!(
+        out.contains("plaintext ⚠ (run `irlume recovery setup`)"),
+        "{out}"
+    );
+}
+
+/// #1455: on a host without a TPM no template key is ever sealed, so
+/// `irlume recovery setup` cannot succeed there. The plaintext row says why
+/// instead of naming that command.
+#[test]
+fn status_plaintext_without_a_tpm_does_not_point_at_recovery_setup() {
+    let sb = Sandbox::new("status-no-tpm");
+    serve(&sb.sock(), |req| match req {
+        Request::Ping => Response::Pong,
+        Request::ListProfiles { .. } => Response::Enrollment {
+            backend_generation: None,
+            profiles: one_profile(),
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        },
+        Request::RecoveryStatus { .. } => Response::RecoveryStatus {
+            encrypted: false,
+            recovery_set: false,
+            tpm_present: false,
+            key_present: false,
+        },
+        _ => Response::Error("unexpected request".into()),
+    });
+    let (code, out, _) = run(&mut sb.cmd(&["status", "--user", "tester"]), "status");
+    assert_eq!(code, 0, "status always reports, never gates");
+    let row = out
+        .lines()
+        .find(|line| line.contains("templates     :"))
+        .unwrap_or_else(|| panic!("no templates row: {out}"));
+    assert!(row.contains("plaintext"), "{row}");
+    assert!(row.contains("no TPM"), "{row}");
+    assert!(!row.contains("recovery setup"), "{row}");
 }
 
 #[test]

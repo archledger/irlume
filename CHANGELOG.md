@@ -313,6 +313,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- `irlume recovery setup` reports why it could not seal a template key for
+  templates that are still plaintext: an enrollment it cannot read, or a
+  host with no TPM, instead of skipping the step without a word and
+  answering only "no template key sealed". On a host without a TPM,
+  `irlume status` and `irlume doctor` no longer point plaintext templates
+  at that command (#1455).
+
 - `irlume auth backend set` names a malformed writer or engine lock file
   and gives the removal repair, as the daemon does; contention and an
   untrusted directory give none (ADR-0043 §3.1, #1449).

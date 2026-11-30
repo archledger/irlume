@@ -99,6 +99,13 @@ static struct book2_lab_cio2_hw *book2_lab_cio2_find(struct device *dev)
 	return NULL;
 }
 
+bool book2_lab_cio2_slot_free(void)
+{
+	guard(mutex)(&book2_lab_cio2_lock);
+	/* Slots fill in order, so the last one is taken only when all are. */
+	return !book2_lab_cio2_slots[BOOK2_LAB_CIO2_SLOTS - 1];
+}
+
 void __iomem *book2_lab_cio2_base(struct device *dev)
 {
 	struct book2_lab_cio2_hw *hw;

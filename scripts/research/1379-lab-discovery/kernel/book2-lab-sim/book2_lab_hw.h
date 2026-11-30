@@ -22,6 +22,8 @@ struct seq_file;
 u32 book2_lab_cio2_readl(const volatile void __iomem *addr);
 void book2_lab_cio2_writel(u32 value, const volatile void __iomem *addr);
 
+/* Whether a device that has no base yet can still get one: slots are never freed. */
+bool book2_lab_cio2_slot_free(void);
 /* Takes a reference to DEV that is never released and prepares the device once. */
 void __iomem *book2_lab_cio2_base(struct device *dev);
 /* The device's simulated interrupt line, or a negative errno; DEV must have a base. */

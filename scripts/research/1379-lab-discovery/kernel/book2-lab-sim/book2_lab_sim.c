@@ -744,6 +744,9 @@ static ssize_t sim_control_write(struct file *file, const char __user *ubuf, siz
 	mutex_lock(&sim_control_lock);
 	if (!sim_current) {
 		ret = -ENODEV;
+	} else if (!strcmp(cmd, "replace") && !book2_lab_cio2_slot_free()) {
+		/* The new instance's CIO2 would find no slot: the current one stays registered. */
+		ret = -ENOSPC;
 	} else if (!strcmp(cmd, "replace")) {
 		book2_lab_record_instance(sim_current->id, "control replace");
 		sim_instance_unregister(sim_current);

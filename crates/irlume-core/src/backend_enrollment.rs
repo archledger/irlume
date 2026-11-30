@@ -623,7 +623,10 @@ mod tests {
 
     struct Fixture {
         root: PathBuf,
-        previous: Option<OsString>,
+        /// Every directory override the stores read, each with its previous
+        /// value: the per-directory ones outrank the state root, so an
+        /// inherited one would take a write outside this fixture.
+        previous: [(&'static str, Option<OsString>); 3],
         _no_tpm: template_key::test_support::TpmPresence,
     }
 
@@ -631,8 +634,22 @@ mod tests {
         fn new(tag: &str) -> Self {
             let root = PathBuf::from(crate::test_tmp_dir(tag));
             fs::create_dir(&root).unwrap();
-            let previous = std::env::var_os("IRLUME_STATE_DIR");
+            fs::create_dir_all(root.join("template-keys")).unwrap();
+            fs::create_dir_all(root.join("recovery")).unwrap();
+            let previous = [
+                ("IRLUME_STATE_DIR", std::env::var_os("IRLUME_STATE_DIR")),
+                (
+                    "IRLUME_TEMPLATE_KEY_DIR",
+                    std::env::var_os("IRLUME_TEMPLATE_KEY_DIR"),
+                ),
+                (
+                    "IRLUME_RECOVERY_DIR",
+                    std::env::var_os("IRLUME_RECOVERY_DIR"),
+                ),
+            ];
             std::env::set_var("IRLUME_STATE_DIR", &root);
+            std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", root.join("template-keys"));
+            std::env::set_var("IRLUME_RECOVERY_DIR", root.join("recovery"));
             Self {
                 root,
                 previous,
@@ -643,10 +660,11 @@ mod tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            if let Some(previous) = &self.previous {
-                std::env::set_var("IRLUME_STATE_DIR", previous);
-            } else {
-                std::env::remove_var("IRLUME_STATE_DIR");
+            for (name, previous) in &self.previous {
+                match previous {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
             }
             fs::remove_dir_all(&self.root).unwrap();
         }

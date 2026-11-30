@@ -10828,9 +10828,12 @@ fn dispatch_after_authorization(
             // and seal a template key now by re-saving; encryption takes effect
             // and there's a key for the recovery passphrase to wrap. A no-op when
             // already encrypted or when the user isn't enrolled. An enrollment
-            // that cannot be read, or a host with no TPM to seal a key, is
-            // reported here: skipping it left only "no template key sealed",
-            // which names neither cause (#1455).
+            // that cannot be read, or no TPM device node to seal a key with,
+            // is reported here: skipping it left only "no template key
+            // sealed", which names neither cause (#1455). The template-key
+            // layer seals only when `tpm_available()` finds a node, so that
+            // is the gate here too: an explicit `IRLUME_TCTI` transport alone
+            // does not seal one, and the refusal says only what irlume finds.
             let store = engine.enrollment_store();
             if !store.key_path(&user).exists() {
                 // Sealed templates whose key file is gone: a re-save cannot
@@ -10872,9 +10875,9 @@ fn dispatch_after_authorization(
                 };
                 if loaded.is_some() && !irlume_core::template_key::tpm_available() {
                     return Response::Error(format!(
-                        "the templates of '{user}' are plaintext because this host has no TPM, \
-                         so there is no sealed template key for a recovery passphrase to wrap; \
-                         nothing was changed"
+                        "the templates of '{user}' are plaintext because irlume finds no TPM \
+                         on this host, so there is no sealed template key for a recovery \
+                         passphrase to wrap; nothing was changed"
                     ));
                 }
                 if let Some(enr) = loaded {
@@ -26742,7 +26745,7 @@ mod tests {
             &mut e,
         ) {
             Response::Error(msg) => {
-                assert!(msg.contains("this host has no TPM"), "{msg}");
+                assert!(msg.contains("irlume finds no TPM on this host"), "{msg}");
                 assert!(!msg.contains("no template key sealed"), "{msg}");
             }
             other => panic!("setup without a TPM must Error, got {other:?}"),
@@ -26756,6 +26759,63 @@ mod tests {
         assert!(!sb
             .dir
             .join("recovery")
+            .join(format!("{user}.json"))
+            .exists());
+    }
+
+    /// #1455: an explicit transport (`IRLUME_TCTI`) without a device node
+    /// does not let a template key be sealed: the template-key layer seals
+    /// only when `tpm_available()` finds a node. The setup therefore refuses
+    /// as on a host without a TPM, in words that claim only what irlume
+    /// finds, and writes nothing. The transport here leads nowhere, and the
+    /// refusal comes before anything could open it.
+    #[test]
+    fn recovery_setup_with_only_an_explicit_tpm_transport_refuses_and_writes_nothing() {
+        struct Tcti(Option<std::ffi::OsString>);
+        impl Drop for Tcti {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => std::env::set_var("IRLUME_TCTI", previous),
+                    None => std::env::remove_var("IRLUME_TCTI"),
+                }
+            }
+        }
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("recovery-tcti-only");
+        let _tcti = Tcti(std::env::var_os("IRLUME_TCTI"));
+        std::env::set_var("IRLUME_TCTI", "swtpm:host=127.0.0.1,port=1");
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let user = users::name_for_uid(uid).expect("fixture user");
+        let mut enrollment = enrollment_with(&user, &["scan"]);
+        enrollment.uid = Some(uid);
+        write_enrollment(&sb.dir, &enrollment);
+        let primary = sb.dir.join(format!("{user}.json"));
+        let before = std::fs::read(&primary).unwrap();
+        match dispatch(
+            Request::RecoverySetup {
+                user: user.clone(),
+                passphrase: irlume_common::SecretBytes::new(b"a longer phrase".to_vec()),
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::Error(msg) => assert_eq!(
+                msg,
+                format!(
+                    "the templates of '{user}' are plaintext because irlume finds no TPM on \
+                     this host, so there is no sealed template key for a recovery passphrase \
+                     to wrap; nothing was changed"
+                )
+            ),
+            other => panic!("setup with only a transport must Error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&primary).unwrap(), before);
+        assert!(!sb
+            .dir
+            .join("template-keys")
             .join(format!("{user}.json"))
             .exists());
     }

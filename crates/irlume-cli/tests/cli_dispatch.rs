@@ -571,7 +571,10 @@ fn status_plaintext_without_a_tpm_does_not_point_at_recovery_setup() {
         .find(|line| line.contains("templates     :"))
         .unwrap_or_else(|| panic!("no templates row: {out}"));
     assert!(row.contains("plaintext"), "{row}");
-    assert!(row.contains("no TPM"), "{row}");
+    assert!(
+        row.contains("irlume finds no TPM on this host to seal them"),
+        "{row}"
+    );
     assert!(!row.contains("recovery setup"), "{row}");
 }
 

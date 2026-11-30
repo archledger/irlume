@@ -1604,7 +1604,10 @@ fn doctor_without_a_tpm_does_not_point_at_recovery_setup() {
         .find(|line| line.starts_with("[doctor] templates (tester):"))
         .unwrap_or_else(|| panic!("no templates row: {out}"));
     assert!(row.contains("plaintext at rest"), "{row}");
-    assert!(row.contains("no TPM"), "{row}");
+    assert!(
+        row.contains("irlume finds no TPM on this host to seal a template key"),
+        "{row}"
+    );
     assert!(!row.contains("recovery setup"), "{row}");
 }
 

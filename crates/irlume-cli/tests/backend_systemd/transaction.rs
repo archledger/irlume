@@ -522,6 +522,29 @@ fn a_listening_socket_with_an_idle_service_is_saved_with_only_the_socket_started
 }
 
 #[test]
+fn a_service_up_without_its_socket_is_started_alone_and_pulls_the_socket_in() {
+    for refused in [true, false] {
+        let mut host = for_target(Scripted::service_only(), Backend::Hybrid);
+        serving(&mut host);
+        if refused {
+            host.contended.insert("EngineExclusive");
+        }
+        let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+        assert_eq!(outcome.is_ok(), !refused, "refused {refused}: {outcome:?}");
+        assert_eq!(
+            adapter.host.started_units(),
+            [SERVICE_UNIT],
+            "refused {refused}"
+        );
+        assert_eq!(
+            adapter.report().settled,
+            Some(["active".to_owned(), "active".to_owned()]),
+            "refused {refused}"
+        );
+    }
+}
+
+#[test]
 fn units_that_were_both_active_are_both_started_after_a_refusal_and_after_publication() {
     for target in [Backend::LiteRt, Backend::Hybrid] {
         for refused in [true, false] {

@@ -254,6 +254,13 @@ impl Scripted {
         host
     }
 
+    /// The service running and the socket stopped.
+    pub(super) fn service_only() -> Self {
+        let mut host = Self::running();
+        host.phase.insert(SOCKET_UNIT, Phase::Stopped);
+        host
+    }
+
     pub(super) fn asked(&self, needle: &str) -> bool {
         self.log.iter().any(|line| line.contains(needle))
     }
@@ -306,6 +313,12 @@ impl Scripted {
                 _ => Phase::Running,
             },
         );
+        // The captured service `Wants=irlumed.socket`: its start pulls the
+        // socket in.
+        if (action, unit) == ("start", SERVICE_UNIT) {
+            self.phase.insert(SOCKET_UNIT, Phase::Running);
+            self.bound = true;
+        }
         if unit == SOCKET_UNIT {
             self.bound = match (action, self.script.bound_after_stop) {
                 ("stop", Some(bound)) => bound,

@@ -349,9 +349,11 @@ changed unit (#1448).
 
 Sections 6.6 and 6.7: the switch remembers each unit's own state from the
 read before the stop, and both the resume before publication and the
-start after it start only the units that were up then, socket first. A
-listening socket whose service was stopped comes back as a listening
-socket, and the service is left to socket activation. Nothing then
+start after it start only the units that were not stopped
+(inactive/dead) then, socket first. A service that is started brings
+its socket in through its `Wants=irlumed.socket`. A listening socket
+whose service was stopped comes back as a listening socket, and the
+service is left to socket activation. Nothing then
 confirms the selection, so the reply says it is saved and not confirmed
 active. Masked or disabled units and a pair that was stopped stay as they
 were (#1448).

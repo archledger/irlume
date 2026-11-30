@@ -325,7 +325,7 @@ All notable changes to irlume are documented here. This project adheres to
   `PropagatesStopTo`), and every recheck reads them again. The same pins
   apply to the restart check of a Hybrid switch: such a unit leaves the
   record removed and both units stopped
-  (ADR-0042 §6.3, amendment 2026-11-30, #1448).
+  (ADR-0042 §6.3, §7, amendment 2026-11-30, #1448).
 
 - Count the backend status in the TUI Preferences header's observation age:
   a stale or unavailable backend read now shows "some observations
@@ -341,6 +341,7 @@ All notable changes to irlume are documented here. This project adheres to
   key after a legacy writer changed the primary enrollment; a plaintext store
   that names only the account is still refused (ADR-0024 amendment
   2026-11-30, #1450).
+
 - A face-mesh crop so large that its samples pass the 32-bit pixel range
   no longer panics a debug build, and its landmarks are refused because
   those samples no longer represent the frame (#1452).

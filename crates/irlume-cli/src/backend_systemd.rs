@@ -178,7 +178,9 @@ pub(crate) struct Report {
     pub were_active: Option<bool>,
     /// A start was asked for in this transaction.
     pub started: bool,
-    /// No restart was intended because of the original state or enablement.
+    /// A unit was left as it was before the switch: both, for units that
+    /// were stopped, masked or disabled; the service alone when only the
+    /// socket was started.
     pub kept_stopped: bool,
     /// The units an administrator had masked, the socket first. A masked
     /// unit is left masked.

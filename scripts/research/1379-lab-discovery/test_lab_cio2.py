@@ -535,6 +535,99 @@ class TighterInstrumentationTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
 
+    def test_added_runs_are_balanced_complete_and_bounded(self):
+        st = " \tq->format.width = 0;"
+        paren_open = "instrumentation leaves a call open after its added lines"
+        brace_open = "instrumentation leaves a brace open after its added lines"
+        closer = "instrumentation closes a brace no added line opened"
+        unfinished = "instrumentation leaves its added lines in an unfinished statement"
+        inside = "instrumentation adds lines inside a pinned statement"
+        include = "instrumentation adds a preprocessor line other than its one #include"
+        row = "instrumentation adds a line that starts with a brace"
+        keyword = "instrumentation adds a line that starts with"
+        no_lab = "instrumentation adds a line without a lab name"
+        refused = {
+            "a call open inside an added function": ([" }", "+void lab_f(void)", "+{", "+\tlab_s = __stringify(", "+}",
+                                                      st, "+\t), lab_x;", "+}"], paren_open),
+            "a brace on the header line": ([" {", "+void lab_x(void) {", "+\t}", "+\tq->format.width = 0;", "+\t{ {",
+                                            "+\t}", "+\t}", " }"], no_lab),
+            "digraph braces": ([" {", "+void lab_x(void)", "+<%", "+\t%>", "+\tq->format.width = 0;", "+\t<%", "+%>",
+                                " }"], no_lab),
+            "text between a header and its brace": ([" {", "+void lab_x(void)",
+                                                     "+\t; q->format.width = 0; return 7;", "+{", "+\t}", " }"],
+                                                    "instrumentation adds a line between the header of"),
+            "do across a pinned line": ([" {", "+do { lab_x();", st, "+} while (lab_y);", " }"], brace_open),
+            "a bare block across a pinned line": ([" {", "+{ lab_x();", st, "+} lab_y();", " }"], brace_open),
+            "an if block across a pinned line": ([" {", "+if (lab_x) {", st, "+}", " }"], brace_open),
+            "a while block across a pinned line": ([" {", "+while (lab_x) {", st, "+}", " }"], brace_open),
+            "a do block in digraphs": ([" {", "+do <%", st, "+%> while (lab_y);", " }"], brace_open),
+            "a member initializer around a pinned row": ([" static struct x y = {", "+.lab_m = {", " \t.a = 1,", "+},",
+                                                          " };"], brace_open),
+            "a struct initializer around pinned lines": ([" {", "+struct lab_s lab_v = {", " \t1,", "+};", " }"],
+                                                         brace_open),
+            "a compound literal around pinned lines": ([" {", "+lab_p = &(struct lab_s) {", " \t1,", "+};", " }"],
+                                                       brace_open),
+            "an array initializer around pinned lines": ([" }", "+static int lab_a[] = {", " \t1,", "+};"],
+                                                         brace_open),
+            "a closer that ends a pinned block": ([" if (c) {", " s1();", "+}", "+{", " s2();", " }"], closer),
+            "an else joined to a pinned if": ([" {", "+} else { lab_x = 1;", st, " }"], closer),
+            "an if finished by a pinned line": ([" {", "+if (lab_x)", st, " }"], unfinished),
+            "a while finished by a pinned line": ([" {", "+while (lab_x)", st, " }"], unfinished),
+            "a for finished by a pinned line": ([" {", "+for (lab_i = 0; lab_i < 3; lab_i++)", st, " }"], unfinished),
+            "an else if finished by a pinned line": ([" {", "+else if (lab_x)", st, " }"], unfinished),
+            "an or finished by a pinned line": ([" {", "+lab_x ||", st, " }"], unfinished),
+            "an assignment finished by a pinned line": ([" {", "+lab_x =", st, " }"], unfinished),
+            "a return finished by a pinned line": ([" {", "+return lab_x +", st, " }"], unfinished),
+            "a guard macro finished by a pinned line": ([" {", "+scoped_guard(mutex, &lab_lock)", st, " }"],
+                                                        unfinished),
+            "a line inside a pinned condition": ([" if (a &&", "+    lab_x &&", "     b)"], inside),
+            "a closing line inside a pinned condition": ([" if (a &&", "+    lab_x) while (", "     b)"], inside),
+            "an argument inside a pinned call": ([" dev_dbg(dev, \"%d\",", "+lab_x,", " value);"], inside),
+            "a row inside a pinned table": ([" \t{", " \t\t.mbus_code = 1,", " \t},", "+{ lab_a, lab_b },", " \t{"],
+                                            row),
+            "an include of another lab header": ([" #include <x.h>", "+#include \"lab_evil.h\"", " "], include),
+            "an include of a system header": ([" #include <x.h>", "+#include <linux/evil.h>", " "], include),
+            "an include spelled with a space": ([" #include <x.h>", "+# include \"lab_evil.h\"", " "], include),
+            "an include spelled with a digraph": ([" #include <x.h>", "+%:include \"lab_evil.h\"", " "], include),
+            "an include after a comment": ([" #include <x.h>", "+/* x */ #include <evil.h>", " "], include),
+            "an include of a macro": ([" #include <x.h>", "+#include LAB_HDR", " "], include),
+            "an include of the file itself": ([" #include <x.h>", "+#include __FILE__", " "], include),
+            "the include inside an added function": ([" }", "+static void lab_f(void)", "+{",
+                                                      "+#include \"book2_lab_log.h\"", "+}"], include),
+            "the include twice": ([" #include <x.h>", "+#include \"book2_lab_log.h\"", "+#include \"book2_lab_log.h\"",
+                                   " "], include),
+            "a removed include": ([" #include <x.h>", "-#include <y.h>", " "], "instrumentation removes an #include"),
+            "a hunk with no leading context": (["+lab_z", " \t(a + 1)"],
+                                               "instrumentation hunk has no leading context line"),
+            "a case label": ([" \tbreak;", "+case 7: lab_x = 1;", " \tdefault:"], keyword),
+            "an else after a pinned inner if": ([" \tif (a)", " \t\tif (b)", " \t\t\tx();", "+else lab_x = 1;",
+                                                 " \ty();"], keyword),
+        }
+        for name, (lines, message) in refused.items():
+            with self.subTest(name):
+                problems = lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines))
+                self.assertTrue(any(message in p for p in problems), (name, problems))
+        accepted = {
+            "a wrapped lab call in one run": [" {", "+\tbook2_lab_record(NULL, \"%u\",", "+\t\t\t q->format.width);",
+                                              " }"],
+            "a wrapped call in an added function": [" }", "+static void lab_f(void)", "+{",
+                                                    "+\tbook2_lab_record(NULL, \"%u\",", "+\t\t\t lab_v);", "+}"],
+            "a header with its brace on the next line": [" }", "+static void lab_f(void)", "+{", "+\tlab_v = 0;",
+                                                         "+}"],
+            "an if with its lab statement": [" {", "+if (lab_x) book2_lab_record(NULL, \"x\");", " }"],
+            "a hook after a pinned label": [" fail_csi2_subdev:", "+\tbook2_lab_record(dev, \"x %d\", r);",
+                                            " \tcio2_hw_exit(cio2, q);"],
+            "initializers after a pinned initializer": [" \t.init_state = cio2_subdev_init_state,",
+                                                        "+\t.open = cio2_subdev_open,", "+\t.close = cio2_subdev_close,",
+                                                        " };"],
+            "an if line completed by the next added line": [" {", "+\tif (q->lab_bitmap & BIT(4))",
+                                                            "+\t\tbook2_lab_record(dev, \"ok\");", " }"],
+        }
+        for name, lines in accepted.items():
+            with self.subTest(name):
+                self.assertEqual(lc.check_additions(hunk_patch("ipu3-cio2.c", S_FMT, lines)), [], name)
+        self.assertEqual(lc.check_additions(lc.read_patch(lc.INSTRUMENTATION_PATCH)), [])
+
     def test_removed_lines_carry_no_comment_state(self):
         bad = hunk_patch("ipu3-cio2.c", S_FMT, [" {", "-#include <a.h> /* x", "+\tq->format.width = 0; /* lab_ */",
                                                 " }"])

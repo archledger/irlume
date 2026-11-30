@@ -576,50 +576,113 @@ DIRECTIVE = re.compile(r"\s*(?:#|%:)\s*(\w*)")
 PRAGMA = re.compile(r"\b_Pragma\b")
 
 
+# The one preprocessor line the instrumentation adds, by this spelling, outside any function, once.
+THE_INCLUDE = '#include "book2_lab_log.h"'
+# The digraphs that stand for a brace or a #; trigraphs are off in the kernel's GNU dialect.
+DIGRAPHS = (("<%", "{"), ("%>", "}"), ("%:", "#"))
+# Keywords that continue or redirect a pinned statement; an added line outside a function never starts with one.
+STATEMENT_KEYWORDS = frozenset(("else", "for", "while", "do", "switch", "case", "default", "goto", "return", "break",
+                                "continue"))
+LABEL = re.compile(r"\s*[A-Za-z_]\w*\s*:\s*")
+# A line that is comment text: it opens a comment, or continues one in the * style.
+COMMENT_TEXT = re.compile(r"\s*(?:/\*|//|\*(?:/|\s|$))")
+
+
+def _structure(code: str) -> str:
+    """CODE (comments already stripped) with literals blanked and digraph braces and # spelled plainly."""
+    code = _blank_literals(code)
+    for digraph, plain in DIGRAPHS:
+        code = code.replace(digraph, plain)
+    return code
+
+
+def _ends_statement(line: str) -> bool:
+    """Whether an added run may begin after LINE, a context or removed line: it ends a statement or a block,
+    is a plain label, a comment line or a preprocessor line."""
+    if COMMENT_TEXT.match(line):
+        return True
+    code = _structure(_code(line)[0])
+    if not code.strip() or DIRECTIVE.match(code):
+        return True
+    return code.rstrip().endswith((";", "{", "}")) or LABEL.fullmatch(code) is not None
+
+
 def check_additions(text: str) -> list:
     """The added-line rule of the instrumentation patch.
 
     Every added line is read by its code: comments stripped (a block comment must open and close within its
-    run of added lines) and, for its structure, string literals and character constants blanked. No added
-    line ends in a backslash, follows a pinned line that does, or is a preprocessor line other than #include
-    (the pragma operator included). A call an added line opens closes within its run of added lines, and an
-    added function ends at the brace that closes its body. So no added text changes how the compiler reads a
-    pinned line.
+    run of added lines) and, for its structure, literals blanked and digraphs spelled plainly. No added line
+    ends in a backslash, follows a pinned line that does, or is a preprocessor line other than the one
+    #include (the pragma operator included). Over each run of added lines, parentheses and braces balance and
+    never close what the run did not open; the run begins where a pinned statement ended and ends a statement
+    itself; an added function's body runs from its brace to the brace that closes it. So no added text changes
+    how the compiler reads a pinned line.
     """
     problems = []
+    includes = 0
     for f, h in _changed(text):
+        hunk = f"{f.path} @@ {h.header}"
+        if not h.lines or h.lines[0][0] != " ":
+            problems.append(f"instrumentation hunk has no leading context line: {hunk}")
         open_call = 0
         function = None  # a function whose definition this hunk adds
+        awaiting = False  # its header is read and its opening brace is not
+        base = 0  # the run's brace count before its header
         body = None
-        depth = 0  # the brace depth inside that function's definition
-        continued = False  # the last context line ends in a backslash
-        # A comment an added line opens must close within its run of added lines, and a */ on an added line
-        # must close a comment an added line of the same run opened. Removed lines are not in the new file.
         in_comment = False
+        continued = False  # the last context line ends in a backslash
+        previous = None  # the nearest non-blank context or removed line
+        run = None  # the run of added lines being read
+
+        def end_run():
+            if run["parens"]:
+                problems.append(f"instrumentation leaves a call open after its added lines: {hunk}")
+            if run["braces"]:
+                problems.append(f"instrumentation leaves a brace open after its added lines: {hunk}")
+            outside = run["outside"]
+            initializers = bool(outside) and all(INITIALIZER.fullmatch(s.strip()) for s in outside)
+            before = run["previous"]
+            if before is None:
+                problems.append(f"instrumentation adds lines with no line before them: {hunk}")
+            elif initializers:
+                if not _structure(_code(before)[0]).rstrip().endswith((",", "{")):
+                    problems.append(f"instrumentation adds initializers outside an initializer list: {hunk}")
+            elif not _ends_statement(before):
+                problems.append(f"instrumentation adds lines inside a pinned statement: {hunk}: {before.strip()}")
+            last = run["last"]
+            if last is not None and not initializers and not (
+                    last.rstrip().endswith((";", "{", "}")) or LABEL.fullmatch(last)):
+                problems.append(f"instrumentation leaves its added lines in an unfinished statement: {hunk}: "
+                                f"{last.strip()}")
+
         for tag, line in h.lines + [(" ", None)]:
+            if tag == " " and run is not None:
+                end_run()
+                run = None
             if tag == "+":
                 code, in_comment, stray = _code(line, in_comment)
                 if stray:
-                    problems.append(f"instrumentation closes a comment no added line opened: {f.path} @@ "
-                                    f"{h.header}: +{line}")
+                    problems.append(f"instrumentation closes a comment no added line opened: {hunk}: +{line}")
             elif tag == " " and in_comment:
-                problems.append(f"instrumentation leaves a comment open after its added lines: {f.path} @@ "
-                                f"{h.header}")
+                problems.append(f"instrumentation leaves a comment open after its added lines: {hunk}")
                 in_comment = False
-            if tag == " " and open_call > 0:
-                problems.append(f"instrumentation leaves a call open after its added lines: {f.path} @@ "
-                                f"{h.header}")
-                open_call = 0
             if line is None:
                 break
-            if tag == " ":
-                continued = _blank_literals(line).rstrip().endswith("\\")
             if tag != "+":
+                if tag == " ":
+                    continued = _blank_literals(line).rstrip().endswith("\\")
+                    open_call = 0
+                elif (directive := DIRECTIVE.match(_structure(_code(line)[0]))) and directive[1] == "include":
+                    problems.append(f"instrumentation removes an #include: {hunk}: -{line}")
+                if line.strip():
+                    previous = line
                 if function is not None:
                     problems.append(f"instrumentation splits the definition of {function}: {f.path}")
                     function = None
                 continue
-            where = f"{f.path} @@ {h.header}: +{line}"
+            where = f"{hunk}: +{line}"
+            if run is None:
+                run = {"parens": 0, "braces": 0, "outside": [], "last": None, "previous": previous}
             if continued:
                 problems.append(f"instrumentation adds a line to a continued pinned line: {where}")
                 continued = False
@@ -627,38 +690,66 @@ def check_additions(text: str) -> list:
                 problems.append(f"instrumentation names what only one source has: {where}")
             if _blank_literals(line).rstrip().endswith("\\"):
                 problems.append(f"instrumentation continues a line onto the next: {where}")
-            directive = DIRECTIVE.match(code)
-            if directive and directive[1] != "include":
-                problems.append(f"instrumentation adds a preprocessor line other than #include: {where}")
+            structure = _structure(code)
+            if DIRECTIVE.match(structure):
+                includes += 1
+                if line != THE_INCLUDE or function is not None or includes > 1:
+                    problems.append(f"instrumentation adds a preprocessor line other than its one #include: {where}")
                 continue
-            structure = _blank_literals(code)
             if PRAGMA.search(structure):
                 problems.append(f"instrumentation adds a pragma: {where}")
                 continue
-            name = defined_name(structure)
-            if name is not None and function is None and not structure.startswith("struct"):
-                function, body, depth = name, [], 0
-                if name not in WRAPPERS and "lab_" not in name:
+            if function is not None and awaiting and structure.strip() != "{":
+                problems.append(f"instrumentation adds a line between the header of {function} and its brace: "
+                                f"{where}")
+                function, awaiting = None, False
+            header = function is None and defined_name(structure) is not None and not structure.startswith("struct")
+            if header:
+                function, body, base, awaiting = defined_name(structure), [], run["braces"], True
+                if function not in WRAPPERS and "lab_" not in function:
                     problems.append(f"instrumentation defines a function without a lab name: {where}")
+            in_function = function is not None and not header
+            # Count parentheses and braces over the run; an added function ends at the brace that closes it.
+            closed = None
+            for i, char in enumerate(structure):
+                if char in "()":
+                    run["parens"] += 1 if char == "(" else -1
+                    if run["parens"] < 0:
+                        problems.append(f"instrumentation closes a parenthesis no added line opened: {where}")
+                        run["parens"] = 0
+                elif char in "{}":
+                    run["braces"] += 1 if char == "{" else -1
+                    if run["braces"] < 0:
+                        problems.append(f"instrumentation closes a brace no added line opened: {where}")
+                        run["braces"] = 0
+                    if function is not None and char == "{" and awaiting:
+                        awaiting = False
+                    elif function is not None and char == "}" and not awaiting and run["braces"] == base \
+                            and closed is None:
+                        closed = i
+            if structure.strip():
+                run["last"] = structure
+            if header:
                 continue
-            if function is not None:
-                # The body runs from its opening brace to the brace that returns the depth to zero.
-                opened = depth > 0
-                for i, char in enumerate(structure):
-                    depth += {"{": 1, "}": -1}.get(char, 0)
-                    opened = opened or depth > 0
-                    if opened and depth == 0:
-                        if structure[:i].strip():
-                            body.append(structure[:i])
-                        if structure[i + 1:].strip():
-                            problems.append(f"instrumentation adds text after the body of {function}: {where}")
-                        if function in WRAPPERS:
-                            problems += _check_wrapper(function, body, f.path)
-                        function = None
-                        break
-                else:
+            if in_function:
+                if closed is None:
                     body.append(structure)
+                    continue
+                if structure[:closed].strip():
+                    body.append(structure[:closed])
+                if structure[closed + 1:].strip():
+                    problems.append(f"instrumentation adds text after the body of {function}: {where}")
+                if function in WRAPPERS:
+                    problems += _check_wrapper(function, body, f.path)
+                function = None
                 continue
+            if structure.strip():
+                run["outside"].append(structure)
+                if structure.lstrip().startswith("{"):
+                    problems.append(f"instrumentation adds a line that starts with a brace: {where}")
+                first = re.match(r"\s*([A-Za-z_]\w*)", structure)
+                if first and first[1] in STATEMENT_KEYWORDS:
+                    problems.append(f"instrumentation adds a line that starts with {first[1]}: {where}")
             if open_call > 0:
                 rest = _after_close(code, open_call)
                 if rest is None:

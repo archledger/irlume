@@ -1081,10 +1081,11 @@ mod tests {
         };
     }
 
-    /// The real creation, then a look at the name as another first acquirer
-    /// would take it, before the lease code can touch the file.
+    /// The real creation with every open recorded, then a look at the name as
+    /// another first acquirer would take it, before the lease code can touch
+    /// the file.
     fn create_then_probe(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
-        let created = create_lock_file(dir, name, flags);
+        let created = create_lock_file_with(dir, name, flags, open_recorded, link_unnamed);
         let seen = match open_at(dir, name, libc::O_PATH | libc::O_NOFOLLOW, 0) {
             Ok(entry) => {
                 let meta = entry.metadata()?;
@@ -1216,7 +1217,8 @@ mod tests {
     fn backend_leases_publish_a_new_lock_file_only_with_its_final_mode() {
         let _env = crate::testenv::lock();
         let fixture = Fixture::new();
-        let (lease, seen) = with_private_umask(0o777, || {
+        let (lease, seen, opens) = with_private_umask(0o777, || {
+            OPENS.with(|opens| opens.borrow_mut().clear());
             let lease = try_backend_lease_with(
                 &fixture.base,
                 Path::new(RECORD),
@@ -1224,11 +1226,21 @@ mod tests {
                 BackendLeaseKind::EngineShared,
                 create_then_probe,
             );
-            (lease, PROBED.with(std::cell::Cell::take))
+            (
+                lease,
+                PROBED.with(std::cell::Cell::take),
+                OPENS.with(|opens| opens.take()),
+            )
         });
+        // The temporary directory supports O_TMPFILE (tmpfs here, ext4 on CI):
+        // one unnamed open, and no create by name that a later chmod repairs.
+        assert_eq!(opens.len(), 1, "{opens:?}");
+        assert_eq!(opens[0] & libc::O_TMPFILE, libc::O_TMPFILE, "{opens:?}");
+        assert_eq!(opens[0] & libc::O_CREAT, 0, "{opens:?}");
         let seen = seen.expect("the creation ran");
-        assert!(
-            matches!(seen, None | Some((true, 0o600, 1))),
+        assert_eq!(
+            seen,
+            Some((true, 0o600, 1)),
             "a concurrent acquirer saw {seen:?} under an owner-masking umask"
         );
         assert!(lease.unwrap().is_some());
@@ -1240,17 +1252,19 @@ mod tests {
         let lock = fixture
             .path
             .join("etc/irlume/inference-backend-engine.lock");
-        OPENS.with(|opens| opens.borrow_mut().clear());
-        let lease = try_backend_lease_with(
-            &fixture.base,
-            Path::new(RECORD),
-            fixture.uid,
-            BackendLeaseKind::EngineShared,
-            create_without_tmpfile,
-        )
-        .unwrap()
-        .expect("the fallback acquires");
-        let opens = OPENS.with(|opens| opens.borrow().clone());
+        // Under a umask that masks every bit, the fallback's fchmod restores 0600.
+        let (lease, opens) = with_private_umask(0o777, || {
+            OPENS.with(|opens| opens.borrow_mut().clear());
+            let lease = try_backend_lease_with(
+                &fixture.base,
+                Path::new(RECORD),
+                fixture.uid,
+                BackendLeaseKind::EngineShared,
+                create_without_tmpfile,
+            );
+            (lease, OPENS.with(|opens| opens.take()))
+        });
+        let lease = lease.unwrap().expect("the fallback acquires");
         assert_eq!(opens.len(), 2, "{opens:?}");
         assert_eq!(opens[0] & libc::O_TMPFILE, libc::O_TMPFILE, "{opens:?}");
         assert_eq!(

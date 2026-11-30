@@ -253,24 +253,24 @@ support issue.
 
 ## Stream cases
 
-The CIO2 driver in this guest is the pinned `ipu3-cio2.c` and `ipu3-cio2.h`,
-produced at build time by `lab_cio2.py` from the pinned tree and the two
-patches in `kernel/book2-lab-sim/`. `cio2-port.patch` changes only the
-hardware access layer: register access, the base address, the interrupt
-line, the platform device in place of PCI, and three lifecycle lines (a
-device reference that is never released, a `mutex_destroy` that does
-nothing, and a `kzalloc` probe that enables runtime power management).
-`cio2-instrumentation.patch` adds the stage records at the stop seams, and
-the hooks the lab had before them: the open and release wrappers of the
-video and subdevice nodes, the video and subdevice format records, the
-registration of each queue's two nodes with the lab and the media link
-notifier. Each start
+The CIO2 driver in this guest is the pinned `ipu3-cio2.c` and
+`ipu3-cio2.h`, produced at build time by `lab_cio2.py` from the pinned
+tree and the two patches in `kernel/book2-lab-sim/`. `cio2-port.patch`
+changes only the hardware access layer: register access, the base
+address, the interrupt line, the platform device in place of PCI, and
+three lifecycle lines (a device reference that is never released, a
+`mutex_destroy` that does nothing, and a `kzalloc` probe that enables
+runtime power management). `cio2-instrumentation.patch` adds the stage
+records at the seams of a start and a stop, and the hooks the lab had
+before them: the open and release wrappers of the video and subdevice
+nodes, the video and subdevice format records, the registration of each
+queue's two nodes with the lab and the media link notifier. Each start
 increments the queue's generation before the driver's runtime resume, so
-a start whose resume fails leaves a generation without a stage record; no
-case reaches that path. The produced files are never in the repository, and `lab_cio2.py
-check-pristine` shows that the instrumentation patch still applies to the
-pristine pinned files. The driver keeps its pad flags,
-`MEDIA_PAD_FL_MUST_CONNECT` included.
+a start whose resume fails leaves a generation without a stage record;
+no case reaches that path. The produced files are never in the
+repository, and `lab_cio2.py check-pristine` shows that the
+instrumentation patch still applies to the pristine pinned files. The
+driver keeps its pad flags, `MEDIA_PAD_FL_MUST_CONNECT` included.
 
 Behind the driver, each sensor runs one hard frame timer, and a frame is
 delivered in its callback. The DMA owns no timer: it walks the driver's
@@ -306,7 +306,7 @@ file's rule lines. "The IR setup" is the IR sensor's link, a 640x480
 | `halt-never` | `dma-halt-never` | `dma-halt timeout`; `STREAMOFF` still returns 0, and the driver logs `can not be halted` |
 | `receiver-stuck` | `receiver-disable-stuck` | `receiver-readback stuck` with `mipibe=1` |
 | `sensor-start-fail` | `sensor-start-fail` | `STREAMON` returns `EIO`, the buffers return queued, no frame and no `standby` record |
-| `sensor-stop-fail` | `sensor-stop-fail` | `STREAMOFF` returns 0; of the driver's records, only `standby failed` and the missing `standby` show the sensor still streams |
+| `sensor-stop-fail` | `sensor-stop-fail` | `STREAMOFF` returns 0; of the effect log's records, only `standby failed` and the missing `standby` show the sensor still streams |
 | `frame-faults` | `frame-drop 2`, `frame-short 5`, `frame-stall 7` | as [Frame faults](#frame-faults) says |
 | `frame-repeat` | `frame-repeat 2` | as [Frame faults](#frame-faults) says |
 | `strobe-idle-then-stream` | strobe 1 while idle, 0 while streaming | as [the strobe section](#the-ov7251-strobe-and-the-optics-model) says |

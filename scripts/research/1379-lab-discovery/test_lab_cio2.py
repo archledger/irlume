@@ -186,6 +186,37 @@ class PatchTests(unittest.TestCase):
                            "-\tr = pcim_enable_device(pci_dev);", "+\tpm_runtime_enable(dev);"])
         self.assertEqual(lc.check_port(free), [])
 
+    def test_port_check_refuses_disguised_changes(self):
+        stop = "static void cio2_vb2_stop_streaming(struct vb2_queue *vq)"
+        cases = {
+            "a removal replaced by a comment": ["-\tsynchronize_irq(cio2->pci_dev->irq);", "+\t/* lab: gone */"],
+            "a removal riding on a device line": ["-\tx = &cio2->pci_dev->dev; evil_removed();",
+                                                  "+\tx = cio2->dev; /* lab: platform device */"],
+            "code after a lab comment": [" \tint r;", "+\t/* lab: x */ udelay(2);"],
+            "code between two lab comments": ["-\tstruct device *dev = &cio2->pci_dev->dev;",
+                                              "+\tstruct device *dev = cio2->dev; /* lab: a */ udelay(2); /* lab: b */"],
+            "an added definition of a free name": ["+static int cio2_probe(struct platform_device *pdev) /* lab: */",
+                                                   "+\tudelay(2);"],
+            "a substitution without its removal": ["+\tstruct device *dev = cio2->dev; /* lab: platform device */"],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                self.assertTrue(lc.check_port(hunk_patch("ipu3-cio2.c", stop, lines)), name)
+
+    def test_port_adds_the_19_substituted_lines(self):
+        pairs = []
+        for f in lc.parse_patch(lc.PORT_PATCH.read_text()):
+            for h in f.hunks:
+                removed = [line for tag, line in h.lines if tag == "-" and
+                           any(old in line for old, _ in lc.PORT_SUBSTITUTIONS)]
+                added = [lc.LAB_COMMENT.sub("", line) for tag, line in h.lines if tag == "+"]
+                for line in removed:
+                    for old, new in lc.PORT_SUBSTITUTIONS:
+                        line = line.replace(old, new)
+                    if line in added:
+                        pairs.append(line)
+        self.assertEqual(len(pairs), 19)
+
     def test_every_port_hunk_carries_a_lab_comment(self):
         self.assertEqual(lc.check_lab_comments(lc.PORT_PATCH.read_text()), [])
         bare = hunk_patch("ipu3-cio2.c", "static int cio2_probe(struct platform_device *pdev)",
@@ -274,6 +305,13 @@ class PatchTests(unittest.TestCase):
         self.assertIn("book2_lab_cio2_base(", probe)
         self.assertIn("kzalloc(", probe)
         self.assertNotIn("devm_kzalloc", probe)
+
+    def test_link_pause_takes_the_platform_instance(self):
+        # The ported driver installs the same media ops, and its driver data is a cio2_device.
+        sim = (lc.SIM / "book2_lab_sim.c").read_text()
+        body = dict(lc.function_bodies(sim))["book2_lab_sim_link_changed"]
+        self.assertIn("book2_lab_instance(link->graph_obj.mdev->dev)", body)
+        self.assertNotIn("drvdata", body)
 
     def test_every_sim_file_is_gpl_2_0_only(self):
         seen = 0

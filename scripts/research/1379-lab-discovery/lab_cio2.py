@@ -24,11 +24,10 @@ FILES = ("ipu3-cio2.c", "ipu3-cio2.h")
 
 # Functions (and the device struct) in which the port may change anything. The driver tail
 # (boundary item 6) is free too: git names its hunk after the PM table that precedes it, which the
-# port leaves as it is, and the tail defines book2_lab_cio2_register.
+# port leaves as it is.
 PORT_FREE = frozenset((
     "cio2_probe", "cio2_pci_probe", "cio2_remove", "cio2_pci_remove", "cio2_runtime_suspend",
-    "cio2_runtime_resume", "cio2_suspend", "cio2_resume", "cio2_device", "cio2_pm_ops",
-    "book2_lab_cio2_register"))
+    "cio2_runtime_resume", "cio2_suspend", "cio2_resume", "cio2_device", "cio2_pm_ops"))
 PORT_SUBSTITUTIONS = (("&cio2->pci_dev->dev", "cio2->dev"), ("cio2->pci_dev->irq", "cio2->irq"))
 PORT_BOUNDARY = frozenset((
     '#include "book2_lab_hw.h"',
@@ -43,7 +42,8 @@ PORT_BOUNDARY = frozenset((
     "\tstruct device *dev;",
     "\tint irq;",
 ))
-LAB_COMMENT = re.compile(r"\s*/\* lab:.*\*/$")
+LAB_COMMENT = re.compile(r"\s*/\* lab:(?:(?!\*/).)*\*/$")
+COMMENT_LINE = re.compile(r"\s*/\*(?:(?!\*/).)*\*/\s*")
 
 # The instrumentation's wrappers and the one pinned call each may make (None: there is no pinned
 # subdevice open or close, the core's own runs regardless). Each also calls its log function and
@@ -145,31 +145,48 @@ def _changed(text: str):
             yield f, h
 
 
+def _substitute(line: str) -> str:
+    for old, new in PORT_SUBSTITUTIONS:
+        line = line.replace(old, new)
+    return line
+
+
 def check_port(text: str) -> list:
+    """Outside the free functions, each removed device or interrupt line must come back substituted.
+
+    The free region comes only from the hunk header and from context and removed lines, never
+    from an added line. Outside it, the removed lines that hold an old form, substituted, must
+    equal one for one and in order the added lines that are not a boundary line, a blank line or a
+    comment line, each stripped of one trailing lab: comment.
+    """
     problems = []
     for f, h in _changed(text):
         current = defined_name(h.header, tables=True)
-        removed = [line for tag, line in h.lines if tag == "-"]
-        substituted = set()
-        for line in removed:
-            for old, new in PORT_SUBSTITUTIONS:
-                line = line.replace(old, new)
-            substituted.add(line)
+        removed, added = [], []
         for tag, line in h.lines:
-            current = defined_name(line) or current
+            if tag != "+":
+                current = defined_name(line) or current
             if tag == " " or current in PORT_FREE:
                 continue
             where = f"{f.path} @@ {h.header}: {tag}{line}"
             if tag == "-":
-                if not (any(old in line for old, _ in PORT_SUBSTITUTIONS) or
-                        line in ("struct pci_dev;", "\tstruct pci_dev *pci_dev;")):
+                if any(old in line for old, _ in PORT_SUBSTITUTIONS):
+                    removed.append(_substitute(line))
+                elif line not in ("struct pci_dev;", "\tstruct pci_dev *pci_dev;"):
                     problems.append(f"port removes a line outside the boundary: {where}")
+            elif line in PORT_BOUNDARY or LAB_COMMENT.sub("", line) in PORT_BOUNDARY or not line.strip():
+                continue
+            elif COMMENT_LINE.fullmatch(line):
+                if "lab:" not in line:
+                    problems.append(f"port adds a comment without lab: {where}")
             else:
                 bare = LAB_COMMENT.sub("", line)
-                if not (line in PORT_BOUNDARY or bare in PORT_BOUNDARY or not line.strip() or
-                        (re.match(r"\s*/\*", line) and "lab:" in line) or
-                        (bare != line and bare in substituted)):
-                    problems.append(f"port adds a line outside the boundary: {where}")
+                if bare == line:
+                    problems.append(f"port adds a line without a lab: comment: {where}")
+                added.append(bare)
+        if removed != added:
+            problems.append(f"port changes more than the device and interrupt lines: {f.path} @@ {h.header}: "
+                            f"removed {removed}, added {added}")
     return problems
 
 

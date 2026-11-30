@@ -544,8 +544,8 @@ static const struct v4l2_ioctl_ops sim_ioctl_ops = {
 /* The log's link notifier calls this after it records the change. */
 void book2_lab_sim_link_changed(struct media_link *link, u32 flags)
 {
-	struct media_device *mdev = link->graph_obj.mdev;
-	struct sim_instance *inst = dev_get_drvdata(mdev->dev);
+	/* As the log derives a record's instance: another driver may own mdev->dev's data. */
+	u32 instance = book2_lab_instance(link->graph_obj.mdev->dev);
 
 	/*
 	 * Only sensor entities are sim_sensor subdevs; the pause follows the front
@@ -556,7 +556,7 @@ void book2_lab_sim_link_changed(struct media_link *link, u32 flags)
 	if (link->flags == flags && (flags & MEDIA_LNK_FL_ENABLED) &&
 	    link->source->entity->function == MEDIA_ENT_F_CAM_SENSOR &&
 	    container_of(media_entity_to_v4l2_subdev(link->source->entity), struct sim_sensor, sd)->front)
-		sim_pause(inst->id, SIM_PAUSE_FRONT_LINK);
+		sim_pause(instance, SIM_PAUSE_FRONT_LINK);
 }
 
 /* Registration. */

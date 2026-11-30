@@ -882,6 +882,8 @@ fn profiles(sub: Option<&str>, args: &[String]) -> std::process::ExitCode {
                 let mut all_seen = false;
                 // How many of the two command words have been seen, in order.
                 let mut words = 0;
+                // One account: with two --user flags the first one was used.
+                let mut user_seen = false;
                 for arg in args {
                     if user_value {
                         user_value = false;
@@ -890,9 +892,22 @@ fn profiles(sub: Option<&str>, args: &[String]) -> std::process::ExitCode {
                     match arg.as_str() {
                         "profiles" if words == 0 => words = 1,
                         "delete" if words == 1 => words = 2,
-                        "--user" => user_value = true,
+                        "--user" => {
+                            if user_seen {
+                                eprintln!("[profiles] name one account with --user");
+                                return std::process::ExitCode::from(2);
+                            }
+                            user_seen = true;
+                            user_value = true;
+                        }
                         "--all" if !all_seen => all_seen = true,
-                        other if other.starts_with("--user=") => {}
+                        other if other.starts_with("--user=") => {
+                            if user_seen {
+                                eprintln!("[profiles] name one account with --user");
+                                return std::process::ExitCode::from(2);
+                            }
+                            user_seen = true;
+                        }
                         other => {
                             eprintln!(
                                 "[profiles] unexpected argument `{other}` beside --all; an account is chosen with --user"

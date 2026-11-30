@@ -5870,6 +5870,11 @@ fn backend_delete_all_refuses_any_other_argument_before_contacting_daemon() {
         &["profiles", "delete", "--all", "--user", "alice", "bob"],
         &["profiles", "--user", "alice", "delete", "--all", "bob"],
         &["profiles", "delete", "--all=all"],
+        // One account, named once: with two --user flags the first was used.
+        &[
+            "profiles", "delete", "--all", "--user", "alice", "--user", "bob",
+        ],
+        &["profiles", "delete", "--user=alice", "--all", "--user=bob"],
         // The command words in their places only: a repeated one names no account.
         &["profiles", "delete", "--all", "delete"],
         &["profiles", "delete", "--all", "--user", "alice", "delete"],

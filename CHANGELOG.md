@@ -313,6 +313,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Open the TUI's new-profile name prompt after a daemon start only once the
+  restarted daemon's face profile list loads, so the enrollment carries that
+  listing's generation instead of being refused; a failed load drops the
+  paused enrollment (ADR-0042 §2, #1450).
+
 - Let `irlume profiles delete --all` remove an added-camera store, or its
   interrupted-publication journal, that decrypts with the account's template
   key after a legacy writer changed the primary enrollment; a plaintext store

@@ -1024,6 +1024,9 @@ struct App {
     /// soon as the daemon answers after the suspended sudo step.
     resume_enroll: Option<ResumeEnroll>,
     resume_enroll_generation: Option<[u8; 16]>,
+    /// A resumed new enrollment waiting for the restarted daemon's profile
+    /// load, with the store generation recorded when it was parked.
+    resume_new_enroll_on_load: Option<Option<[u8; 16]>>,
     /// This session's last recognition test result, (recognized, words),
     /// shown under the Faces list.
     identify_result: Option<(bool, String)>,
@@ -2581,6 +2584,7 @@ impl App {
             suspend: None,
             resume_enroll: None,
             resume_enroll_generation: None,
+            resume_new_enroll_on_load: None,
             identify_result: None,
             repair: Vec::new(),
             repair_sel: 0,
@@ -4524,12 +4528,25 @@ impl App {
                         }
                         self.enroll_error = None;
                         self.profiles_loaded = true;
+                        if let Some(parked) = self.resume_new_enroll_on_load.take() {
+                            // Parked before any store was observed, the intent
+                            // names no store; otherwise it must be the same one.
+                            if parked.is_none() || parked == self.profile_generation {
+                                self.screen = SC_PROFILES;
+                                self.log('✓', "daemon is up; continuing enrollment");
+                                self.begin_enroll();
+                            } else {
+                                self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
+                            }
+                        }
                     }
                     ProfilesOutcome::DaemonError(error) => {
+                        self.resume_new_enroll_on_load = None;
                         self.clear_source(Source::Profiles);
                         self.enroll_error = Some(error);
                     }
                     ProfilesOutcome::Transport(error) => {
+                        self.resume_new_enroll_on_load = None;
                         self.clear_source(Source::Profiles);
                         self.enroll_error = None;
                         self.log('·', format!("profile list not refreshed: {error}"));
@@ -4880,30 +4897,38 @@ impl App {
                         }
                     }
                 }
-                // A parked enrollment resumes exactly once: only if the daemon
-                // now answers (the fix worked); otherwise drop it; the error
-                // banner from the failed sudo step explains what happened.
-                if let Some(r) = self.resume_enroll.take() {
-                    if self.daemon_up {
-                        if self.resume_enroll_generation.take() == self.profile_generation {
-                            self.screen = SC_PROFILES;
-                            self.log('✓', "daemon is up; continuing enrollment");
-                            match r {
-                                ResumeEnroll::New => self.begin_enroll(),
-                                ResumeEnroll::Add(p) => self.start_enroll(Some(p)),
-                                ResumeEnroll::Named(n) => self.start_enroll_named(n),
-                            }
-                        } else {
-                            self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
-                        }
-                    }
-                }
+                self.resume_parked_enrollment();
             }
         }
         if let Some(e) = &self.enroll {
             e.stop.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// A parked enrollment resumes exactly once: only if the daemon now
+    /// answers (the fix worked); otherwise drop it; the error banner from
+    /// the failed sudo step explains what happened.
+    fn resume_parked_enrollment(&mut self) {
+        if let Some(r) = self.resume_enroll.take() {
+            if self.daemon_up {
+                if matches!(r, ResumeEnroll::New) {
+                    // The name prompt binds the store the restarted daemon
+                    // lists, so it opens when that profile load lands (#1450).
+                    self.resume_new_enroll_on_load = Some(self.resume_enroll_generation.take());
+                } else if self.resume_enroll_generation.take() == self.profile_generation {
+                    self.screen = SC_PROFILES;
+                    self.log('✓', "daemon is up; continuing enrollment");
+                    match r {
+                        ResumeEnroll::New => self.begin_enroll(),
+                        ResumeEnroll::Add(p) => self.start_enroll(Some(p)),
+                        ResumeEnroll::Named(n) => self.start_enroll_named(n),
+                    }
+                } else {
+                    self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
+                }
+            }
+        }
     }
 
     /// Terminal boundary: keep hidden controls inactive until this exact size
@@ -14612,6 +14637,7 @@ mod tests {
             suspend: None,
             resume_enroll: None,
             resume_enroll_generation: None,
+            resume_new_enroll_on_load: None,
             identify_result: None,
             repair: Vec::new(),
             repair_sel: 0,
@@ -19445,6 +19471,85 @@ mod tests {
         app.on_key(KeyCode::Char('x'));
         load_profile_generation(&mut app, &path, Some([0; 16]), vec![profile("saved", &[])]);
         assert_stale_profile_input_does_not_dispatch(&mut app, &path);
+    }
+
+    /// A new enrollment parked behind a daemon start, with no store observed
+    /// yet, as the daemon fix leaves it when the daemon answers again.
+    fn parked_new_enrollment_after_restart() -> (App, std::path::PathBuf) {
+        let (mut app, path) = profile_generation_fixture();
+        app.daemon_up = false;
+        app.on_key(KeyCode::Char('e'));
+        assert!(matches!(app.resume_enroll, Some(ResumeEnroll::New)));
+        app.confirm = None;
+        app.daemon_up = true;
+        app.resume_parked_enrollment();
+        (app, path)
+    }
+
+    #[test]
+    fn resumed_new_enrollment_waits_for_the_restarted_store() {
+        let _sock = dead_socket();
+        let (mut app, path) = parked_new_enrollment_after_restart();
+        assert!(
+            app.input.is_none(),
+            "the name prompt must wait for the profile load"
+        );
+        load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
+        assert!(matches!(app.input, Some((_, _, Pending::EnrollName))));
+        assert_eq!(app.input_profile_generation, Some([7; 16]));
+        for c in "First face".chars() {
+            app.on_key(KeyCode::Char(c));
+        }
+        app.on_key(KeyCode::Enter);
+        let staged = app
+            .enroll
+            .as_ref()
+            .map(|enroll| (enroll.profile.clone(), enroll.generation));
+        let submit_error = app.error.clone();
+        wait_enroll_done(&mut app);
+        wait_live_done(&mut app);
+        assert_eq!(
+            staged,
+            Some(("First face".into(), Some([7; 16]))),
+            "the resumed enrollment must carry the loaded store: {submit_error:?}"
+        );
+    }
+
+    #[test]
+    fn resumed_new_enrollment_is_dropped_when_the_store_load_fails() {
+        let _sock = dead_socket();
+        for daemon_error in [true, false] {
+            let (mut app, path) = parked_new_enrollment_after_restart();
+            if daemon_error {
+                let server = serve_one(
+                    &path,
+                    |request| matches!(request, Request::ListProfiles { .. }),
+                    Response::Error("enrollment is unreadable".into()),
+                    Duration::ZERO,
+                );
+                app.refresh_profiles();
+                drain_loads(&mut app);
+                wait_live_done(&mut app);
+                server.join().unwrap();
+                assert_eq!(
+                    app.enroll_error.as_deref(),
+                    Some("enrollment is unreadable")
+                );
+            } else {
+                std::env::set_var("IRLUME_SOCKET", "/nonexistent/irlume-test.sock");
+                app.refresh_profiles();
+                drain_loads(&mut app);
+                wait_live_done(&mut app);
+                assert!(app
+                    .activity
+                    .iter()
+                    .any(|(_, line)| line.starts_with("profile list not refreshed")));
+            }
+            assert!(app.input.is_none() && app.enroll.is_none());
+            // A later good load must not revive the dropped intent.
+            load_profile_generation(&mut app, &path, Some([7; 16]), vec![]);
+            assert!(app.input.is_none(), "the failed load dropped the intent");
+        }
     }
 
     #[test]

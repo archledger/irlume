@@ -659,7 +659,11 @@ static struct sim_instance *sim_instance_create(u32 id)
 	return ret ? ERR_PTR(ret) : inst;
 }
 
-/* The sensors leave the CIO2 graph, then the CIO2 device goes, which runs the driver's removal. */
+/*
+ * The sensors leave the CIO2 graph, then the CIO2 device goes, which runs the
+ * driver's removal. The ImgU's queues stop before its media device goes: a stop
+ * ends a media pipeline through the graph.
+ */
 static void sim_instance_unregister(struct sim_instance *inst)
 {
 	unsigned int i;
@@ -669,8 +673,8 @@ static void sim_instance_unregister(struct sim_instance *inst)
 		platform_device_unregister(inst->sensors[i].pdev);
 	}
 	platform_device_unregister(inst->cio2_pdev);
-	media_device_unregister(&inst->imgu_mdev);
 	book2_lab_imgu_unregister(inst->imgu);
+	media_device_unregister(&inst->imgu_mdev);
 	v4l2_device_unregister(&inst->imgu_v4l2);
 }
 

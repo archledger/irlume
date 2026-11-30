@@ -1008,11 +1008,17 @@ struct book2_lab_imgu *book2_lab_imgu_register(struct v4l2_device *v4l2, u32 ins
 	return ret ? ERR_PTR(ret) : imgu;
 }
 
+/*
+ * Called before the media device is unregistered: vb2 stops every streaming
+ * queue here, while its pipeline can still be stopped through the graph, so a
+ * later close of a descriptor finds its queue stopped.
+ */
 void book2_lab_imgu_unregister(struct book2_lab_imgu *imgu)
 {
 	unsigned int i, j;
 
 	for (i = 0; i < IMGU_PIPES; i++)
 		for (j = 0; j < IMGU_NODES; j++)
-			video_unregister_device(&imgu->pipes[i].nodes[j].vdev);
+			vb2_video_unregister_device(&imgu->pipes[i].nodes[j].vdev);
+	flush_work(&imgu->work);
 }

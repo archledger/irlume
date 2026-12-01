@@ -476,10 +476,9 @@ fn for_target(mut host: Scripted, target: Backend) -> Scripted {
     host
 }
 
-// The socket goes first so that a sign-in during a switch has its connection
-// refused at once instead of queued for a service that is stopping.
-
-/// The LiteRT switch's stop order is pinned by
+/// The socket goes first so that a sign-in during a switch has its connection
+/// refused at once instead of queued for a service that is stopping. The
+/// LiteRT switch's stop order is pinned by
 /// `a_litert_switch_runs_in_the_admitted_order`; this pins the Hybrid restore.
 #[test]
 fn the_socket_stops_before_the_service_on_the_hybrid_restore() {

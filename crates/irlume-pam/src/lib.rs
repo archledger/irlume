@@ -1734,8 +1734,8 @@ fn hand_key_to_wallet_daemon(
 }
 
 /// Read budget for one reply from a daemon that accepted the connection: the
-/// only wait left when it never answers (a closed or reset socket returns to
-/// the password at once). One value for every install and engine, since the
+/// only wait left when it never answers (a closed, reset or stopped socket
+/// returns to the password at once). One value for every install and engine, since the
 /// module cannot know the engine without the socket. It changes only with a
 /// recorded measurement; the method and the record are in
 /// `docs/security/PAM_REPLY_BUDGET.md`.

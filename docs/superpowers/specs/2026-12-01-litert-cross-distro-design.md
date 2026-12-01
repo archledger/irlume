@@ -228,7 +228,7 @@ In this order, each test first:
 - P4 Answered from source: a typed, non-empty password returns before any
   daemon request at sign-in (`crates/irlume-pam/src/lib.rs:764-778`). It reaches
   the daemon again when the session opens: every greeter wiring adds
-  session-phase `reseal` lines (`crates/irlume-pam/src/transform.rs:176-186`,
+  session-phase `reseal` lines (`crates/irlume-cli/src/pamwire/transform.rs:176-186`,
   `214-224`), and opening the session runs a wallet-salt helper with a 15 s
   limit, then `ResealPassword` and possibly `UnsealKeyring`, each with the read
   budget (`lib.rs:921`, `976-987`, `1041-1046`). So a restart can delay the

@@ -1,0 +1,6 @@
+# The fuzz workspace is checked on its own (audit.yml, "Advisories for the fuzz
+# workspace lockfile"), so it carries the same advisory scope as the root
+# deny.toml.
+[advisories]
+version = 2
+unmaintained = "all"

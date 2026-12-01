@@ -562,8 +562,10 @@ included. Store it somewhere safe (like a disk-encryption recovery key).
 
 If your templates are still plaintext (enrolled by a release that predates
 encryption), the setup first re-saves them under a new TPM-sealed key and
-then wraps that key. When irlume finds no TPM device on the host (an
-explicit `IRLUME_TCTI` transport alone does not count), templates stay
+then wraps that key. An explicit `IRLUME_TCTI` transport counts as a TPM
+even without a device node; when that transport cannot be reached, the setup
+fails with the TPM error and leaves the templates as they were. When irlume
+finds neither a TPM device nor an explicit transport, templates stay
 plaintext and no key is sealed, so there is nothing to wrap: the setup says
 so, and `irlume status` shows
 `plaintext ⚠ (irlume finds no TPM on this host to seal them)`.
@@ -877,7 +879,7 @@ Set these on the service, not in a shell (`sudo systemctl edit irlumed`, then
 | `IRLUME_IR_EMITTER_CONF` | alternate path for `ir_emitter.conf` | `/var/lib/irlume/ir_emitter.conf` |
 | `IRLUME_RGB_MOIRE_MAX` | per-camera ceiling for the screen-replay moiré cue | 28 |
 | `IRLUME_IR_AMBIENT_SUBTRACT` | `1` enables experimental lit-minus-ambient IR subtraction; changes the IR frames the matcher sees, so re-enroll after toggling (see [ARCHITECTURE.md](../architecture/ARCHITECTURE.md)) | off |
-| `IRLUME_TCTI` | TPM transport; set to pin one (no fallback), e.g. `device:/dev/tpmrm0` to force the kernel resource manager | `device:/dev/tpm0`, falling back to `device:/dev/tpmrm0` when the raw device cannot be opened (ADR-0026) |
+| `IRLUME_TCTI` | TPM transport; set to pin one (no fallback), e.g. `device:/dev/tpmrm0` to force the kernel resource manager. Template keys seal and load through it too, with or without a TPM device node, and irlumed says so in the journal at start; when the transport cannot be reached, an enrollment write fails with the TPM error instead of writing templates as plaintext | `device:/dev/tpm0`, falling back to `device:/dev/tpmrm0` when the raw device cannot be opened (ADR-0026) |
 | `IRLUME_PCRS` | comma-separated PCR list the sealed secret binds to (a literal seal; without a pcrlock policy covering one of PCRs 0 to 7, a list with none of them leaves a signed Tier 1 envelope as it is) | `7` |
 | `IRLUME_SRK_HANDLE` | persistent SRK handle (hex), if the default collides with another TPM user. irlume's DA-exempt storage key (ADR-0034 §3) goes to the handle after it, or the one before for `0x817fffff`; a value that does not parse, or is outside `0x81000000` to `0x817fffff`, keeps that key from being persisted. Once no envelope has been under the original key since a start in an earlier boot, irlumed's start evicts it from this handle when a fresh derivation proves it irlume's (ADR-0034, Phase 3 amendment) | `0x81010002` |
 | `IRLUME_METHOD_CONF` | alternate path for the method file | `/etc/irlume/method` |

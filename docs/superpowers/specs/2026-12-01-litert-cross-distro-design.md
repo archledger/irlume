@@ -212,8 +212,9 @@ limit on a sign-in there.
   record decides a label only; admission stays with the table, so no new trust
   mechanism is needed.
 - Debian 12 with LightDM is a row like the others: admitted by the table and
-  shown with the label until its record exists, because the qualification
-  guide lists open items for it. That adds one line to the TUI on Debian; the
+  shown with the label. It is a private-view row, so it stays at the admitted
+  tier even when a record exists, until the view-aware digest is specified;
+  the qualification guide also lists open items for it. That adds one line to the TUI on Debian; the
   owner may choose otherwise at approval.
 
 ### 5.3 Prerequisites before any new display manager is admitted

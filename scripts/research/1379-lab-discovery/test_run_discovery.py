@@ -825,23 +825,30 @@ class EvidenceTests(unittest.TestCase):
 
     def test_a_judging_file_changed_during_the_run_refuses_it(self):
         # The receipt names the judges taken before the boot; one edited while the guest runs no longer judged
-        # it, so the run is refused and writes no verified.txt. The fake guest appends to a judging file that
-        # the stream verdict does not read, and the test restores it.
-        judge = rd.HERE / "contract" / "front.contract"
-        original = judge.read_bytes()
-        self.addCleanup(judge.write_bytes, original)
+        # it, so the run is refused and writes no verified.txt. The runner's HERE points at a copy of the six
+        # judging files in the test's own scratch, and the fake guest edits the copy: the checkout is never
+        # written.
+        lab = self.root / "lab"
+        for name in rd.JUDGES:
+            (lab / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(rd.HERE / name, lab / name)
+        patch = unittest.mock.patch.object(rd, "HERE", lab)
+        patch.start()
+        self.addCleanup(patch.stop)
+        judge = lab / "contract" / "front.contract"
+        self.assertTrue(judge.resolve().is_relative_to(self.root.resolve()))
         qemu = self.root / "qemu"
         qemu.write_text(FAKE_QEMU.replace("@TEMPLATE@", str(self.root / "serial.template")) +
                         f"[ \"$1\" = --version ] || printf '# edited\\n' >>'{judge}'\n")
         build = self.build(rd.EVIDENCE_IMAGES)
         receipt = self.root / "receipt"
+        before = rd.judged_by()
         with self.assertRaisesRegex(ValueError, "^a judging file changed during the run$"):
             rd.run_discovery(build, receipt, "stream-ir")
-        self.assertNotEqual(judge.read_bytes(), original)
+        self.assertNotEqual(rd.judged_by(), before)
         self.assertTrue((receipt / "serial.log").is_file())
         self.assertFalse((receipt / "verified.txt").exists())
-        # Restored, the same run passes and names the judges as they were.
-        judge.write_bytes(original)
+        # Unchanged during the run, the same run passes and names the judges as they were.
         qemu.write_text(FAKE_QEMU.replace("@TEMPLATE@", str(self.root / "serial.template")))
         rd.run_discovery(build, self.root / "receipt2", "stream-ir")
         self.assertEqual((self.root / "receipt2" / "verified.txt").read_text().splitlines()[1], rd.judged_by())

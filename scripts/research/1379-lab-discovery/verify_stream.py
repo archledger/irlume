@@ -41,7 +41,8 @@ HALTED = re.compile(r"dma ([0-3]) halted ")
 # case's CIO2 device of instance 1; and the kernel core's dev_warn when a sensor's stop fails, in
 # sensor-stop-fail and in no other case.
 CANNOT_HALT = re.compile(r"\[ *[0-9]+\.[0-9]+\] ipu3-cio2 book2-lab-cio2\.1: DMA 0 can not be halted")
-STOP_FAILED = re.compile(r"\[ *[0-9]+\.[0-9]+\] \S+ \S+: disabling streaming failed \(-5\)")
+# The failed stop is the modeled IR sensor's, the OV7251's platform device of instance 1.
+STOP_FAILED = re.compile(r"\[ *[0-9]+\.[0-9]+\] platform book2-lab-ov7251\.1: disabling streaming failed \(-5\)")
 # The suffix any occurrence of a judging rule may carry, and every occurrence of a repeated rule but the
 # last of its stream must: the last frame record of its block.
 ENDS = re.compile(r"(rule .*) ends (start|done) ([0-9]+)")

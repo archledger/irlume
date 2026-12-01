@@ -727,7 +727,11 @@ class StreamVerifierTests(unittest.TestCase):
         good = records("sensor-stop-fail", frames())
         vs.check_stream(serial("sensor-stop-fail", good), NONCE, "sensor-stop-fail", 0)
         for name, driver in (("no driver line", ()), ("another errno", (STOP_LINE.replace("-5", "-22"),)),
-                             ("the line in a process's text", ("disabling streaming failed (-5)",))):
+                             ("the line in a process's text", ("disabling streaming failed (-5)",)),
+                             # The modeled IR sensor, the OV7251 of instance 1, is the one whose stop fails.
+                             ("another sensor's line", (STOP_LINE.replace("ov7251", "ov5693"),)),
+                             ("another instance's line", (STOP_LINE.replace("ov7251.1", "ov7251.2"),)),
+                             ("another bus's line", (STOP_LINE.replace("platform", "i2c"),))):
             with self.assertRaisesRegex(ValueError, "disabling streaming failed", msg=name):
                 vs.check_stream(serial("sensor-stop-fail", good, driver=driver), NONCE, "sensor-stop-fail", 0)
         for case in ("stream-ir", "halt-never"):

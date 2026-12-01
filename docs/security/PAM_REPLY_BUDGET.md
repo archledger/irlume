@@ -82,7 +82,8 @@ substitution in the row:
 /usr/bin/time -f %e irlume status     # camera-free
 ```
 
-Add the cold start for every cold run from
+Record the cold start for every cold run beside its row, as context only
+(it is never added to `M`), from
 `journalctl -u irlumed -o short-monotonic`: from socket activation (the
 `irlumed: using the socket systemd bound (socket activation)` line) to the
 ready line. Name the line used as ready in the row: the daemon logs
@@ -92,11 +93,16 @@ start.
 
 ## Decision rule
 
-The slowest valid reply `M` is the maximum over all runs of cold start plus
-request time. The bound is `ceil(1.5 * M)` seconds when that is below 25;
-otherwise 25 stays, and the daemon-restart case rests on P1 (a closed or
-reset connection returns to the password at once) and P3 (a backend switch
-stops the socket before the service, so `connect()` fails at once) alone. fprintd on Debian uses 10 s; that is the reference, not the decision.
+The slowest valid reply `M` is the maximum, over all runs (cold, from a
+stopped daemon, and warm), of the end-to-end reply time the client observes:
+from the moment the request is sent to the moment its complete reply is
+received, taken once per run on the client side. The journal's cold-start
+figure is recorded beside the row as context and is never added to `M`.
+The bound is `ceil(1.5 * M)` seconds when that is below 25; otherwise 25
+stays, and the daemon-restart case rests on P1 (a closed or reset connection
+returns to the password at once) and P3 (a backend switch stops the socket
+before the service, so `connect()` fails at once) alone. fprintd on Debian
+uses 10 s; that is the reference, not the decision.
 
 ## Record
 

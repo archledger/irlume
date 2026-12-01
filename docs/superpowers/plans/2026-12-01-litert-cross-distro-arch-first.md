@@ -71,6 +71,7 @@ Each PR is a branch off the previous one's merge and merges on its own. PR 2 cha
 | `crates/irlume-cli/src/backend_control.rs`, `tui.rs` | Tier in `auth backend status` and the Preferences page | 11 |
 | `crates/irlume-cli/src/pamwire.rs` | `greeter_recipe_current` | 13 |
 | `packaging/arch/10-ort.conf` (new) | The Arch family's stock drop-in bytes; installed by the capable base | 5, 14 |
+| `packaging/litert-symbol-floors.json` (new) | Each family's symbol floor; created with the admission table, read by the Arch package checker | 5, 15 |
 | `packaging/arch/PKGBUILD`, `packaging/arch-git/PKGBUILD` (generated), `packaging/arch/test-litert-packages.py` (new) | Arch capable base and its check | 14, 15 |
 | `packaging/debian/build-litert-backend.sh`, `packaging/debian/nfpm-litert-backend.yaml` | One payload manifest and builder for deb and archlinux | 15 |
 | `docs/reference/COMMANDS.md`, `docs/reference/TUI.md`, `docs/security/LITERT_OPT_IN_QUALIFICATION.md`, `docs/architecture/adr/0043-machine-wide-inference-backend.md`, `CHANGELOG.md` | Docs | 9, 11, 16 |
@@ -212,7 +213,7 @@ The number stays 25 s in this PR: the spec forbids cutting it unmeasured (sectio
 ### Task 5: The table, the platform gate and the receipt's stock bytes
 
 **Files:**
-- Create: `crates/irlume-common/src/backend_platform.rs`, and `packaging/arch/10-ort.conf` with exactly `[Service]\nEnvironment="ORT_DYLIB_PATH=/usr/lib/libonnxruntime.so"\n` (the Arch family's stock drop-in bytes; no package installs it until Task 14)
+- Create: `crates/irlume-common/src/backend_platform.rs`, and `packaging/arch/10-ort.conf` with exactly `[Service]\nEnvironment="ORT_DYLIB_PATH=/usr/lib/libonnxruntime.so"\n` (the Arch family's stock drop-in bytes; no package installs it until Task 14), and `packaging/litert-symbol-floors.json`, the families' symbol floors as data beside the admission table: one object per family id with `glibc`, `glibcxx` and `cxxabi`, equal to `PlatformFamily.symbol_floor`, namely `{"debian-12": {"glibc": <to verify>, "glibcxx": <to verify>, "cxxabi": <to verify>}, "arch": {"glibc": "2.44", "glibcxx": "3.4.34", "cxxabi": <to verify>}}`, the placeholders filled at implementation from the sources the `DEBIAN_12` and `ARCH` entries below name (Debian 12's numbers from its package database)
 - Modify: `crates/irlume-common/src/lib.rs` (`pub mod backend_platform;`), `crates/irlume-common/src/backend_receipt.rs:33-36, 161-198, 228-245, 294-312, 429-439`, `crates/irlume-cli/src/backend_control.rs:91`, `crates/irlume-cli/src/backend_systemd.rs:1804-1815`
 
 **Interfaces:**
@@ -544,7 +545,7 @@ Until Task 13, admission does not read a row's `pam` field, so the one shared-st
 ### Task 15: The Arch payload from the one manifest
 
 **Files:**
-- Modify: `packaging/debian/nfpm-litert-backend.yaml`, `packaging/debian/build-litert-backend.sh`, `packaging/arch/test-litert-packages.py`; Create: `packaging/litert-symbol-floors.json` (one object per family id with `glibc`, `glibcxx` and `cxxabi`, equal to `PlatformFamily.symbol_floor`, Task 5's test)
+- Modify: `packaging/debian/nfpm-litert-backend.yaml`, `packaging/debian/build-litert-backend.sh`, `packaging/arch/test-litert-packages.py`; reads, and does not create, `packaging/litert-symbol-floors.json`, the manifest Task 5 created
 
 **Interfaces:**
 - Manifest: top-level `version_schema: none` (nFPM: "skip trying to parse the version string and just use what is passed in"; the Arch base version is like `0.16.0.r139.g3a88567d`), and `overrides: archlinux: depends: ["irlume=${IRLUME_LITERT_PACKAGE_VERSION}", "${IRLUME_LITERT_CAPABILITY}"]`, because nFPM writes Arch dependency strings verbatim and `irlume (= x)` is not pacman syntax (primary sources: nFPM's Arch packager, `arch/arch.go`, which writes each `depends` entry into `.PKGINFO` as given, and the `depends` syntax in pacman's `PKGBUILD(5)`). `irlume-git` provides `irlume=${pkgver}` with no release; pacman compares releases only when both sides carry one (`vercmp 0.16.0 0.16.0-1` prints `0` with pacman 7.1), so that provision satisfies `irlume=<pkgver>-<pkgrel>`. The manifest sets nFPM's `version` to the base's `pkgver`, its `release` to the base's `pkgrel` and, when present, its `epoch`, because nFPM's Arch packager writes `.PKGINFO` `pkgver` as `version-release` and names the file `name-version-release-arch.pkg.tar.zst` (`arch/arch.go:73-82, 295-300` at v2.49.0).

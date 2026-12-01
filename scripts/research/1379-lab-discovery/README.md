@@ -455,14 +455,14 @@ a `replace` during an ImgU stream whose input holds a CIO2-exported
 buffer leaves, by vb2's design, that buffer's memory and its device
 reference alive past the CIO2 device's removal until the ImgU's queues
 stop, which the instance's unregister does in its next statement.
-In four paths, each reached by no case and by no sequential client, the
-model does what the pinned driver does: a nonzero parameters payload
-short of the size, queued on a disabled node, completes `ERROR` at queue
-time, before the node's start fails `EINVAL`, as the pinned queue does
-(`ipu3-v4l2.c:363-367`); the start counts the other enabled queues
-through vb2's `start_streaming_called`, which vb2 sets before it calls a
-queue's start, so two last queues started concurrently can let the first
-count the second before its start is admitted, as the pinned
+In four paths, each reached by no case, the model does what the pinned
+driver does: a nonzero parameters payload short of the size, queued on a
+disabled node, completes `ERROR` at queue time, before the node's start
+fails `EINVAL`, as the pinned queue does (`ipu3-v4l2.c:363-367`); the
+start counts the other enabled queues through vb2's
+`start_streaming_called`, which vb2 sets before it calls a queue's
+start, so two last queues started concurrently can let the first count
+the second before its start is admitted, as the pinned
 `imgu_all_nodes_streaming` does (`ipu3-v4l2.c:424-445`); a node started
 in the window between a stop's release of the streaming lock and vb2's
 clearing of that flag can count the stopped node, as in the pinned

@@ -823,6 +823,29 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue((receipt / "qemu.log").is_file())
         self.assertFalse((receipt / "verified.txt").exists())
 
+    def test_a_judging_file_changed_during_the_run_refuses_it(self):
+        # The receipt names the judges taken before the boot; one edited while the guest runs no longer judged
+        # it, so the run is refused and writes no verified.txt. The fake guest appends to a judging file that
+        # the stream verdict does not read, and the test restores it.
+        judge = rd.HERE / "contract" / "front.contract"
+        original = judge.read_bytes()
+        self.addCleanup(judge.write_bytes, original)
+        qemu = self.root / "qemu"
+        qemu.write_text(FAKE_QEMU.replace("@TEMPLATE@", str(self.root / "serial.template")) +
+                        f"[ \"$1\" = --version ] || printf '# edited\\n' >>'{judge}'\n")
+        build = self.build(rd.EVIDENCE_IMAGES)
+        receipt = self.root / "receipt"
+        with self.assertRaisesRegex(ValueError, "^a judging file changed during the run$"):
+            rd.run_discovery(build, receipt, "stream-ir")
+        self.assertNotEqual(judge.read_bytes(), original)
+        self.assertTrue((receipt / "serial.log").is_file())
+        self.assertFalse((receipt / "verified.txt").exists())
+        # Restored, the same run passes and names the judges as they were.
+        judge.write_bytes(original)
+        qemu.write_text(FAKE_QEMU.replace("@TEMPLATE@", str(self.root / "serial.template")))
+        rd.run_discovery(build, self.root / "receipt2", "stream-ir")
+        self.assertEqual((self.root / "receipt2" / "verified.txt").read_text().splitlines()[1], rd.judged_by())
+
     def test_the_second_looks_refusal_states_how_the_guest_exited(self):
         # A guest failure is not hidden behind the virtual machine's message: the refusal names both.
         seen = self.root / "pgrep.seen"

@@ -346,6 +346,8 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     if os.geteuid() == 0:
         raise ValueError("run as an ordinary host user")
     vm_guard()
+    # The judges are named as they were before the guest started; the verdict below must still be theirs.
+    judges = judged_by()
     image, _ = case_image(case)
     kernel, initramfs = verify_build(build, image, development)
     nonce = secrets.token_hex(16)
@@ -378,10 +380,12 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
+    if judged_by() != judges:
+        raise ValueError("a judging file changed during the run")
     # A development receipt opens with the stamp's line, so it stays marked when copied alone. The judging
-    # files' digests follow the nonce line.
+    # files' digests, as they were before the boot, follow the nonce line.
     (receipt / "verified.txt").write_text(
-        stamp + f"{nonce} {case}\n" + judged_by() + "\n" + "\n".join(verified.events + verified.effects) + "\n")
+        stamp + f"{nonce} {case}\n" + judges + "\n" + "\n".join(verified.events + verified.effects) + "\n")
     return verified
 
 

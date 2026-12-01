@@ -732,14 +732,28 @@ fn log_repointed(envelope: &irlume_core::storage_key::Repointed) {
 }
 
 /// Whether irlumed's start-up TPM steps run: the one that persists
-/// irlume's DA-exempt storage key and the template key moves after it. A
-/// standard device node counts, and so does an explicit transport
-/// (`IRLUME_TCTI`: swtpm, or a device elsewhere) without one, as for the
-/// readiness report: keyring secrets seal through it, and template keys
-/// sealed before load through it. One condition for both steps, so that
-/// envelopes move onto a key the first step persisted (ADR-0034 §3.3).
+/// irlume's DA-exempt storage key and the template key moves after it. The
+/// shared rule ([`irlume_core::template_key::tpm_reachable`]): a standard
+/// device node counts, and so does an explicit transport (`IRLUME_TCTI`:
+/// swtpm, or a device elsewhere) without one, as for the readiness report
+/// and the template keys sealed through it (#1458). One condition for both
+/// steps, so that envelopes move onto a key the first step persisted
+/// (ADR-0034 §3.3).
 fn startup_tpm_reachable() -> bool {
-    std::env::var_os("IRLUME_TCTI").is_some() || irlume_core::template_key::tpm_available()
+    irlume_core::template_key::tpm_reachable()
+}
+
+/// The line irlumed journals at start when `IRLUME_TCTI` names an explicit
+/// transport (#1458), so the administrator sees where template keys seal.
+/// It states the configuration; nothing has opened the transport yet. The
+/// variable's value is not journaled. `None` when it is not set, or
+/// not UTF-8, which the TPM layer ignores.
+fn explicit_transport_note() -> Option<&'static str> {
+    std::env::var("IRLUME_TCTI").is_ok().then_some(
+        "irlumed: IRLUME_TCTI is set: an explicit TPM transport is configured, and template \
+         keys and keyring secrets use only it when it answers; when it does not, a seal fails \
+         instead of writing templates as plaintext",
+    )
 }
 
 fn main() {
@@ -798,6 +812,9 @@ fn main() {
         });
     let selection = applied.selection;
     users::initialize();
+    if let Some(note) = explicit_transport_note() {
+        jout_notice!("{note}");
+    }
     latch_split_camera_pairs();
     // Next, before models load. The watchdog deadline starts ticking the moment
     // systemd execs us, and loading the ONNX sessions takes tens of seconds on a
@@ -5914,8 +5931,8 @@ fn cached_enrollment_summary(user: &str) -> Option<EnrollmentSummary> {
 fn tpm_readiness_report() -> Response {
     // An explicit transport (`IRLUME_TCTI`, swtpm or a device elsewhere) is
     // tried even with no standard device node; the reads say what failed.
-    if std::env::var_os("IRLUME_TCTI").is_none() && !irlume_core::template_key::tpm_available() {
-        let none = "no TPM device".to_owned();
+    if !irlume_core::template_key::tpm_reachable() {
+        let none = irlume_common::tpm_readiness::NO_TPM_DEVICE.to_owned();
         return Response::TpmReadiness {
             identity: Err(none.clone()),
             pcr_bank: Err(none.clone()),
@@ -5973,7 +5990,7 @@ fn tpm_endorsement_report(deadline: std::time::Instant) -> Response {
     use irlume_common::tpm_endorsement::EndorsementReport;
     // An explicit transport is tried even with no standard device node, as
     // for TpmReadiness.
-    if std::env::var_os("IRLUME_TCTI").is_none() && !irlume_core::template_key::tpm_available() {
+    if !irlume_core::template_key::tpm_reachable() {
         return Response::TpmEndorsement(EndorsementReport::stopped("no TPM device"));
     }
     let bound = deadline + TPM_COMMAND_LIMIT + TPM_CLEANUP_LIMIT;
@@ -6850,7 +6867,7 @@ fn recovery_status(
         // Report the store's own envelope, even if its key is missing.
         encrypted: matches!(store.store_is_encrypted(user), Ok(Some(true))),
         recovery_set: store.recovery_path(user).exists(),
-        tpm_present: irlume_core::template_key::tpm_available(),
+        tpm_present: irlume_core::template_key::tpm_reachable(),
         key_present: store.key_path(user).exists(),
     }
 }
@@ -10828,12 +10845,13 @@ fn dispatch_after_authorization(
             // and seal a template key now by re-saving; encryption takes effect
             // and there's a key for the recovery passphrase to wrap. A no-op when
             // already encrypted or when the user isn't enrolled. An enrollment
-            // that cannot be read, or no TPM device node to seal a key with,
-            // is reported here: skipping it left only "no template key
-            // sealed", which names neither cause (#1455). The template-key
-            // layer seals only when `tpm_available()` finds a node, so that
-            // is the gate here too: an explicit `IRLUME_TCTI` transport alone
-            // does not seal one, and the refusal says only what irlume finds.
+            // that cannot be read, or no TPM to seal a key with, is reported
+            // here: skipping it left only "no template key sealed", which
+            // names neither cause (#1455). The template-key layer seals when
+            // `tpm_reachable()` holds, so that is the gate here too: an
+            // explicit `IRLUME_TCTI` transport counts without a device node,
+            // and when it cannot be reached the re-save below fails with the
+            // TPM error and writes nothing (#1458).
             let store = engine.enrollment_store();
             if !store.key_path(&user).exists() {
                 // Sealed templates whose key file is gone: a re-save cannot
@@ -10873,7 +10891,7 @@ fn dispatch_after_authorization(
                         ));
                     }
                 };
-                if loaded.is_some() && !irlume_core::template_key::tpm_available() {
+                if loaded.is_some() && !irlume_core::template_key::tpm_reachable() {
                     return Response::Error(format!(
                         "the templates of '{user}' are plaintext because irlume finds no TPM \
                          on this host, so there is no sealed template key for a recovery \
@@ -15208,8 +15226,7 @@ mod tests {
             other => panic!("a non-root peer is refused: {other:?}"),
         }
         assert!(pregate(&Request::TpmReadiness, &peer(0)).is_none());
-        if std::env::var_os("IRLUME_TCTI").is_none() && !irlume_core::template_key::tpm_available()
-        {
+        if !irlume_core::template_key::tpm_reachable() {
             let Response::TpmReadiness {
                 identity,
                 pcr_bank,
@@ -15268,8 +15285,7 @@ mod tests {
             other => panic!("a non-root peer is refused: {other:?}"),
         }
         assert!(pregate(&Request::TpmEndorsement, &peer(0)).is_none());
-        if std::env::var_os("IRLUME_TCTI").is_none() && !irlume_core::template_key::tpm_available()
-        {
+        if !irlume_core::template_key::tpm_reachable() {
             let far = std::time::Instant::now() + std::time::Duration::from_secs(3600);
             let Response::TpmEndorsement(report) = tpm_endorsement_report(far) else {
                 panic!("a TpmEndorsement reply");
@@ -22046,7 +22062,7 @@ mod tests {
             "the request's lookups answer the uid it was registered for"
         );
         // The write at the end of the capture, on a host without a TPM.
-        if !irlume_core::template_key::tpm_available() {
+        if !irlume_core::template_key::tpm_reachable() {
             irlume_core::storage::save(&enrollment_with(user, &["Face Scan 1"]))
                 .expect("the enrollment captured for the account");
             let saved: serde_json::Value = serde_json::from_slice(
@@ -22679,7 +22695,7 @@ mod tests {
     fn a_write_records_the_uid_the_gate_established() {
         // Ends in storage::save, which seals a template key on a TPM host;
         // same convention as the other mutation tests.
-        if irlume_core::template_key::tpm_available() {
+        if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
@@ -22716,7 +22732,7 @@ mod tests {
     fn a_root_rewrite_acts_for_its_registered_uid_through_the_save() {
         // Ends in storage::save, which seals a template key on a TPM host;
         // same convention as the other mutation tests.
-        if irlume_core::template_key::tpm_available() {
+        if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
@@ -22874,7 +22890,7 @@ mod tests {
     fn a_listing_shows_no_camera_group_of_the_enrollment_a_new_account_replaced() {
         // Ends in storage::save, which seals a template key on a TPM host;
         // same convention as the other mutation tests.
-        if irlume_core::template_key::tpm_available() {
+        if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
@@ -24017,7 +24033,7 @@ mod tests {
         // The keep-path ends in storage::save; on a host with /dev/tpm* that
         // would seal a real template key, so this runs on no-TPM hosts (CI,
         // the container suite). Same convention as the other mutation tests.
-        if irlume_core::template_key::tpm_available() {
+        if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
@@ -24100,7 +24116,7 @@ mod tests {
 
     #[test]
     fn forget_recognizer_clears_a_calibration_that_outlived_its_scans() {
-        if irlume_core::template_key::tpm_available() {
+        if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
@@ -24237,7 +24253,7 @@ mod tests {
         // profiles eyes-open on` and the TUI toggle both send this request, so
         // a check in either would leave the other open.
         //
-        // DELIBERATELY UNGUARDED by `tpm_available()`. The refusal returns
+        // DELIBERATELY UNGUARDED by `tpm_reachable()`. The refusal returns
         // before `mutate_enrollment`, so it touches no storage and needs no
         // TPM-free host. The first version of this test carried the guard
         // copied from its neighbour, skipped on any developer machine with a
@@ -24374,7 +24390,7 @@ mod tests {
         // The storage half of the refusal, which does need a TPM-free host
         // because the off arm ends in storage::save. Same convention as the
         // other save-touching tests here.
-        if irlume_core::template_key::tpm_available() {
+        if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
@@ -24468,7 +24484,7 @@ mod tests {
         // These arms end in storage::save; on a host with /dev/tpm* that would
         // seal a real template key, so this test only runs on no-TPM hosts
         // (CI runners). Same convention as irlume-core's storage tests.
-        if irlume_core::template_key::tpm_available() {
+        if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
@@ -26593,6 +26609,42 @@ mod tests {
         }
     }
 
+    /// #1458: `RecoveryStatus.tpm_present` tells the client whether templates
+    /// can be sealed here, so it follows the shared rule: an explicit
+    /// transport counts without a device node, and with neither there is no
+    /// TPM. Status reads no TPM, so the transport here leads nowhere.
+    #[test]
+    fn recovery_status_counts_an_explicit_tpm_transport_as_a_tpm() {
+        struct Tcti(Option<std::ffi::OsString>);
+        impl Drop for Tcti {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => std::env::set_var("IRLUME_TCTI", previous),
+                    None => std::env::remove_var("IRLUME_TCTI"),
+                }
+            }
+        }
+        let _g = env_lock();
+        let mut e = engine();
+        let _sb = sandbox("recovery-status-tcti");
+        let _tcti = Tcti(std::env::var_os("IRLUME_TCTI"));
+        let _no_node = irlume_core::template_key::test_support::TpmPresence::device_node(false);
+        let tpm_present = |e: &mut irlume_auth::Engine| match dispatch(
+            Request::RecoveryStatus {
+                user: "ghost".into(),
+            },
+            &peer(0),
+            e,
+        ) {
+            Response::RecoveryStatus { tpm_present, .. } => tpm_present,
+            other => panic!("expected RecoveryStatus, got {other:?}"),
+        };
+        std::env::set_var("IRLUME_TCTI", "swtpm:host=127.0.0.1,port=1");
+        assert!(tpm_present(&mut e), "an explicit transport is a TPM");
+        std::env::remove_var("IRLUME_TCTI");
+        assert!(!tpm_present(&mut e), "no transport and no device node");
+    }
+
     /// #1455: status reads a primary that is not an encrypted envelope as
     /// plaintext and points at `irlume recovery setup`. When that enrollment
     /// cannot be loaded, setup must say so rather than skip the encryption
@@ -26763,12 +26815,13 @@ mod tests {
             .exists());
     }
 
-    /// #1455: an explicit transport (`IRLUME_TCTI`) without a device node
-    /// does not let a template key be sealed: the template-key layer seals
-    /// only when `tpm_available()` finds a node. The setup therefore refuses
-    /// as on a host without a TPM, in words that claim only what irlume
-    /// finds, and writes nothing. The transport here leads nowhere, and the
-    /// refusal comes before anything could open it.
+    /// #1458: an explicit transport (`IRLUME_TCTI`) without a device node is
+    /// a TPM for template keys too, so recovery setup on a readable plaintext
+    /// enrollment tries to seal one through it instead of saying irlume
+    /// finds no TPM. The transport here leads nowhere: the seal fails with
+    /// the transport error, and the enrollment stays as it was, with no key
+    /// and no recovery envelope written. The probe is pinned false, and the
+    /// TPM layer obeys the variable alone, so no device is opened.
     #[test]
     fn recovery_setup_with_only_an_explicit_tpm_transport_refuses_and_writes_nothing() {
         struct Tcti(Option<std::ffi::OsString>);
@@ -26785,7 +26838,7 @@ mod tests {
         let sb = sandbox("recovery-tcti-only");
         let _tcti = Tcti(std::env::var_os("IRLUME_TCTI"));
         std::env::set_var("IRLUME_TCTI", "swtpm:host=127.0.0.1,port=1");
-        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let _no_node = irlume_core::template_key::test_support::TpmPresence::device_node(false);
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
         let user = users::name_for_uid(uid).expect("fixture user");
@@ -26802,20 +26855,21 @@ mod tests {
             &peer(0),
             &mut e,
         ) {
-            Response::Error(msg) => assert_eq!(
-                msg,
-                format!(
-                    "the templates of '{user}' are plaintext because irlume finds no TPM on \
-                     this host, so there is no sealed template key for a recovery passphrase \
-                     to wrap; nothing was changed"
-                )
+            Response::Error(msg) => assert!(
+                msg.starts_with("could not encrypt existing templates: tpm: "),
+                "not the transport error: {msg}"
             ),
-            other => panic!("setup with only a transport must Error, got {other:?}"),
+            other => panic!("setup through an unreachable transport must Error, got {other:?}"),
         }
         assert_eq!(std::fs::read(&primary).unwrap(), before);
         assert!(!sb
             .dir
             .join("template-keys")
+            .join(format!("{user}.json"))
+            .exists());
+        assert!(!sb
+            .dir
+            .join("recovery")
             .join(format!("{user}.json"))
             .exists());
     }
@@ -28666,7 +28720,7 @@ mod tests {
     #[test]
     fn an_explicit_transport_runs_the_startup_tpm_steps_without_a_device_node() {
         let _g = env_lock();
-        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let _no_node = irlume_core::template_key::test_support::TpmPresence::device_node(false);
         let previous = std::env::var_os("IRLUME_TCTI");
         std::env::remove_var("IRLUME_TCTI");
         let without = startup_tpm_reachable();
@@ -28683,6 +28737,43 @@ mod tests {
             include_str!("main.rs").matches(gate).count(),
             3,
             "the persist step, the template key moves and the census"
+        );
+    }
+
+    /// #1458: when `IRLUME_TCTI` is set, irlumed says at start that an
+    /// explicit transport is configured and that template keys use it when
+    /// it answers (a configuration, not a reach it verified), without
+    /// journaling the variable's value; without it, nothing is said.
+    #[test]
+    fn an_explicit_transport_is_journaled_at_start_without_its_value() {
+        let _g = env_lock();
+        let previous = std::env::var_os("IRLUME_TCTI");
+        let value = "swtpm:host=127.0.0.1,port=2321";
+        std::env::set_var("IRLUME_TCTI", value);
+        let with = explicit_transport_note();
+        std::env::remove_var("IRLUME_TCTI");
+        let without = explicit_transport_note();
+        match previous {
+            Some(value) => std::env::set_var("IRLUME_TCTI", value),
+            None => std::env::remove_var("IRLUME_TCTI"),
+        }
+        let line = with.expect("a note with the transport set");
+        // The configuration, not a reach nothing has tried yet.
+        assert!(line.contains("is configured"), "{line}");
+        assert!(line.contains("when it answers"), "{line}");
+        assert!(
+            !line.contains("template keys seal and load through"),
+            "{line}"
+        );
+        assert!(line.contains("IRLUME_TCTI"), "{line}");
+        assert!(!line.contains("swtpm") && !line.contains("2321"), "{line}");
+        assert_eq!(without, None);
+        assert_eq!(
+            include_str!("main.rs")
+                .matches(concat!("explicit_transport_", "note() {"))
+                .count(),
+            1,
+            "main journals the note once"
         );
     }
 

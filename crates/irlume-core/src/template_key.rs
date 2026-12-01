@@ -184,50 +184,108 @@ pub fn recovery_path(user: &str) -> PathBuf {
     recovery_dir().join(format!("{user}.json"))
 }
 
-/// Whether a TPM is present. When false, [`crate::storage`] keeps templates as
-/// root-only plaintext (dev boxes / no-TPM hosts) instead of failing.
+/// Whether a TPM device node (`/dev/tpmrm0` or `/dev/tpm0`) exists. This is a
+/// fact about the device only; whether irlume seals with a TPM is
+/// [`tpm_reachable`], which also counts an explicit transport.
 pub fn tpm_available() -> bool {
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(present) = *TPM_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) {
-        return present;
+    if let Some(pin) = *TPM_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) {
+        return pin.present();
     }
     Path::new("/dev/tpmrm0").exists() || Path::new("/dev/tpm0").exists()
 }
 
-/// What [`tpm_available`] answers, when a test has pinned it. The swtpm lane
-/// reaches its TPM through `IRLUME_TCTI` and has no device node, so a test of
-/// the TPM branch pins this instead. Taken under `testenv::ENV_LOCK` and
-/// cleared by the test that set it. Compiled for this crate's own tests and,
-/// behind `test-support`, for a dependent crate's tests; a release build has
-/// no override to reach.
+/// Whether irlume has a TPM to seal and unseal with: `IRLUME_TCTI` names an
+/// explicit transport in this process's environment (swtpm, or a device at
+/// another path), or [`tpm_available`] finds a device node (#1458). It is
+/// the one rule for template keys, wallet storage keys and the daemon's
+/// start-up steps. When false, [`crate::storage`] keeps templates as
+/// root-only plaintext (dev boxes, no-TPM hosts). When true and the TPM
+/// cannot be reached, sealing fails with the TPM error instead.
+///
+/// The variable counts exactly when the TPM layer obeys it: a value that is
+/// not UTF-8 is ignored there, and the default device transports are used,
+/// so it is ignored here too.
+pub fn tpm_reachable() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(TpmPin::Host(present)) = *TPM_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) {
+        return present;
+    }
+    std::env::var("IRLUME_TCTI").is_ok() || tpm_available()
+}
+
+/// What a test pinned about the host's TPM.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) static TPM_PRESENT: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TpmPin {
+    /// A host with or without a TPM: both [`tpm_available`] and
+    /// [`tpm_reachable`] answer this, whatever `IRLUME_TCTI` says. Tests that
+    /// point `IRLUME_TCTI` at a transport that leads nowhere, only so that
+    /// nothing reaches the host TPM by accident, pin `Host(false)` to take
+    /// the no-TPM branch.
+    Host(bool),
+    /// Only whether a device node exists: [`tpm_reachable`] still counts
+    /// `IRLUME_TCTI`, as in a release build.
+    DeviceNode(bool),
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TpmPin {
+    fn present(self) -> bool {
+        match self {
+            Self::Host(present) | Self::DeviceNode(present) => present,
+        }
+    }
+}
+
+/// What a test has pinned about the host's TPM ([`TpmPin`]), so that a test
+/// stands for a host with or without one whatever this host has. Taken under
+/// `testenv::ENV_LOCK` and cleared by the test that set it. Compiled for this
+/// crate's own tests and, behind `test-support`, for a dependent crate's
+/// tests; a release build has no override to reach.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) static TPM_PRESENT: std::sync::Mutex<Option<TpmPin>> = std::sync::Mutex::new(None);
 
 /// The cross-crate view of the `TPM_PRESENT` override for dependent crates'
 /// tests. Their test binaries link this crate without `cfg(test)`, so the
 /// plain static is not compiled for them; the `test-support` feature is what
 /// makes this module exist. No production behavior changes: with the feature
-/// off the probe above runs exactly as before, and nothing here runs in a
-/// release build.
+/// off the probe and the rule above run exactly as before, and nothing here
+/// runs in a release build.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support {
-    /// Pins what [`super::tpm_available`] answers until dropped, then restores
-    /// whatever override (if any) was in force. Restoring on drop, rather than
-    /// a bare clear, keeps a panicking test from leaking its pin into the next
-    /// test that shares the process.
-    pub struct TpmPresence(Option<bool>);
+    use super::TpmPin;
+
+    /// Pins what [`super::tpm_available`] and [`super::tpm_reachable`] answer
+    /// until dropped, then restores whatever override (if any) was in force.
+    /// Restoring on drop, rather than a bare clear, keeps a panicking test
+    /// from leaking its pin into the next test that shares the process.
+    pub struct TpmPresence(Option<TpmPin>);
 
     impl TpmPresence {
-        /// Answer `present` from [`super::tpm_available`] for the guard's life.
-        /// Hold the crate env lock (`testenv::ENV_LOCK`, or the dependent
-        /// crate's equivalent) across the guard, as the `TPM_PRESENT` override's
-        /// own users do: the probe is process-global.
+        /// A host with (`true`) or without a TPM for the guard's life: both
+        /// the device probe and the rule answer `present`, whatever
+        /// `IRLUME_TCTI` says. Hold the crate env lock (`testenv::ENV_LOCK`,
+        /// or the dependent crate's equivalent) across the guard, as the
+        /// `TPM_PRESENT` override's own users do: the probe is process-global.
         pub fn force(present: bool) -> Self {
+            Self::pin(TpmPin::Host(present))
+        }
+
+        /// Only whether a TPM device node exists, for the guard's life:
+        /// [`super::tpm_reachable`] still counts an explicit `IRLUME_TCTI`
+        /// transport, as in a release build (#1458). Hold the env lock as for
+        /// [`Self::force`].
+        pub fn device_node(present: bool) -> Self {
+            Self::pin(TpmPin::DeviceNode(present))
+        }
+
+        fn pin(pin: TpmPin) -> Self {
             let previous = super::TPM_PRESENT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .replace(present);
+                .replace(pin);
             Self(previous)
         }
     }
@@ -282,7 +340,7 @@ impl EnrollmentStore {
     /// Returns pending-removal or TPM readiness errors.
     pub fn new_key_seal_blocked(self, user: &str) -> Result<Option<SealBlocked>> {
         self.require_available(user)?;
-        if !tpm_available() {
+        if !tpm_reachable() {
             return Ok(None);
         }
         new_key_seal_blocked_with(
@@ -736,7 +794,7 @@ pub type UnsealedKey = Zeroizing<Vec<u8>>;
 /// Returns an error when no key is sealed for `user`, or when the unseal
 /// fails.
 pub(crate) fn existing_key_read_only(user: &str) -> Result<Option<UnsealedKey>> {
-    if !tpm_available() {
+    if !tpm_reachable() {
         return Ok(None);
     }
     load_key_read_only_unlocked(user).map(Some)
@@ -802,7 +860,7 @@ impl RequestTemplateKey {
     pub fn for_store(store: EnrollmentStore) -> Self {
         Self::with_unsealer(move |user| {
             store.require_available(user)?;
-            if !tpm_available() {
+            if !tpm_reachable() {
                 return Ok(None);
             }
             load_in(
@@ -2988,6 +3046,31 @@ mod tests {
         );
     }
 
+    /// #1458: one rule for "is there a TPM to seal with". An explicit
+    /// transport counts without a device node; without either there is none;
+    /// a device node counts without a transport.
+    #[test]
+    fn a_tpm_is_reachable_through_an_explicit_transport_or_a_device_node() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os("IRLUME_TCTI");
+        let answers = {
+            let absent = test_support::TpmPresence::device_node(false);
+            std::env::set_var("IRLUME_TCTI", "swtpm:host=127.0.0.1,port=1");
+            let transport_only = tpm_reachable();
+            std::env::remove_var("IRLUME_TCTI");
+            let neither = tpm_reachable();
+            drop(absent);
+            let _probe = test_support::TpmPresence::device_node(true);
+            let device_only = tpm_reachable();
+            (transport_only, neither, device_only)
+        };
+        match previous {
+            Some(value) => std::env::set_var("IRLUME_TCTI", value),
+            None => std::env::remove_var("IRLUME_TCTI"),
+        }
+        assert_eq!(answers, (true, false, true));
+    }
+
     /// A template key on a weaker policy stays there through an
     /// authentication request's load, which unseals it once, and moves when
     /// irlumed starts: once, and not again when nothing stronger is left.
@@ -3138,7 +3221,6 @@ mod tests {
 
         // The added-camera store's write key does not reuse such a key when
         // its recovery envelope records another uid, or cannot be read.
-        *TPM_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
         legacy.save(&key_path(user)).unwrap();
         let mut other = crate::recovery::wrap(b"recovery passphrase", &second).unwrap();
         other.uid = Some(5101);
@@ -3148,7 +3230,6 @@ mod tests {
         let unreadable = crate::multi_camera::production_key_for(user);
         forget_recovery_unlocked(user).unwrap();
         let reused = crate::multi_camera::production_key_for(user);
-        *TPM_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Still under this test's directories: forgetting the key takes the
         // account's state lock, which reads the pending-removal marker.
         forget_key(user).unwrap();

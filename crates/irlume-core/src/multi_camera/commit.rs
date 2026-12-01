@@ -192,7 +192,7 @@ pub fn prepare_in(
     store
         .require_available(&user)
         .map_err(|error| CommitError::Io(error.to_string()))?;
-    let prepared = if crate::template_key::tpm_available() {
+    let prepared = if crate::template_key::tpm_reachable() {
         crate::template_key::with_camera_store_key(
             store,
             &user,

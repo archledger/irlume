@@ -2424,6 +2424,11 @@ pub enum Response {
         /// Whether the STORE is encrypted at rest, from its own on-disk shape.
         encrypted: bool,
         recovery_set: bool,
+        /// Whether irlumed has a TPM configured to seal template keys with:
+        /// a TPM device node, or an explicit `IRLUME_TCTI` transport (#1458).
+        /// A configuration, not proof that the TPM answers: nothing is
+        /// opened to answer it, and with an unreachable transport the next
+        /// seal fails. The root-only `TpmReadiness` reply reads the TPM.
         tpm_present: bool,
         /// Whether the template key that opens an encrypted store still exists.
         /// False with `encrypted` true means the enrollment cannot be opened by

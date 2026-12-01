@@ -313,6 +313,21 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Template keys seal and load through an explicit `IRLUME_TCTI` transport,
+  as wallet secrets already did, on a host with no TPM device node too.
+  Such a host wrote every enrollment as root-only plaintext and sealed no
+  template key, so `irlume recovery setup` had nothing to wrap. With the
+  transport set but unreachable, an enrollment write fails with the TPM
+  error instead of writing plaintext; plaintext enrollments already on
+  disk keep loading and are encrypted at the next save or by recovery
+  setup. irlumed notes in the journal at start that the transport is
+  configured. With no device node, `irlume doctor`'s TPM check passes
+  only when irlumed reports that it read the TPM through the transport,
+  fails with irlumed's reason when it could not, and is unknown for a
+  caller that cannot ask. A TPM that cannot be opened through the
+  transport is reported as such, naming `IRLUME_TCTI` but not its value
+  (#1458).
+
 - `irlume recovery setup` reports why it could not seal a template key for
   templates that are still plaintext: an enrollment it cannot read, or no
   TPM device for irlume to seal with, instead of skipping the step without a word and

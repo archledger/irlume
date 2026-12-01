@@ -48,6 +48,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -752,6 +753,47 @@ fn serve_garbage(sock: &Path) {
             let _ = (&stream).write_all(b"segfault in sector 7G\n");
         }
     });
+}
+
+/// A daemon that reads each request line whole and then closes the
+/// connection without a reply, as one that stops mid-request does. Counts
+/// the connections it accepted.
+fn serve_then_close(sock: &Path) -> Arc<AtomicUsize> {
+    let _ = std::fs::remove_file(sock);
+    let listener = UnixListener::bind(sock).unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let thread_connections = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            thread_connections.fetch_add(1, Ordering::SeqCst);
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            drop(stream);
+        }
+    });
+    connections
+}
+
+/// A daemon that waits until a request has arrived and then closes the
+/// connection with most of it unread, so the module sees a reset rather than
+/// an orderly close. It reads one byte to know the request is queued. Counts
+/// the connections it accepted.
+fn serve_then_reset(sock: &Path) -> Arc<AtomicUsize> {
+    let _ = std::fs::remove_file(sock);
+    let listener = UnixListener::bind(sock).unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let thread_connections = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            thread_connections.fetch_add(1, Ordering::SeqCst);
+            let mut first = [0u8; 1];
+            let _ = stream.read(&mut first);
+            drop(stream);
+        }
+    });
+    connections
 }
 
 fn grant() -> Response {
@@ -2278,6 +2320,105 @@ fn pamwrap_typed_password_never_fires_the_camera() {
     assert!(
         reqs.is_empty(),
         "typing a password must never reach the daemon (no camera): {reqs:?}"
+    );
+}
+
+/// A daemon that closes the connection after reading the request (as one
+/// that restarts mid-request does) must hand the sign-in to the password
+/// module at once: one connection, no retry, well under the face budget.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_daemon_closing_mid_request_leaves_the_password_at_once() {
+    let Some(h) = Harness::try_new("closed") else {
+        return;
+    };
+    let connections = serve_then_close(&h.socket);
+    h.write_service(
+        "irlume-closed",
+        &[
+            h.auth_line("sufficient", "unseal ondemand"),
+            "auth required pam_permit.so".into(),
+        ],
+    );
+    let started = Instant::now();
+    // An empty Enter selects face.
+    let (ok, out) = h.run("irlume-closed", &["authenticate"], "\n", None);
+    let elapsed = started.elapsed();
+    assert!(ok, "the password module must decide after a close: {out}");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "a transport error must not fall back to another request: {out}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "a closed connection must leave for the password at once, took {elapsed:?}: {out}"
+    );
+}
+
+/// The same as a close, for a daemon that drops the connection with the
+/// request unread, which the module sees as a reset.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_daemon_resetting_mid_request_leaves_the_password_at_once() {
+    let Some(h) = Harness::try_new("reset") else {
+        return;
+    };
+    let connections = serve_then_reset(&h.socket);
+    h.write_service(
+        "irlume-reset",
+        &[
+            h.auth_line("sufficient", "unseal ondemand"),
+            "auth required pam_permit.so".into(),
+        ],
+    );
+    let started = Instant::now();
+    // An empty Enter selects face.
+    let (ok, out) = h.run("irlume-reset", &["authenticate"], "\n", None);
+    let elapsed = started.elapsed();
+    assert!(ok, "the password module must decide after a reset: {out}");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "a transport error must not fall back to another request: {out}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "a reset connection must leave for the password at once, took {elapsed:?}: {out}"
+    );
+}
+
+/// A password typed at a greeter whose stack carries the lines irlume
+/// writes for it (here the auth lines of a managed `plasmalogin`) reaches no
+/// daemon: not the `begin` marker, not the face line, not the `reseal`
+/// carrier. The session half (`ResealPassword`, `UnsealKeyring`) is pinned by
+/// `pamwrap_reseal_stashes_on_auth_and_reseals_on_session`.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_greeter_recipe_typed_password_reaches_no_daemon() {
+    let Some(h) = Harness::try_new("greeter-typed") else {
+        return;
+    };
+    let log = serve(&h.socket, |_| grant());
+    h.write_service(
+        "plasmalogin",
+        &[
+            h.auth_line("optional", "begin reseal service=plasmalogin"),
+            h.auth_line("sufficient", "unseal ondemand kr defer_wallet"),
+            // Stands in for `include system-login`.
+            "auth required pam_permit.so".into(),
+            h.auth_line("optional", "reseal"),
+        ],
+    );
+    let (ok, out) = h.run("plasmalogin", &["authenticate"], "hunter2\n", None);
+    assert!(
+        ok,
+        "the password module must decide a typed password: {out}"
+    );
+    let reqs = log.lock().unwrap();
+    assert!(
+        reqs.is_empty(),
+        "a typed greeter password must never reach the daemon: {reqs:?}"
     );
 }
 

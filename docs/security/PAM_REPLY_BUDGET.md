@@ -42,21 +42,23 @@ the PAM module's own request, so each timed run is a CLI stand-in:
 Each row names the stand-in it used and whether an unseal time was added to
 its `M` ([Decision rule](#decision-rule)).
 
-No stand-in performs the TPM unseal. `UnsealPassword` and `UnsealKeyring` are
+No stand-in performs the TPM work. `UnsealPassword` and `UnsealKeyring` are
 `Authentication`-class credential releases that unseal a secret from the TPM;
-`UnsealPassword` does it after the face match. `irlume identify` sends
+`UnsealPassword` does it after the face match. `ResealPassword` unseals the
+armed envelope and reseals it when it no longer matches. `irlume identify` sends
 `Identify`, a capture and match with no unseal, and `irlume status` sends
 `ListProfiles`, a `Status`-class request. `irlume status` therefore stands in
-for the connection and queueing of a session request, not for the unseal
-`UnsealKeyring` performs.
+for the connection and queueing of a session request, not for the TPM work
+`UnsealKeyring` and `ResealPassword` perform.
 
 A sign-in with a live enrolled face at the real greeter, and a typed-password
 sign-in for the session kinds, confirm that the module's own requests get a
 valid reply. They are recorded as confirmed. Each runs inside a trace
-recording ([Timing](#timing)), and the `span_us` of its `UnsealPassword` or
-`UnsealKeyring` operation is the unseal time for that request kind on that
-machine. No CLI stand-in performs the unseal `UnsealKeyring` does at session
-opening; the confirmed typed-password sign-in's span is its only source.
+recording ([Timing](#timing)), and the `span_us` of its `UnsealPassword`,
+`UnsealKeyring` or `ResealPassword` operation is the unseal time for that
+request kind on that machine. No CLI stand-in performs the TPM work
+`UnsealKeyring` and `ResealPassword` do at session opening; the confirmed
+typed-password sign-in's spans are their only source.
 
 ## Timing
 
@@ -117,10 +119,10 @@ request is sent to the moment its complete reply is received, taken once per
 run on the client side. The journal's cold-start figure is recorded beside
 the row as context and is never added to `M`.
 
-For a row whose request kind unseals (`UnsealPassword`, `UnsealKeyring`),
-`M` is that client-side maximum plus the unseal time from the campaign's
-confirmed sign-in on the same machine ([Runs](#runs)), added before the bound
-rule below is applied. For `UnsealPassword` that span also contains the face
+For a row whose request kind unseals (`UnsealPassword`, `UnsealKeyring`,
+`ResealPassword`), `M` is that client-side maximum plus the unseal time from
+the campaign's confirmed sign-in on the same machine ([Runs](#runs)), added
+before the bound rule below is applied. For `UnsealPassword` that span also contains the face
 match, so the sum overstates `M`; it never understates it. The row records
 that an unseal time was added and its value. A campaign with no confirmed
 sign-in for an unsealing kind has no `M` for that kind and sets no bound.

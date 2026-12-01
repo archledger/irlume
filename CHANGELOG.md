@@ -320,9 +320,11 @@ All notable changes to irlume are documented here. This project adheres to
   transport set but unreachable, an enrollment write fails with the TPM
   error instead of writing plaintext; plaintext enrollments already on
   disk keep loading and are encrypted at the next save or by recovery
-  setup. irlumed notes in the journal at start that template keys seal
-  through the transport, `irlume doctor`'s TPM check passes when irlumed
-  reaches a TPM that way, and a TPM that cannot be opened through the
+  setup. irlumed notes in the journal at start that the transport is
+  configured. With no device node, `irlume doctor`'s TPM check passes
+  only when irlumed reports that it read the TPM through the transport,
+  fails with irlumed's reason when it could not, and is unknown for a
+  caller that cannot ask. A TPM that cannot be opened through the
   transport is reported as such, naming `IRLUME_TCTI` but not its value
   (#1458).
 

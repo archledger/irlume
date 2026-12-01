@@ -100,9 +100,11 @@ systemd major and its display manager together, read without root:
   admission decided nothing; run status again.
 
 A distribution that is not in the table prints no tier. The tier is a
-label: selection still requires preflight. After an admitted or qualified
-tier, status says that it does not check the package manager's lock, which
-preflight takes and refuses as busy while another process holds it, and
+label: selection still requires preflight. Status does not require the
+service and socket to be running together, as preflight does: a daemon
+that is restarting or failed shows on the `Active` line, not as a tier.
+After an admitted or qualified tier, status says that it does not check the
+package manager's lock, which preflight takes and refuses as busy while another process holds it, and
 names each check it could not perform because its file needs root
 (`Not checked here (needs root): <check> (<file>)`); preflight, run by
 root, performs those.

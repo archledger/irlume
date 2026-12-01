@@ -1971,3 +1971,38 @@ fn status_admission_reports_a_queued_job_as_busy() {
     );
     assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
 }
+
+/// Both units running is a runtime state, not a property of the platform:
+/// a service that is stopped, activating or failed while the socket runs
+/// leaves the status admission naming the row, and preflight, run by root,
+/// still refuses the same script as unpaired.
+#[test]
+fn status_admission_does_not_require_the_units_paired() {
+    type Prepare = fn(&mut Scripted);
+    let unpaired: [(&str, Prepare); 3] = [
+        ("stopped", |host| {
+            host.phase.insert(SERVICE_UNIT, Phase::Stopped);
+        }),
+        ("activating", |host| {
+            service("Unit", "ActiveState", typed("s", json!("activating")))(host);
+        }),
+        ("failed", |host| {
+            service("Unit", "ActiveState", typed("s", json!("failed")))(host);
+        }),
+    ];
+    for (name, prepare) in &unpaired {
+        let mut host = Scripted::running();
+        prepare(&mut host);
+        let status =
+            admission_for_status(&mut host).unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+        assert_eq!(status.admitted.row, "debian-12-lightdm", "{name}");
+        assert!(!host.asked("run:Systemctl"), "{name}: {:?}", host.log);
+
+        let mut host = Scripted::running();
+        prepare(&mut host);
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Err(PlatformReason::Unsupported), "{name}");
+        let (property, _) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(property, "Unit.ActiveState", "{name}");
+    }
+}

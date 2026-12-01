@@ -262,7 +262,9 @@ pub(crate) struct StatusAdmission {
 /// lock, no `systemctl` and no write. Every admission condition preflight
 /// checks is checked here except the package manager's lock, which only
 /// preflight takes; a held lock is not observed. An input the caller cannot
-/// read is skipped and named (see [`AdmissionMode::Status`]).
+/// read is skipped and named (see [`AdmissionMode::Status`]). Unlike
+/// preflight, status does not require both units running: a service that
+/// is activating, restarting or failed is a moment, not the platform.
 ///
 /// # Errors
 /// The refusal preflight's admission would give, with its reason, property
@@ -277,7 +279,10 @@ pub(crate) fn admission_for_status<H: Host>(host: H) -> Result<StatusAdmission, 
             detail,
         });
     }
-    let (admitted, _, unperformed) = adapter.read_admission(true, AdmissionMode::Status)?;
+    // Both units running is a runtime state, not a property of the
+    // platform: a restarting daemon is not a verdict. The status's Active
+    // line shows it; preflight, run by root, requires the pair.
+    let (admitted, _, unperformed) = adapter.read_admission(false, AdmissionMode::Status)?;
     Ok(StatusAdmission {
         admitted,
         unperformed,

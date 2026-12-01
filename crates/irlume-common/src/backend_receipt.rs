@@ -4,6 +4,7 @@
 //! Capability receipt supplied by the supported Debian base package.
 
 use crate::backend::{open_at, open_root};
+use crate::backend_platform::{installed_family, PlatformFamily};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::ffi::{CString, OsStr};
@@ -23,17 +24,12 @@ pub const SERVICE_PATH: &str = "/usr/lib/systemd/system/irlumed.service";
 pub const SOCKET_UNIT_PATH: &str = "/usr/lib/systemd/system/irlumed.socket";
 /// Only admitted vendor drop-in.
 pub const DROP_IN_PATH: &str = "/usr/lib/systemd/system/irlumed.service.d/10-ort.conf";
-/// Where the platform check reads the release. It is opened as a regular
+/// Where [`installed_family`] reads the release. It is opened as a regular
 /// file; a symlink there is refused like any other.
 pub const OS_RELEASE_PATH: &str = "/usr/lib/os-release";
 
 const MAX_RECEIPT: u64 = 1024;
 const MAX_DAEMON: u64 = 256 * 1024 * 1024;
-const MAX_OS_RELEASE: u64 = 8192;
-const SERVICE: &[u8] = include_bytes!("../../../packaging/systemd/irlumed.service");
-const SOCKET: &[u8] = include_bytes!("../../../packaging/systemd/irlumed.socket");
-const DROP_IN: &[u8] =
-    b"[Service]\nEnvironment=\"ORT_DYLIB_PATH=/opt/irlume/onnxruntime/lib/libonnxruntime.so\"\n";
 
 /// Exact model paths, socket and runtime override in the admitted vendor units.
 pub const STOCK_EXEC_ENV: [(&str, &str); 8] = [
@@ -155,12 +151,17 @@ impl Receipt {
     /// drop-in. This proves file contents, not the system manager's loaded
     /// effective configuration.
     ///
+    /// The unit files are compared with the stock bytes of the host's
+    /// family, which [`installed_family`] identifies.
+    ///
     /// # Errors
-    /// Refuses another platform, unexpected vendor bytes, executable mode,
-    /// provenance or I/O.
+    /// The errors of [`installed_family`] for a host it cannot identify or
+    /// that is of no known family; refuses unexpected vendor bytes,
+    /// executable mode, provenance or I/O.
     pub fn verify_installed(&self) -> io::Result<VerifiedInstall> {
-        verify_platform()?;
+        let family = installed_family()?;
         self.verify_files(
+            family,
             trusted_open(Path::new(DAEMON_PATH))?,
             trusted_open(Path::new(SERVICE_PATH))?,
             trusted_open(Path::new(SOCKET_UNIT_PATH))?,
@@ -179,15 +180,20 @@ impl Receipt {
 
     fn verify_files(
         &self,
+        family: &'static PlatformFamily,
         mut daemon: File,
         mut service: File,
         mut socket: File,
         mut drop_in: File,
     ) -> io::Result<VerifiedInstall> {
         for (file, expected, recorded) in [
-            (&mut service, SERVICE, &self.service_sha256),
-            (&mut socket, SOCKET, &self.socket_sha256),
-            (&mut drop_in, DROP_IN, &self.ort_drop_in_sha256),
+            (&mut service, family.units.service, &self.service_sha256),
+            (&mut socket, family.units.socket, &self.socket_sha256),
+            (
+                &mut drop_in,
+                family.units.ort_drop_in,
+                &self.ort_drop_in_sha256,
+            ),
         ] {
             let mut contents = Vec::new();
             file.take(expected.len() as u64 + 1)
@@ -217,6 +223,7 @@ impl Receipt {
             return Err(invalid());
         }
         Ok(VerifiedInstall {
+            family,
             daemon,
             service,
             socket,
@@ -225,30 +232,13 @@ impl Receipt {
     }
 }
 
-/// Verify the stock Debian 12 amd64 host, independently of receipt presence.
-///
-/// # Errors
-/// Returns `Unsupported` for another platform or an error reading a trusted
-/// stock OS release file.
-pub fn verify_platform() -> io::Result<()> {
-    let mut os_release = String::new();
-    trusted_open(Path::new(OS_RELEASE_PATH))?
-        .take(MAX_OS_RELEASE + 1)
-        .read_to_string(&mut os_release)?;
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || !bookworm(&os_release) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "backend package requires Debian 12 amd64",
-        ));
-    }
-    Ok(())
-}
-
 /// The installed files a receipt verified, each the descriptor whose bytes
 /// were checked. A transaction binds the manager's loaded units to the three
 /// unit files by inode, and runs `daemon` as its payload checker.
 #[derive(Debug)]
 pub struct VerifiedInstall {
+    /// The host's family, whose stock unit bytes the unit files matched.
+    pub family: &'static PlatformFamily,
     /// The packaged daemon image, hashed through this descriptor.
     pub daemon: File,
     /// The service unit fragment at [`SERVICE_PATH`].
@@ -289,26 +279,6 @@ fn open_while_present(
 /// link, neither empty nor over the size bound.
 fn packaged_image_shape(meta: &Metadata) -> bool {
     meta.mode() & 0o7777 == 0o755 && meta.nlink() == 1 && meta.len() > 0 && meta.len() <= MAX_DAEMON
-}
-
-fn bookworm(release: &str) -> bool {
-    if release.len() as u64 > MAX_OS_RELEASE {
-        return false;
-    }
-    let field = |key: &str, expected: &str| {
-        let mut values = release.lines().filter_map(|line| {
-            let (name, value) = line.split_once('=')?;
-            (name == key).then_some(value)
-        });
-        values.next().is_some_and(|value| {
-            value == expected
-                || value
-                    .strip_prefix('"')
-                    .and_then(|value| value.strip_suffix('"'))
-                    == Some(expected)
-        }) && values.next().is_none()
-    };
-    field("ID", "debian") && field("VERSION_ID", "12")
 }
 
 fn invalid() -> io::Error {
@@ -420,23 +390,15 @@ fn rooted(meta: &Metadata, owner: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend_platform::DEBIAN_12;
     use std::fs::{self, OpenOptions};
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
     use std::path::PathBuf;
 
-    #[test]
-    fn backend_receipt_platform_does_not_infer_debian_from_like_or_repeated_keys() {
-        assert!(bookworm("ID=debian\nVERSION_ID=\"12\"\n"));
-        for release in [
-            "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"12\"\n",
-            "ID=debian\nVERSION_ID=\"13\"\n",
-            "ID=debian\nID=debian\nVERSION_ID=\"12\"\n",
-            "ID=debian\nVERSION_ID=\"12\" \"13\"\n",
-        ] {
-            assert!(!bookworm(release));
-        }
-    }
+    const SERVICE: &[u8] = DEBIAN_12.units.service;
+    const SOCKET: &[u8] = DEBIAN_12.units.socket;
+    const DROP_IN: &[u8] = DEBIAN_12.units.ort_drop_in;
 
     /// A private tree created with `mkdtemp`. Its files belong to the running
     /// user, which stands in for root through the `owner` argument; nothing
@@ -506,6 +468,7 @@ mod tests {
         fn verify(&self, receipt: &Receipt, daemon: &Path, service: &Path) -> io::Result<File> {
             receipt
                 .verify_files(
+                    &DEBIAN_12,
                     File::open(daemon).unwrap(),
                     File::open(service).unwrap(),
                     File::open(self.path.join("socket")).unwrap(),
@@ -635,6 +598,7 @@ mod tests {
         let receipt = Fixture::receipt(&crate::sha256_hex(b"approved daemon"));
         let verified = receipt
             .verify_files(
+                &DEBIAN_12,
                 File::open(&daemon).unwrap(),
                 File::open(&service).unwrap(),
                 File::open(&socket).unwrap(),
@@ -664,6 +628,7 @@ mod tests {
         let old = Fixture::receipt(&crate::sha256_hex(b"another daemon"));
         assert!(old
             .verify_files(
+                &DEBIAN_12,
                 File::open(&daemon).unwrap(),
                 File::open(&service).unwrap(),
                 File::open(&socket).unwrap(),

@@ -28,9 +28,9 @@ use irlume_common::backend_activation::{
     activate, ActivationError, ActivationOps, PendingReason, PlatformReason, PreflightReason,
     QuiesceReason, RecheckReason, ResumeReason, UnitsAfterFailedResume,
 };
+use irlume_common::backend_platform::installed_family;
 use irlume_common::backend_receipt::{
-    trusted_open, verify_platform, Receipt, VerifiedInstall, DAEMON_PATH, SERVICE_PATH,
-    SOCKET_UNIT_PATH,
+    trusted_open, Receipt, VerifiedInstall, DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH,
 };
 use irlume_common::backend_status::{self, BackendStatus};
 use irlume_common::{platform::SystemCommand, AtomicWrite, SOCKET_PATH};
@@ -1802,7 +1802,7 @@ impl Host for Installed {
     }
 
     fn stock_daemon(&mut self) -> io::Result<File> {
-        verify_platform()?;
+        installed_family()?;
         let file = trusted_open(Path::new(DAEMON_PATH))?;
         let meta = file.metadata()?;
         if meta.nlink() != 1 || meta.len() == 0 || meta.mode() & 0o6111 != 0o111 {

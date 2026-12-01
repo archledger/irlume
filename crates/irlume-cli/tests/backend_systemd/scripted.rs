@@ -12,6 +12,7 @@
 use irlume_common::backend::{
     BackendLeaseKind, Selection, SelectionError, ENGINE_LOCK_PATH, SELECTION_PATH,
 };
+use irlume_common::backend_platform::DEBIAN_12;
 use irlume_common::backend_receipt::VerifiedInstall;
 use irlume_common::backend_status::BackendStatus;
 use irlume_common::AtomicWrite;
@@ -637,6 +638,7 @@ impl super::backend_systemd::Host for Scripted {
         }
         let file = |name: &'static str| self.files[name].try_clone().unwrap();
         Ok(Some(VerifiedInstall {
+            family: &DEBIAN_12,
             daemon: if self.changed_daemon_at == Some(self.installed_calls) {
                 file("service")
             } else {

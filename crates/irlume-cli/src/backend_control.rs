@@ -5,7 +5,8 @@ use crate::backend_systemd::{Installed, Report, Systemd, MANUAL_STOP};
 use irlume_common::{
     backend::{read_selection, Backend, Selection, SelectionError, SELECTION_PATH},
     backend_activation::{ActivationError, ActivationOps, PendingReason, UnitsAfterFailedResume},
-    backend_receipt::{trusted_open, verify_platform, Receipt},
+    backend_platform::installed_family,
+    backend_receipt::{trusted_open, Receipt},
     backend_status::{self, BackendReadiness, BackendStatus},
 };
 use std::{
@@ -88,8 +89,8 @@ pub(crate) fn read_litert_eligibility() -> LiteRtEligibility {
         Ok(false) => return LiteRtEligibility::Unsupported,
         Err(_) => return LiteRtEligibility::Unconfirmed,
     }
-    match verify_platform() {
-        Ok(()) => {}
+    match installed_family() {
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             return LiteRtEligibility::Unsupported;
         }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! The Debian 12 systemd 252 manager adapter of the backend transaction
-//! (ADR-0043 §6): the installed system behind [`ActivationOps`].
+//! The systemd manager adapter of the backend transaction (ADR-0043 §6):
+//! the installed system behind [`ActivationOps`], admitted by the family,
+//! systemd major and display-manager row of `backend_platform`.
 //!
 //! The adapter reads the loaded units as typed D-Bus properties through
 //! `busctl`, at its fixed path, and decides in [`admit::admit`]; it acts
@@ -17,8 +18,8 @@ pub(crate) mod admit;
 pub(crate) mod typed;
 
 use admit::{
-    admit, Identity, Manager, Packaged, Refusal, Service, ServiceConfig, Snapshot, Socket,
-    SocketConfig, State, UnitFile, DISPLAY_MANAGER, LIGHTDM, SERVICE_UNIT, SOCKET_UNIT,
+    admit, DisplayManagerSeen, Identity, Manager, Packaged, Refusal, Service, ServiceConfig,
+    Snapshot, Socket, SocketConfig, State, UnitFile, DISPLAY_MANAGER, SERVICE_UNIT, SOCKET_UNIT,
 };
 use irlume_common::backend::{
     Backend, BackendLease, BackendLeaseKind, PackageLockError, Selection, SelectionError,
@@ -28,7 +29,7 @@ use irlume_common::backend_activation::{
     activate, ActivationError, ActivationOps, PendingReason, PlatformReason, PreflightReason,
     QuiesceReason, RecheckReason, ResumeReason, UnitsAfterFailedResume,
 };
-use irlume_common::backend_platform::installed_family;
+use irlume_common::backend_platform::{installed_family, PlatformFamily, StockUnitValues};
 use irlume_common::backend_receipt::{
     trusted_open, Receipt, VerifiedInstall, DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH,
 };
@@ -75,7 +76,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a start has to leave every unit it started active.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const RESUME_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
-const SOCKET_SERVICE_ABSENT_252: &[u8] = b"Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\n";
 /// How long the daemon has to confirm the requested selection.
 pub(crate) const OBSERVE_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often the adapter looks again.
@@ -130,6 +130,8 @@ pub(crate) trait Host {
 
     /// Whether this process is root.
     fn root(&self) -> bool;
+    /// The host's platform family, by identity alone: no admission.
+    fn family(&mut self) -> io::Result<&'static PlatformFamily>;
     /// Where a tool resolves to, at a fixed location and never through
     /// `PATH`.
     fn tool(&mut self, tool: Tool) -> Option<PathBuf>;
@@ -260,7 +262,7 @@ fn first_line(bytes: &[u8]) -> String {
     )
 }
 
-/// The systemd 252 manager adapter.
+/// The systemd manager adapter.
 pub(crate) struct Systemd<H> {
     pub(crate) host: H,
     target: Backend,
@@ -603,11 +605,12 @@ impl<H: Host> Systemd<H> {
         &mut self,
         object: &str,
         service: bool,
+        stock: &StockUnitValues,
     ) -> Result<Vec<String>, (&'static str, Unread)> {
         let (wants, mounts, triggers, triggered_by): (&[_], &[_], &[_], &[_]) = if service {
             (
-                &[SOCKET_UNIT, "tmp.mount"],
-                &["/etc/irlume", "/var/tmp"],
+                stock.service_wants,
+                stock.service_mounts,
                 &[],
                 &[SOCKET_UNIT],
             )
@@ -617,7 +620,7 @@ impl<H: Host> Systemd<H> {
         for (property, expected) in [
             ("Unit.Wants", wants),
             ("Unit.RequiresMountsFor", mounts),
-            ("Unit.Conflicts", &["shutdown.target"]),
+            ("Unit.Conflicts", stock.conflicts),
             ("Unit.ConflictedBy", &[]),
             ("Unit.Requisite", &[]),
             ("Unit.BindsTo", &[]),
@@ -653,7 +656,7 @@ impl<H: Host> Systemd<H> {
             .filter(|path| !path.is_empty())
             .map(|path| format!("{}.mount", path.replace('/', "-")))
             .collect();
-        let base = ["-.mount", "sysinit.target", "system.slice"];
+        let base = stock.base_requires;
         if !base
             .iter()
             .all(|unit| requires.iter().any(|name| name == unit))
@@ -756,7 +759,13 @@ impl<H: Host> Systemd<H> {
         })
     }
 
-    fn socket(&mut self, object: &str) -> Result<Socket, (&'static str, Unread)> {
+    /// The socket unit. `service_absent` is what this systemd major prints
+    /// for the `Socket.Service` property it does not have.
+    fn socket(
+        &mut self,
+        object: &str,
+        service_absent: &[u8],
+    ) -> Result<Socket, (&'static str, Unread)> {
         let file = self.unit_file(object, SOCKET_UNIT)?;
         let state = self.state(object, false)?;
         let mut listen = self
@@ -780,7 +789,7 @@ impl<H: Host> Systemd<H> {
         }
         let accept = read!(self, object, "Socket", "Accept", "b", boolean)?;
         // A successful typed sibling proves this is the Socket interface.
-        // Only v252's exact unknown-property diagnostic means absence.
+        // Only the major's exact unknown-property diagnostic means absence.
         let service = match self.get(object, "Socket", "Service", "s") {
             Ok(found) => Some(
                 found
@@ -790,7 +799,7 @@ impl<H: Host> Systemd<H> {
             Err(Unread::Property {
                 exit: Some(1),
                 stderr,
-            }) if stderr == SOCKET_SERVICE_ABSENT_252 => None,
+            }) if stderr == service_absent => None,
             Err(error) => return Err(("Socket.Service", error)),
         };
         let config = SocketConfig {
@@ -815,8 +824,40 @@ impl<H: Host> Systemd<H> {
         })
     }
 
-    /// Everything the admission reads, through the tools.
-    fn snapshot(&mut self) -> Result<Snapshot, (&'static str, Unread)> {
+    /// The unit `display-manager.service` resolves to: its object's
+    /// `Unit.Id`, which must be loaded and resolve back to that object.
+    /// `None` when the alias or that unit is not loaded. A resolved object
+    /// that is not loaded is refused under the unit name of the family's row
+    /// for it, or under the alias when the family has no such row.
+    fn display_manager(
+        &mut self,
+        family: &PlatformFamily,
+    ) -> Result<Option<DisplayManagerSeen>, (&'static str, Unread)> {
+        let reject = |error| (DISPLAY_MANAGER, error);
+        let Some(alias) = self.unit_path(DISPLAY_MANAGER).map_err(reject)? else {
+            return Ok(None);
+        };
+        let unit = self.text(&alias, "Id").map_err(reject)?;
+        let load_state = self.text(&alias, "LoadState").map_err(reject)?;
+        if load_state != "loaded" {
+            let property = family.row(&unit).map_or(DISPLAY_MANAGER, |row| row.unit);
+            return Err((
+                property,
+                Unread::Manager(format!("{unit} is not loaded ({load_state})")),
+            ));
+        }
+        let Some(object) = self.unit_path(&unit).map_err(reject)? else {
+            return Ok(None);
+        };
+        Ok(Some(DisplayManagerSeen {
+            unit,
+            object,
+            alias,
+        }))
+    }
+
+    /// Everything the admission of `family` reads, through the tools.
+    fn snapshot(&mut self, family: &PlatformFamily) -> Result<Snapshot, (&'static str, Unread)> {
         let manager = self.manager()?;
         if manager.jobs != 0 {
             return Err((
@@ -827,27 +868,20 @@ impl<H: Host> Systemd<H> {
         if manager.n_jobs != 0 {
             return Err(("Manager.NJobs", Unread::Busy(manager.n_jobs.to_string())));
         }
+        // The units are read against the stock values of a major the family
+        // has a fixture for, and no other.
+        let Some(major) = family.major(&manager.version) else {
+            return Err(("Manager.Version", Unread::Manager(manager.version)));
+        };
         let [service, socket] = self.loaded().map_err(|error| ("Unit.LoadState", error))?;
         let requires = [
-            self.unit_edges(&service, true)?,
-            self.unit_edges(&socket, false)?,
+            self.unit_edges(&service, true, major.stock)?,
+            self.unit_edges(&socket, false, major.stock)?,
         ];
         let service = self.service(&service)?;
-        let socket = self.socket(&socket)?;
+        let socket = self.socket(&socket, major.socket_service_absent)?;
         let display_manager = if self.target == Backend::LiteRt {
-            let lightdm = self.unit_path(LIGHTDM).map_err(|error| (LIGHTDM, error))?;
-            let alias = self
-                .unit_path(DISPLAY_MANAGER)
-                .map_err(|error| (DISPLAY_MANAGER, error))?;
-            if let Some(object) = &lightdm {
-                let reject = |error| (LIGHTDM, error);
-                if self.text(object, "LoadState").map_err(reject)? != "loaded"
-                    || self.text(object, "Id").map_err(reject)? != LIGHTDM
-                {
-                    return Err((LIGHTDM, Unread::Manager("LightDM is not loaded".to_owned())));
-                }
-            }
-            lightdm.zip(alias)
+            self.display_manager(family)?
         } else {
             None
         };
@@ -871,15 +905,8 @@ impl<H: Host> Systemd<H> {
     /// Read everything, verify the receipt and admit the layout.
     fn read_admission(&mut self, require_paired: bool) -> Result<(admit::Admitted, File), Refusal> {
         use PlatformReason::{Busy, Unsupported, Unverified};
-        let snapshot = self.snapshot().map_err(|(property, error)| {
-            let reason = match &error {
-                Unread::Tool(error) if error.kind() == io::ErrorKind::TimedOut => Busy,
-                Unread::Busy(_) => Busy,
-                Unread::Shape(_) | Unread::Identity(_) | Unread::Property { .. } => Unverified,
-                _ => Unsupported,
-            };
-            Refusal::new(reason, property, error.detail())
-        })?;
+        // Only "not one of ours" is unsupported; a host that could not be
+        // identified, or a file that could not be verified, is unverified.
         let refuse_identity = |property, error: io::Error| {
             Refusal::new(
                 if error.kind() == io::ErrorKind::Unsupported {
@@ -891,6 +918,19 @@ impl<H: Host> Systemd<H> {
                 single_line(&error.to_string()),
             )
         };
+        let family = self
+            .host
+            .family()
+            .map_err(|error| refuse_identity("os-release", error))?;
+        let snapshot = self.snapshot(family).map_err(|(property, error)| {
+            let reason = match &error {
+                Unread::Tool(error) if error.kind() == io::ErrorKind::TimedOut => Busy,
+                Unread::Busy(_) => Busy,
+                Unread::Shape(_) | Unread::Identity(_) | Unread::Property { .. } => Unverified,
+                _ => Unsupported,
+            };
+            Refusal::new(reason, property, error.detail())
+        })?;
         let installed = self
             .host
             .installed()
@@ -922,7 +962,7 @@ impl<H: Host> Systemd<H> {
             service,
             socket,
         };
-        let admitted = admit(&snapshot, packaged, require_paired, self.target)?;
+        let admitted = admit(&snapshot, packaged, require_paired, self.target, family)?;
         Ok((admitted, daemon))
     }
 
@@ -1740,6 +1780,10 @@ impl Host for Installed {
         // SAFETY: geteuid takes no arguments and does not change credentials.
         let uid = unsafe { libc::geteuid() };
         uid == 0
+    }
+
+    fn family(&mut self) -> io::Result<&'static PlatformFamily> {
+        installed_family()
     }
 
     fn tool(&mut self, tool: Tool) -> Option<PathBuf> {

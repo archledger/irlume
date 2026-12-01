@@ -31,33 +31,6 @@ pub const OS_RELEASE_PATH: &str = "/usr/lib/os-release";
 const MAX_RECEIPT: u64 = 1024;
 const MAX_DAEMON: u64 = 256 * 1024 * 1024;
 
-/// Exact model paths, socket and runtime override in the admitted vendor units.
-pub const STOCK_EXEC_ENV: [(&str, &str); 8] = [
-    (
-        "IRLUME_DET_MODEL",
-        "/usr/share/irlume/models/face_detection_yunet_2023mar.onnx",
-    ),
-    ("IRLUME_MODEL", "/usr/share/irlume/models/glintr100.onnx"),
-    (
-        "IRLUME_MESH_MODEL",
-        "/usr/share/irlume/models/face_landmarks_detector.tflite",
-    ),
-    (
-        "IRLUME_BLAZE_MODEL",
-        "/usr/share/irlume/models/blaze_face_short_range.onnx",
-    ),
-    (
-        "IRLUME_VIT_PAD_MODEL",
-        "/usr/share/irlume/models/liveness_vit.onnx",
-    ),
-    ("IRLUME_PAD_IR_MODEL", "/usr/share/irlume/models/flir.onnx"),
-    ("IRLUME_SOCKET", "/run/irlume.sock"),
-    (
-        "ORT_DYLIB_PATH",
-        "/opt/irlume/onnxruntime/lib/libonnxruntime.so",
-    ),
-];
-
 /// Expected SHA-256 digests of the stripped binary and stock fragments.
 #[derive(Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]

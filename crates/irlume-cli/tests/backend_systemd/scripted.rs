@@ -12,7 +12,7 @@
 use irlume_common::backend::{
     BackendLeaseKind, Selection, SelectionError, ENGINE_LOCK_PATH, SELECTION_PATH,
 };
-use irlume_common::backend_platform::DEBIAN_12;
+use irlume_common::backend_platform::{PlatformFamily, DEBIAN_12};
 use irlume_common::backend_receipt::VerifiedInstall;
 use irlume_common::backend_status::BackendStatus;
 use irlume_common::AtomicWrite;
@@ -23,12 +23,15 @@ use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
 use std::time::{Duration, Instant};
 
-use super::backend_systemd::admit::{Identity, LIGHTDM, SERVICE_UNIT, SOCKET_UNIT};
+use super::backend_systemd::admit::{Identity, DISPLAY_MANAGER, SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::{Tool, BUS, CHECKER_FLAG, MANAGER};
+
+/// The Debian 12 capture under `tests/fixtures`.
+pub(super) const BOOKWORM_252: &str = "backend-bookworm-252.json";
 
 /// The two states the capture holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,8 +96,13 @@ pub(super) struct Script {
     /// Tools that resolve elsewhere or not at all, by their short name.
     pub tools_missing: BTreeSet<&'static str>,
     pub tool_elsewhere: BTreeSet<&'static str>,
-    /// `display-manager.service` resolves to another unit.
+    /// `display-manager.service` resolves to `gdm.service`, which the
+    /// manager has loaded.
     pub alias_elsewhere: bool,
+    /// `display-manager.service` resolves to this unit, which the manager
+    /// has loaded.
+    pub alias_unit: Option<&'static str>,
+    /// The `LoadState` of the captured display manager's object.
     pub lightdm_load_state: Option<&'static str>,
     /// The receipt is not installed.
     pub no_receipt: bool,
@@ -117,6 +125,8 @@ pub(super) struct Script {
 
 pub(super) struct Scripted {
     pub fixture: serde_json::Value,
+    /// The family the host identifies as.
+    pub family: &'static PlatformFamily,
     pub phase: BTreeMap<&'static str, Phase>,
     pub script: Script,
     /// Everything the adapter asked for, in order.
@@ -151,10 +161,20 @@ pub(super) struct Scripted {
 impl Scripted {
     /// The capture as published, both units running.
     pub(super) fn running() -> Self {
-        Self::at(Phase::Running)
+        Self::on(BOOKWORM_252, &DEBIAN_12)
     }
 
+    /// The Debian 12 capture with both units in `phase`.
     pub(super) fn at(phase: Phase) -> Self {
+        let mut host = Self::running();
+        host.phase = BTreeMap::from([(SERVICE_UNIT, phase), (SOCKET_UNIT, phase)]);
+        host
+    }
+
+    /// The capture `fixture` names under `tests/fixtures`, replayed on a host
+    /// that identifies as `family`, both units running.
+    pub(super) fn on(fixture: &'static str, family: &'static PlatformFamily) -> Self {
+        let phase = Phase::Running;
         let template = std::env::temp_dir().join("irlume-backend-systemd-XXXXXX");
         let mut template = template.into_os_string().into_vec();
         template.push(0);
@@ -174,8 +194,15 @@ impl Scripted {
                     .unwrap(),
             );
         }
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../fixtures/backend-bookworm-252.json")).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures")
+                    .join(fixture),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(fixture["dpkg_architecture"], "amd64");
         let script = Script {
             root: true,
@@ -184,6 +211,7 @@ impl Scripted {
         };
         Self {
             fixture,
+            family,
             phase: BTreeMap::from([(SERVICE_UNIT, phase), (SOCKET_UNIT, phase)]),
             script,
             log: Vec::new(),
@@ -344,6 +372,28 @@ impl Scripted {
         self.phase[unit]
     }
 
+    /// The unit a test points `display-manager.service` at, if any.
+    fn alias_target(&self) -> Option<&'static str> {
+        self.script
+            .alias_unit
+            .or(self.script.alias_elsewhere.then_some("gdm.service"))
+    }
+
+    /// The display manager whose object `path` is, with its `LoadState`.
+    fn display_manager_at(&self, path: &str) -> Option<(String, &'static str)> {
+        let captured = &self.fixture["display_manager"];
+        if captured["object"] == path {
+            let unit = captured["unit"].as_str().expect("the captured unit");
+            return Some((
+                unit.to_owned(),
+                self.script.lightdm_load_state.unwrap_or("loaded"),
+            ));
+        }
+        self.alias_target()
+            .filter(|unit| object_of(unit) == path)
+            .map(|unit| (unit.to_owned(), "loaded"))
+    }
+
     fn unit(&self, path: &str) -> Option<&'static str> {
         [SERVICE_UNIT, SOCKET_UNIT]
             .into_iter()
@@ -437,13 +487,18 @@ impl Scripted {
                         None => failure("Unknown property.\n"),
                     };
                 }
-                if self.fixture["lightdm_service"] == path {
+                if let Some((unit, load_state)) = self.display_manager_at(path) {
                     assert_eq!(interface, format!("{BUS}.Unit"));
+                    let text = |data: &str| {
+                        success(
+                            serde_json::json!({"type": "s", "data": data})
+                                .to_string()
+                                .as_bytes(),
+                        )
+                    };
                     return match property {
-                        "Id" => success(br#"{"type":"s","data":"lightdm.service"}"#),
-                        "LoadState" => success(serde_json::json!({
-                            "type": "s", "data": self.script.lightdm_load_state.unwrap_or("loaded")
-                        }).to_string().as_bytes()),
+                        "Id" => text(&unit),
+                        "LoadState" => text(load_state),
                         _ => failure("Unknown property.\n"),
                     };
                 }
@@ -472,14 +527,21 @@ impl Scripted {
                         if self.script.unloaded.contains(name) {
                             return failure(&format!("Unit {name} not loaded.\n"));
                         }
+                        let captured = &self.fixture["display_manager"];
                         let path = if [SERVICE_UNIT, SOCKET_UNIT].contains(name) {
-                            self.fixture["RUNNING"][name]["object_path"].as_str()
-                        } else if *name == LIGHTDM {
-                            self.fixture["lightdm_service"].as_str()
-                        } else if self.script.alias_elsewhere {
-                            Some("/org/freedesktop/systemd1/unit/gdm_2eservice")
+                            self.fixture["RUNNING"][name]["object_path"]
+                                .as_str()
+                                .map(str::to_owned)
+                        } else if *name == DISPLAY_MANAGER && self.alias_target().is_some() {
+                            self.alias_target().map(object_of)
+                        } else if self.alias_target() == Some(*name) {
+                            Some(object_of(name))
+                        } else if captured["unit"] == *name {
+                            captured["object"].as_str().map(str::to_owned)
                         } else {
-                            self.fixture["loaded_aliases"][name].as_str()
+                            self.fixture["loaded_aliases"][name]
+                                .as_str()
+                                .map(str::to_owned)
                         };
                         match path {
                             Some(path) => {
@@ -516,6 +578,14 @@ impl Scripted {
     }
 }
 
+/// The object path systemd gives a unit name of letters and dots.
+fn object_of(unit: &str) -> String {
+    format!(
+        "/org/freedesktop/systemd1/unit/{}",
+        unit.replace('.', "_2e")
+    )
+}
+
 fn success(stdout: &[u8]) -> Output {
     Output {
         status: ExitStatus::from_raw(0),
@@ -548,6 +618,10 @@ impl super::backend_systemd::Host for Scripted {
 
     fn root(&self) -> bool {
         self.script.root
+    }
+
+    fn family(&mut self) -> io::Result<&'static PlatformFamily> {
+        Ok(self.family)
     }
 
     fn run(&mut self, tool: Tool, args: &[&str], _deadline: Instant) -> io::Result<Output> {
@@ -638,7 +712,7 @@ impl super::backend_systemd::Host for Scripted {
         }
         let file = |name: &'static str| self.files[name].try_clone().unwrap();
         Ok(Some(VerifiedInstall {
-            family: &DEBIAN_12,
+            family: self.family,
             daemon: if self.changed_daemon_at == Some(self.installed_calls) {
                 file("service")
             } else {

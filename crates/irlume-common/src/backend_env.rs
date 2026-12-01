@@ -271,7 +271,8 @@ mod tests {
 
     /// The payload contract in the vendor unit's own environment.
     fn stock_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-        crate::backend_receipt::STOCK_EXEC_ENV
+        crate::backend_platform::DEBIAN_12
+            .stock_exec_env()
             .iter()
             .map(|(key, value)| {
                 (
@@ -399,10 +400,10 @@ mod tests {
 
     #[test]
     fn backend_payload_contract_names_the_packaged_models() {
-        use crate::backend_receipt::STOCK_EXEC_ENV;
+        use crate::backend_platform::DEBIAN_12;
         // Every stock model variable is a row of the contract, with the
         // packaged file as the override it admits.
-        for (key, packaged) in STOCK_EXEC_ENV.iter().take(6) {
+        for (key, packaged) in DEBIAN_12.stock_exec_env().iter().take(6) {
             let admitted = PAYLOAD_ENV_CONTRACT.iter().find_map(|row| match row {
                 Contract::Model {
                     key: name,

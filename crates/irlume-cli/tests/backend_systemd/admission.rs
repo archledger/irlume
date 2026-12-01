@@ -6,10 +6,10 @@
 
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::Systemd;
-use super::scripted::{Phase, Scripted};
+use super::scripted::{Phase, Scripted, BOOKWORM_252};
 use irlume_common::backend::Backend;
 use irlume_common::backend_activation::{ActivationOps as _, PlatformReason};
-use irlume_common::backend_receipt::STOCK_EXEC_ENV;
+use irlume_common::backend_platform::{PackageManager, PlatformFamily, Release, ARCH, DEBIAN_12};
 use serde_json::{json, Value};
 
 type Mutation = Box<dyn FnOnce(&mut Scripted)>;
@@ -106,7 +106,8 @@ fn the_stock_capture_is_admitted_in_both_states_and_admitted_twice_around_the_lo
         // unit gave them.
         assert_eq!(
             admitted.stock_environment,
-            STOCK_EXEC_ENV
+            DEBIAN_12
+                .stock_exec_env()
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect::<Vec<_>>()
@@ -160,7 +161,8 @@ fn name_arrays_are_compared_as_sets() {
     // The eight stock assignments in another order, with two documented
     // settings added, are the same unit.
     let mut host = Scripted::running();
-    let mut environment: Vec<String> = STOCK_EXEC_ENV
+    let mut environment: Vec<String> = DEBIAN_12
+        .stock_exec_env()
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
@@ -418,6 +420,97 @@ fn a_display_manager_object_that_is_not_loaded_is_refused() {
 }
 
 #[test]
+fn a_major_without_a_fixture_is_refused_naming_the_version() {
+    let (property, detail, reason) = refused_with("an unadmitted major", |host| {
+        host.script
+            .manager
+            .insert("Version", typed("s", json!("263.1-1")));
+    });
+    assert_eq!(
+        (reason, property.as_str(), detail.as_str()),
+        (PlatformReason::Unsupported, "Manager.Version", "263.1-1")
+    );
+    // Another release of an admitted major is the same major.
+    let mut host = Scripted::running();
+    host.script
+        .manager
+        .insert("Version", typed("s", json!("252.40-1~deb12u3")));
+    let (outcome, adapter) = admit(host);
+    outcome.expect("a later 252 release is admitted");
+    assert_eq!(
+        adapter.report().admitted.as_ref().unwrap().manager_version,
+        "252.40-1~deb12u3"
+    );
+}
+
+#[test]
+fn an_unlisted_display_manager_is_refused_by_unit() {
+    let (property, detail, reason) = refused_with("SDDM", |host| {
+        host.script.alias_unit = Some("sddm.service");
+    });
+    assert_eq!(
+        (reason, property.as_str()),
+        (PlatformReason::Unsupported, "display-manager.service")
+    );
+    assert!(detail.contains("sddm.service"), "{detail}");
+    assert!(detail.contains("lightdm.service"), "{detail}");
+}
+
+#[test]
+fn the_admitted_row_is_named() {
+    let (outcome, adapter) = admit(Scripted::running());
+    outcome.expect("the stock layout is admitted");
+    assert_eq!(
+        adapter.report().admitted.as_ref().unwrap().row,
+        "debian-12-lightdm"
+    );
+}
+
+/// The Debian identity and its systemd 252 major, with no display-manager
+/// row.
+static WITHOUT_ROWS: PlatformFamily = PlatformFamily {
+    id: "debian-12-without-rows",
+    os_id: "debian",
+    release: Release::Version("12"),
+    systemd: DEBIAN_12.systemd,
+    units: DEBIAN_12.units,
+    package_manager: PackageManager::Dpkg,
+    display_managers: &[],
+    isa_baseline: "x86-64",
+    symbol_floor: DEBIAN_12.symbol_floor,
+};
+
+#[test]
+fn a_recognized_family_without_rows_is_refused_by_admission() {
+    let (outcome, adapter) = admit(Scripted::on(BOOKWORM_252, &WITHOUT_ROWS));
+    let reason = outcome.expect_err("a family without rows admits nothing");
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(
+        (reason, property.as_str(), detail.as_str()),
+        (
+            PlatformReason::Unsupported,
+            "display-manager.service",
+            "no admitted display-manager row for this family: debian-12-without-rows"
+        )
+    );
+    assert!(adapter.report().admitted.is_none());
+
+    let (outcome, adapter) = admit(Scripted::on(BOOKWORM_252, &ARCH));
+    let reason = outcome.expect_err("the Arch identity admits nothing yet");
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(reason, PlatformReason::Unsupported, "{property}: {detail}");
+    match property.as_str() {
+        "Manager.Version" => assert_eq!(detail, "252.39-1~deb12u2"),
+        "display-manager.service" => assert_eq!(
+            detail,
+            "no admitted display-manager row for this family: arch"
+        ),
+        other => panic!("refused at {other}: {detail}"),
+    }
+    assert!(adapter.report().admitted.is_none());
+}
+
+#[test]
 fn an_untrusted_drop_in_directory_refuses_even_when_the_unit_is_otherwise_stock() {
     // A drop-in at a path outside the three unit roots.
     let (property, detail, reason) = refused_with("outside unit roots", |host| {
@@ -534,7 +627,7 @@ fn every_admission_refusal_names_its_property() {
             Box::new(|host| {
                 host.script.unloaded.insert("lightdm.service");
             }),
-            "lightdm.service",
+            "display-manager.service",
             Unsupported,
         ),
         (
@@ -542,7 +635,7 @@ fn every_admission_refusal_names_its_property() {
             Box::new(|host| {
                 host.script.unloaded.insert("display-manager.service");
             }),
-            "lightdm.service",
+            "display-manager.service",
             Unsupported,
         ),
         (
@@ -870,7 +963,8 @@ fn every_admission_refusal_names_its_property() {
                 "Environment",
                 typed(
                     "as",
-                    json!(STOCK_EXEC_ENV
+                    json!(DEBIAN_12
+                        .stock_exec_env()
                         .iter()
                         .skip(1)
                         .map(|(k, v)| format!("{k}={v}"))
@@ -887,9 +981,10 @@ fn every_admission_refusal_names_its_property() {
                 "Environment",
                 typed(
                     "as",
-                    json!(STOCK_EXEC_ENV
+                    json!(DEBIAN_12
+                        .stock_exec_env()
                         .iter()
-                        .chain(STOCK_EXEC_ENV.iter().take(1))
+                        .chain(DEBIAN_12.stock_exec_env().iter().take(1))
                         .map(|(k, v)| format!("{k}={v}"))
                         .collect::<Vec<_>>()),
                 ),
@@ -904,7 +999,8 @@ fn every_admission_refusal_names_its_property() {
                 "Environment",
                 typed(
                     "as",
-                    json!(STOCK_EXEC_ENV
+                    json!(DEBIAN_12
+                        .stock_exec_env()
                         .iter()
                         .map(|(k, v)| if *k == "IRLUME_SOCKET" {
                             format!("{k}=/run/other.sock")
@@ -1042,7 +1138,8 @@ fn every_admission_refusal_names_its_property() {
         extras.push((
             format!("an extra {key}"),
             Box::new(move |host: &mut Scripted| {
-                let mut entries: Vec<String> = STOCK_EXEC_ENV
+                let mut entries: Vec<String> = DEBIAN_12
+                    .stock_exec_env()
                     .iter()
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();

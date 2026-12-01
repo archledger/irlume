@@ -5,13 +5,15 @@
 //!
 //! This is the list of ADR-0043 §6: the platform, both units, the manager,
 //! the service and socket properties and the display manager, each checked
-//! against the stock Debian 12 layout the fixture captured. A refusal names
-//! the property. Nothing here reads anything: the adapter reads, this decides.
+//! against the stock layout of the host's family and systemd major, as its
+//! fixture captured it. A refusal names the property. Nothing here reads
+//! anything: the adapter reads, this decides.
 
 use irlume_common::backend::Backend;
 use irlume_common::backend_activation::PlatformReason;
 use irlume_common::backend_env::payload_relevant;
-use irlume_common::backend_receipt::{DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH, STOCK_EXEC_ENV};
+use irlume_common::backend_platform::PlatformFamily;
+use irlume_common::backend_receipt::{DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH};
 use irlume_common::SOCKET_PATH;
 use std::collections::BTreeMap;
 
@@ -22,8 +24,6 @@ pub(crate) type Identity = (u64, u64);
 pub(crate) const SERVICE_UNIT: &str = "irlumed.service";
 /// The socket unit the stock package installs.
 pub(crate) const SOCKET_UNIT: &str = "irlumed.socket";
-/// The display manager version 1 supports.
-pub(crate) const LIGHTDM: &str = "lightdm.service";
 /// The alias systemd resolves to the installed display manager.
 pub(crate) const DISPLAY_MANAGER: &str = "display-manager.service";
 /// The directories a unit's drop-ins may be loaded from.
@@ -198,11 +198,22 @@ pub(crate) struct Snapshot {
     pub requires: [Vec<String>; 2],
     pub service: Service,
     pub socket: Socket,
-    /// The object paths `lightdm.service` and `display-manager.service`
-    /// resolved to, when the manager has both loaded.
-    pub display_manager: Option<(String, String)>,
+    /// The unit `display-manager.service` resolves to, when the alias and
+    /// that unit are both loaded. Read for LiteRT only.
+    pub display_manager: Option<DisplayManagerSeen>,
     /// What `dpkg --print-architecture` printed, when it answered.
     pub dpkg_architecture: Option<String>,
+}
+
+/// The display manager as the manager resolved it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DisplayManagerSeen {
+    /// The `Unit.Id` of the object the alias resolves to.
+    pub unit: String,
+    /// The object `GetUnit(<unit>)` resolves to.
+    pub object: String,
+    /// The object `GetUnit("display-manager.service")` resolves to.
+    pub alias: String,
 }
 
 /// The installed files a valid receipt names, by identity.
@@ -226,6 +237,9 @@ pub(crate) struct Admitted {
     pub stock_environment: Vec<(String, String)>,
     /// The socket's `Service` property: not available on systemd 252.
     pub socket_service: Option<String>,
+    /// The id of the admitted display-manager row. Empty for Hybrid, which
+    /// reads no display manager.
+    pub row: &'static str,
 }
 
 /// A refusal: its typed reason, the property it names and what was seen.
@@ -252,25 +266,28 @@ pub(crate) fn loader_relevant(key: &str) -> bool {
     key.starts_with("LD_") || key == "GLIBC_TUNABLES" || key == "PATH"
 }
 
-/// Admit a loaded layout for LiteRT. Every property that fails names itself.
+/// Admit a loaded layout of `family` for `target`. Every property that
+/// fails names itself.
 pub(crate) fn admit(
     snapshot: &Snapshot,
     packaged: Packaged,
     require_paired: bool,
     target: Backend,
+    family: &PlatformFamily,
 ) -> Result<Admitted, Refusal> {
     use PlatformReason::{Busy, Unsupported, Unverified};
     let refuse =
         |reason, property: &str, detail: String| Err(Refusal::new(reason, property, detail));
 
-    // The platform.
-    if !snapshot.manager.version.starts_with("252") {
+    // The platform: a systemd major the family has a fixture for.
+    let Some(major) = family.major(&snapshot.manager.version) else {
         return refuse(
             Unsupported,
             "Manager.Version",
             snapshot.manager.version.clone(),
         );
-    }
+    };
+    let stock_values = major.stock;
     if snapshot.manager.architecture != "x86-64" {
         return refuse(
             Unsupported,
@@ -497,7 +514,7 @@ pub(crate) fn admit(
             config.configuration_directory.join(" "),
         );
     }
-    if config.configuration_directory_mode != 0o755 {
+    if config.configuration_directory_mode != stock_values.configuration_directory_mode {
         return refuse(
             Unsupported,
             "Service.ConfigurationDirectoryMode",
@@ -511,15 +528,23 @@ pub(crate) fn admit(
         return refuse(Unsupported, "Service.PrivateMounts", "true".to_owned());
     }
     for (property, value, stock_value) in [
-        ("Service.Type", &config.service_type, "simple"),
-        ("Service.Restart", &config.restart, "on-failure"),
-        ("Service.NotifyAccess", &config.notify_access, "main"),
+        (
+            "Service.Type",
+            &config.service_type,
+            stock_values.service_type,
+        ),
+        ("Service.Restart", &config.restart, stock_values.restart),
+        (
+            "Service.NotifyAccess",
+            &config.notify_access,
+            stock_values.notify_access,
+        ),
     ] {
         if value != stock_value {
             return refuse(Unsupported, property, value.clone());
         }
     }
-    let stock_environment = environment(&config.environment, target)?;
+    let stock_environment = environment(&config.environment, target, family)?;
 
     // The socket.
     let config = &snapshot.socket.config;
@@ -565,25 +590,42 @@ pub(crate) fn admit(
         );
     }
 
-    // The display manager.
-    match (&snapshot.display_manager, target) {
-        (_, Backend::Hybrid) => {}
-        (Some((lightdm, alias)), Backend::LiteRt) if lightdm == alias => {}
-        (Some((lightdm, alias)), Backend::LiteRt) => {
-            return refuse(
-                Unsupported,
-                DISPLAY_MANAGER,
-                format!("resolves to {alias}, not to {LIGHTDM} at {lightdm}"),
-            )
+    // The display manager: a row of the family, for LiteRT only.
+    let row = match target {
+        Backend::Hybrid => "",
+        Backend::LiteRt => {
+            if family.display_managers.is_empty() {
+                return refuse(
+                    Unsupported,
+                    DISPLAY_MANAGER,
+                    format!(
+                        "no admitted display-manager row for this family: {}",
+                        family.id
+                    ),
+                );
+            }
+            let seen = match &snapshot.display_manager {
+                Some(seen) if seen.object == seen.alias => seen,
+                _ => return refuse(Unsupported, DISPLAY_MANAGER, "not loaded".to_owned()),
+            };
+            match family.row(&seen.unit) {
+                Some(row) => row.id,
+                None => {
+                    let admitted: Vec<&str> =
+                        family.display_managers.iter().map(|row| row.unit).collect();
+                    return refuse(
+                        Unsupported,
+                        DISPLAY_MANAGER,
+                        format!(
+                            "resolves to {}; admitted here: {}",
+                            seen.unit,
+                            admitted.join(", ")
+                        ),
+                    );
+                }
+            }
         }
-        (None, Backend::LiteRt) => {
-            return refuse(
-                Unsupported,
-                LIGHTDM,
-                "not loaded, or the alias does not resolve to it".to_owned(),
-            )
-        }
-    }
+    };
 
     Ok(Admitted {
         manager_version: snapshot.manager.version.clone(),
@@ -596,6 +638,7 @@ pub(crate) fn admit(
         socket: (snapshot.socket.file.clone(), snapshot.socket.config.clone()),
         stock_environment,
         socket_service: config.service.clone(),
+        row,
     })
 }
 
@@ -625,10 +668,14 @@ pub(crate) fn paired(service: &State, socket: &State) -> Result<bool, Refusal> {
     Ok(service.active())
 }
 
-/// The eight stock assignments, each once with its stock value, and nothing
-/// else that the payload or the loader reads. A refusal names a key and
-/// never a value.
-fn environment(entries: &[String], target: Backend) -> Result<Vec<(String, String)>, Refusal> {
+/// The family's eight stock assignments, each once with its stock value,
+/// and nothing else that the payload or the loader reads. A refusal names a
+/// key and never a value.
+fn environment(
+    entries: &[String],
+    target: Backend,
+    family: &PlatformFamily,
+) -> Result<Vec<(String, String)>, Refusal> {
     let refuse = |detail: String| {
         Err(Refusal::new(
             PlatformReason::Unsupported,
@@ -636,14 +683,15 @@ fn environment(entries: &[String], target: Backend) -> Result<Vec<(String, Strin
             detail,
         ))
     };
-    let mut stock: Vec<Option<(String, String)>> = vec![None; STOCK_EXEC_ENV.len()];
+    let stock_env = family.stock_exec_env();
+    let mut stock: Vec<Option<(String, String)>> = vec![None; stock_env.len()];
     for entry in entries {
         let Some((key, value)) = entry.split_once('=') else {
             return refuse("an entry without `=`".to_owned());
         };
-        match STOCK_EXEC_ENV.iter().position(|(name, _)| *name == key) {
+        match stock_env.iter().position(|(name, _)| *name == key) {
             Some(index) => {
-                let (name, expected) = STOCK_EXEC_ENV[index];
+                let (name, expected) = stock_env[index];
                 if stock[index].is_some() {
                     return refuse(format!("the stock key {name} appears more than once"));
                 }
@@ -669,12 +717,7 @@ fn environment(entries: &[String], target: Backend) -> Result<Vec<(String, Strin
     for (index, found) in stock.into_iter().enumerate() {
         match found {
             Some(entry) => all.push(entry),
-            None => {
-                return refuse(format!(
-                    "the stock key {} is missing",
-                    STOCK_EXEC_ENV[index].0
-                ))
-            }
+            None => return refuse(format!("the stock key {} is missing", stock_env[index].0)),
         }
     }
     Ok(all)

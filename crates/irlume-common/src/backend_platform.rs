@@ -415,7 +415,6 @@ fn unknown_family() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend_receipt::STOCK_EXEC_ENV;
     use std::path::Path;
 
     #[test]
@@ -468,14 +467,42 @@ mod tests {
     }
 
     /// Source: this repository's `packaging/` files and the v1 stock
-    /// environment in `backend_receipt.rs`.
+    /// environment, the eight pairs `backend_receipt.rs` held as
+    /// `STOCK_EXEC_ENV` before the environment became per family.
     #[test]
     fn the_debian_family_keeps_the_v1_stock_bytes() {
         assert_eq!(
             DEBIAN_12.units.ort_drop_in,
             b"[Service]\nEnvironment=\"ORT_DYLIB_PATH=/opt/irlume/onnxruntime/lib/libonnxruntime.so\"\n"
         );
-        assert_eq!(DEBIAN_12.stock_exec_env(), STOCK_EXEC_ENV);
+        assert_eq!(
+            DEBIAN_12.stock_exec_env(),
+            [
+                (
+                    "IRLUME_DET_MODEL",
+                    "/usr/share/irlume/models/face_detection_yunet_2023mar.onnx",
+                ),
+                ("IRLUME_MODEL", "/usr/share/irlume/models/glintr100.onnx"),
+                (
+                    "IRLUME_MESH_MODEL",
+                    "/usr/share/irlume/models/face_landmarks_detector.tflite",
+                ),
+                (
+                    "IRLUME_BLAZE_MODEL",
+                    "/usr/share/irlume/models/blaze_face_short_range.onnx",
+                ),
+                (
+                    "IRLUME_VIT_PAD_MODEL",
+                    "/usr/share/irlume/models/liveness_vit.onnx",
+                ),
+                ("IRLUME_PAD_IR_MODEL", "/usr/share/irlume/models/flir.onnx"),
+                ("IRLUME_SOCKET", "/run/irlume.sock"),
+                (
+                    "ORT_DYLIB_PATH",
+                    "/opt/irlume/onnxruntime/lib/libonnxruntime.so",
+                ),
+            ]
+        );
     }
 
     #[test]

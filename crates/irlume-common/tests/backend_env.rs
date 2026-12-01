@@ -8,7 +8,7 @@
 use irlume_common::backend_env::{
     check_payload_env, contract_keys, payload_relevant, unrelated_keys, Refusal,
 };
-use irlume_common::backend_platform::DEBIAN_12;
+use irlume_common::backend_platform::{ARCH, DEBIAN_12};
 use std::ffi::OsString;
 
 fn environment(entries: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
@@ -74,10 +74,20 @@ fn backend_env_names_exactly_the_keys_of_the_contract() {
 /// The readers share the behaviour the daemon was already checked against.
 #[test]
 fn backend_env_refuses_a_contract_row_and_names_its_subject() {
-    let stock: Vec<(&str, &str)> = irlume_common::backend_receipt::STOCK_EXEC_ENV.to_vec();
+    let stock: Vec<(&str, &str)> = DEBIAN_12.stock_exec_env().to_vec();
     assert_eq!(
         check_payload_env(environment(&stock), DEBIAN_12.units),
         Ok(())
+    );
+    // The runtime row is the family's: Arch's stock environment is admitted
+    // with Arch's units, and Debian's runtime path is not.
+    assert_eq!(
+        check_payload_env(environment(&ARCH.stock_exec_env()), ARCH.units),
+        Ok(())
+    );
+    assert_eq!(
+        check_payload_env(environment(&stock), ARCH.units),
+        Err(Refusal::Value("ORT_DYLIB_PATH"))
     );
     assert_eq!(check_payload_env(environment(&[]), DEBIAN_12.units), Ok(()));
     for (key, value, subject) in [

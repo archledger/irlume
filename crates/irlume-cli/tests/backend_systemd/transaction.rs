@@ -13,7 +13,7 @@ use irlume_common::backend_activation::{
     ActivationError, PendingReason, QuiesceReason, RecheckReason, ResumeReason,
     UnitsAfterFailedResume,
 };
-use irlume_common::backend_receipt::STOCK_EXEC_ENV;
+use irlume_common::backend_platform::DEBIAN_12;
 use irlume_common::backend_status::BackendStatus;
 use irlume_common::AtomicWrite;
 use serde_json::{json, Value};
@@ -143,7 +143,8 @@ fn a_litert_switch_runs_in_the_admitted_order() {
     );
     // The checker got the eight stock assignments as the unit gave them and
     // a path, and nothing else.
-    let mut expected: Vec<(std::ffi::OsString, std::ffi::OsString)> = STOCK_EXEC_ENV
+    let mut expected: Vec<(std::ffi::OsString, std::ffi::OsString)> = DEBIAN_12
+        .stock_exec_env()
         .iter()
         .map(|(key, value)| (key.into(), value.into()))
         .collect();
@@ -997,7 +998,8 @@ fn verified_hybrid_restart_does_not_require_lightdm_or_a_litert_payload_configur
     serving(&mut host);
     host.record = Err(SelectionError::Invalid);
     host.script.unloaded.insert("lightdm.service");
-    let mut environment: Vec<_> = STOCK_EXEC_ENV
+    let mut environment: Vec<_> = DEBIAN_12
+        .stock_exec_env()
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();

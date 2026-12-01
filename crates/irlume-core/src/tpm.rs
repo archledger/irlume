@@ -178,12 +178,30 @@ fn open_context() -> Result<TpmContext> {
 }
 
 /// [`open_context`] through `tcti`, a value `IRLUME_TCTI` could hold, or the
-/// default transports for `None`.
+/// default transports for `None`. An explicit transport that cannot be
+/// opened (unreachable, or a name the TSS rejects) fails with an error that
+/// names the variable, so the cause is plain, and never its value (#1458).
 fn open_context_through(tcti: Option<&str>) -> Result<TpmContext> {
-    open_context_from(tcti, |tcti| {
+    let opened = open_context_from(tcti, |tcti| {
         let conf = TctiNameConf::from_str(tcti).map_err(tpm_err)?;
         Context::new(conf).map_err(tpm_err)
-    })
+    });
+    match (opened, tcti) {
+        (Err(error), Some(_)) => Err(explicit_transport_error(&error)),
+        (opened, _) => opened,
+    }
+}
+
+/// The error for an explicit transport that could not be opened: names the
+/// variable and the TSS's own reason, not the transport it holds.
+fn explicit_transport_error(error: &Error) -> Error {
+    let reason = match error {
+        Error::Tpm(reason) => reason.clone(),
+        other => other.to_string(),
+    };
+    Error::Tpm(format!(
+        "the TPM could not be opened through the explicit transport IRLUME_TCTI: {reason}"
+    ))
 }
 
 /// Transport order for one TPM conversation. An explicit `IRLUME_TCTI` is

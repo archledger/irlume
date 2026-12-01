@@ -5297,44 +5297,71 @@ mod tests {
 
     /// #1458: an explicit transport (`IRLUME_TCTI`) is a TPM for template
     /// keys too, with or without a device node. With the transport configured
-    /// but unreachable, a save returns the TPM error and writes nothing: no
-    /// plaintext primary appears behind the administrator's back. The probe
-    /// is pinned false, as on a host whose TPM has no `/dev/tpm*` node, and
-    /// `open_context_through` obeys the variable alone, so no path here
-    /// reaches a device.
+    /// but unreachable, or named in a form the TPM layer rejects, a save
+    /// returns the TPM error and writes nothing: no plaintext primary appears
+    /// behind the administrator's back. The error names the variable, never
+    /// its value. The probe is pinned false, as on a host whose TPM has no
+    /// `/dev/tpm*` node, and `open_context_through` obeys the variable alone,
+    /// so no path here reaches a device.
     #[test]
     fn save_through_an_unreachable_explicit_transport_fails_and_writes_no_plaintext() {
         let _env = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _probe = crate::template_key::test_support::TpmPresence::device_node(false);
-        let previous = std::env::var_os("IRLUME_TCTI");
-        std::env::set_var("IRLUME_TCTI", "swtpm:host=127.0.0.1,port=1");
-        let sandbox = PublicationSandbox::new("tcti-unreachable-save");
-        let user = "tcti-unreachable-save";
-        let _account = crate::account::remember(user, 6831);
-        let before = files_under(&sandbox.dir);
-        let mut enrollment = sample();
-        enrollment.user = user.into();
-        enrollment.uid = Some(6831);
-
-        let result = save(&enrollment);
-        let after = files_under(&sandbox.dir);
-        match previous {
-            Some(value) => std::env::set_var("IRLUME_TCTI", value),
-            None => std::env::remove_var("IRLUME_TCTI"),
+        struct Tcti(Option<std::ffi::OsString>);
+        impl Drop for Tcti {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("IRLUME_TCTI", value),
+                    None => std::env::remove_var("IRLUME_TCTI"),
+                }
+            }
         }
+        let _probe = crate::template_key::test_support::TpmPresence::device_node(false);
+        let _tcti = Tcti(std::env::var_os("IRLUME_TCTI"));
+        for (case, transport) in [
+            ("unreachable", "swtpm:host=127.0.0.1,port=1"),
+            ("invalid", "invalid-irlume-test-tcti"),
+        ] {
+            std::env::set_var("IRLUME_TCTI", transport);
+            let tag = format!("tcti-{case}-save");
+            let sandbox = PublicationSandbox::new(&tag);
+            let user = tag.as_str();
+            let _account = crate::account::remember(user, 6831);
+            let before = files_under(&sandbox.dir);
+            let mut enrollment = sample();
+            enrollment.user = user.into();
+            enrollment.uid = Some(6831);
 
-        let error = result.expect_err("a save through an unreachable transport succeeded");
-        assert!(
-            matches!(error, irlume_common::Error::Tpm(_)),
-            "not the transport error: {error:?}"
-        );
-        assert!(
-            !profile_path(user).exists(),
-            "a plaintext primary was written"
-        );
-        assert_eq!(after, before, "the failed save changed files on disk");
+            let result = save(&enrollment);
+            let after = files_under(&sandbox.dir);
+
+            let error = result.expect_err("a save through an unusable transport succeeded");
+            assert!(
+                matches!(error, irlume_common::Error::Tpm(_)),
+                "{case}: not the transport error: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(
+                text.starts_with(
+                    "tpm: the TPM could not be opened through the explicit transport \
+                     IRLUME_TCTI: "
+                ),
+                "{case}: {text}"
+            );
+            assert!(
+                !text.contains("127.0.0.1") && !text.contains("invalid-irlume"),
+                "{case}: the error quotes the variable's value: {text}"
+            );
+            assert!(
+                !profile_path(user).exists(),
+                "{case}: a plaintext primary was written"
+            );
+            assert_eq!(
+                after, before,
+                "{case}: the failed save changed files on disk"
+            );
+        }
     }
 
     /// #1458, the positive path: with only an explicit transport and no TPM

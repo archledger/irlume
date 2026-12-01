@@ -763,15 +763,21 @@ static void imgu_stop_streaming(struct vb2_queue *q)
 		imgu->pipes[i].started = false;
 		imgu_record(&imgu->pipes[i], "stop");
 	}
-	mutex_unlock(&imgu->streaming_lock);
 	/*
 	 * Every stop, not only the first: a frame still in flight holds buffers
 	 * it took off this node's held list, and they must be done before the
-	 * node returns the rest, or vb2 finds the queue still owning one.
+	 * node returns the rest, or vb2 finds the queue still owning one. The
+	 * lock is held until the node has returned them, so no restart of the
+	 * device can submit a frame from this node's held list in between: vb2
+	 * counts the node as started until this function returns. The work takes
+	 * only the ImgU's spinlock, never this lock, so the flush cannot wait on
+	 * it, and the pipeline stop takes the graph's mutex after this lock, as
+	 * the start does.
 	 */
 	flush_work(&imgu->work);
 	video_device_pipeline_stop(&n->vdev);
 	returned = imgu_return(n, VB2_BUF_STATE_ERROR);
+	mutex_unlock(&imgu->streaming_lock);
 	imgu_record(p, "returned %s %u error", imgu_node_descs[n->id].label, returned);
 }
 

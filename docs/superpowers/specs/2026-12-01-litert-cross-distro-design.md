@@ -147,13 +147,14 @@ the display-manager check. One row per admitted combination holds:
   files under `/etc/pam.d` that are root-owned and not writable by group or
   others. A hand-edited stack is not admitted, and the refusal names the
   wiring command. A row that uses LightDM's private PAM view is admitted when
-  the alias resolves to LightDM, as Debian 12 is today, and the generated
-  view's top-level file for the service is root-owned and not writable by
-  group or others; the view's contents are trusted to their generator, a root
-  unit that builds them from root-owned host files, and a recipe check and a
-  digest over the view are the follow-up that would let these rows qualify.
-  No other display
-  manager needs LightDM's private PAM view: P1 and P3 keep the shared wiring
+  the alias resolves to LightDM, as Debian 12 is today, and the complete
+  generated view validates: every service file the generator materializes and
+  every file they include, walked as libpam would inside LightDM's namespace,
+  is root-owned and not writable by group or others, and a missing or
+  untrusted file anywhere refuses. The view's recipe is trusted to its
+  generator, a root unit that builds it from root-owned host files, and a
+  recipe check and a digest over the view are the follow-up that would let
+  these rows qualify. No other display manager needs LightDM's private PAM view: P1 and P3 keep the shared wiring
   safe, and 5.4 proves it per row;
 - the stock unit bytes the receipt is checked against: the service unit, the
   socket unit and the ORT drop-in as this family's package ships them,

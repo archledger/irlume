@@ -350,17 +350,19 @@ The LiteRT line carries the tier `irlume auth backend status` prints
 that is not yet live-qualified it says "admitted, not yet live-qualified on
 this system" beside the choice; a qualified system shows no label; a system
 admission refuses shows "not admitted on this system" with the property and
-what was seen. While the system manager is busy, with a queued job or no
-answer in time, it says "admission unconfirmed on this system" instead.
-Admitted means every admission check passes for the distribution family,
-systemd major and display manager; qualified means a qualification record
-names this row, build and PAM stack. The label never decides a switch.
-The tier is read when Preferences is entered and at most once a minute
-after, apart from the backend status, which it never delays; the label can
-be up to a minute old.
-Beside an admitted or qualified tier the page says that the package
-manager's lock is not checked there (preflight takes it and refuses as busy
-while it is held) and names any check that needs root.
+what was seen, also after a line that says the install is unsupported, the
+payload is missing or eligibility is unconfirmed. While the system manager
+is busy, with a queued job or no answer in time, it says "admission
+unconfirmed on this system" instead. Admitted means every admission check
+passes for the distribution family, systemd major and display manager;
+qualified means a qualification record names this row, build and PAM
+stack. The label never decides a switch. The tier is read when Preferences
+is entered and at most once a minute after, apart from the backend status,
+which it never delays; the label can be up to a minute old. Beside an
+admitted or qualified tier, where the selection needs the CLI preflight,
+the page says that the package manager's lock is not checked there
+(preflight takes it and refuses as busy while it is held) and names any
+check that needs root.
 
 LiteRT stays listed if the install is unsupported, its optional payload is
 missing, or eligibility is unconfirmed. The TUI does not run preflight or

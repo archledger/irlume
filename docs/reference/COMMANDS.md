@@ -48,12 +48,12 @@ Conventions that apply everywhere:
 | `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches, then the LiteRT tier of this system, or that it is unconfirmed while the system manager is busy (see [Inference backend](#inference-backend)). Any user can run it; it never starts the daemon and takes no package lock. Readiness is not authentication qualification |
 | `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on an admitted system: a distribution family, systemd major and display manager in the admission table. No cameras, selector writes or unit actions |
 | `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
-| `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal, but no LiteRT payload or receipt |
+| `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal and an identifiable `/etc/os-release`, and on a pacman family a trusted `/etc/pacman.conf` (root-owned, with no `Include` in its `[options]`) and `pacman-conf`, but no LiteRT payload or receipt |
 
 ### Inference backend
 
-The LiteRT commands require the matching capable Debian base and optional
-payload for selection. They do not make the payload publicly available.
+The LiteRT commands require the matching capable base package for an
+admitted system and the optional payload for selection. They do not make the payload publicly available.
 See [qualification and downgrade checks](../security/LITERT_OPT_IN_QUALIFICATION.md).
 
 [TUI Preferences](TUI.md#inference-backend) shows the same passive status
@@ -392,8 +392,9 @@ reference](TUI.md), including multi-person profiles and appearance scans.
 
 ## Developer and benchmark tools
 
-Hidden unless `IRLUME_DEV=1` is set, because they open the camera directly and
-bypass the daemon. Not needed for normal use.
+Hidden unless `IRLUME_DEV=1` is set, because most of them open the camera
+directly and bypass the daemon; `backendcapture` reads systemd and opens no
+camera. Not needed for normal use.
 
 `capture`, `eval`, `irbench`, `genuine`, `calcapture`, `normprobe`,
 `liveness`, `selftest align`, `padcapture`, `padreport`, `verify`,

@@ -236,7 +236,8 @@ pub(crate) enum AdmissionMode {
     /// The read-only status any user may ask for: an input that fails with
     /// `PermissionDenied` is a check not performed here, named in
     /// [`StatusAdmission::unperformed`], and every other check still
-    /// decides.
+    /// decides. Until Task 13 adds the LightDM private view no real input is
+    /// skippable, so this skip is exercised by the scripted host only.
     Status,
 }
 

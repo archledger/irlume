@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Capability receipt supplied by the supported Debian base package.
+//! Capability receipt supplied by the capable base package of a family in
+//! the admission table ([`crate::backend_platform::FAMILIES`]).
 
 use crate::backend::{open_at, open_root};
 use crate::backend_platform::{installed_family, PlatformFamily};

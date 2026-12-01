@@ -9225,12 +9225,28 @@ impl App {
                         "  LiteRT: selection requires CLI preflight.".to_owned()
                     }
                 }));
-                if let Some(tier) = self.backend.tier() {
-                    lines.extend(
-                        crate::backend_control::tier_notes(tier)
-                            .into_iter()
-                            .map(Line::raw),
-                    );
+                match (snapshot.litert, self.backend.tier()) {
+                    // The notes belong to a drawn tier label: only where the
+                    // selection needs preflight and admission admitted.
+                    (LiteRtEligibility::NeedsPreflight, Some(tier @ TierLine::Tier { .. })) => {
+                        lines.extend(
+                            crate::backend_control::tier_notes(tier)
+                                .into_iter()
+                                .map(Line::raw),
+                        );
+                    }
+                    // Drawn in the line above.
+                    (LiteRtEligibility::NeedsPreflight, _) => {}
+                    // A refusal is a fact about the system whatever the
+                    // install's eligibility, so it follows that line.
+                    (_, Some(TierLine::NotAdmitted { property, detail })) => {
+                        lines.push(Line::raw(format!(
+                            "  LiteRT: not admitted on this system ({}: {}).",
+                            printable(property),
+                            printable(detail)
+                        )));
+                    }
+                    _ => {}
                 }
             }
             Err(reason) => {
@@ -27364,6 +27380,12 @@ mod tests {
     /// selection that needs the CLI preflight, drawn wide enough that no
     /// line wraps.
     fn backend_page_with_tier(tier: Option<TierLine>) -> String {
+        backend_page_with(LiteRtEligibility::NeedsPreflight, tier)
+    }
+
+    /// [`backend_page_with_tier`] with the install's LiteRT eligibility
+    /// `litert`.
+    fn backend_page_with(litert: LiteRtEligibility, tier: Option<TierLine>) -> String {
         use irlume_common::backend_status::BackendStatus;
         let _guard = dead_socket();
         let mut app = test_app();
@@ -27371,7 +27393,7 @@ mod tests {
         let snapshot = backend_fixture(
             Some(Backend::Hybrid),
             Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
-            LiteRtEligibility::NeedsPreflight,
+            litert,
         );
         app.backend.snapshot = Some((app.now(), snapshot));
         app.backend.tier = Some((app.now(), tier));
@@ -27436,6 +27458,67 @@ mod tests {
         );
         assert!(!text.contains("admitted,"), "{text}");
         assert!(!text.contains("lock is not checked"), "{text}");
+    }
+
+    /// The eligibility lines that draw no tier label, each with its text.
+    const UNLABELLED: [(LiteRtEligibility, &str); 3] = [
+        (
+            LiteRtEligibility::Unsupported,
+            "  LiteRT: unsupported install (needs an admitted system and capable base package).",
+        ),
+        (
+            LiteRtEligibility::MissingPayload,
+            "  LiteRT: optional payload missing (needs matching package).",
+        ),
+        (
+            LiteRtEligibility::Unconfirmed,
+            "  LiteRT: eligibility unconfirmed.",
+        ),
+    ];
+
+    /// The package-lock note and the checks status skipped belong to a drawn
+    /// tier label, so a line that draws none draws no notes either.
+    #[test]
+    fn backend_page_draws_the_tier_notes_only_beside_a_tier_label() {
+        for (litert, line) in UNLABELLED {
+            let text = backend_page_with(
+                litert,
+                Some(TierLine::Tier {
+                    tier: Tier::Admitted,
+                    unperformed: vec![crate::backend_systemd::Unperformed {
+                        check: "daemon executable",
+                        file: "/usr/bin/irlumed".into(),
+                    }],
+                }),
+            );
+            assert!(text.contains(line.trim_start()), "{litert:?}: {text}");
+            assert!(!text.contains("lock is not checked"), "{litert:?}: {text}");
+            assert!(!text.contains("Not checked here"), "{litert:?}: {text}");
+            assert!(!text.contains("admitted,"), "{litert:?}: {text}");
+        }
+    }
+
+    /// A refusal is a fact about the system, shown after the eligibility
+    /// line whatever that line says.
+    #[test]
+    fn backend_page_shows_a_refusal_whatever_the_eligibility() {
+        let refusal = "LiteRT: not admitted on this system (display-manager.service: no admitted display-manager row for this family: arch).";
+        for (litert, line) in UNLABELLED {
+            let text = backend_page_with(
+                litert,
+                Some(TierLine::NotAdmitted {
+                    property: "display-manager.service".to_owned(),
+                    detail: "no admitted display-manager row for this family: arch".to_owned(),
+                }),
+            );
+            let eligibility = text.find(line.trim_start());
+            let refused = text.find(refusal);
+            assert!(
+                eligibility.is_some() && refused.is_some() && eligibility < refused,
+                "{litert:?}: {text}"
+            );
+            assert!(!text.contains("lock is not checked"), "{litert:?}: {text}");
+        }
     }
 
     /// The tier runs the status admission, so Preferences reads it when the

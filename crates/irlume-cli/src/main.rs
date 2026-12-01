@@ -84,9 +84,10 @@ pub(crate) fn flag_present(args: &[String], name: &str) -> bool {
 }
 
 /// Developer / benchmark / research subcommands: hidden from `help` and gated
-/// behind `IRLUME_DEV=1`. They open the camera directly (bypassing the daemon,
-/// so they EBUSY-conflict on a running install) and some, like `calcapture`,
-/// write RAW face embeddings to a plaintext file; not for end users.
+/// behind `IRLUME_DEV=1`. Most of them open the camera directly (bypassing the
+/// daemon, so they EBUSY-conflict on a running install) and some, like
+/// `calcapture`, write RAW face embeddings to a plaintext file;
+/// `backendcapture` reads systemd and opens no camera. Not for end users.
 const DEV_CMDS: &[&str] = &[
     "capture",
     "eval",
@@ -193,8 +194,9 @@ fn main() -> std::process::ExitCode {
     if let Some(cmd) = args.first().map(String::as_str) {
         if DEV_CMDS.contains(&cmd) && !daemon_selftest && std::env::var_os("IRLUME_DEV").is_none() {
             eprintln!(
-                "[irlume] '{cmd}' is a developer/benchmark tool (opens the camera directly, \
-                       not for normal use). Set IRLUME_DEV=1 to enable it."
+                "[irlume] '{cmd}' is a developer/benchmark tool (most of them open the camera \
+                       directly; backendcapture reads systemd and opens no camera; not for \
+                       normal use). Set IRLUME_DEV=1 to enable it."
             );
             return std::process::ExitCode::from(2);
         }
@@ -3512,19 +3514,6 @@ fn genuine(args: &[String]) -> std::process::ExitCode {
     }
 }
 
-/// `irlume calcapture --user U --det <yunet> --model <glintr100> [--adapter <ir>]
-///   [--rgb /dev/video0] [--ir /dev/video2] [--n 40] [--tag bright] --out cal.jsonl`
-///
-/// REAL-ASUS calibration/validation capture: direct camera access (run with the
-/// daemon stopped to avoid EBUSY). Grabs N live RGB+IR samples of the enrolled
-/// user and, per sample, records the genuine cosine vs the user's own templates
-/// (RGB TTA-512 space; IR in the deployed v1-adapter space) plus face brightness
-/// and the RAW 512-D RGB and IR embeddings. The dump feeds two offline jobs:
-///   #3 Platt recalibration: real genuine RGB/IR cosine+brightness distribution
-///      (the academic-fit consts in fusion.rs are a prior; this is ground truth);
-///   #4 adapter-v3 validation: raw IR embeddings re-scored through v1 vs the
-///      banked residZero+ASnorm adapter, with academic impostors, before deploy.
-/// Capture across lighting with `--tag bright` now and `--tag dim` at sunset.
 /// `irlume backendcapture --label TEXT --output FILE.json`: write what the
 /// systemd adapter reads of this host, both irlumed units running, as a
 /// replay fixture. Read-only: no unit is started or stopped, no lock is
@@ -3546,6 +3535,19 @@ fn backend_capture(args: &[String]) -> std::process::ExitCode {
     }
 }
 
+/// `irlume calcapture --user U --det <yunet> --model <glintr100> [--adapter <ir>]
+///   [--rgb /dev/video0] [--ir /dev/video2] [--n 40] [--tag bright] --out cal.jsonl`
+///
+/// REAL-ASUS calibration/validation capture: direct camera access (run with the
+/// daemon stopped to avoid EBUSY). Grabs N live RGB+IR samples of the enrolled
+/// user and, per sample, records the genuine cosine vs the user's own templates
+/// (RGB TTA-512 space; IR in the deployed v1-adapter space) plus face brightness
+/// and the RAW 512-D RGB and IR embeddings. The dump feeds two offline jobs:
+///   #3 Platt recalibration: real genuine RGB/IR cosine+brightness distribution
+///      (the academic-fit consts in fusion.rs are a prior; this is ground truth);
+///   #4 adapter-v3 validation: raw IR embeddings re-scored through v1 vs the
+///      banked residZero+ASnorm adapter, with academic impostors, before deploy.
+/// Capture across lighting with `--tag bright` now and `--tag dim` at sunset.
 fn calcapture(args: &[String]) -> std::process::ExitCode {
     let user = user_arg(args);
     let (Some(det_path), Some(model), Some(out)) = (

@@ -67,13 +67,19 @@ def reverify_receipt(directory):
 
 def check_archive(proof, rounds):
     """Holds each receipt's verified.txt and serial.log under ROUNDS to PROOF's SHA256SUMS, the sha256sum
-    output with relative paths that the plan's procedure writes when it archives a proof."""
+    output with relative paths that the plan's procedure writes when it archives a proof, and the reverse:
+    every receipt file the SHA256SUMS lists under a round must be on disk, and no path is listed twice."""
     listed = {}
     for line in (proof / "SHA256SUMS").read_text().splitlines():
         match = re.fullmatch(r"([0-9a-f]{64})  (?:\./)?(\S.*)", line)
         if match is None:
             raise ValueError(f"{proof}: malformed SHA256SUMS line: {line}")
+        if match[2] in listed:
+            raise ValueError(f"{proof}: {match[2]} is listed twice in the proof's SHA256SUMS")
         listed[match[2]] = match[1]
+    for path in sorted(listed):
+        if re.fullmatch(r"round[0-9]+/[^/]+/(?:verified\.txt|serial\.log)", path) and not (proof / path).is_file():
+            raise ValueError(f"{proof}: {path} is listed in the proof's SHA256SUMS but missing")
     for round_ in rounds:
         for receipt in sorted(p for p in round_.iterdir() if p.is_dir()):
             for name in ("verified.txt", "serial.log"):
@@ -1441,6 +1447,34 @@ class ProofTests(unittest.TestCase):
                                 if not l.endswith("./round1/stream-front/serial.log\n")))
         with self.assertRaisesRegex(ValueError, r"round1/stream-front/serial\.log is not listed in the proof's "
                                                 "SHA256SUMS"):
+            self.verify()
+
+    def test_an_archive_missing_what_its_sums_list_fails(self):
+        # The archive is held both ways: a receipt file its SHA256SUMS lists must be on disk. A proof that lost
+        # a whole round, or one file, fails; so does a SHA256SUMS that lists a path twice.
+        line = rd.judged_by()
+        self.proof_of(line)
+        self.archive()
+        self.verify()
+        shutil.rmtree(self.proof / "round2")
+        with self.assertRaisesRegex(ValueError, r"round2/stream-front/serial\.log is listed in the proof's "
+                                                "SHA256SUMS but missing"):
+            self.verify()
+        shutil.rmtree(self.proof / "round1")
+        (self.proof / "SHA256SUMS").unlink()
+        self.proof_of(line)
+        self.archive()
+        (self.proof / "round1" / "stream-ir" / "verified.txt").unlink()
+        with self.assertRaisesRegex(ValueError, r"round1/stream-ir/verified\.txt is listed in the proof's "
+                                                "SHA256SUMS but missing"):
+            self.verify()
+        self.clear()
+        self.proof_of(line)
+        self.archive()
+        sums = self.proof / "SHA256SUMS"
+        twice = next(l for l in sums.read_text().splitlines(keepends=True) if l.endswith("./round1/stream-ir/serial.log\n"))
+        sums.write_text(sums.read_text() + twice)
+        with self.assertRaisesRegex(ValueError, r"round1/stream-ir/serial\.log is listed twice"):
             self.verify()
 
     def test_a_proof_without_an_archive_verifies_as_before(self):

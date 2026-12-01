@@ -1598,8 +1598,9 @@ pub fn status(args: &[String]) -> ExitCode {
                 (false, _) if tpm_present => {
                     format!("plaintext {WARN} (run `irlume recovery setup`)")
                 }
-                // `tpm_present` is irlumed's device-node probe; without a
-                // node it seals no template key, so recovery setup has
+                // `tpm_present` is irlumed's rule for a TPM to seal with (a
+                // device node, or an explicit `IRLUME_TCTI` transport, #1458);
+                // without one it seals no template key, so recovery setup has
                 // nothing to wrap (#1455).
                 (false, _) => {
                     format!("plaintext {WARN} (irlume finds no TPM on this host to seal them)")

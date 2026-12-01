@@ -362,11 +362,14 @@ For development on the host:
   round must hold every case of the runner's B03 table, and with
   `BOOK2_LAB_PROOF_CASES` set, that many receipts. The rounds must hold
   the same cases, and all their receipts must name one set of judging
-  files, or none; a receipt naming other files than the runner's current
-  list is refused as such. With `BOOK2_LAB_PROOF_CURRENT` set to any
-  non-empty value, receipts that name their judging files must name those
-  of the checkout that runs the test. The proof's `boot/` receipts are not
-  read.
+  files with one set of digests, or none; a receipt naming other files
+  than the runner's current list is refused as such. With
+  `BOOK2_LAB_PROOF_CURRENT` set to any non-empty value, the digests a
+  receipt names must be those of the checkout that runs the test; without
+  it they must only agree. A proof directory that holds a `SHA256SUMS`, as
+  an archived proof does, is held to it: a receipt's `verified.txt` or
+  `serial.log` that it does not list, or that differs from it, fails the
+  test. The proof's `boot/` receipts are not read.
 - The tests that run the build script or the runner skip where
   `/tmp/opencode` is absent, because both refuse any other scratch.
 

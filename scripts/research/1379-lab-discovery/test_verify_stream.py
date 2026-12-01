@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -33,8 +34,9 @@ def proof_or_skip(test, path, explicit):
 
 def reverify_receipt(directory):
     """Re-verifies the receipt in DIRECTORY, named for its case, through the runner's two calls, and compares
-    the verdict with its verified.txt. Returns the receipt's judged-by line, or None if it has none. A line
-    naming other files than the current list is refused as such, before the verdict."""
+    the verdict with its verified.txt. Returns the judges the receipt names, a frozenset of (file, digest)
+    pairs, or None if it names none. A line naming other files than the current list is refused as such,
+    before the verdict."""
     case = directory.name
     lines = (directory / "verified.txt").read_text().splitlines()
     header = re.fullmatch(r"([0-9a-f]{32}) " + re.escape(case), lines[0]) if lines else None
@@ -42,7 +44,7 @@ def reverify_receipt(directory):
         raise ValueError(f"{directory}: verified.txt does not open with the nonce line of {case}")
     judges, body = None, lines[1:]
     if body and (named := rd.parse_judged_by(body[0])) is not None:
-        judges, body = body[0], body[1:]
+        judges, body = frozenset(named.items()), body[1:]
         names, current = set(named), set(rd.JUDGES)
         if names != current:
             kind = ("a subset of the judging files of" if names < current else
@@ -63,14 +65,38 @@ def reverify_receipt(directory):
     return judges
 
 
+def check_archive(proof, rounds):
+    """Holds each receipt's verified.txt and serial.log under ROUNDS to PROOF's SHA256SUMS, the sha256sum
+    output with relative paths that the plan's procedure writes when it archives a proof."""
+    listed = {}
+    for line in (proof / "SHA256SUMS").read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (?:\./)?(\S.*)", line)
+        if match is None:
+            raise ValueError(f"{proof}: malformed SHA256SUMS line: {line}")
+        listed[match[2]] = match[1]
+    for round_ in rounds:
+        for receipt in sorted(p for p in round_.iterdir() if p.is_dir()):
+            for name in ("verified.txt", "serial.log"):
+                path = str((receipt / name).relative_to(proof))
+                if path not in listed:
+                    raise ValueError(f"{proof}: {path} is not listed in the proof's SHA256SUMS")
+                if hashlib.sha256((receipt / name).read_bytes()).hexdigest() != listed[path]:
+                    raise ValueError(f"{proof}: {path} does not match the proof's SHA256SUMS")
+
+
 def reverify_proof(proof, current=False, required=tuple(rd.CASES), count=None):
     """Re-verifies every receipt of every round under PROOF. Each round holds every case of REQUIRED, by
     default the runner's discovery table (the stream cases differ between the proofs), COUNT receipts if
-    given, and the same cases as the others. The receipts of all rounds are judged by one set of files, named
-    in each or in none; with CURRENT, a named set must be this checkout's."""
+    given, and the same cases as the others. The receipts of all rounds are judged by one set of files with
+    one set of digests, named in each or in none; with CURRENT, a named set must be this checkout's, digest
+    for digest. A proof that holds a SHA256SUMS, as an archived proof does, is held to it before the
+    re-verification; one without it (a per-task directory, a copy) needs none."""
     rounds = sorted(p for p in proof.iterdir() if p.is_dir() and re.fullmatch(r"round[0-9]+", p.name))
     if not rounds:
         raise ValueError(f"{proof}: no round directory")
+    if (proof / "SHA256SUMS").is_file():
+        check_archive(proof, rounds)
+    here = frozenset(rd.parse_judged_by(rd.judged_by()).items())
     cases, judged = [], []
     for round_ in rounds:
         receipts = sorted(p for p in round_.iterdir() if p.is_dir())
@@ -82,8 +108,8 @@ def reverify_proof(proof, current=False, required=tuple(rd.CASES), count=None):
         judges = {reverify_receipt(receipt) for receipt in receipts}
         if len(judges) != 1:
             raise ValueError(f"{round_}: receipts judged by different files, or named by some only: {judges}")
-        if current and judges != {None} and judges != {rd.judged_by()}:
-            raise ValueError(f"{round_}: not judged by the current files: {judges}")
+        if current and judges != {None} and judges != {here}:
+            raise ValueError(f"{round_}: not judged by the current files: {sorted(next(iter(judges)))}")
         cases.append(names)
         judged.append(judges)
     if any(names != cases[0] for names in cases):
@@ -1320,6 +1346,63 @@ class ProofTests(unittest.TestCase):
         self.verify(current=True)
         self.clear()
         self.proof_of(rd.judged_by())
+        self.verify(current=True)
+
+    def archive(self):
+        """Writes the proof's SHA256SUMS as the plan's procedure does: sha256sum output with relative paths."""
+        lines = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  ./{path.relative_to(self.proof)}"
+                 for path in sorted(self.proof.rglob("*")) if path.is_file()]
+        (self.proof / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+
+    def rewrite_judges(self, receipt, line):
+        path = self.proof / receipt / "verified.txt"
+        lines = path.read_text().splitlines()
+        path.write_text("\n".join([lines[0], line] + lines[2:]) + "\n")
+
+    def test_current_compares_judges_by_digest_not_by_text(self):
+        line = rd.judged_by()
+        reordered = "judged-by " + " ".join(reversed(line.split(" ")[1:]))
+        self.assertNotEqual(reordered, line)
+        self.assertEqual(rd.parse_judged_by(reordered), rd.parse_judged_by(line))
+        self.proof_of(reordered)
+        self.verify(current=True)
+        self.clear()
+        self.proof_of(other_digest(reordered))
+        with self.assertRaisesRegex(ValueError, "current files"):
+            self.verify(current=True)
+
+    def test_an_archived_receipt_changed_after_the_archive_fails(self):
+        # The pairs reordered: the receipt still re-verifies and still names the same digests, so only the
+        # archive shows the change.
+        line = rd.judged_by()
+        reordered = "judged-by " + " ".join(reversed(line.split(" ")[1:]))
+        for current in (False, True):
+            self.proof_of(line)
+            self.archive()
+            self.verify(current=current)
+            self.rewrite_judges("round2/stream-ir", reordered)
+            with self.assertRaisesRegex(ValueError, r"round2/stream-ir/verified\.txt does not match the proof's "
+                                                    "SHA256SUMS", msg=current):
+                self.verify(current=current)
+            self.clear()
+            (self.proof / "SHA256SUMS").unlink()
+        # A receipt file the archive does not list fails too.
+        self.proof_of(line)
+        self.archive()
+        sums = self.proof / "SHA256SUMS"
+        sums.write_text("".join(l for l in sums.read_text().splitlines(keepends=True)
+                                if not l.endswith("./round1/stream-front/serial.log\n")))
+        with self.assertRaisesRegex(ValueError, r"round1/stream-front/serial\.log is not listed in the proof's "
+                                                "SHA256SUMS"):
+            self.verify()
+
+    def test_a_proof_without_an_archive_verifies_as_before(self):
+        line = rd.judged_by()
+        reordered = "judged-by " + " ".join(reversed(line.split(" ")[1:]))
+        self.proof_of(line)
+        self.rewrite_judges("round2/stream-ir", reordered)
+        self.assertFalse((self.proof / "SHA256SUMS").exists())
+        self.verify()
         self.verify(current=True)
 
     def test_a_round_judged_by_two_sets_of_files_fails(self):

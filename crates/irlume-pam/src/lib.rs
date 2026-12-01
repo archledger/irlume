@@ -1743,8 +1743,9 @@ const DAEMON_REPLY_BUDGET: Duration = Duration::from_secs(25);
 
 /// Round-trip one request to `irlumed` and return its reply. Delegates to the
 /// shared client (bounded connect timeout so a stalled daemon never hangs the
-/// auth prompt; wire buffers zeroized). The 25s read budget covers a full
-/// camera capture + liveness + match before the TPM unseal.
+/// auth prompt; wire buffers zeroized). The read budget
+/// (`DAEMON_REPLY_BUDGET`) covers a full camera capture + liveness + match
+/// before the TPM unseal.
 fn request(req: &Request) -> std::io::Result<Response> {
     irlume_common::client::request_with_timeout(req, DAEMON_REPLY_BUDGET)
 }

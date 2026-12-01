@@ -34,10 +34,15 @@ and storage. Measure both engines, Hybrid and LiteRT.
 
 ## Runs
 
-10 runs per engine, state and request kind. The face kinds (`Authenticate`,
-`UnsealPassword`) run with a live enrolled face at the real greeter. The
-session kinds (`ResealPassword`, `UnsealKeyring`) run through a typed-password
-sign-in.
+10 runs per engine, state and request kind. No tool in the repository times
+the PAM module's own request, so each timed run is a CLI stand-in:
+`irlume identify` for the face kinds (`Authenticate`, `UnsealPassword`) and
+`irlume status` for the session kinds (`ResealPassword`, `UnsealKeyring`).
+Each row names the stand-in it used.
+
+A sign-in with a live enrolled face at the real greeter, and a typed-password
+sign-in for the session kinds, only confirm that the module's own requests get
+a valid reply. They are recorded as confirmed and are not timed.
 
 ## Timing
 
@@ -72,43 +77,44 @@ What `trace analyze` reports (`render_analysis` and `analyze` in
   `ResealPassword` are `Status`-class (`diagnostic_operation_class`,
   `crates/irlume-daemon/src/main.rs:7643`).
 
-Every run's `M` comes from a client-side end-to-end time; `span_us`, when a
-request kind has one, is recorded beside the row as context, never as `M`.
-Time every run on the client side, from sending the request to receiving its
-complete reply, with the command for its kind; `irlume status` stands in for
-the camera-free requests, and the row names the command used:
+Time every run on the client side with its stand-in, from sending the
+request to receiving its complete reply. `span_us`, when the request has one,
+is recorded beside the row as context, never as `M`:
 
 ```sh
-/usr/bin/time -f %e irlume identify   # face
-/usr/bin/time -f %e irlume status     # camera-free
+/usr/bin/time -f %e irlume identify   # face kinds
+/usr/bin/time -f %e irlume status     # session kinds
 ```
 
 Record the cold start for every cold run beside its row, as context only
 (it is never added to `M`), from
 `journalctl -u irlumed -o short-monotonic`: from socket activation (the
 `irlumed: using the socket systemd bound (socket activation)` line) to the
-ready line. Name the line used as ready in the row: the daemon logs
+ready line. Before it starts, a campaign names one line as its ready marker
+and uses it for every row, so the rows stay comparable. The daemon logs
 `irlumed: socket ready at ...; requests queue while startup finishes`
 before its engine has loaded, so that line alone does not end the cold
 start.
 
 ## Decision rule
 
-The slowest valid reply `M` is the maximum, over all runs (cold, from a
-stopped daemon, and warm), of the end-to-end reply time the client observes:
-from the moment the request is sent to the moment its complete reply is
-received, taken once per run on the client side. The journal's cold-start
-figure is recorded beside the row as context and is never added to `M`.
-The bound is `ceil(1.5 * M)` seconds when that is below 25; otherwise 25
-stays, and the daemon-restart case rests on P1 (a closed or reset connection
-returns to the password at once) and P3 (a backend switch stops the socket
-before the service, so `connect()` fails at once) alone. fprintd on Debian
-uses 10 s; that is the reference, not the decision.
+A row's slowest valid reply `M` is the maximum, over its runs, of the
+end-to-end reply time the client observes: from the moment the stand-in's
+request is sent to the moment its complete reply is received, taken once per
+run on the client side. The journal's cold-start figure is recorded beside
+the row as context and is never added to `M`.
+
+One bound per campaign, from the largest `M` across the campaign's rows
+(cold, from a stopped daemon, and warm): `ceil(1.5 * M)` seconds when that is
+below 25; otherwise 25 stays, and the daemon-restart case rests on P1 (a
+closed or reset connection returns to the password at once) and P3 (a backend
+switch stops the socket before the service, so `connect()` fails at once)
+alone. fprintd on Debian uses 10 s; that is the reference, not the decision.
 
 ## Record
 
-Each measurement run appends one row. A change to `DAEMON_REPLY_BUDGET` cites
-its row.
+Each measurement campaign appends its rows. A change to `DAEMON_REPLY_BUDGET`
+cites its campaign's rows.
 
-| Date | Machine | Build identity | Engine | State | Request kind | Runs | `M` | Resulting bound |
-| ---- | ------- | -------------- | ------ | ----- | ------------ | ---- | --- | --------------- |
+| Date | Machine | Build identity | Engine | State | Request kind | Stand-in | Sign-in confirmed | Runs | `M` | Context (ready marker, cold start, `span_us`) | Resulting bound |
+| ---- | ------- | -------------- | ------ | ----- | ------------ | -------- | ----------------- | ---- | --- | --------------------------------------------- | --------------- |

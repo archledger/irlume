@@ -494,9 +494,8 @@ Notes on the stream cases:
   `returned <node> <n> error` for the buffers a stop returns,
   `streamon <node> busy`, `disabled` and `pipe-disabled`, `dummy` or
   `none` in place of a capture node's sequence in a frame record, and
-  `frame <n> error`. The report field
-  `statsize=` and the supervisor's route `ImgU pipe 0 input` are also the
-  lab's choice.
+  `frame <n> error`. The report field `statsize=` and the supervisor's
+  route `ImgU pipe 0 input` are also the lab's choice.
 - **Ports.** A stage record's port is the queue's CSI2 port. It equals the
   queue's index only for a queue with a bound sensor.
 - **Single-port faults.** The fault commands name no port, and the

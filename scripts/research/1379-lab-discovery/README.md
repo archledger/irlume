@@ -414,11 +414,17 @@ Limits of the simulator:
 - The pinned driver can complete a parameters buffer `ERROR` when
   `imgu_css_set_parameters` fails (`ipu3.c:267-272`); the model reads and
   validates no parameters content and completes an accepted parameters
-  buffer `DONE`.
-- For the capture formats the model leaves the caller's colorspace,
-  encoding, quantization and transfer function as they came, where the
-  pinned `imgu_css_fmt_try` sets the colorspace of the negotiated format
-  and resets the three others (`ipu3-css.c:159-163`).
+  buffer `DONE`, unless a stop finds it still held: a stop returns every
+  held buffer of its node `ERROR` (`book2_lab_imgu.c:779`), as the pinned
+  stop does (`ipu3-v4l2.c:585`).
+- For every format it returns, the input's as well as the capture
+  formats, the model leaves the caller's colorspace, encoding,
+  quantization and transfer function as they came (`imgu_try_pix`,
+  `book2_lab_imgu.c:186-217`). The pinned `imgu_css_fmt_try` returns the
+  format of every queue whose format is not null through
+  `imgu_css_queue_init` (`ipu3-css.c:1722`, `:1800-1811`, the copy back
+  at `:1809`), which sets the colorspace and resets the three others
+  (`ipu3-css.c:120`, the four fields at `:159-163`).
 - Four checks can only refuse a correct run, never pass a wrong one, and
   each such refusal is a recorded rerun, never an edit of the expectation:
   `sensor-stop-fail` when a frame record lands between the refused standby
@@ -457,10 +463,13 @@ reference alive past the CIO2 device's removal until the ImgU's queues
 stop, which the instance's unregister does in its next statement.
 In four paths, each reached by no case, the model does what the pinned
 driver does: a nonzero parameters payload short of the size, queued on a
-disabled node, completes `ERROR` at queue time, before the node's start
-fails `EINVAL`, as the pinned queue does (`ipu3-v4l2.c:363-367`); the
-start counts the other enabled queues through vb2's
-`start_streaming_called`, which vb2 sets before it calls a queue's
+disabled node, completes `ERROR` when vb2 hands it to the driver, before
+the node's start fails `EINVAL`, as the pinned queue does
+(`ipu3-v4l2.c:363-367`); vb2 hands a prequeued buffer to the driver
+inside stream-on, before it calls the start
+(`videobuf2-core.c:1778-1783`), and at the queue ioctl only while
+streaming (`:1943`); the start counts the other enabled queues through
+vb2's `start_streaming_called`, which vb2 sets before it calls a queue's
 start, so two last queues started concurrently can let the first count
 the second before its start is admitted, as the pinned
 `imgu_all_nodes_streaming` does (`ipu3-v4l2.c:424-445`); a node started

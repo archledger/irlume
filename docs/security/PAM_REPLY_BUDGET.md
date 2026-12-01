@@ -2,24 +2,25 @@
 
 `pam_irlume.so` waits at most `DAEMON_REPLY_BUDGET` (in
 `crates/irlume-pam/src/lib.rs`) for one reply from `irlumed` once the daemon
-has accepted the connection. A closed or reset socket returns to the password
-at once; this budget is the only wait left when the daemon accepts and never
-answers. The value is 25 s. It changes only with a measurement recorded in the
-table below, and the change cites its row.
+has accepted the connection. A closed, reset or stopped socket returns to the
+password at once; this budget is the only wait left when the daemon accepts
+and never answers. The value is 25 s. It changes only with a measurement
+recorded in the table below, and the change cites its row.
 
 ## What is bounded
 
 One number for every install, Hybrid included: the module cannot know which
-engine the daemon runs without asking the socket. It covers every request a
+engine the daemon runs without asking the socket. It covers these requests a
 sign-in and a session opening send:
 
-- `Health` and `FaceSensorStatus`, which already share their own 1.5 s
-  deadline (`privileged_face_is_rgb_only`);
 - `UnsealPassword` or `Authenticate`;
 - `ResealPassword` and `UnsealKeyring`.
 
+`Health` and `FaceSensorStatus` are measured alongside; they are bounded by
+their own 1.5 s deadline (`privileged_face_is_rgb_only`), not by this budget.
+
 The wallet-salt helper keeps its own 15 s
-(`WALLET_SALT_HELPER_TIMEOUT`, `crates/irlume-common/src/client.rs:41`).
+(`WALLET_SALT_HELPER_TIMEOUT`, `crates/irlume-common/src/client.rs`).
 
 ## Machine
 
@@ -38,11 +39,24 @@ and storage. Measure both engines, Hybrid and LiteRT.
 the PAM module's own request, so each timed run is a CLI stand-in:
 `irlume identify` for the face kinds (`Authenticate`, `UnsealPassword`) and
 `irlume status` for the session kinds (`ResealPassword`, `UnsealKeyring`).
-Each row names the stand-in it used.
+Each row names the stand-in it used and whether an unseal time was added to
+its `M` ([Decision rule](#decision-rule)).
+
+No stand-in performs the TPM unseal. `UnsealPassword` and `UnsealKeyring` are
+`Authentication`-class credential releases that unseal a secret from the TPM;
+`UnsealPassword` does it after the face match. `irlume identify` sends
+`Identify`, a capture and match with no unseal, and `irlume status` sends
+`ListProfiles`, a `Status`-class request. `irlume status` therefore stands in
+for the connection and queueing of a session request, not for the unseal
+`UnsealKeyring` performs.
 
 A sign-in with a live enrolled face at the real greeter, and a typed-password
-sign-in for the session kinds, only confirm that the module's own requests get
-a valid reply. They are recorded as confirmed and are not timed.
+sign-in for the session kinds, confirm that the module's own requests get a
+valid reply. They are recorded as confirmed. Each runs inside a trace
+recording ([Timing](#timing)), and the `span_us` of its `UnsealPassword` or
+`UnsealKeyring` operation is the unseal time for that request kind on that
+machine. No CLI stand-in performs the unseal `UnsealKeyring` does at session
+opening; the confirmed typed-password sign-in's span is its only source.
 
 ## Timing
 
@@ -53,29 +67,28 @@ sudo irlume trace record --duration 120s --output FILE.jsonl
 irlume trace analyze FILE.jsonl
 ```
 
-What `trace analyze` reports (`render_analysis` and `analyze` in
-`crates/irlume-cli/src/trace.rs`):
+What `trace analyze` reports (`crates/irlume-cli/src/trace.rs`):
 
 - One block per operation id, headed `Operation ID (CLASS)`. A completed
   operation with stage timings prints `span_us`, `stage_union_us` and
-  `residual_us` (`trace.rs:630-720`). `span_us` is the daemon-side duration
+  `residual_us` (`render_analysis`). `span_us` is the daemon-side duration
   of that request: from its earliest record or reconstructed stage start to
   its last record. For a queued request the earliest stage is `IngressParse`,
   measured from before the request is read
-  (`crates/irlume-daemon/src/main.rs:4353`, `serve_peer_until`).
+  (`serve_peer_until` in `crates/irlume-daemon/src/main.rs`).
 - An operation with no stage timings prints `no stage timings` and no
   duration; one cut off before its `OperationFinished` prints `REFUSED`
-  (`trace.rs:648-675`).
+  (`render_analysis`).
 - The whole analysis is refused, with no numbers, for a trace older than
   schema 5, an operation id reused across classes or after its completion,
   timestamps that go backwards within an operation, or any dropped events
-  (`trace.rs:968-1081`).
+  (`analyze`).
 - A request answered on the connection thread before it is queued creates
   no timed operation, so the trace gives it no duration. That covers any
   request served before the engine is ready, and a `Status`-class request
   that the inline status path answers; `Health`, `FaceSensorStatus` and
-  `ResealPassword` are `Status`-class (`diagnostic_operation_class`,
-  `crates/irlume-daemon/src/main.rs:7643`).
+  `ResealPassword` are `Status`-class (`diagnostic_operation_class` in
+  `crates/irlume-daemon/src/main.rs`).
 
 Time every run on the client side with its stand-in, from sending the
 request to receiving its complete reply. `span_us`, when the request has one,
@@ -104,6 +117,14 @@ request is sent to the moment its complete reply is received, taken once per
 run on the client side. The journal's cold-start figure is recorded beside
 the row as context and is never added to `M`.
 
+For a row whose request kind unseals (`UnsealPassword`, `UnsealKeyring`),
+`M` is that client-side maximum plus the unseal time from the campaign's
+confirmed sign-in on the same machine ([Runs](#runs)), added before the bound
+rule below is applied. For `UnsealPassword` that span also contains the face
+match, so the sum overstates `M`; it never understates it. The row records
+that an unseal time was added and its value. A campaign with no confirmed
+sign-in for an unsealing kind has no `M` for that kind and sets no bound.
+
 One bound per campaign, from the largest `M` across the campaign's rows
 (cold, from a stopped daemon, and warm): `ceil(1.5 * M)` seconds when that is
 below 25; otherwise 25 stays, and the daemon-restart case rests on P1 (a
@@ -113,8 +134,9 @@ alone. fprintd on Debian uses 10 s; that is the reference, not the decision.
 
 ## Record
 
-Each measurement campaign appends its rows. A change to `DAEMON_REPLY_BUDGET`
-cites its campaign's rows.
+Each measurement campaign appends its rows, then one line under them that
+states the campaign's single bound and the row it came from. A change to
+`DAEMON_REPLY_BUDGET` cites its campaign's rows.
 
-| Date | Machine | Build identity | Engine | State | Request kind | Stand-in | Sign-in confirmed | Runs | `M` | Context (ready marker, cold start, `span_us`) | Resulting bound |
-| ---- | ------- | -------------- | ------ | ----- | ------------ | -------- | ----------------- | ---- | --- | --------------------------------------------- | --------------- |
+| Date | Machine | Build identity | Engine | State | Request kind | Stand-in | Unseal time added | Sign-in confirmed | Runs | `M` | Context (ready marker, cold start, `span_us`) |
+| ---- | ------- | -------------- | ------ | ----- | ------------ | -------- | ----------------- | ----------------- | ---- | --- | --------------------------------------------- |

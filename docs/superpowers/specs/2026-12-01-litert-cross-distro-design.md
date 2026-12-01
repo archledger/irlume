@@ -1,7 +1,8 @@
 # LiteRT opt-in beyond Debian 12: design
 
-Date: 2026-12-01. Status: approved by the owner on 2026-12-01. The decision is
-recorded as an amendment to ADR-0043 with the implementation.
+Date: 2026-12-01. Status: approved by the owner on 2026-12-01. The ADR-0043
+amendment that records the decision is planned and is written with the second
+pull request.
 
 Evidence: the research this design rests on is private evidence kept in the
 project's shared ledger and is not distributed with the repository. This spec
@@ -385,6 +386,15 @@ the `ondemand` question (P4; `crates/irlume-pam/src/lib.rs`); busctl's JSON
 bytes for the types irlume reads, v252 against v262 (systemd's sources at those
 tags).
 
+The runtime library's CPU feature needs and text relocations are closed for
+the pinned runtime: read on archhost (its ELF headers and dynamic section), it
+is an x86-64 position-independent shared object with no text relocation and no
+ISA-baseline property above generic x86-64, and it loads there; its needed
+libraries are libm, libstdc++, libgcc_s, libc and the loader. Each release's
+package check repeats that read and a load on the build machine, and the
+daemon's payload check at switch time refuses, fail closed, a library that
+cannot load.
+
 Still open, each with what it blocks. A gap stays open until someone closes it
 against a primary source of the kind named above:
 
@@ -395,6 +405,3 @@ against a primary source of the kind named above:
   measures it).
 - Whether a read-only `F_GETLK` probe works on rpm's lock (blocks the Fedora
   busy-check; inferred, not run).
-- The runtime library's CPU feature needs and text relocations (block the claim
-  that it loads and maps on every target; its needed libraries are libm,
-  libstdc++, libgcc_s, libc and the loader, read on archhost).

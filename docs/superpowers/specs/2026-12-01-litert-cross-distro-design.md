@@ -205,9 +205,12 @@ limit on a sign-in there.
   per display-manager row, the PAM stack it was qualified with (a SHA-256
   over the resolved stack: the contents and identity of the service file and
   of every file it includes or substacks), so a change to any of them returns
-  the row to admitted until it is qualified again. The record decides a
-  label only; admission stays with the table, so no new trust mechanism is
-  needed.
+  the row to admitted until it is qualified again. Rows that use LightDM's
+  private PAM view are left out for now and stay admitted, because the host's
+  `/etc/pam.d` is not the stack LightDM runs; a digest over the generated view
+  and the sources it is generated from would let them qualify later. The
+  record decides a label only; admission stays with the table, so no new trust
+  mechanism is needed.
 - Debian 12 with LightDM is a row like the others: admitted by the table and
   shown with the label until its record exists, because the qualification
   guide lists open items for it. That adds one line to the TUI on Debian; the

@@ -3,10 +3,14 @@
 Date: 2026-12-01. Status: approved by the owner on 2026-12-01. The decision is
 recorded as an amendment to ADR-0043 with the implementation.
 
-Research it rests on:
-`artifacts/irlume/2026-11-30-litert-cross-distro-research/reports/Irlume LiteRT and TPM transport research.md`
-(four notes beside it). Facts marked "documented" there have a source;
-"inference" and "unverified" items are listed in section 8.
+Evidence: the research this design rests on is private evidence kept in the
+project's shared ledger and is not distributed with the repository. This spec
+carries the facts each decision depends on, with the primary source named
+where it is known: systemd's D-Bus sources at the release tags, each
+distribution's package database and source packages, pacman's and rpm's
+sources, the kernel's vTPM proxy documentation, and the swtpm and libtpms
+sources. Anyone without the notes can re-derive a fact from those sources.
+Inferences and unverified items are listed in section 8.
 
 ## 1. Intent
 
@@ -354,16 +358,20 @@ approval.
 
 ## 9. Evidence gaps that gate steps
 
-Closed since the first draft, from source, with file and line in
-`research_notes/Irlume LiteRT and TPM transport research/evidence_gaps_closed.md`:
-the Ubuntu GDM and the SDDM PAM files of each family; Fedora's SELinux label for
-the payload library (`lib_t`; irlumed runs unconfined, so no new rule); the rpm
-lock path and digest on Fedora 44 and 45; Plasma Login's conversation (one
-submit, no timer); the client's return at once on EOF or reset; the `ondemand`
-question (P4); busctl's JSON bytes for the types irlume reads, v252 against
-v262.
+Closed since the first draft, each from its primary source (the private
+research notes record file and line): the Ubuntu GDM and the SDDM PAM files of
+each family (each distribution's source packages); Fedora's SELinux label for
+the payload library (`lib_t`, from Fedora's SELinux policy; irlumed runs
+unconfined, so no new rule); the rpm lock path and digest on Fedora 44 and 45
+(rpm's sources and Fedora's package database); Plasma Login's conversation (one
+submit, no timer; the Plasma Login Manager sources); the client's return at
+once on EOF or reset (this repository, `crates/irlume-common/src/client.rs`);
+the `ondemand` question (P4; `crates/irlume-pam/src/lib.rs`); busctl's JSON
+bytes for the types irlume reads, v252 against v262 (systemd's sources at those
+tags).
 
-Still open, each with what it blocks:
+Still open, each with what it blocks. A gap stays open until someone closes it
+against a primary source of the kind named above:
 
 - Live busctl captures on 255, 258, 259 and 262 (blocks those majors' fixtures;
   the first is Arch 262 on archhost).

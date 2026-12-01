@@ -58,7 +58,8 @@ Non-goals for now:
 
 Anti-goals (a failure even if it technically works):
 
-- A switch that delays or blocks a password sign-in on an admitted combination.
+- A switch that delays or blocks a password sign-in, or the opening of its
+  session, on an admitted combination.
 - A combination shown as qualified without its evidence.
 - A second copy of the Debian logic for each family (copies drift).
 - Any change to what a stock Hybrid install does by default.
@@ -246,7 +247,10 @@ In this order, each test first:
   measurement covers every request a sign-in and a session opening make, not
   only the face request (P4). The bound applies to each request, so a session
   opening is bounded by the sum of its parts: the wallet-salt helper's limit
-  plus each request's budget.
+  plus each request's budget. That sum applies only to a hung daemon that
+  accepts and never replies, a state a switch does not produce: during a
+  switch the daemon is stopping or restarting, so each session-phase request
+  meets a closed, reset or refused connection and returns at once (P1, P3).
 - P3 The transaction stops the socket first, then the service, and verifies
   both stopped. Only with both stopped does `connect()` fail at once. Between
   the two stops the running daemon still holds the listener it inherited
@@ -260,8 +264,10 @@ In this order, each test first:
   session-phase `reseal` lines (`crates/irlume-cli/src/pamwire/transform.rs:176-186`,
   `214-224`), and opening the session runs a wallet-salt helper with a 15 s
   limit, then `ResealPassword` and possibly `UnsealKeyring`, each with the read
-  budget (`lib.rs:921`, `976-987`, `1041-1046`). So a restart can delay the
-  opening of a session after a typed password, not the prompt. A test pins the
+  budget (`lib.rs:921`, `976-987`, `1041-1046`). A switch does not delay that
+  opening: its requests meet a closed, reset or refused connection and return
+  at once (P1, P3). Only a hung daemon that accepts and never replies makes it
+  wait, at most the sum P2 gives, and never the prompt. A test pins the
   first half; the second is covered by P2 and 5.4. The sign-in half holds for
   the `ondemand` profile; under `facefirst` (older or undetected GDM) the face
   request precedes the password, so there the password floor rests on P1 and
@@ -277,8 +283,9 @@ mid-restart; the daemon accepting and never replying): the time to the
 password prompt, the time to a successful password sign-in, and the time from
 that password to an open session. The bound is the one P2 sets, and immediate
 in the stopped-socket state. Each request and the whole session opening are
-measured and both recorded: each request against the P2 bound, the opening
-against the sum P2 gives. The checks of the existing guide that still apply
+measured and both recorded: each request against the P2 bound, and the
+opening against the sum P2 gives in the never-replying state only; in the other
+three states the opening is expected not to wait. The checks of the existing guide that still apply
 (enrollment visibility per store, recovery after an interruption) run with it.
 Live runs need the owner's separate authorization for hardware tests.
 
@@ -309,6 +316,10 @@ Several pull requests, in this order:
    label.
 3. Arch packaging and the Arch rows for Plasma Login and LightDM, captured
    from archhost. Arch with Plasma Login is the first admitted combination.
+   It also tightens Debian 12 with LightDM, fail closed: an install whose
+   generated private view is missing or untrusted is not admitted until the
+   view is regenerated (`irlume login lightdm-prestart lightdm.service`, which
+   runs before every LightDM start), and the pull request says so.
 4. The qualification run for Arch with Plasma Login (on the owner's word).
    Then the Arch SDDM row, after the lessons of steps 3 and 4.
 5. Fedora 44 and 45 rows for Plasma Login and GDM, and the Copr recipe.

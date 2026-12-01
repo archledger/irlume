@@ -38,6 +38,10 @@ allow = ["CDLA-Permissive-2.0"]
 
 [advisories]
 version = 2
+# cargo-deny 0.21 changed the default from "all" to "workspace", which would
+# stop failing on unmaintained transitive dependencies. The audit here covers
+# every dependency, so the scope is pinned until a decision narrows it.
+unmaintained = "all"
 # Empty on purpose. Any future entry must carry its rationale in the comment
 # above it, and a tracking issue: scripts/generate-vex.py maps that comment
 # to an OpenVEX justification and refuses unmapped wording. The rsa

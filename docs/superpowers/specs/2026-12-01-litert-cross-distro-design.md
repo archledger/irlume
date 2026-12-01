@@ -253,7 +253,10 @@ In this order, each test first:
   limit, then `ResealPassword` and possibly `UnsealKeyring`, each with the read
   budget (`lib.rs:921`, `976-987`, `1041-1046`). So a restart can delay the
   opening of a session after a typed password, not the prompt. A test pins the
-  first half; the second is covered by P2 and 5.4.
+  first half; the second is covered by P2 and 5.4. The sign-in half holds for
+  the `ondemand` profile; under `facefirst` (older or undetected GDM) the face
+  request precedes the password, so there the password floor rests on P1 and
+  P3, with a silent daemon bounded by the reply budget.
 - P5 On GDM, face stays on `gdm-password` for now. P1 to P3 are what protect
   the password there; a separate GDM service is weighed again after 5.4.
 

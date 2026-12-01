@@ -154,7 +154,9 @@ the display-manager check. One row per admitted combination holds:
 - the package manager: how to tell whether it is busy (pacman: `db.lck`
   exists; rpm: `fcntl` `F_GETLK` on `/usr/lib/sysimage/rpm/.rpm.lock`, held
   with `fcntl` and never deleted; dpkg: the two lock files);
-- the tier: `admitted`, or `qualified` with its record.
+- admission only: a row admits its combination or it does not. The row holds
+  no qualification; the *qualified* tier is an overlay read from the installed
+  record file (5.2).
 
 A row admits a switch only when the receipt verifies, the manager's major has a
 fixture, the loaded units match the stock values for that major, the display

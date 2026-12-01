@@ -2342,18 +2342,35 @@ fn pamwrap_daemon_closing_mid_request_leaves_the_password_at_once() {
         return;
     };
     let connections = serve_then_close(&h.socket);
+    let checker = h.write_token_checker("closed", FIXED_TEST_TOKEN, true);
+    let checked = checker.with_extension("passed");
     h.write_service(
         "irlume-closed",
         &[
             h.auth_line("sufficient", "unseal ondemand"),
-            "auth required pam_permit.so".into(),
+            format!(
+                "auth required pam_exec.so expose_authtok {}",
+                checker.display()
+            ),
         ],
     );
     let started = Instant::now();
-    // An empty Enter selects face.
-    let (ok, out) = h.run("irlume-closed", &["authenticate"], "\n", None);
+    // An empty Enter selects face; the password follows for the checker.
+    let (ok, out) = h
+        .run_bounded(
+            "irlume-closed",
+            &["authenticate"],
+            &format!("\n{FIXED_TEST_TOKEN}\n"),
+            Duration::from_secs(30),
+        )
+        .expect("pamtester outlived its deadline");
     let elapsed = started.elapsed();
     assert!(ok, "the password module must decide after a close: {out}");
+    // A face line that granted would skip the checker and still succeed.
+    assert!(
+        checked.try_exists().unwrap(),
+        "the password checker was bypassed: {out}"
+    );
     assert_eq!(
         connections.load(Ordering::SeqCst),
         1,
@@ -2374,18 +2391,35 @@ fn pamwrap_daemon_resetting_mid_request_leaves_the_password_at_once() {
         return;
     };
     let connections = serve_then_reset(&h.socket);
+    let checker = h.write_token_checker("reset", FIXED_TEST_TOKEN, true);
+    let checked = checker.with_extension("passed");
     h.write_service(
         "irlume-reset",
         &[
             h.auth_line("sufficient", "unseal ondemand"),
-            "auth required pam_permit.so".into(),
+            format!(
+                "auth required pam_exec.so expose_authtok {}",
+                checker.display()
+            ),
         ],
     );
     let started = Instant::now();
-    // An empty Enter selects face.
-    let (ok, out) = h.run("irlume-reset", &["authenticate"], "\n", None);
+    // An empty Enter selects face; the password follows for the checker.
+    let (ok, out) = h
+        .run_bounded(
+            "irlume-reset",
+            &["authenticate"],
+            &format!("\n{FIXED_TEST_TOKEN}\n"),
+            Duration::from_secs(30),
+        )
+        .expect("pamtester outlived its deadline");
     let elapsed = started.elapsed();
     assert!(ok, "the password module must decide after a reset: {out}");
+    // A face line that granted would skip the checker and still succeed.
+    assert!(
+        checked.try_exists().unwrap(),
+        "the password checker was bypassed: {out}"
+    );
     assert_eq!(
         connections.load(Ordering::SeqCst),
         1,
@@ -2409,13 +2443,18 @@ fn pamwrap_greeter_recipe_typed_password_reaches_no_daemon() {
         return;
     };
     let log = serve(&h.socket, |_| grant());
+    let checker = h.write_token_checker("greeter-typed", "hunter2", true);
+    let checked = checker.with_extension("passed");
     h.write_service(
         "plasmalogin",
         &[
             h.auth_line("optional", "begin reseal service=plasmalogin"),
             h.auth_line("sufficient", "unseal ondemand kr defer_wallet"),
             // Stands in for `include system-login`.
-            "auth required pam_permit.so".into(),
+            format!(
+                "auth required pam_exec.so expose_authtok {}",
+                checker.display()
+            ),
             h.auth_line("optional", "reseal"),
         ],
     );
@@ -2423,6 +2462,11 @@ fn pamwrap_greeter_recipe_typed_password_reaches_no_daemon() {
     assert!(
         ok,
         "the password module must decide a typed password: {out}"
+    );
+    // A face line that granted would skip the checker and still succeed.
+    assert!(
+        checked.try_exists().unwrap(),
+        "the password checker was bypassed: {out}"
     );
     let reqs = log.lock().unwrap();
     assert!(
@@ -2444,20 +2488,37 @@ fn pamwrap_daemon_failing_before_a_facefirst_password_leaves_it_at_once() {
             return;
         };
         let connections = serve_failing(&h.socket);
+        let checker = h.write_token_checker(&format!("facefirst-{failure}"), "hunter2", true);
+        let checked = checker.with_extension("passed");
         h.write_service(
             "irlume-facefirst",
             &[
                 h.auth_line("sufficient", "unseal facefirst"),
                 // Stands in for `pam_unix`.
-                "auth required pam_permit.so".into(),
+                format!(
+                    "auth required pam_exec.so expose_authtok {}",
+                    checker.display()
+                ),
             ],
         );
         let started = Instant::now();
-        let (ok, out) = h.run("irlume-facefirst", &["authenticate"], "hunter2\n", None);
+        let (ok, out) = h
+            .run_bounded(
+                "irlume-facefirst",
+                &["authenticate"],
+                "hunter2\n",
+                Duration::from_secs(30),
+            )
+            .expect("pamtester outlived its deadline");
         let elapsed = started.elapsed();
         assert!(
             ok,
             "the password module must decide when the daemon {failure}: {out}"
+        );
+        // A face line that granted would skip the checker and still succeed.
+        assert!(
+            checked.try_exists().unwrap(),
+            "the password checker was bypassed (daemon {failure}): {out}"
         );
         assert!(
             connections.load(Ordering::SeqCst) >= 1,

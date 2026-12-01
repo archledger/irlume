@@ -9,19 +9,23 @@
 //! properties the snapshot asked for and nothing else the manager said. The
 //! service's `Environment` is taken as admission takes it: an entry admission
 //! ignores is left out, and an entry admission refuses fails the capture,
-//! which names its key and never its value. A tool's standard error is kept
-//! only when it is, byte for byte, a diagnostic the adapter matches.
+//! which names its key and never its value. The properties through which an
+//! administrator adds a path or a command (drop-ins, environment files,
+//! commands, conditions and asserts) are written only when they are the
+//! family's stock ones; anything else fails the capture, which names the
+//! property and never its value. A tool's standard error is kept only when
+//! it is, byte for byte, a diagnostic the adapter matches.
 
 use super::admit::{
-    environment_entry, not_stock_value, EnvironmentEntry, Identity, DISPLAY_MANAGER, SERVICE_UNIT,
-    SOCKET_UNIT,
+    environment_entry, not_stock_value, EnvironmentEntry, Identity, DISPLAY_MANAGER, PACMAN_DBPATH,
+    SERVICE_UNIT, SOCKET_UNIT,
 };
 use super::{through_alias, Host, Installed, Systemd, Tool, BUS, MANAGER};
 use irlume_common::backend::{
     Backend, BackendLeaseKind, PackageLockError, PackageLocks, Selection, SelectionError,
 };
 use irlume_common::backend_platform::{PlatformFamily, FAMILIES};
-use irlume_common::backend_receipt::{VerifiedInstall, DAEMON_PATH};
+use irlume_common::backend_receipt::{VerifiedInstall, DAEMON_PATH, DROP_IN_PATH};
 use irlume_common::backend_status::BackendStatus;
 use irlume_common::{AtomicWrite, SOCKET_PATH};
 use serde_json::{json, Map, Value};
@@ -247,8 +251,11 @@ impl<H: Host> Host for &mut H {
 ///
 /// # Errors
 /// A unit that is not running, the host's family that could not be
-/// identified, a read the snapshot could not make, or a service
-/// `Environment` entry admission refuses, named by its key alone.
+/// identified, a read the snapshot could not make, a service `Environment`
+/// entry admission refuses, named by its key alone, a drop-in, environment
+/// file, command, condition or assert that is not the family's stock one,
+/// named by its property alone, or, on a family with pacman's queries, a
+/// `pacman-conf DBPath` query that named no absolute directory.
 pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
     let recording = Recording {
         inner: host,
@@ -274,6 +281,28 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
             ));
         }
     }
+    // The directory alone is not what the query printed: a failed query is
+    // refused, never written as a null directory, and the reply is kept.
+    let db_dir_reply = match family.package_manager.database_query() {
+        Some((_, query)) => {
+            if snapshot.package_db_dir.is_none() {
+                return Err(format!(
+                    "{PACMAN_DBPATH}: no answer naming one absolute database directory"
+                ));
+            }
+            let tool = Tool::of(family.package_manager);
+            let reply = adapter
+                .host
+                .calls
+                .iter()
+                .rev()
+                .find(|(called, args, _)| *called == tool && args.as_slice() == query)
+                .and_then(|(_, _, output)| String::from_utf8(output.stdout.clone()).ok())
+                .ok_or_else(|| format!("{PACMAN_DBPATH}: the reply was not recorded"))?;
+            Some(reply)
+        }
+        None => None,
+    };
     let [service_object, socket_object] = adapter.objects().map_err(|error| error.detail())?;
     let bound = adapter
         .host
@@ -357,7 +386,7 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
                     }
                     continue;
                 }
-                let value = allowed(&property, parsed(output, &property)?, family)?;
+                let value = allowed(owner, &property, parsed(output, &property)?, family)?;
                 unit[interface][*member] = value;
             }
             _ => {}
@@ -419,11 +448,12 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
         "package_architecture": snapshot.package_architecture,
         "stderr": stderr,
     });
-    if family.package_manager.database_query().is_some() {
+    if let Some(reply) = db_dir_reply {
         fixture["package_db_dir"] = json!(snapshot
             .package_db_dir
             .as_ref()
             .map(|dir| dir.to_string_lossy().into_owned()));
+        fixture["package_db_dir_reply"] = json!(reply);
     }
     Ok(fixture)
 }
@@ -455,17 +485,45 @@ fn kept_stderr(property: &str, stderr: &[u8]) -> String {
     }
 }
 
-/// A property's reply as the fixture keeps it.
-fn allowed(property: &str, mut value: Value, family: &PlatformFamily) -> Result<Value, String> {
+/// A property of `owner`, one of the two units, as the fixture keeps it.
+/// What an administrator can point at a path or a command is kept only as
+/// the stock unit has it, and otherwise fails the capture by property.
+fn allowed(
+    owner: &str,
+    property: &str,
+    mut value: Value,
+    family: &PlatformFamily,
+) -> Result<Value, String> {
+    let refuse = |what: &str| Err(format!("{owner} {property}: {what}; not captured"));
+    let empty = value["data"].as_array().is_some_and(Vec::is_empty);
     match property {
         "Service.Environment" => return stock_environment(&value, family),
         "Service.MainPID" => value["data"] = json!(0),
+        // systemd reports canonical paths, so only the packaged path is the
+        // stock drop-in; the service may also have none.
+        "Unit.DropInPaths" => {
+            let stock = owner == SERVICE_UNIT && value["data"] == json!([DROP_IN_PATH]);
+            if !empty && !stock {
+                return refuse("neither empty nor the stock drop-in alone");
+            }
+        }
+        "Service.EnvironmentFiles" | "Unit.Conditions" | "Unit.Asserts" if !empty => {
+            return refuse("not empty, as no stock unit has it");
+        }
         _ => {}
     }
     if EXEC_ROWS
         .iter()
         .any(|signature| value["type"] == *signature)
     {
+        let unit = if owner == SERVICE_UNIT {
+            family.units.service
+        } else {
+            family.units.socket
+        };
+        if !stock_commands(&value, unit, property) {
+            return refuse("not the stock unit's commands");
+        }
         if let Some(rows) = value["data"].as_array_mut() {
             for row in rows {
                 if let Some(fields) = row.as_array_mut() {
@@ -477,6 +535,45 @@ fn allowed(property: &str, mut value: Value, family: &PlatformFamily) -> Result<
         }
     }
     Ok(value)
+}
+
+/// Whether the exec rows in `value` are the commands the stock `unit` bytes
+/// set for `property`, by path, argv and flags. A stock line with a command
+/// prefix or quoting is not parsed and matches no loaded row, so the capture
+/// fails rather than guessing.
+fn stock_commands(value: &Value, unit: &[u8], property: &str) -> bool {
+    let (interface, member) = property.split_once('.').unwrap_or(("", property));
+    // The service's `Exec*Ex` properties are the `Exec*=` settings.
+    let setting = match interface {
+        "Service" => member.strip_suffix("Ex").unwrap_or(member),
+        _ => member,
+    };
+    // A socket row has an ignore flag where a service row has a flag list.
+    let no_flags = if interface == "Service" {
+        json!([])
+    } else {
+        json!(false)
+    };
+    let expected: Vec<[Value; 3]> = String::from_utf8_lossy(unit)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(setting)?.strip_prefix('='))
+        .map(|command| {
+            let argv: Vec<&str> = command.split_whitespace().collect();
+            [
+                json!(argv.first().copied().unwrap_or("")),
+                json!(argv),
+                no_flags.clone(),
+            ]
+        })
+        .collect();
+    let Some(rows) = value["data"].as_array() else {
+        return false;
+    };
+    rows.len() == expected.len()
+        && rows.iter().zip(&expected).all(|(row, stock)| {
+            row.as_array()
+                .is_some_and(|fields| fields.len() > 3 && fields[..3] == stock[..])
+        })
 }
 
 /// The service's environment, by admission's own rule for each entry: a

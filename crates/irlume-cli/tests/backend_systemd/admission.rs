@@ -1578,3 +1578,229 @@ fn a_capture_is_written_to_a_new_file_of_mode_0644() {
     assert!(refused.contains("capture.json"), "{refused}");
     assert_eq!(std::fs::read(&output).unwrap().len() as u64, written.len());
 }
+
+/// `capture` of the replayed host with `prepare` applied fails, and the
+/// error names `property` and holds none of `values`.
+fn capture_refuses(
+    name: &str,
+    family: &'static PlatformFamily,
+    prepare: impl FnOnce(&mut Scripted),
+    property: &str,
+    values: &[&str],
+) {
+    let mut host = Scripted::on(BOOKWORM_252, family);
+    prepare(&mut host);
+    let Err(refused) = capture(&mut host, "replay") else {
+        panic!("{name}: captured");
+    };
+    assert!(refused.contains(property), "{name}: {refused}");
+    for value in values {
+        assert!(!refused.contains(value), "{name}: {value} in {refused}");
+    }
+}
+
+#[test]
+fn a_capture_refuses_a_drop_in_other_than_the_stock_one_by_property_alone() {
+    use irlume_common::backend_receipt::DROP_IN_PATH;
+    let admin = "/etc/systemd/system/irlumed.service.d/example-admin.conf";
+    let path = |paths: &[&str]| typed("as", json!(paths));
+    let secrets = ["/etc/systemd", "example-admin", ".conf", "10-ort"];
+    capture_refuses(
+        "an administrator's drop-in beside the stock one",
+        &DEBIAN_12,
+        service("Unit", "DropInPaths", path(&[DROP_IN_PATH, admin])),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    capture_refuses(
+        "an administrator's drop-in alone",
+        &DEBIAN_12,
+        service("Unit", "DropInPaths", path(&[admin])),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    // The alias form is not what systemd reports, so it is not the stock one.
+    capture_refuses(
+        "the stock drop-in through /lib",
+        &DEBIAN_12,
+        service(
+            "Unit",
+            "DropInPaths",
+            path(&["/lib/systemd/system/irlumed.service.d/10-ort.conf"]),
+        ),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    capture_refuses(
+        "a drop-in on the socket",
+        &DEBIAN_12,
+        socket(
+            "Unit",
+            "DropInPaths",
+            path(&["/etc/systemd/system/irlumed.socket.d/example-admin.conf"]),
+        ),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    // The stock drop-in is the service's; the socket has none.
+    capture_refuses(
+        "the service's drop-in on the socket",
+        &DEBIAN_12,
+        socket("Unit", "DropInPaths", path(&[DROP_IN_PATH])),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    // A service without the vendor drop-in, as a base without one has it,
+    // is captured.
+    let mut host = Scripted::running();
+    service("Unit", "DropInPaths", path(&[]))(&mut host);
+    let captured = capture(&mut host, "replay").expect("no drop-in at all");
+    assert_eq!(
+        captured["RUNNING"][SERVICE_UNIT]["Unit"]["DropInPaths"],
+        path(&[])
+    );
+}
+
+#[test]
+fn a_capture_refuses_an_environment_file_by_property_alone() {
+    capture_refuses(
+        "an EnvironmentFile",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "EnvironmentFiles",
+            typed("a(sb)", json!([["/etc/example-admin/secret.env", true]])),
+        ),
+        "Service.EnvironmentFiles",
+        &["example-admin", "secret.env"],
+    );
+}
+
+#[test]
+fn a_capture_refuses_a_command_other_than_the_stock_one_by_property_alone() {
+    capture_refuses(
+        "another argv for the stock daemon",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "ExecStartEx",
+            row(
+                "/usr/bin/irlumed",
+                &["/usr/bin/irlumed", "--config", "/etc/example-admin/token"],
+                &[],
+            ),
+        ),
+        "Service.ExecStartEx",
+        &["example-admin", "--config", "token"],
+    );
+    capture_refuses(
+        "the stock command with a flag",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "ExecStartEx",
+            row(
+                "/usr/bin/irlumed",
+                &["/usr/bin/irlumed"],
+                &["ignore-failure"],
+            ),
+        ),
+        "Service.ExecStartEx",
+        &["ignore-failure"],
+    );
+    capture_refuses(
+        "a command before the start",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "ExecStartPreEx",
+            row("/opt/example-admin/hook", &["/opt/example-admin/hook"], &[]),
+        ),
+        "Service.ExecStartPreEx",
+        &["example-admin", "hook"],
+    );
+    capture_refuses(
+        "a command on the socket",
+        &DEBIAN_12,
+        socket(
+            "Socket",
+            "ExecStartPre",
+            typed(
+                "a(sasbttttuii)",
+                json!([[
+                    "/opt/example-admin/hook",
+                    ["/opt/example-admin/hook"],
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]]),
+            ),
+        ),
+        "Socket.ExecStartPre",
+        &["example-admin", "hook"],
+    );
+}
+
+#[test]
+fn a_capture_refuses_a_condition_or_an_assert_by_property_alone() {
+    for (unit, property) in [
+        (SERVICE_UNIT, "Conditions"),
+        (SOCKET_UNIT, "Conditions"),
+        (SERVICE_UNIT, "Asserts"),
+        (SOCKET_UNIT, "Asserts"),
+    ] {
+        capture_refuses(
+            &format!("{unit} {property}"),
+            &DEBIAN_12,
+            |host: &mut Scripted| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", property), condition("ConditionPathExists"));
+            },
+            &format!("Unit.{property}"),
+            &["/etc/irlume/skip", "ConditionPathExists"],
+        );
+    }
+}
+
+/// The Debian 12 capture on a family with pacman's queries, which reaches
+/// the `DBPath` branch with a systemd major the family has.
+static PACMAN_252: PlatformFamily = PlatformFamily {
+    id: "pacman-252",
+    os_id: "debian",
+    release: Release::Version("12"),
+    systemd: DEBIAN_12.systemd,
+    units: DEBIAN_12.units,
+    package_manager: PackageManager::Pacman,
+    display_managers: DEBIAN_12.display_managers,
+    isa_baseline: "x86-64",
+    symbol_floor: DEBIAN_12.symbol_floor,
+};
+
+#[test]
+fn a_capture_on_pacman_records_the_dbpath_reply_or_fails_naming_the_query() {
+    let mut host = Scripted::on(BOOKWORM_252, &PACMAN_252);
+    let captured = capture(&mut host, "replay").expect("DBPath answered");
+    assert_eq!(captured["package_db_dir"], "/var/lib/pacman");
+    assert_eq!(captured["package_db_dir_reply"], "/var/lib/pacman/\n");
+
+    capture_refuses(
+        "a failed DBPath query",
+        &PACMAN_252,
+        |host: &mut Scripted| host.script.dbpath.push_back(None),
+        "pacman-conf DBPath",
+        &["error parsing", "/etc/pacman.conf"],
+    );
+    capture_refuses(
+        "a DBPath reply that names no absolute directory",
+        &PACMAN_252,
+        |host: &mut Scripted| host.script.dbpath.push_back(Some("example-admin/db\n")),
+        "pacman-conf DBPath",
+        &["example-admin"],
+    );
+}

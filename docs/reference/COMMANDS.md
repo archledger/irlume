@@ -377,7 +377,10 @@ kernel's socket table, starts or stops nothing, takes no
 lock, and writes only `FILE.json`, a new file of mode 0644 (an existing path
 is refused). The file holds only what the switch reads: environment entries
 the switch ignores are left out, an entry it refuses fails the capture by its
-key, and other standard error text reads `<stderr not recorded>`. The label is
+key, and other standard error text reads `<stderr not recorded>`. A drop-in
+other than the packaged one, an environment file, a command other than the
+stock unit's, a condition or an assert fails the capture by its property, as
+does a pacman `DBPath` query that names no directory. The label is
 written as given. `padcapture` /
 `padreport` are the presentation-attack self-test pair documented in
 [PAD_SELFTEST.md](../security/PAD_SELFTEST.md); `suncal` is the outdoor/sunlight

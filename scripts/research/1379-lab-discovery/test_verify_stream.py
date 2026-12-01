@@ -715,7 +715,11 @@ class StreamVerifierTests(unittest.TestCase):
         good = records("halt-never", frames())
         vs.check_stream(serial("halt-never", good), NONCE, "halt-never", 0)
         for name, driver in (("no driver line", ()), ("the line in a process's text", ("can not be halted",)),
-                             ("another device's line", (HALT_LINE.replace("ipu3-cio2", "ipu3-imgu"),))):
+                             ("another device's line", (HALT_LINE.replace("ipu3-cio2", "ipu3-imgu"),)),
+                             # The pinned driver names its one DMA channel, CIO2_DMA_CHAN 0 (ipu3-cio2.h:306,
+                             # ipu3-cio2.c:543), on the case's CIO2 device, instance 1.
+                             ("another channel's line", (HALT_LINE.replace("DMA 0", "DMA 1"),)),
+                             ("another instance's line", (HALT_LINE.replace("book2-lab-cio2.1", "book2-lab-cio2.2"),))):
             with self.assertRaisesRegex(ValueError, "can not be halted", msg=name):
                 vs.check_stream(serial("halt-never", good, driver=driver), NONCE, "halt-never", 0)
 

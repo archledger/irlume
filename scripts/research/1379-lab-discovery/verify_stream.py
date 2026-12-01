@@ -37,9 +37,10 @@ START = re.compile(r"dma ([0-3]) frame ([0-9]+) start")
 DONE = re.compile(r"dma ([0-3]) frame ([0-9]+) done slot ([0-9]+) bytes ([0-9]+)")
 HALTED = re.compile(r"dma ([0-3]) halted ")
 # Two kernel lines of the serial log that the README states: the pinned CIO2 driver's dev_err when the
-# DMA does not halt, in halt-never; and the kernel core's dev_warn when a sensor's stop fails, in
+# DMA does not halt, in halt-never, naming its one channel, CIO2_DMA_CHAN 0 (ipu3-cio2.c:543), on the
+# case's CIO2 device of instance 1; and the kernel core's dev_warn when a sensor's stop fails, in
 # sensor-stop-fail and in no other case.
-CANNOT_HALT = re.compile(r"\[ *[0-9]+\.[0-9]+\] ipu3-cio2 \S+: DMA [0-9]+ can not be halted")
+CANNOT_HALT = re.compile(r"\[ *[0-9]+\.[0-9]+\] ipu3-cio2 book2-lab-cio2\.1: DMA 0 can not be halted")
 STOP_FAILED = re.compile(r"\[ *[0-9]+\.[0-9]+\] \S+ \S+: disabling streaming failed \(-5\)")
 # The suffix any occurrence of a judging rule may carry, and every occurrence of a repeated rule but the
 # last of its stream must: the last frame record of its block.

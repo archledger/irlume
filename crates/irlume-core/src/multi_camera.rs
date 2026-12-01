@@ -661,7 +661,7 @@ impl crate::backend_enrollment::EnrollmentStore {
         user: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, SecondaryStoreError> {
         self.require_available(user).map_err(key_unavailable)?;
-        if !crate::template_key::tpm_available() {
+        if !crate::template_key::tpm_reachable() {
             return Ok(None);
         }
         crate::template_key::load_in(
@@ -735,7 +735,7 @@ pub fn load_secondary_resolved(
 /// account template key cannot be unsealed or sealed, or is another
 /// account's.
 pub fn production_key_for(user: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecondaryStoreError> {
-    if !crate::template_key::tpm_available() {
+    if !crate::template_key::tpm_reachable() {
         return Ok(None);
     }
     crate::template_key::ensure_camera_store_key(user, &crate::storage::key_is_another_accounts)
@@ -1586,8 +1586,8 @@ mod tests {
     /// On a host with a TPM, reading an encrypted store whose account has no
     /// sealed template key fails and seals no new key: the read resolves the
     /// key read-only, never through the path that mints one (ADR-0024 §4.3).
-    /// The swtpm lane has no TPM device node, so the test reports a TPM
-    /// present itself; with the minting resolver this read would seal a key.
+    /// The swtpm lane has no TPM device node; its explicit transport counts
+    /// as a TPM (#1458). With the minting resolver this read would seal a key.
     #[test]
     #[ignore = "requires a TPM: real /dev/tpmrm0, or swtpm via IRLUME_TCTI (CI does this)"]
     fn tpm_loading_an_encrypted_store_whose_key_is_gone_seals_no_new_key() {
@@ -1600,16 +1600,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&keys);
         std::env::set_var("IRLUME_STATE_DIR", &dir);
         std::env::set_var("IRLUME_TEMPLATE_KEY_DIR", &keys);
-        *crate::template_key::TPM_PRESENT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(true);
         let path = secondary_store_path("alice");
         save_secondary_with_key(&path, &store(), Some(&test_key())).expect("plant");
         let loaded = load_secondary(&path);
         let minted = crate::template_key::has_key("alice");
-        *crate::template_key::TPM_PRESENT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
         std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
         std::env::remove_var("IRLUME_STATE_DIR");
         let _ = std::fs::remove_dir_all(&dir);

@@ -700,7 +700,7 @@ fn save_key(
     user: &str,
     account: &mut Account<'_>,
 ) -> irlume_common::Result<Option<template_key::WriteKey>> {
-    if template_key::tpm_available() {
+    if template_key::tpm_reachable() {
         Ok(Some(template_key::ensure_enrollment_key_unlocked(
             store,
             user,
@@ -5275,6 +5275,127 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Every regular file under `dir` with its bytes, lock files aside (the
+    /// user state lock creates its stable lock file before any key work).
+    fn files_under(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            for entry in fs::read_dir(&next).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_none_or(|extension| extension != "lock") {
+                    let bytes = fs::read(&path).unwrap();
+                    files.push((path, bytes));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// #1458: an explicit transport (`IRLUME_TCTI`) is a TPM for template
+    /// keys too, with or without a device node. With the transport configured
+    /// but unreachable, a save returns the TPM error and writes nothing: no
+    /// plaintext primary appears behind the administrator's back. The probe
+    /// is pinned false, as on a host whose TPM has no `/dev/tpm*` node, and
+    /// `open_context_through` obeys the variable alone, so no path here
+    /// reaches a device.
+    #[test]
+    fn save_through_an_unreachable_explicit_transport_fails_and_writes_no_plaintext() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _probe = crate::template_key::test_support::TpmPresence::device_node(false);
+        let previous = std::env::var_os("IRLUME_TCTI");
+        std::env::set_var("IRLUME_TCTI", "swtpm:host=127.0.0.1,port=1");
+        let sandbox = PublicationSandbox::new("tcti-unreachable-save");
+        let user = "tcti-unreachable-save";
+        let _account = crate::account::remember(user, 6831);
+        let before = files_under(&sandbox.dir);
+        let mut enrollment = sample();
+        enrollment.user = user.into();
+        enrollment.uid = Some(6831);
+
+        let result = save(&enrollment);
+        let after = files_under(&sandbox.dir);
+        match previous {
+            Some(value) => std::env::set_var("IRLUME_TCTI", value),
+            None => std::env::remove_var("IRLUME_TCTI"),
+        }
+
+        let error = result.expect_err("a save through an unreachable transport succeeded");
+        assert!(
+            matches!(error, irlume_common::Error::Tpm(_)),
+            "not the transport error: {error:?}"
+        );
+        assert!(
+            !profile_path(user).exists(),
+            "a plaintext primary was written"
+        );
+        assert_eq!(after, before, "the failed save changed files on disk");
+    }
+
+    /// #1458, the positive path: with only an explicit transport and no TPM
+    /// device node (the probe pinned false, as the swtpm lane has none), a
+    /// save seals a template key through the transport and writes the
+    /// enrollment encrypted, and a load unseals that key read-only and reads
+    /// it back. Swtpm only: `scripts/with-swtpm.sh` sets `IRLUME_TCTI`, and
+    /// the TPM layer obeys it alone, so no device is opened.
+    #[test]
+    #[ignore = "requires swtpm via IRLUME_TCTI (scripts/with-swtpm.sh); never runs against a real TPM"]
+    fn tpm_a_template_key_seals_and_loads_through_an_explicit_transport_without_a_device_node() {
+        assert!(
+            std::env::var("IRLUME_TCTI").is_ok_and(|tcti| tcti.starts_with("swtpm:")),
+            "run with scripts/with-swtpm.sh: this test never opens a hardware TPM"
+        );
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _no_node = crate::template_key::test_support::TpmPresence::device_node(false);
+        let state = crate::testenv::StateRoot::set("tcti-seal-load");
+        let previous_keys = std::env::var_os("IRLUME_TEMPLATE_KEY_DIR");
+        let previous_recovery = std::env::var_os("IRLUME_RECOVERY_DIR");
+        std::env::remove_var("IRLUME_TEMPLATE_KEY_DIR");
+        std::env::remove_var("IRLUME_RECOVERY_DIR");
+        let user = "tcti-seal-load";
+        let _account = crate::account::remember(user, 6841);
+        let mut enrollment = sample();
+        enrollment.user = user.into();
+        enrollment.uid = Some(6841);
+
+        let saved = save(&enrollment);
+        let sealed = template_key::has_key(user);
+        let encrypted = store_is_encrypted(user);
+        let loaded = load(user);
+        let _ = template_key::forget_key(user);
+        drop(state);
+        for (name, previous) in [
+            ("IRLUME_TEMPLATE_KEY_DIR", previous_keys),
+            ("IRLUME_RECOVERY_DIR", previous_recovery),
+        ] {
+            if let Some(value) = previous {
+                std::env::set_var(name, value);
+            }
+        }
+
+        saved.expect("the save seals through the transport");
+        assert!(sealed, "no template key was sealed");
+        assert_eq!(
+            encrypted.unwrap(),
+            Some(true),
+            "the primary is not encrypted"
+        );
+        let loaded = loaded.unwrap().expect("the enrollment loads");
+        assert_eq!(loaded.user, user);
+        assert_eq!(loaded.profiles.len(), enrollment.profiles.len());
+        assert_eq!(
+            loaded.profiles[0].scans[0].rgb,
+            enrollment.profiles[0].scans[0].rgb
+        );
+    }
+
     // Regression: 0be786b. save() used fs::write straight onto the profile
     // path: a crash mid-write left a truncated profile and the umask window
     // made it briefly world-readable. The fix writes a 0600 temp file and
@@ -5294,7 +5415,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         // The no-TPM plaintext path is the one exercisable in a unit test; on
         // a box with /dev/tpm* present, save() would try to seal a real key.
-        if crate::template_key::tpm_available() {
+        if crate::template_key::tpm_reachable() {
             eprintln!("skipping: TPM present; save() would touch real hardware");
             return;
         }

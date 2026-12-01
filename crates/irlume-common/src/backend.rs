@@ -421,6 +421,10 @@ struct PacmanLock {
 /// supplies one that fails as a filesystem without the exchange does.
 type Exchange = fn(&File, &CStr, &CStr) -> io::Result<()>;
 
+/// `unlinkat(2)` of one name in a directory. A test supplies one that fails
+/// for `db.lck`, as a filesystem remounted read-only does.
+type Unlink = fn(&File, &CStr) -> io::Result<()>;
+
 /// The steps of a pacman lock release a test can act between.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReleaseStep {
@@ -464,14 +468,25 @@ impl PackageLock {
     /// [`PackageLock::release`] with the exchange and a hook between its
     /// steps, which a test uses to race a replacement.
     fn release_with(
+        self,
+        exchange: Exchange,
+        hook: &mut dyn FnMut(ReleaseStep),
+    ) -> Result<(), PackageLockError> {
+        self.release_using(exchange, unlink_at, hook)
+    }
+
+    /// [`PackageLock::release_with`] with the unlink as well, which a test
+    /// makes fail.
+    fn release_using(
         mut self,
         exchange: Exchange,
+        unlink: Unlink,
         hook: &mut dyn FnMut(ReleaseStep),
     ) -> Result<(), PackageLockError> {
         match &mut self.held {
             Held::Fcntl { .. } => Ok(()),
             Held::Pacman(lock) => match lock.take() {
-                Some(lock) => lock.release(exchange, hook),
+                Some(lock) => lock.release(exchange, unlink, hook),
                 None => Ok(()),
             },
         }
@@ -482,7 +497,7 @@ impl Drop for PackageLock {
     fn drop(&mut self) {
         if let Held::Pacman(lock) = &mut self.held {
             if let Some(lock) = lock.take() {
-                let _ = lock.release(renameat2_exchange, &mut |_| {});
+                let _ = lock.release(renameat2_exchange, unlink_at, &mut |_| {});
             }
         }
     }
@@ -492,6 +507,7 @@ impl PacmanLock {
     fn release(
         self,
         exchange: Exchange,
+        unlink: Unlink,
         hook: &mut dyn FnMut(ReleaseStep),
     ) -> Result<(), PackageLockError> {
         // Any other failure can leave irlume's own `db.lck` in place, and
@@ -504,8 +520,9 @@ impl PacmanLock {
         let private = file_identity(&self.private).map_err(io)?;
         hook(ReleaseStep::Start);
         if let Err(error) = exchange(&self.dir, PACMAN_LOCK, &self.private_name) {
-            // Nothing was renamed. Only irlume's own private file goes.
-            remove_if(&self.dir, &self.private_name, private);
+            // Nothing was renamed. Only irlume's own private file goes; the
+            // error returned already says irlume's lock may remain.
+            let _ = remove_if(&self.dir, &self.private_name, private, unlink);
             return Err(if exchange_unsupported(&error) {
                 PackageLockError::LeftInPlace { path: self.path }
             } else {
@@ -516,18 +533,20 @@ impl PacmanLock {
         if identity_at(&self.dir, &self.private_name).ok() == Some(lock) {
             // The private name holds the lock irlume created, and `db.lck`
             // holds irlume's private file: both are irlume's own.
-            unlink_at(&self.dir, &self.private_name).map_err(io)?;
+            unlink(&self.dir, &self.private_name).map_err(io)?;
             // The documented residual: between this check and the unlink,
             // only an administrator deleting `db.lck` can put another file
-            // there.
-            remove_if(&self.dir, PACMAN_LOCK, private);
+            // there. A `db.lck` that is irlume's private file and cannot be
+            // removed still blocks pacman, so that failure is reported.
+            remove_if(&self.dir, PACMAN_LOCK, private, unlink).map_err(io)?;
             return Ok(());
         }
         // `db.lck` had been replaced: put the replacement back, without the
         // name ever being absent, and remove only irlume's private file.
         exchange(&self.dir, PACMAN_LOCK, &self.private_name).map_err(io)?;
         hook(ReleaseStep::PutBack);
-        remove_if(&self.dir, &self.private_name, private);
+        // `db.lck` is not irlume's either way, and the error says so.
+        let _ = remove_if(&self.dir, &self.private_name, private, unlink);
         Err(PackageLockError::Replaced { path: self.path })
     }
 }
@@ -777,8 +796,10 @@ fn pacman_lock_named(
     let private = match open_at(&dir, &private_name, CREATE_EXCLUSIVE, 0) {
         Ok(file) => file,
         Err(error) => {
-            // Without a private file the lock cannot be let go safely.
-            remove_if(&dir, PACMAN_LOCK, created);
+            // Without a private file the lock cannot be let go safely. The
+            // refusal is returned whether or not the removal succeeds, as
+            // after a failed `fstat` above.
+            let _ = remove_if(&dir, PACMAN_LOCK, created, unlink_at);
             return Err(io(error));
         }
     };
@@ -910,9 +931,15 @@ fn unlink_at(dir: &File, name: &CStr) -> io::Result<()> {
 }
 
 /// Unlink `name` in `dir` only while it is the file `expected` identifies.
-fn remove_if(dir: &File, name: &CStr, expected: (u64, u64)) {
-    if identity_at(dir, name).ok() == Some(expected) {
-        let _ = unlink_at(dir, name);
+/// `Ok(true)` when it was removed, `Ok(false)` when `name` is absent or
+/// another file, and the error when `name` could not be looked at for
+/// another reason or the unlink failed.
+fn remove_if(dir: &File, name: &CStr, expected: (u64, u64), unlink: Unlink) -> io::Result<bool> {
+    match identity_at(dir, name) {
+        Ok(found) if found == expected => unlink(dir, name).map(|()| true),
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -2671,6 +2698,56 @@ mod tests {
         );
         assert_eq!(identity(&lock), created);
         assert_eq!(entries(&dir), ["db.lck"], "the private file is gone");
+    }
+
+    /// Unlinks every name but `db.lck`, which it refuses as a filesystem
+    /// remounted read-only would.
+    fn unlink_lock_read_only(dir: &File, name: &CStr) -> io::Result<()> {
+        if name == PACMAN_LOCK {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
+        }
+        unlink_at(dir, name)
+    }
+
+    /// After the exchange `db.lck` holds irlume's private file. When that
+    /// file cannot be removed it still blocks pacman, so the release fails
+    /// with the recovery instead of reporting success.
+    #[test]
+    fn a_pacman_release_whose_final_unlink_fails_names_the_recovery() {
+        let fixture = Fixture::new();
+        let (dir, db_dir) = pacman_dir(&fixture, "var/lib/pacman");
+        let lock = dir.join(PACMAN_LOCK_NAME);
+        let held =
+            pacman_lock_from(&fixture.base, fixture.uid, &db_dir, renameat2_exchange).unwrap();
+        let names = entries(&dir);
+        assert_eq!(names.len(), 2, "{names:?}");
+        let private = identity(&dir.join(&names[1]));
+
+        let error = held
+            .release_using(renameat2_exchange, unlink_lock_read_only, &mut |_| {})
+            .unwrap_err();
+        assert!(
+            matches!(&error, PackageLockError::NotReleased { path, source }
+                if *path == db_dir.join("db.lck")
+                    && source.raw_os_error() == Some(libc::EROFS)),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("irlume's own lock may remain")
+                && text.ends_with("remove it by hand once no package operation runs"),
+            "{text}"
+        );
+        assert_eq!(identity(&lock), private, "db.lck keeps irlume's file");
+        assert_eq!(entries(&dir), ["db.lck"], "the private name is gone");
+        fs::remove_file(&lock).unwrap();
+
+        // The same seam with an unlink that works releases cleanly.
+        let held =
+            pacman_lock_from(&fixture.base, fixture.uid, &db_dir, renameat2_exchange).unwrap();
+        held.release_using(renameat2_exchange, unlink_at, &mut |_| {})
+            .unwrap();
+        assert!(entries(&dir).is_empty(), "{:?}", entries(&dir));
     }
 
     #[test]

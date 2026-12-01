@@ -476,6 +476,73 @@ fn for_target(mut host: Scripted, target: Backend) -> Scripted {
     host
 }
 
+/// The socket goes first so that a sign-in during a switch has its connection
+/// refused at once instead of queued for a service that is stopping. The
+/// LiteRT switch's stop order is pinned by
+/// `a_litert_switch_runs_in_the_admitted_order`; this pins the Hybrid restore.
+#[test]
+fn the_socket_stops_before_the_service_on_the_hybrid_restore() {
+    let host = for_target(Scripted::running(), Backend::Hybrid);
+    let (_, adapter) = switch(host, Backend::Hybrid, true);
+    let host = &adapter.host;
+    assert!(
+        host.before("stop irlumed.socket", "stop irlumed.service"),
+        "{:?}",
+        host.log
+    );
+    assert!(
+        host.before("stop irlumed.service", "bound:/run/irlume.sock"),
+        "{:?}",
+        host.log
+    );
+}
+
+#[test]
+fn a_refused_socket_stop_never_stops_the_service() {
+    for target in [Backend::LiteRt, Backend::Hybrid] {
+        let mut host = for_target(Scripted::running(), target);
+        serving(&mut host);
+        host.script.stop_refused.insert(SOCKET_UNIT);
+        let (outcome, adapter) = switch(host, target, true);
+        assert!(
+            matches!(
+                outcome,
+                Err(ActivationError::Quiescence(QuiesceReason::StopFailed))
+            ),
+            "{target:?}: {outcome:?}"
+        );
+        let host = &adapter.host;
+        // The same line shape for the unit that was asked, so the absence
+        // below is not vacuous.
+        assert!(
+            host.log
+                .iter()
+                .any(|line| line == "run:Systemctl --system stop irlumed.socket"),
+            "{target:?}: {:?}",
+            host.log
+        );
+        assert!(
+            !host
+                .log
+                .iter()
+                .any(|line| line == "run:Systemctl --system stop irlumed.service"),
+            "{target:?}: {:?}",
+            host.log
+        );
+    }
+}
+
+#[test]
+fn manual_stop_names_the_socket_first() {
+    assert_eq!(
+        MANUAL_STOP,
+        [
+            "systemctl stop irlumed.socket",
+            "systemctl stop irlumed.service"
+        ]
+    );
+}
+
 #[test]
 fn a_malformed_writer_lock_refuses_before_anything_is_read_or_stopped() {
     for target in [Backend::LiteRt, Backend::Hybrid] {

@@ -48,6 +48,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -753,6 +754,56 @@ fn serve_garbage(sock: &Path) {
         }
     });
 }
+
+/// A daemon that reads each request line whole and then closes the
+/// connection without a reply, as one that stops mid-request does. Counts
+/// the connections it accepted.
+fn serve_then_close(sock: &Path) -> Arc<AtomicUsize> {
+    let _ = std::fs::remove_file(sock);
+    let listener = UnixListener::bind(sock).unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let thread_connections = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            thread_connections.fetch_add(1, Ordering::SeqCst);
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            drop(stream);
+        }
+    });
+    connections
+}
+
+/// A daemon that waits until a request has arrived and then closes the
+/// connection with most of it unread, so the module sees a reset rather than
+/// an orderly close. It reads one byte to know the request is queued. Counts
+/// the connections it accepted.
+fn serve_then_reset(sock: &Path) -> Arc<AtomicUsize> {
+    let _ = std::fs::remove_file(sock);
+    let listener = UnixListener::bind(sock).unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let thread_connections = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            thread_connections.fetch_add(1, Ordering::SeqCst);
+            let mut first = [0u8; 1];
+            let _ = stream.read(&mut first);
+            drop(stream);
+        }
+    });
+    connections
+}
+
+/// Starts a daemon on the socket that fails every connection, returning its
+/// connection counter.
+type FailingDaemon = fn(&Path) -> Arc<AtomicUsize>;
+
+/// The two ways a daemon fails a request, each with the verb a failed
+/// assertion names it by.
+const FAILING_DAEMONS: [(&str, FailingDaemon); 2] =
+    [("closes", serve_then_close), ("resets", serve_then_reset)];
 
 fn grant() -> Response {
     Response::AuthResult {
@@ -2279,6 +2330,259 @@ fn pamwrap_typed_password_never_fires_the_camera() {
         reqs.is_empty(),
         "typing a password must never reach the daemon (no camera): {reqs:?}"
     );
+}
+
+/// A daemon that closes the connection after reading the request (as one
+/// that restarts mid-request does) must hand the sign-in to the password
+/// module at once: one connection, no retry, well under the face budget.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_daemon_closing_mid_request_leaves_the_password_at_once() {
+    let Some(h) = Harness::try_new("closed") else {
+        return;
+    };
+    let connections = serve_then_close(&h.socket);
+    let checker = h.write_token_checker("closed", FIXED_TEST_TOKEN, true);
+    let checked = checker.with_extension("passed");
+    h.write_service(
+        "irlume-closed",
+        &[
+            h.auth_line("sufficient", "unseal ondemand"),
+            format!(
+                "auth required pam_exec.so expose_authtok {}",
+                checker.display()
+            ),
+        ],
+    );
+    let started = Instant::now();
+    // An empty Enter selects face; the password follows for the checker.
+    let (ok, out) = h
+        .run_bounded(
+            "irlume-closed",
+            &["authenticate"],
+            &format!("\n{FIXED_TEST_TOKEN}\n"),
+            Duration::from_secs(30),
+        )
+        .expect("pamtester outlived its deadline");
+    let elapsed = started.elapsed();
+    assert!(ok, "the password module must decide after a close: {out}");
+    // A face line that granted would skip the checker and still succeed.
+    assert!(
+        checked.try_exists().unwrap(),
+        "the password checker was bypassed: {out}"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "a transport error must not fall back to another request: {out}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "a closed connection must leave for the password at once, took {elapsed:?}: {out}"
+    );
+}
+
+/// The same as a close, for a daemon that drops the connection with the
+/// request unread, which the module sees as a reset.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_daemon_resetting_mid_request_leaves_the_password_at_once() {
+    let Some(h) = Harness::try_new("reset") else {
+        return;
+    };
+    let connections = serve_then_reset(&h.socket);
+    let checker = h.write_token_checker("reset", FIXED_TEST_TOKEN, true);
+    let checked = checker.with_extension("passed");
+    h.write_service(
+        "irlume-reset",
+        &[
+            h.auth_line("sufficient", "unseal ondemand"),
+            format!(
+                "auth required pam_exec.so expose_authtok {}",
+                checker.display()
+            ),
+        ],
+    );
+    let started = Instant::now();
+    // An empty Enter selects face; the password follows for the checker.
+    let (ok, out) = h
+        .run_bounded(
+            "irlume-reset",
+            &["authenticate"],
+            &format!("\n{FIXED_TEST_TOKEN}\n"),
+            Duration::from_secs(30),
+        )
+        .expect("pamtester outlived its deadline");
+    let elapsed = started.elapsed();
+    assert!(ok, "the password module must decide after a reset: {out}");
+    // A face line that granted would skip the checker and still succeed.
+    assert!(
+        checked.try_exists().unwrap(),
+        "the password checker was bypassed: {out}"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "a transport error must not fall back to another request: {out}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "a reset connection must leave for the password at once, took {elapsed:?}: {out}"
+    );
+}
+
+/// A password typed at a greeter whose stack carries the lines irlume
+/// writes for it (here the auth lines of a managed `plasmalogin`) reaches no
+/// daemon: not the `begin` marker, not the face line, not the `reseal`
+/// carrier. The session half (`ResealPassword`, `UnsealKeyring`) is pinned by
+/// `pamwrap_reseal_stashes_on_auth_and_reseals_on_session`.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_greeter_recipe_typed_password_reaches_no_daemon() {
+    let Some(h) = Harness::try_new("greeter-typed") else {
+        return;
+    };
+    let log = serve(&h.socket, |_| grant());
+    let checker = h.write_token_checker("greeter-typed", "hunter2", true);
+    let checked = checker.with_extension("passed");
+    h.write_service(
+        "plasmalogin",
+        &[
+            h.auth_line("optional", "begin reseal service=plasmalogin"),
+            h.auth_line("sufficient", "unseal ondemand kr defer_wallet"),
+            // Stands in for `include system-login`.
+            format!(
+                "auth required pam_exec.so expose_authtok {}",
+                checker.display()
+            ),
+            h.auth_line("optional", "reseal"),
+        ],
+    );
+    let (ok, out) = h
+        .run_bounded(
+            "plasmalogin",
+            &["authenticate"],
+            "hunter2\n",
+            Duration::from_secs(30),
+        )
+        .expect("pamtester outlived its deadline");
+    assert!(
+        ok,
+        "the password module must decide a typed password: {out}"
+    );
+    // A face line that granted would skip the checker and still succeed.
+    assert!(
+        checked.try_exists().unwrap(),
+        "the password checker was bypassed: {out}"
+    );
+    let reqs = log.lock().unwrap();
+    assert!(
+        reqs.is_empty(),
+        "a typed greeter password must never reach the daemon: {reqs:?}"
+    );
+}
+
+/// The `facefirst` wiring irlume writes for older or undetected GDM skips
+/// the password probe, so the face request reaches the daemon before the
+/// password. A daemon that closes or resets that connection must still hand
+/// the typed password to the password stack at once.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_daemon_failing_before_a_facefirst_password_leaves_it_at_once() {
+    for (failure, serve_failing) in FAILING_DAEMONS {
+        // A fresh harness per run gives each daemon its own socket.
+        let Some(h) = Harness::try_new(&format!("facefirst-{failure}")) else {
+            return;
+        };
+        let connections = serve_failing(&h.socket);
+        let checker = h.write_token_checker(&format!("facefirst-{failure}"), "hunter2", true);
+        let checked = checker.with_extension("passed");
+        h.write_service(
+            "irlume-facefirst",
+            &[
+                h.auth_line("sufficient", "unseal facefirst"),
+                // Stands in for `pam_unix`.
+                format!(
+                    "auth required pam_exec.so expose_authtok {}",
+                    checker.display()
+                ),
+            ],
+        );
+        let started = Instant::now();
+        let (ok, out) = h
+            .run_bounded(
+                "irlume-facefirst",
+                &["authenticate"],
+                "hunter2\n",
+                Duration::from_secs(30),
+            )
+            .expect("pamtester outlived its deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            ok,
+            "the password module must decide when the daemon {failure}: {out}"
+        );
+        // A face line that granted would skip the checker and still succeed.
+        assert!(
+            checked.try_exists().unwrap(),
+            "the password checker was bypassed (daemon {failure}): {out}"
+        );
+        assert!(
+            connections.load(Ordering::SeqCst) >= 1,
+            "on `facefirst` the face request reaches the daemon before the password \
+             (daemon {failure}): {out}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "a daemon that {failure} must leave the password at once, took {elapsed:?}: {out}"
+        );
+    }
+}
+
+/// P4's second half: a typed-password sign-in sends `ResealPassword` and
+/// then `UnsealKeyring` when the session opens. A daemon that closes or
+/// resets each of those connections must not hold the session: both session
+/// lines return `PAM_IGNORE` at once, each request fails on its own
+/// connection with no retry, and `pam_permit.so` opens the session.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_daemon_failing_in_the_session_phase_still_opens_the_session() {
+    for (failure, serve_failing) in FAILING_DAEMONS {
+        // A fresh harness per run gives each daemon its own socket.
+        let Some(h) = Harness::try_new(&format!("session-{failure}")) else {
+            return;
+        };
+        let connections = serve_failing(&h.socket);
+        h.write_service(
+            "irlume-session-closed",
+            &[
+                format!("auth required {}", h.set_items.display()),
+                h.auth_line("required", "reseal"),
+                "auth required pam_permit.so".into(),
+                format!("session required {} reseal", h.module.display()),
+                "session required pam_permit.so".into(),
+            ],
+        );
+        let started = Instant::now();
+        let (ok, out) = h.run(
+            "irlume-session-closed",
+            &["authenticate", "open_session", "close_session"],
+            "",
+            Some("hunter2"),
+        );
+        let elapsed = started.elapsed();
+        assert!(ok, "the session must open when the daemon {failure}: {out}");
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "the reseal, then the delivery query, each on its own connection with \
+             no retry (daemon {failure}): {out}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "a daemon that {failure} must not hold the session, took {elapsed:?}: {out}"
+        );
+    }
 }
 
 /// EOF fails the active PAM conversation; it is not an explicit empty reply.

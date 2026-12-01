@@ -128,6 +128,9 @@ configuration and enroll afresh for LiteRT v1.
 
 ## Release holds
 
+The PAM module's wait for a daemon that accepts and never replies stays 25 s
+until it is measured as [PAM_REPLY_BUDGET.md](PAM_REPLY_BUDGET.md) describes.
+
 Do not publish, re-host or sign a release while the RGB ViT weight
 redistribution rights or the APT package identity above remain unresolved.
 Full Task 6 qualification is still open. Require these checks on the exact

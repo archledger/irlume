@@ -796,6 +796,15 @@ fn serve_then_reset(sock: &Path) -> Arc<AtomicUsize> {
     connections
 }
 
+/// Starts a daemon on the socket that fails every connection, returning its
+/// connection counter.
+type FailingDaemon = fn(&Path) -> Arc<AtomicUsize>;
+
+/// The two ways a daemon fails a request, each with the verb a failed
+/// assertion names it by.
+const FAILING_DAEMONS: [(&str, FailingDaemon); 2] =
+    [("closes", serve_then_close), ("resets", serve_then_reset)];
+
 fn grant() -> Response {
     Response::AuthResult {
         granted: true,
@@ -2420,6 +2429,46 @@ fn pamwrap_greeter_recipe_typed_password_reaches_no_daemon() {
         reqs.is_empty(),
         "a typed greeter password must never reach the daemon: {reqs:?}"
     );
+}
+
+/// The `facefirst` wiring irlume writes for older or undetected GDM skips
+/// the password probe, so the face request reaches the daemon before the
+/// password. A daemon that closes or resets that connection must still hand
+/// the typed password to the password stack at once.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_daemon_failing_before_a_facefirst_password_leaves_it_at_once() {
+    for (failure, serve_failing) in FAILING_DAEMONS {
+        // A fresh harness per run gives each daemon its own socket.
+        let Some(h) = Harness::try_new(&format!("facefirst-{failure}")) else {
+            return;
+        };
+        let connections = serve_failing(&h.socket);
+        h.write_service(
+            "irlume-facefirst",
+            &[
+                h.auth_line("sufficient", "unseal facefirst"),
+                // Stands in for `pam_unix`.
+                "auth required pam_permit.so".into(),
+            ],
+        );
+        let started = Instant::now();
+        let (ok, out) = h.run("irlume-facefirst", &["authenticate"], "hunter2\n", None);
+        let elapsed = started.elapsed();
+        assert!(
+            ok,
+            "the password module must decide when the daemon {failure}: {out}"
+        );
+        assert!(
+            connections.load(Ordering::SeqCst) >= 1,
+            "on `facefirst` the face request reaches the daemon before the password \
+             (daemon {failure}): {out}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "a daemon that {failure} must leave the password at once, took {elapsed:?}: {out}"
+        );
+    }
 }
 
 /// EOF fails the active PAM conversation; it is not an explicit empty reply.

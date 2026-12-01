@@ -632,15 +632,8 @@ pub(crate) fn admit(
     let row = match target {
         Backend::Hybrid => "",
         Backend::LiteRt => {
-            if family.display_managers.is_empty() {
-                return refuse(
-                    Unsupported,
-                    DISPLAY_MANAGER,
-                    format!(
-                        "no admitted display-manager row for this family: {}",
-                        family.id
-                    ),
-                );
+            if let Some(refusal) = no_display_manager_row(family) {
+                return Err(refusal);
             }
             let seen = match &snapshot.display_manager {
                 Some(seen) if seen.object == seen.alias => seen,
@@ -729,6 +722,21 @@ pub(crate) fn stock_empty(config: &ServiceConfig) -> [(&'static str, bool); 17] 
             config.inaccessible_paths.is_empty(),
         ),
     ]
+}
+
+/// The LiteRT refusal of a family that has no display-manager row, which
+/// no snapshot can change; `None` when it has one.
+pub(crate) fn no_display_manager_row(family: &PlatformFamily) -> Option<Refusal> {
+    family.display_managers.is_empty().then(|| {
+        Refusal::new(
+            PlatformReason::Unsupported,
+            DISPLAY_MANAGER,
+            format!(
+                "no admitted display-manager row for this family: {}",
+                family.id
+            ),
+        )
+    })
 }
 
 /// Whether the two units are both running or both stopped. One running and

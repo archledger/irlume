@@ -2114,3 +2114,33 @@ fn status_admission_does_not_require_the_units_paired() {
         assert_eq!(property, "Unit.ActiveState", "{name}");
     }
 }
+
+/// A family with no display-manager row is refused by status before the
+/// manager is asked anything: the Arch capture with the table's Arch
+/// family, which has no row yet, runs no tool at all.
+#[test]
+fn status_refuses_a_family_without_a_display_manager_row_before_any_read() {
+    assert!(ARCH.display_managers.is_empty());
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    let refusal = admission_for_status(&mut host).expect_err("no row");
+    assert_eq!(
+        (
+            refusal.reason,
+            refusal.property.as_str(),
+            refusal.detail.as_str()
+        ),
+        (
+            PlatformReason::Unsupported,
+            "display-manager.service",
+            "no admitted display-manager row for this family: arch"
+        )
+    );
+    assert!(
+        !host.log.iter().any(|line| line.starts_with("run:")),
+        "{:?}",
+        host.log
+    );
+    // Preflight, which reads everything, refuses the same host too.
+    let (outcome, _) = admit(Scripted::on(ARCH_262, &ARCH));
+    assert!(outcome.is_err(), "{outcome:?}");
+}

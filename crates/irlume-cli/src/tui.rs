@@ -734,8 +734,6 @@ fn receive_finished<T>(receiver: &Option<mpsc::Receiver<T>>) -> Option<Result<T,
 struct BackendSnapshot {
     observation: BackendObservation,
     litert: LiteRtEligibility,
-    /// The same tier `irlume auth backend status` prints.
-    tier: Option<TierLine>,
 }
 
 #[derive(Default)]
@@ -743,13 +741,24 @@ struct BackendPreferences {
     snapshot: Option<(Instant, BackendSnapshot)>,
     load: Option<mpsc::Receiver<(Instant, BackendSnapshot)>>,
     cycle: RefreshCycle,
+    /// The same tier `irlume auth backend status` prints, as last read, and
+    /// when that read started. Read on its own clock ([`Self::TIER_INTERVAL`])
+    /// and in its own worker, so a slow system manager never holds back the
+    /// eligibility and observation reads.
+    tier: Option<(Instant, Option<TierLine>)>,
+    tier_load: Option<mpsc::Receiver<(Instant, Option<TierLine>)>>,
     #[cfg(test)]
     observe: Option<Arc<dyn Fn() -> BackendSnapshot + Send + Sync>>,
+    #[cfg(test)]
+    observe_tier: Option<Arc<dyn Fn() -> Option<TierLine> + Send + Sync>>,
 }
 
 impl BackendPreferences {
     const INTERVAL: Duration = Duration::from_secs(5);
     const MAX_AGE: Duration = Duration::from_secs(10);
+    /// The tier runs the status admission, about a hundred `busctl` calls,
+    /// so it is read when the page is entered and at most this often after.
+    const TIER_INTERVAL: Duration = Duration::from_secs(60);
     const ADMIN_HELP: &str = "Admin: run irlume auth backend for explicit set commands.";
     const STATUS_HELP: &str = "Inspect with: irlume auth backend status.";
 
@@ -767,7 +776,6 @@ impl BackendPreferences {
         std::thread::spawn(move || {
             let read = || BackendSnapshot {
                 litert: crate::backend_control::read_litert_eligibility(),
-                tier: crate::backend_control::read_litert_tier(),
                 observation: crate::backend_control::read_backend_observation(),
             };
             #[cfg(test)]
@@ -779,7 +787,48 @@ impl BackendPreferences {
         self.load = Some(rx);
     }
 
+    /// Read the tier in its own worker: always when `entered` (the page was
+    /// just entered), otherwise only once [`Self::TIER_INTERVAL`] has passed
+    /// since the last read started. One read at a time. On entry a tier
+    /// older than the interval is dropped rather than shown.
+    fn refresh_tier(&mut self, now: Instant, entered: bool) {
+        let fresh = |at: Instant| now.saturating_duration_since(at) < Self::TIER_INTERVAL;
+        if entered && !self.tier.as_ref().is_some_and(|(at, _)| fresh(*at)) {
+            self.tier = None;
+        }
+        if self.tier_load.is_some()
+            || (!entered && self.tier.as_ref().is_some_and(|(at, _)| fresh(*at)))
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        #[cfg(test)]
+        let observe = self.observe_tier.clone();
+        std::thread::spawn(move || {
+            let read = crate::backend_control::read_litert_tier;
+            #[cfg(test)]
+            let tier = observe.map_or_else(read, |mock| mock());
+            #[cfg(not(test))]
+            let tier = read();
+            let _ = tx.send((now, tier));
+        });
+        self.tier_load = Some(rx);
+    }
+
+    /// The tier to draw, once one has been read.
+    fn tier(&self) -> Option<&TierLine> {
+        self.tier.as_ref().and_then(|(_, tier)| tier.as_ref())
+    }
+
     fn poll(&mut self, now: Instant) {
+        if let Some(result) = receive_finished(&self.tier_load) {
+            self.tier_load = None;
+            // A worker that died leaves the last tier, and the next read is
+            // due at the interval.
+            if let Ok(read) = result {
+                self.tier = Some(read);
+            }
+        }
         if let Some(result) = receive_finished(&self.load) {
             self.load = None;
             if !self.cycle.finish(now)
@@ -2449,6 +2498,9 @@ impl App {
     fn refresh_due(&mut self, now: Instant) {
         if self.screen == SC_SETTINGS && self.backend.cycle.due(now, BackendPreferences::INTERVAL) {
             self.backend.refresh(now, false);
+        }
+        if self.screen == SC_SETTINGS {
+            self.backend.refresh_tier(now, false);
         }
         if self
             .freshness
@@ -6068,7 +6120,9 @@ impl App {
             self.refresh_attempts();
         }
         if self.screen == SC_SETTINGS {
-            self.backend.refresh(self.now(), true);
+            let now = self.now();
+            self.backend.refresh(now, true);
+            self.backend.refresh_tier(now, true);
         }
         if self.screen == SC_REPAIR {
             self.repair_reveal.set(true);
@@ -9134,7 +9188,7 @@ impl App {
                 };
                 lines.push(Line::raw(format!("  Configured: {configured}")));
                 lines.push(Line::raw(format!("  Active: {active}")));
-                lines.push(Line::raw(match (snapshot.litert, &snapshot.tier) {
+                lines.push(Line::raw(match (snapshot.litert, self.backend.tier()) {
                     (LiteRtEligibility::Unsupported, _) => {
                         "  LiteRT: unsupported install (needs an admitted system and capable base package).".to_owned()
                     }
@@ -9171,7 +9225,7 @@ impl App {
                         "  LiteRT: selection requires CLI preflight.".to_owned()
                     }
                 }));
-                if let Some(tier) = &snapshot.tier {
+                if let Some(tier) = self.backend.tier() {
                     lines.extend(
                         crate::backend_control::tier_notes(tier)
                             .into_iter()
@@ -14657,6 +14711,7 @@ mod tests {
                 observe: Some(Arc::new(|| {
                     backend_fixture(None, None, LiteRtEligibility::Unconfirmed)
                 })),
+                observe_tier: Some(Arc::new(|| None)),
                 ..BackendPreferences::default()
             },
             mock_sudo_status: None,
@@ -14901,6 +14956,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while (app.light_load.is_some()
             || app.backend.load.is_some()
+            || app.backend.tier_load.is_some()
             || app.probes_load.is_some()
             || app.profiles_load.is_some()
             || app.camera_load.is_some()
@@ -14915,6 +14971,7 @@ mod tests {
         assert!(
             app.light_load.is_none()
                 && app.backend.load.is_none()
+                && app.backend.tier_load.is_none()
                 && app.probes_load.is_none()
                 && app.profiles_load.is_none()
                 && app.camera_load.is_none()
@@ -26921,7 +26978,6 @@ mod tests {
                 reported: reply,
             },
             litert,
-            tier: None,
         }
     }
 
@@ -27312,13 +27368,13 @@ mod tests {
         let _guard = dead_socket();
         let mut app = test_app();
         app.screen = SC_SETTINGS;
-        let mut snapshot = backend_fixture(
+        let snapshot = backend_fixture(
             Some(Backend::Hybrid),
             Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
             LiteRtEligibility::NeedsPreflight,
         );
-        snapshot.tier = tier;
         app.backend.snapshot = Some((app.now(), snapshot));
+        app.backend.tier = Some((app.now(), tier));
         draw_text_at(&app, 220, 60)
     }
 
@@ -27380,6 +27436,105 @@ mod tests {
         );
         assert!(!text.contains("admitted,"), "{text}");
         assert!(!text.contains("lock is not checked"), "{text}");
+    }
+
+    /// The tier runs the status admission, so Preferences reads it when the
+    /// page is entered and then at most once a minute; the five-second
+    /// cycle re-reads only the eligibility and the observation.
+    #[test]
+    fn backend_tier_is_read_on_entry_and_not_on_the_five_second_cycle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = dead_socket();
+        let mut app = test_app();
+        let start = app.now();
+        app.clock_override = Some(start);
+        let observed = Arc::new(AtomicUsize::new(0));
+        let tiers = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&observed);
+        app.backend.observe = Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            backend_fixture(None, None, LiteRtEligibility::Unconfirmed)
+        }));
+        let counted = Arc::clone(&tiers);
+        app.backend.observe_tier = Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            None
+        }));
+        app.enter_screen(SC_SETTINGS);
+        wait_live_done(&mut app);
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+        assert_eq!(tiers.load(Ordering::SeqCst), 1, "read on entry");
+
+        // Eleven five-second cycles inside the first minute.
+        for cycle in 1..=11 {
+            app.clock_override = Some(start + Duration::from_millis(5_100 * cycle));
+            app.refresh_due(app.now());
+            wait_live_done(&mut app);
+        }
+        assert!(observed.load(Ordering::SeqCst) >= 11, "{observed:?}");
+        assert_eq!(tiers.load(Ordering::SeqCst), 1, "not on the cycle");
+
+        app.clock_override = Some(start + BackendPreferences::TIER_INTERVAL);
+        app.refresh_due(app.now());
+        wait_live_done(&mut app);
+        assert_eq!(tiers.load(Ordering::SeqCst), 2, "once a minute");
+    }
+
+    /// A tier read that does not return does not hold back the eligibility
+    /// and observation, which land and draw while it is still running.
+    #[test]
+    fn a_slow_tier_read_does_not_hold_back_the_observation() {
+        use irlume_common::backend_status::BackendStatus;
+        use std::sync::Mutex;
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.backend.observe = Some(Arc::new(|| {
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                LiteRtEligibility::NeedsPreflight,
+            )
+        }));
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        app.backend.observe_tier = Some(Arc::new(move || {
+            // Held until the test lets it go, with a bound so a failing
+            // test still ends.
+            let _ = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+            Some(TierLine::NotAdmitted {
+                property: "Manager.Version".to_owned(),
+                detail: "263.1-1-arch".to_owned(),
+            })
+        }));
+        app.enter_screen(SC_SETTINGS);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while app.backend.snapshot.is_none() && std::time::Instant::now() < deadline {
+            app.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let landed = app.backend.snapshot.is_some();
+        let reading = app.backend.tier_load.is_some();
+        let text = draw_text_at(&app, 220, 60);
+        // One release per read that may be waiting, so every worker ends
+        // before the guard drops even when the test fails.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        wait_live_done(&mut app);
+        assert!(landed, "the observation waited for the tier");
+        assert!(reading, "the tier read was still running");
+        assert!(text.contains("Configured: Hybrid"), "{text}");
+        assert!(
+            text.contains("LiteRT: selection requires CLI preflight."),
+            "{text}"
+        );
+        let text = draw_text_at(&app, 220, 60);
+        assert!(
+            text.contains("LiteRT: not admitted on this system (Manager.Version: 263.1-1-arch)."),
+            "{text}"
+        );
     }
 
     #[test]

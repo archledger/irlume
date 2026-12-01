@@ -271,6 +271,14 @@ pub(crate) struct StatusAdmission {
 /// and detail.
 pub(crate) fn admission_for_status<H: Host>(host: H) -> Result<StatusAdmission, Refusal> {
     let mut adapter = Systemd::new(host, Backend::LiteRt);
+    // A family with no display-manager row is refused whatever the manager
+    // says, so status asks it nothing. An os-release that cannot be read is
+    // refused below, as preflight refuses it.
+    if let Ok(family) = adapter.host.family() {
+        if let Some(refusal) = admit::no_display_manager_row(family) {
+            return Err(refusal);
+        }
+    }
     if let Err(reason) = adapter.admission_tools() {
         let (property, detail) = adapter.report.refusal.take().unwrap_or_default();
         return Err(Refusal {

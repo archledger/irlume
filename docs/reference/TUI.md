@@ -355,6 +355,9 @@ answer in time, it says "admission unconfirmed on this system" instead.
 Admitted means every admission check passes for the distribution family,
 systemd major and display manager; qualified means a qualification record
 names this row, build and PAM stack. The label never decides a switch.
+The tier is read when Preferences is entered and at most once a minute
+after, apart from the backend status, which it never delays; the label can
+be up to a minute old.
 Beside an admitted or qualified tier the page says that the package
 manager's lock is not checked there (preflight takes it and refuses as busy
 while it is held) and names any check that needs root.

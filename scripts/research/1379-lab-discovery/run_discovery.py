@@ -380,8 +380,10 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
-    if judged_by() != judges:
-        raise ValueError("a judging file changed during the run")
+    if (after := judged_by()) != judges:
+        before, now = parse_judged_by(judges), parse_judged_by(after)
+        changed = [name for name in JUDGES if before.get(name) != now.get(name)]
+        raise ValueError(f"a judging file changed during the run: {' '.join(changed)}")
     # A development receipt opens with the stamp's line, so it stays marked when copied alone. The judging
     # files' digests, as they were before the boot, follow the nonce line.
     (receipt / "verified.txt").write_text(

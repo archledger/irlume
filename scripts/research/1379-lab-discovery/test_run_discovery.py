@@ -843,7 +843,8 @@ class EvidenceTests(unittest.TestCase):
         build = self.build(rd.EVIDENCE_IMAGES)
         receipt = self.root / "receipt"
         before = rd.judged_by()
-        with self.assertRaisesRegex(ValueError, "^a judging file changed during the run$"):
+        # The refusal names the file whose digest changed, and no other.
+        with self.assertRaisesRegex(ValueError, "^a judging file changed during the run: contract/front\\.contract$"):
             rd.run_discovery(build, receipt, "stream-ir")
         self.assertNotEqual(rd.judged_by(), before)
         self.assertTrue((receipt / "serial.log").is_file())

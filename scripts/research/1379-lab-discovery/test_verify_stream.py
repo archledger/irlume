@@ -1645,6 +1645,86 @@ int main()
         check = body.index("c.bytes != std::set<unsigned> {kFront.sizeimage}")
         self.assertLess(check, body.index("VIDIOC_EXPBUF"))
 
+    def test_imgu_output_is_judged_against_the_input_as_submitted(self):
+        # A fake ImgU that changes an input word when the input is queued and then transforms the changed
+        # input: both capture frames match the changed input, so only a copy taken before QBUF tells. An
+        # unchanged input still passes.
+        source = r"""
+#include <cstdarg>
+#include <cstdio>
+#define ioctl fake_ioctl
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+#undef ioctl
+
+static uint8_t input[4096], out_map[kImguSize], vf_map[kImguSize];
+static bool alter = false;
+static unsigned captures = 0;
+
+static void transform(uint8_t *frame)
+{
+    const size_t y = static_cast<size_t>(kImguLine) * kImguHeight;
+    for (size_t o = 0; o < kImguSize; o += 8) {
+        const uint64_t w = o < y ? (o + 8 <= sizeof(input) ? word(input, o) : 0) ^ (o >> 3) : 0x8080808080808080ULL;
+        for (unsigned b = 0; b < 8; b++)
+            frame[o + b] = static_cast<uint8_t>(w >> (8 * b));
+    }
+}
+
+extern "C" int fake_ioctl(int, unsigned long request, ...) noexcept
+{
+    va_list ap;
+    va_start(ap, request);
+    v4l2_buffer *b = static_cast<v4l2_buffer *>(va_arg(ap, void *));
+    va_end(ap);
+    if (request == VIDIOC_QBUF) {
+        if (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && alter)
+            input[64] ^= 1;
+        return 0;
+    }
+    if (request != VIDIOC_DQBUF) {
+        errno = ENOTTY;
+        return -1;
+    }
+    b->index = 0;
+    if (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+        b->m.planes[0].bytesused = sizeof(input);
+        return 0;
+    }
+    b->sequence = 1;
+    b->flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+    b->timestamp.tv_sec = 1;
+    if (b->type == V4L2_BUF_TYPE_META_CAPTURE) {
+        b->bytesused = 123;
+        return 0;
+    }
+    transform(captures++ % 2 ? vf_map : out_map);
+    b->m.planes[0].bytesused = kImguSize;
+    return 0;
+}
+
+int main()
+{
+    for (size_t i = 0; i < sizeof(input); i++)
+        input[i] = static_cast<uint8_t>(i * 7);
+    const Imgu g;
+    const uint8_t *const maps[2] = {out_map, vf_map};
+    for (bool changed : {false, true}) {
+        alter = changed;
+        ImguFrames f;
+        try {
+            imgu_frame(g, f, 0, maps, 123, input, sizeof(input), sizeof(input), -1);
+            std::printf("words=%d\n", f.words);
+        } catch (const Failure &e) {
+            std::printf("%s=%d\n", e.step.c_str(), e.err);
+        }
+    }
+    return 0;
+}
+"""
+        self.assertEqual(run_worker_harness(self, source).split(), ["words=1", "imgu-input=22"])
+
     def test_words_ok_checks_every_word(self):
         # The worker's frame check on a synthetic frame of frame number 3, 64 words: whole, with one middle
         # word changed, with the last word changed, and of another frame number.

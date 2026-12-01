@@ -1222,10 +1222,13 @@ struct ImguFrames {
 };
 
 // The capture buffers of one frame, queued before its input, and the input itself; then the
-// frame's buffers dequeued and checked against the input IN.
+// frame's buffers dequeued and checked against a copy of the input IN as submitted, which IN must
+// still equal.
 void imgu_frame(const Imgu &g, ImguFrames &f, unsigned index, const uint8_t *const maps[], unsigned statsize,
                 const uint8_t *in, size_t in_size, unsigned bytesused, int dmabuf)
 {
+    // The input as submitted: the frames are judged against it, and the model may not change it.
+    const std::vector<uint8_t> submitted(in, in + in_size);
     for (unsigned i : {kOut, kVf, kStat})
         queue(g.nodes[i], kImguTypes[i], index);
     queue(g.nodes[kIn], kImguTypes[kIn], dmabuf < 0 ? index : 0, bytesused, dmabuf);
@@ -1241,8 +1244,11 @@ void imgu_frame(const Imgu &g, ImguFrames &f, unsigned index, const uint8_t *con
     f.vf.push_back(vf.b.sequence);
     f.stat.push_back(stat.b.sequence);
     f.in.push_back(input.b.sequence);
+    if (std::memcmp(in, submitted.data(), in_size) != 0)
+        failed("imgu-input", EINVAL);
     f.words = f.words && stat.bytesused() == statsize && out.index() == index && vf.index() == index &&
-              transformed(maps[0], out.bytesused(), in, in_size) && transformed(maps[1], vf.bytesused(), in, in_size);
+              transformed(maps[0], out.bytesused(), submitted.data(), in_size) &&
+              transformed(maps[1], vf.bytesused(), submitted.data(), in_size);
 }
 
 std::string imgu_report(const ImguFrames &f, unsigned statsize)

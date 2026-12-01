@@ -72,7 +72,9 @@ What `trace analyze` reports (`render_analysis` and `analyze` in
   `ResealPassword` are `Status`-class (`diagnostic_operation_class`,
   `crates/irlume-daemon/src/main.rs:7643`).
 
-Use `span_us` for each request kind that has one. Where a run has no
+Every run's `M` comes from a client-side end-to-end time; `span_us`, when a
+request kind has one, is recorded beside the row as context, never as `M`.
+Where a run has no
 `span_us` for its request (no timed operation, `no stage timings`, `REFUSED`
 or a refused trace), time the client side instead and record the
 substitution in the row:

@@ -465,10 +465,10 @@ In four paths, each reached by no case, the model does what the pinned
 driver does: a nonzero parameters payload short of the size, queued on a
 disabled node, completes `ERROR` when vb2 hands it to the driver, before
 the node's start fails `EINVAL`, as the pinned queue does
-(`ipu3-v4l2.c:363-367`); vb2 hands a prequeued buffer to the driver
-inside stream-on, before it calls the start
-(`videobuf2-core.c:1778-1783`), and at the queue ioctl only while
-streaming (`:1943`); the start counts the other enabled queues through
+(`ipu3-v4l2.c:363-367`; vb2 hands a prequeued buffer to the driver
+inside stream-on, before it calls the start,
+`videobuf2-core.c:1778-1783`, and at the queue ioctl only while
+streaming, `:1943`); the start counts the other enabled queues through
 vb2's `start_streaming_called`, which vb2 sets before it calls a queue's
 start, so two last queues started concurrently can let the first count
 the second before its start is admitted, as the pinned

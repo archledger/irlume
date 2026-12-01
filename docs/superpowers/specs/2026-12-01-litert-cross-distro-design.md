@@ -10,7 +10,7 @@ where it is known: systemd's D-Bus sources at the release tags, each
 distribution's package database and source packages, pacman's and rpm's
 sources, the kernel's vTPM proxy documentation, and the swtpm and libtpms
 sources. Anyone without the notes can re-derive a fact from those sources.
-Inferences and unverified items are listed in section 8.
+Inferences and unverified items are listed in section 9.
 
 ## 1. Intent
 
@@ -141,11 +141,18 @@ the display-manager check. One row per admitted combination holds:
 - the systemd majors admitted for the row, each with a captured fixture of the
   typed replies and a table of the stock unit values for that major;
 - the display manager: the unit that `display-manager.service` must resolve to
-  and the PAM service files it reads on this family. The wiring a row requires
-  is the one irlume itself writes for that display manager and family (the
-  lines and control flags of `pamwire`), read from files under `/etc/pam.d`
-  that are root-owned and not writable by group or others. A hand-edited stack
-  is not admitted, and the refusal names the wiring command. No other display
+  and the PAM service files it reads on this family. For a shared-stack row,
+  the wiring a row requires is the one irlume itself writes for that display
+  manager and family (the lines and control flags of `pamwire`), read from
+  files under `/etc/pam.d` that are root-owned and not writable by group or
+  others. A hand-edited stack is not admitted, and the refusal names the
+  wiring command. A row that uses LightDM's private PAM view is admitted when
+  the alias resolves to LightDM, as Debian 12 is today, and the generated
+  view's top-level file for the service is root-owned and not writable by
+  group or others; the view's contents are trusted to their generator, a root
+  unit that builds them from root-owned host files, and a recipe check and a
+  digest over the view are the follow-up that would let these rows qualify.
+  No other display
   manager needs LightDM's private PAM view: P1 and P3 keep the shared wiring
   safe, and 5.4 proves it per row;
 - the stock unit bytes the receipt is checked against: the service unit, the
@@ -342,7 +349,7 @@ combination is undone exactly as today.
 
 ## 8. Calls made after the builder's check
 
-A builder read this document and asked six questions. None needed the owner:
+A builder read this document and asked eight questions. None needed the owner:
 each is settled here as the coordinator's call, and the owner checks them at
 approval.
 

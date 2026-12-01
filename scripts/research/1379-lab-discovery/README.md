@@ -327,7 +327,7 @@ a 640x480 `Y10_1X10` format, `VBLANK` 3000 (a 55.7 ms frame period), the
 | `detector-absent` | `detector-absent` | as the strobe section says |
 | `detector-uncalibrated` | no calibration | as the strobe section says |
 | `imgu-pipe` | the ImgU's five nodes of pipe 1 stream two inputs; a `STREAMON` on pipe 0's input node while they stream | nothing starts until every enabled node streams; `EBUSY` for the second pipe; one frame per input; each capture node's sequences from 1, the input and parameters buffers unstamped (sequence 0, timestamp 0) as the pinned driver leaves them; a held buffer returns with `ERROR` |
-| `imgu-import` | one front frame exported with `EXPBUF` and queued on the ImgU input with `DMABUF` | the import libcamera makes: one frame from the imported buffer, its input unstamped |
+| `imgu-import` | one front frame exported with `EXPBUF` and queued on the ImgU input with `DMABUF` | the hand-over of a retained buffer from `EXPBUF` to `DMABUF` after the front stream has stopped, not an import while the CIO2 streams: one frame from the imported buffer, its input unstamped |
 
 Development modes, never evidence:
 
@@ -395,9 +395,20 @@ Limits of the simulator:
 - A registration of the ImgU that fails halfway unwinds nothing and leaves
   its earlier nodes registered, as the simulator's other failure paths do.
   No case reaches it.
-- In one place the ImgU model is stricter than the pinned driver: it
-  refuses a buffer whose first scatterlist entry has a nonzero offset. The
+- The ImgU model refuses a nonzero offset of a buffer's first
+  scatterlist entry, on every queue. The pinned driver refuses a nonzero
+  offset of any entry, and a non-last entry whose length is not
+  page-aligned, on every queue but the parameters queue
+  (`ipu3-dmamap.c:193-198`, `ipu3-v4l2.c:313-327`). So the model is
+  stricter on the parameters queue and looser on the other four. The
   cases use `MMAP` and `DMABUF` buffers, which start their first page.
+- The model completes `ERROR` a buffer whose plane is smaller than the
+  current format's size, which can follow an `S_FMT` to a larger size
+  after `REQBUFS`; the pinned `imgu_vb2_buf_queue` has no such check
+  (`ipu3-v4l2.c:363-380`). No case reaches it.
+- The pinned driver can complete a parameters buffer `ERROR` when
+  `imgu_css_set_parameters` fails (`ipu3.c:267-272`); the model reads and
+  validates no parameters content and always completes it `DONE`.
 - Four checks can only refuse a correct run, never pass a wrong one, and
   each such refusal is a recorded rerun, never an edit of the expectation:
   `sensor-stop-fail` when a frame record lands between the refused standby
@@ -426,8 +437,11 @@ checks, and only the stall is disarmed at a stop, so an unfired drop,
 short or repeat stays armed into the next stream of one boot; a stage
 record reads the queue's accumulated bitmap, so a `cio2_hw_exit` run
 twice in one generation could set both bits of a pair, and the lab never
-suspends; and an `ends` sequence is read as a number, so `ends done 01`
-reads as `done 1`.
+suspends; an `ends` sequence is read as a number, so `ends done 01`
+reads as `done 1`; and the stream verifier refuses a worker record after
+a worker release only, so a `supervisor` or `kernel` exact record's
+place relative to the releases is unpinned, as in the discovery
+verifier.
 
 ## Frame faults
 

@@ -213,9 +213,10 @@ limit on a sign-in there.
   daemon image, the receipt and the payload's `SHA256SUMS`. An install is
   qualified only when its own hashes match a record. The record also names,
   per display-manager row, the PAM stack it was qualified with (a SHA-256
-  over the resolved stack: the contents and identity of the service file and
-  of every file it includes or substacks), so a change to any of them returns
-  the row to admitted until it is qualified again. Rows that use LightDM's
+  over the resolved stack: the raw bytes and identity of the service file and
+  of every file it includes or substacks), so a change to any of them, a
+  whitespace-only edit included, returns the row to admitted until it is
+  qualified again. Rows that use LightDM's
   private PAM view are left out for now and stay admitted, because the host's
   `/etc/pam.d` is not the stack LightDM runs; a digest over the generated view
   and the sources it is generated from would let them qualify later. The

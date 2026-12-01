@@ -197,7 +197,10 @@ limit on a sign-in there.
   installed by a package (the payload package or a small records package) and
   opened like the receipt, naming the build it qualified by its hashes: the
   daemon image, the receipt and the payload's `SHA256SUMS`. An install is
-  qualified only when its own hashes match a record. The record decides a
+  qualified only when its own hashes match a record. The record also names,
+  per display-manager row, the PAM stack it was qualified with (the SHA-256
+  of the recipe the exact-recipe check computes), so a changed stack returns
+  the row to admitted until it is qualified again. The record decides a
   label only; admission stays with the table, so no new trust mechanism is
   needed.
 - Debian 12 with LightDM is a row like the others: admitted by the table and
@@ -223,7 +226,9 @@ In this order, each test first:
   25 s, the budget stays and the restart case rests on P1 and P3 alone. fprintd
   on Debian uses 10 s; that is the reference, not the decision. The
   measurement covers every request a sign-in and a session opening make, not
-  only the face request (P4).
+  only the face request (P4). The bound applies to each request, so a session
+  opening is bounded by the sum of its parts: the wallet-salt helper's limit
+  plus each request's budget.
 - P3 The transaction stops the socket before the service and verifies both
   stopped. With the socket stopped, `connect()` fails at once. The order inside
   the systemd adapter is verified and pinned by a test.
@@ -246,7 +251,9 @@ states (the service stopped with the socket active; both stopped; the service
 mid-restart; the daemon accepting and never replying): the time to the
 password prompt, the time to a successful password sign-in, and the time from
 that password to an open session. The bound is the one P2 sets, and immediate
-in the stopped-socket state. The checks of the existing guide that still apply
+in the stopped-socket state. Each request and the whole session opening are
+measured and both recorded: each request against the P2 bound, the opening
+against the sum P2 gives. The checks of the existing guide that still apply
 (enrollment visibility per store, recovery after an interruption) run with it.
 Live runs need the owner's separate authorization for hardware tests.
 

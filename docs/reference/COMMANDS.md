@@ -45,8 +45,8 @@ Conventions that apply everywhere:
 | `irlume version` | print the installed version (`--version` / `-V` also work); `version --json` uses the public [machine API](MACHINE-API.md) |
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | inspect or select the machine-wide face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores the default. `preflight` is camera-free and reports prerequisites only, never capture success, login readiness, or qualification |
 | `irlume auth consent <status\|required\|hands-free --yes>` | privileged-prompt consent policy (ADR-0018): `required` (default) asks for the literal `yes` before a face attempt on sudo/polkit-class services; `hands-free --yes` is the root-only owner opt-out that waives it |
-| `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches. Any user can run it; it never starts the daemon. Readiness is not authentication qualification |
-| `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on a supported Debian 12 amd64 LightDM install. No cameras, selector writes or unit actions |
+| `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches, then the LiteRT tier of this system (see [Inference backend](#inference-backend)). Any user can run it; it never starts the daemon and takes no package lock. Readiness is not authentication qualification |
+| `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on an admitted system: a distribution family, systemd major and display manager in the admission table. No cameras, selector writes or unit actions |
 | `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
 | `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal, but no LiteRT payload or receipt |
 
@@ -75,6 +75,34 @@ and start the known service and socket through the system manager. A saved
 selection without a verified ready reply is not a confirmation of face sign-in.
 If durability is uncertain, the command reports the backend and generation
 it reads back, or that readback failed. It does not start the units or retry.
+
+A switch or preflight that holds the package manager's lock lets it go when
+it is done. If a lock could not be released as it was taken, the command
+says whether the switch or preflight itself completed, prints the recovery
+line last and exits 1, also when the switch or preflight succeeded.
+
+`auth backend status` ends with the LiteRT tier of this system, which the
+same admission preflight runs decides for the distribution family, its
+systemd major and its display manager together, read without root:
+
+- `Tier: admitted, not yet live-qualified on this system`: every admission
+  check passes, and no qualification record names this row, this build and
+  its PAM stack. Debian 12 with LightDM shows this today.
+- `Tier: qualified`: a record under `/usr/share/irlume/` names this row, the
+  installed daemon, receipt and payload checksums, and the PAM stack the row
+  was qualified with. A LightDM row uses a private PAM view and stays
+  admitted until a digest of that view is specified.
+- `Tier: not admitted on this system (<property>: <detail>)`: admission
+  refused, and names what it saw. An unreadable `os-release` is reported
+  this way.
+
+A distribution that is not in the table prints no tier. The tier is a
+label: selection still requires preflight. After an admitted or qualified
+tier, status says that it does not check the package manager's lock, which
+preflight takes and refuses as busy while another process holds it, and
+names each check it could not perform because its file needs root
+(`Not checked here (needs root): <check> (<file>)`); preflight, run by
+root, performs those.
 
 ## Enrollment and profiles
 

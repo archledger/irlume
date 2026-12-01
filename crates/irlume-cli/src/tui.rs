@@ -20,8 +20,9 @@ mod polling;
 use attempts::AttemptsReply;
 use freshness::{Freshness, RefreshCycle, Source, Worker};
 
-use crate::backend_control::{BackendObservation, LiteRtEligibility};
+use crate::backend_control::{BackendObservation, LiteRtEligibility, TierLine};
 use irlume_common::backend::{Backend, SelectionError};
+use irlume_common::backend_platform::Tier;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -733,6 +734,8 @@ fn receive_finished<T>(receiver: &Option<mpsc::Receiver<T>>) -> Option<Result<T,
 struct BackendSnapshot {
     observation: BackendObservation,
     litert: LiteRtEligibility,
+    /// The same tier `irlume auth backend status` prints.
+    tier: Option<TierLine>,
 }
 
 #[derive(Default)]
@@ -764,6 +767,7 @@ impl BackendPreferences {
         std::thread::spawn(move || {
             let read = || BackendSnapshot {
                 litert: crate::backend_control::read_litert_eligibility(),
+                tier: crate::backend_control::read_litert_tier(),
                 observation: crate::backend_control::read_backend_observation(),
             };
             #[cfg(test)]
@@ -9130,18 +9134,42 @@ impl App {
                 };
                 lines.push(Line::raw(format!("  Configured: {configured}")));
                 lines.push(Line::raw(format!("  Active: {active}")));
-                lines.push(Line::raw(match snapshot.litert {
-                    LiteRtEligibility::Unsupported => {
-                        "  LiteRT: unsupported install (requires Debian 12 amd64 base package)."
+                lines.push(Line::raw(match (snapshot.litert, &snapshot.tier) {
+                    (LiteRtEligibility::Unsupported, _) => {
+                        "  LiteRT: unsupported install (needs an admitted system and capable base package).".to_owned()
                     }
-                    LiteRtEligibility::MissingPayload => {
-                        "  LiteRT: optional payload missing (needs matching package)."
+                    (LiteRtEligibility::MissingPayload, _) => {
+                        "  LiteRT: optional payload missing (needs matching package).".to_owned()
                     }
-                    LiteRtEligibility::Unconfirmed => "  LiteRT: eligibility unconfirmed.",
-                    LiteRtEligibility::NeedsPreflight => {
-                        "  LiteRT: selection requires CLI preflight."
+                    (LiteRtEligibility::Unconfirmed, _) => {
+                        "  LiteRT: eligibility unconfirmed.".to_owned()
+                    }
+                    (
+                        LiteRtEligibility::NeedsPreflight,
+                        Some(TierLine::Tier {
+                            tier: Tier::Admitted,
+                            ..
+                        }),
+                    ) => "  LiteRT: selection requires CLI preflight; admitted, not yet live-qualified on this system.".to_owned(),
+                    (
+                        LiteRtEligibility::NeedsPreflight,
+                        Some(TierLine::NotAdmitted { property, detail }),
+                    ) => format!(
+                        "  LiteRT: not admitted on this system ({}: {}).",
+                        printable(property),
+                        printable(detail)
+                    ),
+                    (LiteRtEligibility::NeedsPreflight, _) => {
+                        "  LiteRT: selection requires CLI preflight.".to_owned()
                     }
                 }));
+                if let Some(tier) = &snapshot.tier {
+                    lines.extend(
+                        crate::backend_control::tier_notes(tier)
+                            .into_iter()
+                            .map(Line::raw),
+                    );
+                }
             }
             Err(reason) => {
                 lines.push(Line::raw(format!("  Configured: {reason}")));
@@ -26885,6 +26913,7 @@ mod tests {
                 reported: reply,
             },
             litert,
+            tier: None,
         }
     }
 
@@ -27265,6 +27294,84 @@ mod tests {
             "{inspected}"
         );
         eprintln!("80x24 unsupported details via focused Enter\n{inspected}");
+    }
+
+    /// The Preferences page with the LiteRT tier `tier` beside a Hybrid
+    /// selection that needs the CLI preflight, drawn wide enough that no
+    /// line wraps.
+    fn backend_page_with_tier(tier: Option<TierLine>) -> String {
+        use irlume_common::backend_status::BackendStatus;
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let mut snapshot = backend_fixture(
+            Some(Backend::Hybrid),
+            Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+            LiteRtEligibility::NeedsPreflight,
+        );
+        snapshot.tier = tier;
+        app.backend.snapshot = Some((app.now(), snapshot));
+        draw_text_at(&app, 220, 60)
+    }
+
+    const BACKEND_LOCK_NOTE: &str = "  The package manager's lock is not checked here; preflight takes it and refuses as busy while it is held.";
+
+    #[test]
+    fn backend_page_shows_the_admitted_label_beside_the_choice() {
+        let text = backend_page_with_tier(Some(TierLine::Tier {
+            tier: Tier::Admitted,
+            unperformed: vec![crate::backend_systemd::Unperformed {
+                check: "LightDM private view",
+                file: "/run/irlume-lightdm/policy.json".into(),
+            }],
+        }));
+        assert!(
+            text.contains("  LiteRT: selection requires CLI preflight; admitted, not yet live-qualified on this system."),
+            "{text}"
+        );
+        assert!(text.contains(BACKEND_LOCK_NOTE.trim_start()), "{text}");
+        assert!(
+            text.contains("Not checked here (needs root): LightDM private view (/run/irlume-lightdm/policy.json); preflight, run by root, checks it."),
+            "{text}"
+        );
+        assert!(text.contains("[s] Select LiteRT"), "{text}");
+    }
+
+    #[test]
+    fn backend_page_shows_no_label_when_qualified() {
+        let text = backend_page_with_tier(Some(TierLine::Tier {
+            tier: Tier::Qualified,
+            unperformed: Vec::new(),
+        }));
+        assert!(
+            row_with(&text, "LiteRT: selection requires CLI preflight")
+                .contains("LiteRT: selection requires CLI preflight.  "),
+            "{text}"
+        );
+        assert!(!text.contains("live-qualified"), "{text}");
+        assert!(text.contains(BACKEND_LOCK_NOTE.trim_start()), "{text}");
+        // No tier read at all draws the line as it was.
+        let text = backend_page_with_tier(None);
+        assert!(
+            text.contains("LiteRT: selection requires CLI preflight."),
+            "{text}"
+        );
+        assert!(!text.contains("live-qualified"), "{text}");
+        assert!(!text.contains("lock is not checked"), "{text}");
+    }
+
+    #[test]
+    fn backend_page_shows_the_refusal_when_not_admitted() {
+        let text = backend_page_with_tier(Some(TierLine::NotAdmitted {
+            property: "Manager.Version".to_owned(),
+            detail: "263.1-1-arch".to_owned(),
+        }));
+        assert!(
+            text.contains("LiteRT: not admitted on this system (Manager.Version: 263.1-1-arch)."),
+            "{text}"
+        );
+        assert!(!text.contains("admitted,"), "{text}");
+        assert!(!text.contains("lock is not checked"), "{text}");
     }
 
     #[test]

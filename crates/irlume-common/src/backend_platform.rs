@@ -16,7 +16,7 @@
 //! with no row for the running display manager or no fixture for the
 //! running systemd major.
 
-use crate::backend_receipt::{trusted_open, OS_RELEASE_PATH};
+use crate::backend_receipt::{trusted_open, Receipt, OS_RELEASE_PATH, RECEIPT_PATH};
 use crate::platform::SystemCommand;
 use std::io::{self, Read as _};
 use std::path::Path;
@@ -476,6 +476,181 @@ fn match_family(identity: &Identity<'_>) -> Option<&'static PlatformFamily> {
     })
 }
 
+/// The qualification records the base package installs: which admitted
+/// rows were live-qualified, and for which build and PAM stack.
+pub const QUALIFICATION_PATH: &str = "/usr/share/irlume/backend-qualification-v1.json";
+
+/// The checksums the LiteRT payload package installs.
+const PAYLOAD_SUMS_PATH: &str = "/usr/share/doc/irlume-litert-backend/SHA256SUMS";
+
+/// Largest qualification file read; a longer one is no qualification.
+const MAX_QUALIFICATION: usize = 65536;
+/// Largest receipt or payload checksum file read for the tier.
+const MAX_TIER_INPUT: u64 = 65536;
+
+/// What a display-manager row has shown on this system. A row holds
+/// admission only; qualification is an overlay from [`QUALIFICATION_PATH`]
+/// and a label, never a permission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tier {
+    /// Admitted by the table, and not live-qualified for this exact build
+    /// and PAM stack.
+    Admitted,
+    /// A qualification record names this row, this build and this stack.
+    Qualified,
+}
+
+/// The qualification file, version 1.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QualificationRecords {
+    version: u8,
+    records: Vec<QualificationRecord>,
+}
+
+/// One qualified row: the build and the PAM stack it was qualified with.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QualificationRecord {
+    row: String,
+    date: String,
+    daemon_sha256: String,
+    receipt_sha256: String,
+    payload_sha256sums_sha256: String,
+    pam_stack_sha256: String,
+}
+
+/// The records of a qualification file, or `None` for one that is not the
+/// exact v1 schema: over the size bound, not an object, a record that is
+/// not an object, an unknown field, another version, a date not of the form
+/// `YYYY-MM-DD` or a digest that is not 64 lowercase hex digits.
+fn qualification_records(bytes: &[u8]) -> Option<Vec<QualificationRecord>> {
+    if bytes.len() > MAX_QUALIFICATION {
+        return None;
+    }
+    // The struct decoder also accepts positional arrays; v1 is objects only.
+    let shape: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let objects = shape.as_object().is_some_and(|top| {
+        top.get("records")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|records| records.iter().all(serde_json::Value::is_object))
+    });
+    if !objects {
+        return None;
+    }
+    let parsed: QualificationRecords = serde_json::from_slice(bytes).ok()?;
+    let digest = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let date = |value: &str| {
+        value.len() == 10
+            && value.bytes().enumerate().all(|(index, b)| match index {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+    };
+    let valid = parsed.version == 1
+        && parsed.records.iter().all(|record| {
+            date(&record.date)
+                && [
+                    &record.daemon_sha256,
+                    &record.receipt_sha256,
+                    &record.payload_sha256sums_sha256,
+                    &record.pam_stack_sha256,
+                ]
+                .into_iter()
+                .all(|value| digest(value))
+        });
+    valid.then_some(parsed.records)
+}
+
+/// The tier `records`, the bytes of a qualification file, give `row` for
+/// this build and PAM stack. `Qualified` only when one record names `row`
+/// and its daemon, receipt, payload checksum and PAM stack digests all equal
+/// the ones given. A row with no stack identity (`None`, as a LightDM
+/// private-view row has) and a file that is not the exact v1 schema are
+/// `Admitted`.
+#[must_use]
+pub fn tier_from_records(
+    records: &[u8],
+    row: &str,
+    daemon_sha256: &str,
+    receipt_sha256: &str,
+    payload_sums_sha256: &str,
+    pam_stack_sha256: Option<&str>,
+) -> Tier {
+    let Some(stack) = pam_stack_sha256 else {
+        return Tier::Admitted;
+    };
+    let Some(records) = qualification_records(records) else {
+        return Tier::Admitted;
+    };
+    let qualified = records.iter().any(|record| {
+        record.row == row
+            && record.daemon_sha256 == daemon_sha256
+            && record.receipt_sha256 == receipt_sha256
+            && record.payload_sha256sums_sha256 == payload_sums_sha256
+            && record.pam_stack_sha256 == stack
+    });
+    if qualified {
+        Tier::Qualified
+    } else {
+        Tier::Admitted
+    }
+}
+
+/// The tier of the admitted `row` on this host, from the installed
+/// qualification file, receipt and payload checksums, each opened through
+/// [`trusted_open`]. A LightDM private-view row stays `Admitted`: LightDM
+/// runs a private view of the PAM directory, so a digest of the host's
+/// stack would not describe the stack it runs. Any file that is absent,
+/// untrusted, unreadable or malformed is `Admitted`.
+#[must_use]
+pub fn installed_tier(row: &str, pam_stack_sha256: Option<&str>) -> Tier {
+    let private_view = FAMILIES
+        .iter()
+        .flat_map(|family| family.display_managers)
+        .any(|entry| entry.id == row && entry.pam == PamWiring::LightDmPrivateView);
+    let stack = if private_view { None } else { pam_stack_sha256 };
+    if stack.is_none() {
+        return Tier::Admitted;
+    }
+    let read = |path: &str, bound: u64| -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        trusted_open(Path::new(path))?
+            .take(bound + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > bound {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized"));
+        }
+        Ok(bytes)
+    };
+    let inputs = (|| -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        Ok((
+            read(QUALIFICATION_PATH, MAX_QUALIFICATION as u64)?,
+            read(RECEIPT_PATH, MAX_TIER_INPUT)?,
+            read(PAYLOAD_SUMS_PATH, MAX_TIER_INPUT)?,
+        ))
+    })();
+    let Ok((records, receipt, sums)) = inputs else {
+        return Tier::Admitted;
+    };
+    let Ok(decoded) = Receipt::decode(&receipt) else {
+        return Tier::Admitted;
+    };
+    tier_from_records(
+        &records,
+        row,
+        decoded.daemon_sha256(),
+        &crate::sha256_hex(&receipt),
+        &crate::sha256_hex(&sums),
+        stack,
+    )
+}
+
 /// The refusal for a host of no known family, naming every family.
 fn unknown_family() -> io::Error {
     let known: Vec<String> = FAMILIES
@@ -747,5 +922,124 @@ mod tests {
         let message = unknown.to_string();
         assert!(message.contains("debian 12"), "{message}");
         assert!(message.contains("arch"), "{message}");
+    }
+
+    const DAEMON: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const RECEIPT: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const SUMS: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+    const STACK: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+    const OTHER: &str = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd";
+
+    /// One record as the qualification file holds it.
+    fn record(
+        row: &str,
+        daemon: &str,
+        receipt: &str,
+        sums: &str,
+        stack: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "row": row,
+            "date": "2026-12-01",
+            "daemon_sha256": daemon,
+            "receipt_sha256": receipt,
+            "payload_sha256sums_sha256": sums,
+            "pam_stack_sha256": stack,
+        })
+    }
+
+    fn file(records: &[serde_json::Value]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"version": 1, "records": records})).unwrap()
+    }
+
+    fn tier(records: &[u8], stack: Option<&str>) -> Tier {
+        tier_from_records(records, "probe-row", DAEMON, RECEIPT, SUMS, stack)
+    }
+
+    #[test]
+    fn a_matching_record_qualifies_the_row() {
+        let matching = record("probe-row", DAEMON, RECEIPT, SUMS, STACK);
+        assert_eq!(
+            tier(&file(&[matching.clone()]), Some(STACK)),
+            Tier::Qualified
+        );
+        // One record among others is enough.
+        let other = record("another-row", DAEMON, RECEIPT, SUMS, STACK);
+        assert_eq!(
+            tier(&file(&[other, matching]), Some(STACK)),
+            Tier::Qualified
+        );
+    }
+
+    #[test]
+    fn a_record_for_another_build_leaves_the_tier_admitted() {
+        for changed in [
+            record("probe-row", OTHER, RECEIPT, SUMS, STACK),
+            record("probe-row", DAEMON, OTHER, SUMS, STACK),
+            record("probe-row", DAEMON, RECEIPT, OTHER, STACK),
+            record("another-row", DAEMON, RECEIPT, SUMS, STACK),
+        ] {
+            assert_eq!(
+                tier(&file(&[changed.clone()]), Some(STACK)),
+                Tier::Admitted,
+                "{changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_for_another_pam_stack_leaves_the_tier_admitted() {
+        let records = file(&[record("probe-row", DAEMON, RECEIPT, SUMS, STACK)]);
+        assert_eq!(tier(&records, Some(OTHER)), Tier::Admitted);
+        // No stack identity, as for a private-view row, is never qualified.
+        assert_eq!(tier(&records, None), Tier::Admitted);
+    }
+
+    #[test]
+    fn an_untrusted_or_malformed_record_is_no_qualification() {
+        let good = record("probe-row", DAEMON, RECEIPT, SUMS, STACK);
+        let mut unknown = good.clone();
+        unknown["note"] = serde_json::json!("extra");
+        let mut oversized = file(&[good.clone()]);
+        oversized.resize(65537, b' ');
+        let positional = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "records": [["probe-row", "2026-12-01", DAEMON, RECEIPT, SUMS, STACK]],
+        }))
+        .unwrap();
+        for (name, bytes) in [
+            ("an array", b"[]".to_vec()),
+            ("an unknown field in a record", file(&[unknown])),
+            (
+                "an unknown top-level field",
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "records": [good.clone()], "extra": true,
+                }))
+                .unwrap(),
+            ),
+            (
+                "version 2",
+                serde_json::to_vec(&serde_json::json!({"version": 2, "records": [good.clone()]}))
+                    .unwrap(),
+            ),
+            ("65537 bytes", oversized),
+            ("a positional record", positional),
+        ] {
+            assert_eq!(tier(&bytes, Some(STACK)), Tier::Admitted, "{name}");
+        }
+        // Uppercase hex is refused even where every value agrees.
+        let upper = OTHER.to_ascii_uppercase();
+        for (daemon, stack) in [(upper.as_str(), STACK), (DAEMON, upper.as_str())] {
+            let bytes = file(&[record("probe-row", daemon, RECEIPT, SUMS, stack)]);
+            assert_eq!(
+                tier_from_records(&bytes, "probe-row", daemon, RECEIPT, SUMS, Some(stack)),
+                Tier::Admitted,
+                "uppercase hex"
+            );
+        }
+        // The same file at the bound is read.
+        let mut at_bound = file(&[good]);
+        at_bound.resize(65536, b' ');
+        assert_eq!(tier(&at_bound, Some(STACK)), Tier::Qualified);
     }
 }

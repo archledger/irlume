@@ -226,6 +226,64 @@ pub(crate) struct Report {
     pub admitted: Option<admit::Admitted>,
 }
 
+/// Who an admission is for, which decides what an input the caller cannot
+/// read means.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AdmissionMode {
+    /// Root's preflight and switch: every check is mandatory, and any
+    /// error refuses, `PermissionDenied` included.
+    Preflight,
+    /// The read-only status any user may ask for: an input that fails with
+    /// `PermissionDenied` is a check not performed here, named in
+    /// [`StatusAdmission::unperformed`], and every other check still
+    /// decides.
+    Status,
+}
+
+/// An admission check status could not perform, because the caller cannot
+/// read its file; preflight, which root runs, performs it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Unperformed {
+    /// The check, as status names it.
+    pub check: &'static str,
+    /// The file the caller could not read.
+    pub file: PathBuf,
+}
+
+/// What the status admission established, and what it could not check.
+#[derive(Debug)]
+pub(crate) struct StatusAdmission {
+    pub admitted: admit::Admitted,
+    pub unperformed: Vec<Unperformed>,
+}
+
+/// The LiteRT admission preflight runs, read-only and without root: the
+/// same tools, snapshot, receipt and [`admit::admit`], with no package
+/// lock, no `systemctl` and no write. Every admission condition preflight
+/// checks is checked here except the package manager's lock, which only
+/// preflight takes; a held lock is not observed. An input the caller cannot
+/// read is skipped and named (see [`AdmissionMode::Status`]).
+///
+/// # Errors
+/// The refusal preflight's admission would give, with its reason, property
+/// and detail.
+pub(crate) fn admission_for_status<H: Host>(host: H) -> Result<StatusAdmission, Refusal> {
+    let mut adapter = Systemd::new(host, Backend::LiteRt);
+    if let Err(reason) = adapter.admission_tools() {
+        let (property, detail) = adapter.report.refusal.take().unwrap_or_default();
+        return Err(Refusal {
+            reason,
+            property,
+            detail,
+        });
+    }
+    let (admitted, _, unperformed) = adapter.read_admission(true, AdmissionMode::Status)?;
+    Ok(StatusAdmission {
+        admitted,
+        unperformed,
+    })
+}
+
 /// A read that did not answer what the contract says.
 #[derive(Debug)]
 enum Unread {
@@ -1053,8 +1111,15 @@ impl<H: Host> Systemd<H> {
         Ok(())
     }
 
-    /// Read everything, verify the receipt and admit the layout.
-    fn read_admission(&mut self, require_paired: bool) -> Result<(admit::Admitted, File), Refusal> {
+    /// Read everything, verify the receipt and admit the layout. In
+    /// [`AdmissionMode::Status`] an input the caller cannot read is returned
+    /// as an unperformed check instead of a refusal; in
+    /// [`AdmissionMode::Preflight`] the list is always empty.
+    fn read_admission(
+        &mut self,
+        require_paired: bool,
+        mode: AdmissionMode,
+    ) -> Result<(admit::Admitted, File, Vec<Unperformed>), Refusal> {
         use PlatformReason::{Busy, Unsupported, Unverified};
         // Only "not one of ours" is unsupported; a host that could not be
         // identified, or a file that could not be verified, is unverified.
@@ -1113,15 +1178,38 @@ impl<H: Host> Systemd<H> {
             service,
             socket,
         };
+        let mut unperformed = Vec::new();
+        if self.target == Backend::LiteRt {
+            // The daemon executable as the manager runs it, by its path
+            // through trusted directories, as the capture binds it.
+            if let Err(error) = self.host.named(DAEMON_PATH) {
+                match mode {
+                    AdmissionMode::Status if error.kind() == io::ErrorKind::PermissionDenied => {
+                        unperformed.push(Unperformed {
+                            check: "daemon executable",
+                            file: PathBuf::from(DAEMON_PATH),
+                        });
+                    }
+                    AdmissionMode::Status | AdmissionMode::Preflight => {
+                        return Err(Refusal::new(
+                            Unverified,
+                            "daemon",
+                            single_line(&format!("{DAEMON_PATH}: {error}")),
+                        ));
+                    }
+                }
+            }
+        }
         let admitted = admit(&snapshot, packaged, require_paired, self.target, family)?;
-        Ok((admitted, daemon))
+        Ok((admitted, daemon, unperformed))
     }
 
     // ---- steps ----
 
     /// Record the baseline used at later rechecks.
     fn admit(&mut self) -> Result<(), Refusal> {
-        let (admitted, daemon) = self.read_admission(self.target == Backend::LiteRt)?;
+        let (admitted, daemon, _) =
+            self.read_admission(self.target == Backend::LiteRt, AdmissionMode::Preflight)?;
         self.report.admitted = Some(admitted.clone());
         self.admitted = Some(admitted);
         self.verified = Some(daemon);
@@ -1131,6 +1219,22 @@ impl<H: Host> Systemd<H> {
     fn systemctl(&mut self, action: &str, unit: &str) -> Result<Output, Unread> {
         self.run(Tool::Systemctl, &["--system", action, unit])
             .map_err(Unread::Tool)
+    }
+
+    /// The tools a LiteRT admission runs, at their packaged paths: the
+    /// manager's two and the family's own. A host that cannot be identified
+    /// is refused by admission, which names why.
+    fn admission_tools(&mut self) -> Result<(), PlatformReason> {
+        let family_tool = self
+            .host
+            .family()
+            .ok()
+            .map(|family| Tool::of(family.package_manager));
+        let required: Vec<Tool> = [Tool::Busctl, Tool::Systemctl]
+            .into_iter()
+            .chain(family_tool)
+            .collect();
+        self.tools(&required)
     }
 
     fn tools(&mut self, required: &[Tool]) -> Result<(), PlatformReason> {
@@ -1373,18 +1477,7 @@ impl<H: Host> ActivationOps for Systemd<H> {
         if self.target == Backend::Hybrid {
             return Ok(());
         }
-        // The family's own tool. A host that cannot be identified is refused
-        // by admission, which names why.
-        let family_tool = self
-            .host
-            .family()
-            .ok()
-            .map(|family| Tool::of(family.package_manager));
-        let required: Vec<Tool> = [Tool::Busctl, Tool::Systemctl]
-            .into_iter()
-            .chain(family_tool)
-            .collect();
-        self.tools(&required)?;
+        self.admission_tools()?;
         self.admit().map_err(|refusal| {
             let reason = refusal.reason;
             self.record(refusal);
@@ -1690,9 +1783,9 @@ impl<H: Host> Systemd<H> {
 
     /// Read everything again and require the same admission (ADR-0043 §6).
     fn recheck(&mut self, require_paired: bool) -> Result<(), RecheckReason> {
-        let refused = match self.read_admission(require_paired) {
-            Ok((admitted, _)) if self.admitted.as_ref() == Some(&admitted) => None,
-            Ok((admitted, _))
+        let refused = match self.read_admission(require_paired, AdmissionMode::Preflight) {
+            Ok((admitted, _, _)) if self.admitted.as_ref() == Some(&admitted) => None,
+            Ok((admitted, _, _))
                 if self
                     .admitted
                     .as_ref()
@@ -1845,8 +1938,10 @@ impl<H: Host> Systemd<H> {
         let deadline = self.host.now() + RESUME_SETTLE_TIMEOUT;
         self.wait_until = Some(deadline);
         let result = loop {
-            match self.read_admission(false) {
-                Ok(admitted) if self.host.now() < deadline => break Ok(admitted),
+            match self.read_admission(false, AdmissionMode::Preflight) {
+                Ok((admitted, daemon, _)) if self.host.now() < deadline => {
+                    break Ok((admitted, daemon))
+                }
                 Ok(_) => {
                     self.note(
                         "restart",

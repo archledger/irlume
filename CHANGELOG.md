@@ -82,6 +82,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- The LiteRT backend admission reads one table of distribution families,
+  systemd majors and display-manager rows. `irlume auth backend status` and
+  TUI Preferences show the tier that admission gives this system, read
+  without root or a package lock: Debian 12 with LightDM shows "admitted,
+  not yet live-qualified", and stays at that tier even when a qualification
+  record exists, because it is a LightDM private-view row and its
+  view-aware digest is not specified yet (ADR-0043 amendment 2026-12-01;
+  LiteRT cross-distro design §5.1, §5.2).
+
 - The raw IR burst (`burst_dump`, the nightly's camera stage) starts the
   way the product's fixed IR session starts: on the measured NexiGo
   profile, a first rate window that misses its floor gets the product's

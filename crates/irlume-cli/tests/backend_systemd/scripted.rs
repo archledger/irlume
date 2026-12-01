@@ -105,6 +105,9 @@ pub(super) struct Script {
     pub masked: BTreeSet<&'static str>,
     /// A file the manager names is not the one it is bound to.
     pub foreign_file: BTreeSet<&'static str>,
+    /// Paths whose lookup fails with this kind, as an unreadable or absent
+    /// file does.
+    pub named_errors: BTreeMap<&'static str, io::ErrorKind>,
     /// Trusted local drop-ins that are not in the released package.
     pub local_drop_ins: BTreeSet<&'static str>,
     /// Tools that resolve elsewhere or not at all, by their short name.
@@ -773,6 +776,9 @@ impl super::backend_systemd::Host for Scripted {
 
     fn named(&mut self, path: &str) -> io::Result<super::backend_systemd::admit::Identity> {
         self.log.push(format!("named:{path}"));
+        if let Some(kind) = self.script.named_errors.get(path) {
+            return Err(io::Error::from(*kind));
+        }
         if self.script.local_drop_ins.contains(path) {
             return Ok(self.identity("drop-in"));
         }

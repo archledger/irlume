@@ -6,7 +6,7 @@
 
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::capture::{capture, create};
-use super::backend_systemd::{Systemd, BUS, MANAGER};
+use super::backend_systemd::{admission_for_status, Systemd, Unperformed, BUS, MANAGER};
 use super::scripted::{Phase, Scripted, ARCH_262, BOOKWORM_252};
 use irlume_common::backend::Backend;
 use irlume_common::backend_activation::{ActivationOps as _, PlatformReason};
@@ -1858,4 +1858,97 @@ fn the_262_absence_diagnostic_is_the_252_text() {
         recorded.as_bytes(),
         DEBIAN_12.systemd[0].socket_service_absent
     );
+}
+
+/// Status refuses what preflight refuses: an Arch host on a systemd major
+/// the family has no fixture for is not admitted, although the probe's
+/// Plasma Login row matches the captured display manager, and status runs
+/// no `systemctl`.
+#[test]
+fn an_unadmitted_major_on_arch_is_not_admitted_for_status() {
+    let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    host.script
+        .manager
+        .insert("Version", typed("s", json!("263.1-1-arch")));
+    assert_eq!(
+        host.fixture["display_manager"]["unit"],
+        "plasmalogin.service"
+    );
+    assert!(ARCH_PROBE.row("plasmalogin.service").is_some());
+    let refusal = admission_for_status(&mut host).expect_err("263 has no fixture");
+    assert_eq!(
+        (
+            refusal.reason,
+            refusal.property.as_str(),
+            refusal.detail.as_str()
+        ),
+        (
+            PlatformReason::Unsupported,
+            "Manager.Version",
+            "263.1-1-arch"
+        )
+    );
+    assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+}
+
+/// Status never asks for the package manager's lock, so a held one is not
+/// observed there: the admitted Debian 12 capture stays admitted, nothing
+/// is acted on and nothing is written.
+#[test]
+fn status_admission_does_not_observe_a_held_package_lock() {
+    let mut host = Scripted::running();
+    host.package_locks = Some(Err(irlume_common::backend::PackageLockError::Busy {
+        path: "/var/lib/dpkg/lock-frontend".into(),
+    }));
+    let status = admission_for_status(&mut host).expect("the stock capture is admitted");
+    assert_eq!(status.admitted.row, "debian-12-lightdm");
+    assert!(status.unperformed.is_empty(), "{:?}", status.unperformed);
+    assert!(!host.asked("package-locks"), "{:?}", host.log);
+    assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+    assert!(!host.asked("lease:"), "{:?}", host.log);
+    assert!(
+        !host.asked("publish:") && !host.asked("remove"),
+        "{:?}",
+        host.log
+    );
+    assert!(host.published.is_empty());
+    assert!(!host.asked("check"), "{:?}", host.log);
+}
+
+/// An input the caller cannot read is a check status did not perform, named
+/// with its file, and never a refusal; preflight, run by root, refuses it.
+/// An absent file is no permission question and refuses in both.
+#[test]
+fn status_skips_an_unreadable_input_and_names_it() {
+    let unreadable = |kind| {
+        let mut host = Scripted::running();
+        host.script.named_errors.insert("/usr/bin/irlumed", kind);
+        host
+    };
+
+    let mut host = unreadable(std::io::ErrorKind::PermissionDenied);
+    let status = admission_for_status(&mut host).expect("the other checks admit");
+    assert_eq!(status.admitted.row, "debian-12-lightdm");
+    assert_eq!(
+        status.unperformed,
+        [Unperformed {
+            check: "daemon executable",
+            file: "/usr/bin/irlumed".into(),
+        }]
+    );
+    assert!(host.asked("named:/usr/bin/irlumed"), "{:?}", host.log);
+
+    let (outcome, adapter) = admit(unreadable(std::io::ErrorKind::PermissionDenied));
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (_, detail) = adapter.report().refusal.clone().expect("named");
+    assert!(detail.contains("/usr/bin/irlumed"), "{detail}");
+
+    let mut host = unreadable(std::io::ErrorKind::NotFound);
+    let refusal = admission_for_status(&mut host).expect_err("an absent daemon");
+    assert_eq!(refusal.reason, PlatformReason::Unverified);
+    assert!(refusal.detail.contains("/usr/bin/irlumed"), "{refusal:?}");
+    let (outcome, adapter) = admit(unreadable(std::io::ErrorKind::NotFound));
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (_, detail) = adapter.report().refusal.clone().expect("named");
+    assert!(detail.contains("/usr/bin/irlumed"), "{detail}");
 }

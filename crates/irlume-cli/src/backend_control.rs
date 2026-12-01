@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-use crate::backend_systemd::{Installed, Report, Systemd, MANUAL_STOP};
+use crate::backend_systemd::{
+    admission_for_status, admit::Refusal, Installed, Report, Systemd, Unperformed, MANUAL_STOP,
+};
 use irlume_common::{
     backend::{read_selection, Backend, Selection, SelectionError, SELECTION_PATH},
     backend_activation::{ActivationError, ActivationOps, PendingReason, UnitsAfterFailedResume},
-    backend_platform::installed_family,
+    backend_platform::{installed_family, installed_tier, PlatformFamily, Tier},
     backend_receipt::{trusted_open, Receipt},
     backend_status::{self, BackendReadiness, BackendStatus},
 };
@@ -130,6 +132,109 @@ fn litert_presence(check: impl Fn(&str) -> io::Result<()>) -> LiteRtEligibility 
     result
 }
 
+/// The LiteRT tier of this host, as the status command and the TUI show it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TierLine {
+    /// Admission refused this host: the property and what was seen.
+    NotAdmitted { property: String, detail: String },
+    /// Admission admitted this host's row, with the checks it could not
+    /// perform for this caller.
+    Tier {
+        tier: Tier,
+        unperformed: Vec<Unperformed>,
+    },
+}
+
+/// What status says beside an admitted or qualified tier about the one
+/// admission condition it does not check.
+pub(crate) const PACKAGE_LOCK_NOTE: &str = "  The package manager's lock is not checked here; preflight takes it and refuses as busy while it is held.";
+
+/// The LiteRT tier of this host: what the admission preflight runs decides
+/// for its family, systemd major and display-manager row together, read
+/// without root and without a package lock, then the qualification overlay
+/// for the admitted row. `None` only for a well-formed os-release of a
+/// distribution that is not in the table; an os-release that cannot be
+/// read or parsed is not admitted, naming why.
+pub(crate) fn read_litert_tier() -> Option<TierLine> {
+    resolve_tier(
+        installed_family(),
+        || {
+            admission_for_status(Installed::default())
+                .map(|status| (status.admitted.row, status.unperformed))
+        },
+        // No PAM stack identity is computed yet, so no row reads as
+        // qualified.
+        |row| installed_tier(row, None),
+    )
+}
+
+/// [`read_litert_tier`] over the family lookup, the status admission, which
+/// names the admitted row and the checks it skipped, and the tier of a row.
+fn resolve_tier(
+    family: io::Result<&'static PlatformFamily>,
+    admission: impl FnOnce() -> Result<(&'static str, Vec<Unperformed>), Refusal>,
+    tier: impl FnOnce(&str) -> Tier,
+) -> Option<TierLine> {
+    if let Err(error) = family {
+        if error.kind() == io::ErrorKind::Unsupported {
+            return None;
+        }
+        return Some(TierLine::NotAdmitted {
+            property: "os-release".to_owned(),
+            detail: irlume_common::single_line(&error.to_string(), 200),
+        });
+    }
+    Some(match admission() {
+        Err(refusal) => TierLine::NotAdmitted {
+            property: refusal.property,
+            detail: refusal.detail,
+        },
+        Ok((row, unperformed)) => TierLine::Tier {
+            tier: tier(row),
+            unperformed,
+        },
+    })
+}
+
+/// The notes beside an admitted or qualified tier: the package lock status
+/// does not take, and each check the caller could not perform.
+pub(crate) fn tier_notes(tier: &TierLine) -> Vec<String> {
+    match tier {
+        TierLine::NotAdmitted { .. } => Vec::new(),
+        TierLine::Tier { unperformed, .. } => std::iter::once(PACKAGE_LOCK_NOTE.to_owned())
+            .chain(unperformed.iter().map(|skipped| {
+                format!(
+                    "  Not checked here (needs root): {} ({}); preflight, run by root, checks it.",
+                    skipped.check,
+                    skipped.file.display()
+                )
+            }))
+            .collect(),
+    }
+}
+
+/// What `auth backend status` prints for the tier, after the `Active:`
+/// line; nothing for a distribution that is not in the table.
+fn status_tier_lines(tier: Option<&TierLine>) -> Vec<String> {
+    let Some(tier) = tier else {
+        return Vec::new();
+    };
+    let first = match tier {
+        TierLine::NotAdmitted { property, detail } => {
+            format!("Tier: not admitted on this system ({property}: {detail})")
+        }
+        TierLine::Tier {
+            tier: Tier::Admitted,
+            ..
+        } => "Tier: admitted, not yet live-qualified on this system".to_owned(),
+        TierLine::Tier {
+            tier: Tier::Qualified,
+            ..
+        } => "Tier: qualified".to_owned(),
+    };
+    std::iter::once(first).chain(tier_notes(tier)).collect()
+}
+
 fn label(backend: Backend) -> &'static str {
     match backend {
         Backend::Hybrid => "Hybrid (ONNX Runtime and TFLite)",
@@ -141,6 +246,9 @@ pub(crate) fn run_backend(args: &[String]) -> ExitCode {
     match args {
         [status] if status == "status" => {
             print_status();
+            for line in status_tier_lines(read_litert_tier().as_ref()) {
+                println!("{line}");
+            }
             ExitCode::SUCCESS
         }
         [preflight, target] if preflight == "preflight" && target == "litert" => preflight_litert(),
@@ -787,6 +895,134 @@ mod tests {
         assert!(invalid.active.is_none());
         assert!(!invalid.selection_stable);
         assert_eq!(invalid.query_error, Some(io::ErrorKind::ConnectionReset));
+    }
+
+    fn admitted(unperformed: Vec<Unperformed>) -> TierLine {
+        TierLine::Tier {
+            tier: Tier::Admitted,
+            unperformed,
+        }
+    }
+
+    const LOCK_NOTE: &str = "  The package manager's lock is not checked here; preflight takes it and refuses as busy while it is held.";
+
+    /// The tier is printed when the host is of a known family, whatever
+    /// admission then decides, and nothing is printed for a well-formed
+    /// os-release of another distribution, which admission is not asked
+    /// about.
+    #[test]
+    fn status_names_the_tier_only_when_a_row_applies() {
+        use irlume_common::backend_platform::DEBIAN_12;
+        let unknown = resolve_tier(
+            Err(io::Error::new(io::ErrorKind::Unsupported, "fedora 44")),
+            || panic!("admission is not asked for an unknown distribution"),
+            |_| panic!("no tier without admission"),
+        );
+        assert_eq!(unknown, None);
+        assert!(status_tier_lines(None).is_empty());
+
+        let mut asked = None;
+        let line = resolve_tier(
+            Ok(&DEBIAN_12),
+            || Ok(("debian-12-lightdm", Vec::new())),
+            |row| {
+                asked = Some(row.to_owned());
+                Tier::Admitted
+            },
+        );
+        assert_eq!(asked.as_deref(), Some("debian-12-lightdm"));
+        assert_eq!(line, Some(admitted(Vec::new())));
+        assert_eq!(
+            status_tier_lines(line.as_ref())[0],
+            "Tier: admitted, not yet live-qualified on this system"
+        );
+        let qualified = TierLine::Tier {
+            tier: Tier::Qualified,
+            unperformed: Vec::new(),
+        };
+        assert_eq!(status_tier_lines(Some(&qualified))[0], "Tier: qualified");
+    }
+
+    /// A refusal is printed with its property and detail, and so is an
+    /// os-release that could not be read or parsed: neither is "admitted",
+    /// and neither is an unknown distribution.
+    #[test]
+    fn status_says_not_admitted_with_the_refusal_reason() {
+        use irlume_common::backend_activation::PlatformReason;
+        use irlume_common::backend_platform::DEBIAN_12;
+        let line = TierLine::NotAdmitted {
+            property: "Manager.Version".to_owned(),
+            detail: "263.1-1".to_owned(),
+        };
+        let lines = status_tier_lines(Some(&line));
+        assert_eq!(
+            lines,
+            ["Tier: not admitted on this system (Manager.Version: 263.1-1)"]
+        );
+        assert!(!lines.join("\n").contains("admitted,"), "{lines:?}");
+
+        let refused = resolve_tier(
+            Ok(&DEBIAN_12),
+            || {
+                Err(Refusal::new(
+                    PlatformReason::Unsupported,
+                    "Manager.Version",
+                    "263.1-1",
+                ))
+            },
+            |_| panic!("no tier for a refused host"),
+        );
+        assert_eq!(refused, Some(line));
+
+        for kind in [io::ErrorKind::InvalidData, io::ErrorKind::PermissionDenied] {
+            let unidentified = resolve_tier(
+                Err(io::Error::new(kind, "malformed os-release")),
+                || panic!("admission is not asked for an unidentified host"),
+                |_| panic!("no tier without admission"),
+            );
+            assert_eq!(
+                unidentified,
+                Some(TierLine::NotAdmitted {
+                    property: "os-release".to_owned(),
+                    detail: "malformed os-release".to_owned(),
+                }),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_says_the_package_lock_is_not_checked() {
+        for tier in [Tier::Admitted, Tier::Qualified] {
+            let lines = status_tier_lines(Some(&TierLine::Tier {
+                tier,
+                unperformed: Vec::new(),
+            }));
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(lines[1], LOCK_NOTE);
+        }
+        let lines = status_tier_lines(Some(&TierLine::NotAdmitted {
+            property: "Manager.Version".to_owned(),
+            detail: "263.1-1".to_owned(),
+        }));
+        assert!(!lines.iter().any(|line| line.contains("lock")), "{lines:?}");
+    }
+
+    #[test]
+    fn status_says_which_checks_need_root() {
+        let lines = status_tier_lines(Some(&admitted(vec![Unperformed {
+            check: "LightDM private view",
+            file: "/run/irlume-lightdm/policy.json".into(),
+        }])));
+        assert_eq!(
+            lines,
+            [
+                "Tier: admitted, not yet live-qualified on this system",
+                LOCK_NOTE,
+                "  Not checked here (needs root): LightDM private view (/run/irlume-lightdm/policy.json); preflight, run by root, checks it.",
+            ]
+        );
+        assert!(!lines.join("\n").contains("not admitted"), "{lines:?}");
     }
 
     #[test]

@@ -391,3 +391,15 @@ fchmod, and a concurrent acquirer then refuses it as malformed. Under
 the shipped AppArmor profile the daemon's first creation logs two
 refused link operations in the audit log; that is expected, because the
 profile cannot name an unnamed inode (#1449).
+
+## Amendment 2026-12-01: admission from a table
+
+Sections 4.2 and 6.3 now read the platform, the systemd version, the
+display manager and the stock unit bytes from one table,
+`crates/irlume-common/src/backend_platform.rs`, instead of fixing Debian 12
+amd64, systemd 252 and LightDM in the code. Debian 12 with LightDM is its
+first row. `irlume auth backend status` and TUI Preferences show a tier,
+admitted or qualified, which is a label read from a qualification record
+and never decides a switch. The full amendment, with the table reference
+and the record format, follows with step 7 of the
+[LiteRT cross-distribution design](../../superpowers/specs/2026-12-01-litert-cross-distro-design.md).

@@ -2458,7 +2458,14 @@ fn pamwrap_greeter_recipe_typed_password_reaches_no_daemon() {
             h.auth_line("optional", "reseal"),
         ],
     );
-    let (ok, out) = h.run("plasmalogin", &["authenticate"], "hunter2\n", None);
+    let (ok, out) = h
+        .run_bounded(
+            "plasmalogin",
+            &["authenticate"],
+            "hunter2\n",
+            Duration::from_secs(30),
+        )
+        .expect("pamtester outlived its deadline");
     assert!(
         ok,
         "the password module must decide a typed password: {out}"

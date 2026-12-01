@@ -195,7 +195,8 @@ alone. fprintd on Debian uses 10 s; that is the reference, not the decision.
 
 Each measurement campaign appends its rows, then one line under them that
 states the campaign's single bound and the row it came from. A change to
-`DAEMON_REPLY_BUDGET` cites its campaign's rows.
+`DAEMON_REPLY_BUDGET` cites its campaign's rows. A campaign with only
+stand-in rows records its line as context and leaves the budget at 25 s.
 
-| Date | Machine | Build identity | Engine | State | Request kind | Stand-in | Unseal time added | Sign-in confirmed | Runs | `M` | Context (ready marker, cold start, `span_us`) |
-| ---- | ------- | -------------- | ------ | ----- | ------------ | -------- | ----------------- | ----------------- | ---- | --- | --------------------------------------------- |
+| Date | Machine | Build identity | Engine | State | Request kind | Stand-in | Unseal time added | Sign-in confirmed | Runs | `M` | Context (ready marker, cold start, `span_us`, confirmed sign-in count, context-only campaign or not) |
+| ---- | ------- | -------------- | ------ | ----- | ------------ | -------- | ----------------- | ----------------- | ---- | --- | ---------------------------------------------------------------------------------------------------- |

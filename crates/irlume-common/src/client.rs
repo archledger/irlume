@@ -1222,6 +1222,97 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn a_closed_connection_returns_before_the_read_budget() {
+        let _g = testenv::lock();
+        let path = sock("closed");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            // Drop without answering: the client reads EOF.
+        });
+        let started = std::time::Instant::now();
+        let err = request_with_timeout(&Request::Ping, Duration::from_secs(25)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.join().unwrap();
+        std::env::remove_var("IRLUME_SOCKET");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_reset_connection_returns_before_the_read_budget() {
+        let _g = testenv::lock();
+        let path = sock("reset");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Wait until the request bytes are queued, then close without
+            // reading them: Linux resets the peer of a Unix stream closed
+            // with unread data.
+            let _ = (&stream).read(&mut [0u8; 1]);
+        });
+        let started = std::time::Instant::now();
+        let err = request_with_timeout(&Request::Ping, Duration::from_secs(25)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.join().unwrap();
+        std::env::remove_var("IRLUME_SOCKET");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_stopped_socket_refuses_at_once() {
+        let _g = testenv::lock();
+        let path = sock("stopped");
+        drop(UnixListener::bind(&path).unwrap()); // bind then close: file remains
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let started = std::time::Instant::now();
+        let err = request_with_timeout(&Request::Ping, Duration::from_secs(25)).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            ),
+            "got: {:?}",
+            err.kind()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        std::env::remove_var("IRLUME_SOCKET");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_silent_daemon_is_held_exactly_to_the_read_budget() {
+        let _g = testenv::lock();
+        let path = sock("silent");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            // Stay silent, holding the connection open, until released.
+            let _ = released.recv();
+        });
+        let started = std::time::Instant::now();
+        let err = request_with_timeout(&Request::Ping, Duration::from_millis(400)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        release.send(()).unwrap();
+        server.join().unwrap();
+        std::env::remove_var("IRLUME_SOCKET");
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A `Read` that hands back one scripted answer per call, so the reader's
     /// loop can be driven through short reads and EINTR without a socket.
     struct Scripted(std::vec::IntoIter<io::Result<Vec<u8>>>);

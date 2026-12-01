@@ -455,7 +455,8 @@ impl PackageLock {
     /// [`PackageLockError::Replaced`] when `db.lck` is no longer the file
     /// irlume created, [`PackageLockError::LeftInPlace`] when the filesystem
     /// refused the exchange and irlume's `db.lck` stays, and
-    /// [`PackageLockError::Io`] for another failure; each names `db.lck`.
+    /// [`PackageLockError::NotReleased`] for another failure; each names
+    /// `db.lck` and the recovery.
     pub fn release(self) -> Result<(), PackageLockError> {
         self.release_with(renameat2_exchange, &mut |_| {})
     }
@@ -493,7 +494,9 @@ impl PacmanLock {
         exchange: Exchange,
         hook: &mut dyn FnMut(ReleaseStep),
     ) -> Result<(), PackageLockError> {
-        let io = |source| PackageLockError::Io {
+        // Any other failure can leave irlume's own `db.lck` in place, and
+        // says how to recover.
+        let io = |source| PackageLockError::NotReleased {
             path: self.path.clone(),
             source,
         };
@@ -573,6 +576,18 @@ pub enum PackageLockError {
     Replaced {
         /// `<db_dir>/db.lck`.
         path: PathBuf,
+    },
+    /// At release, another failure stopped the release, so irlume's own
+    /// `db.lck` may still be in place.
+    #[error(
+        "pacman lock {} could not be released ({source}); irlume's own lock may remain: remove it by hand once no package operation runs",
+        path.display()
+    )]
+    NotReleased {
+        /// `<db_dir>/db.lck`.
+        path: PathBuf,
+        #[source]
+        source: io::Error,
     },
     /// At release, the filesystem refused the exchange, so irlume's own
     /// `db.lck` was left in place.
@@ -708,6 +723,24 @@ fn pacman_lock_from(
     db_dir: &Path,
     exchange: Exchange,
 ) -> Result<PackageLock, PackageLockError> {
+    // The private file's name is drawn before `db.lck` exists, so no step
+    // that can fail on its own sits between the two creations.
+    let private_name = scratch_name("").map_err(|source| PackageLockError::Io {
+        path: db_dir.join(PACMAN_LOCK_NAME),
+        source,
+    })?;
+    pacman_lock_named(base, owner, db_dir, exchange, private_name)
+}
+
+/// [`pacman_lock_from`] with the private file's name given. A test gives
+/// one that is taken.
+fn pacman_lock_named(
+    base: &File,
+    owner: u32,
+    db_dir: &Path,
+    exchange: Exchange,
+    private_name: CString,
+) -> Result<PackageLock, PackageLockError> {
     let path = db_dir.join(PACMAN_LOCK_NAME);
     let untrusted = || PackageLockError::Untrusted { path: path.clone() };
     let io = |source| PackageLockError::Io {
@@ -732,14 +765,20 @@ fn pacman_lock_from(
         }
         Err(error) => return Err(io(error)),
     };
-    let private_name = scratch_name("").map_err(io)?;
+    // From here on every refusal removes the `db.lck` just created. It is
+    // still irlume's: nothing else can have taken a lock irlume holds.
+    let created = match file_identity(&lock) {
+        Ok(created) => created,
+        Err(error) => {
+            let _ = unlink_at(&dir, PACMAN_LOCK);
+            return Err(io(error));
+        }
+    };
     let private = match open_at(&dir, &private_name, CREATE_EXCLUSIVE, 0) {
         Ok(file) => file,
         Err(error) => {
-            // Without a private file the lock cannot be let go safely. The
-            // `db.lck` just created is still irlume's: nothing else can have
-            // taken a lock irlume holds.
-            let _ = unlink_at(&dir, PACMAN_LOCK);
+            // Without a private file the lock cannot be let go safely.
+            remove_if(&dir, PACMAN_LOCK, created);
             return Err(io(error));
         }
     };
@@ -2573,6 +2612,65 @@ mod tests {
             assert_eq!(entries(&dir), ["db.lck"], "the private file is gone");
             fs::remove_file(&lock).unwrap();
         }
+    }
+
+    /// When the private file cannot be made, the `db.lck` just created is
+    /// removed and the error returned.
+    #[test]
+    fn a_failed_pacman_private_file_removes_the_lock_it_created() {
+        let fixture = Fixture::new();
+        let (dir, db_dir) = pacman_dir(&fixture, "var/lib/pacman");
+        let taken = CString::new("db.lck.irlume-taken").unwrap();
+        seed_record(&dir.join("db.lck.irlume-taken"), b"");
+        let refused = pacman_lock_named(
+            &fixture.base,
+            fixture.uid,
+            &db_dir,
+            renameat2_exchange,
+            taken,
+        );
+        assert!(
+            matches!(&refused, Err(PackageLockError::Io { path, source })
+                if *path == db_dir.join("db.lck")
+                    && source.kind() == io::ErrorKind::AlreadyExists),
+            "{refused:?}"
+        );
+        assert_eq!(
+            entries(&dir),
+            ["db.lck.irlume-taken"],
+            "no db.lck is left behind"
+        );
+    }
+
+    fn exchange_failing(_dir: &File, _from: &CStr, _to: &CStr) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    /// A release that fails for another reason says that irlume's own lock
+    /// may remain and how to recover.
+    #[test]
+    fn a_pacman_release_that_fails_otherwise_names_the_recovery() {
+        let fixture = Fixture::new();
+        let (dir, db_dir) = pacman_dir(&fixture, "var/lib/pacman");
+        let lock = dir.join(PACMAN_LOCK_NAME);
+        let held =
+            pacman_lock_from(&fixture.base, fixture.uid, &db_dir, renameat2_exchange).unwrap();
+        let created = identity(&lock);
+        let error = held
+            .release_with(exchange_failing, &mut |_| {})
+            .unwrap_err();
+        assert!(
+            matches!(&error, PackageLockError::NotReleased { path, .. } if *path == db_dir.join("db.lck")),
+            "{error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("irlume's own lock may remain")
+                && text.ends_with("remove it by hand once no package operation runs"),
+            "{text}"
+        );
+        assert_eq!(identity(&lock), created);
+        assert_eq!(entries(&dir), ["db.lck"], "the private file is gone");
     }
 
     #[test]

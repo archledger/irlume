@@ -228,26 +228,54 @@ fn preflight_litert() -> ExitCode {
                 .map_err(ActivationError::Preflight)
         });
     adapter.release();
-    if let Some(recovery) = &adapter.report().package_release {
-        eprintln!("{recovery}");
-    }
-    if let Err(error) = result {
+    let recovery = adapter.report().package_release.clone();
+    if let Err(error) = &result {
         eprintln!("{error}");
         for line in report_details(adapter.report()) {
             eprintln!("{line}");
         }
-        return ExitCode::FAILURE;
+    } else {
+        println!(
+            "LiteRT preflight passed. No units were changed. This does not qualify face sign-in."
+        );
+        if adapter
+            .report()
+            .admitted
+            .as_ref()
+            .is_some_and(|admitted| admitted.socket_service.is_none())
+        {
+            println!("Socket.Service: not available on this manager.");
+        }
     }
-    println!("LiteRT preflight passed. No units were changed. This does not qualify face sign-in.");
-    if adapter
-        .report()
-        .admitted
-        .as_ref()
-        .is_some_and(|admitted| admitted.socket_service.is_none())
-    {
-        println!("Socket.Service: not available on this manager.");
+    // A package lock that could not be let go as it was taken is said last.
+    if let Some(recovery) = &recovery {
+        for line in release_lines("preflight", result.is_ok(), recovery) {
+            eprintln!("{line}");
+        }
     }
-    ExitCode::SUCCESS
+    exit_code(result.is_ok(), recovery.is_some())
+}
+
+/// What a command says when a package lock could not be let go as it was
+/// taken: whether the `command` itself completed, then the recovery, last.
+fn release_lines(command: &str, completed: bool, recovery: &str) -> [String; 2] {
+    let first = if completed {
+        format!("The {command} itself is complete, but a package lock could not be released as it was taken.")
+    } else {
+        "A package lock could not be released as it was taken.".to_owned()
+    };
+    [first, recovery.to_owned()]
+}
+
+/// The exit status: success only when the command succeeded and every
+/// package lock was let go as it was taken. A lock left for an
+/// administrator to remove is a failure a script must see.
+fn exit_code(success: bool, release_failed: bool) -> ExitCode {
+    if success && !release_failed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn report_details(report: &Report) -> impl Iterator<Item = String> + '_ {
@@ -268,19 +296,18 @@ fn change(target: Backend) -> ExitCode {
     for line in reply.stderr {
         eprintln!("{line}");
     }
-    // The switch is decided; a package lock it could not let go as it took
-    // it is said last, with what to do by hand.
-    if let Some(recovery) = &adapter.report().package_release {
-        eprintln!("{recovery}");
-    }
     if reply.passive_status {
         print_status();
     }
-    if reply.success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    // The switch is decided; a package lock it could not let go as it took
+    // it is said last, with what to do by hand.
+    let recovery = &adapter.report().package_release;
+    if let Some(recovery) = recovery {
+        for line in release_lines("switch", reply.success, recovery) {
+            eprintln!("{line}");
+        }
     }
+    exit_code(reply.success, recovery.is_some())
 }
 
 #[derive(Default)]
@@ -461,6 +488,26 @@ mod tests {
 
     fn pending(selection: Selection, reason: PendingReason) -> Result<Selection, ActivationError> {
         Err(ActivationError::Pending { selection, reason })
+    }
+
+    /// A package lock left to be removed by hand fails the command, whatever
+    /// the switch did, and the recovery is said last.
+    #[test]
+    fn a_lock_not_released_as_it_was_taken_fails_the_command() {
+        assert_eq!(exit_code(true, false), ExitCode::SUCCESS);
+        assert_eq!(exit_code(true, true), ExitCode::FAILURE);
+        assert_eq!(exit_code(false, false), ExitCode::FAILURE);
+        assert_eq!(exit_code(false, true), ExitCode::FAILURE);
+        let recovery = "pacman lock /var/lib/pacman/db.lck is no longer the one irlume created; \
+                        remove it by hand once no package operation runs";
+        let [first, last] = release_lines("switch", true, recovery);
+        assert!(
+            first.starts_with("The switch itself is complete"),
+            "{first}"
+        );
+        assert_eq!(last, recovery);
+        let [first, _] = release_lines("preflight", false, recovery);
+        assert!(!first.contains("complete"), "{first}");
     }
 
     #[test]

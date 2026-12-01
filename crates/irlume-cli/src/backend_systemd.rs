@@ -1399,6 +1399,7 @@ impl<H: Host> ActivationOps for Systemd<H> {
                 PackageLockError::Busy { .. } => PlatformReason::Busy,
                 PackageLockError::Untrusted { .. }
                 | PackageLockError::Replaced { .. }
+                | PackageLockError::NotReleased { .. }
                 | PackageLockError::LeftInPlace { .. } => PlatformReason::Unverified,
                 PackageLockError::Io { .. } | PackageLockError::ExchangeUnsupported { .. } => {
                     PlatformReason::Unsupported

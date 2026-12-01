@@ -5931,7 +5931,7 @@ fn tpm_readiness_report() -> Response {
     // An explicit transport (`IRLUME_TCTI`, swtpm or a device elsewhere) is
     // tried even with no standard device node; the reads say what failed.
     if !irlume_core::template_key::tpm_reachable() {
-        let none = "no TPM device".to_owned();
+        let none = irlume_common::tpm_readiness::NO_TPM_DEVICE.to_owned();
         return Response::TpmReadiness {
             identity: Err(none.clone()),
             pcr_bank: Err(none.clone()),

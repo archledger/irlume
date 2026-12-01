@@ -4101,38 +4101,61 @@ pub(crate) fn tpm_device() -> Option<&'static str> {
 /// The doctor's `tpm` check and its line. A device node (`device`, what
 /// [`tpm_device`] found) passes as it always has. Without one, irlumed may
 /// still reach a TPM through an explicit `IRLUME_TCTI` transport, which this
-/// process cannot see, and then seals and loads template keys through it
-/// (#1458): its `RecoveryStatus.tpm_present` for `user` answers that, and a
-/// TPM it reaches passes. When irlumed finds none or cannot be asked, the
-/// device probe decides, as before.
+/// process cannot see (#1458). Only a read proves it: `readiness`, irlumed's
+/// root-only `TpmReadiness` reply, passes when it read the TPM's identity
+/// and fails with its reason when it could not. When that reply cannot be
+/// had (another caller than root, an older or absent irlumed), `ask` gets
+/// `RecoveryStatus` for `user`, whose `tpm_present` says only that a TPM is
+/// configured: unknown when it is, a failure when it is not.
 fn tpm_check(
     device: Option<&str>,
     user: &str,
+    readiness: &std::io::Result<irlume_common::Response>,
     ask: impl FnOnce(&irlume_common::Request) -> std::io::Result<irlume_common::Response>,
 ) -> (crate::doctor_report::State, String) {
     use crate::doctor_report::State;
+    use irlume_common::Response;
     if let Some(d) = device {
         return (State::Pass, format!("[doctor] TPM 2.0: {d} ✓"));
+    }
+    if let Ok(Response::TpmReadiness { identity, .. }) = readiness {
+        return match identity {
+            Ok(_) => (
+                State::Pass,
+                "[doctor] TPM 2.0: reached by irlumed through the explicit transport \
+                 IRLUME_TCTI, with no device node ✓"
+                    .to_owned(),
+            ),
+            Err(reason) if reason == irlume_common::tpm_readiness::NO_TPM_DEVICE => {
+                (State::Fail, TPM_NONE_LINE.to_owned())
+            }
+            Err(reason) => (
+                State::Fail,
+                format!(
+                    "[doctor] TPM 2.0: no device node, and irlumed could not read the TPM \
+                     through IRLUME_TCTI ({reason}) ✗; required for sealing"
+                ),
+            ),
+        };
     }
     let request = irlume_common::Request::RecoveryStatus {
         user: user.to_owned(),
     };
-    if let Ok(irlume_common::Response::RecoveryStatus {
-        tpm_present: true, ..
-    }) = ask(&request)
-    {
-        return (
-            State::Pass,
-            "[doctor] TPM 2.0: reached by irlumed through the explicit transport IRLUME_TCTI, \
-             with no device node ✓"
+    match ask(&request) {
+        Ok(Response::RecoveryStatus {
+            tpm_present: true, ..
+        }) => (
+            State::Unknown,
+            "[doctor] TPM 2.0: IRLUME_TCTI is set for irlumed, with no device node; this \
+             check could not verify the transport (root can)"
                 .to_owned(),
-        );
+        ),
+        _ => (State::Fail, TPM_NONE_LINE.to_owned()),
     }
-    (
-        State::Fail,
-        "[doctor] TPM 2.0: none (/dev/tpmrm0 absent) ✗; required for sealing".to_owned(),
-    )
 }
+
+/// The doctor's `tpm` line when no TPM is found.
+const TPM_NONE_LINE: &str = "[doctor] TPM 2.0: none (/dev/tpmrm0 absent) ✗; required for sealing";
 
 /// What irlumed reported about its TPM ([`irlume_common::Request::TpmReadiness`]), each part
 /// read or the reason it was not.
@@ -6372,16 +6395,19 @@ fn doctor_run(
             report.check_detail("debug-tracing", State::Unknown, logs::DEBUG_UNKNOWN_DETAIL);
         }
     }
+    // What irlumed reads about its TPM: the CLI never opens it (irlumed alone
+    // owns the TPM), and the daemon reads with its own TPM and PCR settings.
+    // Asked once: the `tpm` check reads it too.
+    let readiness = irlume_common::client::request(&irlume_common::Request::TpmReadiness);
     let (state, line) = tpm_check(
         tpm_device(),
         &user_arg(args),
+        &readiness,
         irlume_common::client::request,
     );
     dout!(report, "{line}");
     report.check("tpm", state);
-    // What irlumed reads about its TPM: the CLI never opens it (irlumed alone
-    // owns the TPM), and the daemon reads with its own TPM and PCR settings.
-    let tpm = tpm_readiness(irlume_common::client::request);
+    let tpm = tpm_readiness(move |_| readiness);
     for (id, (state, detail)) in [
         (
             "tpm-firmware",
@@ -7997,15 +8023,35 @@ mod tests {
         assert!(detail.contains("requires root"), "{detail}");
     }
 
-    /// #1458: the `tpm` check agrees with irlumed. A device node passes as
-    /// before, without asking. With no node, a TPM irlumed reaches (through
-    /// an explicit `IRLUME_TCTI` transport, which the CLI cannot see) passes
-    /// and says so; irlumed finding none, or not answering, fails as before.
+    /// #1458: the `tpm` check agrees with irlumed, and claims a TPM is
+    /// reached only when irlumed read one. A device node passes as before,
+    /// without asking. With no node, irlumed's readiness report decides: an
+    /// identity read passes (through an explicit `IRLUME_TCTI` transport,
+    /// which the CLI cannot see); a TPM it could not read fails with the
+    /// reason; a report irlumed has no TPM for fails as before. When the
+    /// report cannot be had (root only, an older or absent irlumed), a
+    /// configured TPM in `RecoveryStatus` is unknown, not a pass, and none
+    /// fails as before.
     #[test]
-    fn the_tpm_check_passes_when_irlumed_reaches_a_tpm_without_a_device_node() {
+    fn the_tpm_check_claims_a_tpm_only_when_irlumed_read_one() {
         use crate::doctor_report::State;
+        use irlume_common::tpm_readiness::{TpmIdentity, NO_TPM_DEVICE};
         use irlume_common::{Request, Response};
-        const FAIL: &str = "[doctor] TPM 2.0: none (/dev/tpmrm0 absent) ✗; required for sealing";
+        let report = |identity: Result<TpmIdentity, String>| -> std::io::Result<Response> {
+            Ok(Response::TpmReadiness {
+                identity,
+                pcr_bank: Err("not read".into()),
+                storage_key: Err("not read".into()),
+                lockout: Err("not read".into()),
+                da_exempt_key: Err("not read".into()),
+                storage_keys: Err("not read".into()),
+            })
+        };
+        let identity = TpmIdentity {
+            manufacturer: "SW".into(),
+            vendor: String::new(),
+            firmware: (1, 0),
+        };
         let status = |tpm_present: bool| {
             move |request: &Request| {
                 assert!(
@@ -8020,31 +8066,64 @@ mod tests {
                 })
             }
         };
+        let not_asked = |_: &Request| -> std::io::Result<Response> { panic!("asked irlumed") };
+        let absent = || -> std::io::Result<Response> { Err(std::io::ErrorKind::NotFound.into()) };
+
+        // A device node passes as before, without asking.
         assert_eq!(
-            tpm_check(Some("/dev/tpmrm0"), "alice", |_| panic!("asked irlumed")),
+            tpm_check(Some("/dev/tpmrm0"), "alice", &absent(), not_asked),
             (State::Pass, "[doctor] TPM 2.0: /dev/tpmrm0 ✓".to_owned())
         );
-        let (state, line) = tpm_check(None, "alice", status(true));
-        assert_eq!(state, State::Pass, "{line}");
+        // irlumed read the TPM through its transport.
+        assert_eq!(
+            tpm_check(None, "alice", &report(Ok(identity)), not_asked),
+            (
+                State::Pass,
+                "[doctor] TPM 2.0: reached by irlumed through the explicit transport \
+                 IRLUME_TCTI, with no device node ✓"
+                    .to_owned()
+            )
+        );
+        // irlumed tried and could not read it.
+        let reason = "tpm: the TPM could not be opened through the explicit transport \
+                      IRLUME_TCTI: response code not recognized";
+        let (state, line) = tpm_check(None, "alice", &report(Err(reason.into())), not_asked);
+        assert_eq!(state, State::Fail, "{line}");
         assert_eq!(
             line,
-            "[doctor] TPM 2.0: reached by irlumed through the explicit transport \
-             IRLUME_TCTI, with no device node ✓"
+            format!(
+                "[doctor] TPM 2.0: no device node, and irlumed could not read the TPM \
+                 through IRLUME_TCTI ({reason}) ✗; required for sealing"
+            )
         );
+        // irlumed has no TPM configured at all.
         assert_eq!(
-            tpm_check(None, "alice", status(false)),
-            (State::Fail, FAIL.to_owned())
+            tpm_check(None, "alice", &report(Err(NO_TPM_DEVICE.into())), not_asked),
+            (State::Fail, TPM_NONE_LINE.to_owned())
         );
-        for reply in [
-            Err(std::io::ErrorKind::NotFound.into()),
+        // The report cannot be had: a configured TPM is not verified.
+        let unverified = "[doctor] TPM 2.0: IRLUME_TCTI is set for irlumed, with no device \
+                          node; this check could not verify the transport (root can)";
+        for readiness in [
+            Ok(Response::Error(
+                "TPM readiness requires root (peer uid 1000)".into(),
+            )),
             Ok(Response::Error("bad request".into())),
-            Ok(Response::Pong),
         ] {
             assert_eq!(
-                tpm_check(None, "alice", |_| reply),
-                (State::Fail, FAIL.to_owned())
+                tpm_check(None, "alice", &readiness, status(true)),
+                (State::Unknown, unverified.to_owned())
+            );
+            assert_eq!(
+                tpm_check(None, "alice", &readiness, status(false)),
+                (State::Fail, TPM_NONE_LINE.to_owned())
             );
         }
+        // irlumed is absent: today's text.
+        assert_eq!(
+            tpm_check(None, "alice", &absent(), |_| absent()),
+            (State::Fail, TPM_NONE_LINE.to_owned())
+        );
     }
 
     /// No reply ever leads the CLI to the TPM: each way of getting none is

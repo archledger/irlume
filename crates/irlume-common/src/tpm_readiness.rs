@@ -9,6 +9,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What every part of the `TpmReadiness` reply carries when irlumed has no
+/// TPM configured at all: no device node and no explicit `IRLUME_TCTI`
+/// transport. Any other error is a TPM irlumed tried and could not read.
+pub const NO_TPM_DEVICE: &str = "no TPM device";
+
 /// What a TPM reports about itself in its fixed properties.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TpmIdentity {

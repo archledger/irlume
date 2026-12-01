@@ -140,9 +140,10 @@ def report_values(source, key):
     return re.findall(REPORT_VALUE.format(key=key), source), literal
 
 
-def run_worker_harness(test, source):
-    """Compiles SOURCE, which includes the stream worker, and returns its standard output; skips beside a
-    virtual machine, as the host is shared with a workstream that runs them."""
+def run_worker_harness(test, source, flags=(), env=None):
+    """Compiles SOURCE, which includes the stream worker, with the compiler FLAGS added, runs it with ENV added
+    and returns its standard output; skips beside a virtual machine, as the host is shared with a workstream
+    that runs them."""
     guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
                            timeout=10)
     if guard.returncode != 1:
@@ -152,12 +153,12 @@ def run_worker_harness(test, source):
         path, binary = Path(temp) / "harness.cpp", Path(temp) / "harness"
         path.write_text(source)
         build = subprocess.run(
-            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1",
+            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1", *flags,
              "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(path), "-o", str(binary)),
             capture_output=True, text=True, timeout=120)
         test.assertEqual(build.returncode, 0, build.stderr)
         run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10,
-                             env={"PATH": os.environ.get("PATH", "/usr/bin")})
+                             env={"PATH": os.environ.get("PATH", "/usr/bin"), **(env or {})})
         test.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
 
@@ -1587,6 +1588,54 @@ class StreamWorkerTests(unittest.TestCase):
     def test_empty_entry_ignores_an_event_after_frame_4(self):
         self.assertEqual(self.harness(4, "0,1,2,3,4,5"), "0-4")
         self.assertEqual(self.harness(4, "0,1", "2,3,4", "5"), "0-4")
+
+    def test_a_copied_buffer_keeps_its_own_plane(self):
+        # QBUF and DQBUF through the worker's buffer helpers, built so that every return copies
+        # (-fno-elide-constructors) and with the address sanitizer, which reports a plane pointer left at a
+        # copied-from object. A fake ioctl reads the queued plane and writes the dequeued one.
+        source = r"""
+#include <cstdarg>
+#include <cstdio>
+#define ioctl fake_ioctl
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+#undef ioctl
+
+static unsigned queued = 0;
+
+extern "C" int fake_ioctl(int, unsigned long request, ...) noexcept
+{
+    va_list ap;
+    va_start(ap, request);
+    v4l2_buffer *b = static_cast<v4l2_buffer *>(va_arg(ap, void *));
+    va_end(ap);
+    if (request == VIDIOC_QBUF) {
+        queued = b->m.planes[0].bytesused;
+        return 0;
+    }
+    if (request == VIDIOC_DQBUF) {
+        b->m.planes[0].bytesused = 4242;
+        b->sequence = 1;
+        b->flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+        b->timestamp.tv_sec = 1;
+        return 0;
+    }
+    errno = ENOTTY;
+    return -1;
+}
+
+int main()
+{
+    queue(3, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 0, 777);
+    const Buffer d = dequeue_imgu(3, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    std::printf("%u %u\n", queued, d.bytesused());
+    return 0;
+}
+"""
+        out = run_worker_harness(self, source, ("-fno-elide-constructors", "-fsanitize=address", "-g"),
+                                 {"ASAN_OPTIONS": "detect_stack_use_after_return=1:detect_leaks=0"})
+        self.assertEqual(out.split(), ["777", "4242"])
 
     def test_words_ok_checks_every_word(self):
         # The worker's frame check on a synthetic frame of frame number 3, 64 words: whole, with one middle

@@ -1016,18 +1016,25 @@ struct Buffer {
     unsigned bytesused() const { return multiplanar(b.type) ? plane.bytesused : b.bytesused; }
 };
 
-// A v4l2_buffer of TYPE and MEMORY for INDEX, its plane pointer set where TYPE is multiplanar.
+// A v4l2_buffer of TYPE and MEMORY for INDEX, with one plane where TYPE is multiplanar. Its plane
+// pointer is not set: a returned object may be a copy, so each caller sets it with planes_of once
+// the object is where the ioctl will use it.
 Buffer buffer_of(uint32_t type, uint32_t memory, unsigned index)
 {
     Buffer buf;
     buf.b.type = type;
     buf.b.memory = memory;
     buf.b.index = index;
-    if (multiplanar(type)) {
-        buf.b.m.planes = &buf.plane;
+    if (multiplanar(type))
         buf.b.length = 1;
-    }
     return buf;
+}
+
+// Points BUF's plane pointer at its own plane where its type is multiplanar; returns its v4l2_buffer.
+v4l2_buffer *planes_of(Buffer &buf)
+{
+    buf.b.m.planes = multiplanar(buf.b.type) ? &buf.plane : nullptr;
+    return &buf.b;
 }
 
 // REQBUFS COUNT of TYPE and MEMORY on FD: exactly COUNT, or the step fails.
@@ -1046,7 +1053,7 @@ void request(int fd, uint32_t type, uint32_t memory, unsigned count)
 uint8_t *map_buffer(int fd, uint32_t type, unsigned index, size_t &length)
 {
     Buffer buf = buffer_of(type, V4L2_MEMORY_MMAP, index);
-    must(fd, VIDIOC_QUERYBUF, &buf.b, "querybuf");
+    must(fd, VIDIOC_QUERYBUF, planes_of(buf), "querybuf");
     const bool output = type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE || type == V4L2_BUF_TYPE_META_OUTPUT;
     length = multiplanar(type) ? buf.plane.length : buf.b.length;
     const off_t offset = multiplanar(type) ? buf.plane.m.mem_offset : buf.b.m.offset;
@@ -1070,7 +1077,7 @@ void queue(int fd, uint32_t type, unsigned index, unsigned bytesused = 0, int dm
     } else {
         buf.b.bytesused = bytesused;
     }
-    must(fd, VIDIOC_QBUF, &buf.b, "qbuf");
+    must(fd, VIDIOC_QBUF, planes_of(buf), "qbuf");
 }
 
 // Whether B carries what the pinned driver gives it: a capture buffer a monotonic timestamp, and an
@@ -1090,7 +1097,7 @@ Buffer dequeue_imgu(int fd, uint32_t type, uint32_t memory = V4L2_MEMORY_MMAP)
     const long deadline = now_ms() + kDequeueMs;
     for (;;) {
         Buffer buf = buffer_of(type, memory, 0);
-        if (xioctl(fd, VIDIOC_DQBUF, &buf.b) == 0) {
+        if (xioctl(fd, VIDIOC_DQBUF, planes_of(buf)) == 0) {
             if (buf.b.flags & V4L2_BUF_FLAG_ERROR)
                 failed("imgu-dqbuf", EIO);
             if (!stamped_as_pinned(buf.b))

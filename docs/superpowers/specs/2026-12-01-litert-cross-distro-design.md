@@ -198,8 +198,9 @@ limit on a sign-in there.
   opened like the receipt, naming the build it qualified by its hashes: the
   daemon image, the receipt and the payload's `SHA256SUMS`. An install is
   qualified only when its own hashes match a record. The record also names,
-  per display-manager row, the PAM stack it was qualified with (the SHA-256
-  of the recipe the exact-recipe check computes), so a changed stack returns
+  per display-manager row, the PAM stack it was qualified with (a SHA-256
+  over the resolved stack: the contents and identity of the service file and
+  of every file it includes or substacks), so a change to any of them returns
   the row to admitted until it is qualified again. The record decides a
   label only; admission stays with the table, so no new trust mechanism is
   needed.

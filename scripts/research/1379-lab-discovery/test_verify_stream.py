@@ -90,6 +90,23 @@ def check_archive(proof, rounds):
                     raise ValueError(f"{proof}: {path} does not match the proof's SHA256SUMS")
 
 
+def reverify_task_receipt(directory):
+    """Re-verifies a per-task stream receipt in DIRECTORY, named for its case, from its serial log, and compares
+    the verdict with the lines saved after its nonce line, a judged-by line left aside as reverify_receipt
+    leaves it."""
+    case = directory.name
+    lines = (directory / "verified.txt").read_text().splitlines()
+    first = [i for i, line in enumerate(lines) if re.fullmatch(r"[0-9a-f]{32} " + re.escape(case), line)]
+    if len(first) != 1:
+        raise ValueError(f"{directory}: verified.txt holds {len(first)} nonce lines of {case}")
+    body = lines[first[0] + 1:]
+    if body and rd.parse_judged_by(body[0]) is not None:
+        body = body[1:]
+    verdict = vs.check_stream(rd.read_serial(directory / "serial.log"), lines[first[0]].split(" ")[0], case, 0)
+    if list(verdict.events + verdict.effects) != body:
+        raise ValueError(f"{directory}: the verdict differs from its verified.txt")
+
+
 def reverify_proof(proof, current=False, required=tuple(rd.CASES), count=None):
     """Re-verifies every receipt of every round under PROOF. Each round holds every case of REQUIRED, by
     default the runner's discovery table (the stream cases differ between the proofs), COUNT receipts if
@@ -1352,11 +1369,24 @@ int main()
                 runs.append((artifacts / task / "cases", cases))
         for share, cases in runs:
             for case in cases:
-                first = [line for line in (share / case / "verified.txt").read_text().splitlines()
-                         if re.fullmatch(r"[0-9a-f]{32} " + re.escape(case), line)]
-                self.assertEqual(len(first), 1, case)
-                nonce = first[0].split(" ")[0]
-                vs.check_stream(rd.read_serial(share / case / "serial.log"), nonce, case, 0)
+                reverify_task_receipt(share / case)
+
+    def test_a_task_receipt_with_a_saved_line_altered_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            receipt = Path(temp) / "stream-ir"
+            receipt.mkdir()
+            (receipt / "serial.log").write_text(stream_ir())
+            verdict = vs.check_stream(stream_ir(), NONCE, "stream-ir", 0)
+            saved = [f"{NONCE} stream-ir"] + list(verdict.events + verdict.effects)
+            for lines in (saved, saved[:1] + [rd.judged_by()] + saved[1:]):
+                (receipt / "verified.txt").write_text("\n".join(lines) + "\n")
+                reverify_task_receipt(receipt)
+            for name, lines in (("an event altered", saved[:2] + ["PID2"] + saved[3:]),
+                                ("a record dropped", saved[:-1]),
+                                ("a record added", saved + [saved[-1]])):
+                (receipt / "verified.txt").write_text("\n".join(lines) + "\n")
+                with self.assertRaisesRegex(ValueError, "differs from its verified.txt", msg=name):
+                    reverify_task_receipt(receipt)
 
 
 def other_digest(line):

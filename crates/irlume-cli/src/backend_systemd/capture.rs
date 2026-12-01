@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! The fixture capture behind `irlume backendcapture`: the adapter's own
+//! read-only snapshot, recorded and written in the schema of
+//! `tests/fixtures/backend-bookworm-252.json`, which the tests replay.
+//!
+//! The schema is an allowlist. The capture writes the unit and manager
+//! properties the snapshot asked for and nothing else the manager said. The
+//! service's `Environment` is taken as admission takes it: an entry admission
+//! ignores is left out, and an entry admission refuses fails the capture,
+//! which names its key and never its value. A tool's standard error is kept
+//! only when it is, byte for byte, a diagnostic the adapter matches.
+
+use super::admit::{
+    environment_entry, not_stock_value, EnvironmentEntry, Identity, DISPLAY_MANAGER, SERVICE_UNIT,
+    SOCKET_UNIT,
+};
+use super::{through_alias, Host, Installed, Systemd, Tool, BUS, MANAGER};
+use irlume_common::backend::{
+    Backend, BackendLeaseKind, PackageLockError, PackageLocks, Selection, SelectionError,
+};
+use irlume_common::backend_platform::{PlatformFamily, FAMILIES};
+use irlume_common::backend_receipt::{VerifiedInstall, DAEMON_PATH};
+use irlume_common::backend_status::BackendStatus;
+use irlume_common::{AtomicWrite, SOCKET_PATH};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::{Duration, Instant};
+
+/// What a property's standard error reads as in the fixture when it is not
+/// a diagnostic the adapter matches.
+pub(crate) const STDERR_NOT_RECORDED: &str = "<stderr not recorded>";
+
+/// The two exec-row signatures, service and socket. Fields 3 to 7 of a row
+/// are its start and exit times and its pid.
+const EXEC_ROWS: [&str; 2] = ["a(sasasttttuii)", "a(sasbttttuii)"];
+
+/// A host that records every tool call and every file lookup it passes on.
+pub(crate) struct Recording<H> {
+    pub inner: H,
+    pub calls: Vec<(Tool, Vec<String>, Output)>,
+    pub named: BTreeMap<String, io::Result<Identity>>,
+}
+
+impl<H: Host> Host for Recording<H> {
+    type Lease = H::Lease;
+
+    fn root(&self) -> bool {
+        self.inner.root()
+    }
+
+    fn family(&mut self) -> io::Result<&'static PlatformFamily> {
+        self.inner.family()
+    }
+
+    fn tool(&mut self, tool: Tool) -> Option<PathBuf> {
+        self.inner.tool(tool)
+    }
+
+    fn run(&mut self, tool: Tool, args: &[&str], deadline: Instant) -> io::Result<Output> {
+        let output = self.inner.run(tool, args, deadline)?;
+        self.calls.push((
+            tool,
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+            output.clone(),
+        ));
+        Ok(output)
+    }
+
+    fn check(
+        &mut self,
+        daemon: &File,
+        arguments: &[&str],
+        environment: &[(OsString, OsString)],
+    ) -> io::Result<Output> {
+        self.inner.check(daemon, arguments, environment)
+    }
+
+    fn status(&mut self, deadline: Instant) -> io::Result<(u32, BackendStatus)> {
+        self.inner.status(deadline)
+    }
+
+    fn now(&self) -> Instant {
+        self.inner.now()
+    }
+
+    fn pause(&mut self, time: Duration) {
+        self.inner.pause(time);
+    }
+
+    fn installed(&mut self) -> io::Result<Option<VerifiedInstall>> {
+        self.inner.installed()
+    }
+
+    fn stock_daemon(&mut self) -> io::Result<File> {
+        self.inner.stock_daemon()
+    }
+
+    fn named(&mut self, path: &str) -> io::Result<Identity> {
+        let found = self.inner.named(path);
+        let kept = match &found {
+            Ok(identity) => Ok(*identity),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        };
+        self.named.insert(path.to_owned(), kept);
+        found
+    }
+
+    fn lease(&mut self, kind: BackendLeaseKind) -> Result<Option<Self::Lease>, SelectionError> {
+        self.inner.lease(kind)
+    }
+
+    fn selection(&mut self) -> Result<Selection, SelectionError> {
+        self.inner.selection()
+    }
+
+    fn publish(&mut self, selection: Selection) -> Result<AtomicWrite, SelectionError> {
+        self.inner.publish(selection)
+    }
+
+    fn remove(&mut self) -> Result<AtomicWrite, SelectionError> {
+        self.inner.remove()
+    }
+
+    fn package_locks(&mut self, locks: &PackageLocks) -> Result<usize, PackageLockError> {
+        self.inner.package_locks(locks)
+    }
+
+    fn release_packages(&mut self) -> Result<(), PackageLockError> {
+        self.inner.release_packages()
+    }
+
+    fn pacman_conf(&mut self) -> io::Result<Identity> {
+        self.inner.pacman_conf()
+    }
+
+    fn executable(&mut self, pid: u32) -> io::Result<Identity> {
+        self.inner.executable(pid)
+    }
+
+    fn bound(&mut self, path: &str) -> io::Result<bool> {
+        self.inner.bound(path)
+    }
+}
+
+/// A borrowed host, so that a caller of [`capture`] keeps its host and can
+/// read it afterwards.
+impl<H: Host> Host for &mut H {
+    type Lease = H::Lease;
+
+    fn root(&self) -> bool {
+        (**self).root()
+    }
+
+    fn family(&mut self) -> io::Result<&'static PlatformFamily> {
+        (**self).family()
+    }
+
+    fn tool(&mut self, tool: Tool) -> Option<PathBuf> {
+        (**self).tool(tool)
+    }
+
+    fn run(&mut self, tool: Tool, args: &[&str], deadline: Instant) -> io::Result<Output> {
+        (**self).run(tool, args, deadline)
+    }
+
+    fn check(
+        &mut self,
+        daemon: &File,
+        arguments: &[&str],
+        environment: &[(OsString, OsString)],
+    ) -> io::Result<Output> {
+        (**self).check(daemon, arguments, environment)
+    }
+
+    fn status(&mut self, deadline: Instant) -> io::Result<(u32, BackendStatus)> {
+        (**self).status(deadline)
+    }
+
+    fn now(&self) -> Instant {
+        (**self).now()
+    }
+
+    fn pause(&mut self, time: Duration) {
+        (**self).pause(time);
+    }
+
+    fn installed(&mut self) -> io::Result<Option<VerifiedInstall>> {
+        (**self).installed()
+    }
+
+    fn stock_daemon(&mut self) -> io::Result<File> {
+        (**self).stock_daemon()
+    }
+
+    fn named(&mut self, path: &str) -> io::Result<Identity> {
+        (**self).named(path)
+    }
+
+    fn lease(&mut self, kind: BackendLeaseKind) -> Result<Option<Self::Lease>, SelectionError> {
+        (**self).lease(kind)
+    }
+
+    fn selection(&mut self) -> Result<Selection, SelectionError> {
+        (**self).selection()
+    }
+
+    fn publish(&mut self, selection: Selection) -> Result<AtomicWrite, SelectionError> {
+        (**self).publish(selection)
+    }
+
+    fn remove(&mut self) -> Result<AtomicWrite, SelectionError> {
+        (**self).remove()
+    }
+
+    fn package_locks(&mut self, locks: &PackageLocks) -> Result<usize, PackageLockError> {
+        (**self).package_locks(locks)
+    }
+
+    fn release_packages(&mut self) -> Result<(), PackageLockError> {
+        (**self).release_packages()
+    }
+
+    fn pacman_conf(&mut self) -> io::Result<Identity> {
+        (**self).pacman_conf()
+    }
+
+    fn executable(&mut self, pid: u32) -> io::Result<Identity> {
+        (**self).executable(pid)
+    }
+
+    fn bound(&mut self, path: &str) -> io::Result<bool> {
+        (**self).bound(path)
+    }
+}
+
+/// Capture what the adapter reads of `host` as a replay fixture, with both
+/// units running. Nothing is started, stopped, locked or written: the
+/// adapter's read-only snapshot runs on the family the host identifies as,
+/// and admission is never asked.
+///
+/// # Errors
+/// A unit that is not running, the host's family that could not be
+/// identified, a read the snapshot could not make, or a service
+/// `Environment` entry admission refuses, named by its key alone.
+pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
+    let recording = Recording {
+        inner: host,
+        calls: Vec::new(),
+        named: BTreeMap::new(),
+    };
+    let mut adapter = Systemd::new(recording, Backend::LiteRt);
+    let family = adapter
+        .host
+        .family()
+        .map_err(|error| format!("os-release: {error}"))?;
+    let snapshot = adapter
+        .snapshot(family)
+        .map_err(|(property, error)| format!("{property}: {}", error.detail()))?;
+    for (unit, state) in [
+        (SERVICE_UNIT, &snapshot.service.state),
+        (SOCKET_UNIT, &snapshot.socket.state),
+    ] {
+        if !state.active() {
+            return Err(format!(
+                "{unit} is {} {}: a capture needs both units running",
+                state.active, state.sub
+            ));
+        }
+    }
+    let [service_object, socket_object] = adapter.objects().map_err(|error| error.detail())?;
+    let bound = adapter
+        .host
+        .bound(SOCKET_PATH)
+        .map_err(|error| format!("{SOCKET_PATH}: {error}"))?;
+    // The daemon, which the replay binds too, and the merged-`/usr` form of
+    // each path the manager printed, which tells the canonical path.
+    let _ = adapter.host.named(DAEMON_PATH);
+    let printed: Vec<String> = adapter.host.named.keys().cloned().collect();
+    for path in printed {
+        if let Some(alias) = merged_form(&path) {
+            let _ = adapter.host.named(&alias);
+        }
+    }
+    let recording = adapter.host;
+
+    let mut running = Map::new();
+    for (unit, object) in [
+        (SERVICE_UNIT, &service_object),
+        (SOCKET_UNIT, &socket_object),
+    ] {
+        running.insert(
+            unit.to_owned(),
+            json!({"object_path": object, "not_available": {}}),
+        );
+    }
+    let mut manager = Map::new();
+    let mut stderr = Map::new();
+    for (tool, args, output) in &recording.calls {
+        if *tool != Tool::Busctl {
+            continue;
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match args.get(3..) {
+            Some(["call", _, _, _, "ListJobs"]) => {
+                manager.insert("ListJobs".to_owned(), parsed(output, "Manager.ListJobs")?);
+            }
+            Some(["get-property", _, object, interface, member]) => {
+                let owner = if *object == MANAGER {
+                    "manager"
+                } else if *object == service_object {
+                    SERVICE_UNIT
+                } else if *object == socket_object {
+                    SOCKET_UNIT
+                } else {
+                    // The display manager's object, kept as
+                    // `display_manager`.
+                    continue;
+                };
+                let interface = interface
+                    .strip_prefix(BUS)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .ok_or_else(|| format!("{interface}: not a systemd interface"))?;
+                let property = format!("{interface}.{member}");
+                if !output.stderr.is_empty() {
+                    let kept = kept_stderr(&property, &output.stderr);
+                    stderr
+                        .entry(owner)
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                        .expect("an object")
+                        .insert(property.clone(), Value::String(kept));
+                }
+                if owner == "manager" {
+                    if output.status.success() {
+                        manager.insert((*member).to_owned(), parsed(output, &property)?);
+                    }
+                    continue;
+                }
+                let unit = running.get_mut(owner).expect("both units");
+                let not_available = unit["not_available"]
+                    .as_object_mut()
+                    .expect("an object")
+                    .entry(interface)
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .expect("a list");
+                if !output.status.success() {
+                    if !not_available.iter().any(|name| name == member) {
+                        not_available.push(json!(member));
+                    }
+                    continue;
+                }
+                let value = allowed(&property, parsed(output, &property)?, family)?;
+                unit[interface][*member] = value;
+            }
+            _ => {}
+        }
+    }
+
+    let mut stopped = running.clone();
+    for (unit, fields) in &mut stopped {
+        fields["Unit"]["ActiveState"] = json!({"type": "s", "data": "inactive"});
+        fields["Unit"]["SubState"] = json!({"type": "s", "data": "dead"});
+        fields["Unit"]["Job"] = json!({"type": "(uo)", "data": [0, "/"]});
+        if unit == SERVICE_UNIT {
+            fields["Service"]["MainPID"] = json!({"type": "u", "data": 0});
+        }
+    }
+
+    let mut files = Map::new();
+    for (path, found) in &recording.named {
+        let Ok(identity) = found else {
+            continue;
+        };
+        let canonical = match merged_form(path) {
+            Some(alias) if matches!(recording.named.get(&alias), Some(Ok(same)) if same == identity) => {
+                alias
+            }
+            _ => path.clone(),
+        };
+        files.insert(
+            path.clone(),
+            json!({"canonical": canonical, "target_device_inode": [identity.0, identity.1]}),
+        );
+    }
+
+    let (display_manager, loaded_aliases) = match &snapshot.display_manager {
+        Some(seen) => (
+            json!({"unit": seen.unit, "object": seen.object}),
+            json!({ (DISPLAY_MANAGER): seen.alias }),
+        ),
+        None => (Value::Null, json!({})),
+    };
+    let mut fixture = json!({
+        "_provenance": {
+            "capture": {"label": label, "manager_version": snapshot.manager.version},
+            "stopped": "STOPPED was not read: it is RUNNING with Unit.ActiveState inactive, Unit.SubState dead, Unit.Job [0, \"/\"] and Service.MainPID 0, and nothing else changed; bound_STOPPED is false",
+            "removed": "the daemon pid, every exec row's start and exit times and pid, every property the adapter does not read, the Service.Environment entries admission ignores, and every standard error that is not a diagnostic the adapter matches (written as <stderr not recorded>)",
+        },
+        "RUNNING": running,
+        "STOPPED": stopped,
+        "manager": manager,
+        "loaded_aliases": loaded_aliases,
+        "display_manager": display_manager,
+        "daemon_executable": DAEMON_PATH,
+        "authentication_socket": {
+            "path": SOCKET_PATH,
+            "bound_RUNNING": bound,
+            "bound_STOPPED": false,
+        },
+        "files": files,
+        "package_architecture": snapshot.package_architecture,
+        "stderr": stderr,
+    });
+    if family.package_manager.database_query().is_some() {
+        fixture["package_db_dir"] = json!(snapshot
+            .package_db_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned()));
+    }
+    Ok(fixture)
+}
+
+/// The path through the merged-`/usr` alias, when it differs.
+fn merged_form(path: &str) -> Option<String> {
+    let alias = through_alias(path, true).ok()?;
+    let alias = alias.to_str()?;
+    (alias != path).then(|| alias.to_owned())
+}
+
+/// A reply as `busctl --json=short` printed it.
+fn parsed(output: &Output, property: &str) -> Result<Value, String> {
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| format!("{property}: the reply is not one JSON document"))
+}
+
+/// What the fixture keeps of a property's standard error: a diagnostic the
+/// adapter matches as it is, anything else not at all.
+fn kept_stderr(property: &str, stderr: &[u8]) -> String {
+    let matched = property == "Socket.Service"
+        && FAMILIES
+            .iter()
+            .flat_map(|family| family.systemd)
+            .any(|major| major.socket_service_absent == stderr);
+    match std::str::from_utf8(stderr) {
+        Ok(text) if matched => text.to_owned(),
+        _ => STDERR_NOT_RECORDED.to_owned(),
+    }
+}
+
+/// A property's reply as the fixture keeps it.
+fn allowed(property: &str, mut value: Value, family: &PlatformFamily) -> Result<Value, String> {
+    match property {
+        "Service.Environment" => return stock_environment(&value, family),
+        "Service.MainPID" => value["data"] = json!(0),
+        _ => {}
+    }
+    if EXEC_ROWS
+        .iter()
+        .any(|signature| value["type"] == *signature)
+    {
+        if let Some(rows) = value["data"].as_array_mut() {
+            for row in rows {
+                if let Some(fields) = row.as_array_mut() {
+                    for field in fields.iter_mut().take(8).skip(3) {
+                        *field = json!(0);
+                    }
+                }
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// The service's environment, by admission's own rule for each entry: a
+/// stock key with its stock value is kept, an entry admission ignores is
+/// left out, and an entry admission refuses fails the capture.
+fn stock_environment(value: &Value, family: &PlatformFamily) -> Result<Value, String> {
+    let refuse = |detail: String| format!("Service.Environment: {detail}");
+    let entries = value["data"]
+        .as_array()
+        .ok_or_else(|| refuse("not a list".to_owned()))?;
+    let stock = family.stock_exec_env();
+    let mut kept = Vec::new();
+    for entry in entries {
+        let text = entry
+            .as_str()
+            .ok_or_else(|| refuse("an entry that is not a string".to_owned()))?;
+        match environment_entry(text, Backend::LiteRt, family).map_err(refuse)? {
+            EnvironmentEntry::Stock { index, value } => {
+                let (name, expected) = stock[index];
+                if value != expected {
+                    return Err(refuse(not_stock_value(name)));
+                }
+                kept.push(entry.clone());
+            }
+            EnvironmentEntry::Ignored => {}
+        }
+    }
+    Ok(json!({"type": value["type"], "data": kept}))
+}
+
+/// Write `fixture` to `output`, a new file of mode 0644.
+///
+/// # Errors
+/// `output` exists, or the file could not be created or written.
+pub(crate) fn create(output: &Path, fixture: &Value) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let failed = |error: io::Error| format!("{}: {error}", output.display());
+    let mut text = serde_json::to_string_pretty(fixture).map_err(|error| error.to_string())?;
+    text.push('\n');
+    // A new file only, never through a link: an existing path is refused.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(output)
+        .map_err(failed)?;
+    // The mode is the fixture's whatever the umask.
+    file.set_permissions(std::fs::Permissions::from_mode(0o644))
+        .map_err(failed)?;
+    file.write_all(text.as_bytes()).map_err(failed)?;
+    file.sync_all().map_err(failed)
+}
+
+/// `irlume backendcapture`: capture the installed host and write it to
+/// `output`, which must not exist.
+///
+/// # Errors
+/// `output` exists, or [`capture`] or [`create`] failed.
+pub(crate) fn write(label: &str, output: &Path) -> Result<(), String> {
+    if output.symlink_metadata().is_ok() {
+        return Err(format!("{} exists; name a new file", output.display()));
+    }
+    let fixture = capture(Installed::default(), label)?;
+    create(output, &fixture)
+}

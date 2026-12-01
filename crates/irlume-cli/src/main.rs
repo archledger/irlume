@@ -101,6 +101,7 @@ const DEV_CMDS: &[&str] = &[
     "verify",
     "enrolldev",
     "suncal",
+    "backendcapture",
 ];
 
 /// Select the machine handler once, for both dispatch and startup diagnostics.
@@ -227,6 +228,7 @@ fn main() -> std::process::ExitCode {
         (Some("padcapture"), _) => pad::padcapture(&args),
         (Some("padreport"), _) => pad::padreport(&args),
         (Some("suncal"), _) => suncal::run(&args),
+        (Some("backendcapture"), _) => backend_capture(&args),
         (Some("liveness"), _) => liveness_probe(&args),
         (Some("enroll"), _) => enroll(&args),
         (Some("profiles"), _) => profiles(profiles_sub(&args), &args),
@@ -3523,6 +3525,27 @@ fn genuine(args: &[String]) -> std::process::ExitCode {
 ///   #4 adapter-v3 validation: raw IR embeddings re-scored through v1 vs the
 ///      banked residZero+ASnorm adapter, with academic impostors, before deploy.
 /// Capture across lighting with `--tag bright` now and `--tag dim` at sunset.
+/// `irlume backendcapture --label TEXT --output FILE.json`: write what the
+/// systemd adapter reads of this host, both irlumed units running, as a
+/// replay fixture. Read-only: no unit is started or stopped, no lock is
+/// taken, and nothing but the new file is written.
+fn backend_capture(args: &[String]) -> std::process::ExitCode {
+    let (Some(label), Some(output)) = (flag(args, "--label"), flag(args, "--output")) else {
+        eprintln!("usage: irlume backendcapture --label TEXT --output FILE.json");
+        return std::process::ExitCode::from(2);
+    };
+    match backend_systemd::capture::write(label, std::path::Path::new(output)) {
+        Ok(()) => {
+            println!("wrote {output}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("irlume backendcapture: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 fn calcapture(args: &[String]) -> std::process::ExitCode {
     let user = user_arg(args);
     let (Some(det_path), Some(model), Some(out)) = (

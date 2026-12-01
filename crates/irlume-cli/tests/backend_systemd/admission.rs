@@ -5,7 +5,8 @@
 //! names the property that failed.
 
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
-use super::backend_systemd::Systemd;
+use super::backend_systemd::capture::{capture, create};
+use super::backend_systemd::{Systemd, BUS, MANAGER};
 use super::scripted::{Phase, Scripted, BOOKWORM_252};
 use irlume_common::backend::Backend;
 use irlume_common::backend_activation::{ActivationOps as _, PlatformReason};
@@ -1374,4 +1375,206 @@ fn each_unit_is_checked_on_its_own() {
             }
         }
     }
+}
+
+/// Every leaf `captured` holds under `path` is the published one at the same
+/// place, apart from the properties `except` names (`Interface.Property`).
+fn agrees(captured: &Value, published: &Value, path: &str, except: &[&str]) {
+    match captured.as_object() {
+        Some(fields) => {
+            for (key, value) in fields {
+                let at = format!("{path}/{key}");
+                if except
+                    .iter()
+                    .any(|skip| at.ends_with(&format!("/{}", skip.replace('.', "/"))))
+                {
+                    continue;
+                }
+                agrees(value, &published[key], &at, except);
+            }
+        }
+        None => assert_eq!(captured, published, "{path}"),
+    }
+}
+
+#[test]
+fn capturing_the_replayed_bookworm_host_reproduces_its_fixture() {
+    let mut host = Scripted::running();
+    let published = host.fixture.clone();
+    let captured = capture(&mut host, "replay").expect("both units run");
+
+    for key in [
+        "RUNNING",
+        "manager",
+        "loaded_aliases",
+        "display_manager",
+        "package_architecture",
+    ] {
+        agrees(&captured[key], &published[key], key, &[]);
+    }
+    assert_eq!(
+        captured["authentication_socket"]["bound_RUNNING"],
+        published["authentication_socket"]["bound_RUNNING"]
+    );
+    assert_eq!(captured["display_manager"]["unit"], "lightdm.service");
+
+    // Every property the replay was asked for is in the capture: as a value,
+    // or as one the manager did not have.
+    let mut asked = 0;
+    let get = format!("get-property {BUS} ");
+    for line in host.log.iter().filter_map(|line| line.split_once(&get)) {
+        let fields: Vec<&str> = line.1.split(' ').collect();
+        let (object, interface, property) = (fields[0], fields[1], fields[2]);
+        let interface = interface.strip_prefix(&format!("{BUS}.")).unwrap();
+        let held = if object == MANAGER {
+            !captured["manager"][property].is_null()
+        } else {
+            let Some(unit) = [SERVICE_UNIT, SOCKET_UNIT]
+                .into_iter()
+                .find(|unit| published["RUNNING"][unit]["object_path"] == object)
+            else {
+                // The display manager's object, which the capture keeps as
+                // `display_manager`.
+                assert_eq!(object, published["display_manager"]["object"], "{line:?}");
+                continue;
+            };
+            let running = &captured["RUNNING"][unit];
+            !running[interface][property].is_null()
+                || running["not_available"][interface]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|name| name == property))
+        };
+        assert!(
+            held,
+            "{object} {interface}.{property} is not in the capture"
+        );
+        asked += 1;
+    }
+    assert!(asked > 100, "the replay was asked for {asked} properties");
+
+    // The derived stopped state is the published one, apart from the exit
+    // the stopped daemon's row records.
+    agrees(
+        &captured["STOPPED"],
+        &published["STOPPED"],
+        "STOPPED",
+        &["Service.ExecStartEx"],
+    );
+    for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+        assert_eq!(
+            captured["STOPPED"][unit]["Unit"]["ActiveState"]["data"],
+            "inactive"
+        );
+    }
+    // The diagnostic the adapter matches for the missing property is kept as
+    // the manager printed it.
+    assert_eq!(
+        captured["stderr"][SOCKET_UNIT]["Socket.Service"],
+        std::str::from_utf8(DEBIAN_12.systemd[0].socket_service_absent).unwrap()
+    );
+
+    // The daemon's pid and an exec row's times and pid are removed; the
+    // command and its exit stay.
+    let mut host = Scripted::running();
+    host.script.running.insert(
+        (SERVICE_UNIT, "Service", "MainPID"),
+        typed("u", json!(4242)),
+    );
+    host.script.running.insert(
+        (SERVICE_UNIT, "Service", "ExecStartEx"),
+        typed(
+            "a(sasasttttuii)",
+            json!([[
+                "/usr/bin/irlumed",
+                ["/usr/bin/irlumed"],
+                [],
+                11,
+                12,
+                13,
+                14,
+                4242,
+                0,
+                0
+            ]]),
+        ),
+    );
+    let captured = capture(&mut host, "replay").expect("both units run");
+    let service = &captured["RUNNING"][SERVICE_UNIT]["Service"];
+    assert_eq!(service["MainPID"], typed("u", json!(0)));
+    assert_eq!(
+        service["ExecStartEx"],
+        published["RUNNING"][SERVICE_UNIT]["Service"]["ExecStartEx"]
+    );
+
+    // A host whose service is not running is not captured, and nothing is
+    // started to make it run.
+    let mut host = Scripted::listening();
+    let refused = capture(&mut host, "replay").expect_err("the service is stopped");
+    assert!(refused.contains(SERVICE_UNIT), "{refused}");
+    assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+}
+
+#[test]
+fn a_capture_writes_no_sensitive_value() {
+    let mut host = Scripted::running();
+    let stock = host.fixture["RUNNING"][SERVICE_UNIT]["Service"]["Environment"].clone();
+    let mut entries = stock["data"].as_array().unwrap().clone();
+    entries.push(json!("FOO=bar"));
+    entries.push(json!("API_TOKEN=s3cr3t-value"));
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "Environment"),
+        typed("as", json!(entries)),
+    );
+    host.script.stderr.insert(
+        (SERVICE_UNIT, "Service", "Type"),
+        "token=s3cr3t-value at /var/opt/example-admin\n",
+    );
+    let captured = capture(&mut host, "replay").expect("admission ignores both entries");
+    let text = serde_json::to_string_pretty(&captured).unwrap();
+    for secret in ["FOO", "API_TOKEN", "s3cr3t-value", "example-admin"] {
+        assert!(!text.contains(secret), "{secret} reached the fixture");
+    }
+    assert!(text.contains("<stderr not recorded>"), "{text}");
+    assert_eq!(
+        captured["RUNNING"][SERVICE_UNIT]["Service"]["Environment"],
+        stock
+    );
+    assert_eq!(
+        captured["STOPPED"][SERVICE_UNIT]["Service"]["Environment"],
+        stock
+    );
+
+    // A key the payload reads, with a value it does not have in the stock
+    // unit, is refused as admission refuses it: by its key alone.
+    let mut host = Scripted::running();
+    let mut entries = stock["data"].as_array().unwrap().clone();
+    entries.push(json!(
+        "IRLUME_CONFIG_DIR=/var/opt/example-admin/secret-config"
+    ));
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "Environment"),
+        typed("as", json!(entries)),
+    );
+    let refused = capture(&mut host, "replay").expect_err("a payload-relevant key");
+    assert!(refused.contains("IRLUME_CONFIG_DIR"), "{refused}");
+    for secret in ["example-admin", "secret-config"] {
+        assert!(!refused.contains(secret), "{refused}");
+    }
+}
+
+#[test]
+fn a_capture_is_written_to_a_new_file_of_mode_0644() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut host = Scripted::running();
+    let captured = capture(&mut host, "replay").expect("both units run");
+    let output = host.dir.join("capture.json");
+    create(&output, &captured).expect("a new file");
+    let written = std::fs::metadata(&output).unwrap();
+    assert_eq!(written.permissions().mode() & 0o7777, 0o644);
+    let read: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(read, captured);
+    // An existing path is refused and left as it was.
+    let refused = create(&output, &json!({})).expect_err("the file exists");
+    assert!(refused.contains("capture.json"), "{refused}");
+    assert_eq!(std::fs::read(&output).unwrap().len() as u64, written.len());
 }

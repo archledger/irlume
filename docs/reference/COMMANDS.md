@@ -364,9 +364,21 @@ bypass the daemon. Not needed for normal use.
 
 `capture`, `eval`, `irbench`, `genuine`, `calcapture`, `normprobe`,
 `liveness`, `selftest align`, `padcapture`, `padreport`, `verify`,
-`enrolldev`, `suncal`
+`enrolldev`, `suncal`, `backendcapture`
 
-Each prints its own usage line when run without arguments. `padcapture` /
+Each prints its own usage line when run without arguments.
+`backendcapture --label TEXT --output FILE.json` opens no camera: it records
+what the inference-backend switch reads of the systemd manager as a test
+fixture, and needs both `irlumed.socket` and `irlumed.service` running. It is
+read-only and needs no root: it asks the manager for unit properties through
+`busctl`, the package manager for its architecture (and pacman for its
+`DBPath`), the identity of the unit files and daemon it names, and the
+kernel's socket table, starts or stops nothing, takes no
+lock, and writes only `FILE.json`, a new file of mode 0644 (an existing path
+is refused). The file holds only what the switch reads: environment entries
+the switch ignores are left out, an entry it refuses fails the capture by its
+key, and other standard error text reads `<stderr not recorded>`. The label is
+written as given. `padcapture` /
 `padreport` are the presentation-attack self-test pair documented in
 [PAD_SELFTEST.md](../security/PAD_SELFTEST.md); `suncal` is the outdoor/sunlight
 calibration analyzer. It reads full-scale 8-bit binary P5 frames with positive,
@@ -392,7 +404,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 46dd33343912128f8284c1bc6ab59fa6603b900f5ce709a4efaf76963e7c3187 -->
+<!-- parser option inventory sha256: 97796ab412456f3ee380dd14edaf563d46014c67c8776f91a3afd1946d026fd0 -->
 
 ```text
 irlume - local face authentication

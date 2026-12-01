@@ -750,6 +750,52 @@ pub(crate) fn paired(service: &State, socket: &State) -> Result<bool, Refusal> {
     Ok(service.active())
 }
 
+/// What admission makes of one `Environment=` entry of the service.
+pub(crate) enum EnvironmentEntry<'a> {
+    /// A stock key, by its index in the family's stock assignments, with the
+    /// value the entry gives it, which may not be the stock one.
+    Stock { index: usize, value: &'a str },
+    /// A key neither the payload nor the loader reads: admission ignores it.
+    Ignored,
+}
+
+/// How admission takes one `Environment=` entry for `target`. The error is
+/// the refusal's detail, which names a key and never a value.
+pub(crate) fn environment_entry<'a>(
+    entry: &'a str,
+    target: Backend,
+    family: &PlatformFamily,
+) -> Result<EnvironmentEntry<'a>, String> {
+    let Some((key, value)) = entry.split_once('=') else {
+        return Err("an entry without `=`".to_owned());
+    };
+    match family
+        .stock_exec_env()
+        .iter()
+        .position(|(name, _)| *name == key)
+    {
+        Some(index) => Ok(EnvironmentEntry::Stock { index, value }),
+        None if matches!(target, Backend::Hybrid)
+            && matches!(
+                key,
+                "IRLUME_IR_ADAPTER" | "IRLUME_PAD_IR" | "IRLUME_PAD_VIT"
+            ) =>
+        {
+            Ok(EnvironmentEntry::Ignored)
+        }
+        None if payload_relevant(key) => Err(format!(
+            "an entry with the payload-relevant key {key}, which the LiteRT contract constrains"
+        )),
+        None if loader_relevant(key) => Err(format!("an entry with the loader-relevant key {key}")),
+        None => Ok(EnvironmentEntry::Ignored),
+    }
+}
+
+/// The refusal of a stock key whose value is not the stock one.
+pub(crate) fn not_stock_value(name: &str) -> String {
+    format!("the stock key {name} does not have its stock value")
+}
+
 /// The family's eight stock assignments, each once with its stock value,
 /// and nothing else that the payload or the loader reads. A refusal names a
 /// key and never a value.
@@ -768,31 +814,19 @@ fn environment(
     let stock_env = family.stock_exec_env();
     let mut stock: Vec<Option<(String, String)>> = vec![None; stock_env.len()];
     for entry in entries {
-        let Some((key, value)) = entry.split_once('=') else {
-            return refuse("an entry without `=`".to_owned());
-        };
-        match stock_env.iter().position(|(name, _)| *name == key) {
-            Some(index) => {
+        match environment_entry(entry, target, family) {
+            Ok(EnvironmentEntry::Stock { index, value }) => {
                 let (name, expected) = stock_env[index];
                 if stock[index].is_some() {
                     return refuse(format!("the stock key {name} appears more than once"));
                 }
                 if value != expected {
-                    return refuse(format!("the stock key {name} does not have its stock value"));
+                    return refuse(not_stock_value(name));
                 }
                 stock[index] = Some((name.to_owned(), value.to_owned()));
             }
-            None if matches!(target, Backend::Hybrid)
-                && matches!(key, "IRLUME_IR_ADAPTER" | "IRLUME_PAD_IR" | "IRLUME_PAD_VIT") => {}
-            None if payload_relevant(key) => {
-                return refuse(format!(
-                    "an entry with the payload-relevant key {key}, which the LiteRT contract constrains"
-                ))
-            }
-            None if loader_relevant(key) => {
-                return refuse(format!("an entry with the loader-relevant key {key}"))
-            }
-            None => {}
+            Ok(EnvironmentEntry::Ignored) => {}
+            Err(detail) => return refuse(detail),
         }
     }
     let mut all = Vec::with_capacity(stock.len());

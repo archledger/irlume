@@ -66,6 +66,9 @@ pub(super) struct Script {
     pub socket_service_timeout: bool,
     /// Raw standard output a test hands back for a property, typed or not.
     pub raw: BTreeMap<(&'static str, &'static str, &'static str), &'static str>,
+    /// What `busctl` also prints on standard error for a property it
+    /// answers.
+    pub stderr: BTreeMap<(&'static str, &'static str, &'static str), &'static str>,
     /// Manager properties a test replaced.
     pub manager: BTreeMap<&'static str, serde_json::Value>,
     /// What the family's architecture query prints (`dpkg
@@ -527,7 +530,16 @@ impl Scripted {
                 if property == "UnitFileState" && self.script.masked.contains(unit) {
                     return success(br#"{"type":"s","data":"masked"}"#);
                 }
-                self.property(unit, interface, property)
+                let mut output = self.property(unit, interface, property);
+                if let Some((_, text)) = self
+                    .script
+                    .stderr
+                    .iter()
+                    .find(|(key, _)| **key == (unit, interface, property))
+                {
+                    output.stderr = text.as_bytes().to_vec();
+                }
+                output
             }
             "call" => {
                 assert_eq!(

@@ -14,6 +14,8 @@
 // binary and from the test that includes it by path.
 #[path = "backend_systemd/admit.rs"]
 pub(crate) mod admit;
+#[path = "backend_systemd/capture.rs"]
+pub(crate) mod capture;
 #[path = "backend_systemd/typed.rs"]
 pub(crate) mod typed;
 

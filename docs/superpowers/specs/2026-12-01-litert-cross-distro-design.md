@@ -230,9 +230,13 @@ In this order, each test first:
   only the face request (P4). The bound applies to each request, so a session
   opening is bounded by the sum of its parts: the wallet-salt helper's limit
   plus each request's budget.
-- P3 The transaction stops the socket before the service and verifies both
-  stopped. With the socket stopped, `connect()` fails at once. The order inside
-  the systemd adapter is verified and pinned by a test.
+- P3 The transaction stops the socket first, then the service, and verifies
+  both stopped. Only with both stopped does `connect()` fail at once. Between
+  the two stops the running daemon still holds the listener it inherited
+  through socket activation, so a client can still connect; a request accepted
+  then is closed when the daemon stops, and P1 makes the client return at once.
+  The "service mid-restart" state of 5.4 measures exactly this window. The
+  order inside the systemd adapter is verified and pinned by a test.
 - P4 Answered from source: a typed, non-empty password returns before any
   daemon request at sign-in (`crates/irlume-pam/src/lib.rs:764-778`). It reaches
   the daemon again when the session opens: every greeter wiring adds
@@ -286,6 +290,7 @@ Several pull requests, in this order:
 3. Arch packaging and the Arch rows for Plasma Login and LightDM, captured
    from archhost. Arch with Plasma Login is the first admitted combination.
 4. The qualification run for Arch with Plasma Login (on the owner's word).
+   Then the Arch SDDM row, after the lessons of steps 3 and 4.
 5. Fedora 44 and 45 rows for Plasma Login and GDM, and the Copr recipe.
 6. Ubuntu 24.04 and 26.04 rows for GDM, SDDM (which covers Kubuntu) and
    LightDM, and the PPA recipe.

@@ -1226,6 +1226,52 @@ class StreamVerifierTests(unittest.TestCase):
         # Only imgu-pipe is granted pipe 0's input node.
         self.assertEqual({name for name, c in vs.STREAM_CASES.items() if "ImgU pipe 0 input" in c.routes}, {"imgu-pipe"})
 
+    def test_only_cio2_routes_get_the_cio2_media_device(self):
+        # The supervisor compiled as the build compiles it, its main renamed: a case is granted the CIO2 media
+        # device and LAB_MEDIA only when one of its routes is not an ImgU route.
+        guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
+                               timeout=10)
+        if guard.returncode != 1:
+            self.skipTest(f"a virtual machine runs on this host (pgrep {guard.returncode}: {guard.stdout.split()}); "
+                          "the supervisor harness is not compiled beside it")
+        boot = rd.HERE.parent / "1379-lab-boot" / "guest"
+        source = r"""
+#include <cstdio>
+#define main supervisor_main
+#include "discovery_supervisor.cpp"
+#undef main
+
+int main()
+{
+    for (const auto &c : kStreamCases)
+        std::printf("%s=%d\n", c.name, needs_cio2_media(c));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
+            path, cgroup, binary = Path(temp) / "harness.cpp", Path(temp) / "cgroup_device.o", Path(temp) / "harness"
+            path.write_text(source)
+            for command in (("gcc", "-std=c17", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-c",
+                             str(boot / "cgroup_device.c"), "-o", str(cgroup)),
+                            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-I", str(boot),
+                             "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(path),
+                             str(rd.HERE / "lab" / "lab_contract.cpp"), str(cgroup), "-o", str(binary))):
+                build = subprocess.run(command, capture_output=True, text=True, timeout=180)
+                self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10, env={"PATH": "/usr/bin"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        granted = dict(line.split("=") for line in run.stdout.split())
+        self.assertEqual(set(granted), set(vs.STREAM_CASES))
+        for name, c in vs.STREAM_CASES.items():
+            want = any(route not in ("ImgU", "ImgU pipe 0 input") for route in c.routes)
+            self.assertEqual(granted[name], "1" if want else "0", name)
+        self.assertEqual(granted["imgu-pipe"], "0")
+        self.assertEqual(granted["imgu-import"], "1")
+        # The grant follows the predicate.
+        supervisor = code_of((rd.HERE / "guest" / "discovery_supervisor.cpp").read_text())
+        self.assertIn("if (needs_cio2_media(c))", supervisor)
+        self.assertNotIn("paths = {cio2->path}", supervisor)
+
     def test_the_case_tables_agree(self):
         # The supervisor's kStreamCases and STREAM_CASES name the same cases, routes, faults and calibration.
         supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()

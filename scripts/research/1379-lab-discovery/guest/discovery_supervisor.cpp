@@ -183,6 +183,14 @@ const std::vector<StreamCase> kStreamCases = {
     {"imgu-import", {"front", "ImgU"}, {}, false, false},
 };
 
+// Whether a case is granted the CIO2 media device and LAB_MEDIA: only when one of its routes is a
+// CIO2 route, not an ImgU one.
+bool needs_cio2_media(const StreamCase &c)
+{
+    return std::any_of(c.routes.begin(), c.routes.end(),
+                       [](const std::string &r) { return r != "ImgU" && r != "ImgU pipe 0 input"; });
+}
+
 const StreamCase *stream_case(const std::string &name)
 {
     for (const auto &c : kStreamCases)
@@ -1275,7 +1283,11 @@ void run_stream_case(const StreamCase &c, const std::vector<MediaNode> &media,
             fail("FRONT_ROUTE");
         return port;
     };
-    std::vector<std::string> paths = {cio2->path}, env = {"LAB_MEDIA=" + cio2->path};
+    std::vector<std::string> paths, env;
+    if (needs_cio2_media(c)) {
+        paths.push_back(cio2->path);
+        env.push_back("LAB_MEDIA=" + cio2->path);
+    }
     for (const auto &route : c.routes) {
         std::string prefix, sensor, receiver, video;
         if (route == "IR") {

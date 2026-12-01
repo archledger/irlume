@@ -764,9 +764,12 @@ static void imgu_stop_streaming(struct vb2_queue *q)
 		imgu_record(&imgu->pipes[i], "stop");
 	}
 	mutex_unlock(&imgu->streaming_lock);
-	/* The frames already submitted complete before any node returns its buffers. */
-	if (stop)
-		flush_work(&imgu->work);
+	/*
+	 * Every stop, not only the first: a frame still in flight holds buffers
+	 * it took off this node's held list, and they must be done before the
+	 * node returns the rest, or vb2 finds the queue still owning one.
+	 */
+	flush_work(&imgu->work);
 	video_device_pipeline_stop(&n->vdev);
 	returned = imgu_return(n, VB2_BUF_STATE_ERROR);
 	imgu_record(p, "returned %s %u error", imgu_node_descs[n->id].label, returned);

@@ -2471,6 +2471,52 @@ fn pamwrap_daemon_failing_before_a_facefirst_password_leaves_it_at_once() {
     }
 }
 
+/// P4's second half: a typed-password sign-in sends `ResealPassword` and
+/// then `UnsealKeyring` when the session opens. A daemon that closes or
+/// resets each of those connections must not hold the session: both session
+/// lines return `PAM_IGNORE` at once, each request fails on its own
+/// connection with no retry, and `pam_permit.so` opens the session.
+#[test]
+#[ignore = "needs pam_wrapper + pamtester (CI installs them; see this file's header)"]
+fn pamwrap_daemon_failing_in_the_session_phase_still_opens_the_session() {
+    for (failure, serve_failing) in FAILING_DAEMONS {
+        // A fresh harness per run gives each daemon its own socket.
+        let Some(h) = Harness::try_new(&format!("session-{failure}")) else {
+            return;
+        };
+        let connections = serve_failing(&h.socket);
+        h.write_service(
+            "irlume-session-closed",
+            &[
+                format!("auth required {}", h.set_items.display()),
+                h.auth_line("required", "reseal"),
+                "auth required pam_permit.so".into(),
+                format!("session required {} reseal", h.module.display()),
+                "session required pam_permit.so".into(),
+            ],
+        );
+        let started = Instant::now();
+        let (ok, out) = h.run(
+            "irlume-session-closed",
+            &["authenticate", "open_session", "close_session"],
+            "",
+            Some("hunter2"),
+        );
+        let elapsed = started.elapsed();
+        assert!(ok, "the session must open when the daemon {failure}: {out}");
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            2,
+            "the reseal, then the delivery query, each on its own connection with \
+             no retry (daemon {failure}): {out}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "a daemon that {failure} must not hold the session, took {elapsed:?}: {out}"
+        );
+    }
+}
+
 /// EOF fails the active PAM conversation; it is not an explicit empty reply.
 /// A failed/cancelled password probe must never start a face or release request.
 #[test]

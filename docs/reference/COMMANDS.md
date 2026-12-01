@@ -45,7 +45,7 @@ Conventions that apply everywhere:
 | `irlume version` | print the installed version (`--version` / `-V` also work); `version --json` uses the public [machine API](MACHINE-API.md) |
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | inspect or select the machine-wide face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores the default. `preflight` is camera-free and reports prerequisites only, never capture success, login readiness, or qualification |
 | `irlume auth consent <status\|required\|hands-free --yes>` | privileged-prompt consent policy (ADR-0018): `required` (default) asks for the literal `yes` before a face attempt on sudo/polkit-class services; `hands-free --yes` is the root-only owner opt-out that waives it |
-| `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches, then the LiteRT tier of this system (see [Inference backend](#inference-backend)). Any user can run it; it never starts the daemon and takes no package lock. Readiness is not authentication qualification |
+| `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches, then the LiteRT tier of this system, or that it is unconfirmed while the system manager is busy (see [Inference backend](#inference-backend)). Any user can run it; it never starts the daemon and takes no package lock. Readiness is not authentication qualification |
 | `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on an admitted system: a distribution family, systemd major and display manager in the admission table. No cameras, selector writes or unit actions |
 | `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
 | `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal, but no LiteRT payload or receipt |
@@ -95,6 +95,9 @@ systemd major and its display manager together, read without root:
 - `Tier: not admitted on this system (<property>: <detail>)`: admission
   refused, and names what it saw. An unreadable `os-release` is reported
   this way.
+- `Tier: unconfirmed (the system manager is busy: <property>: <detail>)`:
+  a systemd job was queued or the manager did not answer in time, so
+  admission decided nothing; run status again.
 
 A distribution that is not in the table prints no tier. The tier is a
 label: selection still requires preflight. After an admitted or qualified

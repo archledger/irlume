@@ -6,7 +6,9 @@ use crate::backend_systemd::{
 };
 use irlume_common::{
     backend::{read_selection, Backend, Selection, SelectionError, SELECTION_PATH},
-    backend_activation::{ActivationError, ActivationOps, PendingReason, UnitsAfterFailedResume},
+    backend_activation::{
+        ActivationError, ActivationOps, PendingReason, PlatformReason, UnitsAfterFailedResume,
+    },
     backend_platform::{installed_family, installed_tier, PlatformFamily, Tier},
     backend_receipt::{trusted_open, Receipt},
     backend_status::{self, BackendReadiness, BackendStatus},
@@ -137,6 +139,9 @@ fn litert_presence(check: impl Fn(&str) -> io::Result<()>) -> LiteRtEligibility 
 pub(crate) enum TierLine {
     /// Admission refused this host: the property and what was seen.
     NotAdmitted { property: String, detail: String },
+    /// The system manager was busy (a queued job, or no answer in time), so
+    /// admission decided nothing: the property and what was seen.
+    Unconfirmed { property: String, detail: String },
     /// Admission admitted this host's row, with the checks it could not
     /// perform for this caller.
     Tier {
@@ -185,6 +190,10 @@ fn resolve_tier(
         });
     }
     Some(match admission() {
+        Err(refusal) if refusal.reason == PlatformReason::Busy => TierLine::Unconfirmed {
+            property: refusal.property,
+            detail: refusal.detail,
+        },
         Err(refusal) => TierLine::NotAdmitted {
             property: refusal.property,
             detail: refusal.detail,
@@ -200,7 +209,7 @@ fn resolve_tier(
 /// does not take, and each check the caller could not perform.
 pub(crate) fn tier_notes(tier: &TierLine) -> Vec<String> {
     match tier {
-        TierLine::NotAdmitted { .. } => Vec::new(),
+        TierLine::NotAdmitted { .. } | TierLine::Unconfirmed { .. } => Vec::new(),
         TierLine::Tier { unperformed, .. } => std::iter::once(PACKAGE_LOCK_NOTE.to_owned())
             .chain(unperformed.iter().map(|skipped| {
                 format!(
@@ -222,6 +231,9 @@ fn status_tier_lines(tier: Option<&TierLine>) -> Vec<String> {
     let first = match tier {
         TierLine::NotAdmitted { property, detail } => {
             format!("Tier: not admitted on this system ({property}: {detail})")
+        }
+        TierLine::Unconfirmed { property, detail } => {
+            format!("Tier: unconfirmed (the system manager is busy: {property}: {detail})")
         }
         TierLine::Tier {
             tier: Tier::Admitted,
@@ -1006,6 +1018,52 @@ mod tests {
             detail: "263.1-1".to_owned(),
         }));
         assert!(!lines.iter().any(|line| line.contains("lock")), "{lines:?}");
+    }
+
+    /// A queued job or a manager that did not answer in time is a moment,
+    /// not a platform verdict: status says the tier is unconfirmed.
+    #[test]
+    fn status_says_unconfirmed_when_the_manager_is_busy() {
+        use irlume_common::backend_activation::PlatformReason;
+        use irlume_common::backend_platform::DEBIAN_12;
+        let line = TierLine::Unconfirmed {
+            property: "Manager.NJobs".to_owned(),
+            detail: "1".to_owned(),
+        };
+        let lines = status_tier_lines(Some(&line));
+        assert_eq!(
+            lines,
+            ["Tier: unconfirmed (the system manager is busy: Manager.NJobs: 1)"]
+        );
+        let text = lines.join("\n");
+        assert!(!text.contains("not admitted"), "{text}");
+        assert!(!text.contains(LOCK_NOTE.trim_start()), "{text}");
+
+        // The refusal the status admission gives for a queued job, as
+        // `status_admission_reports_a_queued_job_as_busy` pins it on the
+        // Debian 12 capture.
+        let busy = resolve_tier(
+            Ok(&DEBIAN_12),
+            || Err(Refusal::new(PlatformReason::Busy, "Manager.NJobs", "1")),
+            |_| panic!("no tier while the manager is busy"),
+        );
+        assert_eq!(busy, Some(line));
+        // Any other refusal stays a verdict.
+        let refused = resolve_tier(
+            Ok(&DEBIAN_12),
+            || {
+                Err(Refusal::new(
+                    PlatformReason::Unverified,
+                    "receipt",
+                    "untrusted",
+                ))
+            },
+            |_| panic!("no tier for a refused host"),
+        );
+        assert!(
+            matches!(refused, Some(TierLine::NotAdmitted { .. })),
+            "{refused:?}"
+        );
     }
 
     #[test]

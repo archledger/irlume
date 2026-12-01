@@ -9159,6 +9159,14 @@ impl App {
                         printable(property),
                         printable(detail)
                     ),
+                    (
+                        LiteRtEligibility::NeedsPreflight,
+                        Some(TierLine::Unconfirmed { property, detail }),
+                    ) => format!(
+                        "  LiteRT: admission unconfirmed on this system ({}: {}).",
+                        printable(property),
+                        printable(detail)
+                    ),
                     (LiteRtEligibility::NeedsPreflight, _) => {
                         "  LiteRT: selection requires CLI preflight.".to_owned()
                     }
@@ -27371,6 +27379,20 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("admitted,"), "{text}");
+        assert!(!text.contains("lock is not checked"), "{text}");
+    }
+
+    #[test]
+    fn backend_page_shows_unconfirmed_when_the_manager_is_busy() {
+        let text = backend_page_with_tier(Some(TierLine::Unconfirmed {
+            property: "Manager.NJobs".to_owned(),
+            detail: "1".to_owned(),
+        }));
+        assert!(
+            text.contains("  LiteRT: admission unconfirmed on this system (Manager.NJobs: 1)."),
+            "{text}"
+        );
+        assert!(!text.contains("not admitted"), "{text}");
         assert!(!text.contains("lock is not checked"), "{text}");
     }
 

@@ -1952,3 +1952,22 @@ fn status_skips_an_unreadable_input_and_names_it() {
     let (_, detail) = adapter.report().refusal.clone().expect("named");
     assert!(detail.contains("/usr/bin/irlumed"), "{detail}");
 }
+
+/// A queued job on the Debian 12 capture refuses the status admission as
+/// busy, naming the manager's job count: a moment, which status shows as
+/// an unconfirmed tier, never as a platform verdict.
+#[test]
+fn status_admission_reports_a_queued_job_as_busy() {
+    let mut host = Scripted::running();
+    host.script.manager.insert("NJobs", typed("u", json!(1)));
+    let refusal = admission_for_status(&mut host).expect_err("a job is queued");
+    assert_eq!(
+        (
+            refusal.reason,
+            refusal.property.as_str(),
+            refusal.detail.as_str()
+        ),
+        (PlatformReason::Busy, "Manager.NJobs", "1")
+    );
+    assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+}

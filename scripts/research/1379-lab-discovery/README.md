@@ -357,19 +357,21 @@ For development on the host:
   host test re-verifies every receipt of its `round*` directories
   through the runner's two calls and compares each verdict with the
   receipt's `verified.txt`, and another re-verifies the per-task receipts
-  beside it. On the default path both skip where the directory is absent;
-  a path set in the variable must exist, or the first test fails. Each
-  round must hold every case of the runner's B03 table, and with
-  `BOOK2_LAB_PROOF_CASES` set, that many receipts. The rounds must hold
-  the same cases, and all their receipts must name one set of judging
-  files with one set of digests, or none; a receipt naming other files
-  than the runner's current list is refused as such. With
-  `BOOK2_LAB_PROOF_CURRENT` set to any non-empty value, the digests a
-  receipt names must be those of the checkout that runs the test; without
-  it they must only agree. A proof directory that holds a `SHA256SUMS`, as
-  an archived proof does, is held to it: a receipt's `verified.txt` or
-  `serial.log` that it does not list, or that differs from it, fails the
-  test. The proof's `boot/` receipts are not read.
+  beside it and compares each verdict with the lines saved after the
+  receipt's nonce line, a `judged-by` line left aside. On the default
+  path both skip where the directory is absent; a path set in the
+  variable must exist, or the first test fails. Each round must hold
+  every case of the runner's B03 table, and with `BOOK2_LAB_PROOF_CASES`
+  set, that many receipts. The rounds must hold the same cases, and all
+  their receipts must name one set of judging files with one set of
+  digests, or none; a receipt naming other files than the runner's
+  current list is refused as such. With `BOOK2_LAB_PROOF_CURRENT` set to
+  any non-empty value, the digests a receipt names must be those of the
+  checkout that runs the test; without it they must only agree. A proof
+  directory that holds a `SHA256SUMS`, as an archived proof does, is held
+  to it: a receipt's `verified.txt` or `serial.log` that it does not list,
+  or that differs from it, fails the test. The proof's `boot/` receipts
+  are not read.
 - The tests that run the build script or the runner skip where
   `/tmp/opencode` is absent, because both refuse any other scratch.
 
@@ -411,7 +413,12 @@ Limits of the simulator:
   (`ipu3-v4l2.c:363-380`). No case reaches it.
 - The pinned driver can complete a parameters buffer `ERROR` when
   `imgu_css_set_parameters` fails (`ipu3.c:267-272`); the model reads and
-  validates no parameters content and always completes it `DONE`.
+  validates no parameters content and completes an accepted parameters
+  buffer `DONE`.
+- For the capture formats the model leaves the caller's colorspace,
+  encoding, quantization and transfer function as they came, where the
+  pinned `imgu_css_fmt_try` sets the colorspace of the negotiated format
+  and resets the three others (`ipu3-css.c:159-163`).
 - Four checks can only refuse a correct run, never pass a wrong one, and
   each such refusal is a recorded rerun, never an edit of the expectation:
   `sensor-stop-fail` when a frame record lands between the refused standby
@@ -448,6 +455,21 @@ a `replace` during an ImgU stream whose input holds a CIO2-exported
 buffer leaves, by vb2's design, that buffer's memory and its device
 reference alive past the CIO2 device's removal until the ImgU's queues
 stop, which the instance's unregister does in its next statement.
+In four paths, each reached by no case and by no sequential client, the
+model does what the pinned driver does: a nonzero parameters payload
+short of the size, queued on a disabled node, completes `ERROR` at queue
+time, before the node's start fails `EINVAL`, as the pinned queue does
+(`ipu3-v4l2.c:363-367`); the start counts the other enabled queues
+through vb2's `start_streaming_called`, which vb2 sets before it calls a
+queue's start, so two last queues started concurrently can let the first
+count the second before its start is admitted, as the pinned
+`imgu_all_nodes_streaming` does (`ipu3-v4l2.c:424-445`); a node started
+in the window between a stop's release of the streaming lock and vb2's
+clearing of that flag can count the stopped node, as in the pinned
+`imgu_vb2_stop_streaming` (`ipu3-v4l2.c:530`); and `S_FMT` after buffers
+are queued changes the format under them, as the pinned
+`imgu_vidioc_s_fmt` does (`ipu3-v4l2.c:837`), while libcamera sets its
+formats before it queues.
 
 ## Frame faults
 

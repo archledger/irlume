@@ -92,17 +92,17 @@ def check_archive(proof, rounds):
 
 def reverify_task_receipt(directory):
     """Re-verifies a per-task stream receipt in DIRECTORY, named for its case, from its serial log, and compares
-    the verdict with the lines saved after its nonce line, a judged-by line left aside as reverify_receipt
-    leaves it."""
+    the verdict with the lines saved after its nonce line, which comes first, a judged-by line right after it
+    left aside, as reverify_receipt does."""
     case = directory.name
     lines = (directory / "verified.txt").read_text().splitlines()
-    first = [i for i, line in enumerate(lines) if re.fullmatch(r"[0-9a-f]{32} " + re.escape(case), line)]
-    if len(first) != 1:
-        raise ValueError(f"{directory}: verified.txt holds {len(first)} nonce lines of {case}")
-    body = lines[first[0] + 1:]
+    header = re.fullmatch(r"([0-9a-f]{32}) " + re.escape(case), lines[0]) if lines else None
+    if header is None:
+        raise ValueError(f"{directory}: verified.txt does not open with the nonce line of {case}")
+    body = lines[1:]
     if body and rd.parse_judged_by(body[0]) is not None:
         body = body[1:]
-    verdict = vs.check_stream(rd.read_serial(directory / "serial.log"), lines[first[0]].split(" ")[0], case, 0)
+    verdict = vs.check_stream(rd.read_serial(directory / "serial.log"), header[1], case, 0)
     if list(verdict.events + verdict.effects) != body:
         raise ValueError(f"{directory}: the verdict differs from its verified.txt")
 
@@ -1381,11 +1381,17 @@ int main()
             for lines in (saved, saved[:1] + [rd.judged_by()] + saved[1:]):
                 (receipt / "verified.txt").write_text("\n".join(lines) + "\n")
                 reverify_task_receipt(receipt)
-            for name, lines in (("an event altered", saved[:2] + ["PID2"] + saved[3:]),
-                                ("a record dropped", saved[:-1]),
-                                ("a record added", saved + [saved[-1]])):
+            differs = "differs from its verified.txt"
+            for name, lines, message in (
+                    ("an event altered", saved[:2] + ["PID2"] + saved[3:], differs),
+                    ("a record dropped", saved[:-1], differs),
+                    ("a record added", saved + [saved[-1]], differs),
+                    ("two records swapped", saved[:-2] + [saved[-1], saved[-2]], differs),
+                    ("a judged-by line later in the body", saved[:3] + [rd.judged_by()] + saved[3:], differs),
+                    ("a line before the nonce", ["development run of stream-ir: not evidence"] + saved,
+                     "does not open with the nonce line")):
                 (receipt / "verified.txt").write_text("\n".join(lines) + "\n")
-                with self.assertRaisesRegex(ValueError, "differs from its verified.txt", msg=name):
+                with self.assertRaisesRegex(ValueError, message, msg=name):
                     reverify_task_receipt(receipt)
 
 

@@ -6,26 +6,41 @@
 //! `tests/fixtures/backend-bookworm-252.json`, which the tests replay.
 //!
 //! The schema is an allowlist. The capture writes the unit and manager
-//! properties the snapshot asked for and nothing else the manager said. The
-//! service's `Environment` is taken as admission takes it: an entry admission
-//! ignores is left out, and an entry admission refuses fails the capture,
-//! which names its key and never its value. The properties through which an
-//! administrator adds a path or a command (drop-ins, environment files,
-//! commands, conditions and asserts) are written only when they are the
-//! family's stock ones; anything else fails the capture, which names the
-//! property and never its value. A tool's standard error is kept only when
-//! it is, byte for byte, a diagnostic the adapter matches.
+//! properties the snapshot asked for and nothing else the manager said;
+//! `Unit.SourcePath`, which the snapshot does not ask for, is never written.
+//! The service's `Environment` is taken as admission takes it: an entry
+//! admission ignores is left out, and an entry admission refuses fails the
+//! capture, which names its key and never its value. The properties through
+//! which an administrator adds a path, a command, an account or a directory
+//! are written only as the family's stock unit has them:
+//!
+//! - every service property admission requires empty (environment files,
+//!   passed and unset variables, `User`, `Group`, `WorkingDirectory`,
+//!   `RootDirectory`, `RootImage`, the bind, read-write, read-only and
+//!   inaccessible path lists, and the runtime, state, cache and logs
+//!   directories), checked by admission's own table;
+//! - each unit's `FragmentPath`, which must be the packaged unit file or its
+//!   `/lib` alias, so the files the capture records are the packaged ones;
+//! - the drop-ins, which must be the packaged one alone, or none;
+//! - every command list, which must hold the stock unit's commands;
+//! - the conditions and asserts, which must be empty.
+//!
+//! Anything else fails the capture, which names the property and never its
+//! value. A tool's standard error is kept only when it is, byte for byte, a
+//! diagnostic the adapter matches.
 
 use super::admit::{
-    environment_entry, not_stock_value, EnvironmentEntry, Identity, DISPLAY_MANAGER, PACMAN_DBPATH,
-    SERVICE_UNIT, SOCKET_UNIT,
+    environment_entry, not_stock_value, stock_empty, EnvironmentEntry, Identity, DISPLAY_MANAGER,
+    PACMAN_DBPATH, SERVICE_UNIT, SOCKET_UNIT,
 };
 use super::{through_alias, Host, Installed, Systemd, Tool, BUS, MANAGER};
 use irlume_common::backend::{
     Backend, BackendLeaseKind, PackageLockError, PackageLocks, Selection, SelectionError,
 };
 use irlume_common::backend_platform::{PlatformFamily, FAMILIES};
-use irlume_common::backend_receipt::{VerifiedInstall, DAEMON_PATH, DROP_IN_PATH};
+use irlume_common::backend_receipt::{
+    VerifiedInstall, DAEMON_PATH, DROP_IN_PATH, SERVICE_PATH, SOCKET_UNIT_PATH,
+};
 use irlume_common::backend_status::BackendStatus;
 use irlume_common::{AtomicWrite, SOCKET_PATH};
 use serde_json::{json, Map, Value};
@@ -252,9 +267,10 @@ impl<H: Host> Host for &mut H {
 /// # Errors
 /// A unit that is not running, the host's family that could not be
 /// identified, a read the snapshot could not make, a service `Environment`
-/// entry admission refuses, named by its key alone, a drop-in, environment
-/// file, command, condition or assert that is not the family's stock one,
-/// named by its property alone, or, on a family with pacman's queries, a
+/// entry admission refuses, named by its key alone, a unit file, drop-in,
+/// command, condition, assert or service property admission requires empty
+/// that is not the family's stock one, named by its property alone, or, on
+/// a family with pacman's queries, a
 /// `pacman-conf DBPath` query that named no absolute directory.
 pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
     let recording = Recording {
@@ -278,6 +294,15 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
             return Err(format!(
                 "{unit} is {} {}: a capture needs both units running",
                 state.active, state.sub
+            ));
+        }
+    }
+    // What admission requires empty, by admission's own table, so the
+    // capture and admission cannot disagree on it.
+    for (property, empty) in stock_empty(&snapshot.service.config) {
+        if !empty {
+            return Err(format!(
+                "{SERVICE_UNIT} {property}: not empty, as no stock unit has it; not captured"
             ));
         }
     }
@@ -487,7 +512,9 @@ fn kept_stderr(property: &str, stderr: &[u8]) -> String {
 
 /// A property of `owner`, one of the two units, as the fixture keeps it.
 /// What an administrator can point at a path or a command is kept only as
-/// the stock unit has it, and otherwise fails the capture by property.
+/// the stock unit has it, and otherwise fails the capture by property. The
+/// service properties in admission's [`stock_empty`] table are checked
+/// before this, on the snapshot.
 fn allowed(
     owner: &str,
     property: &str,
@@ -507,7 +534,25 @@ fn allowed(
                 return refuse("neither empty nor the stock drop-in alone");
             }
         }
-        "Service.EnvironmentFiles" | "Unit.Conditions" | "Unit.Asserts" if !empty => {
+        // Admission compares the unit file by inode with the packaged one;
+        // the capture has no receipt, so it compares the printed path.
+        "Unit.FragmentPath" => {
+            let packaged = if owner == SERVICE_UNIT {
+                SERVICE_PATH
+            } else {
+                SOCKET_UNIT_PATH
+            };
+            let stock = value["data"]
+                .as_str()
+                .and_then(|path| through_alias(path, true).ok())
+                .is_some_and(|path| path == Path::new(packaged));
+            if !stock {
+                return refuse("neither the packaged unit file nor its /lib alias");
+            }
+        }
+        // The service properties admission requires empty are checked
+        // against its own table before any property is written.
+        "Unit.Conditions" | "Unit.Asserts" if !empty => {
             return refuse("not empty, as no stock unit has it");
         }
         _ => {}

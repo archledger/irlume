@@ -408,12 +408,17 @@ read-only and needs no root: it asks the manager for unit properties through
 `DBPath`), the identity of the unit files and daemon it names, and the
 kernel's socket table, starts or stops nothing, takes no
 lock, and writes only `FILE.json`, a new file of mode 0644 (an existing path
-is refused). The file holds only what the switch reads: environment entries
-the switch ignores are left out, an entry it refuses fails the capture by its
-key, and other standard error text reads `<stderr not recorded>`. A drop-in
-other than the packaged one, an environment file, a command other than the
-stock unit's, a condition or an assert fails the capture by its property, as
-does a pacman `DBPath` query that names no directory. The label is
+is refused). The file holds the properties the switch reads, each only as
+the stock unit has it: environment entries the switch ignores are left out,
+an entry it refuses fails the capture by its key, and other standard error
+text reads `<stderr not recorded>`. A unit file other than the packaged one
+or its `/lib` alias, a drop-in other than the packaged one, a command other
+than the stock unit's, a condition or an assert fails the capture by its
+property, as does any value in a service property the switch requires empty
+(an environment file, passed or unset variables, `User`, `Group`,
+`WorkingDirectory`, `RootDirectory`, `RootImage`, a bind, read-write,
+read-only or inaccessible path list, or a runtime, state, cache or logs
+directory) and a pacman `DBPath` query that names no directory. The label is
 written as given. `padcapture` /
 `padreport` are the presentation-attack self-test pair documented in
 [PAD_SELFTEST.md](../security/PAD_SELFTEST.md); `suncal` is the outdoor/sunlight

@@ -1678,6 +1678,114 @@ fn a_capture_refuses_an_environment_file_by_property_alone() {
     );
 }
 
+/// Every service property admission requires empty is refused by the
+/// capture when it is not, by property alone: the capture reads admission's
+/// own table, so the two cannot drift.
+#[test]
+fn a_capture_refuses_what_admission_requires_empty_by_property_alone() {
+    let secret = "/var/opt/example-admin/secret";
+    let text = || typed("s", json!(secret));
+    let names = || typed("as", json!([secret]));
+    let binds = || typed("a(ssbt)", json!([[secret, secret, false, 0]]));
+    let cases: [(&'static str, Value); 16] = [
+        ("User", typed("s", json!("example-admin"))),
+        ("Group", typed("s", json!("example-admin"))),
+        ("WorkingDirectory", text()),
+        ("RootDirectory", text()),
+        ("RootImage", text()),
+        ("BindPaths", binds()),
+        ("BindReadOnlyPaths", binds()),
+        ("ReadWritePaths", names()),
+        ("ReadOnlyPaths", names()),
+        ("InaccessiblePaths", names()),
+        (
+            "PassEnvironment",
+            typed("as", json!(["EXAMPLE_ADMIN_SECRET"])),
+        ),
+        (
+            "UnsetEnvironment",
+            typed("as", json!(["EXAMPLE_ADMIN_SECRET"])),
+        ),
+        ("RuntimeDirectory", typed("as", json!(["example-admin"]))),
+        ("StateDirectory", typed("as", json!(["example-admin"]))),
+        ("CacheDirectory", typed("as", json!(["example-admin"]))),
+        ("LogsDirectory", typed("as", json!(["example-admin"]))),
+    ];
+    for (property, value) in cases {
+        capture_refuses(
+            property,
+            &DEBIAN_12,
+            service("Service", property, value),
+            &format!("Service.{property}"),
+            &["example-admin", "EXAMPLE_ADMIN", "secret"],
+        );
+    }
+}
+
+/// A unit loaded from anywhere but the packaged file, or its `/lib` alias,
+/// is not captured, and the refusal names the property alone. The Debian
+/// replay loads both units through `/lib`, the Arch capture through
+/// `/usr/lib`, and both are captured.
+#[test]
+fn a_capture_refuses_a_unit_file_other_than_the_packaged_one_by_property_alone() {
+    for (unit, path) in [
+        (SERVICE_UNIT, "/etc/systemd/system/irlumed.service"),
+        (SOCKET_UNIT, "/etc/systemd/system/irlumed.socket"),
+    ] {
+        capture_refuses(
+            &format!("{unit} from /etc"),
+            &DEBIAN_12,
+            |host: &mut Scripted| {
+                // The administrator's copy is a trusted file, as root's own
+                // override in /etc is, so the snapshot resolves it.
+                host.script.local_drop_ins.insert(path);
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "FragmentPath"), typed("s", json!(path)));
+            },
+            "Unit.FragmentPath",
+            &["/etc/systemd", path],
+        );
+    }
+    let mut host = Scripted::running();
+    let captured = capture(&mut host, "replay").expect("the /lib alias");
+    assert_eq!(
+        captured["RUNNING"][SERVICE_UNIT]["Unit"]["FragmentPath"]["data"],
+        "/lib/systemd/system/irlumed.service"
+    );
+    let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let captured = capture(&mut host, "replay").expect("the packaged path");
+    assert_eq!(
+        captured["RUNNING"][SOCKET_UNIT]["Unit"]["FragmentPath"]["data"],
+        "/usr/lib/systemd/system/irlumed.socket"
+    );
+}
+
+/// The adapter never reads `Unit.SourcePath`, so the capture never writes
+/// it, whatever the manager would answer: the published Debian fixture has
+/// it, the capture of the same host does not.
+#[test]
+fn a_capture_never_records_the_source_path() {
+    let mut host = Scripted::running();
+    for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+        host.script.replaced.insert(
+            (unit, "Unit", "SourcePath"),
+            typed("s", json!("/var/opt/example-admin/generator")),
+        );
+        assert!(!host.fixture["RUNNING"][unit]["Unit"]["SourcePath"].is_null());
+    }
+    let captured = capture(&mut host, "replay").expect("both units run");
+    for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+        assert!(
+            captured["RUNNING"][unit]["Unit"]["SourcePath"].is_null(),
+            "{unit}"
+        );
+    }
+    assert!(!host.asked("SourcePath"), "{:?}", host.log);
+    let text = serde_json::to_string(&captured).unwrap();
+    assert!(!text.contains("example-admin"), "{text}");
+}
+
 #[test]
 fn a_capture_refuses_a_command_other_than_the_stock_one_by_property_alone() {
     capture_refuses(

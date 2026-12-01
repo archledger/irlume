@@ -537,46 +537,7 @@ pub(crate) fn admit(
     if let Some((property, rows)) = config.other_exec.iter().find(|(_, rows)| **rows != 0) {
         return refuse(Unsupported, property, format!("{rows} rows"));
     }
-    for (property, empty) in [
-        (
-            "Service.EnvironmentFiles",
-            config.environment_files.is_empty(),
-        ),
-        (
-            "Service.PassEnvironment",
-            config.pass_environment.is_empty(),
-        ),
-        (
-            "Service.UnsetEnvironment",
-            config.unset_environment.is_empty(),
-        ),
-        ("Service.User", config.user.is_empty()),
-        ("Service.Group", config.group.is_empty()),
-        (
-            "Service.WorkingDirectory",
-            config.working_directory.is_empty(),
-        ),
-        ("Service.RootDirectory", config.root_directory.is_empty()),
-        ("Service.RootImage", config.root_image.is_empty()),
-        (
-            "Service.RuntimeDirectory",
-            config.runtime_directory.is_empty(),
-        ),
-        ("Service.StateDirectory", config.state_directory.is_empty()),
-        ("Service.CacheDirectory", config.cache_directory.is_empty()),
-        ("Service.LogsDirectory", config.logs_directory.is_empty()),
-        ("Service.BindPaths", config.bind_paths.is_empty()),
-        (
-            "Service.BindReadOnlyPaths",
-            config.bind_read_only_paths.is_empty(),
-        ),
-        ("Service.ReadWritePaths", config.read_write_paths.is_empty()),
-        ("Service.ReadOnlyPaths", config.read_only_paths.is_empty()),
-        (
-            "Service.InaccessiblePaths",
-            config.inaccessible_paths.is_empty(),
-        ),
-    ] {
+    for (property, empty) in stock_empty(config) {
         if !empty {
             return refuse(Unsupported, property, "not empty".to_owned());
         }
@@ -722,6 +683,52 @@ pub(crate) fn admit(
         },
         package_locks,
     })
+}
+
+/// The service properties the stock layout leaves empty, each with whether
+/// `config` leaves it empty. Admission refuses the first that is not; the
+/// fixture capture reads the same table and records none that is not.
+pub(crate) fn stock_empty(config: &ServiceConfig) -> [(&'static str, bool); 17] {
+    [
+        (
+            "Service.EnvironmentFiles",
+            config.environment_files.is_empty(),
+        ),
+        (
+            "Service.PassEnvironment",
+            config.pass_environment.is_empty(),
+        ),
+        (
+            "Service.UnsetEnvironment",
+            config.unset_environment.is_empty(),
+        ),
+        ("Service.User", config.user.is_empty()),
+        ("Service.Group", config.group.is_empty()),
+        (
+            "Service.WorkingDirectory",
+            config.working_directory.is_empty(),
+        ),
+        ("Service.RootDirectory", config.root_directory.is_empty()),
+        ("Service.RootImage", config.root_image.is_empty()),
+        (
+            "Service.RuntimeDirectory",
+            config.runtime_directory.is_empty(),
+        ),
+        ("Service.StateDirectory", config.state_directory.is_empty()),
+        ("Service.CacheDirectory", config.cache_directory.is_empty()),
+        ("Service.LogsDirectory", config.logs_directory.is_empty()),
+        ("Service.BindPaths", config.bind_paths.is_empty()),
+        (
+            "Service.BindReadOnlyPaths",
+            config.bind_read_only_paths.is_empty(),
+        ),
+        ("Service.ReadWritePaths", config.read_write_paths.is_empty()),
+        ("Service.ReadOnlyPaths", config.read_only_paths.is_empty()),
+        (
+            "Service.InaccessiblePaths",
+            config.inaccessible_paths.is_empty(),
+        ),
+    ]
 }
 
 /// Whether the two units are both running or both stopped. One running and

@@ -441,10 +441,13 @@ short or repeat stays armed into the next stream of one boot; a stage
 record reads the queue's accumulated bitmap, so a `cio2_hw_exit` run
 twice in one generation could set both bits of a pair, and the lab never
 suspends; an `ends` sequence is read as a number, so `ends done 01`
-reads as `done 1`; and the stream verifier refuses a worker record after
-a worker release only, so a `supervisor` or `kernel` exact record's
-place relative to the releases is unpinned, as in the discovery
-verifier.
+reads as `done 1`; the stream verifier refuses a worker record after a
+worker release only, so a `supervisor` or `kernel` exact record's place
+relative to the releases is unpinned, as in the discovery verifier; and
+a `replace` during an ImgU stream whose input holds a CIO2-exported
+buffer leaves, by vb2's design, that buffer's memory and its device
+reference alive past the CIO2 device's removal until the ImgU's queues
+stop, which the instance's unregister does in its next statement.
 
 ## Frame faults
 

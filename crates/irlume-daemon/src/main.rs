@@ -745,13 +745,14 @@ fn startup_tpm_reachable() -> bool {
 
 /// The line irlumed journals at start when `IRLUME_TCTI` names an explicit
 /// transport (#1458), so the administrator sees where template keys seal.
-/// The variable's value is not journaled. `None` when it is not set, or
+/// It states the configuration; nothing has opened the transport yet. The
+/// variable's value is not journaled. `None` when it is not set, or
 /// not UTF-8, which the TPM layer ignores.
 fn explicit_transport_note() -> Option<&'static str> {
     std::env::var("IRLUME_TCTI").is_ok().then_some(
-        "irlumed: IRLUME_TCTI is set: template keys seal and load through that explicit TPM \
-         transport only, as keyring secrets do, and an unreachable transport fails instead of \
-         writing templates as plaintext",
+        "irlumed: IRLUME_TCTI is set: an explicit TPM transport is configured, and template \
+         keys and keyring secrets use only it when it answers; when it does not, a seal fails \
+         instead of writing templates as plaintext",
     )
 }
 
@@ -28739,9 +28740,10 @@ mod tests {
         );
     }
 
-    /// #1458: when `IRLUME_TCTI` is set, irlumed says at start that template
-    /// keys seal through that explicit transport, without journaling the
-    /// variable's value; without it, nothing is said.
+    /// #1458: when `IRLUME_TCTI` is set, irlumed says at start that an
+    /// explicit transport is configured and that template keys use it when
+    /// it answers (a configuration, not a reach it verified), without
+    /// journaling the variable's value; without it, nothing is said.
     #[test]
     fn an_explicit_transport_is_journaled_at_start_without_its_value() {
         let _g = env_lock();
@@ -28756,7 +28758,13 @@ mod tests {
             None => std::env::remove_var("IRLUME_TCTI"),
         }
         let line = with.expect("a note with the transport set");
-        assert!(line.contains("template keys seal"), "{line}");
+        // The configuration, not a reach nothing has tried yet.
+        assert!(line.contains("is configured"), "{line}");
+        assert!(line.contains("when it answers"), "{line}");
+        assert!(
+            !line.contains("template keys seal and load through"),
+            "{line}"
+        );
         assert!(line.contains("IRLUME_TCTI"), "{line}");
         assert!(!line.contains("swtpm") && !line.contains("2321"), "{line}");
         assert_eq!(without, None);

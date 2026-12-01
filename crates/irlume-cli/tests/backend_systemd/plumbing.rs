@@ -405,3 +405,37 @@ fn the_checker_s_own_words_name_its_typed_reason() {
         assert_eq!(checker_reason(code, line), reason, "{line:?}");
     }
 }
+
+/// pacman reads its configuration with `src/common/ini.c`: lines are
+/// trimmed, a `#` first is a comment, `[name]` opens a section and a key is
+/// what precedes the first `=`.
+#[test]
+fn an_include_in_pacman_options_is_found_as_pacman_reads_it() {
+    use super::backend_systemd::admit::options_include;
+    let stock = "[options]\nHoldPkg = pacman glibc\n#Include = /etc/x\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n";
+    assert!(
+        !options_include(stock),
+        "a repository's Include is not one in [options]"
+    );
+    for text in [
+        "[options]\nInclude = /etc/pacman.d/options.conf\n",
+        "[options]\n  Include=/etc/x  \n",
+        "[core]\nServer = x\n[options]\nInclude = /etc/x\n",
+    ] {
+        assert!(options_include(text), "{text:?}");
+    }
+    assert!(!options_include("[options]\nIncludes = /etc/x\n"));
+}
+
+#[test]
+fn the_architecture_refusal_names_the_family_query() {
+    use super::backend_systemd::admit::architecture_property;
+    use irlume_common::backend_platform::PackageManager;
+    for manager in [PackageManager::Dpkg, PackageManager::Pacman] {
+        let (command, args, _) = manager.architecture_query();
+        assert_eq!(
+            architecture_property(manager),
+            format!("{} {}", command.basename(), args.join(" "))
+        );
+    }
+}

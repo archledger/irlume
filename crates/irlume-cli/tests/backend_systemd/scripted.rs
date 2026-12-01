@@ -5,12 +5,13 @@
 //!
 //! Every tool call goes through the same fixed arguments the adapter
 //! production code sends, and is answered with the typed reply the capture
-//! recorded, as `busctl --json=short` prints it. No real `busctl`, `systemctl`
-//! or `dpkg` runs. A test mutates one reply, scripts one refusal, and reads
+//! recorded, as `busctl --json=short` prints it. No real `busctl`,
+//! `systemctl`, `dpkg` or `pacman-conf` runs. A test mutates one reply, scripts one refusal, and reads
 //! the log of everything the adapter asked for, in order.
 
 use irlume_common::backend::{
-    BackendLeaseKind, Selection, SelectionError, ENGINE_LOCK_PATH, SELECTION_PATH,
+    package_lock_count, BackendLeaseKind, PackageLockError, PackageLocks, Selection,
+    SelectionError, ENGINE_LOCK_PATH, SELECTION_PATH,
 };
 use irlume_common::backend_platform::{PlatformFamily, DEBIAN_12};
 use irlume_common::backend_receipt::VerifiedInstall;
@@ -67,8 +68,15 @@ pub(super) struct Script {
     pub raw: BTreeMap<(&'static str, &'static str, &'static str), &'static str>,
     /// Manager properties a test replaced.
     pub manager: BTreeMap<&'static str, serde_json::Value>,
-    /// What `dpkg --print-architecture` prints; `None` fails the call.
-    pub dpkg: Option<&'static str>,
+    /// What the family's architecture query prints (`dpkg
+    /// --print-architecture` or `pacman-conf Architecture`); `None` fails
+    /// the call.
+    pub architecture: Option<&'static str>,
+    /// What each `pacman-conf DBPath` prints, in order; `None` fails that
+    /// call. Past the last one it prints `/var/lib/pacman/`.
+    pub dbpath: VecDeque<Option<&'static str>>,
+    /// `/etc/pacman.conf` is another file from its second read on.
+    pub pacman_conf_replaced: bool,
     /// The manager has no unit of this name loaded.
     pub unloaded: BTreeSet<&'static str>,
     /// A stop of this unit is refused, as a failed job is.
@@ -127,6 +135,8 @@ pub(super) struct Scripted {
     pub fixture: serde_json::Value,
     /// The family the host identifies as.
     pub family: &'static PlatformFamily,
+    /// The identity lookup fails with this kind instead.
+    pub family_error: Option<io::ErrorKind>,
     pub phase: BTreeMap<&'static str, Phase>,
     pub script: Script,
     /// Everything the adapter asked for, in order.
@@ -141,9 +151,9 @@ pub(super) struct Scripted {
     pub contended: BTreeSet<&'static str>,
     pub directory: bool,
     pub missing_fence: bool,
-    /// The package locks a test scripts; `None` admits two, as the stock
-    /// host has both files.
-    pub package_locks: Option<Result<usize, irlume_common::backend::PackageLockError>>,
+    /// The package locks a test scripts; `None` takes as many as the lock
+    /// set has: both of dpkg's files, as the stock host has, or pacman's one.
+    pub package_locks: Option<Result<usize, PackageLockError>>,
     pub packages_released: usize,
     pub checker: Option<Output>,
     pub checker_environment: Vec<(OsString, OsString)>,
@@ -152,6 +162,7 @@ pub(super) struct Scripted {
     pub installed_fails_at: Option<usize>,
     pub changed_daemon_at: Option<usize>,
     installed_calls: usize,
+    pacman_conf_reads: usize,
     pub bound: bool,
     clock: Instant,
     /// How much time the adapter has waited on this host's clock.
@@ -183,7 +194,7 @@ impl Scripted {
         assert!(!made.is_null(), "{}", io::Error::last_os_error());
         let dir = PathBuf::from(OsString::from_vec(template[..template.len() - 1].to_vec()));
         let mut files = BTreeMap::new();
-        for name in ["daemon", "service", "socket", "drop-in"] {
+        for name in ["daemon", "service", "socket", "drop-in", "pacman.conf"] {
             files.insert(
                 name,
                 OpenOptions::new()
@@ -203,15 +214,16 @@ impl Scripted {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(fixture["dpkg_architecture"], "amd64");
+        assert_eq!(fixture["package_architecture"], "amd64");
         let script = Script {
             root: true,
-            dpkg: Some("amd64"),
+            architecture: Some(family.package_manager.architecture_query().2),
             ..Script::default()
         };
         Self {
             fixture,
             family,
+            family_error: None,
             phase: BTreeMap::from([(SERVICE_UNIT, phase), (SOCKET_UNIT, phase)]),
             script,
             log: Vec::new(),
@@ -232,6 +244,7 @@ impl Scripted {
             installed_fails_at: None,
             changed_daemon_at: None,
             installed_calls: 0,
+            pacman_conf_reads: 0,
             bound: true,
             clock: Instant::now(),
             paused: Duration::ZERO,
@@ -621,7 +634,10 @@ impl super::backend_systemd::Host for Scripted {
     }
 
     fn family(&mut self) -> io::Result<&'static PlatformFamily> {
-        Ok(self.family)
+        match self.family_error {
+            Some(kind) => Err(io::Error::new(kind, "scripted os-release")),
+            None => Ok(self.family),
+        }
     }
 
     fn run(&mut self, tool: Tool, args: &[&str], _deadline: Instant) -> io::Result<Output> {
@@ -640,11 +656,23 @@ impl super::backend_systemd::Host for Scripted {
             Tool::Systemctl => self.systemctl(args),
             Tool::Dpkg => {
                 assert_eq!(args, ["--print-architecture"], "{args:?}");
-                match self.script.dpkg {
+                match self.script.architecture {
                     Some(architecture) => success(format!("{architecture}\n").as_bytes()),
                     None => failure("dpkg: error: cannot open database\n"),
                 }
             }
+            Tool::PacmanConf => match args {
+                ["Architecture"] => match self.script.architecture {
+                    Some(architecture) => success(format!("{architecture}\n").as_bytes()),
+                    None => failure("error parsing '/etc/pacman.conf'\n"),
+                },
+                ["DBPath"] => match self.script.dbpath.pop_front() {
+                    None => success(b"/var/lib/pacman/\n"),
+                    Some(Some(path)) => success(format!("{path}\n").as_bytes()),
+                    Some(None) => failure("error parsing '/etc/pacman.conf'\n"),
+                },
+                other => panic!("a pacman-conf query outside the contract: {other:?}"),
+            },
         };
         Ok(output)
     }
@@ -812,14 +840,36 @@ impl super::backend_systemd::Host for Scripted {
         std::mem::replace(&mut self.removal, Ok(AtomicWrite::Durable))
     }
 
-    fn package_locks(&mut self) -> Result<usize, irlume_common::backend::PackageLockError> {
-        self.log.push("package-locks".to_owned());
-        self.package_locks.take().unwrap_or(Ok(2))
+    fn package_locks(&mut self, locks: &PackageLocks) -> Result<usize, PackageLockError> {
+        let manager = match locks {
+            PackageLocks::Dpkg => {
+                self.log.push("package-locks".to_owned());
+                irlume_common::backend_platform::PackageManager::Dpkg
+            }
+            PackageLocks::Pacman { db_dir } => {
+                self.log
+                    .push(format!("package-locks:pacman:{}", db_dir.display()));
+                irlume_common::backend_platform::PackageManager::Pacman
+            }
+        };
+        self.package_locks
+            .take()
+            .unwrap_or(Ok(package_lock_count(manager)))
     }
 
-    fn release_packages(&mut self) {
+    fn release_packages(&mut self) -> Result<(), PackageLockError> {
         self.log.push("package-locks-released".to_owned());
         self.packages_released += 1;
+        Ok(())
+    }
+
+    fn pacman_conf(&mut self) -> io::Result<super::backend_systemd::admit::Identity> {
+        self.log.push("named:/etc/pacman.conf".to_owned());
+        self.pacman_conf_reads += 1;
+        if self.script.pacman_conf_replaced && self.pacman_conf_reads > 1 {
+            return Ok(self.identity("drop-in"));
+        }
+        Ok(self.identity("pacman.conf"))
     }
 
     fn executable(&mut self, pid: u32) -> io::Result<super::backend_systemd::admit::Identity> {

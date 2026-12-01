@@ -9,13 +9,14 @@
 //! fixture captured it. A refusal names the property. Nothing here reads
 //! anything: the adapter reads, this decides.
 
-use irlume_common::backend::Backend;
+use irlume_common::backend::{Backend, PackageLocks};
 use irlume_common::backend_activation::PlatformReason;
 use irlume_common::backend_env::payload_relevant;
-use irlume_common::backend_platform::PlatformFamily;
+use irlume_common::backend_platform::{PackageManager, PlatformFamily};
 use irlume_common::backend_receipt::{DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH};
 use irlume_common::SOCKET_PATH;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// A file's identity on this machine: its device and inode.
 pub(crate) type Identity = (u64, u64);
@@ -26,6 +27,10 @@ pub(crate) const SERVICE_UNIT: &str = "irlumed.service";
 pub(crate) const SOCKET_UNIT: &str = "irlumed.socket";
 /// The alias systemd resolves to the installed display manager.
 pub(crate) const DISPLAY_MANAGER: &str = "display-manager.service";
+/// The file `pacman-conf` reads by default (pacman-conf(8), `--config`).
+pub(crate) const PACMAN_CONF: &str = "/etc/pacman.conf";
+/// How a refusal names pacman's database-directory query.
+pub(crate) const PACMAN_DBPATH: &str = "pacman-conf DBPath";
 /// The directories a unit's drop-ins may be loaded from.
 const UNIT_ROOTS: [&str; 3] = [
     "/etc/systemd/system",
@@ -201,8 +206,13 @@ pub(crate) struct Snapshot {
     /// The unit `display-manager.service` resolves to, when the alias and
     /// that unit are both loaded. Read for LiteRT only.
     pub display_manager: Option<DisplayManagerSeen>,
-    /// What `dpkg --print-architecture` printed, when it answered.
-    pub dpkg_architecture: Option<String>,
+    /// What the family's architecture query printed, when it answered.
+    pub package_architecture: Option<String>,
+    /// pacman's database directory, as `pacman-conf DBPath` named it, when
+    /// the family has the query and it answered one absolute directory.
+    pub package_db_dir: Option<PathBuf>,
+    /// The identity of [`PACMAN_CONF`], read just before that query.
+    pub pacman_conf: Option<Identity>,
 }
 
 /// The display manager as the manager resolved it.
@@ -240,6 +250,10 @@ pub(crate) struct Admitted {
     /// The id of the admitted display-manager row. Empty for Hybrid, which
     /// reads no display manager.
     pub row: &'static str,
+    /// The package-database locks the family takes.
+    pub package_locks: PackageLocks,
+    /// The identity of [`PACMAN_CONF`] when the lock set is pacman's.
+    pub pacman_conf: Option<Identity>,
 }
 
 /// A refusal: its typed reason, the property it names and what was seen.
@@ -258,6 +272,50 @@ impl Refusal {
             detail: detail.into(),
         }
     }
+}
+
+/// How a refusal names the family's architecture query: its tool and
+/// arguments, as [`PackageManager::architecture_query`] gives them.
+pub(crate) fn architecture_property(manager: PackageManager) -> &'static str {
+    match manager {
+        PackageManager::Dpkg => "dpkg --print-architecture",
+        PackageManager::Pacman => "pacman-conf Architecture",
+    }
+}
+
+/// The package manager whose locks `locks` are.
+pub(crate) fn lock_manager(locks: &PackageLocks) -> PackageManager {
+    match locks {
+        PackageLocks::Dpkg => PackageManager::Dpkg,
+        PackageLocks::Pacman { .. } => PackageManager::Pacman,
+    }
+}
+
+/// Whether pacman's configuration has an `Include` line in `[options]`, as
+/// pacman's own parser reads it (`src/common/ini.c`): lines trimmed, `#`
+/// first is a comment, `[name]` opens a section and a directive's key is
+/// what precedes its first `=`. An included file can set `DBPath`, and the
+/// identity binding covers only [`PACMAN_CONF`], so such a line is refused.
+pub(crate) fn options_include(text: &str) -> bool {
+    let mut options = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            options = name == "options";
+            continue;
+        }
+        let key = line.split_once('=').map_or(line, |(key, _)| key).trim();
+        if options && key == "Include" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether an `Environment=` key is one the dynamic loader or the command
@@ -295,16 +353,35 @@ pub(crate) fn admit(
             snapshot.manager.architecture.clone(),
         );
     }
-    if snapshot.dpkg_architecture.as_deref() != Some("amd64") {
+    let manager = family.package_manager;
+    let (_, _, architecture) = manager.architecture_query();
+    if snapshot.package_architecture.as_deref() != Some(architecture) {
         return refuse(
             Unsupported,
-            "dpkg --print-architecture",
+            architecture_property(manager),
             snapshot
-                .dpkg_architecture
+                .package_architecture
                 .clone()
                 .unwrap_or_else(|| "no answer".to_owned()),
         );
     }
+    // The lock set. pacman's lock lives where `pacman-conf DBPath` says,
+    // and never at a compiled-in path.
+    let package_locks = match manager {
+        PackageManager::Dpkg => PackageLocks::Dpkg,
+        PackageManager::Pacman => match (&snapshot.package_db_dir, snapshot.pacman_conf) {
+            (Some(db_dir), Some(_)) => PackageLocks::Pacman {
+                db_dir: db_dir.clone(),
+            },
+            _ => {
+                return refuse(
+                    Unverified,
+                    PACMAN_DBPATH,
+                    "no answer naming one absolute database directory".to_owned(),
+                )
+            }
+        },
+    };
     if snapshot.manager.jobs != 0 {
         return refuse(Busy, "Manager.ListJobs", "a job is queued".to_owned());
     }
@@ -639,6 +716,11 @@ pub(crate) fn admit(
         stock_environment,
         socket_service: config.service.clone(),
         row,
+        pacman_conf: match package_locks {
+            PackageLocks::Dpkg => None,
+            PackageLocks::Pacman { .. } => snapshot.pacman_conf,
+        },
+        package_locks,
     })
 }
 

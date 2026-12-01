@@ -228,6 +228,9 @@ fn preflight_litert() -> ExitCode {
                 .map_err(ActivationError::Preflight)
         });
     adapter.release();
+    if let Some(recovery) = &adapter.report().package_release {
+        eprintln!("{recovery}");
+    }
     if let Err(error) = result {
         eprintln!("{error}");
         for line in report_details(adapter.report()) {
@@ -264,6 +267,11 @@ fn change(target: Backend) -> ExitCode {
     }
     for line in reply.stderr {
         eprintln!("{line}");
+    }
+    // The switch is decided; a package lock it could not let go as it took
+    // it is said last, with what to do by hand.
+    if let Some(recovery) = &adapter.report().package_release {
+        eprintln!("{recovery}");
     }
     if reply.passive_status {
         print_status();

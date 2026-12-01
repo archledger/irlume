@@ -26,10 +26,13 @@ pub enum SystemCommand {
     Busctl,
     /// The package database's own tool, asked for its architecture.
     Dpkg,
+    /// pacman's configuration reader, asked for the architecture and the
+    /// database directory pacman uses.
+    PacmanConf,
 }
 
 impl SystemCommand {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Loginctl,
         Self::GnomeShell,
         Self::Semodule,
@@ -37,9 +40,12 @@ impl SystemCommand {
         Self::Restorecon,
         Self::Busctl,
         Self::Dpkg,
+        Self::PacmanConf,
     ];
 
-    const fn basename(self) -> &'static str {
+    /// The tool's file name, as a refusal names it.
+    #[must_use]
+    pub const fn basename(self) -> &'static str {
         match self {
             Self::Loginctl => "loginctl",
             Self::GnomeShell => "gnome-shell",
@@ -48,6 +54,7 @@ impl SystemCommand {
             Self::Restorecon => "restorecon",
             Self::Busctl => "busctl",
             Self::Dpkg => "dpkg",
+            Self::PacmanConf => "pacman-conf",
         }
     }
 
@@ -548,6 +555,7 @@ mod tests {
         for (command, name) in [
             (SystemCommand::Busctl, "busctl"),
             (SystemCommand::Dpkg, "dpkg"),
+            (SystemCommand::PacmanConf, "pacman-conf"),
         ] {
             assert_eq!(command.basename(), name);
             assert!(SystemCommand::ALL.contains(&command));
@@ -571,7 +579,7 @@ mod tests {
         }
         assert_eq!(
             SystemCommand::ALL.len(),
-            7,
+            8,
             "each fixed-location tool is listed once"
         );
     }

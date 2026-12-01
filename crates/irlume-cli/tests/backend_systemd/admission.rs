@@ -558,15 +558,27 @@ fn every_admission_refusal_names_its_property() {
         ),
         (
             "dpkg architecture",
-            Box::new(|host| host.script.dpkg = Some("arm64")),
+            Box::new(|host| host.script.architecture = Some("arm64")),
             "dpkg --print-architecture",
             Unsupported,
         ),
         (
             "dpkg fails",
-            Box::new(|host| host.script.dpkg = None),
+            Box::new(|host| host.script.architecture = None),
             "dpkg --print-architecture",
             Unsupported,
+        ),
+        (
+            "an os-release that names no family",
+            Box::new(|host| host.family_error = Some(std::io::ErrorKind::Unsupported)),
+            "os-release",
+            Unsupported,
+        ),
+        (
+            "an os-release that does not parse",
+            Box::new(|host| host.family_error = Some(std::io::ErrorKind::InvalidData)),
+            "os-release",
+            Unverified,
         ),
         (
             "a job is queued",

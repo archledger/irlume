@@ -10,7 +10,7 @@
    "source_sha256": "7f838e31c184a5c45aa192b6bdae21d9cdade1cb86ab89df6836e8c686105bd1",
    "agreement": "every other unit property it shares with the source agrees, order aside, apart from the volatile fields the fixture removes"
   },
-  "renamed": "lightdm_service became display_manager on 2026-12-01; no value changed"
+  "renamed": "lightdm_service became display_manager on 2026-12-01, and dpkg_architecture became package_architecture on 2026-12-01; no value changed"
  },
  "RUNNING": {
   "irlumed.service": {
@@ -1539,5 +1539,5 @@
    ]
   }
  },
- "dpkg_architecture": "amd64"
+ "package_architecture": "amd64"
 }

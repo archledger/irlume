@@ -6,14 +6,14 @@
 
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::{Systemd, MANUAL_STOP, STOCK_PATH};
-use super::scripted::{Lock, Phase, Scripted};
+use super::scripted::{Lock, Phase, Scripted, BOOKWORM_252};
 use irlume_common::backend::{Backend, Selection, SelectionError};
 use irlume_common::backend_activation::PlatformReason;
 use irlume_common::backend_activation::{
     ActivationError, PendingReason, QuiesceReason, RecheckReason, ResumeReason,
     UnitsAfterFailedResume,
 };
-use irlume_common::backend_platform::DEBIAN_12;
+use irlume_common::backend_platform::{ARCH, DEBIAN_12};
 use irlume_common::backend_status::BackendStatus;
 use irlume_common::AtomicWrite;
 use serde_json::{json, Value};
@@ -832,7 +832,7 @@ fn nothing_is_removed_while_the_stop_is_unproven() {
 fn a_restore_on_an_absent_record_touches_no_unit() {
     let mut host = Scripted::running();
     host.package_locks = Some(Err(irlume_common::backend::PackageLockError::Busy {
-        path: "/var/lib/dpkg/lock-frontend",
+        path: "/var/lib/dpkg/lock-frontend".into(),
     }));
     let (outcome, adapter) = switch(host, Backend::Hybrid, true);
     assert_eq!(outcome.unwrap(), Selection::default());
@@ -1227,7 +1227,7 @@ fn the_package_locks_are_held_from_admission_and_a_busy_one_refuses() {
     // Busy: nothing else is asked for.
     let mut host = Scripted::running();
     host.package_locks = Some(Err(PackageLockError::Busy {
-        path: "/var/lib/dpkg/lock-frontend",
+        path: "/var/lib/dpkg/lock-frontend".into(),
     }));
     let (outcome, adapter) = switch(host, Backend::LiteRt, true);
     assert!(matches!(
@@ -1437,4 +1437,166 @@ fn failure() -> std::process::Output {
         stdout: Vec::new(),
         stderr: Vec::new(),
     }
+}
+
+/// An Arch host whose record needs the default restored. A restore reads no
+/// systemd major and no display-manager row, so the Debian capture serves.
+fn arch_restore() -> Scripted {
+    let mut host = Scripted::on(BOOKWORM_252, &ARCH);
+    host.record = Err(SelectionError::Invalid);
+    host
+}
+
+/// The position of the last line that contains `needle`.
+fn last(host: &Scripted, needle: &str) -> usize {
+    host.log
+        .iter()
+        .rposition(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("{needle:?} was never asked for: {:?}", host.log))
+}
+
+#[test]
+fn an_arch_hybrid_restore_holds_the_pacman_lock() {
+    let (_outcome, adapter) = switch(arch_restore(), Backend::Hybrid, true);
+    let host = &adapter.host;
+    assert!(host.asked("run:PacmanConf DBPath"), "{:?}", host.log);
+    assert!(
+        host.log
+            .iter()
+            .any(|line| line == "package-locks:pacman:/var/lib/pacman"),
+        "{:?}",
+        host.log
+    );
+    assert!(
+        !host.log.iter().any(|line| line == "package-locks"),
+        "dpkg's locks are not taken on Arch: {:?}",
+        host.log
+    );
+    assert_eq!(adapter.report().package_locks, Some(1));
+    assert!(host.before(
+        "package-locks:pacman:/var/lib/pacman",
+        "run:Systemctl --system stop irlumed.socket"
+    ));
+    assert_eq!(host.published, [None], "the restore went through");
+    assert!(
+        last(host, "run:Systemctl") < last(host, "package-locks-released"),
+        "the lock is held through the restore's last unit action: {:?}",
+        host.log
+    );
+
+    // A DBPath query that fails refuses the restore before any unit is
+    // touched: a restore never runs without the fence.
+    let mut host = arch_restore();
+    host.script.dbpath.push_back(None);
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    assert!(
+        matches!(
+            outcome,
+            Err(ActivationError::Preparation(PlatformReason::Unverified))
+        ),
+        "{outcome:?}"
+    );
+    let host = &adapter.host;
+    assert!(!host.asked("stop"), "{:?}", host.log);
+    assert!(!host.asked("package-locks"), "{:?}", host.log);
+    assert!(host.published.is_empty());
+    let (property, _) = adapter.report().refusal.clone().unwrap();
+    assert_eq!(property, "pacman-conf DBPath");
+}
+
+#[test]
+fn a_restore_with_an_unidentifiable_os_release_refuses() {
+    let mut host = Scripted::running();
+    host.record = Err(SelectionError::Invalid);
+    host.family_error = Some(io::ErrorKind::InvalidData);
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    assert!(
+        matches!(
+            outcome,
+            Err(ActivationError::Preparation(PlatformReason::Unverified))
+        ),
+        "{outcome:?}"
+    );
+    let host = &adapter.host;
+    assert!(!host.asked("stop"), "{:?}", host.log);
+    assert!(!host.asked("package-locks"), "{:?}", host.log);
+    assert!(host.published.is_empty());
+    let (property, detail) = adapter.report().refusal.clone().unwrap();
+    assert_eq!(property, "os-release");
+    assert_eq!(
+        detail,
+        "cannot identify this distribution from /usr/lib/os-release (scripted os-release); \
+         the package-manager fence cannot be chosen"
+    );
+}
+
+#[test]
+fn a_restore_on_an_unknown_identity_keeps_the_dpkg_locks() {
+    let mut host = Scripted::running();
+    host.record = Err(SelectionError::Invalid);
+    host.family_error = Some(io::ErrorKind::Unsupported);
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    let host = &adapter.host;
+    assert!(
+        host.log.iter().any(|line| line == "package-locks"),
+        "{:?}",
+        host.log
+    );
+    assert!(!host.asked("package-locks:pacman"), "{:?}", host.log);
+    assert!(!host.asked("PacmanConf"), "{:?}", host.log);
+    assert!(host.before(
+        "package-locks",
+        "run:Systemctl --system stop irlumed.socket"
+    ));
+    assert_eq!(adapter.report().package_locks, Some(2));
+    assert_eq!(host.published, [None], "{outcome:?}");
+}
+
+#[test]
+fn pacman_conf_dbpath_changed_after_the_lock_refuses() {
+    let mut host = arch_restore();
+    host.script.dbpath = std::collections::VecDeque::from([
+        Some("/var/lib/pacman/"),
+        Some("/var/lib/pacman-other/"),
+    ]);
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    assert!(
+        matches!(
+            outcome,
+            Err(ActivationError::Preparation(PlatformReason::Unverified))
+        ),
+        "{outcome:?}"
+    );
+    let host = &adapter.host;
+    assert!(host.before(
+        "package-locks:pacman:/var/lib/pacman",
+        "package-locks-released"
+    ));
+    assert!(!host.asked("stop"), "{:?}", host.log);
+    assert!(host.published.is_empty());
+    let (property, _) = adapter.report().refusal.clone().unwrap();
+    assert_eq!(property, "pacman-conf DBPath");
+}
+
+#[test]
+fn pacman_conf_replaced_after_the_lock_refuses() {
+    let mut host = arch_restore();
+    host.script.pacman_conf_replaced = true;
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    assert!(
+        matches!(
+            outcome,
+            Err(ActivationError::Preparation(PlatformReason::Unverified))
+        ),
+        "{outcome:?}"
+    );
+    let host = &adapter.host;
+    assert!(host.before(
+        "package-locks:pacman:/var/lib/pacman",
+        "package-locks-released"
+    ));
+    assert!(!host.asked("stop"), "{:?}", host.log);
+    assert!(host.published.is_empty());
+    let (property, _) = adapter.report().refusal.clone().unwrap();
+    assert_eq!(property, "pacman-conf DBPath");
 }

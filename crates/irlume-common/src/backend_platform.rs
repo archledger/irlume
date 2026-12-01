@@ -17,6 +17,7 @@
 //! running systemd major.
 
 use crate::backend_receipt::{trusted_open, OS_RELEASE_PATH};
+use crate::platform::SystemCommand;
 use std::io::{self, Read as _};
 use std::path::Path;
 
@@ -39,6 +40,37 @@ pub enum PackageManager {
     Dpkg,
     /// Arch's `pacman`.
     Pacman,
+}
+
+impl PackageManager {
+    /// How a refusal names the manager's package-database locks.
+    #[must_use]
+    pub fn lock_label(self) -> &'static str {
+        match self {
+            Self::Dpkg => "dpkg locks",
+            Self::Pacman => "pacman lock",
+        }
+    }
+
+    /// The tool and arguments that print the architecture the manager
+    /// installs packages for, and the answer an x86-64 host gives.
+    #[must_use]
+    pub fn architecture_query(self) -> (SystemCommand, &'static [&'static str], &'static str) {
+        match self {
+            Self::Dpkg => (SystemCommand::Dpkg, &["--print-architecture"], "amd64"),
+            Self::Pacman => (SystemCommand::PacmanConf, &["Architecture"], "x86_64"),
+        }
+    }
+
+    /// The tool and arguments that print the manager's database directory,
+    /// where its lock lives; `None` when the lock paths are fixed.
+    #[must_use]
+    pub fn database_query(self) -> Option<(SystemCommand, &'static [&'static str])> {
+        match self {
+            Self::Dpkg => None,
+            Self::Pacman => Some((SystemCommand::PacmanConf, &["DBPath"])),
+        }
+    }
 }
 
 /// How a display manager's PAM services are wired for face login.
@@ -332,10 +364,18 @@ pub fn family_for_os_release(text: &str) -> Option<&'static PlatformFamily> {
 /// or missing `ID`, a repeated `VERSION_ID`, a line that does not parse),
 /// when the host cannot be identified; these are never `Unsupported`.
 pub fn installed_family() -> io::Result<&'static PlatformFamily> {
-    let mut text = String::new();
-    trusted_open(Path::new(OS_RELEASE_PATH))?
-        .take(MAX_OS_RELEASE + 1)
-        .read_to_string(&mut text)?;
+    identify(|| {
+        let mut text = String::new();
+        trusted_open(Path::new(OS_RELEASE_PATH))?
+            .take(MAX_OS_RELEASE + 1)
+            .read_to_string(&mut text)?;
+        Ok(text)
+    })
+}
+
+/// [`installed_family`] over the os-release text `read` returns.
+fn identify(read: impl FnOnce() -> io::Result<String>) -> io::Result<&'static PlatformFamily> {
+    let text = read()?;
     let identity = os_release_identity(&text)
         .map_err(|()| io::Error::new(io::ErrorKind::InvalidData, "malformed os-release"))?;
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -593,6 +633,57 @@ mod tests {
             assert_eq!(entry["glibcxx"], floor.glibcxx, "{}", family.id);
             assert_eq!(entry["cxxabi"], floor.cxxabi, "{}", family.id);
         }
+    }
+
+    /// Only a well-formed file that names no family is `Unsupported`; a file
+    /// that cannot be read or does not parse is another error, so a caller
+    /// can tell "not one of ours" from "could not tell".
+    #[test]
+    fn os_release_errors_are_not_unknown_identities() {
+        let unreadable = identify(|| Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert_eq!(
+            unreadable.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let oversized = format!("ID=arch\n#{}\n", "x".repeat(MAX_OS_RELEASE as usize));
+        for malformed in [
+            oversized.as_str(),
+            "ID=debian\nID=debian\nVERSION_ID=\"12\"\n",
+            "NAME=Debian\nVERSION_ID=\"12\"\n",
+            "ID=debian\nVERSION_ID=\"12\"\nVERSION_ID=\"12\"\n",
+            "ID=debian\nthis line does not parse\n",
+        ] {
+            let text = malformed.to_owned();
+            let error = identify(move || Ok(text)).unwrap_err();
+            assert_ne!(error.kind(), io::ErrorKind::Unsupported, "{malformed:?}");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{malformed:?}");
+        }
+        let unknown = identify(|| Ok("ID=fedora\nVERSION_ID=44\n".to_owned()));
+        assert_eq!(unknown.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            let found = identify(|| Ok("ID=arch\n".to_owned())).unwrap();
+            assert_eq!(found.id, "arch");
+        }
+    }
+
+    #[test]
+    fn each_package_manager_is_asked_its_own_architecture_and_database() {
+        use crate::platform::SystemCommand;
+        assert_eq!(
+            PackageManager::Dpkg.architecture_query(),
+            (SystemCommand::Dpkg, &["--print-architecture"][..], "amd64")
+        );
+        assert_eq!(
+            PackageManager::Pacman.architecture_query(),
+            (SystemCommand::PacmanConf, &["Architecture"][..], "x86_64")
+        );
+        assert_eq!(PackageManager::Dpkg.database_query(), None);
+        assert_eq!(
+            PackageManager::Pacman.database_query(),
+            Some((SystemCommand::PacmanConf, &["DBPath"][..]))
+        );
+        assert_eq!(PackageManager::Dpkg.lock_label(), "dpkg locks");
+        assert_eq!(PackageManager::Pacman.lock_label(), "pacman lock");
     }
 
     #[test]

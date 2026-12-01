@@ -321,7 +321,10 @@ All notable changes to irlume are documented here. This project adheres to
   error instead of writing plaintext; plaintext enrollments already on
   disk keep loading and are encrypted at the next save or by recovery
   setup. irlumed notes in the journal at start that template keys seal
-  through the transport (#1458).
+  through the transport, `irlume doctor`'s TPM check passes when irlumed
+  reaches a TPM that way, and a TPM that cannot be opened through the
+  transport is reported as such, naming `IRLUME_TCTI` but not its value
+  (#1458).
 
 - `irlume recovery setup` reports why it could not seal a template key for
   templates that are still plaintext: an enrollment it cannot read, or no

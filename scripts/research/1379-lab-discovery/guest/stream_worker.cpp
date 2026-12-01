@@ -1313,7 +1313,8 @@ std::string imgu_import()
     if (int e = dequeue(r, c))
         failed("dqbuf", e);
     drain_events(r, c);
-    if (c.seq != std::vector<unsigned> {2} || !c.words)
+    // The sequence, every word and the whole payload: the CIO2 returned a full frame.
+    if (c.seq != std::vector<unsigned> {2} || !c.words || c.bytes != std::set<unsigned> {kFront.sizeimage})
         failed("frame", EINVAL);
     const unsigned index = c.index[0];
     v4l2_exportbuffer eb {};

@@ -1637,6 +1637,14 @@ int main()
                                  {"ASAN_OPTIONS": "detect_stack_use_after_return=1:detect_leaks=0"})
         self.assertEqual(out.split(), ["777", "4242"])
 
+    def test_imgu_import_exports_only_a_full_front_frame(self):
+        # Before EXPBUF the dequeued front buffer must carry the front format's whole size, as well as its
+        # sequence and words, so the import proves the CIO2 returned a full frame.
+        worker = code_of((rd.HERE / "guest" / "stream_worker.cpp").read_text())
+        body = worker.split("std::string imgu_import()", 1)[1].split("\n}\n", 1)[0]
+        check = body.index("c.bytes != std::set<unsigned> {kFront.sizeimage}")
+        self.assertLess(check, body.index("VIDIOC_EXPBUF"))
+
     def test_words_ok_checks_every_word(self):
         # The worker's frame check on a synthetic frame of frame number 3, 64 words: whole, with one middle
         # word changed, with the last word changed, and of another frame number.

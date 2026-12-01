@@ -9,6 +9,7 @@
 //! service unit before it enables LiteRT. A variable outside the table is
 //! every reader's to admit.
 
+use crate::backend_platform::StockUnits;
 use crate::config::{falsy, truthy};
 use std::ffi::OsString;
 
@@ -68,6 +69,8 @@ enum Contract {
         key: &'static str,
         value: &'static str,
     },
+    /// Absent, or exactly the ORT runtime path of the host's family.
+    OrtRuntime { key: &'static str },
     /// A PAD kill switch: absent or affirmative, never off and never other text.
     PadSwitch { key: &'static str },
 }
@@ -75,12 +78,15 @@ enum Contract {
 impl Contract {
     const fn key(self) -> &'static str {
         match self {
-            Self::Model { key, .. } | Self::Absent { key } | Self::PadSwitch { key } => key,
+            Self::Model { key, .. }
+            | Self::Absent { key }
+            | Self::OrtRuntime { key }
+            | Self::PadSwitch { key } => key,
             Self::Admitted { key, .. } => key,
         }
     }
 
-    fn check(self, value: &std::ffi::OsStr) -> Result<(), Refusal> {
+    fn check(self, value: &std::ffi::OsStr, units: &StockUnits) -> Result<(), Refusal> {
         let admitted = |choices: &[&str]| {
             choices
                 .iter()
@@ -101,6 +107,13 @@ impl Contract {
             Self::Absent { key } => Err(Refusal::Present(key)),
             Self::Admitted { key, value } => {
                 if admitted(&[value]) {
+                    Ok(())
+                } else {
+                    Err(Refusal::Value(key))
+                }
+            }
+            Self::OrtRuntime { key } => {
+                if admitted(&[units.ort_dylib_path]) {
                     Ok(())
                 } else {
                     Err(Refusal::Value(key))
@@ -161,9 +174,8 @@ static PAYLOAD_ENV_CONTRACT: [Contract; 13] = [
         key: "IRLUME_TFLITE_LIB",
         value: LEGACY_RUNTIME,
     },
-    Contract::Admitted {
+    Contract::OrtRuntime {
         key: "ORT_DYLIB_PATH",
-        value: crate::backend_receipt::STOCK_EXEC_ENV[7].1,
     },
     Contract::PadSwitch {
         key: "IRLUME_PAD_VIT",
@@ -207,16 +219,18 @@ impl Refusal {
 
 /// Check an environment against the payload contract. Every variable
 /// outside the table is permitted: unrelated `IRLUME_*` and TPM settings
-/// included.
+/// included. The `ORT_DYLIB_PATH` row admits exactly the ORT runtime path
+/// of `units`, the stock units of the host's family.
 ///
 /// # Errors
 /// The first row the environment breaks, naming its subject and never a value.
 pub fn check_payload_env(
     environment: impl IntoIterator<Item = (OsString, OsString)>,
+    units: &StockUnits,
 ) -> Result<(), Refusal> {
     for (key, value) in environment {
         if let Some(row) = PAYLOAD_ENV_CONTRACT.iter().find(|row| key == row.key()) {
-            row.check(value.as_os_str())?;
+            row.check(value.as_os_str(), units)?;
         }
     }
     Ok(())
@@ -278,6 +292,7 @@ mod tests {
                         std::ffi::OsString::from(value),
                     )
                 })),
+            crate::backend_platform::DEBIAN_12.units,
         )
     }
 
@@ -286,8 +301,10 @@ mod tests {
         assert_eq!(check(&[]), Ok(()));
         // The preflight runs in an administrator's shell, where none of the
         // contract's variables need be set.
-        let shell: Result<(), Refusal> =
-            check_payload_env([(std::ffi::OsString::from("PATH"), "/usr/bin".into())]);
+        let shell: Result<(), Refusal> = check_payload_env(
+            [(std::ffi::OsString::from("PATH"), "/usr/bin".into())],
+            crate::backend_platform::DEBIAN_12.units,
+        );
         assert_eq!(shell, Ok(()));
 
         // Documented settings outside the contract are admitted: `irlume logs
@@ -350,6 +367,34 @@ mod tests {
                 "{key}={value:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_ort_row_admits_only_the_family_path() {
+        use crate::backend_platform::{StockUnits, DEBIAN_12};
+        let ort = |value: &str, units: &StockUnits| {
+            check_payload_env(
+                [(
+                    std::ffi::OsString::from("ORT_DYLIB_PATH"),
+                    std::ffi::OsString::from(value),
+                )],
+                units,
+            )
+        };
+        let debian = "/opt/irlume/onnxruntime/lib/libonnxruntime.so";
+        let system = "/usr/lib/libonnxruntime.so";
+        assert_eq!(ort(debian, DEBIAN_12.units), Ok(()));
+        assert_eq!(
+            ort(system, DEBIAN_12.units),
+            Err(Refusal::Value("ORT_DYLIB_PATH"))
+        );
+
+        let other = StockUnits {
+            ort_dylib_path: system,
+            ..*DEBIAN_12.units
+        };
+        assert_eq!(ort(system, &other), Ok(()));
+        assert_eq!(ort(debian, &other), Err(Refusal::Value("ORT_DYLIB_PATH")));
     }
 
     #[test]

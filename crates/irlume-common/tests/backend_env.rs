@@ -8,6 +8,7 @@
 use irlume_common::backend_env::{
     check_payload_env, contract_keys, payload_relevant, unrelated_keys, Refusal,
 };
+use irlume_common::backend_platform::DEBIAN_12;
 use std::ffi::OsString;
 
 fn environment(entries: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
@@ -74,8 +75,11 @@ fn backend_env_names_exactly_the_keys_of_the_contract() {
 #[test]
 fn backend_env_refuses_a_contract_row_and_names_its_subject() {
     let stock: Vec<(&str, &str)> = irlume_common::backend_receipt::STOCK_EXEC_ENV.to_vec();
-    assert_eq!(check_payload_env(environment(&stock)), Ok(()));
-    assert_eq!(check_payload_env(environment(&[])), Ok(()));
+    assert_eq!(
+        check_payload_env(environment(&stock), DEBIAN_12.units),
+        Ok(())
+    );
+    assert_eq!(check_payload_env(environment(&[]), DEBIAN_12.units), Ok(()));
     for (key, value, subject) in [
         (
             "IRLUME_IR_ADAPTER",
@@ -89,7 +93,7 @@ fn backend_env_refuses_a_contract_row_and_names_its_subject() {
         let mut entries = stock.clone();
         entries.extend([(key, value)]);
         assert_eq!(
-            check_payload_env(environment(&entries))
+            check_payload_env(environment(&entries), DEBIAN_12.units)
                 .unwrap_err()
                 .subject(),
             subject,

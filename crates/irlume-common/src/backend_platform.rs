@@ -133,6 +133,40 @@ pub const STOCK_V1: StockUnitValues = StockUnitValues {
     configuration_directory_mode: 0o755,
 };
 
+/// The v1 stock unit values as systemd 262 loads the same unit bytes, read
+/// on Arch (`backend-arch-262.json`); only the two mount edges differ from
+/// [`STOCK_V1`].
+///
+/// The stock `irlumed.service` sets no `Wants=` or `RequiresMountsFor=` line
+/// of its own. `ConfigurationDirectory=irlume` implies the mount
+/// requirement for `/etc/irlume`, and `PrivateTmp=yes` adds the mounts for
+/// `/tmp` and `/var/tmp`. systemd 256 added `WantsMountsFor=` and, per its
+/// NEWS (the "CHANGES WITH 256" section of
+/// <https://github.com/systemd/systemd/blob/v256/NEWS>), now uses it "where
+/// mounts were added as dependencies for other settings (...,
+/// PrivateTmp=yes, ...)". So `/var/tmp` leaves `RequiresMountsFor`, and the
+/// mount units of `/tmp` and `/var/tmp` are both in `Wants`: on the captured host
+/// `/tmp` is a tmpfs (`tmp.mount`) and `/var/tmp` is a directory on the root
+/// filesystem (`-.mount`), as `findmnt /tmp` and `findmnt -T /var/tmp` show.
+/// Under systemd 252 on Debian 12 the published capture has
+/// `RequiresMountsFor` `/var/tmp`, `/etc/irlume` and `Wants`
+/// `irlumed.socket`, `tmp.mount`.
+///
+/// The values were first read from the loaded unit with the capture's own
+/// read-only `busctl get-property` reads, because the capture compares the
+/// unit with this table and could not run before it; the fixture confirms
+/// them.
+pub const STOCK_262: StockUnitValues = StockUnitValues {
+    service_wants: &["-.mount", "irlumed.socket", "tmp.mount"],
+    service_mounts: &["/etc/irlume"],
+    base_requires: STOCK_V1.base_requires,
+    conflicts: STOCK_V1.conflicts,
+    service_type: STOCK_V1.service_type,
+    restart: STOCK_V1.restart,
+    notify_access: STOCK_V1.notify_access,
+    configuration_directory_mode: STOCK_V1.configuration_directory_mode,
+};
+
 /// A systemd major whose manager behavior a captured fixture pins.
 #[derive(Debug)]
 pub struct SystemdMajor {
@@ -305,13 +339,21 @@ pub static DEBIAN_12: PlatformFamily = PlatformFamily {
     },
 };
 
-/// Arch Linux on x86-64: the identity only, with no admitted systemd major
-/// and no display-manager row yet.
+/// Arch Linux on x86-64: the identity and its systemd 262 major, with no
+/// display-manager row yet, so admission refuses every Arch host.
 pub static ARCH: PlatformFamily = PlatformFamily {
     id: "arch",
     os_id: "arch",
     release: Release::Rolling,
-    systemd: &[],
+    systemd: &[SystemdMajor {
+        major: 262,
+        fixture: "backend-arch-262.json",
+        // Read on an Arch host running systemd 262.2-1-arch on 2026-12-01
+        // (`busctl get-property` of a socket's `Service`, read-only): the
+        // same bytes as the 252 diagnostic.
+        socket_service_absent: b"Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\n",
+        stock: &STOCK_262,
+    }],
     units: &StockUnits {
         service: STOCK_SERVICE,
         socket: STOCK_SOCKET,
@@ -688,9 +730,17 @@ mod tests {
 
     #[test]
     fn the_arch_identity_admits_nothing_yet() {
-        assert!(ARCH.systemd.is_empty());
+        let major = ARCH.major("262.2-1-arch").expect("the 262 capture");
+        assert_eq!(major.fixture, "backend-arch-262.json");
+        assert_eq!(
+            major.socket_service_absent,
+            DEBIAN_12.systemd[0].socket_service_absent
+        );
+        assert_eq!(major.stock.service_wants, STOCK_262.service_wants);
+        assert_eq!(major.stock.service_mounts, STOCK_262.service_mounts);
+        assert_eq!(ARCH.systemd.len(), 1);
+        // No row, so admission on Arch refuses at the row check.
         assert!(ARCH.display_managers.is_empty());
-        assert!(ARCH.major("262.2-1-arch").is_none());
         assert!(ARCH.row("plasmalogin.service").is_none());
         let unknown = unknown_family();
         assert_eq!(unknown.kind(), io::ErrorKind::Unsupported);

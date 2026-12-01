@@ -34,6 +34,9 @@ use super::backend_systemd::{Tool, BUS, CHECKER_FLAG, MANAGER};
 /// The Debian 12 capture under `tests/fixtures`.
 pub(super) const BOOKWORM_252: &str = "backend-bookworm-252.json";
 
+/// The Arch systemd 262 capture under `tests/fixtures`.
+pub(super) const ARCH_262: &str = "backend-arch-262.json";
+
 /// The two states the capture holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -217,7 +220,6 @@ impl Scripted {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(fixture["package_architecture"], "amd64");
         let script = Script {
             root: true,
             architecture: Some(family.package_manager.architecture_query().2),

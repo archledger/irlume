@@ -7,10 +7,12 @@
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::capture::{capture, create};
 use super::backend_systemd::{Systemd, BUS, MANAGER};
-use super::scripted::{Phase, Scripted, BOOKWORM_252};
+use super::scripted::{Phase, Scripted, ARCH_262, BOOKWORM_252};
 use irlume_common::backend::Backend;
 use irlume_common::backend_activation::{ActivationOps as _, PlatformReason};
-use irlume_common::backend_platform::{PackageManager, PlatformFamily, Release, ARCH, DEBIAN_12};
+use irlume_common::backend_platform::{
+    DisplayManagerRow, PackageManager, PamWiring, PlatformFamily, Release, ARCH, DEBIAN_12,
+};
 use serde_json::{json, Value};
 
 type Mutation = Box<dyn FnOnce(&mut Scripted)>;
@@ -1802,5 +1804,58 @@ fn a_capture_on_pacman_records_the_dbpath_reply_or_fails_naming_the_query() {
         |host: &mut Scripted| host.script.dbpath.push_back(Some("example-admin/db\n")),
         "pacman-conf DBPath",
         &["example-admin"],
+    );
+}
+
+/// The Arch identity and its systemd 262 major with one probe row on Plasma
+/// Login, so that admission reads the 262 capture past the row check. The
+/// LightDM wiring keeps PAM unread; the probe admits nothing real.
+static ARCH_PROBE: PlatformFamily = PlatformFamily {
+    id: "arch-probe",
+    os_id: "arch",
+    release: Release::Rolling,
+    systemd: ARCH.systemd,
+    units: ARCH.units,
+    package_manager: PackageManager::Pacman,
+    display_managers: &[DisplayManagerRow {
+        id: "probe-plasmalogin",
+        unit: "plasmalogin.service",
+        pam: PamWiring::LightDmPrivateView,
+    }],
+    isa_baseline: ARCH.isa_baseline,
+    symbol_floor: ARCH.symbol_floor,
+};
+
+/// Every property up to the service environment parses from the 262
+/// capture, and the standard base, which sets no `ORT_DYLIB_PATH` in the
+/// unit, is not admitted for LiteRT.
+#[test]
+fn the_262_capture_reads_every_property_cleanly() {
+    let host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    assert_eq!(host.fixture["package_architecture"], "x86_64");
+    let (outcome, adapter) = admit(host);
+    let reason = outcome.expect_err("the standard base is not the LiteRT base");
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(
+        (reason, property.as_str(), detail.as_str()),
+        (
+            PlatformReason::Unsupported,
+            "Service.Environment",
+            "the stock key ORT_DYLIB_PATH is missing"
+        )
+    );
+    assert!(adapter.report().admitted.is_none());
+}
+
+#[test]
+fn the_262_absence_diagnostic_is_the_252_text() {
+    let host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    assert_eq!(host.fixture["package_architecture"], "x86_64");
+    let recorded = host.fixture["stderr"][SOCKET_UNIT]["Socket.Service"]
+        .as_str()
+        .expect("the capture recorded the Socket.Service diagnostic");
+    assert_eq!(
+        recorded.as_bytes(),
+        DEBIAN_12.systemd[0].socket_service_absent
     );
 }

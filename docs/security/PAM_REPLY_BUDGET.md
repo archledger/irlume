@@ -74,10 +74,9 @@ What `trace analyze` reports (`render_analysis` and `analyze` in
 
 Every run's `M` comes from a client-side end-to-end time; `span_us`, when a
 request kind has one, is recorded beside the row as context, never as `M`.
-Where a run has no
-`span_us` for its request (no timed operation, `no stage timings`, `REFUSED`
-or a refused trace), time the client side instead and record the
-substitution in the row:
+Time every run on the client side, from sending the request to receiving its
+complete reply, with the command for its kind; `irlume status` stands in for
+the camera-free requests, and the row names the command used:
 
 ```sh
 /usr/bin/time -f %e irlume identify   # face

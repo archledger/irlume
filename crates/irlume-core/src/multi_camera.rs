@@ -703,7 +703,7 @@ pub fn load_secondary_resolved(
         )));
     }
     let version: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| SecondaryStoreError::Corrupt(error.to_string()))?;
+        .map_err(|error| SecondaryStoreError::Corrupt(crate::storage::parse_failure(&error)))?;
     let declared = version
         .get("format_version")
         .and_then(serde_json::Value::as_u64)
@@ -809,7 +809,7 @@ pub(crate) fn parse_secondary_with_source(
         )));
     }
     let version: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|error| SecondaryStoreError::Corrupt(error.to_string()))?;
+        .map_err(|error| SecondaryStoreError::Corrupt(crate::storage::parse_failure(&error)))?;
     let declared = version
         .get("format_version")
         .and_then(serde_json::Value::as_u64)
@@ -877,7 +877,7 @@ pub(crate) fn parse_store_bytes_decrypting(
     key: Option<&[u8]>,
 ) -> Result<(SecondaryStore, bool), SecondaryStoreError> {
     let version: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|error| SecondaryStoreError::Corrupt(error.to_string()))?;
+        .map_err(|error| SecondaryStoreError::Corrupt(crate::storage::parse_failure(&error)))?;
     let declared = version
         .get("format_version")
         .and_then(serde_json::Value::as_u64)
@@ -914,9 +914,7 @@ pub(crate) fn parse_store_bytes_decrypting(
             use base64::Engine as _;
             let blob = base64::engine::general_purpose::STANDARD
                 .decode(enc)
-                .map_err(|error| {
-                    SecondaryStoreError::Corrupt(format!("enc is not base64: {error}"))
-                })?;
+                .map_err(|_| SecondaryStoreError::Corrupt("enc is not base64".into()))?;
             let plaintext = crypto::decrypt(key, &blob)
                 .map_err(|error| {
                     SecondaryStoreError::Corrupt(format!("store failed to decrypt: {error}"))
@@ -931,7 +929,7 @@ pub(crate) fn parse_store_bytes_decrypting(
         }
     };
     let store: SecondaryStore = serde_json::from_slice(&store_bytes)
-        .map_err(|error| SecondaryStoreError::Corrupt(error.to_string()))?;
+        .map_err(|error| SecondaryStoreError::Corrupt(crate::storage::parse_failure(&error)))?;
     store.validate()?;
     Ok((store, decrypted))
 }
@@ -1299,6 +1297,79 @@ mod tests {
         assert_eq!(
             s.activation_against(None),
             Activation::InactivePrimaryChanged
+        );
+    }
+
+    /// #1457: a store that does not parse is `Corrupt` with the kind of
+    /// failure and its position, never the parser's text, which quotes the
+    /// value it rejects; the same for the envelope's blob and the decrypted
+    /// payload.
+    #[test]
+    fn a_store_that_does_not_parse_is_corrupt_without_quoting_the_file() {
+        // Letters only, so no digit stripping downstream can hide a leak.
+        const SENTINEL: &str = "QuotedFromTheFileSentinel";
+        let wrong_generation = format!(r#"{{"format_version":1,"generation":"{SENTINEL}"}}"#);
+        let raw = serde_json::from_str::<SecondaryStore>(&wrong_generation)
+            .expect_err("a string where a number belongs");
+        assert!(raw.to_string().contains(SENTINEL), "{raw}");
+
+        let key = crypto::generate_key();
+        let envelope = |enc: String| {
+            serde_json::to_vec(&serde_json::json!({
+                "format_version": SECONDARY_ENC_ENVELOPE_VERSION,
+                "key_id": irlume_common::sha256_hex(&key),
+                "enc": enc,
+            }))
+            .unwrap()
+        };
+        use base64::Engine as _;
+        let sealed = base64::engine::general_purpose::STANDARD
+            .encode(crypto::encrypt(&key, wrong_generation.as_bytes()).unwrap());
+        let cases: [(&str, Vec<u8>, &str); 3] = [
+            (
+                "plaintext store",
+                wrong_generation.clone().into_bytes(),
+                "corrupt secondary store: does not parse: \
+                 its contents do not match the format (line 1, column ",
+            ),
+            (
+                "decrypted payload",
+                envelope(sealed),
+                "corrupt secondary store: does not parse: \
+                 its contents do not match the format (line 1, column ",
+            ),
+            (
+                "outer JSON malformed",
+                format!("{{{SENTINEL}").into_bytes(),
+                "corrupt secondary store: does not parse: \
+                 it is not well-formed JSON (line 1, column ",
+            ),
+        ];
+        for (what, bytes, expected) in cases {
+            let error = parse_store_bytes(&bytes, Some(&key)).expect_err(what);
+            assert!(matches!(error, SecondaryStoreError::Corrupt(_)), "{what}");
+            let error = error.to_string();
+            assert!(!error.contains(SENTINEL), "{what}: {error}");
+            assert!(error.starts_with(expected), "{what}: {error}");
+        }
+        // A base64 error names the rejected byte.
+        assert_eq!(
+            parse_store_bytes(&envelope("AA!A".into()), Some(&key))
+                .expect_err("not base64")
+                .to_string(),
+            "corrupt secondary store: enc is not base64"
+        );
+        // The path loaders share the parse: the plaintext store from a file.
+        let path = temp_path("unparsed-sentinel");
+        std::fs::write(&path, &wrong_generation).unwrap();
+        let error = load_secondary(&path)
+            .expect_err("does not parse")
+            .to_string();
+        let _ = std::fs::remove_file(&path);
+        assert!(!error.contains(SENTINEL), "{error}");
+        assert!(
+            error.starts_with("corrupt secondary store: does not parse: "),
+            "{error}"
         );
     }
 

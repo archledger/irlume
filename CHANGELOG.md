@@ -322,12 +322,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
-- irlumed's journal line for a failed request no longer quotes a value
-  from an enrollment or added-camera store that does not parse. The line
-  keeps the request, the account, the handler's words and the error's
-  category (`protocol:` or `corrupt secondary store:`) and leaves out the
-  parser's detail; the reply still carries it. This covers `ListProfiles`
-  and the other requests that return the storage error as it came (#1457).
+- An enrollment or added-camera store that does not parse is named by the
+  kind of failure and its line and column, for example "protocol: the
+  enrollment file does not parse: its contents do not match the format",
+  instead of the parser's message, which quoted a value from the file.
+  `ListProfiles` and the other requests that return the storage error as
+  it came no longer put that value in their reply or journal line. A blob
+  that is not base64 no longer names the rejected byte (#1457).
 
 - `irlume diag`, `irlume deps` and the support report's `tpm_present` read
   irlumed's TPM as `irlume doctor` does, so a host whose TPM only irlumed

@@ -354,12 +354,16 @@ what was seen, also after a line that says the install is unsupported, the
 payload is missing or eligibility is unconfirmed. While the system manager
 is busy, with a queued job or no answer in time, it says "admission
 unconfirmed on this system" instead. Admitted means every admission check
-passes for the distribution family, systemd major and display manager;
+passes for the distribution family, systemd major and display manager,
+except that the tier read does not require the service and socket to be
+running together or stopped together (preflight still requires that before
+a switch);
 qualified means a qualification record names this row, build and PAM
 stack. The label never decides a switch. The tier is read when Preferences
 is entered or the terminal returns to it from a command, and at most once a
 minute after, apart from the backend status,
-which it never delays; the label can be up to a minute old. Beside an
+which it never delays. A tier whose read started a minute ago or more, or
+whose read failed, is not drawn, also while the next read runs. Beside an
 admitted or qualified tier, where the selection needs the CLI preflight,
 the page says that the package manager's lock is not checked there
 (preflight takes it and refuses as busy while it is held) and names any

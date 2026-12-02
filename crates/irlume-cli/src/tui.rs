@@ -815,19 +815,22 @@ impl BackendPreferences {
         self.tier_load = Some(rx);
     }
 
-    /// The tier to draw, once one has been read.
-    fn tier(&self) -> Option<&TierLine> {
-        self.tier.as_ref().and_then(|(_, tier)| tier.as_ref())
+    /// The tier to draw: one read that started less than
+    /// [`Self::TIER_INTERVAL`] before `now`. An older one is not current,
+    /// also while the next read runs.
+    fn tier(&self, now: Instant) -> Option<&TierLine> {
+        self.tier
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < Self::TIER_INTERVAL)
+            .and_then(|(_, tier)| tier.as_ref())
     }
 
     fn poll(&mut self, now: Instant) {
         if let Some(result) = receive_finished(&self.tier_load) {
             self.tier_load = None;
-            // A worker that died leaves the last tier, and the next read is
-            // due at the interval.
-            if let Ok(read) = result {
-                self.tier = Some(read);
-            }
+            // A worker that died leaves no tier, and the next read is due
+            // at the interval from now.
+            self.tier = Some(result.unwrap_or((now, None)));
         }
         if let Some(result) = receive_finished(&self.load) {
             self.load = None;
@@ -9196,7 +9199,7 @@ impl App {
                 };
                 lines.push(Line::raw(format!("  Configured: {configured}")));
                 lines.push(Line::raw(format!("  Active: {active}")));
-                lines.push(Line::raw(match (snapshot.litert, self.backend.tier()) {
+                lines.push(Line::raw(match (snapshot.litert, self.backend.tier(now)) {
                     (LiteRtEligibility::Unsupported, _) => {
                         "  LiteRT: unsupported install (needs an admitted system and capable base package).".to_owned()
                     }
@@ -9233,7 +9236,7 @@ impl App {
                         "  LiteRT: selection requires CLI preflight.".to_owned()
                     }
                 }));
-                match (snapshot.litert, self.backend.tier()) {
+                match (snapshot.litert, self.backend.tier(now)) {
                     // The notes belong to a drawn tier label: only where the
                     // selection needs preflight and admission admitted.
                     (LiteRtEligibility::NeedsPreflight, Some(tier @ TierLine::Tier { .. })) => {
@@ -27688,7 +27691,7 @@ mod tests {
             app.clock_override = Some(start + 3 * BackendPreferences::TIER_INTERVAL);
             app.refresh_after_suspend(backend_switch);
             let reading = app.backend.tier_load.is_some();
-            let drawn = app.backend.tier().cloned();
+            let drawn = app.backend.tier(app.now()).cloned();
             let text = draw_text_at(&app, 220, 60);
             release_second.send(()).unwrap();
             release_third.send(()).unwrap();
@@ -27708,6 +27711,84 @@ mod tests {
                 text.contains("(Manager.Version: after)"),
                 "{backend_switch}: {text}"
             );
+        }
+    }
+
+    /// A tier is drawn only while it is current: one whose read started a
+    /// minute or more ago is not drawn, also while the next read runs, and
+    /// a read whose worker failed leaves no tier. The failed read still
+    /// schedules the next one at the interval, not at once.
+    #[test]
+    fn backend_tier_is_not_drawn_once_expired_or_failed() {
+        use irlume_common::backend_status::BackendStatus;
+        let _guard = dead_socket();
+        let mut app = test_app();
+        let start = app.now();
+        app.screen = SC_SETTINGS;
+        app.backend.observe_tier = Some(Arc::new(|| None));
+        let refusal = "not admitted on this system (Manager.Version: 263.1-1-arch)";
+        let tier = || {
+            Some(TierLine::NotAdmitted {
+                property: "Manager.Version".to_owned(),
+                detail: "263.1-1-arch".to_owned(),
+            })
+        };
+        // The observation is fresh at every draw; only the tier ages.
+        let draw = |app: &mut App, at: Instant| {
+            app.clock_override = Some(at);
+            app.backend.snapshot = Some((
+                at,
+                backend_fixture(
+                    Some(Backend::Hybrid),
+                    Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                    LiteRtEligibility::NeedsPreflight,
+                ),
+            ));
+            draw_text_at(app, 220, 60)
+        };
+        let interval = BackendPreferences::TIER_INTERVAL;
+
+        app.backend.tier = Some((start, tier()));
+        let text = draw(&mut app, start + interval - Duration::from_secs(1));
+        assert_eq!(text.matches(refusal).count(), 1, "current: {text}");
+        let text = draw(&mut app, start + interval);
+        assert!(!text.contains(refusal), "expired: {text}");
+        // A replacement read in flight does not make it current again.
+        let (_waiting, pending) = mpsc::channel();
+        app.backend.tier_load = Some(pending);
+        let text = draw(&mut app, start + 2 * interval);
+        assert!(!text.contains(refusal), "expired while reading: {text}");
+        assert!(
+            text.contains("LiteRT: selection requires CLI preflight."),
+            "{text}"
+        );
+
+        // A worker that died leaves no tier, and the next read waits for
+        // the interval.
+        app.backend.tier = Some((start, tier()));
+        let (died, dead) = mpsc::channel::<(Instant, Option<TierLine>)>();
+        drop(died);
+        app.backend.tier_load = Some(dead);
+        let failed_at = start + Duration::from_secs(1);
+        app.backend.poll(failed_at);
+        assert!(app.backend.tier_load.is_none());
+        let text = draw(&mut app, failed_at);
+        assert!(!text.contains(refusal), "failed: {text}");
+        app.backend
+            .refresh_tier(failed_at + Duration::from_secs(1), false);
+        assert!(
+            app.backend.tier_load.is_none(),
+            "no read at once after a failure"
+        );
+        app.backend.refresh_tier(failed_at + interval, false);
+        assert!(
+            app.backend.tier_load.is_some(),
+            "the next read at the interval"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.backend.tier_load.is_some() && std::time::Instant::now() < deadline {
+            app.backend.poll(failed_at + interval);
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 

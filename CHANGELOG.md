@@ -322,6 +322,19 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- `irlume diag`, `irlume deps` and the support report's `tpm_present` read
+  irlumed's TPM as `irlume doctor` does, so a host whose TPM only irlumed
+  can reach, through `IRLUME_TCTI` for example, no longer reports no TPM.
+  A device node the CLI sees answers as before. Without one, a TPM
+  irlumed read passes, irlumed reporting none or a TPM it could not read
+  fails, and a TPM irlumed has configured that only root can verify is
+  marked unverified. When irlumed gives no TPM answer, `diag` and the
+  support report say unknown instead of none, and `deps` keeps its
+  missing TPM row and says so. `irlume doctor`'s TPM line with no device
+  node names irlumed as the reader without saying it used `IRLUME_TCTI`,
+  which the CLI cannot see; its pass, fail and unknown are unchanged
+  (#1460).
+
 - Template keys seal and load through an explicit `IRLUME_TCTI` transport,
   as wallet secrets already did, on a host with no TPM device node too.
   Such a host wrote every enrollment as root-only plaintext and sealed no

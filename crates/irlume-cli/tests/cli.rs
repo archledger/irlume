@@ -1703,6 +1703,262 @@ fn deps_reports_every_probe() {
     assert!(out.contains("deps:"), "{out}");
 }
 
+// --------------------------------------------------- irlumed's TPM (#1460)
+
+/// What a fake irlumed answers about its TPM. The commands run in
+/// bubblewrap's private `/dev`, which has no TPM device node, so only
+/// irlumed's answer can find one, as on a host that reaches its TPM through
+/// `IRLUME_TCTI` alone.
+#[derive(Clone, Copy, Debug)]
+enum FakeTpm {
+    /// irlumed read the TPM's identity.
+    Read,
+    /// irlumed has a TPM configured and could not read it.
+    Unreadable,
+    /// `TpmReadiness` is refused; `RecoveryStatus` says a TPM is configured.
+    Unverified,
+    /// `TpmReadiness` is refused; `RecoveryStatus` says there is none.
+    Absent,
+    /// irlumed refuses both requests, `RecoveryStatus` as irlumed does an
+    /// account it will not report on: `not authorized to query '<user>'`.
+    Denied,
+    /// No irlumed at all.
+    NoDaemon,
+}
+
+const FAKE_TPM_CASES: [FakeTpm; 6] = [
+    FakeTpm::Read,
+    FakeTpm::Unreadable,
+    FakeTpm::Unverified,
+    FakeTpm::Absent,
+    FakeTpm::Denied,
+    FakeTpm::NoDaemon,
+];
+
+const SYNTHETIC_TPM_REASON: &str = "synthetic TPM transport failure";
+
+/// The invoking account of these runs (`USER`), a marker no report may
+/// carry. irlumed's refusal names it.
+const SYNTHETIC_ACCOUNT: &str = "synthetic-1460-account";
+
+/// Serve `tpm` on the sandbox socket, logging the requests; `Health`
+/// answers too, so `deps` counts the models and runtime as loaded.
+fn serve_tpm(sb: &Sandbox, tpm: FakeTpm) -> std::sync::Arc<std::sync::Mutex<Vec<Request>>> {
+    use irlume_common::tpm_readiness::TpmIdentity;
+    let readiness = |identity: Result<TpmIdentity, String>| Response::TpmReadiness {
+        identity,
+        pcr_bank: Err("not read".into()),
+        storage_key: Err("not read".into()),
+        lockout: Err("not read".into()),
+        da_exempt_key: Err("not read".into()),
+        storage_keys: Err("not read".into()),
+    };
+    let status = |tpm_present| Response::RecoveryStatus {
+        encrypted: false,
+        recovery_set: false,
+        tpm_present,
+        key_present: true,
+    };
+    serve(&sock(sb), move |request| match (tpm, request) {
+        (FakeTpm::NoDaemon, _) => unreachable!("no irlumed is served"),
+        (_, Request::Health) => Response::Health {
+            tier: "none".into(),
+            rgb_dev: None,
+            ir_dev: None,
+            mesh: false,
+            adapter: false,
+            rgb_pad: None,
+            ir_pad: None,
+            version: env!("CARGO_PKG_VERSION").into(),
+            apparmor: None,
+            split_trust: None,
+        },
+        (FakeTpm::Read, Request::TpmReadiness) => readiness(Ok(TpmIdentity {
+            manufacturer: "SW".into(),
+            vendor: String::new(),
+            firmware: (1, 0),
+        })),
+        (FakeTpm::Unreadable, Request::TpmReadiness) => readiness(Err(SYNTHETIC_TPM_REASON.into())),
+        (_, Request::TpmReadiness) => {
+            Response::Error("TPM readiness requires root (peer uid 1000)".into())
+        }
+        (FakeTpm::Unverified, Request::RecoveryStatus { .. }) => status(true),
+        (FakeTpm::Absent, Request::RecoveryStatus { .. }) => status(false),
+        (FakeTpm::Denied, Request::RecoveryStatus { user }) => {
+            Response::Error(format!("not authorized to query '{user}'"))
+        }
+        _ => Response::Error("bad request".into()),
+    })
+}
+
+/// Run `args` with no TPM device node, against `tpm`. Returns the exit
+/// code, stdout and the TPM requests the CLI sent.
+fn run_without_tpm_node(tag: &str, tpm: FakeTpm, args: &[&str]) -> (i32, String, Vec<Request>) {
+    let sb = Sandbox::new(&format!("{tag}-{tpm:?}"));
+    let log = match tpm {
+        FakeTpm::NoDaemon => None,
+        _ => Some(serve_tpm(&sb, tpm)),
+    };
+    let (code, out, _) = run(sb
+        .isolated_root_cmd(args, &[])
+        .env("USER", SYNTHETIC_ACCOUNT)
+        .env_remove("SUDO_USER")
+        .env_remove("IRLUME_TCTI"));
+    let sent = log
+        .map(|log| {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| matches!(r, Request::TpmReadiness | Request::RecoveryStatus { .. }))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    (code, out, sent)
+}
+
+/// The TPM requests a run with no device node sends first: `TpmReadiness`
+/// once, then, without a read or a "no TPM", `RecoveryStatus` for the
+/// invoking account (`diag` included, whatever its `--user`). `diag` asks `RecoveryStatus` again later for its
+/// templates row, so only the leading requests are compared.
+fn assert_tpm_requests(tpm: FakeTpm, sent: &[Request]) {
+    let status = Request::RecoveryStatus {
+        user: SYNTHETIC_ACCOUNT.into(),
+    };
+    let expected = match tpm {
+        FakeTpm::NoDaemon => vec![],
+        FakeTpm::Read | FakeTpm::Unreadable => vec![Request::TpmReadiness],
+        _ => vec![Request::TpmReadiness, status],
+    };
+    let leading = &sent[..expected.len().min(sent.len())];
+    assert_eq!(
+        serde_json::to_value(leading).unwrap(),
+        serde_json::to_value(&expected).unwrap(),
+        "{tpm:?}: {sent:?}"
+    );
+    let readiness = sent
+        .iter()
+        .filter(|r| matches!(r, Request::TpmReadiness))
+        .count();
+    assert_eq!(readiness, expected.len().min(1), "{tpm:?}: {sent:?}");
+}
+
+/// #1460: with no TPM device node, `irlume diag`'s TPM line is irlumed's
+/// answer, as the doctor's `tpm` check reads it, and no answer is unknown,
+/// not none. The TPM is a host fact: irlumed is asked about the invoking
+/// account, not `--user`.
+#[test]
+fn diag_tpm_line_follows_irlumed_without_a_device_node() {
+    for tpm in FAKE_TPM_CASES {
+        let (code, out, sent) =
+            run_without_tpm_node("tpm-diag", tpm, &["diag", "--user", "tester"]);
+        assert_eq!(code, 0, "{tpm:?}: {out}");
+        let line = out
+            .lines()
+            .find(|line| line.starts_with("  TPM           : "))
+            .unwrap_or_else(|| panic!("{tpm:?}: no TPM line: {out}"));
+        let expected = match tpm {
+            FakeTpm::Read => "read by irlumed, with no device node here (irlumed reaches it \
+                              another way, an IRLUME_TCTI transport for example) \u{2705}"
+                .to_owned(),
+            FakeTpm::Unreadable => format!(
+                "no device node here, and irlumed could not read its TPM \
+                 ({SYNTHETIC_TPM_REASON}) \u{2717}"
+            ),
+            FakeTpm::Unverified => "irlumed has a TPM configured (an IRLUME_TCTI transport, for \
+                                    example), with no device node here; not verified here \
+                                    \u{26a0} (run `sudo irlume diag`)"
+                .to_owned(),
+            FakeTpm::Absent => {
+                "none \u{2717} (no device node, and irlumed has no TPM configured)".to_owned()
+            }
+            FakeTpm::Denied => format!(
+                "unknown: no device node here, and irlumed gave no TPM answer \
+                 (irlumed: not authorized to query '{SYNTHETIC_ACCOUNT}')"
+            ),
+            FakeTpm::NoDaemon => "unknown: no device node here, and irlumed gave no TPM answer \
+                                  (irlumed is not running)"
+                .to_owned(),
+        };
+        assert_eq!(line, format!("  TPM           : {expected}"), "{tpm:?}");
+        assert_tpm_requests(tpm, &sent);
+    }
+}
+
+/// #1460: with no TPM device node, `irlume deps`' TPM row is irlumed's
+/// TPM. Only irlumed's own "none" or a TPM it could not read is missing
+/// for irlumed's reason; without an answer the row keeps the local probe's
+/// "missing" and says so.
+#[test]
+fn deps_tpm_row_follows_irlumed_without_a_device_node() {
+    for tpm in FAKE_TPM_CASES {
+        let (code, out, sent) = run_without_tpm_node("tpm-deps", tpm, &["deps"]);
+        // The sandbox's /dev has no camera node either, so deps fails on
+        // that row whatever the TPM row says.
+        assert_eq!(code, 1, "{tpm:?}: {out}");
+        let row = out
+            .lines()
+            .find(|line| line.starts_with("  TPM           : "))
+            .unwrap_or_else(|| panic!("{tpm:?}: no TPM row: {out}"));
+        let expected = match tpm {
+            FakeTpm::Read => "\u{2705}".to_owned(),
+            FakeTpm::Unreadable => format!(
+                "\u{2717} irlumed could not read its TPM ({SYNTHETIC_TPM_REASON}); sealing unavailable"
+            ),
+            FakeTpm::Unverified => "\u{26a0} irlumed has a TPM configured (an IRLUME_TCTI \
+                                    transport, for example), with no device node here; not \
+                                    verified here (root can)"
+                .to_owned(),
+            FakeTpm::Absent => {
+                "\u{2717} no /dev/tpmrm0, and irlumed has no TPM configured (sealing unavailable)"
+                    .to_owned()
+            }
+            FakeTpm::Denied => format!(
+                "\u{2717} no /dev/tpmrm0 on this host, and irlumed gave no TPM answer (irlumed: \
+                 not authorized to query '{SYNTHETIC_ACCOUNT}'); a TPM irlumed reaches another \
+                 way (an IRLUME_TCTI transport, for example) is not ruled out"
+            ),
+            FakeTpm::NoDaemon => "\u{2717} no /dev/tpmrm0 on this host, and irlumed gave no TPM \
+                                  answer (irlumed is not running); a TPM irlumed reaches another \
+                                  way (an IRLUME_TCTI transport, for example) is not ruled out"
+                .to_owned(),
+        };
+        assert_eq!(row, format!("  TPM           : {expected}"), "{tpm:?}");
+        assert_tpm_requests(tpm, &sent);
+    }
+}
+
+/// #1460: with no TPM device node, the support report's `tpm_present` is
+/// irlumed's TPM: no answer is `unknown`, not `fail`. Neither the account
+/// asked about (which irlumed's refusal names) nor irlumed's reason enters
+/// the report.
+#[test]
+fn support_report_tpm_present_follows_irlumed_without_a_device_node() {
+    for tpm in FAKE_TPM_CASES {
+        let (code, out, sent) =
+            run_without_tpm_node("tpm-report", tpm, &["support-report", "--json"]);
+        assert_eq!(code, 0, "{tpm:?}: {out}");
+        let document: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let state = document["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == "tpm_present")
+            .unwrap_or_else(|| panic!("{tpm:?}: no tpm_present: {out}"))["state"]
+            .clone();
+        let expected = match tpm {
+            FakeTpm::Read => "pass",
+            FakeTpm::Unreadable | FakeTpm::Absent => "fail",
+            FakeTpm::Unverified | FakeTpm::Denied | FakeTpm::NoDaemon => "unknown",
+        };
+        assert_eq!(state, expected, "{tpm:?}");
+        assert_tpm_requests(tpm, &sent);
+        // irlumed's refusal names the account; the report carries neither.
+        assert!(!out.contains(SYNTHETIC_ACCOUNT), "{tpm:?}: {out}");
+        assert!(!out.contains(SYNTHETIC_TPM_REASON), "{tpm:?}: {out}");
+    }
+}
+
 // ------------------------------------------------------------------------ logs
 
 #[test]
@@ -2420,12 +2676,26 @@ fn printed_report_tokens(text: &str) -> (Vec<String>, Vec<String>, String, Strin
 /// rows and the capture section carry one qualification value; two reports
 /// carry different values, and none carries the daemon's. The descriptor
 /// tokens are the daemon's.
+///
+/// Run as root of a user namespace, whose private `/dev` has no TPM node,
+/// so each report asks irlumed its read-only TPM questions for
+/// `tpm_present` (#1460) on every host, whatever TPM the host has. The
+/// keying does not depend on the caller's privilege.
 #[test]
 fn support_report_keys_context_tokens_for_each_report() {
+    const PACKAGE_TOOLS: [&str; 5] = ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"];
+    const ACCOUNT: &str = "synthetic-1460-token-account";
     let sb = Sandbox::new("support-report-tokens");
-    for tool in ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"] {
+    for tool in PACKAGE_TOOLS {
         sb.fake_tool(tool, "exit 1");
     }
+    let report = |args: &[&str]| {
+        run(sb
+            .isolated_root_cmd(args, &PACKAGE_TOOLS)
+            .env("USER", ACCOUNT)
+            .env_remove("SUDO_USER")
+            .env_remove("IRLUME_TCTI"))
+    };
     let snapshot: irlume_common::diagnostics::SupportSnapshot =
         serde_json::from_value(served_support_snapshot()).unwrap();
     let log = serve(&sock(&sb), move |request| match request {
@@ -2435,8 +2705,7 @@ fn support_report_keys_context_tokens_for_each_report() {
 
     let mut seen = Vec::new();
     for _ in 0..2 {
-        let (code, stdout, stderr) =
-            run(&mut sb.cmd_with_fakes(&["support-report", "--json", "--contract", "1"]));
+        let (code, stdout, stderr) = report(&["support-report", "--json", "--contract", "1"]);
         assert_eq!(code, 0, "stderr: {stderr}");
         let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(document["ok"], true, "{stdout}");
@@ -2466,8 +2735,7 @@ fn support_report_keys_context_tokens_for_each_report() {
     }
 
     let output = sb.path("work/report.txt");
-    let (code, _, stderr) =
-        run(&mut sb.cmd_with_fakes(&["support-report", "--output", output.to_str().unwrap()]));
+    let (code, _, stderr) = report(&["support-report", "--output", output.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {stderr}");
     let text = std::fs::read_to_string(&output).unwrap();
     let (descriptors, qualifications, runtime, qualification) = printed_report_tokens(&text);
@@ -2492,11 +2760,24 @@ fn support_report_keys_context_tokens_for_each_report() {
     distinct.sort();
     distinct.dedup();
     assert_eq!(distinct.len(), seen.len(), "{seen:?}");
+    // Each of the three reports asks, in order, irlumed's TPM readiness,
+    // the running account's recovery status, then one snapshot; nothing
+    // else.
     let requests = log.lock().unwrap();
-    assert_eq!(requests.len(), 3, "{requests:?}");
-    assert!(requests
-        .iter()
-        .all(|request| matches!(request, Request::SupportSnapshot { .. })));
+    assert_eq!(requests.len(), 9, "{requests:?}");
+    for asked in requests.chunks(3) {
+        assert!(
+            matches!(
+                asked,
+                [
+                    Request::TpmReadiness,
+                    Request::RecoveryStatus { user },
+                    Request::SupportSnapshot { .. },
+                ] if user == ACCOUNT
+            ),
+            "{requests:?}"
+        );
+    }
 }
 
 /// A probe report, run as root in a user namespace against the fake daemon,
@@ -2574,9 +2855,22 @@ fn support_report_probe_prints_keyed_context_tokens() {
     for served in [SERVED_QUALIFICATION, SERVED_RUNTIME] {
         assert!(!text.contains(served), "{served} in {text}");
     }
+    // With no TPM device node in the namespace, the report also asks
+    // irlumed's read-only TPM questions for `tpm_present` (#1460); the
+    // support request itself is the one probe.
     let requests = log.lock().unwrap();
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert!(matches!(requests[0], Request::SupportProbe { .. }));
+    let (tpm, support): (Vec<_>, Vec<_>) = requests
+        .iter()
+        .partition(|r| matches!(r, Request::TpmReadiness | Request::RecoveryStatus { .. }));
+    assert_eq!(support.len(), 1, "{requests:?}");
+    assert!(matches!(support[0], Request::SupportProbe { .. }));
+    assert!(
+        matches!(
+            tpm[..],
+            [Request::TpmReadiness, Request::RecoveryStatus { .. }]
+        ),
+        "{requests:?}"
+    );
 }
 
 #[test]

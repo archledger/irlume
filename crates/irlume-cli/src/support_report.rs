@@ -140,6 +140,20 @@ fn platform_facts(os_release: &str) -> (&'static str, CheckState) {
     )
 }
 
+/// The `tpm_present` state: irlumed's TPM as the doctor's `tpm` check reads
+/// it (#1460). A device node or irlumed's read passes; irlumed reporting
+/// none, or a TPM it could not read, fails. A TPM irlumed has configured
+/// but this caller could not have read, and no answer from irlumed, are
+/// `unknown`: neither proves an absence.
+fn tpm_present_state(presence: &crate::tpm_presence::TpmPresence) -> CheckState {
+    use crate::tpm_presence::TpmPresence;
+    match presence {
+        TpmPresence::DeviceNode(_) | TpmPresence::ReadByDaemon => CheckState::Pass,
+        TpmPresence::Unreadable(_) | TpmPresence::Absent => CheckState::Fail,
+        TpmPresence::ConfiguredUnverified | TpmPresence::Unanswered(_) => CheckState::Unknown,
+    }
+}
+
 /// The HMAC input ahead of the daemon's 8 token bytes.
 const REPORT_TOKEN_DOMAIN: &[u8] = b"irlume-support-report-token-v1\0";
 
@@ -241,11 +255,9 @@ pub(crate) fn collect(since: Duration, probe: bool) -> SupportReport {
         },
         SupportCheck {
             id: CheckId::TpmPresent,
-            state: if crate::tpm_device().is_some() {
-                CheckState::Pass
-            } else {
-                CheckState::Fail
-            },
+            // The running account's status is asked for; only the state
+            // enters the report, never the name or irlumed's text.
+            state: tpm_present_state(&crate::tpm_presence::of_this_host(&crate::user_arg(&[]))),
         },
         SupportCheck {
             id: CheckId::SecureBoot,
@@ -1116,6 +1128,31 @@ mod tests {
         QualificationReason, QualificationState, RateShortfallEvidence, RateShortfallsByArm,
         RateShortfallsByRole, RuntimeViolationLabel, SafeLabel, SanitizedCameraContext,
     };
+
+    /// #1460: `tpm_present` is irlumed's TPM. Only a device node or
+    /// irlumed's read passes, only irlumed's own answer fails, and no
+    /// answer or an unverified transport is unknown.
+    #[test]
+    fn tpm_present_is_irlumeds_tpm_and_unknown_without_its_answer() {
+        use crate::tpm_presence::TpmPresence;
+        for (presence, expected) in [
+            (TpmPresence::DeviceNode("/dev/tpmrm0"), "pass"),
+            (TpmPresence::ReadByDaemon, "pass"),
+            (TpmPresence::Unreadable("synthetic".into()), "fail"),
+            (TpmPresence::Absent, "fail"),
+            (TpmPresence::ConfiguredUnverified, "unknown"),
+            (
+                TpmPresence::Unanswered("irlumed is not running".into()),
+                "unknown",
+            ),
+        ] {
+            assert_eq!(
+                check_state_name(tpm_present_state(&presence)),
+                expected,
+                "{presence:?}"
+            );
+        }
+    }
 
     /// An unsupported distribution warns; the three supported families and
     /// NixOS, whose family is `Other`, pass.

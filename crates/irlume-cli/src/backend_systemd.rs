@@ -1519,6 +1519,8 @@ impl<H: Host> ActivationOps for Systemd<H> {
                 | PackageLockError::Replaced { .. }
                 | PackageLockError::NotReleased { .. }
                 | PackageLockError::Stranded { .. }
+                | PackageLockError::ReplacedAgain { .. }
+                | PackageLockError::Leftover { .. }
                 | PackageLockError::LeftInPlace { .. } => PlatformReason::Unverified,
                 PackageLockError::Io { .. } | PackageLockError::ExchangeUnsupported { .. } => {
                     PlatformReason::Unsupported

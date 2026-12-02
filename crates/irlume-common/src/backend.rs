@@ -460,7 +460,10 @@ impl PackageLock {
     /// irlume created, [`PackageLockError::LeftInPlace`] when the filesystem
     /// refused the exchange and irlume's `db.lck` stays, and
     /// [`PackageLockError::Stranded`] when a step after the exchange failed
-    /// with both names holding a file, and
+    /// with both names holding a file, [`PackageLockError::ReplacedAgain`]
+    /// when `db.lck` changed again before a replacement was put back,
+    /// [`PackageLockError::Leftover`] around any of these when irlume's
+    /// private file could not be removed as well, and
     /// [`PackageLockError::NotReleased`] for another failure; each names
     /// `db.lck`, any other file left, and the recovery.
     pub fn release(self) -> Result<(), PackageLockError> {
@@ -518,28 +521,46 @@ impl PacmanLock {
             path: self.path.clone(),
             source,
         };
+        let scratch = self
+            .path
+            .with_file_name(std::ffi::OsStr::from_bytes(self.private_name.to_bytes()));
+        // A diagnosis keeps its text; a private file that could not be
+        // removed is added to it.
+        let leftover = |error: PackageLockError, removed: io::Result<bool>| match removed {
+            Err(source) => PackageLockError::Leftover {
+                error: Box::new(error),
+                scratch: scratch.clone(),
+                source,
+            },
+            Ok(_) => error,
+        };
         let lock = file_identity(&self.lock).map_err(io)?;
         let private = file_identity(&self.private).map_err(io)?;
         hook(ReleaseStep::Start);
         if let Err(error) = exchange(&self.dir, PACMAN_LOCK, &self.private_name) {
             // Nothing was renamed. Only irlume's own private file goes; the
             // error returned already says irlume's lock may remain.
-            let _ = remove_if(&self.dir, &self.private_name, private, unlink);
-            return Err(if exchange_unsupported(&error) {
-                PackageLockError::LeftInPlace { path: self.path }
+            let removed = remove_if(&self.dir, &self.private_name, private, unlink);
+            let error = if exchange_unsupported(&error) {
+                PackageLockError::LeftInPlace {
+                    path: self.path.clone(),
+                }
             } else {
                 io(error)
-            });
+            };
+            return Err(leftover(error, removed));
         }
         hook(ReleaseStep::Exchanged);
         // From here both names hold a file until a step completes, so a
         // failure names both.
         let stranded = |source| PackageLockError::Stranded {
             path: self.path.clone(),
-            scratch: self
-                .path
-                .with_file_name(std::ffi::OsStr::from_bytes(self.private_name.to_bytes())),
+            scratch: scratch.clone(),
             source,
+        };
+        let replaced_again = || PackageLockError::ReplacedAgain {
+            path: self.path.clone(),
+            scratch: scratch.clone(),
         };
         match identity_at(&self.dir, &self.private_name) {
             Ok(found) if found == lock => {
@@ -557,20 +578,46 @@ impl PacmanLock {
             Ok(_) => {
                 // `db.lck` had been replaced: put the replacement back,
                 // without the name ever being absent, and remove only
-                // irlume's private file.
+                // irlume's private file. The put back is made only over
+                // irlume's own placeholder: a lock that took `db.lck` after
+                // an administrator removed it is not displaced.
+                match identity_at(&self.dir, PACMAN_LOCK) {
+                    Ok(found) if found == private => {}
+                    Ok(_) => return Err(replaced_again()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(replaced_again())
+                    }
+                    Err(error) => return Err(stranded(error)),
+                }
                 exchange(&self.dir, PACMAN_LOCK, &self.private_name).map_err(stranded)?;
                 hook(ReleaseStep::PutBack);
+                // The exchange swaps names, not the files seen before it:
+                // the private name holds the placeholder unless `db.lck`
+                // changed in between, and then both are left.
+                match identity_at(&self.dir, &self.private_name) {
+                    Ok(found) if found == private => {}
+                    Ok(_) => return Err(replaced_again()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(replaced_again())
+                    }
+                    Err(error) => return Err(stranded(error)),
+                }
                 // `db.lck` is not irlume's either way, and the error says so.
-                let _ = remove_if(&self.dir, &self.private_name, private, unlink);
-                Err(PackageLockError::Replaced { path: self.path })
+                let removed = remove_if(&self.dir, &self.private_name, private, unlink);
+                Err(leftover(
+                    PackageLockError::Replaced {
+                        path: self.path.clone(),
+                    },
+                    removed,
+                ))
             }
             Err(error) => {
                 // Unread, so nothing shows a replacement: put the names back
                 // as they were, which leaves irlume's own lock at `db.lck`
                 // unless it had been replaced, and say that it may remain.
                 exchange(&self.dir, PACMAN_LOCK, &self.private_name).map_err(stranded)?;
-                let _ = remove_if(&self.dir, &self.private_name, private, unlink);
-                Err(io(error))
+                let removed = remove_if(&self.dir, &self.private_name, private, unlink);
+                Err(leftover(io(error), removed))
             }
         }
     }
@@ -595,7 +642,8 @@ pub enum PackageLockError {
     /// or the caller is not root.
     #[error("package database lock {}: {source}", path.display())]
     Io {
-        /// The lock file the call had reached.
+        /// The lock file the call had reached, or the database directory
+        /// when the exchange probe failed there.
         path: PathBuf,
         #[source]
         source: io::Error,
@@ -630,6 +678,34 @@ pub enum PackageLockError {
     NotReleased {
         /// `<db_dir>/db.lck`.
         path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    /// At release, `db.lck` had been replaced, and it changed again before
+    /// the replacement could be put back: the files at `db.lck` and at
+    /// irlume's private name were left where they were.
+    #[error(
+        "pacman lock {} changed again while irlume put back the file that had replaced it; {} holds a file that is not irlume's: remove whichever remain by hand once no package operation runs",
+        path.display(),
+        scratch.display()
+    )]
+    ReplacedAgain {
+        /// `<db_dir>/db.lck`.
+        path: PathBuf,
+        /// irlume's private name beside it.
+        scratch: PathBuf,
+    },
+    /// A release failed as `error` says, and irlume's private file could
+    /// not be removed either.
+    #[error(
+        "{error}; irlume's file {} could not be removed ({source}): remove it by hand too",
+        scratch.display()
+    )]
+    Leftover {
+        /// The release's own diagnosis.
+        error: Box<PackageLockError>,
+        /// irlume's private file beside `db.lck`.
+        scratch: PathBuf,
         #[source]
         source: io::Error,
     },
@@ -813,8 +889,12 @@ fn pacman_lock_named(
         SelectionError::Io(source) => io(source),
         _ => untrusted(),
     })?;
+    // The probe runs in the directory and never creates `db.lck`.
     probe_exchange(&dir, exchange, unlink_at).map_err(|error| match error {
-        Some(source) => io(source),
+        Some(source) => PackageLockError::Io {
+            path: db_dir.to_path_buf(),
+            source,
+        },
         None => PackageLockError::ExchangeUnsupported {
             db_dir: db_dir.to_path_buf(),
         },
@@ -880,8 +960,19 @@ fn scratch_name(kind: &str) -> io::Result<CString> {
 /// another failure, a scratch file that could not be removed included.
 fn probe_exchange(dir: &File, exchange: Exchange, unlink: Unlink) -> Result<(), Option<io::Error>> {
     let stem = scratch_name("probe-").map_err(Some)?;
+    probe_exchange_named(dir, &stem, exchange, unlink)
+}
+
+/// [`probe_exchange`] with the scratch files' stem given. A test gives one
+/// whose second name is taken.
+fn probe_exchange_named(
+    dir: &File,
+    stem: &CStr,
+    exchange: Exchange,
+    unlink: Unlink,
+) -> Result<(), Option<io::Error>> {
     let named = |suffix: &str| {
-        let mut name = stem.as_bytes().to_vec();
+        let mut name = stem.to_bytes().to_vec();
         name.extend_from_slice(suffix.as_bytes());
         CString::new(name).map_err(|_| Some(io::Error::from(io::ErrorKind::InvalidInput)))
     };
@@ -890,8 +981,17 @@ fn probe_exchange(dir: &File, exchange: Exchange, unlink: Unlink) -> Result<(), 
     let b = match open_at(dir, &b_name, CREATE_EXCLUSIVE, 0) {
         Ok(file) => file,
         Err(error) => {
-            let _ = unlink(dir, &a_name);
-            return Err(Some(error));
+            return Err(Some(match unlink(dir, &a_name) {
+                Ok(()) => error,
+                Err(cleanup) => io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{} could not be created ({error}); {} was left behind: {cleanup}",
+                        b_name.to_string_lossy(),
+                        a_name.to_string_lossy()
+                    ),
+                ),
+            }));
         }
     };
     let exchanged = exchange(dir, &a_name, &b_name);
@@ -2942,6 +3042,184 @@ mod tests {
         assert_eq!(identity(&lock), created, "db.lck is irlume's lock again");
         assert_eq!(entries(&dir), ["db.lck"], "the private file is gone");
         fs::remove_file(&lock).unwrap();
+    }
+
+    thread_local! {
+        static REPLACE_BEFORE_SECOND: std::cell::RefCell<Option<(PathBuf, usize)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Exchanges; before the second exchange on this thread, first puts a
+    /// new file at the path a test named, as a package operation that took
+    /// `db.lck` would.
+    fn exchange_after_a_new_lock(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
+        let call = EXCHANGES.with(|count| count.replace(count.get() + 1));
+        if call == 1 {
+            if let Some((path, sequence)) = REPLACE_BEFORE_SECOND.with(|slot| slot.borrow().clone())
+            {
+                replace_atomically(&path, sequence);
+            }
+        }
+        renameat2_exchange(dir, from, to)
+    }
+
+    /// The first exchange moved replacement A to the private name. When
+    /// `db.lck`, irlume's placeholder then, is replaced again before the put
+    /// back (an administrator removed it and B took the name), the put back
+    /// is not made: both stay where they are and both names are reported.
+    #[test]
+    fn a_pacman_put_back_is_not_made_over_another_lock() {
+        let fixture = Fixture::new();
+        let (dir, db_dir) = pacman_dir(&fixture, "var/lib/pacman");
+        let lock = dir.join(PACMAN_LOCK_NAME);
+        let held =
+            pacman_lock_from(&fixture.base, fixture.uid, &db_dir, renameat2_exchange).unwrap();
+        let names = entries(&dir);
+        let scratch = dir.join(&names[1]);
+        let (mut first, mut second) = (None, None);
+        let mut hook = |at: ReleaseStep| match at {
+            ReleaseStep::Start => first = Some(replace_atomically(&lock, 1)),
+            ReleaseStep::Exchanged => second = Some(replace_atomically(&lock, 2)),
+            ReleaseStep::PutBack => {}
+        };
+
+        let error = held
+            .release_with(renameat2_exchange, &mut hook)
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("/var/lib/pacman/db.lck ")
+                && text.contains(&db_dir.join(&names[1]).display().to_string())
+                && text.ends_with("remove whichever remain by hand once no package operation runs"),
+            "{text}"
+        );
+        assert_eq!(Some(identity(&lock)), second, "the new lock keeps db.lck");
+        assert_eq!(Some(identity(&scratch)), first, "the first stays put");
+        for name in &names {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+
+    /// When `db.lck` changes between that check and the put back, the
+    /// exchange displaces the new lock to the private name: that is seen
+    /// after the exchange, both are left, and both names are reported.
+    #[test]
+    fn a_pacman_put_back_that_displaced_another_lock_reports_both() {
+        let fixture = Fixture::new();
+        let (dir, db_dir) = pacman_dir(&fixture, "var/lib/pacman");
+        let lock = dir.join(PACMAN_LOCK_NAME);
+        let held =
+            pacman_lock_from(&fixture.base, fixture.uid, &db_dir, renameat2_exchange).unwrap();
+        let names = entries(&dir);
+        let scratch = dir.join(&names[1]);
+        REPLACE_BEFORE_SECOND.with(|slot| *slot.borrow_mut() = Some((lock.clone(), 2)));
+        let mut first = None;
+        let mut hook = |at: ReleaseStep| {
+            if at == ReleaseStep::Start {
+                first = Some(replace_atomically(&lock, 1));
+            }
+        };
+
+        let error = held
+            .release_with(exchange_after_a_new_lock, &mut hook)
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("/var/lib/pacman/db.lck ")
+                && text.contains(&db_dir.join(&names[1]).display().to_string()),
+            "{text}"
+        );
+        assert_eq!(Some(identity(&lock)), first, "the first is back at db.lck");
+        assert_ne!(Some(identity(&scratch)), first, "the new lock is kept");
+        for name in &names {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+
+    /// A put back that succeeds while irlume's private file then cannot be
+    /// removed keeps the replacement diagnosis and adds the file left.
+    #[test]
+    fn a_replaced_release_whose_cleanup_fails_keeps_the_diagnosis_and_names_the_file() {
+        let fixture = Fixture::new();
+        let (dir, db_dir) = pacman_dir(&fixture, "var/lib/pacman");
+        let lock = dir.join(PACMAN_LOCK_NAME);
+        let held =
+            pacman_lock_from(&fixture.base, fixture.uid, &db_dir, renameat2_exchange).unwrap();
+        let names = entries(&dir);
+        let private = identity(&dir.join(&names[1]));
+        let mut replacement = None;
+        let mut hook = |at: ReleaseStep| {
+            if at == ReleaseStep::Start {
+                replacement = Some(replace_atomically(&lock, 1));
+            }
+        };
+
+        let error = held
+            .release_using(renameat2_exchange, unlink_private_read_only, &mut hook)
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.starts_with(
+                "pacman lock /var/lib/pacman/db.lck is no longer the one irlume created; \
+                 remove it by hand once no package operation runs"
+            ) && text.contains(&db_dir.join(&names[1]).display().to_string())
+                && text.contains("Read-only file system"),
+            "{text}"
+        );
+        assert_eq!(Some(identity(&lock)), replacement);
+        assert_eq!(
+            identity(&dir.join(&names[1])),
+            private,
+            "irlume's file stays"
+        );
+        for name in &names {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+    }
+
+    /// When the probe's second file cannot be made and its first cannot be
+    /// removed either, the error keeps the creation's kind and names the
+    /// file left behind.
+    #[test]
+    fn an_aborted_probe_names_the_file_it_left() {
+        let fixture = Fixture::new();
+        let (dir, _) = pacman_dir(&fixture, "var/lib/pacman");
+        let handle = File::open(&dir).unwrap();
+        let stem = CString::new("db.lck.irlume-probe-test").unwrap();
+        seed_record(&dir.join("db.lck.irlume-probe-test-b"), b"");
+        let probed =
+            probe_exchange_named(&handle, &stem, renameat2_exchange, unlink_probe_read_only);
+        assert_eq!(
+            entries(&dir),
+            ["db.lck.irlume-probe-test-a", "db.lck.irlume-probe-test-b"]
+        );
+        match probed {
+            Err(Some(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+                let text = error.to_string();
+                assert!(
+                    text.contains("db.lck.irlume-probe-test-a")
+                        && text.contains("Read-only file system"),
+                    "{text}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A probe failure names the database directory the probe ran in, not
+    /// `db.lck`, which the probe never creates.
+    #[test]
+    fn a_probe_failure_names_the_directory_not_the_lock() {
+        let fixture = Fixture::new();
+        let (dir, db_dir) = pacman_dir(&fixture, "var/lib/pacman");
+        let refused = pacman_lock_from(&fixture.base, fixture.uid, &db_dir, exchange_failing);
+        assert!(
+            matches!(&refused, Err(PackageLockError::Io { path, source })
+                if *path == db_dir && source.raw_os_error() == Some(libc::EIO)),
+            "{refused:?}"
+        );
+        assert!(entries(&dir).is_empty(), "{:?}", entries(&dir));
     }
 
     /// Unlinks every name but the probe's first scratch file.

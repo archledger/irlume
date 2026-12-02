@@ -5250,6 +5250,14 @@ impl App {
     }
 
     fn refresh_after_suspend(&mut self, backend_switch: bool) {
+        if self.screen == SC_SETTINGS {
+            // Nothing polled while the terminal was handed over, so the tier
+            // drawn, or a read still running, can be minutes old: supersede
+            // it and read again, as entering the page does.
+            let now = self.now();
+            self.backend.tier_load = None;
+            self.backend.refresh_tier(now, true);
+        }
         if backend_switch {
             // The command may have left the daemon stopped. Refresh only
             // passive status, and supersede reads from before terminal return.
@@ -27561,6 +27569,101 @@ mod tests {
         app.refresh_due(app.now());
         wait_live_done(&mut app);
         assert_eq!(tiers.load(Ordering::SeqCst), 2, "once a minute");
+    }
+
+    /// While the terminal is handed over nothing polls, so a tier read
+    /// before then, drawn or still running, can be minutes old on return.
+    /// Return supersedes it as entry does: a tier older than the interval
+    /// is not drawn, and the read still running never lands.
+    #[test]
+    fn backend_tier_from_before_a_suspension_is_not_drawn_after_it() {
+        use irlume_common::backend_status::BackendStatus;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        for backend_switch in [false, true] {
+            let _guard = dead_socket();
+            let mut app = test_app();
+            let start = app.now();
+            app.clock_override = Some(start);
+            app.backend.observe = Some(Arc::new(|| {
+                backend_fixture(
+                    Some(Backend::Hybrid),
+                    Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                    LiteRtEligibility::NeedsPreflight,
+                )
+            }));
+            // The first read answers at once; the second and third wait for
+            // their own release, with a bound so a failing test still ends.
+            let (release_second, second) = mpsc::channel::<()>();
+            let (release_third, third) = mpsc::channel::<()>();
+            let waits = [Mutex::new(second), Mutex::new(third)];
+            let calls = Arc::new(AtomicUsize::new(0));
+            let started = Arc::clone(&calls);
+            app.backend.observe_tier = Some(Arc::new(move || {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(wait) = call.checked_sub(1).and_then(|at| waits.get(at)) {
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                }
+                Some(TierLine::NotAdmitted {
+                    property: "Manager.Version".to_owned(),
+                    detail: if call == 2 { "after" } else { "before" }.to_owned(),
+                })
+            }));
+            let landed = |app: &mut App| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while app.backend.tier_load.is_some() && std::time::Instant::now() < deadline {
+                    app.poll();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(app.backend.tier_load.is_none(), "the tier read landed");
+            };
+            app.enter_screen(SC_SETTINGS);
+            wait_live_done(&mut app);
+            landed(&mut app);
+            let text = draw_text_at(&app, 220, 60);
+            assert!(text.contains("(Manager.Version: before)"), "{text}");
+
+            // The second read starts on time and is still running when the
+            // terminal is handed over.
+            app.clock_override = Some(start + BackendPreferences::TIER_INTERVAL);
+            app.refresh_due(app.now());
+            assert!(app.backend.tier_load.is_some(), "the second read runs");
+            // Reads are numbered as their workers run, so the second must be
+            // running before the third starts.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while started.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                started.load(Ordering::SeqCst),
+                2,
+                "the second read is running"
+            );
+
+            app.clock_override = Some(start + 3 * BackendPreferences::TIER_INTERVAL);
+            app.refresh_after_suspend(backend_switch);
+            let reading = app.backend.tier_load.is_some();
+            let drawn = app.backend.tier().cloned();
+            let text = draw_text_at(&app, 220, 60);
+            release_second.send(()).unwrap();
+            release_third.send(()).unwrap();
+            wait_live_done(&mut app);
+            landed(&mut app);
+            assert!(reading, "{backend_switch}: a read starts on return");
+            assert_eq!(drawn, None, "{backend_switch}: {text}");
+            assert!(!text.contains("(Manager.Version: before)"), "{text}");
+            // The read still running when the terminal was handed over
+            // never lands: the one started on return does.
+            for _ in 0..20 {
+                app.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let text = draw_text_at(&app, 220, 60);
+            assert!(
+                text.contains("(Manager.Version: after)"),
+                "{backend_switch}: {text}"
+            );
+        }
     }
 
     /// A tier read that does not return does not hold back the eligibility

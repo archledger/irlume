@@ -49,6 +49,7 @@ mod split;
 mod strays;
 mod suncal;
 mod support_report;
+mod tpm_presence;
 mod trace;
 mod tui;
 mod uninstall;
@@ -4133,49 +4134,37 @@ pub(crate) fn tpm_device() -> Option<&'static str> {
 /// `RecoveryStatus` for `user`, whose `tpm_present` says only that a TPM is
 /// configured: unknown when it is, a failure when it is not.
 fn tpm_check(
-    device: Option<&str>,
+    device: Option<&'static str>,
     user: &str,
     readiness: &std::io::Result<irlume_common::Response>,
     ask: impl FnOnce(&irlume_common::Request) -> std::io::Result<irlume_common::Response>,
 ) -> (crate::doctor_report::State, String) {
     use crate::doctor_report::State;
-    use irlume_common::Response;
-    if let Some(d) = device {
-        return (State::Pass, format!("[doctor] TPM 2.0: {d} ✓"));
-    }
-    if let Ok(Response::TpmReadiness { identity, .. }) = readiness {
-        return match identity {
-            Ok(_) => (
-                State::Pass,
-                "[doctor] TPM 2.0: reached by irlumed through the explicit transport \
-                 IRLUME_TCTI, with no device node ✓"
-                    .to_owned(),
+    use crate::tpm_presence::TpmPresence;
+    match crate::tpm_presence::classify(device, user, readiness, ask) {
+        TpmPresence::DeviceNode(d) => (State::Pass, format!("[doctor] TPM 2.0: {d} ✓")),
+        TpmPresence::ReadByDaemon => (
+            State::Pass,
+            "[doctor] TPM 2.0: reached by irlumed through the explicit transport \
+             IRLUME_TCTI, with no device node ✓"
+                .to_owned(),
+        ),
+        TpmPresence::Unreadable(reason) => (
+            State::Fail,
+            format!(
+                "[doctor] TPM 2.0: no device node, and irlumed could not read the TPM \
+                 through IRLUME_TCTI ({reason}) ✗; required for sealing"
             ),
-            Err(reason) if reason == irlume_common::tpm_readiness::NO_TPM_DEVICE => {
-                (State::Fail, TPM_NONE_LINE.to_owned())
-            }
-            Err(reason) => (
-                State::Fail,
-                format!(
-                    "[doctor] TPM 2.0: no device node, and irlumed could not read the TPM \
-                     through IRLUME_TCTI ({reason}) ✗; required for sealing"
-                ),
-            ),
-        };
-    }
-    let request = irlume_common::Request::RecoveryStatus {
-        user: user.to_owned(),
-    };
-    match ask(&request) {
-        Ok(Response::RecoveryStatus {
-            tpm_present: true, ..
-        }) => (
+        ),
+        TpmPresence::ConfiguredUnverified => (
             State::Unknown,
             "[doctor] TPM 2.0: IRLUME_TCTI is set for irlumed, with no device node; this \
              check could not verify the transport (root can)"
                 .to_owned(),
         ),
-        _ => (State::Fail, TPM_NONE_LINE.to_owned()),
+        // The doctor keeps its long-standing failure when irlumed gives no
+        // answer; `irlume diag`, `deps` and the support report name it.
+        TpmPresence::Absent | TpmPresence::Unanswered(_) => (State::Fail, TPM_NONE_LINE.to_owned()),
     }
 }
 

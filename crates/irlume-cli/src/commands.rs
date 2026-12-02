@@ -7,7 +7,7 @@
 //! `setup` wizard. These are thin orchestration over `irlumed` + local probes;
 //! the daemon stays the only component that touches the camera / TPM / store.
 
-use crate::{daemon_request, tpm_device, user_arg};
+use crate::{daemon_request, user_arg};
 use irlume_common::platform::SystemCommand;
 use irlume_common::{Request, Response};
 use std::process::ExitCode;
@@ -1883,6 +1883,33 @@ fn print_seal_diagnostics(
     true
 }
 
+/// `irlume diag`'s TPM line. A device node reads as it always has; without
+/// one the line says what irlumed answered, and an unanswered question is
+/// unknown, not an absence.
+fn diag_tpm_text(presence: &crate::tpm_presence::TpmPresence) -> String {
+    use crate::tpm_presence::TpmPresence;
+    match presence {
+        TpmPresence::DeviceNode(d) => format!("{d} {OK}"),
+        TpmPresence::ReadByDaemon => format!(
+            "read by irlumed, with no device node here (irlumed reaches it another way, \
+             an IRLUME_TCTI transport for example) {OK}"
+        ),
+        TpmPresence::Unreadable(reason) => {
+            format!("no device node here, and irlumed could not read its TPM ({reason}) {NO}")
+        }
+        TpmPresence::Absent => {
+            format!("none {NO} (no device node, and irlumed has no TPM configured)")
+        }
+        TpmPresence::ConfiguredUnverified => format!(
+            "irlumed has a TPM configured (an IRLUME_TCTI transport, for example), with no \
+             device node here; not verified here {WARN} (run `sudo irlume diag`)"
+        ),
+        TpmPresence::Unanswered(reason) => {
+            format!("unknown: no device node here, and irlumed gave no TPM answer ({reason})")
+        }
+    }
+}
+
 /// `irlume diag`: TPM seal / PCR-drift diagnostics (the dbx/firmware debugger).
 /// The keyring credential and face-template key are independent seals and are
 /// always reported separately. Needs root + TPM access to read their root-only
@@ -1892,11 +1919,15 @@ pub fn diag(args: &[String]) -> ExitCode {
     let user = user_arg(args);
     println!("irlume diag for '{user}'");
 
-    // Trust anchors.
-    match tpm_device() {
-        Some(d) => println!("  TPM           : {d} {OK}"),
-        None => println!("  TPM           : none {NO}"),
-    }
+    // Trust anchors. irlumed's TPM, as the doctor's `tpm` check reads it
+    // (#1460): without a device node here it may still have one (an
+    // IRLUME_TCTI transport, for example). A host-wide fact, so its
+    // RecoveryStatus fallback names the invoking account, which irlumed
+    // answers, not `--user`, which it refuses for another non-root caller.
+    println!(
+        "  TPM           : {}",
+        diag_tpm_text(&crate::tpm_presence::of_this_host(&user_arg(&[])))
+    );
     println!(
         "  boot mode     : {}",
         secureboot::detect_boot_mode().as_str()
@@ -2265,18 +2296,81 @@ fn ort_on_disk(exists: impl Fn(&str) -> bool) -> bool {
         .any(|p| exists(p))
 }
 
-pub fn deps(_args: &[String]) -> ExitCode {
-    let mut ok = true;
-    let mut check = |label: &str, present: bool, hint: &str| {
-        println!(
-            "  {label:<14}: {}",
-            if present {
-                OK.to_string()
-            } else {
-                ok = false;
+/// One `irlume deps` row.
+#[derive(Debug, PartialEq, Eq)]
+enum DepsRow {
+    Present,
+    /// Missing, failing `deps`, with its hint.
+    Missing(String),
+    /// irlumed has it configured and this caller could not verify it: not
+    /// missing, and not "all present".
+    Unverified(String),
+}
+
+/// `irlume deps`' TPM row. The row is the TPM irlumed seals with, not the
+/// tpm2-tss package (this binary links it, so a run proves it is present).
+/// A device node or irlumed's read is present; irlumed reporting none, or a
+/// TPM it could not read, is missing. With no device node and no TPM answer
+/// from irlumed the row falls back to the local probe and stays missing,
+/// as the onnxruntime and model rows do without a daemon, and says that a
+/// TPM irlumed reaches another way is not ruled out.
+fn deps_tpm_row(presence: &crate::tpm_presence::TpmPresence) -> DepsRow {
+    use crate::tpm_presence::TpmPresence;
+    match presence {
+        TpmPresence::DeviceNode(_) | TpmPresence::ReadByDaemon => DepsRow::Present,
+        TpmPresence::Unreadable(reason) => DepsRow::Missing(format!(
+            "irlumed could not read its TPM ({reason}); sealing unavailable"
+        )),
+        TpmPresence::Absent => DepsRow::Missing(
+            "no /dev/tpmrm0, and irlumed has no TPM configured (sealing unavailable)".to_owned(),
+        ),
+        TpmPresence::ConfiguredUnverified => DepsRow::Unverified(
+            "irlumed has a TPM configured (an IRLUME_TCTI transport, for example), with no \
+             device node here; not verified here (root can)"
+                .to_owned(),
+        ),
+        TpmPresence::Unanswered(reason) => DepsRow::Missing(format!(
+            "no /dev/tpmrm0 on this host, and irlumed gave no TPM answer ({reason}); a TPM \
+             irlumed reaches another way (an IRLUME_TCTI transport, for example) is not ruled out"
+        )),
+    }
+}
+
+/// `irlume deps`' output and exit code from its rows. Any missing row fails
+/// (exit 1); an unverified row alone neither fails nor reads "all present".
+fn deps_report(rows: &[(&str, DepsRow)]) -> (String, u8) {
+    let mut text = String::new();
+    let (mut missing, mut unverified) = (false, false);
+    for (label, row) in rows {
+        let state = match row {
+            DepsRow::Present => OK.to_owned(),
+            DepsRow::Missing(hint) => {
+                missing = true;
                 format!("{NO} {hint}")
             }
-        );
+            DepsRow::Unverified(note) => {
+                unverified = true;
+                format!("{WARN} {note}")
+            }
+        };
+        text.push_str(&format!("  {label:<14}: {state}\n"));
+    }
+    let summary = match (missing, unverified) {
+        (false, false) => format!("all present {OK}"),
+        (false, true) => format!("none missing; irlumed's TPM not verified here {WARN}"),
+        (true, _) => format!("missing dependencies {WARN}"),
+    };
+    text.push_str(&format!("deps: {summary}\n"));
+    (text, u8::from(missing))
+}
+
+pub fn deps(_args: &[String]) -> ExitCode {
+    let row = |present: bool, hint: &str| {
+        if present {
+            DepsRow::Present
+        } else {
+            DepsRow::Missing(hint.to_owned())
+        }
     };
     // The daemon can't load models or run without ONNX Runtime, so a running
     // daemon is proof onnxruntime is present; authoritative and cross-distro
@@ -2288,38 +2382,32 @@ pub fn deps(_args: &[String]) -> ExitCode {
         .ok()
         .filter(|p| std::path::Path::new(p).exists());
     let ort_sys = ort_on_disk(|p| std::path::Path::new(p).exists());
-    check(
+    let mut rows = vec![(
         "onnxruntime",
-        loaded || ort_env.is_some() || ort_sys,
-        "install onnxruntime or set ORT_DYLIB_PATH",
-    );
+        row(
+            loaded || ort_env.is_some() || ort_sys,
+            "install onnxruntime or set ORT_DYLIB_PATH",
+        ),
+    )];
     for (f, env) in REQUIRED_MODELS {
-        check(
+        rows.push((
             f,
-            loaded || resolve_model(f, env).is_some(),
-            "install the irlume package (or run from the repo)",
-        );
+            row(
+                loaded || resolve_model(f, env).is_some(),
+                "install the irlume package (or run from the repo)",
+            ),
+        ));
     }
-    check(
+    // irlumed's TPM, as the doctor's `tpm` check reads it (#1460).
+    rows.push((
         "TPM",
-        tpm_device().is_some(),
-        "no /dev/tpmrm0 (sealing unavailable)",
-    );
+        deps_tpm_row(&crate::tpm_presence::of_this_host(&user_arg(&[]))),
+    ));
     let have_video = (0..10).any(|n| std::path::Path::new(&format!("/dev/video{n}")).exists());
-    check("camera (v4l)", have_video, "no /dev/video* nodes");
-    println!(
-        "deps: {}",
-        if ok {
-            format!("all present {OK}")
-        } else {
-            format!("missing dependencies {WARN}")
-        }
-    );
-    if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    }
+    rows.push(("camera (v4l)", row(have_video, "no /dev/video* nodes")));
+    let (text, code) = deps_report(&rows);
+    print!("{text}");
+    ExitCode::from(code)
 }
 
 /// `irlume reseal`: safely re-bind the TPM-sealed login password to the CURRENT
@@ -2815,6 +2903,159 @@ mod reach_tests {
         assert_eq!(
             classify_reach(Ok(Response::Error("x".into()))),
             DaemonReach::Down
+        );
+    }
+}
+
+#[cfg(test)]
+mod tpm_line_tests {
+    use super::{deps_report, deps_tpm_row, diag_tpm_text, DepsRow, NO, OK, WARN};
+    use crate::tpm_presence::TpmPresence;
+
+    const REFUSED: &str = "irlumed: not authorized to query 'synthetic-account'";
+
+    /// #1460: `irlume diag`'s TPM line takes irlumed's answer when there is
+    /// no device node here, claims no particular way irlumed reaches its
+    /// TPM, and an unanswered question reads unknown, not none.
+    #[test]
+    fn diag_names_what_irlumed_answered_about_its_tpm() {
+        assert_eq!(
+            diag_tpm_text(&TpmPresence::DeviceNode("/dev/tpmrm0")),
+            format!("/dev/tpmrm0 {OK}")
+        );
+        assert_eq!(
+            diag_tpm_text(&TpmPresence::ReadByDaemon),
+            format!(
+                "read by irlumed, with no device node here (irlumed reaches it another way, \
+                 an IRLUME_TCTI transport for example) {OK}"
+            )
+        );
+        assert_eq!(
+            diag_tpm_text(&TpmPresence::Unreadable("synthetic".into())),
+            format!("no device node here, and irlumed could not read its TPM (synthetic) {NO}")
+        );
+        assert_eq!(
+            diag_tpm_text(&TpmPresence::Absent),
+            format!("none {NO} (no device node, and irlumed has no TPM configured)")
+        );
+        assert_eq!(
+            diag_tpm_text(&TpmPresence::ConfiguredUnverified),
+            format!(
+                "irlumed has a TPM configured (an IRLUME_TCTI transport, for example), with no \
+                 device node here; not verified here {WARN} (run `sudo irlume diag`)"
+            )
+        );
+        for reason in ["irlumed is not running", REFUSED] {
+            let unknown = diag_tpm_text(&TpmPresence::Unanswered(reason.into()));
+            assert_eq!(
+                unknown,
+                format!("unknown: no device node here, and irlumed gave no TPM answer ({reason})")
+            );
+            assert!(!unknown.contains(NO) && !unknown.starts_with("none"));
+        }
+        for presence in [TpmPresence::ReadByDaemon, TpmPresence::ConfiguredUnverified] {
+            let text = diag_tpm_text(&presence);
+            assert!(!text.contains("IRLUME_TCTI is set"), "{text}");
+            assert!(text.contains("for example"), "{text}");
+        }
+    }
+
+    /// #1460: `irlume deps`' TPM row is irlumed's TPM. A configured,
+    /// unverified TPM is not missing; no TPM answer from irlumed keeps the
+    /// local probe's verdict (missing, as before) and says so.
+    #[test]
+    fn deps_tpm_row_is_irlumeds_tpm_and_names_its_fallback() {
+        assert_eq!(
+            deps_tpm_row(&TpmPresence::DeviceNode("/dev/tpm0")),
+            DepsRow::Present
+        );
+        assert_eq!(deps_tpm_row(&TpmPresence::ReadByDaemon), DepsRow::Present);
+        assert_eq!(
+            deps_tpm_row(&TpmPresence::Unreadable("synthetic".into())),
+            DepsRow::Missing(
+                "irlumed could not read its TPM (synthetic); sealing unavailable".into()
+            )
+        );
+        assert_eq!(
+            deps_tpm_row(&TpmPresence::Absent),
+            DepsRow::Missing(
+                "no /dev/tpmrm0, and irlumed has no TPM configured (sealing unavailable)".into()
+            )
+        );
+        assert_eq!(
+            deps_tpm_row(&TpmPresence::ConfiguredUnverified),
+            DepsRow::Unverified(
+                "irlumed has a TPM configured (an IRLUME_TCTI transport, for example), with no \
+                 device node here; not verified here (root can)"
+                    .into()
+            )
+        );
+        assert_eq!(
+            deps_tpm_row(&TpmPresence::Unanswered(REFUSED.into())),
+            DepsRow::Missing(format!(
+                "no /dev/tpmrm0 on this host, and irlumed gave no TPM answer ({REFUSED}); a TPM \
+                 irlumed reaches another way (an IRLUME_TCTI transport, for example) is not \
+                 ruled out"
+            ))
+        );
+    }
+
+    /// #1460: the rows, summary and exit code `deps` prints together. An
+    /// unverified TPM with every other row present exits 0 without "all
+    /// present"; any missing row exits 1, the TPM's included; all present
+    /// exits 0. The black-box tests cannot show this: bubblewrap's `/dev`
+    /// has no camera node, so `deps` fails there on that row.
+    #[test]
+    fn deps_report_composes_rows_summary_and_exit() {
+        let present = |tpm: DepsRow| {
+            vec![
+                ("onnxruntime", DepsRow::Present),
+                ("TPM", tpm),
+                ("camera (v4l)", DepsRow::Present),
+            ]
+        };
+        assert_eq!(
+            deps_report(&present(DepsRow::Present)),
+            (
+                format!(
+                    "  onnxruntime   : {OK}\n  TPM           : {OK}\n  camera (v4l)  : {OK}\n\
+                     deps: all present {OK}\n"
+                ),
+                0
+            )
+        );
+        assert_eq!(
+            deps_report(&present(DepsRow::Unverified("note".into()))),
+            (
+                format!(
+                    "  onnxruntime   : {OK}\n  TPM           : {WARN} note\n  camera (v4l)  : {OK}\n\
+                     deps: none missing; irlumed's TPM not verified here {WARN}\n"
+                ),
+                0
+            )
+        );
+        assert_eq!(
+            deps_report(&present(DepsRow::Missing("hint".into()))),
+            (
+                format!(
+                    "  onnxruntime   : {OK}\n  TPM           : {NO} hint\n  camera (v4l)  : {OK}\n\
+                     deps: missing dependencies {WARN}\n"
+                ),
+                1
+            )
+        );
+        // An unverified TPM does not hide another missing row.
+        let (text, code) = deps_report(&[
+            ("TPM", DepsRow::Unverified("note".into())),
+            (
+                "camera (v4l)",
+                DepsRow::Missing("no /dev/video* nodes".into()),
+            ),
+        ]);
+        assert_eq!(code, 1);
+        assert!(
+            text.ends_with(&format!("deps: missing dependencies {WARN}\n")),
+            "{text}"
         );
     }
 }

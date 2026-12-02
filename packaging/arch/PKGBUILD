@@ -14,6 +14,13 @@ depends=('onnxruntime' 'tpm2-tss' 'pam' 'polkit' 'dbus')
 # clang: v4l2-sys-mit generates its V4L2 bindings with bindgen, which needs
 # libclang at build time; without it makepkg fails on a clean system.
 makedepends=('rust' 'cargo' 'gcc' 'clang' 'cmake' 'extra-cmake-modules' 'qt6-base' 'qt6-declarative' 'kcmutils' 'kcoreaddons' 'kio')
+# IRLUME_LITERT_CAPABLE=1 makepkg builds the capable base the separate LiteRT
+# backend package pairs with. Its receipt hashes the installed daemon, and
+# makepkg strips after package(), so package() strips the daemon itself and
+# makepkg must not touch it again. Without the variable nothing changes.
+if [[ ${IRLUME_LITERT_CAPABLE:-} == 1 ]]; then
+    options=('!strip' '!debug')
+fi
 # The code comes from the release tag, and makepkg checks the tag's signature
 # against validpgpkeys (the key scripts/install.sh pins) before it builds;
 # import it first: `gpg --recv-keys F35053398E3C80FE20891B82C10B8492BD7F30C6`.
@@ -58,7 +65,11 @@ prepare() {
 
 build() {
     cd "$srcdir/irlume"
-    cargo build --release --locked
+    local features=()
+    if [[ ${IRLUME_LITERT_CAPABLE:-} == 1 ]]; then
+        features=(--features irlume-daemon/litert-backend)
+    fi
+    cargo build --release --locked "${features[@]}"
     # Plasma System Settings module (split package irlume-kcm).
     cmake -S kcm -B kcm-build
     cmake --build kcm-build
@@ -129,6 +140,23 @@ package_irlume() {
     install -Dm0644 packaging/systemd/irlume-lightdm-refresh.path "$pkgdir/usr/lib/systemd/system/irlume-lightdm-refresh.path"
     install -Dm0644 packaging/systemd/irlume-lightdm-refresh.timer "$pkgdir/usr/lib/systemd/system/irlume-lightdm-refresh.timer"
     install -Dm0644 packaging/lightdm/50-irlume-pam.conf "$pkgdir/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf"
+    if [[ ${IRLUME_LITERT_CAPABLE:-} == 1 ]]; then
+        # The receipt names the installed files, in Debian's one-line form
+        # (packaging/debian/build-deb.sh), so the daemon is stripped first.
+        strip --strip-all "$pkgdir/usr/bin/irlumed"
+        install -Dm0644 packaging/arch/10-ort.conf "$pkgdir/usr/lib/systemd/system/irlumed.service.d/10-ort.conf"
+        local unit="$pkgdir/usr/lib/systemd/system" receipt="$pkgdir/usr/share/irlume/backend-activation-v1.json"
+        printf '{"version":1,"daemon_sha256":"%s","service_sha256":"%s","socket_sha256":"%s","ort_drop_in_sha256":"%s"}\n' \
+            "$(sha256sum < "$pkgdir/usr/bin/irlumed" | cut -d' ' -f1)" \
+            "$(sha256sum < "$unit/irlumed.service" | cut -d' ' -f1)" \
+            "$(sha256sum < "$unit/irlumed.socket" | cut -d' ' -f1)" \
+            "$(sha256sum < "$unit/irlumed.service.d/10-ort.conf" | cut -d' ' -f1)" > "$receipt"
+        chmod 0644 "$receipt"
+        # Appended by index, not with provides+=(...): makepkg --printsrcinfo
+        # evaluates every provides+= line in a package function whatever its
+        # condition, which would put an empty provides into .SRCINFO.
+        provides[${#provides[@]}]="irlume-backend-activation-v1-$(sha256sum < "$receipt" | cut -d' ' -f1)"
+    fi
     # tmpfiles.d: the setgid root:video lock directory for the IR-emitter
     # exclusion locks (#542). The daemon's bounding set has no CAP_CHOWN, so
     # the group must be inherited at creation, not corrected in-process.

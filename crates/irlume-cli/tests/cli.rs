@@ -2676,12 +2676,26 @@ fn printed_report_tokens(text: &str) -> (Vec<String>, Vec<String>, String, Strin
 /// rows and the capture section carry one qualification value; two reports
 /// carry different values, and none carries the daemon's. The descriptor
 /// tokens are the daemon's.
+///
+/// Run as root of a user namespace, whose private `/dev` has no TPM node,
+/// so each report asks irlumed its read-only TPM questions for
+/// `tpm_present` (#1460) on every host, whatever TPM the host has. The
+/// keying does not depend on the caller's privilege.
 #[test]
 fn support_report_keys_context_tokens_for_each_report() {
+    const PACKAGE_TOOLS: [&str; 5] = ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"];
+    const ACCOUNT: &str = "synthetic-1460-token-account";
     let sb = Sandbox::new("support-report-tokens");
-    for tool in ["rpm", "dnf", "dpkg-query", "apt-cache", "pacman"] {
+    for tool in PACKAGE_TOOLS {
         sb.fake_tool(tool, "exit 1");
     }
+    let report = |args: &[&str]| {
+        run(sb
+            .isolated_root_cmd(args, &PACKAGE_TOOLS)
+            .env("USER", ACCOUNT)
+            .env_remove("SUDO_USER")
+            .env_remove("IRLUME_TCTI"))
+    };
     let snapshot: irlume_common::diagnostics::SupportSnapshot =
         serde_json::from_value(served_support_snapshot()).unwrap();
     let log = serve(&sock(&sb), move |request| match request {
@@ -2691,8 +2705,7 @@ fn support_report_keys_context_tokens_for_each_report() {
 
     let mut seen = Vec::new();
     for _ in 0..2 {
-        let (code, stdout, stderr) =
-            run(&mut sb.cmd_with_fakes(&["support-report", "--json", "--contract", "1"]));
+        let (code, stdout, stderr) = report(&["support-report", "--json", "--contract", "1"]);
         assert_eq!(code, 0, "stderr: {stderr}");
         let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(document["ok"], true, "{stdout}");
@@ -2722,8 +2735,7 @@ fn support_report_keys_context_tokens_for_each_report() {
     }
 
     let output = sb.path("work/report.txt");
-    let (code, _, stderr) =
-        run(&mut sb.cmd_with_fakes(&["support-report", "--output", output.to_str().unwrap()]));
+    let (code, _, stderr) = report(&["support-report", "--output", output.to_str().unwrap()]);
     assert_eq!(code, 0, "stderr: {stderr}");
     let text = std::fs::read_to_string(&output).unwrap();
     let (descriptors, qualifications, runtime, qualification) = printed_report_tokens(&text);
@@ -2748,11 +2760,24 @@ fn support_report_keys_context_tokens_for_each_report() {
     distinct.sort();
     distinct.dedup();
     assert_eq!(distinct.len(), seen.len(), "{seen:?}");
+    // Each of the three reports asks, in order, irlumed's TPM readiness,
+    // the running account's recovery status, then one snapshot; nothing
+    // else.
     let requests = log.lock().unwrap();
-    assert_eq!(requests.len(), 3, "{requests:?}");
-    assert!(requests
-        .iter()
-        .all(|request| matches!(request, Request::SupportSnapshot { .. })));
+    assert_eq!(requests.len(), 9, "{requests:?}");
+    for asked in requests.chunks(3) {
+        assert!(
+            matches!(
+                asked,
+                [
+                    Request::TpmReadiness,
+                    Request::RecoveryStatus { user },
+                    Request::SupportSnapshot { .. },
+                ] if user == ACCOUNT
+            ),
+            "{requests:?}"
+        );
+    }
 }
 
 /// A probe report, run as root in a user namespace against the fake daemon,

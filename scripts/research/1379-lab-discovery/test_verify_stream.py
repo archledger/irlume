@@ -108,7 +108,8 @@ def reverify_task_receipt(directory):
 
 
 def reverify_proof(proof, current=False, required=tuple(rd.CASES), count=None):
-    """Re-verifies every receipt of every round under PROOF. Each round holds every case of REQUIRED, by
+    """Re-verifies every receipt of every round under PROOF, which holds at least two rounds, as each case
+    runs twice. Each round holds every case of REQUIRED, by
     default the runner's discovery table (the stream cases differ between the proofs), COUNT receipts if
     given, and the same cases as the others. The receipts of all rounds are judged by one set of files with
     one set of digests, named in each or in none; with CURRENT, a named set must be this checkout's, digest
@@ -119,6 +120,8 @@ def reverify_proof(proof, current=False, required=tuple(rd.CASES), count=None):
         raise ValueError(f"{proof}: no round directory")
     if (proof / "SHA256SUMS").is_file():
         check_archive(proof, rounds)
+    if len(rounds) < 2:
+        raise ValueError(f"{proof}: {len(rounds)} round directory, not at least 2: each case runs twice")
     here = frozenset(rd.parse_judged_by(rd.judged_by()).items())
     cases, judged = [], []
     for round_ in rounds:
@@ -1615,6 +1618,27 @@ class ProofTests(unittest.TestCase):
     def test_no_round_fails(self):
         with self.assertRaisesRegex(ValueError, "round"):
             self.verify()
+
+    def test_one_round_fails(self):
+        # The design runs each case twice, in two rounds: a single round fails before its receipts are
+        # replayed, with or without an archive, and whatever count is asked.
+        for archived in (False, True):
+            for judges in (None, rd.judged_by()):
+                self.receipt("round1", "stream-ir", judges)
+                self.receipt("round1", "stream-front", judges)
+                if archived:
+                    self.archive()
+                for options in ({}, {"count": 2}, {"current": True}):
+                    with self.assertRaisesRegex(ValueError, "1 round directory, not at least 2",
+                                                msg=(archived, judges, options)):
+                        self.verify(**options)
+                shutil.rmtree(self.proof / "round1")
+                (self.proof / "SHA256SUMS").unlink(missing_ok=True)
+        # Two rounds, manifest-free or archived, verify as before.
+        self.proof_of(None)
+        self.verify(count=2)
+        self.archive()
+        self.verify(count=2)
 
     def test_an_absent_proof_skips_only_on_the_default_path(self):
         absent = self.proof / "absent"

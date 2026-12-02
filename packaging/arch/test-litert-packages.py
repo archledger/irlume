@@ -75,6 +75,17 @@ FAMILY = "arch"
 PAYLOAD_NAME = "irlume-litert-backend"
 RUNTIME_PATH = "usr/lib/irlume/litert-v1/libtensorflowlite_c.so"
 PAYLOAD_ABI_PATH = "usr/share/irlume/litert-v1/payload-abi"
+# The runtime and six models whose staged bytes must equal the repository's pins.
+PINNED_ASSET_PATHS = (
+    RUNTIME_PATH,
+    *(
+        f"usr/share/irlume/litert-v1/{name}.tflite"
+        for name in (
+            "face_detection_yunet_2023mar_float32", "glintr100_float32", "face_landmarks_detector",
+            "blaze_face_short_range_float32", "liveness_vit_float32", "flir_float32",
+        )
+    ),
+)
 # The synthetic base's full version: a nightly pkgver whose VCS suffix makes
 # it differ from the 0.16.0 application version, and its pkgrel.
 BASE_VERSION = "0.16.0.r139.g3a88567d-1"
@@ -584,13 +595,16 @@ def payload_problems(base: Path, payload: Path) -> list[str]:
                 problems.append(f"{PAYLOAD_ABI_PATH} carries the package version {upstream}, not the application version")
 
         # The staged bytes against the repository's pins, never the archive's
-        # own SHA256SUMS.
-        for path, digest in sorted(pins.items()):
+        # own SHA256SUMS. A refusal names only the fixed asset path, never a
+        # pin entry or a digest: the pins only answer whether the bytes match.
+        if set(pins) != set(PINNED_ASSET_PATHS):
+            problems.append("the pinned asset set is not exactly the runtime and the six models")
+        for path in PINNED_ASSET_PATHS:
             staged = tree / path
             if staged.is_symlink() or not staged.is_file():
                 problems.append(f"{path} is missing or not a regular file")
-            elif sha256(staged.read_bytes()) != digest:
-                problems.append(f"{path} is not the pinned file: sha256 {sha256(staged.read_bytes())}, pinned {digest}")
+            elif sha256(staged.read_bytes()) != pins.get(path):
+                problems.append(f"{path} is not the pinned file: its sha256 differs from the repository pin")
 
         runtime = tree / RUNTIME_PATH
         if runtime.is_symlink() or not runtime.is_file():
@@ -998,6 +1012,10 @@ def payload_failures(directory: Path) -> list[str]:
         # F2: digest pins per asset class; nothing loads after any refusal.
         ("F2-runtime-digest", {"runtime": good}, "pinned", "never", {"pin": RUNTIME_PATH}),
         ("F2-model-digest", {"runtime": good}, "pinned", "never", {"pin": model}),
+        # A pin set that is not exactly the runtime and six models is refused
+        # without echoing the unexpected entry.
+        ("F2-pin-set", {"runtime": good}, "pinned asset set", "never",
+         {"extra_pin": "usr/share/irlume/litert-v1/unexpected-asset.tflite"}),
         ("F2-timeout", {"runtime": runtime["hang"]}, "did not finish", "real", {"LOAD_TIMEOUT": 2}),
         # F3: only nFPM's own metadata members and keys.
         ("F3-install-member", {"runtime": good, "metadata": {".MTREE": b"#mtree\n", ".INSTALL": b"post_install() { :; }\n"}},
@@ -1030,9 +1048,15 @@ def payload_failures(directory: Path) -> list[str]:
         archive, pins = build_payload(
             directory, name, options.pop("runtime"), base_capability(payload_base), **options
         )
+        # Digests a refusal must never print: the pins and the staged files'.
+        hidden = set(pins.values())
         if "pin" in extra:
             pins[extra["pin"]] = "0" * 64
-        seams = {key: value for key, value in extra.items() if key not in ("pin", "base")}
+            hidden.add("0" * 64)
+        if "extra_pin" in extra:
+            pins[extra["extra_pin"]] = "1" * 64
+            hidden.update({"1" * 64, extra["extra_pin"]})
+        seams = {key: value for key, value in extra.items() if key not in ("pin", "extra_pin", "base")}
         loads = Loads(real=load == "real")
         problems = in_process(payload_base, archive, pins, loads, **seams)
         if isinstance(problems, str):
@@ -1044,6 +1068,8 @@ def payload_failures(directory: Path) -> list[str]:
             failures.append(f"{name}: not refused for {reason!r}: {problems}")
         if load == "never" and loads.calls:
             failures.append(f"{name}: the runtime was loaded {loads.calls} time(s) after a refusal")
+        if ("pin" in extra or "extra_pin" in extra) and any(value in problem for value in hidden for problem in problems):
+            failures.append(f"{name}: a refusal printed a pinned or staged digest or a pin entry")
         if load != "never" and reason is None and loads.calls != 1:
             failures.append(f"{name}: the load ran {loads.calls} time(s), expected 1")
 
@@ -1072,11 +1098,14 @@ def payload_failures(directory: Path) -> list[str]:
 
     # F2: the command line uses the repository's pins, which no synthetic
     # runtime matches, so it refuses before any load.
-    archive, _ = build_payload(directory, "F2-cli-pins", good, capability)
+    archive, staged = build_payload(directory, "F2-cli-pins", good, capability)
     result = subprocess.run(
         [sys.executable, "-B", __file__, "--base", str(base), "--payload", str(archive)], capture_output=True, text=True,
     )
     failures += refusal_failures("F2-cli-pins", result, 1, "pinned")
+    repository_pins = globals()["trusted_assets"]()
+    if any(value in result.stderr for value in {*repository_pins.values(), *staged.values()}):
+        failures.append("F2-cli-pins: the refusal printed a pinned or staged sha256")
     if "dlopen" in result.stderr:
         failures.append(f"F2-cli-pins: printed 'dlopen'; it must be refused before that\n{result.stderr}")
     # F4: the command line on an archive that is not one.

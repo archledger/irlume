@@ -36,10 +36,10 @@ FRAME = re.compile(r"dma ([0-3]) frame ")
 START = re.compile(r"dma ([0-3]) frame ([0-9]+) start")
 DONE = re.compile(r"dma ([0-3]) frame ([0-9]+) done slot ([0-9]+) bytes ([0-9]+)")
 HALTED = re.compile(r"dma ([0-3]) halted ")
-# Two kernel lines of the serial log that the README states: the pinned CIO2 driver's dev_err when the
-# DMA does not halt, in halt-never, naming its one channel, CIO2_DMA_CHAN 0 (ipu3-cio2.c:543), on the
-# case's CIO2 device of instance 1; and the kernel core's dev_warn when a sensor's stop fails, in
-# sensor-stop-fail and in no other case.
+# Two kernel lines of the serial log that the README states, each exclusive to its case: the pinned CIO2
+# driver's dev_err when the DMA does not halt, in halt-never and in no other case, naming its one channel,
+# CIO2_DMA_CHAN 0 (ipu3-cio2.c:543), on the case's CIO2 device of instance 1; and the kernel core's
+# dev_warn when a sensor's stop fails, in sensor-stop-fail and in no other case.
 CANNOT_HALT = re.compile(r"\[ *[0-9]+\.[0-9]+\] ipu3-cio2 book2-lab-cio2\.1: DMA 0 can not be halted")
 # The failed stop is the modeled IR sensor's, the OV7251's platform device of instance 1.
 STOP_FAILED = re.compile(r"\[ *[0-9]+\.[0-9]+\] platform book2-lab-ov7251\.1: disabling streaming failed \(-5\)")
@@ -255,8 +255,7 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
         if not any(CANNOT_HALT.fullmatch(line) for line in lines):
             raise ValueError("halt-never: the driver's line 'can not be halted' is missing from the serial log")
     elif "can not be halted" in text:
-        raise ValueError(f"{case}: unexpected halt failure: 'can not be halted' in the serial log of a case whose "
-                         "DMA halts")
+        raise ValueError(f"{case}: unexpected halt failure: 'can not be halted' in the serial log")
     if case == "sensor-stop-fail":
         if not any(STOP_FAILED.fullmatch(line) for line in lines):
             raise ValueError("sensor-stop-fail: the kernel's 'disabling streaming failed (-5)' is missing")

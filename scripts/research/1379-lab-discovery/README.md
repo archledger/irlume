@@ -360,7 +360,9 @@ For development on the host:
   beside it and compares each verdict with the lines saved after the
   receipt's nonce line, a `judged-by` line left aside. On the default
   path both skip where the directory is absent; a path set in the
-  variable must exist, or the first test fails. Each round must hold
+  variable must exist, or the first test fails. A proof must hold at
+  least two rounds, as each case runs twice; one with fewer fails
+  before any receipt is re-verified. Each round must hold
   every case of the runner's B03 table, and with `BOOK2_LAB_PROOF_CASES`
   set, that many receipts. The rounds must hold the same cases, and all
   their receipts must name one set of judging files with one set of
@@ -531,7 +533,8 @@ Notes on the stream cases:
   not checked.
 - **`halt-never`.** Its serial log holds the pinned driver's own
   `DMA 0 can not be halted`, a `dev_err` after the halt poll's timeout,
-  and the verifier requires it.
+  The verifier requires it there and refuses `can not be halted` in
+  every other stream case.
 - **`sensor-stop-fail`.** Its serial log holds the kernel core's own
   `disabling streaming failed (-5)`, a `dev_warn` on the failed-stop path.
   The verifier requires it there and refuses it in every other stream

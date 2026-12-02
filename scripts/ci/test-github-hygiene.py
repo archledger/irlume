@@ -210,8 +210,9 @@ CURL_VALUE_OPTIONS = {'-o', '--output', '--retry', '--retry-delay'}
 
 
 def curl_commands(text):
-    """The curl invocations in `text` as token lists, continuation lines
-    joined, comments skipped, everything before `curl` dropped."""
+    """The curl invocations in `text` as token lists, one per call,
+    continuation lines joined, comments skipped, everything before each
+    `curl` dropped."""
     joined = text.replace('\\\n', ' ')
     commands = []
     for line in joined.splitlines():
@@ -222,8 +223,9 @@ def curl_commands(text):
         # `command -v curl` checks for the tool; it downloads nothing.
         calls = [i for i, token in enumerate(tokens)
                  if token == 'curl' and tokens[i - 1:i] != ['-v']]
-        if calls:
-            commands.append(tokens[calls[0] + 1:])
+        # One list per call: a second curl on the line is checked on its own.
+        for start, end in zip(calls, calls[1:] + [len(tokens)]):
+            commands.append(tokens[start + 1:end])
     return commands
 
 
@@ -291,6 +293,15 @@ class PinnedDownloads(unittest.TestCase):
                 self.assertNotEqual(download_problems(tokens, {'--retry': '3'}), [])
         [tokens] = curl_commands('curl -fsSLO --retry 3 --retry-all-errors \\\n  "$url"')
         self.assertEqual(download_problems(tokens, {'--retry': '3'}), [])
+
+    def test_two_downloads_on_one_line_are_checked_apart(self):
+        # The second call's missing option must not hide behind the first's.
+        line = ('curl -fsSL --retry 3 --retry-all-errors -o a "$a" && '
+                'curl -fsSL --retry 3 -o b "$b"')
+        first, second = curl_commands(line)
+        self.assertEqual(download_problems(first, {'--retry': '3'}), [])
+        self.assertNotEqual(download_problems(second, {'--retry': '3'}), [])
+        self.assertNotIn('curl', first)
 
 
 class Server(http.server.ThreadingHTTPServer):

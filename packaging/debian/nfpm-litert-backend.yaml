@@ -2,7 +2,11 @@
 name: irlume-litert-backend
 arch: amd64
 platform: linux
-version: ${IRLUME_LITERT_PACKAGE_VERSION}
+# The version is used as given: an Arch nightly pkgver such as
+# 0.16.0.r139.g3a88567d is not semver. For deb, the release is empty.
+version_schema: none
+version: ${IRLUME_LITERT_VERSION}
+release: ${IRLUME_LITERT_RELEASE}
 section: admin
 priority: optional
 maintainer: Wisbendji Fimerlus <archledger236@gmail.com>
@@ -13,6 +17,12 @@ homepage: https://github.com/archledger/irlume
 depends:
   - irlume (= ${IRLUME_LITERT_PACKAGE_VERSION})
   - ${IRLUME_LITERT_CAPABILITY}
+# nFPM writes Arch depends verbatim, and pacman's form is name=version.
+overrides:
+  archlinux:
+    depends:
+      - irlume=${IRLUME_LITERT_PACKAGE_VERSION}
+      - ${IRLUME_LITERT_CAPABILITY}
 contents:
   - src: runtime/libtensorflowlite_c.so
     dst: /usr/lib/irlume/litert-v1/libtensorflowlite_c.so

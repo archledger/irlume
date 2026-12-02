@@ -581,7 +581,7 @@ Until Task 13, admission does not read a row's `pam` field, so the one shared-st
 
 - [ ] **Step 3: Change the manifest and the script.** Check the deb path is unchanged: `bash -n packaging/debian/build-litert-backend.sh`, `python3 -B packaging/debian/test-litert-backend-package.py --help` still runs, and `bash scripts/check-packaging-parity.sh` passes.
 
-- [ ] **Step 4: Build the payload locally** from Task 14's capable archive and the owner's private payload and offer directories (the same inputs as the Debian lane, `LITERT_OPT_IN_QUALIFICATION.md`), into a mode-0700 directory: `bash packaging/debian/build-litert-backend.sh --format archlinux BASE PAYLOAD OFFER OUT`, then `python3 -B packaging/arch/test-litert-packages.py --base BASE --payload OUT/irlume-litert-backend-*.pkg.tar.zst`. Expected: `ok`. If the private inputs are not on the machine, stop here and say so; do not fetch or publish them.
+- [ ] **Step 4: Build the payload locally** from the ABI-provide follow-up's capable archive (Task 1 of `2026-12-02-litert-arch-abi-provide.md`, not the older Task 14 archive) and the owner's private payload and offer directories (the same inputs as the Debian lane, `LITERT_OPT_IN_QUALIFICATION.md`), into a mode-0700 directory: `bash packaging/debian/build-litert-backend.sh --format archlinux BASE PAYLOAD OFFER OUT`, then `python3 -B packaging/arch/test-litert-packages.py --base BASE --payload OUT/irlume-litert-backend-*.pkg.tar.zst`. Expected: `ok`. If the private inputs are not on the machine, stop here and say so; do not fetch or publish them.
 
 - [ ] **Step 5: Commit.** `git commit -S -s -m "build(arch): the LiteRT payload from the one nFPM manifest"`
 

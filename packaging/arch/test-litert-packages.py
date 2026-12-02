@@ -4,6 +4,7 @@
 """Check an Arch capable base package built with IRLUME_LITERT_CAPABLE=1.
 
   python3 -B packaging/arch/test-litert-packages.py --base BASE.pkg.tar.zst
+  python3 -B packaging/arch/test-litert-packages.py --base BASE.pkg.tar.zst --payload PAYLOAD.pkg.tar.zst
   python3 -B packaging/arch/test-litert-packages.py --self-test
 
 The base must carry the activation receipt the daemon reads
@@ -16,6 +17,17 @@ irlume-litert-abi-v1=<MAJOR.MINOR.PATCH>, the Cargo application version the
 payload marker is written from; and the daemon must be stripped (no .symtab),
 so the hash is the installed file's. Archives are read
 with bsdtar and the daemon with readelf.
+
+With --payload, the LiteRT payload built by
+packaging/debian/build-litert-backend.sh --format archlinux must carry the
+base's full version ([epoch:]pkgver-pkgrel) as its own pkgver and once in its
+file name, depend on exactly irlume=<that version> and the base's capability,
+hold exactly the manifest's files, and mark payload-abi with the base's
+application version (its irlume-litert-abi-v1 provide). Its runtime must be an
+x86-64 ET_DYN with no text relocation, no ISA need above x86-64-baseline and
+no GLIBC_, GLIBCXX_ or CXXABI_ need above the arch floor in
+packaging/litert-symbol-floors.json; only then is it loaded with dlopen and
+TfLiteVersion called.
 """
 
 from __future__ import annotations
@@ -47,6 +59,36 @@ ABI = "irlume-litert-abi-v1"
 # MAJOR.MINOR.PATCH, as the PKGBUILD's _irlume_app_version accepts it.
 ABI_PROVIDE = re.compile(rf"{re.escape(ABI)}=(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 RECEIPT_KEYS = ("version", "daemon_sha256", "service_sha256", "socket_sha256", "ort_drop_in_sha256")
+
+MANIFEST = ROOT / "packaging" / "debian" / "nfpm-litert-backend.yaml"
+FLOORS = ROOT / "packaging" / "litert-symbol-floors.json"
+FAMILY = "arch"
+PAYLOAD_NAME = "irlume-litert-backend"
+RUNTIME_PATH = "usr/lib/irlume/litert-v1/libtensorflowlite_c.so"
+PAYLOAD_ABI_PATH = "usr/share/irlume/litert-v1/payload-abi"
+# The synthetic base's full version: a nightly pkgver whose VCS suffix makes
+# it differ from the 0.16.0 application version, and its pkgrel.
+BASE_VERSION = "0.16.0.r139.g3a88567d-1"
+
+
+def manifest_destinations() -> set[str]:
+    """The manifest's contents destinations, without the leading slash."""
+    return {
+        line.split("dst: /", 1)[1].strip()
+        for line in MANIFEST.read_text().splitlines()
+        if line.strip().startswith("dst: /")
+    }
+
+
+def needed_versions(readelf_v: str) -> list[str]:
+    """The Name: entries of the version needs section in `readelf -V --wide` output."""
+    names, inside = [], False
+    for line in readelf_v.splitlines():
+        if line.startswith("Version ") and " section " in line:
+            inside = line.startswith("Version needs section")
+        elif inside and (match := re.search(r"\bName: (\S+)", line)):
+            names.append(match.group(1))
+    return names
 
 
 def sha256(data: bytes) -> str:
@@ -157,6 +199,207 @@ def check_base(archive: Path) -> list[str]:
     return problems
 
 
+def pkginfo_values(pkginfo: str, key: str) -> list[str]:
+    """Every value of `key` in a .PKGINFO, in order."""
+    return [line.split(" = ", 1)[1] for line in pkginfo.splitlines() if line.startswith(f"{key} = ")]
+
+
+PT_DYNAMIC, PT_NOTE = 2, 4
+DT_TEXTREL, DT_FLAGS, DF_TEXTREL = 22, 30, 0x4
+NT_GNU_PROPERTY_TYPE_0 = 5
+GNU_PROPERTY_X86_ISA_1_NEEDED = 0xC0008002
+# The pre-2.36 binutils ISA property, whose bits are not the x86-64 levels.
+GNU_PROPERTY_X86_ISA_1_NEEDED_OLD = 0xC0000002
+X86_ISA_1_BASELINE = 0x1
+
+
+def elf_problems(data: bytes) -> list[str]:
+    """How `data` is not an x86-64 ELF shared object with no text relocation and a baseline ISA."""
+    name = RUNTIME_PATH
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return [f"{name} is not a little-endian ELF64 file"]
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    problems = []
+    if e_type != 3:
+        problems.append(f"{name} has ELF type {e_type}, not ET_DYN (a shared object)")
+    if e_machine != 62:
+        problems.append(f"{name} has ELF machine {e_machine}, not x86-64")
+    phoff, = struct.unpack_from("<Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+    segments = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize) for i in range(phnum)]
+    try:
+        for p_type, _, p_offset, _, _, p_filesz, _, p_align in segments:
+            if p_type == PT_DYNAMIC:
+                for at in range(p_offset, p_offset + p_filesz, 16):
+                    tag, value = struct.unpack_from("<qQ", data, at)
+                    if tag == 0:
+                        break
+                    if tag == DT_TEXTREL or (tag == DT_FLAGS and value & DF_TEXTREL):
+                        problems.append(f"{name} has a text relocation (DT_TEXTREL or DF_TEXTREL)")
+            elif p_type == PT_NOTE:
+                problems += isa_problems(data[p_offset:p_offset + p_filesz], 8 if p_align == 8 else 4)
+    except struct.error:
+        problems.append(f"{name} has a truncated dynamic or note segment")
+    return problems
+
+
+def isa_problems(notes: bytes, align: int) -> list[str]:
+    """ISA-needed properties above x86-64-baseline in one PT_NOTE segment."""
+    problems, at = [], 0
+    pad = lambda n: (n + align - 1) & ~(align - 1)  # noqa: E731
+    while at + 12 <= len(notes):
+        namesz, descsz, kind = struct.unpack_from("<III", notes, at)
+        owner = notes[at + 12:at + 12 + namesz]
+        # Offsets from the aligned segment start: an 8-aligned note's
+        # descriptor follows "GNU\0" at 16, not at 12 + pad(4) = 20.
+        desc_at = pad(at + 12 + namesz)
+        desc = notes[desc_at:desc_at + descsz]
+        at = pad(desc_at + descsz)
+        if owner != b"GNU\0" or kind != NT_GNU_PROPERTY_TYPE_0:
+            continue
+        position = 0
+        while position + 8 <= len(desc):
+            pr_type, pr_datasz = struct.unpack_from("<II", desc, position)
+            value = desc[position + 8:position + 8 + pr_datasz]
+            position += 8 + ((pr_datasz + 7) & ~7)
+            if pr_type == GNU_PROPERTY_X86_ISA_1_NEEDED and len(value) >= 4:
+                needed, = struct.unpack_from("<I", value)
+                if needed & ~X86_ISA_1_BASELINE:
+                    problems.append(
+                        f"{RUNTIME_PATH} declares an x86 ISA need {needed:#x} above the x86-64 baseline"
+                    )
+            elif pr_type == GNU_PROPERTY_X86_ISA_1_NEEDED_OLD:
+                problems.append(f"{RUNTIME_PATH} declares a pre-x86-64-level ISA need, which is not read")
+    return problems
+
+
+SYMBOL_VERSION = re.compile(r"(GLIBCXX|GLIBC|CXXABI)_(.+)")
+
+
+def floor_problems(library: Path) -> list[str]:
+    """Each GLIBC_, GLIBCXX_ or CXXABI_ need of `library` above the family's floor."""
+    floors = json.loads(FLOORS.read_text())[FAMILY]
+    result = subprocess.run(
+        ["readelf", "-V", "--wide", str(library)], capture_output=True, text=True, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+    )
+    if result.returncode != 0:
+        return [f"readelf -V cannot read {RUNTIME_PATH}: {result.stderr.strip()}"]
+    problems = []
+    for name in needed_versions(result.stdout):
+        match = SYMBOL_VERSION.fullmatch(name)
+        if match is None:
+            continue
+        floor = floors[match.group(1).lower()]
+        if not re.fullmatch(r"[0-9]+(\.[0-9]+)*", match.group(2)):
+            problems.append(f"{RUNTIME_PATH} needs {name}, which is not a dotted version to compare with the {FAMILY} floor")
+            continue
+        if tuple(map(int, match.group(2).split("."))) > tuple(map(int, floor.split("."))):
+            problems.append(f"{RUNTIME_PATH} needs {name} above the {FAMILY} floor {floor}")
+    return problems
+
+
+LOAD = """\
+import ctypes, sys
+library = ctypes.CDLL(sys.argv[1])
+version = library.TfLiteVersion
+version.restype = ctypes.c_char_p
+answer = version()
+if not answer:
+    sys.exit("TfLiteVersion returned nothing")
+print(answer.decode())
+"""
+
+
+def load_problems(library: Path) -> list[str]:
+    """dlopen `library` in a child and call TfLiteVersion, so a crash is a refusal."""
+    result = subprocess.run([sys.executable, "-I", "-B", "-c", LOAD, str(library)], capture_output=True, text=True)
+    if result.returncode != 0 or not result.stdout.strip():
+        detail = (result.stderr.strip().splitlines() or [f"exit {result.returncode}"])[-1]
+        return [f"dlopen of {RUNTIME_PATH} and its TfLiteVersion call failed: {detail}"]
+    return []
+
+
+def entries(archive: Path) -> dict[str, str]:
+    """Each member of `archive` and its type, from bsdtar's mtree view."""
+    listing = subprocess.run(
+        ["bsdtar", "-cf", "-", "--format=mtree", "--options", "!all,type", f"@{archive}"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    result = {}
+    for line in listing.splitlines():
+        fields = line.split()
+        if not fields or fields[0].startswith("#"):
+            continue
+        kind = next((f.removeprefix("type=") for f in fields if f.startswith("type=")), "")
+        result[fields[0].removeprefix("./")] = kind
+    return result
+
+
+def check_payload(base: Path, payload: Path) -> list[str]:
+    """Every way `payload` is not this base's LiteRT payload, as a sentence."""
+    base_info = subprocess.run(["bsdtar", "-xOf", str(base), ".PKGINFO"], capture_output=True, text=True)
+    if base_info.returncode != 0:
+        return [f"cannot read the base's .PKGINFO: {base_info.stderr.strip()}"]
+    versions = pkginfo_values(base_info.stdout, "pkgver")
+    provides = pkginfo_values(base_info.stdout, "provides")
+    capabilities = [value for value in provides if value.startswith(CAPABILITY)]
+    abi = [value for value in provides if value.startswith(ABI)]
+    if len(versions) != 1 or len(capabilities) != 1 or len(abi) != 1 or not ABI_PROVIDE.fullmatch(abi[0]):
+        return ["the base does not have one pkgver, one capability and one well-formed ABI provide"]
+    full, capability = versions[0], capabilities[0]
+    app_version = abi[0].removeprefix(f"{ABI}=")
+    upstream = full.split(":", 1)[-1].rsplit("-", 1)[0]
+
+    problems: list[str] = []
+    expected_name = f"{PAYLOAD_NAME}-{full}-x86_64.pkg.tar.zst"
+    if payload.name != expected_name:
+        problems.append(f"the payload's file name is {payload.name}, not {expected_name}")
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = Path(tmp)
+        subprocess.run(["bsdtar", "-xf", str(payload), "-C", tmp], check=True)
+        info_file = tree / ".PKGINFO"
+        if info_file.is_symlink() or not info_file.is_file():
+            return problems + ["the payload has no .PKGINFO"]
+        info = info_file.read_text()
+        for key, expected in (("pkgname", [PAYLOAD_NAME]), ("pkgver", [full]), ("arch", ["x86_64"])):
+            if pkginfo_values(info, key) != expected:
+                problems.append(f"the payload's .PKGINFO {key} is {pkginfo_values(info, key)}, not {expected}")
+        depends = pkginfo_values(info, "depend")
+        if sorted(depends) != sorted([f"irlume={full}", capability]):
+            problems.append(f"the payload's .PKGINFO depend is {depends}, not irlume={full} and {capability}")
+
+        kinds = entries(payload)
+        files = {path for path, kind in kinds.items() if kind == "file" and not path.startswith(".")}
+        others = sorted(path for path, kind in kinds.items() if kind not in ("file", "dir"))
+        if others:
+            problems.append(f"the payload has members that are not files or directories: {others}")
+        destinations = manifest_destinations()
+        if files != destinations:
+            problems.append(
+                f"the payload's files differ from the manifest's contents: extra {sorted(files - destinations)},"
+                f" missing {sorted(destinations - files)}"
+            )
+
+        marker = tree / PAYLOAD_ABI_PATH
+        expected_marker = f"irlume-litert-v1 {app_version}\n".encode()
+        if marker.is_symlink() or not marker.is_file():
+            problems.append(f"{PAYLOAD_ABI_PATH} is missing or not a regular file")
+        elif marker.read_bytes() != expected_marker:
+            problems.append(f"{PAYLOAD_ABI_PATH} is {marker.read_bytes()!r}, not {expected_marker!r}")
+            if upstream != app_version and marker.read_bytes() == f"irlume-litert-v1 {upstream}\n".encode():
+                problems.append(f"{PAYLOAD_ABI_PATH} carries the package version {upstream}, not the application version")
+
+        runtime = tree / RUNTIME_PATH
+        if runtime.is_symlink() or not runtime.is_file():
+            problems.append(f"{RUNTIME_PATH} is missing or not a regular file")
+            return problems
+        # The load runs only on a runtime that passed every static check.
+        static = elf_problems(runtime.read_bytes())
+        static += floor_problems(runtime) if not static else []
+        problems += static or load_problems(runtime)
+    return problems
+
+
 def synthetic_elf(symtab: bool) -> bytes:
     """A small x86-64 ELF, with or without a .symtab section."""
     if not symtab:
@@ -187,6 +430,7 @@ def build_archive(
     wrong_drop_in: bool = False,
     symtab: bool = False,
     abi: tuple[str, ...] = (f"{ABI}=0.16.0",),
+    pkgver: str = BASE_VERSION,
 ) -> Path:
     """A synthetic capable base package built with bsdtar."""
     tree = directory / name
@@ -202,7 +446,7 @@ def build_archive(
     files[RECEIPT_PATH] = (receipt, 0o644)
     files[".PKGINFO"] = (
         (
-            f"pkgname = irlume-git\npkgver = 0.16.0.r139.g3a88567d-1\narch = x86_64\n"
+            f"pkgname = irlume-git\npkgver = {pkgver}\narch = x86_64\n"
             f"provides = irlume=0.16.0.r139.g3a88567d\nprovides = {CAPABILITY}{sha256(receipt)}\n"
             + "".join(f"provides = {value}\n" for value in abi)
         ).encode(),
@@ -216,6 +460,263 @@ def build_archive(
     archive = directory / f"{name}.pkg.tar.zst"
     subprocess.run(["bsdtar", "--zstd", "-cf", str(archive), "-C", str(tree), ".PKGINFO", "usr"], check=True)
     return archive
+
+
+def base_capability(base: Path) -> str:
+    """The base's capability provide, read back from its .PKGINFO."""
+    pkginfo = subprocess.run(["bsdtar", "-xOf", str(base), ".PKGINFO"], check=True, capture_output=True, text=True)
+    return next(
+        line.removeprefix("provides = ")
+        for line in pkginfo.stdout.splitlines()
+        if line.startswith(f"provides = {CAPABILITY}")
+    )
+
+
+class FixtureError(Exception):
+    """A self-test fixture could not be built: the self-test fails, never skips."""
+
+
+def compile_runtime(directory: Path, name: str, source: str, *flags: str) -> Path:
+    """`source` built with the system C compiler; a missing compiler fails the self-test."""
+    compiler = shutil.which("cc")
+    if compiler is None:
+        raise FixtureError("the ELF fixtures need the system C compiler (cc), which is missing")
+    source_file = directory / f"{name}.c"
+    source_file.write_text(source)
+    output = directory / f"{name}.so"
+    result = subprocess.run([compiler, *flags, "-o", str(output), str(source_file)], capture_output=True, text=True)
+    if result.returncode != 0 or not output.is_file():
+        raise FixtureError(f"cc could not build the {name} fixture:\n{result.stderr}")
+    return output
+
+
+def section_range(data: bytes, wanted: str) -> tuple[int, int]:
+    """The file offsets [start, end) of the ELF64 section named `wanted`."""
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    header = struct.Struct("<IIQQQQIIQQ")
+    names_at = header.unpack_from(data, shoff + shstrndx * shentsize)[4]
+    for index in range(shnum):
+        name, _, _, _, offset, size, *_ = header.unpack_from(data, shoff + index * shentsize)
+        if data[names_at + name:].split(b"\0", 1)[0].decode() == wanted:
+            return offset, offset + size
+    raise FixtureError(f"no {wanted} section")
+
+
+def version_needs(library: Path) -> list[str]:
+    """The names readelf -V --wide lists in `library`'s .gnu.version_r section."""
+    result = subprocess.run(["readelf", "-V", "--wide", str(library)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise FixtureError(f"readelf -V cannot read {library}: {result.stderr}")
+    return needed_versions(result.stdout)
+
+
+# pthread_create's default version is GLIBC_2.34 (glibc 2.34 moved it into
+# libc), so this runtime needs exactly the Arch floor; it exports
+# TfLiteVersion, so the correct payload loads and answers.
+RUNTIME_SOURCE = """\
+#include <pthread.h>
+static void *run(void *arg) { return arg; }
+int irlume_fixture_thread(void) { pthread_t t; if (pthread_create(&t, 0, run, 0)) return 1; return pthread_join(t, 0); }
+const char *TfLiteVersion(void) { return "2.19.0"; }
+"""
+# Non-PIC large-model code takes the variable's absolute address in .text.
+TEXTREL_SOURCE = """\
+int counter;
+int *counter_address(void) { return &counter; }
+const char *TfLiteVersion(void) { return "2.19.0"; }
+"""
+NO_VERSION_SOURCE = "const char *TfLiteRuntimeName(void) { return \"none\"; }\n"
+
+
+def runtimes(directory: Path) -> dict[str, Path]:
+    """Each synthetic runtime the payload self-test packs, by case name."""
+    directory.mkdir()
+    built = {
+        "at-floor": compile_runtime(directory, "at-floor", RUNTIME_SOURCE, "-shared", "-fPIC"),
+        "textrel": compile_runtime(
+            directory, "textrel", TEXTREL_SOURCE, "-shared", "-fno-pic", "-mcmodel=large", "-Wl,-z,notext"
+        ),
+        "isa-v3": compile_runtime(directory, "isa-v3", RUNTIME_SOURCE, "-shared", "-fPIC", "-Wl,-z,x86-64-v3"),
+        "relocatable": compile_runtime(directory, "relocatable", RUNTIME_SOURCE, "-c", "-fPIC"),
+        "no-version": compile_runtime(directory, "no-version", NO_VERSION_SOURCE, "-shared", "-fPIC"),
+    }
+    # The symbol-floor fixture: the at-floor runtime with its GLIBC_2.34 need
+    # renamed in place to GLIBC_2.35, one minor above the Arch floor.
+    floor = json.loads(FLOORS.read_text())["arch"]["glibc"]
+    major, minor = floor.split(".")
+    at_floor, above = f"GLIBC_{floor}", f"GLIBC_{major}.{int(minor) + 1}"
+    if len(at_floor) != len(above):
+        raise FixtureError(f"{at_floor} and {above} differ in length")
+    before = version_needs(built["at-floor"])
+    if at_floor not in before:
+        raise FixtureError(f"the at-floor runtime does not need {at_floor}; it needs {before}")
+    data = bytearray(built["at-floor"].read_bytes())
+    start, end = section_range(bytes(data), ".dynstr")
+    # The name as a whole .dynstr string: preceded by its NUL, ended by one.
+    needle = b"\0" + at_floor.encode() + b"\0"
+    count = data[start:end].count(needle)
+    at = data.find(needle, start, end)
+    if count != 1:
+        raise FixtureError(f".dynstr holds {count} copies of {at_floor}, expected 1")
+    data[at:at + len(needle)] = b"\0" + above.encode() + b"\0"
+    rewritten = directory / "above-floor.so"
+    rewritten.write_bytes(bytes(data))
+    after = version_needs(rewritten)
+    if above not in after or at_floor in after:
+        raise FixtureError(f"rewriting {at_floor} in .dynstr left the needs {after}")
+    built["above-floor"] = rewritten
+    return built
+
+
+def build_payload(
+    directory: Path,
+    name: str,
+    runtime: Path,
+    capability: str,
+    *,
+    pkgver: str = BASE_VERSION,
+    depends: tuple[str, ...] | None = None,
+    marker: bytes = b"irlume-litert-v1 0.16.0\n",
+    file_version: str | None = None,
+    extra: str | None = None,
+) -> Path:
+    """A synthetic payload package, as nFPM's archlinux packager lays it out."""
+    tree = directory / name / "tree"
+    files = {dst: f"synthetic {dst}\n".encode() for dst in manifest_destinations()}
+    files[RUNTIME_PATH] = runtime.read_bytes()
+    files[PAYLOAD_ABI_PATH] = marker
+    if extra is not None:
+        files[extra] = b"not in the manifest\n"
+    if depends is None:
+        depends = (f"irlume={BASE_VERSION}", capability)
+    files[".PKGINFO"] = (
+        f"pkgname = {PAYLOAD_NAME}\npkgver = {pkgver}\narch = x86_64\n"
+        + "".join(f"depend = {value}\n" for value in depends)
+    ).encode()
+    for path, data in files.items():
+        file = tree / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data)
+        file.chmod(0o644)
+    archive = directory / name / f"{PAYLOAD_NAME}-{file_version or pkgver}-x86_64.pkg.tar.zst"
+    subprocess.run(["bsdtar", "--zstd", "-cf", str(archive), "-C", str(tree), ".PKGINFO", "usr"], check=True)
+    return archive
+
+
+def payload_failures(directory: Path) -> list[str]:
+    """Each payload case against the synthetic base: exit code and its named reason."""
+    base = build_archive(directory, "payload-base")
+    capability = base_capability(base)
+    try:
+        runtime = runtimes(directory / "runtimes")
+    except FixtureError as error:
+        return [f"payload fixtures: {error}"]
+    good = runtime["at-floor"]
+    debian_depend = (f"irlume (= {BASE_VERSION})", capability)
+    cases: tuple[tuple[str, dict, int, str | None, str | None], ...] = (
+        # (name, build_payload options, exit, diagnostic, text the refusal must not print)
+        ("payload-correct", {"runtime": good}, 0, None, None),
+        ("payload-debian-depend", {"runtime": good, "depends": debian_depend}, 1, "depend", None),
+        (
+            "payload-package-version-marker",
+            {"runtime": good, "marker": b"irlume-litert-v1 0.16.0.r139.g3a88567d\n"},
+            1, "payload-abi", None,
+        ),
+        ("payload-double-release", {"runtime": good, "pkgver": f"{BASE_VERSION}-1"}, 1, "pkgver", None),
+        (
+            "payload-file-name",
+            {"runtime": good, "file_version": f"{BASE_VERSION}-1"}, 1, "file name", None,
+        ),
+        (
+            "payload-extra-file",
+            {"runtime": good, "extra": "usr/share/irlume/litert-v1/extra"}, 1, "manifest", None,
+        ),
+        ("runtime-textrel", {"runtime": runtime["textrel"]}, 1, "text relocation", "dlopen"),
+        ("runtime-isa-v3", {"runtime": runtime["isa-v3"]}, 1, "ISA", "dlopen"),
+        ("runtime-not-shared-object", {"runtime": runtime["relocatable"]}, 1, "ET_DYN", "dlopen"),
+        ("runtime-above-floor", {"runtime": runtime["above-floor"]}, 1, "GLIBC_2.35 above the arch floor 2.34", "dlopen"),
+        ("runtime-no-tflite-version", {"runtime": runtime["no-version"]}, 1, "TfLiteVersion", None),
+    )
+    failures = []
+    for name, options, expected, diagnostic, absent in cases:
+        options = dict(options)
+        payload = build_payload(directory, name, options.pop("runtime"), capability, **options)
+        result = subprocess.run(
+            [sys.executable, "-B", __file__, "--base", str(base), "--payload", str(payload)],
+            capture_output=True, text=True,
+        )
+        failures += refusal_failures(name, result, expected, diagnostic)
+        if absent is not None and absent in result.stderr:
+            failures.append(f"{name}: printed {absent!r}; it must be refused before that\n{result.stderr}")
+    return failures
+
+
+def refusal_failures(
+    name: str, result: subprocess.CompletedProcess[str], expected: int, diagnostic: str | None,
+    prefix: str = "test-litert-packages: ",
+) -> list[str]:
+    """`result` exited `expected`; a pass printed ok; a refusal named its reason, not a traceback."""
+    if result.returncode != expected:
+        return [f"{name}: exit {result.returncode}, expected {expected}\n{result.stderr}"]
+    if "Traceback" in result.stderr:
+        return [f"{name}: the checker raised\n{result.stderr}"]
+    if expected == 0 and prefix == "test-litert-packages: " and result.stdout != "ok\n":
+        return [f"{name}: printed {result.stdout!r}, expected 'ok'"]
+    if diagnostic is not None and not any(
+        line.startswith(prefix) and diagnostic in line for line in result.stderr.splitlines()
+    ):
+        return [f"{name}: refused without the diagnostic {diagnostic!r}\n{result.stderr}"]
+    return []
+
+
+BUILD_SCRIPT = ROOT / "packaging" / "debian" / "build-litert-backend.sh"
+
+
+def script_failures(directory: Path) -> list[str]:
+    """build-litert-backend.sh --format archlinux refuses a bad base before any payload work."""
+    bin_dir = directory / "script-bin"
+    bin_dir.mkdir()
+    marker = directory / "nfpm-ran"
+    stub = bin_dir / "nfpm"
+    stub.write_text(f"#!/bin/sh\ntouch '{marker}'\necho 'stub nfpm must not run' >&2\nexit 99\n")
+    stub.chmod(0o755)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "LC_ALL": "C", "HOME": str(directory)}
+    payload, offer = directory / "script-payload", directory / "script-offer"
+    payload.mkdir()
+    offer.mkdir()
+    cases = (
+        # (name, base options, exit, a diagnostic the script must print, or None)
+        ("script-abi-missing", {"abi": ()}, 1, ABI),
+        ("script-abi-duplicate", {"abi": (f"{ABI}=0.16.0", f"{ABI}=0.16.0")}, 1, ABI),
+        ("script-abi-empty", {"abi": (f"{ABI}=",)}, 1, ABI),
+        ("script-abi-package-version", {"abi": (f"{ABI}=0.16.0.r139.g3a88567d",)}, 1, ABI),
+        ("script-abi-release", {"abi": (f"{ABI}=0.16.0-1",)}, 1, ABI),
+        ("script-abi-leading-zero", {"abi": (f"{ABI}=0.016.0",)}, 1, ABI),
+        ("script-pkgver-without-release", {"pkgver": "0.16.0.r139.g3a88567d"}, 1, "pkgrel"),
+        ("script-pkgrel-not-integer", {"pkgver": f"{BASE_VERSION}.1"}, 1, "pkgrel"),
+    )
+    failures = []
+    for name, options, expected, diagnostic in cases + (("script-good-base", {}, None, None),):
+        base = build_archive(directory, name, **options)
+        out = directory / f"{name}-out"
+        out.mkdir(mode=0o700)
+        out.chmod(0o700)
+        result = subprocess.run(
+            ["bash", str(BUILD_SCRIPT), "--format", "archlinux", str(base), str(payload), str(offer), str(out)],
+            capture_output=True, text=True, env=env,
+        )
+        if marker.exists():
+            failures.append(f"{name}: the script reached nfpm\n{result.stderr}")
+            marker.unlink()
+        if expected is None:
+            # The control: a good base passes every base check and stops at the
+            # historical offer's pins, which this empty directory lacks.
+            if result.returncode == 0 or ABI in result.stderr or "SHA256SUMS" not in result.stderr:
+                failures.append(f"{name}: expected a refusal at the offer pins only\n{result.stderr}")
+            continue
+        failures += refusal_failures(name, result, expected, diagnostic, prefix="build-litert-backend.sh: ")
+    return failures
 
 
 PKGBUILD = ROOT / "packaging" / "arch" / "PKGBUILD"
@@ -328,6 +829,8 @@ def self_test() -> int:
                 for line in result.stderr.splitlines()
             ):
                 failures.append(f"{name}: refused without the diagnostic {diagnostic!r}\n{result.stderr}")
+        failures += payload_failures(directory)
+        failures += script_failures(directory)
         failures += pkgbuild_failures(directory)
     for failure in failures:
         print(f"self-test: {failure}", file=sys.stderr)
@@ -341,10 +844,15 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--base", type=Path, help="the capable base package (.pkg.tar.zst)")
     group.add_argument("--self-test", action="store_true", help="check this checker on synthetic archives")
+    parser.add_argument("--payload", type=Path, help="the LiteRT payload package built for --base")
     args = parser.parse_args()
     if args.self_test:
+        if args.payload is not None:
+            parser.error("--payload needs --base")
         return self_test()
     problems = check_base(args.base)
+    if args.payload is not None and not problems:
+        problems = check_payload(args.base, args.payload)
     for problem in problems:
         print(f"test-litert-packages: {problem}", file=sys.stderr)
     if not problems:

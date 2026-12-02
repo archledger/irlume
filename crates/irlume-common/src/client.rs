@@ -947,7 +947,7 @@ mod tests {
     }
 
     /// A request far larger than a unix stream send buffer, so the write
-    /// blocks until the peer drains it.
+    /// cannot complete until the peer drains it.
     fn oversized_request() -> Request {
         Request::Authenticate {
             structured_errors: false,
@@ -965,15 +965,16 @@ mod tests {
     /// reply budget: the write and the read share one deadline (#1466).
     ///
     /// The peer starts its delay when the connection opens, so the write
-    /// cannot finish before `DRAIN_DELAY` after it. A read budget
-    /// started after the write would end no sooner than
-    /// `DRAIN_DELAY + BUDGET` (1.8 s), past the 1.5 s ceiling; one shared
-    /// deadline ends at about 1.0 s.
+    /// cannot finish before `DRAIN_DELAY` after it. A read budget started
+    /// after the write would therefore end no sooner than
+    /// `DRAIN_DELAY + BUDGET` (3.2 s). One shared deadline ends at `BUDGET`
+    /// (2.0 s) plus scheduling jitter. The 2.6 s ceiling sits midway, 0.6 s
+    /// from each.
     #[test]
     fn reply_budget_covers_the_write_and_the_read_together() {
-        const BUDGET: Duration = Duration::from_secs(1);
-        const DRAIN_DELAY: Duration = Duration::from_millis(800);
-        const CEILING: Duration = Duration::from_millis(1500);
+        const BUDGET: Duration = Duration::from_secs(2);
+        const DRAIN_DELAY: Duration = Duration::from_millis(1200);
+        const CEILING: Duration = Duration::from_millis(2600);
         let request = oversized_request();
         let sent = serialize_request(&request).unwrap().len();
         let (stream, peer) = UnixStream::pair().unwrap();
@@ -1016,12 +1017,13 @@ mod tests {
 
     /// A peer that drains a little at a time cannot stretch the write past
     /// the budget. A blocking send re-arms `SO_SNDTIMEO` for every buffer
-    /// allocation inside one call, so at 16 KiB per 20 ms the 8 MiB request
-    /// would hold one call for about 10 s.
+    /// allocation inside one call. The peer takes at most 16 KiB per read
+    /// and sleeps 20 ms after each, so draining the 8 MiB request takes at
+    /// least about 10 s; the 3 s ceiling leaves 2 s over the budget.
     #[test]
     fn reply_budget_bounds_a_trickling_reader() {
         const BUDGET: Duration = Duration::from_secs(1);
-        const CEILING: Duration = Duration::from_millis(1600);
+        const CEILING: Duration = Duration::from_secs(3);
         let request = oversized_request();
         let sent = serialize_request(&request).unwrap().len();
         let (stream, peer) = UnixStream::pair().unwrap();
@@ -1058,11 +1060,13 @@ mod tests {
     }
 
     /// A peer that never reads is held to one budget, not to a write timeout
-    /// that a partial write restarts.
+    /// that a partial write restarts. The error kind is what tells the two
+    /// apart: an expired send timeout reports `WouldBlock` (EAGAIN), the
+    /// shared deadline `TimedOut`. The ceiling only catches a hang.
     #[test]
     fn reply_budget_bounds_a_peer_that_never_reads() {
         const BUDGET: Duration = Duration::from_secs(1);
-        const CEILING: Duration = Duration::from_millis(1600);
+        const CEILING: Duration = Duration::from_secs(3);
         let request = oversized_request();
         let (stream, peer) = UnixStream::pair().unwrap();
         let mut connected = None;

@@ -740,6 +740,16 @@ class StreamVerifierTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "can not be halted", msg=name):
                 vs.check_stream(serial("halt-never", good, driver=driver), NONCE, "halt-never", 0)
 
+    def test_only_halt_never_logs_a_failed_halt(self):
+        # The driver's halt failure belongs to halt-never alone: a case whose DMA halts, the late halt among
+        # them, fails with the line in its serial log, wherever it stands, and passes without it.
+        for case in ("stream-ir", "halt-late", "sensor-stop-fail"):
+            good = records(case, frames())
+            vs.check_stream(serial(case, good), NONCE, case, 0)
+            for line in (HALT_LINE, "can not be halted"):
+                with self.assertRaisesRegex(ValueError, f"{case}: unexpected halt failure", msg=(case, line)):
+                    vs.check_stream(serial(case, good, driver=DRIVER_LINES.get(case, ()) + (line,)), NONCE, case, 0)
+
     def test_only_sensor_stop_fail_logs_a_failed_disable(self):
         good = records("sensor-stop-fail", frames())
         vs.check_stream(serial("sensor-stop-fail", good), NONCE, "sensor-stop-fail", 0)

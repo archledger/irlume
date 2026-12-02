@@ -251,8 +251,12 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
     if rd.KERNEL_FAULT.search(text):
         raise ValueError("kernel fault or warning report in serial log")
     lines = receipt_lines(text)
-    if case == "halt-never" and not any(CANNOT_HALT.fullmatch(line) for line in lines):
-        raise ValueError("halt-never: the driver's line 'can not be halted' is missing from the serial log")
+    if case == "halt-never":
+        if not any(CANNOT_HALT.fullmatch(line) for line in lines):
+            raise ValueError("halt-never: the driver's line 'can not be halted' is missing from the serial log")
+    elif "can not be halted" in text:
+        raise ValueError(f"{case}: unexpected halt failure: 'can not be halted' in the serial log of a case whose "
+                         "DMA halts")
     if case == "sensor-stop-fail":
         if not any(STOP_FAILED.fullmatch(line) for line in lines):
             raise ValueError("sensor-stop-fail: the kernel's 'disabling streaming failed (-5)' is missing")

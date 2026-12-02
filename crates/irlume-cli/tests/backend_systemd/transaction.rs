@@ -4,6 +4,7 @@
 //! The transaction through the adapter: what is asked for, in which order,
 //! and what each refusal leaves behind.
 
+use super::admission::PACMAN_252;
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::{Systemd, MANUAL_STOP, STOCK_PATH};
 use super::scripted::{Lock, Phase, Scripted, BOOKWORM_252};
@@ -1502,6 +1503,35 @@ fn an_arch_hybrid_restore_holds_the_pacman_lock() {
     assert!(host.published.is_empty());
     let (property, _) = adapter.report().refusal.clone().unwrap();
     assert_eq!(property, "pacman-conf DBPath");
+}
+
+/// The captured Arch host is a standard base, so the restore above ends
+/// with the units stopped. A restore that restarts them holds pacman's lock
+/// through the start: the Debian 12 capture on a family with pacman's lock
+/// admits the restart.
+#[test]
+fn a_restarted_hybrid_restore_holds_the_pacman_lock_through_the_start() {
+    let mut host = Scripted::on(BOOKWORM_252, &PACMAN_252);
+    host.record = Err(SelectionError::Invalid);
+    serving(&mut host);
+    let (outcome, adapter) = switch(host, Backend::Hybrid, true);
+    let restored = outcome.expect("restored and restarted");
+    assert_eq!(restored.backend, Backend::Hybrid);
+    let host = &adapter.host;
+    assert!(
+        host.log
+            .iter()
+            .any(|line| line == "package-locks:pacman:/var/lib/pacman"),
+        "{:?}",
+        host.log
+    );
+    assert_eq!(adapter.report().package_locks, Some(1));
+    assert!(
+        last(host, "run:Systemctl --system start irlumed.service")
+            < last(host, "package-locks-released"),
+        "the lock is held through the start: {:?}",
+        host.log
+    );
 }
 
 #[test]

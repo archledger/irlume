@@ -27464,6 +27464,13 @@ mod tests {
             text.contains("LiteRT: not admitted on this system (Manager.Version: 263.1-1-arch)."),
             "{text}"
         );
+        // The eligibility line draws the refusal, and the line after it
+        // does not draw it again.
+        assert_eq!(
+            text.matches("not admitted on this system").count(),
+            1,
+            "{text}"
+        );
         assert!(!text.contains("admitted,"), "{text}");
         assert!(!text.contains("lock is not checked"), "{text}");
     }
@@ -27525,6 +27532,7 @@ mod tests {
                 eligibility.is_some() && refused.is_some() && eligibility < refused,
                 "{litert:?}: {text}"
             );
+            assert_eq!(text.matches(refusal).count(), 1, "{litert:?}: {text}");
             assert!(!text.contains("lock is not checked"), "{litert:?}: {text}");
         }
     }

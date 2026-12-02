@@ -1399,6 +1399,22 @@ fn agrees(captured: &Value, published: &Value, path: &str, except: &[&str]) {
     }
 }
 
+/// The Arch fixture was written by this capture, so replaying it gives back
+/// every property it holds and no other: a property the adapter stops
+/// reading, or the capture stops recording, is missing. The capture's label
+/// and the files' inode numbers belong to the host that captured it. The
+/// bookworm fixture predates the capture and holds properties the adapter
+/// never reads, so it is compared one way only.
+#[test]
+fn capturing_the_replayed_arch_host_reproduces_its_fixture_both_ways() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    let published = host.fixture.clone();
+    let captured = capture(&mut host, "replay").expect("both units run");
+    let host_specific = ["capture.label", "target_device_inode"];
+    agrees(&captured, &published, "", &host_specific);
+    agrees(&published, &captured, "", &host_specific);
+}
+
 #[test]
 fn capturing_the_replayed_bookworm_host_reproduces_its_fixture() {
     let mut host = Scripted::running();
@@ -1880,7 +1896,7 @@ fn a_capture_refuses_a_condition_or_an_assert_by_property_alone() {
 
 /// The Debian 12 capture on a family with pacman's queries, which reaches
 /// the `DBPath` branch with a systemd major the family has.
-static PACMAN_252: PlatformFamily = PlatformFamily {
+pub(super) static PACMAN_252: PlatformFamily = PlatformFamily {
     id: "pacman-252",
     os_id: "debian",
     release: Release::Version("12"),
@@ -1909,7 +1925,7 @@ fn a_capture_on_pacman_records_the_dbpath_reply_or_fails_naming_the_query() {
     capture_refuses(
         "a DBPath reply that names no absolute directory",
         &PACMAN_252,
-        |host: &mut Scripted| host.script.dbpath.push_back(Some("example-admin/db\n")),
+        |host: &mut Scripted| host.script.dbpath.push_back(Some("example-admin/db")),
         "pacman-conf DBPath",
         &["example-admin"],
     );

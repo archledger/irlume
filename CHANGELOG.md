@@ -322,6 +322,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- An enrollment or added-camera store that does not parse is named by the
+  kind of failure, with its line and column when the parser reports them,
+  for example "protocol: the enrollment file does not parse: its contents
+  do not match the format", instead of the parser's message, which quoted
+  a value from the file. `ListProfiles` and the other requests that return
+  the storage error as it came no longer put that value in their reply or
+  journal line. When these two stores' loaders find an encrypted payload
+  that is not base64, they no longer name the rejected byte (#1457).
+
 - `irlume diag`, `irlume deps` and the support report's `tpm_present` read
   irlumed's TPM as `irlume doctor` does, so a host whose TPM only irlumed
   can reach, through `IRLUME_TCTI` for example, no longer reports no TPM.

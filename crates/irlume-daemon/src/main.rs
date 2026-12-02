@@ -14904,6 +14904,50 @@ mod tests {
         );
     }
 
+    /// #1457: the request-failure line renders an engine refusal of the
+    /// `protocol` kind whole: its advice is the point of the line. Its
+    /// numbers are stripped as for any failure prose, and an enrollment
+    /// error that wraps one keeps the kind.
+    #[test]
+    fn a_protocol_refusal_keeps_its_advice_in_the_failure_line() {
+        use irlume_common::Error;
+        let line = |error: &Error| {
+            request_failure_line(
+                "AddScan",
+                Some("alice"),
+                &Response::Error(error.to_string()),
+            )
+            .expect("an error reply is journaled")
+        };
+        let not_enrolled = Error::Protocol("'alice' is not enrolled".into());
+        assert_eq!(
+            line(&not_enrolled),
+            "irlumed: AddScan for 'alice' failed: protocol: 'alice' is not enrolled"
+        );
+        assert_eq!(
+            line(&Error::Enrollment(not_enrolled.to_string())),
+            "irlumed: AddScan for 'alice' failed: protocol: 'alice' is not enrolled"
+        );
+        let mixed = Error::Protocol(
+            "the scanned face belongs to 'other' (match 0.73), not 'p'; \
+             add it to 'other' instead. Scans of different faces can't be mixed in one profile."
+                .into(),
+        );
+        let expected = if irlume_common::dbglog::on() {
+            "(match 0.73)"
+        } else {
+            "(match …)"
+        };
+        assert_eq!(
+            line(&mixed),
+            format!(
+                "irlumed: AddScan for 'alice' failed: protocol: the scanned face belongs to \
+                 'other' {expected}, not 'p'; add it to 'other' instead. Scans of different \
+                 faces can't be mixed in one profile."
+            )
+        );
+    }
+
     /// The exact camera-layer message and wire text for an unseen holder.
     /// Device digits glued to `video` are identifiers, so `strip_measurements`
     /// keeps them.
@@ -26679,11 +26723,17 @@ mod tests {
         let bytes = text.as_bytes();
         std::fs::write(&primary, bytes).unwrap();
         assert!(
+            serde_json::from_str::<Vec<u8>>(&format!("\"{marker}\""))
+                .is_err_and(|e| e.to_string().contains(marker)),
+            "the parser must quote the marker for this test to mean anything"
+        );
+        // The store names the failure without it (#1457).
+        assert!(
             irlume_core::backend_enrollment::EnrollmentStore::HYBRID
                 .load("ghost")
                 .err()
-                .is_some_and(|e| e.to_string().contains(marker)),
-            "the fixture's parse error must quote the marker for this test to mean anything"
+                .is_some_and(|e| !e.to_string().contains(marker)),
+            "the enrollment does not parse, and its error quotes nothing from it"
         );
         match dispatch(
             Request::RecoveryStatus {
@@ -26729,6 +26779,47 @@ mod tests {
         assert_eq!(std::fs::read(&primary).unwrap(), bytes);
         assert!(!sb.dir.join("template-keys").join("ghost.json").exists());
         assert!(!sb.dir.join("recovery").join("ghost.json").exists());
+    }
+
+    /// #1457: `ListProfiles` answers an enrollment that does not parse with
+    /// the storage error as it came. That error names the failure without
+    /// the value the parser rejected, so neither the reply nor the journal
+    /// line for it quotes the file.
+    #[test]
+    fn list_profiles_over_an_unparsed_enrollment_quotes_nothing_from_it() {
+        // Letters only, so the line's digit stripping cannot hide a leak.
+        const SENTINEL: &str = "QuotedFromTheFileSentinel";
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("unparsed-enrollment-journal");
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let primary = sb.dir.join("ghost.json");
+        let bytes = format!(r#"{{"user":"ghost","profiles":"{SENTINEL}"}}"#).into_bytes();
+        std::fs::write(&primary, &bytes).unwrap();
+        // The parser itself quotes a string where a list belongs.
+        let raw = serde_json::from_str::<Vec<u8>>(&format!("\"{SENTINEL}\""))
+            .expect_err("a string where a list belongs");
+        assert!(raw.to_string().contains(SENTINEL), "{raw}");
+        let request = Request::ListProfiles {
+            user: "ghost".into(),
+            structured_errors: false,
+            handles: false,
+            report_backend_generation: false,
+        };
+        let note = RequestFailureNote::for_request(&request, 0).expect("ListProfiles is journaled");
+        invalidate_enrollment_summary("ghost");
+        let reply = dispatch(request, &peer(0), &mut e);
+        let named = "protocol: the enrollment file does not parse: \
+                     its contents do not match the format";
+        match &reply {
+            Response::Error(message) => assert_eq!(message, named),
+            other => panic!("expected the storage error, got {other:?}"),
+        }
+        assert_eq!(
+            request_failure_line(note.label, note.account.as_deref(), &reply).as_deref(),
+            Some(format!("irlumed: ListProfiles for 'ghost' failed: {named}").as_str())
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), bytes);
     }
 
     /// #1455: templates sealed under a key whose file is gone cannot be

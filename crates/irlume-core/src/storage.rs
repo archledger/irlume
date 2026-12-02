@@ -639,6 +639,37 @@ pub fn serialize_enrollment(e: &Enrollment, key: Option<&[u8]>) -> irlume_common
     }
 }
 
+/// What a stored JSON file that does not parse is reported as: "does not
+/// parse", the parser's category of failure and, when it has one, the
+/// position. Never the parser's message, which quotes the value it rejects
+/// and so can carry any text from the file into a reply or the journal
+/// (#1457). Shared by the enrollment and added-camera store loaders.
+pub(crate) fn parse_failure(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let kind = match error.classify() {
+        Category::Io => "it could not be read",
+        Category::Syntax => "it is not well-formed JSON",
+        Category::Data => "its contents do not match the format",
+        Category::Eof => "it ends early",
+    };
+    if error.line() == 0 {
+        // A value already parsed (`from_value`) has no position.
+        format!("does not parse: {kind}")
+    } else {
+        format!(
+            "does not parse: {kind} (line {}, column {})",
+            error.line(),
+            error.column()
+        )
+    }
+}
+
+/// [`parse_failure`] for the enrollment file, as the protocol error its
+/// loader returns.
+fn enrollment_parse_error(error: &serde_json::Error) -> irlume_common::Error {
+    irlume_common::Error::Protocol(format!("the enrollment file {}", parse_failure(error)))
+}
+
 /// Parse on-disk bytes into an `Enrollment`, handling all three formats:
 /// encrypted (v2/v3, needs `key`), plaintext multi-profile, and the legacy
 /// single-profile layout (migrated). Pure; tested without a TPM.
@@ -659,10 +690,9 @@ fn deserialize_enrollment_or(
     key_mismatch: &str,
 ) -> irlume_common::Result<Enrollment> {
     let v: serde_json::Value =
-        serde_json::from_slice(data).map_err(|e| irlume_common::Error::Protocol(e.to_string()))?;
+        serde_json::from_slice(data).map_err(|e| enrollment_parse_error(&e))?;
     if is_encrypted_enrollment(&v)? {
-        let env: EncEnvelope =
-            serde_json::from_value(v).map_err(|e| irlume_common::Error::Protocol(e.to_string()))?;
+        let env: EncEnvelope = serde_json::from_value(v).map_err(|e| enrollment_parse_error(&e))?;
         let key = key.ok_or_else(|| {
             irlume_common::Error::Policy(
                 "enrollment is encrypted but no template key is available".into(),
@@ -677,14 +707,14 @@ fn deserialize_enrollment_or(
         }
         let blob = STANDARD
             .decode(env.enc.as_bytes())
-            .map_err(|e| irlume_common::Error::Protocol(format!("bad enc blob: {e}")))?;
+            .map_err(|_| irlume_common::Error::Protocol("bad enc blob: not base64".into()))?;
         let plain = crypto::decrypt(key, &blob)?;
-        serde_json::from_slice(&plain).map_err(|e| irlume_common::Error::Protocol(e.to_string()))
+        serde_json::from_slice(&plain).map_err(|e| enrollment_parse_error(&e))
     } else if v.get("profiles").is_some() {
-        serde_json::from_value(v).map_err(|e| irlume_common::Error::Protocol(e.to_string()))
+        serde_json::from_value(v).map_err(|e| enrollment_parse_error(&e))
     } else {
         let old: LegacyProfile =
-            serde_json::from_value(v).map_err(|e| irlume_common::Error::Protocol(e.to_string()))?;
+            serde_json::from_value(v).map_err(|e| enrollment_parse_error(&e))?;
         Ok(migrate(old))
     }
 }
@@ -920,7 +950,7 @@ fn inspect_recovery_secondary(user: &str, key: &[u8], path: &Path) -> irlume_com
         key_id: String,
         enc: String,
     }
-    let protocol = |e: serde_json::Error| irlume_common::Error::Protocol(e.to_string());
+    let protocol = |e: serde_json::Error| irlume_common::Error::Protocol(parse_failure(&e));
     let version: Version = serde_json::from_slice(&data).map_err(protocol)?;
     let plain = match version.format_version {
         crate::multi_camera::SECONDARY_ENC_ENVELOPE_VERSION => {
@@ -930,7 +960,7 @@ fn inspect_recovery_secondary(user: &str, key: &[u8], path: &Path) -> irlume_com
             }
             let blob = STANDARD
                 .decode(encrypted.enc)
-                .map_err(|e| irlume_common::Error::Protocol(format!("bad enc blob: {e}")))?;
+                .map_err(|_| irlume_common::Error::Protocol("bad enc blob: not base64".into()))?;
             Some(crypto::decrypt(key, &blob)?)
         }
         version if version == u64::from(crate::multi_camera::SECONDARY_STORE_VERSION) => None,
@@ -4818,6 +4848,127 @@ mod tests {
                     if message.contains("unsupported encrypted enrollment version")
             ));
         }
+    }
+
+    /// Letters only, so no digit stripping downstream can hide a leak.
+    const FILE_SENTINEL: &str = "QuotedFromTheFileSentinel";
+
+    /// #1457: an enrollment that does not parse is reported by the kind of
+    /// failure and its position, never by the parser's text, which quotes
+    /// the value it rejects. Each parse step of the loader is covered: the
+    /// outer JSON, the multi-profile and legacy layouts, the envelope's
+    /// blob and the decrypted payload.
+    #[test]
+    fn an_enrollment_that_does_not_parse_is_named_without_quoting_the_file() {
+        // The fixture means something only if the parser quotes the value.
+        let raw = serde_json::from_str::<Vec<u8>>(&format!("\"{FILE_SENTINEL}\""))
+            .expect_err("a string where a list belongs");
+        assert!(raw.to_string().contains(FILE_SENTINEL), "{raw}");
+
+        let key = crypto::generate_key();
+        let sealed = |payload: &[u8]| {
+            serde_json::to_vec(&EncEnvelope {
+                version: ENC_ENVELOPE_VERSION,
+                key_id: Some(irlume_common::sha256_hex(&key)),
+                enc: STANDARD.encode(crypto::encrypt(&key, payload).unwrap()),
+            })
+            .unwrap()
+        };
+        let wrong_profiles = format!(r#"{{"user":"u","profiles":"{FILE_SENTINEL}"}}"#);
+        let cases: [(&str, Vec<u8>, &str); 5] = [
+            (
+                "multi-profile layout",
+                wrong_profiles.clone().into_bytes(),
+                "protocol: the enrollment file does not parse: \
+                 its contents do not match the format",
+            ),
+            (
+                "legacy layout",
+                format!(r#"{{"user":"u","templates":"{FILE_SENTINEL}"}}"#).into_bytes(),
+                "protocol: the enrollment file does not parse: \
+                 its contents do not match the format",
+            ),
+            (
+                "decrypted payload",
+                sealed(wrong_profiles.as_bytes()),
+                "protocol: the enrollment file does not parse: \
+                 its contents do not match the format (line 1, column ",
+            ),
+            (
+                "outer JSON cut short",
+                format!(r#"{{"user":"{FILE_SENTINEL}","profiles":["#).into_bytes(),
+                "protocol: the enrollment file does not parse: it ends early (line 1, column ",
+            ),
+            (
+                "outer JSON malformed",
+                format!(r#"{{"user":"u",{FILE_SENTINEL}}}"#).into_bytes(),
+                "protocol: the enrollment file does not parse: \
+                 it is not well-formed JSON (line 1, column ",
+            ),
+        ];
+        for (what, bytes, expected) in cases {
+            let error = deserialize_enrollment(&bytes, Some(&key))
+                .expect_err(what)
+                .to_string();
+            assert!(!error.contains(FILE_SENTINEL), "{what}: {error}");
+            assert!(error.starts_with(expected), "{what}: {error}");
+        }
+        // The envelope's blob: a base64 error names the rejected byte.
+        let error = deserialize_enrollment(br#"{"version":3,"enc":"AA!A"}"#, Some(&key))
+            .expect_err("not base64")
+            .to_string();
+        assert_eq!(error, "protocol: bad enc blob: not base64");
+    }
+
+    /// Each category the parser reports has its own fixed words; the
+    /// source error's text, an I/O error's included, never appears.
+    #[test]
+    fn parse_failure_names_every_category_in_fixed_words() {
+        let io = serde_json::Error::io(std::io::Error::other(FILE_SENTINEL));
+        assert_eq!(parse_failure(&io), "does not parse: it could not be read");
+        let at =
+            |text: &str| parse_failure(&serde_json::from_str::<Vec<String>>(text).expect_err(text));
+        assert_eq!(
+            at(&format!("[{FILE_SENTINEL}]")),
+            "does not parse: it is not well-formed JSON (line 1, column 2)"
+        );
+        assert_eq!(
+            at(&format!("[\"{FILE_SENTINEL}\", 7]")),
+            "does not parse: its contents do not match the format (line 1, column 31)"
+        );
+        assert_eq!(
+            at(&format!("[\"{FILE_SENTINEL}\"")),
+            "does not parse: it ends early (line 1, column 28)"
+        );
+        let value = serde_json::from_value::<Vec<String>>(serde_json::json!(FILE_SENTINEL))
+            .expect_err("a string where a list belongs");
+        assert!(value.to_string().contains(FILE_SENTINEL), "{value}");
+        assert_eq!(
+            parse_failure(&value),
+            "does not parse: its contents do not match the format"
+        );
+    }
+
+    /// #1457: the recovery restore check reads the added-camera store
+    /// itself; a store that does not parse is named the same way.
+    #[test]
+    fn the_restore_check_names_an_added_camera_store_without_quoting_it() {
+        let dir = PathBuf::from(crate::test_tmp_dir("restore-check-unparsed-store"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("u.cameras.json");
+        fs::write(&path, format!(r#"{{"format_version":"{FILE_SENTINEL}"}}"#)).unwrap();
+        let error = inspect_recovery_secondary("u", &[42; 32], &path)
+            .expect_err("a version that is not a number")
+            .to_string();
+        assert!(!error.contains(FILE_SENTINEL), "{error}");
+        assert!(
+            error.starts_with(
+                "protocol: does not parse: its contents do not match the format (line 1, column "
+            ),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

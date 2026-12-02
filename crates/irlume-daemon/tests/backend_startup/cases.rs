@@ -546,15 +546,61 @@ impl Drop for Fixture {
     }
 }
 
-/// Cargo's profile directory of this test binary: `<profile>/deps` holds
-/// the binary, so the profile is one level up. `None` elsewhere, such as
-/// under a separate `build.build-dir`.
+/// Cargo's profile directory of this test binary, where the workspace CLI
+/// lands. Cargo up to 1.99 runs a test from `<profile>/deps`, cargo 1.100
+/// from `<profile>/build/<package>/<hash>/out`, as the daemon's
+/// `test_support::profile_dir` reads them. `None` anywhere else; a lane
+/// with another layout names its CLI through `IRLUME_TEST_CLI`.
 fn profile_dir() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let deps = exe.parent()?;
-    (deps.file_name()? == "deps")
-        .then(|| deps.parent().map(Path::to_path_buf))
-        .flatten()
+    profile_dir_of(&std::env::current_exe().ok()?)
+}
+
+fn profile_dir_of(exe: &Path) -> Option<PathBuf> {
+    let named = |level: usize, name: &str| {
+        exe.ancestors()
+            .nth(level)
+            .and_then(Path::file_name)
+            .is_some_and(|found| found == name)
+    };
+    let level = if named(1, "deps") {
+        2
+    } else if named(1, "out") && named(4, "build") {
+        5
+    } else {
+        return None;
+    };
+    exe.ancestors().nth(level).map(Path::to_path_buf)
+}
+
+#[test]
+fn profile_dir_follows_both_cargo_test_layouts() {
+    assert_eq!(
+        profile_dir_of(Path::new("/t/debug/deps/shutdown-0123")),
+        Some(PathBuf::from("/t/debug"))
+    );
+    assert_eq!(
+        profile_dir_of(Path::new(
+            "/t/debug/build/irlume-daemon/d05b89553215dda5/out/shutdown-d05b89553215dda5"
+        )),
+        Some(PathBuf::from("/t/debug"))
+    );
+    for elsewhere in [
+        "/t/debug/shutdown-0123",
+        "/t/debug/build/irlume-daemon/out/shutdown-0123",
+        "/t/debug/other/irlume-daemon/0123/out/shutdown-0123",
+    ] {
+        assert_eq!(profile_dir_of(Path::new(elsewhere)), None, "{elsewhere}");
+    }
+}
+
+/// `Assets::locate` needs this unless a lane names its CLI. Checked in
+/// every plain run, not only in the ignored lane that boots the daemon.
+#[test]
+fn this_test_runs_from_a_cargo_profile_directory() {
+    if std::env::var_os("IRLUME_TEST_CLI").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(profile_dir().is_some(), "{}", exe.display());
+    }
 }
 
 /// What the outer process found on this host.
@@ -572,7 +618,10 @@ impl Assets {
         let cli = match std::env::var_os("IRLUME_TEST_CLI") {
             Some(path) => PathBuf::from(path),
             None => profile_dir()
-                .expect("this test binary sits in cargo's profile directory")
+                .expect(
+                    "this test executable is outside cargo's profile directory: pass \
+                     IRLUME_TEST_CLI from Cargo's compiler-artifact executable receipt",
+                )
                 .join("irlume"),
         };
         assert!(

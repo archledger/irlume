@@ -333,13 +333,26 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
         .host
         .bound(SOCKET_PATH)
         .map_err(|error| format!("{SOCKET_PATH}: {error}"))?;
-    // The daemon, which the replay binds too, and the merged-`/usr` form of
-    // each path the manager printed, which tells the canonical path.
-    let _ = adapter.host.named(DAEMON_PATH);
+    // The daemon, which the replay binds too: a fixture without its
+    // identity would be incomplete, so a failed lookup fails the capture.
+    adapter
+        .host
+        .named(DAEMON_PATH)
+        .map_err(|error| format!("{DAEMON_PATH}: {error}"))?;
+    // The merged-`/usr` form of each `/lib` path the manager printed, which
+    // tells the canonical path. It is formed whatever the host's layout, and
+    // where `/lib` is not the merged alias that form need not exist: an
+    // absent alias is skipped and the printed path stays canonical. Any
+    // other failure fails the capture.
     let printed: Vec<String> = adapter.host.named.keys().cloned().collect();
     for path in printed {
         if let Some(alias) = merged_form(&path) {
-            let _ = adapter.host.named(&alias);
+            match adapter.host.named(&alias) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(format!("{alias}: {error}"));
+                }
+                _ => {}
+            }
         }
     }
     let recording = adapter.host;

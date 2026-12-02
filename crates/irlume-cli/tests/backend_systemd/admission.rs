@@ -2144,3 +2144,55 @@ fn status_refuses_a_family_without_a_display_manager_row_before_any_read() {
     let (outcome, _) = admit(Scripted::on(ARCH_262, &ARCH));
     assert!(outcome.is_err(), "{outcome:?}");
 }
+
+/// The daemon's identity is part of the fixture the replay binds, so a
+/// capture whose daemon lookup fails writes nothing and names the path.
+#[test]
+fn a_capture_fails_when_the_daemon_lookup_fails() {
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::InvalidData,
+    ] {
+        let mut host = Scripted::running();
+        host.script.named_errors.insert("/usr/bin/irlumed", kind);
+        let refused = capture(&mut host, "replay").expect_err("no daemon identity");
+        assert!(
+            refused.starts_with("/usr/bin/irlumed: "),
+            "{kind:?}: {refused}"
+        );
+        assert!(host.asked("named:/usr/bin/irlumed"), "{:?}", host.log);
+    }
+}
+
+/// The merged-`/usr` form of a `/lib` path the manager printed may be
+/// absent, as on a host where `/lib` is not the alias: that lookup is
+/// skipped and the printed path stays canonical. Any other failure of it
+/// fails the capture, naming the path.
+#[test]
+fn a_capture_skips_an_absent_alias_and_fails_on_any_other_alias_error() {
+    const ALIAS: &str = "/usr/lib/systemd/system/irlumed.service";
+    let mut host = Scripted::running();
+    host.script
+        .named_errors
+        .insert(ALIAS, std::io::ErrorKind::NotFound);
+    let captured = capture(&mut host, "replay").expect("an absent alias");
+    assert!(captured["files"][ALIAS].is_null(), "{}", captured["files"]);
+    assert_eq!(
+        captured["files"]["/lib/systemd/system/irlumed.service"]["canonical"],
+        "/lib/systemd/system/irlumed.service"
+    );
+
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::InvalidData,
+    ] {
+        let mut host = Scripted::running();
+        host.script.named_errors.insert(ALIAS, kind);
+        let refused = capture(&mut host, "replay").expect_err("an unreadable alias");
+        assert!(
+            refused.starts_with(&format!("{ALIAS}: ")),
+            "{kind:?}: {refused}"
+        );
+    }
+}

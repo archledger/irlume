@@ -33,7 +33,7 @@ verify_or_fetch() {
         return 0
     fi
     echo "fetch-models: downloading $name"
-    if ! curl -fSL --retry 3 --retry-delay 2 -o "$out.tmp" "$BASE/$name"; then
+    if ! curl -fSL --retry 3 --retry-delay 2 --retry-all-errors -o "$out.tmp" "$BASE/$name"; then
         echo "fetch-models: download failed for $name" >&2
         rm -f "$out.tmp"
         return 1

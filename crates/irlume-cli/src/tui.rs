@@ -759,6 +759,10 @@ impl BackendPreferences {
     /// The tier runs the status admission, about a hundred `busctl` calls,
     /// so it is read when the page is entered and at most this often after.
     const TIER_INTERVAL: Duration = Duration::from_secs(60);
+    /// How long a tier stays drawn after its read started: past the
+    /// interval, so it stays drawn while the next read runs, and not past
+    /// a missed read.
+    const TIER_MAX_AGE: Duration = Duration::from_secs(2 * 60);
     const ADMIN_HELP: &str = "Admin: run irlume auth backend for explicit set commands.";
     const STATUS_HELP: &str = "Inspect with: irlume auth backend status.";
 
@@ -816,12 +820,12 @@ impl BackendPreferences {
     }
 
     /// The tier to draw: one read that started less than
-    /// [`Self::TIER_INTERVAL`] before `now`. An older one is not current,
-    /// also while the next read runs.
+    /// [`Self::TIER_MAX_AGE`] before `now`, also while the next read runs.
+    /// An older one is not current.
     fn tier(&self, now: Instant) -> Option<&TierLine> {
         self.tier
             .as_ref()
-            .filter(|(at, _)| now.saturating_duration_since(*at) < Self::TIER_INTERVAL)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < Self::TIER_MAX_AGE)
             .and_then(|(_, tier)| tier.as_ref())
     }
 
@@ -27714,10 +27718,11 @@ mod tests {
         }
     }
 
-    /// A tier is drawn only while it is current: one whose read started a
-    /// minute or more ago is not drawn, also while the next read runs, and
-    /// a read whose worker failed leaves no tier. The failed read still
-    /// schedules the next one at the interval, not at once.
+    /// A tier stays drawn while the next read, due at the interval, runs,
+    /// and is drawn only up to its maximum age: one whose read started that
+    /// long ago is not drawn, also while a read runs, and a read whose
+    /// worker failed leaves no tier. The failed read still schedules the
+    /// next one at the interval, not at once.
     #[test]
     fn backend_tier_is_not_drawn_once_expired_or_failed() {
         use irlume_common::backend_status::BackendStatus;
@@ -27747,16 +27752,23 @@ mod tests {
             draw_text_at(app, 220, 60)
         };
         let interval = BackendPreferences::TIER_INTERVAL;
+        // The documented bound: twice the interval.
+        let max_age = 2 * interval;
 
         app.backend.tier = Some((start, tier()));
         let text = draw(&mut app, start + interval - Duration::from_secs(1));
         assert_eq!(text.matches(refusal).count(), 1, "current: {text}");
+        // The next read is due and runs: the tier stays drawn meanwhile.
+        app.backend.refresh_tier(start + interval, false);
+        assert!(app.backend.tier_load.is_some(), "the next read runs");
         let text = draw(&mut app, start + interval);
-        assert!(!text.contains(refusal), "expired: {text}");
-        // A replacement read in flight does not make it current again.
+        assert_eq!(text.matches(refusal).count(), 1, "while reading: {text}");
+        let text = draw(&mut app, start + max_age - Duration::from_secs(1));
+        assert_eq!(text.matches(refusal).count(), 1, "within the bound: {text}");
+        // At its maximum age it is not drawn, although a read still runs.
         let (_waiting, pending) = mpsc::channel();
         app.backend.tier_load = Some(pending);
-        let text = draw(&mut app, start + 2 * interval);
+        let text = draw(&mut app, start + max_age);
         assert!(!text.contains(refusal), "expired while reading: {text}");
         assert!(
             text.contains("LiteRT: selection requires CLI preflight."),

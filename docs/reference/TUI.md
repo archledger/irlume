@@ -362,8 +362,9 @@ qualified means a qualification record names this row, build and PAM
 stack. The label never decides a switch. The tier is read when Preferences
 is entered or the terminal returns to it from a command, and at most once a
 minute after, apart from the backend status,
-which it never delays. A tier whose read started a minute ago or more, or
-whose read failed, is not drawn, also while the next read runs. Beside an
+which it never delays. A tier stays drawn while the next read runs; one
+whose read started two minutes ago or more, or whose read failed, is not
+drawn. Beside an
 admitted or qualified tier, where the selection needs the CLI preflight,
 the page says that the package manager's lock is not checked there
 (preflight takes it and refuses as busy while it is held) and names any

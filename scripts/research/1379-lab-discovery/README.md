@@ -532,7 +532,7 @@ Notes on the stream cases:
   front buffers. The formats allow this, and the front buffers are counted,
   not checked.
 - **`halt-never`.** Its serial log holds the pinned driver's own
-  `DMA 0 can not be halted`, a `dev_err` after the halt poll's timeout,
+  `DMA 0 can not be halted`, a `dev_err` after the halt poll's timeout.
   The verifier requires it there and refuses `can not be halted` in
   every other stream case.
 - **`sensor-stop-fail`.** Its serial log holds the kernel core's own

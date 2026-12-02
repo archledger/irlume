@@ -867,17 +867,19 @@ fn pacman_lock_from(
         path: db_dir.join(PACMAN_LOCK_NAME),
         source,
     })?;
-    pacman_lock_named(base, owner, db_dir, exchange, private_name)
+    pacman_lock_named(base, owner, db_dir, exchange, private_name, &mut || {})
 }
 
-/// [`pacman_lock_from`] with the private file's name given. A test gives
-/// one that is taken.
+/// [`pacman_lock_from`] with the private file's name given, and a hook run
+/// after `db.lck` is created and before the private file is. A test gives
+/// a name that is taken, or replaces `db.lck` in the hook.
 fn pacman_lock_named(
     base: &File,
     owner: u32,
     db_dir: &Path,
     exchange: Exchange,
     private_name: CString,
+    created_hook: &mut dyn FnMut(),
 ) -> Result<PackageLock, PackageLockError> {
     let path = db_dir.join(PACMAN_LOCK_NAME);
     let untrusted = || PackageLockError::Untrusted { path: path.clone() };
@@ -916,6 +918,7 @@ fn pacman_lock_named(
             return Err(io(error));
         }
     };
+    created_hook();
     let private = match open_at(&dir, &private_name, CREATE_EXCLUSIVE, 0) {
         Ok(file) => file,
         Err(error) => {
@@ -926,6 +929,21 @@ fn pacman_lock_named(
             return Err(io(error));
         }
     };
+    // The lock is pacman's only while `db.lck` still names the file irlume
+    // created. A name that was removed and taken by another process in
+    // between is refused as busy; only irlume's own private file, which it
+    // created exclusively under its random name, is removed, and the file
+    // now at `db.lck` is left.
+    match identity_at(&dir, PACMAN_LOCK) {
+        Ok(found) if found == created => {}
+        named => {
+            let _ = unlink_at(&dir, &private_name);
+            return Err(match named {
+                Ok(_) => PackageLockError::Busy { path },
+                Err(error) => io(error),
+            });
+        }
+    }
     Ok(PackageLock {
         held: Held::Pacman(Some(PacmanLock {
             dir,
@@ -2797,6 +2815,35 @@ mod tests {
 
     /// When the private file cannot be made, the `db.lck` just created is
     /// removed and the error returned.
+    /// `db.lck` replaced between its creation and the private file's (an
+    /// administrator removed it and another process took the name): the
+    /// lock irlume holds is no longer the one the name gives, so it refuses
+    /// as busy, removes only its own private file and leaves the
+    /// replacement.
+    #[test]
+    fn a_pacman_lock_replaced_before_its_private_file_refuses_and_keeps_the_replacement() {
+        let fixture = Fixture::new();
+        let (dir, db_dir) = pacman_dir(&fixture, "var/lib/pacman");
+        let lock = dir.join(PACMAN_LOCK_NAME);
+        let private_name = CString::new("db.lck.irlume-private-test").unwrap();
+        let mut replacement = None;
+        let refused = pacman_lock_named(
+            &fixture.base,
+            fixture.uid,
+            &db_dir,
+            renameat2_exchange,
+            private_name,
+            &mut || replacement = Some(replace_atomically(&lock, 1)),
+        );
+        assert!(
+            matches!(&refused, Err(PackageLockError::Busy { path }) if *path == db_dir.join("db.lck")),
+            "{refused:?}"
+        );
+        assert_eq!(Some(identity(&lock)), replacement, "the replacement stays");
+        assert_eq!(entries(&dir), ["db.lck"], "the private file is gone");
+        fs::remove_file(&lock).unwrap();
+    }
+
     #[test]
     fn a_failed_pacman_private_file_removes_the_lock_it_created() {
         let fixture = Fixture::new();
@@ -2809,6 +2856,7 @@ mod tests {
             &db_dir,
             renameat2_exchange,
             taken,
+            &mut || {},
         );
         assert!(
             matches!(&refused, Err(PackageLockError::Io { path, source })

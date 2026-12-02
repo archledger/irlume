@@ -30,8 +30,8 @@
 //! diagnostic the adapter matches.
 
 use super::admit::{
-    environment_entry, not_stock_value, stock_empty, EnvironmentEntry, Identity, DISPLAY_MANAGER,
-    PACMAN_DBPATH, SERVICE_UNIT, SOCKET_UNIT,
+    environment_entry, not_stock_value, repeated_stock_key, stock_empty, EnvironmentEntry,
+    Identity, DISPLAY_MANAGER, PACMAN_DBPATH, SERVICE_UNIT, SOCKET_UNIT,
 };
 use super::{through_alias, Host, Installed, Systemd, Tool, BUS, MANAGER};
 use irlume_common::backend::{
@@ -643,6 +643,7 @@ fn stock_environment(value: &Value, family: &PlatformFamily) -> Result<Value, St
         .as_array()
         .ok_or_else(|| refuse("not a list".to_owned()))?;
     let stock = family.stock_exec_env();
+    let mut seen = vec![false; stock.len()];
     let mut kept = Vec::new();
     for entry in entries {
         let text = entry
@@ -651,6 +652,11 @@ fn stock_environment(value: &Value, family: &PlatformFamily) -> Result<Value, St
         match environment_entry(text, Backend::LiteRt, family).map_err(refuse)? {
             EnvironmentEntry::Stock { index, value } => {
                 let (name, expected) = stock[index];
+                // Admission refuses a repeated stock key, so a fixture
+                // never holds one.
+                if std::mem::replace(&mut seen[index], true) {
+                    return Err(refuse(repeated_stock_key(name)));
+                }
                 if value != expected {
                     return Err(refuse(not_stock_value(name)));
                 }

@@ -811,6 +811,11 @@ pub(crate) fn not_stock_value(name: &str) -> String {
     format!("the stock key {name} does not have its stock value")
 }
 
+/// The refusal of a stock key assigned more than once.
+pub(crate) fn repeated_stock_key(name: &str) -> String {
+    format!("the stock key {name} appears more than once")
+}
+
 /// The family's eight stock assignments, each once with its stock value,
 /// and nothing else that the payload or the loader reads. A refusal names a
 /// key and never a value.
@@ -833,7 +838,7 @@ fn environment(
             Ok(EnvironmentEntry::Stock { index, value }) => {
                 let (name, expected) = stock_env[index];
                 if stock[index].is_some() {
-                    return refuse(format!("the stock key {name} appears more than once"));
+                    return refuse(repeated_stock_key(name));
                 }
                 if value != expected {
                     return refuse(not_stock_value(name));

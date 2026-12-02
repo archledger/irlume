@@ -1532,6 +1532,31 @@ fn capturing_the_replayed_bookworm_host_reproduces_its_fixture() {
     assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
 }
 
+/// A stock key assigned twice, even with its stock value, is refused by the
+/// capture as admission refuses it, naming the key: a fixture that repeats
+/// it would replay as a refusal no host produced as captured.
+#[test]
+fn a_capture_refuses_a_stock_key_assigned_twice() {
+    let mut host = Scripted::running();
+    let stock = host.fixture["RUNNING"][SERVICE_UNIT]["Service"]["Environment"].clone();
+    let mut entries = stock["data"].as_array().unwrap().clone();
+    let repeated = entries
+        .iter()
+        .find(|entry| entry.as_str().unwrap().starts_with("IRLUME_SOCKET="))
+        .unwrap()
+        .clone();
+    entries.push(repeated);
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "Environment"),
+        typed("as", json!(entries)),
+    );
+    let refused = capture(&mut host, "replay").expect_err("a repeated stock key");
+    assert_eq!(
+        refused,
+        "Service.Environment: the stock key IRLUME_SOCKET appears more than once"
+    );
+}
+
 #[test]
 fn a_capture_writes_no_sensitive_value() {
     let mut host = Scripted::running();

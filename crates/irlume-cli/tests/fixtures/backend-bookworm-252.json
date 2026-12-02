@@ -9,7 +9,8 @@
    "source": "bookworm-systemd-fixture/second-capture-20261130-OZ9ppL/typed-serial.json",
    "source_sha256": "7f838e31c184a5c45aa192b6bdae21d9cdade1cb86ab89df6836e8c686105bd1",
    "agreement": "every other unit property it shares with the source agrees, order aside, apart from the volatile fields the fixture removes"
-  }
+  },
+  "renamed": "lightdm_service became display_manager on 2026-12-01, and dpkg_architecture became package_architecture on 2026-12-01; no value changed"
  },
  "RUNNING": {
   "irlumed.service": {
@@ -1406,7 +1407,10 @@
  "loaded_aliases": {
   "display-manager.service": "/org/freedesktop/systemd1/unit/lightdm_2eservice"
  },
- "lightdm_service": "/org/freedesktop/systemd1/unit/lightdm_2eservice",
+ "display_manager": {
+  "unit": "lightdm.service",
+  "object": "/org/freedesktop/systemd1/unit/lightdm_2eservice"
+ },
  "daemon_executable": "/usr/bin/irlumed",
  "authentication_socket": {
   "path": "/run/irlume.sock",
@@ -1535,5 +1539,5 @@
    ]
   }
  },
- "dpkg_architecture": "amd64"
+ "package_architecture": "amd64"
 }

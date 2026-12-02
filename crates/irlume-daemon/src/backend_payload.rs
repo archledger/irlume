@@ -91,6 +91,7 @@ mod enabled {
     use crate::EngineBuildConfig;
     use irlume_auth::{litert::VerifiedLiteRtPayload, Engine};
     use irlume_common::backend_env::check_payload_env;
+    use irlume_common::backend_platform::installed_family;
     use irlume_common::config::{falsy, truthy};
     use irlume_common::PadModelStatus;
     use std::{
@@ -121,7 +122,9 @@ mod enabled {
     /// environment: the PAD keys of `settings.conf`, and no adapter file at
     /// the implicit location.
     pub(super) fn check_active_model_config() -> Result<()> {
-        check_payload_env(std::env::vars_os()).map_err(|refused| conflict(refused.subject()))?;
+        let family = installed_family().map_err(|error| Error::Policy(error.to_string()))?;
+        check_payload_env(std::env::vars_os(), family.units)
+            .map_err(|refused| conflict(refused.subject()))?;
         let settings = read_pad_settings()?;
         for key in ["pad_vit", "pad_ir"] {
             // The existing settings grammar uses the first nonempty assignment.

@@ -18,7 +18,8 @@ line 12190: search for the names below.
 - `DEV_CMDS` need `IRLUME_DEV` set (any value) and are never an auth path.
   The capture ones open the camera directly; `eval`, `irbench`, `normprobe`,
   `padreport`, `suncal` and `selftest align` read saved files or synthetic
-  data. `selftest liveness` is ungated because the TUI runs it, and goes
+  data; `backendcapture` reads the systemd manager and writes one new
+  fixture file. `selftest liveness` is ungated because the TUI runs it, and goes
   through the daemon; keep its camera access there.
 - The daemon is the camera authority while it runs: ask it through
   `crate::camera_pair()` or `crate::caps()`, which probe locally only when

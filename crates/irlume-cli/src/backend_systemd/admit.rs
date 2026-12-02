@@ -5,15 +5,18 @@
 //!
 //! This is the list of ADR-0043 §6: the platform, both units, the manager,
 //! the service and socket properties and the display manager, each checked
-//! against the stock Debian 12 layout the fixture captured. A refusal names
-//! the property. Nothing here reads anything: the adapter reads, this decides.
+//! against the stock layout of the host's family and systemd major, as its
+//! fixture captured it. A refusal names the property. Nothing here reads
+//! anything: the adapter reads, this decides.
 
-use irlume_common::backend::Backend;
+use irlume_common::backend::{Backend, PackageLocks};
 use irlume_common::backend_activation::PlatformReason;
 use irlume_common::backend_env::payload_relevant;
-use irlume_common::backend_receipt::{DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH, STOCK_EXEC_ENV};
+use irlume_common::backend_platform::{PackageManager, PlatformFamily};
+use irlume_common::backend_receipt::{DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH};
 use irlume_common::SOCKET_PATH;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// A file's identity on this machine: its device and inode.
 pub(crate) type Identity = (u64, u64);
@@ -22,10 +25,12 @@ pub(crate) type Identity = (u64, u64);
 pub(crate) const SERVICE_UNIT: &str = "irlumed.service";
 /// The socket unit the stock package installs.
 pub(crate) const SOCKET_UNIT: &str = "irlumed.socket";
-/// The display manager version 1 supports.
-pub(crate) const LIGHTDM: &str = "lightdm.service";
 /// The alias systemd resolves to the installed display manager.
 pub(crate) const DISPLAY_MANAGER: &str = "display-manager.service";
+/// The file `pacman-conf` reads by default (pacman-conf(8), `--config`).
+pub(crate) const PACMAN_CONF: &str = "/etc/pacman.conf";
+/// How a refusal names pacman's database-directory query.
+pub(crate) const PACMAN_DBPATH: &str = "pacman-conf DBPath";
 /// The directories a unit's drop-ins may be loaded from.
 const UNIT_ROOTS: [&str; 3] = [
     "/etc/systemd/system",
@@ -198,11 +203,27 @@ pub(crate) struct Snapshot {
     pub requires: [Vec<String>; 2],
     pub service: Service,
     pub socket: Socket,
-    /// The object paths `lightdm.service` and `display-manager.service`
-    /// resolved to, when the manager has both loaded.
-    pub display_manager: Option<(String, String)>,
-    /// What `dpkg --print-architecture` printed, when it answered.
-    pub dpkg_architecture: Option<String>,
+    /// The unit `display-manager.service` resolves to, when the alias and
+    /// that unit are both loaded. Read for LiteRT only.
+    pub display_manager: Option<DisplayManagerSeen>,
+    /// What the family's architecture query printed, when it answered.
+    pub package_architecture: Option<String>,
+    /// pacman's database directory, as `pacman-conf DBPath` named it, when
+    /// the family has the query and it answered one absolute directory.
+    pub package_db_dir: Option<PathBuf>,
+    /// The identity of [`PACMAN_CONF`], read just before that query.
+    pub pacman_conf: Option<Identity>,
+}
+
+/// The display manager as the manager resolved it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DisplayManagerSeen {
+    /// The `Unit.Id` of the object the alias resolves to.
+    pub unit: String,
+    /// The object `GetUnit(<unit>)` resolves to.
+    pub object: String,
+    /// The object `GetUnit("display-manager.service")` resolves to.
+    pub alias: String,
 }
 
 /// The installed files a valid receipt names, by identity.
@@ -226,6 +247,13 @@ pub(crate) struct Admitted {
     pub stock_environment: Vec<(String, String)>,
     /// The socket's `Service` property: not available on systemd 252.
     pub socket_service: Option<String>,
+    /// The id of the admitted display-manager row. Empty for Hybrid, which
+    /// reads no display manager.
+    pub row: &'static str,
+    /// The package-database locks the family takes.
+    pub package_locks: PackageLocks,
+    /// The identity of [`PACMAN_CONF`] when the lock set is pacman's.
+    pub pacman_conf: Option<Identity>,
 }
 
 /// A refusal: its typed reason, the property it names and what was seen.
@@ -246,31 +274,78 @@ impl Refusal {
     }
 }
 
+/// How a refusal names the family's architecture query: its tool and
+/// arguments, as [`PackageManager::architecture_query`] gives them.
+pub(crate) fn architecture_property(manager: PackageManager) -> &'static str {
+    match manager {
+        PackageManager::Dpkg => "dpkg --print-architecture",
+        PackageManager::Pacman => "pacman-conf Architecture",
+    }
+}
+
+/// The package manager whose locks `locks` are.
+pub(crate) fn lock_manager(locks: &PackageLocks) -> PackageManager {
+    match locks {
+        PackageLocks::Dpkg => PackageManager::Dpkg,
+        PackageLocks::Pacman { .. } => PackageManager::Pacman,
+    }
+}
+
+/// Whether pacman's configuration has an `Include` line in `[options]`, as
+/// pacman's own parser reads it (`src/common/ini.c`): lines trimmed, `#`
+/// first is a comment, `[name]` opens a section and a directive's key is
+/// what precedes its first `=`. An included file can set `DBPath`, and the
+/// identity binding covers only [`PACMAN_CONF`], so such a line is refused.
+pub(crate) fn options_include(text: &str) -> bool {
+    let mut options = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            options = name == "options";
+            continue;
+        }
+        let key = line.split_once('=').map_or(line, |(key, _)| key).trim();
+        if options && key == "Include" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether an `Environment=` key is one the dynamic loader or the command
 /// search reads. Such a key can change what runs, whatever its value.
 pub(crate) fn loader_relevant(key: &str) -> bool {
     key.starts_with("LD_") || key == "GLIBC_TUNABLES" || key == "PATH"
 }
 
-/// Admit a loaded layout for LiteRT. Every property that fails names itself.
+/// Admit a loaded layout of `family` for `target`. Every property that
+/// fails names itself.
 pub(crate) fn admit(
     snapshot: &Snapshot,
     packaged: Packaged,
     require_paired: bool,
     target: Backend,
+    family: &PlatformFamily,
 ) -> Result<Admitted, Refusal> {
     use PlatformReason::{Busy, Unsupported, Unverified};
     let refuse =
         |reason, property: &str, detail: String| Err(Refusal::new(reason, property, detail));
 
-    // The platform.
-    if !snapshot.manager.version.starts_with("252") {
+    // The platform: a systemd major the family has a fixture for.
+    let Some(major) = family.major(&snapshot.manager.version) else {
         return refuse(
             Unsupported,
             "Manager.Version",
             snapshot.manager.version.clone(),
         );
-    }
+    };
+    let stock_values = major.stock;
     if snapshot.manager.architecture != "x86-64" {
         return refuse(
             Unsupported,
@@ -278,16 +353,35 @@ pub(crate) fn admit(
             snapshot.manager.architecture.clone(),
         );
     }
-    if snapshot.dpkg_architecture.as_deref() != Some("amd64") {
+    let manager = family.package_manager;
+    let (_, _, architecture) = manager.architecture_query();
+    if snapshot.package_architecture.as_deref() != Some(architecture) {
         return refuse(
             Unsupported,
-            "dpkg --print-architecture",
+            architecture_property(manager),
             snapshot
-                .dpkg_architecture
+                .package_architecture
                 .clone()
                 .unwrap_or_else(|| "no answer".to_owned()),
         );
     }
+    // The lock set. pacman's lock lives where `pacman-conf DBPath` says,
+    // and never at a compiled-in path.
+    let package_locks = match manager {
+        PackageManager::Dpkg => PackageLocks::Dpkg,
+        PackageManager::Pacman => match (&snapshot.package_db_dir, snapshot.pacman_conf) {
+            (Some(db_dir), Some(_)) => PackageLocks::Pacman {
+                db_dir: db_dir.clone(),
+            },
+            _ => {
+                return refuse(
+                    Unverified,
+                    PACMAN_DBPATH,
+                    "no answer naming one absolute database directory".to_owned(),
+                )
+            }
+        },
+    };
     if snapshot.manager.jobs != 0 {
         return refuse(Busy, "Manager.ListJobs", "a job is queued".to_owned());
     }
@@ -443,46 +537,7 @@ pub(crate) fn admit(
     if let Some((property, rows)) = config.other_exec.iter().find(|(_, rows)| **rows != 0) {
         return refuse(Unsupported, property, format!("{rows} rows"));
     }
-    for (property, empty) in [
-        (
-            "Service.EnvironmentFiles",
-            config.environment_files.is_empty(),
-        ),
-        (
-            "Service.PassEnvironment",
-            config.pass_environment.is_empty(),
-        ),
-        (
-            "Service.UnsetEnvironment",
-            config.unset_environment.is_empty(),
-        ),
-        ("Service.User", config.user.is_empty()),
-        ("Service.Group", config.group.is_empty()),
-        (
-            "Service.WorkingDirectory",
-            config.working_directory.is_empty(),
-        ),
-        ("Service.RootDirectory", config.root_directory.is_empty()),
-        ("Service.RootImage", config.root_image.is_empty()),
-        (
-            "Service.RuntimeDirectory",
-            config.runtime_directory.is_empty(),
-        ),
-        ("Service.StateDirectory", config.state_directory.is_empty()),
-        ("Service.CacheDirectory", config.cache_directory.is_empty()),
-        ("Service.LogsDirectory", config.logs_directory.is_empty()),
-        ("Service.BindPaths", config.bind_paths.is_empty()),
-        (
-            "Service.BindReadOnlyPaths",
-            config.bind_read_only_paths.is_empty(),
-        ),
-        ("Service.ReadWritePaths", config.read_write_paths.is_empty()),
-        ("Service.ReadOnlyPaths", config.read_only_paths.is_empty()),
-        (
-            "Service.InaccessiblePaths",
-            config.inaccessible_paths.is_empty(),
-        ),
-    ] {
+    for (property, empty) in stock_empty(config) {
         if !empty {
             return refuse(Unsupported, property, "not empty".to_owned());
         }
@@ -497,7 +552,7 @@ pub(crate) fn admit(
             config.configuration_directory.join(" "),
         );
     }
-    if config.configuration_directory_mode != 0o755 {
+    if config.configuration_directory_mode != stock_values.configuration_directory_mode {
         return refuse(
             Unsupported,
             "Service.ConfigurationDirectoryMode",
@@ -511,15 +566,23 @@ pub(crate) fn admit(
         return refuse(Unsupported, "Service.PrivateMounts", "true".to_owned());
     }
     for (property, value, stock_value) in [
-        ("Service.Type", &config.service_type, "simple"),
-        ("Service.Restart", &config.restart, "on-failure"),
-        ("Service.NotifyAccess", &config.notify_access, "main"),
+        (
+            "Service.Type",
+            &config.service_type,
+            stock_values.service_type,
+        ),
+        ("Service.Restart", &config.restart, stock_values.restart),
+        (
+            "Service.NotifyAccess",
+            &config.notify_access,
+            stock_values.notify_access,
+        ),
     ] {
         if value != stock_value {
             return refuse(Unsupported, property, value.clone());
         }
     }
-    let stock_environment = environment(&config.environment, target)?;
+    let stock_environment = environment(&config.environment, target, family)?;
 
     // The socket.
     let config = &snapshot.socket.config;
@@ -565,25 +628,35 @@ pub(crate) fn admit(
         );
     }
 
-    // The display manager.
-    match (&snapshot.display_manager, target) {
-        (_, Backend::Hybrid) => {}
-        (Some((lightdm, alias)), Backend::LiteRt) if lightdm == alias => {}
-        (Some((lightdm, alias)), Backend::LiteRt) => {
-            return refuse(
-                Unsupported,
-                DISPLAY_MANAGER,
-                format!("resolves to {alias}, not to {LIGHTDM} at {lightdm}"),
-            )
+    // The display manager: a row of the family, for LiteRT only.
+    let row = match target {
+        Backend::Hybrid => "",
+        Backend::LiteRt => {
+            if let Some(refusal) = no_display_manager_row(family) {
+                return Err(refusal);
+            }
+            let seen = match &snapshot.display_manager {
+                Some(seen) if seen.object == seen.alias => seen,
+                _ => return refuse(Unsupported, DISPLAY_MANAGER, "not loaded".to_owned()),
+            };
+            match family.row(&seen.unit) {
+                Some(row) => row.id,
+                None => {
+                    let admitted: Vec<&str> =
+                        family.display_managers.iter().map(|row| row.unit).collect();
+                    return refuse(
+                        Unsupported,
+                        DISPLAY_MANAGER,
+                        format!(
+                            "resolves to {}; admitted here: {}",
+                            seen.unit,
+                            admitted.join(", ")
+                        ),
+                    );
+                }
+            }
         }
-        (None, Backend::LiteRt) => {
-            return refuse(
-                Unsupported,
-                LIGHTDM,
-                "not loaded, or the alias does not resolve to it".to_owned(),
-            )
-        }
-    }
+    };
 
     Ok(Admitted {
         manager_version: snapshot.manager.version.clone(),
@@ -596,6 +669,73 @@ pub(crate) fn admit(
         socket: (snapshot.socket.file.clone(), snapshot.socket.config.clone()),
         stock_environment,
         socket_service: config.service.clone(),
+        row,
+        pacman_conf: match package_locks {
+            PackageLocks::Dpkg => None,
+            PackageLocks::Pacman { .. } => snapshot.pacman_conf,
+        },
+        package_locks,
+    })
+}
+
+/// The service properties the stock layout leaves empty, each with whether
+/// `config` leaves it empty. Admission refuses the first that is not; the
+/// fixture capture reads the same table and records none that is not.
+pub(crate) fn stock_empty(config: &ServiceConfig) -> [(&'static str, bool); 17] {
+    [
+        (
+            "Service.EnvironmentFiles",
+            config.environment_files.is_empty(),
+        ),
+        (
+            "Service.PassEnvironment",
+            config.pass_environment.is_empty(),
+        ),
+        (
+            "Service.UnsetEnvironment",
+            config.unset_environment.is_empty(),
+        ),
+        ("Service.User", config.user.is_empty()),
+        ("Service.Group", config.group.is_empty()),
+        (
+            "Service.WorkingDirectory",
+            config.working_directory.is_empty(),
+        ),
+        ("Service.RootDirectory", config.root_directory.is_empty()),
+        ("Service.RootImage", config.root_image.is_empty()),
+        (
+            "Service.RuntimeDirectory",
+            config.runtime_directory.is_empty(),
+        ),
+        ("Service.StateDirectory", config.state_directory.is_empty()),
+        ("Service.CacheDirectory", config.cache_directory.is_empty()),
+        ("Service.LogsDirectory", config.logs_directory.is_empty()),
+        ("Service.BindPaths", config.bind_paths.is_empty()),
+        (
+            "Service.BindReadOnlyPaths",
+            config.bind_read_only_paths.is_empty(),
+        ),
+        ("Service.ReadWritePaths", config.read_write_paths.is_empty()),
+        ("Service.ReadOnlyPaths", config.read_only_paths.is_empty()),
+        (
+            "Service.InaccessiblePaths",
+            config.inaccessible_paths.is_empty(),
+        ),
+    ]
+}
+
+/// The LiteRT refusal of a family that has no display-manager row, which
+/// no snapshot can change; `None` when it has one.
+pub(crate) fn no_display_manager_row(family: &PlatformFamily) -> Option<Refusal> {
+    family.display_managers.is_empty().then(|| {
+        Refusal::new(
+            PlatformReason::Unsupported,
+            DISPLAY_MANAGER,
+            format!(
+                "no admitted display-manager row for this family: {}",
+                family.id
+            ),
+        )
     })
 }
 
@@ -625,10 +765,65 @@ pub(crate) fn paired(service: &State, socket: &State) -> Result<bool, Refusal> {
     Ok(service.active())
 }
 
-/// The eight stock assignments, each once with its stock value, and nothing
-/// else that the payload or the loader reads. A refusal names a key and
-/// never a value.
-fn environment(entries: &[String], target: Backend) -> Result<Vec<(String, String)>, Refusal> {
+/// What admission makes of one `Environment=` entry of the service.
+pub(crate) enum EnvironmentEntry<'a> {
+    /// A stock key, by its index in the family's stock assignments, with the
+    /// value the entry gives it, which may not be the stock one.
+    Stock { index: usize, value: &'a str },
+    /// A key neither the payload nor the loader reads: admission ignores it.
+    Ignored,
+}
+
+/// How admission takes one `Environment=` entry for `target`. The error is
+/// the refusal's detail, which names a key and never a value.
+pub(crate) fn environment_entry<'a>(
+    entry: &'a str,
+    target: Backend,
+    family: &PlatformFamily,
+) -> Result<EnvironmentEntry<'a>, String> {
+    let Some((key, value)) = entry.split_once('=') else {
+        return Err("an entry without `=`".to_owned());
+    };
+    match family
+        .stock_exec_env()
+        .iter()
+        .position(|(name, _)| *name == key)
+    {
+        Some(index) => Ok(EnvironmentEntry::Stock { index, value }),
+        None if matches!(target, Backend::Hybrid)
+            && matches!(
+                key,
+                "IRLUME_IR_ADAPTER" | "IRLUME_PAD_IR" | "IRLUME_PAD_VIT"
+            ) =>
+        {
+            Ok(EnvironmentEntry::Ignored)
+        }
+        None if payload_relevant(key) => Err(format!(
+            "an entry with the payload-relevant key {key}, which the LiteRT contract constrains"
+        )),
+        None if loader_relevant(key) => Err(format!("an entry with the loader-relevant key {key}")),
+        None => Ok(EnvironmentEntry::Ignored),
+    }
+}
+
+/// The refusal of a stock key whose value is not the stock one.
+pub(crate) fn not_stock_value(name: &str) -> String {
+    format!("the stock key {name} does not have its stock value")
+}
+
+/// The refusal of a stock key assigned more than once.
+pub(crate) fn repeated_stock_key(name: &str) -> String {
+    format!("the stock key {name} appears more than once")
+}
+
+/// The family's eight stock assignments, each once with its stock value,
+/// and nothing else that the payload or the loader reads. A refusal names a
+/// key and never a value.
+fn environment(
+    entries: &[String],
+    target: Backend,
+    family: &PlatformFamily,
+) -> Result<Vec<(String, String)>, Refusal> {
     let refuse = |detail: String| {
         Err(Refusal::new(
             PlatformReason::Unsupported,
@@ -636,45 +831,29 @@ fn environment(entries: &[String], target: Backend) -> Result<Vec<(String, Strin
             detail,
         ))
     };
-    let mut stock: Vec<Option<(String, String)>> = vec![None; STOCK_EXEC_ENV.len()];
+    let stock_env = family.stock_exec_env();
+    let mut stock: Vec<Option<(String, String)>> = vec![None; stock_env.len()];
     for entry in entries {
-        let Some((key, value)) = entry.split_once('=') else {
-            return refuse("an entry without `=`".to_owned());
-        };
-        match STOCK_EXEC_ENV.iter().position(|(name, _)| *name == key) {
-            Some(index) => {
-                let (name, expected) = STOCK_EXEC_ENV[index];
+        match environment_entry(entry, target, family) {
+            Ok(EnvironmentEntry::Stock { index, value }) => {
+                let (name, expected) = stock_env[index];
                 if stock[index].is_some() {
-                    return refuse(format!("the stock key {name} appears more than once"));
+                    return refuse(repeated_stock_key(name));
                 }
                 if value != expected {
-                    return refuse(format!("the stock key {name} does not have its stock value"));
+                    return refuse(not_stock_value(name));
                 }
                 stock[index] = Some((name.to_owned(), value.to_owned()));
             }
-            None if matches!(target, Backend::Hybrid)
-                && matches!(key, "IRLUME_IR_ADAPTER" | "IRLUME_PAD_IR" | "IRLUME_PAD_VIT") => {}
-            None if payload_relevant(key) => {
-                return refuse(format!(
-                    "an entry with the payload-relevant key {key}, which the LiteRT contract constrains"
-                ))
-            }
-            None if loader_relevant(key) => {
-                return refuse(format!("an entry with the loader-relevant key {key}"))
-            }
-            None => {}
+            Ok(EnvironmentEntry::Ignored) => {}
+            Err(detail) => return refuse(detail),
         }
     }
     let mut all = Vec::with_capacity(stock.len());
     for (index, found) in stock.into_iter().enumerate() {
         match found {
             Some(entry) => all.push(entry),
-            None => {
-                return refuse(format!(
-                    "the stock key {} is missing",
-                    STOCK_EXEC_ENV[index].0
-                ))
-            }
+            None => return refuse(format!("the stock key {} is missing", stock_env[index].0)),
         }
     }
     Ok(all)

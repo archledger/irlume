@@ -20,8 +20,9 @@ mod polling;
 use attempts::AttemptsReply;
 use freshness::{Freshness, RefreshCycle, Source, Worker};
 
-use crate::backend_control::{BackendObservation, LiteRtEligibility};
+use crate::backend_control::{BackendObservation, LiteRtEligibility, TierLine};
 use irlume_common::backend::{Backend, SelectionError};
+use irlume_common::backend_platform::Tier;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -740,13 +741,28 @@ struct BackendPreferences {
     snapshot: Option<(Instant, BackendSnapshot)>,
     load: Option<mpsc::Receiver<(Instant, BackendSnapshot)>>,
     cycle: RefreshCycle,
+    /// The same tier `irlume auth backend status` prints, as last read, and
+    /// when that read started. Read on its own clock ([`Self::TIER_INTERVAL`])
+    /// and in its own worker, so a slow system manager never holds back the
+    /// eligibility and observation reads.
+    tier: Option<(Instant, Option<TierLine>)>,
+    tier_load: Option<mpsc::Receiver<(Instant, Option<TierLine>)>>,
     #[cfg(test)]
     observe: Option<Arc<dyn Fn() -> BackendSnapshot + Send + Sync>>,
+    #[cfg(test)]
+    observe_tier: Option<Arc<dyn Fn() -> Option<TierLine> + Send + Sync>>,
 }
 
 impl BackendPreferences {
     const INTERVAL: Duration = Duration::from_secs(5);
     const MAX_AGE: Duration = Duration::from_secs(10);
+    /// The tier runs the status admission, about a hundred `busctl` calls,
+    /// so it is read when the page is entered and at most this often after.
+    const TIER_INTERVAL: Duration = Duration::from_secs(60);
+    /// How long a tier stays drawn after its read started: past the
+    /// interval, so it stays drawn while the next read runs, and not past
+    /// a missed read.
+    const TIER_MAX_AGE: Duration = Duration::from_secs(2 * 60);
     const ADMIN_HELP: &str = "Admin: run irlume auth backend for explicit set commands.";
     const STATUS_HELP: &str = "Inspect with: irlume auth backend status.";
 
@@ -775,7 +791,51 @@ impl BackendPreferences {
         self.load = Some(rx);
     }
 
+    /// Read the tier in its own worker: always when `entered` (the page was
+    /// just entered), otherwise only once [`Self::TIER_INTERVAL`] has passed
+    /// since the last read started. One read at a time. On entry a tier
+    /// older than the interval is dropped rather than shown.
+    fn refresh_tier(&mut self, now: Instant, entered: bool) {
+        let fresh = |at: Instant| now.saturating_duration_since(at) < Self::TIER_INTERVAL;
+        if entered && !self.tier.as_ref().is_some_and(|(at, _)| fresh(*at)) {
+            self.tier = None;
+        }
+        if self.tier_load.is_some()
+            || (!entered && self.tier.as_ref().is_some_and(|(at, _)| fresh(*at)))
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        #[cfg(test)]
+        let observe = self.observe_tier.clone();
+        std::thread::spawn(move || {
+            let read = crate::backend_control::read_litert_tier;
+            #[cfg(test)]
+            let tier = observe.map_or_else(read, |mock| mock());
+            #[cfg(not(test))]
+            let tier = read();
+            let _ = tx.send((now, tier));
+        });
+        self.tier_load = Some(rx);
+    }
+
+    /// The tier to draw: one read that started less than
+    /// [`Self::TIER_MAX_AGE`] before `now`, also while the next read runs.
+    /// An older one is not current.
+    fn tier(&self, now: Instant) -> Option<&TierLine> {
+        self.tier
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < Self::TIER_MAX_AGE)
+            .and_then(|(_, tier)| tier.as_ref())
+    }
+
     fn poll(&mut self, now: Instant) {
+        if let Some(result) = receive_finished(&self.tier_load) {
+            self.tier_load = None;
+            // A worker that died leaves no tier, and the next read is due
+            // at the interval from now.
+            self.tier = Some(result.unwrap_or((now, None)));
+        }
         if let Some(result) = receive_finished(&self.load) {
             self.load = None;
             if !self.cycle.finish(now)
@@ -2445,6 +2505,9 @@ impl App {
     fn refresh_due(&mut self, now: Instant) {
         if self.screen == SC_SETTINGS && self.backend.cycle.due(now, BackendPreferences::INTERVAL) {
             self.backend.refresh(now, false);
+        }
+        if self.screen == SC_SETTINGS {
+            self.backend.refresh_tier(now, false);
         }
         if self
             .freshness
@@ -5194,6 +5257,14 @@ impl App {
     }
 
     fn refresh_after_suspend(&mut self, backend_switch: bool) {
+        if self.screen == SC_SETTINGS {
+            // Nothing polled while the terminal was handed over, so the tier
+            // drawn, or a read still running, can be minutes old: supersede
+            // it and read again, as entering the page does.
+            let now = self.now();
+            self.backend.tier_load = None;
+            self.backend.refresh_tier(now, true);
+        }
         if backend_switch {
             // The command may have left the daemon stopped. Refresh only
             // passive status, and supersede reads from before terminal return.
@@ -6064,7 +6135,9 @@ impl App {
             self.refresh_attempts();
         }
         if self.screen == SC_SETTINGS {
-            self.backend.refresh(self.now(), true);
+            let now = self.now();
+            self.backend.refresh(now, true);
+            self.backend.refresh_tier(now, true);
         }
         if self.screen == SC_REPAIR {
             self.repair_reveal.set(true);
@@ -9130,18 +9203,74 @@ impl App {
                 };
                 lines.push(Line::raw(format!("  Configured: {configured}")));
                 lines.push(Line::raw(format!("  Active: {active}")));
-                lines.push(Line::raw(match snapshot.litert {
-                    LiteRtEligibility::Unsupported => {
-                        "  LiteRT: unsupported install (requires Debian 12 amd64 base package)."
+                lines.push(Line::raw(match (snapshot.litert, self.backend.tier(now)) {
+                    (LiteRtEligibility::Unsupported, _) => {
+                        "  LiteRT: unsupported install (needs an admitted system and capable base package).".to_owned()
                     }
-                    LiteRtEligibility::MissingPayload => {
-                        "  LiteRT: optional payload missing (needs matching package)."
+                    (LiteRtEligibility::MissingPayload, _) => {
+                        "  LiteRT: optional payload missing (needs matching package).".to_owned()
                     }
-                    LiteRtEligibility::Unconfirmed => "  LiteRT: eligibility unconfirmed.",
-                    LiteRtEligibility::NeedsPreflight => {
-                        "  LiteRT: selection requires CLI preflight."
+                    (LiteRtEligibility::Unconfirmed, _) => {
+                        "  LiteRT: eligibility unconfirmed.".to_owned()
+                    }
+                    (
+                        LiteRtEligibility::NeedsPreflight,
+                        Some(TierLine::Tier {
+                            tier: Tier::Admitted,
+                            ..
+                        }),
+                    ) => "  LiteRT: selection requires CLI preflight; admitted, not yet live-qualified on this system.".to_owned(),
+                    (
+                        LiteRtEligibility::NeedsPreflight,
+                        Some(TierLine::NotAdmitted { property, detail }),
+                    ) => format!(
+                        "  LiteRT: not admitted on this system ({}: {}).",
+                        printable(property),
+                        printable(detail)
+                    ),
+                    (
+                        LiteRtEligibility::NeedsPreflight,
+                        Some(TierLine::Unconfirmed { property, detail }),
+                    ) => format!(
+                        "  LiteRT: admission unconfirmed on this system ({}: {}).",
+                        printable(property),
+                        printable(detail)
+                    ),
+                    (LiteRtEligibility::NeedsPreflight, _) => {
+                        "  LiteRT: selection requires CLI preflight.".to_owned()
                     }
                 }));
+                match (snapshot.litert, self.backend.tier(now)) {
+                    // The notes belong to a drawn tier label: only where the
+                    // selection needs preflight and admission admitted.
+                    (LiteRtEligibility::NeedsPreflight, Some(tier @ TierLine::Tier { .. })) => {
+                        lines.extend(
+                            crate::backend_control::tier_notes(tier)
+                                .into_iter()
+                                .map(Line::raw),
+                        );
+                    }
+                    // Drawn in the line above.
+                    (LiteRtEligibility::NeedsPreflight, _) => {}
+                    // A refusal is a fact about the system whatever the
+                    // install's eligibility, so it follows that line.
+                    (_, Some(TierLine::NotAdmitted { property, detail })) => {
+                        lines.push(Line::raw(format!(
+                            "  LiteRT: not admitted on this system ({}: {}).",
+                            printable(property),
+                            printable(detail)
+                        )));
+                    }
+                    // So is a busy system manager's unconfirmed admission.
+                    (_, Some(TierLine::Unconfirmed { property, detail })) => {
+                        lines.push(Line::raw(format!(
+                            "  LiteRT: admission unconfirmed on this system ({}: {}).",
+                            printable(property),
+                            printable(detail)
+                        )));
+                    }
+                    _ => {}
+                }
             }
             Err(reason) => {
                 lines.push(Line::raw(format!("  Configured: {reason}")));
@@ -14621,6 +14750,7 @@ mod tests {
                 observe: Some(Arc::new(|| {
                     backend_fixture(None, None, LiteRtEligibility::Unconfirmed)
                 })),
+                observe_tier: Some(Arc::new(|| None)),
                 ..BackendPreferences::default()
             },
             mock_sudo_status: None,
@@ -14865,6 +14995,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while (app.light_load.is_some()
             || app.backend.load.is_some()
+            || app.backend.tier_load.is_some()
             || app.probes_load.is_some()
             || app.profiles_load.is_some()
             || app.camera_load.is_some()
@@ -14879,6 +15010,7 @@ mod tests {
         assert!(
             app.light_load.is_none()
                 && app.backend.load.is_none()
+                && app.backend.tier_load.is_none()
                 && app.probes_load.is_none()
                 && app.profiles_load.is_none()
                 && app.camera_load.is_none()
@@ -27265,6 +27397,482 @@ mod tests {
             "{inspected}"
         );
         eprintln!("80x24 unsupported details via focused Enter\n{inspected}");
+    }
+
+    /// The Preferences page with the LiteRT tier `tier` beside a Hybrid
+    /// selection that needs the CLI preflight, drawn wide enough that no
+    /// line wraps.
+    fn backend_page_with_tier(tier: Option<TierLine>) -> String {
+        backend_page_with(LiteRtEligibility::NeedsPreflight, tier)
+    }
+
+    /// [`backend_page_with_tier`] with the install's LiteRT eligibility
+    /// `litert`.
+    fn backend_page_with(litert: LiteRtEligibility, tier: Option<TierLine>) -> String {
+        use irlume_common::backend_status::BackendStatus;
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.screen = SC_SETTINGS;
+        let snapshot = backend_fixture(
+            Some(Backend::Hybrid),
+            Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+            litert,
+        );
+        app.backend.snapshot = Some((app.now(), snapshot));
+        app.backend.tier = Some((app.now(), tier));
+        draw_text_at(&app, 220, 60)
+    }
+
+    const BACKEND_LOCK_NOTE: &str = "  The package manager's lock is not checked here; preflight takes it and refuses as busy while it is held.";
+
+    #[test]
+    fn backend_page_shows_the_admitted_label_beside_the_choice() {
+        let text = backend_page_with_tier(Some(TierLine::Tier {
+            tier: Tier::Admitted,
+            unperformed: vec![crate::backend_systemd::Unperformed {
+                check: "LightDM private view",
+                file: "/run/irlume-lightdm/policy.json".into(),
+            }],
+        }));
+        assert!(
+            text.contains("  LiteRT: selection requires CLI preflight; admitted, not yet live-qualified on this system."),
+            "{text}"
+        );
+        assert!(text.contains(BACKEND_LOCK_NOTE.trim_start()), "{text}");
+        assert!(
+            text.contains("Not checked here (needs root): LightDM private view (/run/irlume-lightdm/policy.json); preflight, run by root, checks it."),
+            "{text}"
+        );
+        assert!(text.contains("[s] Select LiteRT"), "{text}");
+    }
+
+    #[test]
+    fn backend_page_shows_no_label_when_qualified() {
+        let text = backend_page_with_tier(Some(TierLine::Tier {
+            tier: Tier::Qualified,
+            unperformed: Vec::new(),
+        }));
+        assert!(
+            row_with(&text, "LiteRT: selection requires CLI preflight")
+                .contains("LiteRT: selection requires CLI preflight.  "),
+            "{text}"
+        );
+        assert!(!text.contains("live-qualified"), "{text}");
+        assert!(text.contains(BACKEND_LOCK_NOTE.trim_start()), "{text}");
+        // No tier read at all draws the line as it was.
+        let text = backend_page_with_tier(None);
+        assert!(
+            text.contains("LiteRT: selection requires CLI preflight."),
+            "{text}"
+        );
+        assert!(!text.contains("live-qualified"), "{text}");
+        assert!(!text.contains("lock is not checked"), "{text}");
+    }
+
+    #[test]
+    fn backend_page_shows_the_refusal_when_not_admitted() {
+        let text = backend_page_with_tier(Some(TierLine::NotAdmitted {
+            property: "Manager.Version".to_owned(),
+            detail: "263.1-1-arch".to_owned(),
+        }));
+        assert!(
+            text.contains("LiteRT: not admitted on this system (Manager.Version: 263.1-1-arch)."),
+            "{text}"
+        );
+        // The eligibility line draws the refusal, and the line after it
+        // does not draw it again.
+        assert_eq!(
+            text.matches("not admitted on this system").count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("admitted,"), "{text}");
+        assert!(!text.contains("lock is not checked"), "{text}");
+    }
+
+    /// The eligibility lines that draw no tier label, each with its text.
+    const UNLABELLED: [(LiteRtEligibility, &str); 3] = [
+        (
+            LiteRtEligibility::Unsupported,
+            "  LiteRT: unsupported install (needs an admitted system and capable base package).",
+        ),
+        (
+            LiteRtEligibility::MissingPayload,
+            "  LiteRT: optional payload missing (needs matching package).",
+        ),
+        (
+            LiteRtEligibility::Unconfirmed,
+            "  LiteRT: eligibility unconfirmed.",
+        ),
+    ];
+
+    /// The package-lock note and the checks status skipped belong to a drawn
+    /// tier label, so a line that draws none draws no notes either.
+    #[test]
+    fn backend_page_draws_the_tier_notes_only_beside_a_tier_label() {
+        for (litert, line) in UNLABELLED {
+            let text = backend_page_with(
+                litert,
+                Some(TierLine::Tier {
+                    tier: Tier::Admitted,
+                    unperformed: vec![crate::backend_systemd::Unperformed {
+                        check: "daemon executable",
+                        file: "/usr/bin/irlumed".into(),
+                    }],
+                }),
+            );
+            assert!(text.contains(line.trim_start()), "{litert:?}: {text}");
+            assert!(!text.contains("lock is not checked"), "{litert:?}: {text}");
+            assert!(!text.contains("Not checked here"), "{litert:?}: {text}");
+            assert!(!text.contains("admitted,"), "{litert:?}: {text}");
+        }
+    }
+
+    /// A refusal is a fact about the system, shown after the eligibility
+    /// line whatever that line says.
+    #[test]
+    fn backend_page_shows_a_refusal_whatever_the_eligibility() {
+        let refusal = "LiteRT: not admitted on this system (display-manager.service: no admitted display-manager row for this family: arch).";
+        for (litert, line) in UNLABELLED {
+            let text = backend_page_with(
+                litert,
+                Some(TierLine::NotAdmitted {
+                    property: "display-manager.service".to_owned(),
+                    detail: "no admitted display-manager row for this family: arch".to_owned(),
+                }),
+            );
+            let eligibility = text.find(line.trim_start());
+            let refused = text.find(refusal);
+            assert!(
+                eligibility.is_some() && refused.is_some() && eligibility < refused,
+                "{litert:?}: {text}"
+            );
+            assert_eq!(text.matches(refusal).count(), 1, "{litert:?}: {text}");
+            assert!(!text.contains("lock is not checked"), "{litert:?}: {text}");
+        }
+    }
+
+    /// A busy system manager is shown as unconfirmed admission whatever the
+    /// install's eligibility, once, after the eligibility line.
+    #[test]
+    fn backend_page_shows_unconfirmed_admission_whatever_the_eligibility() {
+        let unconfirmed =
+            "LiteRT: admission unconfirmed on this system (Manager.NJobs: 1 job queued).";
+        let busy = || {
+            Some(TierLine::Unconfirmed {
+                property: "Manager.NJobs".to_owned(),
+                detail: "1 job queued".to_owned(),
+            })
+        };
+        for (litert, line) in UNLABELLED {
+            let text = backend_page_with(litert, busy());
+            let eligibility = text.find(line.trim_start());
+            let shown = text.find(unconfirmed);
+            assert!(
+                eligibility.is_some() && shown.is_some() && eligibility < shown,
+                "{litert:?}: {text}"
+            );
+            assert_eq!(text.matches(unconfirmed).count(), 1, "{litert:?}: {text}");
+            assert!(!text.contains("lock is not checked"), "{litert:?}: {text}");
+        }
+        // Where the selection needs preflight the eligibility line itself
+        // carries it, and nothing draws it again.
+        let text = backend_page_with(LiteRtEligibility::NeedsPreflight, busy());
+        assert_eq!(text.matches(unconfirmed).count(), 1, "{text}");
+    }
+
+    /// The tier runs the status admission, so Preferences reads it when the
+    /// page is entered and then at most once a minute; the five-second
+    /// cycle re-reads only the eligibility and the observation.
+    #[test]
+    fn backend_tier_is_read_on_entry_and_not_on_the_five_second_cycle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = dead_socket();
+        let mut app = test_app();
+        let start = app.now();
+        app.clock_override = Some(start);
+        let observed = Arc::new(AtomicUsize::new(0));
+        let tiers = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&observed);
+        app.backend.observe = Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            backend_fixture(None, None, LiteRtEligibility::Unconfirmed)
+        }));
+        let counted = Arc::clone(&tiers);
+        app.backend.observe_tier = Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            None
+        }));
+        app.enter_screen(SC_SETTINGS);
+        wait_live_done(&mut app);
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+        assert_eq!(tiers.load(Ordering::SeqCst), 1, "read on entry");
+
+        // Eleven five-second cycles inside the first minute.
+        for cycle in 1..=11 {
+            app.clock_override = Some(start + Duration::from_millis(5_100 * cycle));
+            app.refresh_due(app.now());
+            wait_live_done(&mut app);
+        }
+        assert!(observed.load(Ordering::SeqCst) >= 11, "{observed:?}");
+        assert_eq!(tiers.load(Ordering::SeqCst), 1, "not on the cycle");
+
+        app.clock_override = Some(start + BackendPreferences::TIER_INTERVAL);
+        app.refresh_due(app.now());
+        wait_live_done(&mut app);
+        assert_eq!(tiers.load(Ordering::SeqCst), 2, "once a minute");
+    }
+
+    /// While the terminal is handed over nothing polls, so a tier read
+    /// before then, drawn or still running, can be minutes old on return.
+    /// Return supersedes it as entry does: a tier older than the interval
+    /// is not drawn, and the read still running never lands.
+    #[test]
+    fn backend_tier_from_before_a_suspension_is_not_drawn_after_it() {
+        use irlume_common::backend_status::BackendStatus;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        for backend_switch in [false, true] {
+            let _guard = dead_socket();
+            let mut app = test_app();
+            let start = app.now();
+            app.clock_override = Some(start);
+            app.backend.observe = Some(Arc::new(|| {
+                backend_fixture(
+                    Some(Backend::Hybrid),
+                    Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                    LiteRtEligibility::NeedsPreflight,
+                )
+            }));
+            // The first read answers at once; the second and third wait for
+            // their own release, with a bound so a failing test still ends.
+            let (release_second, second) = mpsc::channel::<()>();
+            let (release_third, third) = mpsc::channel::<()>();
+            let waits = [Mutex::new(second), Mutex::new(third)];
+            let calls = Arc::new(AtomicUsize::new(0));
+            let started = Arc::clone(&calls);
+            app.backend.observe_tier = Some(Arc::new(move || {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(wait) = call.checked_sub(1).and_then(|at| waits.get(at)) {
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                }
+                Some(TierLine::NotAdmitted {
+                    property: "Manager.Version".to_owned(),
+                    detail: if call == 2 { "after" } else { "before" }.to_owned(),
+                })
+            }));
+            let landed = |app: &mut App| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while app.backend.tier_load.is_some() && std::time::Instant::now() < deadline {
+                    app.poll();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(app.backend.tier_load.is_none(), "the tier read landed");
+            };
+            app.enter_screen(SC_SETTINGS);
+            wait_live_done(&mut app);
+            landed(&mut app);
+            let text = draw_text_at(&app, 220, 60);
+            assert!(text.contains("(Manager.Version: before)"), "{text}");
+
+            // The second read starts on time and is still running when the
+            // terminal is handed over.
+            app.clock_override = Some(start + BackendPreferences::TIER_INTERVAL);
+            app.refresh_due(app.now());
+            assert!(app.backend.tier_load.is_some(), "the second read runs");
+            // Reads are numbered as their workers run, so the second must be
+            // running before the third starts.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while started.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                started.load(Ordering::SeqCst),
+                2,
+                "the second read is running"
+            );
+
+            app.clock_override = Some(start + 3 * BackendPreferences::TIER_INTERVAL);
+            app.refresh_after_suspend(backend_switch);
+            let reading = app.backend.tier_load.is_some();
+            let drawn = app.backend.tier(app.now()).cloned();
+            let text = draw_text_at(&app, 220, 60);
+            release_second.send(()).unwrap();
+            release_third.send(()).unwrap();
+            wait_live_done(&mut app);
+            landed(&mut app);
+            assert!(reading, "{backend_switch}: a read starts on return");
+            assert_eq!(drawn, None, "{backend_switch}: {text}");
+            assert!(!text.contains("(Manager.Version: before)"), "{text}");
+            // The read still running when the terminal was handed over
+            // never lands: the one started on return does.
+            for _ in 0..20 {
+                app.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let text = draw_text_at(&app, 220, 60);
+            assert!(
+                text.contains("(Manager.Version: after)"),
+                "{backend_switch}: {text}"
+            );
+        }
+    }
+
+    /// A tier stays drawn while the next read, due at the interval, runs,
+    /// and is drawn only up to its maximum age: one whose read started that
+    /// long ago is not drawn, also while a read runs, and a read whose
+    /// worker failed leaves no tier. The failed read still schedules the
+    /// next one at the interval, not at once.
+    #[test]
+    fn backend_tier_is_not_drawn_once_expired_or_failed() {
+        use irlume_common::backend_status::BackendStatus;
+        let _guard = dead_socket();
+        let mut app = test_app();
+        let start = app.now();
+        app.screen = SC_SETTINGS;
+        app.backend.observe_tier = Some(Arc::new(|| None));
+        let refusal = "not admitted on this system (Manager.Version: 263.1-1-arch)";
+        let tier = || {
+            Some(TierLine::NotAdmitted {
+                property: "Manager.Version".to_owned(),
+                detail: "263.1-1-arch".to_owned(),
+            })
+        };
+        // The observation is fresh at every draw; only the tier ages.
+        let draw = |app: &mut App, at: Instant| {
+            app.clock_override = Some(at);
+            app.backend.snapshot = Some((
+                at,
+                backend_fixture(
+                    Some(Backend::Hybrid),
+                    Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                    LiteRtEligibility::NeedsPreflight,
+                ),
+            ));
+            draw_text_at(app, 220, 60)
+        };
+        let interval = BackendPreferences::TIER_INTERVAL;
+        // The documented bound: twice the interval.
+        let max_age = 2 * interval;
+
+        app.backend.tier = Some((start, tier()));
+        let text = draw(&mut app, start + interval - Duration::from_secs(1));
+        assert_eq!(text.matches(refusal).count(), 1, "current: {text}");
+        // The next read is due and runs: the tier stays drawn meanwhile.
+        app.backend.refresh_tier(start + interval, false);
+        assert!(app.backend.tier_load.is_some(), "the next read runs");
+        let text = draw(&mut app, start + interval);
+        assert_eq!(text.matches(refusal).count(), 1, "while reading: {text}");
+        let text = draw(&mut app, start + max_age - Duration::from_secs(1));
+        assert_eq!(text.matches(refusal).count(), 1, "within the bound: {text}");
+        // At its maximum age it is not drawn, although a read still runs.
+        let (_waiting, pending) = mpsc::channel();
+        app.backend.tier_load = Some(pending);
+        let text = draw(&mut app, start + max_age);
+        assert!(!text.contains(refusal), "expired while reading: {text}");
+        assert!(
+            text.contains("LiteRT: selection requires CLI preflight."),
+            "{text}"
+        );
+
+        // A worker that died leaves no tier, and the next read waits for
+        // the interval.
+        app.backend.tier = Some((start, tier()));
+        let (died, dead) = mpsc::channel::<(Instant, Option<TierLine>)>();
+        drop(died);
+        app.backend.tier_load = Some(dead);
+        let failed_at = start + Duration::from_secs(1);
+        app.backend.poll(failed_at);
+        assert!(app.backend.tier_load.is_none());
+        let text = draw(&mut app, failed_at);
+        assert!(!text.contains(refusal), "failed: {text}");
+        app.backend
+            .refresh_tier(failed_at + Duration::from_secs(1), false);
+        assert!(
+            app.backend.tier_load.is_none(),
+            "no read at once after a failure"
+        );
+        app.backend.refresh_tier(failed_at + interval, false);
+        assert!(
+            app.backend.tier_load.is_some(),
+            "the next read at the interval"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while app.backend.tier_load.is_some() && std::time::Instant::now() < deadline {
+            app.backend.poll(failed_at + interval);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A tier read that does not return does not hold back the eligibility
+    /// and observation, which land and draw while it is still running.
+    #[test]
+    fn a_slow_tier_read_does_not_hold_back_the_observation() {
+        use irlume_common::backend_status::BackendStatus;
+        use std::sync::Mutex;
+        let _guard = dead_socket();
+        let mut app = test_app();
+        app.backend.observe = Some(Arc::new(|| {
+            backend_fixture(
+                Some(Backend::Hybrid),
+                Some(BackendStatus::ready(backend_selection(Backend::Hybrid))),
+                LiteRtEligibility::NeedsPreflight,
+            )
+        }));
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        app.backend.observe_tier = Some(Arc::new(move || {
+            // Held until the test lets it go, with a bound so a failing
+            // test still ends.
+            let _ = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+            Some(TierLine::NotAdmitted {
+                property: "Manager.Version".to_owned(),
+                detail: "263.1-1-arch".to_owned(),
+            })
+        }));
+        app.enter_screen(SC_SETTINGS);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while app.backend.snapshot.is_none() && std::time::Instant::now() < deadline {
+            app.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let landed = app.backend.snapshot.is_some();
+        let reading = app.backend.tier_load.is_some();
+        let text = draw_text_at(&app, 220, 60);
+        // One release per read that may be waiting, so every worker ends
+        // before the guard drops even when the test fails.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        wait_live_done(&mut app);
+        assert!(landed, "the observation waited for the tier");
+        assert!(reading, "the tier read was still running");
+        assert!(text.contains("Configured: Hybrid"), "{text}");
+        assert!(
+            text.contains("LiteRT: selection requires CLI preflight."),
+            "{text}"
+        );
+        let text = draw_text_at(&app, 220, 60);
+        assert!(
+            text.contains("LiteRT: not admitted on this system (Manager.Version: 263.1-1-arch)."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn backend_page_shows_unconfirmed_when_the_manager_is_busy() {
+        let text = backend_page_with_tier(Some(TierLine::Unconfirmed {
+            property: "Manager.NJobs".to_owned(),
+            detail: "1".to_owned(),
+        }));
+        assert!(
+            text.contains("  LiteRT: admission unconfirmed on this system (Manager.NJobs: 1)."),
+            "{text}"
+        );
+        assert!(!text.contains("not admitted"), "{text}");
+        assert!(!text.contains("lock is not checked"), "{text}");
     }
 
     #[test]

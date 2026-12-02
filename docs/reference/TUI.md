@@ -345,6 +345,31 @@ If a known unsupported install does not report engine status, Preferences
 says so without interpreting it as a daemon failure. Engine readiness does
 not qualify face sign-in.
 
+The LiteRT line carries the tier `irlume auth backend status` prints
+([Inference backend](COMMANDS.md#inference-backend)). On an admitted system
+that is not yet live-qualified it says "admitted, not yet live-qualified on
+this system" beside the choice; a qualified system shows no label; a system
+admission refuses shows "not admitted on this system" with the property and
+what was seen, also after a line that says the install is unsupported, the
+payload is missing or eligibility is unconfirmed. While the system manager
+is busy, with a queued job or no answer in time, it says "admission
+unconfirmed on this system" instead. Admitted means every admission check
+passes for the distribution family, systemd major and display manager,
+except that the tier read does not require the service and socket to be
+running together or stopped together (preflight still requires that before
+a switch);
+qualified means a qualification record names this row, build and PAM
+stack. The label never decides a switch. The tier is read when Preferences
+is entered or the terminal returns to it from a command, and at most once a
+minute after, apart from the backend status,
+which it never delays. A tier stays drawn while the next read runs; one
+whose read started two minutes ago or more, or whose read failed, is not
+drawn. Beside an
+admitted or qualified tier, where the selection needs the CLI preflight,
+the page says that the package manager's lock is not checked there
+(preflight takes it and refuses as busy while it is held) and names any
+check that needs root.
+
 LiteRT stays listed if the install is unsupported, its optional payload is
 missing, or eligibility is unconfirmed. The TUI does not run preflight or
 request elevation on page load. The administrator CLI verifies the package,

@@ -5,11 +5,14 @@
 //! names the property that failed.
 
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
-use super::backend_systemd::Systemd;
-use super::scripted::{Phase, Scripted};
+use super::backend_systemd::capture::{capture, create};
+use super::backend_systemd::{admission_for_status, Systemd, Unperformed, BUS, MANAGER};
+use super::scripted::{Phase, Scripted, ARCH_262, BOOKWORM_252};
 use irlume_common::backend::Backend;
 use irlume_common::backend_activation::{ActivationOps as _, PlatformReason};
-use irlume_common::backend_receipt::STOCK_EXEC_ENV;
+use irlume_common::backend_platform::{
+    DisplayManagerRow, PackageManager, PamWiring, PlatformFamily, Release, ARCH, DEBIAN_12,
+};
 use serde_json::{json, Value};
 
 type Mutation = Box<dyn FnOnce(&mut Scripted)>;
@@ -106,7 +109,8 @@ fn the_stock_capture_is_admitted_in_both_states_and_admitted_twice_around_the_lo
         // unit gave them.
         assert_eq!(
             admitted.stock_environment,
-            STOCK_EXEC_ENV
+            DEBIAN_12
+                .stock_exec_env()
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .collect::<Vec<_>>()
@@ -160,7 +164,8 @@ fn name_arrays_are_compared_as_sets() {
     // The eight stock assignments in another order, with two documented
     // settings added, are the same unit.
     let mut host = Scripted::running();
-    let mut environment: Vec<String> = STOCK_EXEC_ENV
+    let mut environment: Vec<String> = DEBIAN_12
+        .stock_exec_env()
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
@@ -418,6 +423,97 @@ fn a_display_manager_object_that_is_not_loaded_is_refused() {
 }
 
 #[test]
+fn a_major_without_a_fixture_is_refused_naming_the_version() {
+    let (property, detail, reason) = refused_with("an unadmitted major", |host| {
+        host.script
+            .manager
+            .insert("Version", typed("s", json!("263.1-1")));
+    });
+    assert_eq!(
+        (reason, property.as_str(), detail.as_str()),
+        (PlatformReason::Unsupported, "Manager.Version", "263.1-1")
+    );
+    // Another release of an admitted major is the same major.
+    let mut host = Scripted::running();
+    host.script
+        .manager
+        .insert("Version", typed("s", json!("252.40-1~deb12u3")));
+    let (outcome, adapter) = admit(host);
+    outcome.expect("a later 252 release is admitted");
+    assert_eq!(
+        adapter.report().admitted.as_ref().unwrap().manager_version,
+        "252.40-1~deb12u3"
+    );
+}
+
+#[test]
+fn an_unlisted_display_manager_is_refused_by_unit() {
+    let (property, detail, reason) = refused_with("SDDM", |host| {
+        host.script.alias_unit = Some("sddm.service");
+    });
+    assert_eq!(
+        (reason, property.as_str()),
+        (PlatformReason::Unsupported, "display-manager.service")
+    );
+    assert!(detail.contains("sddm.service"), "{detail}");
+    assert!(detail.contains("lightdm.service"), "{detail}");
+}
+
+#[test]
+fn the_admitted_row_is_named() {
+    let (outcome, adapter) = admit(Scripted::running());
+    outcome.expect("the stock layout is admitted");
+    assert_eq!(
+        adapter.report().admitted.as_ref().unwrap().row,
+        "debian-12-lightdm"
+    );
+}
+
+/// The Debian identity and its systemd 252 major, with no display-manager
+/// row.
+static WITHOUT_ROWS: PlatformFamily = PlatformFamily {
+    id: "debian-12-without-rows",
+    os_id: "debian",
+    release: Release::Version("12"),
+    systemd: DEBIAN_12.systemd,
+    units: DEBIAN_12.units,
+    package_manager: PackageManager::Dpkg,
+    display_managers: &[],
+    isa_baseline: "x86-64",
+    symbol_floor: DEBIAN_12.symbol_floor,
+};
+
+#[test]
+fn a_recognized_family_without_rows_is_refused_by_admission() {
+    let (outcome, adapter) = admit(Scripted::on(BOOKWORM_252, &WITHOUT_ROWS));
+    let reason = outcome.expect_err("a family without rows admits nothing");
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(
+        (reason, property.as_str(), detail.as_str()),
+        (
+            PlatformReason::Unsupported,
+            "display-manager.service",
+            "no admitted display-manager row for this family: debian-12-without-rows"
+        )
+    );
+    assert!(adapter.report().admitted.is_none());
+
+    let (outcome, adapter) = admit(Scripted::on(BOOKWORM_252, &ARCH));
+    let reason = outcome.expect_err("the Arch identity admits nothing yet");
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(reason, PlatformReason::Unsupported, "{property}: {detail}");
+    match property.as_str() {
+        "Manager.Version" => assert_eq!(detail, "252.39-1~deb12u2"),
+        "display-manager.service" => assert_eq!(
+            detail,
+            "no admitted display-manager row for this family: arch"
+        ),
+        other => panic!("refused at {other}: {detail}"),
+    }
+    assert!(adapter.report().admitted.is_none());
+}
+
+#[test]
 fn an_untrusted_drop_in_directory_refuses_even_when_the_unit_is_otherwise_stock() {
     // A drop-in at a path outside the three unit roots.
     let (property, detail, reason) = refused_with("outside unit roots", |host| {
@@ -465,15 +561,27 @@ fn every_admission_refusal_names_its_property() {
         ),
         (
             "dpkg architecture",
-            Box::new(|host| host.script.dpkg = Some("arm64")),
+            Box::new(|host| host.script.architecture = Some("arm64")),
             "dpkg --print-architecture",
             Unsupported,
         ),
         (
             "dpkg fails",
-            Box::new(|host| host.script.dpkg = None),
+            Box::new(|host| host.script.architecture = None),
             "dpkg --print-architecture",
             Unsupported,
+        ),
+        (
+            "an os-release that names no family",
+            Box::new(|host| host.family_error = Some(std::io::ErrorKind::Unsupported)),
+            "os-release",
+            Unsupported,
+        ),
+        (
+            "an os-release that does not parse",
+            Box::new(|host| host.family_error = Some(std::io::ErrorKind::InvalidData)),
+            "os-release",
+            Unverified,
         ),
         (
             "a job is queued",
@@ -534,7 +642,7 @@ fn every_admission_refusal_names_its_property() {
             Box::new(|host| {
                 host.script.unloaded.insert("lightdm.service");
             }),
-            "lightdm.service",
+            "display-manager.service",
             Unsupported,
         ),
         (
@@ -542,7 +650,7 @@ fn every_admission_refusal_names_its_property() {
             Box::new(|host| {
                 host.script.unloaded.insert("display-manager.service");
             }),
-            "lightdm.service",
+            "display-manager.service",
             Unsupported,
         ),
         (
@@ -870,7 +978,8 @@ fn every_admission_refusal_names_its_property() {
                 "Environment",
                 typed(
                     "as",
-                    json!(STOCK_EXEC_ENV
+                    json!(DEBIAN_12
+                        .stock_exec_env()
                         .iter()
                         .skip(1)
                         .map(|(k, v)| format!("{k}={v}"))
@@ -887,9 +996,10 @@ fn every_admission_refusal_names_its_property() {
                 "Environment",
                 typed(
                     "as",
-                    json!(STOCK_EXEC_ENV
+                    json!(DEBIAN_12
+                        .stock_exec_env()
                         .iter()
-                        .chain(STOCK_EXEC_ENV.iter().take(1))
+                        .chain(DEBIAN_12.stock_exec_env().iter().take(1))
                         .map(|(k, v)| format!("{k}={v}"))
                         .collect::<Vec<_>>()),
                 ),
@@ -904,7 +1014,8 @@ fn every_admission_refusal_names_its_property() {
                 "Environment",
                 typed(
                     "as",
-                    json!(STOCK_EXEC_ENV
+                    json!(DEBIAN_12
+                        .stock_exec_env()
                         .iter()
                         .map(|(k, v)| if *k == "IRLUME_SOCKET" {
                             format!("{k}=/run/other.sock")
@@ -1042,7 +1153,8 @@ fn every_admission_refusal_names_its_property() {
         extras.push((
             format!("an extra {key}"),
             Box::new(move |host: &mut Scripted| {
-                let mut entries: Vec<String> = STOCK_EXEC_ENV
+                let mut entries: Vec<String> = DEBIAN_12
+                    .stock_exec_env()
                     .iter()
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
@@ -1264,5 +1376,891 @@ fn each_unit_is_checked_on_its_own() {
                 );
             }
         }
+    }
+}
+
+/// Every leaf `captured` holds under `path` is the published one at the same
+/// place, apart from the properties `except` names (`Interface.Property`).
+fn agrees(captured: &Value, published: &Value, path: &str, except: &[&str]) {
+    match captured.as_object() {
+        Some(fields) => {
+            for (key, value) in fields {
+                let at = format!("{path}/{key}");
+                if except
+                    .iter()
+                    .any(|skip| at.ends_with(&format!("/{}", skip.replace('.', "/"))))
+                {
+                    continue;
+                }
+                agrees(value, &published[key], &at, except);
+            }
+        }
+        None => assert_eq!(captured, published, "{path}"),
+    }
+}
+
+/// The Arch fixture was written by this capture, so replaying it gives back
+/// every property it holds and no other: a property the adapter stops
+/// reading, or the capture stops recording, is missing. The capture's label
+/// and the files' inode numbers belong to the host that captured it. The
+/// bookworm fixture predates the capture and holds properties the adapter
+/// never reads, so it is compared one way only.
+#[test]
+fn capturing_the_replayed_arch_host_reproduces_its_fixture_both_ways() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    let published = host.fixture.clone();
+    let captured = capture(&mut host, "replay").expect("both units run");
+    let host_specific = ["capture.label", "target_device_inode"];
+    agrees(&captured, &published, "", &host_specific);
+    agrees(&published, &captured, "", &host_specific);
+}
+
+#[test]
+fn capturing_the_replayed_bookworm_host_reproduces_its_fixture() {
+    let mut host = Scripted::running();
+    let published = host.fixture.clone();
+    let captured = capture(&mut host, "replay").expect("both units run");
+
+    for key in [
+        "RUNNING",
+        "manager",
+        "loaded_aliases",
+        "display_manager",
+        "package_architecture",
+    ] {
+        agrees(&captured[key], &published[key], key, &[]);
+    }
+    assert_eq!(
+        captured["authentication_socket"]["bound_RUNNING"],
+        published["authentication_socket"]["bound_RUNNING"]
+    );
+    assert_eq!(captured["display_manager"]["unit"], "lightdm.service");
+
+    // Every property the replay was asked for is in the capture: as a value,
+    // or as one the manager did not have.
+    let mut asked = 0;
+    let get = format!("get-property {BUS} ");
+    for line in host.log.iter().filter_map(|line| line.split_once(&get)) {
+        let fields: Vec<&str> = line.1.split(' ').collect();
+        let (object, interface, property) = (fields[0], fields[1], fields[2]);
+        let interface = interface.strip_prefix(&format!("{BUS}.")).unwrap();
+        let held = if object == MANAGER {
+            !captured["manager"][property].is_null()
+        } else {
+            let Some(unit) = [SERVICE_UNIT, SOCKET_UNIT]
+                .into_iter()
+                .find(|unit| published["RUNNING"][unit]["object_path"] == object)
+            else {
+                // The display manager's object, which the capture keeps as
+                // `display_manager`.
+                assert_eq!(object, published["display_manager"]["object"], "{line:?}");
+                continue;
+            };
+            let running = &captured["RUNNING"][unit];
+            !running[interface][property].is_null()
+                || running["not_available"][interface]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|name| name == property))
+        };
+        assert!(
+            held,
+            "{object} {interface}.{property} is not in the capture"
+        );
+        asked += 1;
+    }
+    assert!(asked > 100, "the replay was asked for {asked} properties");
+
+    // The derived stopped state is the published one, apart from the exit
+    // the stopped daemon's row records.
+    agrees(
+        &captured["STOPPED"],
+        &published["STOPPED"],
+        "STOPPED",
+        &["Service.ExecStartEx"],
+    );
+    for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+        assert_eq!(
+            captured["STOPPED"][unit]["Unit"]["ActiveState"]["data"],
+            "inactive"
+        );
+    }
+    // The diagnostic the adapter matches for the missing property is kept as
+    // the manager printed it.
+    assert_eq!(
+        captured["stderr"][SOCKET_UNIT]["Socket.Service"],
+        std::str::from_utf8(DEBIAN_12.systemd[0].socket_service_absent).unwrap()
+    );
+
+    // The daemon's pid and an exec row's times and pid are removed; the
+    // command and its exit stay.
+    let mut host = Scripted::running();
+    host.script.running.insert(
+        (SERVICE_UNIT, "Service", "MainPID"),
+        typed("u", json!(4242)),
+    );
+    host.script.running.insert(
+        (SERVICE_UNIT, "Service", "ExecStartEx"),
+        typed(
+            "a(sasasttttuii)",
+            json!([[
+                "/usr/bin/irlumed",
+                ["/usr/bin/irlumed"],
+                [],
+                11,
+                12,
+                13,
+                14,
+                4242,
+                0,
+                0
+            ]]),
+        ),
+    );
+    let captured = capture(&mut host, "replay").expect("both units run");
+    let service = &captured["RUNNING"][SERVICE_UNIT]["Service"];
+    assert_eq!(service["MainPID"], typed("u", json!(0)));
+    assert_eq!(
+        service["ExecStartEx"],
+        published["RUNNING"][SERVICE_UNIT]["Service"]["ExecStartEx"]
+    );
+
+    // A host whose service is not running is not captured, and nothing is
+    // started to make it run.
+    let mut host = Scripted::listening();
+    let refused = capture(&mut host, "replay").expect_err("the service is stopped");
+    assert!(refused.contains(SERVICE_UNIT), "{refused}");
+    assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+}
+
+/// A stock key assigned twice, even with its stock value, is refused by the
+/// capture as admission refuses it, naming the key: a fixture that repeats
+/// it would replay as a refusal no host produced as captured.
+#[test]
+fn a_capture_refuses_a_stock_key_assigned_twice() {
+    let mut host = Scripted::running();
+    let stock = host.fixture["RUNNING"][SERVICE_UNIT]["Service"]["Environment"].clone();
+    let mut entries = stock["data"].as_array().unwrap().clone();
+    let repeated = entries
+        .iter()
+        .find(|entry| entry.as_str().unwrap().starts_with("IRLUME_SOCKET="))
+        .unwrap()
+        .clone();
+    entries.push(repeated);
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "Environment"),
+        typed("as", json!(entries)),
+    );
+    let refused = capture(&mut host, "replay").expect_err("a repeated stock key");
+    assert_eq!(
+        refused,
+        "Service.Environment: the stock key IRLUME_SOCKET appears more than once"
+    );
+}
+
+#[test]
+fn a_capture_writes_no_sensitive_value() {
+    let mut host = Scripted::running();
+    let stock = host.fixture["RUNNING"][SERVICE_UNIT]["Service"]["Environment"].clone();
+    let mut entries = stock["data"].as_array().unwrap().clone();
+    entries.push(json!("FOO=bar"));
+    entries.push(json!("API_TOKEN=s3cr3t-value"));
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "Environment"),
+        typed("as", json!(entries)),
+    );
+    host.script.stderr.insert(
+        (SERVICE_UNIT, "Service", "Type"),
+        "token=s3cr3t-value at /var/opt/example-admin\n",
+    );
+    let captured = capture(&mut host, "replay").expect("admission ignores both entries");
+    let text = serde_json::to_string_pretty(&captured).unwrap();
+    for secret in ["FOO", "API_TOKEN", "s3cr3t-value", "example-admin"] {
+        assert!(!text.contains(secret), "{secret} reached the fixture");
+    }
+    assert!(text.contains("<stderr not recorded>"), "{text}");
+    assert_eq!(
+        captured["RUNNING"][SERVICE_UNIT]["Service"]["Environment"],
+        stock
+    );
+    assert_eq!(
+        captured["STOPPED"][SERVICE_UNIT]["Service"]["Environment"],
+        stock
+    );
+
+    // A key the payload reads, with a value it does not have in the stock
+    // unit, is refused as admission refuses it: by its key alone.
+    let mut host = Scripted::running();
+    let mut entries = stock["data"].as_array().unwrap().clone();
+    entries.push(json!(
+        "IRLUME_CONFIG_DIR=/var/opt/example-admin/secret-config"
+    ));
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "Environment"),
+        typed("as", json!(entries)),
+    );
+    let refused = capture(&mut host, "replay").expect_err("a payload-relevant key");
+    assert!(refused.contains("IRLUME_CONFIG_DIR"), "{refused}");
+    for secret in ["example-admin", "secret-config"] {
+        assert!(!refused.contains(secret), "{refused}");
+    }
+}
+
+#[test]
+fn a_capture_is_written_to_a_new_file_of_mode_0644() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut host = Scripted::running();
+    let captured = capture(&mut host, "replay").expect("both units run");
+    let output = host.dir.join("capture.json");
+    create(&output, &captured).expect("a new file");
+    let written = std::fs::metadata(&output).unwrap();
+    assert_eq!(written.permissions().mode() & 0o7777, 0o644);
+    let read: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(read, captured);
+    // An existing path is refused and left as it was.
+    let refused = create(&output, &json!({})).expect_err("the file exists");
+    assert!(refused.contains("capture.json"), "{refused}");
+    assert_eq!(std::fs::read(&output).unwrap().len() as u64, written.len());
+}
+
+/// `capture` of the replayed host with `prepare` applied fails, and the
+/// error names `property` and holds none of `values`.
+fn capture_refuses(
+    name: &str,
+    family: &'static PlatformFamily,
+    prepare: impl FnOnce(&mut Scripted),
+    property: &str,
+    values: &[&str],
+) {
+    let mut host = Scripted::on(BOOKWORM_252, family);
+    prepare(&mut host);
+    let Err(refused) = capture(&mut host, "replay") else {
+        panic!("{name}: captured");
+    };
+    assert!(refused.contains(property), "{name}: {refused}");
+    for value in values {
+        assert!(!refused.contains(value), "{name}: {value} in {refused}");
+    }
+}
+
+#[test]
+fn a_capture_refuses_a_drop_in_other_than_the_stock_one_by_property_alone() {
+    use irlume_common::backend_receipt::DROP_IN_PATH;
+    let admin = "/etc/systemd/system/irlumed.service.d/example-admin.conf";
+    let path = |paths: &[&str]| typed("as", json!(paths));
+    let secrets = ["/etc/systemd", "example-admin", ".conf", "10-ort"];
+    capture_refuses(
+        "an administrator's drop-in beside the stock one",
+        &DEBIAN_12,
+        service("Unit", "DropInPaths", path(&[DROP_IN_PATH, admin])),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    capture_refuses(
+        "an administrator's drop-in alone",
+        &DEBIAN_12,
+        service("Unit", "DropInPaths", path(&[admin])),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    // The alias form is not what systemd reports, so it is not the stock one.
+    capture_refuses(
+        "the stock drop-in through /lib",
+        &DEBIAN_12,
+        service(
+            "Unit",
+            "DropInPaths",
+            path(&["/lib/systemd/system/irlumed.service.d/10-ort.conf"]),
+        ),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    capture_refuses(
+        "a drop-in on the socket",
+        &DEBIAN_12,
+        socket(
+            "Unit",
+            "DropInPaths",
+            path(&["/etc/systemd/system/irlumed.socket.d/example-admin.conf"]),
+        ),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    // The stock drop-in is the service's; the socket has none.
+    capture_refuses(
+        "the service's drop-in on the socket",
+        &DEBIAN_12,
+        socket("Unit", "DropInPaths", path(&[DROP_IN_PATH])),
+        "Unit.DropInPaths",
+        &secrets,
+    );
+    // A service without the vendor drop-in, as a base without one has it,
+    // is captured.
+    let mut host = Scripted::running();
+    service("Unit", "DropInPaths", path(&[]))(&mut host);
+    let captured = capture(&mut host, "replay").expect("no drop-in at all");
+    assert_eq!(
+        captured["RUNNING"][SERVICE_UNIT]["Unit"]["DropInPaths"],
+        path(&[])
+    );
+}
+
+#[test]
+fn a_capture_refuses_an_environment_file_by_property_alone() {
+    capture_refuses(
+        "an EnvironmentFile",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "EnvironmentFiles",
+            typed("a(sb)", json!([["/etc/example-admin/secret.env", true]])),
+        ),
+        "Service.EnvironmentFiles",
+        &["example-admin", "secret.env"],
+    );
+}
+
+/// Every service property admission requires empty is refused by the
+/// capture when it is not, by property alone: the capture reads admission's
+/// own table, so the two cannot drift.
+#[test]
+fn a_capture_refuses_what_admission_requires_empty_by_property_alone() {
+    let secret = "/var/opt/example-admin/secret";
+    let text = || typed("s", json!(secret));
+    let names = || typed("as", json!([secret]));
+    let binds = || typed("a(ssbt)", json!([[secret, secret, false, 0]]));
+    let cases: [(&'static str, Value); 16] = [
+        ("User", typed("s", json!("example-admin"))),
+        ("Group", typed("s", json!("example-admin"))),
+        ("WorkingDirectory", text()),
+        ("RootDirectory", text()),
+        ("RootImage", text()),
+        ("BindPaths", binds()),
+        ("BindReadOnlyPaths", binds()),
+        ("ReadWritePaths", names()),
+        ("ReadOnlyPaths", names()),
+        ("InaccessiblePaths", names()),
+        (
+            "PassEnvironment",
+            typed("as", json!(["EXAMPLE_ADMIN_SECRET"])),
+        ),
+        (
+            "UnsetEnvironment",
+            typed("as", json!(["EXAMPLE_ADMIN_SECRET"])),
+        ),
+        ("RuntimeDirectory", typed("as", json!(["example-admin"]))),
+        ("StateDirectory", typed("as", json!(["example-admin"]))),
+        ("CacheDirectory", typed("as", json!(["example-admin"]))),
+        ("LogsDirectory", typed("as", json!(["example-admin"]))),
+    ];
+    for (property, value) in cases {
+        capture_refuses(
+            property,
+            &DEBIAN_12,
+            service("Service", property, value),
+            &format!("Service.{property}"),
+            &["example-admin", "EXAMPLE_ADMIN", "secret"],
+        );
+    }
+}
+
+/// A unit loaded from anywhere but the packaged file, or its `/lib` alias,
+/// is not captured, and the refusal names the property alone. The Debian
+/// replay loads both units through `/lib`, the Arch capture through
+/// `/usr/lib`, and both are captured.
+#[test]
+fn a_capture_refuses_a_unit_file_other_than_the_packaged_one_by_property_alone() {
+    for (unit, path) in [
+        (SERVICE_UNIT, "/etc/systemd/system/irlumed.service"),
+        (SOCKET_UNIT, "/etc/systemd/system/irlumed.socket"),
+    ] {
+        capture_refuses(
+            &format!("{unit} from /etc"),
+            &DEBIAN_12,
+            |host: &mut Scripted| {
+                // The administrator's copy is a trusted file, as root's own
+                // override in /etc is, so the snapshot resolves it.
+                host.script.local_drop_ins.insert(path);
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "FragmentPath"), typed("s", json!(path)));
+            },
+            "Unit.FragmentPath",
+            &["/etc/systemd", path],
+        );
+    }
+    let mut host = Scripted::running();
+    let captured = capture(&mut host, "replay").expect("the /lib alias");
+    assert_eq!(
+        captured["RUNNING"][SERVICE_UNIT]["Unit"]["FragmentPath"]["data"],
+        "/lib/systemd/system/irlumed.service"
+    );
+    let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let captured = capture(&mut host, "replay").expect("the packaged path");
+    assert_eq!(
+        captured["RUNNING"][SOCKET_UNIT]["Unit"]["FragmentPath"]["data"],
+        "/usr/lib/systemd/system/irlumed.socket"
+    );
+}
+
+/// The adapter never reads `Unit.SourcePath`, so the capture never writes
+/// it, whatever the manager would answer: the published Debian fixture has
+/// it, the capture of the same host does not.
+#[test]
+fn a_capture_never_records_the_source_path() {
+    let mut host = Scripted::running();
+    for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+        host.script.replaced.insert(
+            (unit, "Unit", "SourcePath"),
+            typed("s", json!("/var/opt/example-admin/generator")),
+        );
+        assert!(!host.fixture["RUNNING"][unit]["Unit"]["SourcePath"].is_null());
+    }
+    let captured = capture(&mut host, "replay").expect("both units run");
+    for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+        assert!(
+            captured["RUNNING"][unit]["Unit"]["SourcePath"].is_null(),
+            "{unit}"
+        );
+    }
+    assert!(!host.asked("SourcePath"), "{:?}", host.log);
+    let text = serde_json::to_string(&captured).unwrap();
+    assert!(!text.contains("example-admin"), "{text}");
+}
+
+#[test]
+fn a_capture_refuses_a_command_other_than_the_stock_one_by_property_alone() {
+    capture_refuses(
+        "another argv for the stock daemon",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "ExecStartEx",
+            row(
+                "/usr/bin/irlumed",
+                &["/usr/bin/irlumed", "--config", "/etc/example-admin/token"],
+                &[],
+            ),
+        ),
+        "Service.ExecStartEx",
+        &["example-admin", "--config", "token"],
+    );
+    capture_refuses(
+        "the stock command with a flag",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "ExecStartEx",
+            row(
+                "/usr/bin/irlumed",
+                &["/usr/bin/irlumed"],
+                &["ignore-failure"],
+            ),
+        ),
+        "Service.ExecStartEx",
+        &["ignore-failure"],
+    );
+    capture_refuses(
+        "a command before the start",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "ExecStartPreEx",
+            row("/opt/example-admin/hook", &["/opt/example-admin/hook"], &[]),
+        ),
+        "Service.ExecStartPreEx",
+        &["example-admin", "hook"],
+    );
+    capture_refuses(
+        "a command on the socket",
+        &DEBIAN_12,
+        socket(
+            "Socket",
+            "ExecStartPre",
+            typed(
+                "a(sasbttttuii)",
+                json!([[
+                    "/opt/example-admin/hook",
+                    ["/opt/example-admin/hook"],
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]]),
+            ),
+        ),
+        "Socket.ExecStartPre",
+        &["example-admin", "hook"],
+    );
+}
+
+#[test]
+fn a_capture_refuses_a_condition_or_an_assert_by_property_alone() {
+    for (unit, property) in [
+        (SERVICE_UNIT, "Conditions"),
+        (SOCKET_UNIT, "Conditions"),
+        (SERVICE_UNIT, "Asserts"),
+        (SOCKET_UNIT, "Asserts"),
+    ] {
+        capture_refuses(
+            &format!("{unit} {property}"),
+            &DEBIAN_12,
+            |host: &mut Scripted| {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", property), condition("ConditionPathExists"));
+            },
+            &format!("Unit.{property}"),
+            &["/etc/irlume/skip", "ConditionPathExists"],
+        );
+    }
+}
+
+/// The Debian 12 capture on a family with pacman's queries, which reaches
+/// the `DBPath` branch with a systemd major the family has.
+pub(super) static PACMAN_252: PlatformFamily = PlatformFamily {
+    id: "pacman-252",
+    os_id: "debian",
+    release: Release::Version("12"),
+    systemd: DEBIAN_12.systemd,
+    units: DEBIAN_12.units,
+    package_manager: PackageManager::Pacman,
+    display_managers: DEBIAN_12.display_managers,
+    isa_baseline: "x86-64",
+    symbol_floor: DEBIAN_12.symbol_floor,
+};
+
+#[test]
+fn a_capture_on_pacman_records_the_dbpath_reply_or_fails_naming_the_query() {
+    let mut host = Scripted::on(BOOKWORM_252, &PACMAN_252);
+    let captured = capture(&mut host, "replay").expect("DBPath answered");
+    assert_eq!(captured["package_db_dir"], "/var/lib/pacman");
+    assert_eq!(captured["package_db_dir_reply"], "/var/lib/pacman/\n");
+
+    capture_refuses(
+        "a failed DBPath query",
+        &PACMAN_252,
+        |host: &mut Scripted| host.script.dbpath.push_back(None),
+        "pacman-conf DBPath",
+        &["error parsing", "/etc/pacman.conf"],
+    );
+    capture_refuses(
+        "a DBPath reply that names no absolute directory",
+        &PACMAN_252,
+        |host: &mut Scripted| host.script.dbpath.push_back(Some("example-admin/db")),
+        "pacman-conf DBPath",
+        &["example-admin"],
+    );
+}
+
+/// The Arch identity and its systemd 262 major with one probe row on Plasma
+/// Login, so that admission reads the 262 capture past the row check. The
+/// LightDM wiring keeps PAM unread; the probe admits nothing real.
+static ARCH_PROBE: PlatformFamily = PlatformFamily {
+    id: "arch-probe",
+    os_id: "arch",
+    release: Release::Rolling,
+    systemd: ARCH.systemd,
+    units: ARCH.units,
+    package_manager: PackageManager::Pacman,
+    display_managers: &[DisplayManagerRow {
+        id: "probe-plasmalogin",
+        unit: "plasmalogin.service",
+        pam: PamWiring::LightDmPrivateView,
+    }],
+    isa_baseline: ARCH.isa_baseline,
+    symbol_floor: ARCH.symbol_floor,
+};
+
+/// Every property up to the service environment parses from the 262
+/// capture, and the standard base, which sets no `ORT_DYLIB_PATH` in the
+/// unit, is not admitted for LiteRT.
+#[test]
+fn the_262_capture_reads_every_property_cleanly() {
+    let host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    assert_eq!(host.fixture["package_architecture"], "x86_64");
+    let (outcome, adapter) = admit(host);
+    let reason = outcome.expect_err("the standard base is not the LiteRT base");
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(
+        (reason, property.as_str(), detail.as_str()),
+        (
+            PlatformReason::Unsupported,
+            "Service.Environment",
+            "the stock key ORT_DYLIB_PATH is missing"
+        )
+    );
+    assert!(adapter.report().admitted.is_none());
+}
+
+#[test]
+fn the_262_absence_diagnostic_is_the_252_text() {
+    let host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    assert_eq!(host.fixture["package_architecture"], "x86_64");
+    let recorded = host.fixture["stderr"][SOCKET_UNIT]["Socket.Service"]
+        .as_str()
+        .expect("the capture recorded the Socket.Service diagnostic");
+    assert_eq!(
+        recorded.as_bytes(),
+        DEBIAN_12.systemd[0].socket_service_absent
+    );
+}
+
+/// Status refuses what preflight refuses: an Arch host on a systemd major
+/// the family has no fixture for is not admitted, although the probe's
+/// Plasma Login row matches the captured display manager, and status runs
+/// no `systemctl`.
+#[test]
+fn an_unadmitted_major_on_arch_is_not_admitted_for_status() {
+    let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    host.script
+        .manager
+        .insert("Version", typed("s", json!("263.1-1-arch")));
+    assert_eq!(
+        host.fixture["display_manager"]["unit"],
+        "plasmalogin.service"
+    );
+    assert!(ARCH_PROBE.row("plasmalogin.service").is_some());
+    let refusal = admission_for_status(&mut host).expect_err("263 has no fixture");
+    assert_eq!(
+        (
+            refusal.reason,
+            refusal.property.as_str(),
+            refusal.detail.as_str()
+        ),
+        (
+            PlatformReason::Unsupported,
+            "Manager.Version",
+            "263.1-1-arch"
+        )
+    );
+    assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+}
+
+/// Status never asks for the package manager's lock, so a held one is not
+/// observed there: the admitted Debian 12 capture stays admitted, nothing
+/// is acted on and nothing is written.
+#[test]
+fn status_admission_does_not_observe_a_held_package_lock() {
+    let mut host = Scripted::running();
+    host.package_locks = Some(Err(irlume_common::backend::PackageLockError::Busy {
+        path: "/var/lib/dpkg/lock-frontend".into(),
+    }));
+    let status = admission_for_status(&mut host).expect("the stock capture is admitted");
+    assert_eq!(status.admitted.row, "debian-12-lightdm");
+    assert!(status.unperformed.is_empty(), "{:?}", status.unperformed);
+    assert!(!host.asked("package-locks"), "{:?}", host.log);
+    assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+    assert!(!host.asked("lease:"), "{:?}", host.log);
+    assert!(
+        !host.asked("publish:") && !host.asked("remove"),
+        "{:?}",
+        host.log
+    );
+    assert!(host.published.is_empty());
+    assert!(!host.asked("check"), "{:?}", host.log);
+}
+
+/// An input the caller cannot read is a check status did not perform, named
+/// with its file, and never a refusal; preflight, run by root, refuses it.
+/// An absent file is no permission question and refuses in both.
+#[test]
+fn status_skips_an_unreadable_input_and_names_it() {
+    let unreadable = |kind| {
+        let mut host = Scripted::running();
+        host.script.named_errors.insert("/usr/bin/irlumed", kind);
+        host
+    };
+
+    let mut host = unreadable(std::io::ErrorKind::PermissionDenied);
+    let status = admission_for_status(&mut host).expect("the other checks admit");
+    assert_eq!(status.admitted.row, "debian-12-lightdm");
+    assert_eq!(
+        status.unperformed,
+        [Unperformed {
+            check: "daemon executable",
+            file: "/usr/bin/irlumed".into(),
+        }]
+    );
+    assert!(host.asked("named:/usr/bin/irlumed"), "{:?}", host.log);
+
+    let (outcome, adapter) = admit(unreadable(std::io::ErrorKind::PermissionDenied));
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (_, detail) = adapter.report().refusal.clone().expect("named");
+    assert!(detail.contains("/usr/bin/irlumed"), "{detail}");
+
+    let mut host = unreadable(std::io::ErrorKind::NotFound);
+    let refusal = admission_for_status(&mut host).expect_err("an absent daemon");
+    assert_eq!(refusal.reason, PlatformReason::Unverified);
+    assert!(refusal.detail.contains("/usr/bin/irlumed"), "{refusal:?}");
+    let (outcome, adapter) = admit(unreadable(std::io::ErrorKind::NotFound));
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (_, detail) = adapter.report().refusal.clone().expect("named");
+    assert!(detail.contains("/usr/bin/irlumed"), "{detail}");
+}
+
+/// The daemon at its path is the one the receipt verified: a file that
+/// replaced it between the two reads is refused in both modes, naming the
+/// path, and never skipped as unreadable.
+#[test]
+fn admission_refuses_a_daemon_other_than_the_one_the_receipt_verified() {
+    let replaced = || {
+        let mut host = Scripted::running();
+        host.script.foreign_file.insert("daemon");
+        host
+    };
+
+    let mut host = replaced();
+    let refusal = admission_for_status(&mut host).expect_err("another daemon");
+    assert_eq!(
+        (refusal.reason, refusal.property.as_str()),
+        (PlatformReason::Unverified, "daemon"),
+        "{refusal:?}"
+    );
+    assert!(refusal.detail.contains("/usr/bin/irlumed"), "{refusal:?}");
+
+    let (outcome, adapter) = admit(replaced());
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, "daemon", "{detail}");
+    assert!(detail.contains("/usr/bin/irlumed"), "{detail}");
+}
+
+/// A queued job on the Debian 12 capture refuses the status admission as
+/// busy, naming the manager's job count: a moment, which status shows as
+/// an unconfirmed tier, never as a platform verdict.
+#[test]
+fn status_admission_reports_a_queued_job_as_busy() {
+    let mut host = Scripted::running();
+    host.script.manager.insert("NJobs", typed("u", json!(1)));
+    let refusal = admission_for_status(&mut host).expect_err("a job is queued");
+    assert_eq!(
+        (
+            refusal.reason,
+            refusal.property.as_str(),
+            refusal.detail.as_str()
+        ),
+        (PlatformReason::Busy, "Manager.NJobs", "1")
+    );
+    assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+}
+
+/// Both units running is a runtime state, not a property of the platform:
+/// a service that is stopped, activating or failed while the socket runs
+/// leaves the status admission naming the row, and preflight, run by root,
+/// still refuses the same script as unpaired.
+#[test]
+fn status_admission_does_not_require_the_units_paired() {
+    type Prepare = fn(&mut Scripted);
+    let unpaired: [(&str, Prepare); 3] = [
+        ("stopped", |host| {
+            host.phase.insert(SERVICE_UNIT, Phase::Stopped);
+        }),
+        ("activating", |host| {
+            service("Unit", "ActiveState", typed("s", json!("activating")))(host);
+        }),
+        ("failed", |host| {
+            service("Unit", "ActiveState", typed("s", json!("failed")))(host);
+        }),
+    ];
+    for (name, prepare) in &unpaired {
+        let mut host = Scripted::running();
+        prepare(&mut host);
+        let status =
+            admission_for_status(&mut host).unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
+        assert_eq!(status.admitted.row, "debian-12-lightdm", "{name}");
+        assert!(!host.asked("run:Systemctl"), "{name}: {:?}", host.log);
+
+        let mut host = Scripted::running();
+        prepare(&mut host);
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Err(PlatformReason::Unsupported), "{name}");
+        let (property, _) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(property, "Unit.ActiveState", "{name}");
+    }
+}
+
+/// A family with no display-manager row is refused by status before the
+/// manager is asked anything: the Arch capture with the table's Arch
+/// family, which has no row yet, runs no tool at all.
+#[test]
+fn status_refuses_a_family_without_a_display_manager_row_before_any_read() {
+    assert!(ARCH.display_managers.is_empty());
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    let refusal = admission_for_status(&mut host).expect_err("no row");
+    assert_eq!(
+        (
+            refusal.reason,
+            refusal.property.as_str(),
+            refusal.detail.as_str()
+        ),
+        (
+            PlatformReason::Unsupported,
+            "display-manager.service",
+            "no admitted display-manager row for this family: arch"
+        )
+    );
+    assert!(
+        !host.log.iter().any(|line| line.starts_with("run:")),
+        "{:?}",
+        host.log
+    );
+    // Preflight, which reads everything, refuses the same host too.
+    let (outcome, _) = admit(Scripted::on(ARCH_262, &ARCH));
+    assert!(outcome.is_err(), "{outcome:?}");
+}
+
+/// The daemon's identity is part of the fixture the replay binds, so a
+/// capture whose daemon lookup fails writes nothing and names the path.
+#[test]
+fn a_capture_fails_when_the_daemon_lookup_fails() {
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::InvalidData,
+    ] {
+        let mut host = Scripted::running();
+        host.script.named_errors.insert("/usr/bin/irlumed", kind);
+        let refused = capture(&mut host, "replay").expect_err("no daemon identity");
+        assert!(
+            refused.starts_with("/usr/bin/irlumed: "),
+            "{kind:?}: {refused}"
+        );
+        assert!(host.asked("named:/usr/bin/irlumed"), "{:?}", host.log);
+    }
+}
+
+/// The merged-`/usr` form of a `/lib` path the manager printed may be
+/// absent, as on a host where `/lib` is not the alias: that lookup is
+/// skipped and the printed path stays canonical. Any other failure of it
+/// fails the capture, naming the path.
+#[test]
+fn a_capture_skips_an_absent_alias_and_fails_on_any_other_alias_error() {
+    const ALIAS: &str = "/usr/lib/systemd/system/irlumed.service";
+    let mut host = Scripted::running();
+    host.script
+        .named_errors
+        .insert(ALIAS, std::io::ErrorKind::NotFound);
+    let captured = capture(&mut host, "replay").expect("an absent alias");
+    assert!(captured["files"][ALIAS].is_null(), "{}", captured["files"]);
+    assert_eq!(
+        captured["files"]["/lib/systemd/system/irlumed.service"]["canonical"],
+        "/lib/systemd/system/irlumed.service"
+    );
+
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::InvalidData,
+    ] {
+        let mut host = Scripted::running();
+        host.script.named_errors.insert(ALIAS, kind);
+        let refused = capture(&mut host, "replay").expect_err("an unreadable alias");
+        assert!(
+            refused.starts_with(&format!("{ALIAS}: ")),
+            "{kind:?}: {refused}"
+        );
     }
 }

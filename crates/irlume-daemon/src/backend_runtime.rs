@@ -6,6 +6,7 @@
 
 use crate::connection_slots::ConnectionSlots;
 use irlume_common::backend_env::{check_payload_env, unrelated_keys};
+use irlume_common::backend_platform::installed_family;
 use irlume_common::{
     backend::{
         read_selection, try_backend_lease, Backend, BackendLease, BackendLeaseKind, Selection,
@@ -265,7 +266,7 @@ impl StartupOps for Installed {
                 crate::journal_safe(&key.to_string_lossy())
             );
         }
-        check_payload_env(environment).map_err(|refused| {
+        check_payload_env(environment, installed_family()?.units).map_err(|refused| {
             io::Error::other(format!(
                 "explicit LiteRT selection requires the payload environment: {}",
                 refused.subject()

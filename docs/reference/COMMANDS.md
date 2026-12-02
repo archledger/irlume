@@ -45,15 +45,15 @@ Conventions that apply everywhere:
 | `irlume version` | print the installed version (`--version` / `-V` also work); `version --json` uses the public [machine API](MACHINE-API.md) |
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | inspect or select the machine-wide face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores the default. `preflight` is camera-free and reports prerequisites only, never capture success, login readiness, or qualification |
 | `irlume auth consent <status\|required\|hands-free --yes>` | privileged-prompt consent policy (ADR-0018): `required` (default) asks for the literal `yes` before a face attempt on sudo/polkit-class services; `hands-free --yes` is the root-only owner opt-out that waives it |
-| `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches. Any user can run it; it never starts the daemon. Readiness is not authentication qualification |
-| `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on a supported Debian 12 amd64 LightDM install. No cameras, selector writes or unit actions |
+| `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches, then the LiteRT tier of this system, or that it is unconfirmed while the system manager is busy (see [Inference backend](#inference-backend)). Any user can run it; it never starts the daemon and takes no package lock. Readiness is not authentication qualification |
+| `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on an admitted system: a distribution family, systemd major and display manager in the admission table. No cameras, selector writes or unit actions |
 | `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
-| `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal, but no LiteRT payload or receipt |
+| `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal and an identifiable `/etc/os-release`, and on a pacman family a trusted `/etc/pacman.conf` (root-owned, with no `Include` in its `[options]`) and `pacman-conf`, but no LiteRT payload or receipt |
 
 ### Inference backend
 
-The LiteRT commands require the matching capable Debian base and optional
-payload for selection. They do not make the payload publicly available.
+The LiteRT commands require the matching capable base package for an
+admitted system and the optional payload for selection. They do not make the payload publicly available.
 See [qualification and downgrade checks](../security/LITERT_OPT_IN_QUALIFICATION.md).
 
 [TUI Preferences](TUI.md#inference-backend) shows the same passive status
@@ -75,6 +75,39 @@ and start the known service and socket through the system manager. A saved
 selection without a verified ready reply is not a confirmation of face sign-in.
 If durability is uncertain, the command reports the backend and generation
 it reads back, or that readback failed. It does not start the units or retry.
+
+A switch or preflight that holds the package manager's lock lets it go when
+it is done. If a lock could not be released as it was taken, the command
+says whether the switch or preflight itself completed, prints the recovery
+line last and exits 1, also when the switch or preflight succeeded.
+
+`auth backend status` ends with the LiteRT tier of this system, which the
+same admission preflight runs decides for the distribution family, its
+systemd major and its display manager together, read without root:
+
+- `Tier: admitted, not yet live-qualified on this system`: every admission
+  check passes, and no qualification record names this row, this build and
+  its PAM stack. Debian 12 with LightDM shows this today.
+- `Tier: qualified`: a record under `/usr/share/irlume/` names this row, the
+  installed daemon, receipt and payload checksums, and the PAM stack the row
+  was qualified with. A LightDM row uses a private PAM view and stays
+  admitted until a digest of that view is specified.
+- `Tier: not admitted on this system (<property>: <detail>)`: admission
+  refused, and names what it saw. An unreadable `os-release` is reported
+  this way.
+- `Tier: unconfirmed (the system manager is busy: <property>: <detail>)`:
+  a systemd job was queued or the manager did not answer in time, so
+  admission decided nothing; run status again.
+
+A distribution that is not in the table prints no tier. The tier is a
+label: selection still requires preflight. Status does not require the
+service and socket to be running together, as preflight does: a daemon
+that is restarting or failed shows on the `Active` line, not as a tier.
+After an admitted or qualified tier, status says that it does not check the
+package manager's lock, which preflight takes and refuses as busy while another process holds it, and
+names each check it could not perform because its file needs root
+(`Not checked here (needs root): <check> (<file>)`); preflight, run by
+root, performs those.
 
 ## Enrollment and profiles
 
@@ -359,14 +392,35 @@ reference](TUI.md), including multi-person profiles and appearance scans.
 
 ## Developer and benchmark tools
 
-Hidden unless `IRLUME_DEV=1` is set, because they open the camera directly and
-bypass the daemon. Not needed for normal use.
+Hidden unless `IRLUME_DEV=1` is set, because most of them open the camera
+directly and bypass the daemon; `backendcapture` reads systemd and opens no
+camera. Not needed for normal use.
 
 `capture`, `eval`, `irbench`, `genuine`, `calcapture`, `normprobe`,
 `liveness`, `selftest align`, `padcapture`, `padreport`, `verify`,
-`enrolldev`, `suncal`
+`enrolldev`, `suncal`, `backendcapture`
 
-Each prints its own usage line when run without arguments. `padcapture` /
+Each prints its own usage line when run without arguments.
+`backendcapture --label TEXT --output FILE.json` opens no camera: it records
+what the inference-backend switch reads of the systemd manager as a test
+fixture, and needs both `irlumed.socket` and `irlumed.service` running. It is
+read-only and needs no root: it asks the manager for unit properties through
+`busctl`, the package manager for its architecture (and pacman for its
+`DBPath`), the identity of the unit files and daemon it names, and the
+kernel's socket table, starts or stops nothing, takes no
+lock, and writes only `FILE.json`, a new file of mode 0644 (an existing path
+is refused). The file holds the properties the switch reads, each only as
+the stock unit has it: environment entries the switch ignores are left out,
+an entry it refuses fails the capture by its key, and other standard error
+text reads `<stderr not recorded>`. A unit file other than the packaged one
+or its `/lib` alias, a drop-in other than the packaged one, a command other
+than the stock unit's, a condition or an assert fails the capture by its
+property, as does any value in a service property the switch requires empty
+(an environment file, passed or unset variables, `User`, `Group`,
+`WorkingDirectory`, `RootDirectory`, `RootImage`, a bind, read-write,
+read-only or inaccessible path list, or a runtime, state, cache or logs
+directory) and a pacman `DBPath` query that names no directory. The label is
+written as given. `padcapture` /
 `padreport` are the presentation-attack self-test pair documented in
 [PAD_SELFTEST.md](../security/PAD_SELFTEST.md); `suncal` is the outdoor/sunlight
 calibration analyzer. It reads full-scale 8-bit binary P5 frames with positive,
@@ -392,7 +446,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 46dd33343912128f8284c1bc6ab59fa6603b900f5ce709a4efaf76963e7c3187 -->
+<!-- parser option inventory sha256: 97796ab412456f3ee380dd14edaf563d46014c67c8776f91a3afd1946d026fd0 -->
 
 ```text
 irlume - local face authentication

@@ -84,9 +84,10 @@ pub(crate) fn flag_present(args: &[String], name: &str) -> bool {
 }
 
 /// Developer / benchmark / research subcommands: hidden from `help` and gated
-/// behind `IRLUME_DEV=1`. They open the camera directly (bypassing the daemon,
-/// so they EBUSY-conflict on a running install) and some, like `calcapture`,
-/// write RAW face embeddings to a plaintext file; not for end users.
+/// behind `IRLUME_DEV=1`. Most of them open the camera directly (bypassing the
+/// daemon, so they EBUSY-conflict on a running install) and some, like
+/// `calcapture`, write RAW face embeddings to a plaintext file;
+/// `backendcapture` reads systemd and opens no camera. Not for end users.
 const DEV_CMDS: &[&str] = &[
     "capture",
     "eval",
@@ -101,6 +102,7 @@ const DEV_CMDS: &[&str] = &[
     "verify",
     "enrolldev",
     "suncal",
+    "backendcapture",
 ];
 
 /// Select the machine handler once, for both dispatch and startup diagnostics.
@@ -192,8 +194,9 @@ fn main() -> std::process::ExitCode {
     if let Some(cmd) = args.first().map(String::as_str) {
         if DEV_CMDS.contains(&cmd) && !daemon_selftest && std::env::var_os("IRLUME_DEV").is_none() {
             eprintln!(
-                "[irlume] '{cmd}' is a developer/benchmark tool (opens the camera directly, \
-                       not for normal use). Set IRLUME_DEV=1 to enable it."
+                "[irlume] '{cmd}' is a developer/benchmark tool (most of them open the camera \
+                       directly; backendcapture reads systemd and opens no camera; not for \
+                       normal use). Set IRLUME_DEV=1 to enable it."
             );
             return std::process::ExitCode::from(2);
         }
@@ -227,6 +230,7 @@ fn main() -> std::process::ExitCode {
         (Some("padcapture"), _) => pad::padcapture(&args),
         (Some("padreport"), _) => pad::padreport(&args),
         (Some("suncal"), _) => suncal::run(&args),
+        (Some("backendcapture"), _) => backend_capture(&args),
         (Some("liveness"), _) => liveness_probe(&args),
         (Some("enroll"), _) => enroll(&args),
         (Some("profiles"), _) => profiles(profiles_sub(&args), &args),
@@ -3505,6 +3509,27 @@ fn genuine(args: &[String]) -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("genuine error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// `irlume backendcapture --label TEXT --output FILE.json`: write what the
+/// systemd adapter reads of this host, both irlumed units running, as a
+/// replay fixture. Read-only: no unit is started or stopped, no lock is
+/// taken, and nothing but the new file is written.
+fn backend_capture(args: &[String]) -> std::process::ExitCode {
+    let (Some(label), Some(output)) = (flag(args, "--label"), flag(args, "--output")) else {
+        eprintln!("usage: irlume backendcapture --label TEXT --output FILE.json");
+        return std::process::ExitCode::from(2);
+    };
+    match backend_systemd::capture::write(label, std::path::Path::new(output)) {
+        Ok(()) => {
+            println!("wrote {output}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("irlume backendcapture: {error}");
             std::process::ExitCode::FAILURE
         }
     }

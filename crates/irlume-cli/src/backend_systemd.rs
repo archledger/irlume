@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! The Debian 12 systemd 252 manager adapter of the backend transaction
-//! (ADR-0043 §6): the installed system behind [`ActivationOps`].
+//! The systemd manager adapter of the backend transaction (ADR-0043 §6):
+//! the installed system behind [`ActivationOps`], admitted by the family,
+//! systemd major and display-manager row of `backend_platform`.
 //!
 //! The adapter reads the loaded units as typed D-Bus properties through
 //! `busctl`, at its fixed path, and decides in [`admit::admit`]; it acts
@@ -13,30 +14,36 @@
 // binary and from the test that includes it by path.
 #[path = "backend_systemd/admit.rs"]
 pub(crate) mod admit;
+#[path = "backend_systemd/capture.rs"]
+pub(crate) mod capture;
 #[path = "backend_systemd/typed.rs"]
 pub(crate) mod typed;
 
 use admit::{
-    admit, Identity, Manager, Packaged, Refusal, Service, ServiceConfig, Snapshot, Socket,
-    SocketConfig, State, UnitFile, DISPLAY_MANAGER, LIGHTDM, SERVICE_UNIT, SOCKET_UNIT,
+    admit, architecture_property, lock_manager, options_include, DisplayManagerSeen, Identity,
+    Manager, Packaged, Refusal, Service, ServiceConfig, Snapshot, Socket, SocketConfig, State,
+    UnitFile, DISPLAY_MANAGER, PACMAN_CONF, PACMAN_DBPATH, SERVICE_UNIT, SOCKET_UNIT,
 };
 use irlume_common::backend::{
-    Backend, BackendLease, BackendLeaseKind, PackageLockError, Selection, SelectionError,
-    SELECTION_PATH,
+    package_lock_count, pacman_db_dir, Backend, BackendLease, BackendLeaseKind, PackageLockError,
+    PackageLocks, Selection, SelectionError, SELECTION_PATH,
 };
 use irlume_common::backend_activation::{
     activate, ActivationError, ActivationOps, PendingReason, PlatformReason, PreflightReason,
     QuiesceReason, RecheckReason, ResumeReason, UnitsAfterFailedResume,
 };
+use irlume_common::backend_platform::{
+    installed_family, PackageManager, PlatformFamily, StockUnitValues,
+};
 use irlume_common::backend_receipt::{
-    trusted_open, verify_platform, Receipt, VerifiedInstall, DAEMON_PATH, SERVICE_PATH,
+    trusted_open, Receipt, VerifiedInstall, DAEMON_PATH, OS_RELEASE_PATH, SERVICE_PATH,
     SOCKET_UNIT_PATH,
 };
 use irlume_common::backend_status::{self, BackendStatus};
 use irlume_common::{platform::SystemCommand, AtomicWrite, SOCKET_PATH};
 use std::ffi::{CString, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -75,11 +82,12 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a start has to leave every unit it started active.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const RESUME_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
-const SOCKET_SERVICE_ABSENT_252: &[u8] = b"Failed to get property Service on interface org.freedesktop.systemd1.Socket: Unknown interface org.freedesktop.systemd1.Socket or property Service.\n";
 /// How long the daemon has to confirm the requested selection.
 pub(crate) const OBSERVE_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often the adapter looks again.
 const POLL: Duration = Duration::from_millis(250);
+/// Largest `/etc/pacman.conf` read; a longer one is refused.
+const MAX_PACMAN_CONF: u64 = 1 << 20;
 
 /// Read one property and narrow it. Any failure names the property.
 macro_rules! read {
@@ -99,17 +107,17 @@ pub(crate) enum Tool {
     Busctl,
     Systemctl,
     Dpkg,
+    PacmanConf,
 }
 
 impl Tool {
-    const ALL: [Tool; 3] = [Tool::Busctl, Tool::Systemctl, Tool::Dpkg];
-
     /// Where the supported package installs the tool.
     pub(crate) fn packaged(self) -> &'static str {
         match self {
             Tool::Busctl => "/usr/bin/busctl",
             Tool::Systemctl => "/usr/bin/systemctl",
             Tool::Dpkg => "/usr/bin/dpkg",
+            Tool::PacmanConf => "/usr/bin/pacman-conf",
         }
     }
 
@@ -118,6 +126,15 @@ impl Tool {
             Tool::Busctl => SystemCommand::Busctl,
             Tool::Systemctl => SystemCommand::Systemctl,
             Tool::Dpkg => SystemCommand::Dpkg,
+            Tool::PacmanConf => SystemCommand::PacmanConf,
+        }
+    }
+
+    /// The tool that answers a package manager's queries.
+    fn of(manager: PackageManager) -> Tool {
+        match manager {
+            PackageManager::Dpkg => Tool::Dpkg,
+            PackageManager::Pacman => Tool::PacmanConf,
         }
     }
 }
@@ -130,6 +147,8 @@ pub(crate) trait Host {
 
     /// Whether this process is root.
     fn root(&self) -> bool;
+    /// The host's platform family, by identity alone: no admission.
+    fn family(&mut self) -> io::Result<&'static PlatformFamily>;
     /// Where a tool resolves to, at a fixed location and never through
     /// `PATH`.
     fn tool(&mut self, tool: Tool) -> Option<PathBuf>;
@@ -160,9 +179,13 @@ pub(crate) trait Host {
     fn publish(&mut self, selection: Selection) -> Result<AtomicWrite, SelectionError>;
     fn remove(&mut self) -> Result<AtomicWrite, SelectionError>;
     /// Hold the package database's locks, and say how many were taken.
-    fn package_locks(&mut self) -> Result<usize, PackageLockError>;
-    /// Let the package database go, at readiness.
-    fn release_packages(&mut self);
+    fn package_locks(&mut self, locks: &PackageLocks) -> Result<usize, PackageLockError>;
+    /// Let the package database go, at readiness, and say what could not
+    /// be let go as it was taken.
+    fn release_packages(&mut self) -> Result<(), PackageLockError>;
+    /// The identity of `/etc/pacman.conf`, opened through trusted
+    /// directories. A file with an `Include` line in `[options]` is refused.
+    fn pacman_conf(&mut self) -> io::Result<Identity>;
     /// The executable of a process, by identity.
     fn executable(&mut self, pid: u32) -> io::Result<Identity>;
     /// Whether anything is bound to a socket path, read from the kernel's
@@ -195,10 +218,84 @@ pub(crate) struct Report {
     pub checker: Option<String>,
     /// Package database locks taken; absent files are skipped.
     pub package_locks: Option<usize>,
+    /// What letting the package database go left to do by hand.
+    pub package_release: Option<String>,
     /// The `ActiveState` of the socket and of the service, as last read.
     pub settled: Option<[String; 2]>,
     /// What the last full admission established.
     pub admitted: Option<admit::Admitted>,
+}
+
+/// Who an admission is for, which decides what an input the caller cannot
+/// read means.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AdmissionMode {
+    /// Root's preflight and switch: every check is mandatory, and any
+    /// error refuses, `PermissionDenied` included.
+    Preflight,
+    /// The read-only status any user may ask for: an input that fails with
+    /// `PermissionDenied` is a check not performed here, named in
+    /// [`StatusAdmission::unperformed`], and every other check still
+    /// decides. Until Task 13 adds the LightDM private view no real input is
+    /// skippable, so this skip is exercised by the scripted host only.
+    Status,
+}
+
+/// An admission check status could not perform, because the caller cannot
+/// read its file; preflight, which root runs, performs it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Unperformed {
+    /// The check, as status names it.
+    pub check: &'static str,
+    /// The file the caller could not read.
+    pub file: PathBuf,
+}
+
+/// What the status admission established, and what it could not check.
+#[derive(Debug)]
+pub(crate) struct StatusAdmission {
+    pub admitted: admit::Admitted,
+    pub unperformed: Vec<Unperformed>,
+}
+
+/// The LiteRT admission preflight runs, read-only and without root: the
+/// same tools, snapshot, receipt and [`admit::admit`], with no package
+/// lock, no `systemctl` and no write. Every admission condition preflight
+/// checks is checked here except the package manager's lock, which only
+/// preflight takes; a held lock is not observed. An input the caller cannot
+/// read is skipped and named (see [`AdmissionMode::Status`]). Unlike
+/// preflight, status does not require both units running: a service that
+/// is activating, restarting or failed is a moment, not the platform.
+///
+/// # Errors
+/// The refusal preflight's admission would give, with its reason, property
+/// and detail.
+pub(crate) fn admission_for_status<H: Host>(host: H) -> Result<StatusAdmission, Refusal> {
+    let mut adapter = Systemd::new(host, Backend::LiteRt);
+    // A family with no display-manager row is refused whatever the manager
+    // says, so status asks it nothing. An os-release that cannot be read is
+    // refused below, as preflight refuses it.
+    if let Ok(family) = adapter.host.family() {
+        if let Some(refusal) = admit::no_display_manager_row(family) {
+            return Err(refusal);
+        }
+    }
+    if let Err(reason) = adapter.admission_tools() {
+        let (property, detail) = adapter.report.refusal.take().unwrap_or_default();
+        return Err(Refusal {
+            reason,
+            property,
+            detail,
+        });
+    }
+    // Both units running is a runtime state, not a property of the
+    // platform: a restarting daemon is not a verdict. The status's Active
+    // line shows it; preflight, run by root, requires the pair.
+    let (admitted, _, unperformed) = adapter.read_admission(false, AdmissionMode::Status)?;
+    Ok(StatusAdmission {
+        admitted,
+        unperformed,
+    })
 }
 
 /// A read that did not answer what the contract says.
@@ -260,7 +357,7 @@ fn first_line(bytes: &[u8]) -> String {
     )
 }
 
-/// The systemd 252 manager adapter.
+/// The systemd manager adapter.
 pub(crate) struct Systemd<H> {
     pub(crate) host: H,
     target: Backend,
@@ -306,7 +403,9 @@ impl<H: Host> Systemd<H> {
     pub(crate) fn release(&mut self) {
         self.checker_admitted = false;
         if std::mem::take(&mut self.packages_held) {
-            self.host.release_packages();
+            if let Err(error) = self.host.release_packages() {
+                self.report.package_release = Some(single_line(&error.to_string()));
+            }
         }
     }
 
@@ -603,11 +702,12 @@ impl<H: Host> Systemd<H> {
         &mut self,
         object: &str,
         service: bool,
+        stock: &StockUnitValues,
     ) -> Result<Vec<String>, (&'static str, Unread)> {
         let (wants, mounts, triggers, triggered_by): (&[_], &[_], &[_], &[_]) = if service {
             (
-                &[SOCKET_UNIT, "tmp.mount"],
-                &["/etc/irlume", "/var/tmp"],
+                stock.service_wants,
+                stock.service_mounts,
                 &[],
                 &[SOCKET_UNIT],
             )
@@ -617,7 +717,7 @@ impl<H: Host> Systemd<H> {
         for (property, expected) in [
             ("Unit.Wants", wants),
             ("Unit.RequiresMountsFor", mounts),
-            ("Unit.Conflicts", &["shutdown.target"]),
+            ("Unit.Conflicts", stock.conflicts),
             ("Unit.ConflictedBy", &[]),
             ("Unit.Requisite", &[]),
             ("Unit.BindsTo", &[]),
@@ -653,7 +753,7 @@ impl<H: Host> Systemd<H> {
             .filter(|path| !path.is_empty())
             .map(|path| format!("{}.mount", path.replace('/', "-")))
             .collect();
-        let base = ["-.mount", "sysinit.target", "system.slice"];
+        let base = stock.base_requires;
         if !base
             .iter()
             .all(|unit| requires.iter().any(|name| name == unit))
@@ -756,7 +856,13 @@ impl<H: Host> Systemd<H> {
         })
     }
 
-    fn socket(&mut self, object: &str) -> Result<Socket, (&'static str, Unread)> {
+    /// The socket unit. `service_absent` is what this systemd major prints
+    /// for the `Socket.Service` property it does not have.
+    fn socket(
+        &mut self,
+        object: &str,
+        service_absent: &[u8],
+    ) -> Result<Socket, (&'static str, Unread)> {
         let file = self.unit_file(object, SOCKET_UNIT)?;
         let state = self.state(object, false)?;
         let mut listen = self
@@ -780,7 +886,7 @@ impl<H: Host> Systemd<H> {
         }
         let accept = read!(self, object, "Socket", "Accept", "b", boolean)?;
         // A successful typed sibling proves this is the Socket interface.
-        // Only v252's exact unknown-property diagnostic means absence.
+        // Only the major's exact unknown-property diagnostic means absence.
         let service = match self.get(object, "Socket", "Service", "s") {
             Ok(found) => Some(
                 found
@@ -790,7 +896,7 @@ impl<H: Host> Systemd<H> {
             Err(Unread::Property {
                 exit: Some(1),
                 stderr,
-            }) if stderr == SOCKET_SERVICE_ABSENT_252 => None,
+            }) if stderr == service_absent => None,
             Err(error) => return Err(("Socket.Service", error)),
         };
         let config = SocketConfig {
@@ -815,8 +921,40 @@ impl<H: Host> Systemd<H> {
         })
     }
 
-    /// Everything the admission reads, through the tools.
-    fn snapshot(&mut self) -> Result<Snapshot, (&'static str, Unread)> {
+    /// The unit `display-manager.service` resolves to: its object's
+    /// `Unit.Id`, which must be loaded and resolve back to that object.
+    /// `None` when the alias or that unit is not loaded. A resolved object
+    /// that is not loaded is refused under the unit name of the family's row
+    /// for it, or under the alias when the family has no such row.
+    fn display_manager(
+        &mut self,
+        family: &PlatformFamily,
+    ) -> Result<Option<DisplayManagerSeen>, (&'static str, Unread)> {
+        let reject = |error| (DISPLAY_MANAGER, error);
+        let Some(alias) = self.unit_path(DISPLAY_MANAGER).map_err(reject)? else {
+            return Ok(None);
+        };
+        let unit = self.text(&alias, "Id").map_err(reject)?;
+        let load_state = self.text(&alias, "LoadState").map_err(reject)?;
+        if load_state != "loaded" {
+            let property = family.row(&unit).map_or(DISPLAY_MANAGER, |row| row.unit);
+            return Err((
+                property,
+                Unread::Manager(format!("{unit} is not loaded ({load_state})")),
+            ));
+        }
+        let Some(object) = self.unit_path(&unit).map_err(reject)? else {
+            return Ok(None);
+        };
+        Ok(Some(DisplayManagerSeen {
+            unit,
+            object,
+            alias,
+        }))
+    }
+
+    /// Everything the admission of `family` reads, through the tools.
+    fn snapshot(&mut self, family: &PlatformFamily) -> Result<Snapshot, (&'static str, Unread)> {
         let manager = self.manager()?;
         if manager.jobs != 0 {
             return Err((
@@ -827,59 +965,178 @@ impl<H: Host> Systemd<H> {
         if manager.n_jobs != 0 {
             return Err(("Manager.NJobs", Unread::Busy(manager.n_jobs.to_string())));
         }
+        // The units are read against the stock values of a major the family
+        // has a fixture for, and no other.
+        let Some(major) = family.major(&manager.version) else {
+            return Err(("Manager.Version", Unread::Manager(manager.version)));
+        };
         let [service, socket] = self.loaded().map_err(|error| ("Unit.LoadState", error))?;
         let requires = [
-            self.unit_edges(&service, true)?,
-            self.unit_edges(&socket, false)?,
+            self.unit_edges(&service, true, major.stock)?,
+            self.unit_edges(&socket, false, major.stock)?,
         ];
         let service = self.service(&service)?;
-        let socket = self.socket(&socket)?;
+        let socket = self.socket(&socket, major.socket_service_absent)?;
         let display_manager = if self.target == Backend::LiteRt {
-            let lightdm = self.unit_path(LIGHTDM).map_err(|error| (LIGHTDM, error))?;
-            let alias = self
-                .unit_path(DISPLAY_MANAGER)
-                .map_err(|error| (DISPLAY_MANAGER, error))?;
-            if let Some(object) = &lightdm {
-                let reject = |error| (LIGHTDM, error);
-                if self.text(object, "LoadState").map_err(reject)? != "loaded"
-                    || self.text(object, "Id").map_err(reject)? != LIGHTDM
-                {
-                    return Err((LIGHTDM, Unread::Manager("LightDM is not loaded".to_owned())));
-                }
-            }
-            lightdm.zip(alias)
+            self.display_manager(family)?
         } else {
             None
         };
-        let dpkg = self
-            .run(Tool::Dpkg, &["--print-architecture"])
-            .map_err(|error| ("dpkg --print-architecture", Unread::Tool(error)))?;
-        let dpkg_architecture = dpkg
+        let package_manager = family.package_manager;
+        let (_, args, _) = package_manager.architecture_query();
+        let answer = self
+            .run(Tool::of(package_manager), args)
+            .map_err(|error| (architecture_property(package_manager), Unread::Tool(error)))?;
+        let package_architecture = answer
             .status
             .success()
-            .then(|| String::from_utf8_lossy(&dpkg.stdout).trim().to_owned());
+            .then(|| String::from_utf8_lossy(&answer.stdout).trim().to_owned());
+        // pacman's lock lives in the directory its configuration names. The
+        // file that configuration is read from is bound by identity, read
+        // just before the query.
+        let (pacman_conf, package_db_dir) = if package_manager.database_query().is_some() {
+            let conf = self.host.pacman_conf().map_err(|error| {
+                (
+                    PACMAN_CONF,
+                    Unread::Identity(io::Error::new(
+                        error.kind(),
+                        format!("{PACMAN_CONF}: {error}"),
+                    )),
+                )
+            })?;
+            (Some(conf), self.database_dir(package_manager).ok())
+        } else {
+            (None, None)
+        };
         Ok(Snapshot {
             manager,
             requires,
             service,
             socket,
             display_manager,
-            dpkg_architecture,
+            package_architecture,
+            package_db_dir,
+            pacman_conf,
         })
     }
 
-    /// Read everything, verify the receipt and admit the layout.
-    fn read_admission(&mut self, require_paired: bool) -> Result<(admit::Admitted, File), Refusal> {
-        use PlatformReason::{Busy, Unsupported, Unverified};
-        let snapshot = self.snapshot().map_err(|(property, error)| {
-            let reason = match &error {
-                Unread::Tool(error) if error.kind() == io::ErrorKind::TimedOut => Busy,
-                Unread::Busy(_) => Busy,
-                Unread::Shape(_) | Unread::Identity(_) | Unread::Property { .. } => Unverified,
-                _ => Unsupported,
+    /// The database directory `manager`'s own query names, or what the
+    /// query answered instead.
+    fn database_dir(&mut self, manager: PackageManager) -> Result<PathBuf, String> {
+        let Some((_, args)) = manager.database_query() else {
+            return Err(format!("{} has no database query", manager.lock_label()));
+        };
+        let answer = self
+            .run(Tool::of(manager), args)
+            .map_err(|error| Unread::Tool(error).detail())?;
+        if !answer.status.success() {
+            return Err(format!(
+                "it exited with {}: {}",
+                answer
+                    .status
+                    .code()
+                    .map_or_else(|| "a signal".to_owned(), |code| code.to_string()),
+                first_line(&answer.stderr)
+            ));
+        }
+        std::str::from_utf8(&answer.stdout)
+            .ok()
+            .and_then(pacman_db_dir)
+            .ok_or_else(|| {
+                format!(
+                    "it did not name one absolute directory: {}",
+                    first_line(&answer.stdout)
+                )
+            })
+    }
+
+    /// The package-database locks to take, the manager whose they are, and,
+    /// for pacman, the identity of its configuration when `DBPath` was read.
+    /// LiteRT takes what admission read. A restore has no admission, so the
+    /// identity lookup alone chooses the set: a host that names no known
+    /// family keeps dpkg's set, and one that cannot be identified is refused.
+    fn package_lock_set(
+        &mut self,
+    ) -> Result<(PackageLocks, PackageManager, Option<Identity>), PlatformReason> {
+        if self.target == Backend::LiteRt {
+            let Some(admitted) = self.admitted.as_ref() else {
+                self.note("receipt", "no admission chose the package-database locks");
+                return Err(PlatformReason::Unverified);
             };
-            Refusal::new(reason, property, error.detail())
-        })?;
+            let locks = admitted.package_locks.clone();
+            let manager = lock_manager(&locks);
+            return Ok((locks, manager, admitted.pacman_conf));
+        }
+        let manager = match self.host.family() {
+            Ok(family) => family.package_manager,
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => PackageManager::Dpkg,
+            Err(error) => {
+                self.note(
+                    "os-release",
+                    format!(
+                        "cannot identify this distribution from {OS_RELEASE_PATH} ({error}); \
+                         the package-manager fence cannot be chosen"
+                    ),
+                );
+                return Err(PlatformReason::Unverified);
+            }
+        };
+        if manager.database_query().is_none() {
+            return Ok((PackageLocks::Dpkg, manager, None));
+        }
+        self.tools(&[Tool::of(manager)])?;
+        let conf = match self.host.pacman_conf() {
+            Ok(conf) => conf,
+            Err(error) => {
+                self.note(PACMAN_CONF, error.to_string());
+                return Err(PlatformReason::Unverified);
+            }
+        };
+        match self.database_dir(manager) {
+            Ok(db_dir) => Ok((PackageLocks::Pacman { db_dir }, manager, Some(conf))),
+            Err(detail) => {
+                self.note(PACMAN_DBPATH, detail);
+                Err(PlatformReason::Unverified)
+            }
+        }
+    }
+
+    /// With pacman's lock held, read its configuration's identity and
+    /// `DBPath` again: the lock is pacman's only while both are what they
+    /// were when the lock's directory was chosen.
+    fn pacman_rebound(&mut self, db_dir: &Path, conf: Option<Identity>) -> Result<(), String> {
+        let again = self
+            .host
+            .pacman_conf()
+            .map_err(|error| format!("{PACMAN_CONF}: {error}"))?;
+        let now = self.database_dir(PackageManager::Pacman)?;
+        if conf != Some(again) {
+            return Err(format!(
+                "{PACMAN_CONF} was replaced after DBPath was read for the lock"
+            ));
+        }
+        if now != db_dir {
+            return Err(format!(
+                "DBPath changed from {} to {} after the lock was taken",
+                db_dir.display(),
+                now.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read everything, verify the receipt and admit the layout. In
+    /// [`AdmissionMode::Status`] an input the caller cannot read is returned
+    /// as an unperformed check instead of a refusal; in
+    /// [`AdmissionMode::Preflight`] the list is always empty.
+    fn read_admission(
+        &mut self,
+        require_paired: bool,
+        mode: AdmissionMode,
+    ) -> Result<(admit::Admitted, File, Vec<Unperformed>), Refusal> {
+        use PlatformReason::{Busy, Unsupported, Unverified};
+        // Only "not one of ours" is unsupported; a host that could not be
+        // identified, or a file that could not be verified, is unverified.
         let refuse_identity = |property, error: io::Error| {
             Refusal::new(
                 if error.kind() == io::ErrorKind::Unsupported {
@@ -891,6 +1148,19 @@ impl<H: Host> Systemd<H> {
                 single_line(&error.to_string()),
             )
         };
+        let family = self
+            .host
+            .family()
+            .map_err(|error| refuse_identity("os-release", error))?;
+        let snapshot = self.snapshot(family).map_err(|(property, error)| {
+            let reason = match &error {
+                Unread::Tool(error) if error.kind() == io::ErrorKind::TimedOut => Busy,
+                Unread::Busy(_) => Busy,
+                Unread::Shape(_) | Unread::Identity(_) | Unread::Property { .. } => Unverified,
+                _ => Unsupported,
+            };
+            Refusal::new(reason, property, error.detail())
+        })?;
         let installed = self
             .host
             .installed()
@@ -922,15 +1192,47 @@ impl<H: Host> Systemd<H> {
             service,
             socket,
         };
-        let admitted = admit(&snapshot, packaged, require_paired, self.target)?;
-        Ok((admitted, daemon))
+        let mut unperformed = Vec::new();
+        if self.target == Backend::LiteRt {
+            // The daemon executable as the manager runs it, by its path
+            // through trusted directories, as the capture binds it. It is
+            // the file the receipt verified, or it was replaced in between.
+            match self.host.named(DAEMON_PATH) {
+                Ok(found) if found == packaged.daemon => {}
+                Ok(_) => {
+                    return Err(Refusal::new(
+                        Unverified,
+                        "daemon",
+                        format!("{DAEMON_PATH}: not the file the receipt verified"),
+                    ));
+                }
+                Err(error) => match mode {
+                    AdmissionMode::Status if error.kind() == io::ErrorKind::PermissionDenied => {
+                        unperformed.push(Unperformed {
+                            check: "daemon executable",
+                            file: PathBuf::from(DAEMON_PATH),
+                        });
+                    }
+                    AdmissionMode::Status | AdmissionMode::Preflight => {
+                        return Err(Refusal::new(
+                            Unverified,
+                            "daemon",
+                            single_line(&format!("{DAEMON_PATH}: {error}")),
+                        ));
+                    }
+                },
+            }
+        }
+        let admitted = admit(&snapshot, packaged, require_paired, self.target, family)?;
+        Ok((admitted, daemon, unperformed))
     }
 
     // ---- steps ----
 
     /// Record the baseline used at later rechecks.
     fn admit(&mut self) -> Result<(), Refusal> {
-        let (admitted, daemon) = self.read_admission(self.target == Backend::LiteRt)?;
+        let (admitted, daemon, _) =
+            self.read_admission(self.target == Backend::LiteRt, AdmissionMode::Preflight)?;
         self.report.admitted = Some(admitted.clone());
         self.admitted = Some(admitted);
         self.verified = Some(daemon);
@@ -940,6 +1242,22 @@ impl<H: Host> Systemd<H> {
     fn systemctl(&mut self, action: &str, unit: &str) -> Result<Output, Unread> {
         self.run(Tool::Systemctl, &["--system", action, unit])
             .map_err(Unread::Tool)
+    }
+
+    /// The tools a LiteRT admission runs, at their packaged paths: the
+    /// manager's two and the family's own. A host that cannot be identified
+    /// is refused by admission, which names why.
+    fn admission_tools(&mut self) -> Result<(), PlatformReason> {
+        let family_tool = self
+            .host
+            .family()
+            .ok()
+            .map(|family| Tool::of(family.package_manager));
+        let required: Vec<Tool> = [Tool::Busctl, Tool::Systemctl]
+            .into_iter()
+            .chain(family_tool)
+            .collect();
+        self.tools(&required)
     }
 
     fn tools(&mut self, required: &[Tool]) -> Result<(), PlatformReason> {
@@ -1182,7 +1500,7 @@ impl<H: Host> ActivationOps for Systemd<H> {
         if self.target == Backend::Hybrid {
             return Ok(());
         }
-        self.tools(&Tool::ALL)?;
+        self.admission_tools()?;
         self.admit().map_err(|refusal| {
             let reason = refusal.reason;
             self.record(refusal);
@@ -1192,22 +1510,42 @@ impl<H: Host> ActivationOps for Systemd<H> {
 
     fn prepare(&mut self) -> Result<(), PlatformReason> {
         self.checker_admitted = false;
-        let taken = self.host.package_locks().map_err(|error| {
+        let (locks, manager, conf) = self.package_lock_set()?;
+        let label = manager.lock_label();
+        let taken = self.host.package_locks(&locks).map_err(|error| {
             let reason = match &error {
                 PackageLockError::Busy { .. } => PlatformReason::Busy,
-                PackageLockError::Untrusted { .. } => PlatformReason::Unverified,
-                PackageLockError::Io { .. } => PlatformReason::Unsupported,
+                PackageLockError::Untrusted { .. }
+                | PackageLockError::Replaced { .. }
+                | PackageLockError::NotReleased { .. }
+                | PackageLockError::Stranded { .. }
+                | PackageLockError::ReplacedAgain { .. }
+                | PackageLockError::Leftover { .. }
+                | PackageLockError::LeftInPlace { .. } => PlatformReason::Unverified,
+                PackageLockError::Io { .. } | PackageLockError::ExchangeUnsupported { .. } => {
+                    PlatformReason::Unsupported
+                }
             };
-            self.note("dpkg locks", error.to_string());
+            self.note(label, error.to_string());
             reason
         })?;
         self.packages_held = true;
         self.report.package_locks = Some(taken);
+        if let PackageLocks::Pacman { db_dir } = &locks {
+            if let Err(detail) = self.pacman_rebound(db_dir, conf) {
+                self.release();
+                self.note(PACMAN_DBPATH, detail);
+                return Err(PlatformReason::Unverified);
+            }
+        }
         if self.target == Backend::LiteRt {
-            if taken != irlume_common::backend::PACKAGE_LOCKS.len() {
+            if taken != package_lock_count(manager) {
                 self.note(
-                    "dpkg locks",
-                    "both package lock files must exist for LiteRT",
+                    label,
+                    match manager {
+                        PackageManager::Dpkg => "both package lock files must exist for LiteRT",
+                        PackageManager::Pacman => "the pacman lock must be held for LiteRT",
+                    },
                 );
                 return Err(PlatformReason::Unverified);
             }
@@ -1471,9 +1809,9 @@ impl<H: Host> Systemd<H> {
 
     /// Read everything again and require the same admission (ADR-0043 §6).
     fn recheck(&mut self, require_paired: bool) -> Result<(), RecheckReason> {
-        let refused = match self.read_admission(require_paired) {
-            Ok((admitted, _)) if self.admitted.as_ref() == Some(&admitted) => None,
-            Ok((admitted, _))
+        let refused = match self.read_admission(require_paired, AdmissionMode::Preflight) {
+            Ok((admitted, _, _)) if self.admitted.as_ref() == Some(&admitted) => None,
+            Ok((admitted, _, _))
                 if self
                     .admitted
                     .as_ref()
@@ -1626,8 +1964,10 @@ impl<H: Host> Systemd<H> {
         let deadline = self.host.now() + RESUME_SETTLE_TIMEOUT;
         self.wait_until = Some(deadline);
         let result = loop {
-            match self.read_admission(false) {
-                Ok(admitted) if self.host.now() < deadline => break Ok(admitted),
+            match self.read_admission(false, AdmissionMode::Preflight) {
+                Ok((admitted, daemon, _)) if self.host.now() < deadline => {
+                    break Ok((admitted, daemon))
+                }
                 Ok(_) => {
                     self.note(
                         "restart",
@@ -1742,6 +2082,10 @@ impl Host for Installed {
         uid == 0
     }
 
+    fn family(&mut self) -> io::Result<&'static PlatformFamily> {
+        installed_family()
+    }
+
     fn tool(&mut self, tool: Tool) -> Option<PathBuf> {
         let path = tool.command().path()?;
         trusted_open(&path).ok()?;
@@ -1802,7 +2146,7 @@ impl Host for Installed {
     }
 
     fn stock_daemon(&mut self) -> io::Result<File> {
-        verify_platform()?;
+        installed_family()?;
         let file = trusted_open(Path::new(DAEMON_PATH))?;
         let meta = file.metadata()?;
         if meta.nlink() != 1 || meta.len() == 0 || meta.mode() & 0o6111 != 0o111 {
@@ -1836,15 +2180,47 @@ impl Host for Installed {
         irlume_common::backend::remove_selection(Path::new(SELECTION_PATH))
     }
 
-    fn package_locks(&mut self) -> Result<usize, PackageLockError> {
-        let locks = irlume_common::backend::try_package_locks()?;
+    fn package_locks(&mut self, locks: &PackageLocks) -> Result<usize, PackageLockError> {
+        let locks = irlume_common::backend::try_package_locks(locks)?;
         let taken = locks.len();
         self.packages = locks;
         Ok(taken)
     }
 
-    fn release_packages(&mut self) {
-        self.packages.clear();
+    fn release_packages(&mut self) -> Result<(), PackageLockError> {
+        let mut first = Ok(());
+        // In the order they were taken, as dropping the list would.
+        for lock in self.packages.drain(..) {
+            let released = lock.release();
+            if first.is_ok() {
+                first = released;
+            }
+        }
+        first
+    }
+
+    fn pacman_conf(&mut self) -> io::Result<Identity> {
+        let file = trusted_open(Path::new(PACMAN_CONF))?;
+        let meta = file.metadata()?;
+        let mut text = String::new();
+        (&file)
+            .take(MAX_PACMAN_CONF + 1)
+            .read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_PACMAN_CONF {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{PACMAN_CONF} is larger than irlume reads"),
+            ));
+        }
+        if options_include(&text) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{PACMAN_CONF} has an Include line in [options], which can set DBPath where irlume does not bind it"
+                ),
+            ));
+        }
+        Ok((meta.dev(), meta.ino()))
     }
 
     fn executable(&mut self, pid: u32) -> io::Result<Identity> {

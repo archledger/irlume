@@ -11,11 +11,25 @@ accepts nothing: Discussions was turned off after #1347. The check runs
 against the repository's real files and tests itself with fixtures: no
 network, no repository changes.
 
+The pinned tool and model downloads in CI also live here (#1470). curl's
+--retry alone retries only a timeout and HTTP 408, 429, 500, 502, 503, 504,
+522 and 524, so a transient 618 from the release host failed a required
+check. Each pinned download must carry --fail, its --retry count,
+--retry-all-errors and an output file, and real curl is run against a
+loopback server to show a transient status is retried while a permanent 404
+or 403 still fails with exit 22 and leaves no file.
+
 Run: python3 scripts/ci/test-github-hygiene.py
 """
+import http.server
 import os
 from pathlib import Path
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -180,6 +194,191 @@ class CuratedLinks(unittest.TestCase):
         self.assertEqual(turned_off_links('https://github.com/archledger/irlume/issues'), [])
         self.assertEqual(turned_off_links('https://github.com/another/project/discussions'), [])
         self.assertEqual(turned_off_links('http://github.com/another/project/discussions'), [])
+
+
+# Every pinned download, by file, with the retry options it must keep. A new
+# curl call in one of these files, or a removed one, changes the count and
+# fails here until it is listed.
+PINNED_DOWNLOADS = {
+    '.github/workflows/ci.yml': [{'--retry': '3'}],
+    '.github/workflows/hardware-checks.yml': [{'--retry': '3'}],
+    '.github/workflows/workflow-audit.yml': [{'--retry': '3'}],
+    'scripts/fetch-ort.sh': [{'--retry': '3', '--retry-delay': '2'}],
+    'scripts/fetch-models.sh': [{'--retry': '3', '--retry-delay': '2'}],
+}
+CURL_VALUE_OPTIONS = {'-o', '--output', '--retry', '--retry-delay'}
+
+
+def curl_commands(text):
+    """The curl invocations in `text` as token lists, continuation lines
+    joined, comments skipped, everything before `curl` dropped."""
+    joined = text.replace('\\\n', ' ')
+    commands = []
+    for line in joined.splitlines():
+        stripped = line.strip()
+        if 'curl' not in stripped or stripped.startswith('#'):
+            continue
+        tokens = shlex.split(stripped, comments=True)
+        # `command -v curl` checks for the tool; it downloads nothing.
+        calls = [i for i, token in enumerate(tokens)
+                 if token == 'curl' and tokens[i - 1:i] != ['-v']]
+        if calls:
+            commands.append(tokens[calls[0] + 1:])
+    return commands
+
+
+def curl_options(tokens):
+    """(flags, values): long flags, short letters expanded, and the values
+    of the options that take one."""
+    flags, values = set(), {}
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token in CURL_VALUE_OPTIONS:
+            values[token] = tokens[i + 1]
+            flags.add(token)
+            i += 2
+            continue
+        if token.startswith('--'):
+            flags.add(token)
+        elif token.startswith('-') and len(token) > 1:
+            letters = token[1:]
+            flags.update('-' + c for c in letters)
+            if letters.endswith('o') and i + 1 < len(tokens):
+                values['-o'] = tokens[i + 1]
+                i += 1
+        i += 1
+    return flags, values
+
+
+def download_problems(tokens, expected):
+    flags, values = curl_options(tokens)
+    problems = []
+    if not flags & {'--fail', '-f'}:
+        problems.append('no --fail: an HTTP error would pass as a download')
+    if '--retry-all-errors' not in flags:
+        problems.append('no --retry-all-errors: a transient status outside '
+                        "curl's default retry set is not retried")
+    if not flags & {'-o', '--output', '-O', '--remote-name'}:
+        problems.append('no output file: curl cannot discard a failed '
+                        "attempt's data before retrying")
+    for option, value in expected.items():
+        if values.get(option) != value:
+            problems.append(f'{option} is {values.get(option)!r}, want {value!r}')
+    return problems
+
+
+class PinnedDownloads(unittest.TestCase):
+    def test_every_pinned_download_retries_every_error(self):
+        for name, expected in PINNED_DOWNLOADS.items():
+            commands = curl_commands((ROOT / name).read_text())
+            with self.subTest(name):
+                self.assertEqual(len(commands), len(expected),
+                                 f'{name}: curl calls changed, update PINNED_DOWNLOADS')
+                for tokens, want in zip(commands, expected):
+                    self.assertEqual(download_problems(tokens, want), [], ' '.join(tokens))
+
+    def test_a_download_missing_a_retry_option_is_found(self):
+        cases = {
+            'no retry-all-errors': 'curl --fail --location --retry 3 -o out "$url"',
+            'no fail': 'curl --location --retry 3 --retry-all-errors -o out "$url"',
+            'stdout': 'curl -fsSL --retry 3 --retry-all-errors "$url" > out',
+            'fewer retries': 'curl -fsSLO --retry 1 --retry-all-errors "$url"',
+        }
+        for what, line in cases.items():
+            with self.subTest(what):
+                [tokens] = curl_commands(line)
+                self.assertNotEqual(download_problems(tokens, {'--retry': '3'}), [])
+        [tokens] = curl_commands('curl -fsSLO --retry 3 --retry-all-errors \\\n  "$url"')
+        self.assertEqual(download_problems(tokens, {'--retry': '3'}), [])
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        hits = self.server.hits
+        hits[self.path] = hits.get(self.path, 0) + 1
+        if self.path == '/flaky' and hits[self.path] == 1:
+            status = 618
+        elif self.path == '/gone':
+            status = 404
+        elif self.path == '/forbidden':
+            status = 403
+        else:
+            status = 200
+        body = b'pinned asset\n' if status == 200 else b'error\n'
+        self.send_response(status)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@unittest.skipIf(shutil.which('curl') is None, 'curl not installed')
+class PinnedDownloadBehavior(unittest.TestCase):
+    """Real curl with each pinned download's own options, URL and output
+    swapped for a loopback server and a temporary file."""
+
+    def setUp(self):
+        self.server = Server(('127.0.0.1', 0), Handler)
+        self.server.hits = {}
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def fetch(self, tokens, path):
+        # Keep the options, drop the URL and the output file.
+        options = []
+        tokens = iter(tokens)
+        for token in tokens:
+            if token in ('-o', '--output'):
+                next(tokens)
+            elif token in CURL_VALUE_OPTIONS:
+                options += [token, next(tokens)]
+            elif token.startswith('--'):
+                options.append(token)
+            elif token.startswith('-') and token.strip('-O'):
+                options.append(token.replace('O', ''))
+        out = self.dir / 'asset'
+        url = f'http://127.0.0.1:{self.server.server_address[1]}{path}'
+        env = {k: v for k, v in os.environ.items() if 'proxy' not in k.lower()}
+        # -q first: no ~/.curlrc changes what is being tested.
+        result = subprocess.run(['curl', '-q', *options, '-o', str(out), url],
+                                env=env, capture_output=True, timeout=120)
+        return result.returncode, out, self.server.hits.get(path, 0)
+
+    def pinned(self):
+        for name in PINNED_DOWNLOADS:
+            yield name, curl_commands((ROOT / name).read_text())[0]
+
+    def test_a_transient_status_outside_the_default_set_is_retried(self):
+        for name, tokens in self.pinned():
+            with self.subTest(name):
+                self.server.hits.clear()
+                rc, out, hits = self.fetch(tokens, '/flaky')
+                self.assertEqual((rc, hits), (0, 2))
+                self.assertEqual(out.read_bytes(), b'pinned asset\n')
+                out.unlink()
+
+    def test_a_permanent_failure_still_fails_and_leaves_no_file(self):
+        # --retry-all-errors retries a 404 or 403 too (curl's
+        # docs/cmdline-opts/retry-all-errors.md): the download still fails
+        # with exit 22 and no file, after its retries.
+        cases = (('scripts/fetch-ort.sh', '/gone'),
+                 ('.github/workflows/hardware-checks.yml', '/forbidden'))
+        for name, path in cases:
+            with self.subTest(name, path=path):
+                rc, out, hits = self.fetch(curl_commands((ROOT / name).read_text())[0], path)
+                self.assertEqual(rc, 22)
+                self.assertEqual(hits, 4)
+                self.assertFalse(out.exists())
 
 
 if __name__ == '__main__':

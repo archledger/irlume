@@ -15,8 +15,9 @@
 #   - no argument, an empty one or two: exit 2, no download
 #   - a version with no pinned digest: exit 1, no download
 #   - a copy of the fetcher pinned to the stand-in's digest: exit 0, it asks
-#     for the pinned release, unpacks it, and replaces a directory an earlier
-#     run left instead of unpacking over it
+#     for the pinned release with --fail, three retries 2 s apart and
+#     --retry-all-errors, unpacks it, and replaces a directory an earlier run
+#     left instead of unpacking over it
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -133,6 +134,8 @@ check "verified: exit status" "$rc" 0
 check "verified: downloads" "$calls" 1
 check "verified: requests the pinned dependency mirror" \
   "$(grep -cF "https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-$ver-linux-x64/$name.tgz" "$FETCH_ORT_TEST_LOG" || true)" 1
+check "verified: fails on HTTP errors and retries every error (#1470)" \
+  "$(grep -cE '^-fsSL --retry 3 --retry-delay 2 --retry-all-errors -o ' "$FETCH_ORT_TEST_LOG" || true)" 1
 check "verified: files left" "$(left)" "$name $name.tgz"
 check "verified: tarball is the downloaded one" "$(sha256sum < "$dir/$name.tgz" | cut -d' ' -f1)" "$fixture_sha"
 check "verified: library unpacked" "$([ -f "$dir/$name/lib/libonnxruntime.so" ] && echo yes || echo no)" yes

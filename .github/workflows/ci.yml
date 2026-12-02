@@ -103,7 +103,7 @@ jobs:
           tool_dir=$(mktemp -d "$RUNNER_TEMP/irlume-lychee.XXXXXXXX")
           platform=lychee-x86_64-unknown-linux-musl
           url="https://github.com/lycheeverse/lychee/releases/download/lychee-v${LYCHEE_VERSION}/${platform}.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 "$url" -o "$tool_dir/lychee.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors "$url" -o "$tool_dir/lychee.tar.gz"
           printf '%s  %s\n' "$LYCHEE_SHA256" "$tool_dir/lychee.tar.gz" | sha256sum --check
           tar -xzf "$tool_dir/lychee.tar.gz" -C "$tool_dir" "$platform/lychee"
 
@@ -826,8 +826,10 @@ jobs:
       # documents: a YAML mistake in the chooser changes what reporters see
       # while everything else stays green, and a link to a repository feature
       # that is turned off (GitHub Discussions, off since #1347) leads people
-      # to a page that accepts nothing. The step checks the repository's real
-      # files: fixtures only, no network.
+      # to a page that accepts nothing. It also pins the retry options of the
+      # pinned tool and model downloads and runs them against a loopback
+      # server (#1470). The step checks the repository's real files: fixtures
+      # only, no network.
       - name: Issue chooser and curated links (fixtures only, no network)
         run: |
           set -euo pipefail

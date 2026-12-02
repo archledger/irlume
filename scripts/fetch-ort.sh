@@ -40,7 +40,7 @@ tgz="onnxruntime-linux-x64-${ver}.tgz"
 part="${tgz}.part"
 trap 'rm -f "$part"' EXIT
 
-curl -fsSL --retry 3 --retry-delay 2 -o "$part" \
+curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors -o "$part" \
   "https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-${ver}-linux-x64/${tgz}"
 got="$(sha256sum "$part" | cut -d' ' -f1)"
 if [ "$got" != "$PINNED_SHA256" ]; then

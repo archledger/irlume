@@ -40,7 +40,7 @@ jobs:
 
       - name: Fetch pinned full-range TFLite test model
         run: |
-          curl --fail --location --retry 3 \
+          curl --fail --location --retry 3 --retry-all-errors \
             https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_full_range/float16/1/blaze_face_full_range.tflite \
             --output "$RUNNER_TEMP/blaze_face_full_range.tflite"
           printf '%s  %s\n' \

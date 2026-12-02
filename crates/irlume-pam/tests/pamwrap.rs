@@ -5713,17 +5713,45 @@ fn pamwrap_lock_screen_wait_ends_at_its_budget_while_the_camera_is_taken() {
 
 /// The state letter of a process in `/proc/<pid>/stat`, or `None` when there
 /// is no such process: one that was reaped, or never ran. `Z` is a process
-/// that died and waits for its parent to reap it.
+/// that died and waits for its parent to reap it. A reap before the open
+/// fails it with ENOENT; one between the open and the read fails the read
+/// with ESRCH (#1476).
 fn process_state(pid: u32) -> io::Result<Option<char>> {
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    process_state_from(std::fs::read_to_string(format!("/proc/{pid}/stat")))
+}
+
+/// `process_state` on the result of reading a `/proc/<pid>/stat` file.
+fn process_state_from(read: io::Result<String>) -> io::Result<Option<char>> {
+    let stat = match read {
         Ok(stat) => stat,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
         Err(err) => return Err(err),
     };
     stat.rsplit_once(')')
         .and_then(|(_, after)| after.trim_start().chars().next())
         .map(Some)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing fixture process state"))
+}
+
+/// A process reaped after its stat file opened fails the read with ESRCH
+/// (`proc_single_show` in `fs/proc/base.c`), not ENOENT; both mean gone.
+/// Every other error still reaches the caller, and a stat line still parses.
+#[test]
+fn pamwrap_fixture_process_state_treats_a_reaped_process_as_gone() {
+    let os = io::Error::from_raw_os_error;
+    assert_eq!(process_state_from(Err(os(libc::ESRCH))).unwrap(), None);
+    assert_eq!(process_state_from(Err(os(libc::ENOENT))).unwrap(), None);
+    for errno in [libc::EACCES, libc::EIO] {
+        let err = process_state_from(Err(os(errno))).expect_err("other errors stay fatal");
+        assert_eq!(err.raw_os_error(), Some(errno));
+    }
+    assert_eq!(
+        process_state_from(Ok("42 (sl) eep) S 1 42".to_owned())).unwrap(),
+        Some('S')
+    );
+    let err = process_state_from(Ok("42 (sh".to_owned())).expect_err("no state letter");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }
 
 /// Both processes outlive the test deadline even if only one is killed.

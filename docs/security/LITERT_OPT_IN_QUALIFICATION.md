@@ -1,9 +1,11 @@
 # LiteRT opt-in package qualification
 
-This is a private Debian 12 amd64 LightDM engineering lane, not a supported
-public installation route. Standard Debian packages still use Hybrid
-(ONNX Runtime and TFLite), without a LiteRT payload or activation receipt.
-Activation is explicit even on a capable base.
+This guide covers two private engineering lanes, neither a supported public
+installation route: Debian 12 amd64 with LightDM, and the
+[Arch nightly lane](#arch-nightly-lane-local-packages) with Plasma Login or
+LightDM. Standard Debian and Arch packages still use Hybrid (ONNX Runtime
+and TFLite), without a LiteRT payload or activation receipt. Activation is
+explicit even on a capable base.
 
 ## Build and verify privately
 
@@ -97,6 +99,137 @@ test on the unchanged LightDM PAM stack is only a stock baseline, not
 Irlume-wired fallback. A saved selector with stopped units is a restart
 boundary, not a test of killing the command during publication.
 
+## Debian 12 admission tightening
+
+LiteRT preflight and status on Debian 12 with LightDM now refuse two kinds
+of install they used to admit. Both fail closed and affect LiteRT only;
+`set hybrid --yes` reads neither.
+
+- The complete LightDM private PAM view is checked: every file of the
+  generated view, LightDM's unit and irlume's `50-irlume-pam.conf`
+  drop-in, which makes every LightDM start prepare the view first, matched
+  against their package records, and the packaged
+  `pam_irlume_view.so` detach module. An install whose generated view is
+  missing or untrusted is not admitted until the view is regenerated with
+  `sudo irlume login lightdm-prestart lightdm.service`. Every LightDM start
+  runs the same command first, so a LightDM restart also regenerates
+  it, but a restart ends every running graphical session; prefer the
+  command. To roll back, reinstall the previous package version.
+- The host's `/usr/lib/x86_64-linux-gnu/libc.so.6` and
+  `/usr/lib/x86_64-linux-gnu/libstdc++.so.6` must define at least
+  Debian 12's symbol floor for the payload runtime: GLIBC_2.36,
+  GLIBCXX_3.4.30 and CXXABI_1.3.13
+  (`packaging/litert-symbol-floors.json`). The paths assume
+  merged `/usr`, which Debian 12 requires; a host without merged `/usr` is
+  refused for LiteRT, and Hybrid is unaffected.
+
+## Arch nightly lane (local packages)
+
+Arch is admitted for two rows, both on systemd 262: `arch-plasmalogin`
+(Plasma Login) and `arch-lightdm` (LightDM). The Plasma Login row was
+captured from a real Arch install; the LightDM row was not captured live.
+SDDM on Arch is not admitted yet; its row follows the Plasma Login
+qualification run
+([LiteRT cross-distro design](../superpowers/specs/2026-12-01-litert-cross-distro-design.md)
+5.6 step 4). Until the payload can be published, the lane builds the
+capable base and the payload locally and installs them with pacman in two
+steps.
+
+### Build and check
+
+Build as an ordinary user in a scratch directory, from
+`packaging/arch-git/PKGBUILD` (the nightly recipe, which builds `main`;
+the release recipe `packaging/arch/PKGBUILD` takes the same variable):
+
+```sh
+IRLUME_LITERT_CAPABLE=1 makepkg --cleanbuild
+python3 -B packaging/arch/test-litert-packages.py --base irlume-git-<version>-x86_64.pkg.tar.zst
+```
+
+Without the variable the recipe and its output are unchanged. The capable
+base adds the activation receipt and the ORT drop-in, provides exactly one
+`irlume-backend-activation-v1-<receipt sha256>`, and provides exactly one
+`irlume-litert-abi-v1=<MAJOR.MINOR.PATCH>`, the Cargo application version of
+the tree being built. A capable build refuses a Cargo version with a
+pre-release or build-metadata part, because pacman reads `-` in a provide
+as the start of a release. Revisit that rule before any `-rc` capable build.
+The provide is build-time evidence, not proof about the binary; the
+daemon's byte-equal ABI check at start-up stays the final gate.
+
+Build the payload from the same nFPM manifest as Debian's, with nFPM 2.47.0
+(the Debian lane's pin), `bsdtar`, `vercmp`, `gpgv`, `zstd` and `tar` on
+`PATH`, the private inputs described above and a mode-0700 output directory:
+
+```sh
+bash packaging/debian/build-litert-backend.sh --format archlinux \
+    /private/irlume-git-<version>-x86_64.pkg.tar.zst \
+    /private/payload /private/offer /private/out
+python3 -B packaging/arch/test-litert-packages.py \
+    --base /private/irlume-git-<version>-x86_64.pkg.tar.zst \
+    --payload /private/out/irlume-litert-backend-<version>-x86_64.pkg.tar.zst
+```
+
+The payload takes the base's full version (`[epoch:]pkgver-pkgrel`) as its
+own and depends on exactly `irlume=<that version>` and the base's
+capability, so it pairs with one base build only. Its `payload-abi` marker
+is written from the base's `irlume-litert-abi-v1` provide, never from
+pkgver. An `irlume-git` base with an epoch cannot pair, because its
+`irlume=` provide carries no epoch; both the script and the checker refuse
+it.
+
+The checker runs as an ordinary user and refuses root. It compares the
+runtime and six models with the repository's pins, the package metadata
+with an allowlist, and the runtime's symbol needs with the Arch floor
+(GLIBC_2.34, GLIBCXX_3.4.30, CXXABI_1.3.8). It refuses any declared x86-64
+ISA need above the baseline; an absent ISA property passes and does not
+prove that every instruction meets the baseline. Only after every check
+passes does it load the pinned runtime once, in a clean child with a time
+limit, and call `TfLiteVersion`. That shows the runtime loads on the build
+machine, not on the target. The archive digest changes with build metadata
+such as the build date, so record a digest only for the exact archive
+tested.
+
+### Install, wire and preflight
+
+Installing changes the host. Do it only with the machine owner's explicit
+authorization, after verifying password sign-in and administrator recovery.
+Install the base first, then the payload:
+
+```sh
+sudo pacman -U irlume-git-<version>-x86_64.pkg.tar.zst
+sudo pacman -U irlume-litert-backend-<version>-x86_64.pkg.tar.zst
+sudo irlume login enable --apply
+sudo irlume auth backend preflight litert
+```
+
+`login enable --apply` wires the login screen and records the shared-stack
+recipe admission compares against (`/etc/irlume/login-recipes.json`). The
+machine API's `irlume login apply` does not write that record, so a stack
+wired only through it is refused by preflight as not the stack irlume
+writes. Run `sudo irlume login enable --apply` to record it. A passing
+preflight is not a sign-in or qualification result. Select LiteRT with
+`sudo irlume auth backend set litert --yes` only under the rollback
+preconditions below.
+
+### Not verified
+
+The lane's evidence comes from local package builds and offline checks.
+None of the following has been done:
+
+- an install of the capable base or the payload, a LiteRT selection, or a
+  live sign-in on any Arch row;
+- the qualification of the design's section 5.4, on any row; it needs the
+  owner's separate authorization for live and hardware tests;
+- a live capture of an Arch LightDM install;
+- a full run of the real Arch recipe through a live admission;
+- the mode of `/etc/irlume` on a real install against the trusted reads;
+- for Debian 12, confirmation of LightDM's `DropInPaths` on a real install
+  and a run of the package record lookup against a real `dpkg-query`.
+
+The payload is not published, re-hosted or signed on any channel while the
+two release holds below stand: the RGB ViT weight redistribution rights and
+the APT package identity.
+
 ## Rollback and legacy downgrade
 
 1. Verify working password sign-in and administrator recovery. Use
@@ -158,5 +291,5 @@ shipping build, with separate authorization for live face and hardware tests:
 6. Evaluate agreed false-accept, false-reject and PAD criteria against
    unchanged Hybrid.
 
-Debian 12 LightDM results do not qualify another OS, display manager, or
+Results on one row do not qualify another distribution, display manager or
 PAM stack.

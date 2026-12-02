@@ -7,6 +7,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- LiteRT admission accepts Arch on systemd 262 with Plasma Login or
+  LightDM. `IRLUME_LITERT_CAPABLE=1 makepkg` builds a local capable base
+  that provides its receipt capability and payload ABI version, and
+  `build-litert-backend.sh --format archlinux` builds the matching payload
+  from the one nFPM manifest, checked by
+  `packaging/arch/test-litert-packages.py`. Nothing is published, the
+  LightDM row was not captured live, and Arch with SDDM is not admitted
+  (ADR-0043; LiteRT cross-distro design §5.5, §5.6).
+
 - The enrollment guide gives a left or right instruction when a fresh
   position makes the direction clear. Four fixed corner marks keep all
   three marker sizes readable, and one count shows accepted scans
@@ -81,6 +90,17 @@ All notable changes to irlume are documented here. This project adheres to
   records are unchanged.
 
 ### Changed
+
+- LiteRT admission on Debian 12 with LightDM fails closed in two more
+  cases. It checks LightDM's whole private PAM view, its unit and irlume's
+  drop-in against their package records, and the packaged
+  `pam_irlume_view.so`; a missing or untrusted view is refused until
+  `sudo irlume login lightdm-prestart lightdm.service` regenerates it (a
+  LightDM restart also does, but ends running graphical sessions). It also
+  refuses a host whose libc or libstdc++ defines symbol versions below the
+  payload runtime's floor, read from `/usr/lib`, so a Debian 12 host
+  without merged `/usr` is refused for LiteRT. Hybrid reads neither (ADR-0043;
+  LiteRT cross-distro design §5.6).
 
 - The LiteRT backend admission reads one table of distribution families,
   systemd majors and display-manager rows. `irlume auth backend status` and

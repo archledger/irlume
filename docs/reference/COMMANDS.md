@@ -46,7 +46,7 @@ Conventions that apply everywhere:
 | `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | inspect or select the machine-wide face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores the default. `preflight` is camera-free and reports prerequisites only, never capture success, login readiness, or qualification |
 | `irlume auth consent <status\|required\|hands-free --yes>` | privileged-prompt consent policy (ADR-0018): `required` (default) asks for the literal `yes` before a face attempt on sudo/polkit-class services; `hands-free --yes` is the root-only owner opt-out that waives it |
 | `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches, then the LiteRT tier of this system, or that it is unconfirmed while the system manager is busy (see [Inference backend](#inference-backend)). Any user can run it; it never starts the daemon and takes no package lock. Readiness is not authentication qualification |
-| `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on an admitted system: a distribution family, systemd major and display manager in the admission table. No cameras, selector writes or unit actions |
+| `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on an admitted system: Debian 12 with LightDM, or Arch with Plasma Login or LightDM. No cameras, selector writes or unit actions |
 | `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
 | `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal and an identifiable `/etc/os-release`, and on a pacman family a trusted `/etc/pacman.conf` (root-owned, with no `Include` in its `[options]`) and `pacman-conf`, but no LiteRT payload or receipt |
 
@@ -87,7 +87,8 @@ systemd major and its display manager together, read without root:
 
 - `Tier: admitted, not yet live-qualified on this system`: every admission
   check passes, and no qualification record names this row, this build and
-  its PAM stack. Debian 12 with LightDM shows this today.
+  its PAM stack. Debian 12 with LightDM, and Arch with Plasma Login or
+  LightDM, show this today.
 - `Tier: qualified`: a record under `/usr/share/irlume/` names this row, the
   installed daemon, receipt and payload checksums, and the PAM stack the row
   was qualified with. A LightDM row uses a private PAM view and stays

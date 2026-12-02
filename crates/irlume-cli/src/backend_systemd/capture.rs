@@ -10,7 +10,10 @@
 //! `Unit.SourcePath`, which the snapshot does not ask for, is never written.
 //! The service's `Environment` is taken as admission takes it: an entry
 //! admission ignores is left out, and an entry admission refuses fails the
-//! capture, which names its key and never its value. The properties through
+//! capture, which names its key and never its value. A stock key assigned
+//! twice fails the capture as admission refuses it; an absent stock key is
+//! recorded as absent and left to admission, so a standard base can be
+//! captured for its refusal. The properties through
 //! which an administrator adds a path, a command, an account or a directory
 //! are written only as the family's stock unit has them:
 //!

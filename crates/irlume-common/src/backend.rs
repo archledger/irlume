@@ -909,8 +909,11 @@ fn pacman_lock_named(
         }
         Err(error) => return Err(io(error)),
     };
-    // From here on every refusal removes the `db.lck` just created. It is
-    // still irlume's: nothing else can have taken a lock irlume holds.
+    // From here on a refusal removes the `db.lck` irlume just created only
+    // while the name still gives it: by identity once that is known (by
+    // name in the one step before, when its identity cannot be read). A
+    // name that changed is refused and left alone, as the check after the
+    // private file does.
     let created = match file_identity(&lock) {
         Ok(created) => created,
         Err(error) => {
@@ -2813,8 +2816,6 @@ mod tests {
         }
     }
 
-    /// When the private file cannot be made, the `db.lck` just created is
-    /// removed and the error returned.
     /// `db.lck` replaced between its creation and the private file's (an
     /// administrator removed it and another process took the name): the
     /// lock irlume holds is no longer the one the name gives, so it refuses
@@ -2844,6 +2845,8 @@ mod tests {
         fs::remove_file(&lock).unwrap();
     }
 
+    /// When the private file cannot be made, the `db.lck` just created is
+    /// removed and the error returned.
     #[test]
     fn a_failed_pacman_private_file_removes_the_lock_it_created() {
         let fixture = Fixture::new();

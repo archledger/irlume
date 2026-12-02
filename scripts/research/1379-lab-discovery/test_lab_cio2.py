@@ -372,7 +372,7 @@ class PatchTests(unittest.TestCase):
             else:
                 self.assertEqual(path.suffix, ".patch", path.name)
                 self.assertNotIn("SPDX", path.read_text(), path.name)
-        self.assertEqual(seen, 8)
+        self.assertEqual(seen, 9)
 
     def test_no_materialized_driver_in_the_repository(self):
         for name in lc.FILES:

@@ -10,8 +10,8 @@ driver itself, ported to a platform device by `cio2-port.patch` and bound
 to a simulated register block. The sensors and the ImgU mirror what the
 pinned drivers publish (names, entity functions, pads, link flags,
 capabilities and control ids); the sensors stream through the ported
-driver in the [stream cases](#stream-cases), and the ImgU has no buffers
-or streaming. The ported
+driver in the [stream cases](#stream-cases), and the ImgU is a behavioral
+model that streams in two of them. The ported
 driver's receiver and video sink pads carry `MEDIA_PAD_FL_MUST_CONNECT`,
 as the pinned driver's do, and a graph record names such a pad
 `must-connect-sink`. Sensor names,
@@ -236,20 +236,29 @@ for round in 1 2; do
         stream-ir empty-entry stream-front try-fmt link-validate shared-channel \
         halt-late halt-never receiver-stuck sensor-start-fail sensor-stop-fail \
         frame-faults frame-repeat strobe-idle-then-stream strobe-left-armed \
-        cutoff-missing detector-absent detector-uncalibrated; do
+        cutoff-missing detector-absent detector-uncalibrated \
+        imgu-pipe imgu-import; do
         python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/r$round-$case" "$case" || exit 1
     done
 done
 ```
 
-Every run needs a new receipt directory and uses its own nonce. B03 passes
-only when each of its 22 cases passes in both rounds, and the five B01/B02
-cases in `scripts/research/1379-lab-boot` still pass on an image built from
-the same revision; the stream cases pass only when each of the 18 passes in
+Every run needs a new receipt directory and uses its own nonce. The
+runner writes the receipt's verdict to `verified.txt`: the nonce and the
+case, then a line `judged-by <file>=<sha256> ...` naming the six files
+that judge a receipt, by their paths from this directory, as the
+checkout that ran holds them: `verify_stream.py`, `run_discovery.py`,
+`contract/expected-stream.txt`, `contract/expected-effects.txt`,
+`contract/front.contract` and `../1379-lab-boot/run_guest.py`, whose
+serial helpers both verifiers use. Then come the events and the records.
+Receipts of the first proof predate that line. B03 passes only when each
+of its 22 cases passes in both rounds, and the five B01/B02 cases in
+`scripts/research/1379-lab-boot` still pass on an image built from the
+same revision; the stream cases pass only when each of the 20 passes in
 both rounds from the same build. Keep `build.sha256`, `inputs.sha256`,
 `guest.config` and each case's serial log and verifier output with the
-signed source revision and tool versions. Do not attach a guest image to a
-support issue.
+signed source revision and tool versions. Do not attach a guest image to
+a support issue.
 
 ## Stream cases
 
@@ -278,7 +287,9 @@ own FBPT and LOP tables from its read pointer, halts at an entry without
 `VALID`, writes the frame's synthetic words and raises the simulated
 interrupt. Every 8-byte word of a frame carries the sensor's frame number
 and the word's offset, so a repeated or short frame differs from a fresh
-one. Kernel producers write `dma`, `sensor`, `stage`, `fault` and
+one; a report's `words=ok` says every word of every frame the worker
+dequeued is its frame's, with the frame number of the buffer's sequence.
+Kernel producers write `dma`, `sensor`, `stage`, `fault` and
 `model-optics` records into the effects log; a record no process wrote
 carries the role `kernel`. Records carry metadata only, never pixel bytes.
 
@@ -290,8 +301,8 @@ allowlist and prints the worker's one report line. `verify_stream.py`
 compares the report, the stage records and every other record exactly
 with `contract/expected-stream.txt`, and judges frame records by that
 file's rule lines. Release records compare as a multiset and must follow
-the worker's last other record. "The IR setup" is the IR sensor's link, a 640x480
-`Y10_1X10` format, `VBLANK` 3000 (a 55.7 ms frame period), the
+the worker's last other record. "The IR setup" is the IR sensor's link,
+a 640x480 `Y10_1X10` format, `VBLANK` 3000 (a 55.7 ms frame period), the
 `IPU3_Y10` video format of 399360 bytes and four buffers queued before
 `STREAMON`, which dequeue as sequences 2 to 5.
 
@@ -307,7 +318,7 @@ the worker's last other record. "The IR setup" is the IR sensor's link, a 640x48
 | `halt-never` | `dma-halt-never` | `dma-halt timeout`; `STREAMOFF` still returns 0, and the driver logs `can not be halted` |
 | `receiver-stuck` | `receiver-disable-stuck` | `receiver-readback stuck` with `mipibe=1` |
 | `sensor-start-fail` | `sensor-start-fail` | `STREAMON` returns `EIO`, the buffers return queued, no frame and no `standby` record |
-| `sensor-stop-fail` | `sensor-stop-fail` | `STREAMOFF` returns 0; of the effect log's records, only `standby failed` and the missing `standby` show the sensor still streams |
+| `sensor-stop-fail` | `sensor-stop-fail` | `STREAMOFF` returns 0 while the sensor still streams; of the effects log's records, the missing `standby` and the model's `standby failed` show it |
 | `frame-faults` | `frame-drop 2`, `frame-short 5`, `frame-stall 7` | as [Frame faults](#frame-faults) says |
 | `frame-repeat` | `frame-repeat 2` | as [Frame faults](#frame-faults) says |
 | `strobe-idle-then-stream` | strobe 1 while idle, 0 while streaming | as [the strobe section](#the-ov7251-strobe-and-the-optics-model) says |
@@ -315,6 +326,8 @@ the worker's last other record. "The IR setup" is the IR sensor's link, a 640x48
 | `cutoff-missing` | `cutoff-missing` | as the strobe section says |
 | `detector-absent` | `detector-absent` | as the strobe section says |
 | `detector-uncalibrated` | no calibration | as the strobe section says |
+| `imgu-pipe` | the ImgU's five nodes of pipe 1 stream two inputs; a `STREAMON` on pipe 0's input node while they stream | nothing starts until every enabled node streams; `EBUSY` for the second pipe; one frame per input; each capture node's sequences from 1, the input and parameters buffers unstamped (sequence 0, timestamp 0) as the pinned driver leaves them; a held buffer returns with `ERROR` |
+| `imgu-import` | one front frame exported with `EXPBUF` and queued on the ImgU input with `DMABUF` | the hand-over of a retained buffer from `EXPBUF` to `DMABUF` after the front stream has stopped, not an import while the CIO2 streams: one frame from the imported buffer, its input unstamped |
 
 Development modes, never evidence:
 
@@ -335,6 +348,35 @@ Without the switch the runner accepts only a build whose record lists all
 four images. Evidence is a fresh scratch, a full build, and both rounds
 from it.
 
+For development on the host:
+
+- `lab_cio2.py materialize` requires an existing output directory, while
+  `check-pristine` creates its own work directory.
+- `BOOK2_LAB_PROOF` names a proof directory, by default the first proof's
+  archive on the lab host, whose path `test_verify_stream.py` holds. A
+  host test re-verifies every receipt of its `round*` directories
+  through the runner's two calls and compares each verdict with the
+  receipt's `verified.txt`, and another re-verifies the per-task receipts
+  beside it and compares each verdict with the lines saved after the
+  receipt's nonce line, a `judged-by` line left aside. On the default
+  path both skip where the directory is absent; a path set in the
+  variable must exist, or the first test fails. A proof must hold at
+  least two rounds, as each case runs twice; one with fewer fails
+  before any receipt is re-verified. Each round must hold
+  every case of the runner's B03 table, and with `BOOK2_LAB_PROOF_CASES`
+  set, that many receipts. The rounds must hold the same cases, and all
+  their receipts must name one set of judging files with one set of
+  digests, or none; a receipt naming other files than the runner's
+  current list is refused as such. With `BOOK2_LAB_PROOF_CURRENT` set to
+  any non-empty value, the digests a receipt names must be those of the
+  checkout that runs the test; without it they must only agree. A proof
+  directory that holds a `SHA256SUMS`, as an archived proof does, is held
+  to it: a receipt's `verified.txt` or `serial.log` that it does not list,
+  or that differs from it, fails the test. The proof's `boot/` receipts
+  are not read.
+- The tests that run the build script or the runner skip where
+  `/tmp/opencode` is absent, because both refuse any other scratch.
+
 Limits of the simulator:
 
 - It runs on one vCPU under TCG, with the timing of an emulator, not of the
@@ -347,14 +389,98 @@ Limits of the simulator:
   each stream numbers its frames from 0 and fills slots 2 to 5.
 - A fault fires at a driver event, never at a time, and each case arms
   faults on one receiver only.
-- The ImgU still mirrors B03's graph without buffers or streaming.
-- Three checks can only refuse a correct run, never pass a wrong one, and
+- The ImgU streams through a behavioral model, not the pinned driver: its
+  output and viewfinder frames are a fixed synthetic transform of the
+  input, its statistics are constants, and it has no firmware, so it never
+  refuses a format for want of a firmware binary as the driver can.
+- No case checks the statistics content: the reports carry only the
+  statistics `buffersize`. No case reaches the ImgU's dummy capture buffer
+  or a disabled capture node, nor an `S_FMT` the pinned driver refuses, a
+  nonzero parameters payload short of the size (completed `ERROR`), an odd
+  size (rounded up) or an out-of-range one (clamped): each was read
+  against the pinned code, not exercised.
+- A registration of the ImgU that fails halfway unwinds nothing and leaves
+  its earlier nodes registered, as the simulator's other failure paths do.
+  No case reaches it.
+- The ImgU model refuses a nonzero offset of a buffer's first
+  scatterlist entry, on every queue. The pinned driver refuses a nonzero
+  offset of any entry, and a non-last entry whose length is not
+  page-aligned, on every queue but the parameters queue
+  (`ipu3-dmamap.c:193-198`, `ipu3-v4l2.c:313-327`). So the model is
+  stricter on the parameters queue and looser on the other four. The
+  cases use `MMAP` and `DMABUF` buffers, which start their first page.
+- The model completes `ERROR` a buffer whose plane is smaller than the
+  current format's size, which can follow an `S_FMT` to a larger size
+  after `REQBUFS`; the pinned `imgu_vb2_buf_queue` has no such check
+  (`ipu3-v4l2.c:363-380`). No case reaches it.
+- The pinned driver can complete a parameters buffer `ERROR` when
+  `imgu_css_set_parameters` fails (`ipu3.c:267-272`); the model reads and
+  validates no parameters content and completes an accepted parameters
+  buffer `DONE`, unless a stop finds it still held: a stop returns every
+  held buffer of its node `ERROR` (`book2_lab_imgu.c:779`), as the pinned
+  stop does (`ipu3-v4l2.c:585`).
+- For every format it returns, the input's as well as the capture
+  formats, the model leaves the caller's colorspace, encoding,
+  quantization and transfer function as they came (`imgu_try_pix`,
+  `book2_lab_imgu.c:186-217`). The pinned `imgu_css_fmt_try` returns the
+  format of every queue whose format is not null through
+  `imgu_css_queue_init` (`ipu3-css.c:1722`, `:1800-1811`, the copy back
+  at `:1809`), which sets the colorspace and resets the three others
+  (`ipu3-css.c:120`, the four fields at `:159-163`).
+- Four checks can only refuse a correct run, never pass a wrong one, and
   each such refusal is a recorded rerun, never an edit of the expectation:
   `sensor-stop-fail` when a frame record lands between the refused standby
   and the receiver's disable; the three cases with a step during a stream
   (`strobe-idle-then-stream`, `strobe-left-armed`, `cutoff-missing`), whose
-  step must come within about 48 ms; and `strobe-left-armed` when a
-  frame-start event left from its first stream ends its second wait.
+  step must come within about 48 ms; `strobe-left-armed` when a
+  frame-start event left from its first stream ends its second wait; and
+  `imgu-import` when a fourth front frame completes before its
+  `STREAMOFF`, about 1.05 s after the frame it exported, which gives
+  `buffers-returned 2 error`.
+
+Known model edges that no case reaches, for the record: a sensor fault
+command given a number reaches the CIO2 arm, which refuses it with
+`EINVAL`, so it fails closed; the verifier has no refusal for a judging
+rule over two receivers' frame records, and the faults match a frame
+number without a port; nothing pins the per-port flight, because
+`shared-channel` ignores both ports' frame records; the emitter state can
+go stale on a failed start after `sensor-stop-fail` left the sensor lit;
+a strobe write can fall between the strobe register write and the
+streaming bit, which the optics lock does not cover together; a
+frame-start event left from `strobe-left-armed`'s first stream can end
+its second wait, which fails closed; the verifier's map of sensors to
+ports assumes the front sensor on port 0; the stall and the drop are
+gated unevenly, the short and the repeat fire before the validity
+checks, and only the stall is disarmed at a stop, so an unfired drop,
+short or repeat stays armed into the next stream of one boot; a stage
+record reads the queue's accumulated bitmap, so a `cio2_hw_exit` run
+twice in one generation could set both bits of a pair, and the lab never
+suspends; an `ends` sequence is read as a number, so `ends done 01`
+reads as `done 1`; the stream verifier refuses a worker record after a
+worker release only, so a `supervisor` or `kernel` exact record's place
+relative to the releases is unpinned, as in the discovery verifier; and
+a `replace` during an ImgU stream whose input holds a CIO2-exported
+buffer leaves, by vb2's design, that buffer's memory and its device
+reference alive past the CIO2 device's removal until the ImgU's queues
+stop, which the instance's unregister does in its next statement.
+In four paths, each reached by no case, the model does what the pinned
+driver does: a nonzero parameters payload short of the size, queued on a
+disabled node, completes `ERROR` when vb2 hands it to the driver, before
+the node's start fails `EINVAL`, as the pinned queue does
+(`ipu3-v4l2.c:363-367`; vb2 hands a prequeued buffer to the driver
+inside stream-on, before it calls the start,
+`videobuf2-core.c:1778-1783`, and at the queue ioctl only while
+streaming, `:1943`); the start counts the other enabled queues through
+vb2's `start_streaming_called`, which vb2 sets before it calls a queue's
+start, so two last queues started concurrently can let the first count
+the second before its start is admitted, as the pinned
+`imgu_all_nodes_streaming` does (`ipu3-v4l2.c:424-445`); a node started
+in the window between a stop's release of the streaming lock and vb2's
+clearing of that flag can count the stopped node, as in the pinned
+`imgu_vb2_stop_streaming` (`ipu3-v4l2.c:530`); and `S_FMT` after buffers
+are queued changes the format under them, as the pinned
+`imgu_vidioc_s_fmt` does (`ipu3-v4l2.c:837`), while libcamera sets its
+formats before it queues.
 
 ## Frame faults
 
@@ -405,12 +531,25 @@ Notes on the stream cases:
   `payload length is 6469632, received 399360`, because IR frames fill the
   front buffers. The formats allow this, and the front buffers are counted,
   not checked.
+- **`halt-never`.** Its serial log holds the pinned driver's own
+  `DMA 0 can not be halted`, a `dev_err` after the halt poll's timeout.
+  The verifier requires it there and refuses `can not be halted` in
+  every other stream case.
 - **`sensor-stop-fail`.** Its serial log holds the kernel core's own
   `disabling streaming failed (-5)`, a `dev_warn` on the failed-stop path.
-  The sensor keeps streaming until the receiver is disabled, so a frame
-  record up to that disable is legal. The expectation is tighter than the
-  formats need, and such a refusal is a recorded rerun, never an edit of
-  the expectation.
+  The verifier requires it there and refuses it in every other stream
+  case. The sensor keeps streaming until the receiver is disabled, so a
+  frame record up to that disable is legal. The expectation is tighter
+  than the formats need, and such a refusal is a recorded rerun, never an
+  edit of the expectation.
+- **ImgU records.** Some of the ImgU model's records are the lab's own,
+  as the formats list none for them: the video `fmt` record of an ImgU
+  node, and among its `imgu <pipe>` records `fmt <node> refused`,
+  `returned <node> <n> error` for the buffers a stop returns,
+  `streamon <node> busy`, `disabled` and `pipe-disabled`, `dummy` or
+  `none` in place of a capture node's sequence in a frame record, and
+  `frame <n> error`. The report field `statsize=` and the supervisor's
+  route `ImgU pipe 0 input` are also the lab's choice.
 - **Ports.** A stage record's port is the queue's CSI2 port. It equals the
   queue's index only for a queue with a bound sensor.
 - **Single-port faults.** The fault commands name no port, and the

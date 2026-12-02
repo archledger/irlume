@@ -36,7 +36,15 @@ FRAME = re.compile(r"dma ([0-3]) frame ")
 START = re.compile(r"dma ([0-3]) frame ([0-9]+) start")
 DONE = re.compile(r"dma ([0-3]) frame ([0-9]+) done slot ([0-9]+) bytes ([0-9]+)")
 HALTED = re.compile(r"dma ([0-3]) halted ")
-# The suffix of a repeated rule's occurrence: the last frame record of its block.
+# Two kernel lines of the serial log that the README states, each exclusive to its case: the pinned CIO2
+# driver's dev_err when the DMA does not halt, in halt-never and in no other case, naming its one channel,
+# CIO2_DMA_CHAN 0 (ipu3-cio2.c:543), on the case's CIO2 device of instance 1; and the kernel core's
+# dev_warn when a sensor's stop fails, in sensor-stop-fail and in no other case.
+CANNOT_HALT = re.compile(r"\[ *[0-9]+\.[0-9]+\] ipu3-cio2 book2-lab-cio2\.1: DMA 0 can not be halted")
+# The failed stop is the modeled IR sensor's, the OV7251's platform device of instance 1.
+STOP_FAILED = re.compile(r"\[ *[0-9]+\.[0-9]+\] platform book2-lab-ov7251\.1: disabling streaming failed \(-5\)")
+# The suffix any occurrence of a judging rule may carry, and every occurrence of a repeated rule but the
+# last of its stream must: the last frame record of its block.
 ENDS = re.compile(r"(rule .*) ends (start|done) ([0-9]+)")
 
 
@@ -133,6 +141,18 @@ STREAM_CASES = {
     # No calibration: no detector record at all.
     "detector-uncalibrated": StreamCase("sim.cpio", ("IR",), (), False, _events(
         f"OK idle-strobe=1 {IR_FRAMES} streamoff=0 strobe=1", PORTS_AFTER_IR, False, _optics(0, "released", 1))),
+    # The ImgU model. busy is the errno of a STREAMON on pipe 0's input node while pipe 1 streams, EBUSY; the
+    # sequences are each node's for two inputs, from 1 on the capture nodes and 0 on the input, which the
+    # pinned driver does not stamp; params counts the parameters buffers done; statsize
+    # is the statistics buffersize the driver gave, sizeof(struct ipu3_uapi_stats_3a) of the pinned header;
+    # words=ok says every word of each output and viewfinder frame is the input's transform.
+    "imgu-pipe": StreamCase("sim.cpio", ("ImgU", "ImgU pipe 0 input"), (), False, _events(
+        "OK busy=16 frames=2 in=0,0 out=1,2 vf=1,2 stat=1,2 params=1 statsize=125664 words=ok streamoff=0",
+        PORTS_IDLE)),
+    # A front frame imported into the ImgU input with DMABUF: front is the CIO2 sequence exported.
+    "imgu-import": StreamCase("sim.cpio", ("front", "ImgU"), (), False, _events(
+        "OK front=2 frames=1 in=0 out=1 vf=1 stat=1 params=0 statsize=125664 words=ok streamoff=0",
+        PORTS_AFTER_FRONT)),
 }
 # The sensor whose stream-on record begins a stream on each port. No stream case sets front_port.
 SENSOR_PORTS = {"ov5693_2-0036": 0, "ov7251_4-0060": 1}
@@ -230,10 +250,21 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
         raise ValueError(f"guest failed ({returncode=})")
     if rd.KERNEL_FAULT.search(text):
         raise ValueError("kernel fault or warning report in serial log")
+    lines = receipt_lines(text)
+    if case == "halt-never":
+        if not any(CANNOT_HALT.fullmatch(line) for line in lines):
+            raise ValueError("halt-never: the driver's line 'can not be halted' is missing from the serial log")
+    elif "can not be halted" in text:
+        raise ValueError(f"{case}: unexpected halt failure: 'can not be halted' in the serial log")
+    if case == "sensor-stop-fail":
+        if not any(STOP_FAILED.fullmatch(line) for line in lines):
+            raise ValueError("sensor-stop-fail: the kernel's 'disabling streaming failed (-5)' is missing")
+    elif "disabling streaming failed" in text:
+        raise ValueError(f"{case}: 'disabling streaming failed' in the serial log of a case whose stop succeeds")
     prefix = f"{rd.PROTOCOL} {nonce} "
     events, effects = [], []
     ended = False
-    for line in receipt_lines(text):
+    for line in lines:
         if not line.startswith("BOOK2_"):
             continue
         if NON_PRINTABLE.search(line):
@@ -281,12 +312,12 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
     # comparison. The same rule line may stand again for that port: each occurrence is a block of
     # its own, the exact lines between the blocks (a frame fault's record among them) keep their
     # places, and the rule judges the blocks of each stream together, in order. A stream begins at
-    # the stream-on record of the port's sensor, so every stream numbers its frames from 0. An
-    # occurrence of a repeated rule may end "ends <start or done> <seq>", the last frame record of
-    # its block, and every occurrence but the last of its stream must: that pins the exact lines
-    # after the block to that frame event. The suffix is not part of the rule's identity. An ignore
-    # rule claims nothing: it adds no token, and its port's frame records, wherever they stand, are
-    # left out of the comparison.
+    # the stream-on record of the port's sensor, so every stream numbers its frames from 0. Any
+    # occurrence of a judging rule may end "ends <start or done> <seq>", the last frame record of
+    # its block, and every occurrence of a repeated rule but the last of its stream must: that pins
+    # the exact lines after the block to that frame event. The suffix is not part of the rule's
+    # identity. An ignore rule claims nothing and names no ends: it adds no token, and its port's
+    # frame records, wherever they stand, are left out of the comparison.
     rules, first, ends, exact, streams = {}, {}, {}, [], Counter()
     for line in expected_stream(case):
         if line.startswith("rule "):

@@ -3,7 +3,8 @@
 Evidence is a run from a full build: its manifest lists all four images. A development run
 (--development) admits a build with fewer images, today a kernel-only one; its receipt
 directory carries DEVELOPMENT-RUN and its final line says it is not evidence. A build marked
-DEVELOPMENT-ONLY (incremental) is refused either way.
+DEVELOPMENT-ONLY (incremental) is refused either way. Each receipt's verified.txt names, after
+its nonce line, the SHA-256 of the files that judged it.
 """
 
 from collections import Counter
@@ -45,6 +46,14 @@ EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (worker|supervisor|kernel|other) 
 END = re.compile(r"EFFECTS_END ([0-9]+) dropped=([0-9]+)")
 EVIDENCE_IMAGES = ("bzImage", "sim.cpio", "lab.cpio", "stock.cpio")
 DEVELOPMENT_STAMP = "DEVELOPMENT-RUN"
+# The files of this checkout that judge a receipt, a stream case's or a discovery case's, by their paths from
+# this directory: the boot runner's serial helpers are among them, because both verifiers read the serial log
+# through them. Their digests follow the receipt's nonce line, so a verdict names the rules it was judged by
+# and a later re-verification under other rules is told apart.
+JUDGES = ("verify_stream.py", "run_discovery.py", "contract/expected-stream.txt", "contract/expected-effects.txt",
+          "contract/front.contract", "../1379-lab-boot/run_guest.py")
+# Any list of files parses, so a receipt judged under another list says which files it names.
+JUDGED_BY = re.compile(r"judged-by((?: [^\s=]+=[0-9a-f]{64})+)")
 
 
 @dataclass(frozen=True)
@@ -289,6 +298,22 @@ def vm_guard() -> None:
         raise ValueError(f"could not check for another virtual machine (pgrep status {result.returncode})")
 
 
+def judged_by() -> str:
+    """The receipt line naming the SHA-256 of each file that judges a receipt, as this checkout holds them."""
+    return "judged-by " + " ".join(
+        f"{name}={hashlib.sha256((HERE / name).read_bytes()).hexdigest()}" for name in JUDGES)
+
+
+def parse_judged_by(line: str) -> dict[str, str] | None:
+    """The digests a judged-by line names, by file in its order, or None for any other line or a name named twice."""
+    match = JUDGED_BY.fullmatch(line)
+    if match is None:
+        return None
+    pairs = [pair.split("=") for pair in match[1].split()]
+    names = [name for name, _ in pairs]
+    return dict(pairs) if len(set(names)) == len(names) else None
+
+
 def verify_build(build: Path, image: str, development: bool = False) -> tuple[Path, Path]:
     """Without DEVELOPMENT, only a full build is admitted: its manifest lists all four images."""
     if (build / "DEVELOPMENT-ONLY").exists() or (build / "DEVELOPMENT-ONLY").is_symlink():
@@ -321,6 +346,8 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     if os.geteuid() == 0:
         raise ValueError("run as an ordinary host user")
     vm_guard()
+    # The judges are named as they were before the guest started; the verdict below must still be theirs.
+    judges = judged_by()
     image, _ = case_image(case)
     kernel, initramfs = verify_build(build, image, development)
     nonce = secrets.token_hex(16)
@@ -340,8 +367,12 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     with (receipt / "qemu.log").open("w") as log:
         result = subprocess.run(args, timeout=TIMEOUT, stdout=log, stderr=log, **opts)
     # The look before the boot cannot see a virtual machine that starts during the run: one still running when
-    # the guest exits refuses the run; one that starts and ends within the run is not seen.
-    vm_guard()
+    # the guest exits refuses the run; one that starts and ends within the run is not seen. The refusal also
+    # states how the guest exited, so that a guest failure is not hidden behind it.
+    try:
+        vm_guard()
+    except ValueError as error:
+        raise ValueError(f"{error}; the guest exited with status {result.returncode}") from None
     if not serial.is_file() or serial.stat().st_size > MAX_SERIAL:
         raise ValueError("missing or oversized guest serial log")
     if case in CASES:
@@ -349,9 +380,14 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
-    # A development receipt opens with the stamp's line, so it stays marked when copied alone.
+    if (after := judged_by()) != judges:
+        before, now = parse_judged_by(judges), parse_judged_by(after)
+        changed = [name for name in JUDGES if before.get(name) != now.get(name)]
+        raise ValueError(f"a judging file changed during the run: {' '.join(changed)}")
+    # A development receipt opens with the stamp's line, so it stays marked when copied alone. The judging
+    # files' digests, as they were before the boot, follow the nonce line.
     (receipt / "verified.txt").write_text(
-        stamp + f"{nonce} {case}\n" + "\n".join(verified.events + verified.effects) + "\n")
+        stamp + f"{nonce} {case}\n" + judges + "\n" + "\n".join(verified.events + verified.effects) + "\n")
     return verified
 
 

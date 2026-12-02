@@ -22,6 +22,8 @@ struct seq_file;
 u32 book2_lab_cio2_readl(const volatile void __iomem *addr);
 void book2_lab_cio2_writel(u32 value, const volatile void __iomem *addr);
 
+/* Whether a device that has no base yet can still get one: slots are never freed. */
+bool book2_lab_cio2_slot_free(void);
 /* Takes a reference to DEV that is never released and prepares the device once. */
 void __iomem *book2_lab_cio2_base(struct device *dev);
 /* The device's simulated interrupt line, or a negative errno; DEV must have a base. */
@@ -109,5 +111,19 @@ int book2_lab_optics_arm(const char *name);
 
 /* The one call the sensor makes into the DMA model: the start or the end of its frame FRAME. */
 void book2_lab_frame(struct lab_sensor *s, unsigned int frame, bool end);
+
+/* The behavioral ImgU (book2_lab_imgu.c). */
+
+struct book2_lab_imgu;
+struct v4l2_device;
+
+/*
+ * Registers both pipes of an ImgU on V4L2, whose device is the ImgU's platform
+ * device: each pipe's subdevice and five video nodes, the subdevice nodes and
+ * the links. The caller registers the media device. An ERR_PTR on failure.
+ */
+struct book2_lab_imgu *book2_lab_imgu_register(struct v4l2_device *v4l2, u32 instance);
+/* Stops and unregisters every node; called before the ImgU's media device is unregistered. */
+void book2_lab_imgu_unregister(struct book2_lab_imgu *imgu);
 
 #endif

@@ -1,6 +1,8 @@
+import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +14,179 @@ import verify_stream as vs
 NONCE = "0123456789abcdef0123456789abcdef"
 IR = "ov7251_4-0060"
 BYTES = 399360
+# The proof directory whose receipts are re-verified, by default this host's first proof on the shared
+# ledger; the per-task receipts lie beside it. On the default path the tests that read them skip where it is
+# absent; a path set in BOOK2_LAB_PROOF must exist.
+PROOF_EXPLICIT = bool(os.environ.get("BOOK2_LAB_PROOF"))
+PROOF = Path(os.environ.get("BOOK2_LAB_PROOF")
+             or "/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a/final")
+IPA_ROUTE = re.compile(r"IPA_ROUTE threaded ([0-9a-f]{64})")
+
+
+def proof_or_skip(test, path, explicit):
+    """PATH if it is a directory. Otherwise TEST skips when PATH is the default and fails when it was set."""
+    if path.is_dir():
+        return path
+    if explicit:
+        test.fail(f"BOOK2_LAB_PROOF names {path}, which is not a directory")
+    test.skipTest(f"no proof directory at {path}: set BOOK2_LAB_PROOF to one")
+
+
+def reverify_receipt(directory):
+    """Re-verifies the receipt in DIRECTORY, named for its case, through the runner's two calls, and compares
+    the verdict with its verified.txt. Returns the judges the receipt names, a frozenset of (file, digest)
+    pairs, or None if it names none. A line naming other files than the current list is refused as such,
+    before the verdict."""
+    case = directory.name
+    lines = (directory / "verified.txt").read_text().splitlines()
+    header = re.fullmatch(r"([0-9a-f]{32}) " + re.escape(case), lines[0]) if lines else None
+    if header is None:
+        raise ValueError(f"{directory}: verified.txt does not open with the nonce line of {case}")
+    judges, body = None, lines[1:]
+    if body and (named := rd.parse_judged_by(body[0])) is not None:
+        judges, body = frozenset(named.items()), body[1:]
+        names, current = set(named), set(rd.JUDGES)
+        if names != current:
+            kind = ("a subset of the judging files of" if names < current else
+                    "a superset of the judging files of" if names > current else "other judging files than")
+            raise ValueError(f"{directory}: the receipt names {kind} the current list "
+                             f"(missing {sorted(current - names)}, extra {sorted(names - current)})")
+    text = rd.read_serial(directory / "serial.log")
+    if case in rd.CASES:
+        # The digest stands in the receipt's own IPA_ROUTE event, where the expected events hold {ipa}.
+        digests = {match[1] for line in body if (match := IPA_ROUTE.fullmatch(line))}
+        if len(digests) > 1:
+            raise ValueError(f"{directory}: two IPA digests")
+        verdict = rd.check_discovery(text, header[1], case, 0, digests.pop() if digests else "0" * 64)
+    else:
+        verdict = vs.check_stream(text, header[1], case, 0)
+    if list(verdict.events + verdict.effects) != body:
+        raise ValueError(f"{directory}: the verdict differs from its verified.txt")
+    return judges
+
+
+def check_archive(proof, rounds):
+    """Holds each receipt's verified.txt and serial.log under ROUNDS to PROOF's SHA256SUMS, the sha256sum
+    output with relative paths that the plan's procedure writes when it archives a proof, and the reverse:
+    every receipt file the SHA256SUMS lists under a round must be on disk, and no path is listed twice."""
+    listed = {}
+    for line in (proof / "SHA256SUMS").read_text().splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (?:\./)?(\S.*)", line)
+        if match is None:
+            raise ValueError(f"{proof}: malformed SHA256SUMS line: {line}")
+        if match[2] in listed:
+            raise ValueError(f"{proof}: {match[2]} is listed twice in the proof's SHA256SUMS")
+        listed[match[2]] = match[1]
+    for path in sorted(listed):
+        if re.fullmatch(r"round[0-9]+/[^/]+/(?:verified\.txt|serial\.log)", path) and not (proof / path).is_file():
+            raise ValueError(f"{proof}: {path} is listed in the proof's SHA256SUMS but missing")
+    for round_ in rounds:
+        for receipt in sorted(p for p in round_.iterdir() if p.is_dir()):
+            for name in ("verified.txt", "serial.log"):
+                path = str((receipt / name).relative_to(proof))
+                if path not in listed:
+                    raise ValueError(f"{proof}: {path} is not listed in the proof's SHA256SUMS")
+                if hashlib.sha256((receipt / name).read_bytes()).hexdigest() != listed[path]:
+                    raise ValueError(f"{proof}: {path} does not match the proof's SHA256SUMS")
+
+
+def reverify_task_receipt(directory):
+    """Re-verifies a per-task stream receipt in DIRECTORY, named for its case, from its serial log, and compares
+    the verdict with the lines saved after its nonce line, which comes first, a judged-by line right after it
+    left aside, as reverify_receipt does."""
+    case = directory.name
+    lines = (directory / "verified.txt").read_text().splitlines()
+    header = re.fullmatch(r"([0-9a-f]{32}) " + re.escape(case), lines[0]) if lines else None
+    if header is None:
+        raise ValueError(f"{directory}: verified.txt does not open with the nonce line of {case}")
+    body = lines[1:]
+    if body and rd.parse_judged_by(body[0]) is not None:
+        body = body[1:]
+    verdict = vs.check_stream(rd.read_serial(directory / "serial.log"), header[1], case, 0)
+    if list(verdict.events + verdict.effects) != body:
+        raise ValueError(f"{directory}: the verdict differs from its verified.txt")
+
+
+def reverify_proof(proof, current=False, required=tuple(rd.CASES), count=None):
+    """Re-verifies every receipt of every round under PROOF, which holds at least two rounds, as each case
+    runs twice. Each round holds every case of REQUIRED, by
+    default the runner's discovery table (the stream cases differ between the proofs), COUNT receipts if
+    given, and the same cases as the others. The receipts of all rounds are judged by one set of files with
+    one set of digests, named in each or in none; with CURRENT, a named set must be this checkout's, digest
+    for digest. A proof that holds a SHA256SUMS, as an archived proof does, is held to it before the
+    re-verification; one without it (a per-task directory, a copy) needs none."""
+    rounds = sorted(p for p in proof.iterdir() if p.is_dir() and re.fullmatch(r"round[0-9]+", p.name))
+    if not rounds:
+        raise ValueError(f"{proof}: no round directory")
+    if (proof / "SHA256SUMS").is_file():
+        check_archive(proof, rounds)
+    if len(rounds) < 2:
+        raise ValueError(f"{proof}: {len(rounds)} round directory, not at least 2: each case runs twice")
+    here = frozenset(rd.parse_judged_by(rd.judged_by()).items())
+    cases, judged = [], []
+    for round_ in rounds:
+        receipts = sorted(p for p in round_.iterdir() if p.is_dir())
+        names = [receipt.name for receipt in receipts]
+        if missing := sorted(set(required) - set(names)):
+            raise ValueError(f"{round_}: the round lacks the cases {' '.join(missing)}")
+        if count is not None and len(receipts) != count:
+            raise ValueError(f"{round_}: {len(receipts)} receipts, not {count}")
+        judges = {reverify_receipt(receipt) for receipt in receipts}
+        if len(judges) != 1:
+            raise ValueError(f"{round_}: receipts judged by different files, or named by some only: {judges}")
+        if current and judges != {None} and judges != {here}:
+            raise ValueError(f"{round_}: not judged by the current files: {sorted(next(iter(judges)))}")
+        cases.append(names)
+        judged.append(judges)
+    if any(names != cases[0] for names in cases):
+        raise ValueError(f"{proof}: the rounds hold different cases")
+    if any(judges != judged[0] for judges in judged):
+        raise ValueError(f"{proof}: the rounds were judged by different files")
+
+
+def code_of(source):
+    """C++ SOURCE without its comments, and with every string literal emptied."""
+    return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"',
+                  lambda m: '""' if m[0].startswith('"') else " ", source, flags=re.S)
+
+
+def uses(source, name):
+    """Whether NAME appears in SOURCE's code, outside comments and string literals."""
+    return re.search(rf"\b{name}\b", code_of(source)) is not None
+
+
+# A report field "<key>=" followed by std::to_string of something; the group is the argument.
+REPORT_VALUE = r'{key}=" \+ std::to_string\(((?:[^()]|\([^()]*\))*)\)'
+
+
+def report_values(source, key):
+    """The arguments of std::to_string after each literal ending in KEY=, and whether a literal itself holds
+    a value for KEY."""
+    literal = re.search(rf'"[^"\n]*\b{key}=[0-9]', source) is not None
+    return re.findall(REPORT_VALUE.format(key=key), source), literal
+
+
+def run_worker_harness(test, source, flags=(), env=None):
+    """Compiles SOURCE, which includes the stream worker, with the compiler FLAGS added, runs it with ENV added
+    and returns its standard output; skips beside a virtual machine, as the host is shared with a workstream
+    that runs them."""
+    guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
+                           timeout=10)
+    if guard.returncode != 1:
+        test.skipTest(f"a virtual machine runs on this host (pgrep {guard.returncode}: {guard.stdout.split()}); "
+                      "the worker harness is not compiled beside it")
+    with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
+        path, binary = Path(temp) / "harness.cpp", Path(temp) / "harness"
+        path.write_text(source)
+        build = subprocess.run(
+            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1", *flags,
+             "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(path), "-o", str(binary)),
+            capture_output=True, text=True, timeout=120)
+        test.assertEqual(build.returncode, 0, build.stderr)
+        run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10,
+                             env={"PATH": os.environ.get("PATH", "/usr/bin"), **(env or {})})
+        test.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
 
 
 def frames(port=1, done=6, start_only=True, slot=lambda seq: seq % 32, size=lambda seq: BYTES):
@@ -40,11 +215,19 @@ def records(case, dma):
     return out
 
 
-def serial(case, effects, events=None, nonce=NONCE, dropped=0):
+# The driver lines two fault cases print, as in the first proof's serial logs: the pinned CIO2 driver's
+# dev_err when the DMA does not halt, and the kernel core's dev_warn on the failed stop.
+HALT_LINE = "[   12.965429] ipu3-cio2 book2-lab-cio2.1: DMA 0 can not be halted"
+STOP_LINE = "[   10.964174] platform book2-lab-ov7251.1: disabling streaming failed (-5)"
+DRIVER_LINES = {"halt-never": (HALT_LINE,), "sensor-stop-fail": (STOP_LINE,)}
+
+
+def serial(case, effects, events=None, nonce=NONCE, dropped=0, driver=None):
     events = vs.STREAM_CASES[case].events if events is None else events
     prefix = f"{rd.PROTOCOL} {nonce} "
     lines = ["[    0.000000] Linux version 7.3.5 (guest)",
              "[    0.343733] rcu: \tRCU lockdep checking is enabled."]
+    lines += DRIVER_LINES.get(case, ()) if driver is None else driver
     lines += [prefix + event for event in events]
     lines += [prefix + f"EFFECT {seq} {effect}" for seq, effect in enumerate(effects, 1)]
     lines.append(prefix + f"EFFECTS_END {len(effects)} dropped={dropped}")
@@ -548,6 +731,45 @@ class StreamVerifierTests(unittest.TestCase):
         bad = tuple(e.replace("sensor=streaming", "sensor=standby") for e in events)
         self.refused("sensor-stop-fail", good, "a sensor in standby", events=bad, message="unexpected receipt sequence")
 
+    def test_halt_never_requires_the_drivers_halt_line(self):
+        good = records("halt-never", frames())
+        vs.check_stream(serial("halt-never", good), NONCE, "halt-never", 0)
+        for name, driver in (("no driver line", ()), ("the line in a process's text", ("can not be halted",)),
+                             ("another device's line", (HALT_LINE.replace("ipu3-cio2", "ipu3-imgu"),)),
+                             # The pinned driver names its one DMA channel, CIO2_DMA_CHAN 0 (ipu3-cio2.h:306,
+                             # ipu3-cio2.c:543), on the case's CIO2 device, instance 1.
+                             ("another channel's line", (HALT_LINE.replace("DMA 0", "DMA 1"),)),
+                             ("another instance's line", (HALT_LINE.replace("book2-lab-cio2.1", "book2-lab-cio2.2"),))):
+            with self.assertRaisesRegex(ValueError, "can not be halted", msg=name):
+                vs.check_stream(serial("halt-never", good, driver=driver), NONCE, "halt-never", 0)
+
+    def test_only_halt_never_logs_a_failed_halt(self):
+        # The driver's halt failure belongs to halt-never alone: a case whose DMA halts, the late halt among
+        # them, fails with the line in its serial log, wherever it stands, and passes without it.
+        for case in ("stream-ir", "halt-late", "sensor-stop-fail"):
+            good = records(case, frames())
+            vs.check_stream(serial(case, good), NONCE, case, 0)
+            for line in (HALT_LINE, "can not be halted"):
+                with self.assertRaisesRegex(ValueError, f"{case}: unexpected halt failure", msg=(case, line)):
+                    vs.check_stream(serial(case, good, driver=DRIVER_LINES.get(case, ()) + (line,)), NONCE, case, 0)
+
+    def test_only_sensor_stop_fail_logs_a_failed_disable(self):
+        good = records("sensor-stop-fail", frames())
+        vs.check_stream(serial("sensor-stop-fail", good), NONCE, "sensor-stop-fail", 0)
+        for name, driver in (("no driver line", ()), ("another errno", (STOP_LINE.replace("-5", "-22"),)),
+                             ("the line in a process's text", ("disabling streaming failed (-5)",)),
+                             # The modeled IR sensor, the OV7251 of instance 1, is the one whose stop fails.
+                             ("another sensor's line", (STOP_LINE.replace("ov7251", "ov5693"),)),
+                             ("another instance's line", (STOP_LINE.replace("ov7251.1", "ov7251.2"),)),
+                             ("another bus's line", (STOP_LINE.replace("platform", "i2c"),))):
+            with self.assertRaisesRegex(ValueError, "disabling streaming failed", msg=name):
+                vs.check_stream(serial("sensor-stop-fail", good, driver=driver), NONCE, "sensor-stop-fail", 0)
+        for case in ("stream-ir", "halt-never"):
+            for line in (STOP_LINE, "disabling streaming failed"):
+                with self.assertRaisesRegex(ValueError, "disabling streaming failed", msg=(case, line)):
+                    vs.check_stream(serial(case, records(case, frames()), driver=DRIVER_LINES.get(case, ()) + (line,)),
+                                    NONCE, case, 0)
+
     def frame_case(self, case, dma, events=None):
         return vs.check_stream(serial(case, blocks(case, dma), events=events), NONCE, case, 0)
 
@@ -957,6 +1179,143 @@ class StreamVerifierTests(unittest.TestCase):
         self.report_refused_events(case, events[:ready] + ("DETECTOR_CALIBRATED",) + events[ready:], "a calibration")
         self.events_refused(case, ((OPTICS.format(0, "released", 1), OPTICS.format(1, "released", 1)),))
 
+    def imgu_receipt(self, case, effects=None, report=None):
+        """CASE's receipt with EFFECTS, by default its expectation with the front frames imgu-import captures,
+        and with REPORT in place of its report line."""
+        dma = frames(port=0, done=3, size=lambda seq: 6469632) if case == "imgu-import" else []
+        effects = records(case, dma) if effects is None else effects
+        events = vs.STREAM_CASES[case].events
+        if report is not None:
+            events = tuple("STREAM " + report if e.startswith("STREAM ") else e for e in events)
+        return vs.check_stream(serial(case, effects, events=events), NONCE, case, 0)
+
+    def test_imgu_records_are_exact(self):
+        for case in ("imgu-pipe", "imgu-import"):
+            good = records(case, frames(port=0, done=3, size=lambda seq: 6469632) if case == "imgu-import" else [])
+            self.imgu_receipt(case, good)
+            imgu = [r for r in good if r.split(" ")[2:3] == ["imgu"]]
+            # Every streamon waits for the nodes still stopped, the fifth starts the pipe, the first STREAMOFF
+            # stops it and each node's own STREAMOFF returns its held buffers with ERROR.
+            for line in ("1 worker imgu 1 streamon input waiting 4", "1 worker imgu 1 streamon 3a_stat waiting 0",
+                         "1 worker imgu 1 start", "1 worker imgu 1 stop", "1 worker imgu 1 enable input 1",
+                         "1 worker imgu 1 returned 3a_stat 0 error"):
+                self.assertIn(line, imgu, (case, line))
+            self.assertLess(good.index("1 worker imgu 1 start"), good.index("1 kernel imgu 1 frame 1 out=1 vf=1 stat=1"))
+            self.assertLess(good.index("1 kernel imgu 1 frame 1 out=1 vf=1 stat=1"), good.index("1 worker imgu 1 stop"))
+            # Each record missing, doubled, moved past its neighbour or written by another role fails the case.
+            for i, record in enumerate(imgu):
+                variants = {"missing": without(good, record), "doubled": after(good, record, record),
+                            "claimed": swap(good, record, record.replace(" worker ", " supervisor ", 1)
+                                            .replace(" kernel ", " worker ", 1))}
+                if i + 1 < len(imgu):
+                    variants["moved"] = exchange(good, record, imgu[i + 1])
+                for name, effects in variants.items():
+                    with self.assertRaisesRegex(ValueError, "unexpected effect records", msg=(case, name, record)):
+                        self.imgu_receipt(case, effects)
+            # A record of the other pipe is not the route's.
+            other = swap(good, "1 worker imgu 1 start", "1 worker imgu 0 start")
+            with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                self.imgu_receipt(case, other)
+        # One input drives one frame: imgu-import queues one input and sees one frame.
+        frames_of = lambda case: [line for line in vs.expected_stream(case) if " frame " in line and " imgu " in line]
+        self.assertEqual(frames_of("imgu-pipe"), ["kernel imgu 1 frame 1 out=1 vf=1 stat=1",
+                                                  "kernel imgu 1 frame 2 out=2 vf=2 stat=2"])
+        self.assertEqual(frames_of("imgu-import"), ["kernel imgu 1 frame 1 out=1 vf=1 stat=1"])
+        # The output buffer held at the stop returns with ERROR.
+        self.assertIn("worker imgu 1 returned output 1 error", vs.expected_stream("imgu-pipe"))
+
+    def test_imgu_frame_sequences_start_at_one(self):
+        pipe = records("imgu-pipe", [])
+        report = next(e for e in vs.STREAM_CASES["imgu-pipe"].events if e.startswith("STREAM "))[len("STREAM "):]
+        # The capture nodes count from 1; the pinned driver stamps no output-type buffer (ipu3.c:555-563), so
+        # the input reads back sequence 0.
+        self.assertIn(" in=0,0 out=1,2 vf=1,2 stat=1,2 ", report)
+        imported = next(e for e in vs.STREAM_CASES["imgu-import"].events if e.startswith("STREAM "))[len("STREAM "):]
+        self.assertIn(" in=0 out=1 vf=1 stat=1 ", imported)
+        # Sequences that start at 0, in the records or in the report, fail the case.
+        zero = swap(swap(pipe, "1 kernel imgu 1 frame 1 out=1 vf=1 stat=1", "1 kernel imgu 1 frame 0 out=0 vf=0 stat=0"),
+                    "1 kernel imgu 1 frame 2 out=2 vf=2 stat=2", "1 kernel imgu 1 frame 1 out=1 vf=1 stat=1")
+        with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+            self.imgu_receipt("imgu-pipe", zero)
+        for wrong in (report.replace(" in=0,0 ", " in=1,2 "), report.replace(" in=0,0 ", " in=0,1 "),
+                      report.replace(" out=1,2 ", " out=0,1 "),
+                      report.replace(" vf=1,2 ", " vf=0,1 "), report.replace(" stat=1,2 ", " stat=0,1 "),
+                      report.replace(" out=1,2 ", " out=1,1 ")):
+            self.assertNotEqual(wrong, report)
+            with self.assertRaisesRegex(ValueError, "unexpected receipt sequence", msg=wrong):
+                self.imgu_receipt("imgu-pipe", pipe, wrong)
+        self.imgu_receipt("imgu-pipe", pipe, report)
+
+    def test_a_second_streamon_while_streaming_is_ebusy(self):
+        # After the pipe starts, a STREAMON on pipe 0's input node, which has a buffer and a disabled link,
+        # meets the device-wide streaming flag first: EBUSY (16), recorded between the start and the stop.
+        good = records("imgu-pipe", [])
+        busy = "1 worker imgu 0 streamon input busy"
+        self.assertLess(good.index("1 worker imgu 1 start"), good.index(busy))
+        self.assertLess(good.index(busy), good.index("1 worker imgu 1 stop"))
+        report = next(e for e in vs.STREAM_CASES["imgu-pipe"].events if e.startswith("STREAM "))[len("STREAM "):]
+        self.assertTrue(report.startswith("OK busy=16 "), report)
+        self.imgu_receipt("imgu-pipe", good, report)
+        # Without the record, or with it after the stop, the case fails.
+        stop = "1 worker imgu 1 stop"
+        for name, effects in (("missing", without(good, busy)), ("late", after(without(good, busy), stop, busy)),
+                              ("waiting", swap(good, busy, "1 worker imgu 0 streamon input waiting 0"))):
+            with self.assertRaisesRegex(ValueError, "unexpected effect records", msg=name):
+                self.imgu_receipt("imgu-pipe", effects, report)
+        # Without the field, or with any other result, the case fails.
+        for wrong in (report.replace("busy=16 ", "", 1), report.replace("busy=16 ", "busy=0 ", 1),
+                      report.replace("busy=16 ", "busy=22 ", 1), report.replace("busy=16 ", "busy=32 ", 1)):
+            with self.assertRaisesRegex(ValueError, "unexpected receipt sequence", msg=wrong):
+                self.imgu_receipt("imgu-pipe", good, wrong)
+        # Only imgu-pipe is granted pipe 0's input node.
+        self.assertEqual({name for name, c in vs.STREAM_CASES.items() if "ImgU pipe 0 input" in c.routes}, {"imgu-pipe"})
+
+    def test_only_cio2_routes_get_the_cio2_media_device(self):
+        # The supervisor compiled as the build compiles it, its main renamed: a case is granted the CIO2 media
+        # device and LAB_MEDIA only when one of its routes is not an ImgU route.
+        guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
+                               timeout=10)
+        if guard.returncode != 1:
+            self.skipTest(f"a virtual machine runs on this host (pgrep {guard.returncode}: {guard.stdout.split()}); "
+                          "the supervisor harness is not compiled beside it")
+        boot = rd.HERE.parent / "1379-lab-boot" / "guest"
+        source = r"""
+#include <cstdio>
+#define main supervisor_main
+#include "discovery_supervisor.cpp"
+#undef main
+
+int main()
+{
+    for (const auto &c : kStreamCases)
+        std::printf("%s=%d\n", c.name, needs_cio2_media(c));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
+            path, cgroup, binary = Path(temp) / "harness.cpp", Path(temp) / "cgroup_device.o", Path(temp) / "harness"
+            path.write_text(source)
+            for command in (("gcc", "-std=c17", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-c",
+                             str(boot / "cgroup_device.c"), "-o", str(cgroup)),
+                            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-I", str(boot),
+                             "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(path),
+                             str(rd.HERE / "lab" / "lab_contract.cpp"), str(cgroup), "-o", str(binary))):
+                build = subprocess.run(command, capture_output=True, text=True, timeout=180)
+                self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10, env={"PATH": "/usr/bin"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        granted = dict(line.split("=") for line in run.stdout.split())
+        self.assertEqual(set(granted), set(vs.STREAM_CASES))
+        for name, c in vs.STREAM_CASES.items():
+            want = any(route not in ("ImgU", "ImgU pipe 0 input") for route in c.routes)
+            self.assertEqual(granted[name], "1" if want else "0", name)
+        self.assertEqual(granted["imgu-pipe"], "0")
+        self.assertEqual(granted["imgu-import"], "1")
+        # The grant follows the predicate.
+        supervisor = code_of((rd.HERE / "guest" / "discovery_supervisor.cpp").read_text())
+        self.assertIn("if (needs_cio2_media(c))", supervisor)
+        self.assertNotIn("paths = {cio2->path}", supervisor)
+
     def test_the_case_tables_agree(self):
         # The supervisor's kStreamCases and STREAM_CASES name the same cases, routes, faults and calibration.
         supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
@@ -1001,29 +1360,303 @@ class StreamVerifierTests(unittest.TestCase):
     def test_the_shared_receipts_still_verify(self):
         # Every stream case's receipt of Task 7, the first with the stage records, and, once on the share,
         # every stream case's receipt of Task 8, which adds the stop faults, of Task 9, which adds the frame
-        # faults, and of Task 10, which adds the strobe and the optics. Each task's cases are named, so a
+        # faults, of Task 10, which adds the strobe and the optics, and of Task 11, which adds the ImgU: the
+        # first run's other cases, and every case of its fix wave, whose contract leaves the input unstamped,
+        # so the first run's two ImgU receipts no longer meet it. Each task's cases are named, so a
         # receipt missing from its share fails. The receipts of Tasks 5 and 6 predate the stage records and no
         # longer meet the contract.
-        artifacts = Path("/mnt/archledger-gp/artifacts/irlume/2026-11-30-1379-rung2-stage-a")
+        artifacts = PROOF.parent
         if not (artifacts / "task-7" / "cases").is_dir():
-            self.skipTest(f"no shared receipts at {artifacts / 'task-7'}")
+            self.skipTest(f"no shared receipts at {artifacts / 'task-7'}: set BOOK2_LAB_PROOF to a proof beside them")
         task_7 = ("stream-ir", "empty-entry", "stream-front", "try-fmt", "link-validate", "shared-channel")
         task_8 = task_7 + ("halt-late", "halt-never", "receiver-stuck", "sensor-start-fail", "sensor-stop-fail")
         task_9 = task_8 + ("frame-faults", "frame-repeat")
         task_10 = task_9 + ("strobe-idle-then-stream", "strobe-left-armed", "cutoff-missing", "detector-absent",
                             "detector-uncalibrated")
-        self.assertEqual(set(task_10), set(vs.STREAM_CASES))
+        task_11 = task_10 + ("imgu-pipe", "imgu-import")
+        self.assertEqual(set(task_11), set(vs.STREAM_CASES))
         runs = [(artifacts / "task-7" / "cases", task_7)]
-        for task, cases in (("task-8", task_8), ("task-9", task_9), ("task-10", task_10)):
+        for task, cases in (("task-8", task_8), ("task-9", task_9), ("task-10", task_10), ("task-11", task_10),
+                            ("task-11/fix-wave-1", task_11)):
             if (artifacts / task / "cases").is_dir():
                 runs.append((artifacts / task / "cases", cases))
         for share, cases in runs:
             for case in cases:
-                first = [line for line in (share / case / "verified.txt").read_text().splitlines()
-                         if re.fullmatch(r"[0-9a-f]{32} " + re.escape(case), line)]
-                self.assertEqual(len(first), 1, case)
-                nonce = first[0].split(" ")[0]
-                vs.check_stream(rd.read_serial(share / case / "serial.log"), nonce, case, 0)
+                reverify_task_receipt(share / case)
+
+    def test_a_task_receipt_with_a_saved_line_altered_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            receipt = Path(temp) / "stream-ir"
+            receipt.mkdir()
+            (receipt / "serial.log").write_text(stream_ir())
+            verdict = vs.check_stream(stream_ir(), NONCE, "stream-ir", 0)
+            saved = [f"{NONCE} stream-ir"] + list(verdict.events + verdict.effects)
+            for lines in (saved, saved[:1] + [rd.judged_by()] + saved[1:]):
+                (receipt / "verified.txt").write_text("\n".join(lines) + "\n")
+                reverify_task_receipt(receipt)
+            differs = "differs from its verified.txt"
+            for name, lines, message in (
+                    ("an event altered", saved[:2] + ["PID2"] + saved[3:], differs),
+                    ("a record dropped", saved[:-1], differs),
+                    ("a record added", saved + [saved[-1]], differs),
+                    ("two records swapped", saved[:-2] + [saved[-1], saved[-2]], differs),
+                    ("a judged-by line later in the body", saved[:3] + [rd.judged_by()] + saved[3:], differs),
+                    ("a line before the nonce", ["development run of stream-ir: not evidence"] + saved,
+                     "does not open with the nonce line")):
+                (receipt / "verified.txt").write_text("\n".join(lines) + "\n")
+                with self.assertRaisesRegex(ValueError, message, msg=name):
+                    reverify_task_receipt(receipt)
+
+
+def other_digest(line):
+    """LINE with its last digest changed in its last digit."""
+    return line[:-1] + ("0" if line[-1] != "0" else "1")
+
+
+class ProofTests(unittest.TestCase):
+    """The re-verification of a proof directory, on receipts made here. These proofs hold two stream cases, so
+    they require no discovery case."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.proof = Path(temp.name)
+
+    def verify(self, **options):
+        reverify_proof(self.proof, **{"required": (), **options})
+
+    def receipt(self, round_, case, judges, nonce=NONCE):
+        serials = {"stream-ir": lambda: stream_ir(nonce=nonce),
+                   "stream-front": lambda: serial("stream-front", records(
+                       "stream-front", frames(port=0, size=lambda seq: 6469632)), nonce=nonce)}
+        directory = self.proof / round_ / case
+        directory.mkdir(parents=True)
+        (directory / "serial.log").write_text(serials[case]())
+        verdict = vs.check_stream(serials[case](), nonce, case, 0)
+        lines = [f"{nonce} {case}"] + ([judges] if judges else []) + list(verdict.events + verdict.effects)
+        (directory / "verified.txt").write_text("\n".join(lines) + "\n")
+        return directory
+
+    def proof_of(self, judges, other=None, second=None):
+        """Two rounds of stream-ir and stream-front judged by JUDGES; stream-front by OTHER if given, and every
+        receipt of round 2 by SECOND if given."""
+        for round_ in ("round1", "round2"):
+            first = judges if second is None or round_ == "round1" else second
+            self.receipt(round_, "stream-ir", first)
+            self.receipt(round_, "stream-front", first if other is None else other)
+
+    def clear(self):
+        for round_ in ("round1", "round2"):
+            shutil.rmtree(self.proof / round_)
+
+    def test_receipts_with_or_without_the_judges_line_verify(self):
+        self.proof_of(None)
+        self.verify()
+        # A proof without the line has nothing to compare with the current files.
+        self.verify(current=True)
+        self.clear()
+        self.proof_of(rd.judged_by())
+        self.verify(current=True)
+
+    def archive(self):
+        """Writes the proof's SHA256SUMS as the plan's procedure does: sha256sum output with relative paths."""
+        lines = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  ./{path.relative_to(self.proof)}"
+                 for path in sorted(self.proof.rglob("*")) if path.is_file()]
+        (self.proof / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+
+    def rewrite_judges(self, receipt, line):
+        path = self.proof / receipt / "verified.txt"
+        lines = path.read_text().splitlines()
+        path.write_text("\n".join([lines[0], line] + lines[2:]) + "\n")
+
+    def test_current_compares_judges_by_digest_not_by_text(self):
+        line = rd.judged_by()
+        reordered = "judged-by " + " ".join(reversed(line.split(" ")[1:]))
+        self.assertNotEqual(reordered, line)
+        self.assertEqual(rd.parse_judged_by(reordered), rd.parse_judged_by(line))
+        self.proof_of(reordered)
+        self.verify(current=True)
+        self.clear()
+        self.proof_of(other_digest(reordered))
+        with self.assertRaisesRegex(ValueError, "current files"):
+            self.verify(current=True)
+
+    def test_an_archived_receipt_changed_after_the_archive_fails(self):
+        # The pairs reordered: the receipt still re-verifies and still names the same digests, so only the
+        # archive shows the change.
+        line = rd.judged_by()
+        reordered = "judged-by " + " ".join(reversed(line.split(" ")[1:]))
+        for current in (False, True):
+            self.proof_of(line)
+            self.archive()
+            self.verify(current=current)
+            self.rewrite_judges("round2/stream-ir", reordered)
+            with self.assertRaisesRegex(ValueError, r"round2/stream-ir/verified\.txt does not match the proof's "
+                                                    "SHA256SUMS", msg=current):
+                self.verify(current=current)
+            self.clear()
+            (self.proof / "SHA256SUMS").unlink()
+        # A receipt file the archive does not list fails too.
+        self.proof_of(line)
+        self.archive()
+        sums = self.proof / "SHA256SUMS"
+        sums.write_text("".join(l for l in sums.read_text().splitlines(keepends=True)
+                                if not l.endswith("./round1/stream-front/serial.log\n")))
+        with self.assertRaisesRegex(ValueError, r"round1/stream-front/serial\.log is not listed in the proof's "
+                                                "SHA256SUMS"):
+            self.verify()
+
+    def test_an_archive_missing_what_its_sums_list_fails(self):
+        # The archive is held both ways: a receipt file its SHA256SUMS lists must be on disk. A proof that lost
+        # a whole round, or one file, fails; so does a SHA256SUMS that lists a path twice.
+        line = rd.judged_by()
+        self.proof_of(line)
+        self.archive()
+        self.verify()
+        shutil.rmtree(self.proof / "round2")
+        with self.assertRaisesRegex(ValueError, r"round2/stream-front/serial\.log is listed in the proof's "
+                                                "SHA256SUMS but missing"):
+            self.verify()
+        shutil.rmtree(self.proof / "round1")
+        (self.proof / "SHA256SUMS").unlink()
+        self.proof_of(line)
+        self.archive()
+        (self.proof / "round1" / "stream-ir" / "verified.txt").unlink()
+        with self.assertRaisesRegex(ValueError, r"round1/stream-ir/verified\.txt is listed in the proof's "
+                                                "SHA256SUMS but missing"):
+            self.verify()
+        self.clear()
+        self.proof_of(line)
+        self.archive()
+        sums = self.proof / "SHA256SUMS"
+        twice = next(l for l in sums.read_text().splitlines(keepends=True) if l.endswith("./round1/stream-ir/serial.log\n"))
+        sums.write_text(sums.read_text() + twice)
+        with self.assertRaisesRegex(ValueError, r"round1/stream-ir/serial\.log is listed twice"):
+            self.verify()
+
+    def test_a_proof_without_an_archive_verifies_as_before(self):
+        line = rd.judged_by()
+        reordered = "judged-by " + " ".join(reversed(line.split(" ")[1:]))
+        self.proof_of(line)
+        self.rewrite_judges("round2/stream-ir", reordered)
+        self.assertFalse((self.proof / "SHA256SUMS").exists())
+        self.verify()
+        self.verify(current=True)
+
+    def test_a_round_judged_by_two_sets_of_files_fails(self):
+        self.proof_of(rd.judged_by(), other_digest(rd.judged_by()))
+        with self.assertRaisesRegex(ValueError, "judged by"):
+            self.verify()
+
+    def test_a_round_with_one_receipt_unnamed_fails(self):
+        self.proof_of(rd.judged_by(), "")
+        with self.assertRaisesRegex(ValueError, "judged by"):
+            self.verify()
+
+    def test_two_rounds_judged_by_different_files_fail(self):
+        self.proof_of(rd.judged_by(), second=other_digest(rd.judged_by()))
+        with self.assertRaisesRegex(ValueError, "rounds were judged by different files"):
+            self.verify()
+        self.clear()
+        self.proof_of(rd.judged_by(), second="")
+        with self.assertRaisesRegex(ValueError, "rounds were judged by different files"):
+            self.verify()
+
+    def test_other_judges_than_the_current_files_fail_only_when_asked(self):
+        self.proof_of(other_digest(rd.judged_by()))
+        self.verify()
+        with self.assertRaisesRegex(ValueError, "current files"):
+            self.verify(current=True)
+
+    def test_a_receipt_naming_other_files_is_reported_as_such(self):
+        line = rd.judged_by()
+        for named, message in ((line.rsplit(" ", 1)[0], "names a subset of the judging files"),
+                               (line + " contract/other.txt=" + "0" * 64, "names a superset of the judging files"),
+                               (line.rsplit(" ", 1)[0] + " contract/other.txt=" + "0" * 64,
+                                "names other judging files")):
+            self.proof_of(named)
+            with self.assertRaisesRegex(ValueError, message, msg=message):
+                self.verify()
+            self.clear()
+
+    def test_a_verdict_other_than_its_verified_txt_fails(self):
+        self.proof_of(None)
+        path = self.proof / "round2" / "stream-ir" / "verified.txt"
+        lines = path.read_text().splitlines()
+        for name, changed in (("a record dropped", lines[:-1]), ("two records exchanged", lines[:-2] + lines[:-3:-1]),
+                              ("another nonce", ["f" * 32 + " stream-ir"] + lines[1:]),
+                              ("another case", [lines[0].replace("stream-ir", "stream-front")] + lines[1:]),
+                              ("a development stamp first", ["development run of stream-ir: not evidence"] + lines)):
+            path.write_text("\n".join(changed) + "\n")
+            with self.assertRaises(ValueError, msg=name):
+                self.verify()
+        path.write_text("\n".join(lines) + "\n")
+        self.verify()
+
+    def test_rounds_of_other_cases_fail(self):
+        self.proof_of(None)
+        shutil.rmtree(self.proof / "round2" / "stream-front")
+        with self.assertRaisesRegex(ValueError, "cases"):
+            self.verify()
+
+    def test_a_round_without_a_required_case_fails(self):
+        self.proof_of(None)
+        self.verify(required=("stream-ir", "stream-front"))
+        with self.assertRaisesRegex(ValueError, "lacks the cases topology"):
+            self.verify(required=("stream-ir", "topology"))
+        # By default every case of the runner's discovery table is required.
+        with self.assertRaisesRegex(ValueError, "lacks the cases"):
+            reverify_proof(self.proof)
+
+    def test_a_round_of_another_count_fails(self):
+        self.proof_of(None)
+        self.verify(count=2)
+        for count in (1, 3):
+            with self.assertRaisesRegex(ValueError, f"2 receipts, not {count}"):
+                self.verify(count=count)
+
+    def test_no_round_fails(self):
+        with self.assertRaisesRegex(ValueError, "round"):
+            self.verify()
+
+    def test_one_round_fails(self):
+        # The design runs each case twice, in two rounds: a single round fails before its receipts are
+        # replayed, with or without an archive, and whatever count is asked.
+        for archived in (False, True):
+            for judges in (None, rd.judged_by()):
+                self.receipt("round1", "stream-ir", judges)
+                self.receipt("round1", "stream-front", judges)
+                if archived:
+                    self.archive()
+                for options in ({}, {"count": 2}, {"current": True}):
+                    with self.assertRaisesRegex(ValueError, "1 round directory, not at least 2",
+                                                msg=(archived, judges, options)):
+                        self.verify(**options)
+                shutil.rmtree(self.proof / "round1")
+                (self.proof / "SHA256SUMS").unlink(missing_ok=True)
+        # Two rounds, manifest-free or archived, verify as before.
+        self.proof_of(None)
+        self.verify(count=2)
+        self.archive()
+        self.verify(count=2)
+
+    def test_an_absent_proof_skips_only_on_the_default_path(self):
+        absent = self.proof / "absent"
+        with self.assertRaises(unittest.SkipTest):
+            proof_or_skip(self, absent, explicit=False)
+        with self.assertRaisesRegex(self.failureException, "BOOK2_LAB_PROOF names"):
+            proof_or_skip(self, absent, explicit=True)
+        self.assertEqual(proof_or_skip(self, self.proof, explicit=True), self.proof)
+
+    def test_the_proof_receipts_still_verify(self):
+        # Every receipt of every round of the proof under PROOF, through the runner's two calls, equals its
+        # verified.txt; each round holds every discovery case, and BOOK2_LAB_PROOF_CASES receipts when it is
+        # set. With BOOK2_LAB_PROOF_CURRENT set, receipts that name their judging files must name this
+        # checkout's. The proof's boot/ receipts, of the boot guest's cases, are not read here.
+        proof = proof_or_skip(self, PROOF, explicit=PROOF_EXPLICIT)
+        count = os.environ.get("BOOK2_LAB_PROOF_CASES")
+        reverify_proof(proof, current=bool(os.environ.get("BOOK2_LAB_PROOF_CURRENT")),
+                       count=int(count) if count else None)
 
 
 # Compiles the worker into a host harness whose ioctl hands out FRAME_SYNC events, and runs its event
@@ -1113,6 +1746,269 @@ class StreamWorkerTests(unittest.TestCase):
     def test_empty_entry_ignores_an_event_after_frame_4(self):
         self.assertEqual(self.harness(4, "0,1,2,3,4,5"), "0-4")
         self.assertEqual(self.harness(4, "0,1", "2,3,4", "5"), "0-4")
+
+    def test_a_copied_buffer_keeps_its_own_plane(self):
+        # QBUF and DQBUF through the worker's buffer helpers, built so that every return copies
+        # (-fno-elide-constructors) and with the address sanitizer, which reports a plane pointer left at a
+        # copied-from object. A fake ioctl reads the queued plane and writes the dequeued one.
+        source = r"""
+#include <cstdarg>
+#include <cstdio>
+#define ioctl fake_ioctl
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+#undef ioctl
+
+static unsigned queued = 0;
+
+extern "C" int fake_ioctl(int, unsigned long request, ...) noexcept
+{
+    va_list ap;
+    va_start(ap, request);
+    v4l2_buffer *b = static_cast<v4l2_buffer *>(va_arg(ap, void *));
+    va_end(ap);
+    if (request == VIDIOC_QBUF) {
+        queued = b->m.planes[0].bytesused;
+        return 0;
+    }
+    if (request == VIDIOC_DQBUF) {
+        b->m.planes[0].bytesused = 4242;
+        b->sequence = 1;
+        b->flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+        b->timestamp.tv_sec = 1;
+        return 0;
+    }
+    errno = ENOTTY;
+    return -1;
+}
+
+int main()
+{
+    queue(3, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, 0, 777);
+    const Buffer d = dequeue_imgu(3, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    std::printf("%u %u\n", queued, d.bytesused());
+    return 0;
+}
+"""
+        out = run_worker_harness(self, source, ("-fno-elide-constructors", "-fsanitize=address", "-g"),
+                                 {"ASAN_OPTIONS": "detect_stack_use_after_return=1:detect_leaks=0"})
+        self.assertEqual(out.split(), ["777", "4242"])
+
+    def test_imgu_import_exports_only_a_full_front_frame(self):
+        # Before EXPBUF the dequeued front buffer must carry the front format's whole size, as well as its
+        # sequence and words, so the import proves the CIO2 returned a full frame.
+        worker = code_of((rd.HERE / "guest" / "stream_worker.cpp").read_text())
+        body = worker.split("std::string imgu_import()", 1)[1].split("\n}\n", 1)[0]
+        check = body.index("c.bytes != std::set<unsigned> {kFront.sizeimage}")
+        self.assertLess(check, body.index("VIDIOC_EXPBUF"))
+
+    def test_imgu_output_is_judged_against_the_input_as_submitted(self):
+        # A fake ImgU that changes an input word when the input is queued and then transforms the changed
+        # input: both capture frames match the changed input, so only a copy taken before QBUF tells. An
+        # unchanged input still passes.
+        source = r"""
+#include <cstdarg>
+#include <cstdio>
+#define ioctl fake_ioctl
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+#undef ioctl
+
+static uint8_t input[4096], out_map[kImguSize], vf_map[kImguSize];
+static bool alter = false;
+static unsigned captures = 0;
+
+static void transform(uint8_t *frame)
+{
+    const size_t y = static_cast<size_t>(kImguLine) * kImguHeight;
+    for (size_t o = 0; o < kImguSize; o += 8) {
+        const uint64_t w = o < y ? (o + 8 <= sizeof(input) ? word(input, o) : 0) ^ (o >> 3) : 0x8080808080808080ULL;
+        for (unsigned b = 0; b < 8; b++)
+            frame[o + b] = static_cast<uint8_t>(w >> (8 * b));
+    }
+}
+
+extern "C" int fake_ioctl(int, unsigned long request, ...) noexcept
+{
+    va_list ap;
+    va_start(ap, request);
+    v4l2_buffer *b = static_cast<v4l2_buffer *>(va_arg(ap, void *));
+    va_end(ap);
+    if (request == VIDIOC_QBUF) {
+        if (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE && alter)
+            input[64] ^= 1;
+        return 0;
+    }
+    if (request != VIDIOC_DQBUF) {
+        errno = ENOTTY;
+        return -1;
+    }
+    b->index = 0;
+    if (b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+        b->m.planes[0].bytesused = sizeof(input);
+        return 0;
+    }
+    b->sequence = 1;
+    b->flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+    b->timestamp.tv_sec = 1;
+    if (b->type == V4L2_BUF_TYPE_META_CAPTURE) {
+        b->bytesused = 123;
+        return 0;
+    }
+    transform(captures++ % 2 ? vf_map : out_map);
+    b->m.planes[0].bytesused = kImguSize;
+    return 0;
+}
+
+int main()
+{
+    for (size_t i = 0; i < sizeof(input); i++)
+        input[i] = static_cast<uint8_t>(i * 7);
+    const Imgu g;
+    const uint8_t *const maps[2] = {out_map, vf_map};
+    for (bool changed : {false, true}) {
+        alter = changed;
+        ImguFrames f;
+        try {
+            imgu_frame(g, f, 0, maps, 123, input, sizeof(input), sizeof(input), -1);
+            std::printf("words=%d\n", f.words);
+        } catch (const Failure &e) {
+            std::printf("%s=%d\n", e.step.c_str(), e.err);
+        }
+    }
+    return 0;
+}
+"""
+        self.assertEqual(run_worker_harness(self, source).split(), ["words=1", "imgu-input=22"])
+
+    def test_words_ok_checks_every_word(self):
+        # The worker's frame check on a synthetic frame of frame number 3, 64 words: whole, with one middle
+        # word changed, with the last word changed, and of another frame number.
+        words = r"""
+#include <cerrno>
+#include <cstdio>
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+
+int main()
+{
+    std::vector<uint8_t> f(512);
+    auto put = [&](size_t i, uint64_t w) {
+        for (unsigned b = 0; b < 8; b++)
+            f[8 * i + b] = static_cast<uint8_t>(w >> (8 * b));
+    };
+    for (size_t i = 0; i < 64; i++)
+        put(i, 3ULL << 40 | ((i * 0x9e3779b97f4a7c15ULL) & kLow));
+    const bool whole = whole_words(f.data(), f.size(), 3), other = whole_words(f.data(), f.size(), 4);
+    put(31, 0);
+    const bool middle = whole_words(f.data(), f.size(), 3);
+    put(31, 3ULL << 40 | ((31 * 0x9e3779b97f4a7c15ULL) & kLow));
+    put(63, 0);
+    const bool last = whole_words(f.data(), f.size(), 3);
+    std::printf("%d %d %d %d\n", whole, middle, last, other);
+    return 0;
+}
+"""
+        self.assertEqual(run_worker_harness(self, words).split(), ["1", "0", "0", "0"])
+        # The dequeue's words= takes that check of every word.
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        self.assertIn("whole_words(frame, used, s)", worker)
+
+    def test_the_capture_allowlist_names_only_requests_the_worker_sends(self):
+        # The table's entries, not its comments; VIDIOC_S_EXT_CTRLS is also in the discovery list, which the
+        # filter matches first.
+        header = (rd.HERE / "lab" / "stream_requests.h").read_text()
+        table = code_of(header).split("kCaptureRequests[] = {", 1)[1].split("};")[0]
+        listed = re.findall(r"\{(VIDIOC_[A-Z_]+), RequestClass::", table)
+        self.assertEqual(len(listed), len(re.findall(r"\{", table)), table)
+        self.assertIn("VIDIOC_EXPBUF", listed)
+        # A request the worker names only in a comment or a string is not one it sends.
+        self.assertFalse(uses("// VIDIOC_EXPBUF\nint x = 0; /* VIDIOC_DQBUF */ f(\"VIDIOC_QBUF\");", "VIDIOC_EXPBUF"))
+        self.assertFalse(uses('f("a // b"); // VIDIOC_QBUF', "VIDIOC_QBUF"))
+        self.assertTrue(uses("must(fd, VIDIOC_EXPBUF, &eb);", "VIDIOC_EXPBUF"))
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        for name in listed:
+            if name != "VIDIOC_S_EXT_CTRLS":
+                self.assertTrue(uses(worker, name), name)
+
+    def test_only_capture_buffers_are_stamped(self):
+        # The pinned driver stamps a capture buffer and leaves an output-type buffer's sequence and timestamp
+        # at 0 (ipu3.c:555-563; videobuf2-v4l2.c:152 copies no timestamp for a monotonic queue). The worker
+        # requires exactly that of each buffer it dequeues.
+        source = r"""
+#include <cstdio>
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+
+int main()
+{
+    for (uint32_t type : {V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_BUF_TYPE_META_OUTPUT,
+                          V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_BUF_TYPE_META_CAPTURE}) {
+        v4l2_buffer b {};
+        b.type = type;
+        b.flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+        const bool none = stamped_as_pinned(b);
+        b.sequence = 1;
+        b.timestamp.tv_usec = 5;
+        const bool stamped = stamped_as_pinned(b);
+        b.flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+        const bool copied = stamped_as_pinned(b);
+        std::printf("%d%d%d ", none, stamped, copied);
+    }
+    std::printf("\n");
+    return 0;
+}
+"""
+        self.assertEqual(run_worker_harness(self, source).split(), ["100", "100", "010", "010"])
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        self.assertIn("if (!stamped_as_pinned(buf.b))", worker)
+
+    def test_capture_timestamps_do_not_decrease(self):
+        # Each capture node's timestamps, frame after frame: equal or later passes, earlier fails.
+        source = r"""
+#include <cstdio>
+#define main stream_worker_main
+#include "stream_worker.cpp"
+#undef main
+
+int main()
+{
+    uint64_t last = 0;
+    timeval t {5, 10};
+    const bool first = not_before(last, t);
+    const bool same = not_before(last, t);
+    t.tv_usec = 9;
+    const bool earlier = not_before(last, t);
+    t = {6, 0};
+    const bool later = not_before(last, t);
+    std::printf("%d %d %d %d\n", first, same, earlier, later);
+    return 0;
+}
+"""
+        self.assertEqual(run_worker_harness(self, source).split(), ["1", "1", "0", "1"])
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        for node in ("out", "vf", "stat"):
+            self.assertIn(f"not_before(f.last_{node}, {node}.b.timestamp)", code_of(worker), node)
+
+    def test_a_reported_streamon_is_measured(self):
+        # A report's streamon= field is the result STREAMON gave, never a literal that a failure would
+        # have to throw before reaching.
+        worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
+        values, literal = report_values(worker, "streamon")
+        self.assertFalse(literal)
+        # Both reports that carry the field: link-validate's fifth start and sensor-start-fail's.
+        self.assertEqual(len(values), 2, values)
+        for value in values:
+            self.assertNotRegex(value.strip(), r"^-?[0-9]+$", value)
+        # The check itself: a literal fails, under either form, and a measured value passes under any name.
+        self.assertTrue(report_values('"OK code=1 streamon=0 " + x', "streamon")[1])
+        self.assertEqual(report_values('" streamon=" + std::to_string(0)', "streamon")[0], ["0"])
+        for name in ("started", "streamon(r)", "result"):
+            self.assertEqual(report_values(f'" streamon=" + std::to_string({name})', "streamon"), ([name], False))
 
     def test_each_case_bounds_its_events(self):
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()

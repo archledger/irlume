@@ -25,6 +25,7 @@
  * decision, not a hardware fact.
  */
 
+#include <asm/barrier.h>
 #include <linux/bits.h>
 #include <linux/device.h>
 #include <linux/highmem.h>
@@ -97,6 +98,13 @@ static struct book2_lab_cio2_hw *book2_lab_cio2_find(struct device *dev)
 		if (book2_lab_cio2_slots[slot]->dev == dev)
 			return book2_lab_cio2_slots[slot];
 	return NULL;
+}
+
+bool book2_lab_cio2_slot_free(void)
+{
+	guard(mutex)(&book2_lab_cio2_lock);
+	/* Slots fill in order, so the last one is taken only when all are. */
+	return !book2_lab_cio2_slots[BOOK2_LAB_CIO2_SLOTS - 1];
 }
 
 void __iomem *book2_lab_cio2_base(struct device *dev)
@@ -521,10 +529,12 @@ static bool book2_lab_cio2_frame_end(struct book2_lab_cio2_hw *hw, struct lab_se
 	}
 	valid = entry[0].first_entry.ctrl & CIO2_FBPT_CTRL_VALID;
 	if (valid) {
-		entry[0].first_entry.ctrl &= ~CIO2_FBPT_CTRL_VALID;
 		bytes = book2_lab_cio2_write_frame(entry, lab_repeat ? frame - 1 : frame,
 						   lab_short ? length - 64 : length);
 		entry[1].second_entry.num_of_bytes = bytes;
+		/* The entry is handed back last, after the frame and its byte count. */
+		dma_wmb();
+		entry[0].first_entry.ctrl &= ~CIO2_FBPT_CTRL_VALID;
 	}
 	kunmap_local(table);
 	if (!valid) {

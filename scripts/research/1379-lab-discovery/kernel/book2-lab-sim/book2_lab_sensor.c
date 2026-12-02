@@ -60,12 +60,20 @@ static struct {
 static enum hrtimer_restart book2_lab_sensor_tick(struct hrtimer *timer)
 {
 	struct lab_sensor *s = container_of(timer, struct lab_sensor, timer);
+	const ktime_t now = hrtimer_cb_get_time(timer);
 
-	/* Forwarding from now skips the periods an overrunning callback missed. */
+	/*
+	 * A frame ends a readout after its start actually ran, so a late start
+	 * keeps its whole readout. The next start is due a period after that
+	 * actual start, so callback latency accumulates and the starts drift
+	 * from a fixed grid. An end that runs later than the next start was due
+	 * is forwarded from now in steps of (period - readout), not of the
+	 * period: it skips those steps, and the frame number does not count them.
+	 */
 	if (!s->in_frame) {
 		s->in_frame = true;
 		book2_lab_frame(s, s->frame, false);
-		hrtimer_forward_now(timer, s->readout);
+		hrtimer_set_expires(timer, ktime_add(now, s->readout));
 	} else {
 		s->in_frame = false;
 		book2_lab_frame(s, s->frame++, true);

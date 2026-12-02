@@ -29,6 +29,7 @@ extern "C" {
 #include <cstring>
 #include <optional>
 #include <span>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -178,7 +179,17 @@ const std::vector<StreamCase> kStreamCases = {
     {"cutoff-missing", {"IR"}, {"cutoff-missing"}, true, true},
     {"detector-absent", {"IR"}, {"detector-absent"}, true, false},
     {"detector-uncalibrated", {"IR"}, {}, false, false},
+    {"imgu-pipe", {"ImgU", "ImgU pipe 0 input"}, {}, false, false},
+    {"imgu-import", {"front", "ImgU"}, {}, false, false},
 };
+
+// Whether a case is granted the CIO2 media device and LAB_MEDIA: only when one of its routes is a
+// CIO2 route, not an ImgU one.
+bool needs_cio2_media(const StreamCase &c)
+{
+    return std::any_of(c.routes.begin(), c.routes.end(),
+                       [](const std::string &r) { return r != "ImgU" && r != "ImgU pipe 0 input"; });
+}
 
 const StreamCase *stream_case(const std::string &name)
 {
@@ -1272,7 +1283,11 @@ void run_stream_case(const StreamCase &c, const std::vector<MediaNode> &media,
             fail("FRONT_ROUTE");
         return port;
     };
-    std::vector<std::string> paths = {cio2->path}, env = {"LAB_MEDIA=" + cio2->path};
+    std::vector<std::string> paths, env;
+    if (needs_cio2_media(c)) {
+        paths.push_back(cio2->path);
+        env.push_back("LAB_MEDIA=" + cio2->path);
+    }
     for (const auto &route : c.routes) {
         std::string prefix, sensor, receiver, video;
         if (route == "IR") {
@@ -1284,6 +1299,27 @@ void run_stream_case(const StreamCase &c, const std::vector<MediaNode> &media,
             sensor = node("ov5693 2-0036");
             receiver = node(("ipu3-csi2 " + port).c_str());
             video = node(("ipu3-cio2 " + port).c_str());
+        } else if (route == "ImgU") {
+            // The ImgU media device, pipe 1's subdevice and its five nodes.
+            const MediaNode *imgu = find_role(media, tops, "imgu");
+            if (!imgu)
+                fail("NO_IMGU");
+            paths.push_back(imgu->path);
+            env.push_back("LAB_IMGU_MEDIA=" + imgu->path);
+            const std::pair<const char *, const char *> nodes[] = {
+                {"SUBDEV", "ipu3-imgu 1"}, {"INPUT", "ipu3-imgu 1 input"},
+                {"PARAMETERS", "ipu3-imgu 1 parameters"}, {"OUTPUT", "ipu3-imgu 1 output"},
+                {"VIEWFINDER", "ipu3-imgu 1 viewfinder"}, {"STAT", "ipu3-imgu 1 3a stat"}};
+            for (const auto &[variable, name] : nodes) {
+                paths.push_back(node(name));
+                env.push_back(std::string("LAB_IMGU_") + variable + "=" + node(name));
+            }
+            continue;
+        } else if (route == "ImgU pipe 0 input") {
+            // Only for the STREAMON the driver must refuse while pipe 1 streams.
+            paths.push_back(node("ipu3-imgu 0 input"));
+            env.push_back("LAB_IMGU0_INPUT=" + node("ipu3-imgu 0 input"));
+            continue;
         } else {
             fail("ROUTE");
         }

@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -19,6 +20,18 @@ BOOT_INPUTS = ("guest/cgroup_device.c", "guest/lab.h")
 LINUX = Path(os.environ.get("IRLUME_LAB_LINUX", "/tmp/opencode/irlume-r1-kernel"))
 HAVE_LINUX = (LINUX / "drivers/media/pci/intel/ipu3/ipu3-cio2.c").is_file()
 SIM_DIR = "drivers/media/test-drivers/book2-lab-sim"
+SCRATCH = Path("/tmp/opencode")
+
+
+def lab_scratch(test) -> Path:
+    """A private directory under SCRATCH, removed after TEST. Where SCRATCH is absent TEST skips: the build
+    script and the runner refuse any other scratch by the plan's rule, so no other directory can stand in."""
+    if not SCRATCH.is_dir():
+        test.skipTest(f"no {SCRATCH}: the build script and the runner refuse any scratch outside it, "
+                      "by the plan's rule")
+    temp = tempfile.TemporaryDirectory(dir=SCRATCH)
+    test.addCleanup(temp.cleanup)
+    return Path(temp.name).resolve()
 
 # The work-tree form of git reports the real contents of the lab directory, as git would.
 FAKE_GIT = """#!/bin/sh
@@ -380,45 +393,43 @@ class VerifierTests(unittest.TestCase):
         self.assertIn('grep -q ipa_proxy "$out/lab.list"', script)
 
     def test_build_refuses_inputs_overlapping_its_workspaces(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
-            root = Path(temp).resolve()
-            (root / "libcamera").mkdir()
-            inside = root / "linux-b03"
-            inside.mkdir()
-            (inside / "marker").write_text("pinned checkout\n")
-            result = run_build(root, inside, root / "libcamera", root / "build")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("overlaps build workspace", result.stderr)
-            self.assertTrue((inside / "marker").is_file())
-            self.assertFalse((root / "build").exists())
-            (root / "linux").mkdir()
-            result = run_build(root, root / "linux", root, root / "build")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("overlaps build workspace", result.stderr)
-            self.assertFalse((root / "build").exists())
+        root = lab_scratch(self)
+        (root / "libcamera").mkdir()
+        inside = root / "linux-b03"
+        inside.mkdir()
+        (inside / "marker").write_text("pinned checkout\n")
+        result = run_build(root, inside, root / "libcamera", root / "build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("overlaps build workspace", result.stderr)
+        self.assertTrue((inside / "marker").is_file())
+        self.assertFalse((root / "build").exists())
+        (root / "linux").mkdir()
+        result = run_build(root, root / "linux", root, root / "build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("overlaps build workspace", result.stderr)
+        self.assertFalse((root / "build").exists())
 
     def test_build_hashes_the_input_snapshot_before_building(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
-            root = Path(temp).resolve()
-            for name in ("linux", "libcamera"):
-                (root / name).mkdir()
-            out = root / "build"
-            result = run_build(root, root / "linux", root / "libcamera", out)
-            # The empty Linux tree stops the build at its first kernel step.
-            self.assertNotEqual(result.returncode, 0)
-            self.assertTrue((out / "inputs.sha256").is_file(), result.stderr)
-            boot = rd.HERE.parent / "1379-lab-boot"
-            lab = sorted(str(p.relative_to(rd.HERE)) for pattern in (
-                "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "verify_stream.py",
-                "kernel/book2-lab-sim/*", "guest/*", "lab/*", "libcamera/*", "contract/*") for p in rd.HERE.glob(pattern))
-            listed = [line.split("  ", 1) for line in (out / "inputs.sha256").read_text().splitlines()]
-            self.assertEqual(sorted(name for _, name in listed[:len(lab)]), lab)
-            self.assertEqual([name for _, name in listed[len(lab):]], list(BOOT_INPUTS))
-            for i, (digest, name) in enumerate(listed):
-                source = (boot if i >= len(lab) else rd.HERE) / name
-                copy = out / "inputs" / source.relative_to(rd.HERE.parent)
-                self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), digest, name)
-                self.assertEqual(copy.read_bytes(), source.read_bytes(), name)
+        root = lab_scratch(self)
+        for name in ("linux", "libcamera"):
+            (root / name).mkdir()
+        out = root / "build"
+        result = run_build(root, root / "linux", root / "libcamera", out)
+        # The empty Linux tree stops the build at its first kernel step.
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((out / "inputs.sha256").is_file(), result.stderr)
+        boot = rd.HERE.parent / "1379-lab-boot"
+        lab = sorted(str(p.relative_to(rd.HERE)) for pattern in (
+            "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "verify_stream.py",
+            "kernel/book2-lab-sim/*", "guest/*", "lab/*", "libcamera/*", "contract/*") for p in rd.HERE.glob(pattern))
+        listed = [line.split("  ", 1) for line in (out / "inputs.sha256").read_text().splitlines()]
+        self.assertEqual(sorted(name for _, name in listed[:len(lab)]), lab)
+        self.assertEqual([name for _, name in listed[len(lab):]], list(BOOT_INPUTS))
+        for i, (digest, name) in enumerate(listed):
+            source = (boot if i >= len(lab) else rd.HERE) / name
+            copy = out / "inputs" / source.relative_to(rd.HERE.parent)
+            self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), digest, name)
+            self.assertEqual(copy.read_bytes(), source.read_bytes(), name)
 
     def test_build_reads_inputs_only_from_the_snapshot(self):
         script = (rd.HERE / "build_discovery_guest.sh").read_text()
@@ -478,13 +489,22 @@ class VerifierTests(unittest.TestCase):
             rd.qemu_args(build / "bzImage", build / "stock.cpio", serial_path, "topology", NONCE)
 
 
+class ScratchTests(unittest.TestCase):
+    def test_a_test_needing_the_scratch_skips_where_it_is_absent(self):
+        with unittest.mock.patch.object(sys.modules[__name__], "SCRATCH", Path("/nonexistent/opencode")):
+            with self.assertRaisesRegex(unittest.SkipTest, "refuse any scratch outside it, by the plan's rule"):
+                lab_scratch(self)
+        if SCRATCH.is_dir():
+            work = lab_scratch(self)
+            self.assertTrue(work.is_dir())
+            self.assertEqual(work.parent, SCRATCH.resolve())
+
+
 class BuildTests(unittest.TestCase):
     """The build script with fake git, make and pgrep; the lab tool, compilers and cpio tools are real."""
 
     def scratch(self) -> Path:
-        temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
-        self.addCleanup(temp.cleanup)
-        return Path(temp.name).resolve()
+        return lab_scratch(self)
 
     def make_log(self, root: Path) -> list[str]:
         log = root / "make.log"
@@ -677,9 +697,7 @@ class EvidenceTests(unittest.TestCase):
     """The owner's rule: evidence is a full build; a development switch admits fewer images and stamps the run."""
 
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
+        self.root = lab_scratch(self)
         template = self.root / "serial.template"
         template.write_text(stream_ir(nonce="@NONCE@"))
         qemu = self.root / "qemu"
@@ -740,6 +758,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(lines[0], (receipt / rd.DEVELOPMENT_STAMP).read_text().rstrip("\n"))
         self.assertEqual(lines[0], f"development run of stream-ir from {build}: not evidence")
         self.assertRegex(lines[1], r"^[0-9a-f]{32} stream-ir$")
+        self.assertEqual(lines[2], rd.judged_by())
 
     def test_an_evidence_receipt_keeps_its_form(self):
         build = self.build(rd.EVIDENCE_IMAGES)
@@ -747,9 +766,37 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.main(str(build), str(receipt), "stream-ir")[0], 0)
         lines = (receipt / "verified.txt").read_text().splitlines()
         self.assertRegex(lines[0], r"^[0-9a-f]{32} stream-ir$")
-        self.assertEqual(tuple(lines[1:]), rd._stream().STREAM_CASES["stream-ir"].events + tuple(
-            line for line in lines[1:] if line.startswith("1 ")))
+        self.assertEqual(lines[1], rd.judged_by())
+        self.assertEqual(tuple(lines[2:]), rd._stream().STREAM_CASES["stream-ir"].events + tuple(
+            line for line in lines[2:] if line.startswith("1 ")))
         self.assertFalse(any("evelopment" in line for line in lines))
+
+    def test_a_receipt_names_the_digests_of_the_files_that_judged_it(self):
+        # The verdict is bound to the checkout that ran: the verifier, the runner, the three contract files and
+        # the boot runner's serial helpers, which both verifiers read the serial log through.
+        build = self.build(rd.EVIDENCE_IMAGES)
+        receipt = self.root / "receipt"
+        self.assertEqual(self.main(str(build), str(receipt), "stream-ir")[0], 0)
+        line = (receipt / "verified.txt").read_text().splitlines()[1]
+        judges = rd.parse_judged_by(line)
+        self.assertEqual(list(judges), ["verify_stream.py", "run_discovery.py", "contract/expected-stream.txt",
+                                       "contract/expected-effects.txt", "contract/front.contract",
+                                       "../1379-lab-boot/run_guest.py"])
+        self.assertEqual(list(judges), list(rd.JUDGES))
+        for name, digest in judges.items():
+            self.assertEqual(digest, hashlib.sha256((rd.HERE / name).read_bytes()).hexdigest(), name)
+        self.assertEqual((rd.HERE / "../1379-lab-boot/run_guest.py").resolve(),
+                         Path(rd.run_guest.__file__).resolve())
+        # A line of another shape is no such line: a receipt of the first proof has none.
+        for other in ("PID1", "0123456789abcdef0123456789abcdef stream-ir", line.replace("judged-by", "judged"),
+                      line + " extra", line.replace("=", "=0", 1), "judged-by", "judged-by  " + line[10:],
+                      line.replace("verify_stream.py", "verify stream.py"), line + " " + line.split(" ")[1]):
+            self.assertIsNone(rd.parse_judged_by(other), other)
+        # A line naming other files still parses, so a receipt judged under another list says which files.
+        fewer = rd.parse_judged_by(line.rsplit(" ", 1)[0])
+        self.assertEqual(list(fewer), list(rd.JUDGES[:-1]))
+        more = rd.parse_judged_by(line + " contract/other.txt=" + "0" * 64)
+        self.assertEqual(list(more), [*rd.JUDGES, "contract/other.txt"])
 
     def test_full_build_needs_no_switch_and_gets_no_stamp(self):
         build = self.build(rd.EVIDENCE_IMAGES)
@@ -775,6 +822,54 @@ class EvidenceTests(unittest.TestCase):
             rd.run_discovery(build, receipt, "stream-ir")
         self.assertTrue((receipt / "qemu.log").is_file())
         self.assertFalse((receipt / "verified.txt").exists())
+
+    def test_a_judging_file_changed_during_the_run_refuses_it(self):
+        # The receipt names the judges taken before the boot; one edited while the guest runs no longer judged
+        # it, so the run is refused and writes no verified.txt. The runner's HERE points at a copy of the six
+        # judging files in the test's own scratch, and the fake guest edits the copy: the checkout is never
+        # written.
+        lab = self.root / "lab"
+        for name in rd.JUDGES:
+            (lab / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(rd.HERE / name, lab / name)
+        patch = unittest.mock.patch.object(rd, "HERE", lab)
+        patch.start()
+        self.addCleanup(patch.stop)
+        judge = lab / "contract" / "front.contract"
+        self.assertTrue(judge.resolve().is_relative_to(self.root.resolve()))
+        qemu = self.root / "qemu"
+        qemu.write_text(FAKE_QEMU.replace("@TEMPLATE@", str(self.root / "serial.template")) +
+                        f"[ \"$1\" = --version ] || printf '# edited\\n' >>'{judge}'\n")
+        build = self.build(rd.EVIDENCE_IMAGES)
+        receipt = self.root / "receipt"
+        before = rd.judged_by()
+        # The refusal names the file whose digest changed, and no other.
+        with self.assertRaisesRegex(ValueError, "^a judging file changed during the run: contract/front\\.contract$"):
+            rd.run_discovery(build, receipt, "stream-ir")
+        self.assertNotEqual(rd.judged_by(), before)
+        self.assertTrue((receipt / "serial.log").is_file())
+        self.assertFalse((receipt / "verified.txt").exists())
+        # Unchanged during the run, the same run passes and names the judges as they were.
+        qemu.write_text(FAKE_QEMU.replace("@TEMPLATE@", str(self.root / "serial.template")))
+        rd.run_discovery(build, self.root / "receipt2", "stream-ir")
+        self.assertEqual((self.root / "receipt2" / "verified.txt").read_text().splitlines()[1], rd.judged_by())
+
+    def test_the_second_looks_refusal_states_how_the_guest_exited(self):
+        # A guest failure is not hidden behind the virtual machine's message: the refusal names both.
+        seen = self.root / "pgrep.seen"
+        pgrep = self.root / "pgrep"
+        pgrep.write_text(f"#!/bin/sh\nif [ -e '{seen}' ]; then echo 4242; exit 0; fi\n: >'{seen}'\nexit 1\n")
+        qemu = self.root / "qemu"
+        for status in (0, 3):
+            seen.unlink(missing_ok=True)
+            qemu.write_text(FAKE_QEMU.replace("@TEMPLATE@", str(self.root / "serial.template")) + f"exit {status}\n")
+            build = self.build(rd.EVIDENCE_IMAGES)
+            receipt = self.root / f"receipt{status}"
+            with self.assertRaisesRegex(ValueError, rf"another virtual machine runs on this host.*4242.*"
+                                                    rf"the guest exited with status {status}$"):
+                rd.run_discovery(build, receipt, "stream-ir")
+            self.assertFalse((receipt / "verified.txt").exists())
+            shutil.rmtree(build)
 
     def test_development_only_build_is_refused_with_the_switch(self):
         for images in (("bzImage", "sim.cpio"), rd.EVIDENCE_IMAGES):

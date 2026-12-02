@@ -9,8 +9,9 @@ connection opens (`request_with_reply_budget` in
 request comes out of the time left for the reply. The connect keeps its own
 separate 5 s cap (`CONNECT_TIMEOUT`), outside this budget. A closed, reset or
 stopped socket returns to the password at once; this budget is the only wait
-left when the daemon accepts and never answers. The value is 25 s. It changes only with a measurement
-recorded in the table below, and the change cites its row.
+left when the daemon accepts and never answers. The value is 25 s. It
+changes only with a measurement recorded in the table below, and the change
+cites its row.
 
 Every row timed with a command-line stand-in is context only. Until a
 harness times the module's own session-phase requests from `open_session`

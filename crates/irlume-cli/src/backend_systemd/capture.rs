@@ -271,8 +271,9 @@ impl<H: Host> Host for &mut H {
 /// A unit that is not running, the host's family that could not be
 /// identified, a read the snapshot could not make, a service `Environment`
 /// entry admission refuses, named by its key alone, a unit file, drop-in,
-/// command, condition, assert or service property admission requires empty
-/// that is not the family's stock one, named by its property alone, or, on
+/// command, condition, assert, configuration directory or service property
+/// admission requires empty that is not the family's stock one, named by its
+/// property alone, or, on
 /// a family with pacman's queries, a
 /// `pacman-conf DBPath` query that named no absolute directory.
 pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
@@ -308,6 +309,17 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
                 "{SERVICE_UNIT} {property}: not empty, as no stock unit has it; not captured"
             ));
         }
+    }
+    // The configuration directory, as admission compares it: by the
+    // stock value of the major the snapshot read against, never printed.
+    let stock = family
+        .major(&snapshot.manager.version)
+        .map(|major| major.stock)
+        .ok_or_else(|| format!("Manager.Version: {}", snapshot.manager.version))?;
+    if snapshot.service.config.configuration_directory != stock.configuration_directory {
+        return Err(format!(
+            "{SERVICE_UNIT} Service.ConfigurationDirectory: not the stock directory; not captured"
+        ));
     }
     // The directory alone is not what the query printed: a failed query is
     // refused, never written as a null directory, and the reply is kept.

@@ -291,6 +291,94 @@ fn stock_requires_allows_mount_ancestors_but_not_unrelated_units() {
     }
 }
 
+/// Under systemd 262 the mount units in the service's `Unit.Wants` follow
+/// the host's layout of `/tmp` and `/var/tmp`, so any mount of a parent
+/// directory of those paths, the root's `-.mount` included, is admitted
+/// and every other mount is not. The probe family reads past the edges and
+/// refuses at the standard base's environment.
+#[test]
+fn the_262_service_wants_follow_the_mount_layout_of_its_temporary_directories() {
+    let wants = |names: &[&str]| service("Unit", "Wants", typed("as", json!(names)));
+    let refusal = |name: &str, prepare: Box<dyn FnOnce(&mut Scripted)>| {
+        let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+        prepare(&mut host);
+        let (outcome, adapter) = admit(host);
+        outcome.expect_err(name);
+        adapter.report().refusal.clone().expect("named").0
+    };
+    for (name, names) in [
+        ("/tmp on /", &["-.mount", "irlumed.socket"][..]),
+        (
+            "/tmp as tmpfs",
+            &["-.mount", "irlumed.socket", "tmp.mount"][..],
+        ),
+        (
+            "a separate /var",
+            &["-.mount", "irlumed.socket", "tmp.mount", "var.mount"][..],
+        ),
+        (
+            "a separate /var/tmp",
+            &["-.mount", "irlumed.socket", "tmp.mount", "var-tmp.mount"][..],
+        ),
+    ] {
+        assert_eq!(
+            refusal(name, Box::new(wants(names))),
+            "Service.Environment",
+            "{name}"
+        );
+    }
+    for (name, names) in [
+        (
+            "home.mount",
+            &["-.mount", "home.mount", "irlumed.socket", "tmp.mount"][..],
+        ),
+        (
+            "a mount below a temporary directory",
+            &["-.mount", "irlumed.socket", "tmp-x.mount", "tmp.mount"][..],
+        ),
+        (
+            "a duplicate mount",
+            &["-.mount", "-.mount", "irlumed.socket", "tmp.mount"][..],
+        ),
+        (
+            "a duplicate socket",
+            &["-.mount", "irlumed.socket", "irlumed.socket", "tmp.mount"][..],
+        ),
+        ("no irlumed.socket", &["-.mount", "tmp.mount"][..]),
+        (
+            "another unit",
+            &["-.mount", "irlumed.socket", "tmp.mount", "x.service"][..],
+        ),
+    ] {
+        assert_eq!(
+            refusal(name, Box::new(wants(names))),
+            "Unit.Wants",
+            "{name}"
+        );
+    }
+}
+
+/// Debian's systemd 252 has no mount-derived `Wants`: its stock list is
+/// compared exactly, so an extra `-.mount` is refused.
+#[test]
+fn the_252_service_wants_are_compared_exactly() {
+    for names in [
+        &["-.mount", "irlumed.socket", "tmp.mount"][..],
+        &["irlumed.socket"][..],
+        &["irlumed.socket", "tmp.mount", "var-tmp.mount"][..],
+    ] {
+        let (property, _, reason) = refused_with(
+            &names.join(" "),
+            service("Unit", "Wants", typed("as", json!(names))),
+        );
+        assert_eq!(
+            (property.as_str(), reason),
+            ("Unit.Wants", PlatformReason::Unsupported),
+            "{names:?}"
+        );
+    }
+}
+
 #[test]
 fn effective_units_cannot_start_stop_or_trigger_another_service() {
     for (unit, property, value) in [
@@ -1701,6 +1789,23 @@ fn a_capture_refuses_a_drop_in_other_than_the_stock_one_by_property_alone() {
     assert_eq!(
         captured["RUNNING"][SERVICE_UNIT]["Unit"]["DropInPaths"],
         path(&[])
+    );
+}
+
+/// A `ConfigurationDirectory` other than the stock one is refused by the
+/// capture as admission refuses it, by its property alone.
+#[test]
+fn a_capture_refuses_a_non_stock_configuration_directory() {
+    capture_refuses(
+        "an administrator's configuration directory",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "ConfigurationDirectory",
+            typed("as", json!(["customer-project"])),
+        ),
+        "Service.ConfigurationDirectory",
+        &["customer-project"],
     );
 }
 

@@ -102,8 +102,13 @@ pub struct StockUnits {
 /// The loaded-unit values the systemd adapter compares with the stock units.
 #[derive(Debug)]
 pub struct StockUnitValues {
-    /// The service's `Unit.Wants`.
+    /// The service's `Unit.Wants`, without the mount units
+    /// [`service_wants_mounts`](Self::service_wants_mounts) allows.
     pub service_wants: &'static [&'static str],
+    /// The paths whose mounts systemd adds to the service's `Unit.Wants`
+    /// as the host lays them out: the mount unit of any of their parent
+    /// directories, `-.mount` for `/` included, may be there and no other.
+    pub service_wants_mounts: &'static [&'static str],
     /// The service's `Unit.RequiresMountsFor`.
     pub service_mounts: &'static [&'static str],
     /// The units every loaded unit's `Unit.Requires` must include.
@@ -116,6 +121,8 @@ pub struct StockUnitValues {
     pub restart: &'static str,
     /// `Service.NotifyAccess`.
     pub notify_access: &'static str,
+    /// `Service.ConfigurationDirectory`.
+    pub configuration_directory: &'static [&'static str],
     /// `Service.ConfigurationDirectoryMode`.
     pub configuration_directory_mode: u32,
 }
@@ -124,12 +131,14 @@ pub struct StockUnitValues {
 /// `irlumed.socket` load under systemd 252.
 pub const STOCK_V1: StockUnitValues = StockUnitValues {
     service_wants: &["irlumed.socket", "tmp.mount"],
+    service_wants_mounts: &[],
     service_mounts: &["/etc/irlume", "/var/tmp"],
     base_requires: &["-.mount", "sysinit.target", "system.slice"],
     conflicts: &["shutdown.target"],
     service_type: "simple",
     restart: "on-failure",
     notify_access: "main",
+    configuration_directory: &["irlume"],
     configuration_directory_mode: 0o755,
 };
 
@@ -148,6 +157,11 @@ pub const STOCK_V1: StockUnitValues = StockUnitValues {
 /// mount units of `/tmp` and `/var/tmp` are both in `Wants`: on the captured host
 /// `/tmp` is a tmpfs (`tmp.mount`) and `/var/tmp` is a directory on the root
 /// filesystem (`-.mount`), as `findmnt /tmp` and `findmnt -T /var/tmp` show.
+/// Which mount units those are depends on the host's layout:
+/// `unit_add_mount_dependencies` in systemd's `src/core/unit.c` (v256 to
+/// v262) adds the loaded mount unit of every prefix of each path, `/`
+/// included. So `Wants` holds `irlumed.socket` and any of those mounts,
+/// which [`StockUnitValues::service_wants_mounts`] names by path.
 /// Under systemd 252 on Debian 12 the published capture has
 /// `RequiresMountsFor` `/var/tmp`, `/etc/irlume` and `Wants`
 /// `irlumed.socket`, `tmp.mount`.
@@ -157,13 +171,15 @@ pub const STOCK_V1: StockUnitValues = StockUnitValues {
 /// unit with this table and could not run before it; the fixture confirms
 /// them.
 pub const STOCK_262: StockUnitValues = StockUnitValues {
-    service_wants: &["-.mount", "irlumed.socket", "tmp.mount"],
+    service_wants: &["irlumed.socket"],
+    service_wants_mounts: &["/tmp", "/var/tmp"],
     service_mounts: &["/etc/irlume"],
     base_requires: STOCK_V1.base_requires,
     conflicts: STOCK_V1.conflicts,
     service_type: STOCK_V1.service_type,
     restart: STOCK_V1.restart,
     notify_access: STOCK_V1.notify_access,
+    configuration_directory: STOCK_V1.configuration_directory,
     configuration_directory_mode: STOCK_V1.configuration_directory_mode,
 };
 
@@ -912,6 +928,9 @@ mod tests {
             DEBIAN_12.systemd[0].socket_service_absent
         );
         assert_eq!(major.stock.service_wants, STOCK_262.service_wants);
+        assert_eq!(major.stock.service_wants, ["irlumed.socket"]);
+        assert_eq!(major.stock.service_wants_mounts, ["/tmp", "/var/tmp"]);
+        assert!(DEBIAN_12.systemd[0].stock.service_wants_mounts.is_empty());
         assert_eq!(major.stock.service_mounts, STOCK_262.service_mounts);
         assert_eq!(ARCH.systemd.len(), 1);
         // No row, so admission on Arch refuses at the row check.

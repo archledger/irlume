@@ -545,7 +545,7 @@ pub(crate) fn admit(
     if config.dynamic_user {
         return refuse(Unsupported, "Service.DynamicUser", "true".to_owned());
     }
-    if config.configuration_directory.as_slice() != ["irlume"] {
+    if config.configuration_directory != stock_values.configuration_directory {
         return refuse(
             Unsupported,
             "Service.ConfigurationDirectory",

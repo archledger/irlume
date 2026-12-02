@@ -704,18 +704,36 @@ impl<H: Host> Systemd<H> {
         service: bool,
         stock: &StockUnitValues,
     ) -> Result<Vec<String>, (&'static str, Unread)> {
-        let (wants, mounts, triggers, triggered_by): (&[_], &[_], &[_], &[_]) = if service {
-            (
-                stock.service_wants,
-                stock.service_mounts,
-                &[],
-                &[SOCKET_UNIT],
-            )
-        } else {
-            (&[], &[SOCKET_PATH], &[SERVICE_UNIT], &[])
-        };
+        let (wants, wants_mounts, mounts, triggers, triggered_by): (&[_], &[_], &[_], &[_], &[_]) =
+            if service {
+                (
+                    stock.service_wants,
+                    stock.service_wants_mounts,
+                    stock.service_mounts,
+                    &[],
+                    &[SOCKET_UNIT],
+                )
+            } else {
+                (&[], &[], &[SOCKET_PATH], &[SERVICE_UNIT], &[])
+            };
+        // The mount of any parent directory of a path systemd wants mounted
+        // for this unit, `-.mount` for `/` included, as the host lays the
+        // paths out. Every other name is compared exactly, once each.
+        let wanted_mounts = mount_units(wants_mounts, true);
+        let found = self.names(object, "Unit", "Unit.Wants")?;
+        let fixed = found
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !wanted_mounts.iter().any(|mount| mount == name));
+        if found.windows(2).any(|pair| pair[0] == pair[1]) || !fixed.eq(wants.iter().copied()) {
+            return Err((
+                "Unit.Wants",
+                Unread::Manager(
+                    "the loaded unit has different dependencies from the stock unit".to_owned(),
+                ),
+            ));
+        }
         for (property, expected) in [
-            ("Unit.Wants", wants),
             ("Unit.RequiresMountsFor", mounts),
             ("Unit.Conflicts", stock.conflicts),
             ("Unit.ConflictedBy", &[]),
@@ -744,15 +762,7 @@ impl<H: Host> Systemd<H> {
             }
         }
         let requires = self.names(object, "Unit", "Unit.Requires")?;
-        // These are the fixed, validated absolute paths above. Their
-        // components need no systemd path escaping other than `/` to `-`.
-        let allowed_mounts: Vec<_> = mounts
-            .iter()
-            .flat_map(|path| Path::new(path).ancestors())
-            .filter_map(|path| path.to_str()?.strip_prefix('/'))
-            .filter(|path| !path.is_empty())
-            .map(|path| format!("{}.mount", path.replace('/', "-")))
-            .collect();
+        let allowed_mounts = mount_units(mounts, false);
         let base = stock.base_requires;
         if !base
             .iter()
@@ -2313,4 +2323,20 @@ pub(crate) fn exec_descriptor(
         });
     }
     irlume_common::process::output_until(&mut command, deadline)
+}
+
+/// The mount unit names of `paths` and of each of their parent directories,
+/// with `-.mount` for `/` when `root` is set. The paths are the stock
+/// table's fixed, validated absolute paths, whose components need no systemd
+/// path escaping other than `/` to `-`.
+fn mount_units(paths: &[&str], root: bool) -> Vec<String> {
+    paths
+        .iter()
+        .flat_map(|path| Path::new(path).ancestors())
+        .filter_map(|path| path.to_str()?.strip_prefix('/'))
+        .filter_map(|path| match path {
+            "" => root.then(|| "-.mount".to_owned()),
+            path => Some(format!("{}.mount", path.replace('/', "-"))),
+        })
+        .collect()
 }

@@ -105,16 +105,22 @@ LiteRT preflight and status on Debian 12 with LightDM now refuse two kinds
 of install they used to admit. Both fail closed and affect LiteRT only;
 `set hybrid --yes` reads neither.
 
-- The complete LightDM private PAM view is checked: every file of the
-  generated view, LightDM's unit and irlume's `50-irlume-pam.conf`
-  drop-in, which makes every LightDM start prepare the view first, matched
-  against their package records, and the packaged
-  `pam_irlume_view.so` detach module. An install whose generated view is
-  missing or untrusted is not admitted until the view is regenerated with
-  `sudo irlume login lightdm-prestart lightdm.service`. Every LightDM start
-  runs the same command first, so a LightDM restart also regenerates
-  it, but a restart ends every running graphical session; prefer the
-  command. To roll back, reinstall the previous package version.
+- LightDM's private PAM view is checked in full. LightDM's loaded unit
+  must carry irlume's `50-irlume-pam.conf` drop-in, which makes every
+  LightDM start prepare the view first. That drop-in and the packaged
+  `pam_irlume_view.so` detach module must match their package records.
+  The generated view itself (its policy, root files, the stacks they
+  include and the retained module copy) is validated separately through
+  trusted reads. An install whose view is missing or untrusted is not
+  admitted until the view is regenerated with
+  `sudo irlume login lightdm-prestart lightdm.service`. A LightDM restart
+  also regenerates it, but ends every running graphical session; prefer
+  the command. To roll back, follow
+  [Rollback and legacy downgrade](#rollback-and-legacy-downgrade): confirm
+  active Hybrid before any package replacement, and run its legacy
+  downgrade check before replacing the capable base with a stable-only
+  package. Return to a package you kept and verified as known good, not
+  merely one with a lower version number.
 - The host's `/usr/lib/x86_64-linux-gnu/libc.so.6` and
   `/usr/lib/x86_64-linux-gnu/libstdc++.so.6` must define at least
   Debian 12's symbol floor for the payload runtime: GLIBC_2.36,
@@ -137,17 +143,44 @@ steps.
 
 ### Build and check
 
-Build as an ordinary user in a scratch directory, from
-`packaging/arch-git/PKGBUILD` (the nightly recipe, which builds `main`;
-the release recipe `packaging/arch/PKGBUILD` takes the same variable):
+Build as an ordinary user, in one shell, from the top of an irlume
+checkout. Copy the nightly recipe `packaging/arch-git/PKGBUILD` and its
+install script to a scratch directory:
 
 ```sh
-IRLUME_LITERT_CAPABLE=1 makepkg --cleanbuild
-python3 -B packaging/arch/test-litert-packages.py --base irlume-git-<version>-x86_64.pkg.tar.zst
+repo=$PWD
+scratch=$(mktemp -d)
+cp packaging/arch-git/PKGBUILD packaging/arch-git/irlume.install "$scratch"/
 ```
 
-Without the variable the recipe and its output are unchanged. The capable
-base adds the activation receipt and the ORT drop-in, provides exactly one
+The recipe's first source fetches GitHub `main`. To build an unmerged
+development branch instead, change only the scratch copy's first Git source
+to the checkout and its current branch; the tracked recipe stays as it is.
+`git+file` builds the branch's committed tip, not uncommitted changes:
+
+```sh
+branch=$(git -C "$repo" branch --show-current)
+sed -i 's|^source=("irlume::git+https://github\.com/archledger/irlume\.git#branch=main"|source=("irlume::git+file://'"$repo"'#branch='"$branch"'"|' "$scratch/PKGBUILD"
+grep -n '^source=' "$scratch/PKGBUILD"
+```
+
+Then build and check the base:
+
+```sh
+(cd "$scratch" && IRLUME_LITERT_CAPABLE=1 makepkg --cleanbuild)
+base=$(cd "$scratch" && IRLUME_LITERT_CAPABLE=1 makepkg --packagelist | grep '/irlume-git-[0-9][^/]*$')
+python3 -B "$repo/packaging/arch/test-litert-packages.py" --base "$base"
+```
+
+`makepkg --packagelist`, run in the scratch directory after the build,
+prints the exact paths of the archives it wrote, also when `makepkg.conf`
+sets `PKGDEST`. The checker and the build script must come from the commit
+that was built: its short hash follows `.g` in the package version. The
+release recipe `packaging/arch/PKGBUILD` takes the same variable.
+
+Without the variable the recipe and its output are unchanged: the build is
+a standard base. The capable base adds the activation receipt and the ORT
+drop-in, provides exactly one
 `irlume-backend-activation-v1-<receipt sha256>`, and provides exactly one
 `irlume-litert-abi-v1=<MAJOR.MINOR.PATCH>`, the Cargo application version of
 the tree being built. A capable build refuses a Cargo version with a
@@ -156,17 +189,25 @@ as the start of a release. Revisit that rule before any `-rc` capable build.
 The provide is build-time evidence, not proof about the binary; the
 daemon's byte-equal ABI check at start-up stays the final gate.
 
-Build the payload from the same nFPM manifest as Debian's, with nFPM 2.47.0
-(the Debian lane's pin), `bsdtar`, `vercmp`, `gpgv`, `zstd` and `tar` on
-`PATH`, the private inputs described above and a mode-0700 output directory:
+Build the payload from the same nFPM manifest as Debian's, with `nfpm`,
+`bsdtar`, `vercmp`, `gpgv`, `zstd` and `tar` on `PATH`. The script checks
+that the tools exist, not their versions; the Arch lane was tested with
+nFPM 2.47.0, the Debian lane's pin. Set the three paths to the private
+inputs described above and a new private output directory, which the
+script requires to be mode 0700, then run from the checkout:
 
 ```sh
+payload_dir=/path/to/private/payload
+offer_dir=/path/to/private/offer
+out=/path/to/private/out
+install -d -m 0700 "$out"
 bash packaging/debian/build-litert-backend.sh --format archlinux \
-    /private/irlume-git-<version>-x86_64.pkg.tar.zst \
-    /private/payload /private/offer /private/out
+    "$base" "$payload_dir" "$offer_dir" "$out"
+full=${base##*/irlume-git-}
+full=${full%-x86_64.pkg.tar.zst}
+payload=$out/irlume-litert-backend-$full-x86_64.pkg.tar.zst
 python3 -B packaging/arch/test-litert-packages.py \
-    --base /private/irlume-git-<version>-x86_64.pkg.tar.zst \
-    --payload /private/out/irlume-litert-backend-<version>-x86_64.pkg.tar.zst
+    --base "$base" --payload "$payload"
 ```
 
 The payload takes the base's full version (`[epoch:]pkgver-pkgrel`) as its
@@ -177,8 +218,9 @@ pkgver. An `irlume-git` base with an epoch cannot pair, because its
 `irlume=` provide carries no epoch; both the script and the checker refuse
 it.
 
-The checker runs as an ordinary user and refuses root. It compares the
-runtime and six models with the repository's pins, the package metadata
+Run the checker as an ordinary user; its runtime load refuses root. It
+compares the runtime and six models with the repository's pins, the package
+metadata
 with an allowlist, and the runtime's symbol needs with the Arch floor
 (GLIBC_2.34, GLIBCXX_3.4.30, CXXABI_1.3.8). It refuses any declared x86-64
 ISA need above the baseline; an absent ISA property passes and does not
@@ -193,22 +235,38 @@ tested.
 
 Installing changes the host. Do it only with the machine owner's explicit
 authorization, after verifying password sign-in and administrator recovery.
-Install the base first, then the payload:
+From the shell that built and checked the packages, install the base first,
+then the payload, then wire the login screen:
 
 ```sh
-sudo pacman -U irlume-git-<version>-x86_64.pkg.tar.zst
-sudo pacman -U irlume-litert-backend-<version>-x86_64.pkg.tar.zst
+sudo pacman -U "$base"
+sudo pacman -U "$payload"
 sudo irlume login enable --apply
+```
+
+The next step depends on the row.
+
+- Plasma Login (`arch-plasmalogin`): admission compares
+  `/etc/pam.d/plasmalogin` with the shared-stack recipe that
+  `login enable --apply` records in `/etc/irlume/login-recipes.json`. The
+  machine API's `irlume login apply` does not write that record, so a
+  stack wired only through it is refused by preflight as not the stack
+  irlume writes; run `sudo irlume login enable --apply` to record it.
+- LightDM (`arch-lightdm`): admission checks the private PAM view, as
+  [Debian 12 admission tightening](#debian-12-admission-tightening)
+  describes, not a recorded recipe. A LightDM that has not started since
+  the install has no view yet, so prepare it before preflight:
+  `sudo irlume login lightdm-prestart lightdm.service`. A LightDM restart
+  also prepares it, but ends every running graphical session.
+
+Then run the preflight:
+
+```sh
 sudo irlume auth backend preflight litert
 ```
 
-`login enable --apply` wires the login screen and records the shared-stack
-recipe admission compares against (`/etc/irlume/login-recipes.json`). The
-machine API's `irlume login apply` does not write that record, so a stack
-wired only through it is refused by preflight as not the stack irlume
-writes. Run `sudo irlume login enable --apply` to record it. A passing
-preflight is not a sign-in or qualification result. Select LiteRT with
-`sudo irlume auth backend set litert --yes` only under the rollback
+A passing preflight is not a sign-in or qualification result. Select LiteRT
+with `sudo irlume auth backend set litert --yes` only under the rollback
 preconditions below.
 
 ### Not verified
@@ -232,6 +290,9 @@ the APT package identity.
 
 ## Rollback and legacy downgrade
 
+Steps 1 and 2 apply to Debian and Arch. Step 3 and its check are
+Debian-only.
+
 1. Verify working password sign-in and administrator recovery. Use
    `sudo irlume auth backend set hybrid --yes`, then
    `irlume auth backend status`. If status does not confirm active Hybrid,
@@ -242,8 +303,9 @@ the APT package identity.
    enrollment. Do not remove it while LiteRT is selected. Package removal
    does not unload a running engine; a missing required asset fails the next
    LiteRT start or rebuild. Neither failure switches the machine to Hybrid.
-3. For replacement with a legacy stable-only package, use an administrator
-   maintenance window with no other backend, package or enrollment changes.
+3. Debian only: for replacement with a legacy stable-only package, use an
+   administrator maintenance window with no other backend, package or
+   enrollment changes.
    The check covers the stock service and canonical `/var/lib/irlume` layout.
    Do not use it to qualify custom units or relocated state.
    Run `sudo /usr/libexec/irlume/check-legacy-downgrade` on the current base
@@ -254,10 +316,19 @@ the APT package identity.
    version and resolve the state through supported account operations. Never
    delete profiles just to satisfy a package script.
 
-Direct replacement without this check is unsupported. Legacy binaries cannot
-complete removal from the inactive LiteRT store. Preview 1 is not an in-place
-migration source, including its profiles; restore the verified stable
-configuration and enroll afresh for LiteRT v1.
+On Debian, direct replacement without this check is unsupported. Legacy
+binaries cannot complete removal from the inactive LiteRT store. Preview 1
+is not an in-place migration source, including its profiles; restore the
+verified stable configuration and enroll afresh for LiteRT v1.
+
+On Arch, prefer staying on the current capable base. Confirm active Hybrid
+(step 1) before removing the payload or replacing the capable base, and
+remove the payload before the base it depends on. A build of the nightly
+recipe without `IRLUME_LITERT_CAPABLE=1` is a standard base: no receipt, no
+ORT drop-in and no capability, so the payload cannot stay installed with
+it. Arch packages have no legacy downgrade check. Installing an older Arch
+build that cannot handle retained LiteRT state in place of the capable base
+is not a validated downgrade path.
 
 ## Release holds
 

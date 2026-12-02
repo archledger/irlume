@@ -23082,23 +23082,12 @@ mod tests {
     fn a_password_seal_is_refused_while_the_name_resolves_to_another_uid() {
         use diagnostics::Owner;
         use irlume_common::diagnostics::OperationClass;
-        struct Tcti(Option<std::ffi::OsString>);
-        impl Drop for Tcti {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(previous) => std::env::set_var("IRLUME_TCTI", previous),
-                    None => std::env::remove_var("IRLUME_TCTI"),
-                }
-            }
-        }
         let _g = env_lock();
+        // The seal that goes on reaches `tpm::seal`, which opens the host's
+        // TPM unless `IRLUME_TCTI` names a transport (#1464).
+        let _tpm = NoTpm::install();
         let mut e = engine();
         let _sb = sandbox("seal-moved-account");
-        // The seal that goes on reaches `tpm::seal`, which opens the host's
-        // TPM unless `IRLUME_TCTI` names a transport (#1464). This one names
-        // none the TSS accepts, so no transport is created on any host.
-        let _tcti = Tcti(std::env::var_os("IRLUME_TCTI"));
-        std::env::set_var("IRLUME_TCTI", "invalid-irlume-test-tcti");
         let user = "nobody";
         let now = uid_of(user).expect("NSS account nobody");
         let password = || irlume_common::SecretBytes::new(b"a password".to_vec());
@@ -23136,9 +23125,12 @@ mod tests {
                     );
                 }
             }
-            if refused {
-                assert!(!irlume_core::keyring::has_sealed_password(user));
-            }
+            // Refused or gone on, nothing is sealed: the pinned transport
+            // cannot seal, so an envelope here means a seal got past it.
+            assert!(
+                !irlume_core::keyring::has_sealed_password(user),
+                "{registered}: a password was sealed"
+            );
         }
     }
 

@@ -399,7 +399,8 @@ display manager and the stock unit bytes from one table,
 `crates/irlume-common/src/backend_platform.rs`, instead of fixing Debian 12
 amd64, systemd 252 and LightDM in the code. Debian 12 with LightDM is its
 first row. `irlume auth backend status` and TUI Preferences show a tier,
-admitted or qualified, which is a label read from a qualification record
-and never decides a switch. The full amendment, with the table reference
+a label that never decides a switch: admitted, or qualified when a
+qualification record names the row, the build and the PAM stack. The tier
+read computes no PAM stack identity yet, so no row reads as qualified. The full amendment, with the table reference
 and the record format, follows with step 7 of the
 [LiteRT cross-distribution design](../../superpowers/specs/2026-12-01-litert-cross-distro-design.md).

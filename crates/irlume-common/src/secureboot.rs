@@ -488,9 +488,13 @@ fn read_efivar_utf16_in(efivars: &Path, name: &str) -> Option<String> {
     if data.len() < 2 {
         return None;
     }
+    // An odd trailing byte is not a UTF-16 unit: `as_chunks` leaves it in the
+    // remainder, which is dropped.
     let u16s: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&unit| u16::from_le_bytes(unit))
         .take_while(|&c| c != 0)
         .collect();
     String::from_utf16(&u16s).ok()
@@ -1089,7 +1093,7 @@ mod tests {
         // An unpaired UTF-16 surrogate (0xD800) cannot decode.
         write_var(&dir, LOADER_INFO_VAR, &0xD800u16.to_le_bytes());
         assert_eq!(loader_identity_in(&dir), None);
-        // Odd trailing byte: chunks_exact drops it; the rest still decodes.
+        // Odd trailing byte: the reader drops it; the rest still decodes.
         let mut odd: Vec<u8> = "ok".encode_utf16().flat_map(u16::to_le_bytes).collect();
         odd.push(0x00);
         write_var(&dir, STUB_INFO_VAR, &odd);

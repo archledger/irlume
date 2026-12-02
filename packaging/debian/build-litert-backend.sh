@@ -25,9 +25,9 @@ payload=$(realpath -e -- "$2")
 offer=$(realpath -e -- "$3")
 out=$(cd -- "$4" && pwd -P)
 [[ -f "$base" && -d "$payload" && -d "$offer" && "$(stat -c %a "$out")" == 700 ]]
-unpack=dpkg-deb
-[[ "$format" == archlinux ]] && unpack=bsdtar
-for tool in "$unpack" nfpm gpgv zstd tar; do command -v "$tool" >/dev/null; done
+tools=(dpkg-deb nfpm gpgv zstd tar)
+[[ "$format" == archlinux ]] && tools=(bsdtar vercmp nfpm gpgv zstd tar)
+for tool in "${tools[@]}"; do command -v "$tool" >/dev/null; done
 
 hash() { sha256sum < "$1" | cut -d ' ' -f1; }
 # app_version goes into the payload's ABI marker and is the base application's
@@ -65,6 +65,17 @@ else
     # nFPM writes pkgrel as an integer (strconv.Atoi), so 1.1 would become 1.
     [[ "$nfpm_release" =~ ^(0|[1-9][0-9]*)$ ]] ||
         die "the base's pkgrel '$nfpm_release' is not an integer nFPM writes back unchanged"
+    # pacman accepts a base for irlume=<full version> by its own name and
+    # version, or by a provision compared with vercmp (libalpm deps.c). An
+    # irlume-git with an epoch provides irlume=<pkgver> without it, which
+    # vercmp ranks lower, so that pair could never be installed.
+    if [[ "$pkgname" == irlume-git ]]; then
+        provided=$(values provides | sed -n 's/^irlume=//p')
+        [[ -n "$provided" && "$provided" != *$'\n'* ]] ||
+            die ".PKGINFO does not provide exactly one irlume=<version>"
+        [[ "$(vercmp "$provided" "$package_version")" == 0 ]] ||
+            die "pacman does not accept the base's provision irlume=$provided for irlume=$package_version: the payload could not be installed with it"
+    fi
     # The application version comes only from the base's one ABI provide,
     # declared from the Cargo.toml it was built from, never from pkgver.
     abi=$(values provides | grep -E '^irlume-litert-abi-v1' || true)

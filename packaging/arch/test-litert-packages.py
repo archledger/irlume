@@ -11,8 +11,10 @@ The base must carry the activation receipt the daemon reads
 (packaging/debian/build-deb.sh), with hashes equal to the archive's own
 daemon, service, socket and ORT drop-in; the units and the drop-in must be
 the repository's; .PKGINFO must provide exactly one
-irlume-backend-activation-v1-<sha256 of the receipt>; and the daemon must be
-stripped (no .symtab), so the hash is the installed file's. Archives are read
+irlume-backend-activation-v1-<sha256 of the receipt> and exactly one
+irlume-litert-abi-v1=<MAJOR.MINOR.PATCH>, the Cargo application version the
+payload marker is written from; and the daemon must be stripped (no .symtab),
+so the hash is the installed file's. Archives are read
 with bsdtar and the daemon with readelf.
 """
 
@@ -21,6 +23,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -38,6 +42,10 @@ SOCKET_PATH = "usr/lib/systemd/system/irlumed.socket"
 DROP_IN_PATH = "usr/lib/systemd/system/irlumed.service.d/10-ort.conf"
 RECEIPT_PATH = "usr/share/irlume/backend-activation-v1.json"
 CAPABILITY = "irlume-backend-activation-v1-"
+ABI = "irlume-litert-abi-v1"
+# The Cargo application version the base was built from, never its pkgver:
+# MAJOR.MINOR.PATCH, as the PKGBUILD's _irlume_app_version accepts it.
+ABI_PROVIDE = re.compile(rf"{re.escape(ABI)}=(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 RECEIPT_KEYS = ("version", "daemon_sha256", "service_sha256", "socket_sha256", "ort_drop_in_sha256")
 
 
@@ -133,6 +141,12 @@ def check_base(archive: Path) -> list[str]:
                 f".PKGINFO provides {capabilities}, not exactly one {CAPABILITY}<sha256 of the receipt>"
             )
 
+        abi = [value for value in provides if value.startswith(ABI)]
+        if len(abi) != 1:
+            problems.append(f".PKGINFO provides {abi}, not exactly one {ABI}=<application version>")
+        elif not ABI_PROVIDE.fullmatch(abi[0]):
+            problems.append(f".PKGINFO provides {abi[0]!r}, not {ABI}=<MAJOR.MINOR.PATCH application version>")
+
         sections = subprocess.run(
             ["readelf", "-S", "-W", str(tree / DAEMON_PATH)], capture_output=True, text=True,
         )
@@ -166,7 +180,14 @@ def synthetic_elf(symtab: bool) -> bytes:
     return header + names + symbols + table
 
 
-def build_archive(directory: Path, name: str, *, wrong_drop_in: bool = False, symtab: bool = False) -> Path:
+def build_archive(
+    directory: Path,
+    name: str,
+    *,
+    wrong_drop_in: bool = False,
+    symtab: bool = False,
+    abi: tuple[str, ...] = (f"{ABI}=0.16.0",),
+) -> Path:
     """A synthetic capable base package built with bsdtar."""
     tree = directory / name
     daemon = synthetic_elf(symtab)
@@ -180,8 +201,11 @@ def build_archive(directory: Path, name: str, *, wrong_drop_in: bool = False, sy
     receipt = receipt_line(sha256(daemon), sha256(SERVICE.read_bytes()), sha256(SOCKET.read_bytes()), drop_in_hash)
     files[RECEIPT_PATH] = (receipt, 0o644)
     files[".PKGINFO"] = (
-        f"pkgname = irlume-git\npkgver = 0.16.0-1\narch = x86_64\n"
-        f"provides = irlume=0.16.0\nprovides = {CAPABILITY}{sha256(receipt)}\n".encode(),
+        (
+            f"pkgname = irlume-git\npkgver = 0.16.0.r139.g3a88567d-1\narch = x86_64\n"
+            f"provides = irlume=0.16.0.r139.g3a88567d\nprovides = {CAPABILITY}{sha256(receipt)}\n"
+            + "".join(f"provides = {value}\n" for value in abi)
+        ).encode(),
         0o644,
     )
     for path, (data, mode) in files.items():
@@ -194,14 +218,100 @@ def build_archive(directory: Path, name: str, *, wrong_drop_in: bool = False, sy
     return archive
 
 
+PKGBUILD = ROOT / "packaging" / "arch" / "PKGBUILD"
+HASH_REFUSAL = "is not 64 lowercase hexadecimal characters"
+
+
+def run_pkgbuild_helper(script: str, *args: str, path: str | None = None) -> subprocess.CompletedProcess[str]:
+    """`script` in bash with errexit, as makepkg runs package(), after sourcing the PKGBUILD."""
+    env = None
+    if path is not None:
+        env = {"PATH": path, "LC_ALL": "C"}
+    return subprocess.run(
+        [shutil.which("bash") or "bash", "-c", f"set -o errexit -o errtrace; source \"$1\"; shift; {script}", "bash", str(PKGBUILD), *args],
+        capture_output=True, text=True, env=env,
+    )
+
+
+def pkgbuild_failures(directory: Path) -> list[str]:
+    """The capable block's helpers: one well-formed application version, and only 64-hex hashes."""
+    failures = []
+    show_version = '_irlume_app_version found "$1"; printf "%s" "$found"'
+    good = '[package]\nversion = "9.9.9"\n\n[workspace.package]\nversion = "0.16.0"\nedition = "2021"\n' \
+        '\n[workspace.dependencies]\nfoo = { version = "1.2.3" }\n[other]\nversion = "7.7.7"\n'
+    cases = [
+        ("version-correct", good, 0, "0.16.0"),
+        ("version-missing", '[workspace.package]\nedition = "2021"\n[package]\nversion = "0.16.0"\n', 1, None),
+        ("version-duplicate", '[workspace.package]\nversion = "0.16.0"\nversion = "0.16.1"\n', 1, None),
+        ("version-empty", '[workspace.package]\nversion = ""\n', 1, None),
+        ("version-short", '[workspace.package]\nversion = "0.16"\n', 1, None),
+        ("version-prerelease", '[workspace.package]\nversion = "0.16.0-rc.1"\n', 1, None),
+        ("version-leading-zero", '[workspace.package]\nversion = "0.016.0"\n', 1, None),
+        ("version-trailing", '[workspace.package]\nversion = "0.16.0" # x\n', 1, None),
+    ]
+    for name, text, expected, output in cases:
+        manifest = directory / f"{name}.toml"
+        manifest.write_text(text)
+        result = run_pkgbuild_helper(show_version, str(manifest))
+        if result.returncode != expected:
+            failures.append(f"{name}: exit {result.returncode}, expected {expected}\n{result.stderr}")
+        elif expected == 0 and result.stdout != output:
+            failures.append(f"{name}: printed {result.stdout!r}, expected {output!r}")
+        elif expected != 0 and "[workspace.package] version" not in result.stderr:
+            failures.append(f"{name}: refused without naming [workspace.package] version\n{result.stderr}")
+    result = run_pkgbuild_helper(show_version, str(directory / "absent.toml"))
+    if result.returncode != 1 or "[workspace.package] version" not in result.stderr:
+        failures.append(f"version-absent-file: exit {result.returncode}\n{result.stderr}")
+
+    # Exit 1 and the guard's own sentence: "command not found" (127) is not a refusal.
+    show_hash = '_irlume_sha256 digest "$1"; printf "%s" "$digest"'
+    data = directory / "hashed"
+    data.write_bytes(b"irlume\n")
+    result = run_pkgbuild_helper(show_hash, str(data))
+    if result.returncode != 0 or result.stdout != sha256(b"irlume\n"):
+        failures.append(f"hash-correct: exit {result.returncode}, printed {result.stdout!r}\n{result.stderr}")
+    result = run_pkgbuild_helper(show_hash, str(directory / "absent"))
+    if result.returncode != 1 or HASH_REFUSAL not in result.stderr:
+        failures.append(f"hash-absent-file: exit {result.returncode}\n{result.stderr}")
+    bin_dir = directory / "fake-bin"
+    bin_dir.mkdir()
+    for tool in ("cut", "awk", "cat"):
+        real = shutil.which(tool)
+        if real is None:
+            failures.append(f"hash fixtures need {tool}")
+            return failures
+        (bin_dir / tool).symlink_to(real)
+    for name, body in (
+        ("hash-empty", "exit 0"),
+        ("hash-uppercase", f"printf '%s  -\\n' {sha256(b'x').upper()}"),
+        ("hash-short", "printf 'abc  -\\n'"),
+        ("hash-failed", "exit 1"),
+    ):
+        fake = bin_dir / "sha256sum"
+        fake.write_text(f"#!/bin/bash\ncat > /dev/null\n{body}\n")
+        fake.chmod(0o755)
+        result = run_pkgbuild_helper(show_hash, str(data), path=str(bin_dir))
+        if result.returncode != 1 or HASH_REFUSAL not in result.stderr:
+            failures.append(f"{name}: exit {result.returncode}, printed {result.stdout!r}\n{result.stderr}")
+    return failures
+
+
 def self_test() -> int:
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        for name, options, expected in (
-            ("correct", {}, 0),
-            ("wrong-drop-in", {"wrong_drop_in": True}, 1),
-            ("unstripped", {"symtab": True}, 1),
+        # (name, options, exit, a diagnostic the refusal must print). A
+        # traceback is not a refusal: each refusal must name its reason.
+        for name, options, expected, diagnostic in (
+            ("correct", {}, 0, None),
+            ("wrong-drop-in", {"wrong_drop_in": True}, 1, "the receipt's ort_drop_in_sha256 is not the archive's file"),
+            ("unstripped", {"symtab": True}, 1, f"{DAEMON_PATH} has a .symtab"),
+            ("abi-missing", {"abi": ()}, 1, ABI),
+            ("abi-duplicate", {"abi": (f"{ABI}=0.16.0", f"{ABI}=0.16.0")}, 1, ABI),
+            ("abi-empty", {"abi": (f"{ABI}=",)}, 1, ABI),
+            ("abi-bare", {"abi": (ABI,)}, 1, ABI),
+            ("abi-package-version", {"abi": (f"{ABI}=0.16.0.r139.g3a88567d",)}, 1, ABI),
+            ("abi-release", {"abi": (f"{ABI}=0.16.0-1",)}, 1, ABI),
         ):
             archive = build_archive(directory, name, **options)
             result = subprocess.run(
@@ -209,6 +319,16 @@ def self_test() -> int:
             )
             if result.returncode != expected:
                 failures.append(f"{name}: exit {result.returncode}, expected {expected}\n{result.stderr}")
+            elif "Traceback" in result.stderr:
+                failures.append(f"{name}: the checker raised\n{result.stderr}")
+            elif expected == 0 and result.stdout != "ok\n":
+                failures.append(f"{name}: printed {result.stdout!r}, expected 'ok'")
+            elif diagnostic is not None and not any(
+                line.startswith("test-litert-packages: ") and diagnostic in line
+                for line in result.stderr.splitlines()
+            ):
+                failures.append(f"{name}: refused without the diagnostic {diagnostic!r}\n{result.stderr}")
+        failures += pkgbuild_failures(directory)
     for failure in failures:
         print(f"self-test: {failure}", file=sys.stderr)
     if not failures:

@@ -75,6 +75,36 @@ build() {
     cmake --build kcm-build
 }
 
+# The capable block's guards (IRLUME_LITERT_CAPABLE=1). Each sets the variable
+# named by $1 or says why and fails, so a malformed value stops makepkg rather
+# than being stamped into the receipt or a provides entry.
+_irlume_sha256() {
+    local _irlume_digest
+    _irlume_digest=$(sha256sum < "$2" | cut -d' ' -f1) || _irlume_digest=
+    if [[ ! $_irlume_digest =~ ^[0-9a-f]{64}$ ]]; then
+        printf '==> ERROR: the sha256 of %s is not 64 lowercase hexadecimal characters\n' "$2" >&2
+        return 1
+    fi
+    printf -v "$1" %s "$_irlume_digest"
+}
+
+# The Cargo application version the daemon is compiled with: its PAYLOAD_ABI is
+# "irlume-litert-v1 <CARGO_PKG_VERSION>\n", and every crate takes the root
+# [workspace.package] version. Not pkgver, which carries a VCS suffix in -git.
+_irlume_app_version() {
+    local _irlume_lines
+    local _irlume_pattern='^[[:space:]]*version[[:space:]]*=[[:space:]]*"((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))"[[:space:]]*$'
+    _irlume_lines=$(awk '
+        /^\[/ { section = $0; sub(/[[:space:]]*(#.*)?$/, "", section); next }
+        section == "[workspace.package]" && /^[[:space:]]*version[[:space:]]*=/
+    ' "$2" 2>/dev/null) || _irlume_lines=
+    if [[ -z $_irlume_lines || $_irlume_lines == *$'\n'* || ! $_irlume_lines =~ $_irlume_pattern ]]; then
+        printf '==> ERROR: %s needs exactly one [workspace.package] version = "MAJOR.MINOR.PATCH"\n' "$2" >&2
+        return 1
+    fi
+    printf -v "$1" %s "${BASH_REMATCH[1]}"
+}
+
 package_irlume() {
     optdepends=('fprintd: fingerprint companion factor')
     backup=('etc/pam.d/irlume-retry-reset')
@@ -146,16 +176,23 @@ package_irlume() {
         strip --strip-all "$pkgdir/usr/bin/irlumed"
         install -Dm0644 packaging/arch/10-ort.conf "$pkgdir/usr/lib/systemd/system/irlumed.service.d/10-ort.conf"
         local unit="$pkgdir/usr/lib/systemd/system" receipt="$pkgdir/usr/share/irlume/backend-activation-v1.json"
+        local daemon_sha service_sha socket_sha drop_in_sha receipt_sha app_version
+        _irlume_sha256 daemon_sha "$pkgdir/usr/bin/irlumed" || return 1
+        _irlume_sha256 service_sha "$unit/irlumed.service" || return 1
+        _irlume_sha256 socket_sha "$unit/irlumed.socket" || return 1
+        _irlume_sha256 drop_in_sha "$unit/irlumed.service.d/10-ort.conf" || return 1
         printf '{"version":1,"daemon_sha256":"%s","service_sha256":"%s","socket_sha256":"%s","ort_drop_in_sha256":"%s"}\n' \
-            "$(sha256sum < "$pkgdir/usr/bin/irlumed" | cut -d' ' -f1)" \
-            "$(sha256sum < "$unit/irlumed.service" | cut -d' ' -f1)" \
-            "$(sha256sum < "$unit/irlumed.socket" | cut -d' ' -f1)" \
-            "$(sha256sum < "$unit/irlumed.service.d/10-ort.conf" | cut -d' ' -f1)" > "$receipt"
+            "$daemon_sha" "$service_sha" "$socket_sha" "$drop_in_sha" > "$receipt"
         chmod 0644 "$receipt"
+        _irlume_sha256 receipt_sha "$receipt" || return 1
+        # The LiteRT payload writes its ABI marker from this provide, read from
+        # the tree built here.
+        _irlume_app_version app_version "$srcdir/irlume/Cargo.toml" || return 1
         # Appended by index, not with provides+=(...): makepkg --printsrcinfo
         # evaluates every provides+= line in a package function whatever its
         # condition, which would put an empty provides into .SRCINFO.
-        provides[${#provides[@]}]="irlume-backend-activation-v1-$(sha256sum < "$receipt" | cut -d' ' -f1)"
+        provides[${#provides[@]}]="irlume-backend-activation-v1-$receipt_sha"
+        provides[${#provides[@]}]="irlume-litert-abi-v1=$app_version"
     fi
     # tmpfiles.d: the setgid root:video lock directory for the IR-emitter
     # exclusion locks (#542). The daemon's bounding set has no CAP_CHOWN, so

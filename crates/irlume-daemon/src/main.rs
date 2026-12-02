@@ -23082,9 +23082,23 @@ mod tests {
     fn a_password_seal_is_refused_while_the_name_resolves_to_another_uid() {
         use diagnostics::Owner;
         use irlume_common::diagnostics::OperationClass;
+        struct Tcti(Option<std::ffi::OsString>);
+        impl Drop for Tcti {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => std::env::set_var("IRLUME_TCTI", previous),
+                    None => std::env::remove_var("IRLUME_TCTI"),
+                }
+            }
+        }
         let _g = env_lock();
         let mut e = engine();
         let _sb = sandbox("seal-moved-account");
+        // The seal that goes on reaches `tpm::seal`, which opens the host's
+        // TPM unless `IRLUME_TCTI` names a transport (#1464). This one names
+        // none the TSS accepts, so no transport is created on any host.
+        let _tcti = Tcti(std::env::var_os("IRLUME_TCTI"));
+        std::env::set_var("IRLUME_TCTI", "invalid-irlume-test-tcti");
         let user = "nobody";
         let now = uid_of(user).expect("NSS account nobody");
         let password = || irlume_common::SecretBytes::new(b"a password".to_vec());
@@ -23112,6 +23126,15 @@ mod tests {
                 let scope = state.begin_for(OperationClass::Status, Owner::Account(registered));
                 let response = dispatch_scoped(request, &peer(0), &mut e, &scope, None);
                 assert_eq!(moved(&response), refused, "{registered}: {response:?}");
+                // A seal that goes on may reach the TPM, but only through
+                // the transport pinned above.
+                if let Response::Error(message) = &response {
+                    assert!(
+                        !message.starts_with("tpm:")
+                            || message.contains("explicit transport IRLUME_TCTI"),
+                        "{registered}: {message}"
+                    );
+                }
             }
             if refused {
                 assert!(!irlume_core::keyring::has_sealed_password(user));

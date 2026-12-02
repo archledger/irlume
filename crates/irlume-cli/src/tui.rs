@@ -9254,6 +9254,14 @@ impl App {
                             printable(detail)
                         )));
                     }
+                    // So is a busy system manager's unconfirmed admission.
+                    (_, Some(TierLine::Unconfirmed { property, detail })) => {
+                        lines.push(Line::raw(format!(
+                            "  LiteRT: admission unconfirmed on this system ({}: {}).",
+                            printable(property),
+                            printable(detail)
+                        )));
+                    }
                     _ => {}
                 }
             }
@@ -27535,6 +27543,35 @@ mod tests {
             assert_eq!(text.matches(refusal).count(), 1, "{litert:?}: {text}");
             assert!(!text.contains("lock is not checked"), "{litert:?}: {text}");
         }
+    }
+
+    /// A busy system manager is shown as unconfirmed admission whatever the
+    /// install's eligibility, once, after the eligibility line.
+    #[test]
+    fn backend_page_shows_unconfirmed_admission_whatever_the_eligibility() {
+        let unconfirmed =
+            "LiteRT: admission unconfirmed on this system (Manager.NJobs: 1 job queued).";
+        let busy = || {
+            Some(TierLine::Unconfirmed {
+                property: "Manager.NJobs".to_owned(),
+                detail: "1 job queued".to_owned(),
+            })
+        };
+        for (litert, line) in UNLABELLED {
+            let text = backend_page_with(litert, busy());
+            let eligibility = text.find(line.trim_start());
+            let shown = text.find(unconfirmed);
+            assert!(
+                eligibility.is_some() && shown.is_some() && eligibility < shown,
+                "{litert:?}: {text}"
+            );
+            assert_eq!(text.matches(unconfirmed).count(), 1, "{litert:?}: {text}");
+            assert!(!text.contains("lock is not checked"), "{litert:?}: {text}");
+        }
+        // Where the selection needs preflight the eligibility line itself
+        // carries it, and nothing draws it again.
+        let text = backend_page_with(LiteRtEligibility::NeedsPreflight, busy());
+        assert_eq!(text.matches(unconfirmed).count(), 1, "{text}");
     }
 
     /// The tier runs the status admission, so Preferences reads it when the

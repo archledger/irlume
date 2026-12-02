@@ -9115,11 +9115,45 @@ impl FailureLineLimiter {
 ///
 /// [`single_line`]: irlume_common::single_line
 fn journal_prose(text: &str) -> String {
-    let visible: String = deny_reason(text)
+    let text = withhold_parsed_file_text(text);
+    let visible: String = deny_reason(&text)
         .chars()
         .filter(|&c| !is_invisible_format(c))
         .collect();
     irlume_common::single_line(&visible, 240)
+}
+
+/// The categories of error text whose detail is a parser's account of a file
+/// it read: [`irlume_common::Error::Protocol`] and the added-camera store's
+/// [`SecondaryStoreError::Corrupt`], as each displays. A JSON parse error
+/// quotes the value it rejects, so that detail can be any text from an
+/// enrollment or another stored file (#1457).
+///
+/// [`SecondaryStoreError::Corrupt`]: irlume_core::multi_camera::SecondaryStoreError::Corrupt
+const PARSED_FILE_CATEGORIES: [&str; 2] = ["protocol: ", "corrupt secondary store: "];
+
+/// `text` for the journal with the detail of a [`PARSED_FILE_CATEGORIES`]
+/// error left out: what comes before the first category, and the category,
+/// are kept. Where that detail ends cannot be told from the text, so
+/// everything after it goes. The reply keeps the whole text.
+fn withhold_parsed_file_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let detail = PARSED_FILE_CATEGORIES
+        .iter()
+        .filter_map(|category| text.find(category).map(|at| at + category.len()))
+        .min();
+    match detail {
+        Some(at) => format!("{}(detail not journaled)", &text[..at]).into(),
+        None => text.into(),
+    }
+}
+
+/// The journal line for an `UnsealPassword` whose capture or match failed
+/// before a decision; `hint` follows the error.
+fn unseal_password_failure_line(user: &str, error: &irlume_common::Error, hint: &str) -> String {
+    format!(
+        "irlumed: UnsealPassword: capture/auth failed for '{user}': {}{hint}",
+        withhold_parsed_file_text(&error.to_string())
+    )
 }
 
 /// Unicode format characters that change how a line renders without being
@@ -11940,7 +11974,7 @@ fn do_unseal_password_scoped(
             } else {
                 ""
             };
-            jout_warn!("irlumed: UnsealPassword: capture/auth failed for '{user}': {e}{hint}");
+            jout_warn!("{}", unseal_password_failure_line(user, &e, hint));
             note_engine_error(&e);
             return Response::Error(e.to_string());
         }
@@ -14901,6 +14935,93 @@ mod tests {
         assert_eq!(
             journal_prose("x\u{2028}y\u{85}z\nirlumed: forged"),
             "x y z irlumed: forged"
+        );
+    }
+
+    /// A marker that no fixed text in the crate contains, for a malformed
+    /// store to carry where a parser expects another type. Letters only:
+    /// `journal_prose` turns digits into an ellipsis, which would hide a
+    /// leak of a numeric marker.
+    fn generated_file_marker(what: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let seed = u64::from(nanos) << 32 | u64::from(std::process::id());
+        let letters: String = (0..16)
+            .map(|shift| char::from(b'g' + ((seed >> (shift * 4)) & 0xf) as u8))
+            .collect();
+        assert!(!letters.contains(|c: char| c.is_ascii_digit()));
+        format!("{what}-{letters}")
+    }
+
+    /// #1457: a parse error quotes a value from the file it read. Every
+    /// failure line renders through `journal_prose`, so none of them carries
+    /// that value, however the error reached the line: as the storage error,
+    /// wrapped as an enrollment error, after a handler's own words, or from
+    /// the added-camera store. The category and the handler's words stay.
+    #[test]
+    fn failure_lines_withhold_text_quoted_from_a_parsed_file() {
+        let marker = generated_file_marker("journal");
+        let parse = serde_json::from_str::<Vec<u8>>(&format!("\"{marker}\""))
+            .expect_err("a string where a sequence belongs does not parse");
+        assert!(parse.to_string().contains(&marker), "{parse}");
+        let protocol = irlume_common::Error::Protocol(parse.to_string());
+        let wrapped = irlume_common::Error::Enrollment(protocol.to_string());
+        let store = irlume_core::multi_camera::SecondaryStoreError::Corrupt(parse.to_string());
+        let replies = [
+            (protocol.to_string(), "protocol: "),
+            (wrapped.to_string(), "protocol: "),
+            (
+                format!("could not delete the profile of 'ghost': {protocol}"),
+                "could not delete the profile of 'ghost': protocol: ",
+            ),
+            (store.to_string(), "corrupt secondary store: "),
+            (
+                format!("could not bind the camera group: {store}"),
+                "could not bind the camera group: corrupt secondary store: ",
+            ),
+        ];
+        for (message, kept) in replies {
+            assert!(message.contains(&marker), "{message}");
+            let line = request_failure_line(
+                "ListProfiles",
+                Some("ghost"),
+                &Response::Error(message.clone()),
+            )
+            .expect("an error reply is journaled");
+            assert!(!line.contains(&marker), "{line}");
+            assert!(
+                line.starts_with(&format!("irlumed: ListProfiles for 'ghost' failed: {kept}")),
+                "{line}"
+            );
+        }
+        for error in [&protocol, &wrapped] {
+            for line in [
+                identify_failure_line("Identify", error),
+                no_decision_line("ghost", error),
+                unseal_password_failure_line("ghost", error, ""),
+            ] {
+                assert!(!line.contains(&marker), "{line}");
+                assert!(line.contains("protocol: "), "{line}");
+            }
+        }
+        // The categories are the errors' own Display prefixes.
+        assert_eq!(
+            PARSED_FILE_CATEGORIES,
+            [
+                irlume_common::Error::Protocol(String::new()).to_string(),
+                irlume_core::multi_camera::SecondaryStoreError::Corrupt(String::new()).to_string(),
+            ]
+        );
+        // Errors of other kinds keep their words.
+        assert_eq!(
+            request_failure_line(
+                "ListProfiles",
+                Some("ghost"),
+                &Response::Error("io: Permission denied".into())
+            )
+            .as_deref(),
+            Some("irlumed: ListProfiles for 'ghost' failed: io: Permission denied")
         );
     }
 
@@ -26729,6 +26850,88 @@ mod tests {
         assert_eq!(std::fs::read(&primary).unwrap(), bytes);
         assert!(!sb.dir.join("template-keys").join("ghost.json").exists());
         assert!(!sb.dir.join("recovery").join("ghost.json").exists());
+    }
+
+    /// #1457: requests other than `RecoverySetup` answer a malformed
+    /// enrollment with the storage error, whose parse text quotes a value
+    /// from the file. The reply keeps it; the journal line for it does not,
+    /// and still names the request, the account and the error's category.
+    #[test]
+    fn a_malformed_enrollment_value_never_reaches_a_request_failure_line() {
+        let _g = env_lock();
+        let mut e = engine();
+        let sb = sandbox("malformed-enrollment-journal");
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        let root = peer(0);
+        let primary = sb.dir.join("ghost.json");
+        let marker = generated_file_marker("malformed");
+        let bytes = format!(r#"{{"user":"ghost","profiles":"{marker}"}}"#).into_bytes();
+        std::fs::write(&primary, &bytes).unwrap();
+        assert!(
+            irlume_core::backend_enrollment::EnrollmentStore::HYBRID
+                .load("ghost")
+                .err()
+                .is_some_and(|e| e.to_string().contains(&marker)),
+            "the fixture's parse error must quote the marker for this test to mean anything"
+        );
+        let requests = [
+            Request::ListProfiles {
+                user: "ghost".into(),
+                structured_errors: false,
+                handles: false,
+                report_backend_generation: false,
+            },
+            Request::DeleteProfile {
+                user: "ghost".into(),
+                profile: "p".into(),
+            },
+            Request::DeleteScan {
+                user: "ghost".into(),
+                profile: "p".into(),
+                scan: "s".into(),
+            },
+            Request::RenameProfile {
+                user: "ghost".into(),
+                profile: "p".into(),
+                new_name: "q".into(),
+            },
+            Request::RenameScan {
+                user: "ghost".into(),
+                profile: "p".into(),
+                scan: "s".into(),
+                new_name: "t".into(),
+            },
+            Request::SetRequireEyesOpen {
+                user: "ghost".into(),
+                on: true,
+            },
+        ];
+        let mut quoted = Vec::new();
+        for request in requests {
+            let note = RequestFailureNote::for_request(&request, 0)
+                .expect("an enrollment request journals its failure");
+            invalidate_enrollment_summary("ghost");
+            let reply = dispatch(request, &root, &mut e);
+            let Some(line) = request_failure_line(note.label, note.account.as_deref(), &reply)
+            else {
+                continue;
+            };
+            assert!(!line.contains(&marker), "{line}");
+            if matches!(&reply, Response::Error(message) if message.contains(&marker)) {
+                // The category is kept, and so is what the line says first.
+                assert!(
+                    line.starts_with(&format!("irlumed: {} for 'ghost' failed: ", note.label)),
+                    "{line}"
+                );
+                assert!(line.contains("protocol: "), "{line}");
+                quoted.push(note.label);
+            }
+        }
+        assert!(
+            quoted.contains(&"ListProfiles"),
+            "ListProfiles must answer with the parse text for this test to mean anything: {quoted:?}"
+        );
+        assert_eq!(std::fs::read(&primary).unwrap(), bytes);
     }
 
     /// #1455: templates sealed under a key whose file is gone cannot be

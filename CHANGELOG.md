@@ -322,6 +322,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- irlumed's journal line for a failed request no longer quotes a value
+  from an enrollment or added-camera store that does not parse. The line
+  keeps the request, the account, the handler's words and the error's
+  category (`protocol:` or `corrupt secondary store:`) and leaves out the
+  parser's detail; the reply still carries it. This covers `ListProfiles`
+  and the other requests that return the storage error as it came (#1457).
+
 - `irlume diag`, `irlume deps` and the support report's `tpm_present` read
   irlumed's TPM as `irlume doctor` does, so a host whose TPM only irlumed
   can reach, through `IRLUME_TCTI` for example, no longer reports no TPM.

@@ -243,8 +243,10 @@ fn variable(data: &[u8]) -> Option<([u8; 16], String, &[u8])> {
     let data_len = usize::try_from(r.u64()?).ok()?;
     let name = r.take(name_len.checked_mul(2)?)?;
     let name: Vec<u16> = name
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&unit| u16::from_le_bytes(unit))
         .collect();
     let data = r.take(data_len)?;
     if !r.0.is_empty() {

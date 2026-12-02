@@ -685,9 +685,9 @@ pub fn md5sums_digest(md5sums: &[u8], path: &Path) -> io::Result<[u8; 16]> {
 /// with the given arguments, at its packaged path.
 ///
 /// # Errors
-/// A query that could not run, a malformed reply, or an owner whose
-/// `md5sums` has no line for the path. `Ok(None)` when `dpkg-query -S`
-/// finds no owner.
+/// A query that could not run, a `dpkg-query -S` that failed other than by
+/// exiting 1, a malformed reply, or an owner whose `md5sums` has no line
+/// for the path. `Ok(None)` only when `dpkg-query -S` exits 1: no owner.
 pub fn dpkg_shipped(
     path: &Path,
     query: &mut dyn FnMut(&[&str]) -> io::Result<std::process::Output>,
@@ -699,8 +699,19 @@ pub fn dpkg_shipped(
         )
     })?;
     let owner = query(&["-S", text])?;
-    if !owner.status.success() {
-        return Ok(None);
+    // dpkg-query(1), "EXIT STATUS": 1 is "no file or package being found"
+    // for `-S`; 2 is a fatal error, such as a database it could not read
+    // (dpkg 1.21.22, `src/query/main.c`: `searchfiles` counts unmatched
+    // patterns and `main` returns `!!ret`; `ohshit` exits 2).
+    match owner.status.code() {
+        Some(0) => {}
+        Some(1) => return Ok(None),
+        _ => {
+            return Err(io::Error::other(format!(
+                "package record: dpkg-query -S failed: {}",
+                owner.status
+            )))
+        }
     }
     if owner.stdout.len() > MAX_DPKG_REPLY {
         return Err(io::Error::new(
@@ -727,17 +738,75 @@ fn md5(bytes: &[u8]) -> [u8; 16] {
         9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
         15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
-    let table: Vec<u32> = (0..64)
-        .map(|i: u32| {
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "RFC 1321 defines K[i] as the integer part of 2^32 * |sin(i + 1)|"
-            )]
-            let k = (f64::from(i + 1).sin().abs() * 4_294_967_296.0) as u32;
-            k
-        })
-        .collect();
+    // RFC 1321 section 3.4's table T[1..64], the integer part of
+    // 2^32 * |sin(i)|, written out so that no floating-point library
+    // computes it; `md5_matches_the_rfc_1321_test_suite` checks it.
+    const TABLE: [u32; 64] = [
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
     let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     let mut message = bytes.to_vec();
     let bits = (bytes.len() as u64).wrapping_mul(8);
@@ -761,7 +830,7 @@ fn md5(bytes: &[u8]) -> [u8; 16] {
             };
             let rotated = a
                 .wrapping_add(f)
-                .wrapping_add(table[i])
+                .wrapping_add(TABLE[i])
                 .wrapping_add(words[g])
                 .rotate_left(SHIFT[i]);
             a = d;
@@ -4503,5 +4572,33 @@ mod tests {
         // No owner: no record.
         let none = dpkg_shipped(path, &mut |_| Ok(answer(1, ""))).unwrap();
         assert_eq!(none, None);
+    }
+
+    /// dpkg-query(1), bookworm's 1.21.22: `-S` exits 1 when no path matched
+    /// and 2 on a fatal error, such as a database it cannot read. Only the
+    /// first means no owner; any other failure, a signal included, is an
+    /// error and never "no package record".
+    #[test]
+    fn only_dpkg_query_s_exit_1_means_no_owner() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let path = Path::new("/usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so");
+        for (case, status) in [
+            ("exit 2", std::process::ExitStatus::from_raw(2 << 8)),
+            ("exit 3", std::process::ExitStatus::from_raw(3 << 8)),
+            ("killed by SIGKILL", std::process::ExitStatus::from_raw(9)),
+        ] {
+            let error = dpkg_shipped(path, &mut |_| {
+                Ok(std::process::Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr: b"dpkg-query: error: cannot open the database\n".to_vec(),
+                })
+            })
+            .expect_err(case);
+            assert!(
+                error.to_string().starts_with("package record: "),
+                "{case}: {error}"
+            );
+        }
     }
 }

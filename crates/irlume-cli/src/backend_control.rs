@@ -1097,6 +1097,35 @@ mod tests {
         assert!(!lines.join("\n").contains("not admitted"), "{lines:?}");
     }
 
+    /// A status that could not read the installed method keeps the admitted
+    /// tier line and says the check needs root.
+    #[test]
+    fn an_unperformed_method_check_keeps_the_admitted_tier_line() {
+        use irlume_common::backend_platform::ARCH;
+        let tier = resolve_tier(
+            Ok(&ARCH),
+            || {
+                Ok((
+                    "arch-plasmalogin",
+                    None,
+                    vec![Unperformed {
+                        check: "installed method",
+                        file: "/etc/irlume/method".into(),
+                    }],
+                ))
+            },
+            installed_tier,
+        );
+        assert_eq!(
+            status_tier_lines(tier.as_ref()),
+            [
+                "Tier: admitted, not yet live-qualified on this system",
+                LOCK_NOTE,
+                "  Not checked here (needs root): installed method (/etc/irlume/method); preflight, run by root, checks it.",
+            ]
+        );
+    }
+
     #[test]
     fn backend_payload_presence_never_replaces_preflight() {
         assert_eq!(

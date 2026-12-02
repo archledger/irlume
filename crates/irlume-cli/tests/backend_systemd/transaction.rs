@@ -6,6 +6,7 @@
 
 use super::admission::PACMAN_252;
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
+use super::backend_systemd::pam::Wiring;
 use super::backend_systemd::{Systemd, MANUAL_STOP, STOCK_PATH};
 use super::scripted::{arch_capable, Lock, Phase, Scripted, ARCH_262, BOOKWORM_252};
 use irlume_common::backend::{Backend, Selection, SelectionError};
@@ -439,6 +440,34 @@ fn a_failed_recheck_before_the_commit_publishes_nothing_and_resumes() {
         assert!(!host.asked("status"), "{name}: a resume observes nothing");
         assert!(host.asked("package-locks-released"), "{name}");
     }
+}
+
+/// A shared PAM stack that changes between the admission and the recheck
+/// is named as the PAM stack, not as the loaded units or the package.
+#[test]
+fn a_pam_stack_change_before_the_commit_is_named_as_pam() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    serving(&mut host);
+    host.script.pam_when_stopped.insert(
+        "plasmalogin",
+        Ok(Wiring::Recipe {
+            digest: "e".repeat(64),
+        }),
+    );
+    let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+    assert!(
+        matches!(
+            outcome,
+            Err(ActivationError::Recheck(RecheckReason::UnitsChanged))
+        ),
+        "{outcome:?}"
+    );
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, "/etc/pam.d/plasmalogin");
+    assert!(detail.contains("PAM stack"), "{detail}");
+    assert!(!detail.contains("loaded units"), "{detail}");
+    assert!(adapter.host.published.is_empty());
 }
 
 #[test]

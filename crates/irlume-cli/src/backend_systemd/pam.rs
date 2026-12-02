@@ -186,8 +186,19 @@ pub(crate) fn trusted_bytes(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Whether the file at `path`, read through `read`, holds the bytes its
-/// package shipped. `Ok(false)` when no package owns it or the bytes differ.
+/// What a file's package record says of its bytes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ShippedFile {
+    /// The bytes its package shipped.
+    #[default]
+    Matches,
+    /// A package owns it, and the bytes differ from its record.
+    Differs,
+    /// No package owns it.
+    Unowned,
+}
+
+/// What the file at `path`, read through `read`, is to its package record.
 ///
 /// # Errors
 /// The read or the record lookup failed.
@@ -195,7 +206,41 @@ pub(crate) fn shipped_bytes(
     path: &Path,
     read: FileRead<'_>,
     record: ShippedRecord<'_>,
-) -> io::Result<bool> {
+) -> io::Result<ShippedFile> {
     let bytes = read(path)?;
-    Ok(record(path)?.is_some_and(|shipped| shipped.matches(&bytes)))
+    Ok(match record(path)? {
+        None => ShippedFile::Unowned,
+        Some(shipped) if shipped.matches(&bytes) => ShippedFile::Matches,
+        Some(_) => ShippedFile::Differs,
+    })
+}
+
+/// A package-record lookup that failed, carried in an [`io::Error`] of the
+/// lookup's kind, so that a record that cannot be read is told apart from a
+/// file that is not there.
+#[derive(Debug)]
+struct RecordError(String);
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+/// The record lookup's `error`, of the same kind, marked as the record's.
+pub(crate) fn record_error(error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        RecordError(format!("package record: {error}")),
+    )
+}
+
+/// Whether `error` is a package-record lookup's, as [`record_error`] marks
+/// it.
+pub(crate) fn is_record_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<RecordError>())
 }

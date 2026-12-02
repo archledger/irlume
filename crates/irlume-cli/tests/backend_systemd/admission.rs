@@ -2636,7 +2636,7 @@ fn a_capture_skips_an_absent_alias_and_fails_on_any_other_alias_error() {
 
 // ---- Task 13: PAM ------------------------------------------------------------
 
-use super::backend_systemd::pam::Wiring;
+use super::backend_systemd::pam::{ShippedFile, Wiring};
 use super::scripted::{arch_lightdm, PAM_DIGEST};
 
 /// The Arch capture in the capable layout, Plasma Login its display manager.
@@ -2863,7 +2863,7 @@ fn the_lightdm_unit_must_carry_the_packaged_drop_in() {
         (
             "the drop-in failing its package record",
             Box::new(|host| {
-                host.script.record_mismatch = true;
+                host.script.drop_in = ShippedFile::Differs;
             }),
         ),
     ];
@@ -3010,6 +3010,15 @@ fn an_unreadable_method_file_is_unperformed_under_status() {
         assert_eq!(reason, PlatformReason::Unverified);
         assert_eq!(property, method);
     }
+    // The tier status prints is the admitted one, never "not admitted": the
+    // skipped check leaves no stack identity, which no record can qualify.
+    assert_eq!(
+        irlume_common::backend_platform::installed_tier(
+            status.admitted.row,
+            status.admitted.pam_stack_sha256.as_deref()
+        ),
+        irlume_common::backend_platform::Tier::Admitted
+    );
 }
 
 /// A private-view row's capture records LightDM's unit only as the packaged
@@ -3071,4 +3080,125 @@ fn a_capture_records_lightdm_s_unit_only_as_the_drop_in_configures_it() {
     assert!(refused.contains("lightdm.service"), "{refused}");
     assert!(refused.contains("Unit.DropInPaths"), "{refused}");
     assert!(!refused.contains("customer-secret"), "{refused}");
+}
+
+/// The view's refusal names the remedy for what is missing: only a file of
+/// the generated view asks for the prestart. A packaged module that is not
+/// there asks for the package, and a package record that cannot be read is
+/// unverified, naming the record.
+#[test]
+fn a_view_refusal_names_the_prestart_only_for_the_generated_view() {
+    for (row, make, module) in [
+        (
+            "debian-12-lightdm",
+            Scripted::running as fn() -> Scripted,
+            "/usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so",
+        ),
+        (
+            "arch-lightdm",
+            arch_lightdm,
+            "/usr/lib/security/pam_irlume_view.so",
+        ),
+    ] {
+        let absent = || {
+            let mut host = make();
+            host.script.pam_view = Some((module, std::io::ErrorKind::NotFound));
+            host
+        };
+        for (reason, property, detail) in refused_both(absent) {
+            assert_eq!(reason, PlatformReason::Unsupported, "{row}");
+            assert_eq!(property, module, "{row}");
+            assert!(!detail.contains("lightdm-prestart"), "{row}: {detail}");
+            assert!(detail.contains("reinstall"), "{row}: {detail}");
+        }
+        let unread_record = || {
+            let mut host = make();
+            host.script.pam_view = Some((module, std::io::ErrorKind::NotFound));
+            host.script.pam_view_record = true;
+            host
+        };
+        for (reason, property, detail) in refused_both(unread_record) {
+            assert_eq!(reason, PlatformReason::Unverified, "{row}");
+            assert_eq!(property, module, "{row}");
+            assert!(detail.contains("package record"), "{row}: {detail}");
+            assert!(!detail.contains("lightdm-prestart"), "{row}: {detail}");
+        }
+    }
+}
+
+/// A drop-in no package owns and one whose bytes differ from its record
+/// are both refused naming LightDM's unit, each saying which it is.
+#[test]
+fn a_drop_in_no_package_owns_is_named_apart_from_one_that_differs() {
+    let drop_in = "/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf";
+    for (state, says, never) in [
+        (
+            ShippedFile::Unowned,
+            format!("no package owns {drop_in}"),
+            "does not match",
+        ),
+        (
+            ShippedFile::Differs,
+            format!("{drop_in} does not match its package record"),
+            "no package owns",
+        ),
+    ] {
+        let make = || {
+            let mut host = Scripted::running();
+            host.script.drop_in = state;
+            host
+        };
+        for (reason, property, detail) in refused_both(make) {
+            assert_eq!(reason, PlatformReason::Unsupported, "{state:?}");
+            assert_eq!(property, "lightdm.service", "{state:?}");
+            assert!(detail.contains(&says), "{state:?}: {detail}");
+            assert!(!detail.contains(never), "{state:?}: {detail}");
+        }
+    }
+}
+
+/// The PAM half of admission looks the admitted row up in the family's
+/// table; a row that is not there is a broken invariant, refused, never a
+/// row that needs no PAM check.
+#[test]
+fn an_admitted_row_missing_from_the_table_is_refused() {
+    use super::backend_systemd::admitted_pam_row;
+    assert_eq!(
+        admitted_pam_row(&ARCH, "arch-plasmalogin").map(|row| row.id),
+        Ok("arch-plasmalogin")
+    );
+    for missing in ["debian-12-lightdm", ""] {
+        let refusal = admitted_pam_row(&ARCH, missing).expect_err(missing);
+        assert_eq!(refusal.reason, PlatformReason::Unverified, "{missing:?}");
+        assert_eq!(refusal.property, "display-manager.service", "{missing:?}");
+    }
+}
+
+/// An Arch stack file whose owning package's mtree cannot be used (absent,
+/// or without the file's digest) is a package record that cannot be
+/// verified: refused `Unverified` under the service's name in both modes,
+/// never "not the recipe" and never skipped under status.
+#[test]
+fn an_owner_without_a_usable_mtree_is_unverified() {
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::InvalidData,
+    ] {
+        let make = move || {
+            let mut host = plasma_login();
+            host.script
+                .pam
+                .insert("plasmalogin", Err((kind, "/etc/pam.d/system-login")));
+            host
+        };
+        for (reason, property, detail) in refused_both(make) {
+            assert_eq!(reason, PlatformReason::Unverified, "{kind:?}");
+            assert_eq!(property, "/etc/pam.d/plasmalogin", "{kind:?}");
+            assert!(
+                detail.contains("/etc/pam.d/system-login"),
+                "{kind:?}: {detail}"
+            );
+            assert!(!detail.contains("enable --apply"), "{kind:?}: {detail}");
+        }
+    }
 }

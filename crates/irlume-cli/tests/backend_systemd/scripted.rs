@@ -29,7 +29,7 @@ use std::process::{ExitStatus, Output};
 use std::time::{Duration, Instant};
 
 use super::backend_systemd::admit::{Identity, DISPLAY_MANAGER, SERVICE_UNIT, SOCKET_UNIT};
-use super::backend_systemd::pam::{CheckError, ShippedRecord, Wiring};
+use super::backend_systemd::pam::{record_error, CheckError, ShippedFile, ShippedRecord, Wiring};
 use super::backend_systemd::{Tool, BUS, CHECKER_FLAG, MANAGER};
 
 /// The digest a shared stack answers with when a test does not say.
@@ -151,11 +151,16 @@ pub(super) struct Script {
     /// check that failed. Past these, a stack is the recipe with
     /// [`PAM_DIGEST`].
     pub pam: BTreeMap<&'static str, Result<Wiring, (io::ErrorKind, &'static str)>>,
+    /// What a shared PAM stack is once the service is stopped, by service,
+    /// in place of [`Script::pam`].
+    pub pam_when_stopped: BTreeMap<&'static str, Result<Wiring, (io::ErrorKind, &'static str)>>,
     /// The file of LightDM's private view that fails, and how. `None`: the
     /// view validates.
     pub pam_view: Option<(&'static str, io::ErrorKind)>,
-    /// A packaged file's bytes do not match its package record.
-    pub record_mismatch: bool,
+    /// The view's failure is the package-record lookup's, not the file's.
+    pub pam_view_record: bool,
+    /// What the drop-in's package record says of its bytes.
+    pub drop_in: ShippedFile,
     /// What `dpkg-query` answers, by its arguments joined with spaces.
     /// Past these, `-S <path>` names `irlume` and `--control-show irlume
     /// md5sums` a line for each file the private view checks.
@@ -1035,7 +1040,15 @@ impl super::backend_systemd::Host for Scripted {
         _record: ShippedRecord<'_>,
     ) -> Result<Wiring, CheckError> {
         self.log.push(format!("pam:{service}"));
-        match self.script.pam.get(service) {
+        let scripted = if self.phase(SERVICE_UNIT) == Phase::Stopped {
+            &self.script.pam_when_stopped
+        } else {
+            &self.script.pam
+        };
+        match scripted
+            .get(service)
+            .or_else(|| self.script.pam.get(service))
+        {
             Some(Ok(wiring)) => Ok(wiring.clone()),
             Some(Err((kind, file))) => Err(CheckError {
                 kind: *kind,
@@ -1061,14 +1074,18 @@ impl super::backend_systemd::Host for Scripted {
             ))
         );
         match self.script.pam_view {
+            Some((file, kind)) if self.script.pam_view_record => Err((
+                PathBuf::from(file),
+                record_error(&io::Error::new(kind, "scripted")),
+            )),
             Some((file, kind)) => Err((PathBuf::from(file), io::Error::from(kind))),
             None => Ok(()),
         }
     }
 
-    fn shipped_file(&mut self, path: &str, _record: ShippedRecord<'_>) -> io::Result<bool> {
+    fn shipped_file(&mut self, path: &str, _record: ShippedRecord<'_>) -> io::Result<ShippedFile> {
         self.log.push(format!("record:{path}"));
-        Ok(!self.script.record_mismatch)
+        Ok(self.script.drop_in)
     }
 }
 

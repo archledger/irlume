@@ -795,6 +795,55 @@ fn an_unverifiable_nested_stack_is_an_error() {
     assert_eq!(error.kind, io::ErrorKind::InvalidData);
 }
 
+/// Arch: a stack file whose owning package's mtree is absent or unusable is
+/// a package record that cannot be read, an error of the check naming the
+/// file and its record, never "no package record".
+#[test]
+fn an_arch_owner_without_a_usable_mtree_is_a_package_record_error() {
+    let (root, _guard, records) = arch_root("recipe-mtree");
+    let svc = wire_arch(&root, false);
+    let db = root.join("var/lib/pacman");
+    let package = db.join("local/pambase-20260616-1");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("files"),
+        "%FILES%\netc/\netc/pam.d/\netc/pam.d/system-login\n\n",
+    )
+    .unwrap();
+    let read = plain_read(&root);
+    let shipped = records.reader(&root);
+    let record = |path: &Path| {
+        let production = production(&root, path);
+        if production == Path::new("/etc/pam.d/system-login") {
+            irlume_common::backend::pacman_shipped_with(&db, &production, &|file| {
+                std::fs::File::open(file)
+            })
+        } else {
+            shipped(path)
+        }
+    };
+    let login = root.join("etc/pam.d/system-login");
+    for (case, mtree, kind) in [
+        ("absent", None, io::ErrorKind::NotFound),
+        (
+            "not gzip",
+            Some(&b"#mtree\n"[..]),
+            io::ErrorKind::InvalidData,
+        ),
+    ] {
+        if let Some(bytes) = mtree {
+            std::fs::write(package.join("mtree"), bytes).unwrap();
+        }
+        let error = recipe_current_in(&svc, true, false, true, &read, &record).unwrap_err();
+        assert_eq!((&error.file, error.kind), (&login, kind), "{case}");
+        assert!(
+            error.detail.contains("package record"),
+            "{case}: {}",
+            error.detail
+        );
+    }
+}
+
 // ---- LightDM's private view -------------------------------------------------
 
 /// The packaged module's bytes, as a test stands them in.
@@ -969,6 +1018,59 @@ fn the_view_walk_covers_every_generated_file() {
         (file, error.kind()),
         (policy, io::ErrorKind::PermissionDenied)
     );
+}
+
+/// The walk takes from a view entry's own metadata only which file libpam
+/// would read for it; every byte comes through the reader. A mirrored
+/// symlink's host file the reader refuses fails the walk under that file's
+/// name, and the view symlink itself is never handed to the reader.
+#[test]
+fn a_view_symlink_s_host_file_is_read_only_through_the_reader() {
+    let (root, _guard) = crate::testenv::scratch("view-link-reader");
+    let view = View::new(&root, false, ARCH_MODULE);
+    let opened = view.walk().unwrap();
+    let link = view.at("/run/irlume-lightdm/pam.d/common-auth");
+    let host = view.at("/etc/pam.d/common-auth");
+    assert!(opened.contains(&host), "{opened:?}");
+    assert!(!opened.contains(&link), "{opened:?}");
+    view.denied.borrow_mut().insert(host.clone());
+    let (file, error) = view.walk().unwrap_err();
+    assert_eq!(
+        (file, error.kind()),
+        (host, io::ErrorKind::PermissionDenied)
+    );
+}
+
+/// The walk tells admission which `NotFound` it met at the packaged module:
+/// a module that is not there, or a package record that could not be read,
+/// which it marks as the record's.
+#[test]
+fn the_view_walk_marks_a_record_it_could_not_read() {
+    use crate::backend_systemd::pam::is_record_error;
+    let (root, _guard) = crate::testenv::scratch("view-record-unread");
+    let view = View::new(&root, false, ARCH_MODULE);
+    let read = |path: &Path| std::fs::read(path);
+    let unread = |_: &Path| -> io::Result<Option<Shipped>> {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "package record: pacman's database directory was not read",
+        ))
+    };
+    let walk = |record: &dyn Fn(&Path) -> io::Result<Option<Shipped>>| {
+        super::super::lightdm_view::host_view_walk(&root, &read, record, Path::new(ARCH_MODULE))
+            .unwrap_err()
+    };
+    let packaged = view.at(ARCH_MODULE);
+    let (file, error) = walk(&unread);
+    assert_eq!((&file, error.kind()), (&packaged, io::ErrorKind::NotFound));
+    assert!(is_record_error(&error), "{error}");
+    assert!(error.to_string().contains("package record"), "{error}");
+
+    std::fs::remove_file(&packaged).unwrap();
+    let recorded = view.records.reader(&root);
+    let (file, error) = walk(&recorded);
+    assert_eq!((&file, error.kind()), (&packaged, io::ErrorKind::NotFound));
+    assert!(!is_record_error(&error), "{error}");
 }
 
 #[test]

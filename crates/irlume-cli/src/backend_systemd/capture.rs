@@ -37,7 +37,7 @@ use super::admit::{
     environment_entry, not_stock_value, repeated_stock_key, stock_empty, EnvironmentEntry,
     Identity, DISPLAY_MANAGER, PACMAN_DBPATH, SERVICE_UNIT, SOCKET_UNIT,
 };
-use super::pam::{CheckError, ShippedRecord, Wiring};
+use super::pam::{CheckError, ShippedFile, ShippedRecord, Wiring};
 use super::{through_alias, Host, Installed, Systemd, Tool, BUS, MANAGER};
 use irlume_common::backend::{
     Backend, BackendLeaseKind, PackageLockError, PackageLocks, Selection, SelectionError,
@@ -192,7 +192,7 @@ impl<H: Host> Host for Recording<H> {
         self.inner.pam_view(record, module)
     }
 
-    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<bool> {
+    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile> {
         self.inner.shipped_file(path, record)
     }
 }
@@ -307,7 +307,7 @@ impl<H: Host> Host for &mut H {
         (**self).pam_view(record, module)
     }
 
-    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<bool> {
+    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile> {
         (**self).shipped_file(path, record)
     }
 }

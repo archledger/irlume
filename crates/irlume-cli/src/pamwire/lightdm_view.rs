@@ -715,7 +715,9 @@ const SOURCE_LINK_DIR: &str = "/run/irlume-lightdm-source/etc";
 /// The file that failed and why: `NotFound` for a file that is not there,
 /// the reader's error for one that cannot be read or trusted, and
 /// `InvalidData` for one of another shape, a symlink to another target, or
-/// a record that does not match.
+/// a record that does not match. A record lookup that failed is reported
+/// on the packaged module, with the lookup's kind, marked by
+/// [`record_error`](crate::backend_systemd::pam::record_error).
 pub(crate) fn host_view_walk(
     root: &Path,
     read: crate::backend_systemd::pam::FileRead<'_>,
@@ -823,7 +825,7 @@ pub(crate) fn host_view_walk(
         )),
         Err(error) => Err((
             packaged_path,
-            std::io::Error::new(error.kind(), format!("package record: {error}")),
+            crate::backend_systemd::pam::record_error(&error),
         )),
     }
 }
@@ -889,6 +891,18 @@ impl ViewWalk<'_> {
 
     /// The file libpam inside LightDM's namespace reads for `name`, as the
     /// host sees it.
+    ///
+    /// The entry's own metadata, read here without the walk's reader, only
+    /// chooses which path is read; it grants no trust. Every byte the walk
+    /// checks is read through `read` (`trusted_open` in production), which
+    /// refuses a symlink, an untrusted directory and a file others can
+    /// write: a regular view file is read at its own path, a view symlink
+    /// whose target is exactly the host's mirrored service has the host's
+    /// file read instead, and an absent name the vendor file. The view's
+    /// root files were already read through `read` from this directory, so
+    /// it is one only root can change between the two reads. The reader
+    /// returns bytes, not metadata, so it cannot answer this question
+    /// itself.
     fn resolve(&self, name: &str) -> Result<PathBuf, (PathBuf, std::io::Error)> {
         let entry = self.view.join(name);
         match fs::symlink_metadata(&entry) {

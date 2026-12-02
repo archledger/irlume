@@ -38,7 +38,7 @@ use irlume_common::backend_activation::{
 };
 use irlume_common::backend_platform::PamWiring;
 use irlume_common::backend_platform::{
-    installed_family, PackageManager, PlatformFamily, StockUnitValues,
+    installed_family, DisplayManagerRow, PackageManager, PlatformFamily, StockUnitValues,
 };
 use irlume_common::backend_receipt::{
     trusted_open, Receipt, VerifiedInstall, DAEMON_PATH, OS_RELEASE_PATH, SERVICE_PATH,
@@ -47,8 +47,9 @@ use irlume_common::backend_receipt::{
 use irlume_common::backend_status::{self, BackendStatus};
 use irlume_common::{platform::SystemCommand, AtomicWrite, SOCKET_PATH};
 use pam::{
-    shipped_bytes, stack_digest, trusted_bytes, trusted_stack_read, view_module, CheckError,
-    RecipeCheck, RecipeEvidence, ShippedRecord, ViewWalk, Wiring, LIGHTDM_DROP_IN,
+    is_record_error, shipped_bytes, stack_digest, trusted_bytes, trusted_stack_read, view_module,
+    CheckError, RecipeCheck, RecipeEvidence, ShippedFile, ShippedRecord, ViewWalk, Wiring,
+    LIGHTDM_DROP_IN,
 };
 use std::ffi::{CString, OsString};
 use std::fs::File;
@@ -88,10 +89,54 @@ const NOT_THE_RECIPE: &str =
     "not the stack irlume writes for this login screen: run sudo irlume login enable --apply";
 /// A LightDM private view that is not there.
 const VIEW_NOT_PREPARED: &str = "LightDM's private PAM view is not prepared: run sudo irlume login lightdm-prestart lightdm.service, or restart LightDM, which runs it first";
+/// The packaged module LightDM's view retains a copy of, not there.
+const VIEW_MODULE_MISSING: &str =
+    "irlume's packaged pam_irlume_view.so is not installed: reinstall irlume's package";
 /// The installed method's file, refused under its own name.
 const METHOD_FILE: &str = "/etc/irlume/method";
 /// The recorded login recipes, refused under their own name.
 const LOGIN_RECIPES_FILE: &str = "/etc/irlume/login-recipes.json";
+
+/// The admitted row's entry in `family`'s table, which the PAM half of
+/// admission reads.
+///
+/// # Errors
+/// A row the table does not hold: admission chose it from that table, so
+/// this is a broken invariant, refused rather than taken as a row with no
+/// PAM check.
+pub(crate) fn admitted_pam_row(
+    family: &PlatformFamily,
+    id: &str,
+) -> Result<&'static DisplayManagerRow, Refusal> {
+    family
+        .display_managers
+        .iter()
+        .find(|row| row.id == id)
+        .ok_or_else(|| {
+            Refusal::new(
+                PlatformReason::Unverified,
+                admit::DISPLAY_MANAGER,
+                format!(
+                    "the admitted row {id:?} is not in the table for {}",
+                    family.id
+                ),
+            )
+        })
+}
+
+/// How a recheck names the admitted row's shared PAM stack:
+/// `/etc/pam.d/<service>`, or "PAM stack" for a row with none.
+fn pam_stack_property(row: &str) -> String {
+    irlume_common::backend_platform::FAMILIES
+        .iter()
+        .flat_map(|family| family.display_managers)
+        .find(|entry| entry.id == row)
+        .and_then(|entry| match entry.pam {
+            PamWiring::SharedStack { service } => Some(format!("/etc/pam.d/{service}")),
+            PamWiring::LightDmPrivateView => None,
+        })
+        .unwrap_or_else(|| "PAM stack".to_owned())
+}
 
 /// The package manager's records for one admission.
 enum Records {
@@ -257,9 +302,9 @@ pub(crate) trait Host {
         record: ShippedRecord<'_>,
         module: &Path,
     ) -> Result<(), (PathBuf, io::Error)>;
-    /// Whether the file at `path`, opened through trusted directories, holds
-    /// the bytes its package shipped.
-    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<bool>;
+    /// What the file at `path`, opened through trusted directories, is to
+    /// its package record.
+    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile>;
 }
 
 /// What the last steps did and saw, for the reply.
@@ -1427,13 +1472,7 @@ impl<H: Host> Systemd<H> {
         unperformed: &mut Vec<Unperformed>,
     ) -> Result<(), Refusal> {
         use PlatformReason::{Unsupported, Unverified};
-        let Some(row) = family
-            .display_managers
-            .iter()
-            .find(|row| row.id == admitted.row)
-        else {
-            return Ok(());
-        };
+        let row = admitted_pam_row(family, admitted.row)?;
         let records = self.package_records(family, snapshot, row.pam);
         let record = |path: &Path| records.shipped(path);
         match row.pam {
@@ -1480,18 +1519,12 @@ impl<H: Host> Systemd<H> {
                 }
             }
             PamWiring::LightDmPrivateView => {
-                match self.host.shipped_file(LIGHTDM_DROP_IN, &record) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(Refusal::new(
-                            Unsupported,
-                            row.unit,
-                            format!(
-                                "LightDM's unit is not the one irlume's package configures: \
-                                 {LIGHTDM_DROP_IN} does not match its package record"
-                            ),
-                        ));
-                    }
+                let not_shipped = match self.host.shipped_file(LIGHTDM_DROP_IN, &record) {
+                    Ok(ShippedFile::Matches) => None,
+                    Ok(ShippedFile::Differs) => Some(format!(
+                        "{LIGHTDM_DROP_IN} does not match its package record"
+                    )),
+                    Ok(ShippedFile::Unowned) => Some(format!("no package owns {LIGHTDM_DROP_IN}")),
                     Err(error) => {
                         return Err(Refusal::new(
                             Unverified,
@@ -1499,14 +1532,31 @@ impl<H: Host> Systemd<H> {
                             single_line(&format!("{LIGHTDM_DROP_IN}: {error}")),
                         ));
                     }
+                };
+                if let Some(detail) = not_shipped {
+                    return Err(Refusal::new(
+                        Unsupported,
+                        row.unit,
+                        format!(
+                            "LightDM's unit is not the one irlume's package configures: {detail}"
+                        ),
+                    ));
                 }
                 let module = Path::new(view_module(family.package_manager));
                 match self.host.pam_view(&record, module) {
                     Ok(()) => {}
                     Err((file, error)) => {
                         let name = file.display().to_string();
-                        if error.kind() == io::ErrorKind::NotFound {
-                            return Err(Refusal::new(Unsupported, &name, VIEW_NOT_PREPARED));
+                        // Only a file the prestart writes asks for it: the
+                        // packaged module asks for the package, and a record
+                        // that cannot be read is unverified below.
+                        if error.kind() == io::ErrorKind::NotFound && !is_record_error(&error) {
+                            let remedy = if file == module {
+                                VIEW_MODULE_MISSING
+                            } else {
+                                VIEW_NOT_PREPARED
+                            };
+                            return Err(Refusal::new(Unsupported, &name, remedy));
                         }
                         if mode == AdmissionMode::Status
                             && error.kind() == io::ErrorKind::PermissionDenied
@@ -2125,6 +2175,20 @@ impl<H: Host> Systemd<H> {
                     "the daemon file identity changed since admission".to_owned(),
                 ))
             }
+            Ok((admitted, _, _))
+                if self
+                    .admitted
+                    .as_ref()
+                    .is_some_and(|old| old.pam_stack_sha256 != admitted.pam_stack_sha256) =>
+            {
+                // The PAM stack alone has no reason of its own; it is named
+                // by the property and the detail.
+                Some((
+                    RecheckReason::UnitsChanged,
+                    pam_stack_property(admitted.row),
+                    "the login screen's PAM stack changed since the admission".to_owned(),
+                ))
+            }
             Ok(_) => Some((
                 RecheckReason::UnitsChanged,
                 "units".to_owned(),
@@ -2569,14 +2633,20 @@ impl Host for Installed {
             Err(error) => return Err(CheckError::read(&path, &error)),
         }
         let evidence = (self.recipe)(service, &trusted_stack_read, record)?;
-        Ok(match &evidence.check {
-            RecipeCheck::Recipe => Wiring::Recipe {
-                digest: stack_digest(&evidence).unwrap_or_default(),
-            },
-            RecipeCheck::NotRecipe { file, check } => Wiring::Other {
+        Ok(match (&evidence.check, stack_digest(&evidence)) {
+            (RecipeCheck::Recipe, Some(digest)) => Wiring::Recipe { digest },
+            (RecipeCheck::NotRecipe { file, check }, None) => Wiring::Other {
                 file: file.clone(),
                 check,
             },
+            // `stack_digest` is `Some` exactly for a recipe; anything else
+            // is a broken invariant, never an empty identity.
+            _ => {
+                return Err(CheckError::invalid(
+                    &path,
+                    "the recipe check and its digest disagree",
+                ))
+            }
         })
     }
 
@@ -2588,7 +2658,7 @@ impl Host for Installed {
         (self.view)(Path::new("/"), &trusted_bytes, record, module)
     }
 
-    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<bool> {
+    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile> {
         shipped_bytes(Path::new(path), &trusted_bytes, record)
     }
 }

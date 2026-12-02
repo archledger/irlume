@@ -23083,6 +23083,9 @@ mod tests {
         use diagnostics::Owner;
         use irlume_common::diagnostics::OperationClass;
         let _g = env_lock();
+        // The seal that goes on reaches `tpm::seal`, which opens the host's
+        // TPM unless `IRLUME_TCTI` names a transport (#1464).
+        let _tpm = NoTpm::install();
         let mut e = engine();
         let _sb = sandbox("seal-moved-account");
         let user = "nobody";
@@ -23112,10 +23115,22 @@ mod tests {
                 let scope = state.begin_for(OperationClass::Status, Owner::Account(registered));
                 let response = dispatch_scoped(request, &peer(0), &mut e, &scope, None);
                 assert_eq!(moved(&response), refused, "{registered}: {response:?}");
+                // A seal that goes on may reach the TPM, but only through
+                // the transport pinned above.
+                if let Response::Error(message) = &response {
+                    assert!(
+                        !message.starts_with("tpm:")
+                            || message.contains("explicit transport IRLUME_TCTI"),
+                        "{registered}: {message}"
+                    );
+                }
             }
-            if refused {
-                assert!(!irlume_core::keyring::has_sealed_password(user));
-            }
+            // Refused or gone on, nothing is sealed: the pinned transport
+            // cannot seal, so an envelope here means a seal got past it.
+            assert!(
+                !irlume_core::keyring::has_sealed_password(user),
+                "{registered}: a password was sealed"
+            );
         }
     }
 

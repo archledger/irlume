@@ -784,9 +784,15 @@ impl super::backend_systemd::Host for Scripted {
         }
         // A path outside the capture is not a trusted file.
         let name = self.stand_in(path)?;
-        if self.script.foreign_file.contains(name) {
-            // Another file stands where this one should be.
-            return Ok(self.identity("daemon"));
+        // Another file stands where this one should be, or the daemon was
+        // replaced as `installed` sees it.
+        let replaced = name == "daemon" && self.changed_daemon_at == Some(self.installed_calls);
+        if self.script.foreign_file.contains(name) || replaced {
+            return Ok(self.identity(if name == "daemon" {
+                "service"
+            } else {
+                "daemon"
+            }));
         }
         Ok(self.identity(name))
     }

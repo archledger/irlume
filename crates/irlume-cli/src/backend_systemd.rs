@@ -1195,9 +1195,18 @@ impl<H: Host> Systemd<H> {
         let mut unperformed = Vec::new();
         if self.target == Backend::LiteRt {
             // The daemon executable as the manager runs it, by its path
-            // through trusted directories, as the capture binds it.
-            if let Err(error) = self.host.named(DAEMON_PATH) {
-                match mode {
+            // through trusted directories, as the capture binds it. It is
+            // the file the receipt verified, or it was replaced in between.
+            match self.host.named(DAEMON_PATH) {
+                Ok(found) if found == packaged.daemon => {}
+                Ok(_) => {
+                    return Err(Refusal::new(
+                        Unverified,
+                        "daemon",
+                        format!("{DAEMON_PATH}: not the file the receipt verified"),
+                    ));
+                }
+                Err(error) => match mode {
                     AdmissionMode::Status if error.kind() == io::ErrorKind::PermissionDenied => {
                         unperformed.push(Unperformed {
                             check: "daemon executable",
@@ -1211,7 +1220,7 @@ impl<H: Host> Systemd<H> {
                             single_line(&format!("{DAEMON_PATH}: {error}")),
                         ));
                     }
-                }
+                },
             }
         }
         let admitted = admit(&snapshot, packaged, require_paired, self.target, family)?;

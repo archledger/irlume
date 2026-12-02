@@ -2061,6 +2061,33 @@ fn status_skips_an_unreadable_input_and_names_it() {
     assert!(detail.contains("/usr/bin/irlumed"), "{detail}");
 }
 
+/// The daemon at its path is the one the receipt verified: a file that
+/// replaced it between the two reads is refused in both modes, naming the
+/// path, and never skipped as unreadable.
+#[test]
+fn admission_refuses_a_daemon_other_than_the_one_the_receipt_verified() {
+    let replaced = || {
+        let mut host = Scripted::running();
+        host.script.foreign_file.insert("daemon");
+        host
+    };
+
+    let mut host = replaced();
+    let refusal = admission_for_status(&mut host).expect_err("another daemon");
+    assert_eq!(
+        (refusal.reason, refusal.property.as_str()),
+        (PlatformReason::Unverified, "daemon"),
+        "{refusal:?}"
+    );
+    assert!(refusal.detail.contains("/usr/bin/irlumed"), "{refusal:?}");
+
+    let (outcome, adapter) = admit(replaced());
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, "daemon", "{detail}");
+    assert!(detail.contains("/usr/bin/irlumed"), "{detail}");
+}
+
 /// A queued job on the Debian 12 capture refuses the status admission as
 /// busy, naming the manager's job count: a moment, which status shows as
 /// an unconfirmed tier, never as a platform verdict.

@@ -7,12 +7,10 @@
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::capture::{capture, create};
 use super::backend_systemd::{admission_for_status, Systemd, Unperformed, BUS, MANAGER};
-use super::scripted::{Phase, Scripted, ARCH_262, BOOKWORM_252};
+use super::scripted::{arch_capable, Phase, Scripted, ARCH_262, BOOKWORM_252};
 use irlume_common::backend::Backend;
 use irlume_common::backend_activation::{ActivationOps as _, PlatformReason};
-use irlume_common::backend_platform::{
-    DisplayManagerRow, PackageManager, PamWiring, PlatformFamily, Release, ARCH, DEBIAN_12,
-};
+use irlume_common::backend_platform::{PackageManager, PlatformFamily, Release, ARCH, DEBIAN_12};
 use serde_json::{json, Value};
 
 type Mutation = Box<dyn FnOnce(&mut Scripted)>;
@@ -294,18 +292,47 @@ fn stock_requires_allows_mount_ancestors_but_not_unrelated_units() {
 /// Under systemd 262 the mount units in the service's `Unit.Wants` follow
 /// the host's layout of `/tmp` and `/var/tmp`, so any mount of a parent
 /// directory of those paths, the root's `-.mount` included, is admitted
-/// and every other mount is not. The probe family reads past the edges and
-/// refuses at the standard base's environment.
+/// and every other mount is not. In the capable layout each admitted layout
+/// is admitted for Plasma Login; the standard base reads past the edges and
+/// refuses at its environment.
 #[test]
 fn the_262_service_wants_follow_the_mount_layout_of_its_temporary_directories() {
     let wants = |names: &[&str]| service("Unit", "Wants", typed("as", json!(names)));
     let refusal = |name: &str, prepare: Box<dyn FnOnce(&mut Scripted)>| {
-        let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+        let mut host = Scripted::on(ARCH_262, &ARCH);
         prepare(&mut host);
         let (outcome, adapter) = admit(host);
-        outcome.expect_err(name);
+        let reason = outcome.expect_err(name);
+        assert_eq!(reason, PlatformReason::Unsupported, "{name}");
         adapter.report().refusal.clone().expect("named").0
     };
+    for (name, names) in [
+        ("/tmp on /", &["-.mount", "irlumed.socket"][..]),
+        (
+            "/tmp as tmpfs",
+            &["-.mount", "irlumed.socket", "tmp.mount"][..],
+        ),
+        (
+            "a separate /var",
+            &["-.mount", "irlumed.socket", "tmp.mount", "var.mount"][..],
+        ),
+        (
+            "a separate /var/tmp",
+            &["-.mount", "irlumed.socket", "tmp.mount", "var-tmp.mount"][..],
+        ),
+    ] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        wants(names)(&mut host);
+        let (outcome, adapter) = admit(host);
+        outcome
+            .unwrap_or_else(|reason| panic!("{name}: {reason:?} {:?}", adapter.report().refusal));
+        assert_eq!(
+            adapter.report().admitted.as_ref().unwrap().row,
+            "arch-plasmalogin",
+            "{name}"
+        );
+    }
     for (name, names) in [
         ("/tmp on /", &["-.mount", "irlumed.socket"][..]),
         (
@@ -569,6 +596,7 @@ static WITHOUT_ROWS: PlatformFamily = PlatformFamily {
     display_managers: &[],
     isa_baseline: "x86-64",
     symbol_floor: DEBIAN_12.symbol_floor,
+    host_libraries: DEBIAN_12.host_libraries,
 };
 
 #[test]
@@ -587,17 +615,16 @@ fn a_recognized_family_without_rows_is_refused_by_admission() {
     assert!(adapter.report().admitted.is_none());
 
     let (outcome, adapter) = admit(Scripted::on(BOOKWORM_252, &ARCH));
-    let reason = outcome.expect_err("the Arch identity admits nothing yet");
+    let reason = outcome.expect_err("Arch admits no systemd 252");
     let (property, detail) = adapter.report().refusal.clone().expect("named");
-    assert_eq!(reason, PlatformReason::Unsupported, "{property}: {detail}");
-    match property.as_str() {
-        "Manager.Version" => assert_eq!(detail, "252.39-1~deb12u2"),
-        "display-manager.service" => assert_eq!(
-            detail,
-            "no admitted display-manager row for this family: arch"
-        ),
-        other => panic!("refused at {other}: {detail}"),
-    }
+    assert_eq!(
+        (reason, property.as_str(), detail.as_str()),
+        (
+            PlatformReason::Unsupported,
+            "Manager.Version",
+            "252.39-1~deb12u2"
+        )
+    );
     assert!(adapter.report().admitted.is_none());
 }
 
@@ -1899,7 +1926,7 @@ fn a_capture_refuses_a_unit_file_other_than_the_packaged_one_by_property_alone()
         captured["RUNNING"][SERVICE_UNIT]["Unit"]["FragmentPath"]["data"],
         "/lib/systemd/system/irlumed.service"
     );
-    let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let mut host = Scripted::on(ARCH_262, &ARCH);
     let captured = capture(&mut host, "replay").expect("the packaged path");
     assert_eq!(
         captured["RUNNING"][SOCKET_UNIT]["Unit"]["FragmentPath"]["data"],
@@ -2036,6 +2063,7 @@ pub(super) static PACMAN_252: PlatformFamily = PlatformFamily {
     display_managers: DEBIAN_12.display_managers,
     isa_baseline: "x86-64",
     symbol_floor: DEBIAN_12.symbol_floor,
+    host_libraries: DEBIAN_12.host_libraries,
 };
 
 #[test]
@@ -2061,31 +2089,258 @@ fn a_capture_on_pacman_records_the_dbpath_reply_or_fails_naming_the_query() {
     );
 }
 
-/// The Arch identity and its systemd 262 major with one probe row on Plasma
-/// Login, so that admission reads the 262 capture past the row check. The
-/// LightDM wiring keeps PAM unread; the probe admits nothing real.
-static ARCH_PROBE: PlatformFamily = PlatformFamily {
-    id: "arch-probe",
-    os_id: "arch",
-    release: Release::Rolling,
-    systemd: ARCH.systemd,
-    units: ARCH.units,
-    package_manager: PackageManager::Pacman,
-    display_managers: &[DisplayManagerRow {
-        id: "probe-plasmalogin",
-        unit: "plasmalogin.service",
-        pam: PamWiring::LightDmPrivateView,
-    }],
-    isa_baseline: ARCH.isa_baseline,
-    symbol_floor: ARCH.symbol_floor,
-};
+/// The captured Arch host in the capable layout is admitted for LiteRT on
+/// its Plasma Login row. Until Task 13 admission reads no PAM field, so
+/// the shared-stack row is admitted without a PAM check on this branch.
+#[test]
+fn the_arch_capture_is_admitted_for_plasma_login_in_the_capable_layout() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    let (outcome, adapter) = admit(host);
+    outcome.unwrap_or_else(|reason| panic!("{reason:?}: {:?}", adapter.report().refusal));
+    let admitted = adapter.report().admitted.as_ref().expect("admitted");
+    assert_eq!(admitted.row, "arch-plasmalogin");
+    assert_eq!(admitted.manager_version, "262.2-1-arch");
+    // Both host libraries were read for the floor.
+    for library in ARCH.host_libraries {
+        assert!(
+            adapter.host.asked(&format!("library:{library}")),
+            "{library}: {:?}",
+            adapter.host.log
+        );
+    }
+}
+
+/// The host's own libraries must reach the family's floor: a host below it
+/// refuses naming the library, what it defines and the floor; one that
+/// reaches it exactly, or the measured archhost, is admitted.
+#[test]
+fn an_arch_host_below_the_floor_is_refused() {
+    let [libc, libstdcxx] = ARCH.host_libraries;
+    let floor = |library: &'static str, definitions: &'static [&'static str]| {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script
+            .libraries
+            .insert(library, Ok(definitions.to_vec()));
+        let (outcome, adapter) = admit(host);
+        (outcome, adapter.report().refusal.clone())
+    };
+    let (outcome, refusal) = floor(
+        libstdcxx,
+        &[
+            "GLIBCXX_3.4",
+            "GLIBCXX_3.4.29",
+            "CXXABI_1.3.17",
+            "CXXABI_TM_1",
+        ],
+    );
+    assert_eq!(outcome, Err(PlatformReason::Unsupported));
+    let (property, detail) = refusal.expect("named");
+    assert_eq!(property, "symbol floor");
+    assert!(detail.contains("GLIBCXX_3.4.29"), "{detail}");
+    assert!(detail.contains("3.4.30"), "{detail}");
+    assert!(detail.contains(libstdcxx), "{detail}");
+
+    let (outcome, refusal) = floor(libc, &["GLIBC_2.2.5", "GLIBC_2.33", "GLIBC_PRIVATE"]);
+    assert_eq!(outcome, Err(PlatformReason::Unsupported));
+    let (property, detail) = refusal.expect("named");
+    assert_eq!(property, "symbol floor");
+    assert!(detail.contains("GLIBC_2.33"), "{detail}");
+    assert!(detail.contains("GLIBC_2.34"), "{detail}");
+
+    for (name, glibc, libstdcxx_definitions) in [
+        (
+            "the floor exactly",
+            &["GLIBC_2.34"][..],
+            &["GLIBCXX_3.4.30", "CXXABI_1.3.8"][..],
+        ),
+        (
+            "archhost as measured",
+            &["GLIBC_2.43", "GLIBC_2.44", "GLIBC_PRIVATE"][..],
+            &[
+                "GLIBCXX_3.4.9",
+                "GLIBCXX_3.4.36",
+                "CXXABI_1.3.17",
+                "CXXABI_TM_1",
+            ][..],
+        ),
+    ] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.libraries.insert(libc, Ok(glibc.to_vec()));
+        host.script
+            .libraries
+            .insert(libstdcxx, Ok(libstdcxx_definitions.to_vec()));
+        let (outcome, adapter) = admit(host);
+        outcome
+            .unwrap_or_else(|reason| panic!("{name}: {reason:?} {:?}", adapter.report().refusal));
+    }
+}
+
+/// A library that cannot be read is refused by preflight and is a check
+/// status did not perform when the caller lacks permission; any other
+/// failure refuses in both.
+#[test]
+fn an_unreadable_host_library_refuses_preflight_and_is_unperformed_for_status() {
+    let [_, libstdcxx] = ARCH.host_libraries;
+    let unreadable = |kind| {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.libraries.insert(libstdcxx, Err(kind));
+        host
+    };
+    let (outcome, adapter) = admit(unreadable(std::io::ErrorKind::PermissionDenied));
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, "symbol floor");
+    assert!(detail.contains(libstdcxx), "{detail}");
+
+    let mut host = unreadable(std::io::ErrorKind::PermissionDenied);
+    let status = admission_for_status(&mut host).expect("the other checks admit");
+    assert_eq!(status.admitted.row, "arch-plasmalogin");
+    assert_eq!(
+        status.unperformed,
+        [Unperformed {
+            check: "symbol floor",
+            file: libstdcxx.into(),
+        }]
+    );
+
+    let mut host = unreadable(std::io::ErrorKind::InvalidData);
+    let refusal = admission_for_status(&mut host).expect_err("an untrusted library");
+    assert_eq!(
+        (refusal.reason, refusal.property.as_str()),
+        (PlatformReason::Unverified, "symbol floor")
+    );
+}
+
+/// The Debian 12 floor is checked too: a bookworm host whose libstdc++
+/// stops below `CXXABI_1.3.13` is refused, and Hybrid reads no library.
+#[test]
+fn a_debian_host_below_its_floor_is_refused_and_hybrid_reads_no_library() {
+    let [_, libstdcxx] = DEBIAN_12.host_libraries;
+    let mut host = Scripted::running();
+    host.script
+        .libraries
+        .insert(libstdcxx, Ok(vec!["GLIBCXX_3.4.30", "CXXABI_1.3.12"]));
+    let (outcome, adapter) = admit(host);
+    assert_eq!(outcome, Err(PlatformReason::Unsupported));
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, "symbol floor");
+    assert!(detail.contains("CXXABI_1.3.12"), "{detail}");
+    assert!(detail.contains("1.3.13"), "{detail}");
+
+    let mut adapter = Systemd::new(Scripted::running(), Backend::Hybrid);
+    adapter.supported_platform().expect("Hybrid is admitted");
+    assert!(!adapter.host.asked("library:"), "{:?}", adapter.host.log);
+}
+
+#[test]
+fn arch_admits_262_only() {
+    for version in ["262.2-1-arch", "262.9-1-arch"] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script
+            .manager
+            .insert("Version", typed("s", json!(version)));
+        let (outcome, adapter) = admit(host);
+        outcome.unwrap_or_else(|reason| {
+            panic!("{version}: {reason:?} {:?}", adapter.report().refusal)
+        });
+        assert_eq!(
+            adapter.report().admitted.as_ref().unwrap().manager_version,
+            version
+        );
+    }
+    for version in ["261.3-1-arch", "263.1-1-arch"] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script
+            .manager
+            .insert("Version", typed("s", json!(version)));
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Err(PlatformReason::Unsupported), "{version}");
+        let (property, detail) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(
+            (property.as_str(), detail.as_str()),
+            ("Manager.Version", version)
+        );
+    }
+}
+
+/// The LightDM row is not a live capture: the alias is rewritten here to
+/// a loaded `lightdm.service` object on the captured Arch host.
+#[test]
+fn arch_lightdm_resolves_through_the_alias() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    host.script.alias_unit = Some("lightdm.service");
+    let (outcome, adapter) = admit(host);
+    outcome.unwrap_or_else(|reason| panic!("{reason:?}: {:?}", adapter.report().refusal));
+    assert_eq!(
+        adapter.report().admitted.as_ref().unwrap().row,
+        "arch-lightdm"
+    );
+}
+
+#[test]
+fn an_unlisted_alias_on_arch_is_refused_by_unit() {
+    for unit in ["sddm.service", "gdm.service"] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.alias_unit = Some(unit);
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Err(PlatformReason::Unsupported), "{unit}");
+        let (property, detail) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(property, "display-manager.service", "{unit}");
+        for named in [unit, "plasmalogin.service", "lightdm.service"] {
+            assert!(detail.contains(named), "{unit}: {detail}");
+        }
+    }
+}
+
+/// pacman's lock lives where `DBPath` says: a query that fails, or a reply
+/// that is not one absolute directory, refuses before any lock is taken.
+#[test]
+fn an_arch_dbpath_that_cannot_be_read_refuses() {
+    for reply in [None, Some("var/lib/pacman/")] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.dbpath.push_back(reply);
+        let mut adapter = Systemd::new(host, Backend::LiteRt);
+        let outcome = adapter.supported_platform();
+        assert_eq!(outcome, Err(PlatformReason::Unverified), "{reply:?}");
+        let (property, _) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(property, "pacman-conf DBPath", "{reply:?}");
+        assert!(
+            !adapter.host.asked("package-locks"),
+            "{:?}",
+            adapter.host.log
+        );
+
+        // The whole switch refuses the same way and touches nothing.
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.dbpath.push_back(reply);
+        let mut adapter = Systemd::new(host, Backend::LiteRt);
+        let outcome = adapter.change(true);
+        assert!(outcome.is_err(), "{reply:?}: {outcome:?}");
+        let (property, _) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(property, "pacman-conf DBPath", "{reply:?}");
+        let host = &adapter.host;
+        assert!(!host.asked("package-locks"), "{:?}", host.log);
+        assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+        assert!(host.published.is_empty());
+    }
+}
 
 /// Every property up to the service environment parses from the 262
 /// capture, and the standard base, which sets no `ORT_DYLIB_PATH` in the
 /// unit, is not admitted for LiteRT.
 #[test]
 fn the_262_capture_reads_every_property_cleanly() {
-    let host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let host = Scripted::on(ARCH_262, &ARCH);
     assert_eq!(host.fixture["package_architecture"], "x86_64");
     let (outcome, adapter) = admit(host);
     let reason = outcome.expect_err("the standard base is not the LiteRT base");
@@ -2103,7 +2358,7 @@ fn the_262_capture_reads_every_property_cleanly() {
 
 #[test]
 fn the_262_absence_diagnostic_is_the_252_text() {
-    let host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let host = Scripted::on(ARCH_262, &ARCH);
     assert_eq!(host.fixture["package_architecture"], "x86_64");
     let recorded = host.fixture["stderr"][SOCKET_UNIT]["Socket.Service"]
         .as_str()
@@ -2115,12 +2370,12 @@ fn the_262_absence_diagnostic_is_the_252_text() {
 }
 
 /// Status refuses what preflight refuses: an Arch host on a systemd major
-/// the family has no fixture for is not admitted, although the probe's
+/// the family has no fixture for is not admitted, although its
 /// Plasma Login row matches the captured display manager, and status runs
 /// no `systemctl`.
 #[test]
 fn an_unadmitted_major_on_arch_is_not_admitted_for_status() {
-    let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let mut host = Scripted::on(ARCH_262, &ARCH);
     host.script
         .manager
         .insert("Version", typed("s", json!("263.1-1-arch")));
@@ -2128,7 +2383,7 @@ fn an_unadmitted_major_on_arch_is_not_admitted_for_status() {
         host.fixture["display_manager"]["unit"],
         "plasmalogin.service"
     );
-    assert!(ARCH_PROBE.row("plasmalogin.service").is_some());
+    assert!(ARCH.row("plasmalogin.service").is_some());
     let refusal = admission_for_status(&mut host).expect_err("263 has no fixture");
     assert_eq!(
         (
@@ -2289,12 +2544,21 @@ fn status_admission_does_not_require_the_units_paired() {
 }
 
 /// A family with no display-manager row is refused by status before the
-/// manager is asked anything: the Arch capture with the table's Arch
-/// family, which has no row yet, runs no tool at all.
+/// manager is asked anything: the Debian 12 capture on a family without
+/// rows runs no tool at all. Every family of the table has a row.
 #[test]
 fn status_refuses_a_family_without_a_display_manager_row_before_any_read() {
-    assert!(ARCH.display_managers.is_empty());
-    let mut host = Scripted::on(ARCH_262, &ARCH);
+    for family in irlume_common::backend_platform::FAMILIES {
+        assert!(!family.display_managers.is_empty(), "{}", family.id);
+    }
+    assert_eq!(
+        ARCH.display_managers
+            .iter()
+            .map(|row| row.unit)
+            .collect::<Vec<_>>(),
+        ["plasmalogin.service", "lightdm.service"]
+    );
+    let mut host = Scripted::on(BOOKWORM_252, &WITHOUT_ROWS);
     let refusal = admission_for_status(&mut host).expect_err("no row");
     assert_eq!(
         (
@@ -2305,7 +2569,7 @@ fn status_refuses_a_family_without_a_display_manager_row_before_any_read() {
         (
             PlatformReason::Unsupported,
             "display-manager.service",
-            "no admitted display-manager row for this family: arch"
+            "no admitted display-manager row for this family: debian-12-without-rows"
         )
     );
     assert!(
@@ -2314,7 +2578,7 @@ fn status_refuses_a_family_without_a_display_manager_row_before_any_read() {
         host.log
     );
     // Preflight, which reads everything, refuses the same host too.
-    let (outcome, _) = admit(Scripted::on(ARCH_262, &ARCH));
+    let (outcome, _) = admit(Scripted::on(BOOKWORM_252, &WITHOUT_ROWS));
     assert!(outcome.is_err(), "{outcome:?}");
 }
 

@@ -72,6 +72,8 @@ pub(crate) const MANUAL_STOP: [&str; 2] = [
 /// started in.
 const UNITS: [&str; 2] = [SOCKET_UNIT, SERVICE_UNIT];
 
+/// How a refusal and an unperformed check name the host's symbol floor.
+pub(crate) const SYMBOL_FLOOR: &str = "symbol floor";
 /// How long one tool call may take.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the checker may take to load and smoke the models.
@@ -191,6 +193,10 @@ pub(crate) trait Host {
     /// Whether anything is bound to a socket path, read from the kernel's
     /// table and never by connecting.
     fn bound(&mut self, path: &str) -> io::Result<bool>;
+    /// The version definitions of a host library, opened through trusted
+    /// directories. A symlink is followed once, only to a plain name in its
+    /// own directory.
+    fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>>;
 }
 
 /// What the last steps did and saw, for the reply.
@@ -236,8 +242,8 @@ pub(crate) enum AdmissionMode {
     /// The read-only status any user may ask for: an input that fails with
     /// `PermissionDenied` is a check not performed here, named in
     /// [`StatusAdmission::unperformed`], and every other check still
-    /// decides. Until Task 13 adds the LightDM private view no real input is
-    /// skippable, so this skip is exercised by the scripted host only.
+    /// decides. The daemon executable and the host libraries of the symbol
+    /// floor are such inputs; Task 13 adds the LightDM private view.
     Status,
 }
 
@@ -1234,6 +1240,35 @@ impl<H: Host> Systemd<H> {
             }
         }
         let admitted = admit(&snapshot, packaged, require_paired, self.target, family)?;
+        if self.target == Backend::LiteRt {
+            // The host's own libraries reach the family's symbol floor, so a
+            // payload that meets the floor can load here.
+            for library in family.host_libraries {
+                match self.host.library_versions(library) {
+                    Ok(definitions) => {
+                        if let Some(detail) = family.symbol_floor_shortfall(library, &definitions) {
+                            return Err(Refusal::new(Unsupported, SYMBOL_FLOOR, detail));
+                        }
+                    }
+                    Err(error)
+                        if mode == AdmissionMode::Status
+                            && error.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        unperformed.push(Unperformed {
+                            check: SYMBOL_FLOOR,
+                            file: PathBuf::from(library),
+                        });
+                    }
+                    Err(error) => {
+                        return Err(Refusal::new(
+                            Unverified,
+                            SYMBOL_FLOOR,
+                            single_line(&format!("{library}: {error}")),
+                        ));
+                    }
+                }
+            }
+        }
         Ok((admitted, daemon, unperformed))
     }
 
@@ -2243,6 +2278,43 @@ impl Host for Installed {
             &std::fs::read_to_string("/proc/net/unix")?,
             path,
         ))
+    }
+
+    fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>> {
+        let mut file = trusted_open(&library_target(Path::new(path))?)?;
+        irlume_common::backend_platform::version_definitions(&mut file)
+    }
+}
+
+/// The file a host library's path names: the path itself, or, when it is a
+/// symlink, the plain name in the same directory it points to. Anything
+/// else is refused. The target is then opened through [`trusted_open`],
+/// which refuses a second symlink and an untrusted directory.
+pub(crate) fn library_target(path: &Path) -> io::Result<PathBuf> {
+    let refused = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: a symlink to anything but a file in its own directory",
+                path.display()
+            ),
+        )
+    };
+    match std::fs::read_link(path) {
+        Ok(target) => {
+            let mut parts = target.components();
+            let (Some(std::path::Component::Normal(name)), None) = (parts.next(), parts.next())
+            else {
+                return Err(refused());
+            };
+            Ok(path.parent().ok_or_else(refused)?.join(name))
+        }
+        // Not a symlink: the path is the file.
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(path.to_owned()),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("{}: {error}", path.display()),
+        )),
     }
 }
 

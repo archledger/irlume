@@ -169,6 +169,10 @@ impl<H: Host> Host for Recording<H> {
     fn bound(&mut self, path: &str) -> io::Result<bool> {
         self.inner.bound(path)
     }
+
+    fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>> {
+        self.inner.library_versions(path)
+    }
 }
 
 /// A borrowed host, so that a caller of [`capture`] keeps its host and can
@@ -259,6 +263,10 @@ impl<H: Host> Host for &mut H {
 
     fn bound(&mut self, path: &str) -> io::Result<bool> {
         (**self).bound(path)
+    }
+
+    fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>> {
+        (**self).library_versions(path)
     }
 }
 

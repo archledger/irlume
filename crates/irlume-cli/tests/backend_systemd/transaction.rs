@@ -7,7 +7,7 @@
 use super::admission::PACMAN_252;
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::{Systemd, MANUAL_STOP, STOCK_PATH};
-use super::scripted::{Lock, Phase, Scripted, BOOKWORM_252};
+use super::scripted::{arch_capable, Lock, Phase, Scripted, ARCH_262, BOOKWORM_252};
 use irlume_common::backend::{Backend, Selection, SelectionError};
 use irlume_common::backend_activation::PlatformReason;
 use irlume_common::backend_activation::{
@@ -166,6 +166,80 @@ fn a_litert_switch_runs_in_the_admitted_order() {
             .iter()
             .any(|prefix| line.starts_with(prefix))
         }));
+}
+
+/// The Arch capture in the capable layout switches to LiteRT in the order
+/// the Debian switch keeps, under pacman's one lock in the directory the
+/// capture's `DBPath` names, with the Arch stock environment.
+#[test]
+fn an_arch_switch_holds_the_pacman_lock_and_runs_in_the_admitted_order() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    serving(&mut host);
+    let db_dir = host.fixture["package_db_dir"]
+        .as_str()
+        .expect("the captured DBPath")
+        .to_owned();
+    let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+    let selected =
+        outcome.unwrap_or_else(|error| panic!("{error:?}: {:?}", adapter.report().refusal));
+    assert_eq!(selected.backend, Backend::LiteRt);
+    let host = &adapter.host;
+    let report = adapter.report();
+    assert_eq!(host.published, [Some(selected)]);
+    assert_eq!(report.package_locks, Some(1));
+    assert_eq!(report.admitted.as_ref().unwrap().row, "arch-plasmalogin");
+    let lock = format!("package-locks:pacman:{db_dir}");
+    for (first, later) in [
+        ("lease:Writer", "selection"),
+        ("selection", lock.as_str()),
+        (lock.as_str(), "check"),
+        ("check", "run:Systemctl --system stop irlumed.socket"),
+        ("stop irlumed.socket", "stop irlumed.service"),
+        ("stop irlumed.service", "bound:/run/irlume.sock"),
+        ("bound:/run/irlume.sock", "lease:EngineExclusive"),
+        ("lease:EngineExclusive", "publish:litert"),
+        ("publish:litert", "reset-failed irlumed.socket"),
+        ("reset-failed irlumed.socket", "start irlumed.socket"),
+        ("reset-failed irlumed.service", "start irlumed.service"),
+        ("start irlumed.socket", "start irlumed.service"),
+        ("start irlumed.service", "status"),
+        ("executable:4242", "package-locks-released"),
+    ] {
+        assert!(
+            host.before(first, later),
+            "{first} before {later}: {:?}",
+            host.log
+        );
+    }
+    assert!(
+        !host.log.iter().any(|line| line == "package-locks"),
+        "dpkg's locks are not taken on Arch: {:?}",
+        host.log
+    );
+    let mut expected: Vec<(std::ffi::OsString, std::ffi::OsString)> = ARCH
+        .stock_exec_env()
+        .iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    expected.push(("PATH".into(), STOCK_PATH.into()));
+    assert_eq!(host.checker_environment, expected);
+    let foreign: Vec<&String> = host
+        .log
+        .iter()
+        .filter(|line| line.starts_with("run:"))
+        .filter(|line| {
+            ![
+                "run:Busctl --system --auto-start=no --json=short ",
+                "run:Systemctl --system ",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+                && !["run:PacmanConf Architecture", "run:PacmanConf DBPath"]
+                    .contains(&line.as_str())
+        })
+        .collect();
+    assert!(foreign.is_empty(), "{foreign:?}");
 }
 
 #[test]

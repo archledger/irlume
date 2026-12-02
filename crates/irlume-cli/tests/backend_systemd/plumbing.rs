@@ -7,7 +7,7 @@
 
 use super::backend_systemd::typed::{reply, Typed};
 use super::backend_systemd::{
-    checker_reason, exec_descriptor, socket_bound, through_alias, STOCK_PATH,
+    checker_reason, exec_descriptor, library_target, socket_bound, through_alias, STOCK_PATH,
 };
 use irlume_common::backend_activation::PreflightReason;
 use std::ffi::OsString;
@@ -348,6 +348,41 @@ fn private_dir() -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(
         template[..template.len() - 1].to_vec(),
     ))
+}
+
+/// A host library's path is the file itself, or a symlink followed once to
+/// a plain name in its own directory, as Arch's `libstdc++.so.6` is. Any
+/// other target is refused before anything is opened.
+#[test]
+fn a_host_library_symlink_is_followed_once_within_its_directory() {
+    use std::os::unix::fs::symlink;
+    let dir = private_dir();
+    std::fs::write(dir.join("libstdc++.so.6.0.36"), b"").unwrap();
+    std::fs::write(dir.join("libc.so.6"), b"").unwrap();
+    symlink("libstdc++.so.6.0.36", dir.join("libstdc++.so.6")).unwrap();
+    assert_eq!(
+        library_target(&dir.join("libstdc++.so.6")).unwrap(),
+        dir.join("libstdc++.so.6.0.36")
+    );
+    assert_eq!(
+        library_target(&dir.join("libc.so.6")).unwrap(),
+        dir.join("libc.so.6")
+    );
+    for (name, target) in [
+        ("up", "../libc.so.6"),
+        ("absolute", "/usr/lib/libc.so.6"),
+        ("below", "sub/libc.so.6"),
+        ("dot", "./libc.so.6"),
+    ] {
+        symlink(target, dir.join(name)).unwrap();
+        let error = library_target(&dir.join(name)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{target}");
+    }
+    assert_eq!(
+        library_target(&dir.join("absent")).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

@@ -138,6 +138,10 @@ pub(super) struct Script {
     /// The socket stops while the verified checker is running.
     pub checker_unpairs_units: bool,
     pub checker_replaces_daemon: bool,
+    /// The version definitions a host library answers with, or the error
+    /// its read fails with, by path. Past these, each library of the
+    /// family answers with [`default_definitions`].
+    pub libraries: BTreeMap<&'static str, Result<Vec<&'static str>, io::ErrorKind>>,
 }
 
 pub(super) struct Scripted {
@@ -912,6 +916,94 @@ impl super::backend_systemd::Host for Scripted {
         assert_eq!(path, "/run/irlume.sock");
         Ok(self.bound)
     }
+
+    fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>> {
+        self.log.push(format!("library:{path}"));
+        let definitions = match self.script.libraries.get(path) {
+            Some(Err(kind)) => return Err(io::Error::from(*kind)),
+            Some(Ok(definitions)) => definitions.clone(),
+            None => default_definitions(self.family, path),
+        };
+        Ok(definitions.into_iter().map(str::to_owned).collect())
+    }
+}
+
+/// What a host library of `family` defines when a test does not say: the
+/// distribution's own, above its floor, so that no replay is refused at the
+/// symbol floor. For Debian 12, bookworm's `libc6` 2.36-9+deb12u14 and
+/// `libstdc++6` 12.2.0-14+deb12u1, as `backend_platform` names their highest
+/// versions; for Arch, archhost's `glibc` 2.44 and `libstdc++` 16.2.1 as
+/// `readelf -V` read them on 2026-12-02. A few lower versions and the
+/// non-numeric names each library has stand beside the highest.
+fn default_definitions(family: &PlatformFamily, path: &str) -> Vec<&'static str> {
+    let arch = family.os_id == "arch";
+    if path == family.host_libraries[0] {
+        if arch {
+            vec![
+                "GLIBC_2.2.5",
+                "GLIBC_2.34",
+                "GLIBC_2.43",
+                "GLIBC_2.44",
+                "GLIBC_PRIVATE",
+            ]
+        } else {
+            vec![
+                "GLIBC_2.2.5",
+                "GLIBC_2.34",
+                "GLIBC_2.35",
+                "GLIBC_2.36",
+                "GLIBC_PRIVATE",
+            ]
+        }
+    } else if path == family.host_libraries[1] {
+        if arch {
+            vec![
+                "GLIBCXX_3.4",
+                "GLIBCXX_3.4.9",
+                "GLIBCXX_3.4.36",
+                "CXXABI_1.3",
+                "CXXABI_1.3.17",
+                "CXXABI_TM_1",
+            ]
+        } else {
+            vec![
+                "GLIBCXX_3.4",
+                "GLIBCXX_3.4.9",
+                "GLIBCXX_3.4.30",
+                "CXXABI_1.3",
+                "CXXABI_1.3.13",
+                "CXXABI_TM_1",
+            ]
+        }
+    } else {
+        panic!("a library outside the family's two: {path}")
+    }
+}
+
+/// The captured Arch host, a standard base, turned into the layout the
+/// LiteRT base package installs. Synthesized from the standard capture, not
+/// captured: `Service.Environment` gains the family's `ORT_DYLIB_PATH`,
+/// `Unit.DropInPaths` names the vendor drop-in, and the capture's files bind
+/// that path to the drop-in stand-in.
+pub(super) fn arch_capable(host: &mut Scripted) {
+    use irlume_common::backend_receipt::DROP_IN_PATH;
+    let mut environment = host.fixture["RUNNING"][SERVICE_UNIT]["Service"]["Environment"]["data"]
+        .as_array()
+        .expect("the captured environment")
+        .clone();
+    environment.push(serde_json::json!(format!(
+        "ORT_DYLIB_PATH={}",
+        host.family.units.ort_dylib_path
+    )));
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "Environment"),
+        serde_json::json!({"type": "as", "data": environment}),
+    );
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Unit", "DropInPaths"),
+        serde_json::json!({"type": "as", "data": [DROP_IN_PATH]}),
+    );
+    host.fixture["files"][DROP_IN_PATH] = serde_json::json!({"canonical": DROP_IN_PATH});
 }
 
 impl Drop for Scripted {

@@ -2,9 +2,14 @@
 
 `pam_irlume.so` waits at most `DAEMON_REPLY_BUDGET` (in
 `crates/irlume-pam/src/lib.rs`) for one reply from `irlumed` once the daemon
-has accepted the connection. A closed, reset or stopped socket returns to the
-password at once; this budget is the only wait left when the daemon accepts
-and never answers. The value is 25 s. It changes only with a measurement
+has accepted the connection. The budget covers the write of the request and
+the read of the reply together: one monotonic deadline starts when the
+connection opens (`request_with_reply_budget` in
+`crates/irlume-common/src/client.rs`), so time a slow peer takes to drain the
+request comes out of the time left for the reply. The connect keeps its own
+separate 5 s cap (`CONNECT_TIMEOUT`), outside this budget. A closed, reset or
+stopped socket returns to the password at once; this budget is the only wait
+left when the daemon accepts and never answers. The value is 25 s. It changes only with a measurement
 recorded in the table below, and the change cites its row.
 
 Every row timed with a command-line stand-in is context only. Until a

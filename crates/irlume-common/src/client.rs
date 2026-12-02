@@ -279,6 +279,38 @@ pub fn request_until(req: &Request, deadline: std::time::Instant) -> io::Result<
     )
 }
 
+/// Send `req` with the ordinary bounded connect, then give the write and the
+/// read together one monotonic `reply_budget`.
+///
+/// The budget starts once the connection is open, so a slow connect never
+/// takes from it; the connect keeps its own 5 s cap. Partial writes, EINTR
+/// and partial reads all spend from the same deadline, so a peer that is slow
+/// to drain the request leaves less time for the reply instead of restarting
+/// the clock. This is the PAM module's request path. [`request_with_timeout`]
+/// keeps its separate write and read timeouts for its other callers.
+///
+/// # Errors
+/// Returns connection, transport and decoding errors, or `TimedOut` (a write
+/// stopped by the deadline can also surface as `WouldBlock`) when the shared
+/// budget runs out.
+pub fn request_with_reply_budget(req: &Request, reply_budget: Duration) -> io::Result<Response> {
+    request_with_reply_budget_and_connect(req, reply_budget, || {
+        connect_with_timeout(&socket_path(), CONNECT_TIMEOUT).map_err(map_connect_failure)
+    })
+}
+
+fn request_with_reply_budget_and_connect(
+    req: &Request,
+    reply_budget: Duration,
+    connect: impl FnOnce() -> io::Result<UnixStream>,
+) -> io::Result<Response> {
+    // Connect first, outside the budget, then start the one deadline that the
+    // observation path's write loop and reply reader already honour.
+    let stream = connect()?;
+    let deadline = std::time::Instant::now() + reply_budget;
+    request_with_connect(req, reply_budget, None, Some(deadline), || Ok(stream))
+}
+
 fn observation_remaining(deadline: std::time::Instant) -> io::Result<Duration> {
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     if remaining.is_zero() {
@@ -799,6 +831,130 @@ mod tests {
             matches!(result, Err(ref error) if error.kind() == io::ErrorKind::TimedOut),
             "trickled reply must expire, got {result:?}"
         );
+    }
+
+    /// A request far larger than a unix stream send buffer, so the write
+    /// blocks until the peer drains it.
+    fn oversized_request() -> Request {
+        Request::Authenticate {
+            structured_errors: false,
+            user: "a".repeat(4 * 1024 * 1024),
+            service: None,
+            intent_confirmation: None,
+        }
+    }
+
+    /// The time a slow reader takes to drain the request comes out of the
+    /// reply budget: the write and the read share one deadline (#1466).
+    #[test]
+    fn reply_budget_covers_the_write_and_the_read_together() {
+        const BUDGET: Duration = Duration::from_millis(600);
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            // Leave the request unread for most of the budget, then drain it
+            // and stay silent with the connection open.
+            std::thread::sleep(Duration::from_millis(350));
+            let mut line = Vec::new();
+            BufReader::new(&peer).read_until(b'\n', &mut line).unwrap();
+            let _ = released.recv();
+            line.len()
+        });
+        let request = oversized_request();
+        let sent = serialize_request(&request).unwrap().len();
+        let started = std::time::Instant::now();
+        let result = request_with_reply_budget_and_connect(&request, BUDGET, || Ok(stream));
+        let waited = started.elapsed();
+        release.send(()).unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            sent,
+            "the whole request was written"
+        );
+        assert!(
+            matches!(result, Err(ref e) if e.kind() == io::ErrorKind::TimedOut),
+            "expected the shared deadline to expire, got {result:?}"
+        );
+        assert!(waited >= BUDGET, "gave up early: {waited:?}");
+        assert!(
+            waited < BUDGET + Duration::from_millis(200),
+            "write and read had separate budgets: {waited:?}"
+        );
+    }
+
+    /// A peer that never reads is stopped by the same budget, not by a
+    /// separate write timeout followed by a read timeout.
+    #[test]
+    fn reply_budget_bounds_a_peer_that_never_reads() {
+        const BUDGET: Duration = Duration::from_millis(400);
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let started = std::time::Instant::now();
+        let result =
+            request_with_reply_budget_and_connect(&oversized_request(), BUDGET, || Ok(stream));
+        let waited = started.elapsed();
+        drop(peer);
+        assert!(
+            matches!(
+                result,
+                Err(ref e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+            ),
+            "expected a timeout kind, got {result:?}"
+        );
+        assert!(waited >= BUDGET, "gave up early: {waited:?}");
+        assert!(waited < BUDGET + Duration::from_millis(200), "{waited:?}");
+    }
+
+    /// The reply budget starts after the connection opens: connect time is
+    /// bounded by its own cap and never spends the reply budget.
+    #[test]
+    fn reply_budget_starts_after_the_connect() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(5));
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(&peer).read_line(&mut line).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            peer.write_all(b"\"Pong\"\n").unwrap();
+        });
+        let result = request_with_reply_budget_and_connect(
+            &Request::Ping,
+            Duration::from_millis(400),
+            || {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(stream)
+            },
+        );
+        server.join().unwrap();
+        assert!(matches!(result, Ok(Response::Pong)), "got {result:?}");
+    }
+
+    /// The public entry point connects at the socket path and still times out
+    /// on a silent daemon within the shared budget.
+    #[test]
+    fn reply_budget_request_holds_a_silent_daemon_to_the_budget() {
+        let _g = testenv::lock();
+        let path = sock("budget");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut line);
+            let _ = released.recv();
+            line
+        });
+        let started = std::time::Instant::now();
+        let err =
+            request_with_reply_budget(&Request::Ping, Duration::from_millis(400)).unwrap_err();
+        let waited = started.elapsed();
+        std::env::remove_var("IRLUME_SOCKET");
+        release.send(()).unwrap();
+        assert_eq!(server.join().unwrap(), "\"Ping\"\n");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(waited >= Duration::from_millis(400), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
     }
 
     #[test]

@@ -385,6 +385,401 @@ pub fn pacman_db_dir(reply: &str) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
+/// What a package manager recorded for one installed file when its package
+/// was installed: the digest of the file's bytes as shipped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shipped {
+    /// pacman's per-package mtree records a SHA-256 for every file.
+    Sha256([u8; 32]),
+    /// dpkg's `md5sums` control file records an MD5 for every plain file.
+    Md5([u8; 16]),
+}
+
+impl Shipped {
+    /// The MD5 record `bytes` would have in a dpkg `md5sums` file.
+    #[must_use]
+    pub fn md5_of(bytes: &[u8]) -> Self {
+        Shipped::Md5(md5(bytes))
+    }
+
+    /// Whether `bytes` are what the package shipped.
+    #[must_use]
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        match self {
+            Shipped::Sha256(digest) => {
+                use sha2::Digest as _;
+                sha2::Sha256::digest(bytes).as_slice() == digest
+            }
+            Shipped::Md5(digest) => md5(bytes) == *digest,
+        }
+    }
+}
+
+/// Largest pacman `files` list read for one package.
+const MAX_PACMAN_FILES: u64 = 32 << 20;
+/// Largest decompressed pacman `mtree` read for one package.
+const MAX_PACMAN_MTREE: u64 = 64 << 20;
+/// Largest dpkg reply read.
+const MAX_DPKG_REPLY: usize = 32 << 20;
+
+/// The record pacman's local database keeps for `path`, an absolute path,
+/// under `db_dir` (`pacman-conf DBPath`), every database file opened through
+/// [`trusted_open`](crate::backend_receipt::trusted_open).
+///
+/// The owning package is the one whose `local/<package>/files` lists the
+/// path under `%FILES%`; its `local/<package>/mtree`, gzip-compressed as
+/// makepkg writes it (`bsdtar --format=mtree` with `sha256`), records the
+/// file's `sha256digest`. pacman's own file check compares that digest
+/// (`src/pacman/check.c`). The `%BACKUP%` MD5 is not used.
+///
+/// # Errors
+/// A database file that cannot be opened or read, two owners, or an owner
+/// whose mtree, entry for the file or digest is missing or malformed: the
+/// record is not there to compare with. `Ok(None)` when no package owns the
+/// path.
+pub fn pacman_shipped(db_dir: &Path, path: &Path) -> io::Result<Option<Shipped>> {
+    pacman_shipped_with(db_dir, path, &|file| {
+        crate::backend_receipt::trusted_open(file)
+    })
+}
+
+/// [`pacman_shipped`] with the opener given, so a test can lay a database
+/// out in a directory it owns.
+///
+/// # Errors
+/// As [`pacman_shipped`].
+pub fn pacman_shipped_with(
+    db_dir: &Path,
+    path: &Path,
+    open: &dyn Fn(&Path) -> io::Result<File>,
+) -> io::Result<Option<Shipped>> {
+    let invalid = |detail: String| io::Error::new(io::ErrorKind::InvalidData, detail);
+    let relative = path
+        .to_str()
+        .and_then(|text| text.strip_prefix('/'))
+        .filter(|text| !text.is_empty() && !text.ends_with('/'))
+        .ok_or_else(|| invalid(format!("{}: not an absolute file path", path.display())))?;
+    let local = db_dir.join("local");
+    let mut owners = Vec::new();
+    for entry in std::fs::read_dir(&local)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let files = match open(&local.join(name).join("files")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let mut text = Vec::new();
+        files.take(MAX_PACMAN_FILES + 1).read_to_end(&mut text)?;
+        if text.len() as u64 > MAX_PACMAN_FILES {
+            return Err(invalid(format!(
+                "local/{name}/files is larger than irlume reads"
+            )));
+        }
+        if pacman_files_list(&text).any(|listed| listed == relative.as_bytes()) {
+            owners.push(name.to_owned());
+        }
+    }
+    let owner = match owners.as_slice() {
+        [] => return Ok(None),
+        [owner] => owner,
+        _ => {
+            return Err(invalid(format!(
+                "package record: {} is listed by more than one package",
+                path.display()
+            )))
+        }
+    };
+    let mtree = open(&local.join(owner).join("mtree")).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("package record: local/{owner}/mtree: {error}"),
+        )
+    })?;
+    let mut text = Vec::new();
+    flate2::read::GzDecoder::new(mtree)
+        .take(MAX_PACMAN_MTREE + 1)
+        .read_to_end(&mut text)
+        .map_err(|error| invalid(format!("package record: local/{owner}/mtree: {error}")))?;
+    if text.len() as u64 > MAX_PACMAN_MTREE {
+        return Err(invalid(format!(
+            "package record: local/{owner}/mtree is larger than irlume reads"
+        )));
+    }
+    mtree_sha256(&text, relative)
+        .map(|digest| Some(Shipped::Sha256(digest)))
+        .ok_or_else(|| {
+            invalid(format!(
+                "package record: local/{owner}/mtree has no sha256digest for {}",
+                path.display()
+            ))
+        })
+}
+
+/// The paths a pacman `files` list names under `%FILES%`, without their
+/// leading `/`, as pacman writes them.
+fn pacman_files_list(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut section = false;
+    text.split(|byte| *byte == b'\n').filter(move |line| {
+        if line.starts_with(b"%") && line.ends_with(b"%") && line.len() > 1 {
+            section = *line == b"%FILES%";
+            return false;
+        }
+        section && !line.is_empty()
+    })
+}
+
+/// The `sha256digest` of the mtree entry for `relative` (no leading `/`):
+/// the one line whose first field, with libarchive's `\ooo` escapes
+/// decoded, is `./<relative>`. `None` when there is no such line, more than
+/// one, or no well-formed digest on it.
+fn mtree_sha256(text: &[u8], relative: &str) -> Option<[u8; 32]> {
+    let wanted = format!("./{relative}");
+    let mut found = None;
+    for line in text.split(|byte| *byte == b'\n') {
+        let line = std::str::from_utf8(line).ok()?;
+        if line.starts_with('#') || line.starts_with('/') || line.trim().is_empty() {
+            continue;
+        }
+        let mut fields = line.split_ascii_whitespace();
+        let name = mtree_unescape(fields.next()?)?;
+        if name != wanted {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let digest = fields.find_map(|field| field.strip_prefix("sha256digest="))?;
+        found = Some(hex_digest::<32>(digest)?);
+    }
+    found
+}
+
+/// A libarchive mtree name with its `\ooo` octal escapes decoded.
+fn mtree_unescape(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'\\' {
+            let digits = bytes.get(at + 1..at + 4)?;
+            if !digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+                return None;
+            }
+            let value = digits
+                .iter()
+                .fold(0u16, |value, digit| value * 8 + u16::from(digit - b'0'));
+            out.push(u8::try_from(value).ok()?);
+            at += 4;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `N` bytes from exactly `2 * N` hexadecimal digits, either case.
+fn hex_digest<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != 2 * N || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The package `dpkg-query -S <path>` names as the one owner of `path`:
+/// exactly one line `<package>: <path>`, the package name as dpkg spells
+/// one, with an optional `:<architecture>`.
+///
+/// # Errors
+/// `InvalidData` for any other reply, a diversion or several owners
+/// included.
+pub fn dpkg_owner(stdout: &[u8], path: &Path) -> io::Result<String> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "package record: dpkg-query -S answered another shape",
+        )
+    };
+    let text = std::str::from_utf8(stdout).map_err(|_| invalid())?;
+    let line = text.strip_suffix('\n').ok_or_else(invalid)?;
+    if line.contains('\n') {
+        return Err(invalid());
+    }
+    let (package, named) = line.split_once(": ").ok_or_else(invalid)?;
+    if Path::new(named) != path {
+        return Err(invalid());
+    }
+    let (name, architecture) = package.split_once(':').unwrap_or((package, ""));
+    let valid_name = name.len() >= 2
+        && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+-.".contains(&b));
+    let valid_architecture = architecture
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid_name || !valid_architecture {
+        return Err(invalid());
+    }
+    Ok(package.to_owned())
+}
+
+/// The MD5 a package's `md5sums` control file records for `path`, read as
+/// deb-md5sums(5) specifies it: one line per file, 32 hexadecimal digits of
+/// either case, two spaces, then the path without its leading `/`, each
+/// line ended by a newline, with no trailing whitespace and no empty line.
+///
+/// # Errors
+/// `InvalidData` for a file that is not of that shape anywhere, and for a
+/// file with no line, or more than one, for `path`.
+pub fn md5sums_digest(md5sums: &[u8], path: &Path) -> io::Result<[u8; 16]> {
+    let invalid = |detail: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("package record: {detail}"),
+        )
+    };
+    let relative = path
+        .to_str()
+        .and_then(|text| text.strip_prefix('/'))
+        .ok_or_else(|| invalid("not an absolute path"))?;
+    let text = std::str::from_utf8(md5sums).map_err(|_| invalid("md5sums is not text"))?;
+    let body = text
+        .strip_suffix('\n')
+        .ok_or_else(|| invalid("md5sums does not end with a newline"))?;
+    let mut found = None;
+    for line in body.split('\n') {
+        let (digest, named) = line
+            .split_at_checked(32)
+            .ok_or_else(|| invalid("a malformed md5sums line"))?;
+        let named = named
+            .strip_prefix("  ")
+            .filter(|named| {
+                !named.is_empty()
+                    && !named.starts_with(char::is_whitespace)
+                    && !named.ends_with(char::is_whitespace)
+            })
+            .ok_or_else(|| invalid("a malformed md5sums line"))?;
+        let digest = hex_digest::<16>(digest).ok_or_else(|| invalid("a malformed md5sums line"))?;
+        if named == relative && found.replace(digest).is_some() {
+            return Err(invalid("md5sums names the file twice"));
+        }
+    }
+    found.ok_or_else(|| invalid(&format!("md5sums has no line for {}", path.display())))
+}
+
+/// The record dpkg keeps for `path`: the owner `dpkg-query -S` names and
+/// the line `dpkg-query --control-show <owner> md5sums` has for the path,
+/// dpkg-query(1)'s interface to its database. `query` runs `dpkg-query`
+/// with the given arguments, at its packaged path.
+///
+/// # Errors
+/// A query that could not run, a malformed reply, or an owner whose
+/// `md5sums` has no line for the path. `Ok(None)` when `dpkg-query -S`
+/// finds no owner.
+pub fn dpkg_shipped(
+    path: &Path,
+    query: &mut dyn FnMut(&[&str]) -> io::Result<std::process::Output>,
+) -> io::Result<Option<Shipped>> {
+    let text = path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "package record: a path that is not text",
+        )
+    })?;
+    let owner = query(&["-S", text])?;
+    if !owner.status.success() {
+        return Ok(None);
+    }
+    if owner.stdout.len() > MAX_DPKG_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "package record: oversized reply",
+        ));
+    }
+    let package = dpkg_owner(&owner.stdout, path)?;
+    let sums = query(&["--control-show", &package, "md5sums"])?;
+    if !sums.status.success() || sums.stdout.len() > MAX_DPKG_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("package record: no md5sums for {package}"),
+        ));
+    }
+    md5sums_digest(&sums.stdout, path).map(|digest| Some(Shipped::Md5(digest)))
+}
+
+/// RFC 1321 MD5, for comparing a file with dpkg's `md5sums` record; never
+/// used to protect anything by itself.
+fn md5(bytes: &[u8]) -> [u8; 16] {
+    const SHIFT: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let table: Vec<u32> = (0..64)
+        .map(|i: u32| {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "RFC 1321 defines K[i] as the integer part of 2^32 * |sin(i + 1)|"
+            )]
+            let k = (f64::from(i + 1).sin().abs() * 4_294_967_296.0) as u32;
+            k
+        })
+        .collect();
+    let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let mut message = bytes.to_vec();
+    let bits = (bytes.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bits.to_le_bytes());
+    for block in message.chunks_exact(64) {
+        let words: Vec<u32> = block
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .collect();
+        let [mut a, mut b, mut c, mut d] = state;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let rotated = a
+                .wrapping_add(f)
+                .wrapping_add(table[i])
+                .wrapping_add(words[g])
+                .rotate_left(SHIFT[i]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(rotated);
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut out = [0u8; 16];
+    for (chunk, word) in out.chunks_exact_mut(4).zip(state) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
 /// A package-database lock, held while the guard is live: a write lock on
 /// one of dpkg's files, or pacman's lock file, which irlume created and
 /// removes when it lets go.
@@ -3900,5 +4295,213 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(fixture.read().unwrap(), ABSENT_SELECTION);
+    }
+
+    // ---- package records ----------------------------------------------------
+
+    #[test]
+    fn md5_matches_the_rfc_1321_test_suite() {
+        for (input, digest) in [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            (
+                "abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
+            (
+                "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+                "57edf4a22be3c955ac49da2e2107b67a",
+            ),
+        ] {
+            assert_eq!(
+                Some(md5(input.as_bytes())),
+                hex_digest::<16>(digest),
+                "{input:?}"
+            );
+        }
+    }
+
+    /// A pacman database with one package owning `owned`, its mtree written
+    /// as makepkg writes it: gzip, a `/set` line, then one line per entry.
+    fn pacman_db(dir: &Path, owned: &str, mtree_line: &str) {
+        use std::io::Write as _;
+        let package = dir.join("local/pambase-20260616-1");
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(dir.join("local/other-1-1")).unwrap();
+        fs::write(
+            package.join("files"),
+            format!("%FILES%\netc/\netc/pam.d/\n{owned}\n\n%BACKUP%\n{owned}\t0123\n\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("local/other-1-1/files"),
+            "%FILES%\nusr/\nusr/bin/other\n\n",
+        )
+        .unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        write!(
+            gz,
+            "#mtree\n/set type=file uid=0 gid=0 mode=644\n./.PKGINFO time=1.0 size=1 sha256digest={}\n{mtree_line}\n",
+            "0".repeat(64)
+        )
+        .unwrap();
+        fs::write(package.join("mtree"), gz.finish().unwrap()).unwrap();
+    }
+
+    fn plain(path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+
+    #[test]
+    fn pacman_records_come_from_the_owners_mtree() {
+        let fixture = Fixture::new();
+        let dir = fixture.path.join("pacman");
+        let digest = "ab".repeat(32);
+        pacman_db(
+            &dir,
+            "etc/pam.d/system-login",
+            &format!("./etc/pam.d/system-login time=1.0 size=9 sha256digest={digest}"),
+        );
+        let shipped =
+            pacman_shipped_with(&dir, Path::new("/etc/pam.d/system-login"), &plain).unwrap();
+        assert_eq!(shipped, Some(Shipped::Sha256([0xab; 32])));
+        // No package lists the path: no record.
+        assert_eq!(
+            pacman_shipped_with(&dir, Path::new("/etc/pam.d/other"), &plain).unwrap(),
+            None
+        );
+        // An owner whose mtree has no digest for it is not a record.
+        pacman_db(
+            &dir,
+            "etc/pam.d/system-login",
+            "./etc/pam.d/system-login time=1.0 size=9",
+        );
+        let error =
+            pacman_shipped_with(&dir, Path::new("/etc/pam.d/system-login"), &plain).unwrap_err();
+        assert!(error.to_string().contains("package record"), "{error}");
+        // An escaped name is read as libarchive escapes it.
+        pacman_db(
+            &dir,
+            "etc/pam.d/a b",
+            &format!("./etc/pam.d/a\\040b sha256digest={digest}"),
+        );
+        assert_eq!(
+            pacman_shipped_with(&dir, Path::new("/etc/pam.d/a b"), &plain).unwrap(),
+            Some(Shipped::Sha256([0xab; 32]))
+        );
+    }
+
+    #[test]
+    fn a_shipped_digest_matches_only_the_shipped_bytes() {
+        use sha2::Digest as _;
+        let bytes = b"auth include system-auth\n";
+        let mut sha = [0u8; 32];
+        sha.copy_from_slice(&sha2::Sha256::digest(bytes));
+        assert!(Shipped::Sha256(sha).matches(bytes));
+        assert!(!Shipped::Sha256(sha).matches(b"auth include system-auth \n"));
+        assert!(Shipped::Md5(md5(bytes)).matches(bytes));
+        assert!(!Shipped::Md5(md5(bytes)).matches(b""));
+    }
+
+    #[test]
+    fn md5sums_lines_are_read_as_deb_md5sums_specifies() {
+        let path = Path::new("/usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so");
+        let line = |digest: &str| {
+            format!("{digest}  usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so\n")
+        };
+        let digest = "0123456789abcdef0123456789abcdef";
+        let expected = hex_digest::<16>(digest).unwrap();
+        let other = "d41d8cd98f00b204e9800998ecf8427e  usr/bin/irlume\n";
+        assert_eq!(
+            md5sums_digest(format!("{other}{}", line(digest)).as_bytes(), path).unwrap(),
+            expected
+        );
+        // Uppercase hex is the same digest.
+        assert_eq!(
+            md5sums_digest(line(&digest.to_uppercase()).as_bytes(), path).unwrap(),
+            expected
+        );
+        for (case, text) in [
+            ("missing line", other.to_owned()),
+            (
+                "single space",
+                format!("{digest} usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so\n"),
+            ),
+            (
+                "trailing whitespace",
+                format!("{digest}  usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so \n"),
+            ),
+            ("empty line", format!("{}\n", line(digest))),
+            ("no final newline", line(digest).trim_end().to_owned()),
+            ("short digest", line(&digest[1..])),
+            ("twice", format!("{}{}", line(digest), line(digest))),
+        ] {
+            let error = md5sums_digest(text.as_bytes(), path).unwrap_err();
+            assert!(
+                error.to_string().contains("package record"),
+                "{case}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn dpkg_owner_takes_one_owner_of_exactly_the_path() {
+        let path = Path::new("/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf");
+        let reply = |text: &str| dpkg_owner(text.as_bytes(), path);
+        assert_eq!(
+            reply("irlume: /usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf\n")
+                .unwrap(),
+            "irlume"
+        );
+        assert_eq!(
+            reply("irlume:amd64: /usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf\n")
+                .unwrap(),
+            "irlume:amd64"
+        );
+        for refused in [
+            "irlume, other: /usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf\n",
+            "diversion by x from: /usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf\n",
+            "irlume: /lib/systemd/system/lightdm.service.d/50-irlume-pam.conf\n",
+            "irlume: /usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf",
+            "",
+        ] {
+            assert!(reply(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn dpkg_records_take_the_owner_then_its_md5sums() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let path = Path::new("/usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so");
+        let answer = |code: i32, stdout: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        let mut asked = Vec::new();
+        let shipped = dpkg_shipped(path, &mut |args| {
+            asked.push(args.join(" "));
+            Ok(match args {
+                ["-S", _] => answer(0, &format!("irlume: {}\n", path.display())),
+                ["--control-show", "irlume", "md5sums"] => answer(
+                    0,
+                    "0123456789abcdef0123456789abcdef  usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so\n",
+                ),
+                other => panic!("{other:?}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            shipped,
+            Some(Shipped::Md5(
+                hex_digest::<16>("0123456789abcdef0123456789abcdef").unwrap()
+            ))
+        );
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        // No owner: no record.
+        let none = dpkg_shipped(path, &mut |_| Ok(answer(1, ""))).unwrap();
+        assert_eq!(none, None);
     }
 }

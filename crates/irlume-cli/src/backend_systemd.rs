@@ -16,14 +16,18 @@
 pub(crate) mod admit;
 #[path = "backend_systemd/capture.rs"]
 pub(crate) mod capture;
+#[path = "backend_systemd/pam.rs"]
+pub(crate) mod pam;
 #[path = "backend_systemd/typed.rs"]
 pub(crate) mod typed;
 
 use admit::{
     admit, architecture_property, lock_manager, options_include, DisplayManagerSeen, Identity,
-    Manager, Packaged, Refusal, Service, ServiceConfig, Snapshot, Socket, SocketConfig, State,
-    UnitFile, DISPLAY_MANAGER, PACMAN_CONF, PACMAN_DBPATH, SERVICE_UNIT, SOCKET_UNIT,
+    LightDmUnit, Manager, Packaged, Refusal, Service, ServiceConfig, Snapshot, Socket,
+    SocketConfig, State, UnitFile, DISPLAY_MANAGER, PACMAN_CONF, PACMAN_DBPATH, SERVICE_UNIT,
+    SOCKET_UNIT,
 };
+use irlume_common::backend::Shipped;
 use irlume_common::backend::{
     package_lock_count, pacman_db_dir, Backend, BackendLease, BackendLeaseKind, PackageLockError,
     PackageLocks, Selection, SelectionError, SELECTION_PATH,
@@ -32,6 +36,7 @@ use irlume_common::backend_activation::{
     activate, ActivationError, ActivationOps, PendingReason, PlatformReason, PreflightReason,
     QuiesceReason, RecheckReason, ResumeReason, UnitsAfterFailedResume,
 };
+use irlume_common::backend_platform::PamWiring;
 use irlume_common::backend_platform::{
     installed_family, PackageManager, PlatformFamily, StockUnitValues,
 };
@@ -41,6 +46,10 @@ use irlume_common::backend_receipt::{
 };
 use irlume_common::backend_status::{self, BackendStatus};
 use irlume_common::{platform::SystemCommand, AtomicWrite, SOCKET_PATH};
+use pam::{
+    shipped_bytes, stack_digest, trusted_bytes, trusted_stack_read, view_module, CheckError,
+    RecipeCheck, RecipeEvidence, ShippedRecord, ViewWalk, Wiring, LIGHTDM_DROP_IN,
+};
 use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -74,6 +83,40 @@ const UNITS: [&str; 2] = [SOCKET_UNIT, SERVICE_UNIT];
 
 /// How a refusal and an unperformed check name the host's symbol floor.
 pub(crate) const SYMBOL_FLOOR: &str = "symbol floor";
+/// A shared stack that is not the recipe, or is absent.
+const NOT_THE_RECIPE: &str =
+    "not the stack irlume writes for this login screen: run sudo irlume login enable --apply";
+/// A LightDM private view that is not there.
+const VIEW_NOT_PREPARED: &str = "LightDM's private PAM view is not prepared: run sudo irlume login lightdm-prestart lightdm.service, or restart LightDM, which runs it first";
+/// The installed method's file, refused under its own name.
+const METHOD_FILE: &str = "/etc/irlume/method";
+/// The recorded login recipes, refused under their own name.
+const LOGIN_RECIPES_FILE: &str = "/etc/irlume/login-recipes.json";
+
+/// The package manager's records for one admission.
+enum Records {
+    /// pacman's database directory, as `pacman-conf DBPath` named it.
+    Pacman(Option<PathBuf>),
+    /// What `dpkg-query` answered for each file, or how it failed.
+    Dpkg(std::collections::BTreeMap<PathBuf, Result<Option<Shipped>, (io::ErrorKind, String)>>),
+}
+
+impl Records {
+    fn shipped(&self, path: &Path) -> io::Result<Option<Shipped>> {
+        match self {
+            Records::Pacman(Some(db_dir)) => irlume_common::backend::pacman_shipped(db_dir, path),
+            Records::Pacman(None) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "package record: pacman's database directory was not read",
+            )),
+            Records::Dpkg(found) => match found.get(path) {
+                Some(Ok(record)) => Ok(*record),
+                Some(Err((kind, detail))) => Err(io::Error::new(*kind, detail.clone())),
+                None => Ok(None),
+            },
+        }
+    }
+}
 /// How long one tool call may take.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the checker may take to load and smoke the models.
@@ -110,6 +153,7 @@ pub(crate) enum Tool {
     Systemctl,
     Dpkg,
     PacmanConf,
+    DpkgQuery,
 }
 
 impl Tool {
@@ -120,6 +164,7 @@ impl Tool {
             Tool::Systemctl => "/usr/bin/systemctl",
             Tool::Dpkg => "/usr/bin/dpkg",
             Tool::PacmanConf => "/usr/bin/pacman-conf",
+            Tool::DpkgQuery => "/usr/bin/dpkg-query",
         }
     }
 
@@ -129,6 +174,7 @@ impl Tool {
             Tool::Systemctl => SystemCommand::Systemctl,
             Tool::Dpkg => SystemCommand::Dpkg,
             Tool::PacmanConf => SystemCommand::PacmanConf,
+            Tool::DpkgQuery => SystemCommand::DpkgQuery,
         }
     }
 
@@ -197,6 +243,23 @@ pub(crate) trait Host {
     /// directories. A symlink is followed once, only to a plain name in its
     /// own directory.
     fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>>;
+    /// Whether `/etc/pam.d/<service>` is the stack irlume writes for that
+    /// login screen, each file it traverses opened through trusted
+    /// directories and compared with `record`. Never asks the daemon or a
+    /// camera.
+    fn pam_stack(&mut self, service: &str, record: ShippedRecord<'_>)
+        -> Result<Wiring, CheckError>;
+    /// Walk LightDM's generated private view whole, the retained detach
+    /// module and the packaged `module` it was copied from included: the
+    /// file that failed and why.
+    fn pam_view(
+        &mut self,
+        record: ShippedRecord<'_>,
+        module: &Path,
+    ) -> Result<(), (PathBuf, io::Error)>;
+    /// Whether the file at `path`, opened through trusted directories, holds
+    /// the bytes its package shipped.
+    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<bool>;
 }
 
 /// What the last steps did and saw, for the reply.
@@ -998,6 +1061,25 @@ impl<H: Host> Systemd<H> {
         } else {
             None
         };
+        // LightDM's own unit, for a private-view row: the view under
+        // /run/irlume-lightdm is LightDM's only while its unit mounts it.
+        let lightdm = match &display_manager {
+            Some(seen)
+                if family
+                    .row(&seen.unit)
+                    .is_some_and(|row| row.pam == PamWiring::LightDmPrivateView) =>
+            {
+                Some(self.lightdm_unit(&seen.object).map_err(|(_, error)| {
+                    (
+                        family
+                            .row(&seen.unit)
+                            .map_or(DISPLAY_MANAGER, |row| row.unit),
+                        error,
+                    )
+                })?)
+            }
+            _ => None,
+        };
         let package_manager = family.package_manager;
         let (_, args, _) = package_manager.architecture_query();
         let answer = self
@@ -1033,6 +1115,30 @@ impl<H: Host> Systemd<H> {
             package_architecture,
             package_db_dir,
             pacman_conf,
+            lightdm,
+        })
+    }
+
+    /// What LightDM's loaded unit carries of the packaged drop-in, by the
+    /// typed reads used for irlumed's units.
+    fn lightdm_unit(&mut self, object: &str) -> Result<LightDmUnit, (&'static str, Unread)> {
+        let mut drop_ins = read!(self, object, "Unit", "DropInPaths", "as", texts)?;
+        drop_ins.sort();
+        let exec_start_pre = self
+            .get(object, "Service", "ExecStartPreEx", "a(sasasttttuii)")
+            .and_then(|rows| rows.exec_rows().map_err(Unread::from))
+            .map_err(|error| ("Service.ExecStartPreEx", error))?;
+        let bind_read_only_paths = self
+            .get(object, "Service", "BindReadOnlyPaths", "a(ssbt)")
+            .and_then(|rows| rows.binds().map_err(Unread::from))
+            .map_err(|error| ("Service.BindReadOnlyPaths", error))?;
+        Ok(LightDmUnit {
+            drop_ins,
+            exec_start_pre,
+            bind_read_only_paths,
+            exec_paths: self.names(object, "Service", "Service.ExecPaths")?,
+            requires: self.names(object, "Unit", "Unit.Requires")?,
+            after: self.names(object, "Unit", "Unit.After")?,
         })
     }
 
@@ -1239,7 +1345,7 @@ impl<H: Host> Systemd<H> {
                 },
             }
         }
-        let admitted = admit(&snapshot, packaged, require_paired, self.target, family)?;
+        let mut admitted = admit(&snapshot, packaged, require_paired, self.target, family)?;
         if self.target == Backend::LiteRt {
             // The host's own libraries reach the family's symbol floor, so a
             // payload that meets the floor can load here.
@@ -1269,7 +1375,158 @@ impl<H: Host> Systemd<H> {
                 }
             }
         }
+        if self.target == Backend::LiteRt {
+            self.pam_admission(family, &snapshot, &mut admitted, mode, &mut unperformed)?;
+        }
         Ok((admitted, daemon, unperformed))
+    }
+
+    /// The package manager's records the PAM checks compare files with:
+    /// pacman's local database, read file by file, or, for dpkg, what
+    /// `dpkg-query` answers for each file a private-view row checks, asked
+    /// here through the fixed tool.
+    fn package_records(
+        &mut self,
+        family: &PlatformFamily,
+        snapshot: &Snapshot,
+        pam: PamWiring,
+    ) -> Records {
+        match family.package_manager {
+            PackageManager::Pacman => Records::Pacman(snapshot.package_db_dir.clone()),
+            PackageManager::Dpkg => {
+                let paths: &[&str] = match pam {
+                    PamWiring::LightDmPrivateView => {
+                        &[LIGHTDM_DROP_IN, view_module(PackageManager::Dpkg)]
+                    }
+                    PamWiring::SharedStack { .. } => &[],
+                };
+                let mut found = std::collections::BTreeMap::new();
+                for path in paths {
+                    let record =
+                        irlume_common::backend::dpkg_shipped(Path::new(path), &mut |args| {
+                            self.run(Tool::DpkgQuery, args)
+                        })
+                        .map_err(|error| (error.kind(), error.to_string()));
+                    found.insert(PathBuf::from(path), record);
+                }
+                Records::Dpkg(found)
+            }
+        }
+    }
+
+    /// The PAM half of LiteRT admission for the admitted row. A shared stack
+    /// must be the recipe irlume writes, and its digest is kept for the
+    /// tier; a LightDM private-view row needs the packaged drop-in and the
+    /// complete generated view. Hybrid never comes here.
+    fn pam_admission(
+        &mut self,
+        family: &PlatformFamily,
+        snapshot: &Snapshot,
+        admitted: &mut admit::Admitted,
+        mode: AdmissionMode,
+        unperformed: &mut Vec<Unperformed>,
+    ) -> Result<(), Refusal> {
+        use PlatformReason::{Unsupported, Unverified};
+        let Some(row) = family
+            .display_managers
+            .iter()
+            .find(|row| row.id == admitted.row)
+        else {
+            return Ok(());
+        };
+        let records = self.package_records(family, snapshot, row.pam);
+        let record = |path: &Path| records.shipped(path);
+        match row.pam {
+            PamWiring::SharedStack { service } => {
+                let property = format!("/etc/pam.d/{service}");
+                match self.host.pam_stack(service, &record) {
+                    Ok(Wiring::Recipe { digest }) => admitted.pam_stack_sha256 = Some(digest),
+                    Ok(Wiring::Other { file, check }) => {
+                        return Err(Refusal::new(
+                            Unsupported,
+                            &property,
+                            format!("{}: {check}: {NOT_THE_RECIPE}", file.display()),
+                        ));
+                    }
+                    Ok(Wiring::Absent) => {
+                        return Err(Refusal::new(Unsupported, &property, NOT_THE_RECIPE));
+                    }
+                    Err(error) => {
+                        // The method and the recorded recipe are refused under
+                        // their own names; any stack file under the service's.
+                        let (check, named) = if error.file == Path::new(METHOD_FILE) {
+                            ("installed method", true)
+                        } else if error.file == Path::new(LOGIN_RECIPES_FILE) {
+                            ("recorded login recipe", true)
+                        } else {
+                            ("PAM stack", false)
+                        };
+                        if mode == AdmissionMode::Status
+                            && error.kind == io::ErrorKind::PermissionDenied
+                        {
+                            unperformed.push(Unperformed {
+                                check,
+                                file: error.file,
+                            });
+                        } else {
+                            let file = error.file.display().to_string();
+                            return Err(Refusal::new(
+                                Unverified,
+                                if named { &file } else { &property },
+                                single_line(&format!("{file}: {}", error.detail)),
+                            ));
+                        }
+                    }
+                }
+            }
+            PamWiring::LightDmPrivateView => {
+                match self.host.shipped_file(LIGHTDM_DROP_IN, &record) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(Refusal::new(
+                            Unsupported,
+                            row.unit,
+                            format!(
+                                "LightDM's unit is not the one irlume's package configures: \
+                                 {LIGHTDM_DROP_IN} does not match its package record"
+                            ),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(Refusal::new(
+                            Unverified,
+                            row.unit,
+                            single_line(&format!("{LIGHTDM_DROP_IN}: {error}")),
+                        ));
+                    }
+                }
+                let module = Path::new(view_module(family.package_manager));
+                match self.host.pam_view(&record, module) {
+                    Ok(()) => {}
+                    Err((file, error)) => {
+                        let name = file.display().to_string();
+                        if error.kind() == io::ErrorKind::NotFound {
+                            return Err(Refusal::new(Unsupported, &name, VIEW_NOT_PREPARED));
+                        }
+                        if mode == AdmissionMode::Status
+                            && error.kind() == io::ErrorKind::PermissionDenied
+                        {
+                            unperformed.push(Unperformed {
+                                check: "LightDM private view",
+                                file,
+                            });
+                        } else {
+                            return Err(Refusal::new(
+                                Unverified,
+                                &name,
+                                single_line(&format!("{name}: {error}")),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     // ---- steps ----
@@ -2112,10 +2369,25 @@ fn merged_usr() -> io::Result<bool> {
 }
 
 /// The installed system.
-#[derive(Default)]
 pub(crate) struct Installed {
     /// The package database's locks, from admission to readiness.
     packages: Vec<irlume_common::backend::PackageLock>,
+    /// The login wiring's recipe check (`pamwire::greeter_stack_evidence`),
+    /// which this file cannot name: the test crate includes it by path.
+    recipe: RecipeEvidence,
+    /// The login wiring's walk of LightDM's private view
+    /// (`pamwire`'s `host_view_walk`).
+    view: ViewWalk,
+}
+
+impl Installed {
+    pub(crate) fn new(recipe: RecipeEvidence, view: ViewWalk) -> Self {
+        Self {
+            packages: Vec::new(),
+            recipe,
+            view,
+        }
+    }
 }
 
 impl Host for Installed {
@@ -2283,6 +2555,41 @@ impl Host for Installed {
     fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>> {
         let mut file = trusted_open(&library_target(Path::new(path))?)?;
         irlume_common::backend_platform::version_definitions(&mut file)
+    }
+
+    fn pam_stack(
+        &mut self,
+        service: &str,
+        record: ShippedRecord<'_>,
+    ) -> Result<Wiring, CheckError> {
+        let path = PathBuf::from(format!("/etc/pam.d/{service}"));
+        match trusted_open(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Wiring::Absent),
+            Err(error) => return Err(CheckError::read(&path, &error)),
+        }
+        let evidence = (self.recipe)(service, &trusted_stack_read, record)?;
+        Ok(match &evidence.check {
+            RecipeCheck::Recipe => Wiring::Recipe {
+                digest: stack_digest(&evidence).unwrap_or_default(),
+            },
+            RecipeCheck::NotRecipe { file, check } => Wiring::Other {
+                file: file.clone(),
+                check,
+            },
+        })
+    }
+
+    fn pam_view(
+        &mut self,
+        record: ShippedRecord<'_>,
+        module: &Path,
+    ) -> Result<(), (PathBuf, io::Error)> {
+        (self.view)(Path::new("/"), &trusted_bytes, record, module)
+    }
+
+    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<bool> {
+        shipped_bytes(Path::new(path), &trusted_bytes, record)
     }
 }
 

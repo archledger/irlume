@@ -29,7 +29,12 @@ use std::process::{ExitStatus, Output};
 use std::time::{Duration, Instant};
 
 use super::backend_systemd::admit::{Identity, DISPLAY_MANAGER, SERVICE_UNIT, SOCKET_UNIT};
+use super::backend_systemd::pam::{CheckError, ShippedRecord, Wiring};
 use super::backend_systemd::{Tool, BUS, CHECKER_FLAG, MANAGER};
+
+/// The digest a shared stack answers with when a test does not say.
+pub(super) const PAM_DIGEST: &str =
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
 /// The Debian 12 capture under `tests/fixtures`.
 pub(super) const BOOKWORM_252: &str = "backend-bookworm-252.json";
@@ -142,6 +147,19 @@ pub(super) struct Script {
     /// its read fails with, by path. Past these, each library of the
     /// family answers with [`default_definitions`].
     pub libraries: BTreeMap<&'static str, Result<Vec<&'static str>, io::ErrorKind>>,
+    /// What a shared PAM stack is, by service, or the kind and file of the
+    /// check that failed. Past these, a stack is the recipe with
+    /// [`PAM_DIGEST`].
+    pub pam: BTreeMap<&'static str, Result<Wiring, (io::ErrorKind, &'static str)>>,
+    /// The file of LightDM's private view that fails, and how. `None`: the
+    /// view validates.
+    pub pam_view: Option<(&'static str, io::ErrorKind)>,
+    /// A packaged file's bytes do not match its package record.
+    pub record_mismatch: bool,
+    /// What `dpkg-query` answers, by its arguments joined with spaces.
+    /// Past these, `-S <path>` names `irlume` and `--control-show irlume
+    /// md5sums` a line for each file the private view checks.
+    pub dpkg_query: BTreeMap<String, Output>,
 }
 
 pub(super) struct Scripted {
@@ -513,7 +531,6 @@ impl Scripted {
                     };
                 }
                 if let Some((unit, load_state)) = self.display_manager_at(path) {
-                    assert_eq!(interface, format!("{BUS}.Unit"));
                     let text = |data: &str| {
                         success(
                             serde_json::json!({"type": "s", "data": data})
@@ -521,9 +538,15 @@ impl Scripted {
                                 .as_bytes(),
                         )
                     };
-                    return match property {
-                        "Id" => text(&unit),
-                        "LoadState" => text(load_state),
+                    let interface = interface
+                        .strip_prefix(&format!("{BUS}."))
+                        .expect("a systemd interface");
+                    return match (interface, property) {
+                        ("Unit", "Id") => text(&unit),
+                        ("Unit", "LoadState") => text(load_state),
+                        _ if unit == "lightdm.service" => {
+                            self.lightdm_property(interface, property)
+                        }
                         _ => failure("Unknown property.\n"),
                     };
                 }
@@ -596,6 +619,84 @@ impl Scripted {
                 }
             }
             other => panic!("a verb outside the contract: {other}"),
+        }
+    }
+
+    /// A property of LightDM's unit: a test's replacement, the capture's
+    /// `display_manager_unit`, or the configuration the packaged drop-in
+    /// gives it, synthesized because no LightDM host was captured.
+    fn lightdm_property(&self, interface: &str, property: &str) -> Output {
+        let keyed = |key: &(&'static str, &'static str, &'static str)| {
+            *key == ("lightdm.service", interface, property)
+        };
+        if self.script.missing.iter().any(keyed) {
+            return failure("Unknown property.\n");
+        }
+        if let Some((_, value)) = self.script.replaced.iter().find(|(key, _)| keyed(key)) {
+            return success(value.to_string().as_bytes());
+        }
+        if let Some(value) = self.fixture["display_manager_unit"][interface].get(property) {
+            return success(value.to_string().as_bytes());
+        }
+        let value = match (interface, property) {
+            ("Unit", "DropInPaths") => serde_json::json!({
+                "type": "as",
+                "data": ["/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf"],
+            }),
+            ("Unit", "Requires") => serde_json::json!({
+                "type": "as",
+                "data": ["irlume-lightdm-prepare.service", "sysinit.target", "system.slice"],
+            }),
+            ("Unit", "After") => serde_json::json!({
+                "type": "as",
+                "data": [
+                    "irlume-lightdm-prepare.service",
+                    "sysinit.target",
+                    "system.slice",
+                    "systemd-user-sessions.service"
+                ],
+            }),
+            ("Service", "ExecStartPreEx") => serde_json::json!({
+                "type": "a(sasasttttuii)",
+                "data": [
+                    ["/usr/bin/irlume", ["/usr/bin/irlume", "login", "lightdm-view-check"], [], 0, 0, 0, 0, 0, 0, 0],
+                    [
+                        "/usr/bin/irlume",
+                        ["/usr/bin/irlume", "login", "lightdm-managed-prepare", "lightdm.service"],
+                        ["ignore-failure"],
+                        0, 0, 0, 0, 0, 0, 0
+                    ]
+                ],
+            }),
+            ("Service", "BindReadOnlyPaths") => serde_json::json!({
+                "type": "a(ssbt)",
+                "data": [
+                    ["/etc/pam.d", "/run/irlume-lightdm-source/etc", false, 16384],
+                    ["/usr/lib/pam.d", "/run/irlume-lightdm-source/vendor", true, 16384],
+                    ["/run/irlume-lightdm/pam.d", "/etc/pam.d", false, 16384],
+                    ["/run/irlume-lightdm", "/run/irlume-lightdm", false, 16384]
+                ],
+            }),
+            ("Service", "ExecPaths") => serde_json::json!({
+                "type": "as",
+                "data": ["/run/irlume-lightdm"],
+            }),
+            _ => return failure("Unknown property.\n"),
+        };
+        success(value.to_string().as_bytes())
+    }
+
+    fn dpkg_query(&self, args: &[&str]) -> Output {
+        if let Some(answer) = self.script.dpkg_query.get(&args.join(" ")) {
+            return answer.clone();
+        }
+        match args {
+            ["-S", path] => success(format!("irlume: {path}\n").as_bytes()),
+            ["--control-show", "irlume", "md5sums"] => success(
+                b"0123456789abcdef0123456789abcdef  usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf\n\
+                  0123456789abcdef0123456789abcdef  usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so\n",
+            ),
+            other => panic!("a dpkg-query outside the contract: {other:?}"),
         }
     }
 
@@ -682,6 +783,7 @@ impl super::backend_systemd::Host for Scripted {
                     None => failure("dpkg: error: cannot open database\n"),
                 }
             }
+            Tool::DpkgQuery => self.dpkg_query(args),
             Tool::PacmanConf => match args {
                 ["Architecture"] => match self.script.architecture {
                     Some(architecture) => success(format!("{architecture}\n").as_bytes()),
@@ -926,6 +1028,48 @@ impl super::backend_systemd::Host for Scripted {
         };
         Ok(definitions.into_iter().map(str::to_owned).collect())
     }
+
+    fn pam_stack(
+        &mut self,
+        service: &str,
+        _record: ShippedRecord<'_>,
+    ) -> Result<Wiring, CheckError> {
+        self.log.push(format!("pam:{service}"));
+        match self.script.pam.get(service) {
+            Some(Ok(wiring)) => Ok(wiring.clone()),
+            Some(Err((kind, file))) => Err(CheckError {
+                kind: *kind,
+                file: PathBuf::from(file),
+                detail: format!("scripted {kind:?}"),
+            }),
+            None => Ok(Wiring::Recipe {
+                digest: PAM_DIGEST.to_owned(),
+            }),
+        }
+    }
+
+    fn pam_view(
+        &mut self,
+        _record: ShippedRecord<'_>,
+        module: &Path,
+    ) -> Result<(), (PathBuf, io::Error)> {
+        self.log.push("pam-view".to_owned());
+        assert_eq!(
+            module,
+            Path::new(super::backend_systemd::pam::view_module(
+                self.family.package_manager
+            ))
+        );
+        match self.script.pam_view {
+            Some((file, kind)) => Err((PathBuf::from(file), io::Error::from(kind))),
+            None => Ok(()),
+        }
+    }
+
+    fn shipped_file(&mut self, path: &str, _record: ShippedRecord<'_>) -> io::Result<bool> {
+        self.log.push(format!("record:{path}"));
+        Ok(!self.script.record_mismatch)
+    }
 }
 
 /// What a host library of `family` defines when a test does not say: the
@@ -1004,6 +1148,15 @@ pub(super) fn arch_capable(host: &mut Scripted) {
         serde_json::json!({"type": "as", "data": [DROP_IN_PATH]}),
     );
     host.fixture["files"][DROP_IN_PATH] = serde_json::json!({"canonical": DROP_IN_PATH});
+}
+
+/// The Arch capture in the capable layout with `display-manager.service`
+/// resolved to a loaded `lightdm.service`: not captured, synthesized.
+pub(super) fn arch_lightdm() -> Scripted {
+    let mut host = Scripted::on(ARCH_262, &irlume_common::backend_platform::ARCH);
+    arch_capable(&mut host);
+    host.script.alias_unit = Some("lightdm.service");
+    host
 }
 
 impl Drop for Scripted {

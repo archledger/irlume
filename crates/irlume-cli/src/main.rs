@@ -3524,7 +3524,11 @@ fn backend_capture(args: &[String]) -> std::process::ExitCode {
         eprintln!("usage: irlume backendcapture --label TEXT --output FILE.json");
         return std::process::ExitCode::from(2);
     };
-    match backend_systemd::capture::write(label, std::path::Path::new(output)) {
+    match backend_systemd::capture::write(
+        label,
+        std::path::Path::new(output),
+        backend_control::installed(),
+    ) {
         Ok(()) => {
             println!("wrote {output}");
             std::process::ExitCode::SUCCESS

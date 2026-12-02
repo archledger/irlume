@@ -981,6 +981,9 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
             "PAM still references irlume; data and installation are retained".into(),
         );
     }
+    // The recipes LiteRT admission compares login stacks with go with the
+    // wiring, even when --keep-data keeps the rest of /etc/irlume.
+    pamwire::remove_login_recipes();
 
     // 2. Stop and disable the daemon, and the self-heal units with it. Leaving
     //    those enabled means a uninstalled irlume still wakes up on a PAM change

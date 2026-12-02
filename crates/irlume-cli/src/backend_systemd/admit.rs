@@ -12,7 +12,7 @@
 use irlume_common::backend::{Backend, PackageLocks};
 use irlume_common::backend_activation::PlatformReason;
 use irlume_common::backend_env::payload_relevant;
-use irlume_common::backend_platform::{PackageManager, PlatformFamily};
+use irlume_common::backend_platform::{PackageManager, PamWiring, PlatformFamily};
 use irlume_common::backend_receipt::{DAEMON_PATH, SERVICE_PATH, SOCKET_UNIT_PATH};
 use irlume_common::SOCKET_PATH;
 use std::collections::BTreeMap;
@@ -213,6 +213,106 @@ pub(crate) struct Snapshot {
     pub package_db_dir: Option<PathBuf>,
     /// The identity of [`PACMAN_CONF`], read just before that query.
     pub pacman_conf: Option<Identity>,
+    /// LightDM's loaded unit, read for a LiteRT private-view row only.
+    pub lightdm: Option<LightDmUnit>,
+}
+
+/// What LightDM's loaded unit carries that irlume's packaged drop-in
+/// (`packaging/lightdm/50-irlume-pam.conf`) declares, read with the typed
+/// reads the adapter uses for irlumed's units.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LightDmUnit {
+    pub drop_ins: Vec<String>,
+    pub exec_start_pre: Vec<ExecRow>,
+    pub bind_read_only_paths: Vec<Bind>,
+    pub exec_paths: Vec<String>,
+    pub requires: Vec<String>,
+    pub after: Vec<String>,
+}
+
+// The one drop-in LightDM's unit may load is the one irlume's packages
+// install. Neither Debian 12's nor Arch's `lightdm` package ships a drop-in
+// of its own: their file lists hold `lightdm.service` alone
+// (packages.debian.org bookworm `lightdm`, archlinux.org `lightdm`
+// 1:1.33.1-1, read 2026-12-02).
+use super::pam::LIGHTDM_DROP_IN;
+
+/// The unit LightDM's view is prepared by, which the drop-in requires and
+/// orders LightDM after.
+pub(crate) const LIGHTDM_PREPARE: &str = "irlume-lightdm-prepare.service";
+
+/// systemd's mount flag for a recursive bind, the default of every
+/// `BindReadOnlyPaths=` entry (`property_get_bind_paths` in
+/// `src/core/dbus-execute.c` reports `MS_REC` or 0).
+const MS_REC: u64 = 16384;
+
+/// The read-only binds the drop-in declares, in its order: source,
+/// destination and whether a missing source is ignored (`-`).
+const LIGHTDM_BINDS: [(&str, &str, bool); 4] = [
+    ("/etc/pam.d", "/run/irlume-lightdm-source/etc", false),
+    ("/usr/lib/pam.d", "/run/irlume-lightdm-source/vendor", true),
+    ("/run/irlume-lightdm/pam.d", "/etc/pam.d", false),
+    ("/run/irlume-lightdm", "/run/irlume-lightdm", false),
+];
+
+/// The view check LightDM's unit runs before starting.
+const VIEW_CHECK: [&str; 3] = ["/usr/bin/irlume", "login", "lightdm-view-check"];
+
+/// The first way `unit` differs from what the packaged drop-in configures,
+/// naming the property and what it lacks, never a value an administrator
+/// set; `None` when it carries all of it.
+pub(crate) fn lightdm_unit_difference(unit: &LightDmUnit) -> Option<String> {
+    if unit.drop_ins != [LIGHTDM_DROP_IN] {
+        return Some(format!("Unit.DropInPaths is not {LIGHTDM_DROP_IN} alone"));
+    }
+    for (property, names) in [
+        ("Unit.Requires", &unit.requires),
+        ("Unit.After", &unit.after),
+    ] {
+        if !names.iter().any(|name| name == LIGHTDM_PREPARE) {
+            return Some(format!("{property} does not name {LIGHTDM_PREPARE}"));
+        }
+    }
+    let binds: Vec<(&str, &str, bool, u64)> = unit
+        .bind_read_only_paths
+        .iter()
+        .map(|bind| {
+            (
+                bind.source.as_str(),
+                bind.destination.as_str(),
+                bind.ignore,
+                bind.flags,
+            )
+        })
+        .collect();
+    let expected: Vec<(&str, &str, bool, u64)> = LIGHTDM_BINDS
+        .iter()
+        .map(|(source, destination, ignore)| (*source, *destination, *ignore, MS_REC))
+        .collect();
+    if binds != expected {
+        return Some(
+            "Service.BindReadOnlyPaths is not the four read-only binds of the view".to_owned(),
+        );
+    }
+    if unit.exec_paths != ["/run/irlume-lightdm"] {
+        return Some("Service.ExecPaths is not /run/irlume-lightdm alone".to_owned());
+    }
+    let checks: Vec<&ExecRow> = unit
+        .exec_start_pre
+        .iter()
+        .filter(|row| row.argv == VIEW_CHECK)
+        .collect();
+    match checks.as_slice() {
+        [row] if row.path == VIEW_CHECK[0] && row.flags.is_empty() => None,
+        [] => Some(format!(
+            "Service.ExecStartPreEx does not run {}",
+            VIEW_CHECK.join(" ")
+        )),
+        _ => Some(format!(
+            "Service.ExecStartPreEx runs {} other than once and failing the start",
+            VIEW_CHECK.join(" ")
+        )),
+    }
 }
 
 /// The display manager as the manager resolved it.
@@ -254,6 +354,10 @@ pub(crate) struct Admitted {
     pub package_locks: PackageLocks,
     /// The identity of [`PACMAN_CONF`] when the lock set is pacman's.
     pub pacman_conf: Option<Identity>,
+    /// The digest of the admitted row's shared PAM stack, read with the
+    /// admission: `Some` only for a shared-stack row whose stack is the
+    /// recipe irlume writes.
+    pub pam_stack_sha256: Option<String>,
 }
 
 /// A refusal: its typed reason, the property it names and what was seen.
@@ -640,7 +744,29 @@ pub(crate) fn admit(
                 _ => return refuse(Unsupported, DISPLAY_MANAGER, "not loaded".to_owned()),
             };
             match family.row(&seen.unit) {
-                Some(row) => row.id,
+                Some(row) => {
+                    // LightDM's view is mounted only while its unit carries
+                    // what the packaged drop-in declares.
+                    if row.pam == PamWiring::LightDmPrivateView {
+                        let Some(unit) = &snapshot.lightdm else {
+                            return refuse(
+                                Unverified,
+                                &seen.unit,
+                                "its unit's configuration was not read".to_owned(),
+                            );
+                        };
+                        if let Some(difference) = lightdm_unit_difference(unit) {
+                            return refuse(
+                                Unsupported,
+                                &seen.unit,
+                                format!(
+                                    "LightDM's unit is not the one irlume's package configures: {difference}"
+                                ),
+                            );
+                        }
+                    }
+                    row.id
+                }
                 None => {
                     let admitted: Vec<&str> =
                         family.display_managers.iter().map(|row| row.unit).collect();
@@ -675,6 +801,7 @@ pub(crate) fn admit(
             PackageLocks::Pacman { .. } => snapshot.pacman_conf,
         },
         package_locks,
+        pam_stack_sha256: None,
     })
 }
 

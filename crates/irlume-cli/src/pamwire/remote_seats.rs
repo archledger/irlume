@@ -35,7 +35,9 @@ pub(super) fn lightdm_remote_servers() -> Result<Vec<(&'static str, PathBuf)>, S
     lightdm_remote_servers_in(Path::new("/"))
 }
 
-fn lightdm_remote_servers_in(root: &Path) -> Result<Vec<(&'static str, PathBuf)>, String> {
+pub(super) fn lightdm_remote_servers_in(
+    root: &Path,
+) -> Result<Vec<(&'static str, PathBuf)>, String> {
     let mut xdmcp: Option<(bool, PathBuf)> = None;
     let mut vnc: Option<(bool, PathBuf)> = None;
     for path in lightdm_files(root)? {
@@ -106,7 +108,7 @@ fn stale_with(
     }
 }
 
-fn reason_with(
+pub(super) fn reason_with(
     service: &str,
     servers: impl FnOnce() -> Result<Vec<(&'static str, PathBuf)>, String>,
     stale: impl FnOnce() -> Result<bool, String>,

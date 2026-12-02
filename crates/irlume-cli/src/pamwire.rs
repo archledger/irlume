@@ -43,6 +43,7 @@ mod grammar;
 mod lightdm_view;
 mod lock;
 mod overrides;
+mod recipe;
 mod remote_seats;
 mod report;
 mod stanzas;
@@ -73,7 +74,9 @@ pub(crate) use lock::lock_pam;
 pub(crate) use grammar::{
     auth_control, auth_stack_target, directive, directive_has_auth_module, has_line_continuation,
 };
+pub(crate) use lightdm_view::host_view_walk;
 pub(crate) use overrides::Level as OverrideLevel;
+pub(crate) use recipe::{greeter_stack_evidence, remove_login_recipes};
 pub(crate) use report::{
     active_login_wired_by_mode, face_login_wired_by_mode, keyring_handoff_warnings,
     login_manager_fact, login_wired_by_mode, status_report, surface_facts, HandoffWarning,
@@ -1973,6 +1976,33 @@ pub(crate) struct PlannedSurface {
 type SurfaceVisitor<'a> =
     dyn FnMut(&Svc, &'static str, &dyn Fn(&str) -> (String, bool), bool, bool) + 'a;
 
+/// Whether a greeter carries the face line for this configuration:
+/// cosmic-greeter and gdm-password each drive both the cold login and the
+/// live lock screen through one service, so they carry it whenever face
+/// login or face lock is wanted.
+fn greeter_face(s: &Svc, wants: Wants) -> bool {
+    let unified_login_lock = s.etc.ends_with("/cosmic-greeter") || s.etc.ends_with("/gdm-password");
+    wants.face_login || (unified_login_lock && wants.face_lock)
+}
+
+/// The recipe `login enable` wires a greeter with, `(face_line,
+/// keyring_line, ondemand)`, for these wants, the GNOME Shell major and
+/// whether `remote_seats` keeps its face lines out. Pure: the caller
+/// supplies the wants, so nothing here asks the daemon or a camera.
+fn greeter_recipe_for(
+    s: &Svc,
+    wants: Wants,
+    gnome: Option<u32>,
+    blocked: bool,
+) -> (bool, bool, bool) {
+    let ondemand = dm_profile(s.etc, gnome).ondemand;
+    if blocked {
+        (false, false, ondemand)
+    } else {
+        (greeter_face(s, wants), wants.fp_keyring, ondemand)
+    }
+}
+
 /// Walk every surface an enable/disable would touch, calling `visit` for each.
 ///
 /// One list, walked by both `plan` and `apply`. Deciding which surfaces are in
@@ -1980,27 +2010,21 @@ type SurfaceVisitor<'a> =
 /// a plan that walked a different set than the apply would describe changes
 /// that never happen, or miss ones that do.
 fn walk_surfaces(enable: bool, with_sudo: bool, with_polkit: bool, visit: &mut SurfaceVisitor<'_>) {
+    let wanted_now = wants();
     let Wants {
-        face_login,
         face_lock,
         fp_keyring,
-    } = wants();
+        ..
+    } = wanted_now;
     let gnome = gnome_shell_major();
     for s in GREETERS {
-        let prof = dm_profile(s.etc, gnome);
-        let unified_login_lock =
-            s.etc.ends_with("/cosmic-greeter") || s.etc.ends_with("/gdm-password");
-        let face = face_login || (unified_login_lock && face_lock);
         // A login screen remote users reach keeps only irlume's `reseal`
         // lines, the keyring hand-off, which never reaches the camera
         // (`remote_seats`).
         let blocked = remote_seats::face_blocked(service_name(s.etc)).is_some();
-        let (face_line, keyring_line) = if blocked {
-            (false, false)
-        } else {
-            (face, fp_keyring)
-        };
-        let greeter_wire = |c: &str| wire_greeter_impl(c, face_line, keyring_line, prof.ondemand);
+        let (face_line, keyring_line, ondemand) = greeter_recipe_for(s, wanted_now, gnome, blocked);
+        let face = greeter_face(s, wanted_now);
+        let greeter_wire = |c: &str| wire_greeter_impl(c, face_line, keyring_line, ondemand);
         let wanted = greeter_wanted(s, face || fp_keyring, blocked);
         let want = greeter_want(s, wanted, blocked, &greeter_wire);
         // The flag says face and fingerprint are kept out of a stack that
@@ -2890,7 +2914,7 @@ fn act_holding_lock(
     }
     let mut errs = 0;
     let mut kept: Vec<&'static str> = Vec::new();
-    let mut do_svc = |s: &Svc, wire: &dyn Fn(&str) -> (String, bool), want: bool| {
+    let mut do_svc = |s: &Svc, wire: &dyn Fn(&str) -> (String, bool), want: bool| -> bool {
         // On enable, wire wanted factors and unwire unwanted ones; on disable,
         // unwire everything (want is ANDed with `enable`).
         match wire_service_with(s, enable && want, &opts, wire) {
@@ -2899,10 +2923,12 @@ fn act_holding_lock(
                 if kept_unmet(origin, &outcome) {
                     kept.push(s.etc);
                 }
+                true
             }
             Err(e) => {
                 eprintln!("  ✗ {e}");
                 errs += 1;
+                false
             }
         }
     };
@@ -2911,9 +2937,17 @@ fn act_holding_lock(
     // an RGB+fingerprint box gets keyring-only here, while GDM's session keyring
     // unlock (which runs through gdm-password) still finds the password.
     let gnome = gnome_shell_major();
+    let all_wants = Wants {
+        face_login: want_face_login,
+        face_lock: want_face_lock,
+        fp_keyring: want_fp_keyring,
+    };
+    // The recipe each greeter ends up wired with, for LiteRT admission
+    // (`recipe`): `Some` for one this run wired, `None` for one it unwired
+    // or could not wire.
+    let mut recipes: Vec<(&'static str, Option<recipe::Flags>)> = Vec::new();
     for s in GREETERS {
         // DM-aware: apply the wiring this login manager's greeter + locker want.
-        let prof = dm_profile(s.etc, gnome);
         // cosmic-greeter and gdm-password each drive BOTH the cold login and the
         // live lock screen through ONE service, so they carry the face line
         // whenever face login OR face lock is wanted; an RGB (convenience) box
@@ -2921,9 +2955,7 @@ fn act_holding_lock(
         // cold-login policy because PAM can fall back to identity verification.
         // The daemon separately admits only request-bound RGB unlock contexts;
         // ambiguous shared-greeter requests use the password.
-        let unified_login_lock =
-            s.etc.ends_with("/cosmic-greeter") || s.etc.ends_with("/gdm-password");
-        let face = want_face_login || (unified_login_lock && want_face_lock);
+        let face = greeter_face(s, all_wants);
         // A login screen remote users reach keeps only irlume's `reseal`
         // lines, the keyring hand-off, which never reaches the camera
         // (`remote_seats`); said wherever the service exists.
@@ -2933,12 +2965,9 @@ fn act_holding_lock(
                 println!("  {}: face and fingerprint left out: {why}", s.etc);
             }
         }
-        let (face_line, keyring_line) = if blocked.is_some() {
-            (false, false)
-        } else {
-            (face, want_fp_keyring)
-        };
-        let greeter_wire = |c: &str| wire_greeter_impl(c, face_line, keyring_line, prof.ondemand);
+        let flags = greeter_recipe_for(s, all_wants, gnome, blocked.is_some());
+        let (face_line, keyring_line, ondemand) = flags;
+        let greeter_wire = |c: &str| wire_greeter_impl(c, face_line, keyring_line, ondemand);
         let wanted = greeter_wanted(s, face || want_fp_keyring, blocked.is_some());
         let want = greeter_want(s, wanted, blocked.is_some(), &greeter_wire);
         if enable && blocked.is_some() && wanted && !want {
@@ -2950,7 +2979,9 @@ fn act_holding_lock(
                 s.etc
             );
         }
-        do_svc(s, &greeter_wire, want);
+        let done = do_svc(s, &greeter_wire, want);
+        let wired = enable && want && done && file_has_module(Path::new(s.etc));
+        recipes.push((service_name(s.etc), wired.then_some(flags)));
     }
     for s in FP_GREETERS {
         let fp_wire = |c: &str| wire_fp_keyring(c, service_name(s.etc));
@@ -3027,6 +3058,13 @@ fn act_holding_lock(
                 eprintln!("  ✗ {e}");
                 errs += 1;
             }
+        }
+    }
+    if apply {
+        // What LiteRT admission compares a shared stack with: the variant
+        // each greeter was wired with, and none for one that was not.
+        if let Err(e) = recipe::record_recipes(Path::new(recipe::LOGIN_RECIPES), &recipes) {
+            eprintln!("[login] warning: {e}; LiteRT admission refuses these login screens until it is written");
         }
     }
     if !apply {
@@ -7715,7 +7753,7 @@ session     [default=1]                pam_lastlog2.so silent
 session     optional                   pam_lastlog2.so silent
 ";
 
-    const UPSTREAM_ARCH: &str = r#"#%PAM-1.0
+    pub(super) const UPSTREAM_ARCH: &str = r#"#%PAM-1.0
 
 # SPDX-License-Identifier: CC0-1.0
 # SPDX-FileCopyrightText: none

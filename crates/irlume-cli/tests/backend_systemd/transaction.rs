@@ -151,21 +151,37 @@ fn a_litert_switch_runs_in_the_admitted_order() {
         .collect();
     expected.push(("PATH".into(), STOCK_PATH.into()));
     assert_eq!(host.checker_environment, expected);
-    // Every call went through one of the three tools: nothing else ran, and
-    // the authentication socket was never connected to.
-    assert!(host
+    // Every call went through one of the four tools: nothing else ran, and
+    // the authentication socket was never connected to. `dpkg-query` is a
+    // deliberate addition for Debian 12 (PR 3, Task 13): LightDM's private
+    // view is admitted only when the packaged drop-in and the packaged
+    // `pam_irlume_view.so` match their package's `md5sums` record, which
+    // `dpkg-query -S` and `--control-show <package> md5sums` read.
+    let runs: Vec<&String> = host
         .log
         .iter()
         .filter(|line| line.starts_with("run:"))
-        .all(|line| {
-            [
-                "run:Busctl --system --auto-start=no --json=short ",
-                "run:Systemctl --system ",
-                "run:Dpkg --print-architecture",
-            ]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-        }));
+        .collect();
+    let prefixes = [
+        "run:Busctl --system --auto-start=no --json=short ",
+        "run:Systemctl --system ",
+    ];
+    let exact = [
+        "run:Dpkg --print-architecture",
+        "run:DpkgQuery -S /usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf",
+        "run:DpkgQuery -S /usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so",
+        "run:DpkgQuery --control-show irlume md5sums",
+    ];
+    assert!(
+        runs.iter().all(|line| {
+            prefixes.iter().any(|prefix| line.starts_with(prefix)) || exact.contains(&line.as_str())
+        }),
+        "{runs:?}"
+    );
+    assert!(
+        runs.iter().any(|line| line.starts_with("run:DpkgQuery ")),
+        "the private view's package records are read: {runs:?}"
+    );
 }
 
 /// The Arch capture in the capable layout switches to LiteRT in the order

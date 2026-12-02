@@ -164,12 +164,25 @@ pub(crate) fn read_litert_tier() -> Option<TierLine> {
     resolve_tier(
         installed_family(),
         || {
-            admission_for_status(Installed::default())
-                .map(|status| (status.admitted.row, status.unperformed))
+            admission_for_status(installed()).map(|status| {
+                (
+                    status.admitted.row,
+                    status.admitted.pam_stack_sha256,
+                    status.unperformed,
+                )
+            })
         },
-        // No PAM stack identity is computed yet, so no row reads as
-        // qualified.
-        |row| installed_tier(row, None),
+        // The PAM stack identity is the admission read's own: `Some` only
+        // for a shared-stack row whose stack is the recipe.
+        installed_tier,
+    )
+}
+
+/// The installed system, with the login wiring's PAM checks.
+pub(crate) fn installed() -> Installed {
+    Installed::new(
+        crate::pamwire::greeter_stack_evidence,
+        crate::pamwire::host_view_walk,
     )
 }
 
@@ -177,8 +190,8 @@ pub(crate) fn read_litert_tier() -> Option<TierLine> {
 /// names the admitted row and the checks it skipped, and the tier of a row.
 fn resolve_tier(
     family: io::Result<&'static PlatformFamily>,
-    admission: impl FnOnce() -> Result<(&'static str, Vec<Unperformed>), Refusal>,
-    tier: impl FnOnce(&str) -> Tier,
+    admission: impl FnOnce() -> Result<(&'static str, Option<String>, Vec<Unperformed>), Refusal>,
+    tier: impl FnOnce(&str, Option<&str>) -> Tier,
 ) -> Option<TierLine> {
     if let Err(error) = family {
         if error.kind() == io::ErrorKind::Unsupported {
@@ -198,8 +211,8 @@ fn resolve_tier(
             property: refusal.property,
             detail: refusal.detail,
         },
-        Ok((row, unperformed)) => TierLine::Tier {
-            tier: tier(row),
+        Ok((row, stack, unperformed)) => TierLine::Tier {
+            tier: tier(row, stack.as_deref()),
             unperformed,
         },
     })
@@ -337,7 +350,7 @@ fn preflight_litert() -> ExitCode {
         eprintln!("LiteRT preflight requires root");
         return ExitCode::FAILURE;
     }
-    let mut adapter = Systemd::new(Installed::default(), Backend::LiteRt);
+    let mut adapter = Systemd::new(installed(), Backend::LiteRt);
     let result = adapter
         .supported_platform()
         .map_err(ActivationError::UnsupportedPlatform)
@@ -407,7 +420,7 @@ fn report_details(report: &Report) -> impl Iterator<Item = String> + '_ {
 }
 
 fn change(target: Backend) -> ExitCode {
-    let mut adapter = Systemd::new(Installed::default(), target);
+    let mut adapter = Systemd::new(installed(), target);
     let result = adapter.change(true);
     let reply = change_reply(target, &result, adapter.report());
     for line in reply.stdout {
@@ -928,7 +941,7 @@ mod tests {
         let unknown = resolve_tier(
             Err(io::Error::new(io::ErrorKind::Unsupported, "fedora 44")),
             || panic!("admission is not asked for an unknown distribution"),
-            |_| panic!("no tier without admission"),
+            |_, _| panic!("no tier without admission"),
         );
         assert_eq!(unknown, None);
         assert!(status_tier_lines(None).is_empty());
@@ -936,8 +949,9 @@ mod tests {
         let mut asked = None;
         let line = resolve_tier(
             Ok(&DEBIAN_12),
-            || Ok(("debian-12-lightdm", Vec::new())),
-            |row| {
+            || Ok(("debian-12-lightdm", None, Vec::new())),
+            |row, stack| {
+                assert_eq!(stack, None);
                 asked = Some(row.to_owned());
                 Tier::Admitted
             },
@@ -982,7 +996,7 @@ mod tests {
                     "263.1-1",
                 ))
             },
-            |_| panic!("no tier for a refused host"),
+            |_, _| panic!("no tier for a refused host"),
         );
         assert_eq!(refused, Some(line));
 
@@ -990,7 +1004,7 @@ mod tests {
             let unidentified = resolve_tier(
                 Err(io::Error::new(kind, "malformed os-release")),
                 || panic!("admission is not asked for an unidentified host"),
-                |_| panic!("no tier without admission"),
+                |_, _| panic!("no tier without admission"),
             );
             assert_eq!(
                 unidentified,
@@ -1045,7 +1059,7 @@ mod tests {
         let busy = resolve_tier(
             Ok(&DEBIAN_12),
             || Err(Refusal::new(PlatformReason::Busy, "Manager.NJobs", "1")),
-            |_| panic!("no tier while the manager is busy"),
+            |_, _| panic!("no tier while the manager is busy"),
         );
         assert_eq!(busy, Some(line));
         // Any other refusal stays a verdict.
@@ -1058,7 +1072,7 @@ mod tests {
                     "untrusted",
                 ))
             },
-            |_| panic!("no tier for a refused host"),
+            |_, _| panic!("no tier for a refused host"),
         );
         assert!(
             matches!(refused, Some(TierLine::NotAdmitted { .. })),

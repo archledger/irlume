@@ -1733,9 +1733,12 @@ fn hand_key_to_wallet_daemon(
     }
 }
 
-/// Read budget for one reply from a daemon that accepted the connection: the
-/// only wait left when it never answers (a closed, reset or stopped socket
-/// returns to the password at once). One value for every install and engine, since the
+/// Budget for one request to a daemon that accepted the connection, covering
+/// the write of the request and the read of its reply together under one
+/// monotonic deadline that starts once the connection is open: the only wait
+/// left when the daemon never answers (a closed, reset or stopped socket
+/// returns to the password at once). The connect keeps its own separate 5 s
+/// cap in the shared client. One value for every install and engine, since the
 /// module cannot know the engine without the socket. It changes only with a
 /// recorded measurement; the method and the record are in
 /// `docs/security/PAM_REPLY_BUDGET.md`.
@@ -1743,11 +1746,11 @@ const DAEMON_REPLY_BUDGET: Duration = Duration::from_secs(25);
 
 /// Round-trip one request to `irlumed` and return its reply. Delegates to the
 /// shared client (bounded connect timeout so a stalled daemon never hangs the
-/// auth prompt; wire buffers zeroized). The read budget
-/// (`DAEMON_REPLY_BUDGET`) covers a full camera capture + liveness + match
-/// before the TPM unseal.
+/// auth prompt; wire buffers zeroized). The reply budget
+/// (`DAEMON_REPLY_BUDGET`), shared by the write and the read, covers a full
+/// camera capture + liveness + match before the TPM unseal.
 fn request(req: &Request) -> std::io::Result<Response> {
-    irlume_common::client::request_with_timeout(req, DAEMON_REPLY_BUDGET)
+    irlume_common::client::request_with_reply_budget(req, DAEMON_REPLY_BUDGET)
 }
 
 pam_module!(IrlumePam);
@@ -1755,9 +1758,10 @@ pam_module!(IrlumePam);
 #[cfg(test)]
 mod tests {
 
-    /// The read budget for a daemon that accepts and never replies is the
-    /// recorded bound (docs/security/PAM_REPLY_BUDGET.md), and `request` uses
-    /// it. Changing either is a measured decision, not an edit.
+    /// The budget for a daemon that accepts and never replies is the
+    /// recorded bound (docs/security/PAM_REPLY_BUDGET.md), and `request`
+    /// spends it once across the write and the read (#1466). Changing either
+    /// is a measured decision, not an edit.
     #[test]
     fn daemon_reply_budget_is_the_recorded_bound() {
         use super::DAEMON_REPLY_BUDGET;
@@ -1765,10 +1769,16 @@ mod tests {
         assert_eq!(DAEMON_REPLY_BUDGET, Duration::from_secs(25));
         // Assembled from pieces so this test's own source cannot satisfy the
         // needle it searches for.
-        let call = ["request_with_timeout(req, ", "DAEMON_REPLY_BUDGET)"].concat();
+        let call = ["request_with_reply_budget(req, ", "DAEMON_REPLY_BUDGET)"].concat();
+        let separate = ["request_with_timeout(req, ", "DAEMON_REPLY_BUDGET)"].concat();
+        let source = include_str!("lib.rs");
         assert!(
-            include_str!("lib.rs").contains(&call),
-            "request reads with DAEMON_REPLY_BUDGET"
+            source.contains(&call),
+            "request spends DAEMON_REPLY_BUDGET across the write and the read"
+        );
+        assert!(
+            !source.contains(&separate),
+            "request must not give the write and the read separate budgets"
         );
     }
 

@@ -26,12 +26,22 @@ fn fixture_properties(words: &[(PropertyTag, [u8; 4])]) -> CapabilityData {
 fn widened_property_read_failure_does_not_discard_the_manufacturer() {
     let stm = (PropertyTag::Manufacturer, *b"STM ");
     let sw = (PropertyTag::VendorString1, *b"SW  ");
+    let tpm = (PropertyTag::VendorString2, *b" TPM");
     let manufacturer = u32::from_be_bytes(stm.1);
     for widened in [
         Err(Stop::Tpm("widened response failed to decode".into())),
         Ok(CapabilityData::Handles(Vec::new().try_into().unwrap())),
         Ok(fixture_properties(&[sw])),
         Ok(fixture_properties(&[stm, stm, sw])),
+        Ok(fixture_properties(&[
+            stm,
+            sw,
+            tpm,
+            (PropertyTag::VendorString3, [0; 4]),
+            (PropertyTag::VendorString4, [0; 4]),
+            (PropertyTag::VendorTPMType, 1u32.to_be_bytes()),
+        ])),
+        Ok(fixture_properties(&[stm, tpm, sw])),
     ] {
         let mut widened = Some(widened);
         let mut attempts = Vec::new();
@@ -41,11 +51,7 @@ fn widened_property_read_failure_does_not_discard_the_manufacturer() {
             match count {
                 5 => widened.take().unwrap(),
                 // Even extra words in this response cannot classify the TPM.
-                1 => Ok(fixture_properties(&[
-                    stm,
-                    sw,
-                    (PropertyTag::VendorString2, *b" TPM"),
-                ])),
+                1 => Ok(fixture_properties(&[stm, sw, tpm])),
                 _ => panic!("unexpected property count: {count}"),
             }
         });
@@ -155,6 +161,7 @@ fn transport_kind_uses_properties_and_the_endorsement_for_the_same_responder() {
         &[ibm, st33],
         &[ibm, sw],
         &[stm, sw],
+        &[stm, sw, (PropertyTag::VendorString2, *b" XYZ")],
         &[stm, st33, malformed],
         &[stm, ibm, st33],
     ] {

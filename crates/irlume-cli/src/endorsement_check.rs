@@ -107,14 +107,19 @@ pub(crate) fn check(report: &Result<EndorsementReport, String>, now: u64) -> (St
             skipped.join(", ")
         ));
     }
-    if report.transport_kind == TpmTransportKind::Software {
+    let transport_kind = match (report.transport_kind, report.state) {
+        (TpmTransportKind::Hardware, EndorsementState::Pass) => TpmTransportKind::Hardware,
+        (TpmTransportKind::Hardware, _) => TpmTransportKind::Unknown,
+        (kind, _) => kind,
+    };
+    if transport_kind == TpmTransportKind::Software {
         parts.push(format!(
             "warning: TPM transport: {}",
-            report.transport_kind.detail()
+            transport_kind.detail()
         ));
         parts.push(format!("ADR-0036 endorsement: {}", report.state.as_str()));
     } else {
-        parts.push(format!("TPM transport: {}", report.transport_kind.detail()));
+        parts.push(format!("TPM transport: {}", transport_kind.detail()));
     }
     (state, parts.join("; "))
 }
@@ -253,6 +258,24 @@ mod tests {
         let (state, detail) = check(&Ok(report(EndorsementState::Pass)), NOW);
         assert_eq!(state, State::Pass);
         assert!(detail.contains("TPM transport: unknown"), "{detail}");
+    }
+
+    #[test]
+    fn inconsistent_hardware_claim_is_unknown_without_an_endorsement_pass() {
+        for (endorsement, expected) in [
+            (EndorsementState::Info, State::Info),
+            (EndorsementState::Warn, State::Warn),
+            (EndorsementState::Unknown, State::Unknown),
+        ] {
+            let result = EndorsementReport {
+                transport_kind: TpmTransportKind::Hardware,
+                ..report(endorsement)
+            };
+            let (state, detail) = check(&Ok(result), NOW);
+            assert_eq!(state, expected);
+            assert!(detail.contains("TPM transport: unknown"), "{detail}");
+            assert!(!detail.contains("TPM transport: hardware"), "{detail}");
+        }
     }
 
     #[test]

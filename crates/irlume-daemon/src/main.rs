@@ -15361,17 +15361,56 @@ mod tests {
 
     /// ADR-0036 section 4 against a software TPM: once the deadline has
     /// passed no TPM command is sent and the check reads `unknown`; with time
-    /// left it reads the swtpm, which stores no EK certificate (`info`).
+    /// left it reads the swtpm, which stores no EK certificate (`info`), and
+    /// emits the software advisory at journal warning priority.
     #[test]
     #[ignore = "needs swtpm via IRLUME_TCTI (CI does this); never runs against a real TPM"]
     fn tpm_endorsement_report_keeps_its_deadline_and_notes_progress() {
         use irlume_common::tpm_endorsement::{EndorsementState, TpmTransportKind, DAEMON_DEADLINE};
+        use std::os::unix::fs::MetadataExt as _;
+
+        const CHILD: &str = "IRLUME_TEST_TPM_ENDORSEMENT_JOURNAL_CHILD";
         let _g = env_lock();
-        let _clock = worker_clock_lock();
         assert!(
             std::env::var("IRLUME_TCTI").is_ok_and(|tcti| tcti.starts_with("swtpm:")),
             "this test only runs against swtpm"
         );
+        // Journal-stream detection is cached, so exercise it in a fresh
+        // process with stderr attached to a fixture whose identity we know.
+        if std::env::var_os(CHILD).is_none() {
+            let sb = sandbox("tpm-endorsement-journal");
+            let path = sb.dir.join("journal");
+            let stderr = std::fs::File::create(&path).unwrap();
+            let meta = stderr.metadata().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tests::tpm_endorsement_report_keeps_its_deadline_and_notes_progress",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("JOURNAL_STREAM", format!("{}:{}", meta.dev(), meta.ino()))
+                .stderr(stderr)
+                .output()
+                .unwrap();
+            let journal = std::fs::read_to_string(path).unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {}\n{journal}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
+                journal.lines().any(|line| {
+                    line.starts_with("<4>irlumed: TPM transport: software")
+                        && line.contains("offline disk access")
+                        && line.ends_with("ADR-0036 endorsement: info")
+                }),
+                "{journal}"
+            );
+            return;
+        }
+        let _clock = worker_clock_lock();
         let Response::TpmEndorsement(late) = tpm_endorsement_report(std::time::Instant::now())
         else {
             panic!("a TpmEndorsement reply");

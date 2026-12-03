@@ -39,7 +39,8 @@ the `Request::ListProfiles` doc in `crates/irlume-common/src/lib.rs`).
   `StorageEncryption`, `BackendReadiness`, in `TpmReadiness`, `OriginalKey`,
   `RetirementWait`,
   `EnvelopeKind`, `RefusalReason` and `StorageKeyRole`, and in
-  `TpmEndorsement`, `EndorsementState` and `SkippedKind` have the `Unknown` arm;
+  `TpmEndorsement`, `EndorsementState`, `SkippedKind` and `TpmTransportKind`
+  have the `Unknown` arm;
   other reply enums, such as `KeyringSecretKind`, have none.
 - Never add a field to a `#[serde(deny_unknown_fields)]` wire type
   (`EnrollmentDecision` in `crates/irlume-common/src/lib.rs`, the `*Wire` types

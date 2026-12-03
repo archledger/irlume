@@ -602,6 +602,11 @@ fn tpm_endorsement_rsa_and_ecc_certificates_pass_with_their_ca_and_are_unknown_w
     let before = derived();
     let report = run_check(&anchors_of(&[&root], &[&issuing]));
     assert_eq!(report.state, EndorsementState::Pass, "{report:#?}");
+    assert_eq!(
+        report.transport_kind,
+        TpmTransportKind::Software,
+        "{report:#?}"
+    );
     assert_eq!(report.certificates.len(), 2);
     assert_eq!(
         derived() - before,
@@ -784,6 +789,11 @@ fn tpm_endorsement_with_the_endorsement_authorization_set_nothing_is_tried() {
         true
     });
     assert_eq!(report.state, EndorsementState::Unknown);
+    assert_eq!(
+        report.transport_kind,
+        TpmTransportKind::Software,
+        "{report:#?}"
+    );
     assert!(
         report
             .stopped

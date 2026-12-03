@@ -2563,14 +2563,17 @@ fn pamwrap_daemon_failing_in_the_session_phase_still_opens_the_session() {
                 "session required pam_permit.so".into(),
             ],
         );
-        let started = Instant::now();
-        let (ok, out) = h.run(
+        let command = h.pamtester(
             "irlume-session-closed",
             &["authenticate", "open_session", "close_session"],
-            "",
             Some("hunter2"),
+            &[],
         );
+        let started = Instant::now();
+        let output = run_bounded(command, b"", Duration::from_secs(30))
+            .expect("pamtester outlived its deadline");
         let elapsed = started.elapsed();
+        let (ok, out) = combined_output(&output);
         assert!(ok, "the session must open when the daemon {failure}: {out}");
         assert_eq!(
             connections.load(Ordering::SeqCst),

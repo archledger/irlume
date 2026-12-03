@@ -578,16 +578,23 @@ RSA private key outside test code.
 
 The root-only `TpmEndorsement` reply adds the optional `transport_kind`
 field. The existing manufacturer query also reads the vendor strings in
-the same TPM conversation. No request, TPM command, privilege or timeout
-is added. Older clients ignore the field; a missing or unrecognized value
-reads as `unknown`.
+the same TPM conversation. If the batch fails or its reply has no usable
+manufacturer entry, irlumed retries the original manufacturer-only query
+once on the same context, provided the deadline still allows it. That
+retry can recover the manufacturer for certificate evaluation, but
+cannot classify the transport. The normal command count, request,
+privilege and deadline are unchanged. Older clients ignore the field;
+a missing or unrecognized value reads as `unknown`.
 
 - `software`: properties identify a known software TPM, such as libtpms
   reporting `SW TPM`. This takes precedence even if the endorsement passes.
 - `hardware`: usable properties and a passing endorsement against the
   shipped vendor anchors, with no evidence of a known software TPM.
-- `unknown`: missing, unreadable or inconclusive evidence. Doctor also
-  reports `unknown` for a `hardware` claim without an endorsement pass.
+- `unknown`: missing, unreadable or inconclusive evidence. Without the
+  complete `SW TPM` signature, a manufacturer of `IBM` or a normalized
+  vendor string beginning with `SW` as a whole word is ambiguous even if
+  endorsement passes. Doctor also reports `unknown` for a `hardware`
+  claim without an endorsement pass.
 
 Vendor claims and device nodes alone cannot attest a direct connection.
 The endorsement binds the EK and irlume's storage key to the same TPM;

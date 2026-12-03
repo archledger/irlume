@@ -584,19 +584,39 @@ fn stopped(reason: String) -> EndorsementReport {
     EndorsementReport::stopped(reason)
 }
 
-// Use the manufacturer read ADR-0036 already needs, on the same context,
-// rather than adding a TPM command or observing a second transport.
+// Batch the vendor words with the required manufacturer. If that read
+// fails, try the original manufacturer-only query on the same context.
 fn transport_properties(
-    read: impl FnOnce(u32, u32) -> std::result::Result<CapabilityData, Stop>,
-) -> std::result::Result<TaggedTpmPropertyList, Stop> {
+    mut read: impl FnMut(u32, u32) -> std::result::Result<CapabilityData, Stop>,
+) -> std::result::Result<(Option<u32>, Option<TaggedTpmPropertyList>), Stop> {
     let first = u32::from(PropertyTag::Manufacturer);
     let last = u32::from(PropertyTag::VendorString4);
-    match read(first, last - first + 1)? {
-        CapabilityData::TpmProperties(list) => Ok(list),
-        _ => Err(Stop::Tpm(
-            "the TPM returned a non-property capability".into(),
-        )),
+    let count = last - first + 1;
+    match read(first, count) {
+        Ok(CapabilityData::TpmProperties(list)) if list.len() <= count as usize => {
+            if let Some(manufacturer) = list.first().filter(|p| {
+                p.property() == PropertyTag::Manufacturer
+                    && list
+                        .windows(2)
+                        .all(|pair| u32::from(pair[0].property()) < u32::from(pair[1].property()))
+            }) {
+                return Ok((Some(manufacturer.value()), Some(list)));
+            }
+        }
+        Err(Stop::Time) => return Err(Stop::Time),
+        _ => {}
     }
+    let CapabilityData::TpmProperties(list) = read(first, 1)? else {
+        return Err(Stop::Tpm(
+            "the TPM returned a non-property capability".into(),
+        ));
+    };
+    // The required property keeps the original lookup semantics. No
+    // vendor evidence from this read (or the failed batch) is trusted.
+    Ok((
+        list.find(PropertyTag::Manufacturer).map(|p| p.value()),
+        None,
+    ))
 }
 
 fn transport_kind(
@@ -608,12 +628,6 @@ fn transport_kind(
     let Some(properties) = properties else {
         return Unknown;
     };
-    if properties
-        .windows(2)
-        .any(|pair| u32::from(pair[0].property()) >= u32::from(pair[1].property()))
-    {
-        return Unknown;
-    }
     let value = |tag| properties.find(tag).map_or(0, |property| property.value());
     let manufacturer = value(PropertyTag::Manufacturer);
     let vendor = [
@@ -654,15 +668,13 @@ fn report_through(
     anchors: &Anchors,
     identity: &mut Option<TaggedTpmPropertyList>,
 ) -> std::result::Result<EndorsementReport, Stop> {
-    let properties = identity.insert(transport_properties(|first, count| {
+    let (manufacturer, properties) = transport_properties(|first, count| {
         run.tpm(|ctx| {
             ctx.get_capability(CapabilityType::TpmProperties, first, count)
                 .map(|(data, _)| data)
         })
-    })?);
-    let manufacturer = properties
-        .find(PropertyTag::Manufacturer)
-        .map(|property| property.value());
+    })?;
+    *identity = properties;
     let permanent = run.property(PropertyTag::Permanent)?;
     let startup = run.property(PropertyTag::StartupClear)?;
     let (Some(manufacturer), Some(permanent), Some(startup)) = (manufacturer, permanent, startup)

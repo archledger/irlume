@@ -10,6 +10,61 @@ use tss_esapi::handles::ObjectHandle;
 use tss_esapi::structures::NvPublicBuilder;
 
 use super::*;
+
+#[test]
+fn transport_kind_uses_properties_and_the_endorsement_for_the_same_responder() {
+    use irlume_common::tpm_endorsement::TpmTransportKind::{Hardware, Software, Unknown};
+    use tss_esapi::structures::TaggedProperty;
+
+    let stm = (PropertyTag::Manufacturer, *b"STM ");
+    let ibm = (PropertyTag::Manufacturer, *b"IBM\0");
+    let st33 = (PropertyTag::VendorString1, *b"ST33");
+    let sw = (PropertyTag::VendorString1, *b"SW  ");
+    let tpm = (PropertyTag::VendorString2, *b" TPM");
+    let malformed = (PropertyTag::VendorString2, *b"\x1bTPM");
+    let classify = |properties: &[(PropertyTag, [u8; 4])], state| {
+        let list: Vec<_> = properties
+            .iter()
+            .map(|&(tag, word)| TaggedProperty::new(tag, u32::from_be_bytes(word)))
+            .collect();
+        let properties = transport_properties(|first, count| {
+            assert_eq!(first, u32::from(PropertyTag::Manufacturer));
+            assert_eq!(count, 5);
+            Ok(CapabilityData::TpmProperties(list.try_into().unwrap()))
+        });
+        transport_kind(properties.as_ref().ok(), state)
+    };
+
+    assert_eq!(classify(&[stm, st33], EndorsementState::Pass), Hardware);
+    for state in [
+        EndorsementState::Info,
+        EndorsementState::Unknown,
+        EndorsementState::Warn,
+    ] {
+        assert_eq!(classify(&[stm, st33], state), Unknown);
+        assert_eq!(classify(&[ibm, sw, tpm], state), Software);
+    }
+    assert_eq!(classify(&[ibm, sw, tpm], EndorsementState::Pass), Software);
+    assert_eq!(classify(&[stm, sw, tpm], EndorsementState::Pass), Software);
+    for properties in [
+        &[][..],
+        &[st33],
+        &[stm],
+        &[stm, tpm],
+        &[ibm, st33],
+        &[ibm, sw],
+        &[stm, sw],
+        &[stm, st33, malformed],
+        &[stm, ibm, st33],
+    ] {
+        assert_eq!(classify(properties, EndorsementState::Pass), Unknown);
+    }
+    let failed = transport_properties(|_, _| Err(Stop::Tpm("fixture read failed".into())));
+    assert_eq!(
+        transport_kind(failed.as_ref().ok(), EndorsementState::Pass),
+        Unknown
+    );
+}
 use crate::ek_cert::test_pki::{self, Ca, Key};
 
 fn digest(alg: NameAlg, parts: &[&[u8]]) -> Vec<u8> {

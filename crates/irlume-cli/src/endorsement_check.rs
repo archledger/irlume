@@ -13,7 +13,8 @@
 
 use crate::doctor_report::State;
 use irlume_common::tpm_endorsement::{
-    EndorsementCertificate, EndorsementReport, EndorsementState, SkippedKind, CLIENT_BUDGET,
+    EndorsementCertificate, EndorsementReport, EndorsementState, SkippedKind, TpmTransportKind,
+    CLIENT_BUDGET,
 };
 use irlume_common::{Request, Response};
 
@@ -58,7 +59,10 @@ pub(crate) fn check(report: &Result<EndorsementReport, String>, now: u64) -> (St
         Err(reason) => {
             return (
                 State::Unknown,
-                format!("EK certificates not read: {reason}"),
+                format!(
+                    "EK certificates not read: {reason}; TPM transport: {}",
+                    TpmTransportKind::Unknown.detail()
+                ),
             )
         }
     };
@@ -103,6 +107,15 @@ pub(crate) fn check(report: &Result<EndorsementReport, String>, now: u64) -> (St
             skipped.join(", ")
         ));
     }
+    if report.transport_kind == TpmTransportKind::Software {
+        parts.push(format!(
+            "warning: TPM transport: {}",
+            report.transport_kind.detail()
+        ));
+        parts.push(format!("ADR-0036 endorsement: {}", report.state.as_str()));
+    } else {
+        parts.push(format!("TPM transport: {}", report.transport_kind.detail()));
+    }
     (state, parts.join("; "))
 }
 
@@ -110,12 +123,7 @@ pub(crate) fn check(report: &Result<EndorsementReport, String>, now: u64) -> (St
 /// when its chain verified, the TPM it names and any CA whose validity
 /// ended (reported, not enforced).
 fn certificate(c: &EndorsementCertificate, now: u64) -> String {
-    let state = match c.state {
-        EndorsementState::Pass => "pass",
-        EndorsementState::Warn => "warn",
-        EndorsementState::Info => "info",
-        EndorsementState::Unknown => "unknown",
-    };
+    let state = c.state.as_str();
     let mut text = format!(
         "{} EK certificate at {:#010X}: {state}: {}",
         visible(&c.key, MAX_FIELD),
@@ -219,6 +227,7 @@ mod tests {
     fn report(state: EndorsementState) -> EndorsementReport {
         EndorsementReport {
             state,
+            transport_kind: TpmTransportKind::Unknown,
             stopped: None,
             certificates: Vec::new(),
             skipped: Vec::new(),
@@ -238,6 +247,29 @@ mod tests {
     }
 
     const NOW: u64 = 1_792_000_000; // 2026-10-14
+
+    #[test]
+    fn missing_transport_evidence_stays_unknown_even_with_an_endorsement_pass() {
+        let (state, detail) = check(&Ok(report(EndorsementState::Pass)), NOW);
+        assert_eq!(state, State::Pass);
+        assert!(detail.contains("TPM transport: unknown"), "{detail}");
+    }
+
+    #[test]
+    fn software_transport_warns_without_changing_the_reported_endorsement_result() {
+        let software = EndorsementReport {
+            transport_kind: TpmTransportKind::Software,
+            ..report(EndorsementState::Info)
+        };
+        let (state, detail) = check(&Ok(software), NOW);
+        assert_eq!(state, State::Info);
+        assert!(
+            detail.contains("warning: TPM transport: software"),
+            "{detail}"
+        );
+        assert!(detail.contains("ADR-0036 endorsement: info"), "{detail}");
+        assert!(detail.contains("stores no EK certificate"), "{detail}");
+    }
 
     /// Each way of getting no report is unknown with its reason, and the
     /// request asked is the endorsement check's.
@@ -339,6 +371,7 @@ mod tests {
         warn.key = "ECC NIST P-256".into();
         let report = EndorsementReport {
             state: EndorsementState::Warn,
+            transport_kind: TpmTransportKind::Unknown,
             stopped: None,
             certificates: vec![pass, warn],
             skipped: vec![SkippedCertificate {
@@ -382,9 +415,11 @@ mod tests {
         }];
         let report = EndorsementReport {
             certificates: vec![c],
+            transport_kind: TpmTransportKind::Hardware,
             ..report(EndorsementState::Pass)
         };
         let (_, detail) = check(&Ok(report), NOW);
+        assert!(detail.contains("TPM transport: hardware"), "{detail}");
         assert!(
             detail.chars().all(|c| c.is_ascii_graphic() || c == ' '),
             "{detail:?}"

@@ -5987,23 +5987,41 @@ const TPM_PROGRESS_BEAT: std::time::Duration = std::time::Duration::from_secs(5)
 /// flushes after it [`TPM_CLEANUP_LIMIT`]; a worker still in the check after
 /// that reads as wedged.
 fn tpm_endorsement_report(deadline: std::time::Instant) -> Response {
-    use irlume_common::tpm_endorsement::EndorsementReport;
+    use irlume_common::journal_out::{self, Level};
+    use irlume_common::tpm_endorsement::{EndorsementReport, TpmTransportKind};
     // An explicit transport is tried even with no standard device node, as
     // for TpmReadiness.
-    if !irlume_core::template_key::tpm_reachable() {
-        return Response::TpmEndorsement(EndorsementReport::stopped("no TPM device"));
-    }
-    let bound = deadline + TPM_COMMAND_LIMIT + TPM_CLEANUP_LIMIT;
-    let report = reporting_progress_until(bound, TPM_PROGRESS_BEAT, || {
-        irlume_core::tpm::endorsement_report(irlume_core::ek_cert::Anchors::shipped(), &mut || {
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
-            // Also here, in case the reporting thread could not start.
-            note_worker_progress();
-            true
+    let report = if irlume_core::template_key::tpm_reachable() {
+        let bound = deadline + TPM_COMMAND_LIMIT + TPM_CLEANUP_LIMIT;
+        reporting_progress_until(bound, TPM_PROGRESS_BEAT, || {
+            irlume_core::tpm::endorsement_report(
+                irlume_core::ek_cert::Anchors::shipped(),
+                &mut || {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    // Also here, in case the reporting thread could not start.
+                    note_worker_progress();
+                    true
+                },
+            )
         })
-    });
+    } else {
+        EndorsementReport::stopped("no TPM device")
+    };
+    let level = if report.transport_kind == TpmTransportKind::Software {
+        Level::Warning
+    } else {
+        Level::Info
+    };
+    journal_out::line(
+        level,
+        format_args!(
+            "irlumed: TPM transport: {}; ADR-0036 endorsement: {}",
+            report.transport_kind.detail(),
+            report.state.as_str()
+        ),
+    );
     Response::TpmEndorsement(report)
 }
 
@@ -15347,7 +15365,7 @@ mod tests {
     #[test]
     #[ignore = "needs swtpm via IRLUME_TCTI (CI does this); never runs against a real TPM"]
     fn tpm_endorsement_report_keeps_its_deadline_and_notes_progress() {
-        use irlume_common::tpm_endorsement::{EndorsementState, DAEMON_DEADLINE};
+        use irlume_common::tpm_endorsement::{EndorsementState, TpmTransportKind, DAEMON_DEADLINE};
         let _g = env_lock();
         let _clock = worker_clock_lock();
         assert!(
@@ -15359,6 +15377,7 @@ mod tests {
             panic!("a TpmEndorsement reply");
         };
         assert_eq!(late.state, EndorsementState::Unknown, "{late:?}");
+        assert_eq!(late.transport_kind, TpmTransportKind::Unknown);
         assert!(
             late.stopped
                 .as_deref()
@@ -15375,6 +15394,7 @@ mod tests {
         let noted = worker_wedged(std::time::Duration::ZERO);
         note_worker_idle();
         assert_eq!(report.state, EndorsementState::Info, "{report:?}");
+        assert_eq!(report.transport_kind, TpmTransportKind::Software);
         assert!(report.certificates.is_empty() && report.stopped.is_none());
         assert!(noted, "the check reports the worker's progress");
     }

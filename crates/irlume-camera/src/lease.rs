@@ -298,14 +298,15 @@ pub fn experimental_split_trust() -> bool {
 
 /// Whether the split acquisition and capture gates admit one trust kind.
 ///
-/// Production: false for Authentication, Enrollment and Capture, so both
-/// gates keep refusing every split trust operation, unless the daemon latched
-/// the machine owner's experimental opt-in at startup
-/// ([`latch_experimental_split_trust`]); the latch admits Enrollment and
-/// Authentication only, never Capture. Diagnostics, Setup and Preview are not
-/// trust kinds; the gates admit them on their own and this returns false for
-/// them too. The supported activation change edits only this body. Nothing
-/// is read here: the latch is the daemon's one startup reading.
+/// By default, all split trust kinds are closed. When the daemon latches the
+/// owner's experimental opt-in at startup ([`latch_experimental_split_trust`]),
+/// this admits Enrollment and Authentication; Capture stays closed.
+/// Diagnostics, Setup and Preview are admitted separately from this predicate.
+///
+/// Supported activation without the opt-in is tracked in #1030. Health, the
+/// CLI and PAM use the latched opt-in, so changes must keep their reporting
+/// and checks aligned with admission while preserving privileged consent and
+/// password fallback.
 ///
 /// A `test-support` build also asks the non-granting fixture installed on
 /// the calling thread, whose admission can name only Enrollment or
@@ -337,8 +338,8 @@ fn fixture_admits_split_trust(kind: CameraOperationKind) -> bool {
 
 /// Reserve both split-camera instances atomically and bind all subsequent
 /// endpoint/stream validation to the supplied facts. Diagnostics, setup and
-/// preview may use this primitive; a trust kind only when
-/// [`split_trust_admitted`] admits it, which production never does.
+/// preview may use this primitive. Trust operations require
+/// [`split_trust_admitted`].
 ///
 /// # Errors
 /// Refuses stale facts, contention, unsupported operations or unavailable

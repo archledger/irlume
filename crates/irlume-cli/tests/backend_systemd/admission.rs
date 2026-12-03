@@ -385,6 +385,110 @@ fn the_262_service_wants_follow_the_mount_layout_of_its_temporary_directories() 
     }
 }
 
+/// The two Arch rows on their capture, each in the capable layout.
+fn arch_rows() -> [(&'static str, Scripted); 2] {
+    let mut plasma = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut plasma);
+    [
+        ("arch-plasmalogin", plasma),
+        ("arch-lightdm", arch_lightdm()),
+    ]
+}
+
+/// systemd 262 orders both units after `-.mount` but adds the `Requires`
+/// edge only when that mount has a unit file (`fragment_path`, in
+/// `unit_add_mount_dependencies` of v262.2's `src/core/unit.c`). A root
+/// mounted from the kernel's `root=` with no `/etc/fstab` line, as on
+/// Arch's cloud image, has none. These are the edges read from both units
+/// there, in an offline guest: both rows are admitted with and without it.
+#[test]
+fn the_262_requires_admit_the_root_mount_with_or_without_its_unit_file() {
+    for (name, requires) in [
+        (
+            "root in /etc/fstab",
+            &["-.mount", "sysinit.target", "system.slice"][..],
+        ),
+        ("root from root=", &["sysinit.target", "system.slice"][..]),
+    ] {
+        for (row, mut host) in arch_rows() {
+            both("Unit", "Requires", typed("as", json!(requires)))(&mut host);
+            let (outcome, adapter) = admit(host);
+            outcome.unwrap_or_else(|reason| {
+                panic!("{name}, {row}: {reason:?} {:?}", adapter.report().refusal)
+            });
+            assert_eq!(
+                adapter.report().admitted.as_ref().unwrap().row,
+                row,
+                "{name}"
+            );
+        }
+    }
+}
+
+/// Only the root mount became optional: every non-mount requirement stays
+/// required, and a duplicate, an unrelated mount or another unit is still
+/// refused, on both Arch rows and on either unit.
+#[test]
+fn the_262_requires_still_refuse_a_missing_requirement_or_an_extra_edge() {
+    for (name, requires) in [
+        ("no sysinit.target", &["-.mount", "system.slice"][..]),
+        ("no system.slice", &["sysinit.target"][..]),
+        ("nothing", &[][..]),
+        (
+            "a duplicate root",
+            &["-.mount", "-.mount", "sysinit.target", "system.slice"][..],
+        ),
+        (
+            "a duplicate target",
+            &["sysinit.target", "sysinit.target", "system.slice"][..],
+        ),
+        (
+            "an unrelated mount",
+            &["home.mount", "sysinit.target", "system.slice"][..],
+        ),
+        (
+            "another unit",
+            &["sysinit.target", "system.slice", "x.service"][..],
+        ),
+    ] {
+        for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+            for (row, mut host) in arch_rows() {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "Requires"), typed("as", json!(requires)));
+                let (outcome, adapter) = admit(host);
+                assert_eq!(
+                    outcome,
+                    Err(PlatformReason::Unsupported),
+                    "{name}, {unit}, {row}"
+                );
+                assert_eq!(
+                    adapter.report().refusal.clone().expect("named").0,
+                    "Unit.Requires",
+                    "{name}, {unit}, {row}"
+                );
+            }
+        }
+    }
+}
+
+/// Debian 12's systemd 252 row keeps `-.mount` required.
+#[test]
+fn the_252_requires_keep_the_root_mount_required() {
+    let (property, _, reason) = refused_with(
+        "root from root=",
+        both(
+            "Unit",
+            "Requires",
+            typed("as", json!(["sysinit.target", "system.slice"])),
+        ),
+    );
+    assert_eq!(
+        (property.as_str(), reason),
+        ("Unit.Requires", PlatformReason::Unsupported)
+    );
+}
+
 /// Debian's systemd 252 has no mount-derived `Wants`: its stock list is
 /// compared exactly, so an extra `-.mount` is refused.
 #[test]

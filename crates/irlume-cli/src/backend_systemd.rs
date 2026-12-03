@@ -882,9 +882,11 @@ impl<H: Host> Systemd<H> {
             .iter()
             .all(|unit| requires.iter().any(|name| name == unit))
             || requires.windows(2).any(|pair| pair[0] == pair[1])
-            || requires
-                .iter()
-                .any(|unit| !base.contains(&unit.as_str()) && !allowed_mounts.contains(unit))
+            || requires.iter().any(|unit| {
+                !base.contains(&unit.as_str())
+                    && !stock.optional_requires.contains(&unit.as_str())
+                    && !allowed_mounts.contains(unit)
+            })
         {
             return Err((
                 "Unit.Requires",

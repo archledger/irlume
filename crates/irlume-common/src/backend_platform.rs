@@ -113,6 +113,10 @@ pub struct StockUnitValues {
     pub service_mounts: &'static [&'static str],
     /// The units every loaded unit's `Unit.Requires` must include.
     pub base_requires: &'static [&'static str],
+    /// The units a loaded unit's `Unit.Requires` may include besides
+    /// [`base_requires`](Self::base_requires) and the mounts of its own
+    /// paths, each at most once.
+    pub optional_requires: &'static [&'static str],
     /// `Unit.Conflicts` of each unit.
     pub conflicts: &'static [&'static str],
     /// `Service.Type`.
@@ -134,6 +138,7 @@ pub const STOCK_V1: StockUnitValues = StockUnitValues {
     service_wants_mounts: &[],
     service_mounts: &["/etc/irlume", "/var/tmp"],
     base_requires: &["-.mount", "sysinit.target", "system.slice"],
+    optional_requires: &[],
     conflicts: &["shutdown.target"],
     service_type: "simple",
     restart: "on-failure",
@@ -176,7 +181,13 @@ pub const STOCK_262: StockUnitValues = StockUnitValues {
     service_wants: &["irlumed.socket"],
     service_wants_mounts: &["/tmp", "/var/tmp"],
     service_mounts: &["/etc/irlume"],
-    base_requires: STOCK_V1.base_requires,
+    // Both units require the root's mount only when it has a unit file: v262.2's
+    // `unit_add_mount_dependencies` adds the `After` edge to every loaded
+    // prefix mount and the `Requires` edge only `if (m->fragment_path)`. A
+    // root mounted from the kernel's `root=` with no `/etc/fstab` line, as on
+    // Arch's cloud image, has none.
+    base_requires: &["sysinit.target", "system.slice"],
+    optional_requires: &["-.mount"],
     conflicts: STOCK_V1.conflicts,
     service_type: STOCK_V1.service_type,
     restart: STOCK_V1.restart,

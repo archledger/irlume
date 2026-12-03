@@ -109,6 +109,24 @@ names each check it could not perform because its file needs root
 (`Not checked here (needs root): <check> (<file>)`); preflight, run by
 root, performs those.
 
+### Doctor TPM transport
+
+The root-only `tpm-endorsement` check in `irlume doctor` and `irlume doctor
+--json` names the TPM answering on irlumed's transport: hardware, software
+or unknown. Hardware requires a passing [ADR-0036 endorsement
+check](../architecture/adr/0036-tpm-endorsement-evidence-offline.md) as well
+as usable TPM properties. A device node can also lead to a software TPM,
+and self-reported vendor properties alone cannot prove hardware.
+
+When the properties identify a known software TPM, doctor warns in the
+check's detail without changing the endorsement verdict or `--check` exit
+status. If the software TPM's unencrypted state is on the same disk,
+sealing does not protect against offline access to that disk. Software TPM
+PCRs alone do not prove measured boot. Irlumed logs the classification
+alongside the endorsement result when it runs the check. An older daemon,
+unreadable properties or inconclusive evidence can leave the classification
+unknown. The check does not change authentication or sealing.
+
 ## Enrollment and profiles
 
 | Command | What it does |

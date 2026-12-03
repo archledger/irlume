@@ -301,6 +301,14 @@ reused for a different meaning. The registry as of this contract:
 | `camera-groups` | enrolled secondary-camera groups (ADR-0024): present and healthy, stale, or the secondary store unreadable. Conditionally present: emitted only when groups exist or the store cannot be read |
 | `pam-faillock` | the `pam_faillock` tally for the target account (the OS-level lockout counter, distinct from irlume's own retry throttle): quiet when clean, `warn` with the count and the `faillock --reset` remedy at/above the threshold. Conditionally present: root-only and requires the `faillock` binary |
 
+The `tpm-endorsement` check's `detail` also classifies the TPM answering on
+irlumed's transport as hardware, software, or unknown. Hardware requires
+usable TPM properties and a passing endorsement check; known software TPM
+properties produce an advisory warning in the detail. Missing or
+inconclusive evidence reads as unknown. This clause does not change the
+check's certificate-based `state`, the summary counts, or the exit status
+of `irlume doctor --check`.
+
 For `SealedStorage`, the keyring and template-key `path` fields contain
 `keyring` and `template-key` labels for non-root callers. Only root receives
 the configured paths and detailed resolution errors. Non-root unknown

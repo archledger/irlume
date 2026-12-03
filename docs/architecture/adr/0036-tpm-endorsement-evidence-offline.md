@@ -574,6 +574,38 @@ which moved it from `=0.10.0-rc.19` to `=0.10.0-rc.22`. irlume's use of
 EK and CA certificates and the RSA-OAEP encryption of section 2.4, with no
 RSA private key outside test code.
 
+## Amendment 2026-12-03: TPM transport classification (#1461)
+
+The root-only `TpmEndorsement` reply adds the optional `transport_kind`
+field. The existing manufacturer query also reads the vendor strings in
+the same TPM conversation. If the batch fails or its reply has no usable
+manufacturer entry, irlumed retries the original manufacturer-only query
+once on the same context, provided the deadline still allows it. That
+retry can recover the manufacturer for certificate evaluation, but
+cannot classify the transport. The normal command count, request,
+privilege and deadline are unchanged. Older clients ignore the field;
+a missing or unrecognized value reads as `unknown`.
+
+- `software`: properties identify a known software TPM, such as libtpms
+  reporting `SW TPM`. This takes precedence even if the endorsement passes.
+- `hardware`: usable properties and a passing endorsement against the
+  shipped vendor anchors, with no evidence of a known software TPM.
+- `unknown`: missing, unreadable or inconclusive evidence. Without the
+  complete `SW TPM` signature, a manufacturer of `IBM` or a normalized
+  vendor string beginning with `SW` as a whole word is ambiguous even if
+  endorsement passes. Doctor also reports `unknown` for a `hardware`
+  claim without an endorsement pass.
+
+Vendor claims and device nodes alone cannot attest a direct connection.
+The endorsement binds the EK and irlume's storage key to the same TPM;
+it does not establish physical topology or rule out a proxy.
+
+Doctor adds the classification to the check's visible detail, including
+an advisory warning for software. Irlumed logs it with the endorsement
+result only when handling the endorsement request, at warning priority
+for software. The certificate verdict, check state, `--check` exit status,
+authentication and sealing are unchanged.
+
 ## Acceptance tests
 
 - The verifier accepts a generated chain (root, intermediate, EK certificate)

@@ -23,7 +23,7 @@
 
 use irlume_common::tpm_endorsement::{
     CertificateAuthority, CertifiedTpm, EndorsementCertificate, EndorsementReport,
-    EndorsementState, SkippedCertificate, SkippedKind,
+    EndorsementState, SkippedCertificate, SkippedKind, TpmTransportKind,
 };
 use tss_esapi::attributes::NvIndexAttributes;
 use tss_esapi::constants::response_code::{Tss2ResponseCode, Tss2ResponseCodeKind};
@@ -33,7 +33,7 @@ use tss_esapi::interface_types::ecc::EccCurve as TssCurve;
 use tss_esapi::interface_types::key_bits::AesKeyBits;
 use tss_esapi::structures::{
     EccParameter, EccPoint, EccScheme, EncryptedSecret, IdObject, KeyDerivationFunctionScheme,
-    MaxNvBuffer, PublicEccParametersBuilder, PublicRsaParametersBuilder,
+    MaxNvBuffer, PublicEccParametersBuilder, PublicRsaParametersBuilder, TaggedTpmPropertyList,
 };
 
 use super::*;
@@ -569,11 +569,13 @@ pub fn endorsement_report(
         before_command,
         persistent: Vec::new(),
     };
-    let report = match report_through(&mut run, anchors) {
+    let mut identity = None;
+    let mut report = match report_through(&mut run, anchors, &mut identity) {
         Ok(report) => report,
         Err(Stop::Time) => stopped("ran out of time before reading the TPM".into()),
         Err(Stop::Tpm(e)) => stopped(format!("the TPM could not be read: {e}")),
     };
+    report.transport_kind = transport_kind(identity.as_ref(), report.state);
     run.close_persistent();
     report
 }
@@ -582,11 +584,97 @@ fn stopped(reason: String) -> EndorsementReport {
     EndorsementReport::stopped(reason)
 }
 
+// Batch the vendor words with the required manufacturer. If that read
+// fails, try the original manufacturer-only query on the same context.
+fn transport_properties(
+    mut read: impl FnMut(u32, u32) -> std::result::Result<CapabilityData, Stop>,
+) -> std::result::Result<(Option<u32>, Option<TaggedTpmPropertyList>), Stop> {
+    let first = u32::from(PropertyTag::Manufacturer);
+    let last = u32::from(PropertyTag::VendorString4);
+    let count = last - first + 1;
+    match read(first, count) {
+        Ok(CapabilityData::TpmProperties(list)) if list.len() <= count as usize => {
+            if let Some(manufacturer) = list.first().filter(|p| {
+                p.property() == PropertyTag::Manufacturer
+                    && list
+                        .windows(2)
+                        .all(|pair| u32::from(pair[0].property()) < u32::from(pair[1].property()))
+            }) {
+                return Ok((Some(manufacturer.value()), Some(list)));
+            }
+        }
+        Err(Stop::Time) => return Err(Stop::Time),
+        _ => {}
+    }
+    let CapabilityData::TpmProperties(list) = read(first, 1)? else {
+        return Err(Stop::Tpm(
+            "the TPM returned a non-property capability".into(),
+        ));
+    };
+    // The required property keeps the original lookup semantics. No
+    // vendor evidence from this read (or the failed batch) is trusted.
+    Ok((
+        list.find(PropertyTag::Manufacturer).map(|p| p.value()),
+        None,
+    ))
+}
+
+fn transport_kind(
+    properties: Option<&TaggedTpmPropertyList>,
+    endorsement: EndorsementState,
+) -> TpmTransportKind {
+    use TpmTransportKind::{Hardware, Software, Unknown};
+
+    let Some(properties) = properties else {
+        return Unknown;
+    };
+    let value = |tag| properties.find(tag).map_or(0, |property| property.value());
+    let manufacturer = value(PropertyTag::Manufacturer);
+    let vendor = [
+        value(PropertyTag::VendorString1),
+        value(PropertyTag::VendorString2),
+        value(PropertyTag::VendorString3),
+        value(PropertyTag::VendorString4),
+    ];
+    if std::iter::once(manufacturer)
+        .chain(vendor)
+        .flat_map(u32::to_be_bytes)
+        .any(|b| b != 0 && b != b' ' && !b.is_ascii_graphic())
+    {
+        return Unknown;
+    }
+    let manufacturer = property_text(&[manufacturer]);
+    let first_vendor = property_text(&vendor[..1]);
+    let vendor = property_text(&vendor);
+    // libtpms VendorInfo.c: "IBM", "SW  ", " TPM". The software
+    // signature takes precedence even if the manufacturer or EK disagrees.
+    if vendor == "SW TPM" {
+        Software
+    } else if manufacturer.is_empty()
+        || manufacturer == "IBM"
+        || first_vendor.is_empty()
+        || vendor == "SW"
+        || vendor.starts_with("SW ")
+        || endorsement != EndorsementState::Pass
+    {
+        Unknown
+    } else {
+        Hardware
+    }
+}
+
 fn report_through(
     run: &mut Run<'_, '_>,
     anchors: &Anchors,
+    identity: &mut Option<TaggedTpmPropertyList>,
 ) -> std::result::Result<EndorsementReport, Stop> {
-    let manufacturer = run.property(PropertyTag::Manufacturer)?;
+    let (manufacturer, properties) = transport_properties(|first, count| {
+        run.tpm(|ctx| {
+            ctx.get_capability(CapabilityType::TpmProperties, first, count)
+                .map(|(data, _)| data)
+        })
+    })?;
+    *identity = properties;
     let permanent = run.property(PropertyTag::Permanent)?;
     let startup = run.property(PropertyTag::StartupClear)?;
     let (Some(manufacturer), Some(permanent), Some(startup)) = (manufacturer, permanent, startup)
@@ -625,6 +713,7 @@ fn report_through(
     if judged.is_empty() {
         return Ok(EndorsementReport {
             state: EndorsementState::Info,
+            transport_kind: TpmTransportKind::Unknown,
             stopped: None,
             certificates: Vec::new(),
             skipped,
@@ -677,6 +766,7 @@ fn report_through(
     }
     let mut report = EndorsementReport {
         state: overall(&certificates, &not_judged),
+        transport_kind: TpmTransportKind::Unknown,
         stopped: None,
         certificates,
         skipped,

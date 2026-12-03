@@ -322,6 +322,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- `irlume doctor` and the journal name known software TPMs behind
+  irlumed's transport. Hardware needs the offline endorsement check
+  to pass; a device node alone proves neither kind. The classification
+  is advisory (ADR-0036, #1461).
+
 - An enrollment or added-camera store that does not parse is named by the
   kind of failure, with its line and column when the parser reports them,
   for example "protocol: the enrollment file does not parse: its contents

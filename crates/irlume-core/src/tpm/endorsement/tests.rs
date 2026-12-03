@@ -12,6 +12,163 @@ use tss_esapi::structures::NvPublicBuilder;
 use super::*;
 use crate::ek_cert::test_pki::{self, Ca, Key};
 
+fn fixture_properties(words: &[(PropertyTag, [u8; 4])]) -> CapabilityData {
+    use tss_esapi::structures::TaggedProperty;
+
+    let list: Vec<_> = words
+        .iter()
+        .map(|&(tag, word)| TaggedProperty::new(tag, u32::from_be_bytes(word)))
+        .collect();
+    CapabilityData::TpmProperties(list.try_into().unwrap())
+}
+
+#[test]
+fn widened_property_read_failure_does_not_discard_the_manufacturer() {
+    let stm = (PropertyTag::Manufacturer, *b"STM ");
+    let sw = (PropertyTag::VendorString1, *b"SW  ");
+    let tpm = (PropertyTag::VendorString2, *b" TPM");
+    let manufacturer = u32::from_be_bytes(stm.1);
+    for widened in [
+        Err(Stop::Tpm("widened response failed to decode".into())),
+        Ok(CapabilityData::Handles(Vec::new().try_into().unwrap())),
+        Ok(fixture_properties(&[sw])),
+        Ok(fixture_properties(&[stm, stm, sw])),
+        Ok(fixture_properties(&[
+            stm,
+            sw,
+            tpm,
+            (PropertyTag::VendorString3, [0; 4]),
+            (PropertyTag::VendorString4, [0; 4]),
+            (PropertyTag::VendorTPMType, 1u32.to_be_bytes()),
+        ])),
+        Ok(fixture_properties(&[stm, tpm, sw])),
+    ] {
+        let mut widened = Some(widened);
+        let mut attempts = Vec::new();
+        let result = transport_properties(|first, count| {
+            attempts.push(count);
+            assert_eq!(first, u32::from(PropertyTag::Manufacturer));
+            match count {
+                5 => widened.take().unwrap(),
+                // Even extra words in this response cannot classify the TPM.
+                1 => Ok(fixture_properties(&[stm, sw, tpm])),
+                _ => panic!("unexpected property count: {count}"),
+            }
+        });
+        assert_eq!(attempts, [5, 1]);
+        let Ok((reported, identity)) = result else {
+            panic!("the manufacturer-only read succeeded");
+        };
+        assert_eq!(reported, Some(manufacturer));
+        assert_eq!(
+            transport_kind(identity.as_ref(), EndorsementState::Pass),
+            TpmTransportKind::Unknown
+        );
+    }
+}
+
+#[test]
+fn manufacturer_fallback_is_bounded_and_preserves_the_original_failure_shapes() {
+    for (replies, expected_attempts, expected) in [
+        (vec![Err(Stop::Time)], &[5][..], Err("deadline")),
+        (
+            vec![Ok(fixture_properties(&[])), Err(Stop::Time)],
+            &[5, 1],
+            Err("deadline"),
+        ),
+        (
+            vec![
+                Ok(fixture_properties(&[])),
+                Err(Stop::Tpm("manufacturer read failed".into())),
+            ],
+            &[5, 1],
+            Err("manufacturer read failed"),
+        ),
+        (
+            vec![
+                Ok(fixture_properties(&[])),
+                Ok(CapabilityData::Handles(Vec::new().try_into().unwrap())),
+            ],
+            &[5, 1],
+            Err("the TPM returned a non-property capability"),
+        ),
+        (
+            vec![Ok(fixture_properties(&[])), Ok(fixture_properties(&[]))],
+            &[5, 1],
+            Ok(None),
+        ),
+    ] {
+        let mut replies = replies.into_iter();
+        let mut attempts = Vec::new();
+        let result = transport_properties(|_, count| {
+            attempts.push(count);
+            replies.next().expect("no extra reads")
+        });
+        assert_eq!(attempts, expected_attempts);
+        assert!(replies.next().is_none());
+        let outcome = match &result {
+            Err(Stop::Time) => Err("deadline"),
+            Err(Stop::Tpm(reason)) => Err(reason.as_str()),
+            Ok((manufacturer, identity)) => {
+                assert!(identity.is_none());
+                Ok(*manufacturer)
+            }
+        };
+        assert_eq!(outcome, expected);
+    }
+}
+
+#[test]
+fn transport_kind_uses_properties_and_the_endorsement_for_the_same_responder() {
+    use irlume_common::tpm_endorsement::TpmTransportKind::{Hardware, Software, Unknown};
+    let stm = (PropertyTag::Manufacturer, *b"STM ");
+    let ibm = (PropertyTag::Manufacturer, *b"IBM\0");
+    let st33 = (PropertyTag::VendorString1, *b"ST33");
+    let sw = (PropertyTag::VendorString1, *b"SW  ");
+    let tpm = (PropertyTag::VendorString2, *b" TPM");
+    let malformed = (PropertyTag::VendorString2, *b"\x1bTPM");
+    let classify = |properties: &[(PropertyTag, [u8; 4])], state| {
+        let result = transport_properties(|first, count| {
+            assert_eq!(first, u32::from(PropertyTag::Manufacturer));
+            match count {
+                5 => Ok(fixture_properties(properties)),
+                1 => Ok(fixture_properties(&[])),
+                _ => panic!("unexpected property count: {count}"),
+            }
+        });
+        let Ok((_, identity)) = result else {
+            panic!("the fixture is readable");
+        };
+        transport_kind(identity.as_ref(), state)
+    };
+
+    assert_eq!(classify(&[stm, st33], EndorsementState::Pass), Hardware);
+    for state in [
+        EndorsementState::Info,
+        EndorsementState::Unknown,
+        EndorsementState::Warn,
+    ] {
+        assert_eq!(classify(&[stm, st33], state), Unknown);
+        assert_eq!(classify(&[ibm, sw, tpm], state), Software);
+    }
+    assert_eq!(classify(&[ibm, sw, tpm], EndorsementState::Pass), Software);
+    assert_eq!(classify(&[stm, sw, tpm], EndorsementState::Pass), Software);
+    for properties in [
+        &[][..],
+        &[st33],
+        &[stm],
+        &[stm, tpm],
+        &[ibm, st33],
+        &[ibm, sw],
+        &[stm, sw],
+        &[stm, sw, (PropertyTag::VendorString2, *b" XYZ")],
+        &[stm, st33, malformed],
+        &[stm, ibm, st33],
+    ] {
+        assert_eq!(classify(properties, EndorsementState::Pass), Unknown);
+    }
+}
+
 fn digest(alg: NameAlg, parts: &[&[u8]]) -> Vec<u8> {
     let data = parts.concat();
     match alg {
@@ -547,6 +704,11 @@ fn tpm_endorsement_rsa_and_ecc_certificates_pass_with_their_ca_and_are_unknown_w
     let before = derived();
     let report = run_check(&anchors_of(&[&root], &[&issuing]));
     assert_eq!(report.state, EndorsementState::Pass, "{report:#?}");
+    assert_eq!(
+        report.transport_kind,
+        TpmTransportKind::Software,
+        "{report:#?}"
+    );
     assert_eq!(report.certificates.len(), 2);
     assert_eq!(
         derived() - before,
@@ -729,6 +891,11 @@ fn tpm_endorsement_with_the_endorsement_authorization_set_nothing_is_tried() {
         true
     });
     assert_eq!(report.state, EndorsementState::Unknown);
+    assert_eq!(
+        report.transport_kind,
+        TpmTransportKind::Software,
+        "{report:#?}"
+    );
     assert!(
         report
             .stopped

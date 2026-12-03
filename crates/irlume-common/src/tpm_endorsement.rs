@@ -46,11 +46,61 @@ pub enum EndorsementState {
     Unknown,
 }
 
+impl EndorsementState {
+    /// The diagnostic label for the endorsement result.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Advisory classification of the TPM answering on irlumed's transport.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TpmTransportKind {
+    /// TPM properties supported by a passing ADR-0036 endorsement check.
+    Hardware,
+    /// Properties identify a known software TPM.
+    Software,
+    /// No conclusive evidence, including older daemon reports.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl TpmTransportKind {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+
+    /// One safe line for doctor and the journal. Contains no device-supplied text.
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware (TPM properties and verified ADR-0036 endorsement)",
+            Self::Software => {
+                "software (self-reported software TPM properties); sealing does \
+                               not protect against offline disk access if its unencrypted \
+                               state is on the same disk"
+            }
+            Self::Unknown => {
+                "unknown (a device node or vendor properties alone do not prove hardware)"
+            }
+        }
+    }
+}
+
 /// What irlumed found for the `tpm-endorsement` check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndorsementReport {
     /// The check's result over every judged certificate.
     pub state: EndorsementState,
+    /// The TPM answering on the same transport used by the check.
+    #[serde(default, skip_serializing_if = "TpmTransportKind::is_unknown")]
+    pub transport_kind: TpmTransportKind,
     /// Why the check stopped before judging the certificates: the
     /// endorsement hierarchy is disabled or its authorization is set, the
     /// TPM could not be read, or the time ran out.
@@ -74,6 +124,7 @@ impl EndorsementReport {
     pub fn stopped(reason: impl Into<String>) -> Self {
         Self {
             state: EndorsementState::Unknown,
+            transport_kind: TpmTransportKind::Unknown,
             stopped: Some(reason.into()),
             certificates: Vec::new(),
             skipped: Vec::new(),
@@ -158,6 +209,7 @@ mod tests {
     fn a_report_round_trips_and_an_unknown_state_or_kind_reads_as_unknown() {
         let report = EndorsementReport {
             state: EndorsementState::Pass,
+            transport_kind: TpmTransportKind::Hardware,
             stopped: None,
             certificates: vec![EndorsementCertificate {
                 index: 0x01C0_0002,
@@ -189,11 +241,18 @@ mod tests {
             !wire.contains("not_judged"),
             "empty lists stay off the wire: {wire}"
         );
+        let read_without_kind: EndorsementReport =
+            serde_json::from_str(r#"{"state":"pass","certificates":[]}"#).unwrap();
+        assert_eq!(read_without_kind.transport_kind, TpmTransportKind::Unknown);
+        assert!(!serde_json::to_string(&read_without_kind)
+            .unwrap()
+            .contains("transport_kind"));
 
-        let newer = r#"{"state":"quarantined","certificates":[],
+        let newer = r#"{"state":"quarantined","transport_kind":"new_kind","certificates":[],
             "skipped":[{"index":29360256,"kind":"ml_dsa"}]}"#;
         let read: EndorsementReport = serde_json::from_str(newer).unwrap();
         assert_eq!(read.state, EndorsementState::Unknown);
+        assert_eq!(read.transport_kind, TpmTransportKind::Unknown);
         assert_eq!(read.skipped[0].kind, SkippedKind::Unknown);
     }
 }

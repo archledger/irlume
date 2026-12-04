@@ -713,25 +713,55 @@ worker fmt ipu3-imgu_1_input video 0x47337069 640x480 832 399360
 worker fmt ipu3-imgu_1_output video 0x3231564e 640x480 640 460800
 worker fmt ipu3-imgu_1_viewfinder video 0x3231564e 640x480 640 460800
 # Nothing starts until every enabled node streams; the fifth STREAMON starts the pipe.
+worker imgu 1 reqbufs input 2 1 0
+worker imgu 1 reqbufs parameters 1 1 0
+worker imgu 1 reqbufs output 2 1 0
+worker imgu 1 reqbufs viewfinder 2 1 0
+worker imgu 1 reqbufs 3a_stat 2 1 0
 worker imgu 1 streamon input waiting 4
+worker imgu 1 streamon input result 0
 worker imgu 1 streamon parameters waiting 3
+worker imgu 1 streamon parameters result 0
 worker imgu 1 streamon output waiting 2
+worker imgu 1 streamon output result 0
 worker imgu 1 streamon viewfinder waiting 1
+worker imgu 1 streamon viewfinder result 0
 worker imgu 1 streamon 3a_stat waiting 0
 worker imgu 1 start
+worker imgu 1 streamon 3a_stat result 0
 # The device streams, so a STREAMON on pipe 0's input node is refused before its link is looked at.
+worker imgu 0 reqbufs input 1 1 0
 worker imgu 0 streamon input busy
+worker imgu 0 streamon input result -16
 # One frame per input, numbered from 1, each capture node's sequences from 1; the first takes the one
 # parameters buffer.
 kernel imgu 1 frame 1 out=1 vf=1 stat=1
 kernel imgu 1 frame 2 out=2 vf=2 stat=2
 # The first STREAMOFF, the output node's, stops the device; each node's own returns its held buffers.
 worker imgu 1 stop
+worker stage imgu 1 1 stop-event ok
+worker stage imgu 1 1 sp0-idle ok
+worker stage imgu 1 1 sp0-terminated ok
+worker stage imgu 1 1 isp-idle ok
+worker stage imgu 1 1 hw-cleanup ok
+worker stage imgu 1 1 powerdown
+worker stage imgu 1 1 subdev-stop ok
 worker imgu 1 returned output 1 error
+worker stage imgu 1 1 node-stop output returned 1
+worker imgu 1 streamoff output result 0
 worker imgu 1 returned input 0 error
+worker stage imgu 1 1 node-stop input returned 0
+worker imgu 1 streamoff input result 0
 worker imgu 1 returned parameters 0 error
+worker stage imgu 1 1 node-stop parameters returned 0
+worker imgu 1 streamoff parameters result 0
 worker imgu 1 returned viewfinder 0 error
+worker stage imgu 1 1 node-stop viewfinder returned 0
+worker imgu 1 streamoff viewfinder result 0
 worker imgu 1 returned 3a_stat 0 error
+worker stage imgu 1 1 node-stop 3a_stat returned 0
+worker stage imgu 1 1 terminal 0x555555
+worker imgu 1 streamoff 3a_stat result 0
 worker release ipu3-imgu_1
 worker release ipu3-imgu_1_input
 worker release ipu3-imgu_1_parameters
@@ -786,20 +816,48 @@ worker fmt ipu3-imgu_1 3 active 0x1 640x480
 worker fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
 worker fmt ipu3-imgu_1_output video 0x3231564e 640x480 640 460800
 worker fmt ipu3-imgu_1_viewfinder video 0x3231564e 640x480 640 460800
+worker imgu 1 reqbufs input 1 4 0
+worker imgu 1 reqbufs parameters 1 1 0
+worker imgu 1 reqbufs output 1 1 0
+worker imgu 1 reqbufs viewfinder 1 1 0
+worker imgu 1 reqbufs 3a_stat 1 1 0
 worker imgu 1 streamon input waiting 4
+worker imgu 1 streamon input result 0
 worker imgu 1 streamon parameters waiting 3
+worker imgu 1 streamon parameters result 0
 worker imgu 1 streamon output waiting 2
+worker imgu 1 streamon output result 0
 worker imgu 1 streamon viewfinder waiting 1
+worker imgu 1 streamon viewfinder result 0
 worker imgu 1 streamon 3a_stat waiting 0
 worker imgu 1 start
+worker imgu 1 streamon 3a_stat result 0
 # The exported descriptor queued on the input node drives one frame, without a parameters buffer.
 kernel imgu 1 frame 1 out=1 vf=1 stat=1
 worker imgu 1 stop
+worker stage imgu 1 1 stop-event ok
+worker stage imgu 1 1 sp0-idle ok
+worker stage imgu 1 1 sp0-terminated ok
+worker stage imgu 1 1 isp-idle ok
+worker stage imgu 1 1 hw-cleanup ok
+worker stage imgu 1 1 powerdown
+worker stage imgu 1 1 subdev-stop ok
 worker imgu 1 returned output 0 error
+worker stage imgu 1 1 node-stop output returned 0
+worker imgu 1 streamoff output result 0
 worker imgu 1 returned input 0 error
+worker stage imgu 1 1 node-stop input returned 0
+worker imgu 1 streamoff input result 0
 worker imgu 1 returned parameters 0 error
+worker stage imgu 1 1 node-stop parameters returned 0
+worker imgu 1 streamoff parameters result 0
 worker imgu 1 returned viewfinder 0 error
+worker stage imgu 1 1 node-stop viewfinder returned 0
+worker imgu 1 streamoff viewfinder result 0
 worker imgu 1 returned 3a_stat 0 error
+worker stage imgu 1 1 node-stop 3a_stat returned 0
+worker stage imgu 1 1 terminal 0x555555
+worker imgu 1 streamoff 3a_stat result 0
 worker release ov5693_2-0036
 worker release ipu3-csi2_0
 worker release ipu3-cio2_0

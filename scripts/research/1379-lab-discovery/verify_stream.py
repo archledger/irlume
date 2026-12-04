@@ -147,13 +147,39 @@ STREAM_CASES = {
     # is the statistics buffersize the driver gave, sizeof(struct ipu3_uapi_stats_3a) of the pinned header;
     # words=ok says every word of each output and viewfinder frame is the input's transform.
     "imgu-pipe": StreamCase("sim.cpio", ("ImgU", "ImgU pipe 0 input"), (), False, _events(
-        "OK busy=16 frames=2 in=0,0 out=1,2 vf=1,2 stat=1,2 params=1 statsize=125664 words=ok streamoff=0",
+        "OK busy=16 frames=2 in=0,0 out=1,2 vf=1,2 stat=1,2 params=1 statsize=125664 words=ok "
+        "color=11/0/0/0,8/0/0/0,8/0/0/0 stats=ok streamoff=0",
         PORTS_IDLE)),
     # A front frame imported into the ImgU input with DMABUF: front is the CIO2 sequence exported.
     "imgu-import": StreamCase("sim.cpio", ("front", "ImgU"), (), False, _events(
-        "OK front=2 frames=1 in=0 out=1 vf=1 stat=1 params=0 statsize=125664 words=ok streamoff=0",
+        "OK front=2 frames=1 in=0 out=1 vf=1 stat=1 params=0 statsize=125664 words=ok "
+        "color=11/0/0/0,8/0/0/0,8/0/0/0 stats=ok streamoff=0",
         PORTS_AFTER_FRONT)),
 }
+
+# Each modeled stop fault changes one stage outcome and its terminal bitmap.
+IMGU_STOP_FAULTS = {
+    "imgu-stop-sp0-idle": ("imgu-sp0-idle-timeout", "sp0-idle ok", "sp0-idle timeout", 0x555559),
+    "imgu-stop-sp0-term": ("imgu-sp0-not-terminated", "sp0-terminated ok",
+                          "sp0-terminated not-terminated", 0x555565),
+    "imgu-stop-isp-idle": ("imgu-isp-idle-timeout", "isp-idle ok", "isp-idle timeout", 0x555595),
+    "imgu-stop-cleanup": ("imgu-cleanup-timeout", "hw-cleanup ok", "hw-cleanup timeout", 0x555655),
+}
+for case, (fault, _, _, _) in IMGU_STOP_FAULTS.items():
+    pipe = STREAM_CASES["imgu-pipe"]
+    events = tuple("STREAM OK " + event.removeprefix("STREAM OK busy=16 ")
+                   if event.startswith("STREAM OK busy=16 ") else event for event in pipe.events)
+    STREAM_CASES[case] = StreamCase(pipe.image, ("ImgU",), (fault,), pipe.calibrate, events)
+
+IMGU_START_CASES = {
+    "imgu-fw-no-binary": "OK format=22",
+    "imgu-fw-start-fail": "OK input-streamon=0 streamoff=0",
+    "imgu-subdev-fmt-fail": "OK input-streamon=22 streamoff=0",
+}
+for case, report in IMGU_START_CASES.items():
+    STREAM_CASES[case] = StreamCase("sim.cpio", ("ImgU",), (case,), False, _events(report, PORTS_IDLE))
+STREAM_CASES["imgu-fw-absent"] = StreamCase("sim.cpio", (), (), False, rd.PREFIX + ("IMGU_ABSENT",))
+
 # The sensor whose stream-on record begins a stream on each port. No stream case sets front_port.
 SENSOR_PORTS = {"ov5693_2-0036": 0, "ov7251_4-0060": 1}
 STREAM_ON = re.compile(r"(?:worker|supervisor|kernel) sensor (\S+) stream-on")
@@ -225,6 +251,48 @@ def judge_rule(rule: Rule, records: list[str]) -> None:
 
 def expected_stream(case: str) -> tuple[str, ...]:
     sections = rd._sections(rd.HERE / "contract" / "expected-stream.txt")
+    if case in IMGU_STOP_FAULTS:
+        _, normal, failed, bitmap = IMGU_STOP_FAULTS[case]
+        prefix = "worker stage imgu 1 1 "
+        base = sections["imgu-pipe"]
+        if base.count(prefix + normal) != 1 or base.count(prefix + "terminal 0x555555") != 1:
+            raise ValueError(f"{case}: incomplete clean-stop expectation")
+        replacements = {prefix + normal: prefix + failed,
+                        prefix + "terminal 0x555555": prefix + f"terminal {bitmap:#x}"}
+        return tuple(replacements.get(record, record) for record in base
+                     if not record.startswith("worker imgu 0 ") and not record.endswith(" ipu3-imgu_0_input"))
+    if case == "imgu-fw-absent":
+        return ()
+    if case in IMGU_START_CASES:
+        base = sections["imgu-pipe"]
+        first_format = next(i for i, record in enumerate(base) if record.startswith("worker fmt ipu3-imgu_1_input "))
+        end_format = base.index("worker imgu 1 reqbufs input 2 1 0")
+        prefix = tuple(record for record in base[:first_format] if record != "worker open ipu3-imgu_0_input")
+        nodes = ("input", "parameters", "output", "viewfinder", "3a_stat")
+        releases = tuple(f"worker release ipu3-imgu_1{suffix}"
+                         for suffix in ("", *("_" + node for node in nodes)))
+        if case == "imgu-fw-no-binary":
+            return prefix + ("worker imgu 1 fmt input refused",) + releases
+        subdev_failed = case == "imgu-subdev-fmt-fail"
+        start_order = nodes[1:] + nodes[:1]
+        active = nodes[1:] if subdev_failed else nodes
+        commands = [f"worker imgu 1 reqbufs {node} 1 1 0" for node in nodes]
+        for waiting, node in zip(range(4, -1, -1), start_order):
+            commands.append(f"worker imgu 1 streamon {node} waiting {waiting}")
+            if not waiting:
+                failure = "node-start-failed input -22" if subdev_failed else "start-fail css -22"
+                commands.append(f"worker stage imgu 1 1 {failure}")
+            result = -22 if subdev_failed and node == "input" else 0
+            commands.append(f"worker imgu 1 streamon {node} result {result}")
+        commands.append("worker stage imgu 1 1 device-stop not-reached streaming=0")
+        for node in active:
+            commands.extend((f"worker imgu 1 returned {node} 0 error",
+                             f"worker stage imgu 1 1 node-stop {node} returned 0"))
+            if node == active[-1]:
+                terminal = "0x550000" if subdev_failed else "0x554000"
+                commands.append(f"worker stage imgu 1 1 terminal {terminal}")
+            commands.append(f"worker imgu 1 streamoff {node} result 0")
+        return prefix + base[first_format:end_format] + tuple(commands) + releases
     if case not in sections:
         raise ValueError(f"no stream expectation for {case}")
     return sections[case]

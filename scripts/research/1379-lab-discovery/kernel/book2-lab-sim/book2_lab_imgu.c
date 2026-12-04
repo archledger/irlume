@@ -53,6 +53,7 @@ static_assert(sizeof(struct ipu3_uapi_params) == 39328);
 
 /* A node's index is its pad's on the subdevice (the pinned IMGU_NODE_*). */
 enum { IMGU_IN, IMGU_PARAMS, IMGU_OUT, IMGU_VF, IMGU_STAT };
+enum imgu_start_fault { IMGU_START_NORMAL, IMGU_START_SUBDEV, IMGU_START_CSS };
 /* The capture nodes a frame writes, from IMGU_OUT. */
 #define IMGU_CAPTURES 3
 
@@ -125,6 +126,7 @@ struct imgu_pipe {
 	struct media_pipeline pipeline;
 	bool enabled;		/* its input link's state: the pipe's */
 	bool started;		/* under streaming_lock */
+	unsigned int generation, active_nodes, stop_stages; /* under streaming_lock */
 };
 
 struct book2_lab_imgu {
@@ -134,6 +136,9 @@ struct book2_lab_imgu {
 	/* The device-wide streaming flag both pipes share, as the pinned imgu->streaming. */
 	struct mutex streaming_lock;
 	bool streaming;
+	unsigned int stop_fault;
+	enum imgu_start_fault start_fault;
+	bool no_binary;
 	spinlock_t lock;		/* the nodes' held buffers and sequences, the frames */
 	struct list_head frames;	/* input buffers submitted, not yet written */
 	struct work_struct work;
@@ -175,6 +180,70 @@ static __printf(2, 3) void imgu_record(struct imgu_pipe *p, const char *fmt, ...
 	book2_lab_record_instance(p->imgu->instance, "imgu %u %s", p->index, text);
 }
 
+/* A stage contributes a bit only when the modeled path reaches it. */
+static void imgu_stop_stage(struct imgu_pipe *p, unsigned int stage, bool failed, const char *event)
+{
+	p->stop_stages |= BIT(2 * stage + failed);
+	book2_lab_record_instance(p->imgu->instance, "stage imgu %u %u %s",
+				  p->index, p->generation, event);
+}
+
+static void imgu_stop_device(struct imgu_pipe *p, unsigned int fault)
+{
+	imgu_stop_stage(p, 0, false, "stop-event ok");
+	imgu_stop_stage(p, 1, fault == 1, fault == 1 ? "sp0-idle timeout" : "sp0-idle ok");
+	imgu_stop_stage(p, 2, fault == 2,
+			fault == 2 ? "sp0-terminated not-terminated" : "sp0-terminated ok");
+	imgu_stop_stage(p, 3, fault == 3, fault == 3 ? "isp-idle timeout" : "isp-idle ok");
+	imgu_stop_stage(p, 4, fault == 4, fault == 4 ? "hw-cleanup timeout" : "hw-cleanup ok");
+	imgu_stop_stage(p, 5, false, "powerdown");
+	imgu_stop_stage(p, 6, false, "subdev-stop ok");
+}
+
+int book2_lab_imgu_arm(struct book2_lab_imgu *imgu, const char *name)
+{
+	static const char * const faults[] = {
+		"imgu-sp0-idle-timeout", "imgu-sp0-not-terminated",
+		"imgu-isp-idle-timeout", "imgu-cleanup-timeout",
+	};
+	unsigned int i;
+	int ret = 0;
+
+	if (!imgu)
+		return -ENODEV;
+	mutex_lock(&imgu->streaming_lock);
+	if (!strcmp(name, "imgu-fw-no-binary")) {
+		WRITE_ONCE(imgu->no_binary, true);
+		goto out;
+	}
+	if (!strcmp(name, "imgu-fw-start-fail") || !strcmp(name, "imgu-subdev-fmt-fail")) {
+		if (imgu->start_fault != IMGU_START_NORMAL)
+			ret = -EBUSY;
+		else
+			imgu->start_fault = !strcmp(name, "imgu-fw-start-fail") ?
+				IMGU_START_CSS : IMGU_START_SUBDEV;
+		goto out;
+	}
+	for (i = 0; i < ARRAY_SIZE(faults); i++)
+		if (!strcmp(name, faults[i]))
+			break;
+	if (i == ARRAY_SIZE(faults))
+		ret = -EINVAL;
+	else if (imgu->stop_fault)
+		ret = -EBUSY;
+	else
+		imgu->stop_fault = i + 1;
+out:
+	mutex_unlock(&imgu->streaming_lock);
+	return ret;
+}
+
+static void imgu_stop_terminal(struct imgu_pipe *p)
+{
+	book2_lab_record_instance(p->imgu->instance, "stage imgu %u %u terminal 0x%x",
+				  p->index, p->generation, p->stop_stages);
+}
+
 /* Formats. */
 
 /*
@@ -212,6 +281,11 @@ static void imgu_try_pix(const struct imgu_node *n, struct v4l2_pix_format_mplan
 	pix->field = V4L2_FIELD_NONE;
 	pix->num_planes = 1;
 	pix->flags = 0;
+	pix->colorspace = n->id == IMGU_IN ? V4L2_COLORSPACE_RAW : V4L2_COLORSPACE_SRGB;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	pix->quantization = V4L2_QUANTIZATION_DEFAULT;
+	pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+	memset(pix->reserved, 0, sizeof(pix->reserved));
 	memset(pix->plane_fmt, 0, sizeof(pix->plane_fmt));
 	pix->plane_fmt[0].bytesperline = bpl;
 	pix->plane_fmt[0].sizeimage = size;
@@ -702,12 +776,22 @@ static int imgu_start_streaming(struct vb2_queue *q, unsigned int count)
 		ret = -EINVAL;
 		goto fail;
 	}
+	if (!p->active_nodes) {
+		p->generation++;
+		p->stop_stages = 0;
+	}
 	spin_lock_irq(&imgu->lock);
 	n->sequence = 0;
 	spin_unlock_irq(&imgu->lock);
 	ret = video_device_pipeline_start(&n->vdev, &p->pipeline);
-	if (ret)
+	if (ret) {
+		book2_lab_record_instance(imgu->instance, "stage imgu %u %u node-start-failed %s %d",
+					  p->index, p->generation, label, ret);
+		if (!p->active_nodes)
+			imgu_stop_terminal(p);
 		goto fail;
+	}
+	p->active_nodes |= BIT(n->id);
 	if (!p->enabled) {
 		imgu_record(p, "streamon %s pipe-disabled", label);
 		mutex_unlock(&imgu->streaming_lock);
@@ -725,6 +809,26 @@ static int imgu_start_streaming(struct vb2_queue *q, unsigned int count)
 	}
 	imgu_record(p, "streamon %s waiting %u", label, waiting);
 	if (!waiting) {
+		enum imgu_start_fault fault = imgu->start_fault;
+
+		imgu->start_fault = IMGU_START_NORMAL;
+		if (fault == IMGU_START_SUBDEV) {
+			video_device_pipeline_stop(&n->vdev);
+			p->active_nodes &= ~BIT(n->id);
+			book2_lab_record_instance(imgu->instance, "stage imgu %u %u node-start-failed %s %d",
+						  p->index, p->generation, label, -EINVAL);
+			if (!p->active_nodes)
+				imgu_stop_terminal(p);
+			ret = -EINVAL;
+			goto fail;
+		}
+		/* The pinned vb2 start returns success even if CSS did not start. */
+		if (fault == IMGU_START_CSS) {
+			book2_lab_record_instance(imgu->instance, "stage imgu %u %u start-fail css %d",
+						  p->index, p->generation, -EINVAL);
+			mutex_unlock(&imgu->streaming_lock);
+			return 0;
+		}
 		imgu->streaming = true;
 		for (i = 0; i < IMGU_PIPES; i++) {
 			if (!imgu->pipes[i].enabled)
@@ -758,11 +862,20 @@ static void imgu_stop_streaming(struct vb2_queue *q)
 	stop = imgu->streaming;
 	imgu->streaming = false;
 	for (i = 0; stop && i < IMGU_PIPES; i++) {
-		if (!imgu->pipes[i].started)
+		struct imgu_pipe *pipe = &imgu->pipes[i];
+
+		if (!pipe->started)
 			continue;
-		imgu->pipes[i].started = false;
-		imgu_record(&imgu->pipes[i], "stop");
+		pipe->started = false;
+		imgu_record(pipe, "stop");
+		imgu_stop_device(pipe, imgu->stop_fault);
 	}
+	if (stop)
+		imgu->stop_fault = 0;
+	if (!stop && !p->stop_stages)
+		book2_lab_record_instance(imgu->instance,
+					  "stage imgu %u %u device-stop not-reached streaming=0",
+					  p->index, p->generation);
 	/*
 	 * Every stop, not only the first: a frame still in flight holds buffers
 	 * it took off this node's held list, and they must be done before the
@@ -777,8 +890,14 @@ static void imgu_stop_streaming(struct vb2_queue *q)
 	flush_work(&imgu->work);
 	video_device_pipeline_stop(&n->vdev);
 	returned = imgu_return(n, VB2_BUF_STATE_ERROR);
-	mutex_unlock(&imgu->streaming_lock);
 	imgu_record(p, "returned %s %u error", imgu_node_descs[n->id].label, returned);
+	p->stop_stages |= BIT(2 * (7 + n->id));
+	book2_lab_record_instance(imgu->instance, "stage imgu %u %u node-stop %s returned %u",
+				  p->index, p->generation, imgu_node_descs[n->id].label, returned);
+	p->active_nodes &= ~BIT(n->id);
+	if (!p->active_nodes)
+		imgu_stop_terminal(p);
+	mutex_unlock(&imgu->streaming_lock);
 }
 
 static const struct vb2_ops imgu_vb2_ops = {
@@ -871,7 +990,8 @@ static int imgu_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	const struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
 
 	imgu_try_pix(n, &f->fmt.pix_mp);
-	if ((n->id != IMGU_OUT && !n->enabled) || !n->pipe->nodes[IMGU_IN].enabled) {
+	if (READ_ONCE(n->pipe->imgu->no_binary) ||
+	    (n->id != IMGU_OUT && !n->enabled) || !n->pipe->nodes[IMGU_IN].enabled) {
 		imgu_record(n->pipe, "fmt %s refused", imgu_node_descs[n->id].label);
 		return -EINVAL;
 	}
@@ -879,6 +999,34 @@ static int imgu_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	book2_lab_node_record(&n->lab, "fmt", "video 0x%x %ux%u %u %u", pix->pixelformat, pix->width,
 			      pix->height, pix->plane_fmt[0].bytesperline, pix->plane_fmt[0].sizeimage);
 	return 0;
+}
+
+static int imgu_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *buffers)
+{
+	struct imgu_node *n = video_drvdata(file);
+	int ret = vb2_ioctl_reqbufs(file, fh, buffers);
+
+	imgu_record(n->pipe, "reqbufs %s %u %u %d", imgu_node_descs[n->id].label,
+		    buffers->count, buffers->memory, ret);
+	return ret;
+}
+
+static int imgu_streamon(struct file *file, void *fh, enum v4l2_buf_type type)
+{
+	struct imgu_node *n = video_drvdata(file);
+	int ret = vb2_ioctl_streamon(file, fh, type);
+
+	imgu_record(n->pipe, "streamon %s result %d", imgu_node_descs[n->id].label, ret);
+	return ret;
+}
+
+static int imgu_streamoff(struct file *file, void *fh, enum v4l2_buf_type type)
+{
+	struct imgu_node *n = video_drvdata(file);
+	int ret = vb2_ioctl_streamoff(file, fh, type);
+
+	imgu_record(n->pipe, "streamoff %s result %d", imgu_node_descs[n->id].label, ret);
+	return ret;
 }
 
 static const struct v4l2_ioctl_ops imgu_ioctl_ops = {
@@ -900,14 +1048,14 @@ static const struct v4l2_ioctl_ops imgu_ioctl_ops = {
 	.vidioc_s_fmt_meta_out = imgu_g_fmt,
 	.vidioc_try_fmt_meta_cap = imgu_g_fmt,
 	.vidioc_try_fmt_meta_out = imgu_g_fmt,
-	.vidioc_reqbufs = vb2_ioctl_reqbufs,
+	.vidioc_reqbufs = imgu_reqbufs,
 	.vidioc_create_bufs = vb2_ioctl_create_bufs,
 	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
 	.vidioc_querybuf = vb2_ioctl_querybuf,
 	.vidioc_qbuf = vb2_ioctl_qbuf,
 	.vidioc_dqbuf = vb2_ioctl_dqbuf,
-	.vidioc_streamon = vb2_ioctl_streamon,
-	.vidioc_streamoff = vb2_ioctl_streamoff,
+	.vidioc_streamon = imgu_streamon,
+	.vidioc_streamoff = imgu_streamoff,
 	.vidioc_expbuf = vb2_ioctl_expbuf,
 };
 

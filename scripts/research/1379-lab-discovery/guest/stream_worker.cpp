@@ -991,6 +991,7 @@ constexpr unsigned kImguWidth = 640, kImguHeight = 480, kImguLine = 640, kImguSi
 struct Imgu {
     int media = -1, subdev = -1;
     int nodes[kImguNodes] = {-1, -1, -1, -1, -1};
+    std::string color;
 };
 
 Imgu open_imgu()
@@ -1124,7 +1125,7 @@ int stream(int fd, uint32_t type, unsigned long request)
 // The ImgU's links, formats and selections for an input of PIXELFORMAT and its bus size, as
 // libcamera sets them: the four mutable links, the input pad's format, crop and compose, the
 // output and viewfinder pads, then the video formats. Returns the statistics buffersize.
-unsigned imgu_configure(const Imgu &g, uint32_t pixelformat, unsigned width, unsigned height, unsigned bytesperline,
+unsigned imgu_configure(Imgu &g, uint32_t pixelformat, unsigned width, unsigned height, unsigned bytesperline,
                         unsigned sizeimage)
 {
     enable_data_link(g.media, "ipu3-imgu 1 input", "ipu3-imgu 1");
@@ -1160,6 +1161,11 @@ unsigned imgu_configure(const Imgu &g, uint32_t pixelformat, unsigned width, uns
         if (vf.fmt.pix_mp.plane_fmt[0].bytesperline != (i == kIn ? bytesperline : kImguLine) ||
             vf.fmt.pix_mp.plane_fmt[0].sizeimage != (i == kIn ? sizeimage : kImguSize))
             failed("imgu-video-fmt", EINVAL);
+        const auto &pix = vf.fmt.pix_mp;
+        if (!g.color.empty())
+            g.color += ',';
+        g.color += std::to_string(pix.colorspace) + "/" + std::to_string(pix.ycbcr_enc) + "/" +
+                   std::to_string(pix.quantization) + "/" + std::to_string(pix.xfer_func);
     }
     v4l2_format meta {};
     meta.type = V4L2_BUF_TYPE_META_CAPTURE;
@@ -1221,6 +1227,26 @@ struct ImguFrames {
     bool words = true;
 };
 
+bool imgu_stats_match(const uint8_t *data, size_t size)
+{
+    // Sizes and offsets from intel-ipu3.h at the pinned kernel revision.
+    constexpr size_t awb = 86400, cell = 8, af = 94592, awb_enabled = 125536;
+    if (size != 125664)
+        return false;
+    for (size_t i = 0; i < size; ++i) {
+        uint8_t expected = 0;
+        if (i < awb && i % cell < 4)
+            expected = 64;
+        else if (i >= af && i < af + 512)
+            expected = 100;
+        else if (i == awb_enabled)
+            expected = 1;
+        if (data[i] != expected)
+            return false;
+    }
+    return true;
+}
+
 // The capture buffers of one frame, queued before its input, and the input itself; then the
 // frame's buffers dequeued and checked against a copy of the input IN as submitted, which IN must
 // still equal.
@@ -1235,6 +1261,8 @@ void imgu_frame(const Imgu &g, ImguFrames &f, unsigned index, const uint8_t *con
     const Buffer out = dequeue_imgu(g.nodes[kOut], kImguTypes[kOut]);
     const Buffer vf = dequeue_imgu(g.nodes[kVf], kImguTypes[kVf]);
     const Buffer stat = dequeue_imgu(g.nodes[kStat], kImguTypes[kStat]);
+    if (stat.index() != index || stat.bytesused() != statsize || !imgu_stats_match(maps[2], statsize))
+        failed("imgu-stats", EINVAL);
     const Buffer input = dequeue_imgu(g.nodes[kIn], kImguTypes[kIn], dmabuf < 0 ? V4L2_MEMORY_MMAP : V4L2_MEMORY_DMABUF);
     // A capture node's timestamps do not decrease from frame to frame.
     if (!not_before(f.last_out, out.b.timestamp) || !not_before(f.last_vf, vf.b.timestamp) ||
@@ -1246,45 +1274,54 @@ void imgu_frame(const Imgu &g, ImguFrames &f, unsigned index, const uint8_t *con
     f.in.push_back(input.b.sequence);
     if (std::memcmp(in, submitted.data(), in_size) != 0)
         failed("imgu-input", EINVAL);
-    f.words = f.words && stat.bytesused() == statsize && out.index() == index && vf.index() == index &&
+    f.words = f.words && out.index() == index && vf.index() == index &&
               transformed(maps[0], out.bytesused(), submitted.data(), in_size) &&
               transformed(maps[1], vf.bytesused(), submitted.data(), in_size);
 }
 
-std::string imgu_report(const ImguFrames &f, unsigned statsize)
+std::string imgu_report(const Imgu &g, const ImguFrames &f, unsigned statsize)
 {
     return "frames=" + std::to_string(f.in.size()) + " in=" + join(f.in) + " out=" + join(f.out) + " vf=" +
            join(f.vf) + " stat=" + join(f.stat) + " params=" + std::to_string(f.params) + " statsize=" +
-           std::to_string(statsize) + " words=" + (f.words && !f.in.empty() ? "ok" : "bad");
+           std::to_string(statsize) + " words=" + (f.words && !f.in.empty() ? "ok" : "bad") +
+           " color=" + g.color + " stats=ok";
 }
 
 // Four links; formats and selections; buffers on all five nodes; STREAMON each, the fifth starting
 // the pipe; a STREAMON on pipe 0's input node, refused while the device streams; two frames, the
 // first with the one parameters buffer; one output buffer held; STREAMOFF the output node, then
 // the others.
-std::string imgu_pipe()
+std::string imgu_pipe(const char *stop_fault = nullptr)
 {
     constexpr unsigned kFrames = 2, kInputSize = 399360;
-    const Imgu g = open_imgu();
-    const int pipe0 = open_node("LAB_IMGU0_INPUT", O_NONBLOCK);
+    if (stop_fault)
+        ask(std::string("arm ") + stop_fault, "armed");
+    Imgu g = open_imgu();
+    const int pipe0 = stop_fault ? -1 : open_node("LAB_IMGU0_INPUT", O_NONBLOCK);
     const unsigned statsize = imgu_configure(g, V4L2_PIX_FMT_IPU3_SGRBG10, 640, 480, 832, kInputSize);
     for (unsigned i = 0; i < kImguNodes; i++)
         request(g.nodes[i], kImguTypes[i], V4L2_MEMORY_MMAP, i == kParams ? 1 : kFrames);
     size_t length = 0;
     uint8_t *inputs[kFrames], *params = map_buffer(g.nodes[kParams], kImguTypes[kParams], 0, length);
     const size_t params_size = length;
-    const uint8_t *outputs[kFrames][2];
+    const uint8_t *outputs[kFrames][3];
     for (unsigned k = 0; k < kFrames; k++) {
         inputs[k] = map_buffer(g.nodes[kIn], kImguTypes[kIn], k, length);
         if (length < kInputSize)
             failed("mmap", EINVAL);
         outputs[k][0] = map_buffer(g.nodes[kOut], kImguTypes[kOut], k, length);
         outputs[k][1] = map_buffer(g.nodes[kVf], kImguTypes[kVf], k, length);
+        outputs[k][2] = map_buffer(g.nodes[kStat], kImguTypes[kStat], k, length);
+        if (length < statsize)
+            failed("imgu-stat-mmap", EINVAL);
     }
     imgu_streamon(g);
     // vb2 calls the driver's start only for a queue with a buffer.
-    request(pipe0, kImguTypes[kIn], V4L2_MEMORY_MMAP, 1);
-    const int busy = stream(pipe0, kImguTypes[kIn], VIDIOC_STREAMON);
+    std::string busy;
+    if (pipe0 >= 0) {
+        request(pipe0, kImguTypes[kIn], V4L2_MEMORY_MMAP, 1);
+        busy = "busy=" + std::to_string(stream(pipe0, kImguTypes[kIn], VIDIOC_STREAMON)) + " ";
+    }
     std::memset(params, 0, params_size);
     queue(g.nodes[kParams], kImguTypes[kParams], 0, static_cast<unsigned>(params_size));
     ImguFrames f;
@@ -1304,7 +1341,39 @@ std::string imgu_pipe()
     // Held at the stop: no input is queued to take it.
     queue(g.nodes[kOut], kImguTypes[kOut], 0);
     const int off = imgu_streamoff(g);
-    return "OK busy=" + std::to_string(busy) + " " + imgu_report(f, statsize) + " streamoff=" + std::to_string(off);
+    return "OK " + busy + imgu_report(g, f, statsize) + " streamoff=" + std::to_string(off);
+}
+
+std::string imgu_start_fault(const std::string &fault)
+{
+    ask("arm " + fault, "armed");
+    Imgu g = open_imgu();
+    try {
+        imgu_configure(g, V4L2_PIX_FMT_IPU3_SGRBG10, 640, 480, 832, 399360);
+    } catch (const Failure &error) {
+        if (fault == "imgu-fw-no-binary" && error.step == "imgu-video-fmt" && error.err == EINVAL)
+            return "OK format=22";
+        throw;
+    }
+    if (fault == "imgu-fw-no-binary")
+        failed("imgu-format-admitted", EINVAL);
+
+    for (unsigned i = 0; i < kImguNodes; i++)
+        request(g.nodes[i], kImguTypes[i], V4L2_MEMORY_MMAP, 1);
+    for (unsigned i : {kParams, kOut, kVf, kStat})
+        if (int error = stream(g.nodes[i], kImguTypes[i], VIDIOC_STREAMON))
+            failed("imgu-streamon", error);
+
+    const int input = stream(g.nodes[kIn], kImguTypes[kIn], VIDIOC_STREAMON);
+    const int expected = fault == "imgu-subdev-fmt-fail" ? EINVAL : 0;
+    if (input != expected)
+        failed("imgu-input-start-result", EINVAL);
+    if (!input && stream(g.nodes[kIn], kImguTypes[kIn], VIDIOC_STREAMOFF))
+        failed("imgu-input-stop", EINVAL);
+    for (unsigned i : {kParams, kOut, kVf, kStat})
+        if (int error = stream(g.nodes[i], kImguTypes[i], VIDIOC_STREAMOFF))
+            failed("imgu-streamoff", error);
+    return "OK input-streamon=" + std::to_string(input) + " streamoff=0";
 }
 
 // The front setup and one frame, dequeued and checked; EXPBUF of its buffer; STREAMOFF of the front
@@ -1313,7 +1382,7 @@ std::string imgu_pipe()
 std::string imgu_import()
 {
     Route r = open_front();
-    const Imgu g = open_imgu();
+    Imgu g = open_imgu();
     setup(r, kFront);
     Capture c(2);
     if (int e = dequeue(r, c))
@@ -1337,14 +1406,17 @@ std::string imgu_import()
     for (unsigned i : {kParams, kOut, kVf, kStat})
         request(g.nodes[i], kImguTypes[i], V4L2_MEMORY_MMAP, 1);
     size_t length = 0;
-    const uint8_t *outputs[2] = {map_buffer(g.nodes[kOut], kImguTypes[kOut], 0, length),
-                                 map_buffer(g.nodes[kVf], kImguTypes[kVf], 0, length)};
+    const uint8_t *outputs[3] = {map_buffer(g.nodes[kOut], kImguTypes[kOut], 0, length),
+                                 map_buffer(g.nodes[kVf], kImguTypes[kVf], 0, length),
+                                 map_buffer(g.nodes[kStat], kImguTypes[kStat], 0, length)};
+    if (length < statsize)
+        failed("imgu-stat-mmap", EINVAL);
     imgu_streamon(g);
     ImguFrames f;
     imgu_frame(g, f, 0, outputs, statsize, r.maps[index], kFront.sizeimage, kFront.sizeimage, eb.fd);
     close(eb.fd);
     const int off = imgu_streamoff(g);
-    return "OK front=" + std::to_string(c.seq[0]) + " " + imgu_report(f, statsize) + " streamoff=" +
+    return "OK front=" + std::to_string(c.seq[0]) + " " + imgu_report(g, f, statsize) + " streamoff=" +
            std::to_string(off);
 }
 
@@ -1397,6 +1469,16 @@ int main(int argc, char **argv)
             line = detector_uncalibrated();
         else if (name == "imgu-pipe")
             line = imgu_pipe();
+        else if (name == "imgu-stop-sp0-idle")
+            line = imgu_pipe("imgu-sp0-idle-timeout");
+        else if (name == "imgu-stop-sp0-term")
+            line = imgu_pipe("imgu-sp0-not-terminated");
+        else if (name == "imgu-stop-isp-idle")
+            line = imgu_pipe("imgu-isp-idle-timeout");
+        else if (name == "imgu-stop-cleanup")
+            line = imgu_pipe("imgu-cleanup-timeout");
+        else if (name == "imgu-fw-no-binary" || name == "imgu-fw-start-fail" || name == "imgu-subdev-fmt-fail")
+            line = imgu_start_fault(name);
         else if (name == "imgu-import")
             line = imgu_import();
         else

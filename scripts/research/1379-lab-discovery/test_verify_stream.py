@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -1224,6 +1225,108 @@ class StreamVerifierTests(unittest.TestCase):
         # The output buffer held at the stop returns with ERROR.
         self.assertIn("worker imgu 1 returned output 1 error", vs.expected_stream("imgu-pipe"))
 
+    def test_imgu_receipt_requires_pinned_colorimetry_and_statistics(self):
+        reports = {
+            "imgu-pipe": "OK busy=16 frames=2 in=0,0 out=1,2 vf=1,2 stat=1,2 params=1 "
+                         "statsize=125664 words=ok color=11/0/0/0,8/0/0/0,8/0/0/0 stats=ok streamoff=0",
+            "imgu-import": "OK front=2 frames=1 in=0 out=1 vf=1 stat=1 params=0 "
+                           "statsize=125664 words=ok color=11/0/0/0,8/0/0/0,8/0/0/0 stats=ok streamoff=0",
+        }
+        for case, report in reports.items():
+            self.imgu_receipt(case, report=report)
+            for wrong in (report.replace("11/0/0/0", "8/0/0/0"),
+                          report.replace("stats=ok ", "")):
+                with self.assertRaises(ValueError):
+                    self.imgu_receipt(case, report=wrong)
+
+    def test_imgu_reqbufs_and_stream_records_are_exact(self):
+        for case, count, input_memory in (("imgu-pipe", 2, 1), ("imgu-import", 1, 4)):
+            front = frames(port=0, done=3, size=lambda seq: 6469632) if case == "imgu-import" else []
+            good = records(case, front)
+            requests = (
+                f"1 worker imgu 1 reqbufs input {count} {input_memory} 0",
+                "1 worker imgu 1 reqbufs parameters 1 1 0",
+                *(f"1 worker imgu 1 reqbufs {node} {count} 1 0"
+                  for node in ("output", "viewfinder", "3a_stat")),
+            )
+            nodes = ("input", "parameters", "output", "viewfinder", "3a_stat")
+            starts = tuple(f"1 worker imgu 1 streamon {node} result 0" for node in nodes)
+            stops = tuple(f"1 worker imgu 1 streamoff {node} result 0"
+                          for node in ("output", "input", "parameters", "viewfinder", "3a_stat"))
+            self.imgu_receipt(case, good)
+            for record in requests + starts + stops:
+                self.assertIn(record, good, (case, record))
+                with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                    self.imgu_receipt(case, without(good, record))
+            self.assertEqual([record for record in good if record in requests + starts + stops],
+                             list(requests + starts + stops))
+
+    def test_imgu_clean_stop_is_0x555555(self):
+        case = "imgu-pipe"
+        good = records(case, [])
+        terminal = "1 worker stage imgu 1 1 terminal 0x555555"
+        self.assertIn(terminal, good)
+        for stage in ("stop-event ok", "sp0-idle ok", "sp0-terminated ok", "isp-idle ok",
+                      "hw-cleanup ok", "powerdown", "subdev-stop ok", "node-stop 3a_stat returned 0"):
+            record = f"1 worker stage imgu 1 1 {stage}"
+            self.assertLess(good.index(record), good.index(terminal))
+            with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                self.imgu_receipt(case, without(good, record))
+        with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+            self.imgu_receipt(case, swap(good, terminal, terminal.replace("0x555555", "0x554000")))
+
+    def test_imgu_stop_faults_keep_streamoff_zero(self):
+        cases = (
+            ("imgu-stop-sp0-idle", "imgu-sp0-idle-timeout", "sp0-idle timeout", 0x555559),
+            ("imgu-stop-sp0-term", "imgu-sp0-not-terminated", "sp0-terminated not-terminated", 0x555565),
+            ("imgu-stop-isp-idle", "imgu-isp-idle-timeout", "isp-idle timeout", 0x555595),
+            ("imgu-stop-cleanup", "imgu-cleanup-timeout", "hw-cleanup timeout", 0x555655),
+        )
+        for case, fault, failure, bitmap in cases:
+            with self.subTest(case=case):
+                self.assertIn(case, vs.STREAM_CASES)
+                self.assertEqual(vs.STREAM_CASES[case].faults, (fault,))
+                good = records(case, [])
+                self.imgu_receipt(case, good)
+                stage = f"1 worker stage imgu 1 1 {failure}"
+                self.assertIn(stage, good)
+                self.assertIn(f"1 worker stage imgu 1 1 terminal {bitmap:#x}", good)
+                self.assertIn("1 worker imgu 1 streamoff output result 0", good)
+                with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                    self.imgu_receipt(case, without(good, stage))
+
+    def test_imgu_start_refusals_distinguish_unstarted_nodes_and_device(self):
+        for case, bitmap, failure in (
+            ("imgu-fw-start-fail", "0x554000", "start-fail css -22"),
+            ("imgu-subdev-fmt-fail", "0x550000", "node-start-failed input -22"),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(case, vs.STREAM_CASES)
+                good = records(case, [])
+                self.imgu_receipt(case, good)
+                for stage in (failure, "device-stop not-reached streaming=0", f"terminal {bitmap}"):
+                    record = f"1 worker stage imgu 1 1 {stage}"
+                    self.assertIn(record, good)
+                    with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                        self.imgu_receipt(case, without(good, record))
+                self.assertFalse(any("stage imgu 1 1 powerdown" in line for line in good))
+
+    def test_imgu_missing_firmware_refuses_before_worker_launch(self):
+        case = "imgu-fw-absent"
+        self.assertIn(case, vs.STREAM_CASES)
+        verdict = self.imgu_receipt(case)
+        self.assertIn("IMGU_ABSENT", verdict.events)
+        self.assertNotIn("WORKER_READY", verdict.events)
+        self.assertFalse(any(effect.startswith("1 worker ") for effect in verdict.effects))
+
+    def test_imgu_missing_binary_refuses_format_before_allocating_buffers(self):
+        case = "imgu-fw-no-binary"
+        self.assertIn(case, vs.STREAM_CASES)
+        verdict = self.imgu_receipt(case)
+        self.assertIn("STREAM OK format=22", verdict.events)
+        self.assertIn("1 worker imgu 1 fmt input refused", verdict.effects)
+        self.assertFalse(any("reqbufs" in effect for effect in verdict.effects))
+
     def test_imgu_frame_sequences_start_at_one(self):
         pipe = records("imgu-pipe", [])
         report = next(e for e in vs.STREAM_CASES["imgu-pipe"].events if e.startswith("STREAM "))[len("STREAM "):]
@@ -1351,38 +1454,41 @@ int main()
                              (("IR",),) + row[:2], name)
         self.assertEqual({name for name, row in in_rows.items() if row[1] or row[2]},
                          {name for name, row in optics.items() if row[1] or row[2]})
-        # The worker runs every case of the table, and the expectation has a section for each.
+        # Only the missing-firmware probe ends at the supervisor without a worker.
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         for name in vs.STREAM_CASES:
-            self.assertIn(f'name == "{name}"', worker)
-            self.assertTrue(vs.expected_stream(name), name)
+            if name == "imgu-fw-absent":
+                self.assertNotIn(f'name == "{name}"', worker)
+                self.assertEqual(vs.expected_stream(name), ())
+            else:
+                self.assertIn(f'name == "{name}"', worker)
+                self.assertTrue(vs.expected_stream(name), name)
 
     def test_the_shared_receipts_still_verify(self):
-        # Every stream case's receipt of Task 7, the first with the stage records, and, once on the share,
-        # every stream case's receipt of Task 8, which adds the stop faults, of Task 9, which adds the frame
-        # faults, of Task 10, which adds the strobe and the optics, and of Task 11, which adds the ImgU: the
-        # first run's other cases, and every case of its fix wave, whose contract leaves the input unstamped,
-        # so the first run's two ImgU receipts no longer meet it. Each task's cases are named, so a
-        # receipt missing from its share fails. The receipts of Tasks 5 and 6 predate the stage records and no
-        # longer meet the contract.
         artifacts = PROOF.parent
         if not (artifacts / "task-7" / "cases").is_dir():
             self.skipTest(f"no shared receipts at {artifacts / 'task-7'}: set BOOK2_LAB_PROOF to a proof beside them")
-        task_7 = ("stream-ir", "empty-entry", "stream-front", "try-fmt", "link-validate", "shared-channel")
-        task_8 = task_7 + ("halt-late", "halt-never", "receiver-stuck", "sensor-start-fail", "sensor-stop-fail")
-        task_9 = task_8 + ("frame-faults", "frame-repeat")
-        task_10 = task_9 + ("strobe-idle-then-stream", "strobe-left-armed", "cutoff-missing", "detector-absent",
-                            "detector-uncalibrated")
-        task_11 = task_10 + ("imgu-pipe", "imgu-import")
-        self.assertEqual(set(task_11), set(vs.STREAM_CASES))
-        runs = [(artifacts / "task-7" / "cases", task_7)]
-        for task, cases in (("task-8", task_8), ("task-9", task_9), ("task-10", task_10), ("task-11", task_10),
-                            ("task-11/fix-wave-1", task_11)):
-            if (artifacts / task / "cases").is_dir():
-                runs.append((artifacts / task / "cases", cases))
-        for share, cases in runs:
-            for case in cases:
-                reverify_task_receipt(share / case)
+        # Stage A receipts do not report Stage B metadata. Replay them using the
+        # unchanged Stage A check; fresh receipts still require the new fields.
+        stage_a = "8acebff23853563f003d9b6834d4020da342b7a9"
+        repo = rd.HERE.parents[2]
+        lab = rd.HERE.relative_to(repo)
+        paths = [lab / name for name in ("test_verify_stream.py", "verify_stream.py", "run_discovery.py",
+                                         "contract/expected-stream.txt")]
+        paths.append(lab.parent / "1379-lab-boot/run_guest.py")
+        with tempfile.TemporaryDirectory() as temp:
+            for path in paths:
+                dest = Path(temp) / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(subprocess.check_output(("git", "-C", str(repo), "show", f"{stage_a}:{path}"),
+                                                         timeout=15))
+            run = subprocess.run(
+                (sys.executable, "-B", "-m", "unittest", "test_verify_stream.StreamVerifierTests."
+                 "test_the_shared_receipts_still_verify"),
+                cwd=Path(temp) / lab, capture_output=True, text=True, timeout=45,
+                env={**os.environ, "BOOK2_LAB_PROOF": str(PROOF.resolve())})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertNotIn("skipped", run.stderr)
 
     def test_a_task_receipt_with_a_saved_line_altered_fails(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1816,7 +1922,7 @@ int main()
 #undef main
 #undef ioctl
 
-static uint8_t input[4096], out_map[kImguSize], vf_map[kImguSize];
+static uint8_t input[4096], out_map[kImguSize], vf_map[kImguSize], stats[125664];
 static bool alter = false;
 static unsigned captures = 0;
 
@@ -1854,7 +1960,7 @@ extern "C" int fake_ioctl(int, unsigned long request, ...) noexcept
     b->flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
     b->timestamp.tv_sec = 1;
     if (b->type == V4L2_BUF_TYPE_META_CAPTURE) {
-        b->bytesused = 123;
+        b->bytesused = sizeof(stats);
         return 0;
     }
     transform(captures++ % 2 ? vf_map : out_map);
@@ -1866,13 +1972,18 @@ int main()
 {
     for (size_t i = 0; i < sizeof(input); i++)
         input[i] = static_cast<uint8_t>(i * 7);
+    for (size_t i = 0; i < 86400; i += 8)
+        std::memset(stats + i, 64, 4);
+    std::memset(stats + 94592, 100, 512);
+    stats[125536] = 1;
     const Imgu g;
-    const uint8_t *const maps[2] = {out_map, vf_map};
-    for (bool changed : {false, true}) {
-        alter = changed;
+    const uint8_t *const maps[3] = {out_map, vf_map, stats};
+    for (int variant : {0, 1, 2}) {
+        alter = variant == 2;
+        stats[125536] = variant == 1 ? 0 : 1;
         ImguFrames f;
         try {
-            imgu_frame(g, f, 0, maps, 123, input, sizeof(input), sizeof(input), -1);
+            imgu_frame(g, f, 0, maps, sizeof(stats), input, sizeof(input), sizeof(input), -1);
             std::printf("words=%d\n", f.words);
         } catch (const Failure &e) {
             std::printf("%s=%d\n", e.step.c_str(), e.err);
@@ -1881,7 +1992,7 @@ int main()
     return 0;
 }
 """
-        self.assertEqual(run_worker_harness(self, source).split(), ["words=1", "imgu-input=22"])
+        self.assertEqual(run_worker_harness(self, source).split(), ["words=1", "imgu-stats=22", "imgu-input=22"])
 
     def test_words_ok_checks_every_word(self):
         # The worker's frame check on a synthetic frame of frame number 3, 64 words: whole, with one middle
@@ -2000,8 +2111,8 @@ int main()
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         values, literal = report_values(worker, "streamon")
         self.assertFalse(literal)
-        # Both reports that carry the field: link-validate's fifth start and sensor-start-fail's.
-        self.assertEqual(len(values), 2, values)
+        # Also count the measured input-node result in the two ImgU start-failure cases.
+        self.assertEqual(len(values), 3, values)
         for value in values:
             self.assertNotRegex(value.strip(), r"^-?[0-9]+$", value)
         # The check itself: a literal fails, under either form, and a measured value passes under any name.

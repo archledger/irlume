@@ -181,6 +181,14 @@ const std::vector<StreamCase> kStreamCases = {
     {"detector-uncalibrated", {"IR"}, {}, false, false},
     {"imgu-pipe", {"ImgU", "ImgU pipe 0 input"}, {}, false, false},
     {"imgu-import", {"front", "ImgU"}, {}, false, false},
+    {"imgu-stop-sp0-idle", {"ImgU"}, {"imgu-sp0-idle-timeout"}, false, false},
+    {"imgu-stop-sp0-term", {"ImgU"}, {"imgu-sp0-not-terminated"}, false, false},
+    {"imgu-stop-isp-idle", {"ImgU"}, {"imgu-isp-idle-timeout"}, false, false},
+    {"imgu-stop-cleanup", {"ImgU"}, {"imgu-cleanup-timeout"}, false, false},
+    {"imgu-fw-no-binary", {"ImgU"}, {"imgu-fw-no-binary"}, false, false},
+    {"imgu-fw-start-fail", {"ImgU"}, {"imgu-fw-start-fail"}, false, false},
+    {"imgu-subdev-fmt-fail", {"ImgU"}, {"imgu-subdev-fmt-fail"}, false, false},
+    {"imgu-fw-absent", {}, {}, false, false},
 };
 
 // Whether a case is granted the CIO2 media device and LAB_MEDIA: only when one of its routes is a
@@ -1376,7 +1384,7 @@ int main()
     std::vector<MediaNode> nodes;
     if (!sysfs_media(nodes))
         fail("MEDIA_LIST");
-    if (nodes.size() != 2)
+    if (nodes.size() != (lab_case == "imgu-fw-absent" ? 1U : 2U))
         fail("MEDIA_COUNT");
     errno = 0;
     int probe = open(nodes[0].path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1387,7 +1395,11 @@ int main()
     std::vector<book2lab::Snapshot> tops;
     if (!read_media(nodes, tops))
         fail("TOPOLOGY");
-    if (lab_case == "topology") {
+    if (lab_case == "imgu-fw-absent") {
+        if (!find_role(nodes, tops, "cio2"))
+            fail("NO_CIO2");
+        event("IMGU_ABSENT");
+    } else if (lab_case == "topology") {
         for (const auto &t : tops) {
             std::vector<std::string> records;
             if (!book2lab::graph_records(t, &records))

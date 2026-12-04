@@ -266,7 +266,8 @@ def case_image(case: str) -> tuple[str, tuple[str, ...]]:
     if case in CASES:
         return CASES[case].image, CASES[case].params
     if case in _stream().STREAM_CASES:
-        return _stream().STREAM_CASES[case].image, ()
+        params = ("book2_lab_sim.imgu_absent=1",) if case == "imgu-fw-absent" else ()
+        return _stream().STREAM_CASES[case].image, params
     raise ValueError(f"unknown discovery case {case!r}")
 
 

@@ -237,7 +237,9 @@ for round in 1 2; do
         halt-late halt-never receiver-stuck sensor-start-fail sensor-stop-fail \
         frame-faults frame-repeat strobe-idle-then-stream strobe-left-armed \
         cutoff-missing detector-absent detector-uncalibrated \
-        imgu-pipe imgu-import; do
+        imgu-pipe imgu-import imgu-stop-sp0-idle imgu-stop-sp0-term \
+        imgu-stop-isp-idle imgu-stop-cleanup imgu-fw-no-binary \
+        imgu-fw-start-fail imgu-subdev-fmt-fail imgu-fw-absent; do
         python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/r$round-$case" "$case" || exit 1
     done
 done
@@ -328,6 +330,14 @@ a 640x480 `Y10_1X10` format, `VBLANK` 3000 (a 55.7 ms frame period), the
 | `detector-uncalibrated` | no calibration | as the strobe section says |
 | `imgu-pipe` | the ImgU's five nodes of pipe 1 stream two inputs; a `STREAMON` on pipe 0's input node while they stream | nothing starts until every enabled node streams; `EBUSY` for the second pipe; one frame per input; each capture node's sequences from 1, the input and parameters buffers unstamped (sequence 0, timestamp 0) as the pinned driver leaves them; a held buffer returns with `ERROR` |
 | `imgu-import` | one front frame exported with `EXPBUF` and queued on the ImgU input with `DMABUF` | the hand-over of a retained buffer from `EXPBUF` to `DMABUF` after the front stream has stopped, not an import while the CIO2 streams: one frame from the imported buffer, its input unstamped |
+| `imgu-stop-sp0-idle` | model the SP0 idle timeout | `STREAMOFF` returns 0; terminal `0x555559` |
+| `imgu-stop-sp0-term` | model SP0 failing to terminate | `STREAMOFF` returns 0; terminal `0x555565` |
+| `imgu-stop-isp-idle` | model the ISP idle timeout | `STREAMOFF` returns 0; terminal `0x555595` |
+| `imgu-stop-cleanup` | model a hardware cleanup timeout | `STREAMOFF` returns 0; terminal `0x555655` |
+| `imgu-fw-no-binary` | model missing usable firmware binaries | format is refused before requesting buffers |
+| `imgu-fw-start-fail` | model CSS start failure | input `STREAMON` returns 0, but no device start; terminal `0x554000` |
+| `imgu-subdev-fmt-fail` | model the last node failing to start | input `STREAMON` returns `EINVAL`; terminal `0x550000` covers only the other four nodes |
+| `imgu-fw-absent` | model firmware unavailable at probe | CIO2 is the only media device; no stream worker starts |
 
 Development modes, never evidence:
 

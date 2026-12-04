@@ -7,7 +7,7 @@ load a kernel, change cgroups or install anything for this proof.
 
 Use a clean checkout of Linux
 [`988117cc1bb17338c586a4e21ade88b5397eac33`](https://github.com/gregkh/linux/tree/988117cc1bb17338c586a4e21ade88b5397eac33)
-and QEMU x86-64 11.1.3 with TCG. The build needs GCC, static libc, standard
+and QEMU x86-64 11.1.4 with TCG. The build needs GCC, static libc, standard
 Linux build tools and `bc`; if using a private copy, verify its source or
 package signature and put it on `PATH` for this build only. The verifier
 and its tests need Python 3.11 or newer. Choose a fresh

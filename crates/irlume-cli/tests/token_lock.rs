@@ -76,6 +76,7 @@ impl RaceFixture {
             &[
                 (&self.0.join("pam"), "/etc/pam.d"),
                 (&self.0.join("units"), "/etc/systemd"),
+                (&self.0.join("cfg"), "/etc/irlume"),
             ],
         );
         command

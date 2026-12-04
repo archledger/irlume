@@ -346,6 +346,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- LiteRT status stays admitted when it skips an admission check, even if a
+  matching qualification record exists. Login wiring exits with an error
+  if it cannot save or remove the PAM recipe record and says that applied
+  PAM changes remain in place (ADR-0043 §6).
+
 - LiteRT preflight verifies that a running LightDM has mounted the prepared
   private PAM view and its source directories. It asks for a LightDM restart
   when those mounts cannot be verified. Switching back to Hybrid is unchanged

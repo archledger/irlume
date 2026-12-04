@@ -4646,10 +4646,14 @@ impl LegacyLogin {
 
     /// `irlume login reconcile` as root: exit code, stdout, stderr.
     fn reconcile(&self) -> (i32, String, String) {
+        self.run(&["login", "reconcile"])
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
         run(support::isolated_root_command(
             &self.sb.root,
             BIN,
-            &["login", "reconcile"],
+            args,
             &[
                 "semodule",
                 "systemctl",
@@ -4659,7 +4663,11 @@ impl LegacyLogin {
                 "busctl",
             ],
             &self.sb.hidden,
-            &[(&self.etc, "/etc/pam.d"), (&self.vendor, "/usr/lib/pam.d")],
+            &[
+                (&self.etc, "/etc/pam.d"),
+                (&self.vendor, "/usr/lib/pam.d"),
+                (&self.sb.path("cfg"), "/etc/irlume"),
+            ],
         )
         .env("IRLUME_OS_RELEASE", self.sb.path("no-os-release"))
         .env("IRLUME_PAM_LOCK", self.sb.pam_lock()))
@@ -4668,6 +4676,76 @@ impl LegacyLogin {
     fn stack(&self) -> String {
         std::fs::read_to_string(self.etc.join("plasmalogin")).unwrap()
     }
+}
+
+#[test]
+fn login_enable_reports_a_recipe_write_failure_after_wiring() {
+    let login = LegacyLogin::new("enable-recipe-error", false, true, "");
+    let marker = login.sb.path("state/login.wired");
+    let recipe = login.sb.path("cfg/login-recipes.json");
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::write(login.etc.join("plasmalogin"), LegacyLogin::BASE).unwrap();
+    std::fs::create_dir(&recipe).unwrap();
+
+    let (code, out, err) = login.run(&["login", "enable", "--apply"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        err.contains("could not write /etc/irlume/login-recipes.json"),
+        "{err}"
+    );
+    assert!(login.stack().contains("pam_irlume.so unseal"));
+    assert!(marker.is_file(), "the applied wiring retains self-heal");
+    assert!(!out.contains("[login] done"), "{out}");
+    assert!(err.contains("Password remains the fallback"), "{err}");
+
+    std::fs::remove_dir(&recipe).unwrap();
+    let (code, out, err) = login.run(&["login", "enable", "--apply"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let record = std::fs::read_to_string(&recipe).unwrap();
+    assert!(record.contains(r#""service":"plasmalogin""#), "{record}");
+}
+
+#[test]
+fn login_disable_reports_a_recipe_removal_failure_without_rearming_reconcile() {
+    let login = LegacyLogin::new("disable-recipe-error", false, true, "");
+    let marker = login.sb.path("state/login.wired");
+    let recipe = login.sb.path("cfg/login-recipes.json");
+    std::fs::create_dir(&recipe).unwrap();
+
+    let (code, out, err) = login.run(&["login", "disable", "--apply"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        err.contains("could not remove /etc/irlume/login-recipes.json"),
+        "{err}"
+    );
+    assert_eq!(login.stack(), LegacyLogin::BASE);
+    assert!(!marker.exists(), "successful unwiring clears self-heal");
+    assert!(!out.contains("[login] done"), "{out}");
+    assert!(err.contains("Password remains the fallback"), "{err}");
+
+    let (code, out, err) = login.reconcile();
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(login.stack(), LegacyLogin::BASE);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn login_reconcile_reports_a_recipe_write_failure_after_repair() {
+    let login = LegacyLogin::new("reconcile-recipe-error", false, true, "");
+    let marker = login.sb.path("state/login.wired");
+    std::fs::create_dir(login.sb.path("cfg/login-recipes.json")).unwrap();
+
+    let (code, out, err) = login.reconcile();
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        err.contains("could not write /etc/irlume/login-recipes.json"),
+        "{err}"
+    );
+    let stack = login.stack();
+    assert!(stack.contains("defer_wallet") && stack.contains("auth include system-auth"));
+    assert!(marker.is_file(), "existing self-heal intent is retained");
+    assert!(!out.contains("[login] done"), "{out}");
+    assert!(err.contains("Password remains the fallback"), "{err}");
 }
 
 /// What `login reconcile` prints when it acts on a login stack for its
@@ -4892,7 +4970,11 @@ session    optional                     pam_irlume.so reseal\n",
             &["login", "reconcile"],
             &[],
             &sb.hidden,
-            &[(&etc, "/etc/pam.d"), (&vendor, "/usr/lib/pam.d")],
+            &[
+                (&etc, "/etc/pam.d"),
+                (&vendor, "/usr/lib/pam.d"),
+                (&sb.path("cfg"), "/etc/irlume"),
+            ],
         )
         .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
         .env("IRLUME_PAM_LOCK", sb.pam_lock()))
@@ -5012,7 +5094,11 @@ session    optional                     pam_irlume.so reseal\n";
         &["login", "reconcile"],
         &[],
         &sb.hidden,
-        &[(&etc, "/etc/pam.d"), (&vendor, "/usr/lib/pam.d")],
+        &[
+            (&etc, "/etc/pam.d"),
+            (&vendor, "/usr/lib/pam.d"),
+            (&sb.path("cfg"), "/etc/irlume"),
+        ],
     )
     .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
     .env("IRLUME_PAM_LOCK", sb.pam_lock()));
@@ -5116,6 +5202,7 @@ session    optional                     pam_irlume.so reseal\n\
                 (&etc, "/etc/pam.d"),
                 (&vendor, "/usr/lib/pam.d"),
                 (&units, "/etc/systemd/system"),
+                (&sb.path("cfg"), "/etc/irlume"),
             ],
         )
         .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
@@ -5259,7 +5346,11 @@ session    optional                     pam_irlume.so reseal\n";
             args,
             &["semodule"],
             &sb.hidden,
-            &[(&etc, "/etc/pam.d"), (&vendor, "/usr/lib/pam.d")],
+            &[
+                (&etc, "/etc/pam.d"),
+                (&vendor, "/usr/lib/pam.d"),
+                (&sb.path("cfg"), "/etc/irlume"),
+            ],
         )
         .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
         .env("IRLUME_PAM_LOCK", sb.pam_lock()))
@@ -5375,7 +5466,11 @@ session    optional                     pam_irlume.so reseal\n";
             args,
             &["semodule", "systemctl", "restorecon"],
             &sb.hidden,
-            &[(&etc, "/etc/pam.d"), (&vendor, "/usr/lib/pam.d")],
+            &[
+                (&etc, "/etc/pam.d"),
+                (&vendor, "/usr/lib/pam.d"),
+                (&sb.path("cfg"), "/etc/irlume"),
+            ],
         )
         .env("IRLUME_OS_RELEASE", sb.path("no-os-release"))
         .env("IRLUME_PAM_LOCK", sb.pam_lock()))
@@ -5588,6 +5683,7 @@ impl LightdmBed {
                 (&self.pam, "/etc/pam.d"),
                 (&self.conf, "/etc/lightdm"),
                 (&self.units, "/etc/systemd/system"),
+                (&self.sb.path("cfg"), "/etc/irlume"),
             ],
         )
         .env("IRLUME_OS_RELEASE", self.sb.path("no-os-release"))

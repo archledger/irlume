@@ -165,6 +165,7 @@ impl Bed {
                 (&self.root.join("units"), "/etc/systemd"),
                 (&self.root.join("vendor"), "/usr/lib/pam.d"),
                 (&self.root.join("view"), "/run/irlume-lightdm"),
+                (&self.root.join("cfg"), "/etc/irlume"),
             ],
         );
         command

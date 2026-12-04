@@ -23,7 +23,9 @@ pub(crate) const LOADED_SERVICES_NAME: &str = "lightdm-pam-services.json";
 pub(crate) const LOADED_SERVICES_PATH: &str =
     "/run/irlume-lightdm-managed/lightdm-pam-services.json";
 /// The one schema this reader understands.
-pub(crate) const LOADED_SERVICES_SCHEMA: u32 = 1;
+/// Schema 2 adds the remote servers the launch's configuration turns on;
+/// schema 1 never shipped in a release and is refused as older.
+pub(crate) const LOADED_SERVICES_SCHEMA: u32 = 2;
 /// The unit the hooks run for.
 const UNIT: &str = "lightdm.service";
 /// No real configuration names more; the view's policy holds at most 16.
@@ -44,6 +46,19 @@ pub(crate) struct LoadedServices {
     /// remote-server receipt names it.
     pub(crate) config_generation: String,
     pub(crate) pam_services: BTreeSet<String>,
+    /// `[XDMCPServer] enabled` and `[VNCServer] enabled` as LightDM's
+    /// `config_get_boolean` reads them from those bytes: on only for the
+    /// value `true` once trailing whitespace is removed.
+    pub(crate) xdmcp_enabled: bool,
+    pub(crate) vnc_enabled: bool,
+}
+
+/// What the private view's walk verified: the services whose roots it
+/// protects and whether its policy blocks remote seats.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CoveredView {
+    pub(crate) services: BTreeSet<String>,
+    pub(crate) blocked: bool,
 }
 
 impl LoadedServices {

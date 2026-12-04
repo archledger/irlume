@@ -626,6 +626,21 @@ fn the_262_root_mount_edges_follow_whether_the_root_has_a_unit_file() {
         outcome.unwrap_or_else(|reason| panic!("{row}: {reason:?} {:?}", adapter.report().refusal));
         assert_eq!(adapter.report().admitted.as_ref().unwrap().row, row);
     }
+    // `-.mount` is passed after `--`, which busctl needs to read it as an
+    // argument (checked on Arch's systemd 262.2), and only to that call.
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    let (outcome, adapter) = admit(host);
+    assert_eq!(outcome, Ok(()));
+    assert!(adapter.host.asked(
+        "run:Busctl --system --auto-start=no --json=short -- call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s -.mount"
+    ));
+    let mut debian = Scripted::running();
+    debian.observe_running_lightdm();
+    debian.script.lightdm_mounts = [Ok(vec![((1, 2), 3)]), Ok(vec![((1, 2), 3)])].into();
+    let (outcome, adapter) = admit(debian);
+    assert_eq!(outcome, Ok(()));
+    assert!(!adapter.host.asked(" -- "), "{:?}", adapter.host.log);
     for (unit, property, edges) in [
         (
             SERVICE_UNIT,
@@ -3139,7 +3154,7 @@ fn an_active_lightdm_is_admitted_only_with_proof_of_the_services_it_loaded() {
                 "an older record",
                 Box::new(record(
                     Scripted::loaded_services_record(1, 42, 123_456, &defaults)
-                        .replace("\"schema\":1", "\"schema\":0"),
+                        .replace("\"schema\":2", "\"schema\":1"),
                 )),
             ),
             (
@@ -3186,6 +3201,16 @@ fn an_active_lightdm_is_admitted_only_with_proof_of_the_services_it_loaded() {
         }
         let (_, _, detail) = refused_both(&restart[6].1)[1].clone();
         assert!(detail.contains("custom-login"), "{detail}");
+        // Evidence that does not appear after a restart is the hook's to
+        // explain: the refusal names where it logs.
+        for case in &restart[..6] {
+            let (_, _, detail) = refused_both(&case.1)[1].clone();
+            assert!(
+                detail.contains("journalctl -u lightdm.service"),
+                "{}: {detail}",
+                case.0
+            );
+        }
 
         // A view that protects more than the launch loaded still covers it.
         let mut host = running_lightdm(make);
@@ -3206,6 +3231,144 @@ fn an_active_lightdm_is_admitted_only_with_proof_of_the_services_it_loaded() {
         for (reason, property, _) in refused_both(unreadable) {
             assert_eq!(reason, PlatformReason::Unverified);
             assert_eq!(property, LOADED_SERVICES);
+        }
+    }
+}
+
+/// A launch whose configuration turns a remote seat server on needs the
+/// blocked view, which keeps face login out of every stack a remote seat can
+/// reach; a blocked view is also valid with both servers off.
+#[test]
+fn a_launch_with_a_remote_server_on_needs_the_blocked_view() {
+    let defaults = ["lightdm", "lightdm-autologin", "lightdm-greeter"];
+    for make in [Scripted::running as fn() -> Scripted, arch_lightdm] {
+        for (xdmcp, vnc) in [(true, false), (false, true)] {
+            let remote = move |blocked: bool| {
+                let mut host = running_lightdm(make);
+                host.script.loaded_services = Some(Ok(Scripted::loaded_services_remote(
+                    1, 42, 123_456, &defaults, xdmcp, vnc,
+                )));
+                host.script.view_blocked = blocked;
+                host
+            };
+            for (reason, property, detail) in refused_both(|| remote(false)) {
+                assert_eq!(reason, PlatformReason::Unsupported);
+                assert_eq!(property, LOADED_SERVICES);
+                assert!(detail.contains("remote"), "{detail}");
+                assert!(detail.contains("restart LightDM"), "{detail}");
+            }
+            assert_eq!(admit(remote(true)).0, Ok(()));
+        }
+        let mut blocked_off = running_lightdm(make);
+        blocked_off.script.view_blocked = true;
+        assert_eq!(admit(blocked_off).0, Ok(()));
+    }
+}
+
+/// Only a reader without root meets a record it may not open as a check it
+/// could not make; for root, and in preflight, the denial is unverified.
+#[test]
+fn a_denied_services_record_is_unperformed_only_without_root() {
+    let denied = |root: bool| {
+        let mut host = running_lightdm(Scripted::running);
+        host.script.root = root;
+        host.script.loaded_services = Some(Err(std::io::ErrorKind::PermissionDenied));
+        host
+    };
+    let status = admission_for_status(&mut denied(false)).expect("other checks admit");
+    assert_eq!(
+        status.unperformed,
+        [Unperformed {
+            check: "running LightDM loaded PAM services",
+            file: LOADED_SERVICES.into(),
+        }]
+    );
+    let refused = admission_for_status(&mut denied(true)).expect_err("root can read it");
+    assert_eq!(
+        (refused.reason, refused.property.as_str()),
+        (PlatformReason::Unverified, LOADED_SERVICES)
+    );
+    let (outcome, adapter) = admit(denied(true));
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    assert_eq!(adapter.report().refusal.clone().unwrap().0, LOADED_SERVICES);
+}
+
+/// A positively stopped LightDM is admitted on its prepared view, but only
+/// when its loaded unit is one whose next launch can record what it loads:
+/// `Type=dbus`, a plain stock executable, and both managed-start hooks.
+/// These are the manager's loaded unit, read without starting anything; a
+/// running launch is judged by its own record instead.
+#[test]
+fn a_stopped_lightdm_whose_launch_could_never_be_proved_is_refused() {
+    let row = |row: &str, value| {
+        typed(
+            "a(sasasttttuii)",
+            json!([[row, value, [], 0, 0, 0, 0, 0, 0, 0]]),
+        )
+    };
+    for (make, lightdm) in [
+        (Scripted::running as fn() -> Scripted, "/usr/sbin/lightdm"),
+        (arch_lightdm, "/usr/bin/lightdm"),
+    ] {
+        let mut stock = make();
+        let (outcome, adapter) = admit({
+            stock.script.loaded_services = Some(Err(std::io::ErrorKind::NotFound));
+            stock
+        });
+        assert_eq!(outcome, Ok(()));
+        assert!(adapter
+            .host
+            .asked("lightdm_2eservice org.freedesktop.systemd1.Service Type"));
+
+        for (name, property, value) in [
+            ("Type=simple", "Type", typed("s", json!("simple"))),
+            (
+                "arguments",
+                "ExecStartEx",
+                row(lightdm, json!([lightdm, "-c", "/etc/other.conf"])),
+            ),
+            (
+                "another executable",
+                "ExecStartEx",
+                row("/opt/lightdm", json!(["/opt/lightdm"])),
+            ),
+            (
+                "no commit hook",
+                "ExecStartPostEx",
+                typed("a(sasasttttuii)", json!([])),
+            ),
+            (
+                "no prepare hook",
+                "ExecStartPreEx",
+                row(
+                    "/usr/bin/irlume",
+                    json!(["/usr/bin/irlume", "login", "lightdm-view-check"]),
+                ),
+            ),
+        ] {
+            let stopped = || {
+                let mut host = make();
+                host.script
+                    .replaced
+                    .insert(("lightdm.service", "Service", property), value.clone());
+                host
+            };
+            for (reason, refused, detail) in refused_both(stopped) {
+                assert_eq!(reason, PlatformReason::Unsupported, "{name}");
+                assert_eq!(refused, "lightdm.service", "{name}");
+                assert!(detail.contains("record"), "{name}: {detail}");
+            }
+            // Hybrid reads no LightDM state.
+            let mut hybrid = Systemd::new(stopped(), Backend::Hybrid);
+            hybrid.supported_platform().expect("Hybrid is independent");
+
+            // A running launch is judged by its own record.
+            let mut running = running_lightdm(make);
+            running
+                .script
+                .replaced
+                .insert(("lightdm.service", "Service", property), value.clone());
+            assert_eq!(admit(running).0, Ok(()), "{name}");
         }
     }
 }
@@ -3638,18 +3801,37 @@ fn a_capture_records_lightdm_s_unit_only_as_the_drop_in_configures_it() {
     );
     assert_eq!(
         unit["Service"]["ExecStartPreEx"]["data"],
-        json!([[
-            "/usr/bin/irlume",
-            ["/usr/bin/irlume", "login", "lightdm-view-check"],
-            [],
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0
-        ]])
+        json!([
+            [
+                "/usr/bin/irlume",
+                ["/usr/bin/irlume", "login", "lightdm-view-check"],
+                [],
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ],
+            [
+                "/usr/bin/irlume",
+                [
+                    "/usr/bin/irlume",
+                    "login",
+                    "lightdm-managed-prepare",
+                    "lightdm.service"
+                ],
+                ["ignore-failure"],
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        ])
     );
     assert_eq!(
         unit["Unit"]["DropInPaths"]["data"],

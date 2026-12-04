@@ -26,8 +26,8 @@ pub(crate) mod pam;
 pub(crate) mod typed;
 
 use admit::{
-    admit, architecture_property, lock_manager, options_include, DisplayManagerSeen, Identity,
-    LightDmUnit, Manager, Packaged, Refusal, Service, ServiceConfig, Snapshot, Socket,
+    admit, architecture_property, lock_manager, options_include, DisplayManagerSeen, ExecRow,
+    Identity, LightDmUnit, Manager, Packaged, Refusal, Service, ServiceConfig, Snapshot, Socket,
     SocketConfig, State, UnitFile, DISPLAY_MANAGER, PACMAN_CONF, PACMAN_DBPATH, SERVICE_UNIT,
     SOCKET_UNIT,
 };
@@ -55,7 +55,6 @@ use pam::{
     CheckError, RecipeCheck, RecipeEvidence, ShippedFile, ShippedRecord, ViewWalk, Wiring,
     LIGHTDM_DROP_IN,
 };
-use std::collections::BTreeSet;
 use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -309,7 +308,7 @@ pub(crate) trait Host {
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<BTreeSet<String>, (PathBuf, io::Error)>;
+    ) -> Result<loaded_services::CoveredView, (PathBuf, io::Error)>;
     /// The record of the PAM services the running LightDM launch loaded,
     /// opened through trusted directories
     /// ([`loaded_services::LOADED_SERVICES_PATH`]).
@@ -976,24 +975,33 @@ impl<H: Host> Systemd<H> {
         // `src/core/dbus-manager.c`, v252 and v262.2), which busctl prints as
         // "Call failed: <message>". Any other failure leaves the edge
         // unverified rather than not derived.
-        let object = match self.call("GetUnit", "s", &[mount], "o") {
-            Ok(found) => found.text().map_err(|error| (edge, Unread::Shape(error)))?,
-            Err(Unread::Manager(line))
-                if line == format!("Call failed: Unit {mount} not loaded.") =>
-            {
+        //
+        // busctl reads options anywhere before `--` (getopt), so the root's
+        // `-.mount` is passed after one; busctl 262.2 otherwise refuses it
+        // as an unrecognized option. Only this call, which runs from
+        // systemd 256 on, takes a name that can begin with `-`.
+        let interface = format!("{BUS}.Manager");
+        let reply = self
+            .busctl(&[
+                "--", "call", BUS, MANAGER, &interface, "GetUnit", "s", mount,
+            ])
+            .map_err(|error| (edge, error))?;
+        if !reply.status.success() {
+            if first_line(&reply.stderr) == format!("Call failed: Unit {mount} not loaded.") {
                 return Err(not_derived("it is not loaded".to_owned()));
             }
-            Err(Unread::Manager(line)) => {
-                return Err((
-                    edge,
-                    Unread::Property {
-                        exit: None,
-                        stderr: line.into_bytes(),
-                    },
-                ));
-            }
-            Err(error) => return Err((edge, error)),
-        };
+            return Err((
+                edge,
+                Unread::Property {
+                    exit: reply.status.code(),
+                    stderr: reply.stderr,
+                },
+            ));
+        }
+        let object = typed::reply(&reply.stdout)
+            .and_then(|reply| reply.output("o"))
+            .and_then(typed::Typed::text)
+            .map_err(|error| (edge, Unread::Shape(error)))?;
         let read = |this: &mut Self, member: &str| {
             this.text(&object, member).map_err(|error| (edge, error))
         };
@@ -1321,7 +1329,7 @@ impl<H: Host> Systemd<H> {
         &mut self,
         mode: AdmissionMode,
         (main_pid, invocation, started): (u32, &[typed::Typed], u64),
-        covered: &Result<BTreeSet<String>, PathBuf>,
+        covered: &Result<loaded_services::CoveredView, PathBuf>,
         unperformed: &mut Vec<Unperformed>,
     ) -> Result<(), Refusal> {
         use loaded_services::{LoadedServices, LOADED_SERVICES_PATH as PATH};
@@ -1330,20 +1338,33 @@ impl<H: Host> Systemd<H> {
                 PlatformReason::Unsupported,
                 PATH,
                 single_line(&format!(
-                    "{detail}: restart LightDM, which prepares its private PAM view for the configuration it loads and records the services; this ends active graphical sessions"
+                    "{detail}: restart LightDM, which re-prepares its PAM view and ends graphical sessions"
+                )),
+            )
+        };
+        // Evidence the restart should produce: when it still does not,
+        // LightDM's own journal holds the hooks' reasons.
+        let unproved = |detail: &str| {
+            Refusal::new(
+                PlatformReason::Unsupported,
+                PATH,
+                single_line(&format!(
+                    "{detail}: restart LightDM (ends graphical sessions); if this persists, journalctl -u lightdm.service says why"
                 )),
             )
         };
         let bytes = match self.host.lightdm_services() {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(restart(
-                    "the running LightDM launch has no record of the PAM services it loaded"
-                        .to_owned(),
+                return Err(unproved(
+                    "the running LightDM has no record of what it loaded",
                 ));
             }
+            // The record is public, so only a reader without root is ever
+            // denied it legitimately; for root it is unverified.
             Err(error)
                 if mode == AdmissionMode::Status
+                    && !self.host.root()
                     && error.kind() == io::ErrorKind::PermissionDenied =>
             {
                 unperformed.push(Unperformed {
@@ -1360,11 +1381,10 @@ impl<H: Host> Systemd<H> {
                 ));
             }
         };
-        let loaded = LoadedServices::parse(&bytes).map_err(|error| {
-            restart(format!(
-                "the running LightDM launch's services record is not one this irlume reads ({error})"
-            ))
-        })?;
+        // An older or foreign record's parse error is not worth the line:
+        // the remedy and the journal come first within the refusal's length.
+        let loaded = LoadedServices::parse(&bytes)
+            .map_err(|_| unproved("LightDM's launch record is not one this irlume reads"))?;
         let invocation: Option<Vec<u8>> = invocation
             .iter()
             .map(|byte| match byte {
@@ -1373,19 +1393,24 @@ impl<H: Host> Systemd<H> {
             })
             .collect();
         if !invocation.is_some_and(|id| loaded.names(&id, main_pid, started)) {
-            return Err(restart(
-                "the services record names another LightDM launch".to_owned(),
-            ));
+            return Err(unproved("LightDM's launch record names another launch"));
         }
         match covered {
             Ok(covered) => {
+                // A launch that serves remote seats needs the blocked view;
+                // the blocked view is also sound with both servers off.
+                if (loaded.xdmcp_enabled || loaded.vnc_enabled) && !covered.blocked {
+                    return Err(restart(
+                        "the running LightDM serves remote seats (XDMCP or VNC) but its PAM view does not block them".to_owned(),
+                    ));
+                }
                 if let Some(missing) = loaded
                     .pam_services
                     .iter()
-                    .find(|service| !covered.contains(*service))
+                    .find(|service| !covered.services.contains(*service))
                 {
                     return Err(restart(format!(
-                        "the private PAM view does not protect {missing}, which the running LightDM loaded"
+                        "the PAM view does not protect {missing}, which the running LightDM loaded"
                     )));
                 }
             }
@@ -1395,6 +1420,49 @@ impl<H: Host> Systemd<H> {
             }),
         }
         Ok(())
+    }
+
+    /// Why a launch of LightDM's loaded unit could never record the
+    /// services it loaded, from the manager's loaded unit alone, or `None`.
+    /// The commit hook runs after LightDM loaded its configuration only for
+    /// `Type=dbus` (the stock `BusName=`), and binds only a plain stock
+    /// executable (`producer.rs`).
+    fn unprovable_launch(&mut self, object: &str) -> Result<Option<String>, Unread> {
+        const EXECUTABLES: [&str; 2] = ["/usr/sbin/lightdm", "/usr/bin/lightdm"];
+        const IRLUME: &str = "/usr/bin/irlume";
+        let unit_type = self.get(object, "Service", "Type", "s")?.text()?;
+        if unit_type != "dbus" {
+            return Ok(Some(format!("has Type={unit_type}, not dbus")));
+        }
+        let rows = |this: &mut Self, property: &str| -> Result<Vec<ExecRow>, Unread> {
+            Ok(this
+                .get(object, "Service", property, "a(sasasttttuii)")?
+                .exec_rows()?)
+        };
+        let start = rows(self, "ExecStartEx")?;
+        let plain = matches!(start.as_slice(), [row]
+            if EXECUTABLES.contains(&row.path.as_str()) && row.argv == [row.path.clone()]);
+        if !plain {
+            return Ok(Some(
+                "does not start a plain /usr/sbin/lightdm or /usr/bin/lightdm".to_owned(),
+            ));
+        }
+        for (property, action) in [
+            ("ExecStartPreEx", "lightdm-managed-prepare"),
+            ("ExecStartPostEx", "lightdm-managed-commit"),
+        ] {
+            let hook = [IRLUME, "login", action, "lightdm.service"];
+            if !rows(self, property)?
+                .iter()
+                .any(|row| row.path == IRLUME && row.argv == hook)
+            {
+                return Ok(Some(format!(
+                    "does not run {} in {property}",
+                    hook.join(" ")
+                )));
+            }
+        }
+        Ok(None)
     }
 
     fn lightdm_launch(&mut self, object: &str) -> Result<(State, Vec<typed::Typed>, u64), Unread> {
@@ -1790,6 +1858,20 @@ impl<H: Host> Systemd<H> {
                 } else {
                     Some(self.lightdm_launch(object).map_err(observe_error)?)
                 };
+                // A positively stopped LightDM is admitted prospectively, on
+                // its prepared view; refuse only a loaded unit whose next
+                // launch can never record what it loaded.
+                if launch.as_ref().is_some_and(|(state, ..)| state.dead()) {
+                    if let Some(why) = self.unprovable_launch(object).map_err(observe_error)? {
+                        return Err(Refusal::new(
+                            Unsupported,
+                            row.unit,
+                            format!(
+                                "LightDM's loaded unit {why}; no launch of it can record what it loaded, which LiteRT needs once LightDM runs"
+                            ),
+                        ));
+                    }
+                }
                 let mounts = match &launch {
                     Some((state, invocation, started)) if !state.dead() => {
                         let pid = state.main_pid.filter(|pid| *pid > 1);
@@ -2986,7 +3068,7 @@ impl Host for Installed {
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<BTreeSet<String>, (PathBuf, io::Error)> {
+    ) -> Result<loaded_services::CoveredView, (PathBuf, io::Error)> {
         (self.view)(Path::new("/"), &trusted_bytes, record, module)
     }
 

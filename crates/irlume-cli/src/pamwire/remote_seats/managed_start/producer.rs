@@ -293,6 +293,8 @@ pub(crate) fn commit(host: &dyn Host, unit: &str) -> Result<Receipt, String> {
         pam_services: observed
             .pam_services
             .ok_or("a LightDM PAM service is not a plain name; no services record")?,
+        xdmcp_enabled: observed.xdmcp_enabled,
+        vnc_enabled: observed.vnc_enabled,
     };
     services.validate()?;
     let text = serde_json::to_string(&services).map_err(|e| e.to_string())?;
@@ -717,6 +719,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["custom-login", "lightdm-autologin", "lightdm-greeter"]
         );
+        assert!(!record.xdmcp_enabled && !record.vnc_enabled);
         let mode = std::fs::metadata(fake.runtime.join(LOADED_SERVICES_NAME))
             .unwrap()
             .permissions()
@@ -726,6 +729,28 @@ mod tests {
         // The next launch retires it before anything else.
         prepare(&fake, LIGHTDM_UNIT).unwrap();
         assert!(loaded_services(&fake).is_none());
+    }
+
+    /// The record carries the remote servers the same bytes turn on, as
+    /// LightDM reads them, for admission to compare with the view.
+    #[test]
+    fn the_services_record_names_the_remote_servers_the_launch_loaded() {
+        for (text, xdmcp, vnc) in [
+            ("[XDMCPServer]\nenabled=true\n", true, false),
+            ("[VNCServer]\nenabled=true \n", false, true),
+            ("[XDMCPServer]\nenabled=1\n", false, false),
+        ] {
+            let fake = Fake::new("remote");
+            fake.config("etc/lightdm/lightdm.conf", text);
+            prepare(&fake, LIGHTDM_UNIT).unwrap();
+            commit(&fake, LIGHTDM_UNIT).expect("committed");
+            let record = loaded_services(&fake).expect("published");
+            assert_eq!(
+                (record.xdmcp_enabled, record.vnc_enabled),
+                (xdmcp, vnc),
+                "{text:?}"
+            );
+        }
     }
 
     /// Services LightDM does not name plainly leave no services record; the

@@ -188,7 +188,7 @@ impl<H: Host> Host for Recording<H> {
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<std::collections::BTreeSet<String>, (PathBuf, io::Error)> {
+    ) -> Result<super::loaded_services::CoveredView, (PathBuf, io::Error)> {
         self.inner.pam_view(record, module)
     }
 
@@ -311,7 +311,7 @@ impl<H: Host> Host for &mut H {
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<std::collections::BTreeSet<String>, (PathBuf, io::Error)> {
+    ) -> Result<super::loaded_services::CoveredView, (PathBuf, io::Error)> {
         (**self).pam_view(record, module)
     }
 
@@ -636,26 +636,44 @@ fn lightdm_allowed(property: &str, mut value: Value) -> Option<Value> {
             value["data"] = json!([LIGHTDM_PREPARE]);
             Some(value)
         }
-        "Service.ExecStartPreEx" => {
-            let rows: Vec<Value> = value["data"]
-                .as_array()?
-                .iter()
-                .filter(|row| row[1] == json!(["/usr/bin/irlume", "login", "lightdm-view-check"]))
-                .map(|row| {
-                    let mut row = row.clone();
-                    if let Some(fields) = row.as_array_mut() {
-                        for field in fields.iter_mut().take(8).skip(3) {
-                            *field = json!(0);
-                        }
-                    }
-                    row
-                })
-                .collect();
-            value["data"] = json!(rows);
-            Some(value)
-        }
+        // Only the rows the packaged drop-in adds: anything an
+        // administrator set is left out.
+        "Service.ExecStartPreEx" => packaged_rows(
+            value,
+            &[
+                json!(["/usr/bin/irlume", "login", "lightdm-view-check"]),
+                json!([
+                    "/usr/bin/irlume",
+                    "login",
+                    "lightdm-managed-prepare",
+                    "lightdm.service"
+                ]),
+            ],
+        ),
         _ => None,
     }
+}
+
+/// The rows of an `Exec*Ex` list whose program and argument vector are one
+/// of `argv`, each run from its first argument, with their times and pid
+/// zeroed.
+fn packaged_rows(mut value: Value, argv: &[Value]) -> Option<Value> {
+    let rows: Vec<Value> = value["data"]
+        .as_array()?
+        .iter()
+        .filter(|row| argv.contains(&row[1]) && row[1][0] == row[0])
+        .map(|row| {
+            let mut row = row.clone();
+            if let Some(fields) = row.as_array_mut() {
+                for field in fields.iter_mut().take(8).skip(3) {
+                    *field = json!(0);
+                }
+            }
+            row
+        })
+        .collect();
+    value["data"] = json!(rows);
+    Some(value)
 }
 
 /// What the fixture keeps of a property's standard error: a diagnostic the

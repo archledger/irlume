@@ -724,8 +724,9 @@ const SOURCE_LINK_DIR: &str = "/run/irlume-lightdm-source/etc";
 /// SHA-256 of its bytes, and hold the bytes of the packaged module at
 /// `packaged`, which must match its package record.
 ///
-/// Returns the services whose roots it verified, which LiteRT admission
-/// compares with the services the running launch recorded it loaded.
+/// Returns the services whose roots it verified and whether the policy
+/// blocks remote seats, which LiteRT admission compares with what the
+/// running launch recorded it loaded.
 ///
 /// # Errors
 /// The file that failed and why: `NotFound` for a file that is not there,
@@ -739,7 +740,7 @@ pub(crate) fn host_view_walk(
     read: crate::backend_systemd::pam::FileRead<'_>,
     record: crate::backend_systemd::pam::ShippedRecord<'_>,
     packaged: &Path,
-) -> Result<BTreeSet<String>, (PathBuf, std::io::Error)> {
+) -> Result<crate::backend_systemd::loaded_services::CoveredView, (PathBuf, std::io::Error)> {
     let at = |absolute: &str| root.join(absolute.trim_start_matches('/'));
     let invalid = |path: &Path, detail: String| {
         (
@@ -842,7 +843,12 @@ pub(crate) fn host_view_walk(
         ));
     }
     match record(packaged) {
-        Ok(Some(record)) if record.matches(&shipped) => Ok(policy.services),
+        Ok(Some(record)) if record.matches(&shipped) => {
+            Ok(crate::backend_systemd::loaded_services::CoveredView {
+                services: policy.services,
+                blocked: policy.blocked,
+            })
+        }
         Ok(Some(_)) => Err(invalid(
             &packaged_path,
             "package record: the packaged module's bytes are not the ones its package shipped"

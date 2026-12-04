@@ -29,6 +29,7 @@ use std::process::{ExitStatus, Output};
 use std::time::{Duration, Instant};
 
 use super::backend_systemd::admit::{Identity, DISPLAY_MANAGER, SERVICE_UNIT, SOCKET_UNIT};
+use super::backend_systemd::loaded_services::CoveredView;
 use super::backend_systemd::pam::{record_error, CheckError, ShippedFile, ShippedRecord, Wiring};
 use super::backend_systemd::{LightDmMounts, Tool, BUS, CHECKER_FLAG, MANAGER};
 
@@ -184,6 +185,8 @@ pub(super) struct Script {
     /// The services the private view's policy lists; `None`: LightDM's
     /// three defaults.
     pub view_services: Option<Vec<&'static str>>,
+    /// The view's policy blocks remote seats.
+    pub view_blocked: bool,
     /// The view's failure is the package-record lookup's, not the file's.
     pub pam_view_record: bool,
     /// What the drop-in's package record says of its bytes.
@@ -261,8 +264,22 @@ impl Scripted {
         started: u64,
         services: &[&str],
     ) -> String {
+        Self::loaded_services_remote(invocation, main_pid, started, services, false, false)
+    }
+
+    /// The same, with the remote servers the launch's configuration turns on.
+    pub(super) fn loaded_services_remote(
+        invocation: u8,
+        main_pid: u32,
+        started: u64,
+        services: &[&str],
+        xdmcp: bool,
+        vnc: bool,
+    ) -> String {
         serde_json::json!({
-            "schema": 1,
+            "schema": 2,
+            "xdmcp_enabled": xdmcp,
+            "vnc_enabled": vnc,
             "unit": "lightdm.service",
             "invocation_id": format!("{invocation:02x}").repeat(16),
             "main_pid": main_pid,
@@ -580,6 +597,19 @@ impl Scripted {
             ["--system", "--auto-start=no", "--json=short"],
             "busctl is asked for the system manager, without starting anything, in JSON: {args:?}"
         );
+        // busctl parses options anywhere until `--` (getopt_long): an
+        // argument such as `-.mount` must come after one.
+        let ended = args[3] == "--";
+        assert!(
+            ended || args[4..].iter().all(|arg| !arg.starts_with('-')),
+            "busctl would read an argument as an option: {args:?}"
+        );
+        let args: Vec<&str> = if ended {
+            args[..3].iter().chain(&args[4..]).copied().collect()
+        } else {
+            args.to_vec()
+        };
+        let args = args.as_slice();
         match args[3] {
             "get-property" => {
                 assert_eq!(args[4], BUS, "{args:?}");
@@ -813,6 +843,29 @@ impl Scripted {
             ("Service", "ExecPaths") => serde_json::json!({
                 "type": "as",
                 "data": ["/run/irlume-lightdm"],
+            }),
+            // The stock units (Debian 12 lightdm 1.26.0-8
+            // `debian/lightdm.service`, Arch lightdm 1.33.1-1
+            // `lightdm.service`): `BusName=` makes them `Type=dbus`.
+            ("Service", "Type") => serde_json::json!({"type": "s", "data": "dbus"}),
+            ("Service", "ExecStartEx") => {
+                let lightdm = match self.family.package_manager {
+                    irlume_common::backend_platform::PackageManager::Dpkg => "/usr/sbin/lightdm",
+                    irlume_common::backend_platform::PackageManager::Pacman => "/usr/bin/lightdm",
+                };
+                serde_json::json!({
+                    "type": "a(sasasttttuii)",
+                    "data": [[lightdm, [lightdm], [], 0, 0, 0, 0, 0, 0, 0]],
+                })
+            }
+            ("Service", "ExecStartPostEx") => serde_json::json!({
+                "type": "a(sasasttttuii)",
+                "data": [[
+                    "/usr/bin/irlume",
+                    ["/usr/bin/irlume", "login", "lightdm-managed-commit", "lightdm.service"],
+                    ["ignore-failure"],
+                    0, 0, 0, 0, 0, 0, 0
+                ]],
             }),
             _ => return failure("Unknown property.\n"),
         };
@@ -1204,7 +1257,7 @@ impl super::backend_systemd::Host for Scripted {
         &mut self,
         _record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<BTreeSet<String>, (PathBuf, io::Error)> {
+    ) -> Result<CoveredView, (PathBuf, io::Error)> {
         self.log.push("pam-view".to_owned());
         assert_eq!(
             module,
@@ -1224,14 +1277,17 @@ impl super::backend_systemd::Host for Scripted {
                 record_error(&io::Error::new(kind, "scripted")),
             )),
             Some((file, kind)) => Err((PathBuf::from(file), io::Error::from(kind))),
-            None => Ok(self
-                .script
-                .view_services
-                .clone()
-                .unwrap_or_else(|| vec!["lightdm", "lightdm-autologin", "lightdm-greeter"])
-                .into_iter()
-                .map(str::to_owned)
-                .collect()),
+            None => Ok(CoveredView {
+                services: self
+                    .script
+                    .view_services
+                    .clone()
+                    .unwrap_or_else(|| vec!["lightdm", "lightdm-autologin", "lightdm-greeter"])
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                blocked: self.script.view_blocked,
+            }),
         }
     }
 

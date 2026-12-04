@@ -214,20 +214,24 @@ pub(crate) fn observe(root: &Path, profile: &Profile, public: bool) -> Result<Ob
     // Each seat section's PAM keys, the last assignment winning, after
     // LightDM's fold of `[SeatDefaults]` into `[Seat:*]` (`configuration.c`).
     let mut seats: BTreeMap<(String, &str), String> = BTreeMap::new();
+    let mut unaligned = false;
     for (path, bytes) in &loaded {
         let text =
             std::str::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8", path.display()))?;
-        for (group, key, value) in
-            assignments(text).map_err(|e| format!("{}: {e}", path.display()))?
-        {
+        let parsed = assignments(text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let untrimmed = untrimmed_values(text);
+        unaligned |= untrimmed.len() != parsed.len();
+        for ((group, key, value), untrimmed) in parsed.into_iter().zip(untrimmed) {
             let section = if group == "SeatDefaults" {
                 "Seat:*"
             } else {
                 group.as_str()
             };
             if section.starts_with("Seat:") {
+                // LightDM reads these with `g_key_file_get_string`, which
+                // keeps trailing whitespace: the value as GLib stored it.
                 if let Some((key, _)) = PAM_KEYS.iter().find(|(name, _)| *name == key) {
-                    seats.insert((section.to_owned(), key), value);
+                    seats.insert((section.to_owned(), key), untrimmed.to_owned());
                 }
                 continue;
             }
@@ -253,7 +257,8 @@ pub(crate) fn observe(root: &Path, profile: &Profile, public: bool) -> Result<Ob
         .map(|name| {
             crate::backend_systemd::loaded_services::pam_service_name(&name).then_some(name)
         })
-        .collect();
+        .collect::<Option<_>>()
+        .filter(|_| !unaligned);
     Ok(Observed {
         digest: hex(&digest.finalize()),
         stability: hex(&stability.finalize()),
@@ -261,6 +266,28 @@ pub(crate) fn observe(root: &Path, profile: &Profile, public: bool) -> Result<Ob
         vnc_enabled,
         pam_services,
     })
+}
+
+/// Each assignment's value as GLib stores it, in the order [`assignments`]
+/// returns them: whitespace after `=` skipped and trailing whitespace kept
+/// (`g_key_file_parse_key_value_pair`, GLib 2.74.6 and 2.90.2). Only a text
+/// [`assignments`] accepted is read, so every other line is blank, a
+/// comment or a group header.
+fn untrimmed_values(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n')
+        .filter_map(|raw| {
+            let line = match raw.strip_suffix('\n') {
+                Some(line) => line.strip_suffix('\r').unwrap_or(line),
+                None => raw,
+            };
+            let line = line.trim_start_matches([' ', '\t']);
+            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                return None;
+            }
+            line.split_once('=')
+                .map(|(_, value)| value.trim_start_matches([' ', '\t']))
+        })
+        .collect()
 }
 
 /// The bytes of one candidate, following symlinks as LightDM does, or `None`
@@ -589,6 +616,51 @@ mod tests {
         let seen = tree.observe().unwrap();
         assert_eq!(seen.pam_services, None);
         assert!(seen.xdmcp_enabled);
+    }
+
+    /// GLib 2.74.6 and 2.90.2 skip whitespace after `=` but keep a value's
+    /// trailing whitespace (`g_key_file_parse_key_value_pair`), and LightDM
+    /// reads a PAM service with `g_key_file_get_string`, which keeps it too.
+    /// A service named with trailing whitespace is then not the name a
+    /// trimmed reading gives: the set is unknown. Booleans differ: LightDM's
+    /// `config_get_boolean` chomps the value first.
+    #[test]
+    fn a_pam_service_with_trailing_whitespace_is_not_trimmed_into_another_name() {
+        let tree = Tree::new("pam-raw");
+        for trailing in [
+            "lightdm-custom \n",
+            "lightdm-custom\t\n",
+            "lightdm-custom \r\n",
+        ] {
+            tree.put(
+                "etc/lightdm/lightdm.conf",
+                &format!("[Seat:*]\npam-service={trailing}"),
+            );
+            assert_eq!(tree.observe().unwrap().pam_services, None, "{trailing:?}");
+        }
+        // Leading whitespace is GLib's to skip, and a later clean value
+        // replaces an earlier one.
+        tree.put(
+            "etc/lightdm/lightdm.conf",
+            "[Seat:*]\npam-service =  \tlightdm-custom\n",
+        );
+        assert_eq!(
+            services(&tree.observe().unwrap()),
+            ["lightdm-autologin", "lightdm-custom", "lightdm-greeter"]
+        );
+        tree.put(
+            "usr/share/lightdm/lightdm.conf.d/50-vendor.conf",
+            "[Seat:*]\npam-service=lightdm-custom \n",
+        );
+        assert_eq!(
+            services(&tree.observe().unwrap()),
+            ["lightdm-autologin", "lightdm-custom", "lightdm-greeter"]
+        );
+        tree.put(
+            "etc/lightdm/lightdm.conf",
+            "[XDMCPServer]\nenabled=true \t\n",
+        );
+        assert!(tree.observe().unwrap().xdmcp_enabled);
     }
 
     #[test]

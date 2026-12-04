@@ -395,7 +395,13 @@ fn the_262_service_wants_follow_the_mount_layout_of_its_temporary_directories() 
         ),
     ] {
         assert_eq!(
-            refusal(name, Box::new(wants(names))),
+            refusal(
+                name,
+                Box::new(move |host: &mut Scripted| {
+                    mounted(host, names);
+                    wants(names)(host);
+                })
+            ),
             "Unit.Wants",
             "{name}"
         );
@@ -3201,6 +3207,19 @@ fn an_active_lightdm_is_admitted_only_with_proof_of_the_services_it_loaded() {
         }
         let (_, _, detail) = refused_both(&restart[6].1)[1].clone();
         assert!(detail.contains("custom-login"), "{detail}");
+        let long_service = "a".repeat(128);
+        let launch = record(Scripted::loaded_services_record(
+            1,
+            42,
+            123_456,
+            &[&long_service, "lightdm-autologin", "lightdm-greeter"],
+        ));
+        for (reason, property, detail) in refused_both(launch) {
+            assert_eq!(reason, PlatformReason::Unsupported);
+            assert_eq!(property, LOADED_SERVICES);
+            assert!(detail.contains("restart LightDM"), "{detail}");
+            assert!(detail.contains(&long_service), "{detail}");
+        }
         // Evidence that does not appear after a restart is the hook's to
         // explain: the refusal names where it logs.
         for case in &restart[..6] {
@@ -3295,7 +3314,8 @@ fn a_denied_services_record_is_unperformed_only_without_root() {
 
 /// A positively stopped LightDM is admitted on its prepared view, but only
 /// when its loaded unit is one whose next launch can record what it loads:
-/// `Type=dbus`, a plain stock executable, and both managed-start hooks.
+/// stock D-Bus settings, a plain stock executable, and both managed-start
+/// hooks with their required environment.
 /// These are the manager's loaded unit, read without starting anything; a
 /// running launch is judged by its own record instead.
 #[test]
@@ -3323,6 +3343,21 @@ fn a_stopped_lightdm_whose_launch_could_never_be_proved_is_refused() {
         for (name, property, value) in [
             ("Type=simple", "Type", typed("s", json!("simple"))),
             (
+                "another bus name",
+                "BusName",
+                typed("s", json!("org.example.DisplayManager")),
+            ),
+            (
+                "invocation ID removed",
+                "UnsetEnvironment",
+                typed("as", json!(["INVOCATION_ID"])),
+            ),
+            (
+                "main PID removed",
+                "UnsetEnvironment",
+                typed("as", json!(["MAINPID"])),
+            ),
+            (
                 "arguments",
                 "ExecStartEx",
                 row(lightdm, json!([lightdm, "-c", "/etc/other.conf"])),
@@ -3336,6 +3371,19 @@ fn a_stopped_lightdm_whose_launch_could_never_be_proved_is_refused() {
                 "no commit hook",
                 "ExecStartPostEx",
                 typed("a(sasasttttuii)", json!([])),
+            ),
+            (
+                "commit hook without ignore-failure",
+                "ExecStartPostEx",
+                row(
+                    "/usr/bin/irlume",
+                    json!([
+                        "/usr/bin/irlume",
+                        "login",
+                        "lightdm-managed-commit",
+                        "lightdm.service"
+                    ]),
+                ),
             ),
             (
                 "no prepare hook",
@@ -3781,11 +3829,9 @@ fn an_unreadable_method_file_is_unperformed_under_status() {
     );
 }
 
-/// A private-view row's capture records LightDM's unit only as the packaged
-/// drop-in configures it: the preparing unit alone of its requirements and
-/// ordering, the view check alone of its pre-start commands. The replay of
-/// that record is admitted, and a unit with anything else is not captured,
-/// named by property and never by value.
+/// A private-view row's capture keeps the verified stock launch settings
+/// and the parts the packaged drop-in configures. An unsupported launch
+/// is refused without recording administrator-supplied values.
 #[test]
 fn a_capture_records_lightdm_s_unit_only_as_the_drop_in_configures_it() {
     let mut host = Scripted::running();
@@ -3839,6 +3885,24 @@ fn a_capture_records_lightdm_s_unit_only_as_the_drop_in_configures_it() {
     );
     assert!(unit["Service"]["BindReadOnlyPaths"].is_object());
     assert!(unit["Service"]["ExecPaths"].is_object());
+    assert_eq!(unit["Service"]["Type"]["data"], json!("dbus"));
+    assert_eq!(
+        unit["Service"]["BusName"]["data"],
+        json!("org.freedesktop.DisplayManager")
+    );
+    assert_eq!(
+        unit["Service"]["ExecStartEx"]["data"][0][1],
+        json!(["/usr/sbin/lightdm"])
+    );
+    assert_eq!(
+        unit["Service"]["ExecStartPostEx"]["data"][0][1],
+        json!([
+            "/usr/bin/irlume",
+            "login",
+            "lightdm-managed-commit",
+            "lightdm.service"
+        ])
+    );
     // The record replays as an admitted unit.
     let mut replay = Scripted::running();
     replay.fixture["display_manager_unit"] = unit.clone();
@@ -3859,6 +3923,19 @@ fn a_capture_records_lightdm_s_unit_only_as_the_drop_in_configures_it() {
     assert!(refused.contains("lightdm.service"), "{refused}");
     assert!(refused.contains("Unit.DropInPaths"), "{refused}");
     assert!(!refused.contains("customer-secret"), "{refused}");
+
+    let mut host = Scripted::running();
+    let lightdm = "/usr/sbin/lightdm";
+    host.script.replaced.insert(
+        ("lightdm.service", "Service", "ExecStartEx"),
+        typed(
+            "a(sasasttttuii)",
+            json!([[lightdm, [lightdm, "--debug"], [], 0, 0, 0, 0, 0, 0, 0]]),
+        ),
+    );
+    let refused = capture(&mut host, "replay").expect_err("non-stock start command");
+    assert!(refused.contains("lightdm.service"), "{refused}");
+    assert!(!refused.contains("--debug"), "{refused}");
 }
 
 /// The view's refusal names the remedy for what is missing: only a file of

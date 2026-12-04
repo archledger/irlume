@@ -118,12 +118,15 @@ of install they used to admit. Both fail closed and affect LiteRT only;
   view covers the PAM services that invocation loaded and that it
   applies remote-seat restrictions if XDMCP or VNC is enabled.
   Preparing files or reloading systemd does not update a running
-  invocation. After an upgrade, restart LightDM if preflight reports
-  missing launch evidence. Save your work first: the restart ends
+  invocation. Restart LightDM if preflight reports missing or stale
+  launch evidence, or says the running view does not cover the loaded
+  services or remote-seat settings. Correct any configuration mismatch
+  before restarting. Save your work first: the restart ends
   active graphical sessions. If it still refuses, check
   `journalctl -u lightdm.service` for the managed-start error. The
-  launch check supports the stock D-Bus service, without extra start
-  arguments or non-default XDG configuration paths. Its configuration
+  launch check supports the stock D-Bus service with
+  `BusName=org.freedesktop.DisplayManager`, without extra start arguments
+  or non-default XDG configuration paths. Its configuration
   sources must be readable by all users under the existing managed-start
   rules. An unverified launch cannot pass LiteRT preflight. To roll back, follow
   [Rollback and legacy downgrade](#rollback-and-legacy-downgrade): confirm
@@ -267,8 +270,8 @@ The next step depends on the row.
   [Debian 12 admission tightening](#debian-12-admission-tightening)
   describes, rather than a recorded recipe. Prepare the view before
   preflight when LightDM is stopped. For running LightDM, preflight
-  verifies the actual mounts; restart it if preflight reports missing
-  or stale mounts.
+  verifies the actual mounts and the running launch's PAM coverage.
+  Follow the restart guidance above if either check refuses.
 
 Then run the preflight:
 

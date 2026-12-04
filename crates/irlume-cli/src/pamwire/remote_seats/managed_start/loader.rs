@@ -211,8 +211,7 @@ pub(crate) fn observe(root: &Path, profile: &Profile, public: bool) -> Result<Ob
         }
     }
     let (mut xdmcp_enabled, mut vnc_enabled) = (false, false);
-    // Each seat section's PAM keys, the last assignment winning, after
-    // LightDM's fold of `[SeatDefaults]` into `[Seat:*]` (`configuration.c`).
+    // Each seat section's PAM keys as LightDM resolves them, file by file.
     let mut seats: BTreeMap<(String, &str), String> = BTreeMap::new();
     let mut unaligned = false;
     for (path, bytes) in &loaded {
@@ -221,17 +220,19 @@ pub(crate) fn observe(root: &Path, profile: &Profile, public: bool) -> Result<Ob
         let parsed = assignments(text).map_err(|e| format!("{}: {e}", path.display()))?;
         let untrimmed = untrimmed_values(text);
         unaligned |= untrimmed.len() != parsed.len();
+        // GLib (2.74.6, 2.90.2) merges a repeated group into its first
+        // occurrence and keeps a key's last value (`g_key_file_add_group`,
+        // `g_hash_table_replace`). This file's PAM keys, by original group.
+        let mut groups: BTreeMap<String, BTreeMap<&str, String>> = BTreeMap::new();
         for ((group, key, value), untrimmed) in parsed.into_iter().zip(untrimmed) {
-            let section = if group == "SeatDefaults" {
-                "Seat:*"
-            } else {
-                group.as_str()
-            };
-            if section.starts_with("Seat:") {
+            if group == "SeatDefaults" || group.starts_with("Seat:") {
                 // LightDM reads these with `g_key_file_get_string`, which
                 // keeps trailing whitespace: the value as GLib stored it.
                 if let Some((key, _)) = PAM_KEYS.iter().find(|(name, _)| *name == key) {
-                    seats.insert((section.to_owned(), key), untrimmed.to_owned());
+                    groups
+                        .entry(group)
+                        .or_default()
+                        .insert(key, untrimmed.to_owned());
                 }
                 continue;
             }
@@ -244,6 +245,25 @@ pub(crate) fn observe(root: &Path, profile: &Profile, public: bool) -> Result<Ob
             };
             *slot = value == "true";
         }
+        // LightDM 1.26 and 1.33 copy the file's groups in first-occurrence
+        // order, `[SeatDefaults]` onto `[Seat:*]` (`config_load_from_file`),
+        // so a later group in that order wins. A header fixes a group's
+        // place even with no keys under it.
+        for group in group_headers(text) {
+            let Some(keys) = groups.remove(group) else {
+                continue;
+            };
+            let section = if group == "SeatDefaults" {
+                "Seat:*"
+            } else {
+                group
+            };
+            for (key, value) in keys {
+                seats.insert((section.to_owned(), key), value);
+            }
+        }
+        // A group the headers do not place cannot be ordered: unknown.
+        unaligned |= !groups.is_empty();
     }
     // Every seat starts from `[Seat:*]`, defaults included, then takes the
     // sections whose glob it matches; any seat may match one, so all count.
@@ -265,6 +285,19 @@ pub(crate) fn observe(root: &Path, profile: &Profile, public: bool) -> Result<Ob
         xdmcp_enabled,
         vnc_enabled,
         pam_services,
+    })
+}
+
+/// Group names from headers, including those without assignments.
+fn group_headers(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive('\n').filter_map(|raw| {
+        let line = match raw.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            None => raw,
+        };
+        line.trim_matches([' ', '\t'])
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
     })
 }
 
@@ -661,6 +694,100 @@ mod tests {
             "[XDMCPServer]\nenabled=true \t\n",
         );
         assert!(tree.observe().unwrap().xdmcp_enabled);
+    }
+
+    fn sorted(mut names: [&'static str; 3]) -> [&'static str; 3] {
+        names.sort_unstable();
+        names
+    }
+
+    /// GLib 2.74.6 and 2.90.2 merge a repeated group into its first
+    /// occurrence, which its header fixes even with no keys under it, and
+    /// keep a key's last value (`g_key_file_add_group`,
+    /// `g_hash_table_replace`). LightDM 1.26 and 1.33 then copy a file's
+    /// groups in that order, `[SeatDefaults]` onto `[Seat:*]`
+    /// (`config_load_from_file`), so the later group in that order wins.
+    #[test]
+    fn repeated_seat_groups_merge_before_seat_defaults_is_folded() {
+        let tree = Tree::new("pam-groups");
+        for (text, expected) in [
+            (
+                "[Seat:*]\npam-service=lightdm-a\n[SeatDefaults]\npam-service=lightdm-b\n\
+                 [Seat:*]\npam-service=lightdm-c\n",
+                "lightdm-b",
+            ),
+            (
+                "[Seat:*]\n[SeatDefaults]\npam-service=lightdm-b\n[Seat:*]\npam-service=lightdm-c\n",
+                "lightdm-b",
+            ),
+            (
+                "[SeatDefaults]\npam-service=lightdm-b\n[Seat:*]\npam-service=lightdm-c\n",
+                "lightdm-c",
+            ),
+            (
+                "[SeatDefaults]\npam-service=lightdm-b\n[Seat:*]\npam-service=lightdm-c\n\
+                 [SeatDefaults]\npam-service=lightdm-d\n",
+                "lightdm-c",
+            ),
+            (
+                "[Seat:*]\npam-service=lightdm-a\npam-service=lightdm-c\n",
+                "lightdm-c",
+            ),
+        ] {
+            tree.put("etc/lightdm/lightdm.conf", text);
+            assert_eq!(
+                services(&tree.observe().unwrap()),
+                sorted([expected, "lightdm-autologin", "lightdm-greeter"]),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// Files still apply in LightDM's load order, each after its own groups
+    /// merge: a later file wins whichever alias it uses.
+    #[test]
+    fn a_later_file_wins_over_either_seat_alias() {
+        for (vendor, main, expected) in [
+            (
+                "[SeatDefaults]\npam-service=lightdm-b\n",
+                "[Seat:*]\npam-service=lightdm-c\n",
+                "lightdm-c",
+            ),
+            (
+                "[Seat:*]\npam-service=lightdm-c\n",
+                "[SeatDefaults]\npam-service=lightdm-b\n",
+                "lightdm-b",
+            ),
+        ] {
+            let tree = Tree::new("pam-files");
+            tree.put("usr/share/lightdm/lightdm.conf.d/50-vendor.conf", vendor);
+            tree.put("etc/lightdm/lightdm.conf", main);
+            assert_eq!(
+                services(&tree.observe().unwrap()),
+                sorted([expected, "lightdm-autologin", "lightdm-greeter"]),
+                "{vendor:?} {main:?}"
+            );
+        }
+    }
+
+    /// Within a merged group only the value LightDM keeps counts: an earlier
+    /// trailing blank another value replaces is gone, a last one is not.
+    #[test]
+    fn a_merged_group_keeps_only_its_last_raw_value() {
+        let tree = Tree::new("pam-merged-raw");
+        tree.put(
+            "etc/lightdm/lightdm.conf",
+            "[Seat:*]\npam-service=lightdm-a \n[SeatDefaults]\n[Seat:*]\npam-service=lightdm-c\n",
+        );
+        assert_eq!(
+            services(&tree.observe().unwrap()),
+            ["lightdm-autologin", "lightdm-c", "lightdm-greeter"]
+        );
+        tree.put(
+            "etc/lightdm/lightdm.conf",
+            "[Seat:*]\npam-service=lightdm-a\n[SeatDefaults]\n[Seat:*]\npam-service=lightdm-c \n",
+        );
+        assert_eq!(tree.observe().unwrap().pam_services, None);
     }
 
     #[test]

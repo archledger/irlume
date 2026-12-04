@@ -68,6 +68,8 @@ use std::time::{Duration, Instant};
 
 /// The system manager's D-Bus name, also the prefix of its interfaces.
 pub(crate) const BUS: &str = "org.freedesktop.systemd1";
+/// The name stock LightDM takes after loading its configuration.
+pub(crate) const LIGHTDM_BUS_NAME: &str = "org.freedesktop.DisplayManager";
 /// The manager's object.
 pub(crate) const MANAGER: &str = "/org/freedesktop/systemd1";
 /// The daemon's camera-free LiteRT check.
@@ -1338,7 +1340,7 @@ impl<H: Host> Systemd<H> {
                 PlatformReason::Unsupported,
                 PATH,
                 single_line(&format!(
-                    "{detail}: restart LightDM, which re-prepares its PAM view and ends graphical sessions"
+                    "restart LightDM (ends graphical sessions): {detail}"
                 )),
             )
         };
@@ -1409,9 +1411,7 @@ impl<H: Host> Systemd<H> {
                     .iter()
                     .find(|service| !covered.services.contains(*service))
                 {
-                    return Err(restart(format!(
-                        "the PAM view does not protect {missing}, which the running LightDM loaded"
-                    )));
+                    return Err(restart(format!("PAM view omits {missing}")));
                 }
             }
             Err(file) => unperformed.push(Unperformed {
@@ -1434,6 +1434,17 @@ impl<H: Host> Systemd<H> {
         if unit_type != "dbus" {
             return Ok(Some(format!("has Type={unit_type}, not dbus")));
         }
+        if self.get(object, "Service", "BusName", "s")?.text()? != LIGHTDM_BUS_NAME {
+            return Ok(Some(format!("does not use BusName={LIGHTDM_BUS_NAME}")));
+        }
+        let unset = self
+            .get(object, "Service", "UnsetEnvironment", "as")?
+            .texts()?;
+        for name in ["INVOCATION_ID", "MAINPID"] {
+            if unset.iter().any(|entry| entry == name) {
+                return Ok(Some(format!("removes {name} from the hooks' environment")));
+            }
+        }
         let rows = |this: &mut Self, property: &str| -> Result<Vec<ExecRow>, Unread> {
             Ok(this
                 .get(object, "Service", property, "a(sasasttttuii)")?
@@ -1452,12 +1463,11 @@ impl<H: Host> Systemd<H> {
             ("ExecStartPostEx", "lightdm-managed-commit"),
         ] {
             let hook = [IRLUME, "login", action, "lightdm.service"];
-            if !rows(self, property)?
-                .iter()
-                .any(|row| row.path == IRLUME && row.argv == hook)
-            {
+            if !rows(self, property)?.iter().any(|row| {
+                row.path == IRLUME && row.argv == hook && row.flags == ["ignore-failure"]
+            }) {
                 return Ok(Some(format!(
-                    "does not run {} in {property}",
+                    "does not run {} with ignore-failure in {property}",
                     hook.join(" ")
                 )));
             }

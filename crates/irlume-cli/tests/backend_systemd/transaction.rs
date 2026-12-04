@@ -412,6 +412,10 @@ fn lost_proof_of_lightdm_s_services_aborts_new_selection_and_resumes_previous_da
     assert!(adapter.host.published.is_empty());
     assert!(matches!(adapter.host.record, Ok(record) if record == Selection::default()));
     assert_eq!(adapter.host.started_units(), [SOCKET_UNIT, SERVICE_UNIT]);
+    assert_eq!(
+        adapter.report().settled,
+        Some(["active".to_owned(), "active".to_owned()])
+    );
 }
 
 #[test]

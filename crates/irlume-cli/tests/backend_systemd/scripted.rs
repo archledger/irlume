@@ -848,6 +848,10 @@ impl Scripted {
             // `debian/lightdm.service`, Arch lightdm 1.33.1-1
             // `lightdm.service`): `BusName=` makes them `Type=dbus`.
             ("Service", "Type") => serde_json::json!({"type": "s", "data": "dbus"}),
+            ("Service", "BusName") => {
+                serde_json::json!({"type": "s", "data": "org.freedesktop.DisplayManager"})
+            }
+            ("Service", "UnsetEnvironment") => serde_json::json!({"type": "as", "data": []}),
             ("Service", "ExecStartEx") => {
                 let lightdm = match self.family.package_manager {
                     irlume_common::backend_platform::PackageManager::Dpkg => "/usr/sbin/lightdm",

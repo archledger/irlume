@@ -2945,8 +2945,9 @@ fn act_holding_lock(
     };
     // The recipe each greeter ends up wired with, for LiteRT admission
     // (`recipe`): `Some` for one whose requested recipe landed, `None` for
-    // one left without irlume's module. A greeter whose write failed, or
-    // that kept its earlier lines, is not listed, so its entry stays.
+    // one confirmed without irlume's module. A greeter whose write failed,
+    // that kept its earlier lines, or whose file cannot be read afterwards
+    // is not listed: its entry stays, and admission re-verifies it.
     let mut recipes: Vec<(&'static str, Option<recipe::Flags>)> = Vec::new();
     for s in GREETERS {
         // DM-aware: apply the wiring this login manager's greeter + locker want.
@@ -2985,7 +2986,12 @@ fn act_holding_lock(
         let update = recipe::recipe_update(
             enable && want,
             outcome.as_ref(),
-            || file_has_module(Path::new(s.etc)),
+            // Unreadable is unknown, not unwired (`read_optional`).
+            || {
+                read_optional(Path::new(s.etc))
+                    .ok()
+                    .map(|text| text.is_some_and(|text| grammar::content_has_module(&text)))
+            },
             flags,
         );
         if let Some(entry) = update {

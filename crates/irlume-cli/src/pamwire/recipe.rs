@@ -155,20 +155,26 @@ pub(super) fn remove_login_recipes_at(path: &Path) -> Result<(), String> {
 /// entry, `None` leaves it as it was.
 ///
 /// `enable_want` is whether the run wanted irlume's lines in the stack,
-/// `outcome` the write's outcome (`None` when it failed or was refused, so
-/// the stack is as it was), and `has_module` whether the file holds
-/// irlume's module afterwards. Only a requested recipe that landed records
-/// `flags`; only a file without the module drops the entry. A stack kept
-/// with its earlier lines (`unmet`) keeps the entry that describes them.
+/// `outcome` the write's outcome (`None` when it failed or was refused),
+/// and `has_module` whether the file holds irlume's module afterwards:
+/// `Some(false)` for one that is absent or holds none, `None` for one that
+/// could not be read. Only a requested recipe that landed records `flags`,
+/// and only a file confirmed without the module drops the entry. Anything
+/// else keeps the previous entry: a failed write (which may have changed
+/// the stack), a stack kept with its earlier lines (`unmet`), or one whose
+/// state is unknown. A kept entry claims nothing on its own; admission
+/// compares the stack with it and refuses until they agree.
 pub(super) fn recipe_update(
     enable_want: bool,
     outcome: Option<&super::WireOutcome>,
-    has_module: impl FnOnce() -> bool,
+    has_module: impl FnOnce() -> Option<bool>,
     flags: Flags,
 ) -> Option<Option<Flags>> {
     let outcome = outcome?;
-    if !has_module() {
-        return Some(None);
+    match has_module() {
+        None => return None,
+        Some(false) => return Some(None),
+        Some(true) => {}
     }
     (enable_want && super::recipe_lands(outcome)).then_some(Some(flags))
 }

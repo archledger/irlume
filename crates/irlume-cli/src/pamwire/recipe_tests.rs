@@ -1337,10 +1337,11 @@ fn outcome(change: super::super::PlannedChange, unmet: bool) -> super::super::Wi
 fn a_greeter_s_recipe_entry_changes_only_on_a_confirmed_outcome() {
     use super::super::PlannedChange as C;
     let flags = (true, true, true);
-    // A failed or refused write: the stack is as it was, so is its entry.
-    assert_eq!(recipe_update(true, None, || true, flags), None);
-    assert_eq!(recipe_update(true, None, || false, flags), None);
-    assert_eq!(recipe_update(false, None, || true, flags), None);
+    // A failed or refused write: the entry stays, whatever the write left,
+    // and admission compares the stack with it again.
+    assert_eq!(recipe_update(true, None, || Some(true), flags), None);
+    assert_eq!(recipe_update(true, None, || Some(false), flags), None);
+    assert_eq!(recipe_update(false, None, || Some(true), flags), None);
     // The requested recipe landed, or was already there.
     for change in [
         C::Wire,
@@ -1349,7 +1350,7 @@ fn a_greeter_s_recipe_entry_changes_only_on_a_confirmed_outcome() {
         C::RewireOverride,
     ] {
         assert_eq!(
-            recipe_update(true, Some(&outcome(change, false)), || true, flags),
+            recipe_update(true, Some(&outcome(change, false)), || Some(true), flags),
             Some(Some(flags)),
             "{change:?}"
         );
@@ -1359,7 +1360,7 @@ fn a_greeter_s_recipe_entry_changes_only_on_a_confirmed_outcome() {
         recipe_update(
             true,
             Some(&outcome(C::KeepEditedOverride, true)),
-            || true,
+            || Some(true),
             flags
         ),
         None
@@ -1368,7 +1369,7 @@ fn a_greeter_s_recipe_entry_changes_only_on_a_confirmed_outcome() {
         recipe_update(
             true,
             Some(&outcome(C::AlreadyCorrect, true)),
-            || true,
+            || Some(true),
             flags
         ),
         None
@@ -1382,7 +1383,7 @@ fn a_greeter_s_recipe_entry_changes_only_on_a_confirmed_outcome() {
         (true, C::NoAnchor),
     ] {
         assert_eq!(
-            recipe_update(want, Some(&outcome(change, false)), || false, flags),
+            recipe_update(want, Some(&outcome(change, false)), || Some(false), flags),
             Some(None),
             "{change:?}"
         );
@@ -1393,11 +1394,24 @@ fn a_greeter_s_recipe_entry_changes_only_on_a_confirmed_outcome() {
         recipe_update(
             false,
             Some(&outcome(C::KeepEditedOverride, true)),
-            || true,
+            || Some(true),
             flags
         ),
         None
     );
+    // The file could not be read after a write that reported success: its
+    // state is unknown, so the entry stays and admission re-verifies it.
+    for (want, change) in [
+        (true, C::Wire),
+        (false, C::RemoveOverride),
+        (false, C::StripInPlace),
+    ] {
+        assert_eq!(
+            recipe_update(want, Some(&outcome(change, false)), || None, flags),
+            None,
+            "{change:?}"
+        );
+    }
 }
 
 /// A shared stack reached first directly and again through a longer chain

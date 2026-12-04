@@ -2914,24 +2914,25 @@ fn act_holding_lock(
     }
     let mut errs = 0;
     let mut kept: Vec<&'static str> = Vec::new();
-    let mut do_svc = |s: &Svc, wire: &dyn Fn(&str) -> (String, bool), want: bool| -> bool {
-        // On enable, wire wanted factors and unwire unwanted ones; on disable,
-        // unwire everything (want is ANDed with `enable`).
-        match wire_service_with(s, enable && want, &opts, wire) {
-            Ok(outcome) => {
-                print_outcome(&outcome, origin);
-                if kept_unmet(origin, &outcome) {
-                    kept.push(s.etc);
+    let mut do_svc =
+        |s: &Svc, wire: &dyn Fn(&str) -> (String, bool), want: bool| -> Option<WireOutcome> {
+            // On enable, wire wanted factors and unwire unwanted ones; on disable,
+            // unwire everything (want is ANDed with `enable`).
+            match wire_service_with(s, enable && want, &opts, wire) {
+                Ok(outcome) => {
+                    print_outcome(&outcome, origin);
+                    if kept_unmet(origin, &outcome) {
+                        kept.push(s.etc);
+                    }
+                    Some(outcome)
                 }
-                true
+                Err(e) => {
+                    eprintln!("  ✗ {e}");
+                    errs += 1;
+                    None
+                }
             }
-            Err(e) => {
-                eprintln!("  ✗ {e}");
-                errs += 1;
-                false
-            }
-        }
-    };
+        };
     // Greeters (gdm-password etc.) carry the FACE lines (only Secure-tier face
     // login) AND the KEYRING line (fingerprint keyring unlock); independent, so
     // an RGB+fingerprint box gets keyring-only here, while GDM's session keyring
@@ -2943,8 +2944,9 @@ fn act_holding_lock(
         fp_keyring: want_fp_keyring,
     };
     // The recipe each greeter ends up wired with, for LiteRT admission
-    // (`recipe`): `Some` for one this run wired, `None` for one it unwired
-    // or could not wire.
+    // (`recipe`): `Some` for one whose requested recipe landed, `None` for
+    // one left without irlume's module. A greeter whose write failed, or
+    // that kept its earlier lines, is not listed, so its entry stays.
     let mut recipes: Vec<(&'static str, Option<recipe::Flags>)> = Vec::new();
     for s in GREETERS {
         // DM-aware: apply the wiring this login manager's greeter + locker want.
@@ -2979,9 +2981,16 @@ fn act_holding_lock(
                 s.etc
             );
         }
-        let done = do_svc(s, &greeter_wire, want);
-        let wired = enable && want && done && file_has_module(Path::new(s.etc));
-        recipes.push((service_name(s.etc), wired.then_some(flags)));
+        let outcome = do_svc(s, &greeter_wire, want);
+        let update = recipe::recipe_update(
+            enable && want,
+            outcome.as_ref(),
+            || file_has_module(Path::new(s.etc)),
+            flags,
+        );
+        if let Some(entry) = update {
+            recipes.push((service_name(s.etc), entry));
+        }
     }
     for s in FP_GREETERS {
         let fp_wire = |c: &str| wire_fp_keyring(c, service_name(s.etc));

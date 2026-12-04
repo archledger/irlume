@@ -404,6 +404,51 @@ fn the_recipe_check_ignores_remote_seat_state() {
     }
 }
 
+/// Sets an environment variable for its lifetime and then puts back what
+/// was there, removing it only when it was unset, also when the test fails.
+/// Hold `ENV_LOCK` while one lives.
+struct RestoreVar {
+    key: &'static str,
+    prior: Option<std::ffi::OsString>,
+}
+
+impl RestoreVar {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let prior = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, prior }
+    }
+}
+
+impl Drop for RestoreVar {
+    fn drop(&mut self) {
+        match self.prior.take() {
+            Some(prior) => std::env::set_var(self.key, prior),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+#[test]
+fn the_method_variable_is_restored_as_it_was() {
+    let _env = crate::testenv::ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let outer = RestoreVar::set("IRLUME_METHOD_CONF", "/outer");
+    {
+        let _inner = RestoreVar::set("IRLUME_METHOD_CONF", "/inner");
+        assert_eq!(
+            std::env::var_os("IRLUME_METHOD_CONF").as_deref(),
+            Some(std::ffi::OsStr::new("/inner"))
+        );
+    }
+    assert_eq!(
+        std::env::var_os("IRLUME_METHOD_CONF").as_deref(),
+        Some(std::ffi::OsStr::new("/outer"))
+    );
+    drop(outer);
+}
+
 #[test]
 fn admission_uses_the_installed_method_file() {
     let _env = crate::testenv::ENV_LOCK
@@ -415,10 +460,11 @@ fn admission_uses_the_installed_method_file() {
     let elsewhere = root.join("elsewhere");
     std::fs::write(&method, "face\n").unwrap();
     std::fs::write(&elsewhere, "both\n").unwrap();
-    std::env::set_var("IRLUME_METHOD_CONF", &elsewhere);
     let read = plain_read(&root);
-    let found = installed_method_in(&root, &read);
-    std::env::remove_var("IRLUME_METHOD_CONF");
+    let found = {
+        let _restore = RestoreVar::set("IRLUME_METHOD_CONF", &elsewhere);
+        installed_method_in(&root, &read)
+    };
     assert_eq!(found.unwrap(), Method::Face);
     let keyring = RecordedRecipe {
         service: "plasmalogin".to_owned(),
@@ -1219,4 +1265,283 @@ fn the_recipe_record_follows_what_was_wired() {
         r#"[{"service":"sddm","face":true,"keyring":false,"ondemand":true},{"service":"sddm","face":true,"keyring":false,"ondemand":true}]"#
     )
     .is_none());
+}
+
+/// A recipe record with the right bytes but a mode admission refuses, or a
+/// symlink in its place, is replaced by a regular 0644 file of the writer's;
+/// one that is already that is left alone.
+#[test]
+fn an_identical_recipe_record_with_unsafe_metadata_is_replaced() {
+    let (root, _guard) = crate::testenv::scratch("recipe-record-metadata");
+    let path = root.join("etc/irlume/login-recipes.json");
+    let flags = [("plasmalogin", Some((true, false, true)))];
+    record_recipes(&path, &flags).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    record_recipes(&path, &flags).unwrap();
+    let meta = std::fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.mode() & 0o7777, 0o644);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+    let elsewhere = root.join("elsewhere.json");
+    std::fs::write(&elsewhere, &text).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    record_recipes(&path, &flags).unwrap();
+    let meta = std::fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    assert_eq!(meta.mode() & 0o7777, 0o644);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), text);
+
+    // Already right: not rewritten, so its inode stays.
+    let inode = meta.ino();
+    record_recipes(&path, &flags).unwrap();
+    assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
+}
+
+/// The uninstall backstop reports a record it could not remove, naming the
+/// file; one that is not there is already removed.
+#[test]
+fn removing_the_recipe_record_reports_a_failure() {
+    let (root, _guard) = crate::testenv::scratch("recipe-record-remove");
+    let path = root.join("login-recipes.json");
+    remove_login_recipes_at(&path).unwrap();
+    std::fs::write(&path, "[]\n").unwrap();
+    remove_login_recipes_at(&path).unwrap();
+    assert!(!path.exists());
+    // A directory in its place cannot be removed as a file.
+    std::fs::create_dir(&path).unwrap();
+    let error = remove_login_recipes_at(&path).unwrap_err();
+    assert!(error.contains(&path.display().to_string()), "{error}");
+}
+
+fn outcome(change: super::super::PlannedChange, unmet: bool) -> super::super::WireOutcome {
+    super::super::WireOutcome {
+        change,
+        message: String::new(),
+        detail: None,
+        unmet,
+        adjustable: false,
+    }
+}
+
+/// What a `login enable`/`disable` run does to a greeter's recorded recipe:
+/// it records the flags only when the requested recipe landed in a file
+/// that holds irlume's module, drops the entry only when the file is
+/// confirmed to hold none, and otherwise (a failed write, or a stack kept
+/// with its earlier lines) leaves the entry as it was.
+#[test]
+fn a_greeter_s_recipe_entry_changes_only_on_a_confirmed_outcome() {
+    use super::super::PlannedChange as C;
+    let flags = (true, true, true);
+    // A failed or refused write: the stack is as it was, so is its entry.
+    assert_eq!(recipe_update(true, None, || true, flags), None);
+    assert_eq!(recipe_update(true, None, || false, flags), None);
+    assert_eq!(recipe_update(false, None, || true, flags), None);
+    // The requested recipe landed, or was already there.
+    for change in [
+        C::Wire,
+        C::AlreadyCorrect,
+        C::MaterializeOverride,
+        C::RewireOverride,
+    ] {
+        assert_eq!(
+            recipe_update(true, Some(&outcome(change, false)), || true, flags),
+            Some(Some(flags)),
+            "{change:?}"
+        );
+    }
+    // Kept with its earlier lines: the requested flags do not describe it.
+    assert_eq!(
+        recipe_update(
+            true,
+            Some(&outcome(C::KeepEditedOverride, true)),
+            || true,
+            flags
+        ),
+        None
+    );
+    assert_eq!(
+        recipe_update(
+            true,
+            Some(&outcome(C::AlreadyCorrect, true)),
+            || true,
+            flags
+        ),
+        None
+    );
+    // Confirmed without irlume's module: unwired, absent or no anchor.
+    for (want, change) in [
+        (false, C::RemoveOverride),
+        (false, C::StripInPlace),
+        (false, C::NotWired),
+        (true, C::NotInstalled),
+        (true, C::NoAnchor),
+    ] {
+        assert_eq!(
+            recipe_update(want, Some(&outcome(change, false)), || false, flags),
+            Some(None),
+            "{change:?}"
+        );
+    }
+    // A run that did not want the lines but left the module in place (kept)
+    // does not claim to know which variant the file holds.
+    assert_eq!(
+        recipe_update(
+            false,
+            Some(&outcome(C::KeepEditedOverride, true)),
+            || true,
+            flags
+        ),
+        None
+    );
+}
+
+/// A shared stack reached first directly and again through a longer chain
+/// is held to the same include-depth limit whichever way the stack orders
+/// its includes; a shared stack every path to which fits is accepted.
+#[test]
+fn the_recipe_walk_applies_the_depth_limit_to_a_shared_stack() {
+    for (chain, refused) in [(MAX_DEPTH - 1, true), (MAX_DEPTH - 2, false)] {
+        for leaf_first in [true, false] {
+            let (root, _guard) = crate::testenv::scratch("recipe-depth");
+            let svc = arch_svc(&root);
+            let pam = root.join("etc/pam.d");
+            std::fs::create_dir_all(&pam).unwrap();
+            std::fs::write(pam.join("leaf"), "auth required pam_unix.so\n").unwrap();
+            for at in 1..=chain {
+                let next = if at == chain {
+                    "leaf".to_owned()
+                } else {
+                    format!("chain{}", at + 1)
+                };
+                std::fs::write(
+                    pam.join(format!("chain{at}")),
+                    format!("auth include {next}\n"),
+                )
+                .unwrap();
+            }
+            let includes = if leaf_first {
+                "auth include leaf\nauth include chain1\n"
+            } else {
+                "auth include chain1\nauth include leaf\n"
+            };
+            std::fs::write(pam.join("plasmalogin"), includes).unwrap();
+            let read = plain_read(&root);
+            let records = Records::default();
+            let record = records.reader(&root);
+            let result = recipe_current_in(&svc, true, false, true, &read, &record);
+            match result {
+                Err(error) => assert!(
+                    refused && error.detail.contains("more stacks than irlume follows"),
+                    "{chain} {leaf_first}: {}",
+                    error.detail
+                ),
+                Ok(_) => assert!(!refused, "{chain} {leaf_first}: accepted"),
+            }
+        }
+    }
+}
+
+/// The view walk holds a shared stack to the same depth limit whichever
+/// way a root orders its includes.
+#[test]
+fn the_view_walk_applies_the_depth_limit_to_a_shared_stack() {
+    // The walk counts the root itself: a stack reached through `chain`
+    // intermediates sits at depth `chain + 2`, and 32 is the deepest it
+    // follows.
+    for (chain, refused) in [(31, true), (30, false)] {
+        for leaf_first in [true, false] {
+            let (root, _guard) = crate::testenv::scratch("view-depth");
+            let view = View::new(&root, false, ARCH_MODULE);
+            let vendor = view.at("/usr/lib/pam.d");
+            std::fs::write(vendor.join("leaf"), "auth required pam_unix.so\n").unwrap();
+            for at in 1..=chain {
+                let next = if at == chain {
+                    "leaf".to_owned()
+                } else {
+                    format!("chain{}", at + 1)
+                };
+                std::fs::write(
+                    vendor.join(format!("chain{at}")),
+                    format!("auth include {next}\n"),
+                )
+                .unwrap();
+            }
+            let includes = if leaf_first {
+                "auth include leaf\nauth include chain1\n"
+            } else {
+                "auth include chain1\nauth include leaf\n"
+            };
+            let lightdm = view.at("/run/irlume-lightdm/pam.d/lightdm");
+            std::fs::write(
+                &lightdm,
+                format!(
+                    "session [success=ignore default=die] {}\n{includes}",
+                    view.module
+                ),
+            )
+            .unwrap();
+            match view.walk() {
+                Err((_, error)) => assert!(
+                    refused
+                        && error
+                            .to_string()
+                            .contains("more stacks than irlume follows"),
+                    "{chain} {leaf_first}: {error}"
+                ),
+                Ok(_) => assert!(!refused, "{chain} {leaf_first}: accepted"),
+            }
+        }
+    }
+}
+
+/// A view mirror whose host file is gone: libpam inside LightDM's namespace
+/// fails to open `/etc/pam.d/<name>` through it and reads
+/// `/usr/lib/pam.d/<name>` (linux-pam 1.5.2 and 1.7.x
+/// `_pam_open_config_file`), so the walk reads the vendor file too. Only the
+/// exact validated mirror falls back, and only on a host file that is not
+/// there.
+#[test]
+fn a_mirror_whose_host_stack_moved_to_the_vendor_directory_reads_the_vendor_stack() {
+    let (root, _guard) = crate::testenv::scratch("view-stale-mirror");
+    let view = View::new(&root, false, ARCH_MODULE);
+    let host = view.at("/etc/pam.d/common-auth");
+    let vendor = view.at("/usr/lib/pam.d/common-auth");
+    std::fs::rename(&host, &vendor).unwrap();
+    let opened = view.walk().unwrap();
+    assert!(opened.contains(&host), "{opened:?}");
+    assert!(opened.contains(&vendor), "{opened:?}");
+
+    // Gone from both: the vendor file's absence is the error.
+    std::fs::remove_file(&vendor).unwrap();
+    let (file, error) = view.walk().unwrap_err();
+    assert_eq!(
+        (file, error.kind()),
+        (vendor.clone(), io::ErrorKind::NotFound)
+    );
+
+    // Any other failure reading the host file does not fall back.
+    std::fs::write(&vendor, "auth optional pam_permit.so\n").unwrap();
+    std::fs::write(&host, "auth required pam_unix.so\n").unwrap();
+    view.denied.borrow_mut().insert(host.clone());
+    let (file, error) = view.walk().unwrap_err();
+    assert_eq!(
+        (file, error.kind()),
+        (host.clone(), io::ErrorKind::PermissionDenied)
+    );
+    view.denied.borrow_mut().clear();
+    std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o664)).unwrap();
+    assert_eq!(view.walk().unwrap_err().0, host);
+    std::fs::remove_file(&host).unwrap();
+
+    // A symlink to another target never falls back, even with the host
+    // file gone.
+    let link = view.at("/run/irlume-lightdm/pam.d/common-auth");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("/run/irlume-lightdm-source/etc/other-auth", &link).unwrap();
+    assert_eq!(view.walk().unwrap_err().0, link);
 }

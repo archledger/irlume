@@ -704,8 +704,10 @@ const SOURCE_LINK_DIR: &str = "/run/irlume-lightdm-source/etc";
 /// followed as libpam follows it inside LightDM's namespace: a regular file
 /// in the view (a generation copy, or another root file), a view symlink
 /// exactly to `/run/irlume-lightdm-source/etc/<same name>` (the host's
-/// `/etc/pam.d/<name>`), or, for a name not in the view, the host's
-/// `/usr/lib/pam.d/<name>`. Every file is read through `read`, which
+/// `/etc/pam.d/<name>`, or, when that file is not there, the host's
+/// `/usr/lib/pam.d/<name>` libpam opens next), or, for a name not in the
+/// view, the host's `/usr/lib/pam.d/<name>`. Every file is read through
+/// `read`, which
 /// production makes `trusted_open`. The retained session module must be
 /// the policy's, lie directly in `/run/irlume-lightdm`, be named for the
 /// SHA-256 of its bytes, and hold the bytes of the packaged module at
@@ -771,6 +773,7 @@ pub(crate) fn host_view_walk(
         view: &view,
         read,
         visited: BTreeSet::new(),
+        heights: BTreeMap::new(),
         active: Vec::new(),
     };
     for name in &policy.services {
@@ -785,8 +788,9 @@ pub(crate) fn host_view_walk(
         }
         walk.visited.insert(name.clone());
         walk.active.push(name.clone());
-        walk.follow(&path, &text)?;
+        let height = 1 + walk.follow(&path, &text)?;
         walk.active.pop();
+        walk.heights.insert(name.clone(), height);
     }
     // The retained detach module and the packaged module it was copied from.
     let module_path = at(&policy.session_module);
@@ -836,7 +840,25 @@ struct ViewWalk<'a> {
     view: &'a Path,
     read: crate::backend_systemd::pam::FileRead<'a>,
     visited: BTreeSet<String>,
+    /// The height of each stack followed to the end: 1 for one that
+    /// includes nothing. A stack reached again is held to [`MAX_DEPTH`]
+    /// through it.
+    heights: BTreeMap<String, usize>,
     active: Vec<String>,
+}
+
+/// Deepest include chain the view walk follows, the root service counted.
+const MAX_DEPTH: usize = 32;
+
+/// Where [`ViewWalk::resolve`] finds a stack.
+enum Found {
+    /// This file.
+    File(PathBuf),
+    /// A view symlink exactly to the host's own service: the host's
+    /// `/etc/pam.d` file, or, when that is not there, the vendor file
+    /// libpam opens next (linux-pam `_pam_open_config_file`, 1.5.2 through
+    /// 1.7.x: `/etc/pam.d`, then `/usr/lib/pam.d`, on any failure to open).
+    Mirror { host: PathBuf, vendor: PathBuf },
 }
 
 impl ViewWalk<'_> {
@@ -850,8 +872,9 @@ impl ViewWalk<'_> {
         })
     }
 
-    /// Follow each stack the file at `from`, holding `text`, names.
-    fn follow(&mut self, from: &Path, text: &str) -> Result<(), (PathBuf, std::io::Error)> {
+    /// Follow each stack the file at `from`, holding `text`, names. Returns
+    /// the greatest height of a stack it names, 0 when it names none.
+    fn follow(&mut self, from: &Path, text: &str) -> Result<usize, (PathBuf, std::io::Error)> {
         let invalid = |path: &Path, detail: &str| {
             (
                 path.to_owned(),
@@ -861,6 +884,7 @@ impl ViewWalk<'_> {
         if has_line_continuation(text) || unreadable_line(text).is_some() {
             return Err(invalid(from, "a line irlume does not read as libpam does"));
         }
+        let mut tallest = 0;
         for line in text.lines() {
             let Some(name) = include_target(line) else {
                 continue;
@@ -875,18 +899,39 @@ impl ViewWalk<'_> {
                 return Err(invalid(from, "a stack includes itself"));
             }
             if !self.visited.insert(name.to_owned()) {
+                // Followed already: every stack below it must still fit
+                // under this deeper path. One with no height is refused.
+                let height = self.heights.get(name).copied();
+                if height.is_none_or(|height| self.active.len() + height > MAX_DEPTH) {
+                    return Err(invalid(from, "more stacks than irlume follows"));
+                }
+                tallest = tallest.max(height.unwrap_or(0));
                 continue;
             }
-            if self.active.len() >= 32 || self.visited.len() > MAX_FILES {
+            if self.active.len() >= MAX_DEPTH || self.visited.len() > MAX_FILES {
                 return Err(invalid(from, "more stacks than irlume follows"));
             }
-            let path = self.resolve(name)?;
-            let nested = self.text(&path)?;
+            let (path, nested) = match self.resolve(name)? {
+                Found::File(path) => {
+                    let nested = self.text(&path)?;
+                    (path, nested)
+                }
+                Found::Mirror { host, vendor } => match self.text(&host) {
+                    Ok(nested) => (host, nested),
+                    Err((_, error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let nested = self.text(&vendor)?;
+                        (vendor, nested)
+                    }
+                    Err(error) => return Err(error),
+                },
+            };
             self.active.push(name.to_owned());
-            self.follow(&path, &nested)?;
+            let height = 1 + self.follow(&path, &nested)?;
             self.active.pop();
+            self.heights.insert(name.to_owned(), height);
+            tallest = tallest.max(height);
         }
-        Ok(())
+        Ok(tallest)
     }
 
     /// The file libpam inside LightDM's namespace reads for `name`, as the
@@ -903,7 +948,14 @@ impl ViewWalk<'_> {
     /// it is one only root can change between the two reads. The reader
     /// returns bytes, not metadata, so it cannot answer this question
     /// itself.
-    fn resolve(&self, name: &str) -> Result<PathBuf, (PathBuf, std::io::Error)> {
+    ///
+    /// LightDM's unit binds the view over `/etc/pam.d` and the host's
+    /// `/etc/pam.d` at `/run/irlume-lightdm-source/etc`; it leaves
+    /// `/usr/lib/pam.d` the host's (`50-irlume-pam.conf`). A mirror whose
+    /// host file is gone (its service moved to the vendor directory since
+    /// the view was published) therefore leads libpam to the host's vendor
+    /// file, and only that exact mirror is read so ([`Found::Mirror`]).
+    fn resolve(&self, name: &str) -> Result<Found, (PathBuf, std::io::Error)> {
         let entry = self.view.join(name);
         match fs::symlink_metadata(&entry) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -917,11 +969,14 @@ impl ViewWalk<'_> {
                         ),
                     ));
                 }
-                Ok(self.root.join("etc/pam.d").join(name))
+                Ok(Found::Mirror {
+                    host: self.root.join("etc/pam.d").join(name),
+                    vendor: self.root.join("usr/lib/pam.d").join(name),
+                })
             }
-            Ok(_) => Ok(entry),
+            Ok(_) => Ok(Found::File(entry)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(self.root.join("usr/lib/pam.d").join(name))
+                Ok(Found::File(self.root.join("usr/lib/pam.d").join(name)))
             }
             Err(error) => Err((entry, error)),
         }

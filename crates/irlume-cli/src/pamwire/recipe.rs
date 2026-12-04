@@ -100,13 +100,17 @@ pub(super) fn record_recipes(path: &Path, updates: &[(&str, Option<Flags>)]) -> 
     }
     let mut text = serde_json::to_string(&entries).map_err(|e| e.to_string())?;
     text.push('\n');
-    if before.as_deref() == Some(text.as_str()) {
+    // Admission reads the record only as a regular 0644 file of root's
+    // (`trusted_open`), so the same bytes in any other shape are rewritten.
+    if before.as_deref() == Some(text.as_str()) && written_as_recorded(path) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    irlume_common::write_atomic_preserving(path, text.as_bytes(), 0o644)
+    // A fresh file of this process's, created 0644 before the rename
+    // publishes it; the mode the old file had is not carried over.
+    irlume_common::write_atomic_mode(path, text.as_bytes(), 0o644)
         .and_then(|()| {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
@@ -114,10 +118,59 @@ pub(super) fn record_recipes(path: &Path, updates: &[(&str, Option<Flags>)]) -> 
         .map_err(|e| format!("could not write {}: {e}", path.display()))
 }
 
+/// Whether the record at `path` is what [`record_recipes`] writes: a
+/// regular file with one name, this process's (root's in production), mode
+/// 0644. A symlink is not followed.
+fn written_as_recorded(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == super::effective_uid()
+            && meta.mode() & 0o7777 == 0o644
+    })
+}
+
 /// Remove the recipe record, as `irlume uninstall` removes irlume's
 /// configuration once no stack is wired.
-pub(crate) fn remove_login_recipes() {
-    let _ = std::fs::remove_file(LOGIN_RECIPES);
+///
+/// # Errors
+/// The record is there and could not be removed.
+pub(crate) fn remove_login_recipes() -> Result<(), String> {
+    remove_login_recipes_at(Path::new(LOGIN_RECIPES))
+}
+
+/// [`remove_login_recipes`] for the record at `path`: one that is not there
+/// is already removed.
+pub(super) fn remove_login_recipes_at(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not remove {}: {e}", path.display())),
+    }
+}
+
+/// What one greeter's `login enable`/`disable` run does to its recorded
+/// recipe: `Some(Some(flags))` records `flags`, `Some(None)` drops the
+/// entry, `None` leaves it as it was.
+///
+/// `enable_want` is whether the run wanted irlume's lines in the stack,
+/// `outcome` the write's outcome (`None` when it failed or was refused, so
+/// the stack is as it was), and `has_module` whether the file holds
+/// irlume's module afterwards. Only a requested recipe that landed records
+/// `flags`; only a file without the module drops the entry. A stack kept
+/// with its earlier lines (`unmet`) keeps the entry that describes them.
+pub(super) fn recipe_update(
+    enable_want: bool,
+    outcome: Option<&super::WireOutcome>,
+    has_module: impl FnOnce() -> bool,
+    flags: Flags,
+) -> Option<Option<Flags>> {
+    let outcome = outcome?;
+    if !has_module() {
+        return Some(None);
+    }
+    (enable_want && super::recipe_lands(outcome)).then_some(Some(flags))
 }
 
 /// `path` under `root`.
@@ -379,7 +432,7 @@ fn collect(s: &Svc, read: StackRead<'_>) -> Result<Collected, CheckError> {
         files.push(read(vendor).map_err(|error| CheckError::read(vendor, &error))?);
     }
     let nested = files.len();
-    let mut visited = BTreeSet::from([service_name(s.etc).to_owned()]);
+    let mut visited = BTreeMap::new();
     let mut active = vec![service_name(s.etc).to_owned()];
     follow(
         &text,
@@ -399,16 +452,21 @@ fn collect(s: &Svc, read: StackRead<'_>) -> Result<Collected, CheckError> {
 }
 
 /// Read each stack `text` (the file at `from`) names, and the stacks those
-/// name, depth first.
+/// name, depth first. `visited` holds each stack already followed with the
+/// height of its include tree (1 for one that includes nothing), so a stack
+/// reached again by a longer path is held to [`MAX_DEPTH`] as well. Returns
+/// the greatest height of a stack `text` names, 0 when it names none.
 fn follow(
     text: &str,
     from: &Path,
     dirs: &[PathBuf],
     read: StackRead<'_>,
     files: &mut Vec<StackFile>,
-    visited: &mut BTreeSet<String>,
+    visited: &mut BTreeMap<String, usize>,
     active: &mut Vec<String>,
-) -> Result<(), CheckError> {
+) -> Result<usize, CheckError> {
+    let too_deep = || CheckError::invalid(from, "more stacks than irlume follows");
+    let mut tallest = 0;
     if has_line_continuation(text) || unreadable_line(text).is_some() {
         return Err(CheckError::invalid(
             from,
@@ -428,21 +486,27 @@ fn follow(
         if active.iter().any(|open| open == name) {
             return Err(CheckError::invalid(from, format!("{name} includes itself")));
         }
-        if !visited.insert(name.to_owned()) {
+        if let Some(&height) = visited.get(name) {
+            if active.len() + height > MAX_DEPTH {
+                return Err(too_deep());
+            }
+            tallest = tallest.max(height);
             continue;
         }
         if active.len() >= MAX_DEPTH || files.len() >= MAX_FILES {
-            return Err(CheckError::invalid(from, "more stacks than irlume follows"));
+            return Err(too_deep());
         }
         let file = resolve(dirs, name, read)?;
         let nested_text = file.text.clone();
         let path = file.path.clone();
         files.push(file);
         active.push(name.to_owned());
-        follow(&nested_text, &path, dirs, read, files, visited, active)?;
+        let height = 1 + follow(&nested_text, &path, dirs, read, files, visited, active)?;
         active.pop();
+        visited.insert(name.to_owned(), height);
+        tallest = tallest.max(height);
     }
-    Ok(())
+    Ok(tallest)
 }
 
 /// The stack `name`, where libpam finds it first.

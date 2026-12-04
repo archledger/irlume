@@ -2029,6 +2029,51 @@ void record_all_admits_and_records_what_enforcement_refuses()
     unbound.discovered();
     CHECK(unbound.admit_phase(Phase::Start, kSteady) == -EPERM && unbound.latch() == "refuse phase-order");
 }
+
+// The trace admits unlisted link updates, so it follows them: one the kernel
+// applied is the expected link state from then on, and the next recheck holds
+// only on a change the guard did not admit.
+void record_all_follows_applied_links()
+{
+    Journal j;
+    GuardCore g(j.reservation(), j.env().get(), -1);
+    g.discovered();
+    CHECK(g.admit_phase(Phase::Configure, kSteady) == 0);
+    const std::string key = "link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0";
+    uint32_t live = 0;
+    const GuardCore::Recheck graph = [&] {
+        const auto &flags = g.ledger().link_flags;
+        const auto it = flags.find(key);
+        return (it == flags.end() ? 0U : it->second) == live ? Verdict {} : Verdict {false, "link-state"};
+    };
+    auto link = [](uint32_t flags) {
+        return [flags] {
+            Effect e;
+            e.kind = Effect::Kind::Link;
+            e.role = "imgu";
+            e.entity = "ipu3-imgu_1_input";
+            e.sink = "ipu3-imgu_1";
+            e.flags = flags;
+            return std::optional<Effect> {e};
+        };
+    };
+    // Applied by the kernel: the guard expects the new state.
+    CHECK(g.admit_media_request(MEDIA_IOC_SETUP_LINK, link(MEDIA_LNK_FL_ENABLED), graph) == 0);
+    live = MEDIA_LNK_FL_ENABLED;
+    g.settle(0, graph);
+    CHECK(g.latch().empty());
+    CHECK(g.ledger().link_flags.count(key) && g.ledger().link_flags.at(key) == MEDIA_LNK_FL_ENABLED);
+    // Refused by the kernel: nothing changed, and neither does what the guard expects.
+    CHECK(g.admit_media_request(MEDIA_IOC_SETUP_LINK, link(0), graph) == 0);
+    g.settle(-EINVAL, graph);
+    CHECK(g.latch().empty());
+    CHECK(g.ledger().link_flags.count(key) && g.ledger().link_flags.at(key) == MEDIA_LNK_FL_ENABLED);
+    // The next step is admitted after its recheck.
+    CHECK(g.admit_phase(Phase::Start, graph) == 0 && g.latch().empty());
+    // A change the guard did not admit is still refused and latched.
+    live = 0;
+    CHECK(g.admit_phase(Phase::Stop, graph) == -EPERM && g.latch() == "refuse link-state");
+}
 #endif
 
 void journal_dir_is_root_0711()
@@ -2176,6 +2221,7 @@ int main()
 #ifdef BOOK2_LAB_DEV_RECORD_ALL
         {"record_all_admits_and_records_what_enforcement_refuses",
          record_all_admits_and_records_what_enforcement_refuses},
+        {"record_all_follows_applied_links", record_all_follows_applied_links},
 #endif
     };
     for (const auto &[name, test] : tests) {

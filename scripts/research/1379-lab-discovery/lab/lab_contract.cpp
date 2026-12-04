@@ -1478,6 +1478,10 @@ void GuardCore::settle(int result, const Recheck &recheck)
     if (!settle_.settle(std::this_thread::get_id()))
         return;
     const std::optional<Effect> effect = std::exchange(pending_, std::nullopt);
+    // The trace admits unlisted link updates too: one the kernel applied is
+    // the expected link state from then on, as a listed one is once consumed.
+    if (tracing() && effect && effect->kind == Effect::Kind::Link && result == 0)
+        ledger_.link_flags[link_key(*effect)] = effect->flags;
     const Verdict v = recheck();
     if (!v.ok) {
         refuse(v.reason, true);

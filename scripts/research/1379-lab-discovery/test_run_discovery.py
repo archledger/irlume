@@ -1043,7 +1043,8 @@ class DevelopmentModeTests(unittest.TestCase):
             self.assertFalse(dev_symbols(cxx("plain.o", "-c", source)))
             self.assertFalse(dev_symbols(cxx("audit.o", "-DBOOK2_LAB_DEV_SECCOMP_LOG", "-c", source)))
             self.assertTrue(dev_symbols(cxx("trace.o", "-DBOOK2_LAB_DEV_RECORD_ALL", "-c", source)))
-            # The contract tests pass in both builds; the trace build runs one test more, the trace's own.
+            # The contract tests pass in both builds; the trace build runs the trace's own tests besides.
+            trace_tests = ("record_all_admits_and_records_what_enforcement_refuses", "record_all_follows_applied_links")
             counts = []
             for define in ("-DBOOK2_LAB_EVIDENCE", "-DBOOK2_LAB_DEV_RECORD_ALL"):
                 binary = cxx("tests" + define, define, str(lab / "test_lab_contract.cpp"), source)
@@ -1052,9 +1053,9 @@ class DevelopmentModeTests(unittest.TestCase):
                 last = run.stdout.splitlines()[-1]
                 self.assertRegex(last, r"^\d+ tests, 0 failed checks$")
                 counts.append(int(last.split()[0]))
-                self.assertEqual("record_all_admits_and_records_what_enforcement_refuses" in run.stdout,
-                                 define == "-DBOOK2_LAB_DEV_RECORD_ALL")
-            self.assertEqual(counts[1], counts[0] + 1)
+                for name in trace_tests:
+                    self.assertEqual(f"ok   {name}" in run.stdout, define == "-DBOOK2_LAB_DEV_RECORD_ALL", name)
+            self.assertEqual(counts[1], counts[0] + len(trace_tests))
         # The build holds the supervisor and the lab libcamera to the mode: the symbol is there in a
         # trace build and nowhere else.
         script = (rd.HERE / "build_discovery_guest.sh").read_text()

@@ -212,7 +212,11 @@ fn resolve_tier(
             detail: refusal.detail,
         },
         Ok((row, stack, unperformed)) => TierLine::Tier {
-            tier: tier(row, stack.as_deref()),
+            tier: if unperformed.is_empty() {
+                tier(row, stack.as_deref())
+            } else {
+                Tier::Admitted
+            },
             unperformed,
         },
     })
@@ -1124,6 +1128,45 @@ mod tests {
                 "  Not checked here (needs root): installed method (/etc/irlume/method); preflight, run by root, checks it.",
             ]
         );
+    }
+
+    #[test]
+    fn matching_shared_stack_evidence_qualifies_only_when_status_checks_completed() {
+        use irlume_common::backend_platform::{tier_from_records, ARCH};
+        let row = "arch-plasmalogin";
+        let digest = "a".repeat(64);
+        let records = serde_json::json!({
+            "version": 1,
+            "records": [{
+                "row": row,
+                "date": "2026-12-01",
+                "daemon_sha256": digest,
+                "receipt_sha256": digest,
+                "payload_sha256sums_sha256": digest,
+                "pam_stack_sha256": digest,
+            }]
+        })
+        .to_string();
+        let status = |unperformed| {
+            let line = resolve_tier(
+                Ok(&ARCH),
+                || Ok((row, Some(digest.clone()), unperformed)),
+                |row, stack| {
+                    tier_from_records(records.as_bytes(), row, &digest, &digest, &digest, stack)
+                },
+            );
+            status_tier_lines(line.as_ref())
+        };
+        assert_eq!(status(Vec::new())[0], "Tier: qualified");
+        let partial = status(vec![Unperformed {
+            check: "daemon identity",
+            file: "/usr/bin/irlumed".into(),
+        }]);
+        assert_eq!(
+            partial[0],
+            "Tier: admitted, not yet live-qualified on this system"
+        );
+        assert!(partial[2].contains("Not checked here (needs root): daemon identity"));
     }
 
     #[test]

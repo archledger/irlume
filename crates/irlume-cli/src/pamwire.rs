@@ -3075,16 +3075,18 @@ fn act_holding_lock(
             }
         }
     }
-    if apply {
+    let recipe_error = if apply {
         // What LiteRT admission compares a shared stack with: the variant
         // each greeter was wired with, and none for one that was not.
-        if let Err(e) = recipe::record_recipes(Path::new(recipe::LOGIN_RECIPES), &recipes) {
-            eprintln!("[login] warning: {e}; LiteRT admission refuses these login screens until it is written");
-        }
-    }
+        recipe::record_recipes(Path::new(recipe::LOGIN_RECIPES), &recipes).err()
+    } else {
+        None
+    };
     if !apply {
         println!("[login] re-run with --apply (as root) to perform these changes.");
     } else if errs == 0 {
+        // The marker follows PAM, even if recipe persistence fails. In
+        // particular, a completed disable must stop automatic re-wiring.
         // Record the wiring intent so `irlume login reconcile` can re-apply it
         // after a distro update rewrites a greeter's PAM file out from under us
         // (authselect, pam-auth-update, or a package upgrade shipping a fresh
@@ -3131,7 +3133,9 @@ fn act_holding_lock(
         if enable {
             report_keyring_handoff();
         }
-        if unmet.is_empty() && kept.is_empty() {
+        if recipe_error.is_some() {
+            eprintln!("[login] Password remains the fallback everywhere.");
+        } else if unmet.is_empty() && kept.is_empty() {
             println!("[login] done. Password remains the fallback everywhere.");
         } else {
             let mut except: Vec<&str> = unmet.iter().map(|(flag, _, _)| *flag).collect();
@@ -3148,7 +3152,13 @@ fn act_holding_lock(
     for etc in &kept {
         eprintln!("[login] {etc}: not updated (see the ⚠ line above)");
     }
-    if errs == 0 && unmet.is_empty() && kept.is_empty() {
+    if let Some(error) = &recipe_error {
+        eprintln!(
+            "[login] {error}; PAM changes already applied were not rolled back. \
+             LiteRT admission may refuse shared login stacks until the recipe record is fixed."
+        );
+    }
+    if errs == 0 && recipe_error.is_none() && unmet.is_empty() && kept.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

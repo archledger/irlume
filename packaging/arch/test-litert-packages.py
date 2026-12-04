@@ -493,6 +493,32 @@ def entries(archive: Path) -> dict[str, str]:
 # (observed in the Step 4 payload): its two metadata members and these keys.
 PAYLOAD_METADATA = {".PKGINFO", ".MTREE"}
 PAYLOAD_KEYS = {"pkgname", "pkgbase", "pkgver", "pkgdesc", "url", "builddate", "packager", "size", "arch", "depend"}
+MTREE_LIMIT = 64 * 1024
+MTREE_RECORD = re.compile(
+    rb"\./([a-zA-Z0-9_.+/-]+) time=-?[0-9]+\.0 mode=[0-7]+ "
+    rb"(?:type=dir|size=[0-9]+ (type=file) md5digest=[0-9a-f]{32} sha256digest=[0-9a-f]{64})"
+)
+
+
+def mtree_files(path: Path) -> set[str]:
+    """Read nFPM's flat records as data: bsdtar @mtree enables disk lookups."""
+    if path.stat().st_size > MTREE_LIMIT:
+        raise Refusal(f".MTREE exceeds {MTREE_LIMIT} compressed bytes")
+    with gzip.open(path, "rb") as index:
+        data = index.read(MTREE_LIMIT + 1)
+    if len(data) > MTREE_LIMIT:
+        raise Refusal(f".MTREE exceeds {MTREE_LIMIT} decompressed bytes")
+    header, _, records = data.partition(b"\n")
+    if header != b"#mtree":
+        raise Refusal("missing mtree header")
+    files = set()
+    for number, line in enumerate(records.splitlines(), start=2):
+        match = MTREE_RECORD.fullmatch(line)
+        if match is None:
+            raise Refusal(f"invalid nFPM mtree record on line {number}")
+        if match[2]:
+            files.add(match[1].decode("ascii"))
+    return files
 
 
 def pairing_problems(pkginfo: str, full: str) -> list[str]:
@@ -585,14 +611,11 @@ def payload_problems(base: Path, payload: Path) -> list[str]:
                 problems.append("the payload's .MTREE is not a regular file")
             else:
                 try:
-                    with gzip.open(mtree, "rb") as index:
-                        if index.read(7) != b"#mtree\n":
-                            raise Refusal("missing mtree header")
-                    mtree_files = {path for path, kind in entries(mtree).items() if kind == "file"}
+                    indexed_files = mtree_files(mtree)
                 except (EOFError, OSError, Refusal, zlib.error) as refusal:
                     problems.append(f"the payload's .MTREE is unreadable: {refusal}")
                 else:
-                    if mtree_files != destinations | {".PKGINFO"}:
+                    if indexed_files != destinations | {".PKGINFO"}:
                         problems.append("the payload's .MTREE file records differ from .PKGINFO and the manifest")
         if files != destinations:
             problems.append(
@@ -934,6 +957,7 @@ def build_payload(
     extra: str | None = None,
     metadata: dict[str, bytes] | None = None,
     mtree_is_tar: bool = False,
+    mtree_comment: bytes = b"",
     pkginfo_extra: str = "",
     corrupt: bool = False,
 ) -> tuple[Path, dict[str, str]]:
@@ -959,7 +983,7 @@ def build_payload(
         f"md5digest={hashlib.md5(data).hexdigest()} sha256digest={sha256(data)}\n"
         for path, data in files.items()
     )
-    files.update({".MTREE": gzip.compress(mtree.encode())} if metadata is None else metadata)
+    files.update({".MTREE": gzip.compress(mtree.encode() + mtree_comment)} if metadata is None else metadata)
     for path, data in files.items():
         file = tree / path
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -1061,6 +1085,8 @@ def payload_failures(directory: Path) -> list[str]:
         ("F3-bad-mtree-compression", {"runtime": good, "metadata": {
             ".MTREE": b"\x1f\x8b\x08\0" + bytes(6) + b"\x07" + bytes(8)}},
          ".MTREE", "never", {}),
+        ("F3-large-mtree", {"runtime": good, "mtree_comment": b"#" + b" " * (64 * 1024) + b"\n"},
+         ".MTREE exceeds", "never", {}),
         *(
             (f"F3-pkginfo-{key}", {"runtime": good, "pkginfo_extra": f"{key} = {value}\n"}, key, "never", {})
             for key, value in (("provides", "irlume"), ("conflicts", "irlume"), ("replaces", "irlume"),
@@ -1259,7 +1285,8 @@ HASH_REFUSAL = "is not 64 lowercase hexadecimal characters"
 
 def run_pkgbuild_helper(script: str, *args: str, path: str | None = None) -> subprocess.CompletedProcess[str]:
     """`script` in bash with errexit, as makepkg runs package(), after sourcing the PKGBUILD."""
-    env = None
+    env = os.environ.copy()
+    env.pop("IRLUME_LITERT_CAPABLE", None)
     if path is not None:
         env = {"PATH": path, "LC_ALL": "C"}
     return subprocess.run(

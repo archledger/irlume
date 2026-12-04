@@ -8,8 +8,10 @@ All notable changes to irlume are documented here. This project adheres to
 ### Added
 
 - LiteRT admission accepts Arch on systemd 262 with Plasma Login or
-  LightDM. `IRLUME_LITERT_CAPABLE=1 makepkg` builds a local capable base
-  that provides its receipt capability and payload ABI version, and
+  LightDM. With the nightly `packaging/arch-git/PKGBUILD`,
+  `IRLUME_LITERT_CAPABLE=1 makepkg` builds a local capable base that
+  provides its receipt capability and payload ABI version. The signed
+  `v0.16.0` release recipe refuses this opt-in.
   `build-litert-backend.sh --format archlinux` builds the matching payload
   from the one nFPM manifest, checked by
   `packaging/arch/test-litert-packages.py`. Nothing is published, the

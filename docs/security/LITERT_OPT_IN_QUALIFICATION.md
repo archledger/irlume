@@ -278,13 +278,17 @@ The offline Arch and Debian 12 LightDM guests at `1cca5a11` installed the
 matched packages and checked admission, selection of ready LiteRT, and
 rollback to ready Hybrid. An old running LightDM invocation was refused;
 preflight passed after a restart and for a stopped, prepared service.
-These guests did not exercise camera capture or face sign-in.
+The Debian 12 guest exercised LightDM's loaded `DropInPaths` and the
+package-record lookup through `dpkg-query`. These guests did not exercise
+camera capture or face sign-in.
 
 The [attended Arch Plasma Login pilot](https://github.com/archledger/irlume/pull/1479#issuecomment-7368701972)
 at `057fadc0` passed native preflight, selected LiteRT, observed typed-password
-and face sign-ins, and returned to ready Hybrid. That pilot does not validate
-the later build natively. Section 5.4 qualification on the exact shipping
-build remains open for each row, including live capture on Arch LightDM.
+and face sign-ins, and returned to ready Hybrid. Native Plasma Login
+validation of the exact shipping head, and verification of `/etc/irlume`
+permissions on a real host against the trusted-read requirements, remain
+open. Section 5.4 qualification on the exact shipping build remains open
+for each row, including live capture on Arch LightDM.
 Live and hardware qualification requires the owner's separate authorization.
 
 The payload is not published, re-hosted or signed on any channel while the

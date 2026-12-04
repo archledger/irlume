@@ -147,6 +147,7 @@ pub(super) struct Script {
     /// its read fails with, by path. Past these, each library of the
     /// family answers with [`default_definitions`].
     pub libraries: BTreeMap<&'static str, Result<Vec<&'static str>, io::ErrorKind>>,
+    pub library_lost_when_stopped: bool,
     /// What a shared PAM stack is, by service, or the kind and file of the
     /// check that failed. Past these, a stack is the recipe with
     /// [`PAM_DIGEST`].
@@ -157,6 +158,7 @@ pub(super) struct Script {
     /// The file of LightDM's private view that fails, and how. `None`: the
     /// view validates.
     pub pam_view: Option<(&'static str, io::ErrorKind)>,
+    pub pam_view_lost_when_stopped: bool,
     pub lightdm_mounts: VecDeque<Result<LightDmMounts, io::ErrorKind>>,
     pub lightdm_invocations: VecDeque<u8>,
     pub lightdm_mounts_lost_when_stopped: bool,
@@ -1067,6 +1069,9 @@ impl super::backend_systemd::Host for Scripted {
 
     fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>> {
         self.log.push(format!("library:{path}"));
+        if self.script.library_lost_when_stopped && self.phase(SERVICE_UNIT) == Phase::Stopped {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         let definitions = match self.script.libraries.get(path) {
             Some(Err(kind)) => return Err(io::Error::from(*kind)),
             Some(Ok(definitions)) => definitions.clone(),
@@ -1114,6 +1119,12 @@ impl super::backend_systemd::Host for Scripted {
                 self.family.package_manager
             ))
         );
+        if self.script.pam_view_lost_when_stopped && self.phase(SERVICE_UNIT) == Phase::Stopped {
+            return Err((
+                PathBuf::from("/run/irlume-lightdm/pam.d/lightdm"),
+                io::ErrorKind::NotFound.into(),
+            ));
+        }
         match self.script.pam_view {
             Some((file, kind)) if self.script.pam_view_record => Err((
                 PathBuf::from(file),

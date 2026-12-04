@@ -43,7 +43,6 @@ pub(super) fn check_mounts(pid: u32) -> io::Result<LightDmMounts> {
         let destination_mount = mount_id(&destination_dir)?;
         if source_id != trusted_identity(&destination_dir)?
             || destination_mount == mount_id(&parent)?
-            || !read_only(&destination_dir)?
         {
             return Err(unexpected_mount(destination));
         }
@@ -101,14 +100,25 @@ fn check_mount_table(table: &[u8], binds: &LightDmMounts) -> io::Result<()> {
         };
         let id = next_id()?;
         let parent = next_id()?;
+        // Field six is per-mount; the later superblock flags can differ.
+        let options = fields.nth(3);
         for (index, &(_, bind)) in binds.iter().enumerate() {
             if parent == bind {
                 return Err(io::Error::other(
                     "an unexpected mount covers part of LightDM's private PAM mounts",
                 ));
             }
-            if id == bind && std::mem::replace(&mut seen[index], true) {
-                return Err(io::Error::other("a LightDM PAM mount appears twice"));
+            if id == bind {
+                if std::mem::replace(&mut seen[index], true) {
+                    return Err(io::Error::other("a LightDM PAM mount appears twice"));
+                }
+                if !options.is_some_and(|options| {
+                    options
+                        .split(|byte| *byte == b',')
+                        .any(|option| option == b"ro")
+                }) {
+                    return Err(io::Error::other("a LightDM PAM mount is not read-only"));
+                }
             }
         }
     }
@@ -191,19 +201,18 @@ fn mount_id(dir: &File) -> io::Result<u64> {
     Ok(stat.stx_mnt_id)
 }
 
-fn read_only(dir: &File) -> io::Result<bool> {
-    let mut stat = MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: the descriptor is live and stat points to writable storage.
-    if unsafe { libc::fstatvfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the successful fstatvfs initialized stat.
-    Ok(unsafe { stat.assume_init() }.f_flag & libc::ST_RDONLY != 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_table_requires_read_only_mount_options() {
+        let binds = vec![((1, 2), 42)];
+        let read_only_bind = b"42 1 1:1 / /etc/pam.d ro,nosuid - tmpfs tmpfs rw\n";
+        let read_only_filesystem = b"42 1 1:1 / /etc/pam.d rw,nosuid - tmpfs tmpfs ro\n";
+        assert!(check_mount_table(read_only_bind, &binds).is_ok());
+        assert!(check_mount_table(read_only_filesystem, &binds).is_err());
+    }
 
     #[test]
     fn mount_table_refuses_shadowed_or_unidentified_pam_binds() {

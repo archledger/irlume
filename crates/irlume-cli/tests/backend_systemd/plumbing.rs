@@ -373,6 +373,8 @@ fn a_host_library_symlink_is_followed_once_within_its_directory() {
         ("absolute", "/usr/lib/libc.so.6"),
         ("below", "sub/libc.so.6"),
         ("dot", "./libc.so.6"),
+        ("trailing-slash", "libc.so.6/"),
+        ("trailing-dot", "libc.so.6/."),
     ] {
         symlink(target, dir.join(name)).unwrap();
         let error = library_target(&dir.join(name)).unwrap_err();

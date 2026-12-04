@@ -2767,24 +2767,31 @@ fn refused_both(make: impl Fn() -> Scripted) -> [(PlatformReason, String, String
 fn a_shared_stack_that_is_not_the_recipe_is_refused_naming_the_command() {
     let command =
         "not the stack irlume writes for this login screen: run sudo irlume login enable --apply";
-    let other = || {
+    let other = |file: &str, check| {
         let mut host = plasma_login();
         host.script.pam.insert(
             "plasmalogin",
             Ok(Wiring::Other {
-                file: "/etc/pam.d/system-login".into(),
-                check: "package record",
+                file: file.into(),
+                check,
             }),
         );
         host
     };
-    for (reason, property, detail) in refused_both(other) {
+    for check in ["package record", "no package record"] {
+        for (reason, property, detail) in refused_both(|| other("/etc/pam.d/system-login", check)) {
+            assert_eq!(reason, PlatformReason::Unsupported);
+            assert_eq!(property, "/etc/pam.d/plasmalogin");
+            assert!(detail.contains(&format!("/etc/pam.d/system-login: {check}")));
+            assert!(detail.contains("resolve the package mismatch"), "{detail}");
+            assert!(!detail.contains("login enable --apply"), "{detail}");
+        }
+    }
+    for (reason, property, detail) in
+        refused_both(|| other("/etc/pam.d/plasmalogin", "irlume's lines"))
+    {
         assert_eq!(reason, PlatformReason::Unsupported);
         assert_eq!(property, "/etc/pam.d/plasmalogin");
-        assert!(
-            detail.contains("/etc/pam.d/system-login: package record"),
-            "{detail}"
-        );
         assert!(detail.contains(command), "{detail}");
     }
     let absent = || {
@@ -2812,7 +2819,10 @@ fn a_shared_stack_that_is_not_the_recipe_is_refused_naming_the_command() {
         assert!(detail.contains("/etc/pam.d/system-login"), "{detail}");
     }
     // Hybrid recovery reads no PAM.
-    let mut adapter = Systemd::new(other(), Backend::Hybrid);
+    let mut adapter = Systemd::new(
+        other("/etc/pam.d/system-login", "package record"),
+        Backend::Hybrid,
+    );
     adapter.supported_platform().expect("Hybrid is admitted");
     assert!(!adapter.host.asked("pam"), "{:?}", adapter.host.log);
 }

@@ -346,7 +346,7 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
         .family()
         .map_err(|error| format!("os-release: {error}"))?;
     let snapshot = adapter
-        .snapshot(family)
+        .snapshot(family, Backend::LiteRt)
         .map_err(|(property, error)| format!("{property}: {}", error.detail()))?;
     for (unit, state) in [
         (SERVICE_UNIT, &snapshot.service.state),

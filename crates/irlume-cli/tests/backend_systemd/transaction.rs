@@ -391,6 +391,42 @@ fn lost_lightdm_mount_evidence_aborts_new_selection_and_resumes_previous_daemon(
 }
 
 #[test]
+fn lost_litert_admission_after_stop_resumes_hybrid_without_publishing() {
+    let mut missing_view = Scripted::running();
+    missing_view.observe_running_lightdm();
+    missing_view.script.lightdm_mounts = (0..8).map(|_| Ok(vec![((1, 2), 3)])).collect();
+    missing_view.script.pam_view_lost_when_stopped = true;
+    let mut missing_pam = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut missing_pam);
+    missing_pam
+        .script
+        .pam_when_stopped
+        .insert("plasmalogin", Ok(Wiring::Absent));
+    let mut missing_library = Scripted::running();
+    missing_library.script.library_lost_when_stopped = true;
+    for (mut host, property) in [
+        (missing_view, "/run/irlume-lightdm/pam.d/lightdm"),
+        (missing_pam, "/etc/pam.d/plasmalogin"),
+        (missing_library, "symbol floor"),
+    ] {
+        serving(&mut host);
+        let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+        assert!(
+            matches!(outcome, Err(ActivationError::Recheck(_))),
+            "{property}: {outcome:?}"
+        );
+        assert_eq!(adapter.report().refusal.as_ref().unwrap().0, property);
+        assert!(adapter.host.published.is_empty(), "{property}");
+        assert!(matches!(adapter.host.record, Ok(record) if record == Selection::default()));
+        assert_eq!(adapter.host.started_units(), [SOCKET_UNIT, SERVICE_UNIT]);
+        assert_eq!(
+            adapter.report().settled,
+            Some(["active".to_owned(), "active".to_owned()])
+        );
+    }
+}
+
+#[test]
 fn a_failed_recheck_before_the_commit_publishes_nothing_and_resumes() {
     let new_drop_in = || {
         typed(

@@ -486,6 +486,8 @@ fn first_line(bytes: &[u8]) -> String {
 pub(crate) struct Systemd<H> {
     pub(crate) host: H,
     target: Backend,
+    /// The selection read under the writer lease, before any stop.
+    previous: Option<Backend>,
     /// The two units' object paths, the service first.
     objects: Option<[String; 2]>,
     /// What the last full admission verified.
@@ -507,6 +509,7 @@ impl<H: Host> Systemd<H> {
         Self {
             host,
             target,
+            previous: None,
             objects: None,
             verified: None,
             admitted: None,
@@ -1091,7 +1094,11 @@ impl<H: Host> Systemd<H> {
     }
 
     /// Everything the admission of `family` reads, through the tools.
-    fn snapshot(&mut self, family: &PlatformFamily) -> Result<Snapshot, (&'static str, Unread)> {
+    fn snapshot(
+        &mut self,
+        family: &PlatformFamily,
+        backend: Backend,
+    ) -> Result<Snapshot, (&'static str, Unread)> {
         let manager = self.manager()?;
         if manager.jobs != 0 {
             return Err((
@@ -1114,7 +1121,7 @@ impl<H: Host> Systemd<H> {
         ];
         let service = self.service(&service)?;
         let socket = self.socket(&socket, major.socket_service_absent)?;
-        let display_manager = if self.target == Backend::LiteRt {
+        let display_manager = if backend == Backend::LiteRt {
             self.display_manager(family)?
         } else {
             None
@@ -1326,6 +1333,15 @@ impl<H: Host> Systemd<H> {
         mode: AdmissionMode,
     ) -> Result<(admit::Admitted, File, Vec<Unperformed>), Refusal> {
         use PlatformReason::{Busy, Unsupported, Unverified};
+        let require_receipt = self.target == Backend::LiteRt;
+        // Resume the previous selection after a failed LiteRT switch, while
+        // still verifying the same packaged executable. Selector removal
+        // keeps its Hybrid restart checks, including for an invalid selector.
+        let backend = if mode == AdmissionMode::Resume && require_receipt {
+            self.previous.unwrap_or(self.target)
+        } else {
+            self.target
+        };
         // Only "not one of ours" is unsupported; a host that could not be
         // identified, or a file that could not be verified, is unverified.
         let refuse_identity = |property, error: io::Error| {
@@ -1343,15 +1359,17 @@ impl<H: Host> Systemd<H> {
             .host
             .family()
             .map_err(|error| refuse_identity("os-release", error))?;
-        let snapshot = self.snapshot(family).map_err(|(property, error)| {
-            let reason = match &error {
-                Unread::Tool(error) if error.kind() == io::ErrorKind::TimedOut => Busy,
-                Unread::Busy(_) => Busy,
-                Unread::Shape(_) | Unread::Identity(_) | Unread::Property { .. } => Unverified,
-                _ => Unsupported,
-            };
-            Refusal::new(reason, property, error.detail())
-        })?;
+        let snapshot = self
+            .snapshot(family, backend)
+            .map_err(|(property, error)| {
+                let reason = match &error {
+                    Unread::Tool(error) if error.kind() == io::ErrorKind::TimedOut => Busy,
+                    Unread::Busy(_) => Busy,
+                    Unread::Shape(_) | Unread::Identity(_) | Unread::Property { .. } => Unverified,
+                    _ => Unsupported,
+                };
+                Refusal::new(reason, property, error.detail())
+            })?;
         let installed = self
             .host
             .installed()
@@ -1365,7 +1383,7 @@ impl<H: Host> Systemd<H> {
                 file_identity(&verified.socket)
                     .map_err(|error| refuse_identity("receipt", error))?,
             ),
-            None if self.target == Backend::Hybrid => (
+            None if !require_receipt => (
                 self.host.stock_daemon().map_err(fallback)?,
                 self.host.named(SERVICE_PATH).map_err(fallback)?,
                 self.host.named(SOCKET_UNIT_PATH).map_err(fallback)?,
@@ -1384,7 +1402,7 @@ impl<H: Host> Systemd<H> {
             socket,
         };
         let mut unperformed = Vec::new();
-        if self.target == Backend::LiteRt {
+        if require_receipt {
             // The daemon executable as the manager runs it, by its path
             // through trusted directories, as the capture binds it. It is
             // the file the receipt verified, or it was replaced in between.
@@ -1414,8 +1432,8 @@ impl<H: Host> Systemd<H> {
                 },
             }
         }
-        let mut admitted = admit(&snapshot, packaged, require_paired, self.target, family)?;
-        if self.target == Backend::LiteRt {
+        let mut admitted = admit(&snapshot, packaged, require_paired, backend, family)?;
+        if backend == Backend::LiteRt {
             // The host's own libraries reach the family's symbol floor, so a
             // payload that meets the floor can load here.
             for library in family.host_libraries {
@@ -1443,8 +1461,6 @@ impl<H: Host> Systemd<H> {
                     }
                 }
             }
-        }
-        if self.target == Backend::LiteRt {
             self.pam_admission(family, &snapshot, &mut admitted, mode, &mut unperformed)?;
         }
         Ok((admitted, daemon, unperformed))
@@ -1505,10 +1521,16 @@ impl<H: Host> Systemd<H> {
                 match self.host.pam_stack(service, &record) {
                     Ok(Wiring::Recipe { digest }) => admitted.pam_stack_sha256 = Some(digest),
                     Ok(Wiring::Other { file, check }) => {
+                        let remedy = match check {
+                            "package record" | "no package record" => {
+                                "inspect this file and resolve the package mismatch before retrying"
+                            }
+                            _ => NOT_THE_RECIPE,
+                        };
                         return Err(Refusal::new(
                             Unsupported,
                             &property,
-                            format!("{}: {check}: {NOT_THE_RECIPE}", file.display()),
+                            format!("{}: {check}: {remedy}", file.display()),
                         ));
                     }
                     Ok(Wiring::Absent) => {
@@ -2032,7 +2054,9 @@ impl<H: Host> ActivationOps for Systemd<H> {
     }
 
     fn read_selection(&mut self) -> Result<Selection, SelectionError> {
-        self.host.selection()
+        let selection = self.host.selection();
+        self.previous = selection.as_ref().ok().map(|selection| selection.backend);
+        selection
     }
 
     fn new_generation(&mut self) -> io::Result<[u8; 16]> {
@@ -2793,6 +2817,9 @@ pub(crate) fn library_target(path: &Path) -> io::Result<PathBuf> {
             else {
                 return Err(refused());
             };
+            if target.as_os_str() != name {
+                return Err(refused());
+            }
             Ok(path.parent().ok_or_else(refused)?.join(name))
         }
         // Not a symlink: the path is the file.

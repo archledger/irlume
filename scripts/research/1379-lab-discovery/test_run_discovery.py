@@ -681,7 +681,7 @@ class BuildTests(unittest.TestCase):
 
 # Answers --version as the pinned QEMU, and writes a valid stream-ir serial log with the nonce it is given.
 FAKE_QEMU = """#!/bin/sh
-if [ "$1" = --version ]; then echo 'QEMU emulator version 11.1.3'; exit 0; fi
+if [ "$1" = --version ]; then echo 'QEMU emulator version 11.1.4'; exit 0; fi
 serial= nonce=
 for a in "$@"; do
     case "$a" in

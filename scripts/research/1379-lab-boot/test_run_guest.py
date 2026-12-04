@@ -76,6 +76,19 @@ class ReceiptTests(unittest.TestCase):
             qemu_args(Path("/tmp/opencode/k"), Path("/tmp/opencode/c"),
                       Path("/tmp/opencode/serial,append=on"), "smoke", NONCE)
 
+    def test_unreviewed_qemu_versions_do_not_boot(self):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+            root = Path(temp)
+            for version in ("11.1.3", "11.1.40", "11.1.5"):
+                with self.subTest(version=version), \
+                        patch("run_guest.verify_build", return_value=(root / "k", root / "c")), \
+                        patch("run_guest.subprocess.run") as call:
+                    call.return_value.stdout = f"QEMU emulator version {version}\n"
+                    with self.assertRaisesRegex(ValueError, "QEMU version drift"):
+                        run_guest(root, root / version, "smoke")
+                    self.assertEqual(call.call_args.args, ((QEMU, "--version"),))
+                    call.assert_called_once()
+
     def test_verify_build_refuses_corruption_and_swapped_input(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

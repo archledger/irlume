@@ -29,7 +29,7 @@ Build from clean checkouts of Linux
 and libcamera `v0.8.0`
 ([`df8e348d64b4932a0676256ed24f0da3ee9438bc`](https://github.com/libcamera-org/libcamera/tree/df8e348d64b4932a0676256ed24f0da3ee9438bc),
 fetched with the real tag) as an ordinary user, with a verified `bc` on
-`PATH`, `MESON` set to a verified Meson 1.9.1 binary, QEMU x86-64 11.1.3
+`PATH`, `MESON` set to a verified Meson 1.9.1 binary, QEMU x86-64 11.1.4
 with TCG, Python 3.11 or newer and a fresh scratch directory under
 `/tmp/opencode`.
 

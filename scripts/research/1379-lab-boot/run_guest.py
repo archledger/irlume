@@ -8,7 +8,7 @@ import sys
 
 
 QEMU = "/usr/bin/qemu-system-x86_64"
-VERSION = "QEMU emulator version 11.1.3"
+VERSION = "QEMU emulator version 11.1.4"
 POLICY_EVENTS = (
     "PID1", "DENY_ATTACHED", "PRE_INVENTORY_DENIED", "DUMMY_IDENTIFIED",
     "WORKER_POLICY_ATTACHED", "ALIAS_ACCESS_CHECKED", "REPLACEMENT_REFUSED", "POLICY_PASS",

@@ -230,6 +230,8 @@ enum class GuardClass {
     Buffer,  // counted inside its queue's buffer window
 };
 GuardClass guard_class(unsigned long request, bool phased);
+// Every request the guard knows in some phase: the most a confined client may be let to send.
+std::vector<unsigned long> guard_requests();
 
 // The lab guard's decisions that need no libcamera type: the latch, the
 // advisory label, the phase, the listed effects and the counted classes.

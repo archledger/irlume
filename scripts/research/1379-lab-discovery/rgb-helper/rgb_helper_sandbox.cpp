@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "rgb_helper_sandbox.h"
+
+#include <cerrno>
+#include <cstddef>
+
+#include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+#include <linux/landlock.h>
+#include <linux/seccomp.h>
+#include <sched.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+namespace book2lab::rgb {
+
+namespace {
+
+constexpr uint64_t kNode = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_IOCTL_DEV;
+constexpr uint64_t kRead = LANDLOCK_ACCESS_FS_READ_FILE;
+constexpr uint64_t kList = LANDLOCK_ACCESS_FS_READ_DIR;
+
+// The discovery worker's list (discovery_supervisor.cpp, worker_filter) without execve and
+// seccomp, plus pwrite64 for the image and sendto for the control messages.
+constexpr int kAllowed[] = {
+    SYS_read, SYS_write, SYS_close, SYS_fstat, SYS_stat, SYS_lstat, SYS_lseek, SYS_mmap,
+    SYS_mprotect, SYS_munmap, SYS_brk, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn,
+    SYS_pread64, SYS_readv, SYS_writev, SYS_access, SYS_sched_yield, SYS_mremap, SYS_madvise,
+    SYS_dup, SYS_dup2, SYS_dup3, SYS_nanosleep, SYS_getpid, SYS_exit, SYS_uname, SYS_fcntl,
+    SYS_getcwd, SYS_readlink, SYS_readlinkat, SYS_getdents64, SYS_getuid, SYS_getgid,
+    SYS_geteuid, SYS_getegid, SYS_gettid, SYS_getppid, SYS_sigaltstack, SYS_prctl,
+    SYS_arch_prctl, SYS_futex, SYS_sched_getaffinity, SYS_set_tid_address, SYS_set_robust_list,
+    SYS_rseq, SYS_prlimit64, SYS_getrandom, SYS_openat, SYS_newfstatat, SYS_statx, SYS_eventfd2,
+    SYS_poll, SYS_ppoll, SYS_pipe2, SYS_clock_gettime, SYS_clock_getres, SYS_clock_nanosleep,
+    SYS_gettimeofday, SYS_exit_group, SYS_tgkill, SYS_faccessat, SYS_faccessat2,
+    SYS_restart_syscall, SYS_sysinfo, SYS_membarrier,
+    SYS_pwrite64, SYS_sendto,
+};
+
+constexpr int kKilled[] = {
+    SYS_fork, SYS_vfork, SYS_execve, SYS_execveat, SYS_ptrace, SYS_socket, SYS_socketpair,
+    SYS_connect, SYS_bind, SYS_listen, SYS_accept, SYS_accept4,
+};
+
+#ifdef BOOK2_LAB_DEV_SECCOMP_LOG
+constexpr uint32_t kOther = SECCOMP_RET_LOG;
+#else
+constexpr uint32_t kOther = SECCOMP_RET_KILL_PROCESS;
+#endif
+
+} // namespace
+
+uint64_t handled_access()
+{
+    return LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE |
+           LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
+           LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR | LANDLOCK_ACCESS_FS_MAKE_REG |
+           LANDLOCK_ACCESS_FS_MAKE_SOCK | LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+           LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_TRUNCATE |
+           LANDLOCK_ACCESS_FS_IOCTL_DEV;
+}
+
+uint64_t grantable_access()
+{
+    return LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE |
+           LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_IOCTL_DEV;
+}
+
+std::vector<PathRule> landlock_rules(const Reservation &r, uint32_t launch)
+{
+    const auto bound = r.helper_bindings.find(launch);
+    if (bound == r.helper_bindings.end())
+        return {};
+    std::vector<PathRule> rules;
+    for (const Node &node : r.nodes)
+        rules.push_back({node.path, kNode});
+    rules.push_back({"/run/book2-lab/reservation", kRead});
+    rules.push_back({"/sys/bus/media/devices", kList});
+    rules.push_back({"/sys/devices", kRead});
+    rules.push_back({"/usr/lib", kRead | LANDLOCK_ACCESS_FS_EXECUTE});
+    rules.push_back({"/usr/lib/libcamera/ipa", kList});
+    rules.push_back({"/usr/share/libcamera", kRead});
+    rules.push_back({bound->second.first.path, kList});
+    rules.push_back({bound->second.second.path, LANDLOCK_ACCESS_FS_WRITE_FILE});
+    return rules;
+}
+
+std::span<const int> helper_syscalls()
+{
+    return kAllowed;
+}
+
+std::span<const int> helper_killed_syscalls()
+{
+    return kKilled;
+}
+
+std::vector<unsigned long> helper_ioctls()
+{
+    return guard_requests();
+}
+
+bool helper_filter_logs()
+{
+    return kOther == SECCOMP_RET_LOG;
+}
+
+std::vector<sock_filter> helper_filter()
+{
+    const auto ret = [](uint32_t action) { return sock_filter BPF_STMT(BPF_RET | BPF_K, action); };
+    const auto jeq = [](uint32_t value, uint8_t jt, uint8_t jf) {
+        return sock_filter BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, jt, jf);
+    };
+    const auto load = [](size_t offset) {
+        return sock_filter BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(offset));
+    };
+    const std::vector<unsigned long> requests = helper_ioctls();
+    // The request list is jumped over in one conditional jump, which reaches 255 instructions.
+    if (2 * requests.size() + 5 > 255)
+        return {};
+    std::vector<sock_filter> f = {
+        load(offsetof(seccomp_data, arch)),
+        jeq(AUDIT_ARCH_X86_64, 1, 0),
+        ret(SECCOMP_RET_KILL_PROCESS),
+        load(offsetof(seccomp_data, nr)),
+    };
+    for (int nr : kKilled) {
+        f.push_back(jeq(static_cast<uint32_t>(nr), 0, 1));
+        f.push_back(ret(SECCOMP_RET_KILL_PROCESS));
+    }
+    // clone3 takes its flags in memory, which a filter cannot read: glibc falls back to clone.
+    f.push_back(jeq(SYS_clone3, 0, 1));
+    f.push_back(ret(SECCOMP_RET_ERRNO | ENOSYS));
+    f.push_back(jeq(SYS_clone, 0, 4));
+    f.push_back(load(offsetof(seccomp_data, args[0])));
+    f.push_back(sock_filter BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 0, 1));
+    f.push_back(ret(SECCOMP_RET_ALLOW));
+    f.push_back(ret(SECCOMP_RET_KILL_PROCESS));
+    // ioctl: the request's upper half must be zero and its lower half a request the guard knows.
+    f.push_back(jeq(SYS_ioctl, 0, static_cast<uint8_t>(2 * requests.size() + 5)));
+    f.push_back(load(offsetof(seccomp_data, args[1]) + 4));
+    f.push_back(jeq(0, 1, 0));
+    f.push_back(ret(kOther));
+    f.push_back(load(offsetof(seccomp_data, args[1])));
+    for (unsigned long request : requests) {
+        f.push_back(jeq(static_cast<uint32_t>(request), 0, 1));
+        f.push_back(ret(SECCOMP_RET_ALLOW));
+    }
+    f.push_back(ret(kOther));
+    for (int nr : kAllowed) {
+        f.push_back(jeq(static_cast<uint32_t>(nr), 0, 1));
+        f.push_back(ret(SECCOMP_RET_ALLOW));
+    }
+    f.push_back(ret(kOther));
+    return f;
+}
+
+int require_unprivileged()
+{
+    if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)
+        return -EPERM;
+    __user_cap_header_struct header {};
+    header.version = _LINUX_CAPABILITY_VERSION_3;
+    __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3] {};
+    if (syscall(SYS_capget, &header, data) != 0)
+        return -errno;
+    for (const __user_cap_data_struct &set : data) {
+        if (set.effective || set.permitted || set.inheritable)
+            return -EPERM;
+    }
+    return 0;
+}
+
+int install_landlock(const std::vector<PathRule> &rules)
+{
+    for (const PathRule &rule : rules) {
+        if (!rule.access || (rule.access & ~grantable_access()))
+            return -EINVAL;
+    }
+    // Device ioctls are a Landlock right from ABI 5 on; an older kernel cannot hold them to the nodes.
+    const long abi = syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 0)
+        return -errno;
+    if (abi < 5)
+        return -ENOSYS;
+    landlock_ruleset_attr attr {};
+    attr.handled_access_fs = handled_access();
+    const int ruleset = static_cast<int>(syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0));
+    if (ruleset < 0)
+        return -errno;
+    int result = 0;
+    for (const PathRule &rule : rules) {
+        landlock_path_beneath_attr beneath {};
+        beneath.allowed_access = rule.access;
+        beneath.parent_fd = open(rule.path.c_str(), O_PATH | O_CLOEXEC);
+        if (beneath.parent_fd < 0) {
+            result = -errno;
+            break;
+        }
+        if (syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &beneath, 0) != 0)
+            result = -errno;
+        close(beneath.parent_fd);
+        if (result)
+            break;
+    }
+    if (!result && syscall(SYS_landlock_restrict_self, ruleset, 0) != 0)
+        result = -errno;
+    close(ruleset);
+    return result;
+}
+
+int install_filter()
+{
+    std::vector<sock_filter> filter = helper_filter();
+    if (filter.empty())
+        return -E2BIG;
+    sock_fprog program = {static_cast<unsigned short>(filter.size()), filter.data()};
+    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0 ? 0 : -errno;
+}
+
+int enter_sandbox(const Reservation &r, uint32_t launch)
+{
+    int ret = require_unprivileged();
+    if (ret)
+        return ret;
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
+        return -errno;
+    const std::vector<PathRule> rules = landlock_rules(r, launch);
+    if (rules.empty())
+        return -EINVAL;
+    ret = install_landlock(rules);
+    if (ret)
+        return ret;
+    return install_filter();
+}
+
+} // namespace book2lab::rgb

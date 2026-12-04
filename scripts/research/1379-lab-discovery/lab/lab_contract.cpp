@@ -1208,6 +1208,31 @@ RequestEffect request_effect(unsigned long request, const void *arg, const std::
     }
 }
 
+namespace {
+
+// The capture requests the guard knows once a phase after discovery is entered.
+struct PhaseRequest {
+    unsigned long request;
+    GuardClass cls;
+};
+constexpr PhaseRequest kPhaseRequests[] = {
+    {VIDIOC_S_FMT, GuardClass::Listed},
+    {VIDIOC_REQBUFS, GuardClass::Listed},
+    {VIDIOC_STREAMON, GuardClass::Listed},
+    {VIDIOC_STREAMOFF, GuardClass::Listed},
+    {VIDIOC_SUBSCRIBE_EVENT, GuardClass::Listed},
+    {VIDIOC_UNSUBSCRIBE_EVENT, GuardClass::Listed},
+    {VIDIOC_SUBDEV_S_SELECTION, GuardClass::Listed},
+    {VIDIOC_QUERYBUF, GuardClass::Buffer},
+    {VIDIOC_EXPBUF, GuardClass::Buffer},
+    {VIDIOC_QBUF, GuardClass::Buffer},
+    {VIDIOC_DQBUF, GuardClass::Buffer},
+    // Takes one event off the open file's own queue; the subscription is the listed effect.
+    {VIDIOC_DQEVENT, GuardClass::Read},
+};
+
+} // namespace
+
 GuardClass guard_class(unsigned long request, bool phased)
 {
     for (const auto &r : kDiscoveryRequests) {
@@ -1216,26 +1241,21 @@ GuardClass guard_class(unsigned long request, bool phased)
     }
     if (!phased)
         return GuardClass::Unknown;
-    switch (request) {
-    case VIDIOC_S_FMT:
-    case VIDIOC_REQBUFS:
-    case VIDIOC_STREAMON:
-    case VIDIOC_STREAMOFF:
-    case VIDIOC_SUBSCRIBE_EVENT:
-    case VIDIOC_UNSUBSCRIBE_EVENT:
-    case VIDIOC_SUBDEV_S_SELECTION:
-        return GuardClass::Listed;
-    case VIDIOC_QUERYBUF:
-    case VIDIOC_EXPBUF:
-    case VIDIOC_QBUF:
-    case VIDIOC_DQBUF:
-        return GuardClass::Buffer;
-    // Takes one event off the open file's own queue; the subscription is the listed effect.
-    case VIDIOC_DQEVENT:
-        return GuardClass::Read;
-    default:
-        return GuardClass::Unknown;
+    for (const PhaseRequest &r : kPhaseRequests) {
+        if (r.request == request)
+            return r.cls;
     }
+    return GuardClass::Unknown;
+}
+
+std::vector<unsigned long> guard_requests()
+{
+    std::vector<unsigned long> out;
+    for (const auto &r : kDiscoveryRequests)
+        out.push_back(r.request);
+    for (const PhaseRequest &r : kPhaseRequests)
+        out.push_back(r.request);
+    return out;
 }
 
 GuardCore::GuardCore(std::optional<Reservation> reservation, const char *const *envp, int descriptor)

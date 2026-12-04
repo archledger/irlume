@@ -1,10 +1,11 @@
 """Bounded launcher and receipt verifier for the Book 2 discovery guest (B03) and its stream cases.
 
 Evidence is a run from a full build: its manifest lists all four images. A development run
-(--development) admits a build with fewer images, today a kernel-only one; its receipt
-directory carries DEVELOPMENT-RUN and its final line says it is not evidence. A build marked
-DEVELOPMENT-ONLY (incremental) is refused either way. Each receipt's verified.txt names, after
-its nonce line, the SHA-256 of the files that judged it.
+(--development) admits a build with fewer images, such as a kernel-only one, and a build marked
+DEVELOPMENT-ONLY for its trace or audit alone; its receipt directory carries DEVELOPMENT-RUN and
+its final line says it is not evidence. An incremental build is refused either way. The stage B
+RGB cases run only as development runs until their classifier exists, and are unjudged. Each
+receipt's verified.txt names, after its nonce line, the SHA-256 of the files that judged it.
 """
 
 from collections import Counter
@@ -61,6 +62,35 @@ class Case:
     image: str
     params: tuple[str, ...]
     events: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RgbCase:
+    launches: int
+    faults: tuple[str, ...]
+
+
+# The stage B RGB cases, in the supervisor's order (kRgbCases), each with its launches and the faults the
+# supervisor arms before the first. Until the contract lists phase effects (task 9) the cases that remove one
+# run as rgb-burst with their faults.
+RGB_CASES = {
+    "rgb-burst": RgbCase(1, ()),
+    "rgb-twice": RgbCase(2, ()),
+    "rgb-env-scrubbed": RgbCase(1, ()),
+    "rgb-cfg-unlisted-link": RgbCase(1, ()),
+    "rgb-cfg-imgu-fmt-refused": RgbCase(1, ("imgu-fw-no-binary",)),
+    "rgb-alloc-refused": RgbCase(1, ()),
+    "rgb-start-input-refused": RgbCase(1, ("imgu-subdev-fmt-fail",)),
+    "rgb-start-teardown-refused": RgbCase(1, ("imgu-subdev-fmt-fail",)),
+    "rgb-imgu-css-start-fail": RgbCase(1, ("imgu-fw-start-fail",)),
+    "rgb-qbuf-sensor-start-fail": RgbCase(1, ("sensor-start-fail",)),
+    "rgb-ctrl-unlisted": RgbCase(1, ()),
+    "rgb-imgu-stop-timeout": RgbCase(1, ("imgu-sp0-idle-timeout",)),
+    "rgb-front-halt-never": RgbCase(1, ("dma-halt-never",)),
+}
+DEVELOPMENT_BUILD_LINES = ("development trace build (BOOK2_LAB_DEV_RECORD_ALL): not evidence",
+                           "development audit build (BOOK2_LAB_DEV_SECCOMP_LOG): not evidence")
+RGB_EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (supervisor|launcher|kernel|other) (\S.*)")
 
 
 @dataclass(frozen=True)
@@ -254,6 +284,53 @@ def check_discovery(text: str, nonce: str, case: str, returncode: int,
     return Receipt(tuple(events), tuple(effects), tuple(topology))
 
 
+def check_rgb_development(text: str, nonce: str, case: str, returncode: int) -> Receipt:
+    """A development receipt of an RGB case, read for its form and nothing more: the prefix, VBLANK and the
+    reservation, the case's faults in order, then per launch HOME_BOUND, LAUNCHER_FDS, HELPER, at least one
+    GUARD line, BOUND_CHECK, four PORTS lines, RGB_PHASE unjudged and LAUNCHER_EXITED, then the effect dump with
+    its count. What the lines say is kept, not judged."""
+    if case not in RGB_CASES:
+        raise ValueError(f"unknown RGB case {case!r}")
+    if returncode != 0:
+        raise ValueError(f"guest failed ({returncode=})")
+    if KERNEL_FAULT.search(text):
+        raise ValueError("kernel fault or warning report in serial log")
+    prefix = f"{PROTOCOL} {nonce} "
+    events, effects, end = [], [], None
+    for line in receipt_lines(text):
+        if not line.startswith("BOOK2_"):
+            continue
+        if NON_PRINTABLE.search(line):
+            raise ValueError("control character in receipt line")
+        if not line.startswith(prefix) or end is not None:
+            raise ValueError("receipt line with another nonce, or after the effect count")
+        body = line[len(prefix):]
+        if body.startswith("EFFECT "):
+            if RGB_EFFECT.fullmatch(body) is None or int(body.split()[1]) != len(effects) + 1:
+                raise ValueError(f"malformed or out-of-order effect record: {body[:80]}")
+            effects.append(body)
+        elif (match := END.fullmatch(body)) is not None:
+            end = match
+        elif effects:
+            raise ValueError("event after the effect records")
+        else:
+            events.append(body)
+    if end is None or int(end.group(1)) != len(effects):
+        raise ValueError("effect count missing or wrong")
+    spec = RGB_CASES[case]
+    want = [re.escape(e) for e in PREFIX] + [r"VBLANK [0-9]+", "RESERVED"]
+    want += [re.escape(f"FAULT_ARMED {fault}") for fault in spec.faults]
+    pattern = "\n".join(want)
+    for n in range(1, spec.launches + 1):
+        pattern += "\n" + "\n".join((
+            f"HOME_BOUND {n}", r"LAUNCHER_FDS ([0-9,]+( device)?|unread)", r"HELPER \S.*",
+            r"(GUARD \S.*\n)*GUARD \S.*", rf"BOUND_CHECK {n} home=\S+ verdict=(same|changed)",
+            *(r"PORTS [0-9]+ \S.*" for _ in range(4)), "RGB_PHASE unjudged", r"LAUNCHER_EXITED (signal=)?[0-9]+"))
+    if re.fullmatch(pattern, "\n".join(events)) is None:
+        raise ValueError(f"RGB development receipt does not have its form: {' | '.join(events)[:400]}")
+    return Receipt(tuple(events), tuple(effects), ())
+
+
 def _stream():
     # verify_stream imports this module, so it is imported where a stream case is looked up.
     import verify_stream
@@ -265,6 +342,8 @@ def case_image(case: str) -> tuple[str, tuple[str, ...]]:
     """The image and kernel parameters of a B03 case or a stream case."""
     if case in CASES:
         return CASES[case].image, CASES[case].params
+    if case in RGB_CASES:
+        return "lab.cpio", ()
     if case in _stream().STREAM_CASES:
         params = ("book2_lab_sim.imgu_absent=1",) if case == "imgu-fw-absent" else ()
         return _stream().STREAM_CASES[case].image, params
@@ -275,7 +354,8 @@ def qemu_args(kernel: Path, initramfs: Path, serial: Path, case: str, nonce: str
     for path in (kernel, initramfs, serial):
         if not path.is_relative_to("/tmp/opencode") or re.fullmatch(r"/[a-zA-Z0-9._/-]+", str(path)) is None:
             raise ValueError("QEMU input/output paths must be plain absolute scratch paths")
-    if (case not in CASES and case not in _stream().STREAM_CASES) or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
+    known = case in CASES or case in RGB_CASES or case in _stream().STREAM_CASES
+    if not known or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError("invalid discovery case or nonce")
     image, params = case_image(case)
     if initramfs.name != image:
@@ -316,9 +396,16 @@ def parse_judged_by(line: str) -> dict[str, str] | None:
 
 
 def verify_build(build: Path, image: str, development: bool = False) -> tuple[Path, Path]:
-    """Without DEVELOPMENT, only a full build is admitted: its manifest lists all four images."""
-    if (build / "DEVELOPMENT-ONLY").exists() or (build / "DEVELOPMENT-ONLY").is_symlink():
-        raise ValueError("development-only build (incremental mode): make a full build for evidence")
+    """Without DEVELOPMENT, only a full build is admitted: its manifest lists all four images, and it carries
+    no DEVELOPMENT-ONLY stamp. With it, a stamp whose lines are each a trace or audit line, once, is admitted;
+    an incremental line, or any other, is refused either way."""
+    stamp = build / "DEVELOPMENT-ONLY"
+    if stamp.exists() or stamp.is_symlink():
+        lines = stamp.read_text().splitlines() if stamp.is_file() and not stamp.is_symlink() else []
+        if (not development or not lines or len(set(lines)) != len(lines)
+                or any(line not in DEVELOPMENT_BUILD_LINES for line in lines)):
+            raise ValueError("development-only build (incremental mode, or a development build without "
+                             "--development): make a full build for evidence")
     manifest = build / "build.sha256"
     if manifest.is_symlink() or not manifest.is_file():
         raise ValueError("missing build manifest")
@@ -350,6 +437,8 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     # The judges are named as they were before the guest started; the verdict below must still be theirs.
     judges = judged_by()
     image, _ = case_image(case)
+    if case in RGB_CASES and (not development or not (build / "DEVELOPMENT-ONLY").is_file()):
+        raise ValueError("RGB cases are development runs on a development build until their classifier exists")
     kernel, initramfs = verify_build(build, image, development)
     nonce = secrets.token_hex(16)
     serial = receipt / "serial.log"
@@ -379,6 +468,8 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     if case in CASES:
         digest = (build / "ipa_ipu3.sha256").read_text().strip() if (build / "ipa_ipu3.sha256").is_file() else "0" * 64
         verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
+    elif case in RGB_CASES:
+        verified = check_rgb_development(read_serial(serial), nonce, case, result.returncode)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
     if (after := judged_by()) != judges:

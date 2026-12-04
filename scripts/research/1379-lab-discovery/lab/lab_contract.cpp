@@ -1134,6 +1134,53 @@ Verdict check_helper_environment(const Reservation &r, const char *const *envp,
     return v;
 }
 
+namespace {
+
+// The identity of a path, not followed: its filesystem's device numbers and its inode.
+bool identify(const std::string &path, BoundPath *out)
+{
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0)
+        return false;
+    out->path = path;
+    out->major = major(st.st_dev);
+    out->minor = minor(st.st_dev);
+    out->inode = st.st_ino;
+    return true;
+}
+
+} // namespace
+
+Verdict make_launch_bindings(const std::string &journal, uint32_t launches, uint32_t uid,
+                             std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out)
+{
+    const Verdict refused {false, "journal"};
+    // mkdir fails on an existing path, so nothing already there is reused; chmod undoes the umask.
+    if (!launches || mkdir(journal.c_str(), 0711) != 0 || chmod(journal.c_str(), 0711) != 0)
+        return refused;
+    std::map<uint32_t, std::pair<BoundPath, BoundPath>> made;
+    for (uint32_t n = 1; n <= launches; n++) {
+        BoundPath home, verdict;
+        const std::string home_path = journal + "/helper-home." + std::to_string(n);
+        const std::string verdict_path = journal + "/guard-verdict." + std::to_string(n);
+        if (mkdir(home_path.c_str(), 0700) != 0 || chown(home_path.c_str(), uid, uid) != 0 ||
+            chmod(home_path.c_str(), 0700) != 0)
+            return {false, "helper-home"};
+        const int fd = open(verdict_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0)
+            return {false, "guard-verdict"};
+        const bool owned = fchown(fd, uid, uid) == 0 && fchmod(fd, 0600) == 0;
+        if (close(fd) != 0 || !owned)
+            return {false, "guard-verdict"};
+        if (!identify(home_path, &home) || !identify(verdict_path, &verdict))
+            return refused;
+        home.uid = uid;
+        made[n] = {home, verdict};
+    }
+    *out = std::move(made);
+    return {};
+}
+
 int open_bound_verdict(const BoundPath &verdict)
 {
     const int fd = open(verdict.path.c_str(), O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);

@@ -211,6 +211,13 @@ Verdict check_helper_home(const BoundPath &home);
 // must select one whose home passes check_helper_home; *ordinal names it.
 Verdict check_helper_environment(const Reservation &r, const char *const *envp,
                                  const std::vector<std::string> &config_paths, uint32_t *ordinal);
+// Makes the journal directory, mode 0711, owned by the caller, and for each
+// launch 1 to `launches` an empty home (0700) and an empty verdict file
+// (0600), both owned by `uid`, with their records: helper-home.<n> and
+// guard-verdict.<n>, the home's record naming `uid`. Refuses a journal that
+// already exists, and no launch at all; *out is filled only on success.
+Verdict make_launch_bindings(const std::string &journal, uint32_t launches, uint32_t uid,
+                             std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out);
 // The recorded verdict file opened for appending, never through a symbolic
 // link and never created; -1 unless the descriptor is the recorded inode.
 int open_bound_verdict(const BoundPath &verdict);

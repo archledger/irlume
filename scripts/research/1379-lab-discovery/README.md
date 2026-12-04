@@ -354,6 +354,20 @@ messages, image and sandbox, not its use of libcamera. Its allowed system
 calls and Landlock rules are provisional until the sandbox enumeration.
 The guest kernel enables Landlock for it.
 
+Beside it the lab image holds `/lab/rgb-phase`, the capture crate's
+`rgb_phase` example, which the build makes offline from its snapshot of
+the crate. For each of the 13 RGB cases (`RGB_CASES` in `run_discovery.py`)
+the supervisor makes the journal directory `/run/book2-lab/journal` (root,
+0711) with an empty home and verdict file per launch, owned by the helper's
+uid, records them in the reservation, sets the front sensor's VBLANK to its
+maximum, arms the case's faults and starts the launcher as that uid with
+`no_new_privs` and its seccomp filter in development form. It prints the
+launcher's descriptors, its result line, the guard's labels, whether the
+home stayed empty and the verdict file stayed the bound one, the ports and
+the effect dump with each record's process role. Until the classifier
+exists these are development runs on a development build: `run_discovery.py`
+refuses them otherwise and records their outcome as `unjudged`.
+
 Development modes, never evidence:
 
 - `build_discovery_guest.sh --kernel-only` builds the kernel and

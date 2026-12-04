@@ -2011,6 +2011,80 @@ void record_all_admits_and_records_what_enforcement_refuses()
 }
 #endif
 
+void journal_dir_is_root_0711()
+{
+    char dir[] = "/tmp/book2-lab-journal-root-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    const std::string journal = std::string(dir) + "/journal";
+    std::map<uint32_t, std::pair<BoundPath, BoundPath>> bindings;
+    // The caller's own uid stands in for the helper's: only root may give files to 65532.
+    const uid_t helper = getuid();
+    const mode_t old = umask(0077);
+    CHECK(make_launch_bindings(journal, 2, helper, &bindings).ok);
+    umask(old);
+    struct stat st {};
+    CHECK(lstat(journal.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0711);
+    CHECK(st.st_uid == geteuid());
+    // Others may traverse it but not list it: no read bit for group or others.
+    CHECK((st.st_mode & 0044) == 0 && (st.st_mode & 0011) == 0011);
+    // A journal that already exists is not reused: its contents could be anyone's.
+    std::map<uint32_t, std::pair<BoundPath, BoundPath>> again;
+    Verdict v = make_launch_bindings(journal, 1, helper, &again);
+    CHECK(!v.ok && v.reason == "journal" && again.empty());
+    for (const auto &[n, pair] : bindings) {
+        CHECK(unlink(pair.second.path.c_str()) == 0 && rmdir(pair.first.path.c_str()) == 0);
+    }
+    CHECK(rmdir(journal.c_str()) == 0 && rmdir(dir) == 0);
+}
+
+void home_and_verdict_records_share_an_ordinal()
+{
+    char dir[] = "/tmp/book2-lab-journal-pair-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    const std::string journal = std::string(dir) + "/journal";
+    std::map<uint32_t, std::pair<BoundPath, BoundPath>> bindings;
+    CHECK(make_launch_bindings(journal, 2, getuid(), &bindings).ok);
+    CHECK(bindings.size() == 2 && bindings.count(1) && bindings.count(2));
+    for (const auto &[n, pair] : bindings) {
+        const auto &[home, verdict] = pair;
+        CHECK(home.path == journal + "/helper-home." + std::to_string(n));
+        CHECK(verdict.path == journal + "/guard-verdict." + std::to_string(n));
+        CHECK(home.uid == getuid() && verdict.uid == 0);
+        // Each record names what is there: the guard's own checks accept both.
+        CHECK(check_helper_home(home).ok);
+        const int fd = open_bound_verdict(verdict);
+        CHECK(fd >= 0);
+        if (fd >= 0)
+            close(fd);
+        struct stat st {};
+        CHECK(lstat(verdict.path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0600);
+        CHECK(st.st_uid == getuid() && st.st_size == 0);
+    }
+    CHECK(bindings.at(1).first.inode != bindings.at(2).first.inode);
+    // Serialized under the journal's real path, the records parse in a reservation and pair by ordinal.
+    Reservation r = phased();
+    for (const auto &[n, pair] : bindings) {
+        BoundPath home = pair.first, verdict = pair.second;
+        home.path = "/run/book2-lab/journal/helper-home." + std::to_string(n);
+        home.uid = kHelperUid;
+        verdict.path = "/run/book2-lab/journal/guard-verdict." + std::to_string(n);
+        r.helper_bindings[n] = {home, verdict};
+    }
+    auto again = parse_reservation(serialize(r));
+    CHECK(again && again->helper_bindings == r.helper_bindings);
+    // No launch is no binding, and nothing is made.
+    std::map<uint32_t, std::pair<BoundPath, BoundPath>> none;
+    const std::string empty = std::string(dir) + "/none";
+    Verdict v = make_launch_bindings(empty, 0, getuid(), &none);
+    CHECK(!v.ok && none.empty() && access(empty.c_str(), F_OK) != 0);
+    for (const auto &[n, pair] : bindings) {
+        unlink(pair.second.path.c_str());
+        rmdir(pair.first.path.c_str());
+    }
+    rmdir(journal.c_str());
+    rmdir(dir);
+}
+
 } // namespace
 
 int main()
@@ -2076,6 +2150,8 @@ int main()
         {"post_latch_counted_calls_return_the_latch", post_latch_counted_calls_return_the_latch},
         {"post_latch_reads_stay_admitted", post_latch_reads_stay_admitted},
         {"unknown_requests_stay_refused", unknown_requests_stay_refused},
+        {"journal_dir_is_root_0711", journal_dir_is_root_0711},
+        {"home_and_verdict_records_share_an_ordinal", home_and_verdict_records_share_an_ordinal},
 #ifdef BOOK2_LAB_DEV_RECORD_ALL
         {"record_all_admits_and_records_what_enforcement_refuses",
          record_all_admits_and_records_what_enforcement_refuses},

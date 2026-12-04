@@ -54,6 +54,7 @@ vm_guard() {
 vm_guard
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 boot=$(cd -- "$here/../1379-lab-boot" && pwd -P)
+capture=$(cd -- "$here/../1379-lab-capture" && pwd -P)
 linux=$(realpath -e -- "$1")
 libcamera=$(realpath -e -- "$2")
 out=$(realpath -m -- "$3")
@@ -107,17 +108,22 @@ export LC_ALL=C
 unset KCONFIG_CONFIG KBUILD_OUTPUT CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH KCFLAGS KCPPFLAGS
 
 # Build only from a private snapshot of the inputs, so inputs.sha256 names
-# the bytes the build used. From here on $here and $boot name the snapshot.
+# the bytes the build used. From here on $here, $boot and $capture name the snapshot.
 snap="$out/inputs"
-mkdir -- "$snap" "$snap/1379-lab-discovery" "$snap/1379-lab-boot"
+mkdir -- "$snap" "$snap/1379-lab-discovery" "$snap/1379-lab-boot" "$snap/1379-lab-capture"
 (cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
     kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* rgb-helper/* "$snap/1379-lab-discovery/")
 (cd -- "$boot" && cp --parents -- guest/cgroup_device.c guest/lab.h "$snap/1379-lab-boot/")
+# The capture crate's manifest, lockfile and sources, never a build directory it may hold.
+mapfile -d '' crate_files < <(cd -- "$capture" && find src examples fixtures -type f -print0 | LC_ALL=C sort -z)
+(cd -- "$capture" && cp --parents -- Cargo.lock Cargo.toml "${crate_files[@]}" "$snap/1379-lab-capture/")
 here="$snap/1379-lab-discovery"
 boot="$snap/1379-lab-boot"
+capture="$snap/1379-lab-capture"
 (cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
     kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* rgb-helper/* >"$out/inputs.sha256")
 (cd -- "$boot" && sha256sum guest/cgroup_device.c guest/lab.h >>"$out/inputs.sha256")
+(cd -- "$capture" && sha256sum Cargo.lock Cargo.toml "${crate_files[@]}" >>"$out/inputs.sha256")
 # A mode macro defined or undefined in a source would bypass the switches and the header's check.
 scan=0
 grep -rnE '#[[:space:]]*(define|undef)[[:space:]]+BOOK2_LAB_(EVIDENCE|DEV_)' \
@@ -362,6 +368,18 @@ if (( ! kernel_only )); then
     # Weak template instantiations aside, no lab symbol leaves the helper.
     exported=$(nm -D --defined-only -- "$helper/rgb-helper") || die "nm failed on the RGB helper"
     if grep -E ' [A-VX-Z] ' <<<"$exported" | grep -q 'book2lab'; then die "RGB helper exports lab symbols"; fi
+
+    # The RGB phase launcher: the capture crate's example, from the snapshot, offline, with the
+    # pinned toolchain and the crate's own lockfile.
+    [[ $(cargo +1.88.0 --version) == "cargo 1.88.0 "* ]] || die "Rust 1.88.0 cargo required"
+    (cd -- "$capture" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTC_WRAPPER CARGO_TARGET_DIR="$out/cargo-target" cargo +1.88.0 build --locked --offline --release --manifest-path "$capture/Cargo.toml" --example rgb_phase) \
+        >"$out/rgb-phase-build.log" 2>&1 || { tail -30 "$out/rgb-phase-build.log" >&2; exit 1; }
+    launcher="$out/rgb-phase.d"
+    mkdir -- "$launcher"
+    cp -- "$out/cargo-target/release/examples/rgb_phase" "$launcher/rgb-phase"
+    needed_gate "$launcher" "$out/rgb-phase-dynamic.txt" ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1 ||
+        die "RGB phase launcher NEEDED gate refused"
+    if readelf -dW "$launcher/rgb-phase" | grep -Eq '\((RUNPATH|RPATH)\)'; then die "RGB phase launcher keeps a build rpath"; fi
 fi
 
 # Runtime closure from NEEDED entries, resolved in /usr/lib without running anything.
@@ -463,6 +481,7 @@ if (( ! kernel_only )); then
     printf '%s\n' "file /lab/front.contract $here/contract/front.contract 644 0 0" \
         "file /lab/ipa_ipu3.sha256 $out/ipa_ipu3.sha256 644 0 0" "file /lab/ir-stub $out/ir-stub 755 0 0" \
         "file /lab/rgb-helper $out/rgb-helper.d/rgb-helper 755 0 0" \
+        "file /lab/rgb-phase $out/rgb-phase.d/rgb-phase 755 0 0" \
         >>"$out/lab.list"
     if grep -q ipa_proxy "$out/lab.list"; then die "lab image ships an isolated IPA proxy"; fi
     "$out/gen_init_cpio" "$out/lab.list" >"$out/lab.cpio"

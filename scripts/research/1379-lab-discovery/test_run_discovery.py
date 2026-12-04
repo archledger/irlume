@@ -426,20 +426,29 @@ class VerifierTests(unittest.TestCase):
             for p in rd.HERE.glob(pattern))
         listed = [line.split("  ", 1) for line in (out / "inputs.sha256").read_text().splitlines()]
         self.assertEqual(sorted(name for _, name in listed[:len(lab)]), lab)
-        self.assertEqual([name for _, name in listed[len(lab):]], list(BOOT_INPUTS))
+        boot_end = len(lab) + len(BOOT_INPUTS)
+        self.assertEqual([name for _, name in listed[len(lab):boot_end]], list(BOOT_INPUTS))
+        # The capture crate's sources, from which the build makes the RGB phase launcher.
+        capture = rd.HERE.parent / "1379-lab-capture"
+        crate = sorted(["Cargo.toml", "Cargo.lock"]) + sorted(
+            str(p.relative_to(capture)) for top in ("src", "examples", "fixtures")
+            for p in (capture / top).rglob("*") if p.is_file())
+        self.assertEqual([name for _, name in listed[boot_end:]], crate)
+        self.assertIn("examples/rgb_phase.rs", crate)
         for i, (digest, name) in enumerate(listed):
-            source = (boot if i >= len(lab) else rd.HERE) / name
+            source = (rd.HERE if i < len(lab) else boot if i < boot_end else capture) / name
             copy = out / "inputs" / source.relative_to(rd.HERE.parent)
             self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(), digest, name)
             self.assertEqual(copy.read_bytes(), source.read_bytes(), name)
 
     def test_build_reads_inputs_only_from_the_snapshot(self):
         script = (rd.HERE / "build_discovery_guest.sh").read_text()
-        switch = script.find('here="$snap/1379-lab-discovery"\nboot="$snap/1379-lab-boot"\n')
+        switch = script.find('here="$snap/1379-lab-discovery"\nboot="$snap/1379-lab-boot"\n'
+                             'capture="$snap/1379-lab-capture"\n')
         self.assertNotEqual(switch, -1)
         self.assertLess(switch, script.index("cp -al"))
-        after = script[switch:].split("\n", 2)[2]
-        self.assertNotRegex(after, r"(^|\n)(here|boot)=")
+        after = script[switch:].split("\n", 3)[3]
+        self.assertNotRegex(after, r"(^|\n)(here|boot|capture)=")
 
     def test_readme_runs_every_case_in_both_rounds(self):
         text = (rd.HERE / "README.md").read_text()
@@ -925,11 +934,15 @@ class DevelopmentModeTests(unittest.TestCase):
         self.assertEqual((alone / "DEVELOPMENT-ONLY").read_text().splitlines(), [AUDIT_STAMP])
         self.assertEqual((alone / "build-mode.txt").read_text().split(), ["-DBOOK2_LAB_DEV_SECCOMP_LOG"])
         self.assertFalse(dev_symbols(alone / "supervisor"))
-        # The runner refuses a stamped build with and without its development switch, as an incremental one.
+        # Never evidence: the runner refuses a stamped build without its development switch. With it, a
+        # build stamped only for its trace or audit runs as a development run; an incremental stamp, here
+        # beside the other two, is refused either way.
         for build in (out, alone):
-            for development in (False, True):
-                with self.assertRaisesRegex(ValueError, "development-only build"):
-                    rd.verify_build(build, "sim.cpio", development=development)
+            with self.assertRaisesRegex(ValueError, "development-only build"):
+                rd.verify_build(build, "sim.cpio")
+        with self.assertRaisesRegex(ValueError, "development-only build"):
+            rd.verify_build(out, "sim.cpio", development=True)
+        rd.verify_build(alone, "sim.cpio", development=True)
         # A switch given twice, or one the script does not know, is refused before anything is built.
         for options in (("--dev-audit", "--dev-audit"), ("--dev-trace", "--kernel-only", "--dev-trace"),
                         ("--kernel-only", "--kernel-only"), ("--dev",), ("--dev-trace=1",)):
@@ -968,8 +981,8 @@ class DevelopmentModeTests(unittest.TestCase):
         # An input that defines a mode macro in source would bypass both: it is refused from the snapshot.
         copy = root / "lab-copy"
         ignore = shutil.ignore_patterns("__pycache__")
-        for name in ("1379-lab-discovery", "1379-lab-boot"):
-            shutil.copytree(rd.HERE.parent / name, copy / name, ignore=ignore)
+        for name in ("1379-lab-discovery", "1379-lab-boot", "1379-lab-capture"):
+            shutil.copytree(rd.HERE.parent / name, copy / name, ignore=shutil.ignore_patterns("__pycache__", "target"))
         lab = copy / "1379-lab-discovery"
         for source, line in (("guest/stream_worker.cpp", "#define BOOK2_LAB_DEV_RECORD_ALL"),
                              ("lab/lab_contract.cpp", "#  undef  BOOK2_LAB_EVIDENCE"),
@@ -1225,6 +1238,138 @@ class HelperBuildTests(unittest.TestCase):
         lab_list = script.split('>"$out/lab.list"', 1)[1].split('"$out/gen_init_cpio" "$out/lab.list"', 1)[0]
         self.assertIn("/lab/rgb-helper", lab_list)
         self.assertEqual(script.count("/lab/rgb-helper"), 1)
+
+
+class LauncherBuildTests(unittest.TestCase):
+    """The RGB phase launcher: built from the crate's snapshot and staged in the lab image."""
+
+    def test_build_stages_the_launcher_in_the_lab_image(self):
+        script = (rd.HERE / "build_discovery_guest.sh").read_text()
+        build = script.split("# The RGB phase launcher", 1)[1].split("\nfi\n", 1)[0]
+        # Rust 1.88.0 from the snapshot's lockfile alone, offline, with no flag from the environment.
+        self.assertIn('[[ $(cargo +1.88.0 --version) == "cargo 1.88.0 "* ]]', build)
+        self.assertIn("env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTC_WRAPPER "
+                      "CARGO_TARGET_DIR=\"$out/cargo-target\" cargo +1.88.0 build --locked --offline --release "
+                      "--manifest-path \"$capture/Cargo.toml\" --example rgb_phase", build)
+        self.assertIn('needed_gate "$launcher" "$out/rgb-phase-dynamic.txt" ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1',
+                      build)
+        self.assertIn("RGB phase launcher keeps a build rpath", build)
+        # Root-owned 0755 in /lab beside the helper, in the lab image only.
+        self.assertIn('"file /lab/rgb-phase $out/rgb-phase.d/rgb-phase 755 0 0"', script)
+        self.assertEqual(script.count("/lab/rgb-phase "), 1)
+        self.assertEqual(script.count("/lab/rgb-phase"), 1)
+        # Built only where libcamera is, in the helper's block: a kernel-only build has neither.
+        between = script.split("# The RGB helper", 1)[1].split("# The RGB phase launcher", 1)[0]
+        self.assertNotIn("\nfi\n", between)
+
+    def test_supervisor_knows_the_rgb_cases(self):
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        table = supervisor.split("const std::vector<RgbCase> kRgbCases = {", 1)[1].split("};", 1)[0]
+        self.assertEqual(re.findall(r'\{"(rgb-[a-z-]+)"', table), list(rd.RGB_CASES))
+        self.assertEqual(len(rd.RGB_CASES), 13)
+        self.assertIn('constexpr const char *kLauncherPath = "/lab/rgb-phase";', supervisor)
+        self.assertIn('constexpr const char *kJournal = "/run/book2-lab/journal";', supervisor)
+        # The parameter line the launcher parses, with the plan's frame budget and deadline.
+        self.assertIn('" frames=16 deadline-ms=10000\\n"', supervisor)
+        # No case arms a fault the stream lab does not know, and none moves the front port.
+        faults = set(re.findall(r'"([a-z0-9-]+)"', table)) - set(rd.RGB_CASES)
+        stream = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text().split(
+            "const std::vector<StreamCase> kStreamCases = {", 1)[1].split("};", 1)[0]
+        known = set(re.findall(r'"([a-z0-9-]+)(?: [0-9]+)?"', stream))
+        self.assertLessEqual(faults, known)
+        self.assertNotIn("front_port", table)
+
+
+def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=(), drop=None, effects=2):
+    """A development receipt of an RGB case as the supervisor prints it."""
+    spec = rd.RGB_CASES[case]
+    faults = spec.faults if faults is None else faults
+    events = list(rd.PREFIX) + ["VBLANK 63591", "RESERVED"] + [f"FAULT_ARMED {f}" for f in faults]
+    for n in range(1, (spec.launches if launches is None else launches) + 1):
+        events += [f"HOME_BOUND {n}", "LAUNCHER_FDS 0,1,2,3",
+                   f"HELPER launch={n} exited 0 stages=1,2,3 stop=0 frames=2 seq=0,1 digest={'a' * 64}",
+                   "GUARD discovery admit", "GUARD configure admit", f"BOUND_CHECK {n} home=empty verdict=same"]
+        events += [f"PORTS {p} sensor=off receiver=0 backend=0" for p in range(4)]
+        events += ["RGB_PHASE unjudged", "LAUNCHER_EXITED 0"]
+    events += list(extra)
+    if drop is not None:
+        events = [e for e in events if not e.startswith(drop)]
+    prefix = f"{rd.PROTOCOL} {nonce} "
+    lines = ["[    0.000000] Linux version 7.3.5 (guest)"] + [prefix + e for e in events]
+    lines += [prefix + f"EFFECT {i} 1 {role} ctrl x 0x1=0" for i, role in
+              zip(range(1, effects + 1), ("supervisor", "launcher", "other", "kernel"))]
+    lines.append(prefix + f"EFFECTS_END {effects} dropped=0")
+    return "\n".join(lines) + "\n"
+
+
+class RgbDevelopmentTests(unittest.TestCase):
+    """Until the classifier exists an RGB case is a development run on a development build, unjudged."""
+
+    def test_rgb_cases_boot_the_lab_image(self):
+        self.assertEqual(len(rd.RGB_CASES), 13)
+        self.assertEqual(set(rd.RGB_CASES) & set(rd.CASES), set())
+        self.assertEqual(set(rd.RGB_CASES) & set(rd._stream().STREAM_CASES), set())
+        for case in rd.RGB_CASES:
+            self.assertEqual(rd.case_image(case), ("lab.cpio", ()))
+        self.assertEqual(rd.RGB_CASES["rgb-twice"].launches, 2)
+        self.assertEqual(sum(c.launches for c in rd.RGB_CASES.values()), 14)
+        args = rd.qemu_args(Path("/tmp/opencode/k"), Path("/tmp/opencode/lab.cpio"), Path("/tmp/opencode/s"),
+                            "rgb-burst", NONCE)
+        self.assertIn("book2_case=rgb-burst", args[-1])
+
+    def test_a_development_receipt_parses_and_is_unjudged(self):
+        for case in ("rgb-burst", "rgb-twice", "rgb-imgu-stop-timeout"):
+            receipt = rd.check_rgb_development(rgb_serial(case), NONCE, case, 0)
+            self.assertEqual(receipt.events[:4], rd.PREFIX)
+            self.assertEqual(receipt.events.count("RGB_PHASE unjudged"), rd.RGB_CASES[case].launches)
+            self.assertEqual(len(receipt.effects), 2)
+            self.assertTrue(receipt.effects[1].startswith("EFFECT 2 1 launcher "))
+        # Every role the dump can print, the launcher's included, is kept as it is.
+        receipt = rd.check_rgb_development(rgb_serial(effects=4), NONCE, "rgb-burst", 0)
+        self.assertEqual([e.split()[3] for e in receipt.effects], ["supervisor", "launcher", "other", "kernel"])
+
+    def test_a_malformed_development_receipt_is_refused(self):
+        bad = {
+            "nonce": (rgb_serial(nonce="f" * 32), "rgb-burst", 0),
+            "exit": (rgb_serial(), "rgb-burst", 1),
+            "a supervisor error": (rgb_serial(extra=("ERROR_LAUNCH",)), "rgb-burst", 0),
+            "a fault not the case's": (rgb_serial("rgb-burst", faults=("dma-halt-never",)), "rgb-burst", 0),
+            "faults missing": (rgb_serial("rgb-front-halt-never", faults=()), "rgb-front-halt-never", 0),
+            "a launch missing": (rgb_serial("rgb-twice", launches=1), "rgb-twice", 0),
+            "a launch too many": (rgb_serial("rgb-burst", launches=2), "rgb-burst", 0),
+            "no PORTS": (rgb_serial(drop="PORTS"), "rgb-burst", 0),
+            "no outcome": (rgb_serial(drop="RGB_PHASE"), "rgb-burst", 0),
+            "no guard line": (rgb_serial(drop="GUARD"), "rgb-burst", 0),
+            "no exit": (rgb_serial(drop="LAUNCHER_EXITED"), "rgb-burst", 0),
+            "an unknown case": (rgb_serial(), "rgb-other", 0),
+            "a kernel warning": (rgb_serial().replace("(guest)", "(guest)\nWARNING: x"), "rgb-burst", 0),
+            "a judged outcome": (rgb_serial().replace("RGB_PHASE unjudged", "RGB_PHASE released"), "rgb-burst", 0),
+            "effects counted wrong": (rgb_serial().replace("EFFECTS_END 2", "EFFECTS_END 3"), "rgb-burst", 0),
+        }
+        for name, (text, case, code) in bad.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                rd.check_rgb_development(text, NONCE, case, code)
+
+    def test_rgb_cases_are_development_runs_only(self):
+        root = lab_scratch(self)
+        build = root / "build"
+        build.mkdir()
+        lines = []
+        for name in rd.EVIDENCE_IMAGES:
+            (build / name).write_text(f"{name}\n")
+            lines.append(f"{hashlib.sha256((build / name).read_bytes()).hexdigest()}  {name}\n")
+        (build / "build.sha256").write_text("".join(lines))
+        with unittest.mock.patch.object(rd, "vm_guard"):
+            # On an evidence build, and without the switch, an RGB case is refused before any boot.
+            for development in (False, True):
+                with self.assertRaisesRegex(ValueError, "RGB cases are development runs"):
+                    rd.run_discovery(build, root / f"receipt-{development}", "rgb-burst", development)
+                self.assertFalse((root / f"receipt-{development}").exists())
+            (build / "DEVELOPMENT-ONLY").write_text("development trace build (BOOK2_LAB_DEV_RECORD_ALL): not evidence\n")
+            with self.assertRaisesRegex(ValueError, "RGB cases are development runs"):
+                rd.run_discovery(build, root / "receipt", "rgb-burst")
+            self.assertFalse((root / "receipt").exists())
+            self.assertEqual(rd.verify_build(build, "lab.cpio", development=True)[1], build / "lab.cpio")
 
 
 if __name__ == "__main__":

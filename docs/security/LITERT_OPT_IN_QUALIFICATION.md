@@ -114,10 +114,21 @@ of install they used to admit. Both fail closed and affect LiteRT only;
   trusted reads. If LightDM is stopped, prepare the view with
   `sudo irlume login lightdm-prestart lightdm.service`. If LightDM is running,
   its current invocation must have the prepared PAM view and source
-  directories mounted read-only. Preparing files or reloading systemd
-  does not update those mounts. If they are missing or stale, restart
-  LightDM to prepare and mount the view. Save your work first: this ends
-  active graphical sessions. To roll back, follow
+  directories mounted read-only. The launch record must show that the
+  view covers the PAM services that invocation loaded and that it
+  applies remote-seat restrictions if XDMCP or VNC is enabled.
+  Preparing files or reloading systemd does not update a running
+  invocation. Restart LightDM if preflight reports missing or stale
+  launch evidence, or says the running view does not cover the loaded
+  services or remote-seat settings. Correct any configuration mismatch
+  before restarting. Save your work first: the restart ends
+  active graphical sessions. If it still refuses, check
+  `journalctl -u lightdm.service` for the managed-start error. The
+  launch check supports the stock D-Bus service with
+  `BusName=org.freedesktop.DisplayManager`, without extra start arguments
+  or non-default XDG configuration paths. Its configuration
+  sources must be readable by all users under the existing managed-start
+  rules. An unverified launch cannot pass LiteRT preflight. To roll back, follow
   [Rollback and legacy downgrade](#rollback-and-legacy-downgrade): confirm
   active Hybrid before any package replacement, and run its legacy
   downgrade check before replacing the capable base with a stable-only
@@ -259,14 +270,18 @@ The next step depends on the row.
   [Debian 12 admission tightening](#debian-12-admission-tightening)
   describes, rather than a recorded recipe. Prepare the view before
   preflight when LightDM is stopped. For running LightDM, preflight
-  verifies the actual mounts; restart it if preflight reports missing
-  or stale mounts.
+  verifies the actual mounts and the running launch's PAM coverage.
+  Follow the restart guidance above if either check refuses.
 
 Then run the preflight:
 
 ```sh
 sudo irlume auth backend preflight litert
 ```
+
+On Arch, preflight verifies that eligible mount dependencies name mount
+units systemd has loaded from unit files. A dependency named for a
+possible mount is not enough if systemd has no matching unit file loaded.
 
 A passing preflight is not a sign-in or qualification result. Select LiteRT
 with `sudo irlume auth backend set litert --yes` only under the rollback

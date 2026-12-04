@@ -188,8 +188,12 @@ impl<H: Host> Host for Recording<H> {
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<(), (PathBuf, io::Error)> {
+    ) -> Result<super::loaded_services::CoveredView, (PathBuf, io::Error)> {
         self.inner.pam_view(record, module)
+    }
+
+    fn lightdm_services(&mut self) -> io::Result<Vec<u8>> {
+        self.inner.lightdm_services()
     }
 
     fn lightdm_mounts(&mut self, pid: u32) -> io::Result<super::LightDmMounts> {
@@ -307,8 +311,12 @@ impl<H: Host> Host for &mut H {
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<(), (PathBuf, io::Error)> {
+    ) -> Result<super::loaded_services::CoveredView, (PathBuf, io::Error)> {
         (**self).pam_view(record, module)
+    }
+
+    fn lightdm_services(&mut self) -> io::Result<Vec<u8>> {
+        (**self).lightdm_services()
     }
 
     fn lightdm_mounts(&mut self, pid: u32) -> io::Result<super::LightDmMounts> {
@@ -428,18 +436,26 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
             }
         }
     }
-    // LightDM's unit, for a private-view row: recorded only as the packaged
-    // drop-in configures it, so no value an administrator set is written.
-    if let Some(unit) = &snapshot.lightdm {
+    // Replay models a stopped LightDM, so verify the loaded settings for
+    // its next launch before keeping only stock launch and drop-in values.
+    let lightdm_object = if let Some((unit, seen)) = snapshot
+        .lightdm
+        .as_ref()
+        .zip(snapshot.display_manager.as_ref())
+    {
         if let Some(difference) = lightdm_unit_difference(unit) {
             return Err(format!("lightdm.service: {difference}; not captured"));
         }
-    }
-    let lightdm_object = snapshot
-        .lightdm
-        .as_ref()
-        .and(snapshot.display_manager.as_ref())
-        .map(|seen| seen.object.clone());
+        if let Some(reason) = adapter
+            .unprovable_launch(&seen.object)
+            .map_err(|_| "lightdm.service: could not verify stock launch settings; not captured")?
+        {
+            return Err(format!("lightdm.service: {reason}; not captured"));
+        }
+        Some(seen.object.clone())
+    } else {
+        None
+    };
     let recording = adapter.host;
 
     let mut running = Map::new();
@@ -618,36 +634,71 @@ fn parsed(output: &Output, property: &str) -> Result<Value, String> {
 /// A property of LightDM's unit as the fixture keeps it, once admission's
 /// own comparison found the packaged drop-in's configuration: the drop-in
 /// list, binds and exec paths as they are, the requirement and ordering on
-/// the preparing unit alone, and the view check alone of the pre-start
-/// commands, its times and pid cleared. `None` for any other property.
+/// the preparing unit alone, and the verified stock launch properties.
+/// Keep only packaged hook rows, with command times and pids cleared.
 fn lightdm_allowed(property: &str, mut value: Value) -> Option<Value> {
     use super::admit::LIGHTDM_PREPARE;
     match property {
-        "Unit.DropInPaths" | "Service.BindReadOnlyPaths" | "Service.ExecPaths" => Some(value),
+        "Unit.DropInPaths"
+        | "Service.BindReadOnlyPaths"
+        | "Service.ExecPaths"
+        | "Service.Type"
+        | "Service.BusName" => Some(value),
         "Unit.Requires" | "Unit.After" => {
             value["data"] = json!([LIGHTDM_PREPARE]);
             Some(value)
         }
-        "Service.ExecStartPreEx" => {
-            let rows: Vec<Value> = value["data"]
-                .as_array()?
-                .iter()
-                .filter(|row| row[1] == json!(["/usr/bin/irlume", "login", "lightdm-view-check"]))
-                .map(|row| {
-                    let mut row = row.clone();
-                    if let Some(fields) = row.as_array_mut() {
-                        for field in fields.iter_mut().take(8).skip(3) {
-                            *field = json!(0);
-                        }
-                    }
-                    row
-                })
-                .collect();
-            value["data"] = json!(rows);
-            Some(value)
-        }
+        // Only the rows the packaged drop-in adds: anything an
+        // administrator set is left out.
+        "Service.ExecStartPreEx" => packaged_rows(
+            value,
+            &[
+                json!(["/usr/bin/irlume", "login", "lightdm-view-check"]),
+                json!([
+                    "/usr/bin/irlume",
+                    "login",
+                    "lightdm-managed-prepare",
+                    "lightdm.service"
+                ]),
+            ],
+        ),
+        "Service.ExecStartEx" => packaged_rows(
+            value,
+            &[json!(["/usr/sbin/lightdm"]), json!(["/usr/bin/lightdm"])],
+        ),
+        "Service.ExecStartPostEx" => packaged_rows(
+            value,
+            &[json!([
+                "/usr/bin/irlume",
+                "login",
+                "lightdm-managed-commit",
+                "lightdm.service"
+            ])],
+        ),
         _ => None,
     }
+}
+
+/// The rows of an `Exec*Ex` list whose program and argument vector are one
+/// of `argv`, each run from its first argument, with their times and pid
+/// zeroed.
+fn packaged_rows(mut value: Value, argv: &[Value]) -> Option<Value> {
+    let rows: Vec<Value> = value["data"]
+        .as_array()?
+        .iter()
+        .filter(|row| argv.contains(&row[1]) && row[1][0] == row[0])
+        .map(|row| {
+            let mut row = row.clone();
+            if let Some(fields) = row.as_array_mut() {
+                for field in fields.iter_mut().take(8).skip(3) {
+                    *field = json!(0);
+                }
+            }
+            row
+        })
+        .collect();
+    value["data"] = json!(rows);
+    Some(value)
 }
 
 /// What the fixture keeps of a property's standard error: a diagnostic the

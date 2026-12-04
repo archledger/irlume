@@ -29,6 +29,7 @@ use std::process::{ExitStatus, Output};
 use std::time::{Duration, Instant};
 
 use super::backend_systemd::admit::{Identity, DISPLAY_MANAGER, SERVICE_UNIT, SOCKET_UNIT};
+use super::backend_systemd::loaded_services::CoveredView;
 use super::backend_systemd::pam::{record_error, CheckError, ShippedFile, ShippedRecord, Wiring};
 use super::backend_systemd::{LightDmMounts, Tool, BUS, CHECKER_FLAG, MANAGER};
 
@@ -90,6 +91,18 @@ pub(super) struct Script {
     pub pacman_conf_replaced: bool,
     /// The manager has no unit of this name loaded.
     pub unloaded: BTreeSet<&'static str>,
+    /// The mount units the manager holds, by name: their `LoadState` and
+    /// `FragmentPath` (empty for none). A name not here is not loaded.
+    /// [`Scripted::on`] starts from the two mounts both captures' edges
+    /// name, `-.mount` and `tmp.mount`, each loaded from a unit file, as
+    /// systemd's derivation of those edges requires.
+    pub mounts: BTreeMap<&'static str, (&'static str, &'static str)>,
+    /// The mount object of this name answers this `Id` instead.
+    pub mount_ids: BTreeMap<&'static str, &'static str>,
+    /// Mount properties, by unit and member, the manager does not answer.
+    pub mount_missing: BTreeSet<(&'static str, &'static str)>,
+    /// What `busctl` prints when `GetUnit` of this unit fails otherwise.
+    pub get_unit_errors: BTreeMap<&'static str, &'static str>,
     /// A stop of this unit is refused, as a failed job is.
     pub stop_refused: BTreeSet<&'static str>,
     /// A stop of this unit is accepted and changes nothing.
@@ -162,6 +175,18 @@ pub(super) struct Script {
     pub lightdm_mounts: VecDeque<Result<LightDmMounts, io::ErrorKind>>,
     pub lightdm_invocations: VecDeque<u8>,
     pub lightdm_mounts_lost_when_stopped: bool,
+    /// The services record LightDM's commit hook published, or how its
+    /// read fails. `None`: a record naming the launch
+    /// [`Scripted::observe_running_lightdm`] reports and LightDM's three
+    /// default services.
+    pub loaded_services: Option<Result<String, io::ErrorKind>>,
+    /// The record is gone once irlumed is stopped.
+    pub loaded_services_lost_when_stopped: bool,
+    /// The services the private view's policy lists; `None`: LightDM's
+    /// three defaults.
+    pub view_services: Option<Vec<&'static str>>,
+    /// The view's policy blocks remote seats.
+    pub view_blocked: bool,
     /// The view's failure is the package-record lookup's, not the file's.
     pub pam_view_record: bool,
     /// What the drop-in's package record says of its bytes.
@@ -232,6 +257,39 @@ impl Scripted {
         }
     }
 
+    /// The services record of a launch, as the commit hook writes it.
+    pub(super) fn loaded_services_record(
+        invocation: u8,
+        main_pid: u32,
+        started: u64,
+        services: &[&str],
+    ) -> String {
+        Self::loaded_services_remote(invocation, main_pid, started, services, false, false)
+    }
+
+    /// The same, with the remote servers the launch's configuration turns on.
+    pub(super) fn loaded_services_remote(
+        invocation: u8,
+        main_pid: u32,
+        started: u64,
+        services: &[&str],
+        xdmcp: bool,
+        vnc: bool,
+    ) -> String {
+        serde_json::json!({
+            "schema": 2,
+            "xdmcp_enabled": xdmcp,
+            "vnc_enabled": vnc,
+            "unit": "lightdm.service",
+            "invocation_id": format!("{invocation:02x}").repeat(16),
+            "main_pid": main_pid,
+            "exec_start_monotonic_us": started,
+            "config_generation": "c".repeat(64),
+            "pam_services": services,
+        })
+        .to_string()
+    }
+
     /// The capture as published, both units running.
     pub(super) fn running() -> Self {
         Self::on(BOOKWORM_252, &DEBIAN_12)
@@ -279,6 +337,10 @@ impl Scripted {
         let script = Script {
             root: true,
             architecture: Some(family.package_manager.architecture_query().2),
+            mounts: BTreeMap::from([
+                ("-.mount", ("loaded", "/run/systemd/generator/-.mount")),
+                ("tmp.mount", ("loaded", "/usr/lib/systemd/system/tmp.mount")),
+            ]),
             ..Script::default()
         };
         Self {
@@ -468,6 +530,15 @@ impl Scripted {
             .map(|unit| (unit.to_owned(), "loaded"))
     }
 
+    /// The mount unit whose object `path` is.
+    fn mount_at(&self, path: &str) -> Option<&'static str> {
+        self.script
+            .mounts
+            .keys()
+            .copied()
+            .find(|name| mount_object(name) == path)
+    }
+
     fn unit(&self, path: &str) -> Option<&'static str> {
         [SERVICE_UNIT, SOCKET_UNIT]
             .into_iter()
@@ -526,6 +597,19 @@ impl Scripted {
             ["--system", "--auto-start=no", "--json=short"],
             "busctl is asked for the system manager, without starting anything, in JSON: {args:?}"
         );
+        // busctl parses options anywhere until `--` (getopt_long): an
+        // argument such as `-.mount` must come after one.
+        let ended = args[3] == "--";
+        assert!(
+            ended || args[4..].iter().all(|arg| !arg.starts_with('-')),
+            "busctl would read an argument as an option: {args:?}"
+        );
+        let args: Vec<&str> = if ended {
+            args[..3].iter().chain(&args[4..]).copied().collect()
+        } else {
+            args.to_vec()
+        };
+        let args = args.as_slice();
         match args[3] {
             "get-property" => {
                 assert_eq!(args[4], BUS, "{args:?}");
@@ -559,6 +643,32 @@ impl Scripted {
                     return match self.fixture["manager"].get(property) {
                         Some(value) => success(value.to_string().as_bytes()),
                         None => failure("Unknown property.\n"),
+                    };
+                }
+                if let Some(mount) = self.mount_at(path) {
+                    let member = |name: &str| format!("{BUS}.Unit {name}");
+                    let text = |data: &str| {
+                        success(
+                            serde_json::json!({"type": "s", "data": data})
+                                .to_string()
+                                .as_bytes(),
+                        )
+                    };
+                    let (load_state, fragment) = self.script.mounts[mount];
+                    if self
+                        .script
+                        .mount_missing
+                        .iter()
+                        .any(|&(unit, member)| (unit, member) == (mount, property))
+                    {
+                        return failure("Unknown property.\n");
+                    }
+                    let id = self.script.mount_ids.get(mount).copied().unwrap_or(mount);
+                    return match format!("{interface} {property}") {
+                        line if line == member("Id") => text(id),
+                        line if line == member("LoadState") => text(load_state),
+                        line if line == member("FragmentPath") => text(fragment),
+                        other => panic!("a mount property outside the contract: {other}"),
                     };
                 }
                 if let Some((unit, load_state)) = self.display_manager_at(path) {
@@ -612,11 +722,16 @@ impl Scripted {
                 );
                 match &args[7..] {
                     ["GetUnit", "s", name] => {
+                        if let Some(error) = self.script.get_unit_errors.get(name) {
+                            return failure(error);
+                        }
                         if self.script.unloaded.contains(name) {
-                            return failure(&format!("Unit {name} not loaded.\n"));
+                            return failure(&format!("Call failed: Unit {name} not loaded.\n"));
                         }
                         let captured = &self.fixture["display_manager"];
-                        let path = if [SERVICE_UNIT, SOCKET_UNIT].contains(name) {
+                        let path = if self.script.mounts.contains_key(name) {
+                            Some(mount_object(name))
+                        } else if [SERVICE_UNIT, SOCKET_UNIT].contains(name) {
                             self.fixture["RUNNING"][name]["object_path"]
                                 .as_str()
                                 .map(str::to_owned)
@@ -635,7 +750,7 @@ impl Scripted {
                             Some(path) => {
                                 success(format!(r#"{{"type":"o","data":["{path}"]}}"#).as_bytes())
                             }
-                            None => failure(&format!("Unit {name} not loaded.\n")),
+                            None => failure(&format!("Call failed: Unit {name} not loaded.\n")),
                         }
                     }
                     ["ListJobs"] => {
@@ -729,6 +844,33 @@ impl Scripted {
                 "type": "as",
                 "data": ["/run/irlume-lightdm"],
             }),
+            // The stock units (Debian 12 lightdm 1.26.0-8
+            // `debian/lightdm.service`, Arch lightdm 1.33.1-1
+            // `lightdm.service`): `BusName=` makes them `Type=dbus`.
+            ("Service", "Type") => serde_json::json!({"type": "s", "data": "dbus"}),
+            ("Service", "BusName") => {
+                serde_json::json!({"type": "s", "data": "org.freedesktop.DisplayManager"})
+            }
+            ("Service", "UnsetEnvironment") => serde_json::json!({"type": "as", "data": []}),
+            ("Service", "ExecStartEx") => {
+                let lightdm = match self.family.package_manager {
+                    irlume_common::backend_platform::PackageManager::Dpkg => "/usr/sbin/lightdm",
+                    irlume_common::backend_platform::PackageManager::Pacman => "/usr/bin/lightdm",
+                };
+                serde_json::json!({
+                    "type": "a(sasasttttuii)",
+                    "data": [[lightdm, [lightdm], [], 0, 0, 0, 0, 0, 0, 0]],
+                })
+            }
+            ("Service", "ExecStartPostEx") => serde_json::json!({
+                "type": "a(sasasttttuii)",
+                "data": [[
+                    "/usr/bin/irlume",
+                    ["/usr/bin/irlume", "login", "lightdm-managed-commit", "lightdm.service"],
+                    ["ignore-failure"],
+                    0, 0, 0, 0, 0, 0, 0
+                ]],
+            }),
             _ => return failure("Unknown property.\n"),
         };
         success(value.to_string().as_bytes())
@@ -766,6 +908,14 @@ fn object_of(unit: &str) -> String {
     format!(
         "/org/freedesktop/systemd1/unit/{}",
         unit.replace('.', "_2e")
+    )
+}
+
+/// The object path systemd gives a mount unit name, which escapes `-` too.
+fn mount_object(unit: &str) -> String {
+    format!(
+        "/org/freedesktop/systemd1/unit/{}",
+        unit.replace('-', "_2d").replace('.', "_2e")
     )
 }
 
@@ -1111,7 +1261,7 @@ impl super::backend_systemd::Host for Scripted {
         &mut self,
         _record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<(), (PathBuf, io::Error)> {
+    ) -> Result<CoveredView, (PathBuf, io::Error)> {
         self.log.push("pam-view".to_owned());
         assert_eq!(
             module,
@@ -1131,7 +1281,37 @@ impl super::backend_systemd::Host for Scripted {
                 record_error(&io::Error::new(kind, "scripted")),
             )),
             Some((file, kind)) => Err((PathBuf::from(file), io::Error::from(kind))),
-            None => Ok(()),
+            None => Ok(CoveredView {
+                services: self
+                    .script
+                    .view_services
+                    .clone()
+                    .unwrap_or_else(|| vec!["lightdm", "lightdm-autologin", "lightdm-greeter"])
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                blocked: self.script.view_blocked,
+            }),
+        }
+    }
+
+    fn lightdm_services(&mut self) -> io::Result<Vec<u8>> {
+        self.log.push("lightdm-services".to_owned());
+        if self.script.loaded_services_lost_when_stopped
+            && self.phase(SERVICE_UNIT) == Phase::Stopped
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        match &self.script.loaded_services {
+            Some(Ok(text)) => Ok(text.clone().into_bytes()),
+            Some(Err(kind)) => Err((*kind).into()),
+            None => Ok(Self::loaded_services_record(
+                1,
+                42,
+                123_456,
+                &["lightdm", "lightdm-autologin", "lightdm-greeter"],
+            )
+            .into_bytes()),
         }
     }
 

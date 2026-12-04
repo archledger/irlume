@@ -16,8 +16,9 @@
 //! invocation, main process and monotonic start the manager reports and
 //! publishes the public receipt the verdict machine reads.
 //!
-//! Every failure publishes nothing, and the drop-in's `-` prefix keeps
-//! LightDM running: no receipt means `Unknown`, and the existing rule decides.
+//! If the receipt cannot be published the verdict is `Unknown`. Failures
+//! that affect only the services record leave the receipt intact. The
+//! drop-in's `-` prefix keeps LightDM running if either record fails.
 //! The producer reads `/proc` for its own target only; readers never do.
 //!
 //! Residual, recorded in the design: a root writer that changes the
@@ -31,6 +32,10 @@ use std::path::{Path, PathBuf};
 use super::loader::{self, Profile};
 use super::system::{read_trusted_text, MANAGED_RUN, RECEIPT_NAME};
 use super::{Receipt, LIGHTDM_UNIT, SCHEMA_VERSION};
+use crate::backend_systemd::loaded_services::{
+    LoadedServices, LOADED_SERVICES_NAME, LOADED_SERVICES_SCHEMA,
+};
+use crate::backend_systemd::LIGHTDM_BUS_NAME;
 
 /// The prepare-time record, private to root.
 pub(crate) const PREPARED_NAME: &str = "managed-start.prepared.json";
@@ -194,8 +199,13 @@ pub(crate) fn run(action: &str, args: &[String]) -> std::process::ExitCode {
 /// Record the configuration LightDM is about to load.
 pub(crate) fn prepare(host: &dyn Host, unit: &str) -> Result<(), String> {
     runtime_root(host, true)?;
-    // A new launch retires whatever the previous one published.
-    retire(host)?;
+    // A new launch retires whatever the previous one published. The
+    // services record's cleanup never holds up the remote-server receipt:
+    // if it fails, commit withholds this launch's services record.
+    retire_receipt(host)?;
+    if let Err(error) = retire_services(host) {
+        eprintln!("[login] LightDM managed start: {error}");
+    }
     supported_unit(unit)?;
     let invocation_id = invocation(host)?;
     let profile = Profile::from_environment(
@@ -221,7 +231,8 @@ pub(crate) fn prepare(host: &dyn Host, unit: &str) -> Result<(), String> {
 /// public receipt.
 pub(crate) fn commit(host: &dyn Host, unit: &str) -> Result<Receipt, String> {
     runtime_root(host, false)?;
-    retire(host)?;
+    retire_receipt(host)?;
+    let services_retired = retire_services(host);
     supported_unit(unit)?;
     let invocation_id = invocation(host)?;
     let main_pid: u32 = host
@@ -242,7 +253,7 @@ pub(crate) fn commit(host: &dyn Host, unit: &str) -> Result<Receipt, String> {
     {
         return Err("the prepared record names another launch".into());
     }
-    let before = launch(host, unit, &invocation_id, main_pid)?;
+    let (before, bus_before) = launch(host, unit, &invocation_id, main_pid)?;
     let target = host.target(main_pid)?;
     supported_target(host, &target)?;
     let profile = Profile::from_environment(
@@ -259,7 +270,8 @@ pub(crate) fn commit(host: &dyn Host, unit: &str) -> Result<Receipt, String> {
         return Err("LightDM's configuration changed while it loaded".into());
     }
     // The second sample proves the facts above describe this same launch.
-    if launch(host, unit, &invocation_id, main_pid)? != before {
+    let (after, bus_after) = launch(host, unit, &invocation_id, main_pid)?;
+    if after != before {
         return Err("the launch changed while it was being bound".into());
     }
     let receipt = Receipt {
@@ -278,6 +290,36 @@ pub(crate) fn commit(host: &dyn Host, unit: &str) -> Result<Receipt, String> {
     receipt.validate()?;
     let text = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
     publish(&host.runtime().join(RECEIPT_NAME), &text, 0o644)?;
+    // Without a clean slot the services record is not published; the
+    // receipt above stands.
+    services_retired?;
+    // `Type=dbus` orders this commit after the load only for the name
+    // LightDM takes once its configuration is loaded (LIGHTDM_BUS_NAME,
+    // `display-manager-service.c`, 1.26 and 1.33). The services record
+    // requires it in both samples; the receipt keeps its earlier rule.
+    if bus_before != LIGHTDM_BUS_NAME || bus_after != LIGHTDM_BUS_NAME {
+        return Err(format!(
+            "{unit} does not consistently use BusName={LIGHTDM_BUS_NAME}; no services record"
+        ));
+    }
+    // The PAM services the same bytes name, for this same launch. Without
+    // it LiteRT is not admitted while this launch runs; the receipt stands.
+    let services = LoadedServices {
+        schema: LOADED_SERVICES_SCHEMA,
+        unit: unit.into(),
+        invocation_id: receipt.invocation_id.clone(),
+        main_pid,
+        exec_start_monotonic_us: before,
+        config_generation: receipt.config_generation.clone(),
+        pam_services: observed
+            .pam_services
+            .ok_or("a LightDM PAM service is not a plain name; no services record")?,
+        xdmcp_enabled: observed.xdmcp_enabled,
+        vnc_enabled: observed.vnc_enabled,
+    };
+    services.validate()?;
+    let text = serde_json::to_string(&services).map_err(|e| e.to_string())?;
+    publish(&host.runtime().join(LOADED_SERVICES_NAME), &text, 0o644)?;
     Ok(receipt)
 }
 
@@ -307,9 +349,10 @@ struct Launch {
     invocation_id: String,
     exec_start_monotonic_us: u64,
     unit_type: String,
+    bus_name: String,
 }
 
-const LAUNCH_PROPERTIES: [&str; 7] = [
+pub(super) const LAUNCH_PROPERTIES: [&str; 8] = [
     "LoadState",
     "ActiveState",
     "SubState",
@@ -317,12 +360,16 @@ const LAUNCH_PROPERTIES: [&str; 7] = [
     "InvocationID",
     "ExecMainStartTimestampMonotonic",
     "Type",
+    // systemd refuses to load a `Type=dbus` unit without one
+    // (`service_verify`, v252 and v262.2), so a unit this commit accepts
+    // always prints it.
+    "BusName",
 ];
 
 /// Strictly parse `systemctl show` output for [`LAUNCH_PROPERTIES`]: every
 /// property exactly once and nothing else.
 fn parse_launch(text: &str) -> Option<Launch> {
-    let mut values: [Option<&str>; 7] = [None; 7];
+    let mut values = [None; LAUNCH_PROPERTIES.len()];
     for line in text.lines() {
         let (name, value) = line.split_once('=')?;
         let slot = LAUNCH_PROPERTIES.iter().position(|p| *p == name)?;
@@ -330,7 +377,7 @@ fn parse_launch(text: &str) -> Option<Launch> {
             return None;
         }
     }
-    let [Some(load), Some(active), Some(sub), Some(pid), Some(invocation), Some(start), Some(kind)] =
+    let [Some(load), Some(active), Some(sub), Some(pid), Some(invocation), Some(start), Some(kind), Some(bus)] =
         values
     else {
         return None;
@@ -348,6 +395,7 @@ fn parse_launch(text: &str) -> Option<Launch> {
         invocation_id: invocation.into(),
         exec_start_monotonic_us: digits(start)?,
         unit_type: kind.into(),
+        bus_name: bus.into(),
     })
 }
 
@@ -357,7 +405,13 @@ fn parse_launch(text: &str) -> Option<Launch> {
 /// starts that command only after LightDM took its bus name. LightDM takes
 /// it after loading configuration; any other type could run the commit
 /// before the load and bind bytes LightDM had not read yet.
-fn launch(host: &dyn Host, unit: &str, invocation_id: &str, main_pid: u32) -> Result<u64, String> {
+/// Returns the launch's monotonic start and the unit's bus name.
+fn launch(
+    host: &dyn Host,
+    unit: &str,
+    invocation_id: &str,
+    main_pid: u32,
+) -> Result<(u64, String), String> {
     let seen = parse_launch(&host.launch(unit)?)
         .ok_or("the manager's view of LightDM is incomplete or malformed")?;
     if seen.unit_type != "dbus" {
@@ -375,7 +429,7 @@ fn launch(host: &dyn Host, unit: &str, invocation_id: &str, main_pid: u32) -> Re
     {
         return Err("the manager does not report this launch in its start-post phase".into());
     }
-    Ok(seen.exec_start_monotonic_us)
+    Ok((seen.exec_start_monotonic_us, seen.bus_name))
 }
 
 /// The records' directory: owned by the trusted user, a real directory and
@@ -417,11 +471,21 @@ fn supported_target(host: &dyn Host, target: &Target) -> Result<(), String> {
 
 /// Remove a receipt left by an earlier launch, so nothing stale stands while
 /// this one is bound.
-fn retire(host: &dyn Host) -> Result<(), String> {
+fn retire_receipt(host: &dyn Host) -> Result<(), String> {
     match std::fs::remove_file(host.runtime().join(RECEIPT_NAME)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("retire the previous receipt: {e}")),
+    }
+}
+
+/// Remove a services record left by an earlier launch. A failure is the
+/// services record's alone.
+fn retire_services(host: &dyn Host) -> Result<(), String> {
+    match std::fs::remove_file(host.runtime().join(LOADED_SERVICES_NAME)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("retire the previous {LOADED_SERVICES_NAME}: {e}")),
     }
 }
 
@@ -597,7 +661,8 @@ mod tests {
     fn start_post(pid: u32) -> String {
         format!(
             "LoadState=loaded\nActiveState=activating\nSubState=start-post\nMainPID={pid}\n\
-             InvocationID={INVOCATION}\nExecMainStartTimestampMonotonic=15720777\nType=dbus\n"
+             InvocationID={INVOCATION}\nExecMainStartTimestampMonotonic=15720777\nType=dbus\n\
+             BusName=org.freedesktop.DisplayManager\n"
         )
     }
 
@@ -661,6 +726,156 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o644, "public");
+    }
+
+    fn loaded_services(fake: &Fake) -> Option<LoadedServices> {
+        read_trusted_text(&fake.runtime, LOADED_SERVICES_NAME, uid())
+            .map(|text| LoadedServices::parse(text.unwrap().as_bytes()).unwrap())
+    }
+
+    /// The commit also records, for this invocation, the PAM services the
+    /// configuration it proved loaded names. The shared receipt keeps its
+    /// own schema and meaning.
+    #[test]
+    fn commit_records_the_pam_services_this_invocation_loaded() {
+        let fake = Fake::new("services");
+        fake.config(
+            "etc/lightdm/lightdm.conf",
+            "[Seat:*]\npam-service=custom-login\n",
+        );
+        prepare(&fake, LIGHTDM_UNIT).unwrap();
+        let receipt = commit(&fake, LIGHTDM_UNIT).expect("committed");
+        let record = loaded_services(&fake).expect("published");
+        assert_eq!(record.schema, LOADED_SERVICES_SCHEMA);
+        assert_eq!(record.unit, LIGHTDM_UNIT);
+        assert_eq!(record.invocation_id, INVOCATION);
+        assert_eq!(record.main_pid, PID);
+        assert_eq!(record.exec_start_monotonic_us, 15_720_777);
+        assert_eq!(record.config_generation, receipt.config_generation);
+        assert_eq!(
+            record
+                .pam_services
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["custom-login", "lightdm-autologin", "lightdm-greeter"]
+        );
+        assert!(!record.xdmcp_enabled && !record.vnc_enabled);
+        let mode = std::fs::metadata(fake.runtime.join(LOADED_SERVICES_NAME))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644, "public, as the receipt");
+
+        // The next launch retires it before anything else.
+        prepare(&fake, LIGHTDM_UNIT).unwrap();
+        assert!(loaded_services(&fake).is_none());
+    }
+
+    /// The record carries the remote servers the same bytes turn on, as
+    /// LightDM reads them, for admission to compare with the view.
+    #[test]
+    fn the_services_record_names_the_remote_servers_the_launch_loaded() {
+        for (text, xdmcp, vnc) in [
+            ("[XDMCPServer]\nenabled=true\n", true, false),
+            ("[VNCServer]\nenabled=true \n", false, true),
+            ("[XDMCPServer]\nenabled=1\n", false, false),
+        ] {
+            let fake = Fake::new("remote");
+            fake.config("etc/lightdm/lightdm.conf", text);
+            prepare(&fake, LIGHTDM_UNIT).unwrap();
+            commit(&fake, LIGHTDM_UNIT).expect("committed");
+            let record = loaded_services(&fake).expect("published");
+            assert_eq!(
+                (record.xdmcp_enabled, record.vnc_enabled),
+                (xdmcp, vnc),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// Services LightDM does not name plainly leave no services record; the
+    /// remote-server receipt is published as before.
+    #[test]
+    fn unplain_services_publish_the_receipt_but_no_services_record() {
+        let fake = Fake::new("unplain");
+        fake.config(
+            "etc/lightdm/lightdm.conf",
+            "[Seat:*]\npam-service=Odd Name\n",
+        );
+        prepare(&fake, LIGHTDM_UNIT).unwrap();
+        assert!(commit(&fake, LIGHTDM_UNIT).is_err());
+        assert!(read_trusted_text(&fake.runtime, RECEIPT_NAME, uid()).is_some());
+        assert!(loaded_services(&fake).is_none());
+    }
+
+    /// The remote-server receipt is retired and published on its own: a
+    /// services record that cannot be cleaned up fails only the services
+    /// record, which is then not published for this launch.
+    #[test]
+    fn a_services_record_that_cannot_be_retired_leaves_the_receipt_intact() {
+        let fake = Fake::new("retire-services");
+        fake.config("etc/lightdm/lightdm.conf", "[XDMCPServer]\nenabled=false\n");
+        std::fs::create_dir(fake.runtime.join(LOADED_SERVICES_NAME)).unwrap();
+        prepare(&fake, LIGHTDM_UNIT).expect("the receipt's preparation stands");
+        let error = commit(&fake, LIGHTDM_UNIT).expect_err("no services record");
+        assert!(error.contains(LOADED_SERVICES_NAME), "{error}");
+        let receipt = Receipt::from_json(
+            &read_trusted_text(&fake.runtime, RECEIPT_NAME, uid())
+                .expect("published")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt.invocation_id, INVOCATION);
+        assert_eq!(receipt.main_pid, PID);
+        assert!(fake.runtime.join(LOADED_SERVICES_NAME).is_dir());
+    }
+
+    /// The services record is published only for a launch whose unit owns
+    /// LightDM's own bus name: `org.freedesktop.DisplayManager`, which
+    /// LightDM 1.26 and 1.33 take after loading its configuration. The
+    /// remote-server receipt is published as before.
+    #[test]
+    fn a_launch_under_another_bus_name_gets_the_receipt_but_no_services_record() {
+        for bus_name in ["org.example.Other", ""] {
+            let fake = Fake::new("bus-name");
+            fake.config("etc/lightdm/lightdm.conf", "[XDMCPServer]\nenabled=false\n");
+            *fake.manager.borrow_mut() = start_post(PID).replace(
+                "BusName=org.freedesktop.DisplayManager",
+                &format!("BusName={bus_name}"),
+            );
+            prepare(&fake, LIGHTDM_UNIT).unwrap();
+            let error = commit(&fake, LIGHTDM_UNIT).expect_err("no services record");
+            assert!(error.contains("BusName"), "{bus_name:?}: {error}");
+            assert!(
+                read_trusted_text(&fake.runtime, RECEIPT_NAME, uid()).is_some(),
+                "{bus_name:?}"
+            );
+            assert!(loaded_services(&fake).is_none(), "{bus_name:?}");
+        }
+        // The launch sample names it exactly once, as every property.
+        let fake = Fake::new("bus-name-missing");
+        fake.config("etc/lightdm/lightdm.conf", "[XDMCPServer]\nenabled=false\n");
+        *fake.manager.borrow_mut() =
+            start_post(PID).replace("BusName=org.freedesktop.DisplayManager\n", "");
+        prepare(&fake, LIGHTDM_UNIT).unwrap();
+        assert!(commit(&fake, LIGHTDM_UNIT).is_err());
+        assert!(!fake.runtime.join(RECEIPT_NAME).exists());
+    }
+
+    /// A new launch retires the previous launch's receipt and services
+    /// record before either of its own is published.
+    #[test]
+    fn a_new_launch_retires_both_previous_records() {
+        let fake = Fake::new("retire-both");
+        fake.config("etc/lightdm/lightdm.conf", "[XDMCPServer]\nenabled=false\n");
+        prepare(&fake, LIGHTDM_UNIT).unwrap();
+        commit(&fake, LIGHTDM_UNIT).unwrap();
+        assert!(fake.runtime.join(RECEIPT_NAME).is_file());
+        assert!(loaded_services(&fake).is_some());
+        prepare(&fake, LIGHTDM_UNIT).unwrap();
+        assert!(!fake.runtime.join(RECEIPT_NAME).exists());
+        assert!(!fake.runtime.join(LOADED_SERVICES_NAME).exists());
     }
 
     #[test]

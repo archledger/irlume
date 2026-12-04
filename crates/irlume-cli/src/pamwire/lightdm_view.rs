@@ -16,6 +16,9 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 const RUN: &str = "/run/irlume-lightdm";
+/// The LightDM unit backend admission admits and the packaged preparation
+/// unit prepares the view for.
+const LIGHTDM_UNIT: &str = "lightdm.service";
 pub(super) const VIEW: &str = "/run/irlume-lightdm/pam.d";
 const SOURCE: &str = "/run/irlume-lightdm-source/etc";
 const PREFIX: &str = "irlume-lightdm-copy-";
@@ -92,17 +95,14 @@ pub(super) fn run(action: &str, args: &[String]) -> ExitCode {
                 }
                 policy.permit = permit.into();
             }
-            if let Some(previous) = read_regular(&Path::new(RUN).join("policy.json"))? {
-                let previous: Policy =
-                    serde_json::from_str(&previous).map_err(|e| e.to_string())?;
-                // An administrator can invoke this command while LightDM is
-                // still serving its old configuration. Only a positive stopped
-                // unit observation permits relaxing a previous remote view.
-                if previous.blocked && !policy.blocked && !unit_stopped(&previous.unit) {
-                    policy.blocked = true;
-                }
+            match read_regular(&Path::new(RUN).join("policy.json"))? {
+                Some(previous) => carry_forward(
+                    serde_json::from_str(&previous).map_err(|e| e.to_string())?,
+                    policy,
+                    unit_stopped,
+                )?,
+                None => policy,
             }
-            policy
         } else {
             let Some(text) = read_regular(&Path::new(RUN).join("policy.json"))? else {
                 return Ok(());
@@ -218,14 +218,8 @@ fn security_label(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn service_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name != "."
-        && name != ".."
-        && !name.starts_with(PREFIX)
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    debug_assert_eq!(PREFIX, "irlume-lightdm-copy-");
+    crate::backend_systemd::loaded_services::pam_service_name(name)
 }
 
 /// ExecStart's typed D-Bus value avoids parsing systemctl's human escaping.
@@ -303,6 +297,23 @@ fn prospective(unit: &str) -> Result<Policy, String> {
     // sessions or devices. Preserve its actual config arguments, including -c.
     let mut policy = observe_configuration(executable, &argv[1..])?;
     policy.unit = unit.into();
+    Ok(policy)
+}
+
+/// The policy to publish from a new observation and the one already there.
+/// An administrator can invoke this command while LightDM is still serving
+/// its old configuration. Only a positive stopped unit observation permits
+/// relaxing a previous remote view. Which services a running launch loaded
+/// is not decided here: its commit hook records them, bound to that launch,
+/// and LiteRT admission compares them with the view.
+fn carry_forward(
+    previous: Policy,
+    mut policy: Policy,
+    stopped: impl FnOnce(&str) -> bool,
+) -> Result<Policy, String> {
+    if previous.blocked && !policy.blocked && !stopped(&previous.unit) {
+        policy.blocked = true;
+    }
     Ok(policy)
 }
 
@@ -713,6 +724,10 @@ const SOURCE_LINK_DIR: &str = "/run/irlume-lightdm-source/etc";
 /// SHA-256 of its bytes, and hold the bytes of the packaged module at
 /// `packaged`, which must match its package record.
 ///
+/// Returns the services whose roots it verified and whether the policy
+/// blocks remote seats, which LiteRT admission compares with what the
+/// running launch recorded it loaded.
+///
 /// # Errors
 /// The file that failed and why: `NotFound` for a file that is not there,
 /// the reader's error for one that cannot be read or trusted, and
@@ -725,7 +740,7 @@ pub(crate) fn host_view_walk(
     read: crate::backend_systemd::pam::FileRead<'_>,
     record: crate::backend_systemd::pam::ShippedRecord<'_>,
     packaged: &Path,
-) -> Result<(), (PathBuf, std::io::Error)> {
+) -> Result<crate::backend_systemd::loaded_services::CoveredView, (PathBuf, std::io::Error)> {
     let at = |absolute: &str| root.join(absolute.trim_start_matches('/'));
     let invalid = |path: &Path, detail: String| {
         (
@@ -745,6 +760,17 @@ pub(crate) fn host_view_walk(
         return Err(invalid(
             &policy_path,
             "not the generator's policy".to_owned(),
+        ));
+    }
+    // Every LightDM row admits `lightdm.service`, the unit the packaged
+    // preparation names; a policy for another unit describes another launch.
+    if policy.unit != LIGHTDM_UNIT {
+        return Err(invalid(
+            &policy_path,
+            format!(
+                "the policy was prepared for {:?}, not {LIGHTDM_UNIT}",
+                policy.unit
+            ),
         ));
     }
     let module_ok = policy
@@ -817,7 +843,12 @@ pub(crate) fn host_view_walk(
         ));
     }
     match record(packaged) {
-        Ok(Some(record)) if record.matches(&shipped) => Ok(()),
+        Ok(Some(record)) if record.matches(&shipped) => {
+            Ok(crate::backend_systemd::loaded_services::CoveredView {
+                services: policy.services,
+                blocked: policy.blocked,
+            })
+        }
         Ok(Some(_)) => Err(invalid(
             &packaged_path,
             "package record: the packaged module's bytes are not the ones its package shipped"
@@ -980,5 +1011,107 @@ impl ViewWalk<'_> {
             }
             Err(error) => Err((entry, error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irlume_common::backend::Shipped;
+    use std::io;
+
+    const MODULE: &str = "/usr/lib/security/pam_irlume_view.so";
+
+    fn policy(unit: &str, services: &[&str], blocked: bool) -> Policy {
+        Policy {
+            version: 1,
+            blocked,
+            services: services.iter().map(|name| (*name).to_owned()).collect(),
+            permit: "pam_permit.so".into(),
+            unit: unit.into(),
+            session_module: format!("{RUN}/session-{}.so", "a".repeat(64)),
+        }
+    }
+
+    /// Walk a view under a scratch root that holds only `policy.json`.
+    fn walk(written: &Policy) -> (PathBuf, PathBuf, io::Error) {
+        let (root, guard) = crate::testenv::scratch("lightdm-view-unit");
+        let run = root.join(RUN.trim_start_matches('/'));
+        std::fs::create_dir_all(run.join("pam.d")).unwrap();
+        std::fs::write(
+            run.join("policy.json"),
+            serde_json::to_string(written).unwrap(),
+        )
+        .unwrap();
+        let read = |path: &Path| std::fs::read(path);
+        let record = |_: &Path| -> io::Result<Option<Shipped>> {
+            panic!("the walk never reaches the package record here")
+        };
+        let (file, error) = host_view_walk(&root, &read, &record, Path::new(MODULE)).unwrap_err();
+        drop(guard);
+        (run, file, error)
+    }
+
+    /// The policy is LightDM's only for the unit admission admits: every
+    /// LightDM row is `lightdm.service`, which the packaged preparation
+    /// unit names. A policy prepared for another unit, or for none,
+    /// describes some other launch.
+    #[test]
+    fn the_view_walk_binds_the_policy_to_the_admitted_lightdm_unit() {
+        for unit in ["display-manager.service", "sddm.service", ""] {
+            let (run, file, error) = walk(&policy(unit, &["lightdm"], false));
+            assert_eq!(
+                (file, error.kind()),
+                (run.join("policy.json"), io::ErrorKind::InvalidData),
+                "{unit:?}"
+            );
+        }
+        // The admitted unit passes the policy and the walk reads its first
+        // root file, absent here.
+        let (run, file, error) = walk(&policy("lightdm.service", &["lightdm"], false));
+        assert_eq!(
+            (file, error.kind()),
+            (run.join("pam.d/lightdm"), io::ErrorKind::NotFound)
+        );
+    }
+
+    /// While the unit a view was prepared for is not positively stopped, a
+    /// blocked view stays blocked; everything else is the new observation's.
+    /// Which services the running launch loaded is proved by its own record,
+    /// not carried forward here, so a restart that changed them is not held
+    /// to a stale list.
+    #[test]
+    fn a_running_lightdm_keeps_only_a_blocked_view_blocked() {
+        let observed = policy("lightdm.service", &["custom-login"], false);
+        let mut asked = Vec::new();
+        let kept = carry_forward(
+            policy("lightdm.service", &["lightdm", "lightdm-greeter"], true),
+            policy("lightdm.service", &["custom-login"], false),
+            |unit| {
+                asked.push(unit.to_owned());
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(asked, ["lightdm.service"]);
+        assert!(kept.blocked);
+        assert_eq!(kept.services, observed.services);
+    }
+
+    /// Only a positively stopped unit lets a new observation replace the
+    /// previous one outright, which is how the preparation that runs before
+    /// every LightDM start records exactly the configuration it starts with.
+    #[test]
+    fn a_stopped_lightdm_takes_the_new_observation_whole() {
+        let observed = policy("display-manager.service", &["custom-login"], false);
+        let taken = carry_forward(
+            policy("lightdm.service", &["lightdm", "lightdm-greeter"], true),
+            policy("display-manager.service", &["custom-login"], false),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(taken.services, observed.services);
+        assert_eq!(taken.unit, observed.unit);
+        assert!(!taken.blocked);
     }
 }

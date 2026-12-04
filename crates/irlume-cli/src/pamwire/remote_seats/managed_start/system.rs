@@ -130,19 +130,11 @@ pub(crate) fn systemctl_show(unit: &str) -> Result<String, String> {
 }
 
 /// `systemctl show` for the producer's launch sample: state, sub-state,
-/// identity and `Type=` together, bounded like every query.
+/// identity, `Type=` and `BusName=` together, bounded like every query.
 pub(crate) fn systemctl_show_launch(unit: &str) -> Result<String, String> {
     let mut command = Command::new("systemctl");
     command.args(["show", unit, "--no-pager"]);
-    for property in [
-        "LoadState",
-        "ActiveState",
-        "SubState",
-        "MainPID",
-        "InvocationID",
-        "ExecMainStartTimestampMonotonic",
-        "Type",
-    ] {
+    for property in super::producer::LAUNCH_PROPERTIES {
         command.args(["-p", property]);
     }
     let out = irlume_common::process::output_until(&mut command, Instant::now() + SHOW_DEADLINE)

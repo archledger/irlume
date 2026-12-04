@@ -275,9 +275,9 @@ public:
     // A request on a media device; link builds the effect of a link setup.
     int admit_media_request(unsigned long request, const std::function<std::optional<Effect>()> &link,
                             const Recheck &recheck);
-    // After the admitted call returned result, or without one as B03: the
+    // After the admitted call returned result (0 or a negative errno): the
     // recheck owed, and the windows a successful call opens.
-    void settle(std::optional<int> result, const Recheck &recheck);
+    void settle(int result, const Recheck &recheck);
     // Enters the next phase; any other order is refused.
     int admit_phase(Phase next, const Recheck &recheck);
     // Labels the current phase once it has returned without a latch.

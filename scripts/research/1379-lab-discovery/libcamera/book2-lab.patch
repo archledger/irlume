@@ -132,7 +132,7 @@ index 0fd17e5..9e0f963 100644
   * \fn IPAManager::pubKey()
   * \brief Retrieve the IPA module signing public key
 diff --git a/src/libcamera/media_device.cpp b/src/libcamera/media_device.cpp
-index 3f974ea..4dd9b9b 100644
+index 3f974ea..48be806 100644
 --- a/src/libcamera/media_device.cpp
 +++ b/src/libcamera/media_device.cpp
 @@ -7,6 +7,8 @@
@@ -160,7 +160,7 @@ index 3f974ea..4dd9b9b 100644
 +	}
 +	ret = ::ioctl(fd, request, arg);
 +	int saved = errno;
-+	book2lab::guard().settle();
++	book2lab::guard().settle(ret ? -saved : 0);
 +	errno = saved;
 +	return ret;
 +}
@@ -276,7 +276,7 @@ index 17c1b2c..7752ea3 100644
      'byte_stream_buffer.cpp',
      'camera_controls.cpp',
 diff --git a/src/libcamera/pipeline/ipu3/ipu3.cpp b/src/libcamera/pipeline/ipu3/ipu3.cpp
-index 14cab9e..0acac95 100644
+index 14cab9e..016399f 100644
 --- a/src/libcamera/pipeline/ipu3/ipu3.cpp
 +++ b/src/libcamera/pipeline/ipu3/ipu3.cpp
 @@ -35,6 +35,8 @@
@@ -288,7 +288,103 @@ index 14cab9e..0acac95 100644
  #include "cio2.h"
  #include "frames.h"
  #include "imgu.h"
-@@ -882,15 +884,13 @@ bool PipelineHandlerIPU3::match(DeviceEnumerator *enumerator)
+@@ -489,6 +491,11 @@ int PipelineHandlerIPU3::configure(Camera *camera, CameraConfiguration *c)
+ 	V4L2DeviceFormat outputFormat;
+ 	int ret;
+ 
++	/* Book 2 lab: from here the guard admits only effects listed for configure. */
++	ret = book2lab::guard().admitPhase(::book2lab::Phase::Configure);
++	if (ret)
++		return ret;
++
+ 	/*
+ 	 * FIXME: enabled links in one ImgU pipe interfere with capture
+ 	 * operations on the other one. This can be easily triggered by
+@@ -516,9 +523,22 @@ int PipelineHandlerIPU3::configure(Camera *camera, CameraConfiguration *c)
+ 	 * without going through any re-configuration (a sequence that is
+ 	 * allowed by the Camera state machine) would now fail on the IPU3.
+ 	 */
+-	ret = imguMediaDev_->disableLinks();
+-	if (ret)
+-		return ret;
++	/*
++	 * Book 2 lab: reset only the links of this camera's ImgU subdevice,
++	 * the ones ImgUDevice::enableLinks() sets below. The pinned handler
++	 * disables every link of both pipes here, which reaches the pipe this
++	 * camera does not own. An immutable link is left alone, as there.
++	 */
++	for (const MediaPad *pad : imgu->imgu_->entity()->pads()) {
++		for (MediaLink *link : pad->links()) {
++			if (link->flags() & MEDIA_LNK_FL_IMMUTABLE)
++				continue;
++
++			ret = link->setEnabled(false);
++			if (ret)
++				return ret;
++		}
++	}
+ 
+ 	/*
+ 	 * \todo Enable links selectively based on the requested streams.
+@@ -630,7 +650,12 @@ int PipelineHandlerIPU3::configure(Camera *camera, CameraConfiguration *c)
+ 		return ret;
+ 	}
+ 
+-	return updateControls(data);
++	ret = updateControls(data);
++	if (ret)
++		return ret;
++
++	/* Book 2 lab: label the phase once the configuration has succeeded. */
++	return book2lab::guard().completePhase();
+ }
+ 
+ int PipelineHandlerIPU3::exportFrameBuffers(Camera *camera, Stream *stream,
+@@ -725,6 +750,11 @@ int PipelineHandlerIPU3::start(Camera *camera, [[maybe_unused]] const ControlLis
+ 	ImgUDevice *imgu = data->imgu_;
+ 	int ret;
+ 
++	/* Book 2 lab: from here the guard admits only effects listed for start. */
++	ret = book2lab::guard().admitPhase(::book2lab::Phase::Start);
++	if (ret)
++		return ret;
++
+ 	/* Disable test pattern mode on the sensor, if any. */
+ 	ret = cio2->sensor()->setTestPatternMode(
+ 		controls::draft::TestPatternModeEnum::TestPatternModeOff);
+@@ -754,6 +784,11 @@ int PipelineHandlerIPU3::start(Camera *camera, [[maybe_unused]] const ControlLis
+ 	if (ret)
+ 		goto error;
+ 
++	/* Book 2 lab: label the phase; a hold found here fails the start. */
++	ret = book2lab::guard().completePhase();
++	if (ret)
++		goto error;
++
+ 	return 0;
+ 
+ error:
+@@ -771,6 +806,9 @@ void PipelineHandlerIPU3::stopDevice(Camera *camera)
+ 	IPU3CameraData *data = cameraData(camera);
+ 	int ret = 0;
+ 
++	/* Book 2 lab: a refused phase leaves each stop effect to the guard's latch. */
++	book2lab::guard().admitPhase(::book2lab::Phase::Stop);
++
+ 	data->cancelPendingRequests();
+ 
+ 	data->ipa_->stop();
+@@ -781,6 +819,9 @@ void PipelineHandlerIPU3::stopDevice(Camera *camera)
+ 		LOG(IPU3, Warning) << "Failed to stop camera " << camera->id();
+ 
+ 	freeBuffers(camera);
++
++	/* Book 2 lab: label the phase once every stop effect has returned. */
++	book2lab::guard().completePhase();
+ }
+ 
+ void IPU3CameraData::cancelPendingRequests()
+@@ -882,15 +923,13 @@ bool PipelineHandlerIPU3::match(DeviceEnumerator *enumerator)
  		return false;
  
  	/*
@@ -309,7 +405,7 @@ index 14cab9e..0acac95 100644
  
  	ret = registerCameras();
  
-@@ -1039,113 +1039,93 @@ int PipelineHandlerIPU3::updateControls(IPU3CameraData *data)
+@@ -1039,113 +1078,93 @@ int PipelineHandlerIPU3::updateControls(IPU3CameraData *data)
   */
  int PipelineHandlerIPU3::registerCameras()
  {
@@ -500,7 +596,7 @@ index 14cab9e..0acac95 100644
  
  int IPU3CameraData::loadIPA()
 diff --git a/src/libcamera/v4l2_device.cpp b/src/libcamera/v4l2_device.cpp
-index 258c82b..3f394cd 100644
+index 258c82b..4471345 100644
 --- a/src/libcamera/v4l2_device.cpp
 +++ b/src/libcamera/v4l2_device.cpp
 @@ -26,6 +26,8 @@
@@ -537,7 +633,7 @@ index 258c82b..3f394cd 100644
  
 -	return 0;
 +	ret = ::ioctl(fd_.get(), request, argp) < 0 ? -errno : 0;
-+	book2lab::guard().settle();
++	book2lab::guard().settle(ret);
 +
 +	return ret;
  }

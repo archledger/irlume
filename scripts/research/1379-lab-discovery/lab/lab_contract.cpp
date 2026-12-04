@@ -1402,7 +1402,7 @@ int GuardCore::admit_effect(Effect effect, const Recheck &recheck)
     return 0;
 }
 
-void GuardCore::settle(std::optional<int> result, const Recheck &recheck)
+void GuardCore::settle(int result, const Recheck &recheck)
 {
     if (!settle_.settle(std::this_thread::get_id()))
         return;
@@ -1412,7 +1412,7 @@ void GuardCore::settle(std::optional<int> result, const Recheck &recheck)
         refuse(v.reason, true);
         return;
     }
-    // A window opens only when its opening call is known to have succeeded.
+    // A window opens only when its opening call succeeded.
     if (!effect || result != 0)
         return;
     if (effect->kind == Effect::Kind::Reqbufs && effect->count)

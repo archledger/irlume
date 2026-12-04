@@ -1065,7 +1065,7 @@ struct Journal {
     std::string label(uint32_t n = 1) const { return file_text(verdict(n).path); }
 };
 
-int request(GuardCore &g, const char *entity, unsigned long number, const void *arg, std::optional<int> result = 0)
+int request(GuardCore &g, const char *entity, unsigned long number, const void *arg, int result = 0)
 {
     const std::string e = entity;
     const int ret = g.admit_request(&e, number, arg, kSteady);
@@ -1074,7 +1074,7 @@ int request(GuardCore &g, const char *entity, unsigned long number, const void *
     return ret;
 }
 
-int reqbufs(GuardCore &g, const char *entity, uint32_t count, uint32_t memory, std::optional<int> result = 0)
+int reqbufs(GuardCore &g, const char *entity, uint32_t count, uint32_t memory, int result = 0)
 {
     v4l2_requestbuffers req {};
     req.count = count;
@@ -1083,7 +1083,7 @@ int reqbufs(GuardCore &g, const char *entity, uint32_t count, uint32_t memory, s
     return request(g, entity, VIDIOC_REQBUFS, &req, result);
 }
 
-int stream(GuardCore &g, const char *entity, bool on, std::optional<int> result = 0)
+int stream(GuardCore &g, const char *entity, bool on, int result = 0)
 {
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     return request(g, entity, on ? VIDIOC_STREAMON : VIDIOC_STREAMOFF, &type, result);
@@ -1667,8 +1667,8 @@ void buffer_window_opens_at_successful_reqbufs()
 
 void buffer_window_stays_closed_after_failed_reqbufs()
 {
-    // A failed call, and B03's settle without a result, open nothing; the listed effect is spent all the same.
-    for (std::optional<int> result : {std::optional<int> {-ENOMEM}, std::optional<int> {-EPERM}, std::optional<int> {}}) {
+    // A failed call opens nothing; the listed effect is spent all the same.
+    for (int result : {-ENOMEM, -EPERM, -EINVAL}) {
         auto g = core_at(Phase::Start);
         CHECK(reqbufs(*g, kFrontVideo, 4, V4L2_MEMORY_DMABUF, result) == 0);
         CHECK(g->latch().empty());
@@ -1767,9 +1767,12 @@ void streaming_controls_admit_only_exposure_and_gain_in_pinned_range()
         CHECK(reqbufs(*failed, kFrontVideo, 4, V4L2_MEMORY_DMABUF) == 0);
         CHECK(stream(*failed, kFrontVideo, true, -EIO) == 0);
         CHECK(controls(*failed, kSensor, {{kExposure, 800}}) == -EPERM);
+        // Nor between the admission of that STREAMON and its return.
         auto unsettled = core_at(Phase::Start);
         CHECK(reqbufs(*unsettled, kFrontVideo, 4, V4L2_MEMORY_DMABUF) == 0);
-        CHECK(stream(*unsettled, kFrontVideo, true, std::nullopt) == 0);
+        int on = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        const std::string queue = kFrontVideo;
+        CHECK(unsettled->admit_request(&queue, VIDIOC_STREAMON, &on, kSteady) == 0);
         CHECK(controls(*unsettled, kSensor, {{kExposure, 800}}) == -EPERM);
         auto after = streaming();
         CHECK(after->admit_phase(Phase::Stop, kSteady) == 0);

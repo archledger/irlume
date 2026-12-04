@@ -1050,5 +1050,114 @@ class DevelopmentModeTests(unittest.TestCase):
         self.assertIn("nm ", gate)
 
 
+IPU3_FUNCTION = re.compile(r"^[ +-](?:[\w:<>*& ]+\s)?\*?(?:PipelineHandlerIPU3|IPU3CameraData|IPU3CameraConfiguration)::(\w+)\(")
+
+
+class LabPatchTests(unittest.TestCase):
+    """The lab patch at the handler's configure, start and stop: the reserved pipe only, a phase guard at each."""
+
+    def setUp(self):
+        patch = (rd.HERE / "libcamera" / "book2-lab.patch").read_text()
+        self.patch = patch
+        marker = "diff --git a/src/libcamera/pipeline/ipu3/ipu3.cpp b/src/libcamera/pipeline/ipu3/ipu3.cpp\n"
+        self.assertEqual(patch.count(marker), 1)
+        self.ipu3 = patch.split(marker, 1)[1].split("\ndiff --git ", 1)[0]
+        self.hunks = ["@@ " + h for h in self.ipu3.split("\n@@ ")[1:]]
+
+    def changed_by_function(self) -> dict[str, list[str]]:
+        """Each added or removed ipu3.cpp line under the function it lies in, by the hunk header and the
+        signatures the hunk shows."""
+        changed: dict[str, list[str]] = {}
+        for hunk in self.hunks:
+            header, _, body = hunk.partition("\n")
+            match = IPU3_FUNCTION.match(" " + header.split("@@", 2)[2].strip())
+            current = match.group(1) if match else ""
+            for line in body.split("\n"):
+                match = IPU3_FUNCTION.match(line)
+                if match and not line.rstrip().endswith(";"):
+                    current = match.group(1)
+                if line.startswith(("+", "-")):
+                    changed.setdefault(current, []).append(line)
+        return changed
+
+    def function_hunks(self, name: str) -> str:
+        return "\n".join(h for h in self.hunks if f"PipelineHandlerIPU3::{name}(" in h.partition("\n")[0])
+
+    def test_configure_touches_only_the_reserved_pipe(self):
+        configure = self.function_hunks("configure")
+        # The pinned handler disables every link of both ImgU pipes (ipu3.cpp:519). That call goes, here
+        # as in match(), and nothing the patch adds brings a device-wide reset back.
+        self.assertIn("-\tret = imguMediaDev_->disableLinks();\n", configure)
+        self.assertEqual(self.ipu3.count("-\tret = imguMediaDev_->disableLinks();\n"), 2)
+        added = [line for line in self.patch.split("\n") if line.startswith("+") and not line.startswith("+++")]
+        self.assertFalse([line for line in added if "disableLinks" in line])
+        # Its replacement resets the links of the camera's own ImgU subdevice, the ones
+        # ImgUDevice::enableLinks (imgu.cpp:745) sets, and leaves an immutable link alone as
+        # MediaDevice::disableLinks does.
+        for line in ("+\tfor (const MediaPad *pad : imgu->imgu_->entity()->pads()) {",
+                     "+\t\tfor (MediaLink *link : pad->links()) {",
+                     "+\t\t\tif (link->flags() & MEDIA_LNK_FL_IMMUTABLE)",
+                     "+\t\t\t\tcontinue;",
+                     "+\t\t\tret = link->setEnabled(false);"):
+            self.assertEqual(configure.count(line + "\n"), 1, line)
+        # The pinned enable of that pipe's links stays as it is: the patch neither removes nor adds a call
+        # of it, and the reset ends where the pinned comment above that call begins.
+        changed = [line for line in self.patch.split("\n") if line.startswith(("+", "-"))]
+        self.assertFalse([line for line in changed if "enableLinks(" in line and "ImgUDevice::enableLinks()" not in line])
+        self.assertRegex(configure, r"\+\t\}\n \n \t/\*\n \t \* \\todo Enable links selectively based on the requested streams\.")
+        # Nothing added to configure names the other pipe, a pipe by number or the media device.
+        mine = [line for line in configure.split("\n") if line.startswith("+")]
+        for word in ("imgu0_", "imgu1_", "imguMediaDev_", "cio2MediaDev_", "entities()"):
+            self.assertFalse([line for line in mine if word in line], word)
+
+    def test_phase_guard_sits_at_each_entry(self):
+        guard = ("+\tret = book2lab::guard().admitPhase(::book2lab::Phase::{phase});\n"
+                 "+\tif (ret)\n"
+                 "+\t\treturn ret;\n")
+        comment = r"(?:\+\t/\*[^\n]*\n(?:\+\t \*[^\n]*\n)*)"
+        # configure and start: the first statement after the declarations, before any device call.
+        for name, phase in (("configure", "Configure"), ("start", "Start")):
+            hunks = self.function_hunks(name)
+            entry = re.compile(r" \tint ret;\n \n" + comment + re.escape(guard.format(phase=phase)) + r"\+\n")
+            self.assertEqual(len(entry.findall(hunks)), 1, name)
+        # stopDevice returns nothing: a refused phase leaves each stop effect to the latch.
+        stop = self.function_hunks("stopDevice")
+        entry = re.compile(r" \tint ret = 0;\n \n" + comment +
+                           re.escape("+\tbook2lab::guard().admitPhase(::book2lab::Phase::Stop);\n") +
+                           r"\+\n \tdata->cancelPendingRequests\(\);\n")
+        self.assertEqual(len(entry.findall(stop)), 1)
+        # One entry per phase and no other.
+        self.assertEqual(re.findall(r"admitPhase\(::book2lab::Phase::(\w+)\)", self.patch), ["Configure", "Start", "Stop"])
+        # Each phase is labelled where its function returns success, and a hold found there fails it.
+        self.assertEqual(self.patch.count("book2lab::guard().completePhase()"), 3)
+        self.assertEqual(self.function_hunks("configure").count("+\treturn book2lab::guard().completePhase();\n"), 1)
+        # In start that is the success return, after the last device start and before the error path.
+        self.assertRegex(self.function_hunks("start"),
+                         r" \tif \(ret\)\n \t\tgoto error;\n \n" + comment +
+                         re.escape("+\tret = book2lab::guard().completePhase();\n+\tif (ret)\n+\t\tgoto error;\n+\n"
+                                   " \treturn 0;\n \n error:"))
+        self.assertRegex(stop, r" \tfreeBuffers\(camera\);\n\+\n" + comment +
+                         re.escape("+\tbook2lab::guard().completePhase();\n"))
+        # Every admitted call reports its result to the guard, which opens a buffer window only on success.
+        self.assertNotIn("guard().settle();", self.patch)
+        self.assertEqual(self.patch.count("book2lab::guard().settle(ret);"), 1)
+        self.assertEqual(self.patch.count("book2lab::guard().settle(ret ? -saved : 0);"), 1)
+
+    def test_patch_changes_no_other_ipu3_function(self):
+        changed = self.changed_by_function()
+        self.assertEqual(sorted(changed), ["", "configure", "match", "registerCameras", "start", "stopDevice"])
+        # Outside any function the patch adds only the guard's header.
+        self.assertEqual([line for line in changed[""] if line.strip("+")], ['+#include "lab/lab_guard.h"'])
+        # The stage B hunks add to their functions and remove one statement: the device-wide link reset.
+        for name in ("start", "stopDevice"):
+            self.assertFalse([line for line in changed[name] if line.startswith("-")], name)
+        self.assertEqual([line for line in changed["configure"] if line.startswith("-")],
+                         ["-\tret = imguMediaDev_->disableLinks();", "-\tif (ret)", "-\t\treturn ret;",
+                          "-\treturn updateControls(data);"])
+        # No other file of the handler is patched: the CIO2 and ImgU classes run as pinned.
+        files = re.findall(r"^diff --git a/(\S+) ", self.patch, re.M)
+        self.assertEqual([f for f in files if "pipeline/" in f], ["src/libcamera/pipeline/ipu3/ipu3.cpp"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,8 +39,7 @@ public:
 	int admitIoctl(const Node *node, unsigned long request, void *arg);
 	int admitMediaIoctl(const MediaDevice &media, unsigned long request, void *arg);
 	Verdict finalCheck();
-	/* After an admitted call returned: B03's form, which opens no window, or with the call's result. */
-	void settle();
+	/* After an admitted call returned, with its result: the recheck owed, and the windows success opens. */
 	void settle(int result);
 	/* The lab handler's configure, start and stop: entered in that order, each labelled when it returns. */
 	int admitPhase(::book2lab::Phase phase);

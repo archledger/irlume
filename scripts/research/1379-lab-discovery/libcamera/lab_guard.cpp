@@ -133,12 +133,6 @@ Verdict Guard::recheckLocked()
 	return {};
 }
 
-void Guard::settle()
-{
-	std::lock_guard<std::mutex> lock(mutex_);
-	core_.settle(std::nullopt, recheck());
-}
-
 void Guard::settle(int result)
 {
 	std::lock_guard<std::mutex> lock(mutex_);

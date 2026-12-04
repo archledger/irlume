@@ -16,6 +16,9 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 const RUN: &str = "/run/irlume-lightdm";
+/// The LightDM unit backend admission admits and the packaged preparation
+/// unit prepares the view for.
+const LIGHTDM_UNIT: &str = "lightdm.service";
 pub(super) const VIEW: &str = "/run/irlume-lightdm/pam.d";
 const SOURCE: &str = "/run/irlume-lightdm-source/etc";
 const PREFIX: &str = "irlume-lightdm-copy-";
@@ -92,17 +95,14 @@ pub(super) fn run(action: &str, args: &[String]) -> ExitCode {
                 }
                 policy.permit = permit.into();
             }
-            if let Some(previous) = read_regular(&Path::new(RUN).join("policy.json"))? {
-                let previous: Policy =
-                    serde_json::from_str(&previous).map_err(|e| e.to_string())?;
-                // An administrator can invoke this command while LightDM is
-                // still serving its old configuration. Only a positive stopped
-                // unit observation permits relaxing a previous remote view.
-                if previous.blocked && !policy.blocked && !unit_stopped(&previous.unit) {
-                    policy.blocked = true;
-                }
+            match read_regular(&Path::new(RUN).join("policy.json"))? {
+                Some(previous) => carry_forward(
+                    serde_json::from_str(&previous).map_err(|e| e.to_string())?,
+                    policy,
+                    unit_stopped,
+                )?,
+                None => policy,
             }
-            policy
         } else {
             let Some(text) = read_regular(&Path::new(RUN).join("policy.json"))? else {
                 return Ok(());
@@ -303,6 +303,37 @@ fn prospective(unit: &str) -> Result<Policy, String> {
     // sessions or devices. Preserve its actual config arguments, including -c.
     let mut policy = observe_configuration(executable, &argv[1..])?;
     policy.unit = unit.into();
+    Ok(policy)
+}
+
+/// The policy to publish from a new observation and the one already there.
+///
+/// The packaged preparation unit runs before every LightDM start
+/// (`Requires=` and `After=` in `50-irlume-pam.conf`, a oneshot without
+/// `RemainAfterExit=`), while LightDM is not yet active, so the policy a
+/// LightDM invocation starts with is the configuration observed just before
+/// it. An administrator can invoke this command while LightDM is still
+/// serving that configuration, and the observation then reads what the
+/// next start would load, not what the running invocation loaded. Until a
+/// positive stopped observation of the unit, the new policy therefore keeps
+/// every service the previous one protected, keeps a blocked view blocked,
+/// and stays with the same unit.
+fn carry_forward(
+    previous: Policy,
+    mut policy: Policy,
+    stopped: impl FnOnce(&str) -> bool,
+) -> Result<Policy, String> {
+    if stopped(&previous.unit) {
+        return Ok(policy);
+    }
+    if previous.unit != policy.unit {
+        return Err(format!(
+            "the view was prepared for the running {}; stop it before preparing for {}",
+            previous.unit, policy.unit
+        ));
+    }
+    policy.blocked |= previous.blocked;
+    policy.services.extend(previous.services);
     Ok(policy)
 }
 
@@ -747,6 +778,17 @@ pub(crate) fn host_view_walk(
             "not the generator's policy".to_owned(),
         ));
     }
+    // Every LightDM row admits `lightdm.service`, the unit the packaged
+    // preparation names; a policy for another unit describes another launch.
+    if policy.unit != LIGHTDM_UNIT {
+        return Err(invalid(
+            &policy_path,
+            format!(
+                "the policy was prepared for {:?}, not {LIGHTDM_UNIT}",
+                policy.unit
+            ),
+        ));
+    }
     let module_ok = policy
         .session_module
         .strip_prefix(&format!("{RUN}/session-"))
@@ -980,5 +1022,127 @@ impl ViewWalk<'_> {
             }
             Err(error) => Err((entry, error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irlume_common::backend::Shipped;
+    use std::io;
+
+    const MODULE: &str = "/usr/lib/security/pam_irlume_view.so";
+
+    fn policy(unit: &str, services: &[&str], blocked: bool) -> Policy {
+        Policy {
+            version: 1,
+            blocked,
+            services: services.iter().map(|name| (*name).to_owned()).collect(),
+            permit: "pam_permit.so".into(),
+            unit: unit.into(),
+            session_module: format!("{RUN}/session-{}.so", "a".repeat(64)),
+        }
+    }
+
+    /// Walk a view under a scratch root that holds only `policy.json`.
+    fn walk(written: &Policy) -> (PathBuf, PathBuf, io::Error) {
+        let (root, guard) = crate::testenv::scratch("lightdm-view-unit");
+        let run = root.join(RUN.trim_start_matches('/'));
+        std::fs::create_dir_all(run.join("pam.d")).unwrap();
+        std::fs::write(
+            run.join("policy.json"),
+            serde_json::to_string(written).unwrap(),
+        )
+        .unwrap();
+        let read = |path: &Path| std::fs::read(path);
+        let record = |_: &Path| -> io::Result<Option<Shipped>> {
+            panic!("the walk never reaches the package record here")
+        };
+        let (file, error) = host_view_walk(&root, &read, &record, Path::new(MODULE)).unwrap_err();
+        drop(guard);
+        (run, file, error)
+    }
+
+    /// The policy is LightDM's only for the unit admission admits: every
+    /// LightDM row is `lightdm.service`, which the packaged preparation
+    /// unit names. A policy prepared for another unit, or for none,
+    /// describes some other launch.
+    #[test]
+    fn the_view_walk_binds_the_policy_to_the_admitted_lightdm_unit() {
+        for unit in ["display-manager.service", "sddm.service", ""] {
+            let (run, file, error) = walk(&policy(unit, &["lightdm"], false));
+            assert_eq!(
+                (file, error.kind()),
+                (run.join("policy.json"), io::ErrorKind::InvalidData),
+                "{unit:?}"
+            );
+        }
+        // The admitted unit passes the policy and the walk reads its first
+        // root file, absent here.
+        let (run, file, error) = walk(&policy("lightdm.service", &["lightdm"], false));
+        assert_eq!(
+            (file, error.kind()),
+            (run.join("pam.d/lightdm"), io::ErrorKind::NotFound)
+        );
+    }
+
+    /// While the unit a view was prepared for is not positively stopped,
+    /// its running invocation may still use every service it was started
+    /// with. A new observation then adds services and never drops one, keeps
+    /// a blocked view blocked, and cannot move the view to another unit.
+    #[test]
+    fn a_running_lightdm_keeps_every_service_it_was_prepared_with() {
+        let previous = policy(
+            "lightdm.service",
+            &["lightdm", "lightdm-autologin", "lightdm-greeter"],
+            true,
+        );
+        // The edited configuration now names another login service.
+        let observed = policy(
+            "lightdm.service",
+            &["custom-login", "lightdm-autologin", "lightdm-greeter"],
+            false,
+        );
+        let mut asked = Vec::new();
+        let kept = carry_forward(previous, observed, |unit| {
+            asked.push(unit.to_owned());
+            false
+        })
+        .unwrap();
+        assert_eq!(asked, ["lightdm.service"]);
+        assert_eq!(
+            kept.services.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "custom-login",
+                "lightdm",
+                "lightdm-autologin",
+                "lightdm-greeter"
+            ]
+        );
+        assert!(kept.blocked);
+
+        let moved = carry_forward(
+            policy("lightdm.service", &["lightdm"], false),
+            policy("display-manager.service", &["lightdm"], false),
+            |_| false,
+        );
+        assert!(moved.is_err());
+    }
+
+    /// Only a positively stopped unit lets a new observation replace the
+    /// previous one outright, which is how the preparation that runs before
+    /// every LightDM start records exactly the configuration it starts with.
+    #[test]
+    fn a_stopped_lightdm_takes_the_new_observation_whole() {
+        let observed = policy("display-manager.service", &["custom-login"], false);
+        let taken = carry_forward(
+            policy("lightdm.service", &["lightdm", "lightdm-greeter"], true),
+            policy("display-manager.service", &["custom-login"], false),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(taken.services, observed.services);
+        assert_eq!(taken.unit, observed.unit);
+        assert!(!taken.blocked);
     }
 }

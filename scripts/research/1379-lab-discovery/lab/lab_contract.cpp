@@ -1257,6 +1257,21 @@ GuardCore::~GuardCore()
         close(sink_);
 }
 
+#ifdef BOOK2_LAB_DEV_RECORD_ALL
+void book2lab_dev_trace(int fd, Phase phase, const std::string &text)
+{
+    const std::string line = std::string("TRACE ") + phase_name(phase) + " " + text + "\n";
+    [[maybe_unused]] ssize_t n = write(fd, line.data(), line.size());
+}
+#endif
+
+void GuardCore::trace([[maybe_unused]] const std::string &text) const
+{
+#ifdef BOOK2_LAB_DEV_RECORD_ALL
+    book2lab_dev_trace(sink_, phase_, text);
+#endif
+}
+
 void GuardCore::label(const std::string &text)
 {
     if (sink_ < 0)
@@ -1303,8 +1318,13 @@ int GuardCore::admit_request(const std::string *entity, unsigned long request, c
                              const Recheck &recheck)
 {
     const GuardClass cls = entity ? guard_class(request, phase_ != Phase::Discovery) : GuardClass::Unknown;
-    if (cls == GuardClass::Unknown)
+    if (cls == GuardClass::Unknown) {
+        if (entity && latched_.empty() && tracing()) {
+            trace("request " + hex(request) + " " + *entity);
+            return 0;
+        }
         return refuse("unlisted-request");
+    }
     if (cls == GuardClass::Read)
         return 0;
     // A latched guard answers every listed and counted call with the latch.
@@ -1314,12 +1334,18 @@ int GuardCore::admit_request(const std::string *entity, unsigned long request, c
         return admit_buffer(*entity, request);
     if (request == VIDIOC_S_EXT_CTRLS && streaming_control(*entity, arg)) {
         counts_.control++;
+        if (tracing())
+            trace("counted " + format_effect(*request_effect(request, arg, *entity).effect));
         return 0;
     }
     // TRY formats and stale or empty control sets are refused like any unlisted effect.
     const RequestEffect requested = request_effect(request, arg, *entity);
-    if (!requested.verdict.ok)
-        return refuse(requested.verdict.reason);
+    if (!requested.verdict.ok) {
+        if (!tracing())
+            return refuse(requested.verdict.reason);
+        trace("unread " + hex(request) + " " + *entity);
+        return 0;
+    }
     return admit_effect(*requested.effect, recheck);
 }
 
@@ -1327,15 +1353,24 @@ int GuardCore::admit_media_request(unsigned long request, const std::function<st
                                    const Recheck &recheck)
 {
     const GuardClass cls = guard_class(request, phase_ != Phase::Discovery);
-    if (cls == GuardClass::Unknown || cls == GuardClass::Buffer)
+    if (cls == GuardClass::Unknown || cls == GuardClass::Buffer) {
+        if (latched_.empty() && tracing()) {
+            trace("request " + hex(request) + " media");
+            return 0;
+        }
         return refuse("unlisted-request");
+    }
     if (cls == GuardClass::Read)
         return 0;
     if (!latched_.empty())
         return refuse(latched_);
     const std::optional<Effect> effect = link();
-    if (!effect)
-        return refuse("unlisted-effect");
+    if (!effect) {
+        if (!tracing())
+            return refuse("unlisted-effect");
+        trace("unread " + hex(request) + " media");
+        return 0;
+    }
     return admit_effect(*effect, recheck);
 }
 
@@ -1353,8 +1388,10 @@ int GuardCore::admit_effect(Effect effect, const Recheck &recheck)
         return refuse(v.reason);
     effect.phase = phase_;
     v = match_effect(*reservation_, effect, &ledger_);
-    if (!v.ok)
+    if (!v.ok && !tracing())
         return refuse(v.reason + " " + format_effect(effect));
+    if (tracing())
+        trace((v.ok ? "listed " : v.reason == "effect-reused" ? "reused " : "unlisted ") + format_effect(effect));
     settle_.admit(std::this_thread::get_id());
     // A window closes when its closing call is admitted, not when that call returns.
     if (effect.kind == Effect::Kind::Reqbufs && !effect.count)
@@ -1386,11 +1423,19 @@ void GuardCore::settle(std::optional<int> result, const Recheck &recheck)
 
 int GuardCore::admit_buffer(const std::string &entity, unsigned long request)
 {
+    const std::string call = std::string(request == VIDIOC_QUERYBUF ? "QUERYBUF" : request == VIDIOC_EXPBUF ? "EXPBUF" :
+                                         request == VIDIOC_QBUF ? "QBUF" : "DQBUF") + " " + entity;
     const auto window = windows_.find(entity);
     // Only an MMAP window has buffers of its own to export.
-    if (window == windows_.end() || (request == VIDIOC_EXPBUF && window->second != V4L2_MEMORY_MMAP))
-        return refuse("buffer-window " + entity);
+    if (window == windows_.end() || (request == VIDIOC_EXPBUF && window->second != V4L2_MEMORY_MMAP)) {
+        if (!tracing())
+            return refuse("buffer-window " + entity);
+        trace("unwindowed " + call);
+        return 0;
+    }
     counts_.buffer++;
+    if (tracing())
+        trace("counted " + call);
     return 0;
 }
 
@@ -1421,8 +1466,11 @@ int GuardCore::admit_phase(Phase next, const Recheck &recheck)
         return refuse(latched_);
     if (!discovered_)
         return refuse("discovery");
-    if (static_cast<int>(next) != static_cast<int>(phase_) + 1)
-        return refuse("phase-order");
+    if (static_cast<int>(next) != static_cast<int>(phase_) + 1) {
+        if (!tracing())
+            return refuse("phase-order");
+        trace(std::string("phase-order ") + phase_name(next));
+    }
     if (settle_.pending())
         return refuse("overlapping-effect");
     const Verdict v = recheck();

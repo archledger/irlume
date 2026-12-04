@@ -1924,6 +1924,75 @@ void unknown_requests_stay_refused()
     CHECK(guard_class(VIDIOC_DQEVENT, true) == GuardClass::Read);
 }
 
+#ifdef BOOK2_LAB_DEV_RECORD_ALL
+// The development trace: for the bound helper the guard admits what
+// enforcement refuses and writes every decision to the verdict file.
+void record_all_admits_and_records_what_enforcement_refuses()
+{
+    Journal j;
+    {
+        GuardCore g(j.reservation(), j.env().get(), -1);
+        g.discovered();
+        // An effect listed for another phase, a phase out of order, a request outside the tables.
+        CHECK(controls(g, "ipu3-imgu_0", {{0x981ac0, 0}}) == 0);
+        CHECK(g.admit_phase(Phase::Start, kSteady) == 0 && g.phase() == Phase::Start);
+        CHECK(request(g, kFrontVideo, VIDIOC_S_PARM, nullptr) == 0);
+        // A counted call outside its window, then the listed effect that opens it, then inside it.
+        CHECK(buffer(g, kFrontVideo, VIDIOC_QBUF) == 0);
+        CHECK(reqbufs(g, kFrontVideo, 4, V4L2_MEMORY_DMABUF) == 0);
+        CHECK(buffer(g, kFrontVideo, VIDIOC_QBUF) == 0 && buffer(g, kFrontVideo, VIDIOC_EXPBUF) == 0);
+        // A streaming control before and after the front queue streams.
+        CHECK(controls(g, kSensor, {{kExposure, 800}}) == 0);
+        CHECK(stream(g, kFrontVideo, true) == 0);
+        CHECK(controls(g, kSensor, {{kExposure, 800}, {kGain, 16}}) == 0);
+        // A request the guard cannot read as an effect.
+        CHECK(controls(g, kSensor, {{kExposure, 800}}, V4L2_CTRL_WHICH_DEF_VAL) == 0);
+        CHECK(g.admit_media_request(VIDIOC_S_PARM, [] { return std::optional<Effect> {}; }, kSteady) == 0);
+        CHECK(g.admit_media_request(MEDIA_IOC_SETUP_LINK, [] { return std::optional<Effect> {}; }, kSteady) == 0);
+        CHECK(g.latch().empty());
+        // Reads are not effects and leave no line.
+        CHECK(request(g, kSensor, VIDIOC_G_FMT, nullptr) == 0);
+        // A changed graph or identity is still refused and latched.
+        int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        const std::string e = kFrontVideo;
+        CHECK(g.admit_request(&e, VIDIOC_STREAMOFF, &type, [] { return Verdict {false, "version"}; }) == -EPERM);
+        CHECK(g.latch() == "refuse version");
+        CHECK(buffer(g, kFrontVideo, VIDIOC_QBUF) == -EPERM);
+        // So is a descriptor the guard did not open.
+        CHECK(g.admit_request(nullptr, VIDIOC_QUERYCAP, nullptr, kSteady) == -EPERM);
+    }
+    char parm[32], setup[32];
+    std::snprintf(parm, sizeof(parm), "0x%lx", static_cast<unsigned long>(VIDIOC_S_PARM));
+    std::snprintf(setup, sizeof(setup), "0x%lx", static_cast<unsigned long>(MEDIA_IOC_SETUP_LINK));
+    const std::string want = std::string("TRACE discovery unlisted ctrl ipu3-imgu_0 0x981ac0=0\n"
+                                         "TRACE discovery phase-order start\n"
+                                         "TRACE start request ") + parm + " ipu3-cio2_0\n"
+                             "TRACE start unwindowed QBUF ipu3-cio2_0\n"
+                             "TRACE start listed start reqbufs ipu3-cio2_0 4 4\n"
+                             "TRACE start counted QBUF ipu3-cio2_0\n"
+                             "TRACE start unwindowed EXPBUF ipu3-cio2_0\n"
+                             "TRACE start unlisted start ctrl ov5693_2-0036 0x980911=800\n"
+                             "TRACE start listed start streamon ipu3-cio2_0\n"
+                             "TRACE start counted ctrl ov5693_2-0036 0x980911=800,0x9e0903=16\n"
+                             "TRACE start unread 0x" + std::string("c0205648") + " ov5693_2-0036\n"
+                             "TRACE start request " + parm + " media\n"
+                             "TRACE start unread " + setup + " media\n"
+                             "VERDICT refuse version\n";
+    CHECK(j.label() == want);
+    if (j.label() != want)
+        std::fprintf(stderr, "trace was:\n%s", j.label().c_str());
+    CHECK(VIDIOC_S_EXT_CTRLS == 0xc0205648);
+    // Without a bound home there is no trace and no leniency: B03 is enforced as built.
+    auto b03 = core_at(Phase::Discovery);
+    CHECK(controls(*b03, "ipu3-imgu_0", {{0x981ac0, 0}}) == -EPERM);
+    CHECK(b03->latch() == "refuse unlisted-effect ctrl ipu3-imgu_0 0x981ac0=0");
+    // Nor for a reservation with bindings whose environment selects no launch.
+    GuardCore unbound(j.reservation(), kClean, -1);
+    unbound.discovered();
+    CHECK(unbound.admit_phase(Phase::Start, kSteady) == -EPERM && unbound.latch() == "refuse phase-order");
+}
+#endif
+
 } // namespace
 
 int main()
@@ -1989,6 +2058,10 @@ int main()
         {"post_latch_counted_calls_return_the_latch", post_latch_counted_calls_return_the_latch},
         {"post_latch_reads_stay_admitted", post_latch_reads_stay_admitted},
         {"unknown_requests_stay_refused", unknown_requests_stay_refused},
+#ifdef BOOK2_LAB_DEV_RECORD_ALL
+        {"record_all_admits_and_records_what_enforcement_refuses",
+         record_all_admits_and_records_what_enforcement_refuses},
+#endif
     };
     for (const auto &[name, test] : tests) {
         int before = failures;

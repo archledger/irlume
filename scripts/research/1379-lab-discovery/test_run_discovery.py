@@ -3,6 +3,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -103,11 +104,11 @@ def fake_tools(root: Path, linux: Path, pgrep_pid: str = "") -> Path:
 
 
 def run_build(root: Path, linux: Path, libcamera: Path, out: Path, *options: str, env=None, pgrep_pid: str = "",
-              timeout: int = 20) -> subprocess.CompletedProcess:
-    """Run the build script with fake git, make, bc and pgrep; git reports clean pinned checkouts."""
+              timeout: int = 20, lab: Path = rd.HERE) -> subprocess.CompletedProcess:
+    """Run the build script of LAB with fake git, make, bc and pgrep; git reports clean pinned checkouts."""
     tools = fake_tools(root, linux, pgrep_pid)
     return subprocess.run(
-        ("/usr/bin/bash", str(rd.HERE / "build_discovery_guest.sh"), *options, str(linux), str(libcamera), str(out)),
+        ("/usr/bin/bash", str(lab / "build_discovery_guest.sh"), *options, str(linux), str(libcamera), str(out)),
         text=True, capture_output=True, timeout=timeout,
         env={**os.environ, "PATH": f"{tools}:/usr/bin", "FAKE_MAKE_LOG": str(root / "make.log"), **(env or {})})
 
@@ -881,6 +882,172 @@ class EvidenceTests(unittest.TestCase):
                 self.assertIn("development-only build", err)
                 self.assertFalse(receipt.exists())
             shutil.rmtree(build)
+
+
+def dev_symbols(path: Path) -> bool:
+    """Whether an object or program holds a symbol of the development trace."""
+    return "book2lab_dev_" in subprocess.run(("nm", str(path)), capture_output=True, text=True, check=True).stdout
+
+
+TRACE_STAMP = "development trace build (BOOK2_LAB_DEV_RECORD_ALL): not evidence"
+AUDIT_STAMP = "development audit build (BOOK2_LAB_DEV_SECCOMP_LOG): not evidence"
+
+
+class DevelopmentModeTests(unittest.TestCase):
+    """A development trace or audit build is stamped, compiled apart from evidence and refused by the runner."""
+
+    def fixture(self) -> tuple[Path, Path, Path]:
+        root = lab_scratch(self)
+        linux = fake_linux(root)
+        (root / "libcamera").mkdir()
+        return root, linux, root / "libcamera"
+
+    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+    def test_dev_build_is_stamped_and_refused_as_evidence(self):
+        root, linux, libcamera = self.fixture()
+        # Both switches, in any order with --kernel-only, and the incremental mode beside them.
+        out = root / "dev"
+        result = run_build(root, linux, libcamera, out, "--dev-audit", "--kernel-only", "--dev-trace",
+                           env={"BOOK2_LAB_INCREMENTAL": "1"}, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stamp = (out / "DEVELOPMENT-ONLY").read_text().splitlines()
+        self.assertTrue(stamp[0].startswith("incremental build: "), stamp)
+        self.assertEqual(stamp[1:], [TRACE_STAMP, AUDIT_STAMP])
+        self.assertEqual((out / "build-mode.txt").read_text().split(),
+                         ["-DBOOK2_LAB_DEV_RECORD_ALL", "-DBOOK2_LAB_DEV_SECCOMP_LOG"])
+        # The switch reached the compiler: the supervisor links lab_contract.cpp, where the trace lives.
+        self.assertTrue(dev_symbols(out / "supervisor"))
+        # One switch alone stamps the build too.
+        alone = root / "audit"
+        result = run_build(root, linux, libcamera, alone, "--kernel-only", "--dev-audit", timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((alone / "DEVELOPMENT-ONLY").read_text().splitlines(), [AUDIT_STAMP])
+        self.assertEqual((alone / "build-mode.txt").read_text().split(), ["-DBOOK2_LAB_DEV_SECCOMP_LOG"])
+        self.assertFalse(dev_symbols(alone / "supervisor"))
+        # The runner refuses a stamped build with and without its development switch, as an incremental one.
+        for build in (out, alone):
+            for development in (False, True):
+                with self.assertRaisesRegex(ValueError, "development-only build"):
+                    rd.verify_build(build, "sim.cpio", development=development)
+        # A switch given twice, or one the script does not know, is refused before anything is built.
+        for options in (("--dev-audit", "--dev-audit"), ("--dev-trace", "--kernel-only", "--dev-trace"),
+                        ("--kernel-only", "--kernel-only"), ("--dev",), ("--dev-trace=1",)):
+            result = run_build(root, linux, libcamera, root / "refused", *options, timeout=60)
+            self.assertNotEqual(result.returncode, 0, options)
+            self.assertIn("usage:", result.stderr, options)
+            self.assertFalse((root / "refused").exists(), options)
+
+    @unittest.skipUnless(HAVE_LINUX, f"pinned Linux tree not at {LINUX} (set IRLUME_LAB_LINUX)")
+    def test_evidence_build_rejects_dev_config(self):
+        script = (rd.HERE / "build_discovery_guest.sh").read_text()
+        # Audit is the pinned defconfig's in every build, so there is one kernel fragment, the evidence
+        # one: no development fragment exists for an evidence build to pick up.
+        self.assertEqual(set(re.findall(r"kernel-discovery[\w-]*\.config", script)), {"kernel-discovery.config"})
+        self.assertEqual(sorted(p.name for p in rd.HERE.glob("kernel-discovery*")), ["kernel-discovery.config"])
+        root, linux, libcamera = self.fixture()
+        out = root / "evidence"
+        result = run_build(root, linux, libcamera, out, "--kernel-only", timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((out / "DEVELOPMENT-ONLY").exists())
+        self.assertEqual((out / "build-mode.txt").read_text().split(), ["-DBOOK2_LAB_EVIDENCE"])
+        self.assertFalse(dev_symbols(out / "supervisor"))
+        # The fake merge appends each fragment it is given: only the evidence one was.
+        self.assertEqual((out / "guest.config").read_text(), (rd.HERE / "kernel-discovery.config").read_text())
+        # A development macro in the environment is refused before anything is built, whatever the mode.
+        for env in ({"CXXFLAGS": "-DBOOK2_LAB_DEV_RECORD_ALL"}, {"CPPFLAGS": "-DBOOK2_LAB_DEV_SECCOMP_LOG"},
+                    {"CFLAGS": "-O2 -DBOOK2_LAB_DEV_ANYTHING"}, {"KCFLAGS": "-DBOOK2_LAB_DEV_RECORD_ALL"},
+                    {"BOOK2_LAB_DEV_RECORD_ALL": "1"}):
+            for options in (("--kernel-only",), ("--kernel-only", "--dev-trace")):
+                result = run_build(root, linux, libcamera, root / "refused", *options, env=env, timeout=60)
+                self.assertNotEqual(result.returncode, 0, (env, options))
+                self.assertIn("BOOK2_LAB_DEV_", result.stderr, (env, options))
+                self.assertFalse((root / "refused").exists(), (env, options))
+        # Compiler flags of the environment are dropped: the mode comes from the switches alone.
+        self.assertRegex(script, r"\nunset [^\n]*\bCFLAGS CXXFLAGS CPPFLAGS LDFLAGS\b")
+        # An input that defines a mode macro in source would bypass both: it is refused from the snapshot.
+        copy = root / "lab-copy"
+        ignore = shutil.ignore_patterns("__pycache__")
+        for name in ("1379-lab-discovery", "1379-lab-boot"):
+            shutil.copytree(rd.HERE.parent / name, copy / name, ignore=ignore)
+        lab = copy / "1379-lab-discovery"
+        for source, line in (("guest/stream_worker.cpp", "#define BOOK2_LAB_DEV_RECORD_ALL"),
+                             ("lab/lab_contract.cpp", "#  undef  BOOK2_LAB_EVIDENCE"),
+                             ("libcamera/lab_guard.h", "#define BOOK2_LAB_DEV_SECCOMP_LOG 1")):
+            path = lab / source
+            original = path.read_text()
+            path.write_text(original + line + "\n")
+            for options in (("--kernel-only",), ("--kernel-only", "--dev-audit")):
+                refused = root / "refused"
+                result = run_build(root, linux, libcamera, refused, *options, timeout=60, lab=lab)
+                self.assertNotEqual(result.returncode, 0, (source, options))
+                self.assertIn("build-mode macro", result.stderr, (source, options))
+                self.assertFalse((refused / "bzImage").exists() or (refused / "supervisor").exists())
+                shutil.rmtree(refused)
+            path.write_text(original)
+
+    def test_evidence_and_dev_macros_do_not_compile_together(self):
+        header = rd.HERE / "lab" / "lab_contract.h"
+
+        def compile_with(*defines):
+            return subprocess.run(("g++", "-std=c++20", "-fsyntax-only", "-x", "c++", *defines, str(header)),
+                                  capture_output=True, text=True, timeout=120)
+
+        for defines in ((), ("-DBOOK2_LAB_EVIDENCE",), ("-DBOOK2_LAB_DEV_RECORD_ALL",), ("-DBOOK2_LAB_DEV_SECCOMP_LOG",),
+                        ("-DBOOK2_LAB_DEV_RECORD_ALL", "-DBOOK2_LAB_DEV_SECCOMP_LOG")):
+            result = compile_with(*defines)
+            self.assertEqual(result.returncode, 0, (defines, result.stderr))
+        for switch in ("BOOK2_LAB_DEV_RECORD_ALL", "BOOK2_LAB_DEV_SECCOMP_LOG"):
+            result = compile_with("-DBOOK2_LAB_EVIDENCE", f"-D{switch}")
+            self.assertNotEqual(result.returncode, 0, switch)
+            self.assertIn(f"{switch} is a development switch", result.stderr)
+        # The pair is refused before the header includes or declares anything.
+        text = header.read_text()
+        self.assertEqual(text.count("#error"), 2)
+        self.assertLess(text.rindex("#error"), text.index("#include"))
+        # Every lab program and the lab libcamera are compiled with the mode's defines.
+        script = (rd.HERE / "build_discovery_guest.sh").read_text()
+        for line in script.splitlines():
+            if line.startswith(("strict_c=(", "strict_cxx=(")):
+                self.assertIn('"${mode_defines[@]}"', line)
+        self.assertEqual(sum(line.startswith(("strict_c=(", "strict_cxx=(")) for line in script.splitlines()), 2)
+        self.assertIn('-Dcpp_args="${mode_defines[*]}"', script)
+
+    def test_record_all_is_absent_from_evidence_objects(self):
+        lab = rd.HERE / "lab"
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+
+            def cxx(name, *arguments):
+                out = work / name
+                subprocess.run(("g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", *arguments, "-o", str(out)),
+                               check=True, capture_output=True, text=True, timeout=300)
+                return out
+
+            source = str(lab / "lab_contract.cpp")
+            self.assertFalse(dev_symbols(cxx("evidence.o", "-DBOOK2_LAB_EVIDENCE", "-c", source)))
+            self.assertFalse(dev_symbols(cxx("plain.o", "-c", source)))
+            self.assertFalse(dev_symbols(cxx("audit.o", "-DBOOK2_LAB_DEV_SECCOMP_LOG", "-c", source)))
+            self.assertTrue(dev_symbols(cxx("trace.o", "-DBOOK2_LAB_DEV_RECORD_ALL", "-c", source)))
+            # The contract tests pass in both builds; the trace build runs one test more, the trace's own.
+            counts = []
+            for define in ("-DBOOK2_LAB_EVIDENCE", "-DBOOK2_LAB_DEV_RECORD_ALL"):
+                binary = cxx("tests" + define, define, str(lab / "test_lab_contract.cpp"), source)
+                run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=300)
+                self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
+                last = run.stdout.splitlines()[-1]
+                self.assertRegex(last, r"^\d+ tests, 0 failed checks$")
+                counts.append(int(last.split()[0]))
+                self.assertEqual("record_all_admits_and_records_what_enforcement_refuses" in run.stdout,
+                                 define == "-DBOOK2_LAB_DEV_RECORD_ALL")
+            self.assertEqual(counts[1], counts[0] + 1)
+        # The build holds the supervisor and the lab libcamera to the mode: the symbol is there in a
+        # trace build and nowhere else.
+        script = (rd.HERE / "build_discovery_guest.sh").read_text()
+        self.assertIn('dev_symbol_gate "$out/supervisor"', script)
+        self.assertIn('dev_symbol_gate "$bdir/src/libcamera/libcamera.so.0.8.0"', script)
+        gate = script.split("dev_symbol_gate() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("book2lab_dev_", gate)
+        self.assertIn("nm ", gate)
 
 
 if __name__ == "__main__":

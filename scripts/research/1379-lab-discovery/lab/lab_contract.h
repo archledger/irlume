@@ -6,6 +6,15 @@
 #ifndef BOOK2_LAB_CONTRACT_H
 #define BOOK2_LAB_CONTRACT_H
 
+// A build is evidence or development, never both. An evidence build defines
+// BOOK2_LAB_EVIDENCE; each development switch refuses to compile beside it.
+#if defined(BOOK2_LAB_EVIDENCE) && defined(BOOK2_LAB_DEV_RECORD_ALL)
+#error "BOOK2_LAB_DEV_RECORD_ALL is a development switch: an evidence build must not define it"
+#endif
+#if defined(BOOK2_LAB_EVIDENCE) && defined(BOOK2_LAB_DEV_SECCOMP_LOG)
+#error "BOOK2_LAB_DEV_SECCOMP_LOG is a development switch: an evidence build must not define it"
+#endif
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -204,6 +213,12 @@ Verdict check_helper_environment(const Reservation &r, const char *const *envp,
 // link and never created; -1 unless the descriptor is the recorded inode.
 int open_bound_verdict(const BoundPath &verdict);
 
+#ifdef BOOK2_LAB_DEV_RECORD_ALL
+// Development only: one "TRACE <phase> <text>" line of the guard's record-all
+// trace. An evidence object has no symbol of this name.
+void book2lab_dev_trace(int fd, Phase phase, const std::string &text);
+#endif
+
 // How the guard treats one request. Capture requests are known only once a
 // phase after discovery has been admitted.
 enum class GuardClass {
@@ -217,6 +232,14 @@ GuardClass guard_class(unsigned long request, bool phased);
 // The lab guard's decisions that need no libcamera type: the latch, the
 // advisory label, the phase, the listed effects and the counted classes.
 // Not thread-safe: the guard calls it under its own lock.
+//
+// Built with BOOK2_LAB_DEV_RECORD_ALL, a guard bound to a verdict file
+// records instead of enforcing: an unlisted or reused effect, a request
+// outside the tables or one it cannot read, a counted call outside its
+// window and a phase out of order are written to that file as TRACE lines
+// and admitted, and so is every listed effect and counted call. A changed
+// graph or identity, a latch and an unbound descriptor are refused as ever,
+// and a guard without a bound verdict file enforces as built for evidence.
 class GuardCore {
 public:
     // The graph, media set and identity recheck around each effect.
@@ -267,6 +290,16 @@ private:
     bool streaming_control(const std::string &entity, const void *arg) const;
     void label(const std::string &text);
     void admit_label(Phase phase);
+    // Whether this guard records instead of enforcing: never in an evidence build.
+    bool tracing() const
+    {
+#ifdef BOOK2_LAB_DEV_RECORD_ALL
+        return owned_;
+#else
+        return false;
+#endif
+    }
+    void trace(const std::string &text) const;
 
     std::optional<Reservation> reservation_;
     EffectLedger ledger_;

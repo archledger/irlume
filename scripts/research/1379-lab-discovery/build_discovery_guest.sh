@@ -2,23 +2,43 @@
 # Build the disposable Book 2 discovery guest (B03) from verified inputs.
 
 # --kernel-only builds the kernel and sim.cpio alone. BOOK2_LAB_INCREMENTAL=1 reuses
-# linux-b03 and kbuild-b03 beside the build directory and marks the build DEVELOPMENT-ONLY.
-# Both are for development; evidence is a full build into a new scratch directory.
+# linux-b03 and kbuild-b03 beside the build directory. --dev-trace compiles the lab guard's
+# record-all trace (BOOK2_LAB_DEV_RECORD_ALL); --dev-audit compiles the sandboxes in log mode
+# (BOOK2_LAB_DEV_SECCOMP_LOG). The last three mark the build DEVELOPMENT-ONLY, which the runner
+# refuses. All four are for development; evidence is a full build into a new scratch
+# directory with none of them, compiled with BOOK2_LAB_EVIDENCE.
 set -euo pipefail
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
-kernel_only=0
-if [[ ${1:-} == --kernel-only ]]; then
-    kernel_only=1
+usage="usage: build_discovery_guest.sh [--kernel-only] [--dev-trace] [--dev-audit] CLEAN_LINUX CLEAN_LIBCAMERA NEW_PRIVATE_BUILD_DIR"
+kernel_only=0 dev_trace=0 dev_audit=0
+while [[ ${1:-} == --* ]]; do
+    case $1 in
+    --kernel-only) (( ! kernel_only )) || die "$usage"; kernel_only=1 ;;
+    --dev-trace) (( ! dev_trace )) || die "$usage"; dev_trace=1 ;;
+    --dev-audit) (( ! dev_audit )) || die "$usage"; dev_audit=1 ;;
+    *) die "$usage" ;;
+    esac
     shift
-fi
-[[ $# == 3 ]] || die "usage: build_discovery_guest.sh [--kernel-only] CLEAN_LINUX CLEAN_LIBCAMERA NEW_PRIVATE_BUILD_DIR"
+done
+[[ $# == 3 ]] || die "$usage"
 (( EUID != 0 )) || die "build as an ordinary host user"
 case ${BOOK2_LAB_INCREMENTAL:-0} in
 0) incremental=0 ;;
 1) incremental=1 ;;
 *) die "BOOK2_LAB_INCREMENTAL must be 0 or 1" ;;
 esac
+# The build mode comes from the switches above alone. A development macro named anywhere
+# in the environment is refused, and no compiler flag is taken from it.
+if env | grep -q 'BOOK2_LAB_DEV_'; then
+    die "the environment names a BOOK2_LAB_DEV_ macro: the development switches are --dev-trace and --dev-audit"
+fi
+unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
+mode_defines=()
+(( ! dev_trace )) || mode_defines+=(-DBOOK2_LAB_DEV_RECORD_ALL)
+(( ! dev_audit )) || mode_defines+=(-DBOOK2_LAB_DEV_SECCOMP_LOG)
+# An incremental build defines neither mode: it is refused by its stamp, not by its code.
+(( dev_trace || dev_audit || incremental )) || mode_defines+=(-DBOOK2_LAB_EVIDENCE)
 
 # Nothing is built while a virtual machine of any account runs here. The kernel truncates
 # process names to 15 characters, so the full command line is matched.
@@ -74,8 +94,15 @@ for input in "$linux" "$libcamera"; do
 done
 mkdir -- "$out"
 if (( incremental )); then
-    printf '%s\n' "incremental build: reuses $src and $kbuild; not evidence" >"$out/DEVELOPMENT-ONLY"
+    printf '%s\n' "incremental build: reuses $src and $kbuild; not evidence" >>"$out/DEVELOPMENT-ONLY"
 fi
+if (( dev_trace )); then
+    printf '%s\n' "development trace build (BOOK2_LAB_DEV_RECORD_ALL): not evidence" >>"$out/DEVELOPMENT-ONLY"
+fi
+if (( dev_audit )); then
+    printf '%s\n' "development audit build (BOOK2_LAB_DEV_SECCOMP_LOG): not evidence" >>"$out/DEVELOPMENT-ONLY"
+fi
+printf '%s\n' "${mode_defines[@]}" >"$out/build-mode.txt"
 export LC_ALL=C
 unset KCONFIG_CONFIG KBUILD_OUTPUT CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH KCFLAGS KCPPFLAGS
 
@@ -91,6 +118,16 @@ boot="$snap/1379-lab-boot"
 (cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
     kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* >"$out/inputs.sha256")
 (cd -- "$boot" && sha256sum guest/cgroup_device.c guest/lab.h >>"$out/inputs.sha256")
+# A mode macro defined or undefined in a source would bypass the switches and the header's check.
+scan=0
+grep -rnE '#[[:space:]]*(define|undef)[[:space:]]+BOOK2_LAB_(EVIDENCE|DEV_)' \
+    "$here/guest" "$here/lab" "$here/libcamera" "$boot/guest" >"$out/mode-macros.txt" || scan=$?
+if (( scan == 0 )); then
+    cat -- "$out/mode-macros.txt" >&2
+    die "an input sets a build-mode macro in source: only this script's switches may"
+fi
+(( scan == 1 )) || die "could not scan the inputs for build-mode macros (grep status $scan)"
+rm -- "$out/mode-macros.txt"
 
 # Hardlinked copy of the pinned tree plus the guest-only driver. Changed
 # files are replaced by rename so the pinned checkout's inodes never change.
@@ -167,11 +204,21 @@ make "${make_args[@]}" INSTALL_HDR_PATH="$uapi" -j12 headers_install >"$out/uapi
 status=$(git -C "$linux" status --porcelain) || die "could not recheck the pinned Linux checkout"
 [[ -z $status ]] || die "pinned Linux checkout changed during the build"
 
-strict_c=(gcc -std=c17 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 -isystem "$uapi/include")
-strict_cxx=(g++ -std=c++20 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 -isystem "$uapi/include")
+strict_c=(gcc -std=c17 -D_GNU_SOURCE "${mode_defines[@]}" -Wall -Wextra -Werror -O2 -isystem "$uapi/include")
+strict_cxx=(g++ -std=c++20 -D_GNU_SOURCE "${mode_defines[@]}" -Wall -Wextra -Werror -O2 -isystem "$uapi/include")
+# dev_symbol_gate FILE: the record-all trace is in a trace build's objects and in no other's.
+dev_symbol_gate() {
+    local symbols present=0
+    [[ -f $1 ]] || die "missing object for the development symbol gate: $1"
+    symbols=$(nm -- "$1") || die "nm failed on $1"
+    [[ -n $symbols ]] || die "no symbols to check in $1"
+    if grep -q 'book2lab_dev_' <<<"$symbols"; then present=1; fi
+    (( present == dev_trace )) || die "development trace symbols in $1 do not match the build mode"
+}
 "${strict_c[@]}" -c "$boot/guest/cgroup_device.c" -o "$out/cgroup_device.o"
 "${strict_cxx[@]}" -static -I "$boot/guest" -I "$here/lab" "$here/guest/discovery_supervisor.cpp" \
     "$here/lab/lab_contract.cpp" "$out/cgroup_device.o" -o "$out/supervisor"
+dev_symbol_gate "$out/supervisor"
 readelf -l -d "$out/supervisor" >"$out/supervisor-elf.txt"
 "${strict_c[@]}" -static "$here/guest/ir_stub.c" -o "$out/ir-stub"
 if grep -Eq 'INTERP|NEEDED' "$out/supervisor-elf.txt"; then die "supervisor is not static"; fi
@@ -183,7 +230,7 @@ if (( ! kernel_only )); then
     # libcamera sees only gnutls, yaml-0.1 and the .pc files they require.
     : "${MESON:?set MESON to the verified Meson 1.9.1 binary}"
     [[ $("$MESON" --version) == 1.9.1 ]] || die "Meson 1.9.1 required"
-    for tool in ninja openssl readelf pacman pkg-config; do
+    for tool in ninja nm openssl readelf pacman pkg-config; do
         command -v "$tool" >/dev/null || die "missing build tool: $tool"
     done
     rm -rf -- "$pkgview"
@@ -241,9 +288,12 @@ PY
 build_libcamera() {
     local name=$1 source=$2
     local bdir="$scratch/lc-$name-build" stage="$scratch/lc-$name-stage" lib started=$SECONDS
+    local -a mode=()
+    # Only the lab tree holds lab code: the stock build is the pinned release as it is.
+    if [[ $name == lab ]]; then mode=(-Dcpp_args="${mode_defines[*]}"); fi
     rm -rf -- "$bdir" "$stage"
     PATH="$(dirname -- "$MESON"):$PATH" PKG_CONFIG_LIBDIR="$pkgview" PKG_CONFIG_PATH='' \
-        "$MESON" setup "$bdir" "$source" --prefix=/usr --buildtype=debugoptimized --wrap-mode=nodownload \
+        "$MESON" setup "$bdir" "$source" "${mode[@]}" --prefix=/usr --buildtype=debugoptimized --wrap-mode=nodownload \
         --native-file "$native" -Dforce_fallback_for=libyuv -Dpipelines=ipu3 -Dipas=ipu3 -Dudev=disabled -Dlibdw=disabled -Dlibunwind=disabled \
         -Dtracing=disabled -Dcam=disabled -Dqcam=disabled -Dgstreamer=disabled -Dv4l2=disabled \
         -Dpycamera=disabled -Dlc-compliance=disabled -Ddocumentation=disabled -Dtest=false \
@@ -255,6 +305,8 @@ build_libcamera() {
     fi
     PATH="$(dirname -- "$MESON"):$PATH" "$MESON" compile -C "$bdir" >"$out/lc-$name-compile.log" 2>&1 ||
         { tail -30 "$out/lc-$name-compile.log" >&2; exit 1; }
+    # Checked on the build tree's library: the staged one is stripped.
+    if [[ $name == lab ]]; then dev_symbol_gate "$bdir/src/libcamera/libcamera.so.0.8.0"; fi
     PATH="$(dirname -- "$MESON"):$PATH" DESTDIR="$stage" "$MESON" install -C "$bdir" --strip \
         >"$out/lc-$name-install.log" 2>&1 || { tail -30 "$out/lc-$name-install.log" >&2; exit 1; }
     lib="$stage/usr/lib/libcamera.so.0.8"

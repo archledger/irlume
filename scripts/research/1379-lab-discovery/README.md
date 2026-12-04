@@ -348,6 +348,21 @@ Development modes, never evidence:
 - `BOOK2_LAB_INCREMENTAL=1` reuses the tree copy and the kernel build
   directory beside an existing build directory and marks the new one
   `DEVELOPMENT-ONLY`; the runner refuses such a build directory.
+- `build_discovery_guest.sh --dev-trace` compiles the lab guard's
+  record-all trace (`BOOK2_LAB_DEV_RECORD_ALL`): a guard bound to a
+  verdict file writes each effect and counted call there as a `TRACE` line
+  and admits what enforcement would refuse, except a changed graph or
+  identity. `--dev-audit` compiles the sandboxes in log mode
+  (`BOOK2_LAB_DEV_SECCOMP_LOG`); no program reads that macro yet. Either
+  switch marks the build `DEVELOPMENT-ONLY`, and the runner refuses it.
+  The kernel configuration is the same in every build: audit is on, as
+  the pinned `x86_64_defconfig` sets it.
+- A build without `--dev-trace`, `--dev-audit` and the incremental mode is
+  compiled with `BOOK2_LAB_EVIDENCE`. `lab_contract.h` refuses to compile with that
+  macro and a development one together, the build refuses an environment
+  or an input source that names one, and it checks with `nm` that the
+  supervisor and the lab libcamera hold the trace's symbol in a trace
+  build and in no other. `build-mode.txt` records the defines used.
 - `run_discovery.py --development` admits a build whose record lists fewer
   than the four images (`bzImage`, `sim.cpio`, `lab.cpio`,
   `stock.cpio`), today a kernel-only one. It stamps the run three times:

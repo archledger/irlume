@@ -288,7 +288,8 @@ def check_discovery(text: str, nonce: str, case: str, returncode: int,
 
 def check_rgb_development(text: str, nonce: str, case: str, returncode: int) -> Receipt:
     """A development receipt of an RGB case, read for its form and nothing more: the prefix, VBLANK and the
-    reservation, the case's faults in order, then per launch HOME_BOUND, LAUNCHER_FDS, HELPER, at least one
+    reservation, the case's faults in order, then per launch HOME_BOUND, LAUNCHER_FDS, HELPER, the launcher's
+    LAUNCHERLOG lines, at least one
     GUARD or TRACE line in the verdict file's order, BOUND_CHECK, in an audit build the AUDIT lines and their
     count, four PORTS lines, RGB_PHASE unjudged and LAUNCHER_EXITED, then the effect dump with its count. What
     the lines say is kept, not judged."""
@@ -326,7 +327,7 @@ def check_rgb_development(text: str, nonce: str, case: str, returncode: int) -> 
     pattern = "\n".join(want)
     for n in range(1, spec.launches + 1):
         pattern += "\n" + "\n".join((
-            f"HOME_BOUND {n}", r"LAUNCHER_FDS ([0-9,]+( device)?|unread)", r"HELPER \S.*",
+            f"HOME_BOUND {n}", r"LAUNCHER_FDS ([0-9,]+( device)?|unread)", r"HELPER \S.*(\nLAUNCHERLOG .*)*",
             r"((GUARD|TRACE) \S.*\n)*(GUARD|TRACE) \S.*", rf"BOUND_CHECK {n} home=\S+ verdict=(same|changed)"
             r"(\n(AUDIT \S.*\n)*AUDIT_END [0-9]+ of [0-9]+)?",
             *(r"PORTS [0-9]+ \S.*" for _ in range(4)), "RGB_PHASE unjudged", r"LAUNCHER_EXITED (signal=)?[0-9]+"))

@@ -1672,6 +1672,22 @@ void run_launch(const RgbCase &c, uint32_t n, const book2lab::BoundPath &home, c
     }
     close(l.result);
     event("HELPER " + line);
+    // The launcher's stderr, the helper's passed on with its own: its last 6000 bytes, escaped.
+    std::string log;
+    if (read_file(kLauncherLog, log)) {
+        size_t start = 0;
+        if (log.size() > 6000) {
+            const size_t cut = log.find('\n', log.size() - 6000);
+            start = cut == std::string::npos ? log.size() - 6000 : cut + 1;
+        }
+        for (size_t pos = start; pos < log.size();) {
+            size_t end = log.find('\n', pos);
+            if (end == std::string::npos)
+                end = log.size();
+            event("LAUNCHERLOG " + book2lab::escape_log_line(log.substr(pos, end - pos)));
+            pos = end + 1;
+        }
+    }
     // The verdict file in its order: the guard's labels and, in a record-all build, its TRACE lines.
     std::string labels;
     if (!read_file(verdict.path, labels) || labels.empty())
@@ -1756,7 +1772,15 @@ void run_rgb_case(const RgbCase &c, const std::vector<MediaNode> &media, const s
     for (const auto &node : r.nodes)
         paths.push_back(node.path);
     std::vector<device_rule> rules;
-    if (!grant(paths, rules) || !make_group(kWorkerGroup, rules))
+    if (!grant(paths, rules))
+        fail("GRANT");
+    // The launcher gives the helper /dev/null as descriptors 0 and 1 (spawn.rs): the group admits it too.
+    struct stat null {};
+    if (stat("/dev/null", &null) != 0 || !S_ISCHR(null.st_mode))
+        fail("DEV_NULL");
+    rules.push_back({major(null.st_rdev), minor(null.st_rdev),
+                     static_cast<short>(BPF_DEVCG_ACC_READ | BPF_DEVCG_ACC_WRITE)});
+    if (!make_group(kWorkerGroup, rules))
         fail("GRANT");
     // The last supervisor record before the first launch: proof the observer logs in this boot.
     if (!write_file(std::string(kDebug) + "/control", "canary\n"))

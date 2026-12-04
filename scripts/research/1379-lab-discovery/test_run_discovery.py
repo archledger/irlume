@@ -1281,7 +1281,7 @@ class LauncherBuildTests(unittest.TestCase):
 
 
 def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=(), drop=None, effects=2,
-               labels=("GUARD discovery admit", "GUARD configure admit"), audit=None):
+               labels=("GUARD discovery admit", "GUARD configure admit"), audit=None, log=()):
     """A development receipt of an RGB case as the supervisor prints it."""
     spec = rd.RGB_CASES[case]
     faults = spec.faults if faults is None else faults
@@ -1289,7 +1289,7 @@ def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=
     for n in range(1, (spec.launches if launches is None else launches) + 1):
         events += [f"HOME_BOUND {n}", "LAUNCHER_FDS 0,1,2,3",
                    f"HELPER launch={n} exited 0 stages=1,2,3 stop=0 frames=2 seq=0,1 digest={'a' * 64}",
-                   *labels, f"BOUND_CHECK {n} home=empty verdict=same"]
+                   *(f"LAUNCHERLOG {line}" for line in log), *labels, f"BOUND_CHECK {n} home=empty verdict=same"]
         if audit is not None:
             events += [f"AUDIT {line}" for line in audit] + [f"AUDIT_END {len(audit)} of {len(audit)}"]
         events += [f"PORTS {p} sensor=off receiver=0 backend=0" for p in range(4)]
@@ -1348,6 +1348,26 @@ class RgbDevelopmentTests(unittest.TestCase):
                     rgb_serial(audit=audit).replace("AUDIT_END 1 of 1", "AUDIT_END x")):
             with self.assertRaises(ValueError):
                 rd.check_rgb_development(bad, NONCE, "rgb-burst", 0)
+
+    def test_the_launchers_stderr_is_kept(self):
+        # The launcher's stderr, the helper's passed on with its own, follows its result line.
+        log = ("rgb-phase: helper run failed: Operation not permitted (os error 1)", "")
+        receipt = rd.check_rgb_development(rgb_serial(log=log), NONCE, "rgb-burst", 0)
+        self.assertEqual([e for e in receipt.events if e.startswith("LAUNCHERLOG")],
+                         ["LAUNCHERLOG rgb-phase: helper run failed: Operation not permitted (os error 1)",
+                          "LAUNCHERLOG "])
+
+    def test_the_rgb_worker_group_admits_dev_null(self):
+        # The launcher gives the helper /dev/null as descriptors 0 and 1 (spawn.rs), which the device
+        # cgroup must admit; the device is looked up, not assumed, and only RGB cases add it.
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        rgb = supervisor.split("void run_rgb_case(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('stat("/dev/null", &null)', rgb)
+        self.assertIn("S_ISCHR(null.st_mode)", rgb)
+        self.assertIn("rules.push_back({major(null.st_rdev), minor(null.st_rdev),", rgb)
+        self.assertEqual(supervisor.count('"/dev/null"'), 1)
+        launch = supervisor.split("void run_launch(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(launch.index('event("HELPER " + line);'), launch.index('"LAUNCHERLOG "'))
 
     def test_rgb_cases_have_their_own_timeout(self):
         # A launch may take its helper's 10 s deadline, the launcher's kill wait and the supervisor's own

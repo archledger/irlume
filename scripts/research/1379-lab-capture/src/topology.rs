@@ -46,7 +46,7 @@ fn is_enospc(error: &io::Error) -> bool {
 /// Reads `node`'s graph: one `device_info` call, then up to four pairs of
 /// `topology` calls, a count call and a fill call. `ENOSPC` from either
 /// call, or a version or count that differs between the two, starts the
-/// next pair. The union of `read_snapshot` (`lab_contract.cpp:356-383`) and
+/// next pair. The union of `read_snapshot` (`lab_contract.cpp:478-505`) and
 /// `read_topology` (`crates/irlume-camera/src/media_graph.rs:235-300`).
 ///
 /// # Errors
@@ -146,7 +146,7 @@ fn c_bytes(name: &[u8]) -> &[u8] {
 /// A kernel name as a record token: spaces become `_`. `None` for an empty
 /// name, or one holding `_` or a byte outside printable ASCII, since the
 /// token could not be told apart from another name. Port of `label`,
-/// `lab_contract.cpp:342-354`.
+/// `lab_contract.cpp:464-476`.
 #[must_use]
 pub fn label(name: &[u8]) -> Option<String> {
     let name = c_bytes(name);
@@ -163,7 +163,7 @@ pub fn label(name: &[u8]) -> Option<String> {
     Some(out)
 }
 
-/// Port of `role_for_driver`, `lab_contract.cpp:337-340`.
+/// Port of `role_for_driver`, `lab_contract.cpp:459-462`.
 fn role_for_driver(driver: &str) -> &'static str {
     match driver {
         "ipu3-cio2" => "cio2",
@@ -198,7 +198,7 @@ impl std::error::Error for GraphError {}
 
 /// The graph as records: one `media` line, then an `entity` line per
 /// entity, then one `node`, `link` or `ancillary` line per link, in
-/// topology order. Port of `graph_records`, `lab_contract.cpp:385-449`.
+/// topology order. Port of `graph_records`, `lab_contract.cpp:507-582`.
 ///
 /// # Errors
 ///
@@ -341,7 +341,7 @@ impl<'a> Graph<'a> {
             .is_some_and(|p| directions.contains(p))
     }
 
-    /// The rules of `check_front` (`lab_contract.cpp:591-625`) for one
+    /// The rules of `check_front` (`lab_contract.cpp:749-783`) for one
     /// sensor, CSI-2 receiver and video node, plus the pads those rules use:
     /// the sensor's pad 0 is a source, the receiver's pad 0 a sink and pad 1
     /// a source, the video node's pad 0 a sink. A sink is `sink` or

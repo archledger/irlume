@@ -3,6 +3,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,8 +22,6 @@
 
 #include "libcamera/internal/media_device.h"
 
-#include "discovery_requests.h"
-
 extern char **environ;
 
 namespace libcamera {
@@ -32,7 +31,6 @@ namespace book2lab {
 namespace {
 
 constexpr const char *kReservationPath = "/run/book2-lab/reservation";
-constexpr int kVerdictFd = 3;
 
 /* The system files libcamera's global configuration reads, from its own config.h. */
 const std::vector<std::string> kConfigFiles = {
@@ -53,12 +51,12 @@ bool readAll(const char *path, std::string *out)
 	return n == 0;
 }
 
-const ::book2lab::DiscoveryRequest *lookup(unsigned long request)
+std::optional<::book2lab::Reservation> loadReservation()
 {
-	for (const auto &r : ::book2lab::kDiscoveryRequests)
-		if (r.request == request)
-			return &r;
-	return nullptr;
+	std::string text;
+	if (!readAll(kReservationPath, &text))
+		return std::nullopt;
+	return ::book2lab::parse_reservation(text);
 }
 
 /* Every registered media device; false if any media entry cannot be read. */
@@ -97,47 +95,37 @@ const char *entityLabel(const ::book2lab::Snapshot &s, uint32_t id, std::string 
 
 } /* namespace */
 
+/* Without a reservation the core starts latched; with helper bindings the environment selects the verdict file. */
 Guard::Guard()
+	: core_(loadReservation(), environ)
 {
-	std::string text;
-	if (readAll(kReservationPath, &text))
-		reservation_ = ::book2lab::parse_reservation(text);
-	if (!reservation_)
-		latched_ = "refuse reservation";
 }
 
-/* Latch the first refusal or hold; report it once on the verdict pipe. */
-int Guard::refuse(const std::string &reason, bool hold)
+::book2lab::GuardCore::Recheck Guard::recheck()
 {
-	if (latched_.empty())
-		latched_ = std::string(hold ? "hold " : "refuse ") + reason;
-	if (!verdictWritten_) {
-		std::string line = "VERDICT " + latched_ + "\n";
-		[[maybe_unused]] ssize_t n = ::write(kVerdictFd, line.data(), line.size());
-		verdictWritten_ = true;
-	}
-	return -EPERM;
+	return [this] { return recheckLocked(); };
 }
 
 /* Reread the media set, both topologies and every bound kernfs inode. */
 Verdict Guard::recheckLocked()
 {
+	const ::book2lab::Reservation &reservation = *core_.reservation();
 	std::vector<std::pair<unsigned, unsigned>> present;
 	if (!sysfsMedia(&present))
 		return { false, "media-set" };
-	Verdict v = ::book2lab::check_media_set(*reservation_, present);
+	Verdict v = ::book2lab::check_media_set(reservation, present);
 	if (!v.ok)
 		return v;
 	for (const auto &[role, fd] : mediaFds_) {
 		::book2lab::Snapshot s;
 		if (::book2lab::read_snapshot(fd, &s) != 0)
 			return { false, "snapshot" };
-		v = ::book2lab::compare_graph(*reservation_, role == "cio2" ? ::book2lab::Role::Cio2 : ::book2lab::Role::Imgu,
-					      s, ledger_);
+		v = ::book2lab::compare_graph(reservation, role == "cio2" ? ::book2lab::Role::Cio2 : ::book2lab::Role::Imgu,
+					      s, core_.ledger());
 		if (!v.ok)
 			return v;
 	}
-	for (const Node &n : reservation_->nodes) {
+	for (const Node &n : reservation.nodes) {
 		uint64_t inode = 0;
 		if (!kernfsInode(n.major, n.minor, &inode) || inode != n.inode)
 			return { false, "identity" };
@@ -145,52 +133,48 @@ Verdict Guard::recheckLocked()
 	return {};
 }
 
-/* A change before the effect refuses it; settle() turns a change after it into a hold. */
-int Guard::admitEffect(const ::book2lab::Effect &effect)
-{
-	/* No effect before admitDiscovery has checked both graphs and kept their descriptors. */
-	if (mediaFds_.size() != 2)
-		return refuse("discovery");
-	/* One effect at a time: each admitted effect gets its own recheck before the next. */
-	if (settle_.pending())
-		return refuse("overlapping-effect");
-	Verdict v = recheckLocked();
-	if (!v.ok)
-		return refuse(v.reason);
-	v = ::book2lab::match_effect(*reservation_, effect, &ledger_);
-	if (!v.ok)
-		return refuse(v.reason + " " + ::book2lab::format_effect(effect));
-	settle_.admit(std::this_thread::get_id());
-	return 0;
-}
-
 void Guard::settle()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	if (!settle_.settle(std::this_thread::get_id()))
-		return;
-	Verdict v = recheckLocked();
-	if (!v.ok)
-		refuse(v.reason, true);
+	core_.settle(std::nullopt, recheck());
+}
+
+void Guard::settle(int result)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	core_.settle(result, recheck());
+}
+
+int Guard::admitPhase(::book2lab::Phase phase)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return core_.admit_phase(phase, recheck());
+}
+
+int Guard::completePhase()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	return core_.complete_phase(recheck());
 }
 
 Verdict Guard::admitDiscovery(MediaDevice &cio2, MediaDevice &imgu)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	auto fail = [this](const std::string &reason) {
-		refuse(reason);
-		return Verdict{ false, latched_ };
+		core_.refuse(reason);
+		return Verdict{ false, core_.latch() };
 	};
-	if (!latched_.empty())
-		return fail(latched_);
-	Verdict v = ::book2lab::check_environment(environ, kConfigFiles);
+	if (!core_.latch().empty())
+		return fail(core_.latch());
+	const ::book2lab::Reservation &reservation = *core_.reservation();
+	Verdict v = core_.environment(environ, kConfigFiles);
 	std::vector<std::pair<unsigned, unsigned>> present;
 	if (v.ok && !sysfsMedia(&present))
 		v = { false, "media-set" };
 	if (v.ok)
-		v = ::book2lab::check_media_set(*reservation_, present);
+		v = ::book2lab::check_media_set(reservation, present);
 	if (v.ok)
-		v = ::book2lab::check_front(*reservation_);
+		v = ::book2lab::check_front(reservation);
 	if (!v.ok)
 		return fail(v.reason);
 	const std::pair<::book2lab::Role, MediaDevice *> media[] = {
@@ -201,7 +185,7 @@ Verdict Guard::admitDiscovery(MediaDevice &cio2, MediaDevice &imgu)
 		::book2lab::Snapshot s;
 		if (::book2lab::read_snapshot(device->labFd(), &s) != 0)
 			return fail("snapshot");
-		v = ::book2lab::compare_graph(*reservation_, role, s, ledger_);
+		v = ::book2lab::compare_graph(reservation, role, s, core_.ledger());
 		if (!v.ok)
 			return fail(v.reason);
 		if (device->topologyVersion() != s.version)
@@ -209,6 +193,8 @@ Verdict Guard::admitDiscovery(MediaDevice &cio2, MediaDevice &imgu)
 		snapshots_[::book2lab::role_name(role)] = std::move(s);
 		mediaFds_[::book2lab::role_name(role)] = device->labFd();
 	}
+	/* Both graphs are checked and their descriptors kept: effects may follow. */
+	core_.discovered();
 	return {};
 }
 
@@ -216,14 +202,14 @@ int Guard::admitOpen(const std::string &path, int flags, const Node **node)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 	*node = nullptr;
-	if (!latched_.empty())
-		return refuse(latched_);
+	if (!core_.latch().empty())
+		return core_.refuse(core_.latch());
 	const Node *match = nullptr;
-	for (const Node &n : reservation_->nodes)
+	for (const Node &n : core_.reservation()->nodes)
 		if (n.path == path)
 			match = &n;
 	if (!match)
-		return refuse("unreserved-open");
+		return core_.refuse("unreserved-open");
 	/*
 	 * Bracket the open with the registration's kernfs inode, unique within
 	 * a boot: equal before and after means the descriptor names the
@@ -231,7 +217,7 @@ int Guard::admitOpen(const std::string &path, int flags, const Node **node)
 	 */
 	uint64_t before = 0, after = 0;
 	if (!kernfsInode(match->major, match->minor, &before) || before != match->inode)
-		return refuse("identity");
+		return core_.refuse("identity");
 	int fd = ::open(path.c_str(), flags | O_CLOEXEC);
 	if (fd < 0)
 		return -errno;
@@ -239,7 +225,7 @@ int Guard::admitOpen(const std::string &path, int flags, const Node **node)
 	if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode) || st.st_rdev != makedev(match->major, match->minor) ||
 	    !kernfsInode(match->major, match->minor, &after) || after != match->inode) {
 		::close(fd);
-		return refuse("identity");
+		return core_.refuse("identity");
 	}
 	*node = match;
 	return fd;
@@ -248,46 +234,32 @@ int Guard::admitOpen(const std::string &path, int flags, const Node **node)
 int Guard::admitIoctl(const Node *node, unsigned long request, void *arg)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	const ::book2lab::DiscoveryRequest *req = lookup(request);
-	if (!node || !req)
-		return refuse("unlisted-request");
-	if (req->cls != ::book2lab::RequestClass::ListedEffect)
-		return 0;
-	if (!latched_.empty())
-		return refuse(latched_);
-	/* TRY formats and stale or empty control sets are refused like any unlisted effect. */
-	const ::book2lab::RequestEffect requested = ::book2lab::subdev_request_effect(request, arg, node->entity);
-	if (!requested.verdict.ok)
-		return refuse(requested.verdict.reason);
-	return admitEffect(*requested.effect);
+	return core_.admit_request(node ? &node->entity : nullptr, request, arg, recheck());
 }
 
 int Guard::admitMediaIoctl(const MediaDevice &media, unsigned long request, void *arg)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	const ::book2lab::DiscoveryRequest *req = lookup(request);
-	if (!req)
-		return refuse("unlisted-request");
-	if (req->cls != ::book2lab::RequestClass::ListedEffect)
-		return 0;
-	if (!latched_.empty())
-		return refuse(latched_);
-	const std::string role = ::book2lab::role_for_driver(media.driver());
-	auto it = snapshots_.find(role);
-	const auto *d = static_cast<const media_link_desc *>(arg);
-	std::string source, sink;
-	if (request != MEDIA_IOC_SETUP_LINK || it == snapshots_.end() ||
-	    !entityLabel(it->second, d->source.entity, &source) || !entityLabel(it->second, d->sink.entity, &sink))
-		return refuse("unlisted-effect");
-	::book2lab::Effect e;
-	e.kind = ::book2lab::Effect::Kind::Link;
-	e.role = role;
-	e.entity = source;
-	e.pad = d->source.index;
-	e.sink = sink;
-	e.sink_pad = d->sink.index;
-	e.flags = d->flags;
-	return admitEffect(e);
+	/* The one media effect is a link setup between two entities of the checked graph. */
+	auto link = [&]() -> std::optional<::book2lab::Effect> {
+		const std::string role = ::book2lab::role_for_driver(media.driver());
+		auto it = snapshots_.find(role);
+		const auto *d = static_cast<const media_link_desc *>(arg);
+		std::string source, sink;
+		if (request != MEDIA_IOC_SETUP_LINK || it == snapshots_.end() ||
+		    !entityLabel(it->second, d->source.entity, &source) || !entityLabel(it->second, d->sink.entity, &sink))
+			return std::nullopt;
+		::book2lab::Effect e;
+		e.kind = ::book2lab::Effect::Kind::Link;
+		e.role = role;
+		e.entity = source;
+		e.pad = d->source.index;
+		e.sink = sink;
+		e.sink_pad = d->sink.index;
+		e.flags = d->flags;
+		return e;
+	};
+	return core_.admit_media_request(request, link, recheck());
 }
 
 /*
@@ -298,18 +270,18 @@ int Guard::admitIpaRoute(const std::string &path, const char *requested, const c
 			 uint32_t pipelineVersion, bool signatureValid)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	if (!latched_.empty())
-		return refuse(latched_);
-	Verdict v = ::book2lab::check_environment(environ, kConfigFiles);
+	if (!core_.latch().empty())
+		return core_.refuse(core_.latch());
+	Verdict v = core_.environment(environ, kConfigFiles);
 	if (!v.ok)
-		return refuse(v.reason);
+		return core_.refuse(v.reason);
 	if (!signatureValid)
-		return refuse("ipa-signature");
-	const ::book2lab::Ipa &ipa = reservation_->ipa;
-	const ::book2lab::BindIpa &bind = *reservation_->bind_ipa;
+		return core_.refuse("ipa-signature");
+	const ::book2lab::Ipa &ipa = core_.reservation()->ipa;
+	const ::book2lab::BindIpa &bind = *core_.reservation()->bind_ipa;
 	if (path != ipa.path || path != bind.path || ipa.pipeline != requested || ipa.name != name ||
 	    ipa.version != pipelineVersion)
-		return refuse("ipa-identity");
+		return core_.refuse("ipa-identity");
 	struct stat st {};
 	std::string bytes;
 	unsigned char digest[32];
@@ -317,7 +289,7 @@ int Guard::admitIpaRoute(const std::string &path, const char *requested, const c
 	    static_cast<uint64_t>(st.st_ino) != bind.inode || static_cast<uint64_t>(st.st_size) != bind.size ||
 	    !readAll(path.c_str(), &bytes) ||
 	    gnutls_hash_fast(GNUTLS_DIG_SHA256, bytes.data(), bytes.size(), digest) != 0)
-		return refuse("ipa-identity");
+		return core_.refuse("ipa-identity");
 	static const char hexdigits[] = "0123456789abcdef";
 	std::string hex;
 	for (unsigned char b : digest) {
@@ -325,44 +297,30 @@ int Guard::admitIpaRoute(const std::string &path, const char *requested, const c
 		hex += hexdigits[b & 15];
 	}
 	if (hex != bind.sha256)
-		return refuse("ipa-identity");
+		return core_.refuse("ipa-identity");
 	return 0;
 }
 
 int Guard::refuseFor(const std::string &reason)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	return refuse(reason);
+	return core_.refuse(reason);
 }
 
 Verdict Guard::finalCheck()
 {
 	std::lock_guard<std::mutex> lock(mutex_);
-	if (!latched_.empty()) {
-		refuse(latched_);
-		return { false, latched_ };
-	}
-	Verdict v = recheckLocked();
-	if (!v.ok) {
-		refuse(v.reason, true);
-		return { false, latched_ };
-	}
-	if (!verdictWritten_) {
-		const std::string line = "VERDICT admit\n";
-		[[maybe_unused]] ssize_t n = ::write(kVerdictFd, line.data(), line.size());
-		verdictWritten_ = true;
-	}
-	return {};
+	return core_.final_check(recheck());
 }
 
 unsigned int Guard::frontPort() const
 {
-	return reservation_ ? suffix(reservation_->front.csi2) : 0;
+	return core_.reservation() ? suffix(core_.reservation()->front.csi2) : 0;
 }
 
 unsigned int Guard::frontImgu() const
 {
-	return reservation_ ? suffix(reservation_->front.imgu) : 0;
+	return core_.reservation() ? suffix(core_.reservation()->front.imgu) : 0;
 }
 
 Guard &guard()

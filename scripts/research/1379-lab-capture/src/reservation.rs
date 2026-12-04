@@ -6,7 +6,8 @@
 //! The grammar is the C++ parser's in
 //! `scripts/research/1379-lab-discovery/lab/lab_contract.cpp`, ported
 //! function by function, plus the `ir` and `state` records this rung adds,
-//! which only a reservation may carry.
+//! which only a reservation may carry. Both parsers read the `helper-home`
+//! and `guard-verdict` records and the phase-tagged `effect` records.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -83,6 +84,23 @@ pub enum State {
     Format(StateFormat),
 }
 
+/// The uid the lab's RGB helper runs as, and the only owner a `helper-home`
+/// record may name (`kHelperUid` in `lab_contract.h`).
+pub const HELPER_UID: u32 = 65532;
+
+/// A `helper-home` or `guard-verdict` record: a supervisor-owned path and
+/// its identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperBinding {
+    pub path: String,
+    /// The device number of the filesystem that holds the path.
+    pub major: u32,
+    pub minor: u32,
+    pub inode: u64,
+    /// `helper-home` only: the directory's owner. 0 in a `guard-verdict`.
+    pub uid: u32,
+}
+
 /// A parsed reservation, or a bare contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reservation {
@@ -96,8 +114,15 @@ pub struct Reservation {
     pub ir: IrRoute,
     pub grants: Vec<String>,
     pub states: Vec<State>,
-    /// The normalized `ipa`, `bind-ipa` and `effect` records, in file order.
+    /// The `helper-home` and `guard-verdict` records of each launch, by its
+    /// ordinal.
+    pub helper_bindings: BTreeMap<u32, (HelperBinding, HelperBinding)>,
+    /// The normalized `ipa` and `bind-ipa` records and the `effect` records
+    /// without a phase word, in file order.
     pub discovery_records: Vec<String>,
+    /// The normalized `effect` records of the `configure`, `start` and
+    /// `stop` phases, in file order.
+    pub phase_effects: Vec<String>,
 }
 
 /// Why a reservation or contract was refused.
@@ -180,7 +205,7 @@ pub fn parse_contract(text: &str) -> Result<Reservation, ReservationError> {
 const CONTRACT_HEADER: &str = "BOOK2_LAB_CONTRACT_V1";
 const RESERVATION_HEADER: &str = "BOOK2_LAB_RESERVATION_V1";
 
-// Port of `split`, lab_contract.cpp:29-42: tokens separated by runs of
+// Port of `split`, lab_contract.cpp:33-46: tokens separated by runs of
 // ASCII spaces; every other byte, a tab included, belongs to a token.
 fn split(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -196,13 +221,13 @@ fn split(line: &str) -> Vec<String> {
     out
 }
 
-// Port of `join`, lab_contract.cpp:44-50. `parse` calls it only with
+// Port of `join`, lab_contract.cpp:48-54. `parse` calls it only with
 // `from == 0`, so the parameter is not ported.
 fn join(tokens: &[String]) -> String {
     tokens.join(" ")
 }
 
-// Port of `parse_number`, lab_contract.cpp:52-67: decimal, or `0x` and
+// Port of `parse_number`, lab_contract.cpp:56-71: decimal, or `0x` and
 // lowercase hex, at most 16 digits either way.
 fn parse_number(s: &str, hex: bool) -> Option<u64> {
     let digits = if hex {
@@ -223,12 +248,12 @@ fn parse_number(s: &str, hex: bool) -> Option<u64> {
     u64::from_str_radix(digits, if hex { 16 } else { 10 }).ok()
 }
 
-// Port of `parse_u32`, lab_contract.cpp:69-76.
+// Port of `parse_u32`, lab_contract.cpp:73-80.
 fn parse_u32(s: &str, hex: bool) -> Option<u32> {
     parse_number(s, hex).and_then(|v| u32::try_from(v).ok())
 }
 
-// Port of `parse_endpoint`, lab_contract.cpp:78-85: `<name>:<decimal pad>`,
+// Port of `parse_endpoint`, lab_contract.cpp:82-89: `<name>:<decimal pad>`,
 // split at the last colon, with a non-empty name.
 fn parse_endpoint(s: &str) -> Option<(String, u32)> {
     let colon = s.rfind(':').filter(|&colon| colon != 0)?;
@@ -236,7 +261,7 @@ fn parse_endpoint(s: &str) -> Option<(String, u32)> {
     Some((s[..colon].to_owned(), pad))
 }
 
-// Port of `parse_devt`, lab_contract.cpp:87-97: `<major>:<minor>`, split at
+// Port of `parse_devt`, lab_contract.cpp:91-101: `<major>:<minor>`, split at
 // the first colon.
 fn parse_devt(s: &str) -> Option<(u32, u32)> {
     let colon = s.find(':')?;
@@ -246,32 +271,53 @@ fn parse_devt(s: &str) -> Option<(u32, u32)> {
     ))
 }
 
-// Port of `is_role`, lab_contract.cpp:99-102.
+// Port of `is_role`, lab_contract.cpp:103-106.
 fn is_role(s: &str) -> bool {
     s == "cio2" || s == "imgu"
 }
 
-// Port of `is_name`, lab_contract.cpp:104-107: non-empty, printable ASCII
+// Port of `is_name`, lab_contract.cpp:108-111: non-empty, printable ASCII
 // without space.
 fn is_name(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c > 0x20 && c < 0x7f)
 }
 
+// The C++ `Phase` of an effect, apart from `operation::Phase`. Discovery is
+// B03's: its effect lines carry no phase word.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum EffectPhase {
+    #[default]
+    Discovery,
+    Configure,
+    Start,
+    Stop,
+}
+
+// The C++ `Effect::Kind`. `VideoFmt` to `Unsubscribe` are listed only under
+// a phase.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum EffectKind {
     #[default]
     Link,
     Ctrl,
     Fmt,
+    VideoFmt,
+    Sel,
+    Reqbufs,
+    StreamOn,
+    StreamOff,
+    Subscribe,
+    Unsubscribe,
 }
 
-// The C++ `Effect`, lab_contract.h:45-58, with its defaulted `operator==`.
-// This rung keeps an effect only as its record text and reads only the
-// fields `consistent_targets` compares; the link fields are parsed so a
-// malformed link effect refuses as it does in C++.
+// The C++ `Effect` with its defaulted `operator==`. This rung keeps an
+// effect only as its record text and reads only the fields
+// `consistent_targets` compares; the others are parsed so that a malformed
+// effect refuses as it does in C++.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Effect {
     kind: EffectKind,
+    phase: EffectPhase,
     role: String,
     entity: String,
     pad: u32,
@@ -283,29 +329,92 @@ struct Effect {
     width: u32,
     height: u32,
     result_code: u32,
+    // Video fmt: buffer type; sel: target; subscribe, unsubscribe: event type.
+    ty: u32,
+    left: i32,
+    top: i32,
+    count: u32,
+    memory: u32,
 }
 
-// Port of `normalize`, lab_contract.cpp:116-119.
+// `V4L2_MEMORY_MMAP` and `V4L2_MEMORY_DMABUF`, the two a `reqbufs` effect
+// may name.
+const MEMORY_MMAP: u32 = 1;
+const MEMORY_DMABUF: u32 = 4;
+
+// Port of `normalize`, lab_contract.cpp:120-123.
 fn normalize(e: &mut Effect) {
     e.controls.sort_unstable();
 }
 
-// Port of `parse_effect`, lab_contract.cpp:121-162.
+// Port of `parse_phase`, lab_contract.cpp:125-134: the three phase words.
+// `discovery` is not one.
+fn parse_phase(s: &str) -> Option<EffectPhase> {
+    match s {
+        "configure" => Some(EffectPhase::Configure),
+        "start" => Some(EffectPhase::Start),
+        "stop" => Some(EffectPhase::Stop),
+        _ => None,
+    }
+}
+
+// Port of `parse_size`, lab_contract.cpp:136-141: `<width>x<height>`, split
+// at the first `x`.
+fn parse_size(s: &str) -> Option<(u32, u32)> {
+    let (width, height) = s.split_once('x')?;
+    Some((parse_u32(width, false)?, parse_u32(height, false)?))
+}
+
+// Port of `parse_i32`, lab_contract.cpp:144-152: decimal, with `-` before a
+// negative value and never before zero.
+fn parse_i32(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-');
+    let v = i32::try_from(parse_number(digits.unwrap_or(s), false)?).ok()?;
+    match (digits.is_some(), v) {
+        (true, 0) => None,
+        (true, v) => Some(-v),
+        (false, v) => Some(v),
+    }
+}
+
+// Port of `parse_rect`, lab_contract.cpp:155-160:
+// `<left>,<top>,<width>x<height>`.
+fn parse_rect(s: &str) -> Option<(i32, i32, u32, u32)> {
+    let (left, rest) = s.split_once(',')?;
+    let (top, size) = rest.split_once(',')?;
+    let (width, height) = parse_size(size)?;
+    Some((parse_i32(left)?, parse_i32(top)?, width, height))
+}
+
+// Port of `parse_effect`, lab_contract.cpp:164-237: `effect [<phase>] <kind>
+// <fields>`. Without a phase word the line is a discovery effect in B03's
+// grammar; the capture kinds exist only under one.
 fn parse_effect(t: &[String]) -> Option<Effect> {
     let mut e = Effect::default();
-    match (t.len(), t.get(1).map(String::as_str)) {
-        (6, Some("link")) => {
-            e.kind = EffectKind::Link;
-            e.role.clone_from(&t[2]);
-            (e.entity, e.pad) = parse_endpoint(&t[3])?;
-            (e.sink, e.sink_pad) = parse_endpoint(&t[4])?;
-            e.flags = parse_u32(&t[5], true)?;
-            is_role(&t[2]).then_some(e)
+    let k = match t.get(1).and_then(|word| parse_phase(word)) {
+        Some(phase) if t.len() > 2 => {
+            e.phase = phase;
+            2
         }
-        (4, Some("ctrl")) => {
+        _ => 1,
+    };
+    // The kind and its fields.
+    let n = t.len() - k;
+    let kind = t.get(k)?.as_str();
+    let phased = k == 2;
+    match (n, kind) {
+        (5, "link") => {
+            e.kind = EffectKind::Link;
+            e.role.clone_from(&t[k + 1]);
+            (e.entity, e.pad) = parse_endpoint(&t[k + 2])?;
+            (e.sink, e.sink_pad) = parse_endpoint(&t[k + 3])?;
+            e.flags = parse_u32(&t[k + 4], true)?;
+            return is_role(&t[k + 1]).then_some(e);
+        }
+        (3, "ctrl") => {
             e.kind = EffectKind::Ctrl;
-            e.entity.clone_from(&t[2]);
-            let list = t[3].as_str();
+            e.entity.clone_from(&t[k + 1]);
+            let list = t[k + 2].as_str();
             let mut pos = 0;
             loop {
                 let comma = list[pos..].find(',').map(|i| pos + i);
@@ -323,52 +432,101 @@ fn parse_effect(t: &[String]) -> Option<Effect> {
                 }
             }
             normalize(&mut e);
-            (is_name(&e.entity) && !e.controls.is_empty()).then_some(e)
+            return (is_name(&e.entity) && !e.controls.is_empty()).then_some(e);
         }
-        (7, Some("fmt")) => {
-            e.kind = EffectKind::Fmt;
-            e.entity.clone_from(&t[2]);
-            let (width, height) = t[5].split_once('x')?;
-            e.pad = parse_u32(&t[3], false)?;
-            e.code = parse_u32(&t[4], true)?;
-            e.width = parse_u32(width, false)?;
-            e.height = parse_u32(height, false)?;
-            e.result_code = parse_u32(&t[6], true)?;
-            is_name(&e.entity).then_some(e)
-        }
-        _ => None,
+        _ => {}
     }
+    e.entity.clone_from(t.get(k + 1)?);
+    if !is_name(&e.entity) {
+        return None;
+    }
+    match (n, kind) {
+        // A video node's format: its buffer type, fourcc and size. A
+        // metadata node's size is 0x0.
+        (6, "fmt") if phased && t[k + 2] == "video" => {
+            e.kind = EffectKind::VideoFmt;
+            e.ty = parse_u32(&t[k + 3], true)?;
+            e.code = parse_u32(&t[k + 4], true)?;
+            (e.width, e.height) = parse_size(&t[k + 5])?;
+        }
+        (6, "fmt") => {
+            e.kind = EffectKind::Fmt;
+            e.pad = parse_u32(&t[k + 2], false)?;
+            e.code = parse_u32(&t[k + 3], true)?;
+            (e.width, e.height) = parse_size(&t[k + 4])?;
+            e.result_code = parse_u32(&t[k + 5], true)?;
+        }
+        (5, "sel") if phased => {
+            e.kind = EffectKind::Sel;
+            e.pad = parse_u32(&t[k + 2], false)?;
+            e.ty = parse_u32(&t[k + 3], true)?;
+            (e.left, e.top, e.width, e.height) = parse_rect(&t[k + 4])?;
+        }
+        (4, "reqbufs") if phased => {
+            e.kind = EffectKind::Reqbufs;
+            e.count = parse_u32(&t[k + 2], false)?;
+            e.memory =
+                parse_u32(&t[k + 3], false).filter(|m| [MEMORY_MMAP, MEMORY_DMABUF].contains(m))?;
+        }
+        (2, "streamon") if phased => e.kind = EffectKind::StreamOn,
+        (2, "streamoff") if phased => e.kind = EffectKind::StreamOff,
+        (3, "subscribe" | "unsubscribe") if phased => {
+            e.kind = if kind == "subscribe" {
+                EffectKind::Subscribe
+            } else {
+                EffectKind::Unsubscribe
+            };
+            e.ty = parse_u32(&t[k + 2], true)?;
+        }
+        _ => return None,
+    }
+    Some(e)
 }
 
-// Port of `consistent_targets`, lab_contract.cpp:164-186. A control or
-// format target listed more than once must name one value, so the order of
-// the effects cannot decide the final state. Returns the index of the first
-// effect that disagrees, where the C++ returns false.
+// Port of `consistent_targets`, lab_contract.cpp:243-270. A control, format
+// or selection target listed more than once in a phase must name one value,
+// so the order of that phase's effects cannot decide the final state; the
+// phases themselves are ordered. Returns the index of the first effect that
+// disagrees, where the C++ returns false.
 fn consistent_targets(effects: &[Effect]) -> Option<usize> {
-    let mut controls: BTreeMap<(&str, u32), i64> = BTreeMap::new();
-    let mut formats: BTreeMap<(&str, u32), (u32, u32, u32, u32)> = BTreeMap::new();
+    type Target<'a> = (EffectPhase, &'a str, u32, u32);
+    let mut controls: BTreeMap<Target, i64> = BTreeMap::new();
+    let mut formats: BTreeMap<Target, (u32, u32, u32, u32)> = BTreeMap::new();
+    let mut video: BTreeMap<Target, (u32, u32, u32, u32)> = BTreeMap::new();
+    let mut selections: BTreeMap<Target, (i32, i32, u32, u32)> = BTreeMap::new();
     for (i, e) in effects.iter().enumerate() {
-        match e.kind {
-            EffectKind::Ctrl => {
-                for &(id, value) in &e.controls {
-                    if *controls.entry((&e.entity, id)).or_insert(value) != value {
-                        return Some(i);
-                    }
-                }
-            }
+        let agrees = match e.kind {
+            EffectKind::Ctrl => e.controls.iter().all(|&(id, value)| {
+                *controls.entry((e.phase, &e.entity, id, 0)).or_insert(value) == value
+            }),
             EffectKind::Fmt => {
                 let want = (e.code, e.width, e.height, e.result_code);
-                if *formats.entry((&e.entity, e.pad)).or_insert(want) != want {
-                    return Some(i);
-                }
+                *formats
+                    .entry((e.phase, &e.entity, e.pad, 0))
+                    .or_insert(want)
+                    == want
             }
-            EffectKind::Link => {}
+            EffectKind::VideoFmt => {
+                let want = (e.code, e.width, e.height, e.ty);
+                *video.entry((e.phase, &e.entity, e.pad, 0)).or_insert(want) == want
+            }
+            EffectKind::Sel => {
+                let want = (e.left, e.top, e.width, e.height);
+                *selections
+                    .entry((e.phase, &e.entity, e.pad, e.ty))
+                    .or_insert(want)
+                    == want
+            }
+            _ => true,
+        };
+        if !agrees {
+            return Some(i);
         }
     }
     None
 }
 
-// Port of `entity_roles`, lab_contract.cpp:188-198: entity label to role,
+// Port of `entity_roles`, lab_contract.cpp:273-282: entity label to role,
 // from the entity records of `graph`.
 fn entity_roles(graph: &[String]) -> BTreeMap<String, String> {
     let mut roles = BTreeMap::new();
@@ -443,7 +601,7 @@ fn at(line: usize, refusal: Refusal) -> ReservationError {
     ReservationError { line, refusal }
 }
 
-// Port of `parse`, lab_contract.cpp:200-311, plus the `ir` and `state`
+// Port of `parse`, lab_contract.cpp:284-418, plus the `ir` and `state`
 // records. The C++ returns no reservation where this returns an error; the
 // refusals are the same set. The ir and state checks after the last line
 // run before the C++ binding checks, so an `ir` name without a `bind-node`
@@ -462,6 +620,9 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
     let mut ir = None;
     let mut states: Vec<(State, usize)> = Vec::new();
     let mut discovery_records = Vec::new();
+    let mut phase_effects = Vec::new();
+    let mut helper_homes = BTreeMap::new();
+    let mut guard_verdicts = BTreeMap::new();
     let (mut graph_seen, mut grants_seen, mut media_roles) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let (mut bound_media, mut bound_nodes, mut states_seen) =
@@ -569,9 +730,13 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
                 let Some(e) = parse_effect(&t) else {
                     return malformed;
                 };
+                if e.phase == EffectPhase::Discovery {
+                    discovery_records.push(join(&t));
+                } else {
+                    phase_effects.push(join(&t));
+                }
                 effects.push(e);
                 effect_lines.push(number);
-                discovery_records.push(join(&t));
             }
             "ipa" => {
                 if ipa_path.is_some() {
@@ -672,6 +837,48 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
                 }
                 states.push((state, number));
             }
+            // `helper-home <n> <path> <maj>:<min> <ino> <uid>` and
+            // `guard-verdict <n> <path> <maj>:<min> <ino>`, the path fixed
+            // by the kind and the ordinal.
+            kind @ ("helper-home" | "guard-verdict") if reservation => {
+                let home = kind == "helper-home";
+                if t.len() != if home { 6 } else { 5 } {
+                    return malformed;
+                }
+                let (Some(ordinal), Some((major, minor)), Some(inode)) = (
+                    parse_u32(&t[1], false).filter(|n| *n > 0),
+                    parse_devt(&t[3]),
+                    parse_number(&t[4], false).filter(|n| *n > 0),
+                ) else {
+                    return malformed;
+                };
+                let uid = if home {
+                    parse_u32(&t[5], false).filter(|uid| *uid == HELPER_UID)
+                } else {
+                    Some(0)
+                };
+                let Some(uid) = uid else {
+                    return malformed;
+                };
+                if t[2] != format!("/run/book2-lab/journal/{kind}.{ordinal}") {
+                    return malformed;
+                }
+                let bindings = if home {
+                    &mut helper_homes
+                } else {
+                    &mut guard_verdicts
+                };
+                let binding = HelperBinding {
+                    path: t[2].clone(),
+                    major,
+                    minor,
+                    inode,
+                    uid,
+                };
+                if bindings.insert(ordinal, binding).is_some() {
+                    return duplicate;
+                }
+            }
             _ => return Err(at(number, Refusal::UnknownRecord)),
         }
     }
@@ -744,6 +951,16 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
             }
         }
     }
+    let mut helper_bindings = BTreeMap::new();
+    for (ordinal, home) in helper_homes {
+        let Some(verdict) = guard_verdicts.remove(&ordinal) else {
+            return missing("guard-verdict");
+        };
+        helper_bindings.insert(ordinal, (home, verdict));
+    }
+    if !guard_verdicts.is_empty() {
+        return missing("helper-home");
+    }
     Ok(Reservation {
         nonce,
         media,
@@ -753,15 +970,17 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
         ir: ir_route,
         grants: grants.into_iter().map(|(g, _)| g).collect(),
         states: states.into_iter().map(|(s, _)| s).collect(),
+        helper_bindings,
         discovery_records,
+        phase_effects,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_contract, parse_reservation, BindMedia, BindNode, Front, IrRoute, Refusal,
-        ReservationError, State, StateFormat, StateLink,
+        parse_contract, parse_reservation, BindMedia, BindNode, Front, HelperBinding, IrRoute,
+        Refusal, ReservationError, State, StateFormat, StateLink, HELPER_UID,
     };
     use crate::operation::{parse_operation, Phase, PhaseKind};
 
@@ -774,6 +993,15 @@ mod tests {
     const WHITESPACE_LINE: &str = include_str!("../fixtures/reservation/whitespace-line.txt");
     const IR_ROUTE: &str = include_str!("../fixtures/reservation/ir-route.txt");
     const IR_UNBOUND: &str = include_str!("../fixtures/reservation/ir-unbound.txt");
+    const HELPER_BOUND: &str = include_str!("../fixtures/reservation/helper-bound.txt");
+    const HELPER_UNPAIRED: &str = include_str!("../fixtures/reservation/helper-unpaired.txt");
+    const HELPER_WRONG_PATH: &str = include_str!("../fixtures/reservation/helper-wrong-path.txt");
+    const PHASE_EFFECTS: &str = include_str!("../fixtures/reservation/phase-effects.txt");
+    const PHASE_MISSING: &str = include_str!("../fixtures/reservation/phase-missing.txt");
+    const PHASE_CONFLICT: &str = include_str!("../fixtures/reservation/phase-conflict.txt");
+    /// The `ir` record a fixture the C++ parser judges lacks: its grammar
+    /// does not know the record, and this one requires it.
+    const B03_IR_LINE: &str = "ir ov5693_2-0036 ipu3-csi2_0 ipu3-cio2_0 0x3007\n";
 
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
     const IR_LINE: &str = "ir ov7251_4-0060 ipu3-csi2_1 ipu3-cio2_1 0x200a";
@@ -820,6 +1048,264 @@ mod tests {
         }
         let plain = VALID_LAB.replace("must-connect-sink", "sink");
         assert!(parse_reservation(&plain).is_ok());
+    }
+
+    /// The C++ verdicts on the same fixtures are the host runner's oracle
+    /// gate (`validity.txt`); the refusals here are this parser's own.
+    #[test]
+    fn helper_home_and_verdict_records_parse_in_both_parsers() {
+        let with_ir = |text: &str| format!("{text}{B03_IR_LINE}");
+        let r = parse_reservation(&with_ir(HELPER_BOUND)).expect("two bound launches parse");
+        assert_eq!(
+            r.helper_bindings.keys().copied().collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let (home, verdict) = &r.helper_bindings[&2];
+        assert_eq!(
+            home,
+            &HelperBinding {
+                path: "/run/book2-lab/journal/helper-home.2".into(),
+                major: 0,
+                minor: 42,
+                inode: 102,
+                uid: HELPER_UID,
+            }
+        );
+        assert_eq!(
+            verdict,
+            &HelperBinding {
+                path: "/run/book2-lab/journal/guard-verdict.2".into(),
+                major: 0,
+                minor: 42,
+                inode: 103,
+                uid: 0,
+            }
+        );
+        // The discovery records are B03's, whatever is bound.
+        let b03 = parse_reservation(&with_ir(VALID_B03)).expect("B03 parses with an ir record");
+        assert!(b03.helper_bindings.is_empty());
+        assert_eq!(r.discovery_records, b03.discovery_records);
+
+        let past = |text: &str| text.lines().count() + 2;
+        assert_eq!(
+            parse_reservation(&with_ir(HELPER_UNPAIRED)),
+            Err(refused(
+                past(HELPER_UNPAIRED),
+                Refusal::Missing("guard-verdict")
+            ))
+        );
+        assert_eq!(
+            parse_reservation(&with_ir(HELPER_WRONG_PATH)),
+            Err(refused(104, Refusal::Malformed))
+        );
+
+        let home = "helper-home 1 /run/book2-lab/journal/helper-home.1 0:42 100 65532\n";
+        let verdict = "guard-verdict 1 /run/book2-lab/journal/guard-verdict.1 0:42 101\n";
+        let base = with_ir(VALID_B03);
+        let line = base.lines().count() + 1;
+        assert!(parse_reservation(&format!("{base}{home}{verdict}")).is_ok());
+        let second = |record: &str, kind: &str| {
+            record
+                .replace(" 1 ", " 2 ")
+                .replace(&format!("{kind}.1"), &format!("{kind}.2"))
+        };
+        let cases: [(String, usize, Refusal); 13] = [
+            (verdict.into(), line + 1, Refusal::Missing("helper-home")),
+            (
+                format!("{home}{}", second(verdict, "guard-verdict")),
+                line + 2,
+                Refusal::Missing("guard-verdict"),
+            ),
+            (
+                format!("{home}{verdict}{verdict}"),
+                line + 2,
+                Refusal::Duplicate,
+            ),
+            (
+                format!("{home}{home}{verdict}"),
+                line + 1,
+                Refusal::Duplicate,
+            ),
+            (
+                format!(
+                    "{}{}",
+                    home.replace(" 1 ", " 0 "),
+                    verdict.replace(" 1 ", " 0 ")
+                ),
+                line,
+                Refusal::Malformed,
+            ),
+            (
+                format!(
+                    "{}{verdict}",
+                    home.replace("/run/book2-lab/journal/", "/tmp/")
+                ),
+                line,
+                Refusal::Malformed,
+            ),
+            (
+                format!(
+                    "{home}{}",
+                    verdict.replace("/run/book2-lab/journal/", "/run/book2-lab/")
+                ),
+                line + 1,
+                Refusal::Malformed,
+            ),
+            // Not the helper's uid, or none.
+            (
+                format!("{}{verdict}", home.replace(" 65532", " 0")),
+                line,
+                Refusal::Malformed,
+            ),
+            (
+                format!("{}{verdict}", home.replace(" 65532", "")),
+                line,
+                Refusal::Malformed,
+            ),
+            // The identity as one word.
+            (
+                format!("{}{verdict}", home.replace("0:42 100", "0:42:100")),
+                line,
+                Refusal::Malformed,
+            ),
+            (
+                format!("{}{verdict}", home.replace(" 100 ", " 0 ")),
+                line,
+                Refusal::Malformed,
+            ),
+            (
+                format!("{home}{}", verdict.replace(" 101", " 0")),
+                line + 1,
+                Refusal::Malformed,
+            ),
+            (
+                format!("{home}{}", verdict.replace(" 101", " 101 65532")),
+                line + 1,
+                Refusal::Malformed,
+            ),
+        ];
+        for (records, at_line, refusal) in cases {
+            assert_eq!(
+                parse_reservation(&format!("{base}{records}")).map(|_| ()),
+                Err(refused(at_line, refusal)),
+                "{records}"
+            );
+        }
+        // Only a reservation carries them.
+        let contract = VALID_B03.replacen(
+            "BOOK2_LAB_RESERVATION_V1 0123456789abcdef0123456789abcdef",
+            "BOOK2_LAB_CONTRACT_V1",
+            1,
+        );
+        let bare: String = contract.lines().filter(|l| !l.starts_with("bind-")).fold(
+            String::new(),
+            |mut text, l| {
+                text.push_str(l);
+                text.push('\n');
+                text
+            },
+        );
+        assert!(parse_contract(&bare).is_ok());
+        assert_eq!(
+            parse_contract(&format!("{bare}{home}{verdict}")).map(|_| ()),
+            Err(refused(bare.lines().count() + 1, Refusal::UnknownRecord))
+        );
+    }
+
+    /// The same lines as `effects_match_only_their_phase` in
+    /// `test_lab_contract.cpp` accepts and refuses.
+    #[test]
+    fn phase_tagged_effects_parse_as_the_cpp_grammar() {
+        let with_ir = |text: &str| format!("{text}{B03_IR_LINE}");
+        let r = parse_reservation(&with_ir(PHASE_EFFECTS)).expect("phase effects parse");
+        let b03 = parse_reservation(&with_ir(VALID_B03)).expect("B03 parses with an ir record");
+        // The discovery records are untouched, and the phase lines kept apart.
+        assert_eq!(r.discovery_records, b03.discovery_records);
+        assert!(b03.phase_effects.is_empty());
+        assert_eq!(r.phase_effects.len(), 14);
+        assert_eq!(
+            r.phase_effects[0],
+            "effect configure link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1"
+        );
+        assert_eq!(r.phase_effects[13], "effect stop reqbufs ipu3-cio2_0 0 4");
+        assert!(matches!(
+            parse_reservation(&with_ir(PHASE_MISSING)),
+            Err(ReservationError {
+                line: 104,
+                refusal: Refusal::Malformed
+            })
+        ));
+        assert!(matches!(
+            parse_reservation(&with_ir(PHASE_CONFLICT)),
+            Err(ReservationError {
+                line: 118,
+                refusal: Refusal::ConflictingEffect
+            })
+        ));
+
+        let base = with_ir(PHASE_EFFECTS);
+        let line = base.lines().count() + 1;
+        for malformed in [
+            // The capture kinds need a phase.
+            "effect reqbufs ipu3-cio2_0 4 4",
+            "effect streamon ipu3-cio2_0",
+            "effect streamoff ipu3-cio2_0",
+            "effect subscribe ipu3-csi2_0 0x4",
+            "effect unsubscribe ipu3-csi2_0 0x4",
+            "effect sel ipu3-imgu_1 0 0x0 0,0,2592x1944",
+            "effect fmt ipu3-cio2_0 video 0x9 0x30316269 2592x1944",
+            // Discovery lines carry no phase word.
+            "effect discovery streamon ipu3-cio2_0",
+            "effect finish streamon ipu3-cio2_0",
+            "effect start start streamon ipu3-cio2_0",
+            "effect start",
+            "effect start streamon",
+            "effect start streamon ipu3-cio2_0 extra",
+            "effect start reqbufs ipu3-cio2_0 4",
+            // Neither MMAP nor DMABUF.
+            "effect start reqbufs ipu3-cio2_0 4 2",
+            "effect start reqbufs ipu3-cio2_0 four 4",
+            // The event type is hex.
+            "effect start subscribe ipu3-csi2_0 4",
+            "effect configure sel ipu3-imgu_1 0 0x0 0,0,2592",
+            "effect configure sel ipu3-imgu_1 0 0x0 0,2592x1944",
+            "effect configure sel ipu3-imgu_1 1 0x0 -0,0,2592x1944",
+            "effect configure sel ipu3-imgu_1 1 0x0 0,2147483648,2592x1944",
+            "effect configure fmt ipu3-cio2_0 video 9 0x30316269 2592x1944",
+            "effect configure fmt ipu3-cio2_0 video 0x9 0x30316269",
+            // A subdevice format keeps its result code.
+            "effect configure fmt ov5693_2-0036 0 0x3007 2592x1944",
+        ] {
+            assert_eq!(
+                parse_reservation(&format!("{base}{malformed}\n")).map(|_| ()),
+                Err(refused(line, Refusal::Malformed)),
+                "{malformed}"
+            );
+        }
+        for conflicting in [
+            // One target, two values, one phase.
+            "effect configure fmt ov5693_2-0036 0 0x3008 2592x1944 0x3008",
+            "effect configure fmt ipu3-cio2_0 video 0x9 0x30316269 1296x972",
+            "effect configure sel ipu3-imgu_1 0 0x0 0,0,1296x972",
+            "effect configure sel ipu3-imgu_1 0 0x0 -4,-2,1296x972",
+            "effect configure ctrl ipu3-imgu_1 0x981ac0=1",
+        ] {
+            assert_eq!(
+                parse_reservation(&format!("{base}{conflicting}\n")).map(|_| ()),
+                Err(refused(line, Refusal::ConflictingEffect)),
+                "{conflicting}"
+            );
+        }
+        for valid in [
+            // A target may take another value in another phase: the phases order them.
+            "effect start fmt ov5693_2-0036 0 0x3008 1296x972 0x3008",
+            "effect stop ctrl ipu3-imgu_1 0x981ac0=1",
+            "effect configure sel ipu3-imgu_1 1 0x0 -4,-2,1296x972",
+            "effect stop streamon ipu3-cio2_0",
+        ] {
+            let r = parse_reservation(&format!("{base}{valid}\n")).expect(valid);
+            assert_eq!(r.phase_effects.last().map(String::as_str), Some(valid));
+        }
     }
 
     #[test]
@@ -1175,9 +1661,15 @@ mod tests {
         let fixtures = [
             ("bad-nonce.txt", BAD_NONCE),
             ("duplicate-record.txt", DUPLICATE_RECORD),
+            ("helper-bound.txt", HELPER_BOUND),
+            ("helper-unpaired.txt", HELPER_UNPAIRED),
+            ("helper-wrong-path.txt", HELPER_WRONG_PATH),
             ("ir-route.txt", IR_ROUTE),
             ("ir-unbound.txt", IR_UNBOUND),
             ("no-front.txt", NO_FRONT),
+            ("phase-conflict.txt", PHASE_CONFLICT),
+            ("phase-effects.txt", PHASE_EFFECTS),
+            ("phase-missing.txt", PHASE_MISSING),
             ("valid-b03.txt", VALID_B03),
             ("valid-lab.txt", VALID_LAB),
             ("whitespace-line.txt", WHITESPACE_LINE),
@@ -1193,13 +1685,15 @@ mod tests {
             match verdict {
                 "invalid" => {
                     assert!(parse_reservation(text).is_err(), "{name}");
+                    // Refused for more than the missing `ir` record.
+                    let with_ir = format!("{text}{B03_IR_LINE}");
+                    assert!(parse_reservation(&with_ir).is_err(), "{name}");
                     judged[0] += 1;
                 }
                 "valid" => {
                     let refusal = parse_reservation(text).map(|_| ()).map_err(|e| e.refusal);
                     assert_eq!(refusal, Err(Refusal::Missing("ir")), "{name}");
-                    let with_ir =
-                        format!("{text}ir ov5693_2-0036 ipu3-csi2_0 ipu3-cio2_0 0x3007\n");
+                    let with_ir = format!("{text}{B03_IR_LINE}");
                     assert!(parse_reservation(&with_ir).is_ok(), "{name}");
                     judged[1] += 1;
                 }
@@ -1207,11 +1701,11 @@ mod tests {
                 other => panic!("unknown verdict {other} for {name}"),
             }
         }
-        assert_eq!(judged, [4, 1], "invalid and valid fixtures judged");
+        assert_eq!(judged, [8, 3], "invalid and valid fixtures judged");
     }
 
     /// Refusals of the ported grammar the fixtures do not cover, most from
-    /// `test_lab_contract.cpp:324-332` and `:570-575`. It runs no C++: the
+    /// `test_lab_contract.cpp:330-338` and `:576-581`. It runs no C++: the
     /// comparison with the C++ oracle is the host runner's gate.
     #[test]
     fn cpp_lab_contract_refusals_agree() {

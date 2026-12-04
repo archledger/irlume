@@ -731,7 +731,7 @@ impl Run<'_> {
 
     /// Both graphs' records, sorted. Each live topology version must be
     /// the one reserved for that node (`bind-media`), as the C++ contract
-    /// requires (`lab_contract.cpp:556-558`): a re-registered graph can
+    /// requires (`lab_contract.cpp:714-716`): a re-registered graph can
     /// render the same records with other identities. A differing version
     /// holds `graph-mismatch`. The error is the hold reason.
     fn live_graph(&self) -> Result<Vec<String>, &'static str> {

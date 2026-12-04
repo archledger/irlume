@@ -12,12 +12,16 @@
 #include <tuple>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <unistd.h>
 
 #include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
+
+#include "discovery_requests.h"
 
 namespace book2lab {
 
@@ -118,21 +122,66 @@ void normalize(Effect *e)
     std::sort(e->controls.begin(), e->controls.end());
 }
 
+bool parse_phase(const std::string &s, Phase *out)
+{
+    for (Phase phase : {Phase::Configure, Phase::Start, Phase::Stop}) {
+        if (s == phase_name(phase)) {
+            *out = phase;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool parse_size(const std::string &s, uint32_t *width, uint32_t *height)
+{
+    size_t x = s.find('x');
+    return x != std::string::npos && parse_u32(s.substr(0, x), width, false) &&
+           parse_u32(s.substr(x + 1), height, false);
+}
+
+// Decimal, with '-' before a negative value and never before zero.
+bool parse_i32(const std::string &s, int32_t *out)
+{
+    const bool negative = !s.empty() && s[0] == '-';
+    uint64_t v = 0;
+    if (!parse_number(negative ? s.substr(1) : s, &v, false) || v > INT32_MAX || (negative && !v))
+        return false;
+    *out = negative ? -static_cast<int32_t>(v) : static_cast<int32_t>(v);
+    return true;
+}
+
+// <left>,<top>,<width>x<height>
+bool parse_rect(const std::string &s, Effect *e)
+{
+    const size_t a = s.find(','), b = a == std::string::npos ? a : s.find(',', a + 1);
+    return b != std::string::npos && parse_i32(s.substr(0, a), &e->left) &&
+           parse_i32(s.substr(a + 1, b - a - 1), &e->top) && parse_size(s.substr(b + 1), &e->width, &e->height);
+}
+
+// effect [<phase>] <kind> <fields>. Without a phase word the line is a
+// discovery effect in B03's grammar; the capture kinds exist only under one.
 bool parse_effect(const std::vector<std::string> &t, Effect *e)
 {
-    if (t.size() == 6 && t[1] == "link") {
+    const size_t k = t.size() > 2 && parse_phase(t[1], &e->phase) ? 2 : 1;
+    const size_t n = t.size() - k; // the kind and its fields
+    if (!n)
+        return false;
+    const std::string &kind = t[k];
+    if (n == 5 && kind == "link") {
         e->kind = Effect::Kind::Link;
-        e->role = t[2];
-        return is_role(t[2]) && parse_endpoint(t[3], &e->entity, &e->pad) &&
-               parse_endpoint(t[4], &e->sink, &e->sink_pad) && parse_u32(t[5], &e->flags, true);
+        e->role = t[k + 1];
+        return is_role(t[k + 1]) && parse_endpoint(t[k + 2], &e->entity, &e->pad) &&
+               parse_endpoint(t[k + 3], &e->sink, &e->sink_pad) && parse_u32(t[k + 4], &e->flags, true);
     }
-    if (t.size() == 4 && t[1] == "ctrl") {
+    if (n == 3 && kind == "ctrl") {
         e->kind = Effect::Kind::Ctrl;
-        e->entity = t[2];
+        e->entity = t[k + 1];
+        const std::string &list = t[k + 2];
         size_t pos = 0;
-        while (pos <= t[3].size()) {
-            size_t comma = t[3].find(',', pos);
-            std::string item = t[3].substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        while (pos <= list.size()) {
+            size_t comma = list.find(',', pos);
+            std::string item = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
             size_t eq = item.find('=');
             uint32_t id = 0;
             if (eq == std::string::npos || !parse_u32(item.substr(0, eq), &id, true))
@@ -150,34 +199,69 @@ bool parse_effect(const std::vector<std::string> &t, Effect *e)
         normalize(e);
         return is_name(e->entity) && !e->controls.empty();
     }
-    if (t.size() == 7 && t[1] == "fmt") {
+    const bool phased = k == 2;
+    e->entity = n > 1 ? t[k + 1] : "";
+    if (!is_name(e->entity))
+        return false;
+    // A video node's format: its buffer type, fourcc and size. A metadata node's size is 0x0.
+    if (phased && n == 6 && kind == "fmt" && t[k + 2] == "video") {
+        e->kind = Effect::Kind::VideoFmt;
+        return parse_u32(t[k + 3], &e->type, true) && parse_u32(t[k + 4], &e->code, true) &&
+               parse_size(t[k + 5], &e->width, &e->height);
+    }
+    if (n == 6 && kind == "fmt") {
         e->kind = Effect::Kind::Fmt;
-        e->entity = t[2];
-        size_t x = t[5].find('x');
-        return is_name(e->entity) && parse_u32(t[3], &e->pad, false) && parse_u32(t[4], &e->code, true) &&
-               x != std::string::npos && parse_u32(t[5].substr(0, x), &e->width, false) &&
-               parse_u32(t[5].substr(x + 1), &e->height, false) && parse_u32(t[6], &e->result_code, true);
+        return parse_u32(t[k + 2], &e->pad, false) && parse_u32(t[k + 3], &e->code, true) &&
+               parse_size(t[k + 4], &e->width, &e->height) && parse_u32(t[k + 5], &e->result_code, true);
+    }
+    if (!phased)
+        return false;
+    if (n == 5 && kind == "sel") {
+        e->kind = Effect::Kind::Sel;
+        return parse_u32(t[k + 2], &e->pad, false) && parse_u32(t[k + 3], &e->type, true) && parse_rect(t[k + 4], e);
+    }
+    if (n == 4 && kind == "reqbufs") {
+        e->kind = Effect::Kind::Reqbufs;
+        return parse_u32(t[k + 2], &e->count, false) && parse_u32(t[k + 3], &e->memory, false) &&
+               (e->memory == V4L2_MEMORY_MMAP || e->memory == V4L2_MEMORY_DMABUF);
+    }
+    if (n == 2 && (kind == "streamon" || kind == "streamoff")) {
+        e->kind = kind == "streamon" ? Effect::Kind::StreamOn : Effect::Kind::StreamOff;
+        return true;
+    }
+    if (n == 3 && (kind == "subscribe" || kind == "unsubscribe")) {
+        e->kind = kind == "subscribe" ? Effect::Kind::Subscribe : Effect::Kind::Unsubscribe;
+        return parse_u32(t[k + 2], &e->type, true);
     }
     return false;
 }
 
-// A control or format target listed more than once must name one value, so
-// the order of the effects cannot decide the final state. Link updates may
+// A control, format or selection target listed more than once in a phase
+// must name one value, so the order of that phase's effects cannot decide
+// the final state; the phases themselves are ordered. Link updates may
 // differ: the expected link state follows the last one applied.
 bool consistent_targets(const std::vector<Effect> &effects)
 {
-    std::map<std::pair<std::string, uint32_t>, int64_t> controls;
-    std::map<std::pair<std::string, uint32_t>, std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> formats;
+    using Target = std::tuple<Phase, std::string, uint32_t, uint32_t>;
+    std::map<Target, int64_t> controls;
+    std::map<Target, std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> formats, video;
+    std::map<Target, std::tuple<int32_t, int32_t, uint32_t, uint32_t>> selections;
     for (const Effect &e : effects) {
         if (e.kind == Effect::Kind::Ctrl) {
             for (const auto &[id, value] : e.controls) {
-                const auto [it, added] = controls.try_emplace({e.entity, id}, value);
+                const auto [it, added] = controls.try_emplace({e.phase, e.entity, id, 0}, value);
                 if (!added && it->second != value)
                     return false;
             }
-        } else if (e.kind == Effect::Kind::Fmt) {
-            const auto want = std::make_tuple(e.code, e.width, e.height, e.result_code);
-            const auto [it, added] = formats.try_emplace({e.entity, e.pad}, want);
+        } else if (e.kind == Effect::Kind::Fmt || e.kind == Effect::Kind::VideoFmt) {
+            const bool subdev = e.kind == Effect::Kind::Fmt;
+            const auto want = std::make_tuple(e.code, e.width, e.height, subdev ? e.result_code : e.type);
+            const auto [it, added] = (subdev ? formats : video).try_emplace({e.phase, e.entity, e.pad, 0}, want);
+            if (!added && it->second != want)
+                return false;
+        } else if (e.kind == Effect::Kind::Sel) {
+            const auto want = std::make_tuple(e.left, e.top, e.width, e.height);
+            const auto [it, added] = selections.try_emplace({e.phase, e.entity, e.pad, e.type}, want);
             if (!added && it->second != want)
                 return false;
         }
@@ -200,6 +284,7 @@ std::map<std::string, std::string> entity_roles(const Reservation &r)
 std::optional<Reservation> parse(std::string_view text, bool reservation)
 {
     Reservation r;
+    std::map<uint32_t, BoundPath> helper_homes, guard_verdicts;
     std::set<std::string> graph_seen, grants_seen, media_roles, bound_media, bound_nodes;
     bool header = false, front = false, ipa = false;
     size_t pos = 0;
@@ -281,6 +366,20 @@ std::optional<Reservation> parse(std::string_view text, bool reservation)
             n.entity = t[1];
             n.path = t[5];
             r.nodes.push_back(n);
+        } else if (reservation && (kind == "helper-home" || kind == "guard-verdict")) {
+            // helper-home <n> <path> <maj>:<min> <ino> <uid>, guard-verdict <n> <path> <maj>:<min> <ino>
+            const bool home = kind == "helper-home";
+            uint32_t ordinal = 0;
+            BoundPath binding;
+            if (t.size() != (home ? 6U : 5U) || !parse_u32(t[1], &ordinal, false) || !ordinal ||
+                t[2] != "/run/book2-lab/journal/" + kind + "." + std::to_string(ordinal) ||
+                !parse_devt(t[3], &binding.major, &binding.minor) || !parse_number(t[4], &binding.inode, false) ||
+                !binding.inode || (home && (!parse_u32(t[5], &binding.uid, false) || binding.uid != kHelperUid)))
+                return std::nullopt;
+            binding.path = t[2];
+            auto &bindings = home ? helper_homes : guard_verdicts;
+            if (!bindings.emplace(ordinal, std::move(binding)).second)
+                return std::nullopt;
         } else if (reservation && kind == "bind-ipa") {
             BindIpa b;
             if (r.bind_ipa || t.size() != 6 || !parse_number(t[2], &b.dev, false) ||
@@ -301,6 +400,14 @@ std::optional<Reservation> parse(std::string_view text, bool reservation)
         if (!is_role(g) && !roles.count(g))
             return std::nullopt;
     if (reservation) {
+        if (helper_homes.size() != guard_verdicts.size())
+            return std::nullopt;
+        for (auto &[ordinal, home] : helper_homes) {
+            auto verdict = guard_verdicts.find(ordinal);
+            if (verdict == guard_verdicts.end())
+                return std::nullopt;
+            r.helper_bindings.emplace(ordinal, std::pair{std::move(home), std::move(verdict->second)});
+        }
         if (bound_media.size() != 2 || !r.bind_ipa || r.bind_ipa->path != r.ipa.path)
             return std::nullopt;
         for (const auto &g : r.grants)
@@ -332,6 +439,21 @@ void consume(const Reservation &r, size_t i, EffectLedger *ledger)
 const char *role_name(Role role)
 {
     return role == Role::Cio2 ? "cio2" : "imgu";
+}
+
+const char *phase_name(Phase phase)
+{
+    switch (phase) {
+    case Phase::Discovery:
+        return "discovery";
+    case Phase::Configure:
+        return "configure";
+    case Phase::Start:
+        return "start";
+    case Phase::Stop:
+        return "stop";
+    }
+    return "";
 }
 
 std::string role_for_driver(std::string_view driver)
@@ -459,21 +581,38 @@ bool graph_records(const Snapshot &t, std::vector<std::string> *out)
     return true;
 }
 
+// A discovery effect as B03 wrote it; any other with its phase word first.
 std::string format_effect(const Effect &e)
 {
+    const std::string phase = e.phase == Phase::Discovery ? "" : std::string(phase_name(e.phase)) + " ";
+    const std::string size = std::to_string(e.width) + "x" + std::to_string(e.height);
     switch (e.kind) {
     case Effect::Kind::Link:
-        return "link " + e.role + " " + e.entity + ":" + std::to_string(e.pad) + " " + e.sink + ":" +
+        return phase + "link " + e.role + " " + e.entity + ":" + std::to_string(e.pad) + " " + e.sink + ":" +
                std::to_string(e.sink_pad) + " " + hex(e.flags);
     case Effect::Kind::Ctrl: {
-        std::string out = "ctrl " + e.entity + " ";
+        std::string out = phase + "ctrl " + e.entity + " ";
         for (size_t i = 0; i < e.controls.size(); i++)
             out += (i ? "," : "") + hex(e.controls[i].first) + "=" + std::to_string(e.controls[i].second);
         return out;
     }
     case Effect::Kind::Fmt:
-        return "fmt " + e.entity + " " + std::to_string(e.pad) + " " + hex(e.code) + " " +
-               std::to_string(e.width) + "x" + std::to_string(e.height);
+        return phase + "fmt " + e.entity + " " + std::to_string(e.pad) + " " + hex(e.code) + " " + size;
+    case Effect::Kind::VideoFmt:
+        return phase + "fmt " + e.entity + " video " + hex(e.type) + " " + hex(e.code) + " " + size;
+    case Effect::Kind::Sel:
+        return phase + "sel " + e.entity + " " + std::to_string(e.pad) + " " + hex(e.type) + " " +
+               std::to_string(e.left) + "," + std::to_string(e.top) + "," + size;
+    case Effect::Kind::Reqbufs:
+        return phase + "reqbufs " + e.entity + " " + std::to_string(e.count) + " " + std::to_string(e.memory);
+    case Effect::Kind::StreamOn:
+        return phase + "streamon " + e.entity;
+    case Effect::Kind::StreamOff:
+        return phase + "streamoff " + e.entity;
+    case Effect::Kind::Subscribe:
+        return phase + "subscribe " + e.entity + " " + hex(e.type);
+    case Effect::Kind::Unsubscribe:
+        return phase + "unsubscribe " + e.entity + " " + hex(e.type);
     }
     return "";
 }
@@ -512,6 +651,14 @@ std::string serialize(const Reservation &r)
         out += "bind-ipa " + r.bind_ipa->path + " " + std::to_string(r.bind_ipa->dev) + " " +
                std::to_string(r.bind_ipa->inode) + " " + std::to_string(r.bind_ipa->size) + " " +
                r.bind_ipa->sha256 + "\n";
+    for (const auto &[ordinal, bindings] : r.helper_bindings) {
+        auto record = [&](const BoundPath &binding) {
+            return std::to_string(ordinal) + " " + binding.path + " " + std::to_string(binding.major) + ":" +
+                   std::to_string(binding.minor) + " " + std::to_string(binding.inode);
+        };
+        out += "helper-home " + record(bindings.first) + " " + std::to_string(bindings.first.uid) + "\n";
+        out += "guard-verdict " + record(bindings.second) + "\n";
+    }
     return out;
 }
 
@@ -637,13 +784,16 @@ Verdict check_front(const Reservation &r)
 
 namespace {
 
-// Each listed effect in the form the simulated driver logs it, with the
-// index of the effect it comes from.
+// Each listed discovery effect in the form the simulated driver logs it,
+// with the index of the effect it comes from. B03's replay judges a
+// discovery attempt, which reaches no later phase.
 std::vector<std::pair<std::string, size_t>> indexed_driver_records(const Reservation &r)
 {
     std::vector<std::pair<std::string, size_t>> out;
     for (size_t i = 0; i < r.effects.size(); i++) {
         const Effect &e = r.effects[i];
+        if (e.phase != Phase::Discovery)
+            continue;
         char buf[160];
         if (e.kind == Effect::Kind::Ctrl) {
             for (const auto &[id, value] : e.controls) {
@@ -887,6 +1037,46 @@ Verdict match_effect(const Reservation &r, const Effect &e, EffectLedger *ledger
     return {false, reused ? "effect-reused" : "unlisted-effect"};
 }
 
+std::optional<uint32_t> helper_home_ordinal(const Reservation &r, const char *const *envp)
+{
+    std::optional<std::string_view> home, config;
+    for (const char *const *e = envp; e && *e; ++e) {
+        std::string_view entry(*e);
+        if (entry.starts_with("HOME=")) {
+            if (home)
+                return std::nullopt;
+            home = entry.substr(5);
+        } else if (entry.starts_with("XDG_CONFIG_HOME=")) {
+            if (config)
+                return std::nullopt;
+            config = entry.substr(16);
+        } else if (entry.starts_with("LIBCAMERA_")) {
+            return std::nullopt;
+        }
+    }
+    if (!home || home != config)
+        return std::nullopt;
+    for (const auto &[ordinal, bindings] : r.helper_bindings)
+        if (*home == bindings.first.path)
+            return ordinal;
+    return std::nullopt;
+}
+
+namespace {
+
+// libcamera's system configuration files must not exist.
+Verdict check_configuration(const std::vector<std::string> &config_paths)
+{
+    for (const auto &path : config_paths) {
+        struct stat st {};
+        if (stat(path.c_str(), &st) == 0 || errno != ENOENT)
+            return {false, "configuration"};
+    }
+    return {};
+}
+
+} // namespace
+
 Verdict check_environment(const char *const *envp, const std::vector<std::string> &config_paths)
 {
     for (const char *const *e = envp; e && *e; e++) {
@@ -895,11 +1085,378 @@ Verdict check_environment(const char *const *envp, const std::vector<std::string
             entry.rfind("XDG_CONFIG_HOME=", 0) == 0)
             return {false, "environment"};
     }
-    for (const auto &path : config_paths) {
-        struct stat st {};
-        if (stat(path.c_str(), &st) == 0 || errno != ENOENT)
-            return {false, "configuration"};
+    return check_configuration(config_paths);
+}
+
+Verdict check_helper_home(const BoundPath &home)
+{
+    const Verdict refused {false, "helper-home"};
+    // The descriptor, not the path, is checked and listed: nothing can be swapped in between.
+    const int fd = open(home.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return refused;
+    struct stat st {};
+    DIR *dir = nullptr;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_dev != makedev(home.major, home.minor) ||
+        st.st_ino != home.inode || st.st_uid != home.uid || (st.st_mode & 07777) != 0700 ||
+        !(dir = fdopendir(fd))) {
+        close(fd);
+        return refused;
     }
+    bool empty = true;
+    errno = 0;
+    while (dirent *entry = readdir(dir)) {
+        if (std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0)
+            empty = false;
+    }
+    const bool complete = errno == 0;
+    closedir(dir);
+    return empty && complete ? Verdict {} : refused;
+}
+
+Verdict check_helper_environment(const Reservation &r, const char *const *envp,
+                                 const std::vector<std::string> &config_paths, uint32_t *ordinal)
+{
+    if (r.helper_bindings.empty())
+        return check_environment(envp, config_paths);
+    const std::optional<uint32_t> launch = helper_home_ordinal(r, envp);
+    if (!launch)
+        return {false, "environment"};
+    Verdict v = check_helper_home(r.helper_bindings.at(*launch).first);
+    if (v.ok)
+        v = check_configuration(config_paths);
+    if (v.ok && ordinal)
+        *ordinal = *launch;
+    return v;
+}
+
+int open_bound_verdict(const BoundPath &verdict)
+{
+    const int fd = open(verdict.path.c_str(), O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_dev != makedev(verdict.major, verdict.minor) ||
+        st.st_ino != verdict.inode) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+RequestEffect request_effect(unsigned long request, const void *arg, const std::string &entity)
+{
+    const RequestEffect unlisted {{false, "unlisted-effect"}, std::nullopt};
+    Effect e;
+    e.entity = entity;
+    switch (request) {
+    case VIDIOC_S_FMT: {
+        const auto *f = static_cast<const v4l2_format *>(arg);
+        e.kind = Effect::Kind::VideoFmt;
+        e.type = f->type;
+        if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+            e.code = f->fmt.pix_mp.pixelformat;
+            e.width = f->fmt.pix_mp.width;
+            e.height = f->fmt.pix_mp.height;
+        } else if (f->type == V4L2_BUF_TYPE_META_CAPTURE || f->type == V4L2_BUF_TYPE_META_OUTPUT) {
+            e.code = f->fmt.meta.dataformat;
+        } else {
+            return unlisted;
+        }
+        return {{}, e};
+    }
+    case VIDIOC_SUBDEV_S_SELECTION: {
+        const auto *sel = static_cast<const v4l2_subdev_selection *>(arg);
+        if (sel->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+            return unlisted;
+        e.kind = Effect::Kind::Sel;
+        e.pad = sel->pad;
+        e.type = sel->target;
+        e.left = sel->r.left;
+        e.top = sel->r.top;
+        e.width = sel->r.width;
+        e.height = sel->r.height;
+        return {{}, e};
+    }
+    case VIDIOC_REQBUFS: {
+        const auto *req = static_cast<const v4l2_requestbuffers *>(arg);
+        e.kind = Effect::Kind::Reqbufs;
+        e.count = req->count;
+        e.memory = req->memory;
+        return {{}, e};
+    }
+    case VIDIOC_STREAMON:
+    case VIDIOC_STREAMOFF:
+        e.kind = request == VIDIOC_STREAMON ? Effect::Kind::StreamOn : Effect::Kind::StreamOff;
+        return {{}, e};
+    case VIDIOC_SUBSCRIBE_EVENT:
+    case VIDIOC_UNSUBSCRIBE_EVENT: {
+        // The listed effect names the event type alone, so nothing else may be set.
+        const auto *sub = static_cast<const v4l2_event_subscription *>(arg);
+        if (sub->id || sub->flags)
+            return unlisted;
+        e.kind = request == VIDIOC_SUBSCRIBE_EVENT ? Effect::Kind::Subscribe : Effect::Kind::Unsubscribe;
+        e.type = sub->type;
+        return {{}, e};
+    }
+    default:
+        return subdev_request_effect(request, arg, entity);
+    }
+}
+
+GuardClass guard_class(unsigned long request, bool phased)
+{
+    for (const auto &r : kDiscoveryRequests) {
+        if (r.request == request)
+            return r.cls == RequestClass::ListedEffect ? GuardClass::Listed : GuardClass::Read;
+    }
+    if (!phased)
+        return GuardClass::Unknown;
+    switch (request) {
+    case VIDIOC_S_FMT:
+    case VIDIOC_REQBUFS:
+    case VIDIOC_STREAMON:
+    case VIDIOC_STREAMOFF:
+    case VIDIOC_SUBSCRIBE_EVENT:
+    case VIDIOC_UNSUBSCRIBE_EVENT:
+    case VIDIOC_SUBDEV_S_SELECTION:
+        return GuardClass::Listed;
+    case VIDIOC_QUERYBUF:
+    case VIDIOC_EXPBUF:
+    case VIDIOC_QBUF:
+    case VIDIOC_DQBUF:
+        return GuardClass::Buffer;
+    // Takes one event off the open file's own queue; the subscription is the listed effect.
+    case VIDIOC_DQEVENT:
+        return GuardClass::Read;
+    default:
+        return GuardClass::Unknown;
+    }
+}
+
+GuardCore::GuardCore(std::optional<Reservation> reservation, const char *const *envp, int descriptor)
+    : reservation_(std::move(reservation))
+{
+    if (!reservation_)
+        latched_ = "refuse reservation";
+    helper_ = reservation_ && !reservation_->helper_bindings.empty();
+    if (!helper_) {
+        sink_ = descriptor;
+        return;
+    }
+    launch_ = helper_home_ordinal(*reservation_, envp);
+    if (launch_) {
+        sink_ = open_bound_verdict(reservation_->helper_bindings.at(*launch_).second);
+        owned_ = sink_ >= 0;
+    }
+}
+
+GuardCore::~GuardCore()
+{
+    if (owned_)
+        close(sink_);
+}
+
+void GuardCore::label(const std::string &text)
+{
+    if (sink_ < 0)
+        return;
+    const std::string line = "VERDICT " + text + "\n";
+    [[maybe_unused]] ssize_t n = write(sink_, line.data(), line.size());
+}
+
+// B03's descriptor takes one line in all: its admit, unless a latch came
+// first. A bound file takes one admit per completed phase.
+void GuardCore::admit_label(Phase phase)
+{
+    const unsigned bit = 1U << static_cast<unsigned>(phase);
+    if (helper_ ? (admits_labelled_ & bit) != 0 : phase != Phase::Discovery || latch_labelled_ || admits_labelled_)
+        return;
+    label(helper_ ? std::string(phase_name(phase)) + " admit" : "admit");
+    admits_labelled_ |= bit;
+}
+
+int GuardCore::refuse(const std::string &reason, bool hold)
+{
+    if (latched_.empty())
+        latched_ = std::string(hold ? "hold " : "refuse ") + reason;
+    if (!latch_labelled_ && (helper_ || !admits_labelled_)) {
+        label(latched_);
+        latch_labelled_ = true;
+    }
+    return -EPERM;
+}
+
+Verdict GuardCore::environment(const char *const *envp, const std::vector<std::string> &config_paths) const
+{
+    if (!helper_)
+        return check_environment(envp, config_paths);
+    uint32_t launch = 0;
+    const Verdict v = check_helper_environment(*reservation_, envp, config_paths, &launch);
+    // The verdict file was bound to the launch selected when the guard was built.
+    if (v.ok && launch_ != launch)
+        return {false, "environment"};
+    return v;
+}
+
+int GuardCore::admit_request(const std::string *entity, unsigned long request, const void *arg,
+                             const Recheck &recheck)
+{
+    const GuardClass cls = entity ? guard_class(request, phase_ != Phase::Discovery) : GuardClass::Unknown;
+    if (cls == GuardClass::Unknown)
+        return refuse("unlisted-request");
+    if (cls == GuardClass::Read)
+        return 0;
+    // A latched guard answers every listed and counted call with the latch.
+    if (!latched_.empty())
+        return refuse(latched_);
+    if (cls == GuardClass::Buffer)
+        return admit_buffer(*entity, request);
+    if (request == VIDIOC_S_EXT_CTRLS && streaming_control(*entity, arg)) {
+        counts_.control++;
+        return 0;
+    }
+    // TRY formats and stale or empty control sets are refused like any unlisted effect.
+    const RequestEffect requested = request_effect(request, arg, *entity);
+    if (!requested.verdict.ok)
+        return refuse(requested.verdict.reason);
+    return admit_effect(*requested.effect, recheck);
+}
+
+int GuardCore::admit_media_request(unsigned long request, const std::function<std::optional<Effect>()> &link,
+                                   const Recheck &recheck)
+{
+    const GuardClass cls = guard_class(request, phase_ != Phase::Discovery);
+    if (cls == GuardClass::Unknown || cls == GuardClass::Buffer)
+        return refuse("unlisted-request");
+    if (cls == GuardClass::Read)
+        return 0;
+    if (!latched_.empty())
+        return refuse(latched_);
+    const std::optional<Effect> effect = link();
+    if (!effect)
+        return refuse("unlisted-effect");
+    return admit_effect(*effect, recheck);
+}
+
+// A change before the effect refuses it; settle() turns a change after it into a hold.
+int GuardCore::admit_effect(Effect effect, const Recheck &recheck)
+{
+    // No effect before both graphs have been checked and their descriptors kept.
+    if (!discovered_)
+        return refuse("discovery");
+    // One effect at a time: each admitted effect gets its own recheck before the next.
+    if (settle_.pending())
+        return refuse("overlapping-effect");
+    Verdict v = recheck();
+    if (!v.ok)
+        return refuse(v.reason);
+    effect.phase = phase_;
+    v = match_effect(*reservation_, effect, &ledger_);
+    if (!v.ok)
+        return refuse(v.reason + " " + format_effect(effect));
+    settle_.admit(std::this_thread::get_id());
+    // A window closes when its closing call is admitted, not when that call returns.
+    if (effect.kind == Effect::Kind::Reqbufs && !effect.count)
+        windows_.erase(effect.entity);
+    if (effect.kind == Effect::Kind::StreamOff && effect.entity == reservation_->front.video)
+        streaming_ = false;
+    pending_ = std::move(effect);
+    return 0;
+}
+
+void GuardCore::settle(std::optional<int> result, const Recheck &recheck)
+{
+    if (!settle_.settle(std::this_thread::get_id()))
+        return;
+    const std::optional<Effect> effect = std::exchange(pending_, std::nullopt);
+    const Verdict v = recheck();
+    if (!v.ok) {
+        refuse(v.reason, true);
+        return;
+    }
+    // A window opens only when its opening call is known to have succeeded.
+    if (!effect || result != 0)
+        return;
+    if (effect->kind == Effect::Kind::Reqbufs && effect->count)
+        windows_[effect->entity] = effect->memory;
+    if (effect->kind == Effect::Kind::StreamOn && effect->entity == reservation_->front.video)
+        streaming_ = true;
+}
+
+int GuardCore::admit_buffer(const std::string &entity, unsigned long request)
+{
+    const auto window = windows_.find(entity);
+    // Only an MMAP window has buffers of its own to export.
+    if (window == windows_.end() || (request == VIDIOC_EXPBUF && window->second != V4L2_MEMORY_MMAP))
+        return refuse("buffer-window " + entity);
+    counts_.buffer++;
+    return 0;
+}
+
+// The DelayedControls set of the pinned handler (ipu3.cpp:1084-1087), in the
+// simulated sensor's ranges (book2_lab_sim.c:196-199), while the front CIO2 queue streams.
+bool GuardCore::streaming_control(const std::string &entity, const void *arg) const
+{
+    static_assert(V4L2_CID_EXPOSURE == 0x980911 && V4L2_CID_ANALOGUE_GAIN == 0x9e0903);
+    if (!streaming_ || entity != reservation_->front.sensor)
+        return false;
+    const auto *c = static_cast<const v4l2_ext_controls *>(arg);
+    if (c->which != V4L2_CTRL_WHICH_CUR_VAL || !c->count)
+        return false;
+    for (unsigned int i = 0; i < c->count; i++) {
+        // v4l2_ext_control is packed: copy fields, never bind references.
+        const uint32_t id = c->controls[i].id;
+        const int32_t value = c->controls[i].value;
+        const int32_t max = id == V4L2_CID_EXPOSURE ? 1976 : id == V4L2_CID_ANALOGUE_GAIN ? 127 : 0;
+        if (value < 1 || value > max)
+            return false;
+    }
+    return true;
+}
+
+int GuardCore::admit_phase(Phase next, const Recheck &recheck)
+{
+    if (!latched_.empty())
+        return refuse(latched_);
+    if (!discovered_)
+        return refuse("discovery");
+    if (static_cast<int>(next) != static_cast<int>(phase_) + 1)
+        return refuse("phase-order");
+    if (settle_.pending())
+        return refuse("overlapping-effect");
+    const Verdict v = recheck();
+    if (!v.ok)
+        return refuse(v.reason);
+    phase_ = next;
+    return 0;
+}
+
+int GuardCore::complete_phase(const Recheck &recheck)
+{
+    if (!latched_.empty())
+        return refuse(latched_);
+    if (phase_ == Phase::Discovery)
+        return refuse("phase-order");
+    const Verdict v = recheck();
+    if (!v.ok)
+        return refuse(v.reason, true);
+    admit_label(phase_);
+    return 0;
+}
+
+Verdict GuardCore::final_check(const Recheck &recheck)
+{
+    if (!latched_.empty()) {
+        refuse(latched_);
+        return {false, latched_};
+    }
+    const Verdict v = recheck();
+    if (!v.ok) {
+        refuse(v.reason, true);
+        return {false, latched_};
+    }
+    admit_label(Phase::Discovery);
     return {};
 }
 

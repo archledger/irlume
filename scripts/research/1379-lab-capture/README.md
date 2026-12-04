@@ -522,11 +522,16 @@ Each item is a fact about the existing lab code or this crate that rung 2's
 plan must resolve.
 
 - The libcamera guard refuses any `LIBCAMERA_*`, `HOME=` or
-  `XDG_CONFIG_HOME=` entry (`lab_contract.cpp:879-893`), and
+  `XDG_CONFIG_HOME=` entry (`lab_contract.cpp:1080-1089`), and
   `env_override_variants_refuse` pins `LIBCAMERA_PIPELINES_MATCH_LIST=ipu3`
-  as a refusal (`test_lab_contract.cpp:366-376`). The helper's environment
+  as a refusal (`test_lab_contract.cpp:374-384`). The helper's environment
   is exactly those three entries, so the guard must admit exactly them and
-  its test must change with it.
+  its test must change with it. Stage B's guard does so only for a bound
+  home: with `helper-home` records in the reservation,
+  `check_helper_environment` (`lab_contract.cpp:1117-1131`) admits `HOME`
+  and `XDG_CONFIG_HOME` when both name one record's empty directory, and
+  still refuses every `LIBCAMERA_*` entry. Without the record the rule above
+  is unchanged.
 - The worker's seccomp filter kills `fork`, allows `clone` only with
   `CLONE_THREAD`, and admits ioctls only from `kDiscoveryRequests`
   (`discovery_supervisor.cpp:385-435`); the worker's second stage kills
@@ -551,7 +556,7 @@ plan must resolve.
   `configure()`, `start()` and `stop()` are uncovered, as the design's
   section 3 requires them to be.
 - The C++ reservation parser refuses unknown records in `parse()`
-  (`lab_contract.cpp:200-311`), so it must learn the `ir` and `state`
+  (`lab_contract.cpp:284-418`), so it must learn the `ir` and `state`
   records before the supervisor writes them.
 - The supervisor gives the worker four pipes and a log file, and persists no
   hold (`discovery_supervisor.cpp:502-592`); its `read_line` reads at most

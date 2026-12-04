@@ -5,6 +5,10 @@
  * reservation once, checks the reserved graph before any discovery effect,
  * admits only listed effects and latches refusal or hold. Without a valid
  * reservation it refuses everything.
+ *
+ * The decisions are ::book2lab::GuardCore's (lab_contract.h), which the host
+ * tests run; this class adds what needs libcamera or the live devices: the
+ * reservation file, the media set, both topologies and the bound identities.
  */
 #pragma once
 
@@ -35,7 +39,12 @@ public:
 	int admitIoctl(const Node *node, unsigned long request, void *arg);
 	int admitMediaIoctl(const MediaDevice &media, unsigned long request, void *arg);
 	Verdict finalCheck();
+	/* After an admitted call returned: B03's form, which opens no window, or with the call's result. */
 	void settle();
+	void settle(int result);
+	/* The lab handler's configure, start and stop: entered in that order, each labelled when it returns. */
+	int admitPhase(::book2lab::Phase phase);
+	int completePhase();
 	int admitIpaRoute(const std::string &path, const char *requested, const char *name,
 			  uint32_t pipelineVersion, bool signatureValid);
 	int refuseFor(const std::string &reason);
@@ -44,18 +53,13 @@ public:
 	unsigned int frontImgu() const;
 
 private:
-	int refuse(const std::string &reason, bool hold = false);
-	int admitEffect(const ::book2lab::Effect &effect);
 	Verdict recheckLocked();
+	::book2lab::GuardCore::Recheck recheck();
 
 	std::mutex mutex_;
-	std::optional<::book2lab::Reservation> reservation_;
-	::book2lab::EffectLedger ledger_;
+	::book2lab::GuardCore core_;
 	std::map<std::string, ::book2lab::Snapshot> snapshots_;
 	std::map<std::string, int> mediaFds_;
-	::book2lab::SettleSlot settle_;
-	std::string latched_;
-	bool verdictWritten_ = false;
 };
 
 Guard &guard();

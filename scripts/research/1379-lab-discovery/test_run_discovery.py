@@ -422,7 +422,8 @@ class VerifierTests(unittest.TestCase):
         boot = rd.HERE.parent / "1379-lab-boot"
         lab = sorted(str(p.relative_to(rd.HERE)) for pattern in (
             "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "verify_stream.py",
-            "kernel/book2-lab-sim/*", "guest/*", "lab/*", "libcamera/*", "contract/*") for p in rd.HERE.glob(pattern))
+            "kernel/book2-lab-sim/*", "guest/*", "lab/*", "libcamera/*", "contract/*", "rgb-helper/*")
+            for p in rd.HERE.glob(pattern))
         listed = [line.split("  ", 1) for line in (out / "inputs.sha256").read_text().splitlines()]
         self.assertEqual(sorted(name for _, name in listed[:len(lab)]), lab)
         self.assertEqual([name for _, name in listed[len(lab):]], list(BOOT_INPUTS))
@@ -972,7 +973,8 @@ class DevelopmentModeTests(unittest.TestCase):
         lab = copy / "1379-lab-discovery"
         for source, line in (("guest/stream_worker.cpp", "#define BOOK2_LAB_DEV_RECORD_ALL"),
                              ("lab/lab_contract.cpp", "#  undef  BOOK2_LAB_EVIDENCE"),
-                             ("libcamera/lab_guard.h", "#define BOOK2_LAB_DEV_SECCOMP_LOG 1")):
+                             ("libcamera/lab_guard.h", "#define BOOK2_LAB_DEV_SECCOMP_LOG 1"),
+                             ("rgb-helper/rgb_helper_sandbox.cpp", "#define BOOK2_LAB_DEV_SECCOMP_LOG")):
             path = lab / source
             original = path.read_text()
             path.write_text(original + line + "\n")
@@ -1157,6 +1159,72 @@ class LabPatchTests(unittest.TestCase):
         # No other file of the handler is patched: the CIO2 and ImgU classes run as pinned.
         files = re.findall(r"^diff --git a/(\S+) ", self.patch, re.M)
         self.assertEqual([f for f in files if "pipeline/" in f], ["src/libcamera/pipeline/ipu3/ipu3.cpp"])
+
+
+class HelperBuildTests(unittest.TestCase):
+    """The RGB helper: its host tests in both builds, its place in the lab image and the kernel it needs."""
+
+    def test_helper_host_tests_pass_in_both_builds(self):
+        helper, lab = rd.HERE / "rgb-helper", rd.HERE / "lab"
+        golden = rd.HERE.parent / "1379-lab-capture" / "fixtures" / "rgb-memfd-golden.sha256"
+        self.assertRegex(golden.read_text(), r"^[0-9a-f]{64}  rgb-memfd-golden\n$")
+        sources = [str(helper / name) for name in ("test_rgb_helper.cpp", "rgb_helper_output.cpp",
+                                                   "rgb_helper_sandbox.cpp")] + [str(lab / "lab_contract.cpp")]
+        with tempfile.TemporaryDirectory() as temp:
+            for define in ("-DBOOK2_LAB_EVIDENCE", "-DBOOK2_LAB_DEV_SECCOMP_LOG"):
+                binary = Path(temp) / ("tests" + define)
+                subprocess.run(("g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", define, "-I", str(lab),
+                                *sources, "-o", str(binary)), check=True, capture_output=True, text=True, timeout=300)
+                run = subprocess.run((str(binary), str(golden)), capture_output=True, text=True, timeout=300)
+                self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
+                self.assertRegex(run.stdout.splitlines()[-1], r"^9 tests, 0 failed checks$")
+                self.assertIn("ok   helper_rights_are_within_the_design", run.stdout)
+                self.assertIn("ok   memfd_writer_matches_the_golden_digest", run.stdout)
+                # Only the log-mode build skips the kill probes of calls its filter merely logs.
+                self.assertEqual("log-mode build" in run.stdout, define == "-DBOOK2_LAB_DEV_SECCOMP_LOG")
+            # The helper's log mode is a development switch like the trace: never beside evidence.
+            both = subprocess.run(("g++", "-std=c++20", "-fsyntax-only", "-DBOOK2_LAB_EVIDENCE",
+                                   "-DBOOK2_LAB_DEV_SECCOMP_LOG", "-I", str(lab), str(helper / "rgb_helper_sandbox.cpp")),
+                                  capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(both.returncode, 0)
+            self.assertIn("BOOK2_LAB_DEV_SECCOMP_LOG is a development switch", both.stderr)
+
+    def test_guest_kernel_has_landlock(self):
+        config = (rd.HERE / "kernel-discovery.config").read_text().splitlines()
+        for line in ("CONFIG_SECURITY=y", "CONFIG_SECURITY_LANDLOCK=y",
+                     'CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,selinux,smack,tomoyo,apparmor,ipe,bpf"'):
+            self.assertEqual(config.count(line), 1, line)
+        # Landlock is the first module of the list the build then requires word for word.
+        self.assertTrue(next(line for line in config if line.startswith("CONFIG_LSM=")).startswith('CONFIG_LSM="landlock,'))
+
+    def test_build_stages_the_helper_in_the_lab_image(self):
+        script = (rd.HERE / "build_discovery_guest.sh").read_text()
+        # Its sources are inputs like any other: snapshotted, hashed and scanned for mode macros.
+        self.assertEqual(script.count("contract/* rgb-helper/*"), 2)
+        self.assertIn('"$here/libcamera" "$here/rgb-helper" "$boot/guest"', script)
+        # The helper's own lab code is hidden, so the lab libcamera's copy of lab_contract.cpp is never
+        # interposed; only the unit that uses libcamera sees its headers.
+        build = script.split("# The RGB helper", 1)[1].split("\nfi\n", 1)[0]
+        self.assertIn("for unit in lab/lab_contract.cpp rgb-helper/rgb_helper_output.cpp rgb-helper/rgb_helper_sandbox.cpp; do",
+                      build)
+        self.assertEqual(build.count("-fvisibility=hidden"), 1)
+        self.assertIn('-I "$scratch/lc-lab-stage/usr/include/libcamera"', build)
+        self.assertIn('-L "$scratch/lc-lab-stage/usr/lib" -lcamera -lcamera-base -o "$helper/rgb-helper"', build)
+        self.assertNotIn("-static", build)
+        # It links nothing the lab image does not already hold, exports no lab function, keeps no build
+        # path, and holds the trace's symbol only in a trace build.
+        self.assertIn('needed_gate "$helper" "$out/rgb-helper-dynamic.txt" libc.so.6 libcamera-base.so.0.8 '
+                      'libcamera.so.0.8 libgcc_s.so.1 libm.so.6 libstdc++.so.6', build)
+        self.assertIn("RGB helper exports lab symbols", build)
+        self.assertIn("RGB helper keeps a build rpath", build)
+        self.assertIn('dev_symbol_gate "$helper/rgb-helper"', build)
+        # Root-owned in a root-owned directory, both 0755: what the launcher checks before it execs it.
+        self.assertIn('"file /lab/rgb-helper $out/rgb-helper.d/rgb-helper 755 0 0"', script)
+        self.assertIn('out += ["dir /lab 755 0 0", f"file /lab/discovery-worker {worker} 755 0 0"]', script)
+        # Only the lab image carries it: the stock image has no lab libcamera to link it to.
+        lab_list = script.split('>"$out/lab.list"', 1)[1].split('"$out/gen_init_cpio" "$out/lab.list"', 1)[0]
+        self.assertIn("/lab/rgb-helper", lab_list)
+        self.assertEqual(script.count("/lab/rgb-helper"), 1)
 
 
 if __name__ == "__main__":

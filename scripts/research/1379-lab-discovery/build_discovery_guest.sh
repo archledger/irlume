@@ -111,17 +111,17 @@ unset KCONFIG_CONFIG KBUILD_OUTPUT CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH KCFLA
 snap="$out/inputs"
 mkdir -- "$snap" "$snap/1379-lab-discovery" "$snap/1379-lab-boot"
 (cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
-    kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* "$snap/1379-lab-discovery/")
+    kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* rgb-helper/* "$snap/1379-lab-discovery/")
 (cd -- "$boot" && cp --parents -- guest/cgroup_device.c guest/lab.h "$snap/1379-lab-boot/")
 here="$snap/1379-lab-discovery"
 boot="$snap/1379-lab-boot"
 (cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
-    kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* >"$out/inputs.sha256")
+    kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* rgb-helper/* >"$out/inputs.sha256")
 (cd -- "$boot" && sha256sum guest/cgroup_device.c guest/lab.h >>"$out/inputs.sha256")
 # A mode macro defined or undefined in a source would bypass the switches and the header's check.
 scan=0
 grep -rnE '#[[:space:]]*(define|undef)[[:space:]]+BOOK2_LAB_(EVIDENCE|DEV_)' \
-    "$here/guest" "$here/lab" "$here/libcamera" "$boot/guest" >"$out/mode-macros.txt" || scan=$?
+    "$here/guest" "$here/lab" "$here/libcamera" "$here/rgb-helper" "$boot/guest" >"$out/mode-macros.txt" || scan=$?
 if (( scan == 0 )); then
     cat -- "$out/mode-macros.txt" >&2
     die "an input sets a build-mode macro in source: only this script's switches may"
@@ -341,6 +341,27 @@ if (( ! kernel_only )); then
     build_libcamera lab "$lc_lab"
     # The lab factory constructs only the threaded proxy; the isolated proxy binary is not shipped.
     rm -f -- "$scratch/lc-lab-stage/usr/libexec/libcamera/ipu3_ipa_proxy"
+
+    # The RGB helper, linked to the lab libcamera alone. Its own lab code is compiled with hidden
+    # visibility: the lab libcamera holds a copy of lab_contract.cpp, which the helper's must not interpose.
+    helper="$out/rgb-helper.d"
+    mkdir -- "$helper" "$out/rgb-helper-objects"
+    for unit in lab/lab_contract.cpp rgb-helper/rgb_helper_output.cpp rgb-helper/rgb_helper_sandbox.cpp; do
+        "${strict_cxx[@]}" -fvisibility=hidden -I "$here/lab" -c "$here/$unit" \
+            -o "$out/rgb-helper-objects/$(basename -- "$unit").o"
+    done
+    "${strict_cxx[@]}" -I "$scratch/lc-lab-stage/usr/include/libcamera" -I "$here/lab" \
+        -c "$here/rgb-helper/rgb_helper.cpp" -o "$out/rgb-helper-objects/rgb_helper.cpp.o"
+    "${strict_cxx[@]}" "$out"/rgb-helper-objects/*.o \
+        -L "$scratch/lc-lab-stage/usr/lib" -lcamera -lcamera-base -o "$helper/rgb-helper"
+    dev_symbol_gate "$helper/rgb-helper"
+    # Nothing the lab image does not already hold for the worker and the lab libcamera.
+    needed_gate "$helper" "$out/rgb-helper-dynamic.txt" libc.so.6 libcamera-base.so.0.8 libcamera.so.0.8 libgcc_s.so.1 libm.so.6 libstdc++.so.6 ||
+        die "RGB helper NEEDED gate refused"
+    if readelf -dW "$helper/rgb-helper" | grep -Eq '\((RUNPATH|RPATH)\)'; then die "RGB helper keeps a build rpath"; fi
+    # Weak template instantiations aside, no lab symbol leaves the helper.
+    exported=$(nm -D --defined-only -- "$helper/rgb-helper") || die "nm failed on the RGB helper"
+    if grep -E ' [A-VX-Z] ' <<<"$exported" | grep -q 'book2lab'; then die "RGB helper exports lab symbols"; fi
 fi
 
 # Runtime closure from NEEDED entries, resolved in /usr/lib without running anything.
@@ -441,6 +462,7 @@ if (( ! kernel_only )); then
     image_list "$out/supervisor" "$out/worker-lab" "$scratch/lc-lab-stage" "$out/closure-lab.txt" >"$out/lab.list"
     printf '%s\n' "file /lab/front.contract $here/contract/front.contract 644 0 0" \
         "file /lab/ipa_ipu3.sha256 $out/ipa_ipu3.sha256 644 0 0" "file /lab/ir-stub $out/ir-stub 755 0 0" \
+        "file /lab/rgb-helper $out/rgb-helper.d/rgb-helper 755 0 0" \
         >>"$out/lab.list"
     if grep -q ipa_proxy "$out/lab.list"; then die "lab image ships an isolated IPA proxy"; fi
     "$out/gen_init_cpio" "$out/lab.list" >"$out/lab.cpio"

@@ -55,6 +55,10 @@ MESON="$meson" bash "$lab/build_discovery_guest.sh" "$linux" "$libcamera" "$scra
 g++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     "$lab/lab/test_lab_contract.cpp" "$lab/lab/lab_contract.cpp" -o "$scratch/test_lab_contract"
 "$scratch/test_lab_contract"
+g++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I "$lab/lab" \
+    "$lab"/rgb-helper/{test_rgb_helper,rgb_helper_output,rgb_helper_sandbox}.cpp "$lab/lab/lab_contract.cpp" \
+    -o "$scratch/test_rgb_helper"
+"$scratch/test_rgb_helper" scripts/research/1379-lab-capture/fixtures/rgb-memfd-golden.sha256
 python3 -B -m unittest discover -s "$lab" -p 'test_*.py'
 ```
 
@@ -338,6 +342,17 @@ a 640x480 `Y10_1X10` format, `VBLANK` 3000 (a 55.7 ms frame period), the
 | `imgu-fw-start-fail` | model CSS start failure | input `STREAMON` returns 0, but no device start; terminal `0x554000` |
 | `imgu-subdev-fmt-fail` | model the last node failing to start | input `STREAMON` returns `EINVAL`; terminal `0x550000` covers only the other four nodes |
 | `imgu-fw-absent` | model firmware unavailable at probe | CIO2 is the only media device; no stream worker starts |
+
+The lab image also holds `/lab/rgb-helper`, the RGB helper of
+`rgb-helper/`: one burst per process from the one camera the lab libcamera
+registers, written into the launcher's memfd as the capture crate reads it.
+Before it uses libcamera it requires `no_new_privs` and empty capability
+sets, makes itself undumpable, restricts itself with Landlock to its
+launch's paths and installs its seccomp filter. No case starts it yet, so
+nothing of it has run in a guest: its host tests cover its arguments,
+messages, image and sandbox, not its use of libcamera. Its allowed system
+calls and Landlock rules are provisional until the sandbox enumeration.
+The guest kernel enables Landlock for it.
 
 Development modes, never evidence:
 

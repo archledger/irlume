@@ -647,8 +647,9 @@ void sandbox_holds_in_a_child()
     CHECK(exited_with(in_child([&] {
         // A right outside the grantable set is not a rule this helper may write, though the kernel
         // would take it on a directory: refused, and nothing restricted.
-        if (install_landlock({{home, LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_MAKE_REG}}) != -EINVAL ||
-            install_landlock({{granted, 0}}) != -EINVAL)
+        const std::vector<PathRule> making = {{home, LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_MAKE_REG}};
+        const std::vector<PathRule> empty = {{granted, 0}};
+        if (install_landlock(making) != -EINVAL || install_landlock(empty) != -EINVAL)
             return 1;
         const int fd = open(denied.c_str(), O_RDONLY | O_CLOEXEC);
         return fd >= 0 ? 0 : 2;

@@ -356,6 +356,12 @@ All notable changes to irlume are documented here. This project adheres to
   when those mounts cannot be verified. Switching back to Hybrid is unchanged
   (ADR-0043 §6).
 
+- LiteRT admission checks the PAM services and remote-seat settings of the
+  running LightDM launch against its private view. The check uses the stock
+  managed-start hooks and their configuration-read rules. On Arch, mount
+  dependencies must also match mount units systemd loaded from files
+  (ADR-0043 §6).
+
 - `irlume doctor` and the journal name known software TPMs behind
   irlumed's transport. Hardware needs the offline endorsement check
   to pass; a device node alone proves neither kind. The classification

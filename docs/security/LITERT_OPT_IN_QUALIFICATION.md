@@ -114,10 +114,18 @@ of install they used to admit. Both fail closed and affect LiteRT only;
   trusted reads. If LightDM is stopped, prepare the view with
   `sudo irlume login lightdm-prestart lightdm.service`. If LightDM is running,
   its current invocation must have the prepared PAM view and source
-  directories mounted read-only. Preparing files or reloading systemd
-  does not update those mounts. If they are missing or stale, restart
-  LightDM to prepare and mount the view. Save your work first: this ends
-  active graphical sessions. To roll back, follow
+  directories mounted read-only. The launch record must show that the
+  view covers the PAM services that invocation loaded and that it
+  applies remote-seat restrictions if XDMCP or VNC is enabled.
+  Preparing files or reloading systemd does not update a running
+  invocation. After an upgrade, restart LightDM if preflight reports
+  missing launch evidence. Save your work first: the restart ends
+  active graphical sessions. If it still refuses, check
+  `journalctl -u lightdm.service` for the managed-start error. The
+  launch check supports the stock D-Bus service, without extra start
+  arguments or non-default XDG configuration paths. Its configuration
+  sources must be readable by all users under the existing managed-start
+  rules. An unverified launch cannot pass LiteRT preflight. To roll back, follow
   [Rollback and legacy downgrade](#rollback-and-legacy-downgrade): confirm
   active Hybrid before any package replacement, and run its legacy
   downgrade check before replacing the capable base with a stable-only
@@ -267,6 +275,10 @@ Then run the preflight:
 ```sh
 sudo irlume auth backend preflight litert
 ```
+
+On Arch, preflight verifies that eligible mount dependencies name mount
+units systemd has loaded from unit files. A dependency named for a
+possible mount is not enough if systemd has no matching unit file loaded.
 
 A passing preflight is not a sign-in or qualification result. Select LiteRT
 with `sudo irlume auth backend set litert --yes` only under the rollback

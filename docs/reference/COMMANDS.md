@@ -86,14 +86,14 @@ same admission preflight runs decides for the distribution family, its
 systemd major and its display manager together, read without root:
 
 - `Tier: admitted, not yet live-qualified on this system`: the admission
-  checks status performed passed. Run preflight as root to perform any
-  checks marked `Not checked here (needs root)`. No qualification record
-  names this row, this build and its PAM stack. Debian 12 with LightDM,
-  and Arch with Plasma Login or LightDM, show this today.
+  checks status performed passed. If any were skipped, the tier stays
+  admitted even if a matching qualification record exists. Run preflight
+  as root to perform checks marked `Not checked here (needs root)`.
 - `Tier: qualified`: a record under `/usr/share/irlume/` names this row, the
   installed daemon, receipt and payload checksums, and the PAM stack the row
-  was qualified with. A LightDM row uses a private PAM view and stays
-  admitted until a digest of that view is specified.
+  was qualified with, and status skipped no admission checks. A LightDM
+  row uses a private PAM view and stays admitted until a digest of that view
+  is specified.
 - `Tier: not admitted on this system (<property>: <detail>)`: admission
   refused, and names what it saw. An unreadable `os-release` is reported
   this way.
@@ -192,6 +192,11 @@ listing generation.
 | `irlume models list --json` | no | the one surviving models subcommand (ADR-0015): the machine model listing. All other models subcommands are removed and answer with a notice. Check installed weights with `irlume doctor` |
 | `irlume update [--check]` | for install | update via the channel irlume was installed from (Copr/PPA: runs it; .deb/pkg/source: shows the steps); on a nightly lane ([ADR-0037](../architecture/adr/0037-nightly-channel.md)) it upgrades through that lane whatever the latest release (the nightly Copr or PPA: runs it; `irlume-git`: shows the AUR steps) and says how to return to releases; `--check` only reports |
 | `irlume uninstall [--keep-data] [--yes]` | yes | un-wire PAM first (lockout-safe order), stop the daemon, sweep the stale socket, the `/etc/systemd/system` unit copies and enabled timer, the kernel-loaded AppArmor profile, and per-user XDG state; wipe enrolled data unless `--keep-data`, evict the persisted TPM storage root key, and irlume's DA-exempt storage key (ADR-0034 §3) at any owner handle, after a fully completed wipe (kept with `--keep-data` or an incomplete wipe; a key that irlume's template does not derive is never touched), through the TPM transport and original-key handle irlumed's unit sets (`IRLUME_TCTI`, `IRLUME_SRK_HANDLE`), which it reports, then report each storage key irlumed's record keeps (its original key, its DA-exempt key, a key that one superseded) that is still persisted, with its handle, TPM name and the manual `tpm2_evictcontrol` command, passing irlumed's `IRLUME_TCTI` with `-T` (ADR-0034, Phase 3 amendment), name the Bitwarden polkit leave-behind if present, then print the package-removal command |
+
+If `login enable`, `login disable` or `login reconcile` cannot update the
+PAM recipe record during apply, it exits 1 and reports the error. PAM
+changes already applied remain in place. LiteRT admission for a shared
+login stack may refuse until the recipe record is repaired.
 
 `trace explain` summarizes IR face-region washout by comparing recorded
 clipping fractions with their own recorded limits. "Recorded clipping values

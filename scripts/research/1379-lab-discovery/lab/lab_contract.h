@@ -199,8 +199,10 @@ Verdict check_environment(const char *const *envp, const std::vector<std::string
 // The effect a state-changing request of any phase would cause, or why it is refused.
 RequestEffect request_effect(unsigned long request, const void *arg, const std::string &entity);
 
-// The launch whose bound home both HOME and XDG_CONFIG_HOME name, each set
-// once; nothing with any LIBCAMERA_ variable or any other value.
+// The launch whose bound home both HOME and XDG_CONFIG_HOME name, in the
+// environment the launcher builds: each set once, with
+// LIBCAMERA_PIPELINES_MATCH_LIST=ipu3 set once and no other LIBCAMERA_
+// variable. Nothing for any other environment.
 std::optional<uint32_t> helper_home_ordinal(const Reservation &r, const char *const *envp);
 // The path is the recorded directory itself: same filesystem, inode and
 // owner, mode 0700, no entry inside. A symbolic link is not followed.

@@ -522,16 +522,17 @@ Each item is a fact about the existing lab code or this crate that rung 2's
 plan must resolve.
 
 - The libcamera guard refuses any `LIBCAMERA_*`, `HOME=` or
-  `XDG_CONFIG_HOME=` entry (`lab_contract.cpp:1080-1089`), and
+  `XDG_CONFIG_HOME=` entry (`lab_contract.cpp:1084-1093`), and
   `env_override_variants_refuse` pins `LIBCAMERA_PIPELINES_MATCH_LIST=ipu3`
   as a refusal (`test_lab_contract.cpp:374-384`). The helper's environment
   is exactly those three entries, so the guard must admit exactly them and
   its test must change with it. Stage B's guard does so only for a bound
   home: with `helper-home` records in the reservation,
-  `check_helper_environment` (`lab_contract.cpp:1117-1131`) admits `HOME`
-  and `XDG_CONFIG_HOME` when both name one record's empty directory, and
-  still refuses every `LIBCAMERA_*` entry. Without the record the rule above
-  is unchanged.
+  `helper_home_ordinal` (`lab_contract.cpp:1040-1067`) and
+  `check_helper_environment` (`:1121-1135`) admit the environment only when
+  `HOME` and `XDG_CONFIG_HOME` both name one record's empty directory and
+  `LIBCAMERA_PIPELINES_MATCH_LIST=ipu3` is set, each once, with no other
+  `LIBCAMERA_*` entry. Without the record the rule above is unchanged.
 - The worker's seccomp filter kills `fork`, allows `clone` only with
   `CLONE_THREAD`, and admits ioctls only from `kDiscoveryRequests`
   (`discovery_supervisor.cpp:385-435`); the worker's second stage kills

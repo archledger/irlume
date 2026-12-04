@@ -1040,6 +1040,7 @@ Verdict match_effect(const Reservation &r, const Effect &e, EffectLedger *ledger
 std::optional<uint32_t> helper_home_ordinal(const Reservation &r, const char *const *envp)
 {
     std::optional<std::string_view> home, config;
+    bool match_list = false;
     for (const char *const *e = envp; e && *e; ++e) {
         std::string_view entry(*e);
         if (entry.starts_with("HOME=")) {
@@ -1051,10 +1052,13 @@ std::optional<uint32_t> helper_home_ordinal(const Reservation &r, const char *co
                 return std::nullopt;
             config = entry.substr(16);
         } else if (entry.starts_with("LIBCAMERA_")) {
-            return std::nullopt;
+            // The one libcamera variable the launcher sets, with its value (spawn.rs); no other.
+            if (entry != "LIBCAMERA_PIPELINES_MATCH_LIST=ipu3" || match_list)
+                return std::nullopt;
+            match_list = true;
         }
     }
-    if (!home || home != config)
+    if (!home || home != config || !match_list)
         return std::nullopt;
     for (const auto &[ordinal, bindings] : r.helper_bindings)
         if (*home == bindings.first.path)

@@ -1058,9 +1058,10 @@ struct Journal {
         r.helper_bindings = bindings;
         return r;
     }
+    // The launcher's environment for the helper (spawn.rs): the match list and the bound home, twice.
     Env env(uint32_t n = 1) const
     {
-        return Env({"LC_ALL=C", "HOME=" + home(n).path, "XDG_CONFIG_HOME=" + home(n).path});
+        return Env({"LIBCAMERA_PIPELINES_MATCH_LIST=ipu3", "HOME=" + home(n).path, "XDG_CONFIG_HOME=" + home(n).path});
     }
     std::string label(uint32_t n = 1) const { return file_text(verdict(n).path); }
 };
@@ -1182,18 +1183,30 @@ void helper_environment_admits_only_the_bound_home()
     // Only a reservation carries them.
     CHECK(!parse_contract(std::string(kContract) + kHomeRecord + kVerdictRecord));
 
-    // The environment selects a launch only by naming its home twice.
+    // The environment selects a launch only as the launcher builds it: the home named twice and
+    // the one libcamera variable it sets, with the value it sets.
     if (bound) {
-        const char *const both[] = {"HOME=/run/book2-lab/journal/helper-home.1",
-                                    "XDG_CONFIG_HOME=/run/book2-lab/journal/helper-home.1", nullptr};
-        const char *const one[] = {both[0], nullptr};
-        const char *const other[] = {both[1], nullptr};
-        const char *const twice[] = {both[0], both[1], both[0], nullptr};
-        const char *const mismatch[] = {both[0], "XDG_CONFIG_HOME=/run/book2-lab/journal/helper-home.2", nullptr};
-        const char *const unbound[] = {"HOME=/root", "XDG_CONFIG_HOME=/root", nullptr};
-        const char *const libcamera[] = {both[0], both[1], "LIBCAMERA_IPA_MODULE_PATH=/tmp", nullptr};
-        CHECK(helper_home_ordinal(*bound, both) == 1U);
-        for (const char *const *envp : {one, other, twice, mismatch, unbound, libcamera, kClean})
+        const char *const home = "HOME=/run/book2-lab/journal/helper-home.1";
+        const char *const config = "XDG_CONFIG_HOME=/run/book2-lab/journal/helper-home.1";
+        const char *const list = "LIBCAMERA_PIPELINES_MATCH_LIST=ipu3";
+        const char *const launcher[] = {list, home, config, nullptr};
+        const char *const reordered[] = {config, "LC_ALL=C", home, list, nullptr};
+        CHECK(helper_home_ordinal(*bound, launcher) == 1U);
+        CHECK(helper_home_ordinal(*bound, reordered) == 1U);
+        const char *const no_list[] = {home, config, nullptr};
+        const char *const no_config[] = {list, home, nullptr};
+        const char *const no_home[] = {list, config, nullptr};
+        const char *const home_twice[] = {list, home, config, home, nullptr};
+        const char *const list_twice[] = {list, home, config, list, nullptr};
+        const char *const mismatch[] = {list, home, "XDG_CONFIG_HOME=/run/book2-lab/journal/helper-home.2", nullptr};
+        const char *const unbound[] = {list, "HOME=/root", "XDG_CONFIG_HOME=/root", nullptr};
+        const char *const module_path[] = {list, home, config, "LIBCAMERA_IPA_MODULE_PATH=/tmp", nullptr};
+        const char *const isolation[] = {list, home, config, "LIBCAMERA_IPA_FORCE_ISOLATION=1", nullptr};
+        const char *const wider[] = {"LIBCAMERA_PIPELINES_MATCH_LIST=ipu3,simple", home, config, nullptr};
+        const char *const other_list[] = {"LIBCAMERA_PIPELINES_MATCH_LIST=simple", home, config, nullptr};
+        const char *const empty_list[] = {"LIBCAMERA_PIPELINES_MATCH_LIST=", home, config, nullptr};
+        for (const char *const *envp : {no_list, no_config, no_home, home_twice, list_twice, mismatch, unbound,
+                                        module_path, isolation, wider, other_list, empty_list, kClean})
             CHECK(!helper_home_ordinal(*bound, envp));
     }
 
@@ -1203,9 +1216,11 @@ void helper_environment_admits_only_the_bound_home()
     uint32_t n = 0;
     CHECK(check_helper_environment(r, j.env(2).get(), {"/nonexistent/configuration.yaml"}, &n).ok && n == 2);
     CHECK(check_helper_environment(r, j.env(1).get(), {}, &n).ok && n == 1);
-    const Env plain({"LC_ALL=C"}), elsewhere({"HOME=" + j.root, "XDG_CONFIG_HOME=" + j.root});
-    const Env libcamera({"HOME=" + j.home().path, "XDG_CONFIG_HOME=" + j.home().path, "LIBCAMERA_SOFTISP_MODE=cpu"});
-    for (const Env *env : {&plain, &elsewhere, &libcamera}) {
+    const std::string list = "LIBCAMERA_PIPELINES_MATCH_LIST=ipu3";
+    const Env plain({"LC_ALL=C"}), elsewhere({list, "HOME=" + j.root, "XDG_CONFIG_HOME=" + j.root});
+    const Env libcamera({list, "HOME=" + j.home().path, "XDG_CONFIG_HOME=" + j.home().path, "LIBCAMERA_SOFTISP_MODE=cpu"});
+    const Env listless({"HOME=" + j.home().path, "XDG_CONFIG_HOME=" + j.home().path});
+    for (const Env *env : {&plain, &elsewhere, &libcamera, &listless}) {
         Verdict v = check_helper_environment(r, env->get(), {}, &n);
         CHECK(!v.ok && v.reason == "environment");
     }

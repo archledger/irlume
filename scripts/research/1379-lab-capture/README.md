@@ -39,12 +39,14 @@ This rung is host code and tests only:
 | `src/dev/`, `src/topology.rs` | `NodeIo`, `NodeFactory`, `Clock`, the fake driver, the `libc` node, the topology reader |
 | `src/ir/` | The IR phase: bind and configure, stream and arm, restore and close |
 | `src/helper/` | Control messages, the sealed output memfd, the spawn contract and the pidfd wait |
+| `src/rgb_phase.rs`, `examples/rgb_phase.rs` | The lab guest's RGB phase launcher, `/lab/rgb-phase`: one parameter line in, the helper run once, one result line out (stage B) |
 | `src/receipts.rs` | Typed receipts |
 | `src/testing.rs` | Test support only |
 | `guards.py` | The four guards that keep the crate outside the product |
 | `native/uapi_witness.c`, `native/check_uapi.sh` | UAPI sizes, offsets, constants and request numbers from the pinned headers |
 | `native/reservation_oracle.cpp` | The verdict of the C++ lab reservation parser on one file |
 | `fixtures/uapi-host.txt`, `fixtures/reservation/` | Committed values the host runner derives again |
+| `fixtures/rgb-memfd-golden.sha256` | The digest of the RGB helper's golden image, which the C++ helper tests and `rgb_phase` both rebuild |
 | `run_host.py` | The host runner |
 
 ## Running it
@@ -98,7 +100,7 @@ stderr and exit status 1:
    the crate as `irlume_book2_lab_capture`, `irlume-book2-lab-capture`,
    `book2_lab_` or `1379-lab-capture`. Guard 4 reports any `env::` path,
    `use std::env`, `env!`, `getenv` or `environ` in the crate's non-test
-   code, and any path through a name a non-test `use` item of the same file
+   code, `examples/` included, and any path through a name a non-test `use` item of the same file
    binds `env` to (`use std::env as e;`, `use std::{env::{self as e}};`).
    The guards and the Stage A helpers the runner imports are read from the
    working tree, which the `commit` gate found equal to `HEAD`.

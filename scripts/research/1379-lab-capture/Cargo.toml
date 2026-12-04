@@ -17,6 +17,13 @@ path = "src/lib.rs"
 # executable, and a plain `cargo test` must not run code it never checks.
 doctest = false
 
+# The lab guest's RGB phase launcher, `/lab/rgb-phase`. Not a test target, so
+# the library stays the crate's one test executable.
+[[example]]
+name = "rgb_phase"
+path = "examples/rgb_phase.rs"
+test = false
+
 [dependencies]
 libc = "=0.2.191"
 

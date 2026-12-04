@@ -10,6 +10,7 @@ pub mod journal;
 pub mod operation;
 pub mod receipts;
 pub mod reservation;
+pub mod rgb_phase;
 pub mod sha256;
 pub mod topology;
 pub mod uapi;

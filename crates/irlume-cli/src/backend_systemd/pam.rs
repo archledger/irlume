@@ -146,9 +146,14 @@ pub(crate) type RecipeEvidence =
     fn(&str, StackRead<'_>, ShippedRecord<'_>) -> Result<StackEvidence, CheckError>;
 
 /// The walk of LightDM's generated private view under a root, as `pamwire`
-/// implements it: the file that failed and why.
-pub(crate) type ViewWalk =
-    fn(&Path, FileRead<'_>, ShippedRecord<'_>, &Path) -> Result<(), (PathBuf, io::Error)>;
+/// implements it: the services whose roots it verified, or the file that
+/// failed and why.
+pub(crate) type ViewWalk = fn(
+    &Path,
+    FileRead<'_>,
+    ShippedRecord<'_>,
+    &Path,
+) -> Result<std::collections::BTreeSet<String>, (PathBuf, io::Error)>;
 
 /// Read one stack file through [`trusted_open`]: root-owned, not writable by
 /// group or others, no symlink on the way. The path is canonical because

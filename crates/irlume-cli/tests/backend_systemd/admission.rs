@@ -266,7 +266,6 @@ fn mounted(host: &mut Scripted, names: &[&'static str]) {
 #[test]
 fn stock_requires_allows_mount_ancestors_but_not_unrelated_units() {
     let mut host = Scripted::running();
-    mounted(&mut host, &["var.mount", "var-tmp.mount", "run.mount"]);
     let mounts = vec![
         "-.mount",
         "var.mount",
@@ -289,10 +288,10 @@ fn stock_requires_allows_mount_ancestors_but_not_unrelated_units() {
     for extra in ["var-lib.mount", "run.mount", "home.mount", "x.service"] {
         let mut requires = mounts.clone();
         requires.push(extra);
-        let (property, _, reason) = refused_with(extra, |host| {
-            mounted(host, &["var.mount", "var-tmp.mount", extra]);
-            service("Unit", "Requires", typed("as", json!(requires)))(host);
-        });
+        let (property, _, reason) = refused_with(
+            extra,
+            service("Unit", "Requires", typed("as", json!(requires))),
+        );
         assert_eq!(
             (property.as_str(), reason),
             ("Unit.Requires", PlatformReason::Unsupported)
@@ -570,24 +569,22 @@ fn a_mount_edge_is_admitted_only_where_the_manager_derives_it() {
         assert_eq!(property, "Unit.Wants", "{name}");
         assert!(detail.contains("var.mount"), "{name}: {detail}");
 
-        // systemd 252: a `Requires` edge for /var/tmp, likewise.
-        let (property, detail, reason) = refused_with(name, |host| {
-            place(host);
-            service(
-                "Unit",
-                "Requires",
-                typed(
-                    "as",
-                    json!(["-.mount", "sysinit.target", "system.slice", "var.mount"]),
-                ),
-            )(host);
-        });
-        assert_eq!(
-            (property.as_str(), reason),
-            ("Unit.Requires", PlatformReason::Unsupported),
-            "{name}"
-        );
-        assert!(detail.contains("var.mount"), "{name}: {detail}");
+        // systemd 252 keeps the comparison by name its capture and guest
+        // qualification pinned (#1472): the same edge in `Requires` is
+        // admitted there without asking the manager about the mount.
+        let mut host = Scripted::running();
+        place(&mut host);
+        service(
+            "Unit",
+            "Requires",
+            typed(
+                "as",
+                json!(["-.mount", "sysinit.target", "system.slice", "var.mount"]),
+            ),
+        )(&mut host);
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Ok(()), "{name}");
+        assert!(!adapter.host.asked("GetUnit s var.mount"), "{name}");
     }
 
     // The captures' own mount edges are held to the same rule: a tmpfs
@@ -702,6 +699,15 @@ fn a_mount_edge_the_manager_cannot_show_is_refused() {
             "no LoadState",
             Box::new(|host: &mut Scripted| {
                 host.script.mount_missing.insert(("var.mount", "LoadState"));
+            }),
+            PlatformReason::Unverified,
+        ),
+        (
+            "a GetUnit failure other than not loaded",
+            Box::new(|host: &mut Scripted| {
+                host.script
+                    .get_unit_errors
+                    .insert("var.mount", "Call failed: Connection timed out\n");
             }),
             PlatformReason::Unverified,
         ),
@@ -3087,6 +3093,177 @@ fn active_lightdm_requires_stable_mounts_and_invocation() {
             assert!(detail.contains("mounts changed"), "{detail}");
         }
     }
+}
+
+const LOADED_SERVICES: &str = "/run/irlume-lightdm-managed/lightdm-pam-services.json";
+
+/// LightDM running with stable mounts, on Debian 12 or Arch.
+fn running_lightdm(make: fn() -> Scripted) -> Scripted {
+    let mut host = make();
+    host.observe_running_lightdm();
+    host.script.lightdm_mounts = [Ok(vec![((1, 2), 3)]), Ok(vec![((1, 2), 3)])].into();
+    host
+}
+
+/// The running invocation's commit hook records the PAM services the
+/// configuration it loaded names. An active LightDM is admitted on LiteRT
+/// only when that record names this very launch and the view protects every
+/// service in it; otherwise the remedy is a restart, which prepares the
+/// view for the configuration the new launch loads and records it.
+#[test]
+fn an_active_lightdm_is_admitted_only_with_proof_of_the_services_it_loaded() {
+    let defaults = ["lightdm", "lightdm-autologin", "lightdm-greeter"];
+    for make in [Scripted::running as fn() -> Scripted, arch_lightdm] {
+        let mut host = running_lightdm(make);
+        admission_for_status(&mut host).expect("the launch's services are covered");
+        assert!(host.asked("lightdm-services"));
+        assert_eq!(admit(running_lightdm(make)).0, Ok(()));
+
+        let record = |text: String| {
+            move || {
+                let mut host = running_lightdm(make);
+                host.script.loaded_services = Some(Ok(text.clone()));
+                host
+            }
+        };
+        let restart = [
+            ("no record", {
+                let missing = move || {
+                    let mut host = running_lightdm(make);
+                    host.script.loaded_services = Some(Err(std::io::ErrorKind::NotFound));
+                    host
+                };
+                Box::new(missing) as Box<dyn Fn() -> Scripted>
+            }),
+            (
+                "an older record",
+                Box::new(record(
+                    Scripted::loaded_services_record(1, 42, 123_456, &defaults)
+                        .replace("\"schema\":1", "\"schema\":0"),
+                )),
+            ),
+            (
+                "the remote-server receipt alone",
+                Box::new(record(
+                    json!({"schema": 1, "unit": "lightdm.service", "invocation_id": "01".repeat(16)})
+                        .to_string(),
+                )),
+            ),
+            (
+                "another invocation",
+                Box::new(record(Scripted::loaded_services_record(
+                    2, 42, 123_456, &defaults,
+                ))),
+            ),
+            (
+                "another main process",
+                Box::new(record(Scripted::loaded_services_record(
+                    1, 43, 123_456, &defaults,
+                ))),
+            ),
+            (
+                "another start",
+                Box::new(record(Scripted::loaded_services_record(
+                    1, 42, 123_457, &defaults,
+                ))),
+            ),
+            (
+                "a service the view omits",
+                Box::new(record(Scripted::loaded_services_record(
+                    1,
+                    42,
+                    123_456,
+                    &["custom-login", "lightdm-autologin", "lightdm-greeter"],
+                ))),
+            ),
+        ];
+        for (name, make_case) in &restart {
+            for (reason, property, detail) in refused_both(make_case) {
+                assert_eq!(reason, PlatformReason::Unsupported, "{name}");
+                assert_eq!(property, LOADED_SERVICES, "{name}");
+                assert!(detail.contains("restart LightDM"), "{name}: {detail}");
+            }
+        }
+        let (_, _, detail) = refused_both(&restart[6].1)[1].clone();
+        assert!(detail.contains("custom-login"), "{detail}");
+
+        // A view that protects more than the launch loaded still covers it.
+        let mut host = running_lightdm(make);
+        host.script.view_services = Some(vec![
+            "custom-login",
+            "lightdm",
+            "lightdm-autologin",
+            "lightdm-greeter",
+        ]);
+        assert_eq!(admit(host).0, Ok(()));
+
+        // A record that cannot be read is unverified, not stale.
+        let unreadable = || {
+            let mut host = running_lightdm(make);
+            host.script.loaded_services = Some(Err(std::io::ErrorKind::InvalidData));
+            host
+        };
+        for (reason, property, _) in refused_both(unreadable) {
+            assert_eq!(reason, PlatformReason::Unverified);
+            assert_eq!(property, LOADED_SERVICES);
+        }
+    }
+}
+
+/// The proof describes a running launch only: a positively stopped
+/// LightDM is admitted on its prepared view as before, and Hybrid, which
+/// reads no LightDM state, never asks.
+#[test]
+fn a_stopped_lightdm_and_hybrid_need_no_proof_of_loaded_services() {
+    for make in [Scripted::running as fn() -> Scripted, arch_lightdm] {
+        let mut stopped = make();
+        stopped.script.loaded_services = Some(Err(std::io::ErrorKind::NotFound));
+        let (outcome, adapter) = admit(stopped);
+        assert_eq!(outcome, Ok(()));
+        assert!(!adapter.host.asked("lightdm-services"));
+
+        let mut running = running_lightdm(make);
+        running.script.loaded_services = Some(Err(std::io::ErrorKind::NotFound));
+        let mut hybrid = Systemd::new(running, Backend::Hybrid);
+        hybrid.supported_platform().expect("Hybrid is independent");
+        assert!(!hybrid.host.asked("lightdm-services"));
+    }
+}
+
+/// Without root the view's policy is not readable, so which services it
+/// covers cannot be compared: status names that check as not performed.
+/// The record's binding to the launch is public and still decides.
+#[test]
+fn status_without_root_names_the_service_coverage_it_could_not_compare() {
+    let unprivileged = |loaded: Option<Result<String, std::io::ErrorKind>>| {
+        let mut host = running_lightdm(Scripted::running);
+        host.script.root = false;
+        host.script.pam_view = Some((
+            "/run/irlume-lightdm/policy.json",
+            std::io::ErrorKind::PermissionDenied,
+        ));
+        host.script.loaded_services = loaded;
+        host
+    };
+    let status = admission_for_status(&mut unprivileged(None)).expect("other checks admit");
+    assert_eq!(
+        status.unperformed,
+        [
+            Unperformed {
+                check: "LightDM private view",
+                file: "/run/irlume-lightdm/policy.json".into(),
+            },
+            Unperformed {
+                check: "running LightDM PAM service coverage",
+                file: "/run/irlume-lightdm/policy.json".into(),
+            },
+        ]
+    );
+    let refused = admission_for_status(&mut unprivileged(Some(Ok(
+        Scripted::loaded_services_record(2, 42, 123_456, &["lightdm"]),
+    ))))
+    .expect_err("another launch's record refuses whoever reads it");
+    assert_eq!(refused.property, LOADED_SERVICES);
 }
 
 #[test]

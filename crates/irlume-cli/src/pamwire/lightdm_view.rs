@@ -218,14 +218,8 @@ fn security_label(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn service_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name != "."
-        && name != ".."
-        && !name.starts_with(PREFIX)
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    debug_assert_eq!(PREFIX, "irlume-lightdm-copy-");
+    crate::backend_systemd::loaded_services::pam_service_name(name)
 }
 
 /// ExecStart's typed D-Bus value avoids parsing systemctl's human escaping.
@@ -307,33 +301,19 @@ fn prospective(unit: &str) -> Result<Policy, String> {
 }
 
 /// The policy to publish from a new observation and the one already there.
-///
-/// The packaged preparation unit runs before every LightDM start
-/// (`Requires=` and `After=` in `50-irlume-pam.conf`, a oneshot without
-/// `RemainAfterExit=`), while LightDM is not yet active, so the policy a
-/// LightDM invocation starts with is the configuration observed just before
-/// it. An administrator can invoke this command while LightDM is still
-/// serving that configuration, and the observation then reads what the
-/// next start would load, not what the running invocation loaded. Until a
-/// positive stopped observation of the unit, the new policy therefore keeps
-/// every service the previous one protected, keeps a blocked view blocked,
-/// and stays with the same unit.
+/// An administrator can invoke this command while LightDM is still serving
+/// its old configuration. Only a positive stopped unit observation permits
+/// relaxing a previous remote view. Which services a running launch loaded
+/// is not decided here: its commit hook records them, bound to that launch,
+/// and LiteRT admission compares them with the view.
 fn carry_forward(
     previous: Policy,
     mut policy: Policy,
     stopped: impl FnOnce(&str) -> bool,
 ) -> Result<Policy, String> {
-    if stopped(&previous.unit) {
-        return Ok(policy);
+    if previous.blocked && !policy.blocked && !stopped(&previous.unit) {
+        policy.blocked = true;
     }
-    if previous.unit != policy.unit {
-        return Err(format!(
-            "the view was prepared for the running {}; stop it before preparing for {}",
-            previous.unit, policy.unit
-        ));
-    }
-    policy.blocked |= previous.blocked;
-    policy.services.extend(previous.services);
     Ok(policy)
 }
 
@@ -744,6 +724,9 @@ const SOURCE_LINK_DIR: &str = "/run/irlume-lightdm-source/etc";
 /// SHA-256 of its bytes, and hold the bytes of the packaged module at
 /// `packaged`, which must match its package record.
 ///
+/// Returns the services whose roots it verified, which LiteRT admission
+/// compares with the services the running launch recorded it loaded.
+///
 /// # Errors
 /// The file that failed and why: `NotFound` for a file that is not there,
 /// the reader's error for one that cannot be read or trusted, and
@@ -756,7 +739,7 @@ pub(crate) fn host_view_walk(
     read: crate::backend_systemd::pam::FileRead<'_>,
     record: crate::backend_systemd::pam::ShippedRecord<'_>,
     packaged: &Path,
-) -> Result<(), (PathBuf, std::io::Error)> {
+) -> Result<BTreeSet<String>, (PathBuf, std::io::Error)> {
     let at = |absolute: &str| root.join(absolute.trim_start_matches('/'));
     let invalid = |path: &Path, detail: String| {
         (
@@ -859,7 +842,7 @@ pub(crate) fn host_view_walk(
         ));
     }
     match record(packaged) {
-        Ok(Some(record)) if record.matches(&shipped) => Ok(()),
+        Ok(Some(record)) if record.matches(&shipped) => Ok(policy.services),
         Ok(Some(_)) => Err(invalid(
             &packaged_path,
             "package record: the packaged module's bytes are not the ones its package shipped"
@@ -1086,47 +1069,27 @@ mod tests {
         );
     }
 
-    /// While the unit a view was prepared for is not positively stopped,
-    /// its running invocation may still use every service it was started
-    /// with. A new observation then adds services and never drops one, keeps
-    /// a blocked view blocked, and cannot move the view to another unit.
+    /// While the unit a view was prepared for is not positively stopped, a
+    /// blocked view stays blocked; everything else is the new observation's.
+    /// Which services the running launch loaded is proved by its own record,
+    /// not carried forward here, so a restart that changed them is not held
+    /// to a stale list.
     #[test]
-    fn a_running_lightdm_keeps_every_service_it_was_prepared_with() {
-        let previous = policy(
-            "lightdm.service",
-            &["lightdm", "lightdm-autologin", "lightdm-greeter"],
-            true,
-        );
-        // The edited configuration now names another login service.
-        let observed = policy(
-            "lightdm.service",
-            &["custom-login", "lightdm-autologin", "lightdm-greeter"],
-            false,
-        );
+    fn a_running_lightdm_keeps_only_a_blocked_view_blocked() {
+        let observed = policy("lightdm.service", &["custom-login"], false);
         let mut asked = Vec::new();
-        let kept = carry_forward(previous, observed, |unit| {
-            asked.push(unit.to_owned());
-            false
-        })
+        let kept = carry_forward(
+            policy("lightdm.service", &["lightdm", "lightdm-greeter"], true),
+            policy("lightdm.service", &["custom-login"], false),
+            |unit| {
+                asked.push(unit.to_owned());
+                false
+            },
+        )
         .unwrap();
         assert_eq!(asked, ["lightdm.service"]);
-        assert_eq!(
-            kept.services.iter().map(String::as_str).collect::<Vec<_>>(),
-            [
-                "custom-login",
-                "lightdm",
-                "lightdm-autologin",
-                "lightdm-greeter"
-            ]
-        );
         assert!(kept.blocked);
-
-        let moved = carry_forward(
-            policy("lightdm.service", &["lightdm"], false),
-            policy("display-manager.service", &["lightdm"], false),
-            |_| false,
-        );
-        assert!(moved.is_err());
+        assert_eq!(kept.services, observed.services);
     }
 
     /// Only a positively stopped unit lets a new observation replace the

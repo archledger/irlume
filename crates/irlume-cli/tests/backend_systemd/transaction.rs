@@ -390,6 +390,30 @@ fn lost_lightdm_mount_evidence_aborts_new_selection_and_resumes_previous_daemon(
     assert!(matches!(adapter.host.record, Ok(record) if record == Selection::default()));
 }
 
+/// The proof of the running LightDM's services is re-read with the rest of
+/// admission after the stop; once it is gone the new selection is not
+/// published and the previous daemon is started again.
+#[test]
+fn lost_proof_of_lightdm_s_services_aborts_new_selection_and_resumes_previous_daemon() {
+    let mut host = Scripted::running();
+    serving(&mut host);
+    host.observe_running_lightdm();
+    host.script.lightdm_mounts = (0..8).map(|_| Ok(vec![((1, 2), 3)])).collect();
+    host.script.loaded_services_lost_when_stopped = true;
+    let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+    assert!(
+        matches!(outcome, Err(ActivationError::Recheck(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        adapter.report().refusal.as_ref().unwrap().0,
+        "/run/irlume-lightdm-managed/lightdm-pam-services.json"
+    );
+    assert!(adapter.host.published.is_empty());
+    assert!(matches!(adapter.host.record, Ok(record) if record == Selection::default()));
+    assert_eq!(adapter.host.started_units(), [SOCKET_UNIT, SERVICE_UNIT]);
+}
+
 #[test]
 fn lost_litert_admission_after_stop_resumes_hybrid_without_publishing() {
     let mut missing_view = Scripted::running();

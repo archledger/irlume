@@ -21,6 +21,7 @@
 //! environment) is an error: the caller then records nothing rather than a
 //! guess.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::Read;
@@ -57,7 +58,18 @@ pub(crate) struct Observed {
     pub(crate) stability: String,
     pub(crate) xdmcp_enabled: bool,
     pub(crate) vnc_enabled: bool,
+    /// The PAM services LightDM resolves from these bytes, or `None` when
+    /// one is not a plain name the private view can hold.
+    pub(crate) pam_services: Option<BTreeSet<String>>,
 }
+
+/// The seat keys naming PAM services, with the value LightDM gives each in
+/// `[Seat:*]` when no file sets it (`lightdm.c`, 1.26 and 1.33).
+const PAM_KEYS: [(&str, &str); 3] = [
+    ("pam-service", "lightdm"),
+    ("pam-autologin-service", "lightdm-autologin"),
+    ("pam-greeter-service", "lightdm-greeter"),
+];
 
 impl Profile {
     /// GLib's default system directories and the distribution builds'
@@ -199,12 +211,26 @@ pub(crate) fn observe(root: &Path, profile: &Profile, public: bool) -> Result<Ob
         }
     }
     let (mut xdmcp_enabled, mut vnc_enabled) = (false, false);
+    // Each seat section's PAM keys, the last assignment winning, after
+    // LightDM's fold of `[SeatDefaults]` into `[Seat:*]` (`configuration.c`).
+    let mut seats: BTreeMap<(String, &str), String> = BTreeMap::new();
     for (path, bytes) in &loaded {
         let text =
             std::str::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8", path.display()))?;
         for (group, key, value) in
             assignments(text).map_err(|e| format!("{}: {e}", path.display()))?
         {
+            let section = if group == "SeatDefaults" {
+                "Seat:*"
+            } else {
+                group.as_str()
+            };
+            if section.starts_with("Seat:") {
+                if let Some((key, _)) = PAM_KEYS.iter().find(|(name, _)| *name == key) {
+                    seats.insert((section.to_owned(), key), value);
+                }
+                continue;
+            }
             // LightDM reads the cached value with trailing whitespace removed
             // and accepts only the exact text "true".
             let slot = match (group.as_str(), key.as_str()) {
@@ -215,11 +241,25 @@ pub(crate) fn observe(root: &Path, profile: &Profile, public: bool) -> Result<Ob
             *slot = value == "true";
         }
     }
+    // Every seat starts from `[Seat:*]`, defaults included, then takes the
+    // sections whose glob it matches; any seat may match one, so all count.
+    for (key, default) in PAM_KEYS {
+        seats
+            .entry(("Seat:*".to_owned(), key))
+            .or_insert_with(|| default.to_owned());
+    }
+    let pam_services = seats
+        .into_values()
+        .map(|name| {
+            crate::backend_systemd::loaded_services::pam_service_name(&name).then_some(name)
+        })
+        .collect();
     Ok(Observed {
         digest: hex(&digest.finalize()),
         stability: hex(&stability.finalize()),
         xdmcp_enabled,
         vnc_enabled,
+        pam_services,
     })
 }
 
@@ -487,6 +527,68 @@ mod tests {
         tree.put("etc/lightdm/lightdm.conf", "[VNCServer]\nenabled=true\n");
         let seen = tree.observe().unwrap();
         assert!(!seen.xdmcp_enabled && seen.vnc_enabled);
+    }
+
+    fn services(seen: &Observed) -> Vec<&str> {
+        seen.pam_services
+            .as_ref()
+            .expect("every PAM service a plain name")
+            .iter()
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// LightDM 1.26 and 1.33 fold `[SeatDefaults]` into `[Seat:*]`, keep
+    /// the last value of each key, give `[Seat:*]` its three PAM services
+    /// when unset (`lightdm.c`, after loading), and give a seat the values of
+    /// `[Seat:*]` and then of each `[Seat:<glob>]` matching it
+    /// (`get_config_sections`). Any seat may match a glob section, so the
+    /// services are `[Seat:*]`'s and every other seat section's.
+    #[test]
+    fn the_pam_services_are_the_ones_lightdm_resolves_from_the_loaded_bytes() {
+        let tree = Tree::new("pam-services");
+        assert_eq!(
+            services(&tree.observe().unwrap()),
+            ["lightdm", "lightdm-autologin", "lightdm-greeter"]
+        );
+        tree.put(
+            "usr/share/lightdm/lightdm.conf.d/01_debian.conf",
+            "[Seat:*]\ngreeter-session=lightdm-greeter\npam-service=vendor-login\n",
+        );
+        assert_eq!(
+            services(&tree.observe().unwrap()),
+            ["lightdm-autologin", "lightdm-greeter", "vendor-login"]
+        );
+        tree.put(
+            "etc/lightdm/lightdm.conf",
+            "[SeatDefaults]\npam-service=custom-login\n",
+        );
+        assert_eq!(
+            services(&tree.observe().unwrap()),
+            ["custom-login", "lightdm-autologin", "lightdm-greeter"]
+        );
+        tree.put(
+            "etc/lightdm/lightdm.conf.d/50-seat.conf",
+            "[Seat:seat1]\npam-greeter-service=seat1-greeter\n",
+        );
+        assert_eq!(
+            services(&tree.observe().unwrap()),
+            [
+                "custom-login",
+                "lightdm-autologin",
+                "lightdm-greeter",
+                "seat1-greeter"
+            ]
+        );
+        // A value no plain service name: the set is unknown, not partial,
+        // and the remote-server facts stand.
+        tree.put(
+            "etc/lightdm/lightdm.conf.d/60-odd.conf",
+            "[Seat:*]\npam-autologin-service=Odd Name\n[XDMCPServer]\nenabled=true\n",
+        );
+        let seen = tree.observe().unwrap();
+        assert_eq!(seen.pam_services, None);
+        assert!(seen.xdmcp_enabled);
     }
 
     #[test]

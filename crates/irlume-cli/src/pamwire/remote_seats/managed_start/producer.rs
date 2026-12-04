@@ -31,6 +31,9 @@ use std::path::{Path, PathBuf};
 use super::loader::{self, Profile};
 use super::system::{read_trusted_text, MANAGED_RUN, RECEIPT_NAME};
 use super::{Receipt, LIGHTDM_UNIT, SCHEMA_VERSION};
+use crate::backend_systemd::loaded_services::{
+    LoadedServices, LOADED_SERVICES_NAME, LOADED_SERVICES_SCHEMA,
+};
 
 /// The prepare-time record, private to root.
 pub(crate) const PREPARED_NAME: &str = "managed-start.prepared.json";
@@ -278,6 +281,22 @@ pub(crate) fn commit(host: &dyn Host, unit: &str) -> Result<Receipt, String> {
     receipt.validate()?;
     let text = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
     publish(&host.runtime().join(RECEIPT_NAME), &text, 0o644)?;
+    // The PAM services the same bytes name, for this same launch. Without
+    // it LiteRT is not admitted while this launch runs; the receipt stands.
+    let services = LoadedServices {
+        schema: LOADED_SERVICES_SCHEMA,
+        unit: unit.into(),
+        invocation_id: receipt.invocation_id.clone(),
+        main_pid,
+        exec_start_monotonic_us: before,
+        config_generation: receipt.config_generation.clone(),
+        pam_services: observed
+            .pam_services
+            .ok_or("a LightDM PAM service is not a plain name; no services record")?,
+    };
+    services.validate()?;
+    let text = serde_json::to_string(&services).map_err(|e| e.to_string())?;
+    publish(&host.runtime().join(LOADED_SERVICES_NAME), &text, 0o644)?;
     Ok(receipt)
 }
 
@@ -415,14 +434,17 @@ fn supported_target(host: &dyn Host, target: &Target) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove a receipt left by an earlier launch, so nothing stale stands while
-/// this one is bound.
+/// Remove the records left by an earlier launch, so nothing stale stands
+/// while this one is bound.
 fn retire(host: &dyn Host) -> Result<(), String> {
-    match std::fs::remove_file(host.runtime().join(RECEIPT_NAME)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("retire the previous receipt: {e}")),
+    for name in [RECEIPT_NAME, LOADED_SERVICES_NAME] {
+        match std::fs::remove_file(host.runtime().join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("retire the previous {name}: {e}")),
+        }
     }
+    Ok(())
 }
 
 /// Replace `path` atomically with `text` at `mode`, owned by the caller.
@@ -661,6 +683,64 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o644, "public");
+    }
+
+    fn loaded_services(fake: &Fake) -> Option<LoadedServices> {
+        read_trusted_text(&fake.runtime, LOADED_SERVICES_NAME, uid())
+            .map(|text| LoadedServices::parse(text.unwrap().as_bytes()).unwrap())
+    }
+
+    /// The commit also records, for this invocation, the PAM services the
+    /// configuration it proved loaded names. The shared receipt keeps its
+    /// own schema and meaning.
+    #[test]
+    fn commit_records_the_pam_services_this_invocation_loaded() {
+        let fake = Fake::new("services");
+        fake.config(
+            "etc/lightdm/lightdm.conf",
+            "[Seat:*]\npam-service=custom-login\n",
+        );
+        prepare(&fake, LIGHTDM_UNIT).unwrap();
+        let receipt = commit(&fake, LIGHTDM_UNIT).expect("committed");
+        let record = loaded_services(&fake).expect("published");
+        assert_eq!(record.schema, LOADED_SERVICES_SCHEMA);
+        assert_eq!(record.unit, LIGHTDM_UNIT);
+        assert_eq!(record.invocation_id, INVOCATION);
+        assert_eq!(record.main_pid, PID);
+        assert_eq!(record.exec_start_monotonic_us, 15_720_777);
+        assert_eq!(record.config_generation, receipt.config_generation);
+        assert_eq!(
+            record
+                .pam_services
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["custom-login", "lightdm-autologin", "lightdm-greeter"]
+        );
+        let mode = std::fs::metadata(fake.runtime.join(LOADED_SERVICES_NAME))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644, "public, as the receipt");
+
+        // The next launch retires it before anything else.
+        prepare(&fake, LIGHTDM_UNIT).unwrap();
+        assert!(loaded_services(&fake).is_none());
+    }
+
+    /// Services LightDM does not name plainly leave no services record; the
+    /// remote-server receipt is published as before.
+    #[test]
+    fn unplain_services_publish_the_receipt_but_no_services_record() {
+        let fake = Fake::new("unplain");
+        fake.config(
+            "etc/lightdm/lightdm.conf",
+            "[Seat:*]\npam-service=Odd Name\n",
+        );
+        prepare(&fake, LIGHTDM_UNIT).unwrap();
+        assert!(commit(&fake, LIGHTDM_UNIT).is_err());
+        assert!(read_trusted_text(&fake.runtime, RECEIPT_NAME, uid()).is_some());
+        assert!(loaded_services(&fake).is_none());
     }
 
     #[test]

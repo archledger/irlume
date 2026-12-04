@@ -18,6 +18,8 @@ pub(crate) mod admit;
 pub(crate) mod capture;
 #[path = "backend_systemd/lightdm.rs"]
 mod lightdm;
+#[path = "backend_systemd/loaded_services.rs"]
+pub(crate) mod loaded_services;
 #[path = "backend_systemd/pam.rs"]
 pub(crate) mod pam;
 #[path = "backend_systemd/typed.rs"]
@@ -53,6 +55,7 @@ use pam::{
     CheckError, RecipeCheck, RecipeEvidence, ShippedFile, ShippedRecord, ViewWalk, Wiring,
     LIGHTDM_DROP_IN,
 };
+use std::collections::BTreeSet;
 use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -301,12 +304,16 @@ pub(crate) trait Host {
         -> Result<Wiring, CheckError>;
     /// Walk LightDM's generated private view whole, the retained detach
     /// module and the packaged `module` it was copied from included: the
-    /// file that failed and why.
+    /// services whose roots it verified, or the file that failed and why.
     fn pam_view(
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<(), (PathBuf, io::Error)>;
+    ) -> Result<BTreeSet<String>, (PathBuf, io::Error)>;
+    /// The record of the PAM services the running LightDM launch loaded,
+    /// opened through trusted directories
+    /// ([`loaded_services::LOADED_SERVICES_PATH`]).
+    fn lightdm_services(&mut self) -> io::Result<Vec<u8>>;
     /// Check the prepared PAM view and its source binds in LightDM's own
     /// mount namespace without entering it.
     fn lightdm_mounts(&mut self, pid: u32) -> io::Result<LightDmMounts>;
@@ -826,11 +833,19 @@ impl<H: Host> Systemd<H> {
 
     /// Pin the direct edges that can pull in, stop or trigger other units.
     /// Do not pin reverse ordering edges from unrelated installed units.
+    ///
+    /// With `topology`, every path-derived mount edge must also be one the
+    /// manager derives ([`Self::derived_mount`]). Systemd 252 rows keep the
+    /// comparison by name their capture and guest qualification pinned
+    /// (#1472): there a parent mount of `/etc/irlume` or `/var/tmp` in
+    /// `Requires` is admitted by name alone, whether or not the host lays the
+    /// path out on its own mount.
     fn unit_edges(
         &mut self,
         object: &str,
         service: bool,
         stock: &StockUnitValues,
+        topology: bool,
     ) -> Result<Vec<String>, (&'static str, Unread)> {
         let (wants, wants_mounts, mounts, triggers, triggered_by): (&[_], &[_], &[_], &[_], &[_]) =
             if service {
@@ -866,7 +881,7 @@ impl<H: Host> Systemd<H> {
                 ),
             ));
         }
-        for mount in &derived {
+        for mount in derived.iter().filter(|_| topology) {
             self.derived_mount("Unit.Wants", mount)?;
         }
         for (property, expected) in [
@@ -920,7 +935,8 @@ impl<H: Host> Systemd<H> {
         // Every mount the stock table admits only as a path-derived edge, the
         // root's optional one included; a base requirement is fixed.
         for mount in requires.iter().filter(|unit| {
-            !base.contains(&unit.as_str())
+            topology
+                && !base.contains(&unit.as_str())
                 && unit.ends_with(".mount")
                 && (allowed_mounts.contains(unit)
                     || stock.optional_requires.contains(&unit.as_str()))
@@ -955,15 +971,31 @@ impl<H: Host> Systemd<H> {
                 )),
             )
         };
-        let object = self
-            .unit_path(mount)
-            .map_err(|error| (edge, error))?
-            .ok_or_else(|| not_derived("it is not loaded".to_owned()))?;
+        // systemd answers `GetUnit` for a unit it holds no object for with
+        // `NoSuchUnit`, "Unit %s not loaded." (`bus_get_unit_by_name`,
+        // `src/core/dbus-manager.c`, v252 and v262.2), which busctl prints as
+        // "Call failed: <message>". Any other failure leaves the edge
+        // unverified rather than not derived.
+        let object = match self.call("GetUnit", "s", &[mount], "o") {
+            Ok(found) => found.text().map_err(|error| (edge, Unread::Shape(error)))?,
+            Err(Unread::Manager(line))
+                if line == format!("Call failed: Unit {mount} not loaded.") =>
+            {
+                return Err(not_derived("it is not loaded".to_owned()));
+            }
+            Err(Unread::Manager(line)) => {
+                return Err((
+                    edge,
+                    Unread::Property {
+                        exit: None,
+                        stderr: line.into_bytes(),
+                    },
+                ));
+            }
+            Err(error) => return Err((edge, error)),
+        };
         let read = |this: &mut Self, member: &str| {
-            this.text(&object, member).map_err(|error| match error {
-                Unread::Manager(detail) => not_derived(detail),
-                error => (edge, error),
-            })
+            this.text(&object, member).map_err(|error| (edge, error))
         };
         let id = read(self, "Id")?;
         if id != mount {
@@ -1182,9 +1214,13 @@ impl<H: Host> Systemd<H> {
             return Err(("Manager.Version", Unread::Manager(manager.version)));
         };
         let [service, socket] = self.loaded().map_err(|error| ("Unit.LoadState", error))?;
+        // From systemd 256 the table admits mount edges by the host's layout
+        // (`WantsMountsFor=`), so each is checked against the manager's own
+        // derivation; see `unit_edges`.
+        let topology = major.major >= 256;
         let requires = [
-            self.unit_edges(&service, true, major.stock)?,
-            self.unit_edges(&socket, false, major.stock)?,
+            self.unit_edges(&service, true, major.stock, topology)?,
+            self.unit_edges(&socket, false, major.stock, topology)?,
         ];
         let service = self.service(&service)?;
         let socket = self.socket(&socket, major.socket_service_absent)?;
@@ -1272,6 +1308,93 @@ impl<H: Host> Systemd<H> {
             requires: self.names(object, "Unit", "Unit.Requires")?,
             after: self.names(object, "Unit", "Unit.After")?,
         })
+    }
+
+    /// The running LightDM launch's own record of the PAM services it
+    /// loaded must name this launch, and the view must protect each of
+    /// them. The record is the commit hook's, made from the configuration
+    /// bytes it proved this launch loaded (`loaded_services`); the view's
+    /// policy only says what it protects. A missing, older or other launch's
+    /// record, or a service the view does not protect, is cured by a
+    /// restart, which this never performs.
+    fn loaded_services_covered(
+        &mut self,
+        mode: AdmissionMode,
+        (main_pid, invocation, started): (u32, &[typed::Typed], u64),
+        covered: &Result<BTreeSet<String>, PathBuf>,
+        unperformed: &mut Vec<Unperformed>,
+    ) -> Result<(), Refusal> {
+        use loaded_services::{LoadedServices, LOADED_SERVICES_PATH as PATH};
+        let restart = |detail: String| {
+            Refusal::new(
+                PlatformReason::Unsupported,
+                PATH,
+                single_line(&format!(
+                    "{detail}: restart LightDM, which prepares its private PAM view for the configuration it loads and records the services; this ends active graphical sessions"
+                )),
+            )
+        };
+        let bytes = match self.host.lightdm_services() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(restart(
+                    "the running LightDM launch has no record of the PAM services it loaded"
+                        .to_owned(),
+                ));
+            }
+            Err(error)
+                if mode == AdmissionMode::Status
+                    && error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                unperformed.push(Unperformed {
+                    check: "running LightDM loaded PAM services",
+                    file: PATH.into(),
+                });
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(Refusal::new(
+                    PlatformReason::Unverified,
+                    PATH,
+                    single_line(&format!("{PATH}: {error}")),
+                ));
+            }
+        };
+        let loaded = LoadedServices::parse(&bytes).map_err(|error| {
+            restart(format!(
+                "the running LightDM launch's services record is not one this irlume reads ({error})"
+            ))
+        })?;
+        let invocation: Option<Vec<u8>> = invocation
+            .iter()
+            .map(|byte| match byte {
+                typed::Typed::Uint(value) => u8::try_from(*value).ok(),
+                _ => None,
+            })
+            .collect();
+        if !invocation.is_some_and(|id| loaded.names(&id, main_pid, started)) {
+            return Err(restart(
+                "the services record names another LightDM launch".to_owned(),
+            ));
+        }
+        match covered {
+            Ok(covered) => {
+                if let Some(missing) = loaded
+                    .pam_services
+                    .iter()
+                    .find(|service| !covered.contains(*service))
+                {
+                    return Err(restart(format!(
+                        "the private PAM view does not protect {missing}, which the running LightDM loaded"
+                    )));
+                }
+            }
+            Err(file) => unperformed.push(Unperformed {
+                check: "running LightDM PAM service coverage",
+                file: file.clone(),
+            }),
+        }
+        Ok(())
     }
 
     fn lightdm_launch(&mut self, object: &str) -> Result<(State, Vec<typed::Typed>, u64), Unread> {
@@ -1703,8 +1826,10 @@ impl<H: Host> Systemd<H> {
                     _ => None,
                 };
                 let module = Path::new(view_module(family.package_manager));
-                match self.host.pam_view(&record, module) {
-                    Ok(()) => {}
+                // The services the view protects, or the file a reader
+                // without root could not open.
+                let covered = match self.host.pam_view(&record, module) {
+                    Ok(services) => Ok(services),
                     Err((file, error)) => {
                         let name = file.display().to_string();
                         // Only a file the prestart writes asks for it: the
@@ -1725,8 +1850,9 @@ impl<H: Host> Systemd<H> {
                         {
                             unperformed.push(Unperformed {
                                 check: "LightDM private view",
-                                file,
+                                file: file.clone(),
                             });
+                            Err(file)
                         } else {
                             return Err(Refusal::new(
                                 Unverified,
@@ -1735,6 +1861,16 @@ impl<H: Host> Systemd<H> {
                             ));
                         }
                     }
+                };
+                if let Some((state, invocation, started)) =
+                    launch.as_ref().filter(|(state, ..)| !state.dead())
+                {
+                    self.loaded_services_covered(
+                        mode,
+                        (state.main_pid.unwrap_or(0), invocation, *started),
+                        &covered,
+                        unperformed,
+                    )?;
                 }
                 if let Some((pid, before)) = mounts {
                     let after = self
@@ -2850,8 +2986,12 @@ impl Host for Installed {
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<(), (PathBuf, io::Error)> {
+    ) -> Result<BTreeSet<String>, (PathBuf, io::Error)> {
         (self.view)(Path::new("/"), &trusted_bytes, record, module)
+    }
+
+    fn lightdm_services(&mut self) -> io::Result<Vec<u8>> {
+        trusted_bytes(Path::new(loaded_services::LOADED_SERVICES_PATH))
     }
 
     fn lightdm_mounts(&mut self, pid: u32) -> io::Result<LightDmMounts> {

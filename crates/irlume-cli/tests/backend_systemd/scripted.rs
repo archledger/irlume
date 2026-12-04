@@ -100,6 +100,8 @@ pub(super) struct Script {
     pub mount_ids: BTreeMap<&'static str, &'static str>,
     /// Mount properties, by unit and member, the manager does not answer.
     pub mount_missing: BTreeSet<(&'static str, &'static str)>,
+    /// What `busctl` prints when `GetUnit` of this unit fails otherwise.
+    pub get_unit_errors: BTreeMap<&'static str, &'static str>,
     /// A stop of this unit is refused, as a failed job is.
     pub stop_refused: BTreeSet<&'static str>,
     /// A stop of this unit is accepted and changes nothing.
@@ -172,6 +174,16 @@ pub(super) struct Script {
     pub lightdm_mounts: VecDeque<Result<LightDmMounts, io::ErrorKind>>,
     pub lightdm_invocations: VecDeque<u8>,
     pub lightdm_mounts_lost_when_stopped: bool,
+    /// The services record LightDM's commit hook published, or how its
+    /// read fails. `None`: a record naming the launch
+    /// [`Scripted::observe_running_lightdm`] reports and LightDM's three
+    /// default services.
+    pub loaded_services: Option<Result<String, io::ErrorKind>>,
+    /// The record is gone once irlumed is stopped.
+    pub loaded_services_lost_when_stopped: bool,
+    /// The services the private view's policy lists; `None`: LightDM's
+    /// three defaults.
+    pub view_services: Option<Vec<&'static str>>,
     /// The view's failure is the package-record lookup's, not the file's.
     pub pam_view_record: bool,
     /// What the drop-in's package record says of its bytes.
@@ -240,6 +252,25 @@ impl Scripted {
                 json!({"type": kind, "data": value}),
             );
         }
+    }
+
+    /// The services record of a launch, as the commit hook writes it.
+    pub(super) fn loaded_services_record(
+        invocation: u8,
+        main_pid: u32,
+        started: u64,
+        services: &[&str],
+    ) -> String {
+        serde_json::json!({
+            "schema": 1,
+            "unit": "lightdm.service",
+            "invocation_id": format!("{invocation:02x}").repeat(16),
+            "main_pid": main_pid,
+            "exec_start_monotonic_us": started,
+            "config_generation": "c".repeat(64),
+            "pam_services": services,
+        })
+        .to_string()
     }
 
     /// The capture as published, both units running.
@@ -661,8 +692,11 @@ impl Scripted {
                 );
                 match &args[7..] {
                     ["GetUnit", "s", name] => {
+                        if let Some(error) = self.script.get_unit_errors.get(name) {
+                            return failure(error);
+                        }
                         if self.script.unloaded.contains(name) {
-                            return failure(&format!("Unit {name} not loaded.\n"));
+                            return failure(&format!("Call failed: Unit {name} not loaded.\n"));
                         }
                         let captured = &self.fixture["display_manager"];
                         let path = if self.script.mounts.contains_key(name) {
@@ -686,7 +720,7 @@ impl Scripted {
                             Some(path) => {
                                 success(format!(r#"{{"type":"o","data":["{path}"]}}"#).as_bytes())
                             }
-                            None => failure(&format!("Unit {name} not loaded.\n")),
+                            None => failure(&format!("Call failed: Unit {name} not loaded.\n")),
                         }
                     }
                     ["ListJobs"] => {
@@ -1170,7 +1204,7 @@ impl super::backend_systemd::Host for Scripted {
         &mut self,
         _record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<(), (PathBuf, io::Error)> {
+    ) -> Result<BTreeSet<String>, (PathBuf, io::Error)> {
         self.log.push("pam-view".to_owned());
         assert_eq!(
             module,
@@ -1190,7 +1224,34 @@ impl super::backend_systemd::Host for Scripted {
                 record_error(&io::Error::new(kind, "scripted")),
             )),
             Some((file, kind)) => Err((PathBuf::from(file), io::Error::from(kind))),
-            None => Ok(()),
+            None => Ok(self
+                .script
+                .view_services
+                .clone()
+                .unwrap_or_else(|| vec!["lightdm", "lightdm-autologin", "lightdm-greeter"])
+                .into_iter()
+                .map(str::to_owned)
+                .collect()),
+        }
+    }
+
+    fn lightdm_services(&mut self) -> io::Result<Vec<u8>> {
+        self.log.push("lightdm-services".to_owned());
+        if self.script.loaded_services_lost_when_stopped
+            && self.phase(SERVICE_UNIT) == Phase::Stopped
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        match &self.script.loaded_services {
+            Some(Ok(text)) => Ok(text.clone().into_bytes()),
+            Some(Err(kind)) => Err((*kind).into()),
+            None => Ok(Self::loaded_services_record(
+                1,
+                42,
+                123_456,
+                &["lightdm", "lightdm-autologin", "lightdm-greeter"],
+            )
+            .into_bytes()),
         }
     }
 

@@ -188,8 +188,12 @@ impl<H: Host> Host for Recording<H> {
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<(), (PathBuf, io::Error)> {
+    ) -> Result<std::collections::BTreeSet<String>, (PathBuf, io::Error)> {
         self.inner.pam_view(record, module)
+    }
+
+    fn lightdm_services(&mut self) -> io::Result<Vec<u8>> {
+        self.inner.lightdm_services()
     }
 
     fn lightdm_mounts(&mut self, pid: u32) -> io::Result<super::LightDmMounts> {
@@ -307,8 +311,12 @@ impl<H: Host> Host for &mut H {
         &mut self,
         record: ShippedRecord<'_>,
         module: &Path,
-    ) -> Result<(), (PathBuf, io::Error)> {
+    ) -> Result<std::collections::BTreeSet<String>, (PathBuf, io::Error)> {
         (**self).pam_view(record, module)
+    }
+
+    fn lightdm_services(&mut self) -> io::Result<Vec<u8>> {
+        (**self).lightdm_services()
     }
 
     fn lightdm_mounts(&mut self, pid: u32) -> io::Result<super::LightDmMounts> {

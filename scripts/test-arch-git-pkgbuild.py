@@ -105,6 +105,26 @@ class ArchGitRecipe(unittest.TestCase):
                 marker,
             )
 
+    def test_only_nightly_accepts_litert_opt_in(self) -> None:
+        for recipe, capable, expected_options in (
+            (RELEASE, "", ""),
+            (RELEASE, "1", None),
+            (NIGHTLY, "", ""),
+            (NIGHTLY, "1", "!strip !debug"),
+        ):
+            with self.subTest(nightly=recipe == NIGHTLY, capable=capable):
+                result = subprocess.run(
+                    ["bash", "-ec", 'IRLUME_LITERT_CAPABLE=$1; source /dev/stdin; printf "%s" "${options[*]}"',
+                     "bash", capable],
+                    input=recipe, capture_output=True, text=True,
+                )
+                if expected_options is None:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("irlume-git", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected_options)
+
     def test_machine_docs_install_from_the_release_tag_and_current_layout(self) -> None:
         for recipe, name, canonical in (
             (RELEASE, "package_irlume", False),

@@ -85,10 +85,11 @@ line last and exits 1, also when the switch or preflight succeeded.
 same admission preflight runs decides for the distribution family, its
 systemd major and its display manager together, read without root:
 
-- `Tier: admitted, not yet live-qualified on this system`: every admission
-  check passes, and no qualification record names this row, this build and
-  its PAM stack. Debian 12 with LightDM, and Arch with Plasma Login or
-  LightDM, show this today.
+- `Tier: admitted, not yet live-qualified on this system`: the admission
+  checks status performed passed. Run preflight as root to perform any
+  checks listed as skipped. No qualification record names this row, this
+  build and its PAM stack. Debian 12 with LightDM, and Arch with Plasma
+  Login or LightDM, show this today.
 - `Tier: qualified`: a record under `/usr/share/irlume/` names this row, the
   installed daemon, receipt and payload checksums, and the PAM stack the row
   was qualified with. A LightDM row uses a private PAM view and stays

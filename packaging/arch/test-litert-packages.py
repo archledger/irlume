@@ -23,7 +23,8 @@ packaging/debian/build-litert-backend.sh --format archlinux must carry the
 base's full version ([epoch:]pkgver-pkgrel) as its own pkgver and once in its
 file name, depend on exactly irlume=<that version> and the base's capability,
 hold exactly the manifest's files plus nFPM's .PKGINFO and .MTREE (no
-provides, conflicts, replaces, backup or install script), and mark
+provides, conflicts, replaces, backup or install script), account for those
+files in .MTREE, and mark
 payload-abi with the base's application version (its irlume-litert-abi-v1
 provide); pacman must accept the base for irlume=<that version>. The runtime
 and six models must be the repository's pinned files (the Debian contract's
@@ -40,6 +41,7 @@ limit.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -50,6 +52,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -155,7 +158,8 @@ def check_base(archive: Path) -> list[str]:
         )
         if None in (daemon, service, socket, drop_in, receipt, pkginfo):
             return problems
-        assert daemon and service and socket and drop_in and receipt and pkginfo is not None
+        assert daemon is not None and service is not None and socket is not None
+        assert drop_in is not None and receipt is not None and pkginfo is not None
 
         if service != SERVICE.read_bytes():
             problems.append(f"{SERVICE_PATH} differs from packaging/systemd/irlumed.service")
@@ -189,11 +193,11 @@ def check_base(archive: Path) -> list[str]:
             if mode.get(path) != 0o644:
                 problems.append(f"{path} has mode {oct(mode.get(path, 0))}, not 0o644")
 
-        provides = [
-            line.split(" = ", 1)[1]
-            for line in pkginfo.decode().splitlines()
-            if line.startswith("provides = ")
-        ]
+        info = pkginfo.decode()
+        arch = pkginfo_values(info, "arch")
+        if arch != ["x86_64"]:
+            problems.append(f"the base's .PKGINFO arch is {arch}, not exactly one x86_64")
+        provides = pkginfo_values(info, "provides")
         capabilities = [value for value in provides if value.startswith(CAPABILITY)]
         if capabilities != [CAPABILITY + sha256(receipt)]:
             problems.append(
@@ -575,6 +579,21 @@ def payload_problems(base: Path, payload: Path) -> list[str]:
         if others:
             problems.append(f"the payload has members that are not files or directories: {others}")
         destinations = manifest_destinations()
+        mtree = tree / ".MTREE"
+        if ".MTREE" in metadata:
+            if mtree.is_symlink() or not mtree.is_file():
+                problems.append("the payload's .MTREE is not a regular file")
+            else:
+                try:
+                    with gzip.open(mtree, "rb") as index:
+                        if index.read(7) != b"#mtree\n":
+                            raise Refusal("missing mtree header")
+                    mtree_files = {path for path, kind in entries(mtree).items() if kind == "file"}
+                except (EOFError, OSError, Refusal, zlib.error) as refusal:
+                    problems.append(f"the payload's .MTREE is unreadable: {refusal}")
+                else:
+                    if mtree_files != destinations | {".PKGINFO"}:
+                        problems.append("the payload's .MTREE file records differ from .PKGINFO and the manifest")
         if files != destinations:
             problems.append(
                 f"the payload's files differ from the manifest's contents: extra {sorted(files - destinations)},"
@@ -647,6 +666,7 @@ def build_archive(
     name: str,
     *,
     wrong_drop_in: bool = False,
+    empty_receipt: bool = False,
     symtab: bool = False,
     abi: tuple[str, ...] = (f"{ABI}=0.16.0",),
     pkgver: str = BASE_VERSION,
@@ -670,7 +690,7 @@ def build_archive(
     }
     drop_in_hash = sha256(b"a different drop-in\n") if wrong_drop_in else sha256(DROP_IN.read_bytes())
     receipt = receipt_line(sha256(daemon), sha256(SERVICE.read_bytes()), sha256(SOCKET.read_bytes()), drop_in_hash)
-    files[RECEIPT_PATH] = (receipt, 0o644)
+    files[RECEIPT_PATH] = (b"" if empty_receipt else receipt, 0o644)
     capabilities = {
         "one": [sha256(receipt)],
         "none": [],
@@ -679,8 +699,9 @@ def build_archive(
     }[capability]
     files[".PKGINFO"] = (
         (
-            f"pkgname = {pkgname}\npkgver = {pkgver}\narch = {arch}\n"
-            f"provides = irlume=0.16.0.r139.g3a88567d\n"
+            f"pkgname = {pkgname}\npkgver = {pkgver}\n"
+            + (f"arch = {arch}\n" if arch else "")
+            + "provides = irlume=0.16.0.r139.g3a88567d\n"
             + "".join(f"provides = {CAPABILITY}{value}\n" for value in capabilities)
             + "".join(f"provides = {value}\n" for value in abi)
             + extra
@@ -912,6 +933,7 @@ def build_payload(
     file_version: str | None = None,
     extra: str | None = None,
     metadata: dict[str, bytes] | None = None,
+    mtree_is_tar: bool = False,
     pkginfo_extra: str = "",
     corrupt: bool = False,
 ) -> tuple[Path, dict[str, str]]:
@@ -932,12 +954,19 @@ def build_payload(
         + "".join(f"depend = {value}\n" for value in depends)
         + pkginfo_extra
     ).encode()
-    files.update({".MTREE": b"#mtree\n"} if metadata is None else metadata)
+    mtree = "#mtree\n" + "".join(
+        f"./{path} time=0.0 mode=644 size={len(data)} type=file "
+        f"md5digest={hashlib.md5(data).hexdigest()} sha256digest={sha256(data)}\n"
+        for path, data in files.items()
+    )
+    files.update({".MTREE": gzip.compress(mtree.encode())} if metadata is None else metadata)
     for path, data in files.items():
         file = tree / path
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data)
         file.chmod(0o644)
+    if mtree_is_tar:
+        subprocess.run(["bsdtar", "-czf", str(tree / ".MTREE"), "-C", str(tree), ".PKGINFO", "usr"], check=True)
     archive = directory / name / f"{PAYLOAD_NAME}-{file_version or pkgver}-x86_64.pkg.tar.zst"
     if corrupt:
         archive.write_bytes(b"this is not a package archive\n")
@@ -1023,6 +1052,15 @@ def payload_failures(directory: Path) -> list[str]:
         ("F3-buildinfo-member", {"runtime": good, "metadata": {".MTREE": b"#mtree\n", ".BUILDINFO": b"format = 2\n"}},
          ".BUILDINFO", "never", {}),
         ("F3-missing-mtree", {"runtime": good, "metadata": {}}, ".MTREE", "never", {}),
+        ("F3-empty-mtree", {"runtime": good, "metadata": {".MTREE": gzip.compress(b"#mtree\n")}},
+         ".MTREE", "never", {}),
+        ("F3-partial-mtree", {"runtime": good, "metadata": {
+            ".MTREE": gzip.compress(b"#mtree\n./.PKGINFO type=file mode=644\n")}},
+         ".MTREE", "never", {}),
+        ("F3-wrong-mtree-format", {"runtime": good, "mtree_is_tar": True}, ".MTREE", "never", {}),
+        ("F3-bad-mtree-compression", {"runtime": good, "metadata": {
+            ".MTREE": b"\x1f\x8b\x08\0" + bytes(6) + b"\x07" + bytes(8)}},
+         ".MTREE", "never", {}),
         *(
             (f"F3-pkginfo-{key}", {"runtime": good, "pkginfo_extra": f"{key} = {value}\n"}, key, "never", {})
             for key, value in (("provides", "irlume"), ("conflicts", "irlume"), ("replaces", "irlume"),
@@ -1301,6 +1339,10 @@ def self_test() -> int:
         # traceback is not a refusal: each refusal must name its reason.
         for name, options, expected, diagnostic in (
             ("correct", {}, 0, None),
+            ("empty-receipt", {"empty_receipt": True}, 1, "the receipt does not decode"),
+            ("base-arch-wrong", {"arch": "aarch64"}, 1, "x86_64"),
+            ("base-arch-missing", {"arch": ""}, 1, "x86_64"),
+            ("base-arch-duplicate", {"extra": "arch = x86_64\n"}, 1, "x86_64"),
             ("wrong-drop-in", {"wrong_drop_in": True}, 1, "the receipt's ort_drop_in_sha256 is not the archive's file"),
             ("unstripped", {"symtab": True}, 1, f"{DAEMON_PATH} has a .symtab"),
             ("abi-missing", {"abi": ()}, 1, ABI),

@@ -194,6 +194,12 @@ else
         nfpm package --config - --packager archlinux --target "$stage/payload.pkg.tar.zst"
     built="$stage/payload.pkg.tar.zst"
 fi
+if [[ "$format" == archlinux ]]; then
+    pkginfo=$(bsdtar -xOf "$built" .PKGINFO) || die "cannot read .PKGINFO from the built payload"
+    built_version=$(one pkgver)
+    [[ "$built_version" == "$package_version" ]] ||
+        die "built .PKGINFO pkgver '$built_version' does not match the base's '$package_version'"
+fi
 chmod 600 "$built"
 ln -- "$built" "$target"
 printf 'Built private LiteRT payload: %s\n' "$target"

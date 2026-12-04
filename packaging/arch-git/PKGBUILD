@@ -18,11 +18,14 @@ depends=('onnxruntime' 'tpm2-tss' 'pam' 'polkit' 'dbus')
 # clang: v4l2-sys-mit generates its V4L2 bindings with bindgen, which needs
 # libclang at build time; without it makepkg fails on a clean system.
 makedepends=('git' 'rust' 'cargo' 'gcc' 'clang' 'cmake' 'extra-cmake-modules' 'qt6-base' 'qt6-declarative' 'kcmutils' 'kcoreaddons' 'kio')
-# IRLUME_LITERT_CAPABLE=1 makepkg builds the capable base the separate LiteRT
-# backend package pairs with. Its receipt hashes the installed daemon, and
-# makepkg strips after package(), so package() strips the daemon itself and
-# makepkg must not touch it again. Without the variable nothing changes.
+# Only the nightly recipe builds the capable base. Its receipt hashes the
+# installed daemon, so package() strips the daemon before hashing and makepkg
+# must not strip it again.
 if [[ ${IRLUME_LITERT_CAPABLE:-} == 1 ]]; then
+    if [[ ${pkgname[0]} != irlume-git ]]; then
+        printf '==> ERROR: LiteRT is unavailable in the v%s release recipe; use packaging/arch-git/PKGBUILD (irlume-git)\n' "$pkgver" >&2
+        return 1
+    fi
     options=('!strip' '!debug')
 fi
 # The code comes from main over HTTPS. It is not signature-checked: commits

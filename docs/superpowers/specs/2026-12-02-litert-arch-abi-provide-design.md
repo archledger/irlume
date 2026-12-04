@@ -10,7 +10,7 @@ Task 14 proved that a correct capable Arch daemon does not retain the contiguous
 - Preserve the existing activation receipt, activation capability and `irlume=<full package version>` pairing.
 - Keep standard Arch builds and `.SRCINFO` unchanged, and keep Debian packaging behavior and output unchanged.
 - Do not scan split binary fragments, add a compiler-dependent Rust retention trick, or derive `app_version` from `pkgver`.
-- This is packaging evidence by construction, not static binary proof of the compiled version. Owner-authorized runtime qualification remains separate and is not run in PR 3.
+- This is packaging evidence by construction, not static binary proof of the compiled version. Owner-authorized runtime qualification remains separate.
 
 ## Approaches considered
 
@@ -32,4 +32,4 @@ Task 14 proved that a correct capable Arch daemon does not retain the contiguous
 - Regenerate arch-git, confirm `.SRCINFO` is unchanged, and rerun its generator/recipe/parity/syntax checks.
 - Rebuild the capable base as an ordinary user without installing. Require exactly one activation provide and one ABI provide, then run the archive checker. Reconfirm that the standard archive has neither capable provide.
 - Update Tasks 14 and 15 in the implementation plan and their SDD briefs to this source before Task 15 implementation. Fable reviews the follow-up before Task 15 starts.
-- PR 3 must disclose that no binary-level version pairing or owner-authorized runtime switch was performed; the daemon's own payload ABI check remains the final fail-closed gate.
+- These package checks do not prove binary-level version pairing or qualify a runtime switch. The daemon's own payload ABI check remains the final fail-closed gate. The [attended Arch Plasma Login pilot](https://github.com/archledger/irlume/pull/1479#issuecomment-7368701972) observed a switch and sign-ins at `057fadc0`; see [the qualification guide](../../security/LITERT_OPT_IN_QUALIFICATION.md#observations-and-remaining-qualification) for the separate evidence and its limits.

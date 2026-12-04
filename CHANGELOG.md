@@ -91,12 +91,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
-- LiteRT admission on Debian 12 with LightDM fails closed in two more
-  cases. It checks LightDM's whole private PAM view, its unit and irlume's
-  drop-in against their package records, and the packaged
-  `pam_irlume_view.so`; a missing or untrusted view is refused until
-  `sudo irlume login lightdm-prestart lightdm.service` regenerates it (a
-  LightDM restart also does, but ends running graphical sessions). It also
+- LiteRT admission on Debian 12 with LightDM checks the loaded unit's
+  required properties and verifies Irlume's drop-in and
+  `pam_irlume_view.so` against their package records. It validates the
+  generated private PAM view separately and checks that running LightDM
+  has mounted it and its source directories. Prepare a missing view for
+  stopped LightDM with `sudo irlume login lightdm-prestart lightdm.service`.
+  If preflight calls for a LightDM restart, save your work first: the
+  restart ends active graphical sessions. Admission also
   refuses a host whose libc or libstdc++ defines symbol versions below the
   payload runtime's floor, read from `/usr/lib`, so a Debian 12 host
   without merged `/usr` is refused for LiteRT. Hybrid reads neither (ADR-0043;

@@ -63,7 +63,7 @@
 - Consumes: Task 1's exactly one `irlume-litert-abi-v1=<app_version>` provide.
 - Produces: `payload-abi` containing exactly `irlume-litert-v1 <app_version>\n`; all remaining Task 15 package/version, ELF, ISA, symbol-floor, manifest and `TfLiteVersion` checks stay unchanged.
 
-- [ ] **Step 1: Amend the Task 15 fixtures first.** Replace the synthetic daemon's contiguous-marker premise with the base ABI provide. Keep the bad payload whose marker uses `0.16.0.r139.g3a88567d`, the Debian-form dependency and doubled-release cases; the correct payload uses marker `irlume-litert-v1 0.16.0\n` from the base provide. Apply all non-vacuous ELF/`TfLiteVersion`/`cc` requirements in `task-15-implementation-notes.md`.
+- [ ] **Step 1: Amend the Task 15 fixtures first.** Replace the synthetic daemon's contiguous-marker premise with the base ABI provide. Keep the bad payload whose marker uses `0.16.0.r139.g3a88567d`, the Debian-form dependency and doubled-release cases; the correct payload uses marker `irlume-litert-v1 0.16.0\n` from the base provide. Keep the checker self-test's compiled ELF controls, including a real load and `TfLiteVersion` call for the valid runtime and a refusal for a runtime without that symbol. A missing `cc` fails the self-test; it does not skip these cases.
 
 - [ ] **Step 2: Run the Task 15 self-test RED, then implement.** The script reads exactly one ABI provide from the base and writes the payload marker from it. No code path derives the marker from `pkgver`; Debian output stays unchanged.
 

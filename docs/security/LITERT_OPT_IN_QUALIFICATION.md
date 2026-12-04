@@ -177,8 +177,10 @@ python3 -B "$repo/packaging/arch/test-litert-packages.py" --base "$base"
 `makepkg --packagelist`, run in the scratch directory after the build,
 prints the exact paths of the archives it wrote, also when `makepkg.conf`
 sets `PKGDEST`. The checker and the build script must come from the commit
-that was built: its short hash follows `.g` in the package version. The
-release recipe `packaging/arch/PKGBUILD` takes the same variable.
+that was built: its short hash follows `.g` in the package version.
+Use `packaging/arch-git/PKGBUILD` for the capable build. The release recipe
+builds the signed `v0.16.0` tag, which does not have the LiteRT backend
+feature and refuses the opt-in.
 
 Without the variable the recipe and its output are unchanged: the build is
 a standard base. The capable base adds the activation receipt and the ORT
@@ -205,8 +207,7 @@ out=/path/to/private/out
 install -d -m 0700 "$out"
 bash packaging/debian/build-litert-backend.sh --format archlinux \
     "$base" "$payload_dir" "$offer_dir" "$out"
-full=${base##*/irlume-git-}
-full=${full%-x86_64.pkg.tar.zst}
+full=$(bsdtar -xOf "$base" .PKGINFO | sed -n 's/^pkgver = //p')
 payload=$out/irlume-litert-backend-$full-x86_64.pkg.tar.zst
 python3 -B packaging/arch/test-litert-packages.py \
     --base "$base" --payload "$payload"
@@ -271,20 +272,20 @@ A passing preflight is not a sign-in or qualification result. Select LiteRT
 with `sudo irlume auth backend set litert --yes` only under the rollback
 preconditions below.
 
-### Not verified
+### Observations and remaining qualification
 
-The lane's evidence comes from local package builds and offline checks.
-None of the following has been done:
+The offline Arch and Debian 12 LightDM guests at `1cca5a11` installed the
+matched packages and checked admission, selection of ready LiteRT, and
+rollback to ready Hybrid. An old running LightDM invocation was refused;
+preflight passed after a restart and for a stopped, prepared service.
+These guests did not exercise camera capture or face sign-in.
 
-- an install of the capable base or the payload, a LiteRT selection, or a
-  live sign-in on any Arch row;
-- the qualification of the design's section 5.4, on any row; it needs the
-  owner's separate authorization for live and hardware tests;
-- a live capture of an Arch LightDM install;
-- a full run of the real Arch recipe through a live admission;
-- the mode of `/etc/irlume` on a real install against the trusted reads;
-- for Debian 12, confirmation of LightDM's `DropInPaths` on a real install
-  and a run of the package record lookup against a real `dpkg-query`.
+The [attended Arch Plasma Login pilot](https://github.com/archledger/irlume/pull/1479#issuecomment-7368701972)
+at `057fadc0` passed native preflight, selected LiteRT, observed typed-password
+and face sign-ins, and returned to ready Hybrid. That pilot does not validate
+the later build natively. Section 5.4 qualification on the exact shipping
+build remains open for each row, including live capture on Arch LightDM.
+Live and hardware qualification requires the owner's separate authorization.
 
 The payload is not published, re-hosted or signed on any channel while the
 two release holds below stand: the RGB ViT weight redistribution rights and

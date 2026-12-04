@@ -70,6 +70,9 @@ zeroize    = { version = "1", features = ["derive"] }
 tss-esapi  = "7.5"      # TPM 2.0 seal/unseal of the keyring secret
 base64     = { version = "0.23", default-features = false, features = ["std"] }  # envelope blob encoding
 sha2       = "0.11"     # PolicyAuthorize digest math (signed-PCR path)
+# Reads pacman's gzip-compressed per-package mtree, the record a shared PAM
+# stack is compared with (backend admission). The pure-Rust backend only.
+flate2     = { version = "1.1", default-features = false, features = ["rust_backend"] }
 der        = { version = "0.8", features = ["derive", "pem", "alloc", "oid"] }  # parse systemd PCR-signing pubkey (SPKI/PKCS#1)
 spki       = { version = "0.8", features = ["alloc", "pem"] }  # SubjectPublicKeyInfo container for the PCR signing key
 # TPM endorsement-key certificate verification (ADR-0036 section 6): parse,

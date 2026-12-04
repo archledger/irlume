@@ -29,7 +29,12 @@ use std::process::{ExitStatus, Output};
 use std::time::{Duration, Instant};
 
 use super::backend_systemd::admit::{Identity, DISPLAY_MANAGER, SERVICE_UNIT, SOCKET_UNIT};
-use super::backend_systemd::{Tool, BUS, CHECKER_FLAG, MANAGER};
+use super::backend_systemd::pam::{record_error, CheckError, ShippedFile, ShippedRecord, Wiring};
+use super::backend_systemd::{LightDmMounts, Tool, BUS, CHECKER_FLAG, MANAGER};
+
+/// The digest a shared stack answers with when a test does not say.
+pub(super) const PAM_DIGEST: &str =
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
 /// The Debian 12 capture under `tests/fixtures`.
 pub(super) const BOOKWORM_252: &str = "backend-bookworm-252.json";
@@ -138,6 +143,33 @@ pub(super) struct Script {
     /// The socket stops while the verified checker is running.
     pub checker_unpairs_units: bool,
     pub checker_replaces_daemon: bool,
+    /// The version definitions a host library answers with, or the error
+    /// its read fails with, by path. Past these, each library of the
+    /// family answers with [`default_definitions`].
+    pub libraries: BTreeMap<&'static str, Result<Vec<&'static str>, io::ErrorKind>>,
+    pub library_lost_when_stopped: bool,
+    /// What a shared PAM stack is, by service, or the kind and file of the
+    /// check that failed. Past these, a stack is the recipe with
+    /// [`PAM_DIGEST`].
+    pub pam: BTreeMap<&'static str, Result<Wiring, (io::ErrorKind, &'static str)>>,
+    /// What a shared PAM stack is once the service is stopped, by service,
+    /// in place of [`Script::pam`].
+    pub pam_when_stopped: BTreeMap<&'static str, Result<Wiring, (io::ErrorKind, &'static str)>>,
+    /// The file of LightDM's private view that fails, and how. `None`: the
+    /// view validates.
+    pub pam_view: Option<(&'static str, io::ErrorKind)>,
+    pub pam_view_lost_when_stopped: bool,
+    pub lightdm_mounts: VecDeque<Result<LightDmMounts, io::ErrorKind>>,
+    pub lightdm_invocations: VecDeque<u8>,
+    pub lightdm_mounts_lost_when_stopped: bool,
+    /// The view's failure is the package-record lookup's, not the file's.
+    pub pam_view_record: bool,
+    /// What the drop-in's package record says of its bytes.
+    pub drop_in: ShippedFile,
+    /// What `dpkg-query` answers, by its arguments joined with spaces.
+    /// Past these, `-S <path>` names `irlume` and `--control-show irlume
+    /// md5sums` a line for each file the private view checks.
+    pub dpkg_query: BTreeMap<String, Output>,
 }
 
 pub(super) struct Scripted {
@@ -179,6 +211,27 @@ pub(super) struct Scripted {
 }
 
 impl Scripted {
+    pub(super) fn observe_running_lightdm(&mut self) {
+        use serde_json::json;
+        for (interface, property, kind, value) in [
+            ("Unit", "ActiveState", "s", json!("active")),
+            ("Unit", "SubState", "s", json!("running")),
+            ("Service", "MainPID", "u", json!(42)),
+            ("Unit", "InvocationID", "ay", json!(vec![1; 16])),
+            (
+                "Service",
+                "ExecMainStartTimestampMonotonic",
+                "t",
+                json!(123_456),
+            ),
+        ] {
+            self.script.replaced.insert(
+                ("lightdm.service", interface, property),
+                json!({"type": kind, "data": value}),
+            );
+        }
+    }
+
     /// The capture as published, both units running.
     pub(super) fn running() -> Self {
         Self::on(BOOKWORM_252, &DEBIAN_12)
@@ -509,7 +562,6 @@ impl Scripted {
                     };
                 }
                 if let Some((unit, load_state)) = self.display_manager_at(path) {
-                    assert_eq!(interface, format!("{BUS}.Unit"));
                     let text = |data: &str| {
                         success(
                             serde_json::json!({"type": "s", "data": data})
@@ -517,9 +569,15 @@ impl Scripted {
                                 .as_bytes(),
                         )
                     };
-                    return match property {
-                        "Id" => text(&unit),
-                        "LoadState" => text(load_state),
+                    let interface = interface
+                        .strip_prefix(&format!("{BUS}."))
+                        .expect("a systemd interface");
+                    return match (interface, property) {
+                        ("Unit", "Id") => text(&unit),
+                        ("Unit", "LoadState") => text(load_state),
+                        _ if unit == "lightdm.service" => {
+                            self.lightdm_property(interface, property)
+                        }
                         _ => failure("Unknown property.\n"),
                     };
                 }
@@ -592,6 +650,101 @@ impl Scripted {
                 }
             }
             other => panic!("a verb outside the contract: {other}"),
+        }
+    }
+
+    /// A property of LightDM's unit: a test's replacement, the capture's
+    /// `display_manager_unit`, or the configuration the packaged drop-in
+    /// gives it, synthesized because no LightDM host was captured.
+    fn lightdm_property(&mut self, interface: &str, property: &str) -> Output {
+        if (interface, property) == ("Unit", "InvocationID") {
+            if let Some(byte) = self.script.lightdm_invocations.pop_front() {
+                return success(
+                    serde_json::json!({"type": "ay", "data": vec![byte; 16]})
+                        .to_string()
+                        .as_bytes(),
+                );
+            }
+        }
+        let keyed = |key: &(&'static str, &'static str, &'static str)| {
+            *key == ("lightdm.service", interface, property)
+        };
+        if self.script.missing.iter().any(keyed) {
+            return failure("Unknown property.\n");
+        }
+        if let Some((_, value)) = self.script.replaced.iter().find(|(key, _)| keyed(key)) {
+            return success(value.to_string().as_bytes());
+        }
+        if let Some(value) = self.fixture["display_manager_unit"][interface].get(property) {
+            return success(value.to_string().as_bytes());
+        }
+        let value = match (interface, property) {
+            ("Unit", "ActiveState") => serde_json::json!({"type": "s", "data": "inactive"}),
+            ("Unit", "SubState") => serde_json::json!({"type": "s", "data": "dead"}),
+            ("Unit", "Job") => serde_json::json!({"type": "(uo)", "data": [0, "/"]}),
+            ("Unit", "InvocationID") => serde_json::json!({"type": "ay", "data": []}),
+            ("Service", "MainPID") => serde_json::json!({"type": "u", "data": 0}),
+            ("Service", "ExecMainStartTimestampMonotonic") => {
+                serde_json::json!({"type": "t", "data": 0})
+            }
+            ("Unit", "DropInPaths") => serde_json::json!({
+                "type": "as",
+                "data": ["/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf"],
+            }),
+            ("Unit", "Requires") => serde_json::json!({
+                "type": "as",
+                "data": ["irlume-lightdm-prepare.service", "sysinit.target", "system.slice"],
+            }),
+            ("Unit", "After") => serde_json::json!({
+                "type": "as",
+                "data": [
+                    "irlume-lightdm-prepare.service",
+                    "sysinit.target",
+                    "system.slice",
+                    "systemd-user-sessions.service"
+                ],
+            }),
+            ("Service", "ExecStartPreEx") => serde_json::json!({
+                "type": "a(sasasttttuii)",
+                "data": [
+                    ["/usr/bin/irlume", ["/usr/bin/irlume", "login", "lightdm-view-check"], [], 0, 0, 0, 0, 0, 0, 0],
+                    [
+                        "/usr/bin/irlume",
+                        ["/usr/bin/irlume", "login", "lightdm-managed-prepare", "lightdm.service"],
+                        ["ignore-failure"],
+                        0, 0, 0, 0, 0, 0, 0
+                    ]
+                ],
+            }),
+            ("Service", "BindReadOnlyPaths") => serde_json::json!({
+                "type": "a(ssbt)",
+                "data": [
+                    ["/etc/pam.d", "/run/irlume-lightdm-source/etc", false, 16384],
+                    ["/usr/lib/pam.d", "/run/irlume-lightdm-source/vendor", true, 16384],
+                    ["/run/irlume-lightdm/pam.d", "/etc/pam.d", false, 16384],
+                    ["/run/irlume-lightdm", "/run/irlume-lightdm", false, 16384]
+                ],
+            }),
+            ("Service", "ExecPaths") => serde_json::json!({
+                "type": "as",
+                "data": ["/run/irlume-lightdm"],
+            }),
+            _ => return failure("Unknown property.\n"),
+        };
+        success(value.to_string().as_bytes())
+    }
+
+    fn dpkg_query(&self, args: &[&str]) -> Output {
+        if let Some(answer) = self.script.dpkg_query.get(&args.join(" ")) {
+            return answer.clone();
+        }
+        match args {
+            ["-S", path] => success(format!("irlume: {path}\n").as_bytes()),
+            ["--control-show", "irlume", "md5sums"] => success(
+                b"0123456789abcdef0123456789abcdef  usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf\n\
+                  0123456789abcdef0123456789abcdef  usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so\n",
+            ),
+            other => panic!("a dpkg-query outside the contract: {other:?}"),
         }
     }
 
@@ -678,6 +831,7 @@ impl super::backend_systemd::Host for Scripted {
                     None => failure("dpkg: error: cannot open database\n"),
                 }
             }
+            Tool::DpkgQuery => self.dpkg_query(args),
             Tool::PacmanConf => match args {
                 ["Architecture"] => match self.script.architecture {
                     Some(architecture) => success(format!("{architecture}\n").as_bytes()),
@@ -912,6 +1066,182 @@ impl super::backend_systemd::Host for Scripted {
         assert_eq!(path, "/run/irlume.sock");
         Ok(self.bound)
     }
+
+    fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>> {
+        self.log.push(format!("library:{path}"));
+        if self.script.library_lost_when_stopped && self.phase(SERVICE_UNIT) == Phase::Stopped {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let definitions = match self.script.libraries.get(path) {
+            Some(Err(kind)) => return Err(io::Error::from(*kind)),
+            Some(Ok(definitions)) => definitions.clone(),
+            None => default_definitions(self.family, path),
+        };
+        Ok(definitions.into_iter().map(str::to_owned).collect())
+    }
+
+    fn pam_stack(
+        &mut self,
+        service: &str,
+        _record: ShippedRecord<'_>,
+    ) -> Result<Wiring, CheckError> {
+        self.log.push(format!("pam:{service}"));
+        let scripted = if self.phase(SERVICE_UNIT) == Phase::Stopped {
+            &self.script.pam_when_stopped
+        } else {
+            &self.script.pam
+        };
+        match scripted
+            .get(service)
+            .or_else(|| self.script.pam.get(service))
+        {
+            Some(Ok(wiring)) => Ok(wiring.clone()),
+            Some(Err((kind, file))) => Err(CheckError {
+                kind: *kind,
+                file: PathBuf::from(file),
+                detail: format!("scripted {kind:?}"),
+            }),
+            None => Ok(Wiring::Recipe {
+                digest: PAM_DIGEST.to_owned(),
+            }),
+        }
+    }
+
+    fn pam_view(
+        &mut self,
+        _record: ShippedRecord<'_>,
+        module: &Path,
+    ) -> Result<(), (PathBuf, io::Error)> {
+        self.log.push("pam-view".to_owned());
+        assert_eq!(
+            module,
+            Path::new(super::backend_systemd::pam::view_module(
+                self.family.package_manager
+            ))
+        );
+        if self.script.pam_view_lost_when_stopped && self.phase(SERVICE_UNIT) == Phase::Stopped {
+            return Err((
+                PathBuf::from("/run/irlume-lightdm/pam.d/lightdm"),
+                io::ErrorKind::NotFound.into(),
+            ));
+        }
+        match self.script.pam_view {
+            Some((file, kind)) if self.script.pam_view_record => Err((
+                PathBuf::from(file),
+                record_error(&io::Error::new(kind, "scripted")),
+            )),
+            Some((file, kind)) => Err((PathBuf::from(file), io::Error::from(kind))),
+            None => Ok(()),
+        }
+    }
+
+    fn lightdm_mounts(&mut self, pid: u32) -> io::Result<LightDmMounts> {
+        self.log.push(format!("lightdm-mounts:{pid}"));
+        if self.script.lightdm_mounts_lost_when_stopped {
+            return if self.phase(SERVICE_UNIT) == Phase::Stopped {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                Ok(vec![((1, 2), 3)])
+            };
+        }
+        self.script
+            .lightdm_mounts
+            .pop_front()
+            .unwrap_or(Err(io::ErrorKind::NotFound))
+            .map_err(io::Error::from)
+    }
+
+    fn shipped_file(&mut self, path: &str, _record: ShippedRecord<'_>) -> io::Result<ShippedFile> {
+        self.log.push(format!("record:{path}"));
+        Ok(self.script.drop_in)
+    }
+}
+
+/// What a host library of `family` defines when a test does not say: the
+/// distribution's own, above its floor, so that no replay is refused at the
+/// symbol floor. For Debian 12, bookworm's `libc6` 2.36-9+deb12u14 and
+/// `libstdc++6` 12.2.0-14+deb12u1, as `backend_platform` names their highest
+/// versions; for Arch, archhost's `glibc` 2.44 and `libstdc++` 16.2.1 as
+/// `readelf -V` read them on 2026-12-02. A few lower versions and the
+/// non-numeric names each library has stand beside the highest.
+fn default_definitions(family: &PlatformFamily, path: &str) -> Vec<&'static str> {
+    let arch = family.os_id == "arch";
+    if path == family.host_libraries[0] {
+        if arch {
+            vec![
+                "GLIBC_2.2.5",
+                "GLIBC_2.34",
+                "GLIBC_2.43",
+                "GLIBC_2.44",
+                "GLIBC_PRIVATE",
+            ]
+        } else {
+            vec![
+                "GLIBC_2.2.5",
+                "GLIBC_2.34",
+                "GLIBC_2.35",
+                "GLIBC_2.36",
+                "GLIBC_PRIVATE",
+            ]
+        }
+    } else if path == family.host_libraries[1] {
+        if arch {
+            vec![
+                "GLIBCXX_3.4",
+                "GLIBCXX_3.4.9",
+                "GLIBCXX_3.4.36",
+                "CXXABI_1.3",
+                "CXXABI_1.3.17",
+                "CXXABI_TM_1",
+            ]
+        } else {
+            vec![
+                "GLIBCXX_3.4",
+                "GLIBCXX_3.4.9",
+                "GLIBCXX_3.4.30",
+                "CXXABI_1.3",
+                "CXXABI_1.3.13",
+                "CXXABI_TM_1",
+            ]
+        }
+    } else {
+        panic!("a library outside the family's two: {path}")
+    }
+}
+
+/// The captured Arch host, a standard base, turned into the layout the
+/// LiteRT base package installs. Synthesized from the standard capture, not
+/// captured: `Service.Environment` gains the family's `ORT_DYLIB_PATH`,
+/// `Unit.DropInPaths` names the vendor drop-in, and the capture's files bind
+/// that path to the drop-in stand-in.
+pub(super) fn arch_capable(host: &mut Scripted) {
+    use irlume_common::backend_receipt::DROP_IN_PATH;
+    let mut environment = host.fixture["RUNNING"][SERVICE_UNIT]["Service"]["Environment"]["data"]
+        .as_array()
+        .expect("the captured environment")
+        .clone();
+    environment.push(serde_json::json!(format!(
+        "ORT_DYLIB_PATH={}",
+        host.family.units.ort_dylib_path
+    )));
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Service", "Environment"),
+        serde_json::json!({"type": "as", "data": environment}),
+    );
+    host.script.replaced.insert(
+        (SERVICE_UNIT, "Unit", "DropInPaths"),
+        serde_json::json!({"type": "as", "data": [DROP_IN_PATH]}),
+    );
+    host.fixture["files"][DROP_IN_PATH] = serde_json::json!({"canonical": DROP_IN_PATH});
+}
+
+/// The Arch capture in the capable layout with `display-manager.service`
+/// resolved to a loaded `lightdm.service`: not captured, synthesized.
+pub(super) fn arch_lightdm() -> Scripted {
+    let mut host = Scripted::on(ARCH_262, &irlume_common::backend_platform::ARCH);
+    arch_capable(&mut host);
+    host.script.alias_unit = Some("lightdm.service");
+    host
 }
 
 impl Drop for Scripted {

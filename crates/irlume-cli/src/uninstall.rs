@@ -981,6 +981,13 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
             "PAM still references irlume; data and installation are retained".into(),
         );
     }
+    // LiteRT admission compares login stacks with the recipes recorded for
+    // the wiring, so they are removed with it, even when --keep-data keeps
+    // the rest of /etc/irlume. The disable above normally removes them; this
+    // is the backstop, and its failure is reported.
+    if let Err(e) = pamwire::remove_login_recipes() {
+        eprintln!("[uninstall] warning: login recipe record remains: {e}");
+    }
 
     // 2. Stop and disable the daemon, and the self-heal units with it. Leaving
     //    those enabled means a uninstalled irlume still wakes up on a PAM change

@@ -6,8 +6,9 @@
 
 use super::admission::PACMAN_252;
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
+use super::backend_systemd::pam::Wiring;
 use super::backend_systemd::{Systemd, MANUAL_STOP, STOCK_PATH};
-use super::scripted::{Lock, Phase, Scripted, BOOKWORM_252};
+use super::scripted::{arch_capable, Lock, Phase, Scripted, ARCH_262, BOOKWORM_252};
 use irlume_common::backend::{Backend, Selection, SelectionError};
 use irlume_common::backend_activation::PlatformReason;
 use irlume_common::backend_activation::{
@@ -151,21 +152,111 @@ fn a_litert_switch_runs_in_the_admitted_order() {
         .collect();
     expected.push(("PATH".into(), STOCK_PATH.into()));
     assert_eq!(host.checker_environment, expected);
-    // Every call went through one of the three tools: nothing else ran, and
-    // the authentication socket was never connected to.
-    assert!(host
+    // Every call went through one of the four tools: nothing else ran, and
+    // the authentication socket was never connected to. `dpkg-query` is a
+    // deliberate addition for Debian 12 (PR 3, Task 13): LightDM's private
+    // view is admitted only when the packaged drop-in and the packaged
+    // `pam_irlume_view.so` match their package's `md5sums` record, which
+    // `dpkg-query -S` and `--control-show <package> md5sums` read.
+    let runs: Vec<&String> = host
         .log
         .iter()
         .filter(|line| line.starts_with("run:"))
-        .all(|line| {
-            [
+        .collect();
+    let prefixes = [
+        "run:Busctl --system --auto-start=no --json=short ",
+        "run:Systemctl --system ",
+    ];
+    let exact = [
+        "run:Dpkg --print-architecture",
+        "run:DpkgQuery -S /usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf",
+        "run:DpkgQuery -S /usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so",
+        "run:DpkgQuery --control-show irlume md5sums",
+    ];
+    assert!(
+        runs.iter().all(|line| {
+            prefixes.iter().any(|prefix| line.starts_with(prefix)) || exact.contains(&line.as_str())
+        }),
+        "{runs:?}"
+    );
+    assert!(
+        runs.iter().any(|line| line.starts_with("run:DpkgQuery ")),
+        "the private view's package records are read: {runs:?}"
+    );
+}
+
+/// The Arch capture in the capable layout switches to LiteRT in the order
+/// the Debian switch keeps, under pacman's one lock in the directory the
+/// capture's `DBPath` names, with the Arch stock environment.
+#[test]
+fn an_arch_switch_holds_the_pacman_lock_and_runs_in_the_admitted_order() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    serving(&mut host);
+    let db_dir = host.fixture["package_db_dir"]
+        .as_str()
+        .expect("the captured DBPath")
+        .to_owned();
+    let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+    let selected =
+        outcome.unwrap_or_else(|error| panic!("{error:?}: {:?}", adapter.report().refusal));
+    assert_eq!(selected.backend, Backend::LiteRt);
+    let host = &adapter.host;
+    let report = adapter.report();
+    assert_eq!(host.published, [Some(selected)]);
+    assert_eq!(report.package_locks, Some(1));
+    assert_eq!(report.admitted.as_ref().unwrap().row, "arch-plasmalogin");
+    let lock = format!("package-locks:pacman:{db_dir}");
+    for (first, later) in [
+        ("lease:Writer", "selection"),
+        ("selection", lock.as_str()),
+        (lock.as_str(), "check"),
+        ("check", "run:Systemctl --system stop irlumed.socket"),
+        ("stop irlumed.socket", "stop irlumed.service"),
+        ("stop irlumed.service", "bound:/run/irlume.sock"),
+        ("bound:/run/irlume.sock", "lease:EngineExclusive"),
+        ("lease:EngineExclusive", "publish:litert"),
+        ("publish:litert", "reset-failed irlumed.socket"),
+        ("reset-failed irlumed.socket", "start irlumed.socket"),
+        ("reset-failed irlumed.service", "start irlumed.service"),
+        ("start irlumed.socket", "start irlumed.service"),
+        ("start irlumed.service", "status"),
+        ("executable:4242", "package-locks-released"),
+    ] {
+        assert!(
+            host.before(first, later),
+            "{first} before {later}: {:?}",
+            host.log
+        );
+    }
+    assert!(
+        !host.log.iter().any(|line| line == "package-locks"),
+        "dpkg's locks are not taken on Arch: {:?}",
+        host.log
+    );
+    let mut expected: Vec<(std::ffi::OsString, std::ffi::OsString)> = ARCH
+        .stock_exec_env()
+        .iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    expected.push(("PATH".into(), STOCK_PATH.into()));
+    assert_eq!(host.checker_environment, expected);
+    let foreign: Vec<&String> = host
+        .log
+        .iter()
+        .filter(|line| line.starts_with("run:"))
+        .filter(|line| {
+            ![
                 "run:Busctl --system --auto-start=no --json=short ",
                 "run:Systemctl --system ",
-                "run:Dpkg --print-architecture",
             ]
             .iter()
             .any(|prefix| line.starts_with(prefix))
-        }));
+                && !["run:PacmanConf Architecture", "run:PacmanConf DBPath"]
+                    .contains(&line.as_str())
+        })
+        .collect();
+    assert!(foreign.is_empty(), "{foreign:?}");
 }
 
 #[test]
@@ -282,6 +373,60 @@ fn a_busy_manager_after_stop_gets_a_bounded_resume_window() {
 }
 
 #[test]
+fn lost_lightdm_mount_evidence_aborts_new_selection_and_resumes_previous_daemon() {
+    let mut host = Scripted::running();
+    serving(&mut host);
+    host.observe_running_lightdm();
+    host.script.lightdm_mounts_lost_when_stopped = true;
+    let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+    assert!(
+        matches!(outcome, Err(ActivationError::Recheck(_))),
+        "{outcome:?}"
+    );
+    assert!(adapter.host.published.is_empty());
+    assert!(adapter
+        .host
+        .asked("run:Systemctl --system start irlumed.service"));
+    assert!(matches!(adapter.host.record, Ok(record) if record == Selection::default()));
+}
+
+#[test]
+fn lost_litert_admission_after_stop_resumes_hybrid_without_publishing() {
+    let mut missing_view = Scripted::running();
+    missing_view.observe_running_lightdm();
+    missing_view.script.lightdm_mounts = (0..8).map(|_| Ok(vec![((1, 2), 3)])).collect();
+    missing_view.script.pam_view_lost_when_stopped = true;
+    let mut missing_pam = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut missing_pam);
+    missing_pam
+        .script
+        .pam_when_stopped
+        .insert("plasmalogin", Ok(Wiring::Absent));
+    let mut missing_library = Scripted::running();
+    missing_library.script.library_lost_when_stopped = true;
+    for (mut host, property) in [
+        (missing_view, "/run/irlume-lightdm/pam.d/lightdm"),
+        (missing_pam, "/etc/pam.d/plasmalogin"),
+        (missing_library, "symbol floor"),
+    ] {
+        serving(&mut host);
+        let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+        assert!(
+            matches!(outcome, Err(ActivationError::Recheck(_))),
+            "{property}: {outcome:?}"
+        );
+        assert_eq!(adapter.report().refusal.as_ref().unwrap().0, property);
+        assert!(adapter.host.published.is_empty(), "{property}");
+        assert!(matches!(adapter.host.record, Ok(record) if record == Selection::default()));
+        assert_eq!(adapter.host.started_units(), [SOCKET_UNIT, SERVICE_UNIT]);
+        assert_eq!(
+            adapter.report().settled,
+            Some(["active".to_owned(), "active".to_owned()])
+        );
+    }
+}
+
+#[test]
 fn a_failed_recheck_before_the_commit_publishes_nothing_and_resumes() {
     let new_drop_in = || {
         typed(
@@ -349,6 +494,34 @@ fn a_failed_recheck_before_the_commit_publishes_nothing_and_resumes() {
         assert!(!host.asked("status"), "{name}: a resume observes nothing");
         assert!(host.asked("package-locks-released"), "{name}");
     }
+}
+
+/// A shared PAM stack that changes between the admission and the recheck
+/// is named as the PAM stack, not as the loaded units or the package.
+#[test]
+fn a_pam_stack_change_before_the_commit_is_named_as_pam() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    serving(&mut host);
+    host.script.pam_when_stopped.insert(
+        "plasmalogin",
+        Ok(Wiring::Recipe {
+            digest: "e".repeat(64),
+        }),
+    );
+    let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+    assert!(
+        matches!(
+            outcome,
+            Err(ActivationError::Recheck(RecheckReason::UnitsChanged))
+        ),
+        "{outcome:?}"
+    );
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, "/etc/pam.d/plasmalogin");
+    assert!(detail.contains("PAM stack"), "{detail}");
+    assert!(!detail.contains("loaded units"), "{detail}");
+    assert!(adapter.host.published.is_empty());
 }
 
 #[test]

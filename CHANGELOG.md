@@ -7,6 +7,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- LiteRT admission accepts Arch on systemd 262 with Plasma Login or
+  LightDM. With the nightly `packaging/arch-git/PKGBUILD`,
+  `IRLUME_LITERT_CAPABLE=1 makepkg` builds a local capable base that
+  provides its receipt capability and payload ABI version. The signed
+  `v0.16.0` release recipe refuses this opt-in.
+  `build-litert-backend.sh --format archlinux` builds the matching payload
+  from the one nFPM manifest, checked by
+  `packaging/arch/test-litert-packages.py`. Nothing is published, the
+  LightDM row was not captured live, and Arch with SDDM is not admitted
+  (ADR-0043; LiteRT cross-distro design §5.5, §5.6).
+
 - The enrollment guide gives a left or right instruction when a fresh
   position makes the direction clear. Four fixed corner marks keep all
   three marker sizes readable, and one count shows accepted scans
@@ -81,6 +92,19 @@ All notable changes to irlume are documented here. This project adheres to
   records are unchanged.
 
 ### Changed
+
+- LiteRT admission on Debian 12 with LightDM checks the loaded unit's
+  required properties and verifies Irlume's drop-in and
+  `pam_irlume_view.so` against their package records. It validates the
+  generated private PAM view separately and checks that running LightDM
+  has mounted it and its source directories. Prepare a missing view for
+  stopped LightDM with `sudo irlume login lightdm-prestart lightdm.service`.
+  If preflight calls for a LightDM restart, save your work first: the
+  restart ends active graphical sessions. Admission also
+  refuses a host whose libc or libstdc++ defines symbol versions below the
+  payload runtime's floor, read from `/usr/lib`, so a Debian 12 host
+  without merged `/usr` is refused for LiteRT. Hybrid reads neither (ADR-0043;
+  LiteRT cross-distro design §5.6).
 
 - The LiteRT backend admission reads one table of distribution families,
   systemd majors and display-manager rows. `irlume auth backend status` and
@@ -321,6 +345,11 @@ All notable changes to irlume are documented here. This project adheres to
   report contract, #1329).
 
 ### Fixed
+
+- LiteRT preflight verifies that a running LightDM has mounted the prepared
+  private PAM view and its source directories. It asks for a LightDM restart
+  when those mounts cannot be verified. Switching back to Hybrid is unchanged
+  (ADR-0043 §6).
 
 - `irlume doctor` and the journal name known software TPMs behind
   irlumed's transport. Hardware needs the offline endorsement check

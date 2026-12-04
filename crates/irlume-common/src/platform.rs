@@ -29,10 +29,13 @@ pub enum SystemCommand {
     /// pacman's configuration reader, asked for the architecture and the
     /// database directory pacman uses.
     PacmanConf,
+    /// dpkg's database query tool, asked who owns a file and for that
+    /// package's `md5sums` record.
+    DpkgQuery,
 }
 
 impl SystemCommand {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Loginctl,
         Self::GnomeShell,
         Self::Semodule,
@@ -41,6 +44,7 @@ impl SystemCommand {
         Self::Busctl,
         Self::Dpkg,
         Self::PacmanConf,
+        Self::DpkgQuery,
     ];
 
     /// The tool's file name, as a refusal names it.
@@ -55,6 +59,7 @@ impl SystemCommand {
             Self::Busctl => "busctl",
             Self::Dpkg => "dpkg",
             Self::PacmanConf => "pacman-conf",
+            Self::DpkgQuery => "dpkg-query",
         }
     }
 
@@ -556,6 +561,7 @@ mod tests {
             (SystemCommand::Busctl, "busctl"),
             (SystemCommand::Dpkg, "dpkg"),
             (SystemCommand::PacmanConf, "pacman-conf"),
+            (SystemCommand::DpkgQuery, "dpkg-query"),
         ] {
             assert_eq!(command.basename(), name);
             assert!(SystemCommand::ALL.contains(&command));
@@ -579,7 +585,7 @@ mod tests {
         }
         assert_eq!(
             SystemCommand::ALL.len(),
-            8,
+            9,
             "each fixed-location tool is listed once"
         );
     }

@@ -504,7 +504,7 @@ impl Graph {
     }
 }
 
-fn include_target(line: &str) -> Option<&str> {
+pub(super) fn include_target(line: &str) -> Option<&str> {
     at_include_target(line).or_else(|| head(line).as_ref().and_then(stack_name))
 }
 
@@ -688,4 +688,297 @@ fn retain_session_module(requested: Option<&str>) -> Result<String, String> {
             .map_err(String::from)?;
     }
     Ok(target.to_string_lossy().into_owned())
+}
+
+/// Where the generator mirrors a host service in the view: a symlink to
+/// this directory, which LightDM's namespace binds to the host's
+/// `/etc/pam.d` (`50-irlume-pam.conf`).
+const SOURCE_LINK_DIR: &str = "/run/irlume-lightdm-source/etc";
+
+/// Walk the private PAM view LightDM runs, from the host side, under
+/// `root` (`/` in production), as admission requires it whole.
+///
+/// Every service the generator's `policy.json` lists has a root file in the
+/// view whose first line is the detach module's session line; every stack
+/// it names through `include`, `@include` or `substack`, at any depth, is
+/// followed as libpam follows it inside LightDM's namespace: a regular file
+/// in the view (a generation copy, or another root file), a view symlink
+/// exactly to `/run/irlume-lightdm-source/etc/<same name>` (the host's
+/// `/etc/pam.d/<name>`, or, when that file is not there, the host's
+/// `/usr/lib/pam.d/<name>` libpam opens next), or, for a name not in the
+/// view, the host's `/usr/lib/pam.d/<name>`. Every file is read through
+/// `read`, which
+/// production makes `trusted_open`. The retained session module must be
+/// the policy's, lie directly in `/run/irlume-lightdm`, be named for the
+/// SHA-256 of its bytes, and hold the bytes of the packaged module at
+/// `packaged`, which must match its package record.
+///
+/// # Errors
+/// The file that failed and why: `NotFound` for a file that is not there,
+/// the reader's error for one that cannot be read or trusted, and
+/// `InvalidData` for one of another shape, a symlink to another target, or
+/// a record that does not match. A record lookup that failed is reported
+/// on the packaged module, with the lookup's kind, marked by
+/// [`record_error`](crate::backend_systemd::pam::record_error).
+pub(crate) fn host_view_walk(
+    root: &Path,
+    read: crate::backend_systemd::pam::FileRead<'_>,
+    record: crate::backend_systemd::pam::ShippedRecord<'_>,
+    packaged: &Path,
+) -> Result<(), (PathBuf, std::io::Error)> {
+    let at = |absolute: &str| root.join(absolute.trim_start_matches('/'));
+    let invalid = |path: &Path, detail: String| {
+        (
+            path.to_owned(),
+            std::io::Error::new(std::io::ErrorKind::InvalidData, detail),
+        )
+    };
+    let read_at = |path: &Path| read(path).map_err(|error| (path.to_owned(), error));
+    let policy_path = at(&format!("{RUN}/policy.json"));
+    let policy: Policy = serde_json::from_slice(&read_at(&policy_path)?)
+        .map_err(|_| invalid(&policy_path, "not the generator's policy".to_owned()))?;
+    if policy.version != 1
+        || policy.services.is_empty()
+        || policy.services.len() > 16
+        || policy.services.iter().any(|name| !service_name(name))
+    {
+        return Err(invalid(
+            &policy_path,
+            "not the generator's policy".to_owned(),
+        ));
+    }
+    let module_ok = policy
+        .session_module
+        .strip_prefix(&format!("{RUN}/session-"))
+        .and_then(|rest| rest.strip_suffix(".so"))
+        .is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+    if !module_ok {
+        return Err(invalid(
+            &policy_path,
+            "the session module is not a retained copy in /run/irlume-lightdm".to_owned(),
+        ));
+    }
+    let view = at(VIEW);
+    let session_line = format!(
+        "session [success=ignore default=die] {}",
+        policy.session_module
+    );
+    let mut walk = ViewWalk {
+        root,
+        view: &view,
+        read,
+        visited: BTreeSet::new(),
+        heights: BTreeMap::new(),
+        active: Vec::new(),
+    };
+    for name in &policy.services {
+        let path = view.join(name);
+        let text = walk.text(&path)?;
+        let first = text.lines().next().unwrap_or("");
+        if first != session_line {
+            return Err(invalid(
+                &path,
+                "its first line is not the retained session module's".to_owned(),
+            ));
+        }
+        walk.visited.insert(name.clone());
+        walk.active.push(name.clone());
+        let height = 1 + walk.follow(&path, &text)?;
+        walk.active.pop();
+        walk.heights.insert(name.clone(), height);
+    }
+    // The retained detach module and the packaged module it was copied from.
+    let module_path = at(&policy.session_module);
+    let module = read_at(&module_path)?;
+    let named = policy
+        .session_module
+        .trim_start_matches(&format!("{RUN}/session-"))
+        .trim_end_matches(".so");
+    if crate::logintx::sha256_hex(&module) != named {
+        return Err(invalid(
+            &module_path,
+            "the retained module's bytes are not the ones its name records".to_owned(),
+        ));
+    }
+    let packaged_path = root.join(packaged.strip_prefix("/").unwrap_or(packaged));
+    let shipped = read_at(&packaged_path)?;
+    if shipped != module {
+        return Err(invalid(
+            &module_path,
+            format!(
+                "the retained module is not the packaged {}",
+                packaged.display()
+            ),
+        ));
+    }
+    match record(packaged) {
+        Ok(Some(record)) if record.matches(&shipped) => Ok(()),
+        Ok(Some(_)) => Err(invalid(
+            &packaged_path,
+            "package record: the packaged module's bytes are not the ones its package shipped"
+                .to_owned(),
+        )),
+        Ok(None) => Err(invalid(
+            &packaged_path,
+            "package record: no package owns the packaged module".to_owned(),
+        )),
+        Err(error) => Err((
+            packaged_path,
+            crate::backend_systemd::pam::record_error(&error),
+        )),
+    }
+}
+
+/// The state of one [`host_view_walk`].
+struct ViewWalk<'a> {
+    root: &'a Path,
+    view: &'a Path,
+    read: crate::backend_systemd::pam::FileRead<'a>,
+    visited: BTreeSet<String>,
+    /// The height of each stack followed to the end: 1 for one that
+    /// includes nothing. A stack reached again is held to [`MAX_DEPTH`]
+    /// through it.
+    heights: BTreeMap<String, usize>,
+    active: Vec<String>,
+}
+
+/// Deepest include chain the view walk follows, the root service counted.
+const MAX_DEPTH: usize = 32;
+
+/// Where [`ViewWalk::resolve`] finds a stack.
+enum Found {
+    /// This file.
+    File(PathBuf),
+    /// A view symlink exactly to the host's own service: the host's
+    /// `/etc/pam.d` file, or, when that is not there, the vendor file
+    /// libpam opens next (linux-pam `_pam_open_config_file`, 1.5.2 through
+    /// 1.7.x: `/etc/pam.d`, then `/usr/lib/pam.d`, on any failure to open).
+    Mirror { host: PathBuf, vendor: PathBuf },
+}
+
+impl ViewWalk<'_> {
+    fn text(&self, path: &Path) -> Result<String, (PathBuf, std::io::Error)> {
+        let bytes = (self.read)(path).map_err(|error| (path.to_owned(), error))?;
+        String::from_utf8(bytes).map_err(|_| {
+            (
+                path.to_owned(),
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "not text"),
+            )
+        })
+    }
+
+    /// Follow each stack the file at `from`, holding `text`, names. Returns
+    /// the greatest height of a stack it names, 0 when it names none.
+    fn follow(&mut self, from: &Path, text: &str) -> Result<usize, (PathBuf, std::io::Error)> {
+        let invalid = |path: &Path, detail: &str| {
+            (
+                path.to_owned(),
+                std::io::Error::new(std::io::ErrorKind::InvalidData, detail.to_owned()),
+            )
+        };
+        if has_line_continuation(text) || unreadable_line(text).is_some() {
+            return Err(invalid(from, "a line irlume does not read as libpam does"));
+        }
+        let mut tallest = 0;
+        for line in text.lines() {
+            let Some(name) = include_target(line) else {
+                continue;
+            };
+            if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                return Err(invalid(
+                    from,
+                    "an include names no stack in the PAM directories",
+                ));
+            }
+            if self.active.iter().any(|open| open == name) {
+                return Err(invalid(from, "a stack includes itself"));
+            }
+            if !self.visited.insert(name.to_owned()) {
+                // Followed already: every stack below it must still fit
+                // under this deeper path. One with no height is refused.
+                let height = self.heights.get(name).copied();
+                if height.is_none_or(|height| self.active.len() + height > MAX_DEPTH) {
+                    return Err(invalid(from, "more stacks than irlume follows"));
+                }
+                tallest = tallest.max(height.unwrap_or(0));
+                continue;
+            }
+            if self.active.len() >= MAX_DEPTH || self.visited.len() > MAX_FILES {
+                return Err(invalid(from, "more stacks than irlume follows"));
+            }
+            let (path, nested) = match self.resolve(name)? {
+                Found::File(path) => {
+                    let nested = self.text(&path)?;
+                    (path, nested)
+                }
+                Found::Mirror { host, vendor } => match self.text(&host) {
+                    Ok(nested) => (host, nested),
+                    Err((_, error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let nested = self.text(&vendor)?;
+                        (vendor, nested)
+                    }
+                    Err(error) => return Err(error),
+                },
+            };
+            self.active.push(name.to_owned());
+            let height = 1 + self.follow(&path, &nested)?;
+            self.active.pop();
+            self.heights.insert(name.to_owned(), height);
+            tallest = tallest.max(height);
+        }
+        Ok(tallest)
+    }
+
+    /// The file libpam inside LightDM's namespace reads for `name`, as the
+    /// host sees it.
+    ///
+    /// The entry's own metadata, read here without the walk's reader, only
+    /// chooses which path is read; it grants no trust. Every byte the walk
+    /// checks is read through `read` (`trusted_open` in production), which
+    /// refuses a symlink, an untrusted directory and a file others can
+    /// write: a regular view file is read at its own path, a view symlink
+    /// whose target is exactly the host's mirrored service has the host's
+    /// file read instead, and an absent name the vendor file. The view's
+    /// root files were already read through `read` from this directory, so
+    /// it is one only root can change between the two reads. The reader
+    /// returns bytes, not metadata, so it cannot answer this question
+    /// itself.
+    ///
+    /// LightDM's unit binds the view over `/etc/pam.d` and the host's
+    /// `/etc/pam.d` at `/run/irlume-lightdm-source/etc`; it leaves
+    /// `/usr/lib/pam.d` the host's (`50-irlume-pam.conf`). A mirror whose
+    /// host file is gone (its service moved to the vendor directory since
+    /// the view was published) therefore leads libpam to the host's vendor
+    /// file, and only that exact mirror is read so ([`Found::Mirror`]).
+    fn resolve(&self, name: &str) -> Result<Found, (PathBuf, std::io::Error)> {
+        let entry = self.view.join(name);
+        match fs::symlink_metadata(&entry) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&entry).map_err(|error| (entry.clone(), error))?;
+                if target != Path::new(SOURCE_LINK_DIR).join(name) {
+                    return Err((
+                        entry,
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "a view symlink to another target than the host's own service",
+                        ),
+                    ));
+                }
+                Ok(Found::Mirror {
+                    host: self.root.join("etc/pam.d").join(name),
+                    vendor: self.root.join("usr/lib/pam.d").join(name),
+                })
+            }
+            Ok(_) => Ok(Found::File(entry)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Found::File(self.root.join("usr/lib/pam.d").join(name)))
+            }
+            Err(error) => Err((entry, error)),
+        }
+    }
 }

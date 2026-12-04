@@ -40,8 +40,9 @@ STOCK_252_ERROR = ("Failed to get property Service on interface org.freedesktop.
                    "Unknown interface org.freedesktop.systemd1.Socket or property Service.\n")
 MATRIX_CASES = (
     "isolated-guest", "candidates", "standard-engine-ready", "bookworm-abi",
-    "same-version-standard-refused", "capable-hybrid-ready", "preflight-missing-payload",
-    "preflight-paired", "preflight-missing-pad", "preflight-invalid-pad",
+    "same-version-standard-refused", "capable-hybrid-ready", "lightdm-view-prepared",
+    "preflight-missing-payload", "preflight-paired", "preflight-missing-pad",
+    "preflight-invalid-pad",
     "lightdm-wiring", "lightdm-password-with-daemon-stopped", "profile-initial-hybrid",
     "select-litert-stopped", "saved-selection-restart-pending", "profile-first-litert-empty",
     "profile-saved-litert", "select-hybrid", "profile-return-hybrid", "select-litert",
@@ -478,6 +479,12 @@ def matrix():
         require(receipt[key] == digest(path), f"installed receipt mismatch: {key}")
     require_same_daemon("capable-hybrid-ready")
     record("capable-hybrid-ready", receipt=receipt)
+    # LiteRT admission with LightDM checks its private PAM view, which LightDM
+    # has not prepared: it was installed without starting. Prepare it the
+    # documented way before the first preflight.
+    prepared = run(BIN, "login", "lightdm-prestart", "lightdm.service", check=False, timeout=60)
+    record("lightdm-view-prepared", code=prepared.returncode, stderr=prepared.stderr[-1000:])
+    require(prepared.returncode == 0, "LightDM's private PAM view was not prepared")
     cli("preflight-missing-payload", "preflight", "litert", check=False,
         reason="LiteRT open payload directory")
     run(*INSTALL, package["addon"], timeout=150)
@@ -616,9 +623,10 @@ def validate_matrix(serial, manifest):
     require(abi["systemd"] == "252.39-1~deb12u2" and abi["v252_stderr"] == STOCK_252_ERROR,
             "Bookworm ABI evidence mismatch")
     require(all(evidence[case]["code"] == code for case, code in {
-        "preflight-missing-payload": 1, "preflight-paired": 0, "preflight-missing-pad": 1,
-        "preflight-invalid-pad": 1, "select-litert-stopped": 0, "select-hybrid": 0,
-        "select-litert": 0, "recover-hybrid-without-pad": 0, "preflight-second-layout": 0,
+        "lightdm-view-prepared": 0, "preflight-missing-payload": 1, "preflight-paired": 0,
+        "preflight-missing-pad": 1, "preflight-invalid-pad": 1, "select-litert-stopped": 0,
+        "select-hybrid": 0, "select-litert": 0, "recover-hybrid-without-pad": 0,
+        "preflight-second-layout": 0,
     }.items()), "wrong backend command result")
     require([evidence[case]["backend"] for case in PROFILE_CASES] ==
             ["hybrid", "litert", "litert", "hybrid", "litert"], "wrong metadata listing backend")

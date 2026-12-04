@@ -7,12 +7,10 @@
 use super::backend_systemd::admit::{SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::capture::{capture, create};
 use super::backend_systemd::{admission_for_status, Systemd, Unperformed, BUS, MANAGER};
-use super::scripted::{Phase, Scripted, ARCH_262, BOOKWORM_252};
+use super::scripted::{arch_capable, Phase, Scripted, ARCH_262, BOOKWORM_252};
 use irlume_common::backend::Backend;
 use irlume_common::backend_activation::{ActivationOps as _, PlatformReason};
-use irlume_common::backend_platform::{
-    DisplayManagerRow, PackageManager, PamWiring, PlatformFamily, Release, ARCH, DEBIAN_12,
-};
+use irlume_common::backend_platform::{PackageManager, PlatformFamily, Release, ARCH, DEBIAN_12};
 use serde_json::{json, Value};
 
 type Mutation = Box<dyn FnOnce(&mut Scripted)>;
@@ -291,6 +289,227 @@ fn stock_requires_allows_mount_ancestors_but_not_unrelated_units() {
     }
 }
 
+/// Under systemd 262 the mount units in the service's `Unit.Wants` follow
+/// the host's layout of `/tmp` and `/var/tmp`, so any mount of a parent
+/// directory of those paths, the root's `-.mount` included, is admitted
+/// and every other mount is not. In the capable layout each admitted layout
+/// is admitted for Plasma Login; the standard base reads past the edges and
+/// refuses at its environment.
+#[test]
+fn the_262_service_wants_follow_the_mount_layout_of_its_temporary_directories() {
+    let wants = |names: &[&str]| service("Unit", "Wants", typed("as", json!(names)));
+    let refusal = |name: &str, prepare: Box<dyn FnOnce(&mut Scripted)>| {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        prepare(&mut host);
+        let (outcome, adapter) = admit(host);
+        let reason = outcome.expect_err(name);
+        assert_eq!(reason, PlatformReason::Unsupported, "{name}");
+        adapter.report().refusal.clone().expect("named").0
+    };
+    for (name, names) in [
+        ("/tmp on /", &["-.mount", "irlumed.socket"][..]),
+        (
+            "/tmp as tmpfs",
+            &["-.mount", "irlumed.socket", "tmp.mount"][..],
+        ),
+        (
+            "a separate /var",
+            &["-.mount", "irlumed.socket", "tmp.mount", "var.mount"][..],
+        ),
+        (
+            "a separate /var/tmp",
+            &["-.mount", "irlumed.socket", "tmp.mount", "var-tmp.mount"][..],
+        ),
+    ] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        wants(names)(&mut host);
+        let (outcome, adapter) = admit(host);
+        outcome
+            .unwrap_or_else(|reason| panic!("{name}: {reason:?} {:?}", adapter.report().refusal));
+        assert_eq!(
+            adapter.report().admitted.as_ref().unwrap().row,
+            "arch-plasmalogin",
+            "{name}"
+        );
+    }
+    for (name, names) in [
+        ("/tmp on /", &["-.mount", "irlumed.socket"][..]),
+        (
+            "/tmp as tmpfs",
+            &["-.mount", "irlumed.socket", "tmp.mount"][..],
+        ),
+        (
+            "a separate /var",
+            &["-.mount", "irlumed.socket", "tmp.mount", "var.mount"][..],
+        ),
+        (
+            "a separate /var/tmp",
+            &["-.mount", "irlumed.socket", "tmp.mount", "var-tmp.mount"][..],
+        ),
+    ] {
+        assert_eq!(
+            refusal(name, Box::new(wants(names))),
+            "Service.Environment",
+            "{name}"
+        );
+    }
+    for (name, names) in [
+        (
+            "home.mount",
+            &["-.mount", "home.mount", "irlumed.socket", "tmp.mount"][..],
+        ),
+        (
+            "a mount below a temporary directory",
+            &["-.mount", "irlumed.socket", "tmp-x.mount", "tmp.mount"][..],
+        ),
+        (
+            "a duplicate mount",
+            &["-.mount", "-.mount", "irlumed.socket", "tmp.mount"][..],
+        ),
+        (
+            "a duplicate socket",
+            &["-.mount", "irlumed.socket", "irlumed.socket", "tmp.mount"][..],
+        ),
+        ("no irlumed.socket", &["-.mount", "tmp.mount"][..]),
+        (
+            "another unit",
+            &["-.mount", "irlumed.socket", "tmp.mount", "x.service"][..],
+        ),
+    ] {
+        assert_eq!(
+            refusal(name, Box::new(wants(names))),
+            "Unit.Wants",
+            "{name}"
+        );
+    }
+}
+
+/// The two Arch rows on their capture, each in the capable layout.
+fn arch_rows() -> [(&'static str, Scripted); 2] {
+    let mut plasma = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut plasma);
+    [
+        ("arch-plasmalogin", plasma),
+        ("arch-lightdm", arch_lightdm()),
+    ]
+}
+
+/// systemd 262 orders both units after `-.mount` but adds the `Requires`
+/// edge only when that mount has a unit file (`fragment_path`, in
+/// `unit_add_mount_dependencies` of v262.2's `src/core/unit.c`). A root
+/// mounted from the kernel's `root=` with no `/etc/fstab` line, as on
+/// Arch's cloud image, has none. These are the edges read from both units
+/// there, in an offline guest: both rows are admitted with and without it.
+#[test]
+fn the_262_requires_admit_the_root_mount_with_or_without_its_unit_file() {
+    for (name, requires) in [
+        (
+            "root in /etc/fstab",
+            &["-.mount", "sysinit.target", "system.slice"][..],
+        ),
+        ("root from root=", &["sysinit.target", "system.slice"][..]),
+    ] {
+        for (row, mut host) in arch_rows() {
+            both("Unit", "Requires", typed("as", json!(requires)))(&mut host);
+            let (outcome, adapter) = admit(host);
+            outcome.unwrap_or_else(|reason| {
+                panic!("{name}, {row}: {reason:?} {:?}", adapter.report().refusal)
+            });
+            assert_eq!(
+                adapter.report().admitted.as_ref().unwrap().row,
+                row,
+                "{name}"
+            );
+        }
+    }
+}
+
+/// Only the root mount became optional: every non-mount requirement stays
+/// required, and a duplicate, an unrelated mount or another unit is still
+/// refused, on both Arch rows and on either unit.
+#[test]
+fn the_262_requires_still_refuse_a_missing_requirement_or_an_extra_edge() {
+    for (name, requires) in [
+        ("no sysinit.target", &["-.mount", "system.slice"][..]),
+        ("no system.slice", &["sysinit.target"][..]),
+        ("nothing", &[][..]),
+        (
+            "a duplicate root",
+            &["-.mount", "-.mount", "sysinit.target", "system.slice"][..],
+        ),
+        (
+            "a duplicate target",
+            &["sysinit.target", "sysinit.target", "system.slice"][..],
+        ),
+        (
+            "an unrelated mount",
+            &["home.mount", "sysinit.target", "system.slice"][..],
+        ),
+        (
+            "another unit",
+            &["sysinit.target", "system.slice", "x.service"][..],
+        ),
+    ] {
+        for unit in [SERVICE_UNIT, SOCKET_UNIT] {
+            for (row, mut host) in arch_rows() {
+                host.script
+                    .replaced
+                    .insert((unit, "Unit", "Requires"), typed("as", json!(requires)));
+                let (outcome, adapter) = admit(host);
+                assert_eq!(
+                    outcome,
+                    Err(PlatformReason::Unsupported),
+                    "{name}, {unit}, {row}"
+                );
+                assert_eq!(
+                    adapter.report().refusal.clone().expect("named").0,
+                    "Unit.Requires",
+                    "{name}, {unit}, {row}"
+                );
+            }
+        }
+    }
+}
+
+/// Debian 12's systemd 252 row keeps `-.mount` required.
+#[test]
+fn the_252_requires_keep_the_root_mount_required() {
+    let (property, _, reason) = refused_with(
+        "root from root=",
+        both(
+            "Unit",
+            "Requires",
+            typed("as", json!(["sysinit.target", "system.slice"])),
+        ),
+    );
+    assert_eq!(
+        (property.as_str(), reason),
+        ("Unit.Requires", PlatformReason::Unsupported)
+    );
+}
+
+/// Debian's systemd 252 has no mount-derived `Wants`: its stock list is
+/// compared exactly, so an extra `-.mount` is refused.
+#[test]
+fn the_252_service_wants_are_compared_exactly() {
+    for names in [
+        &["-.mount", "irlumed.socket", "tmp.mount"][..],
+        &["irlumed.socket"][..],
+        &["irlumed.socket", "tmp.mount", "var-tmp.mount"][..],
+    ] {
+        let (property, _, reason) = refused_with(
+            &names.join(" "),
+            service("Unit", "Wants", typed("as", json!(names))),
+        );
+        assert_eq!(
+            (property.as_str(), reason),
+            ("Unit.Wants", PlatformReason::Unsupported),
+            "{names:?}"
+        );
+    }
+}
+
 #[test]
 fn effective_units_cannot_start_stop_or_trigger_another_service() {
     for (unit, property, value) in [
@@ -481,6 +700,7 @@ static WITHOUT_ROWS: PlatformFamily = PlatformFamily {
     display_managers: &[],
     isa_baseline: "x86-64",
     symbol_floor: DEBIAN_12.symbol_floor,
+    host_libraries: DEBIAN_12.host_libraries,
 };
 
 #[test]
@@ -499,17 +719,16 @@ fn a_recognized_family_without_rows_is_refused_by_admission() {
     assert!(adapter.report().admitted.is_none());
 
     let (outcome, adapter) = admit(Scripted::on(BOOKWORM_252, &ARCH));
-    let reason = outcome.expect_err("the Arch identity admits nothing yet");
+    let reason = outcome.expect_err("Arch admits no systemd 252");
     let (property, detail) = adapter.report().refusal.clone().expect("named");
-    assert_eq!(reason, PlatformReason::Unsupported, "{property}: {detail}");
-    match property.as_str() {
-        "Manager.Version" => assert_eq!(detail, "252.39-1~deb12u2"),
-        "display-manager.service" => assert_eq!(
-            detail,
-            "no admitted display-manager row for this family: arch"
-        ),
-        other => panic!("refused at {other}: {detail}"),
-    }
+    assert_eq!(
+        (reason, property.as_str(), detail.as_str()),
+        (
+            PlatformReason::Unsupported,
+            "Manager.Version",
+            "252.39-1~deb12u2"
+        )
+    );
     assert!(adapter.report().admitted.is_none());
 }
 
@@ -1704,6 +1923,23 @@ fn a_capture_refuses_a_drop_in_other_than_the_stock_one_by_property_alone() {
     );
 }
 
+/// A `ConfigurationDirectory` other than the stock one is refused by the
+/// capture as admission refuses it, by its property alone.
+#[test]
+fn a_capture_refuses_a_non_stock_configuration_directory() {
+    capture_refuses(
+        "an administrator's configuration directory",
+        &DEBIAN_12,
+        service(
+            "Service",
+            "ConfigurationDirectory",
+            typed("as", json!(["customer-project"])),
+        ),
+        "Service.ConfigurationDirectory",
+        &["customer-project"],
+    );
+}
+
 #[test]
 fn a_capture_refuses_an_environment_file_by_property_alone() {
     capture_refuses(
@@ -1794,7 +2030,7 @@ fn a_capture_refuses_a_unit_file_other_than_the_packaged_one_by_property_alone()
         captured["RUNNING"][SERVICE_UNIT]["Unit"]["FragmentPath"]["data"],
         "/lib/systemd/system/irlumed.service"
     );
-    let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let mut host = Scripted::on(ARCH_262, &ARCH);
     let captured = capture(&mut host, "replay").expect("the packaged path");
     assert_eq!(
         captured["RUNNING"][SOCKET_UNIT]["Unit"]["FragmentPath"]["data"],
@@ -1931,6 +2167,7 @@ pub(super) static PACMAN_252: PlatformFamily = PlatformFamily {
     display_managers: DEBIAN_12.display_managers,
     isa_baseline: "x86-64",
     symbol_floor: DEBIAN_12.symbol_floor,
+    host_libraries: DEBIAN_12.host_libraries,
 };
 
 #[test]
@@ -1956,31 +2193,258 @@ fn a_capture_on_pacman_records_the_dbpath_reply_or_fails_naming_the_query() {
     );
 }
 
-/// The Arch identity and its systemd 262 major with one probe row on Plasma
-/// Login, so that admission reads the 262 capture past the row check. The
-/// LightDM wiring keeps PAM unread; the probe admits nothing real.
-static ARCH_PROBE: PlatformFamily = PlatformFamily {
-    id: "arch-probe",
-    os_id: "arch",
-    release: Release::Rolling,
-    systemd: ARCH.systemd,
-    units: ARCH.units,
-    package_manager: PackageManager::Pacman,
-    display_managers: &[DisplayManagerRow {
-        id: "probe-plasmalogin",
-        unit: "plasmalogin.service",
-        pam: PamWiring::LightDmPrivateView,
-    }],
-    isa_baseline: ARCH.isa_baseline,
-    symbol_floor: ARCH.symbol_floor,
-};
+/// The captured Arch host in the capable layout is admitted for LiteRT on
+/// its Plasma Login row. Until Task 13 admission reads no PAM field, so
+/// the shared-stack row is admitted without a PAM check on this branch.
+#[test]
+fn the_arch_capture_is_admitted_for_plasma_login_in_the_capable_layout() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    let (outcome, adapter) = admit(host);
+    outcome.unwrap_or_else(|reason| panic!("{reason:?}: {:?}", adapter.report().refusal));
+    let admitted = adapter.report().admitted.as_ref().expect("admitted");
+    assert_eq!(admitted.row, "arch-plasmalogin");
+    assert_eq!(admitted.manager_version, "262.2-1-arch");
+    // Both host libraries were read for the floor.
+    for library in ARCH.host_libraries {
+        assert!(
+            adapter.host.asked(&format!("library:{library}")),
+            "{library}: {:?}",
+            adapter.host.log
+        );
+    }
+}
+
+/// The host's own libraries must reach the family's floor: a host below it
+/// refuses naming the library, what it defines and the floor; one that
+/// reaches it exactly, or the measured archhost, is admitted.
+#[test]
+fn an_arch_host_below_the_floor_is_refused() {
+    let [libc, libstdcxx] = ARCH.host_libraries;
+    let floor = |library: &'static str, definitions: &'static [&'static str]| {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script
+            .libraries
+            .insert(library, Ok(definitions.to_vec()));
+        let (outcome, adapter) = admit(host);
+        (outcome, adapter.report().refusal.clone())
+    };
+    let (outcome, refusal) = floor(
+        libstdcxx,
+        &[
+            "GLIBCXX_3.4",
+            "GLIBCXX_3.4.29",
+            "CXXABI_1.3.17",
+            "CXXABI_TM_1",
+        ],
+    );
+    assert_eq!(outcome, Err(PlatformReason::Unsupported));
+    let (property, detail) = refusal.expect("named");
+    assert_eq!(property, "symbol floor");
+    assert!(detail.contains("GLIBCXX_3.4.29"), "{detail}");
+    assert!(detail.contains("3.4.30"), "{detail}");
+    assert!(detail.contains(libstdcxx), "{detail}");
+
+    let (outcome, refusal) = floor(libc, &["GLIBC_2.2.5", "GLIBC_2.33", "GLIBC_PRIVATE"]);
+    assert_eq!(outcome, Err(PlatformReason::Unsupported));
+    let (property, detail) = refusal.expect("named");
+    assert_eq!(property, "symbol floor");
+    assert!(detail.contains("GLIBC_2.33"), "{detail}");
+    assert!(detail.contains("GLIBC_2.34"), "{detail}");
+
+    for (name, glibc, libstdcxx_definitions) in [
+        (
+            "the floor exactly",
+            &["GLIBC_2.34"][..],
+            &["GLIBCXX_3.4.30", "CXXABI_1.3.8"][..],
+        ),
+        (
+            "archhost as measured",
+            &["GLIBC_2.43", "GLIBC_2.44", "GLIBC_PRIVATE"][..],
+            &[
+                "GLIBCXX_3.4.9",
+                "GLIBCXX_3.4.36",
+                "CXXABI_1.3.17",
+                "CXXABI_TM_1",
+            ][..],
+        ),
+    ] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.libraries.insert(libc, Ok(glibc.to_vec()));
+        host.script
+            .libraries
+            .insert(libstdcxx, Ok(libstdcxx_definitions.to_vec()));
+        let (outcome, adapter) = admit(host);
+        outcome
+            .unwrap_or_else(|reason| panic!("{name}: {reason:?} {:?}", adapter.report().refusal));
+    }
+}
+
+/// A library that cannot be read is refused by preflight and is a check
+/// status did not perform when the caller lacks permission; any other
+/// failure refuses in both.
+#[test]
+fn an_unreadable_host_library_refuses_preflight_and_is_unperformed_for_status() {
+    let [_, libstdcxx] = ARCH.host_libraries;
+    let unreadable = |kind| {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.libraries.insert(libstdcxx, Err(kind));
+        host
+    };
+    let (outcome, adapter) = admit(unreadable(std::io::ErrorKind::PermissionDenied));
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, "symbol floor");
+    assert!(detail.contains(libstdcxx), "{detail}");
+
+    let mut host = unreadable(std::io::ErrorKind::PermissionDenied);
+    let status = admission_for_status(&mut host).expect("the other checks admit");
+    assert_eq!(status.admitted.row, "arch-plasmalogin");
+    assert_eq!(
+        status.unperformed,
+        [Unperformed {
+            check: "symbol floor",
+            file: libstdcxx.into(),
+        }]
+    );
+
+    let mut host = unreadable(std::io::ErrorKind::InvalidData);
+    let refusal = admission_for_status(&mut host).expect_err("an untrusted library");
+    assert_eq!(
+        (refusal.reason, refusal.property.as_str()),
+        (PlatformReason::Unverified, "symbol floor")
+    );
+}
+
+/// The Debian 12 floor is checked too: a bookworm host whose libstdc++
+/// stops below `CXXABI_1.3.13` is refused, and Hybrid reads no library.
+#[test]
+fn a_debian_host_below_its_floor_is_refused_and_hybrid_reads_no_library() {
+    let [_, libstdcxx] = DEBIAN_12.host_libraries;
+    let mut host = Scripted::running();
+    host.script
+        .libraries
+        .insert(libstdcxx, Ok(vec!["GLIBCXX_3.4.30", "CXXABI_1.3.12"]));
+    let (outcome, adapter) = admit(host);
+    assert_eq!(outcome, Err(PlatformReason::Unsupported));
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, "symbol floor");
+    assert!(detail.contains("CXXABI_1.3.12"), "{detail}");
+    assert!(detail.contains("1.3.13"), "{detail}");
+
+    let mut adapter = Systemd::new(Scripted::running(), Backend::Hybrid);
+    adapter.supported_platform().expect("Hybrid is admitted");
+    assert!(!adapter.host.asked("library:"), "{:?}", adapter.host.log);
+}
+
+#[test]
+fn arch_admits_262_only() {
+    for version in ["262.2-1-arch", "262.9-1-arch"] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script
+            .manager
+            .insert("Version", typed("s", json!(version)));
+        let (outcome, adapter) = admit(host);
+        outcome.unwrap_or_else(|reason| {
+            panic!("{version}: {reason:?} {:?}", adapter.report().refusal)
+        });
+        assert_eq!(
+            adapter.report().admitted.as_ref().unwrap().manager_version,
+            version
+        );
+    }
+    for version in ["261.3-1-arch", "263.1-1-arch"] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script
+            .manager
+            .insert("Version", typed("s", json!(version)));
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Err(PlatformReason::Unsupported), "{version}");
+        let (property, detail) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(
+            (property.as_str(), detail.as_str()),
+            ("Manager.Version", version)
+        );
+    }
+}
+
+/// The LightDM row is not a live capture: the alias is rewritten here to
+/// a loaded `lightdm.service` object on the captured Arch host.
+#[test]
+fn arch_lightdm_resolves_through_the_alias() {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    host.script.alias_unit = Some("lightdm.service");
+    let (outcome, adapter) = admit(host);
+    outcome.unwrap_or_else(|reason| panic!("{reason:?}: {:?}", adapter.report().refusal));
+    assert_eq!(
+        adapter.report().admitted.as_ref().unwrap().row,
+        "arch-lightdm"
+    );
+}
+
+#[test]
+fn an_unlisted_alias_on_arch_is_refused_by_unit() {
+    for unit in ["sddm.service", "gdm.service"] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.alias_unit = Some(unit);
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Err(PlatformReason::Unsupported), "{unit}");
+        let (property, detail) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(property, "display-manager.service", "{unit}");
+        for named in [unit, "plasmalogin.service", "lightdm.service"] {
+            assert!(detail.contains(named), "{unit}: {detail}");
+        }
+    }
+}
+
+/// pacman's lock lives where `DBPath` says: a query that fails, or a reply
+/// that is not one absolute directory, refuses before any lock is taken.
+#[test]
+fn an_arch_dbpath_that_cannot_be_read_refuses() {
+    for reply in [None, Some("var/lib/pacman/")] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.dbpath.push_back(reply);
+        let mut adapter = Systemd::new(host, Backend::LiteRt);
+        let outcome = adapter.supported_platform();
+        assert_eq!(outcome, Err(PlatformReason::Unverified), "{reply:?}");
+        let (property, _) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(property, "pacman-conf DBPath", "{reply:?}");
+        assert!(
+            !adapter.host.asked("package-locks"),
+            "{:?}",
+            adapter.host.log
+        );
+
+        // The whole switch refuses the same way and touches nothing.
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        host.script.dbpath.push_back(reply);
+        let mut adapter = Systemd::new(host, Backend::LiteRt);
+        let outcome = adapter.change(true);
+        assert!(outcome.is_err(), "{reply:?}: {outcome:?}");
+        let (property, _) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(property, "pacman-conf DBPath", "{reply:?}");
+        let host = &adapter.host;
+        assert!(!host.asked("package-locks"), "{:?}", host.log);
+        assert!(!host.asked("run:Systemctl"), "{:?}", host.log);
+        assert!(host.published.is_empty());
+    }
+}
 
 /// Every property up to the service environment parses from the 262
 /// capture, and the standard base, which sets no `ORT_DYLIB_PATH` in the
 /// unit, is not admitted for LiteRT.
 #[test]
 fn the_262_capture_reads_every_property_cleanly() {
-    let host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let host = Scripted::on(ARCH_262, &ARCH);
     assert_eq!(host.fixture["package_architecture"], "x86_64");
     let (outcome, adapter) = admit(host);
     let reason = outcome.expect_err("the standard base is not the LiteRT base");
@@ -1998,7 +2462,7 @@ fn the_262_capture_reads_every_property_cleanly() {
 
 #[test]
 fn the_262_absence_diagnostic_is_the_252_text() {
-    let host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let host = Scripted::on(ARCH_262, &ARCH);
     assert_eq!(host.fixture["package_architecture"], "x86_64");
     let recorded = host.fixture["stderr"][SOCKET_UNIT]["Socket.Service"]
         .as_str()
@@ -2010,12 +2474,12 @@ fn the_262_absence_diagnostic_is_the_252_text() {
 }
 
 /// Status refuses what preflight refuses: an Arch host on a systemd major
-/// the family has no fixture for is not admitted, although the probe's
+/// the family has no fixture for is not admitted, although its
 /// Plasma Login row matches the captured display manager, and status runs
 /// no `systemctl`.
 #[test]
 fn an_unadmitted_major_on_arch_is_not_admitted_for_status() {
-    let mut host = Scripted::on(ARCH_262, &ARCH_PROBE);
+    let mut host = Scripted::on(ARCH_262, &ARCH);
     host.script
         .manager
         .insert("Version", typed("s", json!("263.1-1-arch")));
@@ -2023,7 +2487,7 @@ fn an_unadmitted_major_on_arch_is_not_admitted_for_status() {
         host.fixture["display_manager"]["unit"],
         "plasmalogin.service"
     );
-    assert!(ARCH_PROBE.row("plasmalogin.service").is_some());
+    assert!(ARCH.row("plasmalogin.service").is_some());
     let refusal = admission_for_status(&mut host).expect_err("263 has no fixture");
     assert_eq!(
         (
@@ -2184,12 +2648,21 @@ fn status_admission_does_not_require_the_units_paired() {
 }
 
 /// A family with no display-manager row is refused by status before the
-/// manager is asked anything: the Arch capture with the table's Arch
-/// family, which has no row yet, runs no tool at all.
+/// manager is asked anything: the Debian 12 capture on a family without
+/// rows runs no tool at all. Every family of the table has a row.
 #[test]
 fn status_refuses_a_family_without_a_display_manager_row_before_any_read() {
-    assert!(ARCH.display_managers.is_empty());
-    let mut host = Scripted::on(ARCH_262, &ARCH);
+    for family in irlume_common::backend_platform::FAMILIES {
+        assert!(!family.display_managers.is_empty(), "{}", family.id);
+    }
+    assert_eq!(
+        ARCH.display_managers
+            .iter()
+            .map(|row| row.unit)
+            .collect::<Vec<_>>(),
+        ["plasmalogin.service", "lightdm.service"]
+    );
+    let mut host = Scripted::on(BOOKWORM_252, &WITHOUT_ROWS);
     let refusal = admission_for_status(&mut host).expect_err("no row");
     assert_eq!(
         (
@@ -2200,7 +2673,7 @@ fn status_refuses_a_family_without_a_display_manager_row_before_any_read() {
         (
             PlatformReason::Unsupported,
             "display-manager.service",
-            "no admitted display-manager row for this family: arch"
+            "no admitted display-manager row for this family: debian-12-without-rows"
         )
     );
     assert!(
@@ -2209,7 +2682,7 @@ fn status_refuses_a_family_without_a_display_manager_row_before_any_read() {
         host.log
     );
     // Preflight, which reads everything, refuses the same host too.
-    let (outcome, _) = admit(Scripted::on(ARCH_262, &ARCH));
+    let (outcome, _) = admit(Scripted::on(BOOKWORM_252, &WITHOUT_ROWS));
     assert!(outcome.is_err(), "{outcome:?}");
 }
 
@@ -2262,5 +2735,681 @@ fn a_capture_skips_an_absent_alias_and_fails_on_any_other_alias_error() {
             refused.starts_with(&format!("{ALIAS}: ")),
             "{kind:?}: {refused}"
         );
+    }
+}
+
+// ---- Task 13: PAM ------------------------------------------------------------
+
+use super::backend_systemd::pam::{ShippedFile, Wiring};
+use super::scripted::{arch_lightdm, PAM_DIGEST};
+
+/// The Arch capture in the capable layout, Plasma Login its display manager.
+fn plasma_login() -> Scripted {
+    let mut host = Scripted::on(ARCH_262, &ARCH);
+    arch_capable(&mut host);
+    host
+}
+
+/// A refusal of status admission and of preflight on hosts `make` builds.
+fn refused_both(make: impl Fn() -> Scripted) -> [(PlatformReason, String, String); 2] {
+    let mut host = make();
+    let status = admission_for_status(&mut host).expect_err("status refuses");
+    let (outcome, adapter) = admit(make());
+    let reason = outcome.expect_err("preflight refuses");
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    [
+        (status.reason, status.property, status.detail),
+        (reason, property, detail),
+    ]
+}
+
+#[test]
+fn a_shared_stack_that_is_not_the_recipe_is_refused_naming_the_command() {
+    let command =
+        "not the stack irlume writes for this login screen: run sudo irlume login enable --apply";
+    let other = |file: &str, check| {
+        let mut host = plasma_login();
+        host.script.pam.insert(
+            "plasmalogin",
+            Ok(Wiring::Other {
+                file: file.into(),
+                check,
+            }),
+        );
+        host
+    };
+    for check in ["package record", "no package record"] {
+        for (reason, property, detail) in refused_both(|| other("/etc/pam.d/system-login", check)) {
+            assert_eq!(reason, PlatformReason::Unsupported);
+            assert_eq!(property, "/etc/pam.d/plasmalogin");
+            assert!(detail.contains(&format!("/etc/pam.d/system-login: {check}")));
+            assert!(detail.contains("resolve the package mismatch"), "{detail}");
+            assert!(!detail.contains("login enable --apply"), "{detail}");
+        }
+    }
+    for (reason, property, detail) in
+        refused_both(|| other("/etc/pam.d/plasmalogin", "irlume's lines"))
+    {
+        assert_eq!(reason, PlatformReason::Unsupported);
+        assert_eq!(property, "/etc/pam.d/plasmalogin");
+        assert!(detail.contains(command), "{detail}");
+    }
+    let absent = || {
+        let mut host = plasma_login();
+        host.script.pam.insert("plasmalogin", Ok(Wiring::Absent));
+        host
+    };
+    for (reason, property, detail) in refused_both(absent) {
+        assert_eq!(reason, PlatformReason::Unsupported);
+        assert_eq!(property, "/etc/pam.d/plasmalogin");
+        assert!(detail.contains(command), "{detail}");
+    }
+    // A nested stack that cannot be verified is an error of the check.
+    let error = || {
+        let mut host = plasma_login();
+        host.script.pam.insert(
+            "plasmalogin",
+            Err((std::io::ErrorKind::InvalidData, "/etc/pam.d/system-login")),
+        );
+        host
+    };
+    for (reason, property, detail) in refused_both(error) {
+        assert_eq!(reason, PlatformReason::Unverified);
+        assert_eq!(property, "/etc/pam.d/plasmalogin");
+        assert!(detail.contains("/etc/pam.d/system-login"), "{detail}");
+    }
+    // Hybrid recovery reads no PAM.
+    let mut adapter = Systemd::new(
+        other("/etc/pam.d/system-login", "package record"),
+        Backend::Hybrid,
+    );
+    adapter.supported_platform().expect("Hybrid is admitted");
+    assert!(!adapter.host.asked("pam"), "{:?}", adapter.host.log);
+}
+
+#[test]
+fn a_prepared_lightdm_view_does_not_admit_an_unverified_running_invocation() {
+    for make in [Scripted::running as fn() -> Scripted, arch_lightdm] {
+        let running = || {
+            let mut host = make();
+            host.observe_running_lightdm();
+            host
+        };
+        for (reason, property, detail) in refused_both(running) {
+            assert_eq!(reason, PlatformReason::Unverified);
+            assert_eq!(property, "lightdm.service");
+            assert!(detail.contains("restart LightDM"), "{detail}");
+            assert!(!detail.contains("lightdm-prestart"), "{detail}");
+        }
+    }
+}
+
+#[test]
+fn active_lightdm_requires_stable_mounts_and_invocation() {
+    for make in [Scripted::running as fn() -> Scripted, arch_lightdm] {
+        let running = || {
+            let mut host = make();
+            host.observe_running_lightdm();
+            host.script.lightdm_mounts = [Ok(vec![((1, 2), 3)]), Ok(vec![((1, 2), 3)])].into();
+            host
+        };
+        admission_for_status(&mut running()).expect("the current mounts match");
+        assert_eq!(admit(running()).0, Ok(()));
+
+        let restarted = || {
+            let mut host = running();
+            host.script.lightdm_invocations = [1, 2].into();
+            host
+        };
+        for (reason, property, detail) in refused_both(restarted) {
+            assert_eq!(reason, PlatformReason::Unverified);
+            assert_eq!(property, "lightdm.service");
+            assert!(detail.contains("changed state or invocation"), "{detail}");
+        }
+
+        let remounted = || {
+            let mut host = running();
+            host.script.lightdm_mounts[1] = Ok(vec![((1, 2), 4)]);
+            host
+        };
+        for (reason, property, detail) in refused_both(remounted) {
+            assert_eq!(reason, PlatformReason::Unverified);
+            assert_eq!(property, "lightdm.service");
+            assert!(detail.contains("mounts changed"), "{detail}");
+        }
+    }
+}
+
+#[test]
+fn lightdm_mounts_status_names_a_permission_denial_but_preflight_refuses() {
+    let unreadable = || {
+        let mut host = Scripted::running();
+        host.observe_running_lightdm();
+        host.script.lightdm_mounts = [Err(std::io::ErrorKind::PermissionDenied)].into();
+        host
+    };
+    let mut unprivileged = unreadable();
+    unprivileged.script.root = false;
+    let status = admission_for_status(&mut unprivileged).expect("other checks admit");
+    assert_eq!(
+        status.unperformed,
+        [Unperformed {
+            check: "running LightDM PAM mounts",
+            file: "/proc/42/root".into(),
+        }]
+    );
+    assert_eq!(admit(unreadable()).0, Err(PlatformReason::Unverified));
+}
+
+#[test]
+fn lightdm_in_transition_is_not_admitted_as_stopped() {
+    for active in ["activating", "deactivating", "reloading"] {
+        let transition = || {
+            let mut host = Scripted::running();
+            host.script.replaced.insert(
+                ("lightdm.service", "Unit", "ActiveState"),
+                typed("s", json!(active)),
+            );
+            host
+        };
+        for (reason, property, _) in refused_both(transition) {
+            assert_eq!(reason, PlatformReason::Unverified, "{active}");
+            assert_eq!(property, "lightdm.service", "{active}");
+        }
+        let mut hybrid = Systemd::new(transition(), Backend::Hybrid);
+        hybrid
+            .supported_platform()
+            .expect("Hybrid recovery is independent");
+        assert!(!hybrid.host.asked("lightdm-mounts"));
+    }
+}
+
+#[test]
+fn the_lightdm_rows_check_only_the_view_file() {
+    let prepare = "LightDM's private PAM view is not prepared: run sudo irlume login lightdm-prestart lightdm.service, or restart LightDM, which runs it first";
+    for (row, make) in [
+        ("debian-12-lightdm", Scripted::running as fn() -> Scripted),
+        ("arch-lightdm", arch_lightdm),
+    ] {
+        let mut host = make();
+        let status =
+            admission_for_status(&mut host).unwrap_or_else(|refusal| panic!("{row}: {refusal:?}"));
+        assert_eq!(status.admitted.row, row);
+        assert_eq!(
+            host.log.iter().filter(|line| *line == "pam-view").count(),
+            1,
+            "{row}: {:?}",
+            host.log
+        );
+        assert!(
+            !host.log.iter().any(|line| line.starts_with("pam:")),
+            "{row}: {:?}",
+            host.log
+        );
+        let greeter = "/run/irlume-lightdm/pam.d/lightdm-greeter";
+        let not_prepared = || {
+            let mut host = make();
+            host.script.pam_view = Some((greeter, std::io::ErrorKind::NotFound));
+            host
+        };
+        for (reason, property, detail) in refused_both(not_prepared) {
+            assert_eq!(reason, PlatformReason::Unsupported, "{row}");
+            assert_eq!(property, greeter, "{row}");
+            assert_eq!(detail, prepare, "{row}");
+        }
+        let untrusted = || {
+            let mut host = make();
+            host.script.pam_view = Some((greeter, std::io::ErrorKind::InvalidData));
+            host
+        };
+        for (reason, property, _) in refused_both(untrusted) {
+            assert_eq!(reason, PlatformReason::Unverified, "{row}");
+            assert_eq!(property, greeter, "{row}");
+        }
+    }
+}
+
+/// The ExecStartPre rows the packaged drop-in gives LightDM's unit.
+fn view_check_rows(flags: &[&str]) -> Value {
+    typed(
+        "a(sasasttttuii)",
+        json!([
+            [
+                "/usr/bin/irlume",
+                ["/usr/bin/irlume", "login", "lightdm-view-check"],
+                flags,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ],
+            [
+                "/usr/bin/irlume",
+                [
+                    "/usr/bin/irlume",
+                    "login",
+                    "lightdm-managed-prepare",
+                    "lightdm.service"
+                ],
+                ["ignore-failure"],
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        ]),
+    )
+}
+
+#[test]
+fn the_lightdm_unit_must_carry_the_packaged_drop_in() {
+    let mut host = Scripted::running();
+    admission_for_status(&mut host).expect("the packaged drop-in is admitted");
+    let (outcome, adapter) = admit(Scripted::running());
+    outcome.unwrap_or_else(|reason| panic!("{reason:?}: {:?}", adapter.report().refusal));
+
+    let unit = "lightdm.service";
+    type Case = (&'static str, Box<dyn Fn(&mut Scripted)>);
+    let cases: Vec<Case> = vec![
+        (
+            "a second drop-in",
+            Box::new(|host| {
+                host.script.replaced.insert(
+                    ("lightdm.service", "Unit", "DropInPaths"),
+                    typed(
+                        "as",
+                        json!([
+                            "/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf",
+                            "/etc/systemd/system/lightdm.service.d/90-local.conf"
+                        ]),
+                    ),
+                );
+            }),
+        ),
+        (
+            "the view bind missing",
+            Box::new(|host| {
+                host.script.replaced.insert(
+                    ("lightdm.service", "Service", "BindReadOnlyPaths"),
+                    typed(
+                        "a(ssbt)",
+                        json!([
+                            ["/etc/pam.d", "/run/irlume-lightdm-source/etc", false, 16384],
+                            [
+                                "/usr/lib/pam.d",
+                                "/run/irlume-lightdm-source/vendor",
+                                true,
+                                16384
+                            ],
+                            ["/run/irlume-lightdm", "/run/irlume-lightdm", false, 16384]
+                        ]),
+                    ),
+                );
+            }),
+        ),
+        (
+            "the view check missing",
+            Box::new(|host| {
+                host.script.replaced.insert(
+                    ("lightdm.service", "Service", "ExecStartPreEx"),
+                    typed("a(sasasttttuii)", json!([])),
+                );
+            }),
+        ),
+        (
+            "the view check ignoring failure",
+            Box::new(|host| {
+                host.script.replaced.insert(
+                    ("lightdm.service", "Service", "ExecStartPreEx"),
+                    view_check_rows(&["ignore-failure"]),
+                );
+            }),
+        ),
+        (
+            "the drop-in failing its package record",
+            Box::new(|host| {
+                host.script.drop_in = ShippedFile::Differs;
+            }),
+        ),
+    ];
+    for (case, prepare) in cases {
+        let make = || {
+            let mut host = Scripted::running();
+            prepare(&mut host);
+            host
+        };
+        for (reason, property, detail) in refused_both(make) {
+            assert_eq!(reason, PlatformReason::Unsupported, "{case}");
+            assert_eq!(property, unit, "{case}");
+            assert!(
+                detail.starts_with("LightDM's unit is not the one irlume's package configures: "),
+                "{case}: {detail}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_status_tier_takes_its_digest_from_the_admission_read() {
+    let digest = "d".repeat(64);
+    let mut host = plasma_login();
+    host.script.pam.insert(
+        "plasmalogin",
+        Ok(Wiring::Recipe {
+            digest: digest.clone(),
+        }),
+    );
+    let status = admission_for_status(&mut host).expect("admitted");
+    assert_eq!(
+        status.admitted.pam_stack_sha256.as_deref(),
+        Some(digest.as_str())
+    );
+    assert_eq!(
+        host.log
+            .iter()
+            .filter(|line| *line == "pam:plasmalogin")
+            .count(),
+        1,
+        "{:?}",
+        host.log
+    );
+    // The default answer carries the scripted digest.
+    let mut host = plasma_login();
+    let status = admission_for_status(&mut host).expect("admitted");
+    assert_eq!(
+        status.admitted.pam_stack_sha256.as_deref(),
+        Some(PAM_DIGEST)
+    );
+
+    let mut host = arch_lightdm();
+    let status = admission_for_status(&mut host).expect("admitted");
+    assert_eq!(status.admitted.pam_stack_sha256, None);
+    assert!(
+        !host.log.iter().any(|line| line.starts_with("pam:")),
+        "{:?}",
+        host.log
+    );
+}
+
+/// A call-log contract: the Scripted host has no daemon request or device
+/// open to record, so this pins that admission adds none of its calls.
+#[test]
+fn status_and_preflight_make_no_daemon_connection() {
+    let stopped = || {
+        let mut host = plasma_login();
+        host.phase = std::collections::BTreeMap::from([
+            (SERVICE_UNIT, Phase::Stopped),
+            (SOCKET_UNIT, Phase::Stopped),
+        ]);
+        host
+    };
+    let mut host = stopped();
+    admission_for_status(&mut host).expect("admitted");
+    let (outcome, adapter) = admit(stopped());
+    outcome.unwrap_or_else(|reason| panic!("{reason:?}: {:?}", adapter.report().refusal));
+    for (mode, log) in [("status", &host.log), ("preflight", &adapter.host.log)] {
+        for line in log.iter().filter(|line| line.starts_with("run:")) {
+            assert!(
+                line.starts_with("run:Busctl ") || line.starts_with("run:PacmanConf "),
+                "{mode}: {line}"
+            );
+        }
+        assert!(
+            !log.iter().any(|line| line == "status" || line == "check"),
+            "{mode}: {log:?}"
+        );
+    }
+}
+
+#[test]
+fn status_admits_a_lightdm_row_whose_view_is_root_only() {
+    let policy = "/run/irlume-lightdm/policy.json";
+    let root_only = || {
+        let mut host = Scripted::running();
+        host.script.pam_view = Some((policy, std::io::ErrorKind::PermissionDenied));
+        host
+    };
+    let mut host = root_only();
+    let status = admission_for_status(&mut host).expect("the other checks admit");
+    assert_eq!(status.admitted.row, "debian-12-lightdm");
+    assert_eq!(
+        status.unperformed,
+        [Unperformed {
+            check: "LightDM private view",
+            file: policy.into(),
+        }]
+    );
+    let (outcome, adapter) = admit(root_only());
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (property, _) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, policy);
+}
+
+#[test]
+fn an_unreadable_method_file_is_unperformed_under_status() {
+    let method = "/etc/irlume/method";
+    let with = |kind| {
+        move || {
+            let mut host = plasma_login();
+            host.script.pam.insert("plasmalogin", Err((kind, method)));
+            host
+        }
+    };
+    let mut host = with(std::io::ErrorKind::PermissionDenied)();
+    let status = admission_for_status(&mut host).expect("the other checks admit");
+    assert_eq!(status.admitted.row, "arch-plasmalogin");
+    assert_eq!(status.admitted.pam_stack_sha256, None);
+    assert_eq!(
+        status.unperformed,
+        [Unperformed {
+            check: "installed method",
+            file: method.into(),
+        }]
+    );
+    let (outcome, adapter) = admit(with(std::io::ErrorKind::PermissionDenied)());
+    assert_eq!(outcome, Err(PlatformReason::Unverified));
+    let (property, detail) = adapter.report().refusal.clone().expect("named");
+    assert_eq!(property, method);
+    assert!(detail.contains(method), "{detail}");
+    for (reason, property, _) in refused_both(with(std::io::ErrorKind::InvalidData)) {
+        assert_eq!(reason, PlatformReason::Unverified);
+        assert_eq!(property, method);
+    }
+    // The tier status prints is the admitted one, never "not admitted": the
+    // skipped check leaves no stack identity, which no record can qualify.
+    assert_eq!(
+        irlume_common::backend_platform::installed_tier(
+            status.admitted.row,
+            status.admitted.pam_stack_sha256.as_deref()
+        ),
+        irlume_common::backend_platform::Tier::Admitted
+    );
+}
+
+/// A private-view row's capture records LightDM's unit only as the packaged
+/// drop-in configures it: the preparing unit alone of its requirements and
+/// ordering, the view check alone of its pre-start commands. The replay of
+/// that record is admitted, and a unit with anything else is not captured,
+/// named by property and never by value.
+#[test]
+fn a_capture_records_lightdm_s_unit_only_as_the_drop_in_configures_it() {
+    let mut host = Scripted::running();
+    let captured = capture(&mut host, "replay").expect("both units run");
+    let unit = &captured["display_manager_unit"];
+    assert_eq!(
+        unit["Unit"]["Requires"]["data"],
+        json!(["irlume-lightdm-prepare.service"])
+    );
+    assert_eq!(
+        unit["Unit"]["After"]["data"],
+        json!(["irlume-lightdm-prepare.service"])
+    );
+    assert_eq!(
+        unit["Service"]["ExecStartPreEx"]["data"],
+        json!([[
+            "/usr/bin/irlume",
+            ["/usr/bin/irlume", "login", "lightdm-view-check"],
+            [],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        ]])
+    );
+    assert_eq!(
+        unit["Unit"]["DropInPaths"]["data"],
+        json!(["/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf"])
+    );
+    assert!(unit["Service"]["BindReadOnlyPaths"].is_object());
+    assert!(unit["Service"]["ExecPaths"].is_object());
+    // The record replays as an admitted unit.
+    let mut replay = Scripted::running();
+    replay.fixture["display_manager_unit"] = unit.clone();
+    admission_for_status(&mut replay).expect("the recorded unit is admitted");
+
+    let mut host = Scripted::running();
+    host.script.replaced.insert(
+        ("lightdm.service", "Unit", "DropInPaths"),
+        typed(
+            "as",
+            json!([
+                "/etc/systemd/system/lightdm.service.d/90-customer-secret.conf",
+                "/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf"
+            ]),
+        ),
+    );
+    let refused = capture(&mut host, "replay").expect_err("another drop-in");
+    assert!(refused.contains("lightdm.service"), "{refused}");
+    assert!(refused.contains("Unit.DropInPaths"), "{refused}");
+    assert!(!refused.contains("customer-secret"), "{refused}");
+}
+
+/// The view's refusal names the remedy for what is missing: only a file of
+/// the generated view asks for the prestart. A packaged module that is not
+/// there asks for the package, and a package record that cannot be read is
+/// unverified, naming the record.
+#[test]
+fn a_view_refusal_names_the_prestart_only_for_the_generated_view() {
+    for (row, make, module) in [
+        (
+            "debian-12-lightdm",
+            Scripted::running as fn() -> Scripted,
+            "/usr/lib/x86_64-linux-gnu/security/pam_irlume_view.so",
+        ),
+        (
+            "arch-lightdm",
+            arch_lightdm,
+            "/usr/lib/security/pam_irlume_view.so",
+        ),
+    ] {
+        let absent = || {
+            let mut host = make();
+            host.script.pam_view = Some((module, std::io::ErrorKind::NotFound));
+            host
+        };
+        for (reason, property, detail) in refused_both(absent) {
+            assert_eq!(reason, PlatformReason::Unsupported, "{row}");
+            assert_eq!(property, module, "{row}");
+            assert!(!detail.contains("lightdm-prestart"), "{row}: {detail}");
+            assert!(detail.contains("reinstall"), "{row}: {detail}");
+        }
+        let unread_record = || {
+            let mut host = make();
+            host.script.pam_view = Some((module, std::io::ErrorKind::NotFound));
+            host.script.pam_view_record = true;
+            host
+        };
+        for (reason, property, detail) in refused_both(unread_record) {
+            assert_eq!(reason, PlatformReason::Unverified, "{row}");
+            assert_eq!(property, module, "{row}");
+            assert!(detail.contains("package record"), "{row}: {detail}");
+            assert!(!detail.contains("lightdm-prestart"), "{row}: {detail}");
+        }
+    }
+}
+
+/// A drop-in no package owns and one whose bytes differ from its record
+/// are both refused naming LightDM's unit, each saying which it is.
+#[test]
+fn a_drop_in_no_package_owns_is_named_apart_from_one_that_differs() {
+    let drop_in = "/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf";
+    for (state, says, never) in [
+        (
+            ShippedFile::Unowned,
+            format!("no package owns {drop_in}"),
+            "does not match",
+        ),
+        (
+            ShippedFile::Differs,
+            format!("{drop_in} does not match its package record"),
+            "no package owns",
+        ),
+    ] {
+        let make = || {
+            let mut host = Scripted::running();
+            host.script.drop_in = state;
+            host
+        };
+        for (reason, property, detail) in refused_both(make) {
+            assert_eq!(reason, PlatformReason::Unsupported, "{state:?}");
+            assert_eq!(property, "lightdm.service", "{state:?}");
+            assert!(detail.contains(&says), "{state:?}: {detail}");
+            assert!(!detail.contains(never), "{state:?}: {detail}");
+        }
+    }
+}
+
+/// The PAM half of admission looks the admitted row up in the family's
+/// table; a row that is not there is a broken invariant, refused, never a
+/// row that needs no PAM check.
+#[test]
+fn an_admitted_row_missing_from_the_table_is_refused() {
+    use super::backend_systemd::admitted_pam_row;
+    assert_eq!(
+        admitted_pam_row(&ARCH, "arch-plasmalogin").map(|row| row.id),
+        Ok("arch-plasmalogin")
+    );
+    for missing in ["debian-12-lightdm", ""] {
+        let refusal = admitted_pam_row(&ARCH, missing).expect_err(missing);
+        assert_eq!(refusal.reason, PlatformReason::Unverified, "{missing:?}");
+        assert_eq!(refusal.property, "display-manager.service", "{missing:?}");
+    }
+}
+
+/// An Arch stack file whose owning package's mtree cannot be used (absent,
+/// or without the file's digest) is a package record that cannot be
+/// verified: refused `Unverified` under the service's name in both modes,
+/// never "not the recipe" and never skipped under status.
+#[test]
+fn an_owner_without_a_usable_mtree_is_unverified() {
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::InvalidData,
+    ] {
+        let make = move || {
+            let mut host = plasma_login();
+            host.script
+                .pam
+                .insert("plasmalogin", Err((kind, "/etc/pam.d/system-login")));
+            host
+        };
+        for (reason, property, detail) in refused_both(make) {
+            assert_eq!(reason, PlatformReason::Unverified, "{kind:?}");
+            assert_eq!(property, "/etc/pam.d/plasmalogin", "{kind:?}");
+            assert!(
+                detail.contains("/etc/pam.d/system-login"),
+                "{kind:?}: {detail}"
+            );
+            assert!(!detail.contains("enable --apply"), "{kind:?}: {detail}");
+        }
     }
 }

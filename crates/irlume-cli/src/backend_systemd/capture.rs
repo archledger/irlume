@@ -32,10 +32,12 @@
 //! value. A tool's standard error is kept only when it is, byte for byte, a
 //! diagnostic the adapter matches.
 
+use super::admit::lightdm_unit_difference;
 use super::admit::{
     environment_entry, not_stock_value, repeated_stock_key, stock_empty, EnvironmentEntry,
     Identity, DISPLAY_MANAGER, PACMAN_DBPATH, SERVICE_UNIT, SOCKET_UNIT,
 };
+use super::pam::{CheckError, ShippedFile, ShippedRecord, Wiring};
 use super::{through_alias, Host, Installed, Systemd, Tool, BUS, MANAGER};
 use irlume_common::backend::{
     Backend, BackendLeaseKind, PackageLockError, PackageLocks, Selection, SelectionError,
@@ -169,6 +171,34 @@ impl<H: Host> Host for Recording<H> {
     fn bound(&mut self, path: &str) -> io::Result<bool> {
         self.inner.bound(path)
     }
+
+    fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>> {
+        self.inner.library_versions(path)
+    }
+
+    fn pam_stack(
+        &mut self,
+        service: &str,
+        record: ShippedRecord<'_>,
+    ) -> Result<Wiring, CheckError> {
+        self.inner.pam_stack(service, record)
+    }
+
+    fn pam_view(
+        &mut self,
+        record: ShippedRecord<'_>,
+        module: &Path,
+    ) -> Result<(), (PathBuf, io::Error)> {
+        self.inner.pam_view(record, module)
+    }
+
+    fn lightdm_mounts(&mut self, pid: u32) -> io::Result<super::LightDmMounts> {
+        self.inner.lightdm_mounts(pid)
+    }
+
+    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile> {
+        self.inner.shipped_file(path, record)
+    }
 }
 
 /// A borrowed host, so that a caller of [`capture`] keeps its host and can
@@ -260,6 +290,34 @@ impl<H: Host> Host for &mut H {
     fn bound(&mut self, path: &str) -> io::Result<bool> {
         (**self).bound(path)
     }
+
+    fn library_versions(&mut self, path: &str) -> io::Result<Vec<String>> {
+        (**self).library_versions(path)
+    }
+
+    fn pam_stack(
+        &mut self,
+        service: &str,
+        record: ShippedRecord<'_>,
+    ) -> Result<Wiring, CheckError> {
+        (**self).pam_stack(service, record)
+    }
+
+    fn pam_view(
+        &mut self,
+        record: ShippedRecord<'_>,
+        module: &Path,
+    ) -> Result<(), (PathBuf, io::Error)> {
+        (**self).pam_view(record, module)
+    }
+
+    fn lightdm_mounts(&mut self, pid: u32) -> io::Result<super::LightDmMounts> {
+        (**self).lightdm_mounts(pid)
+    }
+
+    fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile> {
+        (**self).shipped_file(path, record)
+    }
 }
 
 /// Capture what the adapter reads of `host` as a replay fixture, with both
@@ -271,8 +329,9 @@ impl<H: Host> Host for &mut H {
 /// A unit that is not running, the host's family that could not be
 /// identified, a read the snapshot could not make, a service `Environment`
 /// entry admission refuses, named by its key alone, a unit file, drop-in,
-/// command, condition, assert or service property admission requires empty
-/// that is not the family's stock one, named by its property alone, or, on
+/// command, condition, assert, configuration directory or service property
+/// admission requires empty that is not the family's stock one, named by its
+/// property alone, or, on
 /// a family with pacman's queries, a
 /// `pacman-conf DBPath` query that named no absolute directory.
 pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
@@ -287,7 +346,7 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
         .family()
         .map_err(|error| format!("os-release: {error}"))?;
     let snapshot = adapter
-        .snapshot(family)
+        .snapshot(family, Backend::LiteRt)
         .map_err(|(property, error)| format!("{property}: {}", error.detail()))?;
     for (unit, state) in [
         (SERVICE_UNIT, &snapshot.service.state),
@@ -308,6 +367,17 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
                 "{SERVICE_UNIT} {property}: not empty, as no stock unit has it; not captured"
             ));
         }
+    }
+    // The configuration directory, as admission compares it: by the
+    // stock value of the major the snapshot read against, never printed.
+    let stock = family
+        .major(&snapshot.manager.version)
+        .map(|major| major.stock)
+        .ok_or_else(|| format!("Manager.Version: {}", snapshot.manager.version))?;
+    if snapshot.service.config.configuration_directory != stock.configuration_directory {
+        return Err(format!(
+            "{SERVICE_UNIT} Service.ConfigurationDirectory: not the stock directory; not captured"
+        ));
     }
     // The directory alone is not what the query printed: a failed query is
     // refused, never written as a null directory, and the reply is kept.
@@ -358,9 +428,22 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
             }
         }
     }
+    // LightDM's unit, for a private-view row: recorded only as the packaged
+    // drop-in configures it, so no value an administrator set is written.
+    if let Some(unit) = &snapshot.lightdm {
+        if let Some(difference) = lightdm_unit_difference(unit) {
+            return Err(format!("lightdm.service: {difference}; not captured"));
+        }
+    }
+    let lightdm_object = snapshot
+        .lightdm
+        .as_ref()
+        .and(snapshot.display_manager.as_ref())
+        .map(|seen| seen.object.clone());
     let recording = adapter.host;
 
     let mut running = Map::new();
+    let mut lightdm_unit = Map::new();
     for (unit, object) in [
         (SERVICE_UNIT, &service_object),
         (SOCKET_UNIT, &socket_object),
@@ -390,7 +473,24 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
                     SOCKET_UNIT
                 } else {
                     // The display manager's object, kept as
-                    // `display_manager`.
+                    // `display_manager`, and LightDM's unit as
+                    // `display_manager_unit`.
+                    if lightdm_object.as_deref() == Some(*object) && output.status.success() {
+                        let interface = interface
+                            .strip_prefix(BUS)
+                            .and_then(|rest| rest.strip_prefix('.'))
+                            .ok_or_else(|| format!("{interface}: not a systemd interface"))?;
+                        let property = format!("{interface}.{member}");
+                        if let Some(value) = lightdm_allowed(&property, parsed(output, &property)?)
+                        {
+                            lightdm_unit
+                                .entry(interface)
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut()
+                                .expect("an object")
+                                .insert((*member).to_owned(), value);
+                        }
+                    }
                     continue;
                 };
                 let interface = interface
@@ -489,6 +589,9 @@ pub(crate) fn capture<H: Host>(host: H, label: &str) -> Result<Value, String> {
         "package_architecture": snapshot.package_architecture,
         "stderr": stderr,
     });
+    if !lightdm_unit.is_empty() {
+        fixture["display_manager_unit"] = Value::Object(lightdm_unit);
+    }
     if let Some(reply) = db_dir_reply {
         fixture["package_db_dir"] = json!(snapshot
             .package_db_dir
@@ -510,6 +613,41 @@ fn merged_form(path: &str) -> Option<String> {
 fn parsed(output: &Output, property: &str) -> Result<Value, String> {
     serde_json::from_slice(&output.stdout)
         .map_err(|_| format!("{property}: the reply is not one JSON document"))
+}
+
+/// A property of LightDM's unit as the fixture keeps it, once admission's
+/// own comparison found the packaged drop-in's configuration: the drop-in
+/// list, binds and exec paths as they are, the requirement and ordering on
+/// the preparing unit alone, and the view check alone of the pre-start
+/// commands, its times and pid cleared. `None` for any other property.
+fn lightdm_allowed(property: &str, mut value: Value) -> Option<Value> {
+    use super::admit::LIGHTDM_PREPARE;
+    match property {
+        "Unit.DropInPaths" | "Service.BindReadOnlyPaths" | "Service.ExecPaths" => Some(value),
+        "Unit.Requires" | "Unit.After" => {
+            value["data"] = json!([LIGHTDM_PREPARE]);
+            Some(value)
+        }
+        "Service.ExecStartPreEx" => {
+            let rows: Vec<Value> = value["data"]
+                .as_array()?
+                .iter()
+                .filter(|row| row[1] == json!(["/usr/bin/irlume", "login", "lightdm-view-check"]))
+                .map(|row| {
+                    let mut row = row.clone();
+                    if let Some(fields) = row.as_array_mut() {
+                        for field in fields.iter_mut().take(8).skip(3) {
+                            *field = json!(0);
+                        }
+                    }
+                    row
+                })
+                .collect();
+            value["data"] = json!(rows);
+            Some(value)
+        }
+        _ => None,
+    }
 }
 
 /// What the fixture keeps of a property's standard error: a diagnostic the
@@ -695,14 +833,15 @@ pub(crate) fn create(output: &Path, fixture: &Value) -> Result<(), String> {
 }
 
 /// `irlume backendcapture`: capture the installed host and write it to
-/// `output`, which must not exist.
+/// `output`, which must not exist. A private-view row's LightDM unit is
+/// recorded under `display_manager_unit`; nothing PAM is read.
 ///
 /// # Errors
 /// `output` exists, or [`capture`] or [`create`] failed.
-pub(crate) fn write(label: &str, output: &Path) -> Result<(), String> {
+pub(crate) fn write(label: &str, output: &Path, installed: Installed) -> Result<(), String> {
     if output.symlink_metadata().is_ok() {
         return Err(format!("{} exists; name a new file", output.display()));
     }
-    let fixture = capture(Installed::default(), label)?;
+    let fixture = capture(installed, label)?;
     create(output, &fixture)
 }

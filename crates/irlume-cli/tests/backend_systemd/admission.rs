@@ -253,9 +253,20 @@ fn bookworm_socket_service_absence_requires_the_exact_diagnostic_and_typed_socke
     );
 }
 
+/// Each of `names` is a mount unit the manager loaded from a unit file, as
+/// a host whose layout has that path on its own mount does.
+fn mounted(host: &mut Scripted, names: &[&'static str]) {
+    for name in names.iter().filter(|name| name.ends_with(".mount")) {
+        host.script
+            .mounts
+            .insert(name, ("loaded", "/run/systemd/generator/mount"));
+    }
+}
+
 #[test]
 fn stock_requires_allows_mount_ancestors_but_not_unrelated_units() {
     let mut host = Scripted::running();
+    mounted(&mut host, &["var.mount", "var-tmp.mount", "run.mount"]);
     let mounts = vec![
         "-.mount",
         "var.mount",
@@ -278,10 +289,10 @@ fn stock_requires_allows_mount_ancestors_but_not_unrelated_units() {
     for extra in ["var-lib.mount", "run.mount", "home.mount", "x.service"] {
         let mut requires = mounts.clone();
         requires.push(extra);
-        let (property, _, reason) = refused_with(
-            extra,
-            service("Unit", "Requires", typed("as", json!(requires))),
-        );
+        let (property, _, reason) = refused_with(extra, |host| {
+            mounted(host, &["var.mount", "var-tmp.mount", extra]);
+            service("Unit", "Requires", typed("as", json!(requires)))(host);
+        });
         assert_eq!(
             (property.as_str(), reason),
             ("Unit.Requires", PlatformReason::Unsupported)
@@ -323,6 +334,7 @@ fn the_262_service_wants_follow_the_mount_layout_of_its_temporary_directories() 
     ] {
         let mut host = Scripted::on(ARCH_262, &ARCH);
         arch_capable(&mut host);
+        mounted(&mut host, names);
         wants(names)(&mut host);
         let (outcome, adapter) = admit(host);
         outcome
@@ -349,7 +361,13 @@ fn the_262_service_wants_follow_the_mount_layout_of_its_temporary_directories() 
         ),
     ] {
         assert_eq!(
-            refusal(name, Box::new(wants(names))),
+            refusal(
+                name,
+                Box::new(move |host: &mut Scripted| {
+                    mounted(host, names);
+                    wants(names)(host);
+                })
+            ),
             "Service.Environment",
             "{name}"
         );
@@ -506,6 +524,197 @@ fn the_252_service_wants_are_compared_exactly() {
             (property.as_str(), reason),
             ("Unit.Wants", PlatformReason::Unsupported),
             "{names:?}"
+        );
+    }
+}
+
+/// systemd derives a `Wants` or `Requires` edge to the mount of a path's
+/// parent only from a mount unit it has loaded from a unit file: v252's and
+/// v262.2's `unit_add_mount_dependencies` (`src/core/unit.c`) and
+/// `mount_add_mount_dependencies` (`src/core/mount.c`) add `After` for any
+/// loaded mount and the pulling edge only `if (m->fragment_path)`. Whether
+/// the mount is active does not enter. A drop-in can name the same mount
+/// unit, so a mount edge is admitted only where the manager's own topology
+/// would derive it; then the edge is the stock unit's, whoever also named
+/// it.
+#[test]
+fn a_mount_edge_is_admitted_only_where_the_manager_derives_it() {
+    let topologies: [(&str, Option<(&'static str, &'static str)>); 4] = [
+        ("not loaded", None),
+        ("not found", Some(("not-found", ""))),
+        ("masked", Some(("masked", "/etc/systemd/system/var.mount"))),
+        ("without a unit file", Some(("loaded", ""))),
+    ];
+    for (name, topology) in topologies {
+        let place = move |host: &mut Scripted| {
+            if let Some(found) = topology {
+                host.script.mounts.insert("var.mount", found);
+            }
+        };
+        // systemd 262: a `Wants` edge for /var/tmp on a host whose /var is
+        // on the root.
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        arch_capable(&mut host);
+        place(&mut host);
+        service(
+            "Unit",
+            "Wants",
+            typed(
+                "as",
+                json!(["-.mount", "irlumed.socket", "tmp.mount", "var.mount"]),
+            ),
+        )(&mut host);
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Err(PlatformReason::Unsupported), "{name}");
+        let (property, detail) = adapter.report().refusal.clone().expect("named");
+        assert_eq!(property, "Unit.Wants", "{name}");
+        assert!(detail.contains("var.mount"), "{name}: {detail}");
+
+        // systemd 252: a `Requires` edge for /var/tmp, likewise.
+        let (property, detail, reason) = refused_with(name, |host| {
+            place(host);
+            service(
+                "Unit",
+                "Requires",
+                typed(
+                    "as",
+                    json!(["-.mount", "sysinit.target", "system.slice", "var.mount"]),
+                ),
+            )(host);
+        });
+        assert_eq!(
+            (property.as_str(), reason),
+            ("Unit.Requires", PlatformReason::Unsupported),
+            "{name}"
+        );
+        assert!(detail.contains("var.mount"), "{name}: {detail}");
+    }
+
+    // The captures' own mount edges are held to the same rule: a tmpfs
+    // `/tmp` with no unit file gets no `Wants` edge from systemd.
+    for (row, mut host) in arch_rows() {
+        host.script.mounts.insert("tmp.mount", ("loaded", ""));
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Err(PlatformReason::Unsupported), "{row}");
+        assert_eq!(
+            adapter.report().refusal.clone().expect("named").0,
+            "Unit.Wants",
+            "{row}"
+        );
+    }
+}
+
+/// A root mounted from `root=` with no `/etc/fstab` line has no unit file:
+/// systemd 262 then gives neither unit a pulling edge to `-.mount`, and
+/// that layout is admitted on both Arch rows. A `-.mount` edge on that
+/// host is not systemd's, on either unit.
+#[test]
+fn the_262_root_mount_edges_follow_whether_the_root_has_a_unit_file() {
+    let root_from_kernel = |host: &mut Scripted| {
+        host.script.mounts.insert("-.mount", ("loaded", ""));
+        service(
+            "Unit",
+            "Wants",
+            typed("as", json!(["irlumed.socket", "tmp.mount"])),
+        )(host);
+        both(
+            "Unit",
+            "Requires",
+            typed("as", json!(["sysinit.target", "system.slice"])),
+        )(host);
+    };
+    for (row, mut host) in arch_rows() {
+        root_from_kernel(&mut host);
+        let (outcome, adapter) = admit(host);
+        outcome.unwrap_or_else(|reason| panic!("{row}: {reason:?} {:?}", adapter.report().refusal));
+        assert_eq!(adapter.report().admitted.as_ref().unwrap().row, row);
+    }
+    for (unit, property, edges) in [
+        (
+            SERVICE_UNIT,
+            "Wants",
+            json!(["-.mount", "irlumed.socket", "tmp.mount"]),
+        ),
+        (
+            SERVICE_UNIT,
+            "Requires",
+            json!(["-.mount", "sysinit.target", "system.slice"]),
+        ),
+        (
+            SOCKET_UNIT,
+            "Requires",
+            json!(["-.mount", "sysinit.target", "system.slice"]),
+        ),
+    ] {
+        for (row, mut host) in arch_rows() {
+            root_from_kernel(&mut host);
+            host.script
+                .replaced
+                .insert((unit, "Unit", property), typed("as", edges.clone()));
+            let (outcome, adapter) = admit(host);
+            assert_eq!(
+                outcome,
+                Err(PlatformReason::Unsupported),
+                "{unit} {property} {row}"
+            );
+            let (named, detail) = adapter.report().refusal.clone().expect("named");
+            assert_eq!(named, format!("Unit.{property}"), "{unit} {row}");
+            assert!(detail.contains("-.mount"), "{detail}");
+        }
+    }
+}
+
+/// The mount unit is read like irlumed's own: an object naming another
+/// unit is not it, and a property the manager does not answer leaves the
+/// edge unverified.
+#[test]
+fn a_mount_edge_the_manager_cannot_show_is_refused() {
+    let wants = |host: &mut Scripted| {
+        arch_capable(host);
+        mounted(host, &["var.mount"]);
+        service(
+            "Unit",
+            "Wants",
+            typed(
+                "as",
+                json!(["-.mount", "irlumed.socket", "tmp.mount", "var.mount"]),
+            ),
+        )(host);
+    };
+    for (name, prepare, expected) in [
+        (
+            "another unit's object",
+            Box::new(|host: &mut Scripted| {
+                host.script.mount_ids.insert("var.mount", "var-tmp.mount");
+            }) as Mutation,
+            PlatformReason::Unsupported,
+        ),
+        (
+            "no FragmentPath",
+            Box::new(|host: &mut Scripted| {
+                host.script
+                    .mount_missing
+                    .insert(("var.mount", "FragmentPath"));
+            }),
+            PlatformReason::Unverified,
+        ),
+        (
+            "no LoadState",
+            Box::new(|host: &mut Scripted| {
+                host.script.mount_missing.insert(("var.mount", "LoadState"));
+            }),
+            PlatformReason::Unverified,
+        ),
+    ] {
+        let mut host = Scripted::on(ARCH_262, &ARCH);
+        wants(&mut host);
+        prepare(&mut host);
+        let (outcome, adapter) = admit(host);
+        assert_eq!(outcome, Err(expected), "{name}");
+        assert_eq!(
+            adapter.report().refusal.clone().expect("named").0,
+            "Unit.Wants",
+            "{name}"
         );
     }
 }

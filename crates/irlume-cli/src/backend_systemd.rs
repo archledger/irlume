@@ -849,6 +849,11 @@ impl<H: Host> Systemd<H> {
         // paths out. Every other name is compared exactly, once each.
         let wanted_mounts = mount_units(wants_mounts, true);
         let found = self.names(object, "Unit", "Unit.Wants")?;
+        let derived: Vec<String> = found
+            .iter()
+            .filter(|name| wanted_mounts.contains(name))
+            .cloned()
+            .collect();
         let fixed = found
             .iter()
             .map(String::as_str)
@@ -860,6 +865,9 @@ impl<H: Host> Systemd<H> {
                     "the loaded unit has different dependencies from the stock unit".to_owned(),
                 ),
             ));
+        }
+        for mount in &derived {
+            self.derived_mount("Unit.Wants", mount)?;
         }
         for (property, expected) in [
             ("Unit.RequiresMountsFor", mounts),
@@ -909,7 +917,66 @@ impl<H: Host> Systemd<H> {
                 ),
             ));
         }
+        // Every mount the stock table admits only as a path-derived edge, the
+        // root's optional one included; a base requirement is fixed.
+        for mount in requires.iter().filter(|unit| {
+            !base.contains(&unit.as_str())
+                && unit.ends_with(".mount")
+                && (allowed_mounts.contains(unit)
+                    || stock.optional_requires.contains(&unit.as_str()))
+        }) {
+            self.derived_mount("Unit.Requires", mount)?;
+        }
         Ok(requires)
+    }
+
+    /// Admit a mount edge only where systemd itself derives it from the
+    /// unit's paths. `unit_add_mount_dependencies` (`src/core/unit.c`) and
+    /// `mount_add_mount_dependencies` (`src/core/mount.c`), the same in
+    /// v252 and v262.2, add `After` to every loaded mount of a path prefix
+    /// and the pulling `Wants` or `Requires` only when that mount unit is
+    /// loaded with a unit file (`fragment_path`); its active state does not
+    /// enter. The manager publishes no origin per edge, but an edge to a
+    /// mount it holds so is one it adds anyway, so the effective edges are
+    /// then the stock unit's whoever also named them. Any other mount edge
+    /// came from configuration: a host whose path is not on its own mount
+    /// loads no such unit, or loads it without a file. `mount_verify`
+    /// refuses to load a mount whose `Where=` does not match its name.
+    fn derived_mount(
+        &mut self,
+        edge: &'static str,
+        mount: &str,
+    ) -> Result<(), (&'static str, Unread)> {
+        let not_derived = |detail: String| {
+            (
+                edge,
+                Unread::Manager(format!(
+                    "{mount} is not a mount systemd derives for the stock unit's paths: {detail}"
+                )),
+            )
+        };
+        let object = self
+            .unit_path(mount)
+            .map_err(|error| (edge, error))?
+            .ok_or_else(|| not_derived("it is not loaded".to_owned()))?;
+        let read = |this: &mut Self, member: &str| {
+            this.text(&object, member).map_err(|error| match error {
+                Unread::Manager(detail) => not_derived(detail),
+                error => (edge, error),
+            })
+        };
+        let id = read(self, "Id")?;
+        if id != mount {
+            return Err(not_derived(format!("its object names {id}")));
+        }
+        let load_state = read(self, "LoadState")?;
+        if load_state != "loaded" {
+            return Err(not_derived(format!("it is {load_state}")));
+        }
+        if read(self, "FragmentPath")?.is_empty() {
+            return Err(not_derived("it has no unit file".to_owned()));
+        }
+        Ok(())
     }
 
     fn service(&mut self, object: &str) -> Result<Service, (&'static str, Unread)> {

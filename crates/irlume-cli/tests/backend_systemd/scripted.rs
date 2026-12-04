@@ -90,6 +90,16 @@ pub(super) struct Script {
     pub pacman_conf_replaced: bool,
     /// The manager has no unit of this name loaded.
     pub unloaded: BTreeSet<&'static str>,
+    /// The mount units the manager holds, by name: their `LoadState` and
+    /// `FragmentPath` (empty for none). A name not here is not loaded.
+    /// [`Scripted::on`] starts from the two mounts both captures' edges
+    /// name, `-.mount` and `tmp.mount`, each loaded from a unit file, as
+    /// systemd's derivation of those edges requires.
+    pub mounts: BTreeMap<&'static str, (&'static str, &'static str)>,
+    /// The mount object of this name answers this `Id` instead.
+    pub mount_ids: BTreeMap<&'static str, &'static str>,
+    /// Mount properties, by unit and member, the manager does not answer.
+    pub mount_missing: BTreeSet<(&'static str, &'static str)>,
     /// A stop of this unit is refused, as a failed job is.
     pub stop_refused: BTreeSet<&'static str>,
     /// A stop of this unit is accepted and changes nothing.
@@ -279,6 +289,10 @@ impl Scripted {
         let script = Script {
             root: true,
             architecture: Some(family.package_manager.architecture_query().2),
+            mounts: BTreeMap::from([
+                ("-.mount", ("loaded", "/run/systemd/generator/-.mount")),
+                ("tmp.mount", ("loaded", "/usr/lib/systemd/system/tmp.mount")),
+            ]),
             ..Script::default()
         };
         Self {
@@ -468,6 +482,15 @@ impl Scripted {
             .map(|unit| (unit.to_owned(), "loaded"))
     }
 
+    /// The mount unit whose object `path` is.
+    fn mount_at(&self, path: &str) -> Option<&'static str> {
+        self.script
+            .mounts
+            .keys()
+            .copied()
+            .find(|name| mount_object(name) == path)
+    }
+
     fn unit(&self, path: &str) -> Option<&'static str> {
         [SERVICE_UNIT, SOCKET_UNIT]
             .into_iter()
@@ -561,6 +584,32 @@ impl Scripted {
                         None => failure("Unknown property.\n"),
                     };
                 }
+                if let Some(mount) = self.mount_at(path) {
+                    let member = |name: &str| format!("{BUS}.Unit {name}");
+                    let text = |data: &str| {
+                        success(
+                            serde_json::json!({"type": "s", "data": data})
+                                .to_string()
+                                .as_bytes(),
+                        )
+                    };
+                    let (load_state, fragment) = self.script.mounts[mount];
+                    if self
+                        .script
+                        .mount_missing
+                        .iter()
+                        .any(|&(unit, member)| (unit, member) == (mount, property))
+                    {
+                        return failure("Unknown property.\n");
+                    }
+                    let id = self.script.mount_ids.get(mount).copied().unwrap_or(mount);
+                    return match format!("{interface} {property}") {
+                        line if line == member("Id") => text(id),
+                        line if line == member("LoadState") => text(load_state),
+                        line if line == member("FragmentPath") => text(fragment),
+                        other => panic!("a mount property outside the contract: {other}"),
+                    };
+                }
                 if let Some((unit, load_state)) = self.display_manager_at(path) {
                     let text = |data: &str| {
                         success(
@@ -616,7 +665,9 @@ impl Scripted {
                             return failure(&format!("Unit {name} not loaded.\n"));
                         }
                         let captured = &self.fixture["display_manager"];
-                        let path = if [SERVICE_UNIT, SOCKET_UNIT].contains(name) {
+                        let path = if self.script.mounts.contains_key(name) {
+                            Some(mount_object(name))
+                        } else if [SERVICE_UNIT, SOCKET_UNIT].contains(name) {
                             self.fixture["RUNNING"][name]["object_path"]
                                 .as_str()
                                 .map(str::to_owned)
@@ -766,6 +817,14 @@ fn object_of(unit: &str) -> String {
     format!(
         "/org/freedesktop/systemd1/unit/{}",
         unit.replace('.', "_2e")
+    )
+}
+
+/// The object path systemd gives a mount unit name, which escapes `-` too.
+fn mount_object(unit: &str) -> String {
+    format!(
+        "/org/freedesktop/systemd1/unit/{}",
+        unit.replace('-', "_2d").replace('.', "_2e")
     )
 }
 

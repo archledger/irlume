@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use super::backend_systemd::admit::{Identity, DISPLAY_MANAGER, SERVICE_UNIT, SOCKET_UNIT};
 use super::backend_systemd::pam::{record_error, CheckError, ShippedFile, ShippedRecord, Wiring};
-use super::backend_systemd::{Tool, BUS, CHECKER_FLAG, MANAGER};
+use super::backend_systemd::{LightDmMounts, Tool, BUS, CHECKER_FLAG, MANAGER};
 
 /// The digest a shared stack answers with when a test does not say.
 pub(super) const PAM_DIGEST: &str =
@@ -157,6 +157,9 @@ pub(super) struct Script {
     /// The file of LightDM's private view that fails, and how. `None`: the
     /// view validates.
     pub pam_view: Option<(&'static str, io::ErrorKind)>,
+    pub lightdm_mounts: VecDeque<Result<LightDmMounts, io::ErrorKind>>,
+    pub lightdm_invocations: VecDeque<u8>,
+    pub lightdm_mounts_lost_when_stopped: bool,
     /// The view's failure is the package-record lookup's, not the file's.
     pub pam_view_record: bool,
     /// What the drop-in's package record says of its bytes.
@@ -206,6 +209,27 @@ pub(super) struct Scripted {
 }
 
 impl Scripted {
+    pub(super) fn observe_running_lightdm(&mut self) {
+        use serde_json::json;
+        for (interface, property, kind, value) in [
+            ("Unit", "ActiveState", "s", json!("active")),
+            ("Unit", "SubState", "s", json!("running")),
+            ("Service", "MainPID", "u", json!(42)),
+            ("Unit", "InvocationID", "ay", json!(vec![1; 16])),
+            (
+                "Service",
+                "ExecMainStartTimestampMonotonic",
+                "t",
+                json!(123_456),
+            ),
+        ] {
+            self.script.replaced.insert(
+                ("lightdm.service", interface, property),
+                json!({"type": kind, "data": value}),
+            );
+        }
+    }
+
     /// The capture as published, both units running.
     pub(super) fn running() -> Self {
         Self::on(BOOKWORM_252, &DEBIAN_12)
@@ -630,7 +654,16 @@ impl Scripted {
     /// A property of LightDM's unit: a test's replacement, the capture's
     /// `display_manager_unit`, or the configuration the packaged drop-in
     /// gives it, synthesized because no LightDM host was captured.
-    fn lightdm_property(&self, interface: &str, property: &str) -> Output {
+    fn lightdm_property(&mut self, interface: &str, property: &str) -> Output {
+        if (interface, property) == ("Unit", "InvocationID") {
+            if let Some(byte) = self.script.lightdm_invocations.pop_front() {
+                return success(
+                    serde_json::json!({"type": "ay", "data": vec![byte; 16]})
+                        .to_string()
+                        .as_bytes(),
+                );
+            }
+        }
         let keyed = |key: &(&'static str, &'static str, &'static str)| {
             *key == ("lightdm.service", interface, property)
         };
@@ -644,6 +677,14 @@ impl Scripted {
             return success(value.to_string().as_bytes());
         }
         let value = match (interface, property) {
+            ("Unit", "ActiveState") => serde_json::json!({"type": "s", "data": "inactive"}),
+            ("Unit", "SubState") => serde_json::json!({"type": "s", "data": "dead"}),
+            ("Unit", "Job") => serde_json::json!({"type": "(uo)", "data": [0, "/"]}),
+            ("Unit", "InvocationID") => serde_json::json!({"type": "ay", "data": []}),
+            ("Service", "MainPID") => serde_json::json!({"type": "u", "data": 0}),
+            ("Service", "ExecMainStartTimestampMonotonic") => {
+                serde_json::json!({"type": "t", "data": 0})
+            }
             ("Unit", "DropInPaths") => serde_json::json!({
                 "type": "as",
                 "data": ["/usr/lib/systemd/system/lightdm.service.d/50-irlume-pam.conf"],
@@ -1081,6 +1122,22 @@ impl super::backend_systemd::Host for Scripted {
             Some((file, kind)) => Err((PathBuf::from(file), io::Error::from(kind))),
             None => Ok(()),
         }
+    }
+
+    fn lightdm_mounts(&mut self, pid: u32) -> io::Result<LightDmMounts> {
+        self.log.push(format!("lightdm-mounts:{pid}"));
+        if self.script.lightdm_mounts_lost_when_stopped {
+            return if self.phase(SERVICE_UNIT) == Phase::Stopped {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                Ok(vec![((1, 2), 3)])
+            };
+        }
+        self.script
+            .lightdm_mounts
+            .pop_front()
+            .unwrap_or(Err(io::ErrorKind::NotFound))
+            .map_err(io::Error::from)
     }
 
     fn shipped_file(&mut self, path: &str, _record: ShippedRecord<'_>) -> io::Result<ShippedFile> {

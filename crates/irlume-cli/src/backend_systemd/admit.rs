@@ -248,7 +248,7 @@ const MS_REC: u64 = 16384;
 
 /// The read-only binds the drop-in declares, in its order: source,
 /// destination and whether a missing source is ignored (`-`).
-const LIGHTDM_BINDS: [(&str, &str, bool); 4] = [
+pub(super) const LIGHTDM_BINDS: [(&str, &str, bool); 4] = [
     ("/etc/pam.d", "/run/irlume-lightdm-source/etc", false),
     ("/usr/lib/pam.d", "/run/irlume-lightdm-source/vendor", true),
     ("/run/irlume-lightdm/pam.d", "/etc/pam.d", false),
@@ -745,8 +745,8 @@ pub(crate) fn admit(
             };
             match family.row(&seen.unit) {
                 Some(row) => {
-                    // LightDM's view is mounted only while its unit carries
-                    // what the packaged drop-in declares.
+                    // Check the loaded configuration here; the PAM check
+                    // separately verifies a running LightDM's mounts.
                     if row.pam == PamWiring::LightDmPrivateView {
                         let Some(unit) = &snapshot.lightdm else {
                             return refuse(

@@ -110,6 +110,13 @@ names each check it could not perform because its file needs root
 (`Not checked here (needs root): <check> (<file>)`); preflight, run by
 root, performs those.
 
+For LightDM, preflight confirms that the running login manager has mounted
+the prepared private PAM view and its source directories. Preparing the view
+on disk does not update an already running LightDM. If preflight asks you
+to restart LightDM, save your work first: the restart ends active graphical
+sessions. When LightDM is stopped, preflight checks the prepared view for
+the next start. Switching back to Hybrid does not require this check.
+
 ### Doctor TPM transport
 
 The root-only `tpm-endorsement` check in `irlume doctor` and `irlume doctor

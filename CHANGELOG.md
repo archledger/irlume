@@ -342,6 +342,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- LiteRT preflight verifies that a running LightDM has mounted the prepared
+  private PAM view and its source directories. It asks for a LightDM restart
+  when those mounts cannot be verified. Switching back to Hybrid is unchanged
+  (ADR-0043 §6).
+
 - `irlume doctor` and the journal name known software TPMs behind
   irlumed's transport. Hardware needs the offline endorsement check
   to pass; a device node alone proves neither kind. The classification

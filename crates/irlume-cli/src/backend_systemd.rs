@@ -16,6 +16,8 @@
 pub(crate) mod admit;
 #[path = "backend_systemd/capture.rs"]
 pub(crate) mod capture;
+#[path = "backend_systemd/lightdm.rs"]
+mod lightdm;
 #[path = "backend_systemd/pam.rs"]
 pub(crate) mod pam;
 #[path = "backend_systemd/typed.rs"]
@@ -232,6 +234,9 @@ impl Tool {
     }
 }
 
+/// The source directory identity and destination mount ID for each present bind.
+pub(crate) type LightDmMounts = Vec<(Identity, u64)>;
+
 /// Everything the adapter does outside its own decisions. The installed
 /// system implements it; a test replays the capture through it.
 pub(crate) trait Host {
@@ -302,6 +307,9 @@ pub(crate) trait Host {
         record: ShippedRecord<'_>,
         module: &Path,
     ) -> Result<(), (PathBuf, io::Error)>;
+    /// Check the prepared PAM view and its source binds in LightDM's own
+    /// mount namespace without entering it.
+    fn lightdm_mounts(&mut self, pid: u32) -> io::Result<LightDmMounts>;
     /// What the file at `path`, opened through trusted directories, is to
     /// its package record.
     fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile>;
@@ -347,6 +355,9 @@ pub(crate) enum AdmissionMode {
     /// Root's preflight and switch: every check is mandatory, and any
     /// error refuses, `PermissionDenied` included.
     Preflight,
+    /// Restore the daemon that ran before an uncommitted switch failed.
+    /// LightDM's live mounts only gate a new LiteRT selection.
+    Resume,
     /// The read-only status any user may ask for: an input that fails with
     /// `PermissionDenied` is a check not performed here, named in
     /// [`StatusAdmission::unperformed`], and every other check still
@@ -1189,6 +1200,17 @@ impl<H: Host> Systemd<H> {
         })
     }
 
+    fn lightdm_launch(&mut self, object: &str) -> Result<(State, Vec<typed::Typed>, u64), Unread> {
+        let state = self.state(object, true).map_err(|(property, error)| {
+            Unread::Manager(format!("{property}: {}", error.detail()))
+        })?;
+        let invocation = self.get(object, "Unit", "InvocationID", "ay")?.list()?;
+        let started = self
+            .get(object, "Service", "ExecMainStartTimestampMonotonic", "t")?
+            .uint()?;
+        Ok((state, invocation, started))
+    }
+
     /// The database directory `manager`'s own query names, or what the
     /// query answered instead.
     fn database_dir(&mut self, manager: PackageManager) -> Result<PathBuf, String> {
@@ -1382,7 +1404,7 @@ impl<H: Host> Systemd<H> {
                             file: PathBuf::from(DAEMON_PATH),
                         });
                     }
-                    AdmissionMode::Status | AdmissionMode::Preflight => {
+                    AdmissionMode::Status | AdmissionMode::Preflight | AdmissionMode::Resume => {
                         return Err(Refusal::new(
                             Unverified,
                             "daemon",
@@ -1544,6 +1566,53 @@ impl<H: Host> Systemd<H> {
                         ),
                     ));
                 }
+                let object = &snapshot
+                    .display_manager
+                    .as_ref()
+                    .ok_or_else(|| Refusal::new(Unverified, row.unit, "LightDM was not observed"))?
+                    .object;
+                let observe_error =
+                    |error: Unread| Refusal::new(Unverified, row.unit, error.detail());
+                let launch = if mode == AdmissionMode::Resume {
+                    None
+                } else {
+                    Some(self.lightdm_launch(object).map_err(observe_error)?)
+                };
+                let mounts = match &launch {
+                    Some((state, invocation, started)) if !state.dead() => {
+                        let pid = state.main_pid.filter(|pid| *pid > 1);
+                        let Some(pid) = pid.filter(|_| {
+                            state.active()
+                                && state.sub == "running"
+                                && state.job.is_none()
+                                && invocation.len() == 16
+                                && invocation.iter().any(|byte| *byte != typed::Typed::Uint(0))
+                                && *started != 0
+                        }) else {
+                            return Err(Refusal::new(
+                                Unverified,
+                                row.unit,
+                                "LightDM is neither stopped nor confirmed running without a pending job",
+                            ));
+                        };
+                        match self.host.lightdm_mounts(pid) {
+                            Ok(identities) => Some((pid, identities)),
+                            Err(error)
+                                if mode == AdmissionMode::Status
+                                    && !self.host.root()
+                                    && error.kind() == io::ErrorKind::PermissionDenied =>
+                            {
+                                unperformed.push(Unperformed {
+                                    check: "running LightDM PAM mounts",
+                                    file: PathBuf::from(format!("/proc/{pid}/root")),
+                                });
+                                None
+                            }
+                            Err(error) => return Err(lightdm_mount_refusal(row.unit, &error)),
+                        }
+                    }
+                    _ => None,
+                };
                 let module = Path::new(view_module(family.package_manager));
                 match self.host.pam_view(&record, module) {
                     Ok(()) => {}
@@ -1555,6 +1624,8 @@ impl<H: Host> Systemd<H> {
                         if error.kind() == io::ErrorKind::NotFound && !is_record_error(&error) {
                             let remedy = if file == module {
                                 VIEW_MODULE_MISSING
+                            } else if launch.as_ref().is_some_and(|(state, ..)| state.active()) {
+                                "LightDM's private PAM view is not prepared: restart LightDM, which prepares and mounts it and ends active graphical sessions"
                             } else {
                                 VIEW_NOT_PREPARED
                             };
@@ -1574,6 +1645,28 @@ impl<H: Host> Systemd<H> {
                                 single_line(&format!("{name}: {error}")),
                             ));
                         }
+                    }
+                }
+                if let Some((pid, before)) = mounts {
+                    let after = self
+                        .host
+                        .lightdm_mounts(pid)
+                        .map_err(|error| lightdm_mount_refusal(row.unit, &error))?;
+                    if after != before {
+                        return Err(Refusal::new(
+                            Unverified,
+                            row.unit,
+                            "LightDM's private PAM mounts changed during admission; retry once they have settled",
+                        ));
+                    }
+                }
+                if let Some(before) = launch {
+                    if self.lightdm_launch(object).map_err(observe_error)? != before {
+                        return Err(Refusal::new(
+                            Unverified,
+                            row.unit,
+                            "LightDM changed state or invocation during admission; retry once it has settled",
+                        ));
                     }
                 }
             }
@@ -2332,7 +2425,7 @@ impl<H: Host> Systemd<H> {
         let deadline = self.host.now() + RESUME_SETTLE_TIMEOUT;
         self.wait_until = Some(deadline);
         let result = loop {
-            match self.read_admission(false, AdmissionMode::Preflight) {
+            match self.read_admission(false, AdmissionMode::Resume) {
                 Ok((admitted, daemon, _)) if self.host.now() < deadline => {
                     break Ok((admitted, daemon))
                 }
@@ -2372,6 +2465,16 @@ impl<H: Host> Systemd<H> {
 
 fn file_identity(file: &File) -> io::Result<Identity> {
     file.metadata().map(|meta| (meta.dev(), meta.ino()))
+}
+
+fn lightdm_mount_refusal(unit: &str, error: &io::Error) -> Refusal {
+    Refusal::new(
+        PlatformReason::Unverified,
+        unit,
+        single_line(&format!(
+            "cannot confirm the running LightDM's private PAM mounts: {error}; restart LightDM before retrying (this ends active graphical sessions)"
+        )),
+    )
 }
 
 /// Why the checker refused, from its exit and its own last line.
@@ -2658,6 +2761,10 @@ impl Host for Installed {
         module: &Path,
     ) -> Result<(), (PathBuf, io::Error)> {
         (self.view)(Path::new("/"), &trusted_bytes, record, module)
+    }
+
+    fn lightdm_mounts(&mut self, pid: u32) -> io::Result<LightDmMounts> {
+        lightdm::check_mounts(pid)
     }
 
     fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile> {

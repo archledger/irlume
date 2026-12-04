@@ -373,6 +373,24 @@ fn a_busy_manager_after_stop_gets_a_bounded_resume_window() {
 }
 
 #[test]
+fn lost_lightdm_mount_evidence_aborts_new_selection_and_resumes_previous_daemon() {
+    let mut host = Scripted::running();
+    serving(&mut host);
+    host.observe_running_lightdm();
+    host.script.lightdm_mounts_lost_when_stopped = true;
+    let (outcome, adapter) = switch(host, Backend::LiteRt, true);
+    assert!(
+        matches!(outcome, Err(ActivationError::Recheck(_))),
+        "{outcome:?}"
+    );
+    assert!(adapter.host.published.is_empty());
+    assert!(adapter
+        .host
+        .asked("run:Systemctl --system start irlumed.service"));
+    assert!(matches!(adapter.host.record, Ok(record) if record == Selection::default()));
+}
+
+#[test]
 fn a_failed_recheck_before_the_commit_publishes_nothing_and_resumes() {
     let new_drop_in = || {
         typed(

@@ -2818,6 +2818,103 @@ fn a_shared_stack_that_is_not_the_recipe_is_refused_naming_the_command() {
 }
 
 #[test]
+fn a_prepared_lightdm_view_does_not_admit_an_unverified_running_invocation() {
+    for make in [Scripted::running as fn() -> Scripted, arch_lightdm] {
+        let running = || {
+            let mut host = make();
+            host.observe_running_lightdm();
+            host
+        };
+        for (reason, property, detail) in refused_both(running) {
+            assert_eq!(reason, PlatformReason::Unverified);
+            assert_eq!(property, "lightdm.service");
+            assert!(detail.contains("restart LightDM"), "{detail}");
+            assert!(!detail.contains("lightdm-prestart"), "{detail}");
+        }
+    }
+}
+
+#[test]
+fn active_lightdm_requires_stable_mounts_and_invocation() {
+    for make in [Scripted::running as fn() -> Scripted, arch_lightdm] {
+        let running = || {
+            let mut host = make();
+            host.observe_running_lightdm();
+            host.script.lightdm_mounts = [Ok(vec![((1, 2), 3)]), Ok(vec![((1, 2), 3)])].into();
+            host
+        };
+        admission_for_status(&mut running()).expect("the current mounts match");
+        assert_eq!(admit(running()).0, Ok(()));
+
+        let restarted = || {
+            let mut host = running();
+            host.script.lightdm_invocations = [1, 2].into();
+            host
+        };
+        for (reason, property, detail) in refused_both(restarted) {
+            assert_eq!(reason, PlatformReason::Unverified);
+            assert_eq!(property, "lightdm.service");
+            assert!(detail.contains("changed state or invocation"), "{detail}");
+        }
+
+        let remounted = || {
+            let mut host = running();
+            host.script.lightdm_mounts[1] = Ok(vec![((1, 2), 4)]);
+            host
+        };
+        for (reason, property, detail) in refused_both(remounted) {
+            assert_eq!(reason, PlatformReason::Unverified);
+            assert_eq!(property, "lightdm.service");
+            assert!(detail.contains("mounts changed"), "{detail}");
+        }
+    }
+}
+
+#[test]
+fn lightdm_mounts_status_names_a_permission_denial_but_preflight_refuses() {
+    let unreadable = || {
+        let mut host = Scripted::running();
+        host.observe_running_lightdm();
+        host.script.lightdm_mounts = [Err(std::io::ErrorKind::PermissionDenied)].into();
+        host
+    };
+    let mut unprivileged = unreadable();
+    unprivileged.script.root = false;
+    let status = admission_for_status(&mut unprivileged).expect("other checks admit");
+    assert_eq!(
+        status.unperformed,
+        [Unperformed {
+            check: "running LightDM PAM mounts",
+            file: "/proc/42/root".into(),
+        }]
+    );
+    assert_eq!(admit(unreadable()).0, Err(PlatformReason::Unverified));
+}
+
+#[test]
+fn lightdm_in_transition_is_not_admitted_as_stopped() {
+    for active in ["activating", "deactivating", "reloading"] {
+        let transition = || {
+            let mut host = Scripted::running();
+            host.script.replaced.insert(
+                ("lightdm.service", "Unit", "ActiveState"),
+                typed("s", json!(active)),
+            );
+            host
+        };
+        for (reason, property, _) in refused_both(transition) {
+            assert_eq!(reason, PlatformReason::Unverified, "{active}");
+            assert_eq!(property, "lightdm.service", "{active}");
+        }
+        let mut hybrid = Systemd::new(transition(), Backend::Hybrid);
+        hybrid
+            .supported_platform()
+            .expect("Hybrid recovery is independent");
+        assert!(!hybrid.host.asked("lightdm-mounts"));
+    }
+}
+
+#[test]
 fn the_lightdm_rows_check_only_the_view_file() {
     let prepare = "LightDM's private PAM view is not prepared: run sudo irlume login lightdm-prestart lightdm.service, or restart LightDM, which runs it first";
     for (row, make) in [

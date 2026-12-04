@@ -111,11 +111,13 @@ of install they used to admit. Both fail closed and affect LiteRT only;
   `pam_irlume_view.so` detach module must match their package records.
   The generated view itself (its policy, root files, the stacks they
   include and the retained module copy) is validated separately through
-  trusted reads. An install whose view is missing or untrusted is not
-  admitted until the view is regenerated with
-  `sudo irlume login lightdm-prestart lightdm.service`. A LightDM restart
-  also regenerates it, but ends every running graphical session; prefer
-  the command. To roll back, follow
+  trusted reads. If LightDM is stopped, prepare the view with
+  `sudo irlume login lightdm-prestart lightdm.service`. If LightDM is running,
+  its current invocation must have the prepared PAM view and source
+  directories mounted read-only. Preparing files or reloading systemd
+  does not update those mounts. If they are missing or stale, restart
+  LightDM to prepare and mount the view. Save your work first: this ends
+  active graphical sessions. To roll back, follow
   [Rollback and legacy downgrade](#rollback-and-legacy-downgrade): confirm
   active Hybrid before any package replacement, and run its legacy
   downgrade check before replacing the capable base with a stable-only
@@ -254,10 +256,10 @@ The next step depends on the row.
   irlume writes; run `sudo irlume login enable --apply` to record it.
 - LightDM (`arch-lightdm`): admission checks the private PAM view, as
   [Debian 12 admission tightening](#debian-12-admission-tightening)
-  describes, not a recorded recipe. A LightDM that has not started since
-  the install has no view yet, so prepare it before preflight:
-  `sudo irlume login lightdm-prestart lightdm.service`. A LightDM restart
-  also prepares it, but ends every running graphical session.
+  describes, rather than a recorded recipe. Prepare the view before
+  preflight when LightDM is stopped. For running LightDM, preflight
+  verifies the actual mounts; restart it if preflight reports missing
+  or stale mounts.
 
 Then run the preflight:
 

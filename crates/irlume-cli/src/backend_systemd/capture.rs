@@ -192,6 +192,10 @@ impl<H: Host> Host for Recording<H> {
         self.inner.pam_view(record, module)
     }
 
+    fn lightdm_mounts(&mut self, pid: u32) -> io::Result<super::LightDmMounts> {
+        self.inner.lightdm_mounts(pid)
+    }
+
     fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile> {
         self.inner.shipped_file(path, record)
     }
@@ -305,6 +309,10 @@ impl<H: Host> Host for &mut H {
         module: &Path,
     ) -> Result<(), (PathBuf, io::Error)> {
         (**self).pam_view(record, module)
+    }
+
+    fn lightdm_mounts(&mut self, pid: u32) -> io::Result<super::LightDmMounts> {
+        (**self).lightdm_mounts(pid)
     }
 
     fn shipped_file(&mut self, path: &str, record: ShippedRecord<'_>) -> io::Result<ShippedFile> {

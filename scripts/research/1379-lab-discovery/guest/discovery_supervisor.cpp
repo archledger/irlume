@@ -1650,7 +1650,7 @@ void run_launch(const RgbCase &c, uint32_t n, const book2lab::BoundPath &home, c
     event("LAUNCHER_FDS " + launcher_fds(l));
     const std::string params = std::string("rgb-phase v1 case=") + c.name + " launch=" + std::to_string(n) +
                                " home=" + home.path + " home-id=" + id_word(home) + " verdict=" + verdict.path +
-                               " verdict-id=" + id_word(verdict) + " frames=16 deadline-ms=10000\n";
+                               " verdict-id=" + id_word(verdict) + " frames=16 deadline-ms=30000\n";
     const bool sent = write(l.params, params.data(), params.size()) == static_cast<ssize_t>(params.size());
     close(l.params);
     std::string line;
@@ -1740,6 +1740,71 @@ void run_launch(const RgbCase &c, uint32_t n, const book2lab::BoundPath &home, c
                                 "signal=" + std::to_string(WTERMSIG(wstatus))));
 }
 
+bool set_link_effect(const std::vector<MediaNode> &media, const std::vector<book2lab::Snapshot> &tops,
+                     const book2lab::Effect &e)
+{
+    const MediaNode *node = find_role(media, tops, e.role);
+    if (!node)
+        return false;
+    const book2lab::Snapshot &t = tops[static_cast<size_t>(node - media.data())];
+    auto entity = [&](const std::string &wanted) -> uint32_t {
+        for (const auto &ent : t.entities) {
+            std::string lbl;
+            if (book2lab::label(ent.name, &lbl) && lbl == wanted)
+                return ent.id;
+        }
+        return 0;
+    };
+    const uint32_t src = entity(e.entity), dst = entity(e.sink);
+    const media_v2_pad *src_pad = nullptr, *dst_pad = nullptr;
+    for (const auto &p : t.pads) {
+        if (p.entity_id == src && p.index == e.pad)
+            src_pad = &p;
+        if (p.entity_id == dst && p.index == e.sink_pad)
+            dst_pad = &p;
+    }
+    bool found = false, immutable = false;
+    for (const auto &l : t.links) {
+        if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) == MEDIA_LNK_FL_DATA_LINK && src_pad && dst_pad &&
+            l.source_id == src_pad->id && l.sink_id == dst_pad->id) {
+            found = true;
+            immutable = (l.flags & MEDIA_LNK_FL_IMMUTABLE) != 0;
+            break;
+        }
+    }
+    if (!src || !dst || !found || immutable || enter_group(kInventory, getpid()) != 0)
+        return false;
+    media_link_desc desc {};
+    desc.source = {src, static_cast<uint16_t>(e.pad), MEDIA_PAD_FL_SOURCE, {}};
+    desc.sink = {dst, static_cast<uint16_t>(e.sink_pad), MEDIA_PAD_FL_SINK, {}};
+    desc.flags = e.flags;
+    const int fd = open_bracketed(*node, O_RDWR);
+    const bool ok = fd >= 0 && ioctl(fd, MEDIA_IOC_SETUP_LINK, &desc) == 0;
+    if (fd >= 0)
+        close(fd);
+    return enter_group(QUARANTINE, getpid()) == 0 && ok;
+}
+
+void reset_front_links(const book2lab::Reservation &contract, const book2lab::Reservation &r,
+                       const std::vector<MediaNode> &media)
+{
+    std::vector<book2lab::Snapshot> live;
+    if (!read_media(media, live))
+        fail("RESET_TOPOLOGY");
+    for (const book2lab::Effect &e : book2lab::contract_link_resets(contract, live))
+        if (!set_link_effect(media, live, e))
+            fail("RESET_LINKS");
+    std::vector<book2lab::Snapshot> after;
+    if (!read_media(media, after) || !book2lab::match_contract_graph(contract, after).ok)
+        fail("RESET_GRAPH");
+    for (const auto &t : after) {
+        const std::string role = book2lab::role_for_driver(t.info.driver);
+        if ((role != "cio2" && role != "imgu") ||
+            !book2lab::compare_graph(r, role == "cio2" ? book2lab::Role::Cio2 : book2lab::Role::Imgu, t, {}).ok)
+            fail("RESET_GRAPH");
+    }
+}
+
 // An RGB case: reserve, bind the launches, set VBLANK, arm the faults, then each launch in turn.
 // No classification yet: the receipt carries the records, and the outcome is unjudged.
 void run_rgb_case(const RgbCase &c, const std::vector<MediaNode> &media, const std::vector<book2lab::Snapshot> &tops)
@@ -1785,8 +1850,11 @@ void run_rgb_case(const RgbCase &c, const std::vector<MediaNode> &media, const s
     // The last supervisor record before the first launch: proof the observer logs in this boot.
     if (!write_file(std::string(kDebug) + "/control", "canary\n"))
         fail("CONTROL_CANARY");
-    for (const auto &[n, pair] : bindings)
+    for (const auto &[n, pair] : bindings) {
+        if (n > 1)
+            reset_front_links(*contract, r, media);
         run_launch(c, n, pair.first, pair.second);
+    }
 }
 
 } // namespace

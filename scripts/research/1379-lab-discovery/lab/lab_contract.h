@@ -144,6 +144,10 @@ std::string serialize(const Reservation &r);
 Verdict compare_graph(const Reservation &r, Role role, const Snapshot &s, const EffectLedger &ledger);
 Verdict check_front(const Reservation &r);
 Verdict match_contract_graph(const Reservation &contract, const std::vector<Snapshot> &tops);
+// Link updates needed to restore every mutable, granted link whose live flags
+// differ from the contract's. Ungranted, immutable and already-matching links
+// are never returned. Sorted deterministically.
+std::vector<Effect> contract_link_resets(const Reservation &contract, const std::vector<Snapshot> &tops);
 // Each listed effect in the form the simulated driver logs it.
 std::vector<std::string> driver_records(const Reservation &r);
 

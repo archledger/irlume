@@ -44,8 +44,11 @@ constexpr const char *kReservationPath = "/run/book2-lab/reservation";
 // The reserved camera of the lab's contract: the front sensor.
 constexpr const char *kModel = "ov5693";
 constexpr unsigned int kBuffers = 4;
-// A burst ends when no frame completes for this long.
-constexpr std::chrono::seconds kFrameDeadline(3);
+// The pinned CIO2 driver places the first buffer queued after STREAMON two entries past
+// the read pointer (ipu3-cio2.c:932-945), so frame 0 lands on frame 2 (~3.2 s at VBLANK
+// 63591), past a 3 s wait; subsequent frames arrive every ~1.05 s.
+constexpr std::chrono::seconds kFirstFrameDeadline(6);
+constexpr std::chrono::seconds kNextFrameDeadline(3);
 // The helper decides convergence itself: the IPA reports no AeState. The
 // burst ends early once this many frames in a row carry one exposure and gain.
 constexpr unsigned int kStableFrames = 3;
@@ -133,11 +136,11 @@ struct Completions {
         }
         changed.notify_one();
     }
-    // The next completed request, or nothing once the per-frame deadline has passed.
-    libcamera::Request *next()
+    // The next completed request, or nothing once the deadline has passed.
+    libcamera::Request *next(std::chrono::seconds deadline)
     {
         std::unique_lock<std::mutex> lock(mutex);
-        if (!changed.wait_for(lock, kFrameDeadline, [this] { return !done.empty(); }))
+        if (!changed.wait_for(lock, deadline, [this] { return !done.empty(); }))
             return nullptr;
         libcamera::Request *request = done.front();
         done.pop_front();
@@ -191,7 +194,8 @@ int burst(const Contract &contract, libcamera::Camera &camera, libcamera::Stream
     }
     std::optional<std::pair<int32_t, float>> last;
     while (!capture_error && queued && image.written() < contract.frames) {
-        libcamera::Request *request = completions.next();
+        libcamera::Request *request =
+            completions.next(image.written() == 0 ? kFirstFrameDeadline : kNextFrameDeadline);
         if (!request) {
             capture_error = -ETIMEDOUT;
             break;

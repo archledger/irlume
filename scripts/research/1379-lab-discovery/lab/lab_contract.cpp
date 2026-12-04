@@ -999,6 +999,76 @@ Verdict match_contract_graph(const Reservation &contract, const std::vector<Snap
     return {};
 }
 
+std::vector<Effect> contract_link_resets(const Reservation &contract, const std::vector<Snapshot> &tops)
+{
+    using LinkKey = std::tuple<std::string, std::string, uint32_t, std::string, uint32_t>;
+    std::map<LinkKey, uint32_t> want_flags;
+    for (const std::string &g : contract.graph) {
+        const auto t = split(g);
+        if (t.size() != 5 || t[0] != "link")
+            continue;
+        std::string src, dst;
+        uint32_t src_pad = 0, dst_pad = 0, flags = 0;
+        if (parse_endpoint(t[2], &src, &src_pad) && parse_endpoint(t[3], &dst, &dst_pad) &&
+            parse_u32(t[4], &flags, true))
+            want_flags[{t[1], src, src_pad, dst, dst_pad}] = flags;
+    }
+    std::set<std::string> granted;
+    for (const std::string &g : contract.grants)
+        if (!is_role(g))
+            granted.insert(g);
+
+    std::vector<Effect> resets;
+    for (const Snapshot &t : tops) {
+        const std::string role = role_for_driver(t.info.driver);
+        std::map<uint32_t, std::string> entities;
+        for (const auto &e : t.entities) {
+            std::string name;
+            if (label(e.name, &name))
+                entities[e.id] = std::move(name);
+        }
+        std::map<uint32_t, std::pair<std::string, uint32_t>> pads;
+        for (const auto &p : t.pads) {
+            const auto it = entities.find(p.entity_id);
+            if (it != entities.end())
+                pads[p.id] = {it->second, p.index};
+        }
+        for (const auto &l : t.links) {
+            if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_DATA_LINK)
+                continue;
+            const auto src_it = pads.find(l.source_id), dst_it = pads.find(l.sink_id);
+            if (src_it == pads.end() || dst_it == pads.end())
+                continue;
+            const LinkKey key {role, src_it->second.first, src_it->second.second,
+                               dst_it->second.first, dst_it->second.second};
+            const auto want_it = want_flags.find(key);
+            if (want_it == want_flags.end())
+                continue;
+            if ((l.flags & MEDIA_LNK_FL_IMMUTABLE) || (want_it->second & MEDIA_LNK_FL_IMMUTABLE))
+                continue;
+            if (l.flags == want_it->second)
+                continue;
+            if (!granted.count(src_it->second.first) || !granted.count(dst_it->second.first))
+                continue;
+            Effect e;
+            e.kind = Effect::Kind::Link;
+            e.phase = Phase::Discovery;
+            e.role = role;
+            e.entity = src_it->second.first;
+            e.pad = src_it->second.second;
+            e.sink = dst_it->second.first;
+            e.sink_pad = dst_it->second.second;
+            e.flags = want_it->second;
+            resets.push_back(std::move(e));
+        }
+    }
+    std::sort(resets.begin(), resets.end(), [](const Effect &a, const Effect &b) {
+        return std::tie(a.role, a.entity, a.pad, a.sink, a.sink_pad) <
+               std::tie(b.role, b.entity, b.pad, b.sink, b.sink_pad);
+    });
+    return resets;
+}
+
 Verdict check_media_set(const Reservation &r, const std::vector<std::pair<unsigned, unsigned>> &present)
 {
     std::set<std::pair<unsigned, unsigned>> want, have(present.begin(), present.end());

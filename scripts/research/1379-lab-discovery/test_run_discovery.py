@@ -1110,12 +1110,13 @@ class LabPatchTests(unittest.TestCase):
         # Its replacement resets the links of the camera's own ImgU subdevice, the ones
         # ImgUDevice::enableLinks (imgu.cpp:745) sets, and leaves an immutable link alone as
         # MediaDevice::disableLinks does.
-        for line in ("+\tfor (const MediaPad *pad : imgu->imgu_->entity()->pads()) {",
-                     "+\t\tfor (MediaLink *link : pad->links()) {",
-                     "+\t\t\tif (link->flags() & MEDIA_LNK_FL_IMMUTABLE)",
-                     "+\t\t\t\tcontinue;",
-                     "+\t\t\tret = link->setEnabled(false);"):
-            self.assertEqual(configure.count(line + "\n"), 1, line)
+        for line, count in (("+\tfor (const MediaPad *pad : imgu->imgu_->entity()->pads()) {", 1),
+                            ("+\t\tfor (MediaLink *link : pad->links()) {", 1),
+                            ("+\t\t\tif (link->flags() & MEDIA_LNK_FL_IMMUTABLE)", 1),
+                            ("+\t\t\tif (!(link->flags() & MEDIA_LNK_FL_ENABLED))", 1),
+                            ("+\t\t\t\tcontinue;", 2),
+                            ("+\t\t\tret = link->setEnabled(false);", 1)):
+            self.assertEqual(configure.count(line + "\n"), count, line)
         # The pinned enable of that pipe's links stays as it is: the patch neither removes nor adds a call
         # of it, and the reset ends where the pinned comment above that call begins.
         changed = [line for line in self.patch.split("\n") if line.startswith(("+", "-"))]
@@ -1203,6 +1204,13 @@ class HelperBuildTests(unittest.TestCase):
             self.assertNotEqual(both.returncode, 0)
             self.assertIn("BOOK2_LAB_DEV_SECCOMP_LOG is a development switch", both.stderr)
 
+    def test_helper_waits_longer_for_the_first_frame(self):
+        helper = (rd.HERE / "rgb-helper" / "rgb_helper.cpp").read_text()
+        self.assertIn("constexpr std::chrono::seconds kFirstFrameDeadline(6);", helper)
+        self.assertIn("constexpr std::chrono::seconds kNextFrameDeadline(3);", helper)
+        self.assertNotIn("kFrameDeadline", helper)
+        self.assertIn("completions.next(image.written() == 0 ? kFirstFrameDeadline : kNextFrameDeadline)", helper)
+
     def test_guest_kernel_has_landlock(self):
         config = (rd.HERE / "kernel-discovery.config").read_text().splitlines()
         for line in ("CONFIG_SECURITY=y", "CONFIG_SECURITY_LANDLOCK=y",
@@ -1270,8 +1278,8 @@ class LauncherBuildTests(unittest.TestCase):
         self.assertEqual(len(rd.RGB_CASES), 13)
         self.assertIn('constexpr const char *kLauncherPath = "/lab/rgb-phase";', supervisor)
         self.assertIn('constexpr const char *kJournal = "/run/book2-lab/journal";', supervisor)
-        # The parameter line the launcher parses, with the plan's frame budget and deadline.
-        self.assertIn('" frames=16 deadline-ms=10000\\n"', supervisor)
+        # The parameter line the launcher parses, with the amended frame budget and deadline.
+        self.assertIn('" frames=16 deadline-ms=30000\\n"', supervisor)
         # No case arms a fault the stream lab does not know, and none moves the front port.
         faults = set(re.findall(r'"([a-z0-9-]+)"', table)) - set(rd.RGB_CASES)
         stream = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text().split(
@@ -1370,8 +1378,19 @@ class RgbDevelopmentTests(unittest.TestCase):
         launch = supervisor.split("void run_launch(", 1)[1].split("\n}\n", 1)[0]
         self.assertLess(launch.index('event("HELPER " + line);'), launch.index('"LAUNCHERLOG "'))
 
+    def test_rgb_twice_resets_front_links_between_launches(self):
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        rgb = supervisor.split("void run_rgb_case(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("if (n > 1)", rgb)
+        self.assertIn("reset_front_links(*contract, r, media);", rgb)
+        reset_fn = supervisor.split("void reset_front_links(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("book2lab::contract_link_resets(contract, live)", reset_fn)
+        self.assertIn("set_link_effect(media, live, e)", reset_fn)
+        self.assertIn("book2lab::match_contract_graph(contract, after)", reset_fn)
+        self.assertIn("book2lab::compare_graph(r,", reset_fn)
+
     def test_rgb_cases_have_their_own_timeout(self):
-        # A launch may take its helper's 10 s deadline, the launcher's kill wait and the supervisor's own
+        # A launch may take its helper's 30 s deadline, the launcher's kill wait and the supervisor's own
         # waits under TCG; two launches take twice that.
         self.assertEqual(rd.case_timeout("lab-front"), rd.TIMEOUT)
         self.assertEqual(rd.case_timeout("stream-front"), rd.TIMEOUT)

@@ -2150,6 +2150,125 @@ void home_and_verdict_records_share_an_ordinal()
     rmdir(dir);
 }
 
+void contract_link_resets_restores_only_changed_granted_links()
+{
+    const char *front_contract_text = R"(BOOK2_LAB_CONTRACT_V1
+media cio2 ipu3-cio2 Intel_IPU3_CIO2
+media imgu ipu3-imgu ipu3-imgu
+entity cio2 ipu3-csi2_0 0x5002 must-connect-sink source
+entity cio2 ipu3-csi2_1 0x5002 must-connect-sink source
+entity cio2 ipu3-cio2_0 0x10001 must-connect-sink
+entity cio2 ov5693_2-0036 0x20001 source
+entity cio2 ov7251_4-0060 0x20001 source
+entity imgu ipu3-imgu_0 0x4006 sink
+entity imgu ipu3-imgu_0_input 0x10001 source
+entity imgu ipu3-imgu_1 0x4006 sink sink source source source
+entity imgu ipu3-imgu_1_input 0x10001 source
+entity imgu ipu3-imgu_1_parameters 0x10001 source
+entity imgu ipu3-imgu_1_output 0x10001 sink
+entity imgu ipu3-imgu_1_viewfinder 0x10001 sink
+entity imgu ipu3-imgu_1_3a_stat 0x10001 sink
+node ipu3-csi2_0 subdev
+node ipu3-cio2_0 video
+node ov5693_2-0036 subdev
+node ipu3-imgu_1 subdev
+node ipu3-imgu_1_input video
+node ipu3-imgu_1_parameters video
+node ipu3-imgu_1_output video
+node ipu3-imgu_1_viewfinder video
+node ipu3-imgu_1_3a_stat video
+link cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x0
+link cio2 ov7251_4-0060:0 ipu3-csi2_1:0 0x0
+link cio2 ipu3-csi2_0:1 ipu3-cio2_0:0 0x3
+link imgu ipu3-imgu_0_input:0 ipu3-imgu_0:0 0x0
+link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0
+link imgu ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0
+link imgu ipu3-imgu_1:2 ipu3-imgu_1_output:0 0x3
+link imgu ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0
+link imgu ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0
+front ov5693_2-0036 ipu3-csi2_0 ipu3-cio2_0 ipu3-imgu_1
+grant cio2
+grant imgu
+grant ov5693_2-0036
+grant ipu3-csi2_0
+grant ipu3-cio2_0
+grant ipu3-imgu_1
+grant ipu3-imgu_1_input
+grant ipu3-imgu_1_parameters
+grant ipu3-imgu_1_output
+grant ipu3-imgu_1_viewfinder
+grant ipu3-imgu_1_3a_stat
+ipa /usr/lib/libcamera/ipa/ipa_ipu3.so ipu3 ipu3 1
+)";
+    auto contract = parse_contract(front_contract_text);
+    CHECK(contract.has_value());
+    if (!contract)
+        return;
+    auto build_pair = [](bool front_en, bool ir_en, bool p0_en, bool p1_in, bool p1_par, bool p1_vf, bool p1_stat,
+                         uint32_t out_flags = MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE) {
+        GraphBuilder cio2;
+        std::snprintf(cio2.s.info.driver, sizeof(cio2.s.info.driver), "ipu3-cio2");
+        std::snprintf(cio2.s.info.model, sizeof(cio2.s.info.model), "Intel IPU3 CIO2");
+        cio2.s.version = 40;
+        const uint32_t must_sink = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
+        uint32_t csi0 = cio2.entity("ipu3-csi2 0", 0x5002), csi1 = cio2.entity("ipu3-csi2 1", 0x5002);
+        uint32_t vid0 = cio2.entity("ipu3-cio2 0", 0x10001);
+        uint32_t front = cio2.entity("ov5693 2-0036", 0x20001), ir = cio2.entity("ov7251 4-0060", 0x20001);
+        uint32_t csi0_s = cio2.pad(csi0, 0, must_sink), csi0_p = cio2.pad(csi0, 1, MEDIA_PAD_FL_SOURCE);
+        uint32_t csi1_s = cio2.pad(csi1, 0, must_sink);
+        cio2.pad(csi1, 1, MEDIA_PAD_FL_SOURCE);
+        uint32_t vid0_s = cio2.pad(vid0, 0, must_sink);
+        uint32_t front_p = cio2.pad(front, 0, MEDIA_PAD_FL_SOURCE), ir_p = cio2.pad(ir, 0, MEDIA_PAD_FL_SOURCE);
+        cio2.link(front_p, csi0_s, front_en ? MEDIA_LNK_FL_ENABLED : 0);
+        cio2.link(ir_p, csi1_s, ir_en ? MEDIA_LNK_FL_ENABLED : 0);
+        cio2.link(csi0_p, vid0_s, MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+
+        GraphBuilder imgu;
+        imgu.next = 100;
+        std::snprintf(imgu.s.info.driver, sizeof(imgu.s.info.driver), "ipu3-imgu");
+        std::snprintf(imgu.s.info.model, sizeof(imgu.s.info.model), "ipu3-imgu");
+        imgu.s.version = 7;
+        uint32_t i0 = imgu.entity("ipu3-imgu 0", 0x4006), i0_in = imgu.entity("ipu3-imgu 0 input", 0x10001);
+        uint32_t i1 = imgu.entity("ipu3-imgu 1", 0x4006), i1_in = imgu.entity("ipu3-imgu 1 input", 0x10001);
+        uint32_t i1_par = imgu.entity("ipu3-imgu 1 parameters", 0x10001);
+        uint32_t i1_out = imgu.entity("ipu3-imgu 1 output", 0x10001);
+        uint32_t i1_vf = imgu.entity("ipu3-imgu 1 viewfinder", 0x10001);
+        uint32_t i1_st = imgu.entity("ipu3-imgu 1 3a stat", 0x10001);
+        uint32_t i0_p0 = imgu.pad(i0, 0, MEDIA_PAD_FL_SINK), i0_in_p = imgu.pad(i0_in, 0, MEDIA_PAD_FL_SOURCE);
+        uint32_t i1_p0 = imgu.pad(i1, 0, MEDIA_PAD_FL_SINK), i1_p1 = imgu.pad(i1, 1, MEDIA_PAD_FL_SINK);
+        uint32_t i1_p2 = imgu.pad(i1, 2, MEDIA_PAD_FL_SOURCE), i1_p3 = imgu.pad(i1, 3, MEDIA_PAD_FL_SOURCE);
+        uint32_t i1_p4 = imgu.pad(i1, 4, MEDIA_PAD_FL_SOURCE);
+        uint32_t i1_in_p = imgu.pad(i1_in, 0, MEDIA_PAD_FL_SOURCE), i1_par_p = imgu.pad(i1_par, 0, MEDIA_PAD_FL_SOURCE);
+        uint32_t i1_out_p = imgu.pad(i1_out, 0, MEDIA_PAD_FL_SINK), i1_vf_p = imgu.pad(i1_vf, 0, MEDIA_PAD_FL_SINK);
+        uint32_t i1_st_p = imgu.pad(i1_st, 0, MEDIA_PAD_FL_SINK);
+        imgu.link(i0_in_p, i0_p0, p0_en ? MEDIA_LNK_FL_ENABLED : 0);
+        imgu.link(i1_in_p, i1_p0, p1_in ? MEDIA_LNK_FL_ENABLED : 0);
+        imgu.link(i1_par_p, i1_p1, p1_par ? MEDIA_LNK_FL_ENABLED : 0);
+        imgu.link(i1_p2, i1_out_p, out_flags);
+        imgu.link(i1_p3, i1_vf_p, p1_vf ? MEDIA_LNK_FL_ENABLED : 0);
+        imgu.link(i1_p4, i1_st_p, p1_stat ? MEDIA_LNK_FL_ENABLED : 0);
+        return std::vector<Snapshot> {cio2.s, imgu.s};
+    };
+
+    // Unchanged contract snapshots return no reset effects.
+    CHECK(contract_link_resets(*contract, build_pair(false, false, false, false, false, false, false)).empty());
+    // All five mutable front links enabled -> exact five resets to 0x0, sorted; immutable untouched.
+    const auto resets = contract_link_resets(*contract, build_pair(true, false, false, true, true, true, true));
+    CHECK(resets.size() == 5);
+    if (resets.size() == 5) {
+        CHECK(format_effect(resets[0]) == "link cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x0");
+        CHECK(format_effect(resets[1]) == "link imgu ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0");
+        CHECK(format_effect(resets[2]) == "link imgu ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0");
+        CHECK(format_effect(resets[3]) == "link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0");
+        CHECK(format_effect(resets[4]) == "link imgu ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0");
+    }
+    // Ungranted links (IR sensor, pipe 0) and immutable links are never emitted; partial resets omit matching ones.
+    const auto partial = contract_link_resets(*contract, build_pair(false, true, true, true, false, false, false, 0));
+    CHECK(partial.size() == 1);
+    if (partial.size() == 1)
+        CHECK(format_effect(partial[0]) == "link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0");
+}
+
 } // namespace
 
 int main()
@@ -2218,6 +2337,8 @@ int main()
         {"unknown_requests_stay_refused", unknown_requests_stay_refused},
         {"journal_dir_is_root_0711", journal_dir_is_root_0711},
         {"home_and_verdict_records_share_an_ordinal", home_and_verdict_records_share_an_ordinal},
+        {"contract_link_resets_restores_only_changed_granted_links",
+         contract_link_resets_restores_only_changed_granted_links},
 #ifdef BOOK2_LAB_DEV_RECORD_ALL
         {"record_all_admits_and_records_what_enforcement_refuses",
          record_all_admits_and_records_what_enforcement_refuses},

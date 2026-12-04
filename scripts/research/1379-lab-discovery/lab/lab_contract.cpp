@@ -1623,10 +1623,25 @@ std::string sanitize_verdict(std::string_view line)
 {
     if (line == "admit")
         return "admit";
+    // A bound verdict file labels each completed phase.
+    for (Phase phase : {Phase::Discovery, Phase::Configure, Phase::Start, Phase::Stop})
+        if (line == std::string(phase_name(phase)) + " admit")
+            return std::string(line);
     for (std::string_view kind : {std::string_view("refuse "), std::string_view("hold ")})
         if (line.rfind(kind, 0) == 0 && line.size() > kind.size() && line.size() <= 200 && line[kind.size()] != ' ' &&
             printable(line))
             return std::string(line);
+    return "invalid";
+}
+
+std::string sanitize_trace(std::string_view line)
+{
+    for (Phase phase : {Phase::Discovery, Phase::Configure, Phase::Start, Phase::Stop}) {
+        const std::string word = std::string(phase_name(phase)) + " ";
+        if (line.rfind(word, 0) == 0 && line.size() > word.size() && line.size() <= 200 && line[word.size()] != ' ' &&
+            printable(line))
+            return std::string(line);
+    }
     return "invalid";
 }
 

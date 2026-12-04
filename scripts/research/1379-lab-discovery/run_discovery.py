@@ -26,6 +26,8 @@ from run_guest import NON_PRINTABLE, read_serial, receipt_lines  # noqa: E402
 PROTOCOL = "BOOK2_DISCOVERY_V1"
 MAX_SERIAL = 8 * 1024 * 1024
 TIMEOUT = 180
+# One RGB launch may take the supervisor's 120 s wait for its result line and 30 s for its exit, beside boot.
+RGB_TIMEOUT = 300
 PREFIX = ("PID1", "DENY_ATTACHED", "PRE_INVENTORY_DENIED", "INTENT_RECORDED")
 GRAPH_KINDS = ("media", "entity", "node", "link")
 LAB = PREFIX + ("RESERVED",)
@@ -287,8 +289,9 @@ def check_discovery(text: str, nonce: str, case: str, returncode: int,
 def check_rgb_development(text: str, nonce: str, case: str, returncode: int) -> Receipt:
     """A development receipt of an RGB case, read for its form and nothing more: the prefix, VBLANK and the
     reservation, the case's faults in order, then per launch HOME_BOUND, LAUNCHER_FDS, HELPER, at least one
-    GUARD line, BOUND_CHECK, four PORTS lines, RGB_PHASE unjudged and LAUNCHER_EXITED, then the effect dump with
-    its count. What the lines say is kept, not judged."""
+    GUARD or TRACE line in the verdict file's order, BOUND_CHECK, in an audit build the AUDIT lines and their
+    count, four PORTS lines, RGB_PHASE unjudged and LAUNCHER_EXITED, then the effect dump with its count. What
+    the lines say is kept, not judged."""
     if case not in RGB_CASES:
         raise ValueError(f"unknown RGB case {case!r}")
     if returncode != 0:
@@ -324,7 +327,8 @@ def check_rgb_development(text: str, nonce: str, case: str, returncode: int) -> 
     for n in range(1, spec.launches + 1):
         pattern += "\n" + "\n".join((
             f"HOME_BOUND {n}", r"LAUNCHER_FDS ([0-9,]+( device)?|unread)", r"HELPER \S.*",
-            r"(GUARD \S.*\n)*GUARD \S.*", rf"BOUND_CHECK {n} home=\S+ verdict=(same|changed)",
+            r"((GUARD|TRACE) \S.*\n)*(GUARD|TRACE) \S.*", rf"BOUND_CHECK {n} home=\S+ verdict=(same|changed)"
+            r"(\n(AUDIT \S.*\n)*AUDIT_END [0-9]+ of [0-9]+)?",
             *(r"PORTS [0-9]+ \S.*" for _ in range(4)), "RGB_PHASE unjudged", r"LAUNCHER_EXITED (signal=)?[0-9]+"))
     if re.fullmatch(pattern, "\n".join(events)) is None:
         raise ValueError(f"RGB development receipt does not have its form: {' | '.join(events)[:400]}")
@@ -336,6 +340,11 @@ def _stream():
     import verify_stream
 
     return verify_stream
+
+
+def case_timeout(case: str) -> int:
+    """The seconds a case's guest may run: an RGB case's per launch, any other case's TIMEOUT."""
+    return RGB_TIMEOUT * RGB_CASES[case].launches if case in RGB_CASES else TIMEOUT
 
 
 def case_image(case: str) -> tuple[str, tuple[str, ...]]:
@@ -455,7 +464,7 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         raise ValueError("QEMU version drift: review the exact invocation before boot")
     (receipt / "invocation.txt").write_text(version[0] + "\n" + "\n".join(args) + "\n")
     with (receipt / "qemu.log").open("w") as log:
-        result = subprocess.run(args, timeout=TIMEOUT, stdout=log, stderr=log, **opts)
+        result = subprocess.run(args, timeout=case_timeout(case), stdout=log, stderr=log, **opts)
     # The look before the boot cannot see a virtual machine that starts during the run: one still running when
     # the guest exits refuses the run; one that starts and ends within the run is not seen. The refusal also
     # states how the guest exited, so that a guest failure is not hidden behind it.

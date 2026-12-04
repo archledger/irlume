@@ -1594,10 +1594,56 @@ std::string id_word(const book2lab::BoundPath &b)
     return std::to_string(b.major) + ":" + std::to_string(b.minor) + ":" + std::to_string(b.inode);
 }
 
-// One launch: HOME_BOUND, LAUNCHER_FDS, HELPER, GUARD, BOUND_CHECK, PORTS, RGB_PHASE, LAUNCHER_EXITED.
+// An audit build's kernel records of one launch: seccomp's (type=1326) and Landlock's (type=1423 and
+// type=1424). The console keeps loglevel 5, below which they are written, so they are read from the ring
+// buffer, which clear_audit empties before the launch. The printk limit, which drops audit records written
+// without an audit daemon, is lifted first. At most 200 lines, then their count.
+#ifdef BOOK2_LAB_DEV_SECCOMP_LOG
+void clear_audit()
+{
+    static bool unlimited = false;
+    if (!unlimited && !write_file("/proc/sys/kernel/printk_ratelimit", "0\n"))
+        fail("AUDIT_RATELIMIT");
+    unlimited = true;
+    if (klogctl(5, nullptr, 0) != 0)
+        fail("AUDIT_CLEAR");
+}
+
+void print_audit()
+{
+    std::vector<char> buffer(1 << 20);
+    const int n = klogctl(3, buffer.data(), static_cast<int>(buffer.size()));
+    if (n < 0)
+        fail("AUDIT_READ");
+    const std::string text(buffer.data(), static_cast<size_t>(n));
+    size_t found = 0, printed = 0;
+    for (size_t pos = 0; pos < text.size();) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string::npos)
+            end = text.size();
+        const std::string line = text.substr(pos, end - pos);
+        pos = end + 1;
+        if (line.find("type=1326") == std::string::npos && line.find("type=142") == std::string::npos)
+            continue;
+        found++;
+        if (printed < 200) {
+            event("AUDIT " + book2lab::escape_log_line(line.substr(0, 400)));
+            printed++;
+        }
+    }
+    event("AUDIT_END " + std::to_string(printed) + " of " + std::to_string(found));
+}
+#else
+void clear_audit() {}
+void print_audit() {}
+#endif
+
+// One launch: HOME_BOUND, LAUNCHER_FDS, HELPER, GUARD and TRACE, BOUND_CHECK, in an audit build AUDIT,
+// then PORTS, RGB_PHASE, LAUNCHER_EXITED.
 void run_launch(const RgbCase &c, uint32_t n, const book2lab::BoundPath &home, const book2lab::BoundPath &verdict)
 {
     event("HOME_BOUND " + std::to_string(n));
+    clear_audit();
     Launcher l;
     if (!launch_launcher(c.force_isolation, l))
         fail("LAUNCH");
@@ -1626,16 +1672,27 @@ void run_launch(const RgbCase &c, uint32_t n, const book2lab::BoundPath &home, c
     }
     close(l.result);
     event("HELPER " + line);
+    // The verdict file in its order: the guard's labels and, in a record-all build, its TRACE lines.
     std::string labels;
     if (!read_file(verdict.path, labels) || labels.empty())
         event("GUARD none");
+    size_t printed = 0;
     for (size_t pos = 0; pos < labels.size();) {
         size_t end = labels.find('\n', pos);
         if (end == std::string::npos)
             end = labels.size();
         const std::string label = labels.substr(pos, end - pos);
-        event("GUARD " + (label.rfind("VERDICT ", 0) == 0 ? book2lab::sanitize_verdict(label.substr(8)) : "invalid"));
         pos = end + 1;
+        if (++printed > 4000) {
+            event("GUARD truncated");
+            break;
+        }
+        if (label.rfind("VERDICT ", 0) == 0)
+            event("GUARD " + book2lab::sanitize_verdict(label.substr(8)));
+        else if (label.rfind("TRACE ", 0) == 0)
+            event("TRACE " + book2lab::sanitize_trace(label.substr(6)));
+        else
+            event("GUARD invalid");
     }
     // The home must still be the empty bound directory, and the verdict file the bound inode.
     size_t entries = 0;
@@ -1653,6 +1710,7 @@ void run_launch(const RgbCase &c, uint32_t n, const book2lab::BoundPath &home, c
     event("BOUND_CHECK " + std::to_string(n) + " home=" +
           (entries == 0 ? std::string("empty") : entries == SIZE_MAX ? "unreadable" : std::to_string(entries)) +
           " verdict=" + (same ? "same" : "changed"));
+    print_audit();
     std::string ports;
     if (!read_file(std::string(kDebug) + "/ports", ports) || ports.empty() || ports.back() != '\n')
         fail("PORTS");

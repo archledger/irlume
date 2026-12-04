@@ -333,6 +333,8 @@ private:
 // Worker-controlled text that the supervisor writes to the serial receipt.
 std::string sanitize_report(std::string_view line);
 std::string sanitize_verdict(std::string_view line);
+// A record-all TRACE line without its word: `<phase> <text>`, printable, at most 200 bytes.
+std::string sanitize_trace(std::string_view line);
 std::string escape_log_line(std::string_view line);
 
 // The simulated driver's effect log and open counts after one worker attempt.

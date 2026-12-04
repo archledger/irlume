@@ -1280,7 +1280,8 @@ class LauncherBuildTests(unittest.TestCase):
         self.assertNotIn("front_port", table)
 
 
-def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=(), drop=None, effects=2):
+def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=(), drop=None, effects=2,
+               labels=("GUARD discovery admit", "GUARD configure admit"), audit=None):
     """A development receipt of an RGB case as the supervisor prints it."""
     spec = rd.RGB_CASES[case]
     faults = spec.faults if faults is None else faults
@@ -1288,7 +1289,9 @@ def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=
     for n in range(1, (spec.launches if launches is None else launches) + 1):
         events += [f"HOME_BOUND {n}", "LAUNCHER_FDS 0,1,2,3",
                    f"HELPER launch={n} exited 0 stages=1,2,3 stop=0 frames=2 seq=0,1 digest={'a' * 64}",
-                   "GUARD discovery admit", "GUARD configure admit", f"BOUND_CHECK {n} home=empty verdict=same"]
+                   *labels, f"BOUND_CHECK {n} home=empty verdict=same"]
+        if audit is not None:
+            events += [f"AUDIT {line}" for line in audit] + [f"AUDIT_END {len(audit)} of {len(audit)}"]
         events += [f"PORTS {p} sensor=off receiver=0 backend=0" for p in range(4)]
         events += ["RGB_PHASE unjudged", "LAUNCHER_EXITED 0"]
     events += list(extra)
@@ -1327,6 +1330,42 @@ class RgbDevelopmentTests(unittest.TestCase):
         # Every role the dump can print, the launcher's included, is kept as it is.
         receipt = rd.check_rgb_development(rgb_serial(effects=4), NONCE, "rgb-burst", 0)
         self.assertEqual([e.split()[3] for e in receipt.effects], ["supervisor", "launcher", "other", "kernel"])
+
+    def test_trace_and_audit_lines_are_kept(self):
+        # A record-all build's verdict file holds TRACE lines among its labels, in file order.
+        labels = ("TRACE discovery listed ctrl ov5693_2-0036 0x980914=0,0x980915=0", "GUARD discovery admit",
+                  "TRACE configure unlisted configure link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1",
+                  "GUARD configure admit", "TRACE start counted QBUF ipu3-cio2_0")
+        receipt = rd.check_rgb_development(rgb_serial(labels=labels), NONCE, "rgb-burst", 0)
+        self.assertEqual([e for e in receipt.events if e.startswith(("TRACE ", "GUARD "))], list(labels))
+        # An audit build adds the kernel's seccomp and Landlock records after the bound check, with their count.
+        audit = ["<5>[   9.1] audit: type=1326 audit(9.1:4): auid=4294967295 uid=65532 syscall=16"]
+        receipt = rd.check_rgb_development(rgb_serial(audit=audit), NONCE, "rgb-burst", 0)
+        self.assertIn("AUDIT_END 1 of 1", receipt.events)
+        receipt = rd.check_rgb_development(rgb_serial(audit=[]), NONCE, "rgb-burst", 0)
+        self.assertIn("AUDIT_END 0 of 0", receipt.events)
+        for bad in (rgb_serial(labels=()), rgb_serial(labels=("TRACE",)),
+                    rgb_serial(audit=audit).replace("AUDIT_END 1 of 1", "AUDIT_END x")):
+            with self.assertRaises(ValueError):
+                rd.check_rgb_development(bad, NONCE, "rgb-burst", 0)
+
+    def test_rgb_cases_have_their_own_timeout(self):
+        # A launch may take its helper's 10 s deadline, the launcher's kill wait and the supervisor's own
+        # waits under TCG; two launches take twice that.
+        self.assertEqual(rd.case_timeout("lab-front"), rd.TIMEOUT)
+        self.assertEqual(rd.case_timeout("stream-front"), rd.TIMEOUT)
+        self.assertEqual(rd.case_timeout("rgb-burst"), rd.RGB_TIMEOUT)
+        self.assertEqual(rd.case_timeout("rgb-twice"), 2 * rd.RGB_TIMEOUT)
+        self.assertGreaterEqual(rd.RGB_TIMEOUT, 120 + 30 + 60)
+
+    def test_audit_lines_are_collected_only_in_an_audit_build(self):
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        block = supervisor.split("#ifdef BOOK2_LAB_DEV_SECCOMP_LOG", 1)[1].split("#endif", 1)[0]
+        for needed in ('"/proc/sys/kernel/printk_ratelimit"', "klogctl(3,", "klogctl(5,", "type=1326", "type=142",
+                       '"AUDIT_END "'):
+            self.assertIn(needed, block)
+        self.assertEqual(supervisor.count("klogctl(3,"), 1)
+        self.assertEqual(supervisor.count("klogctl(5,"), 1)
 
     def test_a_malformed_development_receipt_is_refused(self):
         bad = {

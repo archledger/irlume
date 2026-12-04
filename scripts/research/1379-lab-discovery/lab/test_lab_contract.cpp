@@ -419,6 +419,26 @@ void guard_verdict_is_printable()
         CHECK(sanitize_verdict(bad) == "invalid");
 }
 
+void phase_labels_and_traces_are_printable()
+{
+    // A bound verdict file labels each completed phase, then at most one latch.
+    for (const char *label : {"discovery admit", "configure admit", "start admit", "stop admit"})
+        CHECK(sanitize_verdict(label) == label);
+    for (const char *bad : {"release admit", "configure  admit", "configure admit now", "Configure admit", " admit"})
+        CHECK(sanitize_verdict(bad) == "invalid");
+    // A record-all trace line: a phase, one space, then printable text, 200 bytes in all at most.
+    const char *trace = "start listed start reqbufs ipu3-cio2_0 4 4";
+    CHECK(sanitize_trace(trace) == trace);
+    CHECK(sanitize_trace("discovery unlisted ctrl ipu3-imgu_0 0x981ac0=0") ==
+          "discovery unlisted ctrl ipu3-imgu_0 0x981ac0=0");
+    const std::string longest = "stop " + std::string(195, 'x');
+    CHECK(sanitize_trace(longest) == longest);
+    for (const std::string &bad : {longest + "x", std::string("finish counted QBUF x"), std::string("start"),
+                                   std::string("start "), std::string("start  x"), std::string("start x\ry"),
+                                   std::string("start x\x1b[2J"), std::string("start caf\xc3\xa9"), std::string()})
+        CHECK(sanitize_trace(bad) == "invalid");
+}
+
 void worker_log_bytes_are_escaped()
 {
     CHECK(escape_log_line("plain text: 1/2 [x]") == "plain text: 1/2 [x]");
@@ -2106,6 +2126,7 @@ int main()
         {"configuration_file_refuses", configuration_file_refuses},
         {"worker_report_is_whitelisted", worker_report_is_whitelisted},
         {"guard_verdict_is_printable", guard_verdict_is_printable},
+        {"phase_labels_and_traces_are_printable", phase_labels_and_traces_are_printable},
         {"worker_log_bytes_are_escaped", worker_log_bytes_are_escaped},
         {"observer_accepts_complete_log", observer_accepts_complete_log},
         {"observer_without_header_is_unknown", observer_without_header_is_unknown},

@@ -1175,6 +1175,14 @@ class LabPatchTests(unittest.TestCase):
         files = re.findall(r"^diff --git a/(\S+) ", self.patch, re.M)
         self.assertEqual([f for f in files if "pipeline/" in f], ["src/libcamera/pipeline/ipu3/ipu3.cpp"])
 
+    def test_stop_device_cancels_queued_requests_on_failed_stop(self):
+        stop = self.function_hunks("stopDevice")
+        self.assertRegex(
+            stop,
+            r'<< camera->id\(\);[\s\S]*\n\+\twhile \(ret && !data->queuedRequests_\.empty\(\)\)\n'
+            r'\+\t\tcancelRequest\(data->queuedRequests_\.front\(\)\);[\s\S]*\n \tfreeBuffers\(camera\);',
+        )
+
 
 class HelperBuildTests(unittest.TestCase):
     """The RGB helper: its host tests in both builds, its place in the lab image and the kernel it needs."""
@@ -1289,33 +1297,78 @@ class LauncherBuildTests(unittest.TestCase):
         self.assertNotIn("front_port", table)
 
 
-def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=(), drop=None, effects=2,
-               labels=("GUARD discovery admit", "GUARD configure admit"), audit=None, log=()):
-    """A development receipt of an RGB case as the supervisor prints it."""
+def _sample_rgb_records(case: str) -> list[str]:
+    """Expand verify_stream expectations for `case` into valid role-tagged records."""
+    vs = rd._stream()
+    out = []
+    for line in vs.expected_rgb(case):
+        if m := re.fullmatch(r"rule dma port (\d+) done >=(\d+) bytes (\d+) first \d+ slots .*", line):
+            port, count, nbytes = int(m[1]), int(m[2]), m[3]
+            for i in range(count):
+                out.append(f"kernel dma {port} frame {i} start")
+                out.append(f"kernel dma {port} frame {i} done slot {i} bytes {nbytes}")
+        elif m := re.fullmatch(r"rule imgu pipe (\d+) frames >=(\d+) <=\d+ vf=(\S+)", line):
+            pipe, count, vf = int(m[1]), int(m[2]), m[3]
+            for i in range(1, count + 1):
+                out.append(f"kernel imgu {pipe} frame {i} out={i} vf={vf} stat={i}")
+        elif line.startswith("rule streaming ctrl ov5693_2-0036 "):
+            out.append("helper ctrl ov5693_2-0036 0x980911=1")
+            out.append("helper ctrl ov5693_2-0036 0x9e0903=1")
+        elif m := re.fullmatch(r"rule imgu pipe (\d+) node-stop-returned \S+ \d+\.\.\d+ viewfinder (\d+) terminal (0x[0-9a-f]+)", line):
+            pipe, vf_cnt, term = int(m[1]), int(m[2]), m[3]
+            for node in ("output", "viewfinder", "parameters", "3a_stat", "input"):
+                cnt = vf_cnt if node == "viewfinder" else 1
+                out.append(f"helper imgu {pipe} returned {node} {cnt} error")
+                out.append(f"helper stage imgu {pipe} 1 node-stop {node} returned {cnt}")
+                if node == "input":
+                    out.append(f"helper stage imgu {pipe} 1 terminal {term}")
+                out.append(f"helper imgu {pipe} streamoff {node} result 0")
+        elif m := re.fullmatch(r"rule cio2 port (\d+) gen (\d+) buffers-returned (\d+)\.\.\d+ error", line):
+            out.append(f"helper stage cio2 {m[1]} {m[2]} buffers-returned {m[3]} error")
+        elif m := vs.CLOSE_STOP_RULE.fullmatch(line):
+            out.append(f"helper stage imgu 1 1 terminal {m[1]}")
+            if m[2]:
+                out.append(f"helper stage cio2 0 1 terminal {m[2]}")
+        else:
+            out.append(line)
+    return out
+
+
+def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=(), drop=None, effects=None,
+               labels=("GUARD discovery admit", "GUARD configure admit"), audit=None, log=(), outcomes=None,
+               fds="0,1,2,3", bound=None, helper_fmt=None, ports0=None, dropped=0, end_count=None):
+    """A receipt of an RGB case as the supervisor prints it."""
     spec = rd.RGB_CASES[case]
     faults = spec.faults if faults is None else faults
+    outcomes = spec.outcomes if outcomes is None else outcomes
     events = list(rd.PREFIX) + ["VBLANK 63591", "RESERVED"] + [f"FAULT_ARMED {f}" for f in faults]
-    for n in range(1, (spec.launches if launches is None else launches) + 1):
-        events += [f"HOME_BOUND {n}", "LAUNCHER_FDS 0,1,2,3",
-                   f"HELPER launch={n} exited 0 stages=1,2,3 stop=0 frames=2 seq=0,1 digest={'a' * 64}",
-                   *(f"LAUNCHERLOG {line}" for line in log), *labels, f"BOUND_CHECK {n} home=empty verdict=same"]
+    nlaunches = spec.launches if launches is None else launches
+    for n in range(1, nlaunches + 1):
+        outc = outcomes[(n - 1) % len(outcomes)]
+        hl = (f"HELPER launch={n} exited {spec.launcher_exit} stages=1,2,3 stop=0 frames=4 seq=0,1,2,3 digest={'a' * 64}"
+              if helper_fmt is None else helper_fmt.format(n=n))
+        bc = f"BOUND_CHECK {n} home=empty verdict=same" if bound is None else bound.format(n=n)
+        p0 = f"PORTS 0 sensor={spec.front_port} receiver=0 backend=0" if ports0 is None else ports0
+        events += [f"HOME_BOUND {n}", f"LAUNCHER_FDS {fds}", hl,
+                   *(f"LAUNCHERLOG {line}" for line in log), *labels, bc]
         if audit is not None:
             events += [f"AUDIT {line}" for line in audit] + [f"AUDIT_END {len(audit)} of {len(audit)}"]
-        events += [f"PORTS {p} sensor=off receiver=0 backend=0" for p in range(4)]
-        events += ["RGB_PHASE unjudged", "LAUNCHER_EXITED 0"]
+        events += [p0, *(f"PORTS {p} sensor=off receiver=0 backend=0" for p in range(1, 4))]
+        events += [f"RGB_PHASE {outc}", f"LAUNCHER_EXITED {spec.launcher_exit}"]
     events += list(extra)
     if drop is not None:
         events = [e for e in events if not e.startswith(drop)]
     prefix = f"{rd.PROTOCOL} {nonce} "
     lines = ["[    0.000000] Linux version 7.3.5 (guest)"] + [prefix + e for e in events]
-    lines += [prefix + f"EFFECT {i} 1 {role} ctrl x 0x1=0" for i, role in
-              zip(range(1, effects + 1), ("supervisor", "launcher", "other", "kernel"))]
-    lines.append(prefix + f"EFFECTS_END {effects} dropped=0")
+    recs = _sample_rgb_records(case) if effects is None else list(effects)
+    lines += [prefix + f"EFFECT {i} 1 {rec}" for i, rec in enumerate(recs, 1)]
+    cnt = len(recs) if end_count is None else end_count
+    lines.append(prefix + f"EFFECTS_END {cnt} dropped={dropped}")
     return "\n".join(lines) + "\n"
 
 
-class RgbDevelopmentTests(unittest.TestCase):
-    """Until the classifier exists an RGB case is a development run on a development build, unjudged."""
+class RgbTests(unittest.TestCase):
+    """Classified RGB discovery cases and their receipt verifier."""
 
     def test_rgb_cases_boot_the_lab_image(self):
         self.assertEqual(len(rd.RGB_CASES), 13)
@@ -1329,39 +1382,38 @@ class RgbDevelopmentTests(unittest.TestCase):
                             "rgb-burst", NONCE)
         self.assertIn("book2_case=rgb-burst", args[-1])
 
-    def test_a_development_receipt_parses_and_is_unjudged(self):
-        for case in ("rgb-burst", "rgb-twice", "rgb-imgu-stop-timeout"):
-            receipt = rd.check_rgb_development(rgb_serial(case), NONCE, case, 0)
-            self.assertEqual(receipt.events[:4], rd.PREFIX)
-            self.assertEqual(receipt.events.count("RGB_PHASE unjudged"), rd.RGB_CASES[case].launches)
-            self.assertEqual(len(receipt.effects), 2)
-            self.assertTrue(receipt.effects[1].startswith("EFFECT 2 1 launcher "))
-        # Every role the dump can print, the launcher's included, is kept as it is.
-        receipt = rd.check_rgb_development(rgb_serial(effects=4), NONCE, "rgb-burst", 0)
-        self.assertEqual([e.split()[3] for e in receipt.effects], ["supervisor", "launcher", "other", "kernel"])
+    def test_all_rgb_cases_parse_in_evidence_and_development_modes(self):
+        for case, spec in rd.RGB_CASES.items():
+            for development in (False, True):
+                with self.subTest(case=case, development=development):
+                    receipt = rd.check_rgb(rgb_serial(case), NONCE, case, 0, development=development)
+                    self.assertEqual(receipt.events[:4], rd.PREFIX)
+                    got_phases = [e[len("RGB_PHASE "):] for e in receipt.events if e.startswith("RGB_PHASE ")]
+                    self.assertEqual(tuple(got_phases), spec.outcomes)
+                    self.assertTrue(any(e.split()[3] == "helper" for e in receipt.effects))
+                    self.assertFalse(any(e.split()[3] in ("launcher", "other") for e in receipt.effects))
 
-    def test_trace_and_audit_lines_are_kept(self):
-        # A record-all build's verdict file holds TRACE lines among its labels, in file order.
-        labels = ("TRACE discovery listed ctrl ov5693_2-0036 0x980914=0,0x980915=0", "GUARD discovery admit",
-                  "TRACE configure unlisted configure link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1",
-                  "GUARD configure admit", "TRACE start counted QBUF ipu3-cio2_0")
-        receipt = rd.check_rgb_development(rgb_serial(labels=labels), NONCE, "rgb-burst", 0)
-        self.assertEqual([e for e in receipt.events if e.startswith(("TRACE ", "GUARD "))], list(labels))
-        # An audit build adds the kernel's seccomp and Landlock records after the bound check, with their count.
+    def test_audit_and_trace_lines_respect_build_mode(self):
         audit = ["<5>[   9.1] audit: type=1326 audit(9.1:4): auid=4294967295 uid=65532 syscall=16"]
-        receipt = rd.check_rgb_development(rgb_serial(audit=audit), NONCE, "rgb-burst", 0)
+        receipt = rd.check_rgb(rgb_serial(audit=audit), NONCE, "rgb-burst", 0, development=True)
         self.assertIn("AUDIT_END 1 of 1", receipt.events)
-        receipt = rd.check_rgb_development(rgb_serial(audit=[]), NONCE, "rgb-burst", 0)
+        receipt = rd.check_rgb(rgb_serial(audit=[]), NONCE, "rgb-burst", 0, development=True)
         self.assertIn("AUDIT_END 0 of 0", receipt.events)
-        for bad in (rgb_serial(labels=()), rgb_serial(labels=("TRACE",)),
-                    rgb_serial(audit=audit).replace("AUDIT_END 1 of 1", "AUDIT_END x")):
+        for bad in (
+            rgb_serial(audit=audit),
+            rgb_serial(audit=[]),
+        ):
             with self.assertRaises(ValueError):
-                rd.check_rgb_development(bad, NONCE, "rgb-burst", 0)
+                rd.check_rgb(bad, NONCE, "rgb-burst", 0, development=False)
+        trace_labels = ("TRACE discovery listed ctrl ov5693_2-0036 0x980914=0,0x980915=0", "GUARD discovery admit")
+        for development in (False, True):
+            with self.assertRaises(ValueError):
+                rd.check_rgb(rgb_serial(labels=trace_labels), NONCE, "rgb-burst", 0, development=development)
 
     def test_the_launchers_stderr_is_kept(self):
         # The launcher's stderr, the helper's passed on with its own, follows its result line.
         log = ("rgb-phase: helper run failed: Operation not permitted (os error 1)", "")
-        receipt = rd.check_rgb_development(rgb_serial(log=log), NONCE, "rgb-burst", 0)
+        receipt = rd.check_rgb(rgb_serial(log=log), NONCE, "rgb-burst", 0, development=True)
         self.assertEqual([e for e in receipt.events if e.startswith("LAUNCHERLOG")],
                          ["LAUNCHERLOG rgb-phase: helper run failed: Operation not permitted (os error 1)",
                           "LAUNCHERLOG "])
@@ -1377,6 +1429,17 @@ class RgbDevelopmentTests(unittest.TestCase):
         self.assertEqual(supervisor.count('"/dev/null"'), 1)
         launch = supervisor.split("void run_launch(", 1)[1].split("\n}\n", 1)[0]
         self.assertLess(launch.index('event("HELPER " + line);'), launch.index('"LAUNCHERLOG "'))
+
+    def test_supervisor_wires_rgb_classifier_and_case_mutations(self):
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        launch = supervisor.split("void run_launch(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("book2lab::rgb_launch_helper_tgid(", launch)
+        self.assertIn("book2lab::classify_rgb(", launch)
+        self.assertIn("book2lab::format_rgb_outcome(outcome)", launch)
+        rgb = supervisor.split("void run_rgb_case(", 1)[1].split("\n}\n", 1)[0]
+        for mut_case in ("rgb-cfg-unlisted-link", "rgb-alloc-refused",
+                         "rgb-start-teardown-refused", "rgb-ctrl-unlisted"):
+            self.assertIn(mut_case, rgb)
 
     def test_rgb_twice_resets_front_links_between_launches(self):
         supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
@@ -1407,7 +1470,10 @@ class RgbDevelopmentTests(unittest.TestCase):
         self.assertEqual(supervisor.count("klogctl(3,"), 1)
         self.assertEqual(supervisor.count("klogctl(5,"), 1)
 
-    def test_a_malformed_development_receipt_is_refused(self):
+    def test_a_malformed_rgb_receipt_is_refused(self):
+        too_many_effects = _sample_rgb_records("rgb-burst") + ["supervisor ctrl ov5693_2-0036 0x980911=1"] * 4097
+        wrong_driver_record = _sample_rgb_records("rgb-burst")
+        wrong_driver_record[-1] = "helper release wrong-entity"
         bad = {
             "nonce": (rgb_serial(nonce="f" * 32), "rgb-burst", 0),
             "exit": (rgb_serial(), "rgb-burst", 1),
@@ -1422,14 +1488,26 @@ class RgbDevelopmentTests(unittest.TestCase):
             "no exit": (rgb_serial(drop="LAUNCHER_EXITED"), "rgb-burst", 0),
             "an unknown case": (rgb_serial(), "rgb-other", 0),
             "a kernel warning": (rgb_serial().replace("(guest)", "(guest)\nWARNING: x"), "rgb-burst", 0),
-            "a judged outcome": (rgb_serial().replace("RGB_PHASE unjudged", "RGB_PHASE released"), "rgb-burst", 0),
-            "effects counted wrong": (rgb_serial().replace("EFFECTS_END 2", "EFFECTS_END 3"), "rgb-burst", 0),
+            "an unjudged outcome": (rgb_serial(outcomes=("unjudged",)), "rgb-burst", 0),
+            "wrong outcome": (rgb_serial(outcomes=("refused-released",)), "rgb-burst", 0),
+            "extra launcher fd": (rgb_serial(fds="0,1,2,3 device"), "rgb-burst", 0),
+            "non-empty home": (rgb_serial(bound="BOUND_CHECK {n} home=1 verdict=same"), "rgb-burst", 0),
+            "changed verdict": (rgb_serial(bound="BOUND_CHECK {n} home=empty verdict=changed"), "rgb-burst", 0),
+            "helper signalled": (rgb_serial(helper_fmt="HELPER launch={n} signalled stages=1 stop=none frames=0 seq=- digest=-"), "rgb-burst", 0),
+            "launcher signalled": (rgb_serial().replace("LAUNCHER_EXITED 0", "LAUNCHER_EXITED signal=31"), "rgb-burst", 0),
+            "dropped effects": (rgb_serial(dropped=1), "rgb-burst", 0),
+            "over 4096 effects": (rgb_serial(effects=too_many_effects), "rgb-burst", 0),
+            "launcher effect role": (rgb_serial(effects=["launcher open ipu3-cio2_0"]), "rgb-burst", 0),
+            "other effect role": (rgb_serial(effects=["other open ipu3-cio2_0"]), "rgb-burst", 0),
+            "wrong front port": (rgb_serial(ports0="PORTS 0 sensor=off receiver=0 backend=0"), "rgb-burst", 0),
+            "effects counted wrong": (rgb_serial(end_count=1), "rgb-burst", 0),
+            "wrong stream record": (rgb_serial(effects=wrong_driver_record), "rgb-burst", 0),
         }
         for name, (text, case, code) in bad.items():
             with self.subTest(name), self.assertRaises(ValueError):
-                rd.check_rgb_development(text, NONCE, case, code)
+                rd.check_rgb(text, NONCE, case, code)
 
-    def test_rgb_cases_are_development_runs_only(self):
+    def test_rgb_cases_accept_evidence_and_reject_dev_build_without_switch(self):
         root = lab_scratch(self)
         build = root / "build"
         build.mkdir()
@@ -1438,17 +1516,52 @@ class RgbDevelopmentTests(unittest.TestCase):
             (build / name).write_text(f"{name}\n")
             lines.append(f"{hashlib.sha256((build / name).read_bytes()).hexdigest()}  {name}\n")
         (build / "build.sha256").write_text("".join(lines))
-        with unittest.mock.patch.object(rd, "vm_guard"):
-            # On an evidence build, and without the switch, an RGB case is refused before any boot.
-            for development in (False, True):
-                with self.assertRaisesRegex(ValueError, "RGB cases are development runs"):
-                    rd.run_discovery(build, root / f"receipt-{development}", "rgb-burst", development)
-                self.assertFalse((root / f"receipt-{development}").exists())
-            (build / "DEVELOPMENT-ONLY").write_text("development trace build (BOOK2_LAB_DEV_RECORD_ALL): not evidence\n")
-            with self.assertRaisesRegex(ValueError, "RGB cases are development runs"):
-                rd.run_discovery(build, root / "receipt", "rgb-burst")
-            self.assertFalse((root / "receipt").exists())
-            self.assertEqual(rd.verify_build(build, "lab.cpio", development=True)[1], build / "lab.cpio")
+        fake_serial = rgb_serial("rgb-burst", nonce=NONCE)
+
+        def fake_run(args, **kwargs):
+            if args[:2] == (rd.run_guest.QEMU, "--version"):
+                return subprocess.CompletedProcess(args, 0, stdout=f"{rd.run_guest.VERSION}\n", stderr="")
+            if "-serial" in args:
+                serial_arg = args[args.index("-serial") + 1]
+                Path(serial_arg.removeprefix("file:")).write_text(fake_serial)
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with unittest.mock.patch.object(rd, "vm_guard"), \
+             unittest.mock.patch.object(rd.subprocess, "run", side_effect=fake_run), \
+             unittest.mock.patch.object(rd.secrets, "token_hex", return_value=NONCE):
+            receipt_ev = rd.run_discovery(build, root / "receipt-evidence", "rgb-burst", development=False)
+            self.assertIn("RGB_PHASE released", receipt_ev.events)
+            self.assertFalse((root / "receipt-evidence" / rd.DEVELOPMENT_STAMP).exists())
+            (build / "DEVELOPMENT-ONLY").write_text("development audit build (BOOK2_LAB_DEV_SECCOMP_LOG): not evidence\n")
+            with self.assertRaisesRegex(ValueError, "development-only build"):
+                rd.run_discovery(build, root / "receipt-refused", "rgb-burst", development=False)
+            self.assertFalse((root / "receipt-refused").exists())
+            receipt_dev = rd.run_discovery(build, root / "receipt-dev", "rgb-burst", development=True)
+            self.assertIn("RGB_PHASE released", receipt_dev.events)
+            self.assertTrue((root / "receipt-dev" / rd.DEVELOPMENT_STAMP).is_file())
+
+    def test_no_rgb_case_sets_front_port(self):
+        for case in rd.RGB_CASES:
+            image, params = rd.case_image(case)
+            self.assertEqual(image, "lab.cpio")
+            self.assertFalse(any("front_port" in p for p in params), f"{case} sets front_port in {params}")
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        table = supervisor.split("const std::vector<RgbCase> kRgbCases = {", 1)[1].split("};", 1)[0]
+        rgb = supervisor.split("void run_rgb_case(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("front_port", table)
+        self.assertNotIn("front_port", rgb)
+
+    def test_no_rgb_case_arms_a_frame_fault(self):
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        table = supervisor.split("const std::vector<RgbCase> kRgbCases = {", 1)[1].split("};", 1)[0]
+        sup_faults = set(re.findall(r'"([a-z0-9-]+)"', table)) - set(rd.RGB_CASES)
+        for case, spec in rd.RGB_CASES.items():
+            for fault in spec.faults:
+                self.assertRegex(fault, r"^[a-z0-9-]+$", f"{case} arms frame/non-bare fault {fault!r}")
+                self.assertNotIn("dma-empty-entry", fault)
+        for fault in sup_faults:
+            self.assertRegex(fault, r"^[a-z0-9-]+$")
+            self.assertNotIn("dma-empty-entry", fault)
 
 
 if __name__ == "__main__":

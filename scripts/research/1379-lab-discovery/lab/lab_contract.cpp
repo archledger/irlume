@@ -1798,4 +1798,886 @@ Verdict parse_observer(std::string_view open_counts, std::string_view log, int w
     return {};
 }
 
+namespace {
+
+bool imgu_node_of(std::string_view entity, int *pipe_out, std::string *node_out)
+{
+    constexpr std::string_view prefix = "ipu3-imgu_";
+    if (entity.rfind(prefix, 0) != 0 || entity.size() <= prefix.size() + 2)
+        return false;
+    char pipe_ch = entity[prefix.size()];
+    if (pipe_ch < '0' || pipe_ch > '9' || entity[prefix.size() + 1] != '_')
+        return false;
+    std::string_view node = entity.substr(prefix.size() + 2);
+    if (node != "input" && node != "parameters" && node != "output" && node != "viewfinder" && node != "3a_stat")
+        return false;
+    if (pipe_out)
+        *pipe_out = pipe_ch - '0';
+    if (node_out)
+        *node_out = std::string(node);
+    return true;
+}
+
+std::vector<std::string> effect_records_for(const Effect &e, std::string_view front_sensor)
+{
+    std::vector<std::string> out;
+    switch (e.kind) {
+    case Effect::Kind::Link: {
+        // Immutable link updates leave no driver record (D5, mc-entity.c:1328).
+        if (e.flags & MEDIA_LNK_FL_IMMUTABLE)
+            return {};
+        int pipe = 0;
+        std::string node;
+        if (e.role == "imgu" &&
+            (imgu_node_of(e.entity, &pipe, &node) || imgu_node_of(e.sink, &pipe, &node)))
+            out.push_back("imgu " + std::to_string(pipe) + " enable " + node + " " +
+                          std::to_string(e.flags & MEDIA_LNK_FL_ENABLED));
+        out.push_back("link " + e.entity + ":" + std::to_string(e.pad) + " " + e.sink + ":" +
+                      std::to_string(e.sink_pad) + " " + hex(e.flags));
+        return out;
+    }
+    case Effect::Kind::Ctrl:
+        for (const auto &[id, raw_val] : e.controls) {
+            int64_t val = raw_val;
+            // D4: initial start zero writes clamp to 1 in the simulated front sensor.
+            if (e.phase == Phase::Start && e.entity == front_sensor &&
+                (id == V4L2_CID_EXPOSURE || id == V4L2_CID_ANALOGUE_GAIN) && val == 0)
+                val = 1;
+            out.push_back("ctrl " + e.entity + " " + hex(id) + "=" + std::to_string(val));
+        }
+        return out;
+    case Effect::Kind::Fmt:
+        out.push_back("fmt " + e.entity + " " + std::to_string(e.pad) + " active " + hex(e.result_code) + " " +
+                      std::to_string(e.width) + "x" + std::to_string(e.height));
+        return out;
+    case Effect::Kind::VideoFmt:
+        out.push_back("fmt " + e.entity + " video " + hex(e.code) + " " + std::to_string(e.width) + "x" +
+                      std::to_string(e.height));
+        return out;
+    case Effect::Kind::Sel:
+        out.push_back("sel " + e.entity + " " + std::to_string(e.pad) + " " + hex(e.type) + " " +
+                      std::to_string(e.left) + "," + std::to_string(e.top) + "," + std::to_string(e.width) + "x" +
+                      std::to_string(e.height));
+        return out;
+    case Effect::Kind::Reqbufs: {
+        int pipe = 0;
+        std::string node;
+        if (!imgu_node_of(e.entity, &pipe, &node))
+            return {};
+        out.push_back("imgu " + std::to_string(pipe) + " reqbufs " + node + " " + std::to_string(e.count) + " " +
+                      std::to_string(e.memory) + " 0");
+        return out;
+    }
+    case Effect::Kind::StreamOn: {
+        int pipe = 0;
+        std::string node;
+        if (!imgu_node_of(e.entity, &pipe, &node))
+            return {};
+        out.push_back("imgu " + std::to_string(pipe) + " streamon " + node + " result 0");
+        return out;
+    }
+    case Effect::Kind::StreamOff: {
+        int pipe = 0;
+        std::string node;
+        if (!imgu_node_of(e.entity, &pipe, &node))
+            return {};
+        out.push_back("imgu " + std::to_string(pipe) + " streamoff " + node + " result 0");
+        return out;
+    }
+    case Effect::Kind::Subscribe:
+    case Effect::Kind::Unsubscribe:
+        return {};
+    }
+    return {};
+}
+
+struct ParsedLogRow {
+    uint64_t seq = 0;
+    int tgid = 0;
+    std::string text;
+};
+
+bool parse_full_effects_log(std::string_view log, std::vector<ParsedLogRow> *rows)
+{
+    rows->clear();
+    const auto lines = complete_lines(log);
+    if (!lines || lines->empty() || (*lines)[0] != "dropped 0")
+        return false;
+    uint64_t next_seq = 1;
+    for (size_t i = 1; i < lines->size(); i++) {
+        const std::string line((*lines)[i]);
+        unsigned long long seq = 0;
+        unsigned instance = 0;
+        int tgid = 0, used = 0;
+        if (std::sscanf(line.c_str(), "%llu %u %d %n", &seq, &instance, &tgid, &used) != 3 || used <= 0 ||
+            seq != next_seq++)
+            return false;
+        rows->push_back(ParsedLogRow {seq, tgid, line.substr(static_cast<size_t>(used))});
+    }
+    return !rows->empty() && rows->size() <= 4096;
+}
+
+bool parse_u64(std::string_view s, uint64_t *out)
+{
+    if (!digits(s, 20))
+        return false;
+    uint64_t val = 0;
+    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc() || end != s.data() + s.size())
+        return false;
+    *out = val;
+    return true;
+}
+
+bool parse_helper_exit(std::string_view line, uint32_t *launch_out, int *exit_code_out, unsigned long long *frames_out)
+{
+    const auto t = split(line);
+    if (t.size() != 8 || t[1] != "exited" || t[0].rfind("launch=", 0) != 0 || t[3].rfind("stages=", 0) != 0 ||
+        t[4].rfind("stop=", 0) != 0 || t[5].rfind("frames=", 0) != 0 || t[6].rfind("seq=", 0) != 0 ||
+        t[7].rfind("digest=", 0) != 0)
+        return false;
+    uint32_t lnum = 0;
+    int code = -1;
+    uint64_t frames = 0;
+    if (!parse_u32(t[0].substr(7), &lnum, false) || !lnum)
+        return false;
+    if (t[2] == "0")
+        code = 0;
+    else if (t[2] == "3")
+        code = 3;
+    else
+        return false;
+    if (!parse_u64(t[5].substr(7), &frames))
+        return false;
+    if (t[4] != "stop=0" && t[4] != "stop=none")
+        return false;
+    if (launch_out)
+        *launch_out = lnum;
+    if (exit_code_out)
+        *exit_code_out = code;
+    if (frames_out)
+        *frames_out = frames;
+    return true;
+}
+
+bool parse_open_counts_zero(std::string_view open_counts, const std::vector<std::string> &grants)
+{
+    const auto counts = complete_lines(open_counts);
+    if (!counts)
+        return false;
+    std::set<std::string> listed;
+    for (std::string_view line : *counts) {
+        const auto t = split(line);
+        const bool negative = t.size() == 3 && t[2].size() > 1 && t[2][0] == '-';
+        if (t.size() != 3 || !digits(t[0], 10) || !digits(negative ? std::string_view(t[2]).substr(1) : t[2], 10) ||
+            t[2] != "0")
+            return false;
+        listed.insert(t[1]);
+    }
+    for (const std::string &g : grants)
+        if (g != "cio2" && g != "imgu" && !listed.count(g))
+            return false;
+    return true;
+}
+
+struct PortsSummary {
+    bool format_ok = false;
+    bool idle = false;
+    std::string front_sensor;
+};
+
+PortsSummary parse_ports(std::string_view ports_text)
+{
+    PortsSummary ps;
+    const auto lines = complete_lines(ports_text);
+    if (!lines || lines->size() != 4)
+        return ps;
+    bool all_zero_rb = true;
+    for (size_t idx = 0; idx < 4; idx++) {
+        const auto t = split((*lines)[idx]);
+        if (t.size() != 4 || t[0] != std::to_string(idx) || t[1].rfind("sensor=", 0) != 0 ||
+            t[2].rfind("receiver=", 0) != 0 || t[3].rfind("backend=", 0) != 0)
+            return ps;
+        if (idx == 0)
+            ps.front_sensor = t[1].substr(7);
+        if (t[2] != "receiver=0" || t[3] != "backend=0")
+            all_zero_rb = false;
+    }
+    ps.format_ok = true;
+    ps.idle = all_zero_rb && (ps.front_sensor == "off" || ps.front_sensor == "standby");
+    return ps;
+}
+
+bool graphs_match(const Reservation &r, const std::vector<Snapshot> &live_graphs, const EffectLedger &ledger)
+{
+    std::set<Role> seen_roles;
+    for (const Snapshot &s : live_graphs) {
+        const std::string role_str = role_for_driver(s.info.driver);
+        if (role_str != "cio2" && role_str != "imgu")
+            return false;
+        Role role = role_str == "cio2" ? Role::Cio2 : Role::Imgu;
+        if (!seen_roles.insert(role).second)
+            return false;
+        if (!compare_graph(r, role, s, ledger).ok)
+            return false;
+    }
+    return seen_roles.size() == 2;
+}
+
+struct LaunchEvent {
+    bool is_kernel = false;
+    std::string text;
+};
+
+bool consume_video_fmt(const std::string &actual, const std::string &prefix)
+{
+    if (actual.rfind(prefix + " ", 0) != 0)
+        return false;
+    const auto tail = split(actual.substr(prefix.size() + 1));
+    return tail.size() == 2 && digits(tail[0], 10) && tail[0] != "0" && digits(tail[1], 12) && tail[1] != "0";
+}
+
+// Consumes the expected records for one listed Effect `e` (along with paired
+// ImgU waiting/start lines for StreamOn) starting at `events[*pos]`.
+bool consume_listed(const Reservation &r, size_t r_idx, const std::vector<LaunchEvent> &events, size_t *pos,
+                    EffectLedger *ledger)
+{
+    const Effect &e = r.effects[r_idx];
+    auto at = [&](size_t idx) -> const LaunchEvent * {
+        return idx < events.size() && !events[idx].is_kernel ? &events[idx] : nullptr;
+    };
+    if (e.kind == Effect::Kind::Link) {
+        if (e.flags & MEDIA_LNK_FL_IMMUTABLE)
+            return true;
+        const auto want = effect_records_for(e, r.front.sensor);
+        for (const std::string &w : want) {
+            const LaunchEvent *ev = at(*pos);
+            if (!ev || ev->text != w)
+                return false;
+            (*pos)++;
+        }
+        consume(r, r_idx, ledger);
+        return true;
+    }
+    if (e.kind == Effect::Kind::Ctrl) {
+        auto want = effect_records_for(e, r.front.sensor);
+        if (*pos + want.size() > events.size())
+            return false;
+        std::vector<std::string> got;
+        for (size_t k = 0; k < want.size(); k++) {
+            const LaunchEvent *ev = at(*pos + k);
+            if (!ev)
+                return false;
+            got.push_back(ev->text);
+        }
+        std::sort(want.begin(), want.end());
+        std::sort(got.begin(), got.end());
+        if (want != got)
+            return false;
+        *pos += want.size();
+        return true;
+    }
+    if (e.kind == Effect::Kind::VideoFmt) {
+        const auto want = effect_records_for(e, r.front.sensor);
+        const LaunchEvent *ev = at(*pos);
+        if (!ev || !consume_video_fmt(ev->text, want[0]))
+            return false;
+        (*pos)++;
+        return true;
+    }
+    if (e.kind == Effect::Kind::StreamOn) {
+        int pipe = 0;
+        std::string node;
+        if (!imgu_node_of(e.entity, &pipe, &node))
+            return true;
+        const std::string pfx = "imgu " + std::to_string(pipe) + " streamon " + node + " waiting ";
+        const LaunchEvent *w = at(*pos);
+        if (!w || w->text.rfind(pfx, 0) != 0 || !digits(w->text.substr(pfx.size()), 2))
+            return false;
+        (*pos)++;
+        if (node == "input") {
+            const LaunchEvent *st = at(*pos);
+            if (!st || st->text != "imgu " + std::to_string(pipe) + " start")
+                return false;
+            (*pos)++;
+        }
+        const LaunchEvent *res = at(*pos);
+        if (!res || res->text != "imgu " + std::to_string(pipe) + " streamon " + node + " result 0")
+            return false;
+        (*pos)++;
+        return true;
+    }
+    const auto want = effect_records_for(e, r.front.sensor);
+    for (const std::string &w : want) {
+        const LaunchEvent *ev = at(*pos);
+        if (!ev || ev->text != w)
+            return false;
+        (*pos)++;
+    }
+    return true;
+}
+
+bool match_cio2_stop_stages(const std::vector<LaunchEvent> &events, size_t *pos, int gen,
+                            const std::string &front_sensor, bool *halt_ok)
+{
+    auto need = [&](const std::string &want) -> bool {
+        if (*pos >= events.size() || events[*pos].is_kernel || events[*pos].text != want)
+            return false;
+        (*pos)++;
+        return true;
+    };
+    const std::string spfx = "stage cio2 0 " + std::to_string(gen) + " ";
+    if (!need("sensor " + front_sensor + " standby") || !need(spfx + "sensor-stop returned") ||
+        !need(spfx + "receiver-disable enter") || !need(spfx + "receiver-readback ok"))
+        return false;
+    if (*pos < events.size() && !events[*pos].is_kernel && events[*pos].text == "fault dma-halt-never fired") {
+        *halt_ok = false;
+        (*pos)++;
+    }
+    if (*pos >= events.size() || events[*pos].is_kernel)
+        return false;
+    if (events[*pos].text == spfx + "dma-halt ok") {
+        (*pos)++;
+    } else if (events[*pos].text == spfx + "dma-halt timeout") {
+        *halt_ok = false;
+        (*pos)++;
+    } else {
+        return false;
+    }
+    if (!need(spfx + "all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101"))
+        return false;
+    if (*pos >= events.size() || events[*pos].is_kernel)
+        return false;
+    const std::string bpfx = spfx + "buffers-returned ";
+    if (events[*pos].text.rfind(bpfx, 0) != 0)
+        return false;
+    const std::string tail = events[*pos].text.substr(bpfx.size());
+    size_t sp = tail.find(' ');
+    if (sp == std::string::npos || !digits(tail.substr(0, sp), 3) || tail.substr(sp + 1) != "error")
+        return false;
+    (*pos)++;
+    if (!need(spfx + "pipeline-stop"))
+        return false;
+    if (*pos >= events.size() || events[*pos].is_kernel || events[*pos].text.rfind(spfx + "terminal ", 0) != 0)
+        return false;
+    if (events[*pos].text != spfx + "terminal 0x1555")
+        *halt_ok = false;
+    (*pos)++;
+    return true;
+}
+
+bool match_imgu_stop_stages(const std::vector<LaunchEvent> &events, size_t *pos, const Reservation &r,
+                            const std::vector<size_t> &stop_streamoffs, bool *stages_ok)
+{
+    auto at = [&](size_t idx) -> const LaunchEvent * {
+        return idx < events.size() && !events[idx].is_kernel ? &events[idx] : nullptr;
+    };
+    const LaunchEvent *stop_ev = at(*pos);
+    if (!stop_ev || stop_ev->text != "imgu 1 stop")
+        return false;
+    (*pos)++;
+    auto expect_stage = [&](const std::string &ok_name, const std::string &alt_name) -> int {
+        const LaunchEvent *ev = at(*pos);
+        if (!ev)
+            return -1;
+        const std::string pfx = "stage imgu 1 ";
+        if (ev->text.rfind(pfx, 0) != 0)
+            return -1;
+        size_t sp = ev->text.find(' ', pfx.size());
+        if (sp == std::string::npos || !digits(ev->text.substr(pfx.size(), sp - pfx.size()), 4))
+            return -1;
+        const int gen = std::stoi(ev->text.substr(pfx.size(), sp - pfx.size()));
+        const std::string rest = ev->text.substr(sp + 1);
+        if (rest != ok_name && (alt_name.empty() || rest != alt_name))
+            return -1;
+        if (rest != ok_name)
+            *stages_ok = false;
+        (*pos)++;
+        return gen;
+    };
+    const int gen = expect_stage("stop-event ok", "stop-event failed");
+    if (gen <= 0)
+        return false;
+    auto same_gen = [&](const std::string &ok_name, const std::string &alt_name) -> bool {
+        const LaunchEvent *ev = at(*pos);
+        const std::string pfx = "stage imgu 1 " + std::to_string(gen) + " ";
+        if (!ev || ev->text.rfind(pfx, 0) != 0)
+            return false;
+        const std::string rest = ev->text.substr(pfx.size());
+        if (rest != ok_name && (alt_name.empty() || rest != alt_name))
+            return false;
+        if (rest != ok_name)
+            *stages_ok = false;
+        (*pos)++;
+        return true;
+    };
+    if (!same_gen("sp0-idle ok", "sp0-idle timeout") ||
+        !same_gen("sp0-terminated ok", "sp0-terminated not-terminated") ||
+        !same_gen("isp-idle ok", "isp-idle timeout") ||
+        !same_gen("hw-cleanup ok", "hw-cleanup timeout") ||
+        !same_gen("powerdown", "") ||
+        !same_gen("subdev-stop ok", "subdev-stop failed"))
+        return false;
+    const char *nodes[] = {"output", "viewfinder", "parameters", "3a_stat", "input"};
+    if (stop_streamoffs.size() != 5)
+        return false;
+    for (size_t ni = 0; ni < 5; ni++) {
+        const std::string node = nodes[ni];
+        if (r.effects[stop_streamoffs[ni]].entity != "ipu3-imgu_1_" + node)
+            return false;
+        const LaunchEvent *ret = at(*pos);
+        if (!ret || ret->text != "imgu 1 returned " + node + " 0 error")
+            return false;
+        (*pos)++;
+        if (!same_gen("node-stop " + node + " returned 0", ""))
+            return false;
+        if (node == "input") {
+            const LaunchEvent *term = at(*pos);
+            const std::string pfx = "stage imgu 1 " + std::to_string(gen) + " terminal ";
+            if (!term || term->text.rfind(pfx, 0) != 0)
+                return false;
+            if (term->text != pfx + "0x555555")
+                *stages_ok = false;
+            (*pos)++;
+        }
+        const LaunchEvent *soff = at(*pos);
+        if (!soff || soff->text != "imgu 1 streamoff " + node + " result 0")
+            return false;
+        (*pos)++;
+    }
+    return true;
+}
+
+} // namespace
+
+std::string format_rgb_outcome(const RgbOutcome &o)
+{
+    switch (o.kind) {
+    case RgbOutcomeKind::Released:
+        return "released";
+    case RgbOutcomeKind::RefusedReleased:
+        return "refused-released";
+    case RgbOutcomeKind::Hold:
+        return "hold " + o.reason;
+    }
+    return "hold evidence";
+}
+
+std::vector<std::string> rgb_phase_driver_records(const Reservation &r, Phase phase)
+{
+    std::vector<std::string> out;
+    for (const Effect &e : r.effects) {
+        if (e.phase != phase)
+            continue;
+        auto recs = effect_records_for(e, r.front.sensor);
+        out.insert(out.end(), recs.begin(), recs.end());
+    }
+    return out;
+}
+
+std::optional<int> rgb_launch_helper_tgid(std::string_view effects_log, uint64_t seq_after, int launcher_tgid,
+                                          const std::vector<int> &prior_launchers)
+{
+    std::vector<ParsedLogRow> rows;
+    if (!parse_full_effects_log(effects_log, &rows))
+        return std::nullopt;
+    std::optional<int> found;
+    for (const ParsedLogRow &row : rows) {
+        if (row.seq <= seq_after || row.tgid <= 1 || row.tgid == launcher_tgid)
+            continue;
+        if (std::find(prior_launchers.begin(), prior_launchers.end(), row.tgid) != prior_launchers.end())
+            continue;
+        if (!found)
+            found = row.tgid;
+        else if (*found != row.tgid)
+            return std::nullopt;
+    }
+    return found;
+}
+
+RgbOutcome classify_rgb(const Reservation &r, const RgbEvidence &e)
+{
+    // Note: e.guard_label is advisory only and intentionally never inspected.
+    if (e.launcher_fds != "0,1,2,3")
+        return {RgbOutcomeKind::Hold, "foreign-process"};
+
+    std::vector<ParsedLogRow> rows;
+    if (!parse_full_effects_log(e.effects_log, &rows))
+        return {RgbOutcomeKind::Hold, "evidence"};
+
+    unsigned canaries = 0;
+    uint64_t canary_seq = 0;
+    for (const ParsedLogRow &row : rows) {
+        if (row.tgid == e.launcher_tgid ||
+            std::find(e.prior_launchers.begin(), e.prior_launchers.end(), row.tgid) != e.prior_launchers.end())
+            return {RgbOutcomeKind::Hold, "foreign-process"};
+        if (row.tgid == 1 && row.text == "control canary") {
+            canaries++;
+            canary_seq = row.seq;
+        }
+    }
+    if (canaries != 1)
+        return {RgbOutcomeKind::Hold, "evidence"};
+
+    // Verify supervisor VBLANK write preceded the canary.
+    {
+        bool seen_open = false, seen_vblank = false, seen_rel = false;
+        for (const ParsedLogRow &row : rows) {
+            if (row.seq >= canary_seq)
+                break;
+            if (row.tgid != 1)
+                continue;
+            if (row.text == "open " + r.front.sensor)
+                seen_open = true;
+            else if (seen_open && row.text == "ctrl " + r.front.sensor + " 0x9e0901=63591")
+                seen_vblank = true;
+            else if (seen_vblank && row.text == "release " + r.front.sensor)
+                seen_rel = true;
+        }
+        if (!seen_open || !seen_vblank || !seen_rel)
+            return {RgbOutcomeKind::Hold, "evidence"};
+    }
+
+    if (!e.home_empty || !e.verdict_same || !e.media_devices_ok || !e.nodes_unchanged || !e.live_graphs_ok ||
+        !check_media_set(r, e.media_devices).ok || !parse_open_counts_zero(e.open_counts, r.grants))
+        return {RgbOutcomeKind::Hold, "evidence"};
+
+    const PortsSummary ports = parse_ports(e.ports);
+    if (!ports.format_ok)
+        return {RgbOutcomeKind::Hold, "evidence"};
+
+    uint32_t h_launch = 0;
+    int helper_exit = -1;
+    unsigned long long helper_frames = 0;
+    if (!e.launcher_exited_ok || (e.launcher_exit_code != 0 && e.launcher_exit_code != 3) ||
+        !parse_helper_exit(e.helper_line, &h_launch, &helper_exit, &helper_frames))
+        return {RgbOutcomeKind::Hold, "evidence"};
+
+    // Extract this launch's helper/kernel records after seq_after.
+    std::vector<LaunchEvent> events;
+    std::set<std::string> open_nodes, granted_nodes;
+    for (const std::string &g : r.grants)
+        if (g != "cio2" && g != "imgu")
+            granted_nodes.insert(g);
+
+    std::optional<int> helper_tgid;
+    bool seen_non_supervisor = false;
+    bool seen_after = false;
+    for (const ParsedLogRow &row : rows) {
+        if (row.seq <= e.seq_after)
+            continue;
+        seen_after = true;
+        if (row.tgid == 1) {
+            if (e.seq_after > 0 || seen_non_supervisor)
+                return {RgbOutcomeKind::Hold, "evidence"};
+            continue;
+        }
+        seen_non_supervisor = true;
+        if (row.tgid > 1) {
+            if (!helper_tgid)
+                helper_tgid = row.tgid;
+            else if (*helper_tgid != row.tgid)
+                return {RgbOutcomeKind::Hold, "foreign-process"};
+        } else if (row.tgid != -1) {
+            return {RgbOutcomeKind::Hold, "foreign-process"};
+        }
+
+        if (row.tgid != -1) {
+            if (row.text.rfind("open ", 0) == 0) {
+                const std::string ent = row.text.substr(5);
+                if (!granted_nodes.count(ent) || !open_nodes.insert(ent).second)
+                    return {RgbOutcomeKind::Hold, "evidence"};
+                continue;
+            }
+            if (row.text.rfind("release ", 0) == 0) {
+                const std::string ent = row.text.substr(8);
+                if (!open_nodes.erase(ent))
+                    return {RgbOutcomeKind::Hold, "evidence"};
+                continue;
+            }
+        }
+        events.push_back(LaunchEvent {row.tgid == -1, row.text});
+    }
+    if (!seen_after || !open_nodes.empty())
+        return {RgbOutcomeKind::Hold, "evidence"};
+
+    if (events.empty()) {
+        EffectLedger empty_ledger;
+        empty_ledger.used.assign(r.effects.size(), false);
+        if (ports.idle && ports.front_sensor == "off" && graphs_match(r, e.live_graphs, empty_ledger))
+            return {RgbOutcomeKind::RefusedReleased, ""};
+        return {RgbOutcomeKind::Hold, "evidence"};
+    }
+
+    // Partition r.effects by phase while preserving exact indices for ledger tracking.
+    std::vector<size_t> disc_idx, cfg_idx, start_setup_idx, start_ctrl_idx, start_soff_idx, start_req0_idx,
+        stop_soff_idx, stop_req0_idx;
+    bool in_start_rollback = false;
+    for (size_t i = 0; i < r.effects.size(); i++) {
+        const Effect &ef = r.effects[i];
+        if (ef.phase == Phase::Discovery) {
+            disc_idx.push_back(i);
+        } else if (ef.phase == Phase::Configure) {
+            cfg_idx.push_back(i);
+        } else if (ef.phase == Phase::Start) {
+            if (ef.kind == Effect::Kind::StreamOff) {
+                in_start_rollback = true;
+                if (imgu_node_of(ef.entity, nullptr, nullptr))
+                    start_soff_idx.push_back(i);
+            } else if (in_start_rollback && ef.kind == Effect::Kind::Reqbufs && ef.count == 0) {
+                start_req0_idx.push_back(i);
+            } else if (ef.kind == Effect::Kind::Ctrl) {
+                start_ctrl_idx.push_back(i);
+            } else {
+                start_setup_idx.push_back(i);
+            }
+        } else if (ef.phase == Phase::Stop) {
+            if (ef.kind == Effect::Kind::StreamOff && imgu_node_of(ef.entity, nullptr, nullptr))
+                stop_soff_idx.push_back(i);
+            else if (ef.kind == Effect::Kind::Reqbufs && ef.count == 0)
+                stop_req0_idx.push_back(i);
+        }
+    }
+
+    EffectLedger ledger;
+    ledger.used.assign(r.effects.size(), false);
+    size_t pos = 0;
+
+    // 1. Configure ImgU input format refusal.
+    const bool has_fmt_refused = std::any_of(events.begin(), events.end(), [](const LaunchEvent &ev) {
+        return !ev.is_kernel && ev.text == "imgu 1 fmt input refused";
+    });
+    if (has_fmt_refused) {
+        for (size_t idx : disc_idx)
+            if (!consume_listed(r, idx, events, &pos, &ledger))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+        for (size_t idx : cfg_idx) {
+            const Effect &ef = r.effects[idx];
+            if (ef.kind == Effect::Kind::VideoFmt && ef.entity == r.front.imgu + "_input")
+                break;
+            if (!consume_listed(r, idx, events, &pos, &ledger))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+        }
+        if (pos >= events.size() || events[pos].is_kernel || events[pos].text != "imgu 1 fmt input refused")
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+        pos++;
+        if (pos != events.size())
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+        if (helper_exit != 3 || e.launcher_exit_code != 3 || !ports.idle || ports.front_sensor != "off" ||
+            !graphs_match(r, e.live_graphs, ledger))
+            return {RgbOutcomeKind::Hold, "evidence"};
+        return {RgbOutcomeKind::RefusedReleased, ""};
+    }
+
+    // 2. Start input node refusal + exact rollback.
+    const bool has_input_start_fail = std::any_of(events.begin(), events.end(), [](const LaunchEvent &ev) {
+        return !ev.is_kernel && ev.text.rfind("stage imgu 1 ", 0) == 0 &&
+               ev.text.find(" node-start-failed input -22") != std::string::npos;
+    });
+    if (has_input_start_fail) {
+        for (const LaunchEvent &ev : events)
+            if (ev.is_kernel || (!ev.is_kernel && ev.text.rfind("stage cio2 0 ", 0) == 0))
+                return {RgbOutcomeKind::Hold, "evidence"};
+        for (size_t idx : disc_idx)
+            if (!consume_listed(r, idx, events, &pos, &ledger))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+        for (size_t idx : cfg_idx)
+            if (!consume_listed(r, idx, events, &pos, &ledger))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+        for (size_t idx : start_setup_idx) {
+            const Effect &ef = r.effects[idx];
+            if (ef.kind == Effect::Kind::StreamOn && ef.entity == r.front.imgu + "_input")
+                break;
+            if (!consume_listed(r, idx, events, &pos, &ledger))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+        }
+        auto need_helper = [&](const std::string &want) {
+            if (pos >= events.size() || events[pos].is_kernel || events[pos].text != want)
+                return false;
+            pos++;
+            return true;
+        };
+        if (!need_helper("imgu 1 streamon input waiting 0") ||
+            !need_helper("stage imgu 1 1 node-start-failed input -22") ||
+            !need_helper("imgu 1 streamon input result -22") ||
+            !need_helper("stage imgu 1 1 device-stop not-reached streaming=0"))
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+        const char *started_nodes[] = {"output", "viewfinder", "parameters", "3a_stat"};
+        if (start_soff_idx.size() != 4)
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+        for (size_t ni = 0; ni < 4; ni++) {
+            const std::string node = started_nodes[ni];
+            if (r.effects[start_soff_idx[ni]].entity != "ipu3-imgu_1_" + node)
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+            if (!need_helper("imgu 1 returned " + node + " 0 error") ||
+                !need_helper("stage imgu 1 1 node-stop " + node + " returned 0"))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+            if (node == "3a_stat" && !need_helper("stage imgu 1 1 terminal 0x550000"))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+            if (!need_helper("imgu 1 streamoff " + node + " result 0"))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+        }
+        for (size_t idx : start_req0_idx)
+            if (!consume_listed(r, idx, events, &pos, &ledger))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+        if (pos != events.size())
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+        if (helper_exit != 3 || e.launcher_exit_code != 3 || !ports.idle || ports.front_sensor != "off" ||
+            !graphs_match(r, e.live_graphs, ledger))
+            return {RgbOutcomeKind::Hold, "evidence"};
+        return {RgbOutcomeKind::RefusedReleased, ""};
+    }
+
+    // Early deterministic hardware/model failure markers across events:
+    for (const LaunchEvent &ev : events) {
+        if (!ev.is_kernel && ev.text.rfind("stage imgu 1 ", 0) == 0 &&
+            ev.text.find(" start-fail ") != std::string::npos)
+            return {RgbOutcomeKind::Hold, "start-cleanup-unverified"};
+    }
+    {
+        bool pending_sensor_err = false;
+        for (const LaunchEvent &ev : events) {
+            if (ev.is_kernel)
+                continue;
+            if (ev.text.rfind("stage cio2 0 ", 0) == 0 && ev.text.find(" sensor-start error ") != std::string::npos) {
+                pending_sensor_err = true;
+            } else if (ev.text == "sensor " + r.front.sensor + " standby") {
+                pending_sensor_err = false;
+            } else if (ev.text.rfind("stage cio2 0 ", 0) == 0 &&
+                       ev.text.find(" sensor-start ok") != std::string::npos && pending_sensor_err) {
+                return {RgbOutcomeKind::Hold, "sensor-start-unconfirmed"};
+            }
+        }
+        if (pending_sensor_err)
+            return {RgbOutcomeKind::Hold, "sensor-start-unconfirmed"};
+    }
+
+    // 3. Full capture + normal stop.
+    for (size_t idx : disc_idx)
+        if (!consume_listed(r, idx, events, &pos, &ledger))
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+    for (size_t idx : cfg_idx)
+        if (!consume_listed(r, idx, events, &pos, &ledger))
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+    for (size_t idx : start_setup_idx)
+        if (!consume_listed(r, idx, events, &pos, &ledger))
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+
+    if (pos >= events.size() || events[pos].is_kernel || events[pos].text != "sensor " + r.front.sensor + " stream-on")
+        return {RgbOutcomeKind::Hold, "partial-effects"};
+    pos++;
+    const std::string cio2_spfx = "stage cio2 0 ";
+    if (pos >= events.size() || events[pos].is_kernel || events[pos].text.rfind(cio2_spfx, 0) != 0)
+        return {RgbOutcomeKind::Hold, "partial-effects"};
+    int cio2_gen = 0;
+    {
+        size_t sp = events[pos].text.find(' ', cio2_spfx.size());
+        if (sp == std::string::npos || !digits(events[pos].text.substr(cio2_spfx.size(), sp - cio2_spfx.size()), 4) ||
+            events[pos].text.substr(sp + 1) != "sensor-start ok")
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+        cio2_gen = std::stoi(events[pos].text.substr(cio2_spfx.size(), sp - cio2_spfx.size()));
+        pos++;
+    }
+
+    // Build expected clamped D4 start controls multiset.
+    std::vector<std::string> pending_start_ctrls;
+    for (size_t idx : start_ctrl_idx) {
+        auto recs = effect_records_for(r.effects[idx], r.front.sensor);
+        pending_start_ctrls.insert(pending_start_ctrls.end(), recs.begin(), recs.end());
+    }
+
+    // Streaming window up to imgu 1 stop.
+    uint64_t next_dma = 0, dma_started = 0, dma_done = 0, imgu_frames = 0;
+    bool dma_halted = false;
+    while (pos < events.size()) {
+        const LaunchEvent &ev = events[pos];
+        if (!ev.is_kernel && ev.text == "imgu 1 stop")
+            break;
+        if (ev.is_kernel) {
+            if (ev.text.rfind("dma 0 frame ", 0) == 0) {
+                const auto t = split(ev.text);
+                uint64_t fn = 0;
+                if (t.size() == 5 && t[4] == "start" && parse_u64(t[3], &fn) && fn == next_dma && dma_started == dma_done) {
+                    dma_started++;
+                } else if (t.size() == 9 && t[4] == "done" && t[5] == "slot" && t[7] == "bytes" && t[8] == "6469632" &&
+                           parse_u64(t[3], &fn) && fn == next_dma && dma_started == dma_done + 1 && digits(t[6], 3)) {
+                    dma_done++;
+                    next_dma++;
+                } else {
+                    return {RgbOutcomeKind::Hold, "evidence"};
+                }
+            } else if (ev.text.rfind("imgu 1 frame ", 0) == 0) {
+                const auto t = split(ev.text);
+                uint64_t fn = 0;
+                if (t.size() != 7 || !parse_u64(t[3], &fn) || fn != imgu_frames + 1 ||
+                    t[4] != "out=" + std::to_string(fn) || t[5] != "vf=dummy" ||
+                    t[6] != "stat=" + std::to_string(fn))
+                    return {RgbOutcomeKind::Hold, "evidence"};
+                imgu_frames++;
+            } else if (ev.text.rfind("dma 0 halted ", 0) == 0) {
+                dma_halted = true;
+            } else {
+                return {RgbOutcomeKind::Hold, "evidence"};
+            }
+            pos++;
+            continue;
+        }
+        if (ev.text.rfind("ctrl " + r.front.sensor + " ", 0) == 0) {
+            auto it_listed = std::find(pending_start_ctrls.begin(), pending_start_ctrls.end(), ev.text);
+            if (it_listed != pending_start_ctrls.end()) {
+                pending_start_ctrls.erase(it_listed);
+                pos++;
+                continue;
+            }
+            const std::string kv = ev.text.substr(("ctrl " + r.front.sensor + " ").size());
+            size_t eq = kv.find('=');
+            if (eq == std::string::npos)
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+            uint32_t cid = 0;
+            const std::string id_s = kv.substr(0, eq), val_s = kv.substr(eq + 1);
+            if (!parse_u32(id_s, &cid, true) || !digits(val_s, 10))
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+            int64_t val = std::stoll(val_s);
+            const int64_t max_val = cid == V4L2_CID_EXPOSURE ? 1976 : cid == V4L2_CID_ANALOGUE_GAIN ? 127 : 0;
+            if (val < 1 || val > max_val)
+                return {RgbOutcomeKind::Hold, "partial-effects"};
+            pos++;
+            continue;
+        }
+        return {RgbOutcomeKind::Hold, "partial-effects"};
+    }
+    if (!pending_start_ctrls.empty())
+        return {RgbOutcomeKind::Hold, "partial-effects"};
+
+    // Distinguish close-stop missing Stop listed effects from clean/faulted normal stop.
+    if (pos >= events.size())
+        return {RgbOutcomeKind::Hold, "partial-effects"};
+    {
+        bool saw_streamoff = false;
+        for (size_t k = pos; k < events.size(); k++)
+            if (!events[k].is_kernel && events[k].text.rfind("imgu 1 streamoff ", 0) == 0)
+                saw_streamoff = true;
+        if (!saw_streamoff)
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+    }
+
+    bool imgu_stop_ok = true;
+    if (!match_imgu_stop_stages(events, &pos, r, stop_soff_idx, &imgu_stop_ok))
+        return {RgbOutcomeKind::Hold, "stop-unconfirmed"};
+    bool cio2_stop_ok = true;
+    if (!match_cio2_stop_stages(events, &pos, cio2_gen, r.front.sensor, &cio2_stop_ok))
+        return {RgbOutcomeKind::Hold, "stop-unconfirmed"};
+    for (size_t idx : stop_req0_idx)
+        if (!consume_listed(r, idx, events, &pos, &ledger))
+            return {RgbOutcomeKind::Hold, "partial-effects"};
+
+    if (!imgu_stop_ok || !cio2_stop_ok || !ports.idle || ports.front_sensor != "standby")
+        return {RgbOutcomeKind::Hold, "stop-unconfirmed"};
+    if (dma_halted || pos != events.size() || dma_done == 0 || dma_started != dma_done || imgu_frames == 0 ||
+        imgu_frames != helper_frames || helper_exit != 0 || e.launcher_exit_code != 0 ||
+        !graphs_match(r, e.live_graphs, ledger))
+        return {RgbOutcomeKind::Hold, "evidence"};
+    return {RgbOutcomeKind::Released, ""};
+}
+
 } // namespace book2lab

@@ -3,8 +3,7 @@
 Evidence is a run from a full build: its manifest lists all four images. A development run
 (--development) admits a build with fewer images, such as a kernel-only one, and a build marked
 DEVELOPMENT-ONLY for its trace or audit alone; its receipt directory carries DEVELOPMENT-RUN and
-its final line says it is not evidence. An incremental build is refused either way. The stage B
-RGB cases run only as development runs until their classifier exists, and are unjudged. Each
+its final line says it is not evidence. An incremental build is refused either way. Each
 receipt's verified.txt names, after its nonce line, the SHA-256 of the files that judged it.
 """
 
@@ -19,6 +18,7 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "1379-lab-boot"))
 import run_guest  # noqa: E402  (pinned QEMU path, version, scratch checks and serial parsing)
 from run_guest import NON_PRINTABLE, read_serial, receipt_lines  # noqa: E402
@@ -70,29 +70,31 @@ class Case:
 class RgbCase:
     launches: int
     faults: tuple[str, ...]
+    outcomes: tuple[str, ...]
+    front_port: str
+    launcher_exit: int
 
 
-# The stage B RGB cases, in the supervisor's order (kRgbCases), each with its launches and the faults the
-# supervisor arms before the first. Until the contract lists phase effects (task 9) the cases that remove one
-# run as rgb-burst with their faults.
+# The stage B RGB cases, in the supervisor's order (kRgbCases), each with its launches, faults
+# armed before the first launch, expected RGB_PHASE outcomes, front port state and launcher exit.
 RGB_CASES = {
-    "rgb-burst": RgbCase(1, ()),
-    "rgb-twice": RgbCase(2, ()),
-    "rgb-env-scrubbed": RgbCase(1, ()),
-    "rgb-cfg-unlisted-link": RgbCase(1, ()),
-    "rgb-cfg-imgu-fmt-refused": RgbCase(1, ("imgu-fw-no-binary",)),
-    "rgb-alloc-refused": RgbCase(1, ()),
-    "rgb-start-input-refused": RgbCase(1, ("imgu-subdev-fmt-fail",)),
-    "rgb-start-teardown-refused": RgbCase(1, ("imgu-subdev-fmt-fail",)),
-    "rgb-imgu-css-start-fail": RgbCase(1, ("imgu-fw-start-fail",)),
-    "rgb-qbuf-sensor-start-fail": RgbCase(1, ("sensor-start-fail",)),
-    "rgb-ctrl-unlisted": RgbCase(1, ()),
-    "rgb-imgu-stop-timeout": RgbCase(1, ("imgu-sp0-idle-timeout",)),
-    "rgb-front-halt-never": RgbCase(1, ("dma-halt-never",)),
+    "rgb-burst": RgbCase(1, (), ("released",), "standby", 0),
+    "rgb-twice": RgbCase(2, (), ("released", "released"), "standby", 0),
+    "rgb-env-scrubbed": RgbCase(1, (), ("released",), "standby", 0),
+    "rgb-cfg-unlisted-link": RgbCase(1, (), ("hold partial-effects",), "off", 3),
+    "rgb-cfg-imgu-fmt-refused": RgbCase(1, ("imgu-fw-no-binary",), ("refused-released",), "off", 3),
+    "rgb-alloc-refused": RgbCase(1, (), ("hold partial-effects",), "off", 3),
+    "rgb-start-input-refused": RgbCase(1, ("imgu-subdev-fmt-fail",), ("refused-released",), "off", 3),
+    "rgb-start-teardown-refused": RgbCase(1, ("imgu-subdev-fmt-fail",), ("hold partial-effects",), "off", 3),
+    "rgb-imgu-css-start-fail": RgbCase(1, ("imgu-fw-start-fail",), ("hold start-cleanup-unverified",), "standby", 3),
+    "rgb-qbuf-sensor-start-fail": RgbCase(1, ("sensor-start-fail",), ("hold sensor-start-unconfirmed",), "standby", 0),
+    "rgb-ctrl-unlisted": RgbCase(1, (), ("hold partial-effects",), "standby", 3),
+    "rgb-imgu-stop-timeout": RgbCase(1, ("imgu-sp0-idle-timeout",), ("hold stop-unconfirmed",), "standby", 0),
+    "rgb-front-halt-never": RgbCase(1, ("dma-halt-never",), ("hold stop-unconfirmed",), "standby", 0),
 }
 DEVELOPMENT_BUILD_LINES = ("development trace build (BOOK2_LAB_DEV_RECORD_ALL): not evidence",
                            "development audit build (BOOK2_LAB_DEV_SECCOMP_LOG): not evidence")
-RGB_EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (supervisor|launcher|kernel|other) (\S.*)")
+RGB_EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (supervisor|launcher|helper|kernel|other) (\S.*)")
 
 
 @dataclass(frozen=True)
@@ -286,13 +288,8 @@ def check_discovery(text: str, nonce: str, case: str, returncode: int,
     return Receipt(tuple(events), tuple(effects), tuple(topology))
 
 
-def check_rgb_development(text: str, nonce: str, case: str, returncode: int) -> Receipt:
-    """A development receipt of an RGB case, read for its form and nothing more: the prefix, VBLANK and the
-    reservation, the case's faults in order, then per launch HOME_BOUND, LAUNCHER_FDS, HELPER, the launcher's
-    LAUNCHERLOG lines, at least one
-    GUARD or TRACE line in the verdict file's order, BOUND_CHECK, in an audit build the AUDIT lines and their
-    count, four PORTS lines, RGB_PHASE unjudged and LAUNCHER_EXITED, then the effect dump with its count. What
-    the lines say is kept, not judged."""
+def check_rgb(text: str, nonce: str, case: str, returncode: int, development: bool = False) -> Receipt:
+    """Verify an RGB case receipt: form, outcomes, port state, helper/supervisor roles and driver records."""
     if case not in RGB_CASES:
         raise ValueError(f"unknown RGB case {case!r}")
     if returncode != 0:
@@ -300,7 +297,7 @@ def check_rgb_development(text: str, nonce: str, case: str, returncode: int) -> 
     if KERNEL_FAULT.search(text):
         raise ValueError("kernel fault or warning report in serial log")
     prefix = f"{PROTOCOL} {nonce} "
-    events, effects, end = [], [], None
+    events, effects, eff_records, end = [], [], [], None
     for line in receipt_lines(text):
         if not line.startswith("BOOK2_"):
             continue
@@ -310,29 +307,44 @@ def check_rgb_development(text: str, nonce: str, case: str, returncode: int) -> 
             raise ValueError("receipt line with another nonce, or after the effect count")
         body = line[len(prefix):]
         if body.startswith("EFFECT "):
-            if RGB_EFFECT.fullmatch(body) is None or int(body.split()[1]) != len(effects) + 1:
+            match = RGB_EFFECT.fullmatch(body)
+            if match is None or int(match[1]) != len(effects) + 1:
                 raise ValueError(f"malformed or out-of-order effect record: {body[:80]}")
+            if match[3] in ("launcher", "other"):
+                raise ValueError(f"effect from disallowed role {match[3]}: {body[:80]}")
             effects.append(body)
+            eff_records.append(f"{match[3]} {match[4]}")
         elif (match := END.fullmatch(body)) is not None:
             end = match
         elif effects:
             raise ValueError("event after the effect records")
         else:
             events.append(body)
-    if end is None or int(end.group(1)) != len(effects):
-        raise ValueError("effect count missing or wrong")
+    if end is None or int(end.group(1)) != len(effects) or int(end.group(2)) != 0:
+        raise ValueError("effect count missing or wrong, or dropped records")
+    if len(effects) > 4096:
+        raise ValueError(f"effect count exceeds ceiling: {len(effects)}")
     spec = RGB_CASES[case]
     want = [re.escape(e) for e in PREFIX] + [r"VBLANK [0-9]+", "RESERVED"]
     want += [re.escape(f"FAULT_ARMED {fault}") for fault in spec.faults]
     pattern = "\n".join(want)
     for n in range(1, spec.launches + 1):
+        audit_pat = r"(\n(AUDIT \S.*\n)*AUDIT_END [0-9]+ of [0-9]+)?" if development else ""
+        ports_pat = [re.escape(f"PORTS 0 sensor={spec.front_port} receiver=0 backend=0")]
+        ports_pat += [re.escape(f"PORTS {p} sensor=off receiver=0 backend=0") for p in range(1, 4)]
         pattern += "\n" + "\n".join((
-            f"HOME_BOUND {n}", r"LAUNCHER_FDS ([0-9,]+( device)?|unread)", r"HELPER \S.*(\nLAUNCHERLOG .*)*",
-            r"((GUARD|TRACE) \S.*\n)*(GUARD|TRACE) \S.*", rf"BOUND_CHECK {n} home=\S+ verdict=(same|changed)"
-            r"(\n(AUDIT \S.*\n)*AUDIT_END [0-9]+ of [0-9]+)?",
-            *(r"PORTS [0-9]+ \S.*" for _ in range(4)), "RGB_PHASE unjudged", r"LAUNCHER_EXITED (signal=)?[0-9]+"))
+            f"HOME_BOUND {n}",
+            r"LAUNCHER_FDS 0,1,2,3",
+            rf"HELPER launch={n} exited {spec.launcher_exit} \S.*(\nLAUNCHERLOG .*)*",
+            r"(GUARD \S.*\n)*GUARD \S.*",
+            rf"BOUND_CHECK {n} home=empty verdict=same{audit_pat}",
+            *ports_pat,
+            re.escape(f"RGB_PHASE {spec.outcomes[n - 1]}"),
+            f"LAUNCHER_EXITED {spec.launcher_exit}",
+        ))
     if re.fullmatch(pattern, "\n".join(events)) is None:
-        raise ValueError(f"RGB development receipt does not have its form: {' | '.join(events)[:400]}")
+        raise ValueError(f"RGB receipt does not match contract for {case}: {' | '.join(events)[:400]}")
+    _stream().check_rgb_effects(case, eff_records)
     return Receipt(tuple(events), tuple(effects), ())
 
 
@@ -447,8 +459,6 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     # The judges are named as they were before the guest started; the verdict below must still be theirs.
     judges = judged_by()
     image, _ = case_image(case)
-    if case in RGB_CASES and (not development or not (build / "DEVELOPMENT-ONLY").is_file()):
-        raise ValueError("RGB cases are development runs on a development build until their classifier exists")
     kernel, initramfs = verify_build(build, image, development)
     nonce = secrets.token_hex(16)
     serial = receipt / "serial.log"
@@ -479,7 +489,7 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         digest = (build / "ipa_ipu3.sha256").read_text().strip() if (build / "ipa_ipu3.sha256").is_file() else "0" * 64
         verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
     elif case in RGB_CASES:
-        verified = check_rgb_development(read_serial(serial), nonce, case, result.returncode)
+        verified = check_rgb(read_serial(serial), nonce, case, result.returncode, development=development)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
     if (after := judged_by()) != judges:

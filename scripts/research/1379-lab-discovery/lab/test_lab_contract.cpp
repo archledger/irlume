@@ -6,11 +6,14 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -2269,6 +2272,766 @@ ipa /usr/lib/libcamera/ipa/ipa_ipu3.so ipu3 ipu3 1
         CHECK(format_effect(partial[0]) == "link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0");
 }
 
+struct RgbCaseMeta {
+    const char *name;
+    RgbOutcomeKind kind;
+    const char *reason;
+    const char *front_port; // "standby" or "off"
+    int exit_code;          // 0 or 3
+};
+
+constexpr RgbCaseMeta kRgbCaseMeta[] = {
+    {"rgb-burst", RgbOutcomeKind::Released, "", "standby", 0},
+    {"rgb-twice", RgbOutcomeKind::Released, "", "standby", 0},
+    {"rgb-env-scrubbed", RgbOutcomeKind::Released, "", "standby", 0},
+    {"rgb-cfg-unlisted-link", RgbOutcomeKind::Hold, "partial-effects", "off", 3},
+    {"rgb-cfg-imgu-fmt-refused", RgbOutcomeKind::RefusedReleased, "", "off", 3},
+    {"rgb-alloc-refused", RgbOutcomeKind::Hold, "partial-effects", "off", 3},
+    {"rgb-start-input-refused", RgbOutcomeKind::RefusedReleased, "", "off", 3},
+    {"rgb-start-teardown-refused", RgbOutcomeKind::Hold, "partial-effects", "off", 3},
+    {"rgb-imgu-css-start-fail", RgbOutcomeKind::Hold, "start-cleanup-unverified", "standby", 3},
+    {"rgb-qbuf-sensor-start-fail", RgbOutcomeKind::Hold, "sensor-start-unconfirmed", "standby", 0},
+    {"rgb-ctrl-unlisted", RgbOutcomeKind::Hold, "partial-effects", "standby", 3},
+    {"rgb-imgu-stop-timeout", RgbOutcomeKind::Hold, "stop-unconfirmed", "standby", 0},
+    {"rgb-front-halt-never", RgbOutcomeKind::Hold, "stop-unconfirmed", "standby", 0},
+};
+
+std::filesystem::path contract_dir()
+{
+    return std::filesystem::path(__FILE__).parent_path().parent_path() / "contract";
+}
+
+Reservation front_reservation_for(const std::string &case_name)
+{
+    const std::string raw = file_text((contract_dir() / "front.contract").string());
+    auto parsed = parse_contract(raw);
+    CHECK(parsed.has_value());
+    Reservation r = *parsed;
+    r.nonce = "0123456789abcdef0123456789abcdef";
+    r.nodes.clear();
+    r.nodes.push_back(Node {true, "cio2", "", 0, 250, 0, 1001, 40, "/dev/media0"});
+    r.nodes.push_back(Node {true, "imgu", "", 0, 250, 1, 1002, 7, "/dev/media1"});
+    uint32_t next_ent = 10, minor = 10;
+    std::vector<std::string> granted(r.grants.begin(), r.grants.end());
+    for (const std::string &g : granted) {
+        if (g == "cio2" || g == "imgu")
+            continue;
+        r.nodes.push_back(Node {false, "", g, next_ent++, 81, minor++, 2000ULL + minor, 0, "/dev/video" + std::to_string(minor)});
+    }
+    r.bind_ipa = BindIpa {"/usr/lib/libcamera/ipa/ipa_ipu3.so", 1, 9001, 4096, std::string(64, 'a')};
+    r.helper_bindings[1] = {
+        BoundPath {"/run/book2-lab/journal/helper-home.1", 0, 30, 3001, kHelperUid},
+        BoundPath {"/run/book2-lab/journal/guard-verdict.1", 0, 30, 3002, 0},
+    };
+    r.helper_bindings[2] = {
+        BoundPath {"/run/book2-lab/journal/helper-home.2", 0, 30, 3003, kHelperUid},
+        BoundPath {"/run/book2-lab/journal/guard-verdict.2", 0, 30, 3004, 0},
+    };
+    auto erase_one = [&](auto pred) {
+        size_t removed = 0;
+        for (auto it = r.effects.begin(); it != r.effects.end();) {
+            if (pred(*it)) {
+                it = r.effects.erase(it);
+                removed++;
+            } else {
+                ++it;
+            }
+        }
+        CHECK(removed == 1);
+    };
+    if (case_name == "rgb-cfg-unlisted-link") {
+        erase_one([](const Effect &e) {
+            return e.phase == Phase::Configure && e.kind == Effect::Kind::Link && e.entity == "ipu3-imgu_1_input";
+        });
+    } else if (case_name == "rgb-alloc-refused") {
+        erase_one([](const Effect &e) {
+            return e.phase == Phase::Start && e.kind == Effect::Kind::Reqbufs && e.entity == "ipu3-imgu_1_parameters" &&
+                   e.count == 4;
+        });
+    } else if (case_name == "rgb-start-teardown-refused") {
+        erase_one([](const Effect &e) {
+            return e.phase == Phase::Start && e.kind == Effect::Kind::StreamOff && e.entity == "ipu3-imgu_1_output";
+        });
+    } else if (case_name == "rgb-ctrl-unlisted") {
+        erase_one([](const Effect &e) {
+            return e.phase == Phase::Start && e.kind == Effect::Kind::Ctrl && e.entity == "ov5693_2-0036" &&
+                   e.controls == std::vector<std::pair<uint32_t, int64_t>> {{0x980911, 0}};
+        });
+    }
+    return r;
+}
+
+std::string unlabel_name(std::string name)
+{
+    for (char &ch : name)
+        if (ch == '_')
+            ch = ' ';
+    return name;
+}
+
+std::vector<Snapshot> snapshots_from_reservation(const Reservation &r, const std::vector<std::string> &launch_lines)
+{
+    std::map<std::string, uint32_t> node_id, node_maj, node_min;
+    uint32_t next_ent = 500;
+    std::map<std::string, uint64_t> versions;
+    for (const Node &n : r.nodes) {
+        if (n.media) {
+            versions[n.role] = n.version;
+        } else {
+            node_id[n.entity] = n.entity_id;
+            node_maj[n.entity] = n.major;
+            node_min[n.entity] = n.minor;
+        }
+    }
+    std::map<std::string, std::string> link_override;
+    for (const std::string &line : launch_lines) {
+        if (line.rfind("helper link ", 0) == 0) {
+            std::istringstream iss(line);
+            std::string role, kind, src, dst, flags;
+            iss >> role >> kind >> src >> dst >> flags;
+            link_override[src + " " + dst] = flags;
+        }
+    }
+    GraphBuilder cio2, imgu;
+    std::snprintf(cio2.s.info.driver, sizeof(cio2.s.info.driver), "ipu3-cio2");
+    std::snprintf(cio2.s.info.model, sizeof(cio2.s.info.model), "Intel IPU3 CIO2");
+    cio2.s.version = versions["cio2"];
+    std::snprintf(imgu.s.info.driver, sizeof(imgu.s.info.driver), "ipu3-imgu");
+    std::snprintf(imgu.s.info.model, sizeof(imgu.s.info.model), "ipu3-imgu");
+    imgu.s.version = versions["imgu"];
+
+    struct EntInfo {
+        std::string role;
+        uint32_t id = 0;
+        std::vector<uint32_t> pads;
+    };
+    std::map<std::string, EntInfo> ents;
+    std::map<std::string, std::string> node_kind;
+    for (const std::string &g : r.graph) {
+        std::istringstream iss(g);
+        std::string rec;
+        iss >> rec;
+        if (rec == "node") {
+            std::string name, kind;
+            iss >> name >> kind;
+            node_kind[name] = kind;
+        }
+    }
+    for (const std::string &g : r.graph) {
+        std::istringstream iss(g);
+        std::string rec;
+        iss >> rec;
+        if (rec == "entity") {
+            std::string role, name, fn_hex;
+            iss >> role >> name >> fn_hex;
+            uint32_t fn = static_cast<uint32_t>(std::stoul(fn_hex, nullptr, 16));
+            GraphBuilder &gb = role == "cio2" ? cio2 : imgu;
+            uint32_t eid = node_id.count(name) ? node_id[name] : next_ent++;
+            media_v2_entity e {};
+            e.id = eid;
+            std::string raw = unlabel_name(name);
+            std::snprintf(e.name, sizeof(e.name), "%s", raw.c_str());
+            e.function = fn;
+            gb.s.entities.push_back(e);
+            gb.next = std::max(gb.next, eid + 100);
+            EntInfo info {role, eid, {}};
+            std::string pad_tok;
+            uint32_t pidx = 0;
+            while (iss >> pad_tok) {
+                uint32_t pflags = 0;
+                if (pad_tok == "sink")
+                    pflags = MEDIA_PAD_FL_SINK;
+                else if (pad_tok == "source")
+                    pflags = MEDIA_PAD_FL_SOURCE;
+                else if (pad_tok == "must-connect-sink")
+                    pflags = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
+                else if (pad_tok == "must-connect-source")
+                    pflags = MEDIA_PAD_FL_SOURCE | MEDIA_PAD_FL_MUST_CONNECT;
+                info.pads.push_back(gb.pad(eid, pidx++, pflags));
+            }
+            ents[name] = info;
+            if (node_kind.count(name)) {
+                uint32_t itype = node_kind[name] == "video" ? MEDIA_INTF_T_V4L_VIDEO : MEDIA_INTF_T_V4L_SUBDEV;
+                uint32_t maj = node_maj.count(name) ? node_maj[name] : 81;
+                uint32_t minv = node_min.count(name) ? node_min[name] : (100 + eid);
+                gb.node(eid, itype, maj, minv);
+            }
+        }
+    }
+    auto parse_ep = [&](const std::string &ep) -> std::pair<std::string, uint32_t> {
+        size_t colon = ep.rfind(':');
+        return {ep.substr(0, colon), static_cast<uint32_t>(std::stoul(ep.substr(colon + 1)))};
+    };
+    for (const std::string &g : r.graph) {
+        std::istringstream iss(g);
+        std::string rec;
+        iss >> rec;
+        if (rec == "link") {
+            std::string role, src_ep, dst_ep, fl_hex;
+            iss >> role >> src_ep >> dst_ep >> fl_hex;
+            auto it_ov = link_override.find(src_ep + " " + dst_ep);
+            uint32_t fl = static_cast<uint32_t>(std::stoul(it_ov != link_override.end() ? it_ov->second : fl_hex, nullptr, 16));
+            auto [s_ent, s_pad] = parse_ep(src_ep);
+            auto [d_ent, d_pad] = parse_ep(dst_ep);
+            GraphBuilder &gb = role == "cio2" ? cio2 : imgu;
+            gb.link(ents[s_ent].pads[s_pad], ents[d_ent].pads[d_pad], fl);
+        }
+    }
+    return {cio2.s, imgu.s};
+}
+
+std::vector<std::string> expand_expected_rgb_section(const std::vector<std::string> &raw_lines)
+{
+    std::vector<std::string> out;
+    for (const std::string &line : raw_lines) {
+        if (line.rfind("rule ", 0) != 0) {
+            out.push_back(line);
+            continue;
+        }
+        if (line.rfind("rule dma port 0 done >=", 0) == 0) {
+            int n = line.find(">=4 ") != std::string::npos ? 4 : 6;
+            for (int f = 0; f < n; f++) {
+                out.push_back("kernel dma 0 frame " + std::to_string(f) + " start");
+                out.push_back("kernel dma 0 frame " + std::to_string(f) + " done slot " + std::to_string(f) + " bytes 6469632");
+            }
+        } else if (line == "rule imgu pipe 1 frames >=4 <=16 vf=dummy") {
+            for (int f = 1; f <= 4; f++)
+                out.push_back("kernel imgu 1 frame " + std::to_string(f) + " out=" + std::to_string(f) + " vf=dummy stat=" +
+                              std::to_string(f));
+        } else if (line.rfind("rule streaming ctrl ", 0) == 0) {
+            out.push_back("helper ctrl ov5693_2-0036 0x980911=1");
+            out.push_back("helper ctrl ov5693_2-0036 0x9e0903=1");
+        } else if (line == "rule imgu pipe 1 node-stop-returned output,parameters,3a_stat,input 1..4 viewfinder 0 terminal 0x554000") {
+            for (const char *node : {"output", "viewfinder", "parameters", "3a_stat", "input"}) {
+                const char *cnt = std::string(node) == "viewfinder" ? "0" : "3";
+                out.push_back(std::string("helper imgu 1 returned ") + node + " " + cnt + " error");
+                out.push_back(std::string("helper stage imgu 1 1 node-stop ") + node + " returned " + cnt);
+                if (std::string(node) == "input")
+                    out.push_back("helper stage imgu 1 1 terminal 0x554000");
+                out.push_back(std::string("helper imgu 1 streamoff ") + node + " result 0");
+            }
+        } else if (line == "rule cio2 port 0 gen 1 buffers-returned 0..4 error") {
+            out.push_back("helper stage cio2 0 1 buffers-returned 1 error");
+        } else if (line == "rule close-stop imgu-terminal 0x550000") {
+            out.push_back("helper stage imgu 1 1 device-stop not-reached streaming=0");
+            for (const char *node : {"output", "viewfinder", "parameters", "3a_stat"}) {
+                out.push_back(std::string("helper imgu 1 returned ") + node + " 0 error");
+                out.push_back(std::string("helper stage imgu 1 1 node-stop ") + node + " returned 0");
+            }
+            out.push_back("helper stage imgu 1 1 terminal 0x550000");
+        } else if (line == "rule close-stop imgu-terminal 0x555555 cio2-terminal 0x1555 allow-dma") {
+            out.push_back("kernel dma 0 frame 0 start");
+            out.push_back("kernel dma 0 frame 0 done slot 0 bytes 6469632");
+            out.push_back("helper imgu 1 stop");
+            for (const char *st : {"stop-event ok", "sp0-idle ok", "sp0-terminated ok", "isp-idle ok", "hw-cleanup ok", "powerdown", "subdev-stop ok"})
+                out.push_back(std::string("helper stage imgu 1 1 ") + st);
+            for (const char *node : {"output", "viewfinder", "parameters", "3a_stat", "input"}) {
+                out.push_back(std::string("helper imgu 1 returned ") + node + " 0 error");
+                out.push_back(std::string("helper stage imgu 1 1 node-stop ") + node + " returned 0");
+            }
+            out.push_back("helper stage imgu 1 1 terminal 0x555555");
+            out.push_back("helper sensor ov5693_2-0036 standby");
+            for (const char *st : {"sensor-stop returned", "receiver-disable enter", "receiver-readback ok", "dma-halt ok",
+                                   "all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101", "buffers-returned 3 error",
+                                   "pipeline-stop", "terminal 0x1555"})
+                out.push_back(std::string("helper stage cio2 0 1 ") + st);
+        } else {
+            CHECK(false);
+        }
+    }
+    return out;
+}
+
+std::map<std::string, std::vector<std::string>> load_expected_rgb_sections()
+{
+    std::map<std::string, std::vector<std::string>> sections;
+    std::string raw = file_text((contract_dir() / "expected-stream.txt").string());
+    CHECK(!raw.empty());
+    std::istringstream iss(raw);
+    std::string line, cur;
+    while (std::getline(iss, line)) {
+        if (line.empty() || line[0] == '#')
+            continue;
+        if (line.front() == '[' && line.back() == ']') {
+            cur = line.substr(1, line.size() - 2);
+            if (cur.rfind("rgb-", 0) == 0)
+                sections[cur] = {};
+            else
+                cur.clear();
+        } else if (!cur.empty()) {
+            sections[cur].push_back(line);
+        }
+    }
+    return sections;
+}
+
+struct RgbFixture {
+    std::string case_name;
+    uint32_t launch = 1;
+    RgbOutcome expected;
+    Reservation reservation;
+    RgbEvidence evidence;
+};
+
+std::string build_open_counts(const Reservation &r)
+{
+    std::string out;
+    uint32_t inst = 1;
+    for (const Node &n : r.nodes)
+        if (!n.media)
+            out += std::to_string(inst++) + " " + n.entity + " 0\n";
+    return out;
+}
+
+std::string build_ports(const std::string &front_port)
+{
+    return "0 sensor=" + front_port + " receiver=0 backend=0\n1 sensor=off receiver=0 backend=0\n"
+           "2 sensor=off receiver=0 backend=0\n3 sensor=off receiver=0 backend=0\n";
+}
+
+std::string format_effects_log(const std::vector<std::pair<int, std::string>> &rows)
+{
+    std::string out = "dropped 0\n";
+    uint64_t seq = 1;
+    for (const auto &[tgid, text] : rows)
+        out += std::to_string(seq++) + " 1 " + std::to_string(tgid) + " " + text + "\n";
+    return out;
+}
+
+std::vector<RgbFixture> build_rgb_fixtures()
+{
+    const auto sections = load_expected_rgb_sections();
+    std::vector<RgbFixture> out;
+    for (const auto &meta : kRgbCaseMeta) {
+        auto it = sections.find(meta.name);
+        CHECK(it != sections.end());
+        if (it == sections.end())
+            continue;
+        const std::vector<std::string> lines = expand_expected_rgb_section(it->second);
+        Reservation r = front_reservation_for(meta.name);
+
+        // Split rgb-twice on its 9 supervisor reset lines between Launch 1 and Launch 2.
+        std::vector<std::vector<std::string>> launches(1);
+        std::vector<std::string> reset_lines;
+        if (std::string(meta.name) == "rgb-twice") {
+            launches.resize(2);
+            size_t i = 0;
+            while (i < lines.size() && lines[i].rfind("supervisor link ", 0) != 0)
+                launches[0].push_back(lines[i++]);
+            while (i < lines.size() && lines[i].rfind("supervisor ", 0) == 0)
+                reset_lines.push_back(lines[i++]);
+            while (i < lines.size())
+                launches[1].push_back(lines[i++]);
+            CHECK(reset_lines.size() == 9);
+        } else {
+            launches[0] = lines;
+        }
+
+        std::vector<std::pair<int, std::string>> cum_rows;
+        std::vector<int> prior_launchers;
+        for (size_t li = 0; li < launches.size(); li++) {
+            uint64_t seq_after = li == 0 ? 0 : static_cast<uint64_t>(cum_rows.size() + reset_lines.size());
+            if (li == 1) {
+                for (const std::string &rl : reset_lines)
+                    cum_rows.emplace_back(1, rl.substr(rl.find(' ') + 1));
+            }
+            const int helper_tgid = 200 + static_cast<int>(li);
+            const int launcher_tgid = 100 + static_cast<int>(li);
+            for (const std::string &l : launches[li]) {
+                size_t sp = l.find(' ');
+                std::string role = l.substr(0, sp), body = l.substr(sp + 1);
+                int tgid = role == "supervisor" ? 1 : role == "kernel" ? -1 : helper_tgid;
+                cum_rows.emplace_back(tgid, body);
+            }
+            RgbFixture fix;
+            fix.case_name = meta.name;
+            fix.launch = static_cast<uint32_t>(li + 1);
+            fix.expected = RgbOutcome {meta.kind, meta.reason};
+            fix.reservation = r;
+            RgbEvidence &ev = fix.evidence;
+            ev.launcher_exited_ok = true;
+            ev.launcher_exit_code = meta.exit_code;
+            ev.helper_line = meta.exit_code == 0
+                                 ? "launch=" + std::to_string(fix.launch) + " exited 0 stages=1,2,3,4,5,6,7,8,9,10 stop=0 frames=4 seq=0,1,2,3 digest=" + std::string(64, 'b')
+                                 : "launch=" + std::to_string(fix.launch) + " exited 3 stages=1,2,3,4 stop=none frames=0 seq=- digest=-";
+            ev.launcher_fds = "0,1,2,3";
+            ev.home_empty = true;
+            ev.verdict_same = true;
+            ev.launcher_tgid = launcher_tgid;
+            ev.prior_launchers = prior_launchers;
+            ev.seq_after = seq_after;
+            ev.open_counts = build_open_counts(r);
+            ev.effects_log = format_effects_log(cum_rows);
+            ev.ports = build_ports(meta.front_port);
+            for (const Node &n : r.nodes)
+                if (n.media)
+                    ev.media_devices.emplace_back(n.major, n.minor);
+            ev.media_devices_ok = true;
+            ev.nodes_unchanged = true;
+            ev.live_graphs = snapshots_from_reservation(r, launches[li]);
+            ev.live_graphs_ok = true;
+            ev.guard_label = "admit\n";
+            out.push_back(std::move(fix));
+            prior_launchers.push_back(launcher_tgid);
+        }
+    }
+    return out;
+}
+
+void fixtures_come_from_expected_stream()
+{
+    const auto sections = load_expected_rgb_sections();
+    CHECK(sections.size() == 13);
+    const auto fixtures = build_rgb_fixtures();
+    CHECK(fixtures.size() == 14);
+    for (const RgbFixture &f : fixtures) {
+        CHECK(sections.count(f.case_name) == 1);
+        const RgbOutcome got = classify_rgb(f.reservation, f.evidence);
+        CHECK(got == f.expected);
+    }
+}
+
+void fixtures_are_nonempty()
+{
+    const auto fixtures = build_rgb_fixtures();
+    int released = 0, refused = 0, partial = 0;
+    for (const RgbFixture &f : fixtures) {
+        if (f.expected.kind == RgbOutcomeKind::Released)
+            released++;
+        else if (f.expected.kind == RgbOutcomeKind::RefusedReleased)
+            refused++;
+        else if (f.expected.kind == RgbOutcomeKind::Hold && f.expected.reason == "partial-effects")
+            partial++;
+    }
+    CHECK(released >= 2);
+    CHECK(refused >= 2);
+    CHECK(partial >= 4);
+}
+
+void classify_holds_on_each_single_missing_record()
+{
+    const auto fixtures = build_rgb_fixtures();
+    for (const RgbFixture &f : fixtures) {
+        if (f.expected.kind != RgbOutcomeKind::Released && f.expected.kind != RgbOutcomeKind::RefusedReleased)
+            continue;
+        std::vector<std::string> lines;
+        std::istringstream iss(f.evidence.effects_log);
+        std::string hdr, l;
+        std::getline(iss, hdr);
+        while (std::getline(iss, l))
+            lines.push_back(l);
+        size_t tested = 0;
+        for (size_t drop = 0; drop < lines.size(); drop++) {
+            uint64_t seq = static_cast<uint64_t>(std::stoull(lines[drop]));
+            if (seq <= f.evidence.seq_after)
+                continue;
+            RgbEvidence mod = f.evidence;
+            std::string rebuilt = hdr + "\n";
+            uint64_t new_seq = 1;
+            for (size_t i = 0; i < lines.size(); i++) {
+                if (i == drop)
+                    continue;
+                size_t sp = lines[i].find(' ');
+                rebuilt += std::to_string(new_seq++) + lines[i].substr(sp) + "\n";
+            }
+            mod.effects_log = rebuilt;
+            if (f.expected.kind == RgbOutcomeKind::RefusedReleased ||
+                (f.expected.kind == RgbOutcomeKind::Released && f.case_name == "rgb-burst")) {
+                const RgbOutcome o = classify_rgb(f.reservation, mod);
+                CHECK(o.kind == RgbOutcomeKind::Hold);
+                tested++;
+            }
+        }
+        if (f.case_name == "rgb-burst" || f.expected.kind == RgbOutcomeKind::RefusedReleased)
+            CHECK(tested > 20);
+    }
+}
+
+void classify_holds_on_any_guard_latch()
+{
+    const auto fixtures = build_rgb_fixtures();
+    int partials = 0;
+    for (const RgbFixture &f : fixtures) {
+        if (f.case_name == "rgb-cfg-unlisted-link" || f.case_name == "rgb-alloc-refused" ||
+            f.case_name == "rgb-start-teardown-refused" || f.case_name == "rgb-ctrl-unlisted") {
+            partials++;
+            CHECK(classify_rgb(f.reservation, f.evidence) == (RgbOutcome {RgbOutcomeKind::Hold, "partial-effects"}));
+        }
+        if (f.case_name == "rgb-burst") {
+            // Valid in-range streaming controls after sensor-start ok and before imgu stop release.
+            RgbEvidence good = f.evidence;
+            size_t at = good.effects_log.find("imgu 1 stop");
+            std::string hdr = good.effects_log.substr(0, good.effects_log.find('\n') + 1);
+            std::vector<std::string> rows;
+            std::istringstream iss(good.effects_log.substr(hdr.size()));
+            std::string rline;
+            while (std::getline(iss, rline))
+                rows.push_back(rline);
+            (void)at;
+            size_t ins = 0;
+            while (ins < rows.size() && rows[ins].find("imgu 1 stop") == std::string::npos)
+                ins++;
+            auto with_extra = [&](const std::string &ctrl_body) {
+                RgbEvidence e2 = f.evidence;
+                std::string rebuilt = hdr;
+                uint64_t seq = 1;
+                for (size_t i = 0; i < rows.size(); i++) {
+                    if (i == ins)
+                        rebuilt += std::to_string(seq++) + " 1 200 " + ctrl_body + "\n";
+                    rebuilt += std::to_string(seq++) + rows[i].substr(rows[i].find(' ')) + "\n";
+                }
+                e2.effects_log = rebuilt;
+                return classify_rgb(f.reservation, e2);
+            };
+            CHECK(with_extra("ctrl ov5693_2-0036 0x980911=1976") == (RgbOutcome {RgbOutcomeKind::Released, ""}));
+            CHECK(with_extra("ctrl ov5693_2-0036 0x9e0903=16") == (RgbOutcome {RgbOutcomeKind::Released, ""}));
+            CHECK(with_extra("ctrl ov5693_2-0036 0x980911=1977") == (RgbOutcome {RgbOutcomeKind::Hold, "partial-effects"}));
+            CHECK(with_extra("ctrl ov5693_2-0036 0x9e0903=128") == (RgbOutcome {RgbOutcomeKind::Hold, "partial-effects"}));
+            CHECK(with_extra("ctrl ov5693_2-0036 0x9f0903=1") == (RgbOutcome {RgbOutcomeKind::Hold, "partial-effects"}));
+        }
+    }
+    CHECK(partials == 4);
+}
+
+void classify_holds_on_failed_cio2_start_without_standby()
+{
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name == "rgb-qbuf-sensor-start-fail")
+            CHECK(classify_rgb(f.reservation, f.evidence) == (RgbOutcome {RgbOutcomeKind::Hold, "sensor-start-unconfirmed"}));
+    }
+}
+
+void classify_holds_on_imgu_start_fail()
+{
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name == "rgb-imgu-css-start-fail")
+            CHECK(classify_rgb(f.reservation, f.evidence) == (RgbOutcome {RgbOutcomeKind::Hold, "start-cleanup-unverified"}));
+    }
+}
+
+void classify_holds_on_a_launcher_device_record()
+{
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name != "rgb-burst")
+            continue;
+        RgbEvidence bad_fd = f.evidence;
+        bad_fd.launcher_fds = "0,1,2,3,4 device";
+        CHECK(classify_rgb(f.reservation, bad_fd) == (RgbOutcome {RgbOutcomeKind::Hold, "foreign-process"}));
+
+        RgbEvidence launcher_rec = f.evidence;
+        size_t pos = launcher_rec.effects_log.find(" 200 open ov5693_2-0036");
+        CHECK(pos != std::string::npos);
+        launcher_rec.effects_log.replace(pos, 4, " " + std::to_string(launcher_rec.launcher_tgid));
+        CHECK(classify_rgb(f.reservation, launcher_rec) == (RgbOutcome {RgbOutcomeKind::Hold, "foreign-process"}));
+
+        RgbEvidence second_proc = f.evidence;
+        pos = second_proc.effects_log.find(" 200 ctrl ipu3-imgu_1");
+        CHECK(pos != std::string::npos);
+        second_proc.effects_log.replace(pos, 4, " 299");
+        CHECK(classify_rgb(f.reservation, second_proc) == (RgbOutcome {RgbOutcomeKind::Hold, "foreign-process"}));
+        break;
+    }
+}
+
+void classify_holds_above_4096_records()
+{
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name != "rgb-burst")
+            continue;
+        RgbEvidence big = f.evidence;
+        size_t ins = big.effects_log.find("imgu 1 stop");
+        size_t line_start = big.effects_log.rfind('\n', ins) + 1;
+        std::string head = big.effects_log.substr(0, line_start);
+        std::string tail = big.effects_log.substr(line_start);
+        std::vector<std::string> hrows, trows;
+        {
+            std::istringstream hi(head);
+            std::string l;
+            std::getline(hi, l); // dropped 0
+            while (std::getline(hi, l))
+                hrows.push_back(l);
+        }
+        {
+            std::istringstream ti(tail);
+            std::string l;
+            while (std::getline(ti, l))
+                trows.push_back(l);
+        }
+        int extra = 4097 - static_cast<int>(hrows.size() + trows.size());
+        std::string rebuilt = "dropped 0\n";
+        uint64_t seq = 1;
+        for (const auto &r : hrows)
+            rebuilt += std::to_string(seq++) + r.substr(r.find(' ')) + "\n";
+        for (int i = 0; i < extra; i++)
+            rebuilt += std::to_string(seq++) + " 1 200 ctrl ov5693_2-0036 0x980911=100\n";
+        for (const auto &r : trows)
+            rebuilt += std::to_string(seq++) + r.substr(r.find(' ')) + "\n";
+        CHECK(seq == 4098);
+        big.effects_log = rebuilt;
+        CHECK(classify_rgb(f.reservation, big) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+        break;
+    }
+}
+
+void guard_label_never_releases()
+{
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.expected.kind != RgbOutcomeKind::Hold)
+            continue;
+        for (const char *lbl : {"admit\n", "discovery admit\nconfigure admit\nstart admit\nstop admit\n"}) {
+            RgbEvidence ev = f.evidence;
+            ev.guard_label = lbl;
+            CHECK(classify_rgb(f.reservation, ev) == f.expected);
+        }
+    }
+}
+
+void guard_label_never_holds()
+{
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.expected.kind == RgbOutcomeKind::Hold)
+            continue;
+        for (const char *lbl : {"refuse unlisted-effect\n", "hold link-state\n", "invalid\n"}) {
+            RgbEvidence ev = f.evidence;
+            ev.guard_label = lbl;
+            CHECK(classify_rgb(f.reservation, ev) == f.expected);
+        }
+    }
+}
+
+void missing_label_changes_nothing()
+{
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        RgbEvidence ev = f.evidence;
+        ev.guard_label.clear();
+        CHECK(classify_rgb(f.reservation, ev) == f.expected);
+    }
+}
+
+void replay_judges_only_recorded_kinds()
+{
+    Reservation r = front_reservation_for("rgb-burst");
+    const auto disc = rgb_phase_driver_records(r, Phase::Discovery);
+    const auto cfg = rgb_phase_driver_records(r, Phase::Configure);
+    const auto st = rgb_phase_driver_records(r, Phase::Start);
+    const auto sp = rgb_phase_driver_records(r, Phase::Stop);
+    CHECK(disc.size() == 10);
+    CHECK(cfg.size() == 26); // 4 mutable link (+4 enable) + ctrls/fmts/sels/video + 2 imgu reqbufs; immutable link 0x3 excluded
+    CHECK(st.size() == 21);  // 5 reqbufs 4 + 5 streamon + D4 2 ctrls + 4 streamoff + 5 reqbufs 0; CIO2 & subscribe/unsubscribe excluded
+    CHECK(sp.size() == 10);  // 5 imgu streamoff + 5 imgu reqbufs 0; CIO2 & unsubscribe excluded
+    auto contains = [](const std::vector<std::string> &v, const std::string &needle) {
+        return std::any_of(v.begin(), v.end(), [&](const std::string &s) { return s.find(needle) != std::string::npos; });
+    };
+    CHECK(!contains(cfg, "ipu3-imgu_1_output:0 0x3"));
+    CHECK(!contains(st, "subscribe"));
+    CHECK(!contains(st, "unsubscribe"));
+    CHECK(!contains(st, "ipu3-cio2_0"));
+    CHECK(!contains(sp, "unsubscribe"));
+    CHECK(!contains(sp, "ipu3-cio2_0"));
+}
+
+void cio2_queue_effects_are_judged_by_end_state()
+{
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name == "rgb-start-input-refused") {
+            RgbEvidence bad_port = f.evidence;
+            bad_port.ports = build_ports("standby");
+            CHECK(classify_rgb(f.reservation, bad_port).kind == RgbOutcomeKind::Hold);
+
+            RgbEvidence bad_rx = f.evidence;
+            bad_rx.ports = "0 sensor=off receiver=1 backend=0\n1 sensor=off receiver=0 backend=0\n"
+                           "2 sensor=off receiver=0 backend=0\n3 sensor=off receiver=0 backend=0\n";
+            CHECK(classify_rgb(f.reservation, bad_rx).kind == RgbOutcomeKind::Hold);
+
+            RgbEvidence open_nz = f.evidence;
+            size_t at = open_nz.open_counts.find(" 0\n");
+            CHECK(at != std::string::npos);
+            open_nz.open_counts.replace(at, 3, " 1\n");
+            CHECK(classify_rgb(f.reservation, open_nz).kind == RgbOutcomeKind::Hold);
+
+            RgbEvidence cio2_st = f.evidence;
+            size_t ins = cio2_st.effects_log.find(" 200 release ");
+            std::string prefix = cio2_st.effects_log.substr(0, ins);
+            cio2_st.effects_log.insert(ins, "200 stage cio2 0 1 sensor-start ok\n999 ");
+            // Use format_effects_log order cleanly via renumbering:
+            RgbEvidence cio2_stage = f.evidence;
+            std::vector<std::string> lines;
+            std::istringstream iss(f.evidence.effects_log);
+            std::string hdr, l;
+            std::getline(iss, hdr);
+            while (std::getline(iss, l))
+                lines.push_back(l);
+            std::string rebuilt = hdr + "\n";
+            uint64_t seq = 1;
+            for (const auto &row : lines) {
+                if (row.find("release ") != std::string::npos && row.find("ipu3-cio2_0") != std::string::npos)
+                    rebuilt += std::to_string(seq++) + " 1 200 stage cio2 0 1 sensor-start ok\n";
+                rebuilt += std::to_string(seq++) + row.substr(row.find(' ')) + "\n";
+            }
+            cio2_stage.effects_log = rebuilt;
+            CHECK(classify_rgb(f.reservation, cio2_stage).kind == RgbOutcomeKind::Hold);
+            (void)prefix;
+            break;
+        }
+    }
+}
+
+void dma_halted_and_launch_helper_tgid()
+{
+    int checked = 0;
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name == "rgb-burst") {
+            const auto tgid = rgb_launch_helper_tgid(f.evidence.effects_log, f.evidence.seq_after,
+                                                     f.evidence.launcher_tgid, f.evidence.prior_launchers);
+            CHECK(tgid.has_value() && *tgid == 200);
+            // Inserting a kernel DMA halt into an otherwise normal burst never releases.
+            RgbEvidence halted = f.evidence;
+            std::vector<std::string> lines;
+            std::istringstream iss(f.evidence.effects_log);
+            std::string hdr, l;
+            std::getline(iss, hdr);
+            while (std::getline(iss, l))
+                lines.push_back(l);
+            std::string rebuilt = hdr + "\n";
+            uint64_t seq = 1;
+            for (const auto &row : lines) {
+                if (row.find(" imgu 1 stop") != std::string::npos)
+                    rebuilt += std::to_string(seq++) + " 1 -1 dma 0 halted empty-entry\n";
+                rebuilt += std::to_string(seq++) + row.substr(row.find(' ')) + "\n";
+            }
+            halted.effects_log = rebuilt;
+            CHECK(classify_rgb(f.reservation, halted) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+            checked++;
+        } else if (f.case_name == "rgb-twice") {
+            const auto tgid = rgb_launch_helper_tgid(f.evidence.effects_log, f.evidence.seq_after,
+                                                     f.evidence.launcher_tgid, f.evidence.prior_launchers);
+            const int want = f.evidence.seq_after == 0 ? 200 : 201;
+            CHECK(tgid.has_value() && *tgid == want);
+            checked++;
+        } else if (f.case_name == "rgb-ctrl-unlisted") {
+            RgbEvidence halted = f.evidence;
+            std::vector<std::string> lines;
+            std::istringstream iss(f.evidence.effects_log);
+            std::string hdr, l;
+            std::getline(iss, hdr);
+            while (std::getline(iss, l))
+                lines.push_back(l);
+            std::string rebuilt = hdr + "\n";
+            uint64_t seq = 1;
+            for (const auto &row : lines) {
+                if (row.find(" release ") != std::string::npos && seq > 5 &&
+                    rebuilt.find("dma 0 halted") == std::string::npos)
+                    rebuilt += std::to_string(seq++) + " 1 -1 dma 0 halted empty-entry\n";
+                rebuilt += std::to_string(seq++) + row.substr(row.find(' ')) + "\n";
+            }
+            halted.effects_log = rebuilt;
+            CHECK(classify_rgb(f.reservation, halted) == (RgbOutcome {RgbOutcomeKind::Hold, "partial-effects"}));
+            checked++;
+        }
+    }
+    CHECK(checked == 4);
+}
+
 } // namespace
 
 int main()
@@ -2339,6 +3102,20 @@ int main()
         {"home_and_verdict_records_share_an_ordinal", home_and_verdict_records_share_an_ordinal},
         {"contract_link_resets_restores_only_changed_granted_links",
          contract_link_resets_restores_only_changed_granted_links},
+        {"fixtures_come_from_expected_stream", fixtures_come_from_expected_stream},
+        {"fixtures_are_nonempty", fixtures_are_nonempty},
+        {"classify_holds_on_each_single_missing_record", classify_holds_on_each_single_missing_record},
+        {"classify_holds_on_any_guard_latch", classify_holds_on_any_guard_latch},
+        {"classify_holds_on_failed_cio2_start_without_standby", classify_holds_on_failed_cio2_start_without_standby},
+        {"classify_holds_on_imgu_start_fail", classify_holds_on_imgu_start_fail},
+        {"classify_holds_on_a_launcher_device_record", classify_holds_on_a_launcher_device_record},
+        {"classify_holds_above_4096_records", classify_holds_above_4096_records},
+        {"guard_label_never_releases", guard_label_never_releases},
+        {"guard_label_never_holds", guard_label_never_holds},
+        {"missing_label_changes_nothing", missing_label_changes_nothing},
+        {"replay_judges_only_recorded_kinds", replay_judges_only_recorded_kinds},
+        {"cio2_queue_effects_are_judged_by_end_state", cio2_queue_effects_are_judged_by_end_state},
+        {"dma_halted_and_launch_helper_tgid", dma_halted_and_launch_helper_tgid},
 #ifdef BOOK2_LAB_DEV_RECORD_ALL
         {"record_all_admits_and_records_what_enforcement_refuses",
          record_all_admits_and_records_what_enforcement_refuses},

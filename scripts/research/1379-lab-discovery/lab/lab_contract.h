@@ -348,6 +348,49 @@ struct ObserverRecords {
 Verdict parse_observer(std::string_view open_counts, std::string_view log, int worker_tgid,
                        const std::vector<std::string> &grants, ObserverRecords *out);
 
+enum class RgbOutcomeKind { Released, RefusedReleased, Hold };
+
+struct RgbOutcome {
+    RgbOutcomeKind kind = RgbOutcomeKind::Hold;
+    std::string reason;
+    bool operator==(const RgbOutcome &) const = default;
+};
+
+std::string format_rgb_outcome(const RgbOutcome &o);
+
+// Trusted supervisor observations for one RGB launch plus the advisory guard label.
+struct RgbEvidence {
+    bool launcher_exited_ok = false;
+    int launcher_exit_code = -1;
+    std::string helper_line;  // text after "HELPER "
+    std::string launcher_fds; // text after "LAUNCHER_FDS "
+    bool home_empty = false;
+    bool verdict_same = false;
+    int launcher_tgid = -1;
+    std::vector<int> prior_launchers;
+    uint64_t seq_after = 0; // 0 for launch 1; last reset sequence before launch 2
+    std::string open_counts;
+    std::string effects_log;
+    std::string ports;
+    std::vector<std::pair<unsigned, unsigned>> media_devices;
+    bool media_devices_ok = false;
+    bool nodes_unchanged = false;
+    std::vector<Snapshot> live_graphs;
+    bool live_graphs_ok = false;
+    std::string guard_label; // advisory label for the receipt; never read by classify_rgb
+};
+
+// Expected simulated-driver and ImgU-model records for the listed effects of `phase`.
+// Subscribe, Unsubscribe, CIO2 Reqbufs/StreamOn/StreamOff and immutable links have no record.
+std::vector<std::string> rgb_phase_driver_records(const Reservation &r, Phase phase);
+
+// The single non-supervisor, non-kernel, non-launcher tgid observed after seq_after, if unique.
+std::optional<int> rgb_launch_helper_tgid(std::string_view effects_log, uint64_t seq_after, int launcher_tgid,
+                                          const std::vector<int> &prior_launchers);
+
+// Classify one RGB launch from trusted kernel/model/supervisor records alone.
+RgbOutcome classify_rgb(const Reservation &r, const RgbEvidence &e);
+
 } // namespace book2lab
 
 #endif

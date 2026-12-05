@@ -65,8 +65,9 @@ std::string nonce;
 std::string lab_case;
 bool debugfs_ready = false;
 pid_t g_worker = 0;
-// The RGB cases' launchers, printed as role launcher in the effect dump.
+// The RGB cases' launchers and helpers, printed as their own roles in the effect dump.
 std::vector<pid_t> g_launchers;
+std::vector<pid_t> g_helpers;
 
 void event(const std::string &text)
 {
@@ -139,9 +140,12 @@ void dump_effects(pid_t worker)
         }
         // The log writes tgid -1 for a record no process wrote: interrupt context or a kernel thread.
         const bool launcher = std::find(g_launchers.begin(), g_launchers.end(), tgid) != g_launchers.end();
+        const bool helper = std::find(g_helpers.begin(), g_helpers.end(), tgid) != g_helpers.end();
         const char *role = tgid == -1 ? "kernel" :
                            tgid == 1 ? "supervisor" :
-                           launcher ? "launcher" : (worker > 0 && tgid == worker ? "worker" : "other");
+                           launcher ? "launcher" :
+                           helper ? "helper" :
+                           (worker > 0 && tgid == worker ? "worker" : "other");
         event("EFFECT " + std::to_string(seq) + " " + std::to_string(instance) + " " + role + " " +
               line.substr(static_cast<size_t>(used)));
         count++;
@@ -206,8 +210,7 @@ bool needs_cio2_media(const StreamCase &c)
 }
 
 // The RGB cases, each also a row of run_discovery.py's RGB_CASES. Faults are armed by name before
-// the first launch. Until the contract lists phase effects (task 9) the setups that remove one are
-// no-ops, so those cases run as rgb-burst with their faults.
+// the first launch, and guard-refusal cases remove one listed effect from the reservation.
 struct RgbCase {
     const char *name;
     uint32_t launches;
@@ -1639,15 +1642,18 @@ void print_audit() {}
 #endif
 
 // One launch: HOME_BOUND, LAUNCHER_FDS, HELPER, GUARD and TRACE, BOUND_CHECK, in an audit build AUDIT,
-// then PORTS, RGB_PHASE, LAUNCHER_EXITED.
-void run_launch(const RgbCase &c, uint32_t n, const book2lab::BoundPath &home, const book2lab::BoundPath &verdict)
+// then PORTS, RGB_PHASE <outcome>, LAUNCHER_EXITED.
+void run_launch(const RgbCase &c, const book2lab::Reservation &r, const std::vector<MediaNode> &media, uint32_t n,
+                const book2lab::BoundPath &home, const book2lab::BoundPath &verdict, uint64_t seq_after,
+                const std::vector<int> &prior_launchers)
 {
     event("HOME_BOUND " + std::to_string(n));
     clear_audit();
     Launcher l;
     if (!launch_launcher(c.force_isolation, l))
         fail("LAUNCH");
-    event("LAUNCHER_FDS " + launcher_fds(l));
+    const std::string fds_line = launcher_fds(l);
+    event("LAUNCHER_FDS " + fds_line);
     const std::string params = std::string("rgb-phase v1 case=") + c.name + " launch=" + std::to_string(n) +
                                " home=" + home.path + " home-id=" + id_word(home) + " verdict=" + verdict.path +
                                " verdict-id=" + id_word(verdict) + " frames=16 deadline-ms=30000\n";
@@ -1735,9 +1741,40 @@ void run_launch(const RgbCase &c, uint32_t n, const book2lab::BoundPath &home, c
         event("PORTS " + ports.substr(pos, end - pos));
         pos = end + 1;
     }
-    event("RGB_PHASE unjudged");
+    book2lab::RgbEvidence ev;
+    ev.launcher_exited_ok = WIFEXITED(wstatus);
+    ev.launcher_exit_code = ev.launcher_exited_ok ? WEXITSTATUS(wstatus) : -1;
+    ev.helper_line = line;
+    ev.launcher_fds = fds_line;
+    ev.home_empty = entries == 0;
+    ev.verdict_same = same;
+    ev.launcher_tgid = l.pid;
+    ev.prior_launchers = prior_launchers;
+    ev.seq_after = seq_after;
+    ev.ports = ports;
+    ev.guard_label = labels;
+    const auto present = book2lab::list_media_devices("/sys/bus/media/devices");
+    ev.media_devices_ok = present.has_value();
+    if (present)
+        ev.media_devices = *present;
+    ev.nodes_unchanged = std::all_of(r.nodes.begin(), r.nodes.end(), [&](const book2lab::Node &node) {
+        ino_t inode = 0;
+        return kernfs_inode(node.major, node.minor, inode) && inode == node.inode;
+    });
+    std::vector<MediaNode> cur_media;
+    std::vector<book2lab::Snapshot> live_tops;
+    ev.live_graphs_ok = sysfs_media(cur_media) && read_media(cur_media, live_tops);
+    ev.live_graphs = std::move(live_tops);
+    if (!read_file(std::string(kDebug) + "/open_counts", ev.open_counts) ||
+        !read_file(std::string(kDebug) + "/effects", ev.effects_log))
+        fail("OBSERVER");
+    if (const auto ht = book2lab::rgb_launch_helper_tgid(ev.effects_log, seq_after, l.pid, prior_launchers))
+        g_helpers.push_back(*ht);
+    const book2lab::RgbOutcome outcome = book2lab::classify_rgb(r, ev);
+    event("RGB_PHASE " + book2lab::format_rgb_outcome(outcome));
     event("LAUNCHER_EXITED " + (WIFEXITED(wstatus) ? std::to_string(WEXITSTATUS(wstatus)) :
                                 "signal=" + std::to_string(WTERMSIG(wstatus))));
+    (void)media;
 }
 
 bool set_link_effect(const std::vector<MediaNode> &media, const std::vector<book2lab::Snapshot> &tops,
@@ -1816,6 +1853,42 @@ void run_rgb_case(const RgbCase &c, const std::vector<MediaNode> &media, const s
     if (!contract || !book2lab::check_front(*contract).ok || !book2lab::match_contract_graph(*contract, tops).ok)
         fail("CONTRACT");
     book2lab::Reservation r = *contract;
+    auto remove_one_effect = [&](auto pred) {
+        size_t removed = 0;
+        for (auto it = r.effects.begin(); it != r.effects.end();) {
+            if (pred(*it)) {
+                it = r.effects.erase(it);
+                removed++;
+            } else {
+                ++it;
+            }
+        }
+        if (removed != 1)
+            fail("CASE_MUTATION");
+    };
+    const std::string cname(c.name);
+    if (cname == "rgb-cfg-unlisted-link") {
+        remove_one_effect([](const book2lab::Effect &e) {
+            return e.phase == book2lab::Phase::Configure && e.kind == book2lab::Effect::Kind::Link &&
+                   e.entity == "ipu3-imgu_1_input";
+        });
+    } else if (cname == "rgb-alloc-refused") {
+        remove_one_effect([](const book2lab::Effect &e) {
+            return e.phase == book2lab::Phase::Start && e.kind == book2lab::Effect::Kind::Reqbufs &&
+                   e.entity == "ipu3-imgu_1_parameters" && e.count == 4;
+        });
+    } else if (cname == "rgb-start-teardown-refused") {
+        remove_one_effect([](const book2lab::Effect &e) {
+            return e.phase == book2lab::Phase::Start && e.kind == book2lab::Effect::Kind::StreamOff &&
+                   e.entity == "ipu3-imgu_1_output";
+        });
+    } else if (cname == "rgb-ctrl-unlisted") {
+        remove_one_effect([](const book2lab::Effect &e) {
+            return e.phase == book2lab::Phase::Start && e.kind == book2lab::Effect::Kind::Ctrl &&
+                   e.entity == "ov5693_2-0036" &&
+                   e.controls == std::vector<std::pair<uint32_t, int64_t>> {{V4L2_CID_EXPOSURE, 0}};
+        });
+    }
     if (!bind_reservation(r, media, tops))
         fail("RESERVATION");
     if (mkdir(kReservationDir, 0755) != 0 && errno != EEXIST)
@@ -1850,10 +1923,21 @@ void run_rgb_case(const RgbCase &c, const std::vector<MediaNode> &media, const s
     // The last supervisor record before the first launch: proof the observer logs in this boot.
     if (!write_file(std::string(kDebug) + "/control", "canary\n"))
         fail("CONTROL_CANARY");
+    std::vector<int> prior_launchers;
     for (const auto &[n, pair] : bindings) {
-        if (n > 1)
+        uint64_t seq_after = 0;
+        if (n > 1) {
             reset_front_links(*contract, r, media);
-        run_launch(c, n, pair.first, pair.second);
+            std::string cur_effects;
+            if (!read_file(std::string(kDebug) + "/effects", cur_effects))
+                fail("RESET_EFFECTS");
+            size_t lines = static_cast<size_t>(std::count(cur_effects.begin(), cur_effects.end(), '\n'));
+            if (lines == 0)
+                fail("RESET_EFFECTS");
+            seq_after = static_cast<uint64_t>(lines - 1);
+        }
+        run_launch(c, r, media, n, pair.first, pair.second, seq_after, prior_launchers);
+        prior_launchers.push_back(g_launchers.back());
     }
 }
 

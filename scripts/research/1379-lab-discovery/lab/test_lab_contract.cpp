@@ -3316,6 +3316,24 @@ void classify_holds_on_non_front_sensor_active()
     CHECK(checked_burst == 1 && checked_refused == 1);
 }
 
+void classify_holds_on_refusal_with_nonzero_frames()
+{
+    int checked = 0;
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name != "rgb-cfg-imgu-fmt-refused" && f.case_name != "rgb-start-input-refused")
+            continue;
+        CHECK(classify_rgb(f.reservation, f.evidence) == (RgbOutcome {RgbOutcomeKind::RefusedReleased, ""}));
+        RgbEvidence bad = f.evidence;
+        const size_t pos = bad.helper_line.find(" frames=0 ");
+        CHECK(pos != std::string::npos);
+        if (pos != std::string::npos)
+            bad.helper_line.replace(pos, 10, " frames=1 ");
+        CHECK(classify_rgb(f.reservation, bad) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+        checked++;
+    }
+    CHECK(checked == 2);
+}
+
 } // namespace
 
 int main()
@@ -3409,6 +3427,7 @@ int main()
         {"classify_holds_on_non_instance_one_effect", classify_holds_on_non_instance_one_effect},
         {"classify_holds_on_exit_zero_without_stop_report", classify_holds_on_exit_zero_without_stop_report},
         {"classify_holds_on_non_front_sensor_active", classify_holds_on_non_front_sensor_active},
+        {"classify_holds_on_refusal_with_nonzero_frames", classify_holds_on_refusal_with_nonzero_frames},
 #ifdef BOOK2_LAB_DEV_RECORD_ALL
         {"record_all_admits_and_records_what_enforcement_refuses",
          record_all_admits_and_records_what_enforcement_refuses},

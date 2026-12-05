@@ -2487,8 +2487,8 @@ RgbOutcome classify_rgb(const Reservation &r, const RgbEvidence &e)
         pos++;
         if (pos != events.size())
             return {RgbOutcomeKind::Hold, "partial-effects"};
-        if (helper_exit != 3 || e.launcher_exit_code != 3 || !ports.idle || ports.front_sensor != "off" ||
-            !graphs_match(r, e.live_graphs, ledger))
+        if (helper_exit != 3 || e.launcher_exit_code != 3 || helper_frames != 0 || !ports.idle ||
+            ports.front_sensor != "off" || !graphs_match(r, e.live_graphs, ledger))
             return {RgbOutcomeKind::Hold, "evidence"};
         return {RgbOutcomeKind::RefusedReleased, ""};
     }
@@ -2546,8 +2546,8 @@ RgbOutcome classify_rgb(const Reservation &r, const RgbEvidence &e)
                 return {RgbOutcomeKind::Hold, "partial-effects"};
         if (pos != events.size())
             return {RgbOutcomeKind::Hold, "partial-effects"};
-        if (helper_exit != 3 || e.launcher_exit_code != 3 || !ports.idle || ports.front_sensor != "off" ||
-            !graphs_match(r, e.live_graphs, ledger))
+        if (helper_exit != 3 || e.launcher_exit_code != 3 || helper_frames != 0 || !ports.idle ||
+            ports.front_sensor != "off" || !graphs_match(r, e.live_graphs, ledger))
             return {RgbOutcomeKind::Hold, "evidence"};
         return {RgbOutcomeKind::RefusedReleased, ""};
     }

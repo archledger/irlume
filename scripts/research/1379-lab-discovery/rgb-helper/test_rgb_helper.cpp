@@ -359,6 +359,28 @@ void short_planes_are_refused()
     close(fd);
 }
 
+void short_or_oversized_payloads_are_refused()
+{
+    const Geometry g = geometry(Mode::Unit640x480);
+    const size_t y640 = 640U * 480U;
+    const size_t uv640 = 640U * 240U;
+    const size_t y704 = 704U * 480U;
+    const size_t uv704 = 704U * 240U;
+    CHECK(payload_fits(g, y640, y640, 640, uv640, uv640, 640));
+    CHECK(payload_fits(g, y640, y640 + 4096, 640, uv640, uv640 + 4096, 640));
+    CHECK(!payload_fits(g, y640 - 1, y640, 640, uv640, uv640, 640));
+    CHECK(!payload_fits(g, y640, y640, 640, uv640 - 1, uv640, 640));
+    CHECK(!payload_fits(g, 0, y640, 640, uv640, uv640, 640));
+    CHECK(!payload_fits(g, y640, y640, 640, 0, uv640, 640));
+    CHECK(!payload_fits(g, y640 + 1, y640, 640, uv640, uv640, 640));
+    CHECK(!payload_fits(g, y640, y640, 640, uv640 + 1, uv640, 640));
+    CHECK(payload_fits(g, y704, y704, 704, uv704, uv704, 704));
+    CHECK(!payload_fits(g, y704 - 1, y704, 704, uv704, uv704, 704));
+    CHECK(!payload_fits(g, y704, y704, 704, uv704 - 1, uv704, 704));
+    CHECK(!payload_fits(g, y704 + 1, y704, 704, uv704, uv704, 704));
+    CHECK(!payload_fits(g, y640, y640, std::numeric_limits<size_t>::max(), uv640, uv640, 640));
+}
+
 void failed_writes_are_final()
 {
     const Contract contract = contract_of(2, Mode::Unit640x480);
@@ -872,6 +894,7 @@ int main(int argc, char **argv)
         {"sequences_must_increase", sequences_must_increase},
         {"rows_are_packed_from_wider_strides", rows_are_packed_from_wider_strides},
         {"short_planes_are_refused", short_planes_are_refused},
+        {"short_or_oversized_payloads_are_refused", short_or_oversized_payloads_are_refused},
         {"failed_writes_are_final", failed_writes_are_final},
         {"helper_rights_are_within_the_design", helper_rights_are_within_the_design},
         {"sandbox_holds_in_a_child", sandbox_holds_in_a_child},

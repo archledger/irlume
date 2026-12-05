@@ -32,3 +32,19 @@ separately from these readiness checks.
 Stage B covers only the synthetic front RGB path in the disposable lab.
 Physical camera access, reporter testing, production activation, and
 Stage C are outside this approval.
+
+## Execution amendments and final proof
+
+- **QEMU 11.1.4 pin and prerequisite parent:** Archhost ships QEMU 11.1.4 (not 11.1.3); the owner approved pinning `11.1.4` cleanly on `main` (`#1489`, `28548aed`) and moving/re-verifying the offline prerequisites beneath an owner-only parent (`O1`).
+- **`CONFIG_AUDIT=y` decision:** Pinned `x86_64_defconfig` already enables `CONFIG_AUDIT=y` (required by SELinux); `--dev-audit` toggles `BOOK2_LAB_DEV_SECCOMP_LOG` in sandboxes only without a separate kernel fragment.
+- **Amendment 1 (Task 8 development trace, +3 dev builds, 6 total):**
+  - D1: Helper waits 6 s for its first frame and 3 s for each later frame (`ipu3-cio2.c:932-945` places the first queued buffer two slots past the read pointer at 1.05 s frames).
+  - D2: Launcher parameter line uses `frames=16 deadline-ms=30000`.
+  - D3: Supervisor resets changed granted front links back to the contract between `rgb-twice` launches and rechecks both graphs.
+  - D4: Kept `rgb-ctrl-unlisted` (`R1`) and listed the deterministic initial `0x980911=0` and `0x9e0903=0` start writes whose driver records clamp to `1`.
+  - D5: `book2-lab.patch` skips already-disabled pipe links in `configure()` link reset; immutable output link unchanged-flags enable (`0x3`) judged by end state.
+  - D6: Stage map notes allocator export occurs on `ipu3-imgu_1_output` (main NV12 output), not viewfinder.
+- **Amendment 2 (Task 10 Build 5, +2 dev builds, 8 total; Build 7 kill-mode passed, Build 8 unspent):**
+  - D7: `book2-lab.patch` cancels remaining `queuedRequests_` on a failed `stopDevice()` after a latched `VIDIOC_STREAMOFF`, avoiding `ASSERT(data->queuedRequests_.empty())` `SIGABRT` on `rgb-ctrl-unlisted`.
+- **Read-only media descriptor probe (`ro-media-link`):** Observed `RO_LINK rdwr_errno=13 ro_open=ok guard_admit=0 ioctl_rc=0 guard_latch=none link_enabled=1`, `GUARD none`, `WORKER_EXITED 0`, `1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1` (lab fact only, no product claim).
+- **Final proof (`74c2f685362edd67eef6f03d8cbbb01491b33605`):** Fresh full evidence build (`-DBOOK2_LAB_EVIDENCE`, kill-mode sandboxes), 5 B01/B02 runs (1 round) + 63 cases across two recorded rounds (`126` receipts, `131` proof runs, zero reruns, zero kernel warnings/KASAN/lockdep, without claiming round independence per `O2`/item 58) + `ro-media-link`, archived at `artifacts/irlume/2026-12-04-1379-rung2-stage-b/final/`.

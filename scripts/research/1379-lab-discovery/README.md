@@ -393,6 +393,9 @@ Separately from the 63-case proof table, the standalone guest probe
 `ro-media-link` tests `MEDIA_IOC_SETUP_LINK` on a read-only (`O_RDONLY`)
 media descriptor under `GuardCore` when both media nodes are granted with
 mode `0400` and `BPF_DEVCG_ACC_READ` only (blocking `O_RDWR` with `EACCES`).
+Observed result on pinned Linux `988117cc`:
+`RO_LINK rdwr_errno=13 ro_open=ok guard_admit=0 ioctl_rc=0 guard_latch=none link_enabled=1`
+with `1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1`.
 This records a lab fact on pinned `mc-device.c` (`ioctl_info`) without
 making any product claim.
 

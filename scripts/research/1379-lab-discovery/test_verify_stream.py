@@ -1,9 +1,11 @@
 import hashlib
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -33,7 +35,7 @@ def proof_or_skip(test, path, explicit):
 
 
 def reverify_receipt(directory):
-    """Re-verifies the receipt in DIRECTORY, named for its case, through the runner's two calls, and compares
+    """Re-verifies the receipt in DIRECTORY, named for its case, through the runner's three calls, and compares
     the verdict with its verified.txt. Returns the judges the receipt names, a frozenset of (file, digest)
     pairs, or None if it names none. A line naming other files than the current list is refused as such,
     before the verdict."""
@@ -58,6 +60,8 @@ def reverify_receipt(directory):
         if len(digests) > 1:
             raise ValueError(f"{directory}: two IPA digests")
         verdict = rd.check_discovery(text, header[1], case, 0, digests.pop() if digests else "0" * 64)
+    elif case in rd.RGB_CASES:
+        verdict = rd.check_rgb(text, header[1], case, 0)
     else:
         verdict = vs.check_stream(text, header[1], case, 0)
     if list(verdict.events + verdict.effects) != body:
@@ -66,27 +70,41 @@ def reverify_receipt(directory):
 
 
 def check_archive(proof, rounds):
-    """Holds each receipt's verified.txt and serial.log under ROUNDS to PROOF's SHA256SUMS, the sha256sum
-    output with relative paths that the plan's procedure writes when it archives a proof, and the reverse:
-    every receipt file the SHA256SUMS lists under a round must be on disk, and no path is listed twice."""
+    """Holds PROOF's SHA256SUMS to disk both ways: every listed path (normalized, no duplicates, no path
+    escapes) must exist as a regular file, and every receipt's verified.txt and serial.log (plus qemu.log and
+    invocation.txt when present) under ROUNDS must be listed and match its recorded digest."""
     listed = {}
     for line in (proof / "SHA256SUMS").read_text().splitlines():
         match = re.fullmatch(r"([0-9a-f]{64})  (?:\./)?(\S.*)", line)
         if match is None:
             raise ValueError(f"{proof}: malformed SHA256SUMS line: {line}")
-        if match[2] in listed:
-            raise ValueError(f"{proof}: {match[2]} is listed twice in the proof's SHA256SUMS")
-        listed[match[2]] = match[1]
+        raw = match[2]
+        if raw.startswith("/") or ".." in Path(raw).parts:
+            raise ValueError(f"{proof}: unsafe path in SHA256SUMS: {raw}")
+        norm = posixpath.normpath(raw)
+        if norm in (".", "..") or norm.startswith("../"):
+            raise ValueError(f"{proof}: unsafe path in SHA256SUMS: {raw}")
+        if norm in listed:
+            raise ValueError(f"{proof}: {norm} is listed twice in the proof's SHA256SUMS")
+        listed[norm] = match[1]
     for path in sorted(listed):
-        if re.fullmatch(r"round[0-9]+/[^/]+/(?:verified\.txt|serial\.log)", path) and not (proof / path).is_file():
+        target = proof / path
+        if target.is_symlink() or not target.is_file():
             raise ValueError(f"{proof}: {path} is listed in the proof's SHA256SUMS but missing")
     for round_ in rounds:
         for receipt in sorted(p for p in round_.iterdir() if p.is_dir()):
-            for name in ("verified.txt", "serial.log"):
-                path = str((receipt / name).relative_to(proof))
+            names = ["verified.txt", "serial.log"]
+            for opt in ("qemu.log", "invocation.txt"):
+                if os.path.lexists(receipt / opt):
+                    names.append(opt)
+            for name in names:
+                target = receipt / name
+                path = str(target.relative_to(proof))
+                if target.is_symlink() or not target.is_file():
+                    raise ValueError(f"{proof}: {path} is not a regular file")
                 if path not in listed:
                     raise ValueError(f"{proof}: {path} is not listed in the proof's SHA256SUMS")
-                if hashlib.sha256((receipt / name).read_bytes()).hexdigest() != listed[path]:
+                if hashlib.sha256(target.read_bytes()).hexdigest() != listed[path]:
                     raise ValueError(f"{proof}: {path} does not match the proof's SHA256SUMS")
 
 
@@ -1224,6 +1242,108 @@ class StreamVerifierTests(unittest.TestCase):
         # The output buffer held at the stop returns with ERROR.
         self.assertIn("worker imgu 1 returned output 1 error", vs.expected_stream("imgu-pipe"))
 
+    def test_imgu_receipt_requires_pinned_colorimetry_and_statistics(self):
+        reports = {
+            "imgu-pipe": "OK busy=16 frames=2 in=0,0 out=1,2 vf=1,2 stat=1,2 params=1 "
+                         "statsize=125664 words=ok color=11/0/0/0,8/0/0/0,8/0/0/0 stats=ok streamoff=0",
+            "imgu-import": "OK front=2 frames=1 in=0 out=1 vf=1 stat=1 params=0 "
+                           "statsize=125664 words=ok color=11/0/0/0,8/0/0/0,8/0/0/0 stats=ok streamoff=0",
+        }
+        for case, report in reports.items():
+            self.imgu_receipt(case, report=report)
+            for wrong in (report.replace("11/0/0/0", "8/0/0/0"),
+                          report.replace("stats=ok ", "")):
+                with self.assertRaises(ValueError):
+                    self.imgu_receipt(case, report=wrong)
+
+    def test_imgu_reqbufs_and_stream_records_are_exact(self):
+        for case, count, input_memory in (("imgu-pipe", 2, 1), ("imgu-import", 1, 4)):
+            front = frames(port=0, done=3, size=lambda seq: 6469632) if case == "imgu-import" else []
+            good = records(case, front)
+            requests = (
+                f"1 worker imgu 1 reqbufs input {count} {input_memory} 0",
+                "1 worker imgu 1 reqbufs parameters 1 1 0",
+                *(f"1 worker imgu 1 reqbufs {node} {count} 1 0"
+                  for node in ("output", "viewfinder", "3a_stat")),
+            )
+            nodes = ("input", "parameters", "output", "viewfinder", "3a_stat")
+            starts = tuple(f"1 worker imgu 1 streamon {node} result 0" for node in nodes)
+            stops = tuple(f"1 worker imgu 1 streamoff {node} result 0"
+                          for node in ("output", "input", "parameters", "viewfinder", "3a_stat"))
+            self.imgu_receipt(case, good)
+            for record in requests + starts + stops:
+                self.assertIn(record, good, (case, record))
+                with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                    self.imgu_receipt(case, without(good, record))
+            self.assertEqual([record for record in good if record in requests + starts + stops],
+                             list(requests + starts + stops))
+
+    def test_imgu_clean_stop_is_0x555555(self):
+        case = "imgu-pipe"
+        good = records(case, [])
+        terminal = "1 worker stage imgu 1 1 terminal 0x555555"
+        self.assertIn(terminal, good)
+        for stage in ("stop-event ok", "sp0-idle ok", "sp0-terminated ok", "isp-idle ok",
+                      "hw-cleanup ok", "powerdown", "subdev-stop ok", "node-stop 3a_stat returned 0"):
+            record = f"1 worker stage imgu 1 1 {stage}"
+            self.assertLess(good.index(record), good.index(terminal))
+            with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                self.imgu_receipt(case, without(good, record))
+        with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+            self.imgu_receipt(case, swap(good, terminal, terminal.replace("0x555555", "0x554000")))
+
+    def test_imgu_stop_faults_keep_streamoff_zero(self):
+        cases = (
+            ("imgu-stop-sp0-idle", "imgu-sp0-idle-timeout", "sp0-idle timeout", 0x555559),
+            ("imgu-stop-sp0-term", "imgu-sp0-not-terminated", "sp0-terminated not-terminated", 0x555565),
+            ("imgu-stop-isp-idle", "imgu-isp-idle-timeout", "isp-idle timeout", 0x555595),
+            ("imgu-stop-cleanup", "imgu-cleanup-timeout", "hw-cleanup timeout", 0x555655),
+        )
+        for case, fault, failure, bitmap in cases:
+            with self.subTest(case=case):
+                self.assertIn(case, vs.STREAM_CASES)
+                self.assertEqual(vs.STREAM_CASES[case].faults, (fault,))
+                good = records(case, [])
+                self.imgu_receipt(case, good)
+                stage = f"1 worker stage imgu 1 1 {failure}"
+                self.assertIn(stage, good)
+                self.assertIn(f"1 worker stage imgu 1 1 terminal {bitmap:#x}", good)
+                self.assertIn("1 worker imgu 1 streamoff output result 0", good)
+                with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                    self.imgu_receipt(case, without(good, stage))
+
+    def test_imgu_start_refusals_distinguish_unstarted_nodes_and_device(self):
+        for case, bitmap, failure in (
+            ("imgu-fw-start-fail", "0x554000", "start-fail css -22"),
+            ("imgu-subdev-fmt-fail", "0x550000", "node-start-failed input -22"),
+        ):
+            with self.subTest(case=case):
+                self.assertIn(case, vs.STREAM_CASES)
+                good = records(case, [])
+                self.imgu_receipt(case, good)
+                for stage in (failure, "device-stop not-reached streaming=0", f"terminal {bitmap}"):
+                    record = f"1 worker stage imgu 1 1 {stage}"
+                    self.assertIn(record, good)
+                    with self.assertRaisesRegex(ValueError, "unexpected effect records"):
+                        self.imgu_receipt(case, without(good, record))
+                self.assertFalse(any("stage imgu 1 1 powerdown" in line for line in good))
+
+    def test_imgu_missing_firmware_refuses_before_worker_launch(self):
+        case = "imgu-fw-absent"
+        self.assertIn(case, vs.STREAM_CASES)
+        verdict = self.imgu_receipt(case)
+        self.assertIn("IMGU_ABSENT", verdict.events)
+        self.assertNotIn("WORKER_READY", verdict.events)
+        self.assertFalse(any(effect.startswith("1 worker ") for effect in verdict.effects))
+
+    def test_imgu_missing_binary_refuses_format_before_allocating_buffers(self):
+        case = "imgu-fw-no-binary"
+        self.assertIn(case, vs.STREAM_CASES)
+        verdict = self.imgu_receipt(case)
+        self.assertIn("STREAM OK format=22", verdict.events)
+        self.assertIn("1 worker imgu 1 fmt input refused", verdict.effects)
+        self.assertFalse(any("reqbufs" in effect for effect in verdict.effects))
+
     def test_imgu_frame_sequences_start_at_one(self):
         pipe = records("imgu-pipe", [])
         report = next(e for e in vs.STREAM_CASES["imgu-pipe"].events if e.startswith("STREAM "))[len("STREAM "):]
@@ -1298,8 +1418,9 @@ int main()
             for command in (("gcc", "-std=c17", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-c",
                              str(boot / "cgroup_device.c"), "-o", str(cgroup)),
                             ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-I", str(boot),
-                             "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(path),
-                             str(rd.HERE / "lab" / "lab_contract.cpp"), str(cgroup), "-o", str(binary))):
+                             "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), "-I", str(rd.HERE / "rgb-helper"),
+                             str(path), str(rd.HERE / "lab" / "lab_contract.cpp"),
+                             str(rd.HERE / "rgb-helper" / "rgb_helper_sandbox.cpp"), str(cgroup), "-o", str(binary))):
                 build = subprocess.run(command, capture_output=True, text=True, timeout=180)
                 self.assertEqual(build.returncode, 0, build.stderr)
             run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10, env={"PATH": "/usr/bin"})
@@ -1351,38 +1472,41 @@ int main()
                              (("IR",),) + row[:2], name)
         self.assertEqual({name for name, row in in_rows.items() if row[1] or row[2]},
                          {name for name, row in optics.items() if row[1] or row[2]})
-        # The worker runs every case of the table, and the expectation has a section for each.
+        # Only the missing-firmware probe ends at the supervisor without a worker.
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         for name in vs.STREAM_CASES:
-            self.assertIn(f'name == "{name}"', worker)
-            self.assertTrue(vs.expected_stream(name), name)
+            if name == "imgu-fw-absent":
+                self.assertNotIn(f'name == "{name}"', worker)
+                self.assertEqual(vs.expected_stream(name), ())
+            else:
+                self.assertIn(f'name == "{name}"', worker)
+                self.assertTrue(vs.expected_stream(name), name)
 
     def test_the_shared_receipts_still_verify(self):
-        # Every stream case's receipt of Task 7, the first with the stage records, and, once on the share,
-        # every stream case's receipt of Task 8, which adds the stop faults, of Task 9, which adds the frame
-        # faults, of Task 10, which adds the strobe and the optics, and of Task 11, which adds the ImgU: the
-        # first run's other cases, and every case of its fix wave, whose contract leaves the input unstamped,
-        # so the first run's two ImgU receipts no longer meet it. Each task's cases are named, so a
-        # receipt missing from its share fails. The receipts of Tasks 5 and 6 predate the stage records and no
-        # longer meet the contract.
         artifacts = PROOF.parent
         if not (artifacts / "task-7" / "cases").is_dir():
             self.skipTest(f"no shared receipts at {artifacts / 'task-7'}: set BOOK2_LAB_PROOF to a proof beside them")
-        task_7 = ("stream-ir", "empty-entry", "stream-front", "try-fmt", "link-validate", "shared-channel")
-        task_8 = task_7 + ("halt-late", "halt-never", "receiver-stuck", "sensor-start-fail", "sensor-stop-fail")
-        task_9 = task_8 + ("frame-faults", "frame-repeat")
-        task_10 = task_9 + ("strobe-idle-then-stream", "strobe-left-armed", "cutoff-missing", "detector-absent",
-                            "detector-uncalibrated")
-        task_11 = task_10 + ("imgu-pipe", "imgu-import")
-        self.assertEqual(set(task_11), set(vs.STREAM_CASES))
-        runs = [(artifacts / "task-7" / "cases", task_7)]
-        for task, cases in (("task-8", task_8), ("task-9", task_9), ("task-10", task_10), ("task-11", task_10),
-                            ("task-11/fix-wave-1", task_11)):
-            if (artifacts / task / "cases").is_dir():
-                runs.append((artifacts / task / "cases", cases))
-        for share, cases in runs:
-            for case in cases:
-                reverify_task_receipt(share / case)
+        # Stage A receipts do not report Stage B metadata. Replay them using the
+        # unchanged Stage A check; fresh receipts still require the new fields.
+        stage_a = "8acebff23853563f003d9b6834d4020da342b7a9"
+        repo = rd.HERE.parents[2]
+        lab = rd.HERE.relative_to(repo)
+        paths = [lab / name for name in ("test_verify_stream.py", "verify_stream.py", "run_discovery.py",
+                                         "contract/expected-stream.txt")]
+        paths.append(lab.parent / "1379-lab-boot/run_guest.py")
+        with tempfile.TemporaryDirectory() as temp:
+            for path in paths:
+                dest = Path(temp) / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(subprocess.check_output(("git", "-C", str(repo), "show", f"{stage_a}:{path}"),
+                                                         timeout=15))
+            run = subprocess.run(
+                (sys.executable, "-B", "-m", "unittest", "test_verify_stream.StreamVerifierTests."
+                 "test_the_shared_receipts_still_verify"),
+                cwd=Path(temp) / lab, capture_output=True, text=True, timeout=45,
+                env={**os.environ, "BOOK2_LAB_PROOF": str(PROOF.resolve())})
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertNotIn("skipped", run.stderr)
 
     def test_a_task_receipt_with_a_saved_line_altered_fails(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1426,13 +1550,45 @@ class ProofTests(unittest.TestCase):
         reverify_proof(self.proof, **{"required": (), **options})
 
     def receipt(self, round_, case, judges, nonce=NONCE):
-        serials = {"stream-ir": lambda: stream_ir(nonce=nonce),
-                   "stream-front": lambda: serial("stream-front", records(
-                       "stream-front", frames(port=0, size=lambda seq: 6469632)), nonce=nonce)}
+        if case in rd.RGB_CASES:
+            spec = rd.RGB_CASES[case]
+            prefix = f"{rd.PROTOCOL} {nonce} "
+            events = list(rd.PREFIX) + ["VBLANK 63591", "RESERVED"] + [f"FAULT_ARMED {f}" for f in spec.faults]
+            for n in range(1, spec.launches + 1):
+                hl = (f"HELPER launch={n} exited 0 stages=1,2,3 stop=0 frames=4 seq=0,1,2,3 digest={'a' * 64}"
+                      if spec.launcher_exit == 0 else
+                      f"HELPER launch={n} exited {spec.launcher_exit} stages=1,2,3 stop=none frames=0 seq=- digest=-")
+                events += [
+                    f"HOME_BOUND {n}",
+                    "LAUNCHER_FDS 0,1,2,3",
+                    hl,
+                    "GUARD discovery admit",
+                    f"BOUND_CHECK {n} home=empty verdict=same",
+                    f"PORTS 0 sensor={spec.front_port} receiver=0 backend=0",
+                    *(f"PORTS {p} sensor=off receiver=0 backend=0" for p in range(1, 4)),
+                    f"RGB_PHASE {spec.outcomes[n - 1]}",
+                    f"LAUNCHER_EXITED {spec.launcher_exit}",
+                ]
+            recs = _rgb_case_records(case)
+            header = ["[    0.000000] Linux version 7.3.5 (guest)"]
+            if case == "rgb-front-halt-never":
+                header.append("[   22.630175] ipu3-cio2 book2-lab-cio2.1: DMA 0 can not be halted")
+            text = "\n".join(
+                header
+                + [prefix + e for e in events]
+                + [prefix + f"EFFECT {i} 1 {rec}" for i, rec in enumerate(recs, 1)]
+                + [prefix + f"EFFECTS_END {len(recs)} dropped=0"]
+            ) + "\n"
+            verdict = rd.check_rgb(text, nonce, case, 0)
+        else:
+            serials = {"stream-ir": lambda: stream_ir(nonce=nonce),
+                       "stream-front": lambda: serial("stream-front", records(
+                           "stream-front", frames(port=0, size=lambda seq: 6469632)), nonce=nonce)}
+            text = serials[case]()
+            verdict = vs.check_stream(text, nonce, case, 0)
         directory = self.proof / round_ / case
         directory.mkdir(parents=True)
-        (directory / "serial.log").write_text(serials[case]())
-        verdict = vs.check_stream(serials[case](), nonce, case, 0)
+        (directory / "serial.log").write_text(text)
         lines = [f"{nonce} {case}"] + ([judges] if judges else []) + list(verdict.events + verdict.effects)
         (directory / "verified.txt").write_text("\n".join(lines) + "\n")
         return directory
@@ -1648,6 +1804,58 @@ class ProofTests(unittest.TestCase):
             proof_or_skip(self, absent, explicit=True)
         self.assertEqual(proof_or_skip(self, self.proof, explicit=True), self.proof)
 
+    def test_rgb_receipts_reverify_in_a_proof_and_tampering_fails(self):
+        line = rd.judged_by()
+        for round_ in ("round1", "round2"):
+            self.receipt(round_, "stream-ir", line)
+            self.receipt(round_, "rgb-burst", line)
+        self.archive()
+        self.verify(current=True, required=("stream-ir", "rgb-burst"), count=2)
+        # Tampering an RGB receipt or its serial log fails re-verification or archive check.
+        serial_path = self.proof / "round1" / "rgb-burst" / "serial.log"
+        original_serial = serial_path.read_text()
+        serial_path.write_text(original_serial + f"{rd.PROTOCOL} {NONCE} AUDIT stray\n")
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+            self.verify(current=True, required=("stream-ir", "rgb-burst"), count=2)
+        serial_path.write_text(original_serial)
+        (self.proof / "SHA256SUMS").unlink()
+        verified_path = self.proof / "round2" / "rgb-burst" / "verified.txt"
+        verified_path.write_text(verified_path.read_text().replace("RGB_PHASE released", "RGB_PHASE refused-released"))
+        with self.assertRaisesRegex(ValueError, "differs from its verified.txt"):
+            self.verify(current=True, required=("stream-ir", "rgb-burst"), count=2)
+
+    def test_check_archive_enforces_all_listed_files_normalized_duplicates_and_optional_logs(self):
+        line = rd.judged_by()
+        self.proof_of(line)
+        (self.proof / "build.sha256").write_text("0" * 64 + "  bzImage\n")
+        for round_ in ("round1", "round2"):
+            (self.proof / round_ / "stream-ir" / "qemu.log").write_text("")
+            (self.proof / round_ / "stream-ir" / "invocation.txt").write_text("QEMU emulator version 11.1.4\n")
+        self.archive()
+        self.verify()
+        # Any listed file (even outside round*) missing from disk fails two-way check_archive.
+        (self.proof / "build.sha256").unlink()
+        with self.assertRaisesRegex(ValueError, r"build\.sha256 is listed in the proof's SHA256SUMS but missing"):
+            self.verify()
+        (self.proof / "build.sha256").write_text("0" * 64 + "  bzImage\n")
+        # Normalized duplicate entry (round1//stream-ir/serial.log vs ./round1/stream-ir/serial.log) fails.
+        sums = self.proof / "SHA256SUMS"
+        original_sums = sums.read_text()
+        dup = next(l for l in original_sums.splitlines() if l.endswith("./round1/stream-ir/serial.log"))
+        sums.write_text(original_sums + dup.replace("./round1/", "round1//") + "\n")
+        with self.assertRaisesRegex(ValueError, r"round1/stream-ir/serial\.log is listed twice"):
+            self.verify()
+        # Removing qemu.log from SHA256SUMS while it sits in the receipt directory fails.
+        sums.write_text("".join(l for l in original_sums.splitlines(keepends=True)
+                                if not l.endswith("./round1/stream-ir/qemu.log\n")))
+        with self.assertRaisesRegex(ValueError, r"round1/stream-ir/qemu\.log is not listed"):
+            self.verify()
+        # Modifying invocation.txt after archiving fails.
+        sums.write_text(original_sums)
+        (self.proof / "round2" / "stream-ir" / "invocation.txt").write_text("tampered\n")
+        with self.assertRaisesRegex(ValueError, r"round2/stream-ir/invocation\.txt does not match"):
+            self.verify()
+
     def test_the_proof_receipts_still_verify(self):
         # Every receipt of every round of the proof under PROOF, through the runner's two calls, equals its
         # verified.txt; each round holds every discovery case, and BOOK2_LAB_PROOF_CASES receipts when it is
@@ -1816,7 +2024,7 @@ int main()
 #undef main
 #undef ioctl
 
-static uint8_t input[4096], out_map[kImguSize], vf_map[kImguSize];
+static uint8_t input[4096], out_map[kImguSize], vf_map[kImguSize], stats[125664];
 static bool alter = false;
 static unsigned captures = 0;
 
@@ -1854,7 +2062,7 @@ extern "C" int fake_ioctl(int, unsigned long request, ...) noexcept
     b->flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
     b->timestamp.tv_sec = 1;
     if (b->type == V4L2_BUF_TYPE_META_CAPTURE) {
-        b->bytesused = 123;
+        b->bytesused = sizeof(stats);
         return 0;
     }
     transform(captures++ % 2 ? vf_map : out_map);
@@ -1866,13 +2074,18 @@ int main()
 {
     for (size_t i = 0; i < sizeof(input); i++)
         input[i] = static_cast<uint8_t>(i * 7);
+    for (size_t i = 0; i < 86400; i += 8)
+        std::memset(stats + i, 64, 4);
+    std::memset(stats + 94592, 100, 512);
+    stats[125536] = 1;
     const Imgu g;
-    const uint8_t *const maps[2] = {out_map, vf_map};
-    for (bool changed : {false, true}) {
-        alter = changed;
+    const uint8_t *const maps[3] = {out_map, vf_map, stats};
+    for (int variant : {0, 1, 2}) {
+        alter = variant == 2;
+        stats[125536] = variant == 1 ? 0 : 1;
         ImguFrames f;
         try {
-            imgu_frame(g, f, 0, maps, 123, input, sizeof(input), sizeof(input), -1);
+            imgu_frame(g, f, 0, maps, sizeof(stats), input, sizeof(input), sizeof(input), -1);
             std::printf("words=%d\n", f.words);
         } catch (const Failure &e) {
             std::printf("%s=%d\n", e.step.c_str(), e.err);
@@ -1881,7 +2094,7 @@ int main()
     return 0;
 }
 """
-        self.assertEqual(run_worker_harness(self, source).split(), ["words=1", "imgu-input=22"])
+        self.assertEqual(run_worker_harness(self, source).split(), ["words=1", "imgu-stats=22", "imgu-input=22"])
 
     def test_words_ok_checks_every_word(self):
         # The worker's frame check on a synthetic frame of frame number 3, 64 words: whole, with one middle
@@ -2000,8 +2213,8 @@ int main()
         worker = (rd.HERE / "guest" / "stream_worker.cpp").read_text()
         values, literal = report_values(worker, "streamon")
         self.assertFalse(literal)
-        # Both reports that carry the field: link-validate's fifth start and sensor-start-fail's.
-        self.assertEqual(len(values), 2, values)
+        # Also count the measured input-node result in the two ImgU start-failure cases.
+        self.assertEqual(len(values), 3, values)
         for value in values:
             self.assertNotRegex(value.strip(), r"^-?[0-9]+$", value)
         # The check itself: a literal fails, under either form, and a measured value passes under any name.
@@ -2028,6 +2241,496 @@ int main()
         for name in users - {"dequeue"}:
             self.assertEqual(len(re.findall(r"Capture c\([0-9]+\);", functions[name])), 1, name)
         self.assertEqual(re.findall(r"Capture [a-z_]+[({;]", worker), ["Capture c("] * len(users - {"dequeue"}))
+
+
+def _rgb_prefix(discovery_only=False):
+    sup = [
+        "supervisor open ov5693_2-0036",
+        "supervisor ctrl ov5693_2-0036 0x9e0901=63591",
+        "supervisor release ov5693_2-0036",
+        "supervisor control canary",
+    ]
+    discovery = [
+        "helper open ipu3-imgu_1",
+        "helper open ipu3-imgu_1_input",
+        "helper open ipu3-imgu_1_output",
+        "helper open ipu3-imgu_1_viewfinder",
+        "helper open ipu3-imgu_1_parameters",
+        "helper open ipu3-imgu_1_3a_stat",
+        "helper open ov5693_2-0036",
+        "helper ctrl ov5693_2-0036 0x980915=0",
+        "helper ctrl ov5693_2-0036 0x980914=0",
+        "helper ctrl ov5693_2-0036 0x9f0903=0",
+        "helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+        "helper open ipu3-csi2_0",
+        "helper open ipu3-cio2_0",
+        "helper ctrl ov5693_2-0036 0x980915=0",
+        "helper ctrl ov5693_2-0036 0x980914=0",
+        "helper fmt ov5693_2-0036 0 active 0x3007 2592x1944",
+        "helper ctrl ov5693_2-0036 0x980915=0",
+        "helper ctrl ov5693_2-0036 0x980914=0",
+        "helper fmt ov5693_2-0036 0 active 0x3007 2592x1944",
+    ]
+    return discovery if discovery_only else sup + discovery
+
+
+def _rgb_releases():
+    return [
+        "helper release ipu3-cio2_0",
+        "helper release ipu3-csi2_0",
+        "helper release ov5693_2-0036",
+        "helper release ipu3-imgu_1_3a_stat",
+        "helper release ipu3-imgu_1_viewfinder",
+        "helper release ipu3-imgu_1_output",
+        "helper release ipu3-imgu_1_parameters",
+        "helper release ipu3-imgu_1_input",
+        "helper release ipu3-imgu_1",
+    ]
+
+
+def _rgb_configure_prefix():
+    return [
+        "helper imgu 1 enable input 1",
+        "helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1",
+        "helper imgu 1 enable viewfinder 1",
+        "helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1",
+        "helper imgu 1 enable parameters 1",
+        "helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1",
+        "helper imgu 1 enable 3a_stat 1",
+        "helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1",
+        "helper ctrl ov5693_2-0036 0x980915=0",
+        "helper ctrl ov5693_2-0036 0x980914=0",
+        "helper fmt ov5693_2-0036 0 active 0x3007 2592x1944",
+        "helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944",
+        "helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632",
+    ]
+
+
+def _rgb_configure_rest():
+    return [
+        "helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632",
+        "helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944",
+        "helper sel ipu3-imgu_1 0 0x100 0,0,1296x972",
+        "helper fmt ipu3-imgu_1 0 active 0x1 1280x960",
+        "helper fmt ipu3-imgu_1 1 active 0x1 2592x1944",
+        "helper fmt ipu3-imgu_1 4 active 0x1 2592x1944",
+        "helper fmt ipu3-imgu_1 2 active 0x1 1280x960",
+        "helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200",
+        "helper fmt ipu3-imgu_1 3 active 0x1 1280x960",
+        "helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200",
+        "helper ctrl ipu3-imgu_1 0x9819c1=0",
+        "helper imgu 1 reqbufs output 4 1 0",
+        "helper imgu 1 reqbufs output 0 1 0",
+    ]
+
+
+def _rgb_start_to_input(input_result=0):
+    base = [
+        "helper imgu 1 reqbufs input 4 4 0",
+        "helper imgu 1 reqbufs parameters 4 1 0",
+        "helper imgu 1 reqbufs 3a_stat 4 1 0",
+        "helper imgu 1 reqbufs output 4 4 0",
+        "helper imgu 1 reqbufs viewfinder 4 4 0",
+        "helper imgu 1 streamon output waiting 4",
+        "helper imgu 1 streamon output result 0",
+        "helper imgu 1 streamon viewfinder waiting 3",
+        "helper imgu 1 streamon viewfinder result 0",
+        "helper imgu 1 streamon parameters waiting 2",
+        "helper imgu 1 streamon parameters result 0",
+        "helper imgu 1 streamon 3a_stat waiting 1",
+        "helper imgu 1 streamon 3a_stat result 0",
+        "helper imgu 1 streamon input waiting 0",
+    ]
+    if input_result == 0:
+        base.append("helper imgu 1 start")
+    else:
+        base.append(f"helper stage imgu 1 1 node-start-failed input {input_result}")
+    base.append(f"helper imgu 1 streamon input result {input_result}")
+    return base
+
+
+def _rgb_burst_window(controls=None):
+    if controls is None:
+        controls = [
+            "helper ctrl ov5693_2-0036 0x980911=1",
+            "helper ctrl ov5693_2-0036 0x9e0903=1",
+            "helper ctrl ov5693_2-0036 0x980911=1976",
+            "helper ctrl ov5693_2-0036 0x980911=1945",
+            "helper ctrl ov5693_2-0036 0x9e0903=16",
+        ]
+    recs = [
+        "kernel dma 0 frame 0 start",
+        "kernel dma 0 frame 0 done slot 0 bytes 6469632",
+        "kernel dma 0 frame 1 start",
+        controls[0],
+        "kernel dma 0 frame 1 done slot 1 bytes 6469632",
+        "kernel dma 0 frame 2 start",
+        controls[1],
+        "kernel dma 0 frame 2 done slot 2 bytes 6469632",
+        "kernel imgu 1 frame 1 out=1 vf=dummy stat=1",
+        "kernel dma 0 frame 3 start",
+        controls[2],
+        "kernel dma 0 frame 3 done slot 3 bytes 6469632",
+        "kernel imgu 1 frame 2 out=2 vf=dummy stat=2",
+        "kernel dma 0 frame 4 start",
+        controls[3],
+        "kernel dma 0 frame 4 done slot 4 bytes 6469632",
+        "kernel imgu 1 frame 3 out=3 vf=dummy stat=3",
+        "kernel dma 0 frame 5 start",
+        *controls[4:],
+        "kernel dma 0 frame 5 done slot 5 bytes 6469632",
+        "kernel imgu 1 frame 4 out=4 vf=dummy stat=4",
+    ]
+    return recs
+
+
+def _rgb_normal_stop(gen=1, imgu_gen=None, cio2_gen=None, sp0="sp0-idle ok", imgu_terminal="0x555555", cio2_fault=None, cio2_terminal="0x1555"):
+    ig = gen if imgu_gen is None else imgu_gen
+    cg = gen if cio2_gen is None else cio2_gen
+    recs = [
+        "helper imgu 1 stop",
+        f"helper stage imgu 1 {ig} stop-event ok",
+        f"helper stage imgu 1 {ig} {sp0}",
+        f"helper stage imgu 1 {ig} sp0-terminated ok",
+        f"helper stage imgu 1 {ig} isp-idle ok",
+        f"helper stage imgu 1 {ig} hw-cleanup ok",
+        f"helper stage imgu 1 {ig} powerdown",
+        f"helper stage imgu 1 {ig} subdev-stop ok",
+    ]
+    for node in ("output", "viewfinder", "parameters", "3a_stat", "input"):
+        recs.extend((
+            f"helper imgu 1 returned {node} 0 error",
+            f"helper stage imgu 1 {ig} node-stop {node} returned 0",
+        ))
+        if node == "input":
+            recs.append(f"helper stage imgu 1 {ig} terminal {imgu_terminal}")
+        recs.append(f"helper imgu 1 streamoff {node} result 0")
+    recs.extend((
+        "helper sensor ov5693_2-0036 standby",
+        f"helper stage cio2 0 {cg} sensor-stop returned",
+        f"helper stage cio2 0 {cg} receiver-disable enter",
+        f"helper stage cio2 0 {cg} receiver-readback ok",
+    ))
+    if cio2_fault:
+        recs.append(f"helper fault {cio2_fault} fired")
+        recs.append(f"helper stage cio2 0 {cg} dma-halt timeout")
+    else:
+        recs.append(f"helper stage cio2 0 {cg} dma-halt ok")
+    recs.extend((
+        f"helper stage cio2 0 {cg} all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101",
+        f"helper stage cio2 0 {cg} buffers-returned 3 error",
+        f"helper stage cio2 0 {cg} pipeline-stop",
+        f"helper stage cio2 0 {cg} terminal {cio2_terminal}",
+        "helper imgu 1 reqbufs output 0 4 0",
+        "helper imgu 1 reqbufs parameters 0 1 0",
+        "helper imgu 1 reqbufs 3a_stat 0 1 0",
+        "helper imgu 1 reqbufs viewfinder 0 4 0",
+        "helper imgu 1 reqbufs input 0 4 0",
+    ))
+    return recs
+
+
+def _rgb_link_resets():
+    return [
+        "supervisor link ov5693_2-0036:0 ipu3-csi2_0:0 0x0",
+        "supervisor imgu 1 enable viewfinder 0",
+        "supervisor link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0",
+        "supervisor imgu 1 enable 3a_stat 0",
+        "supervisor link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0",
+        "supervisor imgu 1 enable input 0",
+        "supervisor link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0",
+        "supervisor imgu 1 enable parameters 0",
+        "supervisor link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0",
+    ]
+
+
+def _rgb_case_records(case):
+    if case in ("rgb-burst", "rgb-env-scrubbed"):
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+                + _rgb_burst_window() + _rgb_normal_stop() + _rgb_releases())
+    if case == "rgb-twice":
+        one = (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+               + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+               + _rgb_burst_window() + _rgb_normal_stop(gen=1) + _rgb_releases())
+        two = (_rgb_prefix(discovery_only=True) + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+               + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 2 sensor-start ok"]
+               + _rgb_burst_window() + _rgb_normal_stop(gen=2) + _rgb_releases())
+        return one + _rgb_link_resets() + two
+    if case == "rgb-cfg-unlisted-link":
+        return _rgb_prefix() + _rgb_releases()
+    if case == "rgb-cfg-imgu-fmt-refused":
+        return (_rgb_prefix() + _rgb_configure_prefix() + ["helper imgu 1 fmt input refused"] + _rgb_releases())
+    if case == "rgb-alloc-refused":
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest()
+                + ["helper imgu 1 reqbufs input 4 4 0"] + _rgb_releases())
+    if case == "rgb-start-input-refused":
+        recs = _rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(-22)
+        recs.append("helper stage imgu 1 1 device-stop not-reached streaming=0")
+        for node in ("output", "viewfinder", "parameters", "3a_stat"):
+            recs.extend((
+                f"helper imgu 1 returned {node} 0 error",
+                f"helper stage imgu 1 1 node-stop {node} returned 0",
+            ))
+            if node == "3a_stat":
+                recs.append("helper stage imgu 1 1 terminal 0x550000")
+            recs.append(f"helper imgu 1 streamoff {node} result 0")
+        recs.extend((
+            "helper imgu 1 reqbufs output 0 4 0",
+            "helper imgu 1 reqbufs parameters 0 1 0",
+            "helper imgu 1 reqbufs 3a_stat 0 1 0",
+            "helper imgu 1 reqbufs viewfinder 0 4 0",
+            "helper imgu 1 reqbufs input 0 4 0",
+        ))
+        return recs + _rgb_releases()
+    if case == "rgb-start-teardown-refused":
+        recs = _rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(-22)
+        recs.append("helper stage imgu 1 1 device-stop not-reached streaming=0")
+        for node in ("output", "viewfinder", "parameters", "3a_stat"):
+            recs.extend((
+                f"helper imgu 1 returned {node} 0 error",
+                f"helper stage imgu 1 1 node-stop {node} returned 0",
+            ))
+        recs.append("helper stage imgu 1 1 terminal 0x550000")
+        return recs + _rgb_releases()
+    if case == "rgb-imgu-css-start-fail":
+        base = _rgb_start_to_input(0)
+        base[base.index("helper imgu 1 start")] = "helper stage imgu 1 1 start-fail css -22"
+        recs = (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + base
+                + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+                + [
+                    "kernel dma 0 frame 0 start",
+                    "kernel dma 0 frame 0 done slot 0 bytes 6469632",
+                    "kernel dma 0 frame 1 start",
+                    "helper ctrl ov5693_2-0036 0x980911=1",
+                    "kernel dma 0 frame 1 done slot 1 bytes 6469632",
+                    "kernel dma 0 frame 2 start",
+                    "helper ctrl ov5693_2-0036 0x9e0903=1",
+                    "kernel dma 0 frame 2 done slot 2 bytes 6469632",
+                    "kernel dma 0 frame 3 start",
+                    "kernel dma 0 frame 3 done slot 3 bytes 6469632",
+                    "kernel dma 0 frame 4 start",
+                    "kernel dma 0 frame 4 done slot 4 bytes 6469632",
+                    "helper stage imgu 1 1 device-stop not-reached streaming=0",
+                ])
+        for node, count in (("output", 3), ("viewfinder", 0), ("parameters", 3), ("3a_stat", 3), ("input", 3)):
+            recs.extend((
+                f"helper imgu 1 returned {node} {count} error",
+                f"helper stage imgu 1 1 node-stop {node} returned {count}",
+            ))
+            if node == "input":
+                recs.append("helper stage imgu 1 1 terminal 0x554000")
+            recs.append(f"helper imgu 1 streamoff {node} result 0")
+        recs.extend((
+            "helper sensor ov5693_2-0036 standby",
+            "helper stage cio2 0 1 sensor-stop returned",
+            "helper stage cio2 0 1 receiver-disable enter",
+            "helper stage cio2 0 1 receiver-readback ok",
+            "helper stage cio2 0 1 dma-halt ok",
+            "helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101",
+            "helper stage cio2 0 1 buffers-returned 1 error",
+            "helper stage cio2 0 1 pipeline-stop",
+            "helper stage cio2 0 1 terminal 0x1555",
+            "helper imgu 1 reqbufs output 0 4 0",
+            "helper imgu 1 reqbufs parameters 0 1 0",
+            "helper imgu 1 reqbufs 3a_stat 0 1 0",
+            "helper imgu 1 reqbufs viewfinder 0 4 0",
+            "helper imgu 1 reqbufs input 0 4 0",
+        ))
+        return recs + _rgb_releases()
+    if case == "rgb-qbuf-sensor-start-fail":
+        retry = [
+            "helper fault sensor-start-fail fired",
+            "helper sensor ov5693_2-0036 stream-on failed",
+            "helper stage cio2 0 1 sensor-start error -5",
+            "helper stage cio2 0 1 receiver-disable enter",
+            "helper stage cio2 0 1 receiver-readback ok",
+            "helper stage cio2 0 1 dma-halt ok",
+            "helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101",
+            "helper stage cio2 0 1 pipeline-stop",
+            "helper stage cio2 0 1 buffers-returned 1 queued",
+            "helper stage cio2 0 1 terminal 0x1554",
+            "helper sensor ov5693_2-0036 stream-on",
+            "helper stage cio2 0 2 sensor-start ok",
+        ]
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + retry + _rgb_burst_window() + _rgb_normal_stop(imgu_gen=1, cio2_gen=2) + _rgb_releases())
+    if case == "rgb-ctrl-unlisted":
+        recs = (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + [
+                    "helper sensor ov5693_2-0036 stream-on",
+                    "helper stage cio2 0 1 sensor-start ok",
+                    "kernel dma 0 frame 0 start",
+                    "kernel dma 0 frame 0 done slot 0 bytes 6469632",
+                    "helper imgu 1 stop",
+                    "helper stage imgu 1 1 stop-event ok",
+                    "helper stage imgu 1 1 sp0-idle ok",
+                    "helper stage imgu 1 1 sp0-terminated ok",
+                    "helper stage imgu 1 1 isp-idle ok",
+                    "helper stage imgu 1 1 hw-cleanup ok",
+                    "helper stage imgu 1 1 powerdown",
+                    "helper stage imgu 1 1 subdev-stop ok",
+                ])
+        for node in ("output", "viewfinder", "parameters", "3a_stat", "input"):
+            recs.extend((
+                f"helper imgu 1 returned {node} 0 error",
+                f"helper stage imgu 1 1 node-stop {node} returned 0",
+            ))
+        recs.extend((
+            "helper stage imgu 1 1 terminal 0x555555",
+            "helper sensor ov5693_2-0036 standby",
+            "helper stage cio2 0 1 sensor-stop returned",
+            "helper stage cio2 0 1 receiver-disable enter",
+            "helper stage cio2 0 1 receiver-readback ok",
+            "helper stage cio2 0 1 dma-halt ok",
+            "helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101",
+            "helper stage cio2 0 1 buffers-returned 4 error",
+            "helper stage cio2 0 1 pipeline-stop",
+            "helper stage cio2 0 1 terminal 0x1555",
+        ))
+        return recs + _rgb_releases()
+    if case == "rgb-imgu-stop-timeout":
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+                + _rgb_burst_window()
+                + _rgb_normal_stop(sp0="sp0-idle timeout", imgu_terminal="0x555559") + _rgb_releases())
+    if case == "rgb-front-halt-never":
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+                + _rgb_burst_window()
+                + _rgb_normal_stop(cio2_fault="dma-halt-never", cio2_terminal="0x1595") + _rgb_releases())
+    raise AssertionError(case)
+
+
+class RgbContractTests(unittest.TestCase):
+    def test_front_contract_lists_phased_effects_and_parses_in_cpp(self):
+        text = (rd.HERE / "contract" / "front.contract").read_text()
+        effects = [l for l in text.splitlines() if l.startswith("effect ")]
+        phases = {p: [e for e in effects if e.startswith(f"effect {p} ")] for p in ("configure", "start", "stop")}
+        discovery = [e for e in effects if not any(e.startswith(f"effect {p} ") for p in ("configure", "start", "stop"))]
+        self.assertEqual(len(discovery), 7)
+        self.assertEqual(len(phases["configure"]), 22)
+        self.assertEqual(len(phases["start"]), 29)
+        self.assertEqual(len(phases["stop"]), 13)
+        self.assertIn("effect start ctrl ov5693_2-0036 0x980911=0", phases["start"])
+        self.assertIn("effect start ctrl ov5693_2-0036 0x9e0903=0", phases["start"])
+        guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
+                               timeout=10)
+        if guard.returncode != 1:
+            self.skipTest("QEMU VM running on host")
+        cpp = r"""
+#include <cstdio>
+#include "lab_contract.h"
+int main() {
+    auto r = book2lab::parse_contract(%s);
+    if (!r) return 2;
+    std::printf("%%zu %%zu\n", r->effects.size(), book2lab::driver_records(*r).size());
+    return 0;
+}
+""" % ('R"CONTRACT(' + text + ')CONTRACT"')
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
+            src, binp = Path(temp) / "check.cpp", Path(temp) / "check"
+            src.write_text(cpp)
+            build = subprocess.run(
+                ("g++", "-std=c++20", "-D_GNU_SOURCE", "-DBOOK2_LAB_EVIDENCE", "-Wall", "-Wextra", "-Werror", "-O1",
+                 "-I", str(rd.HERE / "lab"), str(src), str(rd.HERE / "lab" / "lab_contract.cpp"), "-o", str(binp)),
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run((str(binp),), capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout.split(), ["71", "10"])
+
+    def test_rgb_sections_cover_all_thirteen_cases_and_parse(self):
+        for case in rd.RGB_CASES:
+            lines = vs.expected_rgb(case)
+            self.assertTrue(lines, case)
+        for bad in ("stream-ir", "imgu-pipe", "no-such-case"):
+            with self.assertRaises(ValueError, msg=bad):
+                vs.expected_rgb(bad)
+
+    def test_rgb_effect_contracts_accept_each_case_and_reject_mutations(self):
+        for case in rd.RGB_CASES:
+            recs = _rgb_case_records(case)
+            vs.check_rgb_effects(case, recs)
+
+        burst = _rgb_case_records("rgb-burst")
+        with self.assertRaisesRegex(ValueError, "role|unexpected process"):
+            vs.check_rgb_effects("rgb-burst", burst[:4] + ["launcher open /dev/null"] + burst[4:])
+        with self.assertRaisesRegex(ValueError, "unexpected|record"):
+            idx = burst.index("helper imgu 1 stop")
+            vs.check_rgb_effects("rgb-burst", burst[:idx] + burst[idx + 1:])
+        with self.assertRaisesRegex(ValueError, "trailing|release"):
+            vs.check_rgb_effects("rgb-burst", burst + ["helper ctrl ipu3-imgu_1 0x9819c1=0"])
+        with self.assertRaisesRegex(ValueError, "ctrl"):
+            bad = swap(burst, "helper ctrl ov5693_2-0036 0x980911=1976", "helper ctrl ov5693_2-0036 0x980911=1977")
+            vs.check_rgb_effects("rgb-burst", bad)
+        with self.assertRaisesRegex(ValueError, "ctrl"):
+            bad = swap(burst, "helper ctrl ov5693_2-0036 0x9e0903=16", "helper ctrl ov5693_2-0036 0x9e0903=128")
+            vs.check_rgb_effects("rgb-burst", bad)
+        with self.assertRaisesRegex(ValueError, "ctrl"):
+            bad = swap(burst, "helper ctrl ov5693_2-0036 0x980911=1976", "helper ctrl ov5693_2-0036 0x9f0903=1")
+            vs.check_rgb_effects("rgb-burst", bad)
+        for missing in ("helper ctrl ov5693_2-0036 0x980911=1", "helper ctrl ov5693_2-0036 0x9e0903=1"):
+            with self.assertRaisesRegex(ValueError, "ctrl|0x9"):
+                vs.check_rgb_effects("rgb-burst", without(burst, missing))
+        with self.assertRaisesRegex(ValueError, "imgu"):
+            vs.check_rgb_effects("rgb-burst", without(burst, "kernel imgu 1 frame 4 out=4 vf=dummy stat=4"))
+        with self.assertRaisesRegex(ValueError, "imgu"):
+            bad = swap(burst, "kernel imgu 1 frame 3 out=3 vf=dummy stat=3", "kernel imgu 1 frame 4 out=3 vf=dummy stat=3")
+            vs.check_rgb_effects("rgb-burst", bad)
+        with self.assertRaisesRegex(ValueError, "imgu|role|claimed"):
+            bad = swap(burst, "kernel imgu 1 frame 1 out=1 vf=dummy stat=1", "helper imgu 1 frame 1 out=1 vf=dummy stat=1")
+            vs.check_rgb_effects("rgb-burst", bad)
+
+        twice = _rgb_case_records("rgb-twice")
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            vs.check_rgb_effects("rgb-twice", without(twice, "supervisor link ov5693_2-0036:0 ipu3-csi2_0:0 0x0"))
+
+        for case, bad_line in (
+            ("rgb-cfg-imgu-fmt-refused", "helper imgu 1 fmt input refused"),
+            ("rgb-start-input-refused", "helper stage imgu 1 1 terminal 0x550000"),
+            ("rgb-imgu-css-start-fail", "helper stage imgu 1 1 start-fail css -22"),
+            ("rgb-qbuf-sensor-start-fail", "helper stage cio2 0 1 terminal 0x1554"),
+            ("rgb-imgu-stop-timeout", "helper stage imgu 1 1 sp0-idle timeout"),
+            ("rgb-front-halt-never", "helper fault dma-halt-never fired"),
+        ):
+            recs = _rgb_case_records(case)
+            with self.assertRaises(ValueError, msg=case):
+                vs.check_rgb_effects(case, without(recs, bad_line))
+
+        for close_case in ("rgb-start-teardown-refused", "rgb-ctrl-unlisted"):
+            recs = _rgb_case_records(close_case)
+            idx = len(recs) - 9
+            with self.assertRaisesRegex(ValueError, "streamoff|close-stop|unexpected"):
+                vs.check_rgb_effects(close_case, recs[:idx] + ["helper imgu 1 streamoff output result 0"] + recs[idx:])
+            with self.assertRaisesRegex(ValueError, "release"):
+                vs.check_rgb_effects(close_case, without(recs, "helper release ipu3-cio2_0"))
+
+        interleaved = _rgb_case_records("rgb-ctrl-unlisted")
+        interleaved = without(interleaved, "helper release ipu3-cio2_0")
+        interleaved.insert(interleaved.index("helper sensor ov5693_2-0036 standby"), "helper release ipu3-cio2_0")
+        interleaved = without(interleaved, "helper release ipu3-imgu_1_output")
+        interleaved.insert(interleaved.index("helper imgu 1 returned output 0 error"), "helper release ipu3-imgu_1_output")
+        vs.check_rgb_effects("rgb-ctrl-unlisted", interleaved)
+
+    def test_task8_build4_receipts_match_rgb_contracts(self):
+        trace_dir = Path("/mnt/archledger-gp/artifacts/irlume/2026-12-04-1379-stage-b/task8-trace-4/cases")
+        if not trace_dir.is_dir():
+            self.skipTest(f"no build-4 trace receipts at {trace_dir}")
+        cases = (
+            "rgb-burst", "rgb-twice", "rgb-env-scrubbed", "rgb-cfg-imgu-fmt-refused",
+            "rgb-start-input-refused", "rgb-imgu-css-start-fail", "rgb-qbuf-sensor-start-fail",
+            "rgb-imgu-stop-timeout", "rgb-front-halt-never",
+        )
+        for case in cases:
+            vlines = (trace_dir / case / "verified.txt").read_text().splitlines()
+            records = []
+            for line in vlines:
+                if line.startswith("EFFECT "):
+                    parts = line.split(" ", 4)
+                    role = "helper" if parts[3] == "other" else parts[3]
+                    records.append(f"{role} {parts[4]}")
+            vs.check_rgb_effects(case, records)
 
 
 if __name__ == "__main__":

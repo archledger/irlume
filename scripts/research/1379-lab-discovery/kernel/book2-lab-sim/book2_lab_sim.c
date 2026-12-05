@@ -54,6 +54,9 @@
 static unsigned int front_port;
 module_param(front_port, uint, 0444);
 MODULE_PARM_DESC(front_port, "CSI-2 port of the simulated front sensor (0 or 3)");
+static bool imgu_absent;
+module_param(imgu_absent, bool, 0444);
+MODULE_PARM_DESC(imgu_absent, "Model an ImgU firmware probe that registers no media nodes");
 
 struct sim_instance;
 
@@ -641,7 +644,7 @@ static struct sim_instance *sim_instance_create(u32 id)
 		return ERR_PTR(-ENODEV);
 	platform_set_drvdata(inst->imgu_pdev, inst);
 	sim_media_init(&inst->imgu_mdev, inst->imgu_pdev, "ipu3-imgu", "ipu3-imgu");
-	ret = sim_v4l2_init(&inst->imgu_v4l2, &inst->imgu_mdev, inst->imgu_pdev);
+	ret = imgu_absent ? 0 : sim_v4l2_init(&inst->imgu_v4l2, &inst->imgu_mdev, inst->imgu_pdev);
 	for (i = 0; !ret && i < SIM_SENSORS; i++)
 		ret = sim_sensor_register(&inst->sensors[i], inst, &sim_sensor_descs[i],
 					  i == SENSOR_FRONT, ports[i]);
@@ -649,12 +652,12 @@ static struct sim_instance *sim_instance_create(u32 id)
 	for (i = 0; !ret && i < SIM_SENSORS; i++)
 		if (!inst->sensors[i].sd.devnode || !sim_cio2_media(inst))
 			ret = -ENODEV;
-	if (!ret) {
+	if (!ret && !imgu_absent) {
 		inst->imgu = book2_lab_imgu_register(&inst->imgu_v4l2, inst->id);
 		if (IS_ERR(inst->imgu))
 			ret = PTR_ERR(inst->imgu);
 	}
-	if (!ret)
+	if (!ret && !imgu_absent)
 		ret = media_device_register(&inst->imgu_mdev);
 	return ret ? ERR_PTR(ret) : inst;
 }
@@ -673,9 +676,11 @@ static void sim_instance_unregister(struct sim_instance *inst)
 		platform_device_unregister(inst->sensors[i].pdev);
 	}
 	platform_device_unregister(inst->cio2_pdev);
-	book2_lab_imgu_unregister(inst->imgu);
-	media_device_unregister(&inst->imgu_mdev);
-	v4l2_device_unregister(&inst->imgu_v4l2);
+	if (inst->imgu) {
+		book2_lab_imgu_unregister(inst->imgu);
+		media_device_unregister(&inst->imgu_mdev);
+		v4l2_device_unregister(&inst->imgu_v4l2);
+	}
 }
 
 static void sim_extra_register(struct sim_instance *inst)
@@ -723,6 +728,8 @@ static int sim_fault(struct sim_instance *inst, const char *text)
 	/* The optics model's faults take no number. */
 	if (!strcmp(name, "cutoff-missing") || !strcmp(name, "detector-absent"))
 		return arg ? -EINVAL : book2_lab_optics_arm(name);
+	if (!strncmp(name, "imgu-", 5))
+		return arg ? -EINVAL : book2_lab_imgu_arm(inst->imgu, name);
 	if (!arg)
 		return book2_lab_cio2_arm(&inst->cio2_pdev->dev, name, -1);
 	if (kstrtouint(arg, 10, &n) || n > INT_MAX)

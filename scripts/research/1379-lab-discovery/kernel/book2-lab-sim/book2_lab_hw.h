@@ -123,6 +123,7 @@ struct v4l2_device;
  * the links. The caller registers the media device. An ERR_PTR on failure.
  */
 struct book2_lab_imgu *book2_lab_imgu_register(struct v4l2_device *v4l2, u32 instance);
+int book2_lab_imgu_arm(struct book2_lab_imgu *imgu, const char *name);
 /* Stops and unregisters every node; called before the ImgU's media device is unregistered. */
 void book2_lab_imgu_unregister(struct book2_lab_imgu *imgu);
 

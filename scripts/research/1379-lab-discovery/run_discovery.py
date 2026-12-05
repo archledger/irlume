@@ -1,10 +1,10 @@
 """Bounded launcher and receipt verifier for the Book 2 discovery guest (B03) and its stream cases.
 
 Evidence is a run from a full build: its manifest lists all four images. A development run
-(--development) admits a build with fewer images, today a kernel-only one; its receipt
-directory carries DEVELOPMENT-RUN and its final line says it is not evidence. A build marked
-DEVELOPMENT-ONLY (incremental) is refused either way. Each receipt's verified.txt names, after
-its nonce line, the SHA-256 of the files that judged it.
+(--development) admits a build with fewer images, such as a kernel-only one, and a build marked
+DEVELOPMENT-ONLY for its trace or audit alone; its receipt directory carries DEVELOPMENT-RUN and
+its final line says it is not evidence. An incremental build is refused either way. Each
+receipt's verified.txt names, after its nonce line, the SHA-256 of the files that judged it.
 """
 
 from collections import Counter
@@ -18,6 +18,7 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "1379-lab-boot"))
 import run_guest  # noqa: E402  (pinned QEMU path, version, scratch checks and serial parsing)
 from run_guest import NON_PRINTABLE, read_serial, receipt_lines  # noqa: E402
@@ -25,6 +26,8 @@ from run_guest import NON_PRINTABLE, read_serial, receipt_lines  # noqa: E402
 PROTOCOL = "BOOK2_DISCOVERY_V1"
 MAX_SERIAL = 8 * 1024 * 1024
 TIMEOUT = 180
+# One RGB launch may take the supervisor's 120 s wait for its result line and 30 s for its exit, beside boot.
+RGB_TIMEOUT = 300
 PREFIX = ("PID1", "DENY_ATTACHED", "PRE_INVENTORY_DENIED", "INTENT_RECORDED")
 GRAPH_KINDS = ("media", "entity", "node", "link")
 LAB = PREFIX + ("RESERVED",)
@@ -61,6 +64,39 @@ class Case:
     image: str
     params: tuple[str, ...]
     events: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RgbCase:
+    launches: int
+    faults: tuple[str, ...]
+    outcomes: tuple[str, ...]
+    front_port: str
+    launcher_exit: int
+
+
+# The stage B RGB cases, in the supervisor's order (kRgbCases), each with its launches, faults
+# armed before the first launch, expected RGB_PHASE outcomes, front port state and launcher exit.
+RGB_CASES = {
+    "rgb-burst": RgbCase(1, (), ("released",), "standby", 0),
+    "rgb-twice": RgbCase(2, (), ("released", "released"), "standby", 0),
+    "rgb-env-scrubbed": RgbCase(1, (), ("released",), "standby", 0),
+    "rgb-cfg-unlisted-link": RgbCase(1, (), ("hold partial-effects",), "off", 3),
+    "rgb-cfg-imgu-fmt-refused": RgbCase(1, ("imgu-fw-no-binary",), ("refused-released",), "off", 3),
+    "rgb-alloc-refused": RgbCase(1, (), ("hold partial-effects",), "off", 3),
+    "rgb-start-input-refused": RgbCase(1, ("imgu-subdev-fmt-fail",), ("refused-released",), "off", 3),
+    "rgb-start-teardown-refused": RgbCase(1, ("imgu-subdev-fmt-fail",), ("hold partial-effects",), "off", 3),
+    "rgb-imgu-css-start-fail": RgbCase(1, ("imgu-fw-start-fail",), ("hold start-cleanup-unverified",), "standby", 3),
+    "rgb-qbuf-sensor-start-fail": RgbCase(1, ("sensor-start-fail",), ("hold sensor-start-unconfirmed",), "standby", 0),
+    "rgb-ctrl-unlisted": RgbCase(1, (), ("hold partial-effects",), "standby", 3),
+    "rgb-imgu-stop-timeout": RgbCase(1, ("imgu-sp0-idle-timeout",), ("hold stop-unconfirmed",), "standby", 0),
+    "rgb-front-halt-never": RgbCase(1, ("dma-halt-never",), ("hold stop-unconfirmed",), "standby", 0),
+}
+DEVELOPMENT_BUILD_LINES = ("development trace build (BOOK2_LAB_DEV_RECORD_ALL): not evidence",
+                           "development audit build (BOOK2_LAB_DEV_SECCOMP_LOG): not evidence")
+RGB_EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (supervisor|launcher|helper|kernel|other) (\S.*)")
+# Standalone guest probes (outside the 63-case proof table).
+PROBE_CASES = ("ro-media-link",)
 
 
 @dataclass(frozen=True)
@@ -254,6 +290,141 @@ def check_discovery(text: str, nonce: str, case: str, returncode: int,
     return Receipt(tuple(events), tuple(effects), tuple(topology))
 
 
+def check_rgb(text: str, nonce: str, case: str, returncode: int, development: bool = False) -> Receipt:
+    """Verify an RGB case receipt: form, outcomes, port state, helper/supervisor roles and driver records."""
+    if case not in RGB_CASES:
+        raise ValueError(f"unknown RGB case {case!r}")
+    if returncode != 0:
+        raise ValueError(f"guest failed ({returncode=})")
+    if KERNEL_FAULT.search(text):
+        raise ValueError("kernel fault or warning report in serial log")
+    lines = receipt_lines(text)
+    if case == "rgb-front-halt-never":
+        if not any(_stream().CANNOT_HALT.fullmatch(line) for line in lines):
+            raise ValueError("rgb-front-halt-never: the driver's line 'can not be halted' is missing from the serial log")
+    elif "can not be halted" in text:
+        raise ValueError(f"{case}: unexpected halt failure: 'can not be halted' in the serial log")
+    prefix = f"{PROTOCOL} {nonce} "
+    events, effects, eff_records, end = [], [], [], None
+    for line in lines:
+        if not line.startswith("BOOK2_"):
+            continue
+        if NON_PRINTABLE.search(line):
+            raise ValueError("control character in receipt line")
+        if not line.startswith(prefix) or end is not None:
+            raise ValueError("receipt line with another nonce, or after the effect count")
+        body = line[len(prefix):]
+        if body.startswith("EFFECT "):
+            match = RGB_EFFECT.fullmatch(body)
+            if match is None or int(match[1]) != len(effects) + 1:
+                raise ValueError(f"malformed or out-of-order effect record: {body[:80]}")
+            if match[2] != "1":
+                raise ValueError(f"effect of instance {match[2]}: an RGB case runs on instance 1")
+            if match[3] in ("launcher", "other"):
+                raise ValueError(f"effect from disallowed role {match[3]}: {body[:80]}")
+            effects.append(body)
+            eff_records.append(f"{match[3]} {match[4]}")
+        elif (match := END.fullmatch(body)) is not None:
+            end = match
+        elif effects:
+            raise ValueError("event after the effect records")
+        else:
+            if body.startswith("LAUNCHERLOG ") and re.search(
+                    r"\b(EACCES|Permission denied)\b|refused at stage \d+ \(-13\)", body):
+                raise ValueError(f"Landlock or EACCES refusal in launcher/helper stderr: {body[:160]}")
+            events.append(body)
+    if end is None or int(end.group(1)) != len(effects) or int(end.group(2)) != 0:
+        raise ValueError("effect count missing or wrong, or dropped records")
+    if len(effects) > 4096:
+        raise ValueError(f"effect count exceeds ceiling: {len(effects)}")
+    spec = RGB_CASES[case]
+    want = [re.escape(e) for e in PREFIX] + [r"VBLANK [0-9]+", "RESERVED"]
+    want += [re.escape(f"FAULT_ARMED {fault}") for fault in spec.faults]
+    pattern = "\n".join(want)
+    for n in range(1, spec.launches + 1):
+        audit_pat = r"(\n(AUDIT \S.*\n)*AUDIT_END [0-9]+ of [0-9]+)?" if development else ""
+        ports_pat = [re.escape(f"PORTS 0 sensor={spec.front_port} receiver=0 backend=0")]
+        ports_pat += [re.escape(f"PORTS {p} sensor=off receiver=0 backend=0") for p in range(1, 4)]
+        pattern += "\n" + "\n".join((
+            f"HOME_BOUND {n}",
+            r"LAUNCHER_FDS 0,1,2,3",
+            rf"HELPER launch={n} exited {spec.launcher_exit} stages=[0-9,-]+ stop=(?:0|none|[0-9]+) frames=[0-9]+ seq=(?:-|[0-9,]+) digest=(?:-|[0-9a-f]{{64}})(\nLAUNCHERLOG .*)*",
+            r"(GUARD \S.*\n)*GUARD \S.*",
+            rf"BOUND_CHECK {n} home=empty verdict=same{audit_pat}",
+            *ports_pat,
+            re.escape(f"RGB_PHASE {spec.outcomes[n - 1]}"),
+            f"LAUNCHER_EXITED {spec.launcher_exit}",
+        ))
+    if re.fullmatch(pattern, "\n".join(events)) is None:
+        raise ValueError(f"RGB receipt does not match contract for {case}: {' | '.join(events)[:400]}")
+    if spec.launches == 1:
+        segments = [eff_records]
+    else:
+        split_at = next((idx for idx, rec in enumerate(eff_records) if rec.startswith("supervisor link ")), None)
+        if split_at is None:
+            raise ValueError(f"{case}: missing between-launch link reset records")
+        segments = [eff_records[:split_at], eff_records[split_at:]]
+    for n in range(1, spec.launches + 1):
+        helper_line = next(e for e in events if e.startswith(f"HELPER launch={n} "))
+        m_hl = re.search(r" frames=([0-9]+) ", helper_line)
+        helper_frames = int(m_hl[1])
+        if spec.launcher_exit != 0 and helper_frames != 0:
+            raise ValueError(f"{case}: nonzero exit reported {helper_frames} frames")
+        if spec.outcomes[n - 1] == "released":
+            imgu_frames = sum(1 for rec in segments[n - 1] if rec.startswith("kernel imgu 1 frame "))
+            if imgu_frames < 4 or helper_frames != imgu_frames:
+                raise ValueError(f"{case} launch {n}: helper frames {helper_frames} != imgu frames {imgu_frames}")
+    _stream().check_rgb_effects(case, eff_records)
+    return Receipt(tuple(events), tuple(effects), ())
+
+
+def check_probe(text: str, nonce: str, case: str, returncode: int) -> Receipt:
+    """Verify a standalone lab-fact probe receipt (outside the 63-case proof table)."""
+    if case not in PROBE_CASES:
+        raise ValueError(f"unknown probe case {case!r}")
+    if returncode != 0:
+        raise ValueError(f"guest failed ({returncode=})")
+    if KERNEL_FAULT.search(text):
+        raise ValueError("kernel fault or warning report in serial log")
+    prefix = f"{PROTOCOL} {nonce} "
+    events, effects, end = [], [], None
+    for line in receipt_lines(text):
+        if not line.startswith("BOOK2_"):
+            continue
+        if NON_PRINTABLE.search(line):
+            raise ValueError("control character in receipt line")
+        if not line.startswith(prefix) or end is not None:
+            raise ValueError("unexpected receipt nonce, protocol, or record after effect dump")
+        body = line[len(prefix):]
+        if (match := EFFECT.fullmatch(body)) is not None:
+            if int(match[1]) != len(effects) + 1:
+                raise ValueError("effect sequence gap or duplicate")
+            if match[3] not in ("supervisor", "worker"):
+                raise ValueError(f"effect from unexpected role {match[3]}")
+            effects.append(f"{match[2]} {match[3]} {match[4]}")
+        elif (match := END.fullmatch(body)) is not None:
+            if int(match[1]) != len(effects) or int(match[2]) != 0:
+                raise ValueError("effect count mismatch or dropped records")
+            end = match
+        elif effects:
+            raise ValueError(f"event after the effect dump began: {body}")
+        else:
+            events.append(body)
+    if end is None:
+        raise ValueError("missing effect dump")
+    want_events = LAB + (
+        "RO_LINK rdwr_errno=13 ro_open=ok guard_admit=0 ioctl_rc=0 guard_latch=none link_enabled=1",
+        "GUARD none",
+        "WORKER_EXITED 0",
+    )
+    if tuple(events) != want_events:
+        raise ValueError(f"unexpected probe events for {case}: {tuple(events)}")
+    want_effects = ("1 supervisor control canary", "1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1")
+    if tuple(effects) != want_effects:
+        raise ValueError(f"unexpected probe effects for {case}: {tuple(effects)}")
+    return Receipt(tuple(events), tuple(effects), ())
+
+
 def _stream():
     # verify_stream imports this module, so it is imported where a stream case is looked up.
     import verify_stream
@@ -261,12 +432,20 @@ def _stream():
     return verify_stream
 
 
+def case_timeout(case: str) -> int:
+    """The seconds a case's guest may run: an RGB case's per launch, any other case's TIMEOUT."""
+    return RGB_TIMEOUT * RGB_CASES[case].launches if case in RGB_CASES else TIMEOUT
+
+
 def case_image(case: str) -> tuple[str, tuple[str, ...]]:
-    """The image and kernel parameters of a B03 case or a stream case."""
+    """The image and kernel parameters of a B03 case, stream case, RGB case, or standalone probe."""
     if case in CASES:
         return CASES[case].image, CASES[case].params
+    if case in RGB_CASES or case in PROBE_CASES:
+        return "lab.cpio", ()
     if case in _stream().STREAM_CASES:
-        return _stream().STREAM_CASES[case].image, ()
+        params = ("book2_lab_sim.imgu_absent=1",) if case == "imgu-fw-absent" else ()
+        return _stream().STREAM_CASES[case].image, params
     raise ValueError(f"unknown discovery case {case!r}")
 
 
@@ -274,7 +453,8 @@ def qemu_args(kernel: Path, initramfs: Path, serial: Path, case: str, nonce: str
     for path in (kernel, initramfs, serial):
         if not path.is_relative_to("/tmp/opencode") or re.fullmatch(r"/[a-zA-Z0-9._/-]+", str(path)) is None:
             raise ValueError("QEMU input/output paths must be plain absolute scratch paths")
-    if (case not in CASES and case not in _stream().STREAM_CASES) or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
+    known = case in CASES or case in RGB_CASES or case in PROBE_CASES or case in _stream().STREAM_CASES
+    if not known or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError("invalid discovery case or nonce")
     image, params = case_image(case)
     if initramfs.name != image:
@@ -315,9 +495,16 @@ def parse_judged_by(line: str) -> dict[str, str] | None:
 
 
 def verify_build(build: Path, image: str, development: bool = False) -> tuple[Path, Path]:
-    """Without DEVELOPMENT, only a full build is admitted: its manifest lists all four images."""
-    if (build / "DEVELOPMENT-ONLY").exists() or (build / "DEVELOPMENT-ONLY").is_symlink():
-        raise ValueError("development-only build (incremental mode): make a full build for evidence")
+    """Without DEVELOPMENT, only a full build is admitted: its manifest lists all four images, and it carries
+    no DEVELOPMENT-ONLY stamp. With it, a stamp whose lines are each a trace or audit line, once, is admitted;
+    an incremental line, or any other, is refused either way."""
+    stamp = build / "DEVELOPMENT-ONLY"
+    if stamp.exists() or stamp.is_symlink():
+        lines = stamp.read_text().splitlines() if stamp.is_file() and not stamp.is_symlink() else []
+        if (not development or not lines or len(set(lines)) != len(lines)
+                or any(line not in DEVELOPMENT_BUILD_LINES for line in lines)):
+            raise ValueError("development-only build (incremental mode, or a development build without "
+                             "--development): make a full build for evidence")
     manifest = build / "build.sha256"
     if manifest.is_symlink() or not manifest.is_file():
         raise ValueError("missing build manifest")
@@ -365,7 +552,7 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         raise ValueError("QEMU version drift: review the exact invocation before boot")
     (receipt / "invocation.txt").write_text(version[0] + "\n" + "\n".join(args) + "\n")
     with (receipt / "qemu.log").open("w") as log:
-        result = subprocess.run(args, timeout=TIMEOUT, stdout=log, stderr=log, **opts)
+        result = subprocess.run(args, timeout=case_timeout(case), stdout=log, stderr=log, **opts)
     # The look before the boot cannot see a virtual machine that starts during the run: one still running when
     # the guest exits refuses the run; one that starts and ends within the run is not seen. The refusal also
     # states how the guest exited, so that a guest failure is not hidden behind it.
@@ -378,6 +565,10 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     if case in CASES:
         digest = (build / "ipa_ipu3.sha256").read_text().strip() if (build / "ipa_ipu3.sha256").is_file() else "0" * 64
         verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
+    elif case in RGB_CASES:
+        verified = check_rgb(read_serial(serial), nonce, case, result.returncode, development=development)
+    elif case in PROBE_CASES:
+        verified = check_probe(read_serial(serial), nonce, case, result.returncode)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
     if (after := judged_by()) != judges:

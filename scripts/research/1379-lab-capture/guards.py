@@ -353,14 +353,17 @@ def _env_aliases(code, scanned):
 
 
 def no_environment_reads(crate: Path) -> list[str]:
-    """Environment reads in `src/**/*.rs` outside `#[cfg(test)]` modules.
+    """Environment reads in `src/**/*.rs` and `examples/**/*.rs` outside
+    `#[cfg(test)]` modules: an example is the guest's launcher and runs like
+    library code.
 
     A read is an `env` path or macro, `getenv` or `environ`, or a path
     through a name a non-test `use` item binds `env` to (`use std::env as
     e;`, `use std::{env::{self as e}};`) in the same file.
     """
     findings = []
-    for path in sorted((Path(crate) / "src").rglob("*.rs")):
+    sources = [*(Path(crate) / "src").rglob("*.rs"), *(Path(crate) / "examples").rglob("*.rs")]
+    for path in sorted(sources):
         code = _code_only(path.read_text(encoding="utf-8"))
         if _test_only(code):
             continue

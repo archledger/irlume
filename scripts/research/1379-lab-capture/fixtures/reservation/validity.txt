@@ -3,9 +3,15 @@
 # cpp-unknown for a file with ir or state records, which it does not know.
 bad-nonce.txt invalid
 duplicate-record.txt invalid
+helper-bound.txt valid
+helper-unpaired.txt invalid
+helper-wrong-path.txt invalid
 ir-route.txt cpp-unknown
 ir-unbound.txt cpp-unknown
 no-front.txt invalid
+phase-conflict.txt invalid
+phase-effects.txt valid
+phase-missing.txt invalid
 valid-b03.txt valid
 valid-lab.txt cpp-unknown
 whitespace-line.txt invalid

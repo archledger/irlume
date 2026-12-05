@@ -353,6 +353,21 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("src/a.rs:2", findings[0])
 
+    def test_guard_4_scans_examples(self):
+        # The launcher example runs in the guest like library code: no environment read there either.
+        crate = self.fixture.root / LAB
+        self.fixture.write({f"{LAB}/src/lib.rs": "pub fn a() {}\n",
+                            f"{LAB}/examples/rgb_phase.rs": "fn main() {}\n" + ENV_READ,
+                            f"{LAB}/examples/nested/more.rs": "fn main() { let _ = std::env::args(); }\n"})
+        findings = no_environment_reads(crate)
+        self.assertEqual(len(findings), 2, findings)
+        self.assertIn("examples/nested/more.rs:1", findings[0])
+        self.assertIn("examples/rgb_phase.rs:3", findings[1])
+        # Test-only code in an example is skipped as in the library.
+        self.fixture.write({f"{LAB}/examples/rgb_phase.rs": "fn main() {}\n\n#[cfg(test)]\nmod tests {\n" + ENV_READ + "}\n",
+                            f"{LAB}/examples/nested/more.rs": "fn main() {}\n"})
+        self.assertEqual(no_environment_reads(crate), [])
+
     def test_cfg_test_field_does_not_hide_library_code(self):
         crate = self.fixture.root / LAB
         field = "pub struct S {\n    #[cfg(test)]\n    probe: u8,\n}\n\n"

@@ -1924,7 +1924,7 @@ bool parse_full_effects_log(std::string_view log, std::vector<ParsedLogRow> *row
         unsigned instance = 0;
         int tgid = 0, used = 0;
         if (std::sscanf(line.c_str(), "%llu %u %d %n", &seq, &instance, &tgid, &used) != 3 || used <= 0 ||
-            seq != next_seq++)
+            instance != 1 || seq != next_seq++)
             return false;
         rows->push_back(ParsedLogRow {seq, tgid, line.substr(static_cast<size_t>(used))});
     }
@@ -1943,7 +1943,8 @@ bool parse_u64(std::string_view s, uint64_t *out)
     return true;
 }
 
-bool parse_helper_exit(std::string_view line, uint32_t *launch_out, int *exit_code_out, unsigned long long *frames_out)
+bool parse_helper_exit(std::string_view line, uint32_t *launch_out, int *exit_code_out, unsigned long long *frames_out,
+                       bool *stop_ok_out = nullptr)
 {
     const auto t = split(line);
     if (t.size() != 8 || t[1] != "exited" || t[0].rfind("launch=", 0) != 0 || t[3].rfind("stages=", 0) != 0 ||
@@ -1963,7 +1964,8 @@ bool parse_helper_exit(std::string_view line, uint32_t *launch_out, int *exit_co
         return false;
     if (!parse_u64(t[5].substr(7), &frames))
         return false;
-    if (t[4] != "stop=0" && t[4] != "stop=none")
+    const bool stop_ok = (t[4] == "stop=0");
+    if (!stop_ok && t[4] != "stop=none")
         return false;
     if (launch_out)
         *launch_out = lnum;
@@ -1971,6 +1973,8 @@ bool parse_helper_exit(std::string_view line, uint32_t *launch_out, int *exit_co
         *exit_code_out = code;
     if (frames_out)
         *frames_out = frames;
+    if (stop_ok_out)
+        *stop_ok_out = stop_ok;
     return true;
 }
 
@@ -2007,6 +2011,7 @@ PortsSummary parse_ports(std::string_view ports_text)
     if (!lines || lines->size() != 4)
         return ps;
     bool all_zero_rb = true;
+    bool non_front_off = true;
     for (size_t idx = 0; idx < 4; idx++) {
         const auto t = split((*lines)[idx]);
         if (t.size() != 4 || t[0] != std::to_string(idx) || t[1].rfind("sensor=", 0) != 0 ||
@@ -2014,11 +2019,13 @@ PortsSummary parse_ports(std::string_view ports_text)
             return ps;
         if (idx == 0)
             ps.front_sensor = t[1].substr(7);
+        else if (t[1] != "sensor=off")
+            non_front_off = false;
         if (t[2] != "receiver=0" || t[3] != "backend=0")
             all_zero_rb = false;
     }
     ps.format_ok = true;
-    ps.idle = all_zero_rb && (ps.front_sensor == "off" || ps.front_sensor == "standby");
+    ps.idle = all_zero_rb && non_front_off && (ps.front_sensor == "off" || ps.front_sensor == "standby");
     return ps;
 }
 
@@ -2363,8 +2370,9 @@ RgbOutcome classify_rgb(const Reservation &r, const RgbEvidence &e)
     uint32_t h_launch = 0;
     int helper_exit = -1;
     unsigned long long helper_frames = 0;
+    bool helper_stop_ok = false;
     if (!e.launcher_exited_ok || (e.launcher_exit_code != 0 && e.launcher_exit_code != 3) ||
-        !parse_helper_exit(e.helper_line, &h_launch, &helper_exit, &helper_frames) ||
+        !parse_helper_exit(e.helper_line, &h_launch, &helper_exit, &helper_frames, &helper_stop_ok) ||
         e.launch == 0 || h_launch != e.launch || r.helper_bindings.count(e.launch) != 1)
         return {RgbOutcomeKind::Hold, "evidence"};
 
@@ -2690,8 +2698,8 @@ RgbOutcome classify_rgb(const Reservation &r, const RgbEvidence &e)
     if (!imgu_stop_ok || !cio2_stop_ok || !ports.idle || ports.front_sensor != "standby")
         return {RgbOutcomeKind::Hold, "stop-unconfirmed"};
     if (dma_halted || pos != events.size() || dma_done < 4 || dma_done < imgu_frames || dma_started != dma_done ||
-        imgu_frames < 4 || imgu_frames != helper_frames || helper_exit != 0 || e.launcher_exit_code != 0 ||
-        !graphs_match(r, e.live_graphs, ledger))
+        imgu_frames < 4 || imgu_frames != helper_frames || !helper_stop_ok || helper_exit != 0 ||
+        e.launcher_exit_code != 0 || !graphs_match(r, e.live_graphs, ledger))
         return {RgbOutcomeKind::Hold, "evidence"};
     return {RgbOutcomeKind::Released, ""};
 }

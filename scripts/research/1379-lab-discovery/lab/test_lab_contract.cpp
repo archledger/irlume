@@ -2120,7 +2120,13 @@ void home_and_verdict_records_share_an_ordinal()
     std::map<uint32_t, std::pair<BoundPath, BoundPath>> bindings;
     const Verdict made = make_launch_bindings(journal, 2, getuid(), &bindings, getgid());
     CHECK(made.ok);
-    if (!made.ok || bindings.size() != 2 || !bindings.count(1) || !bindings.count(2)) {
+    const bool has_both = bindings.size() == 2 && bindings.count(1) == 1 && bindings.count(2) == 1;
+    CHECK(has_both);
+    if (!made.ok || !has_both) {
+        for (const auto &[n, pair] : bindings) {
+            unlink(pair.second.path.c_str());
+            rmdir(pair.first.path.c_str());
+        }
         rmdir(journal.c_str());
         rmdir(dir);
         return;
@@ -3227,6 +3233,89 @@ void dma_halted_and_launch_helper_tgid()
     CHECK(checked == 4);
 }
 
+void classify_holds_on_non_instance_one_effect()
+{
+    int checked = 0;
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name != "rgb-burst")
+            continue;
+        auto replace_first_instance = [&](const std::string &log, const char *inst) {
+            std::istringstream iss(log);
+            std::string hdr, row, out;
+            std::getline(iss, hdr);
+            out = hdr + "\n";
+            bool replaced = false;
+            while (std::getline(iss, row)) {
+                if (!replaced && row.find(" 1 200 ") != std::string::npos) {
+                    const size_t sp = row.find(" 1 200 ");
+                    row.replace(sp, 7, std::string(" ") + inst + " 200 ");
+                    replaced = true;
+                }
+                out += row + "\n";
+            }
+            CHECK(replaced);
+            return out;
+        };
+        for (const char *inst : {"2", "0"}) {
+            RgbEvidence bad = f.evidence;
+            bad.effects_log = replace_first_instance(f.evidence.effects_log, inst);
+            CHECK(classify_rgb(f.reservation, bad) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+            CHECK(!rgb_launch_helper_tgid(bad.effects_log, bad.seq_after, bad.launcher_tgid, bad.prior_launchers)
+                       .has_value());
+        }
+        checked++;
+    }
+    CHECK(checked == 1);
+}
+
+void classify_holds_on_exit_zero_without_stop_report()
+{
+    int checked_burst = 0, checked_refused = 0;
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name == "rgb-burst") {
+            RgbEvidence bad = f.evidence;
+            const size_t pos = bad.helper_line.find(" stop=0 ");
+            CHECK(pos != std::string::npos);
+            if (pos != std::string::npos)
+                bad.helper_line.replace(pos, 8, " stop=none ");
+            CHECK(classify_rgb(f.reservation, bad) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+            checked_burst++;
+        } else if (f.case_name == "rgb-cfg-imgu-fmt-refused") {
+            CHECK(f.evidence.helper_line.find(" stop=none ") != std::string::npos);
+            CHECK(classify_rgb(f.reservation, f.evidence) == (RgbOutcome {RgbOutcomeKind::RefusedReleased, ""}));
+            checked_refused++;
+        }
+    }
+    CHECK(checked_burst == 1 && checked_refused == 1);
+}
+
+void classify_holds_on_non_front_sensor_active()
+{
+    int checked_burst = 0, checked_refused = 0;
+    for (const RgbFixture &f : build_rgb_fixtures()) {
+        if (f.case_name == "rgb-burst") {
+            for (const char *state : {"streaming", "standby"}) {
+                RgbEvidence bad = f.evidence;
+                const size_t pos = bad.ports.find("1 sensor=off ");
+                CHECK(pos != std::string::npos);
+                if (pos != std::string::npos)
+                    bad.ports.replace(pos, 13, std::string("1 sensor=") + state + " ");
+                CHECK(classify_rgb(f.reservation, bad) == (RgbOutcome {RgbOutcomeKind::Hold, "stop-unconfirmed"}));
+            }
+            checked_burst++;
+        } else if (f.case_name == "rgb-cfg-imgu-fmt-refused") {
+            RgbEvidence bad = f.evidence;
+            const size_t pos = bad.ports.find("2 sensor=off ");
+            CHECK(pos != std::string::npos);
+            if (pos != std::string::npos)
+                bad.ports.replace(pos, 13, "2 sensor=streaming ");
+            CHECK(classify_rgb(f.reservation, bad) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+            checked_refused++;
+        }
+    }
+    CHECK(checked_burst == 1 && checked_refused == 1);
+}
+
 } // namespace
 
 int main()
@@ -3317,6 +3406,9 @@ int main()
         {"classify_holds_on_zero_effects_with_successful_exit", classify_holds_on_zero_effects_with_successful_exit},
         {"classify_holds_on_single_dma_frame_with_four_imgu_frames",
          classify_holds_on_single_dma_frame_with_four_imgu_frames},
+        {"classify_holds_on_non_instance_one_effect", classify_holds_on_non_instance_one_effect},
+        {"classify_holds_on_exit_zero_without_stop_report", classify_holds_on_exit_zero_without_stop_report},
+        {"classify_holds_on_non_front_sensor_active", classify_holds_on_non_front_sensor_active},
 #ifdef BOOK2_LAB_DEV_RECORD_ALL
         {"record_all_admits_and_records_what_enforcement_refuses",
          record_all_admits_and_records_what_enforcement_refuses},

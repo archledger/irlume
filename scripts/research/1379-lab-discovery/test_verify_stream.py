@@ -1401,8 +1401,9 @@ int main()
             for command in (("gcc", "-std=c17", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-c",
                              str(boot / "cgroup_device.c"), "-o", str(cgroup)),
                             ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-I", str(boot),
-                             "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(path),
-                             str(rd.HERE / "lab" / "lab_contract.cpp"), str(cgroup), "-o", str(binary))):
+                             "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), "-I", str(rd.HERE / "rgb-helper"),
+                             str(path), str(rd.HERE / "lab" / "lab_contract.cpp"),
+                             str(rd.HERE / "rgb-helper" / "rgb_helper_sandbox.cpp"), str(cgroup), "-o", str(binary))):
                 build = subprocess.run(command, capture_output=True, text=True, timeout=180)
                 self.assertEqual(build.returncode, 0, build.stderr)
             run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10, env={"PATH": "/usr/bin"})

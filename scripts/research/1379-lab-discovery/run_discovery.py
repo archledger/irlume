@@ -319,6 +319,9 @@ def check_rgb(text: str, nonce: str, case: str, returncode: int, development: bo
         elif effects:
             raise ValueError("event after the effect records")
         else:
+            if body.startswith("LAUNCHERLOG ") and re.search(
+                    r"\b(EACCES|Permission denied)\b|refused at stage \d+ \(-13\)", body):
+                raise ValueError(f"Landlock or EACCES refusal in launcher/helper stderr: {body[:160]}")
             events.append(body)
     if end is None or int(end.group(1)) != len(effects) or int(end.group(2)) != 0:
         raise ValueError("effect count missing or wrong, or dropped records")

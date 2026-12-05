@@ -222,8 +222,8 @@ dev_symbol_gate() {
     (( present == dev_trace )) || die "development trace symbols in $1 do not match the build mode"
 }
 "${strict_c[@]}" -c "$boot/guest/cgroup_device.c" -o "$out/cgroup_device.o"
-"${strict_cxx[@]}" -static -I "$boot/guest" -I "$here/lab" "$here/guest/discovery_supervisor.cpp" \
-    "$here/lab/lab_contract.cpp" "$out/cgroup_device.o" -o "$out/supervisor"
+"${strict_cxx[@]}" -static -I "$boot/guest" -I "$here/lab" -I "$here/rgb-helper" "$here/guest/discovery_supervisor.cpp" \
+    "$here/lab/lab_contract.cpp" "$here/rgb-helper/rgb_helper_sandbox.cpp" "$out/cgroup_device.o" -o "$out/supervisor"
 dev_symbol_gate "$out/supervisor"
 readelf -l -d "$out/supervisor" >"$out/supervisor-elf.txt"
 "${strict_c[@]}" -static "$here/guest/ir_stub.c" -o "$out/ir-stub"

@@ -17,12 +17,14 @@
 #include <utility>
 #include <vector>
 
+#include <asm/termbits.h>
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/capability.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
 #include <linux/videodev2.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -395,13 +397,15 @@ book2lab::Reservation bound_reservation()
 }
 
 // What one system call gets from a classic BPF program.
-uint32_t run_filter(const std::vector<sock_filter> &f, uint32_t arch, int nr, uint64_t arg0 = 0, uint64_t arg1 = 0)
+uint32_t run_filter(const std::vector<sock_filter> &f, uint32_t arch, int nr, uint64_t arg0 = 0, uint64_t arg1 = 0,
+                    uint64_t arg2 = 0)
 {
     seccomp_data data {};
     data.arch = arch;
     data.nr = nr;
     data.args[0] = arg0;
     data.args[1] = arg1;
+    data.args[2] = arg2;
     uint32_t a = 0;
     for (size_t pc = 0; pc < f.size(); pc++) {
         const sock_filter &i = f[pc];
@@ -512,7 +516,11 @@ void helper_rights_are_within_the_design()
     // Another architecture's numbering is never read.
     CHECK(run_filter(f, AUDIT_ARCH_I386, SYS_read) == kill);
     // A device request passes only when the guard knows it, whole 64 bits compared.
+    // TCGETS2 (glibc isatty on stderr) gets ENOTTY instead of entering ioctl dispatch.
     const std::vector<unsigned long> ioctls = helper_ioctls();
+    CHECK(std::find(ioctls.begin(), ioctls.end(), static_cast<unsigned long>(TCGETS2)) == ioctls.end());
+    CHECK(run_filter(f, x86, SYS_ioctl, 2, TCGETS2) == (SECCOMP_RET_ERRNO | ENOTTY));
+    CHECK(run_filter(f, x86, SYS_ioctl, 2, static_cast<uint64_t>(TCGETS2) | (1ULL << 32)) == other);
     for (unsigned long request : {VIDIOC_QUERYCAP, VIDIOC_REQBUFS, VIDIOC_QBUF, VIDIOC_DQBUF, VIDIOC_STREAMON,
                                   VIDIOC_STREAMOFF, VIDIOC_S_FMT, VIDIOC_S_EXT_CTRLS, VIDIOC_SUBSCRIBE_EVENT,
                                   VIDIOC_UNSUBSCRIBE_EVENT, VIDIOC_DQEVENT, VIDIOC_EXPBUF, VIDIOC_QUERYBUF,
@@ -666,6 +674,8 @@ void sandbox_holds_in_a_child()
     CHECK(exited_with(in_child([] {
         if (install_filter() != 0)
             return 20;
+        if (isatty(STDERR_FILENO) != 0 || errno != ENOTTY)
+            return 19;
         char byte = 0;
         const int fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (fd < 0 || write(fd, &byte, 1) != 1 || close(fd) != 0)
@@ -703,6 +713,131 @@ void sandbox_holds_in_a_child()
     }
 }
 
+void launcher_rights_are_a_superset_of_helper()
+{
+    const std::vector<sock_filter> fh = helper_filter();
+    const std::vector<sock_filter> fl = launcher_filter();
+    CHECK(!fl.empty() && fl.size() <= BPF_MAXINSNS);
+    CHECK(launcher_filter_logs() == helper_filter_logs());
+
+    const uint32_t x86 = AUDIT_ARCH_X86_64, kill = SECCOMP_RET_KILL_PROCESS, allow = SECCOMP_RET_ALLOW;
+    const uint32_t other = launcher_filter_logs() ? SECCOMP_RET_LOG : kill;
+
+    // Every call or ioctl F_H admits is admitted identically by F_L (F_H <= F_L).
+    for (int nr : helper_syscalls()) {
+        CHECK(run_filter(fh, x86, nr) == allow);
+        CHECK(run_filter(fl, x86, nr) == allow);
+    }
+    CHECK(run_filter(fh, x86, SYS_clone, CLONE_VM | CLONE_THREAD | CLONE_SIGHAND) == allow);
+    CHECK(run_filter(fl, x86, SYS_clone, CLONE_VM | CLONE_THREAD | CLONE_SIGHAND) == allow);
+    CHECK(run_filter(fh, x86, SYS_clone3) == (SECCOMP_RET_ERRNO | ENOSYS));
+    CHECK(run_filter(fl, x86, SYS_clone3) == (SECCOMP_RET_ERRNO | ENOSYS));
+    for (unsigned long request : helper_ioctls()) {
+        CHECK(run_filter(fh, x86, SYS_ioctl, 5, request) == allow);
+        CHECK(run_filter(fl, x86, SYS_ioctl, 5, request) == allow);
+        CHECK(run_filter(fh, x86, SYS_ioctl, 5, request | (1ULL << 32)) == other);
+        CHECK(run_filter(fl, x86, SYS_ioctl, 5, request | (1ULL << 32)) == other);
+    }
+    CHECK(run_filter(fh, x86, SYS_ioctl, 2, TCGETS2) == (SECCOMP_RET_ERRNO | ENOTTY));
+    CHECK(run_filter(fl, x86, SYS_ioctl, 2, TCGETS2) == (SECCOMP_RET_ERRNO | ENOTTY));
+    CHECK(run_filter(fl, x86, SYS_ioctl, 2, static_cast<uint64_t>(TCGETS2) | (1ULL << 32)) == other);
+
+    // Exact launcher contract: killed calls, domain-bounded socketpair, option-bounded setsockopt,
+    // spawn/memfd/wait/Landlock syscalls, and fail-closed default.
+    CHECK(run_filter(fl, AUDIT_ARCH_I386, SYS_read) == kill);
+    const auto l_allowed = launcher_syscalls();
+    const auto l_killed = launcher_killed_syscalls();
+    for (int nr : {SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, SYS_kexec_load, SYS_kexec_file_load,
+                   SYS_init_module, SYS_finit_module, SYS_delete_module, SYS_bpf, SYS_mount, SYS_umount2,
+                   SYS_pivot_root, SYS_unshare, SYS_setns, SYS_reboot, SYS_swapon, SYS_swapoff,
+                   SYS_perf_event_open, SYS_fork, SYS_vfork, SYS_execveat, SYS_socket, SYS_connect,
+                   SYS_bind, SYS_listen, SYS_accept, SYS_accept4})
+        CHECK(std::find(l_killed.begin(), l_killed.end(), nr) != l_killed.end());
+    for (int nr : l_killed) {
+        CHECK(std::find(l_allowed.begin(), l_allowed.end(), nr) == l_allowed.end());
+        CHECK(run_filter(fl, x86, nr) == kill);
+    }
+    for (int nr : {SYS_ftruncate, SYS_execve, SYS_clone, SYS_memfd_create, SYS_pidfd_open, SYS_pidfd_send_signal,
+                   SYS_close_range, SYS_wait4, SYS_waitid, SYS_recvfrom, SYS_recvmsg, SYS_getsockopt, SYS_capget,
+                   SYS_landlock_create_ruleset, SYS_landlock_add_rule, SYS_landlock_restrict_self}) {
+        CHECK(std::find(l_allowed.begin(), l_allowed.end(), nr) != l_allowed.end());
+        CHECK(run_filter(fl, x86, nr) == allow);
+    }
+    CHECK(run_filter(fl, x86, SYS_clone, 0) == allow);
+    CHECK(run_filter(fl, x86, SYS_socketpair, AF_UNIX) == allow);
+    CHECK(run_filter(fl, x86, SYS_socketpair, AF_INET) == kill);
+    CHECK(run_filter(fl, x86, SYS_socketpair, AF_INET6) == kill);
+    CHECK(run_filter(fl, x86, SYS_socketpair, static_cast<uint64_t>(AF_UNIX) | (1ULL << 32)) == kill);
+    CHECK(run_filter(fl, x86, SYS_setsockopt, 3, SOL_SOCKET, SO_PASSCRED) == allow);
+    CHECK(run_filter(fl, x86, SYS_setsockopt, 3, SOL_SOCKET, SO_REUSEADDR) == other);
+    CHECK(run_filter(fl, x86, SYS_setsockopt, 3, IPPROTO_TCP, SO_PASSCRED) == other);
+    CHECK(run_filter(fl, x86, SYS_setsockopt, 3, static_cast<uint64_t>(SOL_SOCKET) | (1ULL << 32), SO_PASSCRED) == other);
+    CHECK(run_filter(fl, x86, SYS_setsockopt, 3, SOL_SOCKET, static_cast<uint64_t>(SO_PASSCRED) | (1ULL << 32)) == other);
+    for (int nr : {SYS_seccomp, SYS_open, SYS_unlink, SYS_setuid, SYS_getpriority, 100000}) {
+        CHECK(std::find(l_allowed.begin(), l_allowed.end(), nr) == l_allowed.end());
+        CHECK(run_filter(fl, x86, nr) == other);
+    }
+
+    auto install_fl = [] {
+        std::vector<sock_filter> filter = launcher_filter();
+        if (filter.empty())
+            return -E2BIG;
+        sock_fprog prog = {static_cast<unsigned short>(filter.size()), filter.data()};
+        return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0 ? 0 : -errno;
+    };
+    CHECK(exited_with(in_child([&] {
+        if (install_fl() != 0)
+            return 20;
+        int pair[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0)
+            return 21;
+        int on = 1;
+        if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) != 0)
+            return 22;
+        close(pair[0]);
+        close(pair[1]);
+        const int memfd = memfd_create("book2-lab-fl-test", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (memfd < 0 || ftruncate(memfd, 4096) != 0)
+            return 23;
+        close(memfd);
+        if (isatty(STDERR_FILENO) != 0 || errno != ENOTTY)
+            return 24;
+        return 0;
+    }), 0));
+    CHECK(killed_by_filter(in_child([&] {
+        return install_fl() != 0 ? 30 : (socket(AF_INET, SOCK_STREAM, 0), 31);
+    })));
+    CHECK(killed_by_filter(in_child([&] {
+        int pair[2] = {-1, -1};
+        return install_fl() != 0 ? 30 : (socketpair(AF_INET, SOCK_STREAM, 0, pair), 31);
+    })));
+    CHECK(killed_by_filter(in_child([&] {
+        return install_fl() != 0 ? 30 : (static_cast<void>(syscall(SYS_ptrace, 0, 0, 0, 0)), 31);
+    })));
+    if (!launcher_filter_logs()) {
+        CHECK(killed_by_filter(in_child([&] {
+            if (install_fl() != 0)
+                return 30;
+            int pair[2] = {-1, -1};
+            if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0)
+                return 31;
+            int on = 1;
+            setsockopt(pair[0], SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+            return 32;
+        })));
+        CHECK(killed_by_filter(in_child([&] {
+            if (install_fl() != 0)
+                return 30;
+            int unused = 0;
+            ioctl(0, FIONREAD, &unused);
+            return 31;
+        })));
+        CHECK(killed_by_filter(in_child([&] {
+            return install_fl() != 0 ? 30 : (static_cast<void>(syscall(SYS_getpriority, 0, 0)), 31);
+        })));
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -718,6 +853,7 @@ int main(int argc, char **argv)
         {"failed_writes_are_final", failed_writes_are_final},
         {"helper_rights_are_within_the_design", helper_rights_are_within_the_design},
         {"sandbox_holds_in_a_child", sandbox_holds_in_a_child},
+        {"launcher_rights_are_a_superset_of_helper", launcher_rights_are_a_superset_of_helper},
     };
     for (const auto &[name, test] : tests) {
         int before = failures;

@@ -45,20 +45,34 @@ uint64_t grantable_access();
 //  - write on the launch's verdict file.
 std::vector<PathRule> landlock_rules(const Reservation &r, uint32_t launch);
 
-// F_H's allowed system calls. Until the enumeration of the sandbox task this
-// is the discovery worker's list without exec and seccomp, with what a burst
-// adds: writing the image and sending control messages.
+// F_H's exact plain allowed system calls (threads and TCGETS2/clone3/guard ioctls
+// are checked apart).
 std::span<const int> helper_syscalls();
 // The system calls that kill the helper in every build: process creation,
 // exec, ptrace and making or connecting any socket.
 std::span<const int> helper_killed_syscalls();
-// The ioctl requests F_H admits: the ones the lab guard knows in any phase.
+// The ioctl requests F_H and F_L admit: the ones the lab guard knows in any phase.
+// TCGETS2 (glibc isatty) returns ENOTTY instead.
 std::vector<unsigned long> helper_ioctls();
 // F_H. Anything it does not name kills the helper; a build with
-// BOOK2_LAB_DEV_SECCOMP_LOG logs and allows it instead, for the enumeration.
+// BOOK2_LAB_DEV_SECCOMP_LOG logs and allows unnamed calls and ioctls instead.
 std::vector<sock_filter> helper_filter();
 // Whether this build's F_H only logs what it does not name.
 bool helper_filter_logs();
+
+// F_L's exact plain allowed system calls (F_H's calls plus the launcher's spawn,
+// memfd, wait and Landlock calls; AF_UNIX socketpair, SOL_SOCKET/SO_PASSCRED
+// setsockopt, TCGETS2->ENOTTY, clone3->ENOSYS and guard ioctls are checked apart).
+std::vector<int> launcher_syscalls();
+// The system calls that kill the launcher in every build: ptrace, kernel-changing
+// calls, fork/vfork/execveat and general socket/connect/bind/listen/accept calls.
+std::span<const int> launcher_killed_syscalls();
+// F_L, installed by the supervisor before execve of /lab/rgb-phase. Shares kOther
+// with helper_filter(): SECCOMP_RET_KILL_PROCESS in evidence builds, SECCOMP_RET_LOG
+// under BOOK2_LAB_DEV_SECCOMP_LOG.
+std::vector<sock_filter> launcher_filter();
+// Whether this build's F_L only logs what it does not name.
+bool launcher_filter_logs();
 
 // 0 when no_new_privs is set and the effective, permitted and inheritable
 // capability sets are empty; a negative errno otherwise.

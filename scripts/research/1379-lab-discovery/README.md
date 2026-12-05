@@ -348,11 +348,8 @@ The lab image also holds `/lab/rgb-helper`, the RGB helper of
 registers, written into the launcher's memfd as the capture crate reads it.
 Before it uses libcamera it requires `no_new_privs` and empty capability
 sets, makes itself undumpable, restricts itself with Landlock to its
-launch's paths and installs its seccomp filter. No case starts it yet, so
-nothing of it has run in a guest: its host tests cover its arguments,
-messages, image and sandbox, not its use of libcamera. Its allowed system
-calls and Landlock rules are provisional until the sandbox enumeration.
-The guest kernel enables Landlock for it.
+launch's paths and installs its seccomp filter `F_H` last. The guest kernel
+enables Landlock for it.
 
 Beside it the lab image holds `/lab/rgb-phase`, the capture crate's
 `rgb_phase` example, which the build makes offline from its snapshot of
@@ -361,12 +358,48 @@ the supervisor makes the journal directory `/run/book2-lab/journal` (root,
 0711) with an empty home and verdict file per launch, owned by the helper's
 uid, records them in the reservation, sets the front sensor's VBLANK to its
 maximum, arms the case's faults and starts the launcher as that uid with
-`no_new_privs` and its seccomp filter in development form. It prints the
-launcher's descriptors, its result line, the guard's labels, whether the
-home stayed empty and the verdict file stayed the bound one, the ports and
-the effect dump with each record's process role. Until the classifier
-exists these are development runs on a development build: `run_discovery.py`
-refuses them otherwise and records their outcome as `unjudged`.
+`no_new_privs` and the launcher seccomp filter `F_L` (`SECCOMP_RET_KILL_PROCESS`
+in evidence builds). It prints the launcher's descriptors, its result line,
+the guard's labels, whether the home stayed empty and the verdict file stayed
+the bound one, the ports, the effect dump with each record's process role, and
+the `classify_rgb` replay outcome.
+
+### RGB sandboxes (`F_L`, `F_H` and Landlock)
+
+`rgb-helper/rgb_helper_sandbox.cpp` defines both seccomp filters (`F_L` in
+`launcher_filter()` for `/lab/rgb-phase`, and `F_H` in `helper_filter()` for
+`/lab/rgb-helper`) and the helper's Landlock ruleset (`landlock_rules()`).
+Seccomp filters stack across `fork`/`execve`, so `F_H` is a subset of `F_L`.
+Both filters default to `SECCOMP_RET_KILL_PROCESS` in evidence builds (and
+`SECCOMP_RET_LOG` only when `--dev-audit` defines `BOOK2_LAB_DEV_SECCOMP_LOG`).
+No fork, `vfork`, non-thread `clone` (in `F_H`), `execve`/`execveat` (in `F_H`),
+general `socket`/`connect`/`bind`/`listen`/`accept`/`accept4`, or `ptrace` is
+ever allowed; those calls take `SECCOMP_RET_KILL_PROCESS` in every build.
+
+Enumeration in development audit builds (`--dev-audit`, `AUDIT_END 3 of 3` on
+all 14 launches across all 13 `RGB_CASES` with zero Landlock denials) isolated
+three unseeded calls and established exact rules beyond the worker seed set:
+
+| Filter / Mechanism | Entry | Action / Rights | Reason and cases requiring it |
+| --- | --- | --- | --- |
+| Both `F_L` & `F_H` base | `read`, `write`, `close`, `fstat`, `stat`, `lstat`, `lseek`, `mmap`, `mprotect`, `munmap`, `brk`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `pread64`, `readv`, `writev`, `access`, `sched_yield`, `mremap`, `madvise`, `dup`, `dup2`, `dup3`, `nanosleep`, `getpid`, `exit`, `uname`, `fcntl`, `getcwd`, `readlink`, `readlinkat`, `getdents64`, `getuid`, `getgid`, `geteuid`, `getegid`, `gettid`, `getppid`, `sigaltstack`, `prctl`, `arch_prctl`, `futex`, `sched_getaffinity`, `set_tid_address`, `set_robust_list`, `rseq`, `prlimit64`, `getrandom`, `openat`, `newfstatat`, `statx`, `eventfd2`, `poll`, `ppoll`, `pipe2`, `clock_gettime`, `clock_getres`, `clock_nanosleep`, `gettimeofday`, `exit_group`, `tgkill`, `faccessat`, `faccessat2`, `restart_syscall`, `sysinfo`, `membarrier` | `SECCOMP_RET_ALLOW` | Dynamic loader relocation, glibc initialization, heap/threading, timer/poll waits, file/sysfs/procfs reads used by Rust std and C++ libcamera (all 13 `RGB_CASES`) |
+| Both `F_L` & `F_H` helper I/O | `pwrite64`, `sendto` | `SECCOMP_RET_ALLOW` | `OutputImage` frame/header writes to memfd fd 4 (`rgb-burst`, `rgb-twice`, `rgb-env-scrubbed`, `rgb-ctrl-unlisted`, fault bursts) and 32-byte control datagrams on seqpacket fd 3 (all 13 `RGB_CASES`) |
+| Both `F_L` & `F_H` thread clone | `F_H`: `clone` with `CLONE_THREAD` (`SECCOMP_RET_KILL_PROCESS` otherwise); `F_L`: `clone` | `SECCOMP_RET_ALLOW` | `F_L` spawns `/lab/rgb-helper` (`Command::spawn`); `F_H` permits only `CameraManager` and libcamera internal threads (all 13 `RGB_CASES`) |
+| Both `F_L` & `F_H` `clone3` | `clone3` | `SECCOMP_RET_ERRNO \| ENOSYS` | Cannot inspect `clone_args` in memory; forces glibc fallback to argument-checked `clone` (all 13 `RGB_CASES`) |
+| Both `F_L` & `F_H` `TCGETS2` | `ioctl` with `args[1]` upper 32 bits `0`, lower 32 bits `TCGETS2` (`0x802c542a`) | `SECCOMP_RET_ERRNO \| ENOTTY` | Identified by `--dev-audit` + `libc.so.6` disassembly: `libcamera::Logger::Logger()` calls `isatty(STDERR_FILENO)` (`src/libcamera/base/log.cpp:601`); returning `ENOTTY` matches non-TTY stderr pipe without entering kernel ioctl dispatch (all 13 `RGB_CASES`) |
+| Both `F_L` & `F_H` guard ioctls | `ioctl` with `args[1]` upper 32 bits `0`, lower 32 bits in `guard_requests()` | `SECCOMP_RET_ALLOW` | Media topology/link setup and V4L2/subdev/buffer/control ioctls listed by the lab contract (`MEDIA_IOC_DEVICE_INFO`, `MEDIA_IOC_G_TOPOLOGY`, `MEDIA_IOC_ENUM_ENTITIES`, `MEDIA_IOC_SETUP_LINK`, `VIDIOC_QUERYCAP`, `VIDIOC_ENUM_FMT`, `VIDIOC_ENUM_FRAMESIZES`, `VIDIOC_G_FMT`, `VIDIOC_G_SELECTION`, `VIDIOC_QUERY_EXT_CTRL`, `VIDIOC_QUERYMENU`, `VIDIOC_G_EXT_CTRLS`, `VIDIOC_S_EXT_CTRLS`, `VIDIOC_SUBDEV_QUERYCAP`, `VIDIOC_SUBDEV_ENUM_MBUS_CODE`, `VIDIOC_SUBDEV_ENUM_FRAME_SIZE`, `VIDIOC_SUBDEV_G_FMT`, `VIDIOC_SUBDEV_G_SELECTION`, `VIDIOC_SUBDEV_G_ROUTING`, `VIDIOC_SUBDEV_S_CLIENT_CAP`, `VIDIOC_SUBDEV_S_FMT`, `VIDIOC_SUBDEV_S_SELECTION`, `VIDIOC_S_FMT`, `VIDIOC_REQBUFS`, `VIDIOC_STREAMON`, `VIDIOC_STREAMOFF`, `VIDIOC_SUBSCRIBE_EVENT`, `VIDIOC_UNSUBSCRIBE_EVENT`, `VIDIOC_QUERYBUF`, `VIDIOC_EXPBUF`, `VIDIOC_QBUF`, `VIDIOC_DQBUF`, `VIDIOC_DQEVENT`) across all 13 `RGB_CASES` |
+| Launcher `F_L` plain calls | `execve`, `wait4`, `waitid`, `pidfd_open`, `pidfd_send_signal`, `memfd_create`, `ftruncate`, `close_range`, `kill`, `recvfrom`, `recvmsg`, `getsockopt`, `capget`, `landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self` | `SECCOMP_RET_ALLOW` | `ftruncate` enumerated by `--dev-audit` (`OutputMemfd::create` `file.set_len` in `spawn.rs` / `memfd.rs`); launcher helper lifecycle, sealing/reaping, plus `capget` and `landlock_*` needed by `rgb-helper` before it installs `F_H` (all 13 `RGB_CASES`) |
+| Launcher `F_L` `socketpair` | `args[0] == AF_UNIX` (upper 32 bits `0`, `SECCOMP_RET_KILL_PROCESS` otherwise) | `SECCOMP_RET_ALLOW` | Creates `SOCK_SEQPACKET` control socket pair in `seqpacket_pair()` without admitting inet sockets (all 13 `RGB_CASES`) |
+| Launcher `F_L` `setsockopt` | `args[1] == SOL_SOCKET`, `args[2] == SO_PASSCRED` (upper 32 bits `0`, `kOther` otherwise) | `SECCOMP_RET_ALLOW` | Enumerated by `--dev-audit`: `seqpacket_pair()` sets `SO_PASSCRED` so `MSG_CTRUNC` distinguishes 0-byte datagrams from EOF (`spawn.rs:593`, all 13 `RGB_CASES`) |
+| Helper `F_H` killed set | `fork`, `vfork`, `execve`, `execveat`, `ptrace`, `socket`, `socketpair`, `connect`, `bind`, `listen`, `accept`, `accept4` | `SECCOMP_RET_KILL_PROCESS` | Always killed in every build (even `--dev-audit`) |
+| Launcher `F_L` killed set | `ptrace`, `process_vm_readv`, `process_vm_writev`, `kexec_load`, `kexec_file_load`, `init_module`, `finit_module`, `delete_module`, `bpf`, `mount`, `umount2`, `pivot_root`, `unshare`, `setns`, `reboot`, `swapon`, `swapoff`, `perf_event_open`, `fork`, `vfork`, `execveat`, `socket`, `connect`, `bind`, `listen`, `accept`, `accept4` | `SECCOMP_RET_KILL_PROCESS` | Always killed in every build (even `--dev-audit`) |
+| Landlock handled | All 16 Landlock ABI v5 FS access rights (`handled_access()`) | Denied unless matched | Ensures no file creation, deletion, rename, symlink, truncate, or ungranted device access |
+| Landlock nodes | Reservation's front-role `/dev/media*`, `/dev/video*`, `/dev/v4l-subdev*` | `READ_FILE \| WRITE_FILE \| IOCTL_DEV` | Media/V4L2 open and ioctls strictly on the reserved front CIO2+ImgU nodes (all 13 `RGB_CASES`) |
+| Landlock reservation | `/run/book2-lab/reservation` | `READ_FILE` | Lab guard re-reads active reservation (`lab_guard.cpp:33`, all 13 `RGB_CASES`) |
+| Landlock sysfs | `/sys/bus/media/devices` (`READ_DIR`), `/sys/devices` (`READ_FILE`) | Read-only (no `WRITE_FILE` or `EXECUTE`) | Sysfs enumerator lists `/sys/bus/media/devices` (`device_enumerator_sysfs.cpp:40`) and reads media/dev attributes via `/sys/dev/char/*` symlinks into `/sys/devices` (`:133`, `lab_guard.cpp:65,81`, all 13 `RGB_CASES`) |
+| Landlock closure | `/usr/lib` | `READ_FILE \| EXECUTE` | Dynamic loader `NEEDED` closure and threaded `ipa_ipu3.so` (all 13 `RGB_CASES`) |
+| Landlock IPA modules | `/usr/lib/libcamera/ipa` (`READ_DIR`), `/usr/share/libcamera` (`READ_FILE`) | Read-only | `IPAManager` enumerates `/usr/lib/libcamera/ipa` (`ipa_manager.cpp:181-185`) and `IPAProxy` falls back to `/usr/share/libcamera/ipa/ipu3/uncalibrated.yaml` (`ipa_proxy.cpp:84,196`, all 13 `RGB_CASES`) |
+| Landlock journal pair | `helper-home.<n>` (`READ_DIR`), `guard-verdict.<n>` (`WRITE_FILE`) | Directory list / verdict write only | Guard verifies `helper-home.<n>` is empty (`READ_DIR`) and appends verdict/trace lines to the launch's bound `guard-verdict.<n>` (`WRITE_FILE`, `rgb-twice` isolates `.1` from `.2`) |
 
 Development modes, never evidence:
 
@@ -381,9 +414,10 @@ Development modes, never evidence:
   record-all trace (`BOOK2_LAB_DEV_RECORD_ALL`): a guard bound to a
   verdict file writes each effect and counted call there as a `TRACE` line
   and admits what enforcement would refuse, except a changed graph or
-  identity. `--dev-audit` compiles the sandboxes in log mode
-  (`BOOK2_LAB_DEV_SECCOMP_LOG`); no program reads that macro yet. Either
-  switch marks the build `DEVELOPMENT-ONLY`, and the runner refuses it.
+  identity. `--dev-audit` compiles `F_L` and `F_H` in log mode
+  (`BOOK2_LAB_DEV_SECCOMP_LOG`) and enables ring-buffer audit collection in
+  the supervisor (`AUDIT` / `AUDIT_END`). Either switch marks the build
+  `DEVELOPMENT-ONLY`, and the runner refuses it without `--development`.
   The kernel configuration is the same in every build: audit is on, as
   the pinned `x86_64_defconfig` sets it.
 - A build without `--dev-trace`, `--dev-audit` and the incremental mode is

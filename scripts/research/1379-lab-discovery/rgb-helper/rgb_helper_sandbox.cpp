@@ -4,13 +4,16 @@
 #include <cerrno>
 #include <cstddef>
 
+#include <asm/termbits.h>
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/capability.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
 #include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -18,12 +21,15 @@ namespace book2lab::rgb {
 
 namespace {
 
+static_assert(TCGETS2 == 0x802c542aUL);
+
 constexpr uint64_t kNode = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_IOCTL_DEV;
 constexpr uint64_t kRead = LANDLOCK_ACCESS_FS_READ_FILE;
 constexpr uint64_t kList = LANDLOCK_ACCESS_FS_READ_DIR;
 
-// The discovery worker's list (discovery_supervisor.cpp, worker_filter) without execve and
-// seccomp, plus pwrite64 for the image and sendto for the control messages.
+// F_H's plain allowed system calls: the discovery worker's list (discovery_supervisor.cpp,
+// worker_filter) without execve and seccomp, plus pwrite64 for the image and sendto for the
+// control messages. Thread clone, clone3->ENOSYS, TCGETS2->ENOTTY and guard ioctls follow apart.
 constexpr int kAllowed[] = {
     SYS_read, SYS_write, SYS_close, SYS_fstat, SYS_stat, SYS_lstat, SYS_lseek, SYS_mmap,
     SYS_mprotect, SYS_munmap, SYS_brk, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn,
@@ -44,11 +50,54 @@ constexpr int kKilled[] = {
     SYS_connect, SYS_bind, SYS_listen, SYS_accept, SYS_accept4,
 };
 
+// Extra plain system calls F_L admits beyond F_H: spawning and waiting for the helper,
+// sizing/creating its sealed memfd and allowing the helper's own capability and Landlock setup.
+// SYS_socketpair (AF_UNIX) and SYS_setsockopt (SOL_SOCKET / SO_PASSCRED) have argument filters.
+constexpr int kLauncherExtra[] = {
+    SYS_clone, SYS_execve, SYS_wait4, SYS_waitid, SYS_pidfd_open, SYS_pidfd_send_signal,
+    SYS_memfd_create, SYS_ftruncate, SYS_close_range, SYS_kill, SYS_recvfrom, SYS_recvmsg,
+    SYS_getsockopt, SYS_capget, SYS_landlock_create_ruleset, SYS_landlock_add_rule,
+    SYS_landlock_restrict_self,
+};
+
+constexpr int kLauncherKilled[] = {
+    SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, SYS_kexec_load, SYS_kexec_file_load,
+    SYS_init_module, SYS_finit_module, SYS_delete_module, SYS_bpf, SYS_mount, SYS_umount2,
+    SYS_pivot_root, SYS_unshare, SYS_setns, SYS_reboot, SYS_swapon, SYS_swapoff,
+    SYS_perf_event_open, SYS_fork, SYS_vfork, SYS_execveat, SYS_socket, SYS_connect, SYS_bind,
+    SYS_listen, SYS_accept, SYS_accept4,
+};
+
 #ifdef BOOK2_LAB_DEV_SECCOMP_LOG
 constexpr uint32_t kOther = SECCOMP_RET_LOG;
 #else
 constexpr uint32_t kOther = SECCOMP_RET_KILL_PROCESS;
 #endif
+
+void append_ioctl_rules(std::vector<sock_filter> &f, const std::vector<unsigned long> &requests)
+{
+    const auto ret = [](uint32_t action) { return sock_filter BPF_STMT(BPF_RET | BPF_K, action); };
+    const auto jeq = [](uint32_t value, uint8_t jt, uint8_t jf) {
+        return sock_filter BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, jt, jf);
+    };
+    const auto load = [](size_t offset) {
+        return sock_filter BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(offset));
+    };
+    // ioctl: upper 32 bits must be zero; TCGETS2 (glibc isatty on stderr) gets ENOTTY without
+    // entering kernel ioctl dispatch; guard requests are allowed; anything else takes kOther.
+    f.push_back(jeq(SYS_ioctl, 0, static_cast<uint8_t>(2 * requests.size() + 7)));
+    f.push_back(load(offsetof(seccomp_data, args[1]) + 4));
+    f.push_back(jeq(0, 1, 0));
+    f.push_back(ret(kOther));
+    f.push_back(load(offsetof(seccomp_data, args[1])));
+    f.push_back(jeq(static_cast<uint32_t>(TCGETS2), 0, 1));
+    f.push_back(ret(SECCOMP_RET_ERRNO | ENOTTY));
+    for (unsigned long request : requests) {
+        f.push_back(jeq(static_cast<uint32_t>(request), 0, 1));
+        f.push_back(ret(SECCOMP_RET_ALLOW));
+    }
+    f.push_back(ret(kOther));
+}
 
 } // namespace
 
@@ -118,7 +167,7 @@ std::vector<sock_filter> helper_filter()
     };
     const std::vector<unsigned long> requests = helper_ioctls();
     // The request list is jumped over in one conditional jump, which reaches 255 instructions.
-    if (2 * requests.size() + 5 > 255)
+    if (2 * requests.size() + 7 > 255)
         return {};
     std::vector<sock_filter> f = {
         load(offsetof(seccomp_data, arch)),
@@ -138,18 +187,78 @@ std::vector<sock_filter> helper_filter()
     f.push_back(sock_filter BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 0, 1));
     f.push_back(ret(SECCOMP_RET_ALLOW));
     f.push_back(ret(SECCOMP_RET_KILL_PROCESS));
-    // ioctl: the request's upper half must be zero and its lower half a request the guard knows.
-    f.push_back(jeq(SYS_ioctl, 0, static_cast<uint8_t>(2 * requests.size() + 5)));
-    f.push_back(load(offsetof(seccomp_data, args[1]) + 4));
-    f.push_back(jeq(0, 1, 0));
-    f.push_back(ret(kOther));
-    f.push_back(load(offsetof(seccomp_data, args[1])));
-    for (unsigned long request : requests) {
-        f.push_back(jeq(static_cast<uint32_t>(request), 0, 1));
+    append_ioctl_rules(f, requests);
+    for (int nr : kAllowed) {
+        f.push_back(jeq(static_cast<uint32_t>(nr), 0, 1));
         f.push_back(ret(SECCOMP_RET_ALLOW));
     }
     f.push_back(ret(kOther));
-    for (int nr : kAllowed) {
+    return f;
+}
+
+std::vector<int> launcher_syscalls()
+{
+    std::vector<int> all(std::begin(kAllowed), std::end(kAllowed));
+    all.insert(all.end(), std::begin(kLauncherExtra), std::end(kLauncherExtra));
+    return all;
+}
+
+std::span<const int> launcher_killed_syscalls()
+{
+    return kLauncherKilled;
+}
+
+bool launcher_filter_logs()
+{
+    return kOther == SECCOMP_RET_LOG;
+}
+
+std::vector<sock_filter> launcher_filter()
+{
+    const auto ret = [](uint32_t action) { return sock_filter BPF_STMT(BPF_RET | BPF_K, action); };
+    const auto jeq = [](uint32_t value, uint8_t jt, uint8_t jf) {
+        return sock_filter BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, jt, jf);
+    };
+    const auto load = [](size_t offset) {
+        return sock_filter BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(offset));
+    };
+    const std::vector<unsigned long> requests = helper_ioctls();
+    if (2 * requests.size() + 7 > 255)
+        return {};
+    std::vector<sock_filter> f = {
+        load(offsetof(seccomp_data, arch)),
+        jeq(AUDIT_ARCH_X86_64, 1, 0),
+        ret(SECCOMP_RET_KILL_PROCESS),
+        load(offsetof(seccomp_data, nr)),
+    };
+    for (int nr : kLauncherKilled) {
+        f.push_back(jeq(static_cast<uint32_t>(nr), 0, 1));
+        f.push_back(ret(SECCOMP_RET_KILL_PROCESS));
+    }
+    f.push_back(jeq(SYS_clone3, 0, 1));
+    f.push_back(ret(SECCOMP_RET_ERRNO | ENOSYS));
+    // socketpair: only AF_UNIX (control socket), anything else kills immediately.
+    f.push_back(jeq(SYS_socketpair, 0, 6));
+    f.push_back(load(offsetof(seccomp_data, args[0]) + 4));
+    f.push_back(jeq(0, 0, 2));
+    f.push_back(load(offsetof(seccomp_data, args[0])));
+    f.push_back(jeq(AF_UNIX, 1, 0));
+    f.push_back(ret(SECCOMP_RET_KILL_PROCESS));
+    f.push_back(ret(SECCOMP_RET_ALLOW));
+    // setsockopt: only SOL_SOCKET / SO_PASSCRED (seqpacket_pair).
+    f.push_back(jeq(SYS_setsockopt, 0, 10));
+    f.push_back(load(offsetof(seccomp_data, args[1]) + 4));
+    f.push_back(jeq(0, 0, 6));
+    f.push_back(load(offsetof(seccomp_data, args[1])));
+    f.push_back(jeq(SOL_SOCKET, 0, 4));
+    f.push_back(load(offsetof(seccomp_data, args[2]) + 4));
+    f.push_back(jeq(0, 0, 2));
+    f.push_back(load(offsetof(seccomp_data, args[2])));
+    f.push_back(jeq(SO_PASSCRED, 1, 0));
+    f.push_back(ret(kOther));
+    f.push_back(ret(SECCOMP_RET_ALLOW));
+    append_ioctl_rules(f, requests);
+    for (int nr : launcher_syscalls()) {
         f.push_back(jeq(static_cast<uint32_t>(nr), 0, 1));
         f.push_back(ret(SECCOMP_RET_ALLOW));
     }

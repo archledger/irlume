@@ -8,6 +8,7 @@ extern "C" {
 
 #include "discovery_requests.h"
 #include "lab_contract.h"
+#include "rgb_helper_sandbox.h"
 #include "stream_requests.h"
 
 #include <linux/audit.h>
@@ -1407,68 +1408,6 @@ constexpr const char *kLauncherLog = "/tmp/launcher.log";
 constexpr const char *kSensorGroup = "/sys/fs/cgroup/sensor-setup";
 constexpr const char *kFrontSensor = "ov5693_2-0036";
 
-// F_L in its development form: x86-64 only, ptrace and kernel-changing calls killed, the seed list
-// and the ioctl requests the guard knows allowed, anything else allowed and logged for the
-// sandbox enumeration (task 11), which replaces it with exact lists.
-std::vector<sock_filter> launcher_filter()
-{
-    static const int killed[] = {SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, SYS_kexec_load,
-                                 SYS_kexec_file_load, SYS_init_module, SYS_finit_module, SYS_delete_module,
-                                 SYS_bpf, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_unshare, SYS_setns,
-                                 SYS_reboot, SYS_swapon, SYS_swapoff, SYS_perf_event_open};
-    static const int seed[] = {
-        SYS_read, SYS_write, SYS_close, SYS_fstat, SYS_stat, SYS_lstat, SYS_lseek, SYS_mmap, SYS_mprotect,
-        SYS_munmap, SYS_brk, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_pread64, SYS_pwrite64,
-        SYS_readv, SYS_writev, SYS_access, SYS_sched_yield, SYS_mremap, SYS_madvise, SYS_dup, SYS_dup2, SYS_dup3,
-        SYS_nanosleep, SYS_getpid, SYS_exit, SYS_uname, SYS_fcntl, SYS_getcwd, SYS_readlink, SYS_readlinkat,
-        SYS_getdents64, SYS_getuid, SYS_getgid, SYS_geteuid, SYS_getegid, SYS_gettid, SYS_getppid,
-        SYS_sigaltstack, SYS_prctl, SYS_arch_prctl, SYS_futex, SYS_sched_getaffinity, SYS_set_tid_address,
-        SYS_set_robust_list, SYS_rseq, SYS_prlimit64, SYS_getrandom, SYS_openat, SYS_newfstatat, SYS_statx,
-        SYS_eventfd2, SYS_poll, SYS_ppoll, SYS_pipe2, SYS_clock_gettime, SYS_clock_getres, SYS_clock_nanosleep,
-        SYS_gettimeofday, SYS_exit_group, SYS_tgkill, SYS_faccessat, SYS_faccessat2, SYS_restart_syscall,
-        SYS_sysinfo, SYS_membarrier,
-        // The launcher's spawn and wait, and the helper's own sandbox and messages.
-        SYS_clone, SYS_execve, SYS_wait4, SYS_waitid, SYS_pidfd_open, SYS_pidfd_send_signal, SYS_memfd_create,
-        SYS_socketpair, SYS_close_range, SYS_kill, SYS_sendto, SYS_recvfrom, SYS_recvmsg, SYS_getsockopt,
-        SYS_seccomp, SYS_capget, SYS_landlock_create_ruleset, SYS_landlock_add_rule, SYS_landlock_restrict_self,
-    };
-    const auto ret = [](uint32_t action) { return sock_filter BPF_STMT(BPF_RET | BPF_K, action); };
-    const auto jeq = [](uint32_t value, uint8_t jt, uint8_t jf) {
-        return sock_filter BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, value, jt, jf);
-    };
-    const std::vector<unsigned long> requests = book2lab::guard_requests();
-    if (2 * requests.size() + 5 > 255)
-        return {};
-    std::vector<sock_filter> f = {
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
-        jeq(AUDIT_ARCH_X86_64, 1, 0),
-        ret(SECCOMP_RET_KILL_PROCESS),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
-    };
-    for (int nr : killed) {
-        f.push_back(jeq(static_cast<uint32_t>(nr), 0, 1));
-        f.push_back(ret(SECCOMP_RET_KILL_PROCESS));
-    }
-    f.push_back(jeq(SYS_clone3, 0, 1));
-    f.push_back(ret(SECCOMP_RET_ERRNO | ENOSYS));
-    f.push_back(jeq(SYS_ioctl, 0, static_cast<uint8_t>(2 * requests.size() + 5)));
-    f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[1]) + 4));
-    f.push_back(jeq(0, 1, 0));
-    f.push_back(ret(SECCOMP_RET_LOG));
-    f.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[1])));
-    for (unsigned long r : requests) {
-        f.push_back(jeq(static_cast<uint32_t>(r), 0, 1));
-        f.push_back(ret(SECCOMP_RET_ALLOW));
-    }
-    f.push_back(ret(SECCOMP_RET_LOG));
-    for (int nr : seed) {
-        f.push_back(jeq(static_cast<uint32_t>(nr), 0, 1));
-        f.push_back(ret(SECCOMP_RET_ALLOW));
-    }
-    f.push_back(ret(SECCOMP_RET_LOG));
-    return f;
-}
-
 struct Launcher {
     pid_t pid = -1;
     int params = -1, result = -1;
@@ -1482,7 +1421,7 @@ bool launch_launcher(bool force_isolation, Launcher &l)
     if (pipe2(params, O_CLOEXEC) || pipe2(result, O_CLOEXEC) || pipe2(input, O_CLOEXEC))
         return false;
     const int log = open(kLauncherLog, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    std::vector<sock_filter> filter = launcher_filter();
+    std::vector<sock_filter> filter = book2lab::rgb::launcher_filter();
     if (log < 0 || filter.empty())
         return false;
     const pid_t pid = fork();
@@ -1842,8 +1781,7 @@ void reset_front_links(const book2lab::Reservation &contract, const book2lab::Re
     }
 }
 
-// An RGB case: reserve, bind the launches, set VBLANK, arm the faults, then each launch in turn.
-// No classification yet: the receipt carries the records, and the outcome is unjudged.
+// An RGB case: reserve, bind the launches, set VBLANK, arm the faults, then launch and classify each.
 void run_rgb_case(const RgbCase &c, const std::vector<MediaNode> &media, const std::vector<book2lab::Snapshot> &tops)
 {
     std::string text;

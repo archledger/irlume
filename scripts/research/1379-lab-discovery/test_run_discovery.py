@@ -1200,8 +1200,9 @@ class HelperBuildTests(unittest.TestCase):
                                 *sources, "-o", str(binary)), check=True, capture_output=True, text=True, timeout=300)
                 run = subprocess.run((str(binary), str(golden)), capture_output=True, text=True, timeout=300)
                 self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
-                self.assertRegex(run.stdout.splitlines()[-1], r"^9 tests, 0 failed checks$")
+                self.assertRegex(run.stdout.splitlines()[-1], r"^10 tests, 0 failed checks$")
                 self.assertIn("ok   helper_rights_are_within_the_design", run.stdout)
+                self.assertIn("ok   launcher_rights_are_a_superset_of_helper", run.stdout)
                 self.assertIn("ok   memfd_writer_matches_the_golden_digest", run.stdout)
                 # Only the log-mode build skips the kill probes of calls its filter merely logs.
                 self.assertEqual("log-mode build" in run.stdout, define == "-DBOOK2_LAB_DEV_SECCOMP_LOG")
@@ -1502,10 +1503,21 @@ class RgbTests(unittest.TestCase):
             "wrong front port": (rgb_serial(ports0="PORTS 0 sensor=off receiver=0 backend=0"), "rgb-burst", 0),
             "effects counted wrong": (rgb_serial(end_count=1), "rgb-burst", 0),
             "wrong stream record": (rgb_serial(effects=wrong_driver_record), "rgb-burst", 0),
+            "landlock permission denied": (rgb_serial(log=("open /etc/passwd: Permission denied",)), "rgb-burst", 0),
+            "landlock eacces": (rgb_serial(log=("EACCES on /run/book2-lab",)), "rgb-burst", 0),
+            "helper refused eacces": (rgb_serial(log=("rgb-helper: refused at stage 2 (-13)",)), "rgb-burst", 0),
         }
         for name, (text, case, code) in bad.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 rd.check_rgb(text, NONCE, case, code)
+
+    def test_launcher_filter_uses_shared_kill_mode_sandbox(self):
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        self.assertIn('#include "rgb_helper_sandbox.h"', supervisor)
+        self.assertIn("book2lab::rgb::launcher_filter()", supervisor)
+        self.assertNotIn("SECCOMP_RET_LOG", supervisor)
+        script = (rd.HERE / "build_discovery_guest.sh").read_text()
+        self.assertIn("rgb-helper/rgb_helper_sandbox.cpp", script.split('>"$out/supervisor-elf.txt"', 1)[0])
 
     def test_rgb_cases_accept_evidence_and_reject_dev_build_without_switch(self):
         root = lab_scratch(self)

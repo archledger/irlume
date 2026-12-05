@@ -222,8 +222,13 @@ int burst(const Contract &contract, libcamera::Camera &camera, libcamera::Stream
         }
         const MappedPlanes &m = mapped[request->cookie()];
         const libcamera::FrameMetadata &metadata = buffer->metadata();
-        if (!image.append(metadata.sequence, metadata.timestamp, {m.plane[0], m.length[0]}, stride,
-                          {m.plane[1], m.length[1]}, stride)) {
+        const auto meta_planes = metadata.planes();
+        if (meta_planes.size() != 2 ||
+            !payload_fits(g, meta_planes[0].bytesused, m.length[0], stride,
+                          meta_planes[1].bytesused, m.length[1], stride) ||
+            !image.append(metadata.sequence, metadata.timestamp,
+                          {m.plane[0], meta_planes[0].bytesused}, stride,
+                          {m.plane[1], meta_planes[1].bytesused}, stride)) {
             capture_error = -EIO;
             break;
         }

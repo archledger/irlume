@@ -207,6 +207,13 @@ bool planes_fit(const Geometry &g, size_t y_len, size_t y_stride, size_t uv_len,
     return y_len >= y_stride * g.height && uv_len >= uv_stride * uv_rows;
 }
 
+bool payload_fits(const Geometry &g, size_t y_used, size_t y_mapped, size_t y_stride,
+                  size_t uv_used, size_t uv_mapped, size_t uv_stride)
+{
+    return y_used <= y_mapped && uv_used <= uv_mapped &&
+           planes_fit(g, y_used, y_stride, uv_used, uv_stride);
+}
+
 OutputImage::OutputImage(int fd, const Contract &contract)
     : fd_(fd), contract_(contract), geometry_(geometry(contract.mode)), frame_(geometry_.bytes_per_frame())
 {

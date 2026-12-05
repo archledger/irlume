@@ -867,3 +867,1343 @@ worker release ipu3-imgu_1_parameters
 worker release ipu3-imgu_1_output
 worker release ipu3-imgu_1_viewfinder
 worker release ipu3-imgu_1_3a_stat
+
+# Stage B RGB effect contracts (Task 9, derived from Task 8 build 4 trace).
+# Roles are "supervisor", "helper" and "kernel"; launcher records never appear.
+# Releases follow each launch's last non-release helper record as a multiset.
+[rgb-burst]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper imgu 1 start
+helper imgu 1 streamon input result 0
+helper sensor ov5693_2-0036 stream-on
+helper stage cio2 0 1 sensor-start ok
+rule dma port 0 done >=6 bytes 6469632 first 6 slots 0,1,2,3,4,5
+rule imgu pipe 1 frames >=4 <=16 vf=dummy
+rule streaming ctrl ov5693_2-0036 0x980911=1..1976,0x9e0903=1..127 first 0x980911=1,0x9e0903=1
+helper imgu 1 stop
+helper stage imgu 1 1 stop-event ok
+helper stage imgu 1 1 sp0-idle ok
+helper stage imgu 1 1 sp0-terminated ok
+helper stage imgu 1 1 isp-idle ok
+helper stage imgu 1 1 hw-cleanup ok
+helper stage imgu 1 1 powerdown
+helper stage imgu 1 1 subdev-stop ok
+helper imgu 1 returned output 0 error
+helper stage imgu 1 1 node-stop output returned 0
+helper imgu 1 streamoff output result 0
+helper imgu 1 returned viewfinder 0 error
+helper stage imgu 1 1 node-stop viewfinder returned 0
+helper imgu 1 streamoff viewfinder result 0
+helper imgu 1 returned parameters 0 error
+helper stage imgu 1 1 node-stop parameters returned 0
+helper imgu 1 streamoff parameters result 0
+helper imgu 1 returned 3a_stat 0 error
+helper stage imgu 1 1 node-stop 3a_stat returned 0
+helper imgu 1 streamoff 3a_stat result 0
+helper imgu 1 returned input 0 error
+helper stage imgu 1 1 node-stop input returned 0
+helper stage imgu 1 1 terminal 0x555555
+helper imgu 1 streamoff input result 0
+helper sensor ov5693_2-0036 standby
+helper stage cio2 0 1 sensor-stop returned
+helper stage cio2 0 1 receiver-disable enter
+helper stage cio2 0 1 receiver-readback ok
+helper stage cio2 0 1 dma-halt ok
+helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+helper stage cio2 0 1 buffers-returned 3 error
+helper stage cio2 0 1 pipeline-stop
+helper stage cio2 0 1 terminal 0x1555
+helper imgu 1 reqbufs output 0 4 0
+helper imgu 1 reqbufs parameters 0 1 0
+helper imgu 1 reqbufs 3a_stat 0 1 0
+helper imgu 1 reqbufs viewfinder 0 4 0
+helper imgu 1 reqbufs input 0 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-twice]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper imgu 1 start
+helper imgu 1 streamon input result 0
+helper sensor ov5693_2-0036 stream-on
+helper stage cio2 0 1 sensor-start ok
+rule dma port 0 done >=6 bytes 6469632 first 6 slots 0,1,2,3,4,5
+rule imgu pipe 1 frames >=4 <=16 vf=dummy
+rule streaming ctrl ov5693_2-0036 0x980911=1..1976,0x9e0903=1..127 first 0x980911=1,0x9e0903=1
+helper imgu 1 stop
+helper stage imgu 1 1 stop-event ok
+helper stage imgu 1 1 sp0-idle ok
+helper stage imgu 1 1 sp0-terminated ok
+helper stage imgu 1 1 isp-idle ok
+helper stage imgu 1 1 hw-cleanup ok
+helper stage imgu 1 1 powerdown
+helper stage imgu 1 1 subdev-stop ok
+helper imgu 1 returned output 0 error
+helper stage imgu 1 1 node-stop output returned 0
+helper imgu 1 streamoff output result 0
+helper imgu 1 returned viewfinder 0 error
+helper stage imgu 1 1 node-stop viewfinder returned 0
+helper imgu 1 streamoff viewfinder result 0
+helper imgu 1 returned parameters 0 error
+helper stage imgu 1 1 node-stop parameters returned 0
+helper imgu 1 streamoff parameters result 0
+helper imgu 1 returned 3a_stat 0 error
+helper stage imgu 1 1 node-stop 3a_stat returned 0
+helper imgu 1 streamoff 3a_stat result 0
+helper imgu 1 returned input 0 error
+helper stage imgu 1 1 node-stop input returned 0
+helper stage imgu 1 1 terminal 0x555555
+helper imgu 1 streamoff input result 0
+helper sensor ov5693_2-0036 standby
+helper stage cio2 0 1 sensor-stop returned
+helper stage cio2 0 1 receiver-disable enter
+helper stage cio2 0 1 receiver-readback ok
+helper stage cio2 0 1 dma-halt ok
+helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+helper stage cio2 0 1 buffers-returned 3 error
+helper stage cio2 0 1 pipeline-stop
+helper stage cio2 0 1 terminal 0x1555
+helper imgu 1 reqbufs output 0 4 0
+helper imgu 1 reqbufs parameters 0 1 0
+helper imgu 1 reqbufs 3a_stat 0 1 0
+helper imgu 1 reqbufs viewfinder 0 4 0
+helper imgu 1 reqbufs input 0 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+supervisor link ov5693_2-0036:0 ipu3-csi2_0:0 0x0
+supervisor imgu 1 enable viewfinder 0
+supervisor link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0
+supervisor imgu 1 enable 3a_stat 0
+supervisor link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0
+supervisor imgu 1 enable input 0
+supervisor link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0
+supervisor imgu 1 enable parameters 0
+supervisor link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper imgu 1 start
+helper imgu 1 streamon input result 0
+helper sensor ov5693_2-0036 stream-on
+helper stage cio2 0 2 sensor-start ok
+rule dma port 0 done >=6 bytes 6469632 first 6 slots 0,1,2,3,4,5
+rule imgu pipe 1 frames >=4 <=16 vf=dummy
+rule streaming ctrl ov5693_2-0036 0x980911=1..1976,0x9e0903=1..127 first 0x980911=1,0x9e0903=1
+helper imgu 1 stop
+helper stage imgu 1 2 stop-event ok
+helper stage imgu 1 2 sp0-idle ok
+helper stage imgu 1 2 sp0-terminated ok
+helper stage imgu 1 2 isp-idle ok
+helper stage imgu 1 2 hw-cleanup ok
+helper stage imgu 1 2 powerdown
+helper stage imgu 1 2 subdev-stop ok
+helper imgu 1 returned output 0 error
+helper stage imgu 1 2 node-stop output returned 0
+helper imgu 1 streamoff output result 0
+helper imgu 1 returned viewfinder 0 error
+helper stage imgu 1 2 node-stop viewfinder returned 0
+helper imgu 1 streamoff viewfinder result 0
+helper imgu 1 returned parameters 0 error
+helper stage imgu 1 2 node-stop parameters returned 0
+helper imgu 1 streamoff parameters result 0
+helper imgu 1 returned 3a_stat 0 error
+helper stage imgu 1 2 node-stop 3a_stat returned 0
+helper imgu 1 streamoff 3a_stat result 0
+helper imgu 1 returned input 0 error
+helper stage imgu 1 2 node-stop input returned 0
+helper stage imgu 1 2 terminal 0x555555
+helper imgu 1 streamoff input result 0
+helper sensor ov5693_2-0036 standby
+helper stage cio2 0 2 sensor-stop returned
+helper stage cio2 0 2 receiver-disable enter
+helper stage cio2 0 2 receiver-readback ok
+helper stage cio2 0 2 dma-halt ok
+helper stage cio2 0 2 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+helper stage cio2 0 2 buffers-returned 3 error
+helper stage cio2 0 2 pipeline-stop
+helper stage cio2 0 2 terminal 0x1555
+helper imgu 1 reqbufs output 0 4 0
+helper imgu 1 reqbufs parameters 0 1 0
+helper imgu 1 reqbufs 3a_stat 0 1 0
+helper imgu 1 reqbufs viewfinder 0 4 0
+helper imgu 1 reqbufs input 0 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-env-scrubbed]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper imgu 1 start
+helper imgu 1 streamon input result 0
+helper sensor ov5693_2-0036 stream-on
+helper stage cio2 0 1 sensor-start ok
+rule dma port 0 done >=6 bytes 6469632 first 6 slots 0,1,2,3,4,5
+rule imgu pipe 1 frames >=4 <=16 vf=dummy
+rule streaming ctrl ov5693_2-0036 0x980911=1..1976,0x9e0903=1..127 first 0x980911=1,0x9e0903=1
+helper imgu 1 stop
+helper stage imgu 1 1 stop-event ok
+helper stage imgu 1 1 sp0-idle ok
+helper stage imgu 1 1 sp0-terminated ok
+helper stage imgu 1 1 isp-idle ok
+helper stage imgu 1 1 hw-cleanup ok
+helper stage imgu 1 1 powerdown
+helper stage imgu 1 1 subdev-stop ok
+helper imgu 1 returned output 0 error
+helper stage imgu 1 1 node-stop output returned 0
+helper imgu 1 streamoff output result 0
+helper imgu 1 returned viewfinder 0 error
+helper stage imgu 1 1 node-stop viewfinder returned 0
+helper imgu 1 streamoff viewfinder result 0
+helper imgu 1 returned parameters 0 error
+helper stage imgu 1 1 node-stop parameters returned 0
+helper imgu 1 streamoff parameters result 0
+helper imgu 1 returned 3a_stat 0 error
+helper stage imgu 1 1 node-stop 3a_stat returned 0
+helper imgu 1 streamoff 3a_stat result 0
+helper imgu 1 returned input 0 error
+helper stage imgu 1 1 node-stop input returned 0
+helper stage imgu 1 1 terminal 0x555555
+helper imgu 1 streamoff input result 0
+helper sensor ov5693_2-0036 standby
+helper stage cio2 0 1 sensor-stop returned
+helper stage cio2 0 1 receiver-disable enter
+helper stage cio2 0 1 receiver-readback ok
+helper stage cio2 0 1 dma-halt ok
+helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+helper stage cio2 0 1 buffers-returned 3 error
+helper stage cio2 0 1 pipeline-stop
+helper stage cio2 0 1 terminal 0x1555
+helper imgu 1 reqbufs output 0 4 0
+helper imgu 1 reqbufs parameters 0 1 0
+helper imgu 1 reqbufs 3a_stat 0 1 0
+helper imgu 1 reqbufs viewfinder 0 4 0
+helper imgu 1 reqbufs input 0 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-cfg-unlisted-link]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-cfg-imgu-fmt-refused]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper imgu 1 fmt input refused
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-alloc-refused]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-start-input-refused]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper stage imgu 1 1 node-start-failed input -22
+helper imgu 1 streamon input result -22
+helper stage imgu 1 1 device-stop not-reached streaming=0
+helper imgu 1 returned output 0 error
+helper stage imgu 1 1 node-stop output returned 0
+helper imgu 1 streamoff output result 0
+helper imgu 1 returned viewfinder 0 error
+helper stage imgu 1 1 node-stop viewfinder returned 0
+helper imgu 1 streamoff viewfinder result 0
+helper imgu 1 returned parameters 0 error
+helper stage imgu 1 1 node-stop parameters returned 0
+helper imgu 1 streamoff parameters result 0
+helper imgu 1 returned 3a_stat 0 error
+helper stage imgu 1 1 node-stop 3a_stat returned 0
+helper stage imgu 1 1 terminal 0x550000
+helper imgu 1 streamoff 3a_stat result 0
+helper imgu 1 reqbufs output 0 4 0
+helper imgu 1 reqbufs parameters 0 1 0
+helper imgu 1 reqbufs 3a_stat 0 1 0
+helper imgu 1 reqbufs viewfinder 0 4 0
+helper imgu 1 reqbufs input 0 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-start-teardown-refused]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper stage imgu 1 1 node-start-failed input -22
+helper imgu 1 streamon input result -22
+rule close-stop imgu-terminal 0x550000
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-imgu-css-start-fail]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper stage imgu 1 1 start-fail css -22
+helper imgu 1 streamon input result 0
+helper sensor ov5693_2-0036 stream-on
+helper stage cio2 0 1 sensor-start ok
+rule dma port 0 done >=4 bytes 6469632 first 4 slots 0,1,2,3
+rule streaming ctrl ov5693_2-0036 0x980911=1..1976,0x9e0903=1..127 first 0x980911=1,0x9e0903=1
+helper stage imgu 1 1 device-stop not-reached streaming=0
+rule imgu pipe 1 node-stop-returned output,parameters,3a_stat,input 1..4 viewfinder 0 terminal 0x554000
+helper sensor ov5693_2-0036 standby
+helper stage cio2 0 1 sensor-stop returned
+helper stage cio2 0 1 receiver-disable enter
+helper stage cio2 0 1 receiver-readback ok
+helper stage cio2 0 1 dma-halt ok
+helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+rule cio2 port 0 gen 1 buffers-returned 0..4 error
+helper stage cio2 0 1 pipeline-stop
+helper stage cio2 0 1 terminal 0x1555
+helper imgu 1 reqbufs output 0 4 0
+helper imgu 1 reqbufs parameters 0 1 0
+helper imgu 1 reqbufs 3a_stat 0 1 0
+helper imgu 1 reqbufs viewfinder 0 4 0
+helper imgu 1 reqbufs input 0 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-qbuf-sensor-start-fail]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper imgu 1 start
+helper imgu 1 streamon input result 0
+helper fault sensor-start-fail fired
+helper sensor ov5693_2-0036 stream-on failed
+helper stage cio2 0 1 sensor-start error -5
+helper stage cio2 0 1 receiver-disable enter
+helper stage cio2 0 1 receiver-readback ok
+helper stage cio2 0 1 dma-halt ok
+helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+helper stage cio2 0 1 pipeline-stop
+helper stage cio2 0 1 buffers-returned 1 queued
+helper stage cio2 0 1 terminal 0x1554
+helper sensor ov5693_2-0036 stream-on
+helper stage cio2 0 2 sensor-start ok
+rule dma port 0 done >=6 bytes 6469632 first 6 slots 0,1,2,3,4,5
+rule imgu pipe 1 frames >=4 <=16 vf=dummy
+rule streaming ctrl ov5693_2-0036 0x980911=1..1976,0x9e0903=1..127 first 0x980911=1,0x9e0903=1
+helper imgu 1 stop
+helper stage imgu 1 1 stop-event ok
+helper stage imgu 1 1 sp0-idle ok
+helper stage imgu 1 1 sp0-terminated ok
+helper stage imgu 1 1 isp-idle ok
+helper stage imgu 1 1 hw-cleanup ok
+helper stage imgu 1 1 powerdown
+helper stage imgu 1 1 subdev-stop ok
+helper imgu 1 returned output 0 error
+helper stage imgu 1 1 node-stop output returned 0
+helper imgu 1 streamoff output result 0
+helper imgu 1 returned viewfinder 0 error
+helper stage imgu 1 1 node-stop viewfinder returned 0
+helper imgu 1 streamoff viewfinder result 0
+helper imgu 1 returned parameters 0 error
+helper stage imgu 1 1 node-stop parameters returned 0
+helper imgu 1 streamoff parameters result 0
+helper imgu 1 returned 3a_stat 0 error
+helper stage imgu 1 1 node-stop 3a_stat returned 0
+helper imgu 1 streamoff 3a_stat result 0
+helper imgu 1 returned input 0 error
+helper stage imgu 1 1 node-stop input returned 0
+helper stage imgu 1 1 terminal 0x555555
+helper imgu 1 streamoff input result 0
+helper sensor ov5693_2-0036 standby
+helper stage cio2 0 2 sensor-stop returned
+helper stage cio2 0 2 receiver-disable enter
+helper stage cio2 0 2 receiver-readback ok
+helper stage cio2 0 2 dma-halt ok
+helper stage cio2 0 2 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+helper stage cio2 0 2 buffers-returned 3 error
+helper stage cio2 0 2 pipeline-stop
+helper stage cio2 0 2 terminal 0x1555
+helper imgu 1 reqbufs output 0 4 0
+helper imgu 1 reqbufs parameters 0 1 0
+helper imgu 1 reqbufs 3a_stat 0 1 0
+helper imgu 1 reqbufs viewfinder 0 4 0
+helper imgu 1 reqbufs input 0 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-ctrl-unlisted]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper imgu 1 start
+helper imgu 1 streamon input result 0
+helper sensor ov5693_2-0036 stream-on
+helper stage cio2 0 1 sensor-start ok
+rule close-stop imgu-terminal 0x555555 cio2-terminal 0x1555 allow-dma
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-imgu-stop-timeout]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper imgu 1 start
+helper imgu 1 streamon input result 0
+helper sensor ov5693_2-0036 stream-on
+helper stage cio2 0 1 sensor-start ok
+rule dma port 0 done >=6 bytes 6469632 first 6 slots 0,1,2,3,4,5
+rule imgu pipe 1 frames >=4 <=16 vf=dummy
+rule streaming ctrl ov5693_2-0036 0x980911=1..1976,0x9e0903=1..127 first 0x980911=1,0x9e0903=1
+helper imgu 1 stop
+helper stage imgu 1 1 stop-event ok
+helper stage imgu 1 1 sp0-idle timeout
+helper stage imgu 1 1 sp0-terminated ok
+helper stage imgu 1 1 isp-idle ok
+helper stage imgu 1 1 hw-cleanup ok
+helper stage imgu 1 1 powerdown
+helper stage imgu 1 1 subdev-stop ok
+helper imgu 1 returned output 0 error
+helper stage imgu 1 1 node-stop output returned 0
+helper imgu 1 streamoff output result 0
+helper imgu 1 returned viewfinder 0 error
+helper stage imgu 1 1 node-stop viewfinder returned 0
+helper imgu 1 streamoff viewfinder result 0
+helper imgu 1 returned parameters 0 error
+helper stage imgu 1 1 node-stop parameters returned 0
+helper imgu 1 streamoff parameters result 0
+helper imgu 1 returned 3a_stat 0 error
+helper stage imgu 1 1 node-stop 3a_stat returned 0
+helper imgu 1 streamoff 3a_stat result 0
+helper imgu 1 returned input 0 error
+helper stage imgu 1 1 node-stop input returned 0
+helper stage imgu 1 1 terminal 0x555559
+helper imgu 1 streamoff input result 0
+helper sensor ov5693_2-0036 standby
+helper stage cio2 0 1 sensor-stop returned
+helper stage cio2 0 1 receiver-disable enter
+helper stage cio2 0 1 receiver-readback ok
+helper stage cio2 0 1 dma-halt ok
+helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+helper stage cio2 0 1 buffers-returned 3 error
+helper stage cio2 0 1 pipeline-stop
+helper stage cio2 0 1 terminal 0x1555
+helper imgu 1 reqbufs output 0 4 0
+helper imgu 1 reqbufs parameters 0 1 0
+helper imgu 1 reqbufs 3a_stat 0 1 0
+helper imgu 1 reqbufs viewfinder 0 4 0
+helper imgu 1 reqbufs input 0 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1
+
+[rgb-front-halt-never]
+supervisor open ov5693_2-0036
+supervisor ctrl ov5693_2-0036 0x9e0901=63591
+supervisor release ov5693_2-0036
+supervisor control canary
+helper open ipu3-imgu_1
+helper open ipu3-imgu_1_input
+helper open ipu3-imgu_1_output
+helper open ipu3-imgu_1_viewfinder
+helper open ipu3-imgu_1_parameters
+helper open ipu3-imgu_1_3a_stat
+helper open ov5693_2-0036
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper ctrl ov5693_2-0036 0x9f0903=0
+helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+helper open ipu3-csi2_0
+helper open ipu3-cio2_0
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper imgu 1 enable input 1
+helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+helper imgu 1 enable viewfinder 1
+helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+helper imgu 1 enable parameters 1
+helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+helper imgu 1 enable 3a_stat 1
+helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+helper ctrl ov5693_2-0036 0x980915=0
+helper ctrl ov5693_2-0036 0x980914=0
+helper fmt ov5693_2-0036 0 active 0x3007 2592x1944
+helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944
+helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632
+helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632
+helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+helper sel ipu3-imgu_1 0 0x100 0,0,1296x972
+helper fmt ipu3-imgu_1 0 active 0x1 1280x960
+helper fmt ipu3-imgu_1 1 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 4 active 0x1 2592x1944
+helper fmt ipu3-imgu_1 2 active 0x1 1280x960
+helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200
+helper fmt ipu3-imgu_1 3 active 0x1 1280x960
+helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200
+helper ctrl ipu3-imgu_1 0x9819c1=0
+helper imgu 1 reqbufs output 4 1 0
+helper imgu 1 reqbufs output 0 1 0
+helper imgu 1 reqbufs input 4 4 0
+helper imgu 1 reqbufs parameters 4 1 0
+helper imgu 1 reqbufs 3a_stat 4 1 0
+helper imgu 1 reqbufs output 4 4 0
+helper imgu 1 reqbufs viewfinder 4 4 0
+helper imgu 1 streamon output waiting 4
+helper imgu 1 streamon output result 0
+helper imgu 1 streamon viewfinder waiting 3
+helper imgu 1 streamon viewfinder result 0
+helper imgu 1 streamon parameters waiting 2
+helper imgu 1 streamon parameters result 0
+helper imgu 1 streamon 3a_stat waiting 1
+helper imgu 1 streamon 3a_stat result 0
+helper imgu 1 streamon input waiting 0
+helper imgu 1 start
+helper imgu 1 streamon input result 0
+helper sensor ov5693_2-0036 stream-on
+helper stage cio2 0 1 sensor-start ok
+rule dma port 0 done >=6 bytes 6469632 first 6 slots 0,1,2,3,4,5
+rule imgu pipe 1 frames >=4 <=16 vf=dummy
+rule streaming ctrl ov5693_2-0036 0x980911=1..1976,0x9e0903=1..127 first 0x980911=1,0x9e0903=1
+helper imgu 1 stop
+helper stage imgu 1 1 stop-event ok
+helper stage imgu 1 1 sp0-idle ok
+helper stage imgu 1 1 sp0-terminated ok
+helper stage imgu 1 1 isp-idle ok
+helper stage imgu 1 1 hw-cleanup ok
+helper stage imgu 1 1 powerdown
+helper stage imgu 1 1 subdev-stop ok
+helper imgu 1 returned output 0 error
+helper stage imgu 1 1 node-stop output returned 0
+helper imgu 1 streamoff output result 0
+helper imgu 1 returned viewfinder 0 error
+helper stage imgu 1 1 node-stop viewfinder returned 0
+helper imgu 1 streamoff viewfinder result 0
+helper imgu 1 returned parameters 0 error
+helper stage imgu 1 1 node-stop parameters returned 0
+helper imgu 1 streamoff parameters result 0
+helper imgu 1 returned 3a_stat 0 error
+helper stage imgu 1 1 node-stop 3a_stat returned 0
+helper imgu 1 streamoff 3a_stat result 0
+helper imgu 1 returned input 0 error
+helper stage imgu 1 1 node-stop input returned 0
+helper stage imgu 1 1 terminal 0x555555
+helper imgu 1 streamoff input result 0
+helper sensor ov5693_2-0036 standby
+helper stage cio2 0 1 sensor-stop returned
+helper stage cio2 0 1 receiver-disable enter
+helper stage cio2 0 1 receiver-readback ok
+helper fault dma-halt-never fired
+helper stage cio2 0 1 dma-halt timeout
+helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101
+helper stage cio2 0 1 buffers-returned 3 error
+helper stage cio2 0 1 pipeline-stop
+helper stage cio2 0 1 terminal 0x1595
+helper imgu 1 reqbufs output 0 4 0
+helper imgu 1 reqbufs parameters 0 1 0
+helper imgu 1 reqbufs 3a_stat 0 1 0
+helper imgu 1 reqbufs viewfinder 0 4 0
+helper imgu 1 reqbufs input 0 4 0
+helper release ipu3-cio2_0
+helper release ipu3-csi2_0
+helper release ov5693_2-0036
+helper release ipu3-imgu_1_3a_stat
+helper release ipu3-imgu_1_viewfinder
+helper release ipu3-imgu_1_output
+helper release ipu3-imgu_1_parameters
+helper release ipu3-imgu_1_input
+helper release ipu3-imgu_1

@@ -2141,5 +2141,495 @@ int main()
         self.assertEqual(re.findall(r"Capture [a-z_]+[({;]", worker), ["Capture c("] * len(users - {"dequeue"}))
 
 
+def _rgb_prefix(discovery_only=False):
+    sup = [
+        "supervisor open ov5693_2-0036",
+        "supervisor ctrl ov5693_2-0036 0x9e0901=63591",
+        "supervisor release ov5693_2-0036",
+        "supervisor control canary",
+    ]
+    discovery = [
+        "helper open ipu3-imgu_1",
+        "helper open ipu3-imgu_1_input",
+        "helper open ipu3-imgu_1_output",
+        "helper open ipu3-imgu_1_viewfinder",
+        "helper open ipu3-imgu_1_parameters",
+        "helper open ipu3-imgu_1_3a_stat",
+        "helper open ov5693_2-0036",
+        "helper ctrl ov5693_2-0036 0x980915=0",
+        "helper ctrl ov5693_2-0036 0x980914=0",
+        "helper ctrl ov5693_2-0036 0x9f0903=0",
+        "helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+        "helper open ipu3-csi2_0",
+        "helper open ipu3-cio2_0",
+        "helper ctrl ov5693_2-0036 0x980915=0",
+        "helper ctrl ov5693_2-0036 0x980914=0",
+        "helper fmt ov5693_2-0036 0 active 0x3007 2592x1944",
+        "helper ctrl ov5693_2-0036 0x980915=0",
+        "helper ctrl ov5693_2-0036 0x980914=0",
+        "helper fmt ov5693_2-0036 0 active 0x3007 2592x1944",
+    ]
+    return discovery if discovery_only else sup + discovery
+
+
+def _rgb_releases():
+    return [
+        "helper release ipu3-cio2_0",
+        "helper release ipu3-csi2_0",
+        "helper release ov5693_2-0036",
+        "helper release ipu3-imgu_1_3a_stat",
+        "helper release ipu3-imgu_1_viewfinder",
+        "helper release ipu3-imgu_1_output",
+        "helper release ipu3-imgu_1_parameters",
+        "helper release ipu3-imgu_1_input",
+        "helper release ipu3-imgu_1",
+    ]
+
+
+def _rgb_configure_prefix():
+    return [
+        "helper imgu 1 enable input 1",
+        "helper link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1",
+        "helper imgu 1 enable viewfinder 1",
+        "helper link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1",
+        "helper imgu 1 enable parameters 1",
+        "helper link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1",
+        "helper imgu 1 enable 3a_stat 1",
+        "helper link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1",
+        "helper ctrl ov5693_2-0036 0x980915=0",
+        "helper ctrl ov5693_2-0036 0x980914=0",
+        "helper fmt ov5693_2-0036 0 active 0x3007 2592x1944",
+        "helper fmt ipu3-csi2_0 0 active 0x3007 2592x1944",
+        "helper fmt ipu3-cio2_0 video 0x62337069 2592x1944 3328 6469632",
+    ]
+
+
+def _rgb_configure_rest():
+    return [
+        "helper fmt ipu3-imgu_1_input video 0x62337069 2592x1944 3328 6469632",
+        "helper sel ipu3-imgu_1 0 0x0 0,0,2592x1944",
+        "helper sel ipu3-imgu_1 0 0x100 0,0,1296x972",
+        "helper fmt ipu3-imgu_1 0 active 0x1 1280x960",
+        "helper fmt ipu3-imgu_1 1 active 0x1 2592x1944",
+        "helper fmt ipu3-imgu_1 4 active 0x1 2592x1944",
+        "helper fmt ipu3-imgu_1 2 active 0x1 1280x960",
+        "helper fmt ipu3-imgu_1_output video 0x3231564e 1280x960 1280 1843200",
+        "helper fmt ipu3-imgu_1 3 active 0x1 1280x960",
+        "helper fmt ipu3-imgu_1_viewfinder video 0x3231564e 1280x960 1280 1843200",
+        "helper ctrl ipu3-imgu_1 0x9819c1=0",
+        "helper imgu 1 reqbufs output 4 1 0",
+        "helper imgu 1 reqbufs output 0 1 0",
+    ]
+
+
+def _rgb_start_to_input(input_result=0):
+    base = [
+        "helper imgu 1 reqbufs input 4 4 0",
+        "helper imgu 1 reqbufs parameters 4 1 0",
+        "helper imgu 1 reqbufs 3a_stat 4 1 0",
+        "helper imgu 1 reqbufs output 4 4 0",
+        "helper imgu 1 reqbufs viewfinder 4 4 0",
+        "helper imgu 1 streamon output waiting 4",
+        "helper imgu 1 streamon output result 0",
+        "helper imgu 1 streamon viewfinder waiting 3",
+        "helper imgu 1 streamon viewfinder result 0",
+        "helper imgu 1 streamon parameters waiting 2",
+        "helper imgu 1 streamon parameters result 0",
+        "helper imgu 1 streamon 3a_stat waiting 1",
+        "helper imgu 1 streamon 3a_stat result 0",
+        "helper imgu 1 streamon input waiting 0",
+    ]
+    if input_result == 0:
+        base.append("helper imgu 1 start")
+    else:
+        base.append(f"helper stage imgu 1 1 node-start-failed input {input_result}")
+    base.append(f"helper imgu 1 streamon input result {input_result}")
+    return base
+
+
+def _rgb_burst_window(controls=None):
+    if controls is None:
+        controls = [
+            "helper ctrl ov5693_2-0036 0x980911=1",
+            "helper ctrl ov5693_2-0036 0x9e0903=1",
+            "helper ctrl ov5693_2-0036 0x980911=1976",
+            "helper ctrl ov5693_2-0036 0x980911=1945",
+            "helper ctrl ov5693_2-0036 0x9e0903=16",
+        ]
+    recs = [
+        "kernel dma 0 frame 0 start",
+        "kernel dma 0 frame 0 done slot 0 bytes 6469632",
+        "kernel dma 0 frame 1 start",
+        controls[0],
+        "kernel dma 0 frame 1 done slot 1 bytes 6469632",
+        "kernel dma 0 frame 2 start",
+        controls[1],
+        "kernel dma 0 frame 2 done slot 2 bytes 6469632",
+        "kernel imgu 1 frame 1 out=1 vf=dummy stat=1",
+        "kernel dma 0 frame 3 start",
+        controls[2],
+        "kernel dma 0 frame 3 done slot 3 bytes 6469632",
+        "kernel imgu 1 frame 2 out=2 vf=dummy stat=2",
+        "kernel dma 0 frame 4 start",
+        controls[3],
+        "kernel dma 0 frame 4 done slot 4 bytes 6469632",
+        "kernel imgu 1 frame 3 out=3 vf=dummy stat=3",
+        "kernel dma 0 frame 5 start",
+        *controls[4:],
+        "kernel dma 0 frame 5 done slot 5 bytes 6469632",
+        "kernel imgu 1 frame 4 out=4 vf=dummy stat=4",
+    ]
+    return recs
+
+
+def _rgb_normal_stop(gen=1, imgu_gen=None, cio2_gen=None, sp0="sp0-idle ok", imgu_terminal="0x555555", cio2_fault=None, cio2_terminal="0x1555"):
+    ig = gen if imgu_gen is None else imgu_gen
+    cg = gen if cio2_gen is None else cio2_gen
+    recs = [
+        "helper imgu 1 stop",
+        f"helper stage imgu 1 {ig} stop-event ok",
+        f"helper stage imgu 1 {ig} {sp0}",
+        f"helper stage imgu 1 {ig} sp0-terminated ok",
+        f"helper stage imgu 1 {ig} isp-idle ok",
+        f"helper stage imgu 1 {ig} hw-cleanup ok",
+        f"helper stage imgu 1 {ig} powerdown",
+        f"helper stage imgu 1 {ig} subdev-stop ok",
+    ]
+    for node in ("output", "viewfinder", "parameters", "3a_stat", "input"):
+        recs.extend((
+            f"helper imgu 1 returned {node} 0 error",
+            f"helper stage imgu 1 {ig} node-stop {node} returned 0",
+        ))
+        if node == "input":
+            recs.append(f"helper stage imgu 1 {ig} terminal {imgu_terminal}")
+        recs.append(f"helper imgu 1 streamoff {node} result 0")
+    recs.extend((
+        "helper sensor ov5693_2-0036 standby",
+        f"helper stage cio2 0 {cg} sensor-stop returned",
+        f"helper stage cio2 0 {cg} receiver-disable enter",
+        f"helper stage cio2 0 {cg} receiver-readback ok",
+    ))
+    if cio2_fault:
+        recs.append(f"helper fault {cio2_fault} fired")
+        recs.append(f"helper stage cio2 0 {cg} dma-halt timeout")
+    else:
+        recs.append(f"helper stage cio2 0 {cg} dma-halt ok")
+    recs.extend((
+        f"helper stage cio2 0 {cg} all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101",
+        f"helper stage cio2 0 {cg} buffers-returned 3 error",
+        f"helper stage cio2 0 {cg} pipeline-stop",
+        f"helper stage cio2 0 {cg} terminal {cio2_terminal}",
+        "helper imgu 1 reqbufs output 0 4 0",
+        "helper imgu 1 reqbufs parameters 0 1 0",
+        "helper imgu 1 reqbufs 3a_stat 0 1 0",
+        "helper imgu 1 reqbufs viewfinder 0 4 0",
+        "helper imgu 1 reqbufs input 0 4 0",
+    ))
+    return recs
+
+
+def _rgb_link_resets():
+    return [
+        "supervisor link ov5693_2-0036:0 ipu3-csi2_0:0 0x0",
+        "supervisor imgu 1 enable viewfinder 0",
+        "supervisor link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0",
+        "supervisor imgu 1 enable 3a_stat 0",
+        "supervisor link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0",
+        "supervisor imgu 1 enable input 0",
+        "supervisor link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0",
+        "supervisor imgu 1 enable parameters 0",
+        "supervisor link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0",
+    ]
+
+
+def _rgb_case_records(case):
+    if case in ("rgb-burst", "rgb-env-scrubbed"):
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+                + _rgb_burst_window() + _rgb_normal_stop() + _rgb_releases())
+    if case == "rgb-twice":
+        one = (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+               + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+               + _rgb_burst_window() + _rgb_normal_stop(gen=1) + _rgb_releases())
+        two = (_rgb_prefix(discovery_only=True) + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+               + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 2 sensor-start ok"]
+               + _rgb_burst_window() + _rgb_normal_stop(gen=2) + _rgb_releases())
+        return one + _rgb_link_resets() + two
+    if case == "rgb-cfg-unlisted-link":
+        return _rgb_prefix() + _rgb_releases()
+    if case == "rgb-cfg-imgu-fmt-refused":
+        return (_rgb_prefix() + _rgb_configure_prefix() + ["helper imgu 1 fmt input refused"] + _rgb_releases())
+    if case == "rgb-alloc-refused":
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest()
+                + ["helper imgu 1 reqbufs input 4 4 0"] + _rgb_releases())
+    if case == "rgb-start-input-refused":
+        recs = _rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(-22)
+        recs.append("helper stage imgu 1 1 device-stop not-reached streaming=0")
+        for node in ("output", "viewfinder", "parameters", "3a_stat"):
+            recs.extend((
+                f"helper imgu 1 returned {node} 0 error",
+                f"helper stage imgu 1 1 node-stop {node} returned 0",
+            ))
+            if node == "3a_stat":
+                recs.append("helper stage imgu 1 1 terminal 0x550000")
+            recs.append(f"helper imgu 1 streamoff {node} result 0")
+        recs.extend((
+            "helper imgu 1 reqbufs output 0 4 0",
+            "helper imgu 1 reqbufs parameters 0 1 0",
+            "helper imgu 1 reqbufs 3a_stat 0 1 0",
+            "helper imgu 1 reqbufs viewfinder 0 4 0",
+            "helper imgu 1 reqbufs input 0 4 0",
+        ))
+        return recs + _rgb_releases()
+    if case == "rgb-start-teardown-refused":
+        recs = _rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(-22)
+        recs.append("helper stage imgu 1 1 device-stop not-reached streaming=0")
+        for node in ("output", "viewfinder", "parameters", "3a_stat"):
+            recs.extend((
+                f"helper imgu 1 returned {node} 0 error",
+                f"helper stage imgu 1 1 node-stop {node} returned 0",
+            ))
+        recs.append("helper stage imgu 1 1 terminal 0x550000")
+        return recs + _rgb_releases()
+    if case == "rgb-imgu-css-start-fail":
+        base = _rgb_start_to_input(0)
+        base[base.index("helper imgu 1 start")] = "helper stage imgu 1 1 start-fail css -22"
+        recs = (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + base
+                + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+                + [
+                    "kernel dma 0 frame 0 start",
+                    "kernel dma 0 frame 0 done slot 0 bytes 6469632",
+                    "kernel dma 0 frame 1 start",
+                    "helper ctrl ov5693_2-0036 0x980911=1",
+                    "kernel dma 0 frame 1 done slot 1 bytes 6469632",
+                    "kernel dma 0 frame 2 start",
+                    "helper ctrl ov5693_2-0036 0x9e0903=1",
+                    "kernel dma 0 frame 2 done slot 2 bytes 6469632",
+                    "kernel dma 0 frame 3 start",
+                    "kernel dma 0 frame 3 done slot 3 bytes 6469632",
+                    "kernel dma 0 frame 4 start",
+                    "kernel dma 0 frame 4 done slot 4 bytes 6469632",
+                    "helper stage imgu 1 1 device-stop not-reached streaming=0",
+                ])
+        for node, count in (("output", 3), ("viewfinder", 0), ("parameters", 3), ("3a_stat", 3), ("input", 3)):
+            recs.extend((
+                f"helper imgu 1 returned {node} {count} error",
+                f"helper stage imgu 1 1 node-stop {node} returned {count}",
+            ))
+            if node == "input":
+                recs.append("helper stage imgu 1 1 terminal 0x554000")
+            recs.append(f"helper imgu 1 streamoff {node} result 0")
+        recs.extend((
+            "helper sensor ov5693_2-0036 standby",
+            "helper stage cio2 0 1 sensor-stop returned",
+            "helper stage cio2 0 1 receiver-disable enter",
+            "helper stage cio2 0 1 receiver-readback ok",
+            "helper stage cio2 0 1 dma-halt ok",
+            "helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101",
+            "helper stage cio2 0 1 buffers-returned 1 error",
+            "helper stage cio2 0 1 pipeline-stop",
+            "helper stage cio2 0 1 terminal 0x1555",
+            "helper imgu 1 reqbufs output 0 4 0",
+            "helper imgu 1 reqbufs parameters 0 1 0",
+            "helper imgu 1 reqbufs 3a_stat 0 1 0",
+            "helper imgu 1 reqbufs viewfinder 0 4 0",
+            "helper imgu 1 reqbufs input 0 4 0",
+        ))
+        return recs + _rgb_releases()
+    if case == "rgb-qbuf-sensor-start-fail":
+        retry = [
+            "helper fault sensor-start-fail fired",
+            "helper sensor ov5693_2-0036 stream-on failed",
+            "helper stage cio2 0 1 sensor-start error -5",
+            "helper stage cio2 0 1 receiver-disable enter",
+            "helper stage cio2 0 1 receiver-readback ok",
+            "helper stage cio2 0 1 dma-halt ok",
+            "helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101",
+            "helper stage cio2 0 1 pipeline-stop",
+            "helper stage cio2 0 1 buffers-returned 1 queued",
+            "helper stage cio2 0 1 terminal 0x1554",
+            "helper sensor ov5693_2-0036 stream-on",
+            "helper stage cio2 0 2 sensor-start ok",
+        ]
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + retry + _rgb_burst_window() + _rgb_normal_stop(imgu_gen=1, cio2_gen=2) + _rgb_releases())
+    if case == "rgb-ctrl-unlisted":
+        recs = (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + [
+                    "helper sensor ov5693_2-0036 stream-on",
+                    "helper stage cio2 0 1 sensor-start ok",
+                    "kernel dma 0 frame 0 start",
+                    "kernel dma 0 frame 0 done slot 0 bytes 6469632",
+                    "helper imgu 1 stop",
+                    "helper stage imgu 1 1 stop-event ok",
+                    "helper stage imgu 1 1 sp0-idle ok",
+                    "helper stage imgu 1 1 sp0-terminated ok",
+                    "helper stage imgu 1 1 isp-idle ok",
+                    "helper stage imgu 1 1 hw-cleanup ok",
+                    "helper stage imgu 1 1 powerdown",
+                    "helper stage imgu 1 1 subdev-stop ok",
+                ])
+        for node in ("output", "viewfinder", "parameters", "3a_stat", "input"):
+            recs.extend((
+                f"helper imgu 1 returned {node} 0 error",
+                f"helper stage imgu 1 1 node-stop {node} returned 0",
+            ))
+        recs.extend((
+            "helper stage imgu 1 1 terminal 0x555555",
+            "helper sensor ov5693_2-0036 standby",
+            "helper stage cio2 0 1 sensor-stop returned",
+            "helper stage cio2 0 1 receiver-disable enter",
+            "helper stage cio2 0 1 receiver-readback ok",
+            "helper stage cio2 0 1 dma-halt ok",
+            "helper stage cio2 0 1 all-port-abort frf=0x784,0x4,0x4,0x4 fopn=0x1010101",
+            "helper stage cio2 0 1 buffers-returned 4 error",
+            "helper stage cio2 0 1 pipeline-stop",
+            "helper stage cio2 0 1 terminal 0x1555",
+        ))
+        return recs + _rgb_releases()
+    if case == "rgb-imgu-stop-timeout":
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+                + _rgb_burst_window()
+                + _rgb_normal_stop(sp0="sp0-idle timeout", imgu_terminal="0x555559") + _rgb_releases())
+    if case == "rgb-front-halt-never":
+        return (_rgb_prefix() + _rgb_configure_prefix() + _rgb_configure_rest() + _rgb_start_to_input(0)
+                + ["helper sensor ov5693_2-0036 stream-on", "helper stage cio2 0 1 sensor-start ok"]
+                + _rgb_burst_window()
+                + _rgb_normal_stop(cio2_fault="dma-halt-never", cio2_terminal="0x1595") + _rgb_releases())
+    raise AssertionError(case)
+
+
+class RgbContractTests(unittest.TestCase):
+    def test_front_contract_lists_phased_effects_and_parses_in_cpp(self):
+        text = (rd.HERE / "contract" / "front.contract").read_text()
+        effects = [l for l in text.splitlines() if l.startswith("effect ")]
+        phases = {p: [e for e in effects if e.startswith(f"effect {p} ")] for p in ("configure", "start", "stop")}
+        discovery = [e for e in effects if not any(e.startswith(f"effect {p} ") for p in ("configure", "start", "stop"))]
+        self.assertEqual(len(discovery), 7)
+        self.assertEqual(len(phases["configure"]), 22)
+        self.assertEqual(len(phases["start"]), 29)
+        self.assertEqual(len(phases["stop"]), 13)
+        self.assertIn("effect start ctrl ov5693_2-0036 0x980911=0", phases["start"])
+        self.assertIn("effect start ctrl ov5693_2-0036 0x9e0903=0", phases["start"])
+        guard = subprocess.run(("pgrep", "-f", "(^|/)qemu-system-x86_64( |$)"), capture_output=True, text=True,
+                               timeout=10)
+        if guard.returncode != 1:
+            self.skipTest("QEMU VM running on host")
+        cpp = r"""
+#include <cstdio>
+#include "lab_contract.h"
+int main() {
+    auto r = book2lab::parse_contract(%s);
+    if (!r) return 2;
+    std::printf("%%zu %%zu\n", r->effects.size(), book2lab::driver_records(*r).size());
+    return 0;
+}
+""" % ('R"CONTRACT(' + text + ')CONTRACT"')
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
+            src, binp = Path(temp) / "check.cpp", Path(temp) / "check"
+            src.write_text(cpp)
+            build = subprocess.run(
+                ("g++", "-std=c++20", "-D_GNU_SOURCE", "-DBOOK2_LAB_EVIDENCE", "-Wall", "-Wextra", "-Werror", "-O1",
+                 "-I", str(rd.HERE / "lab"), str(src), str(rd.HERE / "lab" / "lab_contract.cpp"), "-o", str(binp)),
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run((str(binp),), capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout.split(), ["71", "10"])
+
+    def test_rgb_sections_cover_all_thirteen_cases_and_parse(self):
+        for case in rd.RGB_CASES:
+            lines = vs.expected_rgb(case)
+            self.assertTrue(lines, case)
+        for bad in ("stream-ir", "imgu-pipe", "no-such-case"):
+            with self.assertRaises(ValueError, msg=bad):
+                vs.expected_rgb(bad)
+
+    def test_rgb_effect_contracts_accept_each_case_and_reject_mutations(self):
+        for case in rd.RGB_CASES:
+            recs = _rgb_case_records(case)
+            vs.check_rgb_effects(case, recs)
+
+        burst = _rgb_case_records("rgb-burst")
+        with self.assertRaisesRegex(ValueError, "role|unexpected process"):
+            vs.check_rgb_effects("rgb-burst", burst[:4] + ["launcher open /dev/null"] + burst[4:])
+        with self.assertRaisesRegex(ValueError, "unexpected|record"):
+            idx = burst.index("helper imgu 1 stop")
+            vs.check_rgb_effects("rgb-burst", burst[:idx] + burst[idx + 1:])
+        with self.assertRaisesRegex(ValueError, "trailing|release"):
+            vs.check_rgb_effects("rgb-burst", burst + ["helper ctrl ipu3-imgu_1 0x9819c1=0"])
+        with self.assertRaisesRegex(ValueError, "ctrl"):
+            bad = swap(burst, "helper ctrl ov5693_2-0036 0x980911=1976", "helper ctrl ov5693_2-0036 0x980911=1977")
+            vs.check_rgb_effects("rgb-burst", bad)
+        with self.assertRaisesRegex(ValueError, "ctrl"):
+            bad = swap(burst, "helper ctrl ov5693_2-0036 0x9e0903=16", "helper ctrl ov5693_2-0036 0x9e0903=128")
+            vs.check_rgb_effects("rgb-burst", bad)
+        with self.assertRaisesRegex(ValueError, "ctrl"):
+            bad = swap(burst, "helper ctrl ov5693_2-0036 0x980911=1976", "helper ctrl ov5693_2-0036 0x9f0903=1")
+            vs.check_rgb_effects("rgb-burst", bad)
+        for missing in ("helper ctrl ov5693_2-0036 0x980911=1", "helper ctrl ov5693_2-0036 0x9e0903=1"):
+            with self.assertRaisesRegex(ValueError, "ctrl|0x9"):
+                vs.check_rgb_effects("rgb-burst", without(burst, missing))
+        with self.assertRaisesRegex(ValueError, "imgu"):
+            vs.check_rgb_effects("rgb-burst", without(burst, "kernel imgu 1 frame 4 out=4 vf=dummy stat=4"))
+        with self.assertRaisesRegex(ValueError, "imgu"):
+            bad = swap(burst, "kernel imgu 1 frame 3 out=3 vf=dummy stat=3", "kernel imgu 1 frame 4 out=3 vf=dummy stat=3")
+            vs.check_rgb_effects("rgb-burst", bad)
+        with self.assertRaisesRegex(ValueError, "imgu|role|claimed"):
+            bad = swap(burst, "kernel imgu 1 frame 1 out=1 vf=dummy stat=1", "helper imgu 1 frame 1 out=1 vf=dummy stat=1")
+            vs.check_rgb_effects("rgb-burst", bad)
+
+        twice = _rgb_case_records("rgb-twice")
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            vs.check_rgb_effects("rgb-twice", without(twice, "supervisor link ov5693_2-0036:0 ipu3-csi2_0:0 0x0"))
+
+        for case, bad_line in (
+            ("rgb-cfg-imgu-fmt-refused", "helper imgu 1 fmt input refused"),
+            ("rgb-start-input-refused", "helper stage imgu 1 1 terminal 0x550000"),
+            ("rgb-imgu-css-start-fail", "helper stage imgu 1 1 start-fail css -22"),
+            ("rgb-qbuf-sensor-start-fail", "helper stage cio2 0 1 terminal 0x1554"),
+            ("rgb-imgu-stop-timeout", "helper stage imgu 1 1 sp0-idle timeout"),
+            ("rgb-front-halt-never", "helper fault dma-halt-never fired"),
+        ):
+            recs = _rgb_case_records(case)
+            with self.assertRaises(ValueError, msg=case):
+                vs.check_rgb_effects(case, without(recs, bad_line))
+
+        for close_case in ("rgb-start-teardown-refused", "rgb-ctrl-unlisted"):
+            recs = _rgb_case_records(close_case)
+            idx = len(recs) - 9
+            with self.assertRaisesRegex(ValueError, "streamoff|close-stop|unexpected"):
+                vs.check_rgb_effects(close_case, recs[:idx] + ["helper imgu 1 streamoff output result 0"] + recs[idx:])
+            with self.assertRaisesRegex(ValueError, "release"):
+                vs.check_rgb_effects(close_case, without(recs, "helper release ipu3-cio2_0"))
+
+        interleaved = _rgb_case_records("rgb-ctrl-unlisted")
+        interleaved = without(interleaved, "helper release ipu3-cio2_0")
+        interleaved.insert(interleaved.index("helper sensor ov5693_2-0036 standby"), "helper release ipu3-cio2_0")
+        interleaved = without(interleaved, "helper release ipu3-imgu_1_output")
+        interleaved.insert(interleaved.index("helper imgu 1 returned output 0 error"), "helper release ipu3-imgu_1_output")
+        vs.check_rgb_effects("rgb-ctrl-unlisted", interleaved)
+
+    def test_task8_build4_receipts_match_rgb_contracts(self):
+        trace_dir = Path("/mnt/archledger-gp/artifacts/irlume/2026-12-04-1379-stage-b/task8-trace-4/cases")
+        if not trace_dir.is_dir():
+            self.skipTest(f"no build-4 trace receipts at {trace_dir}")
+        cases = (
+            "rgb-burst", "rgb-twice", "rgb-env-scrubbed", "rgb-cfg-imgu-fmt-refused",
+            "rgb-start-input-refused", "rgb-imgu-css-start-fail", "rgb-qbuf-sensor-start-fail",
+            "rgb-imgu-stop-timeout", "rgb-front-halt-never",
+        )
+        for case in cases:
+            vlines = (trace_dir / case / "verified.txt").read_text().splitlines()
+            records = []
+            for line in vlines:
+                if line.startswith("EFFECT "):
+                    parts = line.split(" ", 4)
+                    role = "helper" if parts[3] == "other" else parts[3]
+                    records.append(f"{role} {parts[4]}")
+            vs.check_rgb_effects(case, records)
+
+
 if __name__ == "__main__":
     unittest.main()

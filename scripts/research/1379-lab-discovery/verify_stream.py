@@ -459,3 +459,295 @@ def check_stream(text: str, nonce: str, case: str, returncode: int) -> rd.Receip
         for stream in judged[port] or [[]]:
             judge_rule(rule, stream)
     return rd.Receipt(tuple(events), tuple(effects), ())
+
+
+RGB_ROLES = ("supervisor", "helper", "kernel")
+IMGU_FRAME = re.compile(r"imgu ([0-9]+) frame ([0-9]+) out=([0-9]+) vf=(\S+) stat=([0-9]+)")
+IMGU_FRAMES_RULE = re.compile(r"rule imgu pipe ([0-9]+) frames >=([0-9]+) <=([0-9]+) vf=(\S+)")
+STREAM_CTRL_RULE = re.compile(r"rule streaming ctrl (\S+) (\S+) first (\S+)")
+NODE_STOP_RET_RULE = re.compile(
+    r"rule imgu pipe ([0-9]+) node-stop-returned ([a-z0-9_,]+) ([0-9]+)\.\.([0-9]+) viewfinder ([0-9]+) terminal (0x[0-9a-f]+)")
+CIO2_RET_RULE = re.compile(r"rule cio2 port ([0-3]) gen ([0-9]+) buffers-returned ([0-9]+)\.\.([0-9]+) error")
+CLOSE_STOP_RULE = re.compile(
+    r"rule close-stop imgu-terminal (0x[0-9a-f]+)(?: cio2-terminal (0x[0-9a-f]+))?( allow-dma)?")
+
+
+@dataclass(frozen=True)
+class _ImgUFrameRule:
+    pipe: int
+    min_frames: int
+    max_frames: int
+    vf: str
+
+
+@dataclass(frozen=True)
+class _StreamingCtrlRule:
+    entity: str
+    ranges: dict[str, tuple[int, int]]
+    firsts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _NodeStopReturnedRule:
+    pipe: int
+    queued_nodes: tuple[str, ...]
+    lo: int
+    hi: int
+    vf_count: int
+    terminal: str
+
+
+@dataclass(frozen=True)
+class _Cio2ReturnedRule:
+    port: int
+    gen: int
+    lo: int
+    hi: int
+
+
+@dataclass(frozen=True)
+class _CloseStopRule:
+    imgu_terminal: str
+    cio2_terminal: str | None
+    allow_dma: bool
+
+
+def _parse_ctrl_ranges(spec: str) -> dict[str, tuple[int, int]]:
+    out = {}
+    for part in spec.split(","):
+        cid, bounds = part.split("=", 1)
+        lo, hi = bounds.split("..", 1)
+        out[cid] = (int(lo), int(hi))
+    return out
+
+
+def _parse_ctrl_firsts(spec: str) -> dict[str, int]:
+    out = {}
+    for part in spec.split(","):
+        cid, val = part.split("=", 1)
+        out[cid] = int(val)
+    return out
+
+
+def _parse_rgb_item(line: str):
+    if not line.startswith("rule "):
+        return line
+    if m := IMGU_FRAMES_RULE.fullmatch(line):
+        return _ImgUFrameRule(int(m[1]), int(m[2]), int(m[3]), m[4])
+    if m := STREAM_CTRL_RULE.fullmatch(line):
+        return _StreamingCtrlRule(m[1], _parse_ctrl_ranges(m[2]), _parse_ctrl_firsts(m[3]))
+    if m := NODE_STOP_RET_RULE.fullmatch(line):
+        return _NodeStopReturnedRule(int(m[1]), tuple(m[2].split(",")), int(m[3]), int(m[4]), int(m[5]), m[6])
+    if m := CIO2_RET_RULE.fullmatch(line):
+        return _Cio2ReturnedRule(int(m[1]), int(m[2]), int(m[3]), int(m[4]))
+    if m := CLOSE_STOP_RULE.fullmatch(line):
+        return _CloseStopRule(m[1], m[2], bool(m[3]))
+    return parse_rule(line)
+
+
+def expected_rgb(case: str) -> tuple[str, ...]:
+    if case not in rd.RGB_CASES:
+        raise ValueError(f"unknown RGB case {case!r}")
+    sections = rd._sections(rd.HERE / "contract" / "expected-stream.txt")
+    if case not in sections:
+        raise ValueError(f"no RGB expectation for {case!r}")
+    return sections[case]
+
+
+def _judge_imgu_frames(rule: _ImgUFrameRule, records: list[str]) -> None:
+    if len(records) < rule.min_frames or len(records) > rule.max_frames:
+        raise ValueError(f"imgu pipe {rule.pipe}: {len(records)} frames, expected {rule.min_frames}..{rule.max_frames}")
+    for expected_seq, record in enumerate(records, 1):
+        role, _, text = record.partition(" ")
+        if role != "kernel":
+            raise ValueError(f"imgu pipe {rule.pipe}: frame record claimed by {role!r}: {record}")
+        m = IMGU_FRAME.fullmatch(text)
+        if m is None or int(m[1]) != rule.pipe or int(m[2]) != expected_seq or int(m[3]) != expected_seq or \
+                m[4] != rule.vf or int(m[5]) != expected_seq:
+            raise ValueError(f"imgu pipe {rule.pipe}: unexpected frame record {record!r} at seq {expected_seq}")
+
+
+def _judge_streaming_ctrl(rule: _StreamingCtrlRule, records: list[str]) -> None:
+    seen_first = {}
+    prefix = f"ctrl {rule.entity} "
+    for record in records:
+        role, _, text = record.partition(" ")
+        if role != "helper" or not text.startswith(prefix):
+            raise ValueError(f"streaming ctrl: invalid record {record!r}")
+        item = text[len(prefix):]
+        if "," in item or "=" not in item:
+            raise ValueError(f"streaming ctrl: malformed control {record!r}")
+        cid, raw = item.split("=", 1)
+        if cid not in rule.ranges:
+            raise ValueError(f"streaming ctrl: unlisted control {cid} in {record!r}")
+        val = int(raw)
+        lo, hi = rule.ranges[cid]
+        if val < lo or val > hi:
+            raise ValueError(f"streaming ctrl: {cid}={val} outside {lo}..{hi}")
+        seen_first.setdefault(cid, val)
+    for cid, want in rule.firsts.items():
+        if cid not in seen_first:
+            raise ValueError(f"streaming ctrl: missing required control {cid}={want}")
+        if seen_first[cid] != want:
+            raise ValueError(f"streaming ctrl: first {cid}={seen_first[cid]}, expected {want}")
+
+
+def _judge_window(rules: list, records: list[str]) -> None:
+    dma_rules = {r.port: r for r in rules if isinstance(r, Rule)}
+    imgu_rules = {r.pipe: r for r in rules if isinstance(r, _ImgUFrameRule)}
+    ctrl_rules = {r.entity: r for r in rules if isinstance(r, _StreamingCtrlRule)}
+    dma_recs = {p: [] for p in dma_rules}
+    imgu_recs = {p: [] for p in imgu_rules}
+    ctrl_recs = {e: [] for e in ctrl_rules}
+    for record in records:
+        role, _, text = record.partition(" ")
+        if m := FRAME.match(text):
+            port = int(m[1])
+            if port in dma_recs:
+                dma_recs[port].append(record)
+                continue
+        if m := IMGU_FRAME.match(text):
+            pipe = int(m[1])
+            if pipe in imgu_recs:
+                imgu_recs[pipe].append(record)
+                continue
+        if text.startswith("ctrl "):
+            parts = text.split(" ", 2)
+            if len(parts) == 3 and parts[1] in ctrl_recs:
+                ctrl_recs[parts[1]].append(record)
+                continue
+        raise ValueError(f"unexpected record inside streaming window: {record!r}")
+    for port, rule in dma_rules.items():
+        judge_rule(rule, dma_recs[port])
+    for pipe, rule in imgu_rules.items():
+        _judge_imgu_frames(rule, imgu_recs[pipe])
+    for entity, rule in ctrl_rules.items():
+        _judge_streaming_ctrl(rule, ctrl_recs[entity])
+
+
+def check_rgb_effects(case: str, records: list[str]) -> None:
+    for record in records:
+        role, _, _ = record.partition(" ")
+        if role not in RGB_ROLES:
+            raise ValueError(f"{case}: effect from unexpected role {role!r}: {record}")
+    parsed = [_parse_rgb_item(line) for line in expected_rgb(case)]
+    window_types = (Rule, _ImgUFrameRule, _StreamingCtrlRule)
+    segments = []
+    i = 0
+    while i < len(parsed):
+        item = parsed[i]
+        if isinstance(item, window_types):
+            win = []
+            while i < len(parsed) and isinstance(parsed[i], window_types):
+                win.append(parsed[i])
+                i += 1
+            segments.append(("window", win))
+        elif isinstance(item, str) and item.startswith("helper release "):
+            rels = []
+            while i < len(parsed) and isinstance(parsed[i], str) and parsed[i].startswith("helper release "):
+                rels.append(parsed[i])
+                i += 1
+            segments.append(("releases", rels))
+        else:
+            segments.append(("item", item))
+            i += 1
+
+    fused = []
+    idx = 0
+    while idx < len(segments):
+        kind, payload = segments[idx]
+        if kind == "item" and isinstance(payload, _CloseStopRule):
+            rels = []
+            if idx + 1 < len(segments) and segments[idx + 1][0] == "releases":
+                rels = segments[idx + 1][1]
+                idx += 1
+            fused.append(("close_stop", (payload, rels)))
+        else:
+            fused.append((kind, payload))
+        idx += 1
+
+    pos = 0
+    for kind, payload in fused:
+        if kind == "releases":
+            end = pos + len(payload)
+            if Counter(records[pos:end]) != Counter(payload):
+                raise ValueError(f"{case}: helper release mismatch near index {pos}: {records[pos:end]}")
+            pos = end
+        elif kind == "window":
+            ctrl_entities = {r.entity for r in payload if isinstance(r, _StreamingCtrlRule)}
+            start = pos
+            while pos < len(records):
+                _, _, text = records[pos].partition(" ")
+                in_dma = bool(FRAME.match(text)) and any(isinstance(r, Rule) and r.port == int(FRAME.match(text)[1]) for r in payload)
+                in_imgu = bool(IMGU_FRAME.match(text)) and any(isinstance(r, _ImgUFrameRule) and r.pipe == int(IMGU_FRAME.match(text)[1]) for r in payload)
+                in_ctrl = text.startswith("ctrl ") and len(text.split(" ", 2)) == 3 and text.split(" ", 2)[1] in ctrl_entities
+                if not (in_dma or in_imgu or in_ctrl):
+                    break
+                pos += 1
+            _judge_window(payload, records[start:pos])
+        elif kind == "close_stop":
+            item, expected_rels = payload
+            chunk = records[pos:]
+            releases = [r for r in chunk if r.startswith("helper release ")]
+            non_releases = [r for r in chunk if not r.startswith("helper release ")]
+            if Counter(releases) != Counter(expected_rels):
+                raise ValueError(f"{case}: close-stop helper release mismatch: got {releases!r}")
+            for rec in non_releases:
+                role, _, text = rec.partition(" ")
+                if any(tok in text for tok in ("streamoff", "reqbufs", "streamon", "unsubscribe", "ctrl ", "fmt ", "sel ", "link ")):
+                    raise ValueError(f"{case}: forbidden ioctl record during close-stop: {rec!r}")
+                if role == "kernel":
+                    if not (item.allow_dma and (FRAME.match(text) or HALTED.match(text) or IMGU_FRAME.match(text))):
+                        raise ValueError(f"{case}: unexpected kernel record during close-stop: {rec!r}")
+                elif role != "helper":
+                    raise ValueError(f"{case}: unexpected role during close-stop: {rec!r}")
+            if f"helper stage imgu 1 1 terminal {item.imgu_terminal}" not in non_releases:
+                raise ValueError(f"{case}: close-stop missing terminal {item.imgu_terminal}")
+            if item.cio2_terminal and f"helper stage cio2 0 1 terminal {item.cio2_terminal}" not in non_releases:
+                raise ValueError(f"{case}: close-stop missing CIO2 terminal {item.cio2_terminal}")
+            pos = len(records)
+        else:
+            item = payload
+            if isinstance(item, _NodeStopReturnedRule):
+                end = pos + 16
+                chunk = records[pos:end]
+                if len(chunk) != 16:
+                    raise ValueError(f"{case}: incomplete node-stop-returned sequence")
+                nodes = ("output", "viewfinder", "parameters", "3a_stat", "input")
+                queued_val = None
+                c = 0
+                for node in nodes:
+                    m_ret = re.fullmatch(rf"helper imgu {item.pipe} returned {node} ([0-9]+) error", chunk[c])
+                    m_stp = re.fullmatch(rf"helper stage imgu {item.pipe} 1 node-stop {node} returned ([0-9]+)", chunk[c + 1])
+                    if m_ret is None or m_stp is None or m_ret[1] != m_stp[1]:
+                        raise ValueError(f"{case}: mismatched stop counts for {node}: {chunk[c:c+2]}")
+                    cnt = int(m_ret[1])
+                    if node in item.queued_nodes:
+                        if cnt < item.lo or cnt > item.hi or (queued_val is not None and cnt != queued_val):
+                            raise ValueError(f"{case}: unexpected queued stop count {cnt} on {node}")
+                        queued_val = cnt
+                    elif cnt != item.vf_count:
+                        raise ValueError(f"{case}: expected count {item.vf_count} on {node}, got {cnt}")
+                    c += 2
+                    if node == "input":
+                        if chunk[c] != f"helper stage imgu {item.pipe} 1 terminal {item.terminal}":
+                            raise ValueError(f"{case}: unexpected terminal {chunk[c]!r}")
+                        c += 1
+                    if chunk[c] != f"helper imgu {item.pipe} streamoff {node} result 0":
+                        raise ValueError(f"{case}: unexpected streamoff record {chunk[c]!r}")
+                    c += 1
+                pos = end
+            elif isinstance(item, _Cio2ReturnedRule):
+                if pos >= len(records):
+                    raise ValueError(f"{case}: missing buffers-returned record")
+                m = re.fullmatch(rf"helper stage cio2 {item.port} {item.gen} buffers-returned ([0-9]+) error", records[pos])
+                if m is None or not (item.lo <= int(m[1]) <= item.hi):
+                    raise ValueError(f"{case}: unexpected buffers-returned record {records[pos]!r}")
+                pos += 1
+            else:
+                if pos >= len(records) or records[pos] != item:
+                    got = records[pos] if pos < len(records) else "<eof>"
+                    raise ValueError(f"{case}: unexpected record at {pos + 1}: got {got!r}, expected {item!r}")
+                pos += 1
+    if pos != len(records):
+        raise ValueError(f"{case}: unexpected trailing records starting at {records[pos]!r}")

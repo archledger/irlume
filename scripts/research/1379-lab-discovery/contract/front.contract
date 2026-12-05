@@ -89,3 +89,70 @@ effect fmt ov5693_2-0036 0 0x0 2592x1944 0x3007
 effect ctrl ov5693_2-0036 0x980914=0,0x980915=0
 effect fmt ov5693_2-0036 0 0x0 2592x1944 0x3007
 ipa /usr/lib/libcamera/ipa/ipa_ipu3.so ipu3 ipu3 1
+# Front RGB capture effects of pinned libcamera v0.8.0 (Task 9, from build 4
+# trace): configure (with allocator export on output, D6), start (including D4
+# initial exposure-0 and gain-0 writes and kernel start-failure rollback), stop.
+effect configure link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x1
+effect configure link imgu ipu3-imgu_1:2 ipu3-imgu_1_output:0 0x3
+effect configure link imgu ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x1
+effect configure link imgu ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x1
+effect configure link imgu ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x1
+effect configure ctrl ov5693_2-0036 0x980914=0,0x980915=0
+effect configure fmt ov5693_2-0036 0 0x3007 2592x1944 0x3007
+effect configure fmt ipu3-csi2_0 0 0x3007 2592x1944 0x3007
+effect configure fmt ipu3-cio2_0 video 0x9 0x62337069 2592x1944
+effect configure fmt ipu3-imgu_1_input video 0xa 0x62337069 2592x1944
+effect configure sel ipu3-imgu_1 0 0x0 0,0,2592x1944
+effect configure sel ipu3-imgu_1 0 0x100 0,0,1296x972
+effect configure fmt ipu3-imgu_1 0 0x1 1280x960 0x1
+effect configure fmt ipu3-imgu_1 1 0x1 2592x1944 0x1
+effect configure fmt ipu3-imgu_1 4 0x1 2592x1944 0x1
+effect configure fmt ipu3-imgu_1 2 0x1 1280x960 0x1
+effect configure fmt ipu3-imgu_1_output video 0x9 0x3231564e 1280x960
+effect configure fmt ipu3-imgu_1 3 0x1 1280x960 0x1
+effect configure fmt ipu3-imgu_1_viewfinder video 0x9 0x3231564e 1280x960
+effect configure ctrl ipu3-imgu_1 0x9819c1=0
+effect configure reqbufs ipu3-imgu_1_output 4 1
+effect configure reqbufs ipu3-imgu_1_output 0 1
+effect start reqbufs ipu3-imgu_1_input 4 4
+effect start reqbufs ipu3-imgu_1_parameters 4 1
+effect start reqbufs ipu3-imgu_1_3a_stat 4 1
+effect start reqbufs ipu3-imgu_1_output 4 4
+effect start reqbufs ipu3-imgu_1_viewfinder 4 4
+effect start reqbufs ipu3-cio2_0 4 1
+effect start reqbufs ipu3-cio2_0 0 1
+effect start reqbufs ipu3-cio2_0 4 4
+effect start streamon ipu3-cio2_0
+effect start subscribe ipu3-csi2_0 0x4
+effect start streamon ipu3-imgu_1_output
+effect start streamon ipu3-imgu_1_viewfinder
+effect start streamon ipu3-imgu_1_parameters
+effect start streamon ipu3-imgu_1_3a_stat
+effect start streamon ipu3-imgu_1_input
+effect start ctrl ov5693_2-0036 0x980911=0
+effect start ctrl ov5693_2-0036 0x9e0903=0
+effect start streamoff ipu3-imgu_1_output
+effect start streamoff ipu3-imgu_1_viewfinder
+effect start streamoff ipu3-imgu_1_parameters
+effect start streamoff ipu3-imgu_1_3a_stat
+effect start unsubscribe ipu3-csi2_0 0x4
+effect start streamoff ipu3-cio2_0
+effect start reqbufs ipu3-cio2_0 0 4
+effect start reqbufs ipu3-imgu_1_output 0 4
+effect start reqbufs ipu3-imgu_1_parameters 0 1
+effect start reqbufs ipu3-imgu_1_3a_stat 0 1
+effect start reqbufs ipu3-imgu_1_viewfinder 0 4
+effect start reqbufs ipu3-imgu_1_input 0 4
+effect stop streamoff ipu3-imgu_1_output
+effect stop streamoff ipu3-imgu_1_viewfinder
+effect stop streamoff ipu3-imgu_1_parameters
+effect stop streamoff ipu3-imgu_1_3a_stat
+effect stop streamoff ipu3-imgu_1_input
+effect stop unsubscribe ipu3-csi2_0 0x4
+effect stop streamoff ipu3-cio2_0
+effect stop reqbufs ipu3-cio2_0 0 4
+effect stop reqbufs ipu3-imgu_1_output 0 4
+effect stop reqbufs ipu3-imgu_1_parameters 0 1
+effect stop reqbufs ipu3-imgu_1_3a_stat 0 1
+effect stop reqbufs ipu3-imgu_1_viewfinder 0 4
+effect stop reqbufs ipu3-imgu_1_input 0 4

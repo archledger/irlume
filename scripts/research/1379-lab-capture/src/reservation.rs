@@ -1545,7 +1545,10 @@ mod tests {
             let text = format!("{FRONT_CONTRACT}{record}\n");
             assert_eq!(
                 parse_contract(&text),
-                Err(refused(92, Refusal::UnknownRecord)),
+                Err(refused(
+                    FRONT_CONTRACT.lines().count() + 1,
+                    Refusal::UnknownRecord
+                )),
                 "{record}"
             );
         }

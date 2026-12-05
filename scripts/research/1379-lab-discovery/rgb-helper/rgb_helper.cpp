@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -95,19 +96,23 @@ bool descriptors_match(const Contract &contract)
 struct MappedPlanes {
     void *base[2] = {MAP_FAILED, MAP_FAILED};
     size_t size[2] = {0, 0};
+    size_t length[2] = {0, 0};
     const uint8_t *plane[2] = {nullptr, nullptr};
 
-    bool map(const libcamera::FrameBuffer &buffer)
+    bool map(const libcamera::FrameBuffer &buffer, unsigned int stride, const Geometry &g)
     {
         const auto planes = buffer.planes();
-        if (planes.size() != 2)
+        if (planes.size() != 2 || !planes_fit(g, planes[0].length, stride, planes[1].length, stride))
             return false;
         for (size_t i = 0; i < 2; i++) {
             // The offset need not be page-aligned, so each plane is mapped from the start of its file.
+            if (static_cast<size_t>(planes[i].offset) > std::numeric_limits<size_t>::max() - planes[i].length)
+                return false;
             size[i] = static_cast<size_t>(planes[i].offset) + planes[i].length;
             base[i] = mmap(nullptr, size[i], PROT_READ, MAP_SHARED, planes[i].fd.get(), 0);
             if (base[i] == MAP_FAILED)
                 return false;
+            length[i] = planes[i].length;
             plane[i] = static_cast<const uint8_t *>(base[i]) + planes[i].offset;
         }
         return true;
@@ -118,6 +123,9 @@ struct MappedPlanes {
             if (base[i] != MAP_FAILED)
                 munmap(base[i], size[i]);
             base[i] = MAP_FAILED;
+            size[i] = 0;
+            length[i] = 0;
+            plane[i] = nullptr;
         }
     }
 };
@@ -152,11 +160,12 @@ struct Completions {
 int burst(const Contract &contract, libcamera::Camera &camera, libcamera::Stream *stream, unsigned int stride,
           const std::vector<std::unique_ptr<libcamera::FrameBuffer>> &buffers)
 {
+    const Geometry g = geometry(contract.mode);
     std::vector<MappedPlanes> mapped(kBuffers);
     std::vector<std::unique_ptr<libcamera::Request>> requests;
     for (unsigned int i = 0; i < kBuffers; i++) {
         std::unique_ptr<libcamera::Request> request = camera.createRequest(i);
-        if (!mapped[i].map(*buffers[i]) || !request || request->addBuffer(stream, buffers[i].get()) != 0) {
+        if (!mapped[i].map(*buffers[i], stride, g) || !request || request->addBuffer(stream, buffers[i].get()) != 0) {
             refused(Stage::Allocate, EIO);
             for (MappedPlanes &m : mapped)
                 m.unmap();
@@ -207,9 +216,14 @@ int burst(const Contract &contract, libcamera::Camera &camera, libcamera::Stream
             capture_error = -EIO;
             break;
         }
+        if (request->cookie() >= mapped.size()) {
+            capture_error = -EIO;
+            break;
+        }
         const MappedPlanes &m = mapped[request->cookie()];
         const libcamera::FrameMetadata &metadata = buffer->metadata();
-        if (!image.append(metadata.sequence, metadata.timestamp, m.plane[0], stride, m.plane[1], stride)) {
+        if (!image.append(metadata.sequence, metadata.timestamp, {m.plane[0], m.length[0]}, stride,
+                          {m.plane[1], m.length[1]}, stride)) {
             capture_error = -EIO;
             break;
         }

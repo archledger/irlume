@@ -3,6 +3,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <string_view>
 
 #include <sys/socket.h>
@@ -193,6 +194,19 @@ std::array<uint8_t, 32> sha256(std::span<const uint8_t> data)
     return out;
 }
 
+bool planes_fit(const Geometry &g, size_t y_len, size_t y_stride, size_t uv_len, size_t uv_stride)
+{
+    if (!g.width || !g.height || (g.height % 2) != 0)
+        return false;
+    const size_t uv_rows = g.height / 2;
+    if (y_stride < g.width || uv_stride < g.width)
+        return false;
+    if (y_stride > std::numeric_limits<size_t>::max() / g.height ||
+        uv_stride > std::numeric_limits<size_t>::max() / uv_rows)
+        return false;
+    return y_len >= y_stride * g.height && uv_len >= uv_stride * uv_rows;
+}
+
 OutputImage::OutputImage(int fd, const Contract &contract)
     : fd_(fd), contract_(contract), geometry_(geometry(contract.mode)), frame_(geometry_.bytes_per_frame())
 {
@@ -214,18 +228,19 @@ bool OutputImage::write_at(uint64_t offset, std::span<const uint8_t> bytes)
     return true;
 }
 
-bool OutputImage::append(uint32_t sequence, uint64_t timestamp_ns, const uint8_t *y, size_t y_stride,
-                         const uint8_t *uv, size_t uv_stride)
+bool OutputImage::append(uint32_t sequence, uint64_t timestamp_ns, std::span<const uint8_t> y, size_t y_stride,
+                         std::span<const uint8_t> uv, size_t uv_stride)
 {
     const Geometry &g = geometry_;
-    if (failed_ || written_ >= contract_.frames || !y || !uv || y_stride < g.width || uv_stride < g.width ||
+    if (failed_ || written_ >= contract_.frames || !y.data() || !uv.data() ||
+        !planes_fit(g, y.size(), y_stride, uv.size(), uv_stride) ||
         (written_ && sequence <= last_sequence_))
         return false;
     uint8_t *out = frame_.data();
     for (uint32_t row = 0; row < g.height; row++, out += g.y_stride)
-        std::memcpy(out, y + static_cast<size_t>(row) * y_stride, g.width);
+        std::memcpy(out, y.data() + static_cast<size_t>(row) * y_stride, g.width);
     for (uint32_t row = 0; row < g.height / 2; row++, out += g.uv_stride)
-        std::memcpy(out, uv + static_cast<size_t>(row) * uv_stride, g.width);
+        std::memcpy(out, uv.data() + static_cast<size_t>(row) * uv_stride, g.width);
     std::array<uint8_t, kRecordLen> record {};
     put_u32(record.data(), sequence);
     put_u64(record.data() + 8, timestamp_ns);

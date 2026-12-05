@@ -35,6 +35,7 @@ struct Geometry {
     uint32_t bytes_per_frame() const { return y_stride * height + uv_stride * height / 2; }
 };
 Geometry geometry(Mode mode);
+bool planes_fit(const Geometry &g, size_t y_len, size_t y_stride, size_t uv_len, size_t uv_stride);
 
 struct Contract {
     uint64_t id = 0;
@@ -86,10 +87,11 @@ public:
 
     // Stores one frame and its record. Each plane is read at its own stride,
     // width bytes a row. False, with nothing written, when the budget is
-    // full, the sequence does not exceed the last one or a stride is
-    // narrower than the frame; false after a failed write.
-    bool append(uint32_t sequence, uint64_t timestamp_ns, const uint8_t *y, size_t y_stride, const uint8_t *uv,
-                size_t uv_stride);
+    // full, the sequence does not exceed the last one, a stride is narrower
+    // than the frame or a plane is shorter than its stride times its rows;
+    // false after a failed write.
+    bool append(uint32_t sequence, uint64_t timestamp_ns, std::span<const uint8_t> y, size_t y_stride,
+                std::span<const uint8_t> uv, size_t uv_stride);
     // Writes the header. False without a frame or after a failed write.
     bool finish();
     uint32_t written() const { return written_; }

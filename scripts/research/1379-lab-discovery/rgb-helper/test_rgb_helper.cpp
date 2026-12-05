@@ -13,6 +13,7 @@
 #include <csignal>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -133,7 +134,7 @@ Planes pattern(const Geometry &g, uint32_t k, size_t stride)
 bool append_pattern(OutputImage &image, const Geometry &g, uint32_t k, uint32_t sequence, size_t stride)
 {
     const Planes p = pattern(g, k, stride);
-    return image.append(sequence, 1'000'000'000ULL + k * 33'333'333ULL, p.y.data(), stride, p.uv.data(), stride);
+    return image.append(sequence, 1'000'000'000ULL + k * 33'333'333ULL, p.y, stride, p.uv, stride);
 }
 
 void strict_parameters()
@@ -330,12 +331,32 @@ void rows_are_packed_from_wider_strides()
     // A stride narrower than the frame, or a missing plane, is refused.
     const Planes p = pattern(g, 0, 640);
     OutputImage c(packed, contract);
-    CHECK(!c.append(1, 0, p.y.data(), 639, p.uv.data(), 640));
-    CHECK(!c.append(1, 0, p.y.data(), 640, p.uv.data(), 639));
-    CHECK(!c.append(1, 0, nullptr, 640, p.uv.data(), 640) && !c.append(1, 0, p.y.data(), 640, nullptr, 640));
+    CHECK(!c.append(1, 0, p.y, 639, p.uv, 640));
+    CHECK(!c.append(1, 0, p.y, 640, p.uv, 639));
+    CHECK(!c.append(1, 0, {}, 640, p.uv, 640) && !c.append(1, 0, p.y, 640, {}, 640));
     CHECK(c.written() == 0);
     close(packed);
     close(wide);
+}
+
+void short_planes_are_refused()
+{
+    const Contract contract = contract_of(1, Mode::Unit640x480);
+    const Geometry g = geometry(contract.mode);
+    const Planes p640 = pattern(g, 0, 640);
+    const Planes p704 = pattern(g, 0, 704);
+    const int fd = output_memfd(contract);
+    OutputImage image(fd, contract);
+    // Keep full backing allocations behind short spans so RED assertions run safely without OOB reads.
+    CHECK(!image.append(1, 0, std::span<const uint8_t>(p640.y.data(), p640.y.size() - 1), 640, p640.uv, 640));
+    CHECK(!image.append(2, 0, p640.y, 640, std::span<const uint8_t>(p640.uv.data(), p640.uv.size() - 1), 640));
+    CHECK(!image.append(3, 0, std::span<const uint8_t>(p704.y.data(), p704.y.size() - 1), 704, p704.uv, 704));
+    CHECK(!image.append(4, 0, p704.y, 704, std::span<const uint8_t>(p704.uv.data(), p704.uv.size() - 1), 704));
+    CHECK(!planes_fit(g, p640.y.size(), std::numeric_limits<size_t>::max(), p640.uv.size(), 640));
+    CHECK(!planes_fit(g, p640.y.size(), 640, p640.uv.size(), std::numeric_limits<size_t>::max()));
+    CHECK(image.written() == 0);
+    CHECK(image.append(5, 0, p640.y, 640, p640.uv, 640) && image.written() == 1);
+    close(fd);
 }
 
 void failed_writes_are_final()
@@ -850,6 +871,7 @@ int main(int argc, char **argv)
         {"memfd_writer_matches_the_golden_digest", memfd_writer_matches_the_golden_digest},
         {"sequences_must_increase", sequences_must_increase},
         {"rows_are_packed_from_wider_strides", rows_are_packed_from_wider_strides},
+        {"short_planes_are_refused", short_planes_are_refused},
         {"failed_writes_are_final", failed_writes_are_final},
         {"helper_rights_are_within_the_design", helper_rights_are_within_the_design},
         {"sandbox_holds_in_a_child", sandbox_holds_in_a_child},

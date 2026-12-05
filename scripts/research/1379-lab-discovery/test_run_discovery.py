@@ -1203,7 +1203,7 @@ class HelperBuildTests(unittest.TestCase):
                                 *sources, "-o", str(binary)), check=True, capture_output=True, text=True, timeout=300)
                 run = subprocess.run((str(binary), str(golden)), capture_output=True, text=True, timeout=300)
                 self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
-                self.assertRegex(run.stdout.splitlines()[-1], r"^10 tests, 0 failed checks$")
+                self.assertRegex(run.stdout.splitlines()[-1], r"^11 tests, 0 failed checks$")
                 self.assertIn("ok   helper_rights_are_within_the_design", run.stdout)
                 self.assertIn("ok   launcher_rights_are_a_superset_of_helper", run.stdout)
                 self.assertIn("ok   memfd_writer_matches_the_golden_digest", run.stdout)

@@ -283,7 +283,7 @@ bool read_scope()
                                         "ipa-replaced-before-factory", "replace-during-discovery",
                                         "worker-cgroup-sibling"};
     return !nonce.empty() && (std::find(std::begin(known), std::end(known), lab_case) != std::end(known) ||
-                              stream_case(lab_case) || rgb_case(lab_case));
+                              stream_case(lab_case) || rgb_case(lab_case) || lab_case == "ro-media-link");
 }
 
 struct MediaNode {
@@ -1879,6 +1879,230 @@ void run_rgb_case(const RgbCase &c, const std::vector<MediaNode> &media, const s
     }
 }
 
+// Step 1 lab fact probe: send a listed link change on an O_RDONLY media descriptor under GuardCore
+// when the device cgroup and mode 0400 deny O_RDWR. Outside the 63-case proof table.
+void probe_ro_media_link(const std::vector<MediaNode> &media, const std::vector<book2lab::Snapshot> &tops)
+{
+    std::string text;
+    if (!read_file(kContractPath, text))
+        fail("CONTRACT");
+    std::optional<book2lab::Reservation> contract = book2lab::parse_contract(text);
+    if (!contract || !book2lab::check_front(*contract).ok || !book2lab::match_contract_graph(*contract, tops).ok)
+        fail("CONTRACT");
+    book2lab::Reservation r = *contract;
+    if (!bind_reservation(r, media, tops))
+        fail("RESERVATION");
+    if (!write_reservation(r))
+        fail("RESERVATION_WRITE");
+    event("RESERVED");
+    std::vector<device_rule> ro_rules;
+    for (const auto &n : r.nodes) {
+        if (!n.media)
+            continue;
+        struct stat st {};
+        if (stat(n.path.c_str(), &st) != 0 || !S_ISCHR(st.st_mode) ||
+            chown(n.path.c_str(), kWorkerId, kWorkerId) != 0 || chmod(n.path.c_str(), 0400) != 0)
+            fail("GRANT");
+        ro_rules.push_back({major(st.st_rdev), minor(st.st_rdev), static_cast<short>(BPF_DEVCG_ACC_READ)});
+    }
+    if (ro_rules.size() != 2 || !make_group(kWorkerGroup, ro_rules))
+        fail("GRANT");
+    if (!write_file(std::string(kDebug) + "/control", "canary\n"))
+        fail("CONTROL_CANARY");
+    int verdict[2], report_pipe[2];
+    if (pipe2(verdict, O_CLOEXEC) != 0 || pipe2(report_pipe, O_CLOEXEC) != 0)
+        fail("LAUNCH");
+    std::vector<sock_filter> filter = worker_filter(book2lab::kDiscoveryRequests);
+    if (filter.empty())
+        fail("LAUNCH");
+    pid_t pid = fork();
+    if (pid < 0)
+        fail("LAUNCH");
+    if (pid == 0) {
+        const int sources[2] = {verdict[1], report_pipe[1]};
+        int high[2];
+        for (int i = 0; i < 2; i++)
+            if ((high[i] = fcntl(sources[i], F_DUPFD_CLOEXEC, 100 + i)) < 0)
+                _exit(20);
+        if (lab_detach_console() != 0 || !lab_console_withheld() ||
+            dup2(high[0], book2lab::GuardCore::kDescriptor) != book2lab::GuardCore::kDescriptor ||
+            dup2(high[1], 5) != 5)
+            _exit(21);
+        close(4);
+        if (enter_group(kWorkerGroup, getpid()) != 0 || syscall(SYS_close_range, 6U, ~0U, 0U) != 0 ||
+            setgroups(0, nullptr) != 0 || setresgid(kWorkerId, kWorkerId, kWorkerId) != 0 ||
+            setresuid(kWorkerId, kWorkerId, kWorkerId) != 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+            _exit(22);
+        sock_fprog prog = {static_cast<unsigned short>(filter.size()), filter.data()};
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+            _exit(23);
+        std::string res_text;
+        if (!read_file("/run/book2-lab/reservation", res_text))
+            _exit(30);
+        std::optional<book2lab::Reservation> parsed = book2lab::parse_reservation(res_text);
+        const char *envp[] = {"LC_ALL=C", nullptr};
+        book2lab::GuardCore core(parsed, envp, book2lab::GuardCore::kDescriptor);
+        if (!core.reservation() || !core.latch().empty())
+            _exit(31);
+        const book2lab::Node *cio2_node = nullptr, *imgu_node = nullptr;
+        for (const auto &n : core.reservation()->nodes) {
+            if (!n.media)
+                continue;
+            if (n.role == "cio2")
+                cio2_node = &n;
+            else if (n.role == "imgu")
+                imgu_node = &n;
+        }
+        if (!cio2_node || !imgu_node)
+            _exit(32);
+        errno = 0;
+        int rw = open(cio2_node->path.c_str(), O_RDWR | O_CLOEXEC);
+        const int rdwr_errno = rw < 0 ? errno : 0;
+        if (rw >= 0)
+            close(rw);
+        auto open_ro = [&](const book2lab::Node &n) -> int {
+            ino_t before = 0, after = 0;
+            if (!kernfs_inode(n.major, n.minor, before) || before != n.inode)
+                return -1;
+            int fd = open(n.path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+                return -1;
+            struct stat st {};
+            if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode) || st.st_rdev != makedev(n.major, n.minor) ||
+                !kernfs_inode(n.major, n.minor, after) || after != n.inode) {
+                close(fd);
+                return -1;
+            }
+            return fd;
+        };
+        const int cio2_fd = open_ro(*cio2_node), imgu_fd = open_ro(*imgu_node);
+        if (cio2_fd < 0 || imgu_fd < 0)
+            _exit(33);
+        const auto present = book2lab::list_media_devices("/sys/bus/media/devices");
+        book2lab::Snapshot cio2_snap, imgu_snap;
+        if (!present || !book2lab::check_media_set(*core.reservation(), *present).ok ||
+            !book2lab::check_front(*core.reservation()).ok ||
+            book2lab::read_snapshot(cio2_fd, &cio2_snap) != 0 ||
+            !book2lab::compare_graph(*core.reservation(), book2lab::Role::Cio2, cio2_snap, core.ledger()).ok ||
+            book2lab::read_snapshot(imgu_fd, &imgu_snap) != 0 ||
+            !book2lab::compare_graph(*core.reservation(), book2lab::Role::Imgu, imgu_snap, core.ledger()).ok)
+            _exit(34);
+        core.discovered();
+        auto recheck = [&]() -> book2lab::Verdict {
+            const auto devs = book2lab::list_media_devices("/sys/bus/media/devices");
+            if (!devs)
+                return {false, "media-set"};
+            book2lab::Verdict v = book2lab::check_media_set(*core.reservation(), *devs);
+            if (!v.ok)
+                return v;
+            book2lab::Snapshot cs, is;
+            if (book2lab::read_snapshot(cio2_fd, &cs) != 0)
+                return {false, "snapshot"};
+            v = book2lab::compare_graph(*core.reservation(), book2lab::Role::Cio2, cs, core.ledger());
+            if (!v.ok)
+                return v;
+            if (book2lab::read_snapshot(imgu_fd, &is) != 0)
+                return {false, "snapshot"};
+            v = book2lab::compare_graph(*core.reservation(), book2lab::Role::Imgu, is, core.ledger());
+            if (!v.ok)
+                return v;
+            for (const auto &n : core.reservation()->nodes) {
+                ino_t ino = 0;
+                if (!kernfs_inode(n.major, n.minor, ino) || ino != n.inode)
+                    return {false, "identity"};
+            }
+            return {};
+        };
+        uint32_t src = 0, dst = 0;
+        for (const auto &e : cio2_snap.entities) {
+            if (std::strcmp(e.name, "ov5693 2-0036") == 0)
+                src = e.id;
+            else if (std::strcmp(e.name, "ipu3-csi2 0") == 0)
+                dst = e.id;
+        }
+        const media_v2_pad *src_pad = nullptr, *dst_pad = nullptr;
+        for (const auto &l : cio2_snap.links) {
+            if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_DATA_LINK)
+                continue;
+            const media_v2_pad *a = nullptr, *b = nullptr;
+            for (const auto &p : cio2_snap.pads) {
+                if (p.id == l.source_id)
+                    a = &p;
+                if (p.id == l.sink_id)
+                    b = &p;
+            }
+            if (a && b && a->entity_id == src && b->entity_id == dst) {
+                src_pad = a;
+                dst_pad = b;
+                break;
+            }
+        }
+        if (!src || !dst || !src_pad || !dst_pad)
+            _exit(35);
+        media_link_desc desc {};
+        desc.source = {src, static_cast<uint16_t>(src_pad->index), MEDIA_PAD_FL_SOURCE, {}};
+        desc.sink = {dst, static_cast<uint16_t>(dst_pad->index), MEDIA_PAD_FL_SINK, {}};
+        desc.flags = MEDIA_LNK_FL_ENABLED;
+        auto link_fn = [&]() -> std::optional<book2lab::Effect> {
+            book2lab::Effect e;
+            e.kind = book2lab::Effect::Kind::Link;
+            e.role = "cio2";
+            e.entity = "ov5693_2-0036";
+            e.pad = src_pad->index;
+            e.sink = "ipu3-csi2_0";
+            e.sink_pad = dst_pad->index;
+            e.flags = MEDIA_LNK_FL_ENABLED;
+            return e;
+        };
+        const int admit = core.admit_media_request(MEDIA_IOC_SETUP_LINK, link_fn, recheck);
+        int ioctl_rc = -1;
+        if (admit == 0) {
+            errno = 0;
+            const int r_ioctl = ioctl(cio2_fd, MEDIA_IOC_SETUP_LINK, &desc);
+            ioctl_rc = r_ioctl == 0 ? 0 : -errno;
+            core.settle(ioctl_rc, recheck);
+        }
+        book2lab::Snapshot after;
+        int link_enabled = 0;
+        if (book2lab::read_snapshot(cio2_fd, &after) == 0) {
+            for (const auto &l : after.links) {
+                if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) == MEDIA_LNK_FL_DATA_LINK &&
+                    l.source_id == src_pad->id && l.sink_id == dst_pad->id) {
+                    link_enabled = (l.flags & MEDIA_LNK_FL_ENABLED) != 0 ? 1 : 0;
+                    break;
+                }
+            }
+        }
+        std::string latch_tok = core.latch().empty() ? "none" : book2lab::sanitize_verdict(core.latch());
+        std::replace(latch_tok.begin(), latch_tok.end(), ' ', '_');
+        const std::string line = "RO_LINK rdwr_errno=" + std::to_string(rdwr_errno) +
+                                 " ro_open=ok guard_admit=" + std::to_string(admit) +
+                                 " ioctl_rc=" + std::to_string(ioctl_rc) +
+                                 " guard_latch=" + latch_tok +
+                                 " link_enabled=" + std::to_string(link_enabled) + "\n";
+        const bool wrote = write(5, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+        close(cio2_fd);
+        close(imgu_fd);
+        _exit(wrote ? 0 : 36);
+    }
+    close(verdict[1]);
+    close(report_pipe[1]);
+    g_worker = pid;
+    std::string line;
+    if (!read_line(report_pipe[0], line, 10000))
+        worker_fail("NO_WORKER_REPORT");
+    const std::string verdict_str = read_verdict(verdict[0]);
+    close(verdict[0]);
+    close(report_pipe[0]);
+    int wstatus = 0;
+    if (waitpid(pid, &wstatus, 0) != pid)
+        worker_fail("WORKER_EXIT_TIMEOUT");
+    event(line);
+    event("GUARD " + verdict_str);
+    event("WORKER_EXITED " + (WIFEXITED(wstatus) ? std::to_string(WEXITSTATUS(wstatus)) :
+                              "signal=" + std::to_string(WTERMSIG(wstatus))));
+}
+
 } // namespace
 
 int main()
@@ -1939,6 +2163,8 @@ int main()
         run_stream_case(*c, nodes, tops);
     } else if (const RgbCase *rgb = rgb_case(lab_case)) {
         run_rgb_case(*rgb, nodes, tops);
+    } else if (lab_case == "ro-media-link") {
+        probe_ro_media_link(nodes, tops);
     } else {
         lab_discovery(nodes, tops);
     }

@@ -455,7 +455,7 @@ class VerifierTests(unittest.TestCase):
         self.assertIn("for round in 1 2; do\n", text)
         loop = text.split("for round in 1 2; do\n", 1)[1].split("; do\n", 1)[0]
         listed = loop.replace("\\\n", " ").split("for case in", 1)[1].split()
-        self.assertEqual(sorted(listed), sorted([*rd.CASES, *rd._stream().STREAM_CASES]))
+        self.assertEqual(sorted(listed), sorted([*rd.CASES, *rd._stream().STREAM_CASES, *rd.RGB_CASES]))
 
     def test_readme_case_tables_are_unbroken(self):
         text = (rd.HERE / "README.md").read_text()
@@ -464,7 +464,8 @@ class VerifierTests(unittest.TestCase):
         for i in rows:
             self.assertTrue(lines[i - 1].startswith("|"), f"README line {i + 1} is a table row after a break")
         prose = {"topology", "sim-controls", "stock-baseline"}
-        self.assertEqual({lines[i].split("`")[1] for i in rows}, {*rd.CASES, *rd._stream().STREAM_CASES} - prose)
+        self.assertEqual({lines[i].split("`")[1] for i in rows},
+                         {*rd.CASES, *rd._stream().STREAM_CASES, *rd.RGB_CASES} - prose)
         for name in prose:
             self.assertIn(f"`{name}`", text)
 
@@ -1574,6 +1575,45 @@ class RgbTests(unittest.TestCase):
         for fault in sup_faults:
             self.assertRegex(fault, r"^[a-z0-9-]+$")
             self.assertNotIn("dma-empty-entry", fault)
+
+
+class ProbeTests(unittest.TestCase):
+    """Standalone read-only media-link probe, kept outside the 63-case proof table."""
+
+    def test_ro_media_link_probe_stays_outside_proof_tables_and_verifies_receipt(self):
+        self.assertEqual(rd.PROBE_CASES, ("ro-media-link",))
+        self.assertNotIn("ro-media-link", rd.CASES)
+        self.assertNotIn("ro-media-link", rd._stream().STREAM_CASES)
+        self.assertNotIn("ro-media-link", rd.RGB_CASES)
+        self.assertEqual(rd.case_image("ro-media-link"), ("lab.cpio", ()))
+        prefix = f"{rd.PROTOCOL} {NONCE} "
+        ro_line = "RO_LINK rdwr_errno=13 ro_open=ok guard_admit=0 ioctl_rc=0 guard_latch=none link_enabled=1"
+        good_events = rd.LAB + (ro_line, "GUARD none", "WORKER_EXITED 0")
+        good_effects = ("1 supervisor control canary", "1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1")
+        text = "\n".join(
+            ["[    0.000000] Linux version 7.3.5 (guest)"]
+            + [prefix + e for e in good_events]
+            + [prefix + f"EFFECT {i} {eff}" for i, eff in enumerate(good_effects, 1)]
+            + [prefix + f"EFFECTS_END {len(good_effects)} dropped=0"]
+        ) + "\n"
+        receipt = rd.check_probe(text, NONCE, "ro-media-link", 0)
+        self.assertEqual(receipt.events, good_events)
+        for bad in (
+            text.replace("ioctl_rc=0", "ioctl_rc=-13"),
+            text.replace("link_enabled=1", "link_enabled=0"),
+            text.replace("1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1", "1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x0"),
+        ):
+            with self.assertRaises(ValueError):
+                rd.check_probe(bad, NONCE, "ro-media-link", 0)
+        with self.assertRaises(ValueError):
+            rd.check_probe(text, NONCE, "ro-media-link", 1)
+
+    def test_supervisor_wires_ro_media_link_probe_read_only(self):
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        body = supervisor.split("void probe_ro_media_link(", 1)[1].split("\n}\n", 1)[0]
+        for required in ("BPF_DEVCG_ACC_READ", "0400", "O_RDONLY", "O_RDWR", "GuardCore", "MEDIA_IOC_SETUP_LINK"):
+            self.assertIn(required, body)
+        self.assertNotIn("BPF_DEVCG_ACC_WRITE", body)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ to a simulated register block. The sensors and the ImgU mirror what the
 pinned drivers publish (names, entity functions, pads, link flags,
 capabilities and control ids); the sensors stream through the ported
 driver in the [stream cases](#stream-cases), and the ImgU is a behavioral
-model that streams in two of them. The ported
+model that streams in the ImgU stream cases and in Stage B's RGB cases. The ported
 driver's receiver and video sink pads carry `MEDIA_PAD_FL_MUST_CONNECT`,
 as the pinned driver's do, and a graph record names such a pad
 `must-connect-sink`. Sensor names,
@@ -226,8 +226,8 @@ proxy after the sensor effects. Only the worker's seccomp filter, which
 refuses the proxy's socket pair, then keeps the proxy process from
 starting.
 
-Run the complete set twice, B03's cases and the [stream cases](#stream-cases),
-each case in a fresh emulator instance:
+Run the complete set in two recorded rounds, B03's cases, the [stream cases](#stream-cases),
+and the Stage B RGB cases, each case in a fresh emulator instance:
 
 ```sh
 for round in 1 2; do
@@ -243,7 +243,11 @@ for round in 1 2; do
         cutoff-missing detector-absent detector-uncalibrated \
         imgu-pipe imgu-import imgu-stop-sp0-idle imgu-stop-sp0-term \
         imgu-stop-isp-idle imgu-stop-cleanup imgu-fw-no-binary \
-        imgu-fw-start-fail imgu-subdev-fmt-fail imgu-fw-absent; do
+        imgu-fw-start-fail imgu-subdev-fmt-fail imgu-fw-absent \
+        rgb-burst rgb-twice rgb-env-scrubbed rgb-cfg-unlisted-link \
+        rgb-cfg-imgu-fmt-refused rgb-alloc-refused rgb-start-input-refused \
+        rgb-start-teardown-refused rgb-imgu-css-start-fail rgb-qbuf-sensor-start-fail \
+        rgb-ctrl-unlisted rgb-imgu-stop-timeout rgb-front-halt-never; do
         python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/r$round-$case" "$case" || exit 1
     done
 done
@@ -257,14 +261,16 @@ checkout that ran holds them: `verify_stream.py`, `run_discovery.py`,
 `contract/expected-stream.txt`, `contract/expected-effects.txt`,
 `contract/front.contract` and `../1379-lab-boot/run_guest.py`, whose
 serial helpers both verifiers use. Then come the events and the records.
-Receipts of the first proof predate that line. B03 passes only when each
-of its 22 cases passes in both rounds, and the five B01/B02 cases in
-`scripts/research/1379-lab-boot` still pass on an image built from the
-same revision; the stream cases pass only when each of the 20 passes in
-both rounds from the same build. Keep `build.sha256`, `inputs.sha256`,
-`guest.config` and each case's serial log and verifier output with the
-signed source revision and tool versions. Do not attach a guest image to
-a support issue.
+Receipts of the first proof predate that line. The proof runs 63 cases per
+round across two recorded rounds (22 B03, 20 Stage A stream, 8 Stage B ImgU
+stream, and 13 Stage B RGB = 126 receipts; two recorded rounds do not claim
+round independence until the verifier rejects reuse of a prior round's
+receipts), and the five B01/B02 cases in `scripts/research/1379-lab-boot`
+pass once each on an image built from the same revision (131 proof guest
+runs in total). Keep `build.sha256`, `inputs.sha256`, `guest.config`,
+all build logs, the watcher/run log, and each case's `serial.log`,
+`verified.txt`, `qemu.log`, and `invocation.txt` with the signed source
+revision and tool versions. Do not attach a guest image to a support issue.
 
 ## Stream cases
 
@@ -359,10 +365,36 @@ the supervisor makes the journal directory `/run/book2-lab/journal` (root,
 uid, records them in the reservation, sets the front sensor's VBLANK to its
 maximum, arms the case's faults and starts the launcher as that uid with
 `no_new_privs` and the launcher seccomp filter `F_L` (`SECCOMP_RET_KILL_PROCESS`
-in evidence builds). It prints the launcher's descriptors, its result line,
-the guard's labels, whether the home stayed empty and the verdict file stayed
-the bound one, the ports, the effect dump with each record's process role, and
-the `classify_rgb` replay outcome.
+in evidence builds). Between launches of `rgb-twice` the supervisor resets
+changed granted front-role links back to the contract state as recorded
+supervisor effects and verifies both graphs before starting launch 2. It
+prints the launcher's descriptors, its result line, the guard's labels,
+whether the home stayed empty and the verdict file stayed the bound one,
+the ports, the effect dump with each record's process role, and the
+`classify_rgb` replay outcome.
+
+| Case | Setup | Required result |
+| --- | --- | --- |
+| `rgb-burst` | none | `released`; 4 frames, clean CIO2 `0x1555` and ImgU `0x555555` stops |
+| `rgb-twice` | two launches in one boot, supervisor resets changed front links between them | both `released`; `helper-home.1` and `.2`, new CIO2 and ImgU generations, no holder between |
+| `rgb-env-scrubbed` | `LIBCAMERA_IPA_FORCE_ISOLATION=1` in the launcher's environment | `released`; `run_helper` scrubs env, guard admits bound home and `ipu3` match var |
+| `rgb-cfg-unlisted-link` | first ImgU configure link effect removed from reservation | `hold partial-effects`; guard latches `link`, stops configure cleanly |
+| `rgb-cfg-imgu-fmt-refused` | `imgu-fw-no-binary` | `refused-released`; ImgU input `S_FMT` refused `EINVAL`, post-configure partial graph verified |
+| `rgb-alloc-refused` | ImgU parameters `REQBUFS 4` removed from reservation | `hold partial-effects`; guard latches `reqbufs`, input `REQBUFS 0` closes at exit |
+| `rgb-start-input-refused` | `imgu-subdev-fmt-fail` | `refused-released`; ImgU input `STREAMON` `EINVAL`, full rollback, terminal `0x550000` |
+| `rgb-start-teardown-refused` | `imgu-subdev-fmt-fail`, output rollback `STREAMOFF` removed | `hold partial-effects`; started ImgU nodes close only at descriptor close |
+| `rgb-imgu-css-start-fail` | `imgu-fw-start-fail` | `hold start-cleanup-unverified`; `STREAMON` returns 0, per-frame timeout stops clean, terminal `0x554000` |
+| `rgb-qbuf-sensor-start-fail` | `sensor-start-fail` (one-shot on first CIO2 `QBUF`) | `hold sensor-start-unconfirmed`; gen 1 `sensor-start error -5` (`0x1554`), QBUF retry gen 2 `0x1555` + burst |
+| `rgb-ctrl-unlisted` | deterministic initial start `0x980911=0` effect removed from reservation | `hold partial-effects`; mid-streaming latch, `stopDevice` cancels queued requests cleanly (no `SIGABRT`) |
+| `rgb-imgu-stop-timeout` | `imgu-sp0-idle-timeout` | `hold stop-unconfirmed`; ImgU terminal `0x555559`, `STREAMOFF` returns 0 |
+| `rgb-front-halt-never` | `dma-halt-never` | `hold stop-unconfirmed`; CIO2 terminal `0x1595`, `DMA 0 can not be halted` |
+
+Separately from the 63-case proof table, the standalone guest probe
+`ro-media-link` tests `MEDIA_IOC_SETUP_LINK` on a read-only (`O_RDONLY`)
+media descriptor under `GuardCore` when both media nodes are granted with
+mode `0400` and `BPF_DEVCG_ACC_READ` only (blocking `O_RDWR` with `EACCES`).
+This records a lab fact on pinned `mc-device.c` (`ioctl_info`) without
+making any product claim.
 
 ### RGB sandboxes (`F_L`, `F_H` and Landlock)
 
@@ -443,25 +475,28 @@ For development on the host:
 - `BOOK2_LAB_PROOF` names a proof directory, by default the first proof's
   archive on the lab host, whose path `test_verify_stream.py` holds. A
   host test re-verifies every receipt of its `round*` directories
-  through the runner's two calls and compares each verdict with the
-  receipt's `verified.txt`, and another re-verifies the per-task receipts
+  through the runner's three calls (`check_discovery`, `check_stream`,
+  `check_rgb`) and compares each verdict with the receipt's
+  `verified.txt`, and another re-verifies the per-task receipts
   beside it and compares each verdict with the lines saved after the
   receipt's nonce line, a `judged-by` line left aside. On the default
   path both skip where the directory is absent; a path set in the
   variable must exist, or the first test fails. A proof must hold at
-  least two rounds, as each case runs twice; one with fewer fails
-  before any receipt is re-verified. Each round must hold
-  every case of the runner's B03 table, and with `BOOK2_LAB_PROOF_CASES`
-  set, that many receipts. The rounds must hold the same cases, and all
-  their receipts must name one set of judging files with one set of
-  digests, or none; a receipt naming other files than the runner's
-  current list is refused as such. With `BOOK2_LAB_PROOF_CURRENT` set to
-  any non-empty value, the digests a receipt names must be those of the
-  checkout that runs the test; without it they must only agree. A proof
-  directory that holds a `SHA256SUMS`, as an archived proof does, is held
-  to it: a receipt's `verified.txt` or `serial.log` that it does not list,
-  or that differs from it, fails the test. The proof's `boot/` receipts
-  are not read.
+  least two recorded rounds; one with fewer fails before any receipt is
+  re-verified. Each round must hold every case of the runner's B03
+  table, and with `BOOK2_LAB_PROOF_CASES` set, that many receipts. The
+  rounds must hold the same cases, and all their receipts must name one
+  set of judging files with one set of digests, or none; a receipt
+  naming other files than the runner's current list is refused as such.
+  With `BOOK2_LAB_PROOF_CURRENT` set to any non-empty value, the digests
+  a receipt names must be those of the checkout that runs the test;
+  without it they must only agree. A proof directory that holds a
+  `SHA256SUMS`, as an archived proof does, is held to it both ways:
+  every listed path (normalized, no duplicates, no path escapes) must
+  exist as a regular file on disk, and each receipt's `verified.txt` and
+  `serial.log` (plus `qemu.log` and `invocation.txt` where present) must
+  be listed and match its digest. The proof's `boot/` receipts are not
+  read here.
 - The tests that run the build script or the runner skip where
   `/tmp/opencode` is absent, because both refuse any other scratch.
 
@@ -479,17 +514,21 @@ Limits of the simulator:
   faults on one receiver only.
 - The ImgU streams through a behavioral model, not the pinned driver: its
   output and viewfinder frames are a fixed synthetic transform of the
-  input, its statistics are constants, and it has no firmware, so it never
-  refuses a format for want of a firmware binary as the driver can.
-- No case checks the statistics content: the reports carry only the
-  statistics `buffersize`. No case reaches the ImgU's dummy capture buffer
-  or a disabled capture node, nor an `S_FMT` the pinned driver refuses, a
-  nonzero parameters payload short of the size (completed `ERROR`), an odd
-  size (rounded up) or an out-of-range one (clamped): each was read
-  against the pinned code, not exercised.
+  input, its statistics are constants, and it has no firmware binary (the
+  four `imgu-fw-*` and `imgu-subdev-fmt-fail` cases trigger synthetic
+  refusal paths that mirror pinned driver error paths rather than loading
+  real firmware).
+- No case checks the statistics pixel values: `imgu-pipe` verifies
+  `stats=ok` on the dequeued statistics buffer (`buffersize` and
+  metadata) and the RGB cases pass it to the IPA, while statistics data
+  remain synthetic constants. No case reaches the ImgU's dummy capture
+  buffer or a disabled capture node, nor an `S_FMT` the pinned driver
+  refuses, a nonzero parameters payload short of the size (completed
+  `ERROR`), an odd size (rounded up) or an out-of-range one (clamped):
+  each was read against the pinned code, not exercised.
 - A registration of the ImgU that fails halfway unwinds nothing and leaves
   its earlier nodes registered, as the simulator's other failure paths do.
-  No case reaches it.
+  `imgu-fw-absent` decides before any ImgU node registers.
 - The ImgU model refuses a nonzero offset of a buffer's first
   scatterlist entry, on every queue. The pinned driver refuses a nonzero
   offset of any entry, and a non-last entry whose length is not
@@ -507,14 +546,12 @@ Limits of the simulator:
   buffer `DONE`, unless a stop finds it still held: a stop returns every
   held buffer of its node `ERROR` (`book2_lab_imgu.c:779`), as the pinned
   stop does (`ipu3-v4l2.c:585`).
-- For every format it returns, the input's as well as the capture
-  formats, the model leaves the caller's colorspace, encoding,
-  quantization and transfer function as they came (`imgu_try_pix`,
-  `book2_lab_imgu.c:186-217`). The pinned `imgu_css_fmt_try` returns the
-  format of every queue whose format is not null through
-  `imgu_css_queue_init` (`ipu3-css.c:1722`, `:1800-1811`, the copy back
-  at `:1809`), which sets the colorspace and resets the three others
-  (`ipu3-css.c:120`, the four fields at `:159-163`).
+- In Stage B, `imgu_try_pix` (`book2_lab_imgu.c:284-287`) sets
+  `colorspace` (`V4L2_COLORSPACE_RAW` on input, `V4L2_COLORSPACE_SRGB` on
+  the other four nodes) and resets `ycbcr_enc`, `quantization` and
+  `xfer_func` to their `DEFAULT` values as pinned `imgu_css_queue_init`
+  does (`ipu3-css.c:120`, `:159-163`, `:1722`, `:1800-1811`), and
+  `imgu-pipe` checks the negotiated colorimetry.
 - Four checks can only refuse a correct run, never pass a wrong one, and
   each such refusal is a recorded rerun, never an edit of the expectation:
   `sensor-stop-fail` when a frame record lands between the refused standby
@@ -550,7 +587,9 @@ relative to the releases is unpinned, as in the discovery verifier; and
 a `replace` during an ImgU stream whose input holds a CIO2-exported
 buffer leaves, by vb2's design, that buffer's memory and its device
 reference alive past the CIO2 device's removal until the ImgU's queues
-stop, which the instance's unregister does in its next statement.
+stop, which the instance's unregister does in its next statement (Stage
+B's RGB path imports CIO2 buffers on the ImgU input, and no Stage B case
+replaces the graph during a stream).
 In four paths, each reached by no case, the model does what the pinned
 driver does: a nonzero parameters payload short of the size, queued on a
 disabled node, completes `ERROR` when vb2 hands it to the driver, before
@@ -739,9 +778,47 @@ What the model leaves out:
 light is emitted or measured. The emitter, the cutoff and the detector stand
 for what a consumer must check, not for what a real camera does.
 
-These results, B03's and the stream cases', concern the simulated graph
-and its modeled hardware in this guest only. They say nothing about the
-real Book 2: its graph, its drivers' effects, its streaming, teardown,
+These results, B03's and the stream and RGB cases', concern the simulated
+graph and its modeled hardware in this guest only. They say nothing about
+the real Book 2: its graph, its drivers' effects, its streaming, teardown,
 optical state or authentication. B04 through B11 need their own plan and
 B12 remains a separate attended-device decision; no hardware run or
 reporter contact follows from this result.
+
+Limits of Stage B (RGB side):
+
+- The ImgU is a behavioral model. Its stop stages, firmware states, and
+  faults mirror pinned code paths with synthetic triggers; they are not
+  real ImgU hardware observations.
+- Statistics buffers carry synthetic constants, so convergence, frame
+  digests, and frame timing say nothing about real hardware image quality
+  or latency (G3q).
+- Sensors keep B03's synthetic identities and control ranges; the exact
+  Book 2 unit requires an approved passive inventory.
+- Stages not injected in the guest, with reasons: `acquire` (no ioctl,
+  single client), `IPAIPU3::configure` and `IPAIPU3::start` (cannot fail
+  without changing B03's contract controls or algorithm inputs), the
+  launcher's deadline kill (the helper's 6 s first / 3 s later per-frame
+  wait ends a stall before the launcher's 30 s deadline; host tests cover
+  the launcher kill), and an extra environment entry reaching `/lab/rgb-helper`
+  (requires a widened spawn path; host tests and B03 `ipa-env-override`
+  cover it).
+- ImgU CSS start-cleanup and power state after a failed CSS start are not
+  modeled (`imgu_s_stream` `fail_start_streaming` path), so `rgb-imgu-css-start-fail`
+  ends in `hold start-cleanup-unverified`.
+- CIO2 `REQBUFS`, a `STREAMON` that never starts the driver, a `STREAMOFF`
+  that never stops it, receiver `subscribe`/`unsubscribe`, and the
+  unchanged enable request on the immutable ImgU output link write no
+  driver record in the pinned kernel and are judged by end state (`ports`,
+  open counts, live graphs, and absence of CIO2 start/stop stage records).
+- No IPA route `/proc/<pid>/maps` observation is claimed for the RGB helper;
+  its IPA route is gated inside the helper by `Guard::admitIpaRoute` and
+  confirmed by host tests plus B03's five `ipa-*` cases.
+- `F_L`, `F_H`, and Landlock sets are lab sandboxes only (development `--dev-audit`
+  `type=1326`/`printk` enumeration is a hint, and only kill-mode evidence
+  runs are acceptance); daemon confinement belongs to the product integration design.
+- Stage B covers the front RGB path only: no IR phase, handover to IR,
+  clearance, or optical claim (Stage C and later).
+- The 63 proof cases run in two recorded rounds without claiming round
+  independence until the verifier rejects reuse of a prior round's
+  receipts (Stage A deferred item 58).

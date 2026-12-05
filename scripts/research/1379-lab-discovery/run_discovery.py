@@ -95,6 +95,8 @@ RGB_CASES = {
 DEVELOPMENT_BUILD_LINES = ("development trace build (BOOK2_LAB_DEV_RECORD_ALL): not evidence",
                            "development audit build (BOOK2_LAB_DEV_SECCOMP_LOG): not evidence")
 RGB_EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (supervisor|launcher|helper|kernel|other) (\S.*)")
+# Standalone guest probes (outside the 63-case proof table).
+PROBE_CASES = ("ro-media-link",)
 
 
 @dataclass(frozen=True)
@@ -351,6 +353,53 @@ def check_rgb(text: str, nonce: str, case: str, returncode: int, development: bo
     return Receipt(tuple(events), tuple(effects), ())
 
 
+def check_probe(text: str, nonce: str, case: str, returncode: int) -> Receipt:
+    """Verify a standalone lab-fact probe receipt (outside the 63-case proof table)."""
+    if case not in PROBE_CASES:
+        raise ValueError(f"unknown probe case {case!r}")
+    if returncode != 0:
+        raise ValueError(f"guest failed ({returncode=})")
+    if KERNEL_FAULT.search(text):
+        raise ValueError("kernel fault or warning report in serial log")
+    prefix = f"{PROTOCOL} {nonce} "
+    events, effects, end = [], [], None
+    for line in receipt_lines(text):
+        if not line.startswith("BOOK2_"):
+            continue
+        if NON_PRINTABLE.search(line):
+            raise ValueError("control character in receipt line")
+        if not line.startswith(prefix) or end is not None:
+            raise ValueError("unexpected receipt nonce, protocol, or record after effect dump")
+        body = line[len(prefix):]
+        if (match := EFFECT.fullmatch(body)) is not None:
+            if int(match[1]) != len(effects) + 1:
+                raise ValueError("effect sequence gap or duplicate")
+            if match[3] not in ("supervisor", "worker"):
+                raise ValueError(f"effect from unexpected role {match[3]}")
+            effects.append(f"{match[2]} {match[3]} {match[4]}")
+        elif (match := END.fullmatch(body)) is not None:
+            if int(match[1]) != len(effects) or int(match[2]) != 0:
+                raise ValueError("effect count mismatch or dropped records")
+            end = match
+        elif effects:
+            raise ValueError(f"event after the effect dump began: {body}")
+        else:
+            events.append(body)
+    if end is None:
+        raise ValueError("missing effect dump")
+    want_events = LAB + (
+        "RO_LINK rdwr_errno=13 ro_open=ok guard_admit=0 ioctl_rc=0 guard_latch=none link_enabled=1",
+        "GUARD none",
+        "WORKER_EXITED 0",
+    )
+    if tuple(events) != want_events:
+        raise ValueError(f"unexpected probe events for {case}: {tuple(events)}")
+    want_effects = ("1 supervisor control canary", "1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1")
+    if tuple(effects) != want_effects:
+        raise ValueError(f"unexpected probe effects for {case}: {tuple(effects)}")
+    return Receipt(tuple(events), tuple(effects), ())
+
+
 def _stream():
     # verify_stream imports this module, so it is imported where a stream case is looked up.
     import verify_stream
@@ -364,10 +413,10 @@ def case_timeout(case: str) -> int:
 
 
 def case_image(case: str) -> tuple[str, tuple[str, ...]]:
-    """The image and kernel parameters of a B03 case or a stream case."""
+    """The image and kernel parameters of a B03 case, stream case, RGB case, or standalone probe."""
     if case in CASES:
         return CASES[case].image, CASES[case].params
-    if case in RGB_CASES:
+    if case in RGB_CASES or case in PROBE_CASES:
         return "lab.cpio", ()
     if case in _stream().STREAM_CASES:
         params = ("book2_lab_sim.imgu_absent=1",) if case == "imgu-fw-absent" else ()
@@ -379,7 +428,7 @@ def qemu_args(kernel: Path, initramfs: Path, serial: Path, case: str, nonce: str
     for path in (kernel, initramfs, serial):
         if not path.is_relative_to("/tmp/opencode") or re.fullmatch(r"/[a-zA-Z0-9._/-]+", str(path)) is None:
             raise ValueError("QEMU input/output paths must be plain absolute scratch paths")
-    known = case in CASES or case in RGB_CASES or case in _stream().STREAM_CASES
+    known = case in CASES or case in RGB_CASES or case in PROBE_CASES or case in _stream().STREAM_CASES
     if not known or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError("invalid discovery case or nonce")
     image, params = case_image(case)
@@ -493,6 +542,8 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         verified = check_discovery(read_serial(serial), nonce, case, result.returncode, digest)
     elif case in RGB_CASES:
         verified = check_rgb(read_serial(serial), nonce, case, result.returncode, development=development)
+    elif case in PROBE_CASES:
+        verified = check_probe(read_serial(serial), nonce, case, result.returncode)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
     if (after := judged_by()) != judges:

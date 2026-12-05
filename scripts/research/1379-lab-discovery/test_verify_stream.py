@@ -1,6 +1,7 @@
 import hashlib
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import subprocess
@@ -34,7 +35,7 @@ def proof_or_skip(test, path, explicit):
 
 
 def reverify_receipt(directory):
-    """Re-verifies the receipt in DIRECTORY, named for its case, through the runner's two calls, and compares
+    """Re-verifies the receipt in DIRECTORY, named for its case, through the runner's three calls, and compares
     the verdict with its verified.txt. Returns the judges the receipt names, a frozenset of (file, digest)
     pairs, or None if it names none. A line naming other files than the current list is refused as such,
     before the verdict."""
@@ -59,6 +60,8 @@ def reverify_receipt(directory):
         if len(digests) > 1:
             raise ValueError(f"{directory}: two IPA digests")
         verdict = rd.check_discovery(text, header[1], case, 0, digests.pop() if digests else "0" * 64)
+    elif case in rd.RGB_CASES:
+        verdict = rd.check_rgb(text, header[1], case, 0)
     else:
         verdict = vs.check_stream(text, header[1], case, 0)
     if list(verdict.events + verdict.effects) != body:
@@ -67,27 +70,41 @@ def reverify_receipt(directory):
 
 
 def check_archive(proof, rounds):
-    """Holds each receipt's verified.txt and serial.log under ROUNDS to PROOF's SHA256SUMS, the sha256sum
-    output with relative paths that the plan's procedure writes when it archives a proof, and the reverse:
-    every receipt file the SHA256SUMS lists under a round must be on disk, and no path is listed twice."""
+    """Holds PROOF's SHA256SUMS to disk both ways: every listed path (normalized, no duplicates, no path
+    escapes) must exist as a regular file, and every receipt's verified.txt and serial.log (plus qemu.log and
+    invocation.txt when present) under ROUNDS must be listed and match its recorded digest."""
     listed = {}
     for line in (proof / "SHA256SUMS").read_text().splitlines():
         match = re.fullmatch(r"([0-9a-f]{64})  (?:\./)?(\S.*)", line)
         if match is None:
             raise ValueError(f"{proof}: malformed SHA256SUMS line: {line}")
-        if match[2] in listed:
-            raise ValueError(f"{proof}: {match[2]} is listed twice in the proof's SHA256SUMS")
-        listed[match[2]] = match[1]
+        raw = match[2]
+        if raw.startswith("/") or ".." in Path(raw).parts:
+            raise ValueError(f"{proof}: unsafe path in SHA256SUMS: {raw}")
+        norm = posixpath.normpath(raw)
+        if norm in (".", "..") or norm.startswith("../"):
+            raise ValueError(f"{proof}: unsafe path in SHA256SUMS: {raw}")
+        if norm in listed:
+            raise ValueError(f"{proof}: {norm} is listed twice in the proof's SHA256SUMS")
+        listed[norm] = match[1]
     for path in sorted(listed):
-        if re.fullmatch(r"round[0-9]+/[^/]+/(?:verified\.txt|serial\.log)", path) and not (proof / path).is_file():
+        target = proof / path
+        if target.is_symlink() or not target.is_file():
             raise ValueError(f"{proof}: {path} is listed in the proof's SHA256SUMS but missing")
     for round_ in rounds:
         for receipt in sorted(p for p in round_.iterdir() if p.is_dir()):
-            for name in ("verified.txt", "serial.log"):
-                path = str((receipt / name).relative_to(proof))
+            names = ["verified.txt", "serial.log"]
+            for opt in ("qemu.log", "invocation.txt"):
+                if os.path.lexists(receipt / opt):
+                    names.append(opt)
+            for name in names:
+                target = receipt / name
+                path = str(target.relative_to(proof))
+                if target.is_symlink() or not target.is_file():
+                    raise ValueError(f"{proof}: {path} is not a regular file")
                 if path not in listed:
                     raise ValueError(f"{proof}: {path} is not listed in the proof's SHA256SUMS")
-                if hashlib.sha256((receipt / name).read_bytes()).hexdigest() != listed[path]:
+                if hashlib.sha256(target.read_bytes()).hexdigest() != listed[path]:
                     raise ValueError(f"{proof}: {path} does not match the proof's SHA256SUMS")
 
 
@@ -1533,13 +1550,39 @@ class ProofTests(unittest.TestCase):
         reverify_proof(self.proof, **{"required": (), **options})
 
     def receipt(self, round_, case, judges, nonce=NONCE):
-        serials = {"stream-ir": lambda: stream_ir(nonce=nonce),
-                   "stream-front": lambda: serial("stream-front", records(
-                       "stream-front", frames(port=0, size=lambda seq: 6469632)), nonce=nonce)}
+        if case in rd.RGB_CASES:
+            spec = rd.RGB_CASES[case]
+            prefix = f"{rd.PROTOCOL} {nonce} "
+            events = list(rd.PREFIX) + ["VBLANK 63591", "RESERVED"] + [f"FAULT_ARMED {f}" for f in spec.faults]
+            for n in range(1, spec.launches + 1):
+                events += [
+                    f"HOME_BOUND {n}",
+                    "LAUNCHER_FDS 0,1,2,3",
+                    f"HELPER launch={n} exited {spec.launcher_exit} stages=1,2,3 stop=0 frames=4 seq=0,1,2,3 digest={'a' * 64}",
+                    "GUARD discovery admit",
+                    f"BOUND_CHECK {n} home=empty verdict=same",
+                    f"PORTS 0 sensor={spec.front_port} receiver=0 backend=0",
+                    *(f"PORTS {p} sensor=off receiver=0 backend=0" for p in range(1, 4)),
+                    f"RGB_PHASE {spec.outcomes[n - 1]}",
+                    f"LAUNCHER_EXITED {spec.launcher_exit}",
+                ]
+            recs = _rgb_case_records(case)
+            text = "\n".join(
+                ["[    0.000000] Linux version 7.3.5 (guest)"]
+                + [prefix + e for e in events]
+                + [prefix + f"EFFECT {i} 1 {rec}" for i, rec in enumerate(recs, 1)]
+                + [prefix + f"EFFECTS_END {len(recs)} dropped=0"]
+            ) + "\n"
+            verdict = rd.check_rgb(text, nonce, case, 0)
+        else:
+            serials = {"stream-ir": lambda: stream_ir(nonce=nonce),
+                       "stream-front": lambda: serial("stream-front", records(
+                           "stream-front", frames(port=0, size=lambda seq: 6469632)), nonce=nonce)}
+            text = serials[case]()
+            verdict = vs.check_stream(text, nonce, case, 0)
         directory = self.proof / round_ / case
         directory.mkdir(parents=True)
-        (directory / "serial.log").write_text(serials[case]())
-        verdict = vs.check_stream(serials[case](), nonce, case, 0)
+        (directory / "serial.log").write_text(text)
         lines = [f"{nonce} {case}"] + ([judges] if judges else []) + list(verdict.events + verdict.effects)
         (directory / "verified.txt").write_text("\n".join(lines) + "\n")
         return directory
@@ -1754,6 +1797,58 @@ class ProofTests(unittest.TestCase):
         with self.assertRaisesRegex(self.failureException, "BOOK2_LAB_PROOF names"):
             proof_or_skip(self, absent, explicit=True)
         self.assertEqual(proof_or_skip(self, self.proof, explicit=True), self.proof)
+
+    def test_rgb_receipts_reverify_in_a_proof_and_tampering_fails(self):
+        line = rd.judged_by()
+        for round_ in ("round1", "round2"):
+            self.receipt(round_, "stream-ir", line)
+            self.receipt(round_, "rgb-burst", line)
+        self.archive()
+        self.verify(current=True, required=("stream-ir", "rgb-burst"), count=2)
+        # Tampering an RGB receipt or its serial log fails re-verification or archive check.
+        serial_path = self.proof / "round1" / "rgb-burst" / "serial.log"
+        original_serial = serial_path.read_text()
+        serial_path.write_text(original_serial + f"{rd.PROTOCOL} {NONCE} AUDIT stray\n")
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+            self.verify(current=True, required=("stream-ir", "rgb-burst"), count=2)
+        serial_path.write_text(original_serial)
+        (self.proof / "SHA256SUMS").unlink()
+        verified_path = self.proof / "round2" / "rgb-burst" / "verified.txt"
+        verified_path.write_text(verified_path.read_text().replace("RGB_PHASE released", "RGB_PHASE refused-released"))
+        with self.assertRaisesRegex(ValueError, "differs from its verified.txt"):
+            self.verify(current=True, required=("stream-ir", "rgb-burst"), count=2)
+
+    def test_check_archive_enforces_all_listed_files_normalized_duplicates_and_optional_logs(self):
+        line = rd.judged_by()
+        self.proof_of(line)
+        (self.proof / "build.sha256").write_text("0" * 64 + "  bzImage\n")
+        for round_ in ("round1", "round2"):
+            (self.proof / round_ / "stream-ir" / "qemu.log").write_text("")
+            (self.proof / round_ / "stream-ir" / "invocation.txt").write_text("QEMU emulator version 11.1.4\n")
+        self.archive()
+        self.verify()
+        # Any listed file (even outside round*) missing from disk fails two-way check_archive.
+        (self.proof / "build.sha256").unlink()
+        with self.assertRaisesRegex(ValueError, r"build\.sha256 is listed in the proof's SHA256SUMS but missing"):
+            self.verify()
+        (self.proof / "build.sha256").write_text("0" * 64 + "  bzImage\n")
+        # Normalized duplicate entry (round1//stream-ir/serial.log vs ./round1/stream-ir/serial.log) fails.
+        sums = self.proof / "SHA256SUMS"
+        original_sums = sums.read_text()
+        dup = next(l for l in original_sums.splitlines() if l.endswith("./round1/stream-ir/serial.log"))
+        sums.write_text(original_sums + dup.replace("./round1/", "round1//") + "\n")
+        with self.assertRaisesRegex(ValueError, r"round1/stream-ir/serial\.log is listed twice"):
+            self.verify()
+        # Removing qemu.log from SHA256SUMS while it sits in the receipt directory fails.
+        sums.write_text("".join(l for l in original_sums.splitlines(keepends=True)
+                                if not l.endswith("./round1/stream-ir/qemu.log\n")))
+        with self.assertRaisesRegex(ValueError, r"round1/stream-ir/qemu\.log is not listed"):
+            self.verify()
+        # Modifying invocation.txt after archiving fails.
+        sums.write_text(original_sums)
+        (self.proof / "round2" / "stream-ir" / "invocation.txt").write_text("tampered\n")
+        with self.assertRaisesRegex(ValueError, r"round2/stream-ir/invocation\.txt does not match"):
+            self.verify()
 
     def test_the_proof_receipts_still_verify(self):
         # Every receipt of every round of the proof under PROOF, through the runner's two calls, equals its

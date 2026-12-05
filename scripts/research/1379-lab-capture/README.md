@@ -535,39 +535,37 @@ plan must resolve.
   `HOME` and `XDG_CONFIG_HOME` both name one record's empty directory and
   `LIBCAMERA_PIPELINES_MATCH_LIST=ipu3` is set, each once, with no other
   `LIBCAMERA_*` entry. Without the record the rule above is unchanged.
-- The worker's seccomp filter kills `fork`, allows `clone` only with
-  `CLONE_THREAD`, and admits ioctls only from `kDiscoveryRequests`
-  (`discovery_supervisor.cpp:385-435`); the worker's second stage kills
-  every `execve` (`discovery_worker.cpp:46-60`). A worker that spawns a
-  helper needs at least process creation, `execve` of the fixed helper path,
-  `memfd_create`, `ftruncate`, `fcntl`, `pidfd_open`, `pidfd_send_signal`,
-  `kill` (`Child::kill` when `pidfd_open` fails, in `run_helper` of
-  `src/helper/spawn.rs`), `wait4`, `clock_nanosleep` (the
-  `std::thread::sleep` between two polls of the bounded reap,
-  `reap_within` there), `socketpair`, `setsockopt`
-  (`SO_PASSCRED`) and socket I/O,
-  `setrlimit`, `close_range`, `fsync`, `renameat2`, `unlinkat`, `mkdirat`
-  and the `chmod` family (`fchmod` through `set_permissions` in
-  `write_synced`, which `write_record` and `create_file` share, and
-  `fchmodat2` in `create_dir` of `src/journal.rs`, which glibc issues for
-  `fchmodat` with `AT_SYMLINK_NOFOLLOW`; the pinned kernel has it at
-  `fs/open.c:741`), and its ioctl list
-  needs the capture requests. The
-  helper's own syscall and ioctl set is still to be enumerated, as the
-  design's open items say.
-- The guard is called only from `match()` and `registerCameras()`:
-  `configure()`, `start()` and `stop()` are uncovered, as the design's
-  section 3 requires them to be.
+- The worker's seccomp filter in stage A killed `fork`, allowed `clone`
+  only with `CLONE_THREAD`, and admitted ioctls only from
+  `kDiscoveryRequests` (`discovery_supervisor.cpp:385-435`); the worker's
+  second stage killed every `execve` (`discovery_worker.cpp:46-60`). In
+  rung 2 stage B, `rgb-helper/rgb_helper_sandbox.cpp` defines both `F_L`
+  (`launcher_filter()`, admitting `/lab/rgb-phase` process creation,
+  `ftruncate`, `AF_UNIX` `socketpair`, `SOL_SOCKET`/`SO_PASSCRED`
+  `setsockopt`, `capget`, `landlock_*`, `guard_requests()`, `TCGETS2 -> ENOTTY`)
+  and its subset `F_H` (`helper_filter()`, plus Landlock `landlock_rules()`);
+  both run in `SECCOMP_RET_KILL_PROCESS` form across all 13 `RGB_CASES`. The
+  worker binary's remaining filesystem/journal syscalls (`fsync`, `renameat2`,
+  `unlinkat`, `mkdirat`, `chmod` family, `setrlimit`, `close_range`) stay for
+  stage C.
+- In stage A the guard was called only from `match()` and `registerCameras()`.
+  In stage B, `libcamera/book2-lab.patch` extends `Guard` to
+  `PipelineHandlerIPU3::configure()`, `start()`, and `stopDevice()`,
+  skips already-disabled pipe links in `configure()`'s reset, and cancels
+  remaining `queuedRequests_` on a failed `stopDevice()` after a latched
+  `STREAMOFF`.
 - The C++ reservation parser refuses unknown records in `parse()`
   (`lab_contract.cpp:284-418`), so it must learn the `ir` and `state`
-  records before the supervisor writes them.
-- The supervisor gives the worker four pipes and a log file, and persists no
-  hold (`discovery_supervisor.cpp:502-592`); its `read_line` reads at most
-  256 bytes (`:451-475`), and the lab operation line is 387 bytes; it writes
-  the reservation without fsync (`:723-734`). It must send the operation
-  line, raise that limit to 512, answer the clearance, ports and phase
-  lines, keep the journal directory across a follow-up start, and persist
-  holds.
+  records before the supervisor writes them in stage C (in stage B it
+  learned `helper-home`, `guard-verdict`, and `effect <configure|start|stop>`).
+- The supervisor gives the discovery worker four pipes and a log file, and
+  persists no hold (`discovery_supervisor.cpp:502-592`); its `read_line`
+  reads at most 256 bytes (`:451-475`), and the lab operation line is 387
+  bytes; it writes the reservation without fsync (`:723-734`). Stage B adds
+  the `/lab/rgb-phase` launch path (`32 s`/longer result wait on descriptor 1,
+  params on descriptor 3, `/run/book2-lab/journal` `0711`); stage C still
+  needs the full-operation worker launch, operation line, clearance, holds,
+  and `ir`/`state` records.
 - Closing a video descriptor makes the kernel stop the stream. This rung
   therefore parks every open node in `Exit::Hold { parked }` instead of
   dropping it. The rung 2 binary must keep `parked` alive and block until
@@ -577,32 +575,35 @@ plan must resolve.
   supervisor must engage the modeled cutoff at once, keep it engaged, and
   end the worker only through the guest's shutdown.
 - There is no cancellation in this rung and no worker-to-helper `stop`
-  message. The design's cancel path is a rung 2 or product decision.
+  message. The design's cancel path is a stage C or product decision.
 - The observer's stage record format, its binding fields, the terminal
-  stage bitmap and the supervisor's validator for them are all new: this
-  rung's worker only waits for `phase-confirmed` and never reads an observer
-  record.
-- The helper's home is made through the held journal directory, but the
-  helper still receives it only as a path in `HOME` and
-  `XDG_CONFIG_HOME`; a journal path replaced after the start names
-  another directory to the helper. Rung 2 decides whether the helper gets
-  a descriptor instead.
+  stage bitmap and the classifier for them are implemented in stage A/B
+  for CIO2, ImgU, and the RGB phase (`classify_rgb`); the rung 1 worker
+  crate still waits for `phase-confirmed` until stage C wires it into the
+  guest operation.
+- The helper's home is made through the held journal directory, but in
+  stage B the helper still receives it only as a path in `HOME` and
+  `XDG_CONFIG_HOME` (alongside `helper-home`/`guard-verdict` records bound
+  to `/run/book2-lab/journal` in stage B); stage C decides whether the
+  helper gets a descriptor instead.
 - When `resolve`'s rename succeeds and the directory sync after it fails,
   the operation holds `resolve-failed`, but the next start sees a
   resolved attempt and refuses `journal-used` instead of holding
   `unresolved-attempt`. No device is touched either way; making the next
-  start hold needs a two-step resolve, left to rung 2.
+  start hold needs a two-step resolve, left to stage C.
 - The helper path and uid are parameters here so the library can be tested;
-  the rung 2 binary must compile in both and refuse any other.
-- The simulator has no streaming and no strobe, and its OV7251 gain control
-  is `V4L2_CID_GAIN` (`book2_lab_sim.c:245-301`). Its module is
-  `GPL-2.0-or-later` today and becomes `GPL-2.0 only` when CIO2 code is
-  ported.
-- The worker binary, its `main.rs`, its fd contract in the image, and a
-  `/dev/null` rule for the helper's device group are new. The real C++
-  helper and the guest are not in this rung either.
-- The Linux `988117cc` and libcamera `df8e348d` trees, their builds and
-  `kbuild` were lost with the 2026-11-28 reboot and are rebuilt for rung 2.
+  stage B's `examples/rgb_phase.rs` compiles in `/lab/rgb-helper` and uid `0`
+  before calling `rgb_phase::run` (leaving only the full-operation worker
+  binary for stage C).
+- Stage A ported pinned `ipu3-cio2` (`GPL-2.0`) and added the behavioral ImgU
+  model and OV7251 strobe/optics model (`V4L2_CID_FLASH_STROBE_OE`, `0xaa`
+  cache); stage B set pinned ImgU colorimetry, `stats=ok`, buffer/stream
+  records, ImgU stop stage bitmaps, and firmware/start refusal fixtures.
+- Stage B added `/lab/rgb-helper`, `/lab/rgb-phase`, `CONFIG_SECURITY_LANDLOCK=y`,
+  and the `/dev/null` device-cgroup rule for the helper's stdio; stage C adds
+  the full-operation Rust worker binary and its fd contract.
+- The Linux `988117cc` and libcamera `df8e348d` trees were rebuilt offline
+  on Archhost (`build_discovery_guest.sh`).
 - The worker binary must know the journal path before the operation line
   arrives, as it must for the helper, and must supply the bound for the
   operation line itself, because `control-ms` is a field of that line.
@@ -629,11 +630,12 @@ plan must resolve.
 - The helper inherits the worker's working directory, umask, signal mask
   and ignored signals (std resets only `SIGPIPE`); the design lists none of
   them.
-- The helper's control messages and its stderr are discarded (the match
-  on the helper's outcome in `rgb_phase` of `src/operation.rs`): an exit 0
-  with a `stop-report partial` or `refused` message counts as `done`, as
-  the Formats outcome table keys on the exit code and the frames. Rung 2
-  decides who reads them and whether such a message refuses.
+- The helper's control messages and its stderr are discarded in
+  `src/operation.rs` (`rgb_phase`): an exit 0 with a `stop-report partial` or
+  `refused` message counts as `done` in `operation.rs`. Stage B's launcher
+  (`src/rgb_phase.rs`, D3) fails on any non-0 `stop-report` code (`failed`)
+  and `classify_rgb` decides only from driver/model records; stage C decides
+  whether `operation.rs` also rejects non-0 `stop-report` codes.
 - The pinned `ipu3-cio2.c` (lines 1518-1519 and 1529) marks its sink pads
   `MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT`. Decided in rung 2's
   stage A: both graph-record parsers name such a pad `must-connect-sink`,

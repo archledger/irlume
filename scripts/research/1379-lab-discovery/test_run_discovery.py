@@ -971,7 +971,9 @@ class DevelopmentModeTests(unittest.TestCase):
         # A development macro in the environment is refused before anything is built, whatever the mode.
         for env in ({"CXXFLAGS": "-DBOOK2_LAB_DEV_RECORD_ALL"}, {"CPPFLAGS": "-DBOOK2_LAB_DEV_SECCOMP_LOG"},
                     {"CFLAGS": "-O2 -DBOOK2_LAB_DEV_ANYTHING"}, {"KCFLAGS": "-DBOOK2_LAB_DEV_RECORD_ALL"},
-                    {"BOOK2_LAB_DEV_RECORD_ALL": "1"}):
+                    {"BOOK2_LAB_DEV_RECORD_ALL": "1"},
+                    {"BOOK2_LAB_DEV_RECORD_ALL": "1",
+                     **{f"Z_LARGE_ENV_PAD_{i}": "x" * 65536 for i in range(4)}}):
             for options in (("--kernel-only",), ("--kernel-only", "--dev-trace")):
                 result = run_build(root, linux, libcamera, root / "refused", *options, env=env, timeout=60)
                 self.assertNotEqual(result.returncode, 0, (env, options))
@@ -1338,7 +1340,8 @@ def _sample_rgb_records(case: str) -> list[str]:
 
 def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=(), drop=None, effects=None,
                labels=("GUARD discovery admit", "GUARD configure admit"), audit=None, log=(), outcomes=None,
-               fds="0,1,2,3", bound=None, helper_fmt=None, ports0=None, dropped=0, end_count=None):
+               fds="0,1,2,3", bound=None, helper_fmt=None, ports0=None, dropped=0, end_count=None,
+               halt_line=True):
     """A receipt of an RGB case as the supervisor prints it."""
     spec = rd.RGB_CASES[case]
     faults = spec.faults if faults is None else faults
@@ -1347,8 +1350,12 @@ def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=
     nlaunches = spec.launches if launches is None else launches
     for n in range(1, nlaunches + 1):
         outc = outcomes[(n - 1) % len(outcomes)]
-        hl = (f"HELPER launch={n} exited {spec.launcher_exit} stages=1,2,3 stop=0 frames=4 seq=0,1,2,3 digest={'a' * 64}"
-              if helper_fmt is None else helper_fmt.format(n=n))
+        if helper_fmt is not None:
+            hl = helper_fmt.format(n=n)
+        elif spec.launcher_exit == 0:
+            hl = f"HELPER launch={n} exited 0 stages=1,2,3 stop=0 frames=4 seq=0,1,2,3 digest={'a' * 64}"
+        else:
+            hl = f"HELPER launch={n} exited {spec.launcher_exit} stages=1,2,3 stop=none frames=0 seq=- digest=-"
         bc = f"BOUND_CHECK {n} home=empty verdict=same" if bound is None else bound.format(n=n)
         p0 = f"PORTS 0 sensor={spec.front_port} receiver=0 backend=0" if ports0 is None else ports0
         events += [f"HOME_BOUND {n}", f"LAUNCHER_FDS {fds}", hl,
@@ -1361,7 +1368,10 @@ def rgb_serial(case="rgb-burst", nonce=NONCE, launches=None, faults=None, extra=
     if drop is not None:
         events = [e for e in events if not e.startswith(drop)]
     prefix = f"{rd.PROTOCOL} {nonce} "
-    lines = ["[    0.000000] Linux version 7.3.5 (guest)"] + [prefix + e for e in events]
+    lines = ["[    0.000000] Linux version 7.3.5 (guest)"]
+    if case == "rgb-front-halt-never" and halt_line:
+        lines.append("[   22.630175] ipu3-cio2 book2-lab-cio2.1: DMA 0 can not be halted")
+    lines += [prefix + e for e in events]
     recs = _sample_rgb_records(case) if effects is None else list(effects)
     lines += [prefix + f"EFFECT {i} 1 {rec}" for i, rec in enumerate(recs, 1)]
     cnt = len(recs) if end_count is None else end_count
@@ -1435,6 +1445,7 @@ class RgbTests(unittest.TestCase):
     def test_supervisor_wires_rgb_classifier_and_case_mutations(self):
         supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
         launch = supervisor.split("void run_launch(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("ev.launch = n;", launch)
         self.assertIn("book2lab::rgb_launch_helper_tgid(", launch)
         self.assertIn("book2lab::classify_rgb(", launch)
         self.assertIn("book2lab::format_rgb_outcome(outcome)", launch)
@@ -1504,6 +1515,24 @@ class RgbTests(unittest.TestCase):
             "wrong front port": (rgb_serial(ports0="PORTS 0 sensor=off receiver=0 backend=0"), "rgb-burst", 0),
             "effects counted wrong": (rgb_serial(end_count=1), "rgb-burst", 0),
             "wrong stream record": (rgb_serial(effects=wrong_driver_record), "rgb-burst", 0),
+            "wrong effect instance": (rgb_serial().replace("EFFECT 1 1 ", "EFFECT 1 2 ", 1), "rgb-burst", 0),
+            "zero effect instance": (rgb_serial().replace("EFFECT 1 1 ", "EFFECT 1 0 ", 1), "rgb-burst", 0),
+            "missing halt-never diagnostic": (rgb_serial("rgb-front-halt-never", halt_line=False),
+                                              "rgb-front-halt-never", 0),
+            "unexpected halt-never diagnostic": (
+                rgb_serial("rgb-burst").replace("(guest)\n",
+                                                "(guest)\n[   22.630175] ipu3-cio2 book2-lab-cio2.1: DMA 0 can not be halted\n",
+                                                1),
+                "rgb-burst", 0),
+            "helper frames mismatch imgu frames": (rgb_serial("rgb-burst").replace("frames=4 ", "frames=5 ", 1),
+                                                    "rgb-burst", 0),
+            "rgb-twice launch 2 frames mismatch": (
+                rgb_serial("rgb-twice").replace("HELPER launch=2 exited 0 stages=1,2,3 stop=0 frames=4 ",
+                                                "HELPER launch=2 exited 0 stages=1,2,3 stop=0 frames=5 ", 1),
+                "rgb-twice", 0),
+            "nonzero exit with nonzero frames": (
+                rgb_serial("rgb-cfg-unlisted-link").replace("frames=0 ", "frames=4 ", 1),
+                "rgb-cfg-unlisted-link", 0),
             "landlock permission denied": (rgb_serial(log=("open /etc/passwd: Permission denied",)), "rgb-burst", 0),
             "landlock eacces": (rgb_serial(log=("EACCES on /run/book2-lab",)), "rgb-burst", 0),
             "helper refused eacces": (rgb_serial(log=("rgb-helper: refused at stage 2 (-13)",)), "rgb-burst", 0),

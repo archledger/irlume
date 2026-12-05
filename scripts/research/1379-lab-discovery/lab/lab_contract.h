@@ -217,11 +217,13 @@ Verdict check_helper_environment(const Reservation &r, const char *const *envp,
                                  const std::vector<std::string> &config_paths, uint32_t *ordinal);
 // Makes the journal directory, mode 0711, owned by the caller, and for each
 // launch 1 to `launches` an empty home (0700) and an empty verdict file
-// (0600), both owned by `uid`, with their records: helper-home.<n> and
-// guard-verdict.<n>, the home's record naming `uid`. Refuses a journal that
-// already exists, and no launch at all; *out is filled only on success.
+// (0600), owned by `uid` and `gid` (defaulting to `uid`), with their
+// records: helper-home.<n> and guard-verdict.<n>, the home's record naming
+// `uid`. Refuses a journal that already exists, and no launch at all; *out
+// is filled only on success.
 Verdict make_launch_bindings(const std::string &journal, uint32_t launches, uint32_t uid,
-                             std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out);
+                             std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out,
+                             std::optional<uint32_t> gid = std::nullopt);
 // The recorded verdict file opened for appending, never through a symbolic
 // link and never created; -1 unless the descriptor is the recorded inode.
 int open_bound_verdict(const BoundPath &verdict);
@@ -360,6 +362,7 @@ std::string format_rgb_outcome(const RgbOutcome &o);
 
 // Trusted supervisor observations for one RGB launch plus the advisory guard label.
 struct RgbEvidence {
+    uint32_t launch = 1;
     bool launcher_exited_ok = false;
     int launcher_exit_code = -1;
     std::string helper_line;  // text after "HELPER "

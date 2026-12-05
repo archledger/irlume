@@ -1681,6 +1681,7 @@ void run_launch(const RgbCase &c, const book2lab::Reservation &r, const std::vec
         pos = end + 1;
     }
     book2lab::RgbEvidence ev;
+    ev.launch = n;
     ev.launcher_exited_ok = WIFEXITED(wstatus);
     ev.launcher_exit_code = ev.launcher_exited_ok ? WEXITSTATUS(wstatus) : -1;
     ev.helper_line = line;

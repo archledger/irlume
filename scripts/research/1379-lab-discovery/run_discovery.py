@@ -298,9 +298,15 @@ def check_rgb(text: str, nonce: str, case: str, returncode: int, development: bo
         raise ValueError(f"guest failed ({returncode=})")
     if KERNEL_FAULT.search(text):
         raise ValueError("kernel fault or warning report in serial log")
+    lines = receipt_lines(text)
+    if case == "rgb-front-halt-never":
+        if not any(_stream().CANNOT_HALT.fullmatch(line) for line in lines):
+            raise ValueError("rgb-front-halt-never: the driver's line 'can not be halted' is missing from the serial log")
+    elif "can not be halted" in text:
+        raise ValueError(f"{case}: unexpected halt failure: 'can not be halted' in the serial log")
     prefix = f"{PROTOCOL} {nonce} "
     events, effects, eff_records, end = [], [], [], None
-    for line in receipt_lines(text):
+    for line in lines:
         if not line.startswith("BOOK2_"):
             continue
         if NON_PRINTABLE.search(line):
@@ -312,6 +318,8 @@ def check_rgb(text: str, nonce: str, case: str, returncode: int, development: bo
             match = RGB_EFFECT.fullmatch(body)
             if match is None or int(match[1]) != len(effects) + 1:
                 raise ValueError(f"malformed or out-of-order effect record: {body[:80]}")
+            if match[2] != "1":
+                raise ValueError(f"effect of instance {match[2]}: an RGB case runs on instance 1")
             if match[3] in ("launcher", "other"):
                 raise ValueError(f"effect from disallowed role {match[3]}: {body[:80]}")
             effects.append(body)
@@ -340,7 +348,7 @@ def check_rgb(text: str, nonce: str, case: str, returncode: int, development: bo
         pattern += "\n" + "\n".join((
             f"HOME_BOUND {n}",
             r"LAUNCHER_FDS 0,1,2,3",
-            rf"HELPER launch={n} exited {spec.launcher_exit} \S.*(\nLAUNCHERLOG .*)*",
+            rf"HELPER launch={n} exited {spec.launcher_exit} stages=[0-9,-]+ stop=(?:0|none|[0-9]+) frames=[0-9]+ seq=(?:-|[0-9,]+) digest=(?:-|[0-9a-f]{{64}})(\nLAUNCHERLOG .*)*",
             r"(GUARD \S.*\n)*GUARD \S.*",
             rf"BOUND_CHECK {n} home=empty verdict=same{audit_pat}",
             *ports_pat,
@@ -349,6 +357,23 @@ def check_rgb(text: str, nonce: str, case: str, returncode: int, development: bo
         ))
     if re.fullmatch(pattern, "\n".join(events)) is None:
         raise ValueError(f"RGB receipt does not match contract for {case}: {' | '.join(events)[:400]}")
+    if spec.launches == 1:
+        segments = [eff_records]
+    else:
+        split_at = next((idx for idx, rec in enumerate(eff_records) if rec.startswith("supervisor link ")), None)
+        if split_at is None:
+            raise ValueError(f"{case}: missing between-launch link reset records")
+        segments = [eff_records[:split_at], eff_records[split_at:]]
+    for n in range(1, spec.launches + 1):
+        helper_line = next(e for e in events if e.startswith(f"HELPER launch={n} "))
+        m_hl = re.search(r" frames=([0-9]+) ", helper_line)
+        helper_frames = int(m_hl[1])
+        if spec.launcher_exit != 0 and helper_frames != 0:
+            raise ValueError(f"{case}: nonzero exit reported {helper_frames} frames")
+        if spec.outcomes[n - 1] == "released":
+            imgu_frames = sum(1 for rec in segments[n - 1] if rec.startswith("kernel imgu 1 frame "))
+            if imgu_frames < 4 or helper_frames != imgu_frames:
+                raise ValueError(f"{case} launch {n}: helper frames {helper_frames} != imgu frames {imgu_frames}")
     _stream().check_rgb_effects(case, eff_records)
     return Receipt(tuple(events), tuple(effects), ())
 

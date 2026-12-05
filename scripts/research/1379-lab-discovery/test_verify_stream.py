@@ -1555,10 +1555,13 @@ class ProofTests(unittest.TestCase):
             prefix = f"{rd.PROTOCOL} {nonce} "
             events = list(rd.PREFIX) + ["VBLANK 63591", "RESERVED"] + [f"FAULT_ARMED {f}" for f in spec.faults]
             for n in range(1, spec.launches + 1):
+                hl = (f"HELPER launch={n} exited 0 stages=1,2,3 stop=0 frames=4 seq=0,1,2,3 digest={'a' * 64}"
+                      if spec.launcher_exit == 0 else
+                      f"HELPER launch={n} exited {spec.launcher_exit} stages=1,2,3 stop=none frames=0 seq=- digest=-")
                 events += [
                     f"HOME_BOUND {n}",
                     "LAUNCHER_FDS 0,1,2,3",
-                    f"HELPER launch={n} exited {spec.launcher_exit} stages=1,2,3 stop=0 frames=4 seq=0,1,2,3 digest={'a' * 64}",
+                    hl,
                     "GUARD discovery admit",
                     f"BOUND_CHECK {n} home=empty verdict=same",
                     f"PORTS 0 sensor={spec.front_port} receiver=0 backend=0",
@@ -1567,8 +1570,11 @@ class ProofTests(unittest.TestCase):
                     f"LAUNCHER_EXITED {spec.launcher_exit}",
                 ]
             recs = _rgb_case_records(case)
+            header = ["[    0.000000] Linux version 7.3.5 (guest)"]
+            if case == "rgb-front-halt-never":
+                header.append("[   22.630175] ipu3-cio2 book2-lab-cio2.1: DMA 0 can not be halted")
             text = "\n".join(
-                ["[    0.000000] Linux version 7.3.5 (guest)"]
+                header
                 + [prefix + e for e in events]
                 + [prefix + f"EFFECT {i} 1 {rec}" for i, rec in enumerate(recs, 1)]
                 + [prefix + f"EFFECTS_END {len(recs)} dropped=0"]

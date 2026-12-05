@@ -1037,6 +1037,7 @@ mod tests {
     fn fake_launch(case: &Path, scenario: &str) -> Launch {
         let dir = case.join("bin");
         DirBuilder::new().mode(0o755).create(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         let program = dir.join("helper");
         fs::copy(env::current_exe().unwrap(), &program).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();

@@ -1222,8 +1222,10 @@ bool identify(const std::string &path, BoundPath *out)
 } // namespace
 
 Verdict make_launch_bindings(const std::string &journal, uint32_t launches, uint32_t uid,
-                             std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out)
+                             std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out,
+                             std::optional<uint32_t> gid)
 {
+    const uint32_t group = gid.value_or(uid);
     const Verdict refused {false, "journal"};
     // mkdir fails on an existing path, so nothing already there is reused; chmod undoes the umask.
     if (!launches || mkdir(journal.c_str(), 0711) != 0 || chmod(journal.c_str(), 0711) != 0)
@@ -1233,13 +1235,13 @@ Verdict make_launch_bindings(const std::string &journal, uint32_t launches, uint
         BoundPath home, verdict;
         const std::string home_path = journal + "/helper-home." + std::to_string(n);
         const std::string verdict_path = journal + "/guard-verdict." + std::to_string(n);
-        if (mkdir(home_path.c_str(), 0700) != 0 || chown(home_path.c_str(), uid, uid) != 0 ||
+        if (mkdir(home_path.c_str(), 0700) != 0 || chown(home_path.c_str(), uid, group) != 0 ||
             chmod(home_path.c_str(), 0700) != 0)
             return {false, "helper-home"};
         const int fd = open(verdict_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0)
             return {false, "guard-verdict"};
-        const bool owned = fchown(fd, uid, uid) == 0 && fchmod(fd, 0600) == 0;
+        const bool owned = fchown(fd, uid, group) == 0 && fchmod(fd, 0600) == 0;
         if (close(fd) != 0 || !owned)
             return {false, "guard-verdict"};
         if (!identify(home_path, &home) || !identify(verdict_path, &verdict))
@@ -1528,7 +1530,20 @@ int GuardCore::admit_effect(Effect effect, const Recheck &recheck)
     if (!v.ok)
         return refuse(v.reason);
     effect.phase = phase_;
+    // Listed link flags take effect in settle() only once the kernel call succeeds.
+    std::optional<std::pair<std::string, std::optional<uint32_t>>> saved_link;
+    if (effect.kind == Effect::Kind::Link) {
+        const std::string key = link_key(effect);
+        const auto it = ledger_.link_flags.find(key);
+        saved_link = {key, it == ledger_.link_flags.end() ? std::nullopt : std::optional<uint32_t>(it->second)};
+    }
     v = match_effect(*reservation_, effect, &ledger_);
+    if (saved_link) {
+        if (saved_link->second)
+            ledger_.link_flags[saved_link->first] = *saved_link->second;
+        else
+            ledger_.link_flags.erase(saved_link->first);
+    }
     if (!v.ok && !tracing())
         return refuse(v.reason + " " + format_effect(effect));
     if (tracing())
@@ -1548,9 +1563,8 @@ void GuardCore::settle(int result, const Recheck &recheck)
     if (!settle_.settle(std::this_thread::get_id()))
         return;
     const std::optional<Effect> effect = std::exchange(pending_, std::nullopt);
-    // The trace admits unlisted link updates too: one the kernel applied is
-    // the expected link state from then on, as a listed one is once consumed.
-    if (tracing() && effect && effect->kind == Effect::Kind::Link && result == 0)
+    // Commit link flags only once the kernel call returned 0.
+    if (effect && effect->kind == Effect::Kind::Link && result == 0)
         ledger_.link_flags[link_key(*effect)] = effect->flags;
     const Verdict v = recheck();
     if (!v.ok) {
@@ -2350,7 +2364,8 @@ RgbOutcome classify_rgb(const Reservation &r, const RgbEvidence &e)
     int helper_exit = -1;
     unsigned long long helper_frames = 0;
     if (!e.launcher_exited_ok || (e.launcher_exit_code != 0 && e.launcher_exit_code != 3) ||
-        !parse_helper_exit(e.helper_line, &h_launch, &helper_exit, &helper_frames))
+        !parse_helper_exit(e.helper_line, &h_launch, &helper_exit, &helper_frames) ||
+        e.launch == 0 || h_launch != e.launch || r.helper_bindings.count(e.launch) != 1)
         return {RgbOutcomeKind::Hold, "evidence"};
 
     // Extract this launch's helper/kernel records after seq_after.
@@ -2404,7 +2419,8 @@ RgbOutcome classify_rgb(const Reservation &r, const RgbEvidence &e)
     if (events.empty()) {
         EffectLedger empty_ledger;
         empty_ledger.used.assign(r.effects.size(), false);
-        if (ports.idle && ports.front_sensor == "off" && graphs_match(r, e.live_graphs, empty_ledger))
+        if (e.launcher_exit_code == 3 && helper_exit != 0 && helper_frames == 0 &&
+            ports.idle && ports.front_sensor == "off" && graphs_match(r, e.live_graphs, empty_ledger))
             return {RgbOutcomeKind::RefusedReleased, ""};
         return {RgbOutcomeKind::Hold, "evidence"};
     }
@@ -2673,8 +2689,8 @@ RgbOutcome classify_rgb(const Reservation &r, const RgbEvidence &e)
 
     if (!imgu_stop_ok || !cio2_stop_ok || !ports.idle || ports.front_sensor != "standby")
         return {RgbOutcomeKind::Hold, "stop-unconfirmed"};
-    if (dma_halted || pos != events.size() || dma_done == 0 || dma_started != dma_done || imgu_frames == 0 ||
-        imgu_frames != helper_frames || helper_exit != 0 || e.launcher_exit_code != 0 ||
+    if (dma_halted || pos != events.size() || dma_done < 4 || dma_done < imgu_frames || dma_started != dma_done ||
+        imgu_frames < 4 || imgu_frames != helper_frames || helper_exit != 0 || e.launcher_exit_code != 0 ||
         !graphs_match(r, e.live_graphs, ledger))
         return {RgbOutcomeKind::Hold, "evidence"};
     return {RgbOutcomeKind::Released, ""};

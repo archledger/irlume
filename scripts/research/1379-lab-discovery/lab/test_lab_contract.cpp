@@ -2087,9 +2087,16 @@ void journal_dir_is_root_0711()
     std::map<uint32_t, std::pair<BoundPath, BoundPath>> bindings;
     // The caller's own uid stands in for the helper's: only root may give files to 65532.
     const uid_t helper = getuid();
+    const gid_t group = getgid();
     const mode_t old = umask(0077);
-    CHECK(make_launch_bindings(journal, 2, helper, &bindings).ok);
+    const Verdict made = make_launch_bindings(journal, 2, helper, &bindings, group);
     umask(old);
+    CHECK(made.ok);
+    if (!made.ok) {
+        rmdir(journal.c_str());
+        rmdir(dir);
+        return;
+    }
     struct stat st {};
     CHECK(lstat(journal.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0711);
     CHECK(st.st_uid == geteuid());
@@ -2097,7 +2104,7 @@ void journal_dir_is_root_0711()
     CHECK((st.st_mode & 0044) == 0 && (st.st_mode & 0011) == 0011);
     // A journal that already exists is not reused: its contents could be anyone's.
     std::map<uint32_t, std::pair<BoundPath, BoundPath>> again;
-    Verdict v = make_launch_bindings(journal, 1, helper, &again);
+    Verdict v = make_launch_bindings(journal, 1, helper, &again, group);
     CHECK(!v.ok && v.reason == "journal" && again.empty());
     for (const auto &[n, pair] : bindings) {
         CHECK(unlink(pair.second.path.c_str()) == 0 && rmdir(pair.first.path.c_str()) == 0);
@@ -2111,8 +2118,13 @@ void home_and_verdict_records_share_an_ordinal()
     CHECK(mkdtemp(dir) != nullptr);
     const std::string journal = std::string(dir) + "/journal";
     std::map<uint32_t, std::pair<BoundPath, BoundPath>> bindings;
-    CHECK(make_launch_bindings(journal, 2, getuid(), &bindings).ok);
-    CHECK(bindings.size() == 2 && bindings.count(1) && bindings.count(2));
+    const Verdict made = make_launch_bindings(journal, 2, getuid(), &bindings, getgid());
+    CHECK(made.ok);
+    if (!made.ok || bindings.size() != 2 || !bindings.count(1) || !bindings.count(2)) {
+        rmdir(journal.c_str());
+        rmdir(dir);
+        return;
+    }
     for (const auto &[n, pair] : bindings) {
         const auto &[home, verdict] = pair;
         CHECK(home.path == journal + "/helper-home." + std::to_string(n));
@@ -2306,6 +2318,8 @@ Reservation front_reservation_for(const std::string &case_name)
     const std::string raw = file_text((contract_dir() / "front.contract").string());
     auto parsed = parse_contract(raw);
     CHECK(parsed.has_value());
+    if (!parsed)
+        return {};
     Reservation r = *parsed;
     r.nonce = "0123456789abcdef0123456789abcdef";
     r.nodes.clear();
@@ -2609,6 +2623,8 @@ std::vector<RgbFixture> build_rgb_fixtures()
             continue;
         const std::vector<std::string> lines = expand_expected_rgb_section(it->second);
         Reservation r = front_reservation_for(meta.name);
+        if (r.nonce.empty())
+            continue;
 
         // Split rgb-twice on its 9 supervisor reset lines between Launch 1 and Launch 2.
         std::vector<std::vector<std::string>> launches(1);
@@ -2649,6 +2665,7 @@ std::vector<RgbFixture> build_rgb_fixtures()
             fix.expected = RgbOutcome {meta.kind, meta.reason};
             fix.reservation = r;
             RgbEvidence &ev = fix.evidence;
+            ev.launch = fix.launch;
             ev.launcher_exited_ok = true;
             ev.launcher_exit_code = meta.exit_code;
             ev.helper_line = meta.exit_code == 0
@@ -2706,6 +2723,184 @@ void fixtures_are_nonempty()
     CHECK(released >= 2);
     CHECK(refused >= 2);
     CHECK(partial >= 4);
+}
+
+void classify_holds_on_mismatched_helper_launch_ordinal()
+{
+    const auto fixtures = build_rgb_fixtures();
+    const RgbFixture *burst1 = nullptr, *twice2 = nullptr;
+    for (const RgbFixture &f : fixtures) {
+        if (f.case_name == "rgb-burst" && f.launch == 1)
+            burst1 = &f;
+        else if (f.case_name == "rgb-twice" && f.launch == 2)
+            twice2 = &f;
+    }
+    CHECK(burst1 != nullptr);
+    CHECK(twice2 != nullptr);
+
+    {
+        RgbEvidence ev = burst1->evidence;
+        CHECK(ev.helper_line.rfind("launch=1 ", 0) == 0);
+        ev.helper_line = "launch=2 " + ev.helper_line.substr(9);
+        CHECK(classify_rgb(burst1->reservation, ev) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+    }
+    {
+        RgbEvidence ev = twice2->evidence;
+        CHECK(ev.helper_line.rfind("launch=2 ", 0) == 0);
+        ev.helper_line = "launch=1 " + ev.helper_line.substr(9);
+        CHECK(classify_rgb(twice2->reservation, ev) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+    }
+    {
+        RgbEvidence ev = burst1->evidence;
+        ev.launch = 99;
+        ev.helper_line = "launch=99 " + ev.helper_line.substr(9);
+        CHECK(classify_rgb(burst1->reservation, ev) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+    }
+    {
+        RgbEvidence ev = burst1->evidence;
+        ev.launch = 0;
+        ev.helper_line = "launch=0 " + ev.helper_line.substr(9);
+        CHECK(classify_rgb(burst1->reservation, ev) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+    }
+}
+
+void failed_listed_link_does_not_commit_flags()
+{
+    const std::string key = "link cio2 ov5693_2-0036:0 ipu3-csi2_0:0";
+    Effect enable;
+    enable.kind = Effect::Kind::Link;
+    enable.role = "cio2";
+    enable.entity = "ov5693_2-0036";
+    enable.sink = "ipu3-csi2_0";
+    enable.flags = MEDIA_LNK_FL_ENABLED;
+    auto make_link = [enable] { return std::optional<Effect> {enable}; };
+    {
+        uint32_t live = 0;
+        GuardCore g(phased(), kClean, -1);
+        g.discovered();
+        const GuardCore::Recheck graph = [&] {
+            const auto &flags = g.ledger().link_flags;
+            const auto it = flags.find(key);
+            return (it == flags.end() ? 0U : it->second) == live ? Verdict {} : Verdict {false, "link-state"};
+        };
+        CHECK(g.admit_media_request(MEDIA_IOC_SETUP_LINK, make_link, graph) == 0);
+        // Before settle or on failure, expected flags stay uncommitted.
+        g.settle(-EINVAL, graph);
+        CHECK(g.latch().empty());
+        CHECK(g.ledger().link_flags.count(key) == 0);
+        // The admitted listed effect remains consumed so retrying refuses effect-reused.
+        CHECK(g.admit_media_request(MEDIA_IOC_SETUP_LINK, make_link, graph) == -EPERM);
+        CHECK(g.latch() == "refuse effect-reused " + format_effect(enable));
+    }
+    {
+        uint32_t live = 0;
+        GuardCore g(phased(), kClean, -1);
+        g.discovered();
+        const GuardCore::Recheck graph = [&] {
+            const auto &flags = g.ledger().link_flags;
+            const auto it = flags.find(key);
+            return (it == flags.end() ? 0U : it->second) == live ? Verdict {} : Verdict {false, "link-state"};
+        };
+        CHECK(g.admit_media_request(MEDIA_IOC_SETUP_LINK, make_link, graph) == 0);
+        live = MEDIA_LNK_FL_ENABLED;
+        g.settle(0, graph);
+        CHECK(g.latch().empty());
+        CHECK(g.ledger().link_flags.count(key) == 1 && g.ledger().link_flags.at(key) == MEDIA_LNK_FL_ENABLED);
+    }
+#ifdef BOOK2_LAB_DEV_RECORD_ALL
+    {
+        uint32_t live = 0;
+        Journal j;
+        GuardCore g(j.reservation(), j.env().get(), -1);
+        g.discovered();
+        const GuardCore::Recheck graph = [&] {
+            const auto &flags = g.ledger().link_flags;
+            const auto it = flags.find(key);
+            return (it == flags.end() ? 0U : it->second) == live ? Verdict {} : Verdict {false, "link-state"};
+        };
+        CHECK(g.admit_media_request(MEDIA_IOC_SETUP_LINK, make_link, graph) == 0);
+        g.settle(-EINVAL, graph);
+        CHECK(g.latch().empty());
+        CHECK(g.ledger().link_flags.count(key) == 0);
+    }
+#endif
+}
+
+void classify_holds_on_zero_effects_with_successful_exit()
+{
+    const auto fixtures = build_rgb_fixtures();
+    const RgbFixture *refused = nullptr;
+    for (const RgbFixture &f : fixtures) {
+        if (f.case_name == "rgb-cfg-unlisted-link")
+            refused = &f;
+    }
+    CHECK(refused != nullptr);
+    Reservation empty_res = refused->reservation;
+    // Empty launch-1 evidence: only supervisor VBLANK + canary, idle ports, matching empty-ledger graphs.
+    std::vector<std::pair<int, std::string>> rows = {
+        {1, "open " + empty_res.front.sensor},
+        {1, "ctrl " + empty_res.front.sensor + " 0x9e0901=63591"},
+        {1, "release " + empty_res.front.sensor},
+        {1, "control canary"},
+    };
+    RgbEvidence ev;
+    ev.launch = 1;
+    ev.launcher_exited_ok = true;
+    ev.launcher_exit_code = 0;
+    ev.helper_line = "launch=1 exited 0 stages=1,2,3,4,5,6,7,8,9,10 stop=0 frames=4 seq=0,1,2,3 digest=" + std::string(64, 'b');
+    ev.launcher_fds = "0,1,2,3";
+    ev.home_empty = true;
+    ev.verdict_same = true;
+    ev.launcher_tgid = 100;
+    ev.seq_after = 0;
+    ev.open_counts = build_open_counts(empty_res);
+    ev.effects_log = format_effects_log(rows);
+    ev.ports = build_ports("off");
+    for (const Node &n : empty_res.nodes)
+        if (n.media)
+            ev.media_devices.emplace_back(n.major, n.minor);
+    ev.media_devices_ok = true;
+    ev.nodes_unchanged = true;
+    ev.live_graphs = snapshots_from_reservation(empty_res, {});
+    ev.live_graphs_ok = true;
+
+    CHECK(classify_rgb(empty_res, ev) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
+
+    // Genuine pre-effect refusal (exit 3, frames=0) still yields RefusedReleased.
+    ev.launcher_exit_code = 3;
+    ev.helper_line = "launch=1 exited 3 stages=1,2,3 stop=none frames=0 seq=- digest=-";
+    CHECK(classify_rgb(empty_res, ev) == (RgbOutcome {RgbOutcomeKind::RefusedReleased, ""}));
+}
+
+void classify_holds_on_single_dma_frame_with_four_imgu_frames()
+{
+    const auto fixtures = build_rgb_fixtures();
+    const RgbFixture *burst1 = nullptr;
+    for (const RgbFixture &f : fixtures) {
+        if (f.case_name == "rgb-burst")
+            burst1 = &f;
+    }
+    CHECK(burst1 != nullptr);
+    RgbEvidence ev = burst1->evidence;
+    std::istringstream iss(ev.effects_log);
+    std::string hdr, line;
+    std::getline(iss, hdr);
+    std::string rebuilt = hdr + "\n";
+    uint64_t new_seq = 1;
+    bool kept_one_dma = false;
+    while (std::getline(iss, line)) {
+        if (line.find(" -1 dma 0 frame ") != std::string::npos) {
+            if (line.find(" -1 dma 0 frame 0 ") != std::string::npos)
+                kept_one_dma = true;
+            else
+                continue;
+        }
+        size_t sp = line.find(' ');
+        rebuilt += std::to_string(new_seq++) + line.substr(sp) + "\n";
+    }
+    CHECK(kept_one_dma);
+    ev.effects_log = rebuilt;
+    CHECK(classify_rgb(burst1->reservation, ev) == (RgbOutcome {RgbOutcomeKind::Hold, "evidence"}));
 }
 
 void classify_holds_on_each_single_missing_record()
@@ -3116,6 +3311,12 @@ int main()
         {"replay_judges_only_recorded_kinds", replay_judges_only_recorded_kinds},
         {"cio2_queue_effects_are_judged_by_end_state", cio2_queue_effects_are_judged_by_end_state},
         {"dma_halted_and_launch_helper_tgid", dma_halted_and_launch_helper_tgid},
+        {"classify_holds_on_mismatched_helper_launch_ordinal",
+         classify_holds_on_mismatched_helper_launch_ordinal},
+        {"failed_listed_link_does_not_commit_flags", failed_listed_link_does_not_commit_flags},
+        {"classify_holds_on_zero_effects_with_successful_exit", classify_holds_on_zero_effects_with_successful_exit},
+        {"classify_holds_on_single_dma_frame_with_four_imgu_frames",
+         classify_holds_on_single_dma_frame_with_four_imgu_frames},
 #ifdef BOOK2_LAB_DEV_RECORD_ALL
         {"record_all_admits_and_records_what_enforcement_refuses",
          record_all_admits_and_records_what_enforcement_refuses},

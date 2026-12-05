@@ -562,7 +562,8 @@ plan must resolve.
   persists no hold (`discovery_supervisor.cpp:502-592`); its `read_line`
   reads at most 256 bytes (`:451-475`), and the lab operation line is 387
   bytes; it writes the reservation without fsync (`:723-734`). Stage B adds
-  the `/lab/rgb-phase` launch path (`32 s`/longer result wait on descriptor 1,
+  the `/lab/rgb-phase` launch path (`120 s` result-read wait on descriptor 1,
+  separate from the `30 s` helper deadline and the later launcher exit wait,
   params on descriptor 3, `/run/book2-lab/journal` `0711`); stage C still
   needs the full-operation worker launch, operation line, clearance, holds,
   and `ir`/`state` records.
@@ -633,9 +634,11 @@ plan must resolve.
 - The helper's control messages and its stderr are discarded in
   `src/operation.rs` (`rgb_phase`): an exit 0 with a `stop-report partial` or
   `refused` message counts as `done` in `operation.rs`. Stage B's launcher
-  (`src/rgb_phase.rs`, D3) fails on any non-0 `stop-report` code (`failed`)
-  and `classify_rgb` decides only from driver/model records; stage C decides
-  whether `operation.rs` also rejects non-0 `stop-report` codes.
+  (`src/rgb_phase.rs`, D3) checks the final `stop-report` when the helper
+  exits 0 and emits `malformed` if it is nonzero (`failed` identifies a
+  `run_helper()` error), and `classify_rgb` decides only from driver/model
+  records; stage C decides whether `operation.rs` also rejects non-0
+  `stop-report` codes.
 - The pinned `ipu3-cio2.c` (lines 1518-1519 and 1529) marks its sink pads
   `MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT`. Decided in rung 2's
   stage A: both graph-record parsers name such a pad `must-connect-sink`,

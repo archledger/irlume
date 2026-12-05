@@ -30,7 +30,7 @@ case ${BOOK2_LAB_INCREMENTAL:-0} in
 esac
 # The build mode comes from the switches above alone. A development macro named anywhere
 # in the environment is refused, and no compiler flag is taken from it.
-if env | grep -q 'BOOK2_LAB_DEV_'; then
+if env | grep -c 'BOOK2_LAB_DEV_' >/dev/null; then
     die "the environment names a BOOK2_LAB_DEV_ macro: the development switches are --dev-trace and --dev-audit"
 fi
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS

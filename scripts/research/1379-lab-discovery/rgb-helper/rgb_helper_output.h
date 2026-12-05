@@ -36,6 +36,8 @@ struct Geometry {
 };
 Geometry geometry(Mode mode);
 bool planes_fit(const Geometry &g, size_t y_len, size_t y_stride, size_t uv_len, size_t uv_stride);
+bool payload_fits(const Geometry &g, size_t y_used, size_t y_mapped, size_t y_stride,
+                  size_t uv_used, size_t uv_mapped, size_t uv_stride);
 
 struct Contract {
     uint64_t id = 0;

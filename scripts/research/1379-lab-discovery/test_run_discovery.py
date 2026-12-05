@@ -1203,7 +1203,7 @@ class HelperBuildTests(unittest.TestCase):
                                 *sources, "-o", str(binary)), check=True, capture_output=True, text=True, timeout=300)
                 run = subprocess.run((str(binary), str(golden)), capture_output=True, text=True, timeout=300)
                 self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
-                self.assertRegex(run.stdout.splitlines()[-1], r"^11 tests, 0 failed checks$")
+                self.assertRegex(run.stdout.splitlines()[-1], r"^12 tests, 0 failed checks$")
                 self.assertIn("ok   helper_rights_are_within_the_design", run.stdout)
                 self.assertIn("ok   launcher_rights_are_a_superset_of_helper", run.stdout)
                 self.assertIn("ok   memfd_writer_matches_the_golden_digest", run.stdout)
@@ -1222,6 +1222,20 @@ class HelperBuildTests(unittest.TestCase):
         self.assertIn("constexpr std::chrono::seconds kNextFrameDeadline(3);", helper)
         self.assertNotIn("kFrameDeadline", helper)
         self.assertIn("completions.next(image.written() == 0 ? kFirstFrameDeadline : kNextFrameDeadline)", helper)
+
+    def test_helper_validates_reported_plane_bytesused(self):
+        helper = (rd.HERE / "rgb-helper" / "rgb_helper.cpp").read_text()
+        normalized = " ".join(helper.split())
+        self.assertIn("meta_planes.size() != 2", helper)
+        self.assertIn(
+            "!payload_fits(g, meta_planes[0].bytesused, m.length[0], stride,"
+            " meta_planes[1].bytesused, m.length[1], stride)",
+            normalized,
+        )
+        self.assertIn("{m.plane[0], meta_planes[0].bytesused}", helper)
+        self.assertIn("{m.plane[1], meta_planes[1].bytesused}", helper)
+        self.assertNotIn("{m.plane[0], m.length[0]}", helper)
+        self.assertNotIn("{m.plane[1], m.length[1]}", helper)
 
     def test_guest_kernel_has_landlock(self):
         config = (rd.HERE / "kernel-discovery.config").read_text().splitlines()

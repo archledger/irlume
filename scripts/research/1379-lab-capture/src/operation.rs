@@ -17,7 +17,6 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -698,7 +697,7 @@ impl Run<'_> {
                     .map(|n| (&n.path, n.major, n.minor, n.inode)),
             );
         for (path, major, minor, inode) in bound {
-            if !same_node(Path::new(path), major, minor, inode) {
+            if !self.factory.same_node(Path::new(path), major, minor, inode) {
                 return Err(refused("binding-changed"));
             }
         }
@@ -1281,15 +1280,6 @@ fn expected_graph(reservation: &Reservation, ordinal: u8, ir_link: IrLink) -> Ve
         format!("{endpoints} 0x{flags:x}")
     });
     sorted(records.collect())
-}
-
-/// Whether `path`, not followed if a symlink, has the record's device
-/// number and inode.
-fn same_node(path: &Path, major: u32, minor: u32, inode: u64) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| {
-        let rdev = meta.rdev();
-        (libc::major(rdev), libc::minor(rdev), meta.ino()) == (major, minor, inode)
-    })
 }
 
 #[cfg(test)]

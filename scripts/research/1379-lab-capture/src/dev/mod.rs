@@ -8,7 +8,10 @@
 //! the pinned `ipu3-cio2` registers (`ipu3-cio2.c:1561` and `:1506`).
 
 use std::fmt;
+use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -412,6 +415,15 @@ pub trait NodeFactory {
     ///
     /// The open or identity check error.
     fn open_node(&self, bind: &BindNode) -> io::Result<Box<dyn NodeIo>>;
+
+    /// Whether `path`, not followed if a symlink, names the reserved device
+    /// node `(major, minor, inode)` without opening it.
+    fn same_node(&self, path: &Path, major: u32, minor: u32, inode: u64) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            let rdev = meta.rdev();
+            (libc::major(rdev), libc::minor(rdev), meta.ino()) == (major, minor, inode)
+        })
+    }
 }
 
 /// Time on `CLOCK_MONOTONIC`.

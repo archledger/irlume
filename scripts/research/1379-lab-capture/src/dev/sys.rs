@@ -9,8 +9,11 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
+use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -111,20 +114,51 @@ impl Buffers {
     }
 }
 
+/// The sysfs character device directory whose symlink/entry inode identifies
+/// each live registered character device across same-devnum re-registrations.
+const SYSFS_CHAR_DIR: &str = "/sys/dev/char";
+
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.to_string())
+}
+
+/// Reads the kernfs inode for character device `expected` under `sysfs_char`.
+fn kernfs_inode(sysfs_char: &Path, expected: Devnum) -> io::Result<u64> {
+    let path = sysfs_char.join(format!("{}:{}", expected.major, expected.minor));
+    Ok(fs::metadata(path)?.ino())
 }
 
 impl SysNode {
     /// Opens `path` with `O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` and
     /// keeps it only when `fstat` reports a character device numbered
-    /// `expected` with inode `inode`.
+    /// `expected` whose `/sys/dev/char/<major>:<minor>` kernfs inode equals
+    /// `inode` both before and after opening.
     ///
     /// # Errors
     ///
-    /// The `open` or `fstat` error, or `InvalidInput` when the node is not
-    /// the expected one; the descriptor is then closed.
+    /// The `open`, `fstat` or sysfs error, or `InvalidInput` when the node
+    /// is not the expected one; the descriptor is then closed.
     pub fn open(path: &CStr, expected: Devnum, inode: u64) -> io::Result<SysNode> {
+        Self::open_in(path, expected, inode, Path::new(SYSFS_CHAR_DIR))
+    }
+
+    /// As [`SysNode::open`], reading the kernfs entry from `sysfs_char`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SysNode::open`], mapping a missing or mismatched kernfs entry to
+    /// `InvalidInput`.
+    pub fn open_in(
+        path: &CStr,
+        expected: Devnum,
+        inode: u64,
+        sysfs_char: &Path,
+    ) -> io::Result<SysNode> {
+        let before = kernfs_inode(sysfs_char, expected)
+            .map_err(|_| invalid("kernfs device entry unavailable before open"))?;
+        if before != inode {
+            return Err(invalid("kernfs inode differs from the reservation"));
+        }
         let flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         // SAFETY: `path` is a NUL-terminated string that outlives the call.
         let raw = unsafe { libc::open(path.as_ptr(), flags) };
@@ -150,8 +184,10 @@ impl SysNode {
         if devnum != expected {
             return Err(invalid("device number differs from the reservation"));
         }
-        if st.st_ino != inode {
-            return Err(invalid("inode differs from the reservation"));
+        let after = kernfs_inode(sysfs_char, expected)
+            .map_err(|_| invalid("kernfs device entry unavailable after open"))?;
+        if after != inode {
+            return Err(invalid("kernfs inode changed during open"));
         }
         Ok(SysNode {
             fd,
@@ -497,23 +533,80 @@ fn poll_outcome(rc: libc::c_int, revents: libc::c_short) -> io::Result<bool> {
     Err(io::Error::from_raw_os_error(errno))
 }
 
-/// Opens bound nodes as [`SysNode`]s.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SysFactory;
+/// Opens bound nodes as [`SysNode`]s, checking character device numbers and
+/// `/sys/dev/char` kernfs inodes.
+#[derive(Debug, Clone)]
+pub struct SysFactory {
+    sysfs_char: PathBuf,
+}
 
-fn open_bound(path: &str, major: u32, minor: u32, inode: u64) -> io::Result<Box<dyn NodeIo>> {
+impl Default for SysFactory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SysFactory {
+    /// Opens bound nodes against `/sys/dev/char`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            sysfs_char: PathBuf::from(SYSFS_CHAR_DIR),
+        }
+    }
+
+    /// Opens bound nodes reading kernfs entries from `sysfs_char`.
+    #[must_use]
+    pub fn with_sysfs_char(sysfs_char: PathBuf) -> Self {
+        Self { sysfs_char }
+    }
+}
+
+fn open_bound(
+    path: &str,
+    major: u32,
+    minor: u32,
+    inode: u64,
+    sysfs_char: &Path,
+) -> io::Result<Box<dyn NodeIo>> {
     let path = CString::new(path).map_err(|_| invalid("path holds a NUL byte"))?;
-    let node = SysNode::open(&path, Devnum { major, minor }, inode)?;
+    let node = SysNode::open_in(&path, Devnum { major, minor }, inode, sysfs_char)?;
     Ok(Box::new(node))
 }
 
 impl NodeFactory for SysFactory {
     fn open_media(&self, bind: &BindMedia) -> io::Result<Box<dyn NodeIo>> {
-        open_bound(&bind.path, bind.major, bind.minor, bind.inode)
+        open_bound(
+            &bind.path,
+            bind.major,
+            bind.minor,
+            bind.inode,
+            &self.sysfs_char,
+        )
     }
 
     fn open_node(&self, bind: &BindNode) -> io::Result<Box<dyn NodeIo>> {
-        open_bound(&bind.path, bind.major, bind.minor, bind.inode)
+        open_bound(
+            &bind.path,
+            bind.major,
+            bind.minor,
+            bind.inode,
+            &self.sysfs_char,
+        )
+    }
+
+    fn same_node(&self, path: &Path, major: u32, minor: u32, inode: u64) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.file_type().is_char_device() {
+            return false;
+        }
+        let rdev = meta.rdev();
+        if (libc::major(rdev), libc::minor(rdev)) != (major, minor) {
+            return false;
+        }
+        kernfs_inode(&self.sysfs_char, Devnum { major, minor }).ok() == Some(inode)
     }
 }
 
@@ -524,24 +617,41 @@ mod tests {
     use crate::uapi::V4l2Capability;
     use std::io;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
 
     #[test]
-    fn sys_node_binds_devnum_and_inode_on_a_non_camera_device() {
+    fn sys_node_binds_devnum_and_kernfs_inode_on_a_non_camera_device() {
+        let dir = crate::testing::CaseDir::new();
+        let entry = dir.join("1:3");
+        std::fs::write(&entry, b"").expect("create fake sysfs char entry");
+        let sysfs_char = entry.parent().expect("parent");
+        let kernfs_ino = std::fs::metadata(&entry).expect("stat 1:3").ino();
+        let dev_ino = std::fs::metadata("/dev/null")
+            .expect("stat /dev/null")
+            .ino();
+        assert_ne!(kernfs_ino, dev_ino);
+
         let path = c"/dev/null";
-        let inode = std::fs::metadata("/dev/null").expect("stat").ino();
         let null = Devnum { major: 1, minor: 3 };
 
-        let node = SysNode::open(path, null, inode).expect("open /dev/null");
+        // Matches kernfs inode even though /dev/null devtmpfs inode differs.
+        let node = SysNode::open_in(path, null, kernfs_ino, sysfs_char).expect("open /dev/null");
         let mut cap: V4l2Capability = zeroed();
         let refused = node.querycap(&mut cap).expect_err("querycap on /dev/null");
         assert_eq!(refused.raw_os_error(), Some(libc::ENOTTY));
 
+        let factory = SysFactory::with_sysfs_char(sysfs_char.to_path_buf());
+        assert!(factory.same_node(Path::new("/dev/null"), 1, 3, kernfs_ino));
+        assert!(!factory.same_node(Path::new("/dev/null"), 1, 3, dev_ino));
+        assert!(!factory.same_node(Path::new("/dev/null"), 1, 5, kernfs_ino));
+
         for (devnum, ino) in [
-            (Devnum { major: 1, minor: 5 }, inode),
-            (Devnum { major: 2, minor: 3 }, inode),
-            (null, inode.wrapping_add(1)),
+            (Devnum { major: 1, minor: 5 }, kernfs_ino),
+            (Devnum { major: 2, minor: 3 }, kernfs_ino),
+            (null, kernfs_ino.wrapping_add(1)),
+            (null, dev_ino),
         ] {
-            let wrong = SysNode::open(path, devnum, ino).map(|_| ());
+            let wrong = SysNode::open_in(path, devnum, ino, sysfs_char).map(|_| ());
             assert_eq!(
                 wrong.map_err(|e| e.kind()),
                 Err(io::ErrorKind::InvalidInput),
@@ -554,9 +664,20 @@ mod tests {
         r.err().and_then(|e| e.raw_os_error())
     }
 
-    fn null_node() -> SysNode {
-        let inode = std::fs::metadata("/dev/null").expect("stat").ino();
-        SysNode::open(c"/dev/null", Devnum { major: 1, minor: 3 }, inode).expect("/dev/null")
+    fn null_node() -> (crate::testing::CaseDir, SysNode) {
+        let dir = crate::testing::CaseDir::new();
+        let entry = dir.join("1:3");
+        std::fs::write(&entry, b"").expect("fake 1:3");
+        let sysfs_char = entry.parent().expect("parent");
+        let inode = std::fs::metadata(&entry).expect("stat").ino();
+        let node = SysNode::open_in(
+            c"/dev/null",
+            Devnum { major: 1, minor: 3 },
+            inode,
+            sysfs_char,
+        )
+        .expect("/dev/null");
+        (dir, node)
     }
 
     #[test]
@@ -597,7 +718,7 @@ mod tests {
 
     #[test]
     fn a_plane_is_copied_only_while_its_buffer_is_dequeued() {
-        let node = null_node();
+        let (_dir, node) = null_node();
         let plane: Vec<u8> = (0..64).collect();
         // A mapping of `plane`'s bytes, standing for a mapped buffer:
         // /dev/null refuses every V4L2 ioctl, so no real mapping exists.

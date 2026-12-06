@@ -571,6 +571,36 @@ class OpVerifierTests(unittest.TestCase):
                         armed_case,
                         0,
                     )
+        # Thread PRRT_kwDOTLNzEs7ARLXP: re-enabling a front link after all 5 resets before helper / at end fails.
+        for armed in ("op-rgb-ir-rgb-unarmed", "op-rgb-ir-rgb-armed"):
+            lines = op_serial(armed).splitlines()
+            reenable = "worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1"
+            hdr = f"{vo.rd.PROTOCOL} {NONCE} "
+            ev_lines = [l for l in lines if not l.startswith((hdr + "EFFECT ", hdr + "EFFECTS_END "))]
+            eff_bodies = [l.split(" ", 5)[5] for l in lines if l.startswith(hdr + "EFFECT ")]
+            ir_end_e = next(i for i, b in enumerate(eff_bodies) if b.endswith("worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x0"))
+            p3_h_e = next(i for i, b in enumerate(eff_bodies) if i > ir_end_e and b.startswith("helper "))
+            eff_w1 = eff_bodies[:p3_h_e] + [reenable] + eff_bodies[p3_h_e:]
+            bad_w1 = "\n".join(
+                ev_lines
+                + [f"{hdr}EFFECT {i} 1 {b}" for i, b in enumerate(eff_w1, 1)]
+                + [f"{hdr}EFFECTS_END {len(eff_w1)} dropped=0"]
+            ) + "\n"
+            with self.assertRaisesRegex(ValueError, "Window 1"):
+                vo.check_op(bad_w1, NONCE, armed, 0)
+        with self.assertRaisesRegex(ValueError, "Step 7 link resets"):
+            vo.check_op(
+                op_serial("op-rgb-cfg-refused-restore", extra_effects=("1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",)),
+                NONCE,
+                "op-rgb-cfg-refused-restore",
+                0,
+            )
+        # Thread PRRT_kwDOTLNzEs7ARLXW: refused receipts require frames=0 exactly.
+        for ref_case, outcome in (("op-rgb-cfg-refused-restore", "refused-at-helper-3"), ("op-ir-frame-stall", "refused-at-capture")):
+            with self.subTest(ref_case=ref_case):
+                bad_frames = op_serial(ref_case).replace(f"outcome={outcome} frames=0", f"outcome={outcome} frames=1", 1)
+                with self.assertRaisesRegex(ValueError, "frames 1 != 0"):
+                    vo.check_op(bad_frames, NONCE, ref_case, 0)
 
 
 if __name__ == "__main__":

@@ -2886,8 +2886,8 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
                 }
                 const bool post_buffers_outcome =
                     outcome == "done" || outcome == "refused-at-queue" || outcome == "refused-at-start" ||
-                    outcome == "refused-at-clearance" || outcome == "refused-at-capture" ||
-                    outcome == "refused-at-readback";
+                    outcome == "refused-at-clearance" || outcome == "refused-at-arm" ||
+                    outcome == "refused-at-capture" || outcome == "refused-at-readback";
                 const bool pre_stream_refusal =
                     outcome == "refused-at-topology" || outcome == "refused-at-bind" ||
                     outcome == "refused-at-control-preflight" || outcome == "refused-at-undo-record" ||

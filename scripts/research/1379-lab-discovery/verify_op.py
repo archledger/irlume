@@ -10,13 +10,15 @@ import verify_stream as vs
 OP_EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (supervisor|worker|worker2|helper|kernel|other) (\S.*)")
 IR_ENTITIES = ("ov7251_4-0060", "ipu3-csi2_1", "ipu3-cio2_1")
 IR_PARKED_COUNTS = ("ipu3-cio2_1=1", "ipu3-csi2_1=1", "ov7251_4-0060=1")
-FRONT_LINK_RESETS = frozenset({
-    "worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x0",
-    "worker link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0",
-    "worker link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0",
-    "worker link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0",
-    "worker link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0",
-})
+FRONT_LINK_ENDPOINTS = (
+    "ov5693_2-0036:0 ipu3-csi2_0:0",
+    "ipu3-imgu_1_input:0 ipu3-imgu_1:0",
+    "ipu3-imgu_1_parameters:0 ipu3-imgu_1:1",
+    "ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0",
+    "ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0",
+)
+FRONT_LINK_RESETS = frozenset(f"worker link {ep} 0x0" for ep in FRONT_LINK_ENDPOINTS)
+LINK_WRITE = re.compile(r"(?:supervisor|worker|helper) link (\S+ \S+) 0x[0-9a-f]+")
 OPTICS_IDLE_CAL = "MODEL-OPTICS emitter dark detector off calibrated 1 cutoff released strobe 0"
 OPTICS_IDLE_UNCAL = "MODEL-OPTICS emitter dark detector off calibrated 0 cutoff released strobe 0"
 OPTICS_CUTOFF_ENGAGED = "MODEL-OPTICS emitter dark detector off calibrated 1 cutoff engaged strobe 1"
@@ -418,6 +420,20 @@ def _check_probe(events: list[str], eff_records: list[str], development: bool = 
         raise ValueError(f"op-worker-cgroup-rear-denied: unexpected probe effect record: {rec!r}")
 
 
+def _check_front_links_reset_in_window(
+    case: str, eff_records: list[str], start: int, end: int, label: str
+) -> None:
+    last_writes: dict[str, tuple[int, str]] = {}
+    for idx, rec in enumerate(eff_records[:end]):
+        m = LINK_WRITE.fullmatch(rec)
+        if m is not None:
+            last_writes[m[1]] = (idx, rec)
+    for endpoints in FRONT_LINK_ENDPOINTS:
+        hit = last_writes.get(endpoints)
+        if hit is None or hit[0] < start or hit[1] != f"worker link {endpoints} 0x0":
+            raise ValueError(f"{case}: missing or overwritten {label} front-link reset for {endpoints}: {hit!r}")
+
+
 def _check_op_effects(case: str, spec: OpCase, eff_records: list[str]) -> None:
     if "supervisor control canary" not in eff_records:
         raise ValueError(f"{case}: missing supervisor control canary record")
@@ -480,22 +496,15 @@ def _check_op_effects(case: str, spec: OpCase, eff_records: list[str]) -> None:
         p3_helpers = [i for i, rec in enumerate(eff_records) if i > ir_end and rec.startswith("helper ")]
         if not p3_helpers:
             raise ValueError(f"{case}: missing Phase 3 helper effect records after IR phase")
-        w1 = set(eff_records[ir_end + 1 : p3_helpers[0]])
-        w2 = set(eff_records[p3_helpers[-1] + 1 :])
-        if not FRONT_LINK_RESETS <= w1:
-            missing = sorted(FRONT_LINK_RESETS - w1)
-            raise ValueError(f"{case}: missing Phase 3 pre-helper front-link resets in Window 1: {missing}")
-        if not FRONT_LINK_RESETS <= w2:
-            missing = sorted(FRONT_LINK_RESETS - w2)
-            raise ValueError(f"{case}: missing Step 7 front-link resets in Window 2: {missing}")
+        _check_front_links_reset_in_window(case, eff_records, ir_end + 1, p3_helpers[0], "Window 1")
+        _check_front_links_reset_in_window(case, eff_records, p3_helpers[-1] + 1, len(eff_records), "Window 2")
     elif case == "op-rgb-cfg-refused-restore":
         p1_helpers = [i for i, rec in enumerate(eff_records) if rec.startswith("helper ")]
         if not p1_helpers:
             raise ValueError(f"{case}: missing helper effect records")
-        w_after = set(eff_records[p1_helpers[-1] + 1 :])
-        if not FRONT_LINK_RESETS <= w_after:
-            missing = sorted(FRONT_LINK_RESETS - w_after)
-            raise ValueError(f"{case}: missing Step 7 link resets after refusal: {missing}")
+        _check_front_links_reset_in_window(
+            case, eff_records, p1_helpers[-1] + 1, len(eff_records), "Step 7 link resets"
+        )
 
     unarmed_no_lit = (
         spec.armed == "none"
@@ -764,8 +773,11 @@ def _check_op_events(case: str, spec: OpCase, events: list[str], development: bo
                 cleared_tokens.append(m[1])
             elif got.startswith("OP_RECEIPT "):
                 ord_num, _, _, min_frames, _ = spec.expected_receipts[receipt_idx]
-                if min_frames is not None and int(m[1]) < min_frames:
-                    raise ValueError(f"{case}: receipt {ord_num} frames {m[1]} < {min_frames}")
+                frames = int(m[1])
+                if min_frames == 0 and frames != 0:
+                    raise ValueError(f"{case}: receipt {ord_num} frames {frames} != 0")
+                if min_frames is not None and min_frames > 0 and frames < min_frames:
+                    raise ValueError(f"{case}: receipt {ord_num} frames {frames} < {min_frames}")
                 receipt_idx += 1
 
     if len(set(cleared_tokens)) != len(cleared_tokens):

@@ -1728,6 +1728,7 @@ class OpCaseTests(unittest.TestCase):
         )[0]
         self.assertIn('ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1', phase_end)
         self.assertIn('"refused-at-clearance"', phase_end)
+        self.assertIn('"refused-at-arm"', phase_end)
         self.assertIn('"refused-at-capture"', phase_end)
         self.assertIn('"refused-at-buffers"', phase_end)
         self.assertIn("hold open-handles", phase_end)

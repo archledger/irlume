@@ -265,7 +265,7 @@ def op_serial(case: str, nonce: str = NONCE, *, extra_events: tuple[str, ...] = 
     eff.extend(extra_effects)
 
     prefix = f"{rd.PROTOCOL} {nonce} "
-    lines = ["[    0.000000] Linux version 7.3.5 (guest) Command line: panic=-1 BUG:cmdline_ok"]
+    lines = ["[    0.000000] Command line: console=ttyS0 rdinit=/init panic=-1 panic_on_warn=1 kasan.fault=panic"]
     if raw_serial_prefix:
         lines.append(raw_serial_prefix)
     if spec.expect_halt_line:
@@ -539,6 +539,36 @@ class OpVerifierTests(unittest.TestCase):
                         op_serial("op-ir-ports-busy", extra_events=(forbidden,)),
                         NONCE,
                         "op-ir-ports-busy",
+                        0,
+                    )
+
+    def test_wave2_cmdline_probe_allowlist_and_exact_armed_optics(self):
+        # Thread PRRT_kwDOTLNzEs7ARIGF: fault containing "Command line:" must still be rejected.
+        with self.assertRaisesRegex(ValueError, "kernel fault"):
+            vo.check_op(
+                op_serial("op-ir-rgb-ir-unarmed", raw_serial_prefix="WARNING: bad Command line: panic=-1"),
+                NONCE,
+                "op-ir-rgb-ir-unarmed",
+                0,
+            )
+        # Thread PRRT_kwDOTLNzEs7ARIGP: unexpected probe effect records (e.g. worker2/kernel) fail.
+        for bad_eff in ("1 worker2 open ov5693_2-0036", "1 kernel dma 1 frame 0 done slot 0 bytes 399360"):
+            with self.subTest(bad_eff=bad_eff):
+                with self.assertRaisesRegex(ValueError, "unexpected probe effect record"):
+                    vo.check_op(
+                        op_serial("op-worker-cgroup-rear-denied", extra_effects=(bad_eff,)),
+                        NONCE,
+                        "op-worker-cgroup-rear-denied",
+                        0,
+                    )
+        # Thread PRRT_kwDOTLNzEs7ARIGa: extra optics transition on either armed route fails exact match.
+        for armed_case in ("op-ir-rgb-ir-armed", "op-rgb-ir-rgb-armed"):
+            with self.subTest(armed_case=armed_case):
+                with self.assertRaisesRegex(ValueError, "armed optics sequence"):
+                    vo.check_op(
+                        op_serial(armed_case, extra_effects=("1 worker model-optics emitter lit",)),
+                        NONCE,
+                        armed_case,
                         0,
                     )
 

@@ -803,11 +803,11 @@ impl Run<'_> {
                 messages,
                 ..
             }) => {
-                let clean_stop = messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.kind == KIND_STOP_REPORT)
-                    .is_some_and(|m| m.code == 0 && m.arg == 0);
+                let mut stop_reports = messages.iter().filter(|m| m.kind == KIND_STOP_REPORT);
+                let clean_stop = match (stop_reports.next(), stop_reports.next()) {
+                    (Some(m), None) => m.code == 0 && m.arg == 0,
+                    _ => false,
+                };
                 if !clean_stop {
                     return Err(hold("helper-malformed-output"));
                 }
@@ -1697,6 +1697,10 @@ mod run_tests {
         MissingStopReport,
         /// Exits 0 with `KIND_STOP_REPORT` claiming partial teardown (`code=1`).
         PartialStopReport,
+        /// Exits 0 after sending a partial report followed by a clean one.
+        PartialThenCleanStopReport,
+        /// Exits 0 after sending two clean `KIND_STOP_REPORT` messages.
+        DuplicateCleanStopReport,
         /// Unreaped child carrying an open fd to park on hold.
         UnreapedWithFd,
     }
@@ -1865,7 +1869,9 @@ mod run_tests {
                 | Play::RepeatedSequence
                 | Play::WritableMapping
                 | Play::MissingStopReport
-                | Play::PartialStopReport => {
+                | Play::PartialStopReport
+                | Play::PartialThenCleanStopReport
+                | Play::DuplicateCleanStopReport => {
                     let memfd = output()?;
                     let sequences: &[u32] = match play {
                         Play::RepeatedSequence => &[4, 4],
@@ -1887,6 +1893,30 @@ mod run_tests {
                             code: 1,
                             arg: 0,
                         }],
+                        Play::PartialThenCleanStopReport => vec![
+                            Message {
+                                kind: KIND_STOP_REPORT,
+                                code: 1,
+                                arg: 0,
+                            },
+                            Message {
+                                kind: KIND_STOP_REPORT,
+                                code: 0,
+                                arg: 0,
+                            },
+                        ],
+                        Play::DuplicateCleanStopReport => vec![
+                            Message {
+                                kind: KIND_STOP_REPORT,
+                                code: 0,
+                                arg: 0,
+                            },
+                            Message {
+                                kind: KIND_STOP_REPORT,
+                                code: 0,
+                                arg: 0,
+                            },
+                        ],
                         _ => vec![Message {
                             kind: KIND_STOP_REPORT,
                             code: 0,
@@ -3810,7 +3840,12 @@ mod run_tests {
 
     #[test]
     fn helper_exit_zero_requires_clean_stop_report() {
-        for play in [Play::MissingStopReport, Play::PartialStopReport] {
+        for play in [
+            Play::MissingStopReport,
+            Play::PartialStopReport,
+            Play::PartialThenCleanStopReport,
+            Play::DuplicateCleanStopReport,
+        ] {
             let lab = Lab::new(&[]);
             let line = lab.line("rgb-ir-rgb", "none", &[]);
             let mut script = opening(&line);

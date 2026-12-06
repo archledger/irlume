@@ -305,7 +305,7 @@ OP_CASES: dict[str, OpCase] = {
 
 
 def _check_serial_diagnostics(text: str, lines: list[str], case: str, spec: OpCase) -> None:
-    if any(rd.KERNEL_FAULT.search(line) and "Command line:" not in line for line in text.splitlines()):
+    if rd.KERNEL_FAULT.search(text):
         raise ValueError("kernel fault or warning report in serial log")
     if spec.expect_halt_line:
         if not any(vs.CANNOT_HALT.fullmatch(line) for line in lines):
@@ -404,6 +404,18 @@ def _check_probe(events: list[str], eff_records: list[str], development: bool = 
     for ir_ent in IR_ENTITIES:
         if ir_ent in helper_opens:
             raise ValueError(f"helper probe opened IR entity {ir_ent}")
+    allowed_worker = {"ov5693_2-0036", "ov7251_4-0060", "ipu3-cio2_1"}
+    for rec in eff_records:
+        if rec in ("supervisor open ov5693_2-0036", "supervisor release ov5693_2-0036", "supervisor control canary"):
+            continue
+        if re.fullmatch(r"supervisor ctrl ov5693_2-0036 0x9e0901=[0-9]+", rec):
+            continue
+        if rec in ("helper open ov5693_2-0036", "helper release ov5693_2-0036"):
+            continue
+        parts = rec.split(" ")
+        if len(parts) == 3 and parts[0] == "worker" and parts[1] in ("open", "release") and parts[2] in allowed_worker:
+            continue
+        raise ValueError(f"op-worker-cgroup-rear-denied: unexpected probe effect record: {rec!r}")
 
 
 def _check_op_effects(case: str, spec: OpCase, eff_records: list[str]) -> None:
@@ -415,32 +427,16 @@ def _check_op_effects(case: str, spec: OpCase, eff_records: list[str]) -> None:
         if rec.startswith("helper ") and any(ent in rec for ent in IR_ENTITIES):
             raise ValueError(f"{case}: helper record references IR entity: {rec}")
 
-    if case == "op-ir-rgb-ir-armed":
-        seq_need = [
+    if case in ("op-ir-rgb-ir-armed", "op-rgb-ir-rgb-armed"):
+        want_optics = [
             "worker model-optics emitter lit",
             "worker model-optics detector on",
             "worker model-optics emitter dark",
             "worker model-optics detector off",
-        ] * 2
-        idx = 0
-        for rec in eff_records:
-            if idx < len(seq_need) and rec == seq_need[idx]:
-                idx += 1
-        if idx != len(seq_need):
-            raise ValueError(f"{case}: missing expected x2 emitter/detector optics sequence")
-    elif case == "op-rgb-ir-rgb-armed":
-        seq_need = [
-            "worker model-optics emitter lit",
-            "worker model-optics detector on",
-            "worker model-optics emitter dark",
-            "worker model-optics detector off",
-        ]
-        idx = 0
-        for rec in eff_records:
-            if idx < len(seq_need) and rec == seq_need[idx]:
-                idx += 1
-        if idx != len(seq_need):
-            raise ValueError(f"{case}: missing expected emitter/detector optics sequence")
+        ] * (2 if case == "op-ir-rgb-ir-armed" else 1)
+        got_optics = [rec for rec in eff_records if rec.startswith("worker model-optics ")]
+        if got_optics != want_optics:
+            raise ValueError(f"{case}: armed optics sequence {got_optics!r} != {want_optics!r}")
     elif case == "op-ir-detector-absent":
         if "worker fault detector-absent fired" not in eff_records:
             raise ValueError(f"{case}: missing fault detector-absent fired")

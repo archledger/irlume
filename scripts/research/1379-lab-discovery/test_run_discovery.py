@@ -1447,13 +1447,18 @@ class RgbTests(unittest.TestCase):
 
     def test_the_rgb_worker_group_admits_dev_null(self):
         # The launcher gives the helper /dev/null as descriptors 0 and 1 (spawn.rs), which the device
-        # cgroup must admit; the device is looked up, not assumed, and only RGB cases add it.
+        # cgroup must admit; the device is looked up, not assumed, and only RGB and op cases add it.
         supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
-        rgb = supervisor.split("void run_rgb_case(", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('stat("/dev/null", &null)', rgb)
-        self.assertIn("S_ISCHR(null.st_mode)", rgb)
-        self.assertIn("rules.push_back({major(null.st_rdev), minor(null.st_rdev),", rgb)
+        helper = supervisor.split("void add_dev_null_rule(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('kDevNull = "/dev/null"', supervisor)
+        self.assertIn("stat(kDevNull, &null)", helper)
+        self.assertIn("S_ISCHR(null.st_mode)", helper)
+        self.assertIn("rules.push_back({major(null.st_rdev), minor(null.st_rdev),", helper)
         self.assertEqual(supervisor.count('"/dev/null"'), 1)
+        rgb = supervisor.split("void run_rgb_case(", 1)[1].split("\n}\n", 1)[0]
+        op = supervisor.split("void run_op_case(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("add_dev_null_rule(rules);", rgb)
+        self.assertIn("add_dev_null_rule(rules);", op)
         launch = supervisor.split("void run_launch(", 1)[1].split("\n}\n", 1)[0]
         self.assertLess(launch.index('event("HELPER " + line);'), launch.index('"LAUNCHERLOG "'))
 

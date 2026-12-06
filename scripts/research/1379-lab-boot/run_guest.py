@@ -9,6 +9,14 @@ import sys
 
 QEMU = "/usr/bin/qemu-system-x86_64"
 VERSION = "QEMU emulator version 11.1.4"
+REVIEWED_VERSIONS = (
+    VERSION,
+    "QEMU emulator version 8.2.2",
+)
+
+
+def is_reviewed_qemu_version(line: str) -> bool:
+    return any(line == version or line.startswith(version + " ") for version in REVIEWED_VERSIONS)
 POLICY_EVENTS = (
     "PID1", "DENY_ATTACHED", "PRE_INVENTORY_DENIED", "DUMMY_IDENTIFIED",
     "WORKER_POLICY_ATTACHED", "ALIAS_ACCESS_CHECKED", "REPLACEMENT_REFUSED", "POLICY_PASS",
@@ -106,7 +114,7 @@ def run_guest(build: Path, receipt: Path, case: str) -> tuple[str, ...]:
     version = subprocess.run(
         (QEMU, "--version"), capture_output=True, text=True, check=True, timeout=10, **opts,
     ).stdout.splitlines()
-    if not version or not (version[0] == VERSION or version[0].startswith(VERSION + " ")):
+    if not version or not is_reviewed_qemu_version(version[0]):
         raise ValueError("QEMU version drift: review the exact invocation before boot")
     (receipt / "invocation.txt").write_text(version[0] + "\n" + "\n".join(args) + "\n")
     with (receipt / "qemu.log").open("w") as log:

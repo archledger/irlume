@@ -27,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "1379-stage-a"))
 from artifact_receipt import executable_receipt, verify_executable  # noqa: E402
 from native.check_headers import check_headers  # noqa: E402
-from run_isolated import PREFLIGHT, _scratch_path, sandbox_run  # noqa: E402
+from run_isolated import BWRAP, PREFLIGHT, _scratch_path  # noqa: E402
 
 from guards import (  # noqa: E402
     CARGO_CONFIGS,
@@ -297,6 +297,40 @@ def build_tests(work: Path, crate: Path) -> Path:
         raise GateFailure("test executable is outside the chosen Cargo target directory")
     path.with_name(path.name + ".sha256").write_text(executable_receipt(path), encoding="utf-8")
     return path
+
+
+LOADER_TARGETS = (Path("/usr/lib"), Path("/usr/lib64"))
+
+
+def sandbox_run(argv, *, mounts=(), env=(), timeout=15) -> subprocess.CompletedProcess:
+    """Run `argv` in a user/network-isolated bubblewrap sandbox matching Stage A."""
+    args = [
+        BWRAP, "--unshare-all", "--new-session", "--die-with-parent", "--clearenv",
+        "--cap-drop", "ALL",
+        "--ro-bind", "/usr", "/usr",
+    ]
+    for path in ("/lib", "/lib64"):
+        target = Path(path).resolve(strict=True)
+        if target not in LOADER_TARGETS:
+            raise ValueError(f"unexpected loader path {path} -> {target}")
+        args.extend(("--symlink", target.relative_to("/").as_posix(), path))
+    args.extend((
+        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+        "--dir", "/etc", "--dir", "/run", "--dir", "/home", "--dir", "/sys",
+        "--dir", "/sdk", "--dir", "/sdk/lib",
+        "--dir", "/tmp/fixture-home", "--chdir", "/tmp",
+        "--setenv", "HOME", "/tmp/fixture-home", "--setenv", "PATH", "/usr/bin",
+        "--setenv", "LC_ALL", "C",
+    ))
+    for source, dest in mounts:
+        args.extend(("--ro-bind", str(source), dest))
+    for name, value in env:
+        args.extend(("--setenv", name, value))
+    args.extend(("--", *argv))
+    return subprocess.run(
+        args, check=True, text=True, capture_output=True, stdin=subprocess.DEVNULL,
+        close_fds=True, timeout=timeout, env=TOOL_ENV,
+    )
 
 
 def check_isolation() -> list[str]:

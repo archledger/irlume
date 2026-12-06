@@ -145,16 +145,24 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(changes_outside_allowlist(self.fixture.root, "base"), [])
 
     def test_change_in_the_discovery_lab_is_not_a_finding(self):
-        # Rung 2 extends the discovery lab beside the crate.
+        # Rung 2 extends the discovery lab beside the crate; Rung 3 adds lab boot and book2-lab workflow.
         self.fixture.write({
             "scripts/research/1379-lab-discovery/contract/front.contract": "x\n",
             "scripts/research/1379-lab-discovery/lab/lab_contract.cpp": "",
+            "scripts/research/1379-lab-boot/run_guest.py": "# boot\n",
+            ".github/workflows/book2-lab.yml": "name: Book 2 lab\n",
         })
         self.fixture.commit("discovery")
         self.assertEqual(changes_outside_allowlist(self.fixture.root, "base"), [])
 
     def test_change_elsewhere_in_scripts_is_still_a_finding(self):
-        changed = ("scripts/ci/x.sh", "scripts/research/other/x.py")
+        changed = (
+            ".github/workflows/book2-lab.yml.extra",
+            ".github/workflows/ci.yml",
+            "scripts/ci/x.sh",
+            "scripts/research/1379-lab-boot-extra/x",
+            "scripts/research/other/x.py",
+        )
         self.fixture.write({name: "x\n" for name in changed})
         self.fixture.commit("elsewhere")
         self.assertEqual(

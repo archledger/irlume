@@ -17,7 +17,13 @@ import re
 import subprocess
 
 LAB = "scripts/research/1379-lab-capture/"
-ALLOWED = (LAB, "scripts/research/1379-lab-discovery/", "docs/superpowers/")
+ALLOWED = (
+    LAB,
+    "scripts/research/1379-lab-discovery/",
+    "scripts/research/1379-lab-boot/",
+    "docs/superpowers/",
+)
+ALLOWED_EXACT = frozenset({".github/workflows/book2-lab.yml"})
 LAB_PACKAGE = "irlume-book2-lab-capture"
 # The crate name, the shared prefix of its test case directories, the
 # package name and the directory name: a product file naming any of them
@@ -166,7 +172,7 @@ def _git(repo, *args):
 
 
 def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
-    """Every path outside the crate, the discovery lab and the plans that differs from `base`.
+    """Every path outside the lab directories, plans, and book2-lab workflow that differs from `base`.
 
     The union of four lists: the working tree against `base` (staged and
     unstaged changes), the index against `base` (staged changes, even when
@@ -187,7 +193,7 @@ def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
     return [
         f"changed outside the allowlist: {path}"
         for path in sorted(paths)
-        if path and not path.startswith(ALLOWED)
+        if path and not path.startswith(ALLOWED) and path not in ALLOWED_EXACT
     ]
 
 

@@ -1,0 +1,248 @@
+# Book 2 simulated native backend CI lane (Rung 3).
+#
+# Independent second build and regression guard on GitHub-hosted ubuntu-24.04 in
+# QEMU TCG mode, triggered only by changes under the lab directories or this
+# workflow. Not a required status check: the local two-round run on Archhost
+# stays the reference evidence proof.
+name: Book 2 lab (QEMU TCG)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/book2-lab.yml"
+      - "scripts/research/1379-lab-boot/**"
+      - "scripts/research/1379-lab-capture/**"
+      - "scripts/research/1379-lab-discovery/**"
+      - "scripts/research/1379-stage-a/**"
+  push:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/book2-lab.yml"
+      - "scripts/research/1379-lab-boot/**"
+      - "scripts/research/1379-lab-capture/**"
+      - "scripts/research/1379-lab-discovery/**"
+      - "scripts/research/1379-stage-a/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: book2-lab-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  book2-lab:
+    name: Book 2 lab (ubuntu-24.04 TCG subset)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Create private scratch root
+        run: |
+          set -euo pipefail
+          mkdir -p -- /tmp/opencode
+          chmod 700 -- /tmp/opencode
+
+      - name: Install hosted Ubuntu 24.04 lab packages
+        run: |
+          set -euo pipefail
+          sudo python3 scripts/ci/prefer-ubuntu-archive.py
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc \
+            bison \
+            bubblewrap \
+            cpio \
+            flex \
+            libelf-dev \
+            libgnutls28-dev \
+            libssl-dev \
+            libyaml-dev \
+            ninja-build \
+            pkg-config \
+            python3-venv \
+            qemu-system-x86
+
+      - name: Prepare and verify bubblewrap user namespaces
+        run: bash scripts/ci-bubblewrap.sh
+
+      - name: Install Rust 1.88.0 toolchain
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master snapshot (2026-09-12)
+        with:
+          toolchain: "1.88.0"
+          components: rustfmt, clippy
+
+      - name: Cache Meson 1.9.1 virtual environment
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/opencode/book2-ci-meson-venv
+          key: book2-lab-meson-v1-${{ runner.os }}-${{ hashFiles('scripts/research/1379-lab-discovery/meson-requirements.txt') }}
+
+      - name: Install pinned Meson 1.9.1 if cache missed
+        run: |
+          set -euo pipefail
+          venv=/tmp/opencode/book2-ci-meson-venv
+          if [[ ! -x "$venv/bin/meson" ]] || [[ $("$venv/bin/meson" --version 2>/dev/null || true) != "1.9.1" ]]; then
+            rm -rf -- "$venv"
+            python3 -m venv "$venv"
+            "$venv/bin/pip" install --no-deps --only-binary=:all: --require-hashes \
+              -r scripts/research/1379-lab-discovery/meson-requirements.txt
+          fi
+          [[ $("$venv/bin/meson" --version) == "1.9.1" ]]
+
+      - name: Cache Cargo registry for lab crate
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry
+          key: book2-lab-cargo-v1-${{ runner.os }}-${{ hashFiles('scripts/research/1379-lab-capture/Cargo.lock') }}
+
+      - name: Ensure offline Cargo registry cache for lab crate
+        run: |
+          set -euo pipefail
+          rm -f -- ~/.cargo/config ~/.cargo/config.toml
+          if ! cargo +1.88.0 fetch --locked --offline --manifest-path scripts/research/1379-lab-capture/Cargo.toml >/dev/null 2>&1; then
+            cargo +1.88.0 fetch --locked --manifest-path scripts/research/1379-lab-capture/Cargo.toml
+          fi
+
+      - name: Cache pinned upstream Linux and libcamera checkouts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/opencode/book2-ci-sources
+          key: book2-lab-sources-v1-988117cc1bb17338c586a4e21ade88b5397eac33-df8e348d64b4932a0676256ed24f0da3ee9438bc
+
+      - name: Verify or clone pinned Linux and libcamera sources
+        run: |
+          set -euo pipefail
+          linux_pin=988117cc1bb17338c586a4e21ade88b5397eac33
+          libcamera_pin=df8e348d64b4932a0676256ed24f0da3ee9438bc
+          sources=/tmp/opencode/book2-ci-sources
+          linux_dir="$sources/linux"
+          lc_dir="$sources/libcamera"
+          mkdir -p -- "$sources"
+
+          check_clean() {
+            local repo=$1 pin=$2
+            [[ -d "$repo/.git" ]] || return 1
+            [[ $(git -C "$repo" rev-parse HEAD 2>/dev/null || true) == "$pin" ]] || return 1
+            [[ -z $(git -C "$repo" status --porcelain 2>/dev/null || echo dirty) ]]
+          }
+
+          if ! check_clean "$linux_dir" "$linux_pin"; then
+            rm -rf -- "$linux_dir"
+            git clone --depth 1 --branch v7.3.5 https://github.com/gregkh/linux.git "$linux_dir"
+          fi
+          check_clean "$linux_dir" "$linux_pin"
+
+          if ! check_clean "$lc_dir" "$libcamera_pin" || \
+             [[ $(git -C "$lc_dir" describe --exact-match HEAD 2>/dev/null || true) != "v0.8.0" ]]; then
+            rm -rf -- "$lc_dir"
+            git clone --depth 1 --branch v0.8.0 https://github.com/libcamera-org/libcamera.git "$lc_dir"
+          fi
+          check_clean "$lc_dir" "$libcamera_pin"
+          [[ $(git -C "$lc_dir" describe --exact-match HEAD) == "v0.8.0" ]]
+
+      - name: Record accelerator and pinned tool versions
+        run: |
+          set -euo pipefail
+          report=/tmp/opencode/book2-ci-env-report.md
+          python3 -B scripts/research/1379-lab-discovery/ci_book2_lab.py env-report \
+            --meson /tmp/opencode/book2-ci-meson-venv/bin/meson | tee "$report"
+          cat -- "$report" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Export clean Linux UAPI headers for host runner
+        run: |
+          set -euo pipefail
+          linux_dir=/tmp/opencode/book2-ci-sources/linux
+          uapi_dir=/tmp/opencode/book2-ci-uapi
+          kbuild_dir=/tmp/opencode/book2-ci-uapi-kbuild
+          rm -rf -- "$uapi_dir" "$kbuild_dir"
+          mkdir -p -- "$kbuild_dir"
+          make -C "$linux_dir" ARCH=x86 O="$kbuild_dir" INSTALL_HDR_PATH="$uapi_dir" -j"$(nproc)" headers_install
+          printf 'source: 988117cc1bb17338c586a4e21ade88b5397eac33\ndirty_lines: 0\n' > "$uapi_dir/source.txt"
+          rm -rf -- "$kbuild_dir"
+          [[ -z $(git -C "$linux_dir" status --porcelain) ]]
+
+      - name: Run lab crate static checks and B11 host runner
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR=/tmp/opencode/book2-ci-cargo-target
+          mkdir -p -- "$CARGO_TARGET_DIR"
+          cargo +1.88.0 fmt --manifest-path scripts/research/1379-lab-capture/Cargo.toml -- --check
+          cargo +1.88.0 clippy --manifest-path scripts/research/1379-lab-capture/Cargo.toml --locked --offline --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo +1.88.0 doc --manifest-path scripts/research/1379-lab-capture/Cargo.toml --locked --offline --no-deps
+          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+            git fetch --no-tags origin main:refs/remotes/origin/main
+          fi
+          mkdir -p -- /tmp/opencode/book2-ci-host
+          python3 -B scripts/research/1379-lab-capture/run_host.py /tmp/opencode/book2-ci-host /tmp/opencode/book2-ci-uapi
+
+      - name: Run lab Python and C++ unit suites
+        run: |
+          set -euo pipefail
+          export IRLUME_LAB_LINUX=/tmp/opencode/book2-ci-sources/linux
+          python3 -B -m unittest discover -s scripts/research/1379-lab-boot -v
+          python3 -B -m unittest discover -s scripts/research/1379-lab-capture -v
+          python3 -B -m unittest discover -s scripts/research/1379-lab-discovery -v
+
+      - name: Build Book 2 discovery evidence guest
+        run: |
+          set -euo pipefail
+          mkdir -p -- /tmp/opencode/book2-ci-work
+          MESON=/tmp/opencode/book2-ci-meson-venv/bin/meson \
+            bash scripts/research/1379-lab-discovery/build_discovery_guest.sh \
+            /tmp/opencode/book2-ci-sources/linux \
+            /tmp/opencode/book2-ci-sources/libcamera \
+            /tmp/opencode/book2-ci-work/build
+
+      - name: Run Rung 3 15-case QEMU TCG subset
+        run: |
+          set -euo pipefail
+          python3 -B scripts/research/1379-lab-discovery/ci_book2_lab.py run-subset \
+            /tmp/opencode/book2-ci-work/build \
+            /tmp/opencode/book2-ci-work/receipts \
+            --summary-out "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage compact CI evidence bundle
+        if: always()
+        run: |
+          set -euo pipefail
+          bundle=/tmp/opencode/book2-ci-artifacts
+          rm -rf -- "$bundle"
+          mkdir -p -- "$bundle/receipts"
+          for f in /tmp/opencode/book2-ci-env-report.md \
+                   /tmp/opencode/book2-ci-work/build/build.sha256 \
+                   /tmp/opencode/book2-ci-work/build/durations.txt \
+                   /tmp/opencode/book2-ci-work/build/host-libs-stock.txt \
+                   /tmp/opencode/book2-ci-work/build/host-libs-lab.txt \
+                   /tmp/opencode/book2-ci-work/receipts/summary.md; do
+            if [[ -f "$f" ]]; then
+              cp -- "$f" "$bundle/"
+            fi
+          done
+          if [[ -d /tmp/opencode/book2-ci-work/receipts ]]; then
+            for dir in /tmp/opencode/book2-ci-work/receipts/*/; do
+              [[ -d "$dir" ]] || continue
+              name=$(basename -- "$dir")
+              mkdir -p -- "$bundle/receipts/$name"
+              for item in verified.txt invocation.txt qemu.log serial.log; do
+                if [[ -f "$dir/$item" ]]; then
+                  cp -- "$dir/$item" "$bundle/receipts/$name/"
+                fi
+              done
+            done
+          fi
+
+      - name: Upload CI receipt bundle
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: book2-lab-ci-evidence
+          path: /tmp/opencode/book2-ci-artifacts
+          if-no-files-found: warn
+          retention-days: 14

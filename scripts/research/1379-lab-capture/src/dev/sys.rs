@@ -625,10 +625,18 @@ mod tests {
         let entry = dir.join("1:3");
         std::fs::write(&entry, b"").expect("create fake sysfs char entry");
         let sysfs_char = entry.parent().expect("parent");
-        let kernfs_ino = std::fs::metadata(&entry).expect("stat 1:3").ino();
         let dev_ino = std::fs::metadata("/dev/null")
             .expect("stat /dev/null")
             .ino();
+        let mut kernfs_ino = std::fs::metadata(&entry).expect("stat 1:3").ino();
+        // On a fresh sandbox /tmp tmpfs, the first file created can collide with
+        // /dev/null's tmpfs inode (4); allocate another inode and rename over 1:3.
+        if kernfs_ino == dev_ino {
+            let alt = dir.join("1:3.alt");
+            std::fs::write(&alt, b"").expect("create distinct fake sysfs char entry");
+            std::fs::rename(&alt, &entry).expect("replace colliding sysfs char entry");
+            kernfs_ino = std::fs::metadata(&entry).expect("restat 1:3").ino();
+        }
         assert_ne!(kernfs_ino, dev_ino);
 
         let path = c"/dev/null";

@@ -725,6 +725,32 @@ class RunHostTests(Case):
             mirrored = prefix / source.relative_to("/")
             self.assertEqual(sorted(p.name for p in mirrored.rglob("*.pyc")), [], source)
 
+    def test_sandbox_run_accepts_reviewed_loader_targets_and_refuses_others(self):
+        seen = []
+
+        def fake_run(argv, **_):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        def resolve_ubuntu(self, strict=False):
+            return Path("/usr/lib") if str(self) == "/lib" else Path("/usr/lib64")
+
+        with mock.patch.object(run_host.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(Path, "resolve", resolve_ubuntu):
+            run_host.sandbox_run(("/bin/true",))
+        argv, = seen
+        self.assertIn("--symlink", argv)
+        symlinks = [(argv[i + 1], argv[i + 2]) for i, tok in enumerate(argv) if tok == "--symlink"]
+        self.assertEqual(symlinks, [("usr/lib", "/lib"), ("usr/lib64", "/lib64")])
+
+        def resolve_bad(self, strict=False):
+            return Path("/usr/lib") if str(self) == "/lib" else Path("/opt/lib64")
+
+        with mock.patch.object(run_host.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(Path, "resolve", resolve_bad):
+            with self.assertRaisesRegex(ValueError, "unexpected loader path /lib64"):
+                run_host.sandbox_run(("/bin/true",))
+
 
 if __name__ == "__main__":
     unittest.main()

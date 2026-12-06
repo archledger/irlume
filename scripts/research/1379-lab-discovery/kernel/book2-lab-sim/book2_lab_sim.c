@@ -252,7 +252,7 @@ static int sim_s_ctrl(struct v4l2_ctrl *ctrl)
 	struct sim_handler *lab_h = container_of(ctrl->handler, struct sim_handler, hdl);
 
 	if (ctrl->id == V4L2_CID_FLASH_STROBE_OE)
-		book2_lab_sensor_strobe(&container_of(lab_h, struct sim_sensor, ctrls)->lab, ctrl->val);
+		return book2_lab_sensor_strobe(&container_of(lab_h, struct sim_sensor, ctrls)->lab, ctrl->val);
 	return 0;
 }
 
@@ -726,8 +726,21 @@ static int sim_fault(struct sim_instance *inst, const char *text)
 	name = strsep(&arg, " ");
 
 	/* The optics model's faults take no number. */
-	if (!strcmp(name, "cutoff-missing") || !strcmp(name, "detector-absent"))
+	if (!strcmp(name, "cutoff-missing") || !strcmp(name, "detector-absent") ||
+	    !strcmp(name, "strobe-disarm-fail"))
 		return arg ? -EINVAL : book2_lab_optics_arm(name);
+	if (!strcmp(name, "observer-drop")) {
+		if (arg)
+			return -EINVAL;
+		book2_lab_log_inject_drop(inst->id);
+		return 0;
+	}
+	if (!strcmp(name, "link-restore-fail")) {
+		if (arg)
+			return -EINVAL;
+		book2_lab_log_arm_link_restore_fail();
+		return 0;
+	}
 	if (!strncmp(name, "imgu-", 5))
 		return arg ? -EINVAL : book2_lab_imgu_arm(inst->imgu, name);
 	if (!arg)

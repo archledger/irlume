@@ -56,5 +56,9 @@ void book2_lab_sim_link_changed(struct media_link *link, u32 flags);
 
 /* Creates effects and open_counts in DIR. */
 void book2_lab_log_debugfs(struct dentry *dir);
+/* Records fault observer-drop fired and increments the dropped counter once. */
+void book2_lab_log_inject_drop(u32 instance);
+/* Arms link-restore-fail: fails the next MEDIA_DEV_NOTIFY_PRE_LINK_CH with -EIO. */
+void book2_lab_log_arm_link_restore_fail(void);
 
 #endif

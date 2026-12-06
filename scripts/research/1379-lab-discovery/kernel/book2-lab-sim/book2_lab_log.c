@@ -41,6 +41,7 @@ static struct {
 
 static LIST_HEAD(book2_lab_nodes);
 static DEFINE_MUTEX(book2_lab_nodes_lock);
+static atomic_t book2_lab_link_restore_fail = ATOMIC_INIT(0);
 
 u32 book2_lab_instance(struct device *dev)
 {
@@ -210,6 +211,13 @@ static int book2_lab_link_notify(struct media_link *link, u32 flags, unsigned in
 	struct media_device *mdev = link->graph_obj.mdev;
 	char source[BOOK2_LAB_NAME], sink[BOOK2_LAB_NAME];
 
+	if (notification == MEDIA_DEV_NOTIFY_PRE_LINK_CH) {
+		if (atomic_cmpxchg(&book2_lab_link_restore_fail, 1, 0) == 1) {
+			book2_lab_record(mdev->dev, "fault link-restore-fail fired");
+			return -EIO;
+		}
+		return 0;
+	}
 	if (notification != MEDIA_DEV_NOTIFY_POST_LINK_CH)
 		return 0;
 	book2_lab_label(source, sizeof(source), link->source->entity->name);
@@ -222,6 +230,17 @@ static int book2_lab_link_notify(struct media_link *link, u32 flags, unsigned in
 }
 
 const struct media_device_ops book2_lab_media_ops = { .link_notify = book2_lab_link_notify };
+
+void book2_lab_log_inject_drop(u32 instance)
+{
+	book2_lab_record_instance(instance, "fault observer-drop fired");
+	book2_lab_drop();
+}
+
+void book2_lab_log_arm_link_restore_fail(void)
+{
+	atomic_set(&book2_lab_link_restore_fail, 1);
+}
 
 static int book2_lab_effects_show(struct seq_file *m, void *unused)
 {

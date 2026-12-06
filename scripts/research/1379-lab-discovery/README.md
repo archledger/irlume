@@ -232,6 +232,7 @@ each case in a fresh emulator instance, then enforce round independence:
 
 ```sh
 for round in 1 2; do
+    mkdir -p "$scratch/round$round"
     for case in topology sim-controls stock-baseline lab-front graph-ir-link-enabled \
         graph-extra-entity hotplug-extra-media sim-port-variant effect-unlisted-link \
         effect-unlisted-ctrl effect-unlisted-fmt replace-before-discovery \
@@ -257,7 +258,7 @@ for round in 1 2; do
         op-ir-clearance-timeout op-ir-strobe-left-armed op-ir-detector-absent \
         op-ir-detector-uncalibrated op-observer-dropped op-ir-frame-stall \
         op-worker-cgroup-rear-denied; do
-        python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/r$round-$case" "$case" || exit 1
+        python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/round$round/$case" "$case" || exit 1
     done
 done
 python3 -B "$lab/run_discovery.py" --verify-rounds "$scratch/round1" "$scratch/round2"

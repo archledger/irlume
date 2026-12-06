@@ -457,6 +457,8 @@ class VerifierTests(unittest.TestCase):
         listed = loop.replace("\\\n", " ").split("for case in", 1)[1].split()
         self.assertEqual(sorted(listed),
                          sorted([*rd.CASES, *rd._stream().STREAM_CASES, *rd.RGB_CASES, *rd._op().OP_CASES]))
+        self.assertIn('python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/round$round/$case" "$case"', text)
+        self.assertIn('python3 -B "$lab/run_discovery.py" --verify-rounds "$scratch/round1" "$scratch/round2"', text)
 
     def test_readme_case_tables_are_unbroken(self):
         text = (rd.HERE / "README.md").read_text()

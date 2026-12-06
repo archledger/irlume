@@ -39,7 +39,7 @@ This rung is host code and tests only:
 | `src/uapi/` | `#[repr(C)]` mirrors of the media, V4L2 and subdevice UAPI with size, offset and request-number assertions |
 | `src/sha256.rs` | SHA-256 for receipts, records and the operation digest |
 | `src/reservation.rs`, `src/operation.rs` | The reservation parser, the operation line parser, `accept_operation` and `run_operation` |
-| `src/worker.rs`, `examples/capture_worker.rs` | The Stage C guest capture worker, `/lab/capture-worker`: accepts one `operation v1` line on fds 4 and 5, runs `run_operation`, and parks held handles in `pause()` until teardown |
+| `src/worker.rs`, `examples/capture_worker.rs` | The Stage C guest capture worker, `/lab/capture-worker`: receives one `operation v1` line on fd 4, writes worker lines on fd 5, runs `run_operation`, and parks held handles in `pause()` until teardown |
 | `src/journal.rs` | Attempt, undo and per-arm records, resolve, refusal of a follow-up start |
 | `src/ip3y.rs` | Geometry, validation and unpacking of `ip3y` frames |
 | `src/channel.rs` | Line framing and the worker side of the supervisor protocol |
@@ -397,9 +397,12 @@ argv `--contract <decimal u64> --mode <rgb-mode> --frames <rgb-frames>
 --deadline-ms <rgb-deadline-ms>`, contract id `0x42324C4142524731`. The
 environment is exactly `LIBCAMERA_PIPELINES_MATCH_LIST=ipu3`,
 `HOME=<journal>/helper-home.<ordinal>` and
-`XDG_CONFIG_HOME=<journal>/helper-home.<ordinal>`. Before each spawn the
-operation creates that directory, empty and mode `0700`, through the
-journal's held directory descriptor (`mkdirat`); one per RGB phase.
+`XDG_CONFIG_HOME=<journal>/helper-home.<ordinal>`. When the reservation
+carries `helper-binding` entries (such as the guest journal at
+`/run/book2-lab/journal`), the operation validates the supervisor-created empty
+mode `0700` directory without creating it; when no `helper-binding` entries
+are present, the operation creates that directory, empty and mode `0700`,
+through the journal's held directory descriptor (`mkdirat`), one per RGB phase.
 `check_helper` reads every name on the helper's path with
 `fstatat(AT_SYMLINK_NOFOLLOW)`. First the file and its directory must be
 owned by `helper-uid`, the file regular with mode `0755` and the directory

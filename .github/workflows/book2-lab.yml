@@ -193,7 +193,7 @@ jobs:
           export BOOK2_LAB_UAPI=/tmp/opencode/book2-ci-uapi
           python3 -B -m unittest discover -s scripts/research/1379-lab-boot -v
           python3 -B -m unittest discover -s scripts/research/1379-lab-capture -v
-          python3 -B -m unittest discover -s scripts/research/1379-lab-discovery -v
+          /tmp/opencode/book2-ci-meson-venv/bin/python -B -m unittest discover -s scripts/research/1379-lab-discovery -v
 
       - name: Build Book 2 discovery evidence guest
         run: |

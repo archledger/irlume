@@ -1,5 +1,6 @@
 """Contract tests for Rung 3 Book 2 lab CI workflow, Meson pins, and CI subset helper."""
 
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -119,6 +120,8 @@ class WorkflowContractTests(unittest.TestCase):
         if yaml is not None:
             data = yaml.safe_load(text)
         else:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail("PyYAML is required in CI so workflow YAML assertions cannot be skipped")
             # Fallback if optional PyYAML is absent locally: structural checks still hold.
             data = None
 

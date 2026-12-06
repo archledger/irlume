@@ -380,6 +380,16 @@ if (( ! kernel_only )); then
     needed_gate "$launcher" "$out/rgb-phase-dynamic.txt" ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1 ||
         die "RGB phase launcher NEEDED gate refused"
     if readelf -dW "$launcher/rgb-phase" | grep -Eq '\((RUNPATH|RPATH)\)'; then die "RGB phase launcher keeps a build rpath"; fi
+
+    # The full-operation capture worker: the capture crate's example, offline.
+    (cd -- "$capture" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTC_WRAPPER CARGO_TARGET_DIR="$out/cargo-target" cargo +1.88.0 build --locked --offline --release --manifest-path "$capture/Cargo.toml" --example capture_worker) \
+        >"$out/capture-worker-build.log" 2>&1 || { tail -30 "$out/capture-worker-build.log" >&2; exit 1; }
+    op_worker="$out/capture-worker.d"
+    mkdir -- "$op_worker"
+    cp -- "$out/cargo-target/release/examples/capture_worker" "$op_worker/capture-worker"
+    needed_gate "$op_worker" "$out/capture-worker-dynamic.txt" ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1 ||
+        die "Capture worker NEEDED gate refused"
+    if readelf -dW "$op_worker/capture-worker" | grep -Eq '\((RUNPATH|RPATH)\)'; then die "Capture worker keeps a build rpath"; fi
 fi
 
 # Runtime closure from NEEDED entries, resolved in /usr/lib without running anything.
@@ -482,6 +492,7 @@ if (( ! kernel_only )); then
         "file /lab/ipa_ipu3.sha256 $out/ipa_ipu3.sha256 644 0 0" "file /lab/ir-stub $out/ir-stub 755 0 0" \
         "file /lab/rgb-helper $out/rgb-helper.d/rgb-helper 755 0 0" \
         "file /lab/rgb-phase $out/rgb-phase.d/rgb-phase 755 0 0" \
+        "file /lab/capture-worker $out/capture-worker.d/capture-worker 755 0 0" \
         >>"$out/lab.list"
     if grep -q ipa_proxy "$out/lab.list"; then die "lab image ships an isolated IPA proxy"; fi
     "$out/gen_init_cpio" "$out/lab.list" >"$out/lab.cpio"

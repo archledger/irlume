@@ -24,6 +24,12 @@ name = "rgb_phase"
 path = "examples/rgb_phase.rs"
 test = false
 
+# The lab guest's full-operation worker, `/lab/capture-worker`.
+[[example]]
+name = "capture_worker"
+path = "examples/capture_worker.rs"
+test = false
+
 [dependencies]
 libc = "=0.2.191"
 

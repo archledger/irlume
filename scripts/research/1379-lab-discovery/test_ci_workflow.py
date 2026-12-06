@@ -62,12 +62,12 @@ class WorkflowContractTests(unittest.TestCase):
             "stage_b": set(rd.RGB_CASES),
             "stage_c": set(vo.OP_CASES),
         }
-        covered = set()
+        counts = {stage: 0 for stage in known}
         for case in ci_lab.CI_CASES:
             matched = [stage for stage, names in known.items() if case in names]
             self.assertEqual(len(matched), 1, (case, matched))
-            covered.add(matched[0])
-        self.assertEqual(covered, set(known))
+            counts[matched[0]] += 1
+        self.assertEqual(counts, {"b03": 3, "stage_a": 3, "stage_b": 3, "stage_c": 6})
 
     def test_run_subset_verifies_distinct_nonces_and_fails_closed_on_duplicate_or_error(self):
         with tempfile.TemporaryDirectory() as temp:

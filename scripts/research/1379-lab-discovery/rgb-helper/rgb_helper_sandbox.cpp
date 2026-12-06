@@ -10,6 +10,7 @@
 #include <linux/capability.h>
 #include <linux/landlock.h>
 #include <linux/seccomp.h>
+#include <linux/videodev2.h>
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
@@ -68,6 +69,27 @@ constexpr int kLauncherKilled[] = {
     SYS_listen, SYS_accept, SYS_accept4,
 };
 
+// Extra plain system calls F_W admits beyond F_L for /lab/capture-worker:
+// durable journal updates (fsync, renameat2, mkdirat, chmod/fchmodat, unlinkat,
+// fstatfs) and waiting indefinitely under Exit::Hold (pause, rt_sigsuspend).
+constexpr int kWorkerOpExtra[] = {
+    SYS_fsync,
+    SYS_fdatasync,
+    SYS_renameat,
+    SYS_renameat2,
+    SYS_unlinkat,
+    SYS_mkdirat,
+    SYS_fchmod,
+    SYS_fchmodat,
+#ifdef SYS_fchmodat2
+    SYS_fchmodat2,
+#endif
+    SYS_chmod,
+    SYS_fstatfs,
+    SYS_pause,
+    SYS_rt_sigsuspend,
+};
+
 #ifdef BOOK2_LAB_DEV_SECCOMP_LOG
 constexpr uint32_t kOther = SECCOMP_RET_LOG;
 #else
@@ -123,8 +145,10 @@ std::vector<PathRule> landlock_rules(const Reservation &r, uint32_t launch)
     if (bound == r.helper_bindings.end())
         return {};
     std::vector<PathRule> rules;
-    for (const Node &node : r.nodes)
-        rules.push_back({node.path, kNode});
+    for (const Node &node : r.nodes) {
+        if (is_front_node(r, node))
+            rules.push_back({node.path, kNode});
+    }
     rules.push_back({"/run/book2-lab/reservation", kRead});
     rules.push_back({"/sys/bus/media/devices", kList});
     rules.push_back({"/sys/devices", kRead});
@@ -213,7 +237,8 @@ bool launcher_filter_logs()
     return kOther == SECCOMP_RET_LOG;
 }
 
-std::vector<sock_filter> launcher_filter()
+std::vector<sock_filter> build_process_filter(const std::vector<int> &allowed, std::span<const int> killed,
+                                              const std::vector<unsigned long> &requests)
 {
     const auto ret = [](uint32_t action) { return sock_filter BPF_STMT(BPF_RET | BPF_K, action); };
     const auto jeq = [](uint32_t value, uint8_t jt, uint8_t jf) {
@@ -222,7 +247,6 @@ std::vector<sock_filter> launcher_filter()
     const auto load = [](size_t offset) {
         return sock_filter BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(offset));
     };
-    const std::vector<unsigned long> requests = helper_ioctls();
     if (2 * requests.size() + 7 > 255)
         return {};
     std::vector<sock_filter> f = {
@@ -231,7 +255,7 @@ std::vector<sock_filter> launcher_filter()
         ret(SECCOMP_RET_KILL_PROCESS),
         load(offsetof(seccomp_data, nr)),
     };
-    for (int nr : kLauncherKilled) {
+    for (int nr : killed) {
         f.push_back(jeq(static_cast<uint32_t>(nr), 0, 1));
         f.push_back(ret(SECCOMP_RET_KILL_PROCESS));
     }
@@ -258,12 +282,48 @@ std::vector<sock_filter> launcher_filter()
     f.push_back(ret(kOther));
     f.push_back(ret(SECCOMP_RET_ALLOW));
     append_ioctl_rules(f, requests);
-    for (int nr : launcher_syscalls()) {
+    for (int nr : allowed) {
         f.push_back(jeq(static_cast<uint32_t>(nr), 0, 1));
         f.push_back(ret(SECCOMP_RET_ALLOW));
     }
     f.push_back(ret(kOther));
     return f;
+}
+
+std::vector<sock_filter> launcher_filter()
+{
+    return build_process_filter(launcher_syscalls(), kLauncherKilled, helper_ioctls());
+}
+
+std::vector<int> worker_op_syscalls()
+{
+    std::vector<int> all = launcher_syscalls();
+    all.insert(all.end(), std::begin(kWorkerOpExtra), std::end(kWorkerOpExtra));
+    return all;
+}
+
+std::span<const int> worker_op_killed_syscalls()
+{
+    return kLauncherKilled;
+}
+
+std::vector<unsigned long> worker_op_ioctls()
+{
+    std::vector<unsigned long> out = guard_requests();
+    for (unsigned long req : {static_cast<unsigned long>(VIDIOC_G_CTRL), static_cast<unsigned long>(VIDIOC_S_CTRL),
+                              static_cast<unsigned long>(VIDIOC_QUERYCTRL), static_cast<unsigned long>(VIDIOC_TRY_FMT)})
+        out.push_back(req);
+    return out;
+}
+
+bool worker_op_filter_logs()
+{
+    return kOther == SECCOMP_RET_LOG;
+}
+
+std::vector<sock_filter> worker_op_filter()
+{
+    return build_process_filter(worker_op_syscalls(), kLauncherKilled, worker_op_ioctls());
 }
 
 int require_unprivileged()

@@ -74,6 +74,18 @@ std::vector<sock_filter> launcher_filter();
 // Whether this build's F_L only logs what it does not name.
 bool launcher_filter_logs();
 
+// F_W's exact plain allowed system calls for /lab/capture-worker: F_L's calls
+// plus journal atomic file/dir operations, fstatfs, and hold pause/sigsuspend.
+std::vector<int> worker_op_syscalls();
+// The system calls that kill /lab/capture-worker in every build.
+std::span<const int> worker_op_killed_syscalls();
+// The ioctl requests F_W admits: guard_requests() plus IR control/format ioctls.
+std::vector<unsigned long> worker_op_ioctls();
+// F_W, installed before execve of /lab/capture-worker.
+std::vector<sock_filter> worker_op_filter();
+// Whether this build's F_W only logs what it does not name.
+bool worker_op_filter_logs();
+
 // 0 when no_new_privs is set and the effective, permitted and inheritable
 // capability sets are empty; a negative errno otherwise.
 int require_unprivileged();

@@ -881,6 +881,82 @@ void launcher_rights_are_a_superset_of_helper()
     }
 }
 
+void helper_isolates_ir_nodes_and_worker_filter_extends_launcher()
+{
+    book2lab::Reservation dual = bound_reservation();
+    dual.ir = {"ov7251_4-0060", "ipu3-csi2_1", "ipu3-cio2_1", 0x200a};
+    auto add_node = [&](const char *entity, const char *path) {
+        book2lab::Node n;
+        n.entity = entity;
+        n.path = path;
+        dual.nodes.push_back(n);
+    };
+    add_node("ov7251_4-0060", "/dev/v4l-subdev5");
+    add_node("ipu3-csi2_1", "/dev/v4l-subdev1");
+    add_node("ipu3-cio2_1", "/dev/video1");
+
+    const std::vector<PathRule> rules = landlock_rules(dual, 1);
+    CHECK(!rules.empty());
+    for (const char *excluded : {"/dev/v4l-subdev5", "/dev/v4l-subdev1", "/dev/video1"}) {
+        const bool present = std::any_of(rules.begin(), rules.end(),
+                                         [&](const PathRule &rule) { return rule.path == excluded; });
+        CHECK(!present);
+    }
+    const bool has_media = std::any_of(rules.begin(), rules.end(),
+                                       [](const PathRule &rule) { return rule.path == "/dev/media0"; });
+    const bool has_front = std::any_of(rules.begin(), rules.end(),
+                                       [](const PathRule &rule) { return rule.path == "/dev/v4l-subdev3"; });
+    CHECK(has_media && has_front);
+
+    const std::vector<sock_filter> fw = worker_op_filter();
+    CHECK(!fw.empty() && fw.size() <= BPF_MAXINSNS);
+    CHECK(worker_op_filter_logs() == launcher_filter_logs());
+
+    const uint32_t x86 = AUDIT_ARCH_X86_64, kill = SECCOMP_RET_KILL_PROCESS, allow = SECCOMP_RET_ALLOW;
+    const uint32_t other = worker_op_filter_logs() ? SECCOMP_RET_LOG : kill;
+    const auto w_allowed = worker_op_syscalls();
+    const auto w_killed = worker_op_killed_syscalls();
+    const auto w_ioctls = worker_op_ioctls();
+
+    CHECK(run_filter(fw, AUDIT_ARCH_I386, SYS_read) == kill);
+    for (int nr : launcher_syscalls()) {
+        CHECK(std::find(w_allowed.begin(), w_allowed.end(), nr) != w_allowed.end());
+        CHECK(run_filter(fw, x86, nr) == allow);
+    }
+    for (int nr : helper_syscalls())
+        CHECK(run_filter(fw, x86, nr) == allow);
+    for (int nr : {SYS_fsync, SYS_fdatasync, SYS_renameat, SYS_renameat2, SYS_unlinkat, SYS_mkdirat,
+                   SYS_fchmod, SYS_fchmodat, SYS_chmod, SYS_fstatfs, SYS_pause, SYS_rt_sigsuspend,
+                   SYS_prlimit64}) {
+        CHECK(std::find(w_allowed.begin(), w_allowed.end(), nr) != w_allowed.end());
+        CHECK(run_filter(fw, x86, nr) == allow);
+    }
+    for (int nr : w_killed) {
+        CHECK(std::find(w_allowed.begin(), w_allowed.end(), nr) == w_allowed.end());
+        CHECK(run_filter(fw, x86, nr) == kill);
+    }
+    for (int nr : {SYS_fork, SYS_vfork, SYS_ptrace, SYS_mount, SYS_socket}) {
+        CHECK(std::find(w_killed.begin(), w_killed.end(), nr) != w_killed.end());
+        CHECK(run_filter(fw, x86, nr) == kill);
+    }
+    for (unsigned long req : helper_ioctls())
+        CHECK(std::find(w_ioctls.begin(), w_ioctls.end(), req) != w_ioctls.end());
+    for (unsigned long req : {static_cast<unsigned long>(VIDIOC_G_CTRL), static_cast<unsigned long>(VIDIOC_S_CTRL),
+                              static_cast<unsigned long>(VIDIOC_QUERYCTRL), static_cast<unsigned long>(VIDIOC_TRY_FMT),
+                              static_cast<unsigned long>(MEDIA_IOC_SETUP_LINK)}) {
+        CHECK(std::find(w_ioctls.begin(), w_ioctls.end(), req) != w_ioctls.end());
+        CHECK(run_filter(fw, x86, SYS_ioctl, 5, req) == allow);
+        CHECK(run_filter(fw, x86, SYS_ioctl, 5, req | (1ULL << 32)) == other);
+    }
+    CHECK(run_filter(fw, x86, SYS_ioctl, 2, TCGETS2) == (SECCOMP_RET_ERRNO | ENOTTY));
+    CHECK(run_filter(fw, x86, SYS_clone3) == (SECCOMP_RET_ERRNO | ENOSYS));
+    CHECK(run_filter(fw, x86, SYS_socketpair, AF_UNIX) == allow);
+    CHECK(run_filter(fw, x86, SYS_socketpair, AF_INET) == kill);
+    CHECK(run_filter(fw, x86, SYS_setsockopt, 3, SOL_SOCKET, SO_PASSCRED) == allow);
+    CHECK(run_filter(fw, x86, SYS_setsockopt, 3, SOL_SOCKET, SO_REUSEADDR) == other);
+    CHECK(run_filter(fw, x86, SYS_getpriority) == other);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -899,6 +975,8 @@ int main(int argc, char **argv)
         {"helper_rights_are_within_the_design", helper_rights_are_within_the_design},
         {"sandbox_holds_in_a_child", sandbox_holds_in_a_child},
         {"launcher_rights_are_a_superset_of_helper", launcher_rights_are_a_superset_of_helper},
+        {"helper_isolates_ir_nodes_and_worker_filter_extends_launcher",
+         helper_isolates_ir_nodes_and_worker_filter_extends_launcher},
     };
     for (const auto &[name, test] : tests) {
         int before = failures;

@@ -484,7 +484,7 @@ record_host_libs() {
             for query in "$real" "${real#/usr}"; do
                 [[ $query == /* ]] || continue
                 pkg=$(dpkg-query -S -- "$query" 2>/dev/null |
-                    awk -F': ' -v p="$query" '$2 == p { print $1; exit }')
+                    awk -F': ' -v p="$query" '$2 == p { print $1; exit }') || pkg=""
                 [[ -z $pkg ]] || break
             done
             [[ -n $pkg ]] || die "host library $real is not owned by a package"

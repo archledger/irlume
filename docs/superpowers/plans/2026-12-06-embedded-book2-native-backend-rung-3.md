@@ -6,7 +6,7 @@ This plan defines **Rung 3 (CI lane)** of the Book 2 simulated native backend de
 
 - **Purpose:** Provide an independent second build and regression guard on GitHub-hosted `ubuntu-24.04` in QEMU TCG mode whenever lab files change.
 - **Not a replacement for local proof:** The local two-round `-DBOOK2_LAB_EVIDENCE` exact-head run on Archhost stays the reference proof. This CI lane runs each selected case once (`15` distinct nonces), is **not** a required branch-protection check, and never runs on a self-hosted runner or real Book 2 hardware.
-- **Path-filtered triggers:** `.github/workflows/book2-lab.yml` triggers only on `pull_request` and `push` to `main` touching `.github/workflows/book2-lab.yml`, `scripts/research/1379-lab-boot/**`, `scripts/research/1379-lab-capture/**`, `scripts/research/1379-lab-discovery/**`, or `scripts/research/1379-stage-a/**`, plus `workflow_dispatch`.
+- **Path-filtered triggers:** `.github/workflows/book2-lab.yml` triggers only on `pull_request` and `push` to `main` touching `.github/workflows/book2-lab.yml`, `scripts/ci-bubblewrap.sh`, `scripts/ci/prefer-ubuntu-archive.py`, `scripts/research/1379-lab-boot/**`, `scripts/research/1379-lab-capture/**`, `scripts/research/1379-lab-discovery/**`, or `scripts/research/1379-stage-a/**`, plus `workflow_dispatch`.
 - **No product or nix changes:** Zero edits under `crates/`, `fuzz/`, `kcm/`, `nix/`, `packaging/`, `scripts/ci/`, or `scripts/research/1379-stage-a/`.
 
 ## Toolchain Decision (Hosted `ubuntu-24.04` vs Container vs Nix)
@@ -34,6 +34,7 @@ Three options were evaluated:
 3. `scripts/research/1379-lab-capture/run_host.py`: keep frozen `1379-stage-a/run_isolated.py` untouched while defining a local `sandbox_run` admitting both Arch (`/usr/lib`) and Ubuntu 24.04 (`/usr/lib64` for `/lib64`) usrmerge loader targets, rejecting any unreviewed loader target.
 4. `scripts/research/1379-lab-capture/guards.py`: extend `ALLOWED` with `scripts/research/1379-lab-boot/` and exact path `ALLOWED_EXACT = {".github/workflows/book2-lab.yml"}`, keeping all other workflows and `scripts/` paths rejected.
 5. `scripts/research/1379-lab-capture/src/dev/sys.rs`: fix a latent tmpfs inode-number collision in `sys_node_binds_devnum_and_kernfs_inode_on_a_non_camera_device` where the first file created in a fresh bubblewrap scratch directory could inherit the same inode (`4`) as `/dev/null` on devtmpfs.
+6. `scripts/research/1379-lab-discovery/{test_run_discovery.py,test_verify_stream.py}`: honor optional `BOOK2_LAB_UAPI` in host C++ test compiles (and `FAKE_MAKE` header export) so Ubuntu 24.04 runners with 6.8 `linux-libc-dev` compile against the exported Linux `7.3.5` UAPI headers (`V4L2_CID_FLASH_STROBE_OE`, `LANDLOCK_ACCESS_FS_IOCTL_DEV`) without changing local default behavior.
 
 ## Defined 15-Case TCG Subset (`ci_book2_lab.py`)
 

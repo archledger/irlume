@@ -25,6 +25,16 @@ PROOF = Path(os.environ.get("BOOK2_LAB_PROOF")
 IPA_ROUTE = re.compile(r"IPA_ROUTE threaded ([0-9a-f]{64})")
 
 
+def uapi_flags() -> tuple[str, ...]:
+    root = os.environ.get("BOOK2_LAB_UAPI")
+    if not root:
+        return ()
+    inc = Path(root) / "include"
+    if not inc.is_dir():
+        raise ValueError(f"BOOK2_LAB_UAPI names {root}, which lacks include/")
+    return ("-isystem", str(inc))
+
+
 def proof_or_skip(test, path, explicit):
     """PATH if it is a directory. Otherwise TEST skips when PATH is the default and fails when it was set."""
     if path.is_dir():
@@ -199,7 +209,7 @@ def run_worker_harness(test, source, flags=(), env=None):
         path, binary = Path(temp) / "harness.cpp", Path(temp) / "harness"
         path.write_text(source)
         build = subprocess.run(
-            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1", *flags,
+            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1", *uapi_flags(), *flags,
              "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(path), "-o", str(binary)),
             capture_output=True, text=True, timeout=120)
         test.assertEqual(build.returncode, 0, build.stderr)
@@ -1417,11 +1427,11 @@ int main()
         with tempfile.TemporaryDirectory(dir="/tmp/opencode" if os.path.isdir("/tmp/opencode") else None) as temp:
             path, cgroup, binary = Path(temp) / "harness.cpp", Path(temp) / "cgroup_device.o", Path(temp) / "harness"
             path.write_text(source)
-            for command in (("gcc", "-std=c17", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-c",
+            for command in (("gcc", "-std=c17", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", *uapi_flags(), "-c",
                              str(boot / "cgroup_device.c"), "-o", str(cgroup)),
-                            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-I", str(boot),
-                             "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), "-I", str(rd.HERE / "rgb-helper"),
-                             str(path), str(rd.HERE / "lab" / "lab_contract.cpp"),
+                            ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", *uapi_flags(),
+                             "-I", str(boot), "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"),
+                             "-I", str(rd.HERE / "rgb-helper"), str(path), str(rd.HERE / "lab" / "lab_contract.cpp"),
                              str(rd.HERE / "rgb-helper" / "rgb_helper_sandbox.cpp"),
                              str(rd.HERE / "rgb-helper" / "rgb_helper_output.cpp"), str(cgroup), "-o", str(binary))):
                 build = subprocess.run(command, capture_output=True, text=True, timeout=180)
@@ -1939,7 +1949,7 @@ class StreamWorkerTests(unittest.TestCase):
             source, binary = Path(temp) / "harness.cpp", Path(temp) / "harness"
             source.write_text(HARNESS)
             build = subprocess.run(
-                ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1",
+                ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-O1", *uapi_flags(),
                  "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), str(source), "-o", str(binary)),
                 capture_output=True, text=True, timeout=120)
             self.assertEqual(build.returncode, 0, build.stderr)
@@ -2636,7 +2646,8 @@ int main() {
             src.write_text(cpp)
             build = subprocess.run(
                 ("g++", "-std=c++20", "-D_GNU_SOURCE", "-DBOOK2_LAB_EVIDENCE", "-Wall", "-Wextra", "-Werror", "-O1",
-                 "-I", str(rd.HERE / "lab"), str(src), str(rd.HERE / "lab" / "lab_contract.cpp"), "-o", str(binp)),
+                 *uapi_flags(), "-I", str(rd.HERE / "lab"), str(src), str(rd.HERE / "lab" / "lab_contract.cpp"),
+                 "-o", str(binp)),
                 capture_output=True, text=True, timeout=60)
             self.assertEqual(build.returncode, 0, build.stderr)
             run = subprocess.run((str(binp),), capture_output=True, text=True, timeout=10)

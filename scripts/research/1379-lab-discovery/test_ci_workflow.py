@@ -127,6 +127,8 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIsInstance(on_block, dict)
             expected_paths = {
                 ".github/workflows/book2-lab.yml",
+                "scripts/ci-bubblewrap.sh",
+                "scripts/ci/prefer-ubuntu-archive.py",
                 "scripts/research/1379-lab-boot/**",
                 "scripts/research/1379-lab-capture/**",
                 "scripts/research/1379-lab-discovery/**",

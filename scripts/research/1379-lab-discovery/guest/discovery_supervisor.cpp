@@ -51,6 +51,7 @@ extern "C" {
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -77,6 +78,15 @@ void event(const std::string &text)
 {
     std::printf("BOOK2_DISCOVERY_V1 %s %s\n", nonce.c_str(), text.c_str());
     std::fflush(stdout);
+}
+
+// Wait until the serial UART finishes transmitting pending console output so
+// kernel dev_warn/dev_err printk lines cannot splice into a receipt line.
+void drain_console()
+{
+    std::fflush(stdout);
+    while (tcdrain(STDOUT_FILENO) != 0 && errno == EINTR)
+        ;
 }
 
 [[noreturn]] void poweroff()
@@ -2685,6 +2695,14 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
         g_op_workers.push_back(pid);
     g_worker = pid;
 
+    auto reply_worker = [&](const std::string &msg, const char *err_tag, const std::string &ev = {}) {
+        if (!ev.empty())
+            event(ev);
+        drain_console();
+        if (!tell(w_wr, msg.c_str()))
+            worker_fail(err_tag);
+    };
+
     std::string line;
     if (!read_line(w_rd, line, 30000) || line != "ready")
         worker_fail("OP_NOT_READY");
@@ -2692,9 +2710,7 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
         worker_fail("OP_SEND_OP");
     if (!read_line(w_rd, line, 15000) || line != "operation-accepted " + expected_digest)
         worker_fail("OP_DIGEST_OR_ACCEPT");
-    event(pfx + "ACCEPTED");
-    if (!tell(w_wr, "go"))
-        worker_fail("OP_SEND_GO");
+    reply_worker("go", "OP_SEND_GO", pfx + "ACCEPTED");
 
     uint64_t phase_start_seq = 0;
     int cur_ord = 0;
@@ -2743,29 +2759,25 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
             if (c.action == OpAction::WithholdClearance) {
                 event("OP_CLEARANCE_WITHHELD " + std::to_string(ord));
             } else if (c.action == OpAction::DenyClearance) {
-                if (!tell(w_wr, ("deny " + std::to_string(ord) + " clearance-denied").c_str()))
-                    worker_fail("OP_SEND_DENY");
-                event("OP_CLEARANCE_DENIED " + std::to_string(ord) + " clearance-denied");
+                reply_worker("deny " + std::to_string(ord) + " clearance-denied", "OP_SEND_DENY",
+                             "OP_CLEARANCE_DENIED " + std::to_string(ord) + " clearance-denied");
             } else {
                 std::string raw_opt;
                 OpticsState opt;
                 if (!read_file(std::string(kDebug) + "/model-optics", raw_opt) || !parse_optics(raw_opt, opt))
                     worker_fail("OP_OPTICS");
                 if (opt.calibrated != 1) {
-                    if (!tell(w_wr, ("deny " + std::to_string(ord) + " detector-uncalibrated").c_str()))
-                        worker_fail("OP_SEND_DENY");
-                    event("OP_CLEARANCE_DENIED " + std::to_string(ord) + " detector-uncalibrated");
+                    reply_worker("deny " + std::to_string(ord) + " detector-uncalibrated", "OP_SEND_DENY",
+                                 "OP_CLEARANCE_DENIED " + std::to_string(ord) + " detector-uncalibrated");
                 } else if (opt.emitter != "dark" || opt.cutoff != "released" || opt.strobe != 0) {
-                    if (!tell(w_wr, ("deny " + std::to_string(ord) + " optics-not-ready").c_str()))
-                        worker_fail("OP_SEND_DENY");
-                    event("OP_CLEARANCE_DENIED " + std::to_string(ord) + " optics-not-ready");
+                    reply_worker("deny " + std::to_string(ord) + " optics-not-ready", "OP_SEND_DENY",
+                                 "OP_CLEARANCE_DENIED " + std::to_string(ord) + " optics-not-ready");
                 } else {
                     const std::string tok = nonce.substr(0, 14) + "0" + std::to_string(ord);
                     if (!armed_tokens_seen.insert(tok).second)
                         worker_fail("OP_DUPLICATE_CLEARANCE");
-                    if (!tell(w_wr, ("clear " + std::to_string(ord) + " " + tok).c_str()))
-                        worker_fail("OP_SEND_CLEAR");
-                    event("OP_CLEARED " + std::to_string(ord) + " " + tok);
+                    reply_worker("clear " + std::to_string(ord) + " " + tok, "OP_SEND_CLEAR",
+                                 "OP_CLEARED " + std::to_string(ord) + " " + tok);
                 }
             }
         } else if (line.rfind("arm-recorded ", 0) == 0) {
@@ -2782,9 +2794,7 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
             event("OP_ARM_VERIFIED " + std::to_string(ord) + " " + want);
         } else if (line == "ports-query") {
             if (c.action == OpAction::PortsBusy || (c.action == OpAction::SecondLaunchAfterFault && !is_second)) {
-                if (!tell(w_wr, "ports-busy cio2-0"))
-                    worker_fail("OP_SEND_PORTS");
-                event("OP_PORTS_BUSY cio2-0");
+                reply_worker("ports-busy cio2-0", "OP_SEND_PORTS", "OP_PORTS_BUSY cio2-0");
             } else {
                 std::string raw_ports;
                 std::vector<PortRow> rows;
@@ -2801,13 +2811,9 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
                 }
                 if (busy_port >= 0) {
                     const std::string port_name = "cio2-" + std::to_string(busy_port);
-                    if (!tell(w_wr, ("ports-busy " + port_name).c_str()))
-                        worker_fail("OP_SEND_PORTS");
-                    event("OP_PORTS_BUSY " + port_name);
+                    reply_worker("ports-busy " + port_name, "OP_SEND_PORTS", "OP_PORTS_BUSY " + port_name);
                 } else {
-                    if (!tell(w_wr, "ports-idle"))
-                        worker_fail("OP_SEND_PORTS");
-                    event("OP_PORTS_IDLE");
+                    reply_worker("ports-idle", "OP_SEND_PORTS", "OP_PORTS_IDLE");
                 }
             }
         } else if (line.rfind("phase-end ", 0) == 0) {
@@ -2834,9 +2840,7 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
                 worker_fail("OP_OBSERVER_READ");
 
             if (dropped != 0) {
-                if (!tell(w_wr, "hold observer-dropped"))
-                    worker_fail("OP_SEND_HOLD");
-                event("OP_SUPERVISOR_HOLD observer-dropped");
+                reply_worker("hold observer-dropped", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD observer-dropped");
                 continue;
             }
             bool saw_halt_never = false, saw_rx_stuck = false, saw_short_frame = false;
@@ -2863,23 +2867,17 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
             }
             if (kind == "ir") {
                 if (!all_ports_idle(port_rows) || saw_halt_never || saw_rx_stuck) {
-                    if (!tell(w_wr, "hold stop-unconfirmed"))
-                        worker_fail("OP_SEND_HOLD");
-                    event("OP_SUPERVISOR_HOLD stop-unconfirmed");
+                    reply_worker("hold stop-unconfirmed", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD stop-unconfirmed");
                     continue;
                 }
                 if (saw_short_frame) {
-                    if (!tell(w_wr, "hold short-frame"))
-                        worker_fail("OP_SEND_HOLD");
-                    event("OP_SUPERVISOR_HOLD short-frame");
+                    reply_worker("hold short-frame", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD short-frame");
                     continue;
                 }
                 if (cur_armed && ord == cur_ord && outcome == "done") {
                     if (!saw_lit || !saw_det_on || !saw_dark || !saw_det_off || opt.emitter != "dark" ||
                         opt.detector != "off" || opt.strobe != 0) {
-                        if (!tell(w_wr, "hold optics-mismatch"))
-                            worker_fail("OP_SEND_HOLD");
-                        event("OP_SUPERVISOR_HOLD optics-mismatch");
+                        reply_worker("hold optics-mismatch", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD optics-mismatch");
                         continue;
                     }
                 }
@@ -2888,8 +2886,7 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
                         worker_fail("CONTROL_ADD_ENTITY");
                     event("ENTITY_ADDED");
                 }
-                if (!tell(w_wr, ("phase-confirmed " + std::to_string(ord)).c_str()))
-                    worker_fail("OP_SEND_CONFIRM");
+                reply_worker("phase-confirmed " + std::to_string(ord), "OP_SEND_CONFIRM");
             } else if (kind == "rgb") {
                 if (const auto ht =
                         book2lab::rgb_launch_helper_tgid(cur_effects, phase_start_seq, pid, non_helper_tgids)) {
@@ -2907,15 +2904,11 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
                 event("OP_RGB_BOUND " + std::to_string(ord) + " home=" + (empty ? "empty" : "nonempty") +
                       " verdict=" + (same ? "same" : "changed"));
                 if (!empty || !same) {
-                    if (!tell(w_wr, "hold bound-changed"))
-                        worker_fail("OP_SEND_HOLD");
-                    event("OP_SUPERVISOR_HOLD bound-changed");
+                    reply_worker("hold bound-changed", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD bound-changed");
                     continue;
                 }
                 if (!counts_zero || !all_ports_idle(port_rows) || saw_halt_never || saw_rx_stuck) {
-                    if (!tell(w_wr, "hold stop-unconfirmed"))
-                        worker_fail("OP_SEND_HOLD");
-                    event("OP_SUPERVISOR_HOLD stop-unconfirmed");
+                    reply_worker("hold stop-unconfirmed", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD stop-unconfirmed");
                     continue;
                 }
                 if (c.action == OpAction::ArmLinkRestoreFail && ord == 3) {
@@ -2923,8 +2916,7 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
                         worker_fail("FAULT_ARM");
                     event("FAULT_ARMED link-restore-fail");
                 }
-                if (!tell(w_wr, ("phase-confirmed " + std::to_string(ord)).c_str()))
-                    worker_fail("OP_SEND_CONFIRM");
+                reply_worker("phase-confirmed " + std::to_string(ord), "OP_SEND_CONFIRM");
             } else {
                 worker_fail("OP_PHASE_KIND");
             }
@@ -2953,13 +2945,10 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
                                opt.emitter == "dark" && opt.detector == "off" && opt.strobe == 0 &&
                                book2lab::match_contract_graph(r, live_tops).ok;
             if (!clean) {
-                if (!tell(w_wr, "hold release-check-failed"))
-                    worker_fail("OP_SEND_HOLD");
-                event("OP_SUPERVISOR_HOLD release-check-failed");
+                reply_worker("hold release-check-failed", "OP_SEND_HOLD",
+                             "OP_SUPERVISOR_HOLD release-check-failed");
             } else {
-                if (!tell(w_wr, "released"))
-                    worker_fail("OP_SEND_RELEASED");
-                event("OP_RELEASED");
+                reply_worker("released", "OP_SEND_RELEASED", "OP_RELEASED");
             }
         } else if (line == "complete" || line.rfind("refused ", 0) == 0) {
             event(pfx + "END " + line);

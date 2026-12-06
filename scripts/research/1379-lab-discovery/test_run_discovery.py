@@ -1698,6 +1698,17 @@ class OpCaseTests(unittest.TestCase):
             self.assertEqual(faults, spec.faults, name)
             self.assertEqual(cal_s == "true", spec.calibrate, name)
 
+    def test_op_supervisor_drains_console_before_waking_worker(self):
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        self.assertIn("#include <termios.h>", supervisor)
+        self.assertIn("tcdrain(STDOUT_FILENO)", supervisor)
+        session = supervisor.split("void run_op_session(", 1)[1].split("void run_op_case(", 1)[0]
+        self.assertIn("drain_console();", session)
+        helper_decl, rest = session.split("    auto reply_worker =", 1)[1].split("\n    };\n", 1)
+        self.assertLess(helper_decl.index("event("), helper_decl.index("drain_console()"))
+        self.assertLess(helper_decl.index("drain_console()"), helper_decl.index("tell(w_wr,"))
+        self.assertNotIn("tell(w_wr,", rest)
+
 
 class VerifyRoundsTests(unittest.TestCase):
     """Stage A deferred item 58: strict two-round independence and distinct nonces."""

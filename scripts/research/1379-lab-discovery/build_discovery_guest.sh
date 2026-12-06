@@ -111,7 +111,7 @@ unset KCONFIG_CONFIG KBUILD_OUTPUT CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH KCFLA
 # the bytes the build used. From here on $here, $boot and $capture name the snapshot.
 snap="$out/inputs"
 mkdir -- "$snap" "$snap/1379-lab-discovery" "$snap/1379-lab-boot" "$snap/1379-lab-capture"
-(cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
+(cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py verify_op.py \
     kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* rgb-helper/* "$snap/1379-lab-discovery/")
 (cd -- "$boot" && cp --parents -- guest/cgroup_device.c guest/lab.h "$snap/1379-lab-boot/")
 # The capture crate's manifest, lockfile and sources, never a build directory it may hold.
@@ -120,7 +120,7 @@ mapfile -d '' crate_files < <(cd -- "$capture" && find src examples fixtures -ty
 here="$snap/1379-lab-discovery"
 boot="$snap/1379-lab-boot"
 capture="$snap/1379-lab-capture"
-(cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
+(cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py verify_op.py \
     kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* rgb-helper/* >"$out/inputs.sha256")
 (cd -- "$boot" && sha256sum guest/cgroup_device.c guest/lab.h >>"$out/inputs.sha256")
 (cd -- "$capture" && sha256sum Cargo.lock Cargo.toml "${crate_files[@]}" >>"$out/inputs.sha256")

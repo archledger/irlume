@@ -8,6 +8,7 @@ receipt's verified.txt names, after its nonce line, the SHA-256 of the files tha
 """
 
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 import hashlib
 import os
@@ -28,6 +29,8 @@ MAX_SERIAL = 8 * 1024 * 1024
 TIMEOUT = 180
 # One RGB launch may take the supervisor's 120 s wait for its result line and 30 s for its exit, beside boot.
 RGB_TIMEOUT = 300
+# Full-operation Stage C cases may run up to two RGB phases plus one IR burst, worker setup and teardown.
+OP_TIMEOUT = 420
 PREFIX = ("PID1", "DENY_ATTACHED", "PRE_INVENTORY_DENIED", "INTENT_RECORDED")
 GRAPH_KINDS = ("media", "entity", "node", "link")
 LAB = PREFIX + ("RESERVED",)
@@ -53,8 +56,8 @@ DEVELOPMENT_STAMP = "DEVELOPMENT-RUN"
 # this directory: the boot runner's serial helpers are among them, because both verifiers read the serial log
 # through them. Their digests follow the receipt's nonce line, so a verdict names the rules it was judged by
 # and a later re-verification under other rules is told apart.
-JUDGES = ("verify_stream.py", "run_discovery.py", "contract/expected-stream.txt", "contract/expected-effects.txt",
-          "contract/front.contract", "../1379-lab-boot/run_guest.py")
+JUDGES = ("verify_stream.py", "verify_op.py", "run_discovery.py", "contract/expected-stream.txt",
+          "contract/expected-effects.txt", "contract/front.contract", "../1379-lab-boot/run_guest.py")
 # Any list of files parses, so a receipt judged under another list says which files it names.
 JUDGED_BY = re.compile(r"judged-by((?: [^\s=]+=[0-9a-f]{64})+)")
 
@@ -432,16 +435,27 @@ def _stream():
     return verify_stream
 
 
+def _op():
+    # verify_op imports this module, so it is imported where an op case is looked up.
+    import verify_op
+
+    return verify_op
+
+
 def case_timeout(case: str) -> int:
-    """The seconds a case's guest may run: an RGB case's per launch, any other case's TIMEOUT."""
-    return RGB_TIMEOUT * RGB_CASES[case].launches if case in RGB_CASES else TIMEOUT
+    """The seconds a case's guest may run: an op case's OP_TIMEOUT, an RGB case's per launch, else TIMEOUT."""
+    if case in RGB_CASES:
+        return RGB_TIMEOUT * RGB_CASES[case].launches
+    if case in _op().OP_CASES:
+        return OP_TIMEOUT
+    return TIMEOUT
 
 
 def case_image(case: str) -> tuple[str, tuple[str, ...]]:
-    """The image and kernel parameters of a B03 case, stream case, RGB case, or standalone probe."""
+    """The image and kernel parameters of a B03 case, stream case, RGB case, op case, or standalone probe."""
     if case in CASES:
         return CASES[case].image, CASES[case].params
-    if case in RGB_CASES or case in PROBE_CASES:
+    if case in RGB_CASES or case in PROBE_CASES or case in _op().OP_CASES:
         return "lab.cpio", ()
     if case in _stream().STREAM_CASES:
         params = ("book2_lab_sim.imgu_absent=1",) if case == "imgu-fw-absent" else ()
@@ -453,7 +467,8 @@ def qemu_args(kernel: Path, initramfs: Path, serial: Path, case: str, nonce: str
     for path in (kernel, initramfs, serial):
         if not path.is_relative_to("/tmp/opencode") or re.fullmatch(r"/[a-zA-Z0-9._/-]+", str(path)) is None:
             raise ValueError("QEMU input/output paths must be plain absolute scratch paths")
-    known = case in CASES or case in RGB_CASES or case in PROBE_CASES or case in _stream().STREAM_CASES
+    known = (case in CASES or case in RGB_CASES or case in PROBE_CASES or
+             case in _stream().STREAM_CASES or case in _op().OP_CASES)
     if not known or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError("invalid discovery case or nonce")
     image, params = case_image(case)
@@ -569,6 +584,8 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
         verified = check_rgb(read_serial(serial), nonce, case, result.returncode, development=development)
     elif case in PROBE_CASES:
         verified = check_probe(read_serial(serial), nonce, case, result.returncode)
+    elif case in _op().OP_CASES:
+        verified = _op().check_op(read_serial(serial), nonce, case, result.returncode, development=development)
     else:
         verified = _stream().check_stream(read_serial(serial), nonce, case, result.returncode)
     if (after := judged_by()) != judges:
@@ -582,7 +599,89 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     return verified
 
 
+def _verify_round_receipt(receipt_dir: Path, case: str, want_judges: str, ipa_digest: str | None) -> str:
+    if receipt_dir.is_symlink() or not receipt_dir.is_dir():
+        raise ValueError(f"missing or symlinked receipt directory for {case}: {receipt_dir}")
+    stamp = receipt_dir / DEVELOPMENT_STAMP
+    if stamp.exists() or stamp.is_symlink():
+        raise ValueError(f"development stamp in evidence round for {case}: {stamp}")
+    verified_path = receipt_dir / "verified.txt"
+    serial_path = receipt_dir / "serial.log"
+    for path in (verified_path, serial_path):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"missing or symlinked receipt file for {case}: {path}")
+    lines = verified_path.read_text().splitlines()
+    if len(lines) < 2 or lines[0].startswith("development run "):
+        raise ValueError(f"invalid or development verified.txt header for {case}: {verified_path}")
+    header_match = re.fullmatch(r"([0-9a-f]{32}) (\S+)", lines[0])
+    if header_match is None or header_match[2] != case:
+        raise ValueError(f"unexpected verified.txt header for {case}: {lines[0]!r}")
+    nonce = header_match[1]
+    if parse_judged_by(lines[1]) is None or lines[1] != want_judges:
+        raise ValueError(f"judged-by mismatch for {case}: expected current judges")
+    serial_text = read_serial(serial_path)
+    if case in CASES:
+        digest = ipa_digest
+        if digest is None:
+            ipa_line = next((line for line in lines if line.startswith("IPA_ROUTE threaded ")), None)
+            if ipa_line is not None and re.fullmatch(r"IPA_ROUTE threaded ([0-9a-f]{64})", ipa_line):
+                digest = ipa_line.split()[2]
+            else:
+                digest = "0" * 64
+        check_discovery(serial_text, nonce, case, 0, digest)
+    elif case in RGB_CASES:
+        check_rgb(serial_text, nonce, case, 0, development=False)
+    elif case in _op().OP_CASES:
+        _op().check_op(serial_text, nonce, case, 0, development=False)
+    elif case in _stream().STREAM_CASES:
+        _stream().check_stream(serial_text, nonce, case, 0)
+    else:
+        raise ValueError(f"unknown proof case {case!r}")
+    return nonce
+
+
+def verify_rounds(round1_dir: Path, round2_dir: Path, expected_cases: Iterable[str] | None = None,
+                  ipa_digest: str | None = None) -> dict[str, tuple[str, str]]:
+    """Enforce Stage A item 58: two independent evidence rounds with distinct nonces and current judges."""
+    for d in (round1_dir, round2_dir):
+        if d.is_symlink() or not d.is_dir():
+            raise ValueError(f"round directory must be an existing directory: {d}")
+    if round1_dir.resolve() == round2_dir.resolve():
+        raise ValueError("round1 and round2 directories must be distinct")
+    cases = tuple((*CASES, *_stream().STREAM_CASES, *RGB_CASES, *_op().OP_CASES)
+                  if expected_cases is None else expected_cases)
+    if not cases or len(set(cases)) != len(cases):
+        raise ValueError("expected_cases must be non-empty without duplicates")
+    want_judges = judged_by()
+    seen_dirs: set[Path] = set()
+    seen_nonces: set[str] = set()
+    out: dict[str, tuple[str, str]] = {}
+    for case in cases:
+        r1_dir = round1_dir / case
+        r2_dir = round2_dir / case
+        n1 = _verify_round_receipt(r1_dir, case, want_judges, ipa_digest)
+        n2 = _verify_round_receipt(r2_dir, case, want_judges, ipa_digest)
+        for resolved in (r1_dir.resolve(), r2_dir.resolve()):
+            if resolved in seen_dirs:
+                raise ValueError(f"duplicate or aliased receipt directory across rounds: {resolved}")
+            seen_dirs.add(resolved)
+        if n1 == n2 or n1 in seen_nonces or n2 in seen_nonces:
+            raise ValueError(f"duplicate nonce across rounds for {case}: {n1} / {n2}")
+        seen_nonces.add(n1)
+        seen_nonces.add(n2)
+        out[case] = (n1, n2)
+    return out
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[0] == "--verify-rounds":
+        try:
+            nonces = verify_rounds(Path(argv[1]), Path(argv[2]))
+        except (OSError, ValueError) as error:
+            print(f"Round independence check refused: {error}", file=sys.stderr)
+            return 1
+        print(f"Verified 2 independent rounds across {len(nonces)} cases ({2 * len(nonces)} distinct nonces)")
+        return 0
     development = argv[:1] == ["--development"]
     args = argv[1:] if development else argv
     if len(args) != 3:

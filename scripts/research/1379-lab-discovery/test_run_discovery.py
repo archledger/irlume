@@ -421,7 +421,7 @@ class VerifierTests(unittest.TestCase):
         self.assertTrue((out / "inputs.sha256").is_file(), result.stderr)
         boot = rd.HERE.parent / "1379-lab-boot"
         lab = sorted(str(p.relative_to(rd.HERE)) for pattern in (
-            "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "verify_stream.py",
+            "kernel-discovery.config", "build_discovery_guest.sh", "lab_cio2.py", "verify_stream.py", "verify_op.py",
             "kernel/book2-lab-sim/*", "guest/*", "lab/*", "libcamera/*", "contract/*", "rgb-helper/*")
             for p in rd.HERE.glob(pattern))
         listed = [line.split("  ", 1) for line in (out / "inputs.sha256").read_text().splitlines()]
@@ -791,9 +791,9 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.main(str(build), str(receipt), "stream-ir")[0], 0)
         line = (receipt / "verified.txt").read_text().splitlines()[1]
         judges = rd.parse_judged_by(line)
-        self.assertEqual(list(judges), ["verify_stream.py", "run_discovery.py", "contract/expected-stream.txt",
-                                       "contract/expected-effects.txt", "contract/front.contract",
-                                       "../1379-lab-boot/run_guest.py"])
+        self.assertEqual(list(judges), ["verify_stream.py", "verify_op.py", "run_discovery.py",
+                                       "contract/expected-stream.txt", "contract/expected-effects.txt",
+                                       "contract/front.contract", "../1379-lab-boot/run_guest.py"])
         self.assertEqual(list(judges), list(rd.JUDGES))
         for name, digest in judges.items():
             self.assertEqual(digest, hashlib.sha256((rd.HERE / name).read_bytes()).hexdigest(), name)
@@ -1663,6 +1663,104 @@ class ProbeTests(unittest.TestCase):
         for required in ("BPF_DEVCG_ACC_READ", "0400", "O_RDONLY", "O_RDWR", "GuardCore", "MEDIA_IOC_SETUP_LINK"):
             self.assertIn(required, body)
         self.assertNotIn("BPF_DEVCG_ACC_WRITE", body)
+
+
+class OpCaseTests(unittest.TestCase):
+    """Stage C OP_CASES table, timeouts, images and supervisor kOpCases parity."""
+
+    def test_op_cases_are_disjoint_and_use_lab_image_and_op_timeout(self):
+        op = rd._op()
+        self.assertEqual(len(op.OP_CASES), 22)
+        self.assertEqual(set(op.OP_CASES) & set(rd.CASES), set())
+        self.assertEqual(set(op.OP_CASES) & set(rd._stream().STREAM_CASES), set())
+        self.assertEqual(set(op.OP_CASES) & set(rd.RGB_CASES), set())
+        self.assertEqual(set(op.OP_CASES) & set(rd.PROBE_CASES), set())
+        self.assertEqual(rd.OP_TIMEOUT, 420)
+        for case in op.OP_CASES:
+            self.assertEqual(rd.case_image(case), ("lab.cpio", ()), case)
+            self.assertEqual(rd.case_timeout(case), 420, case)
+
+    def test_supervisor_k_op_cases_matches_verify_op_table(self):
+        op = rd._op()
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        table = supervisor.split("const std::vector<OpCase> kOpCases = {", 1)[1].split("\n};\n", 1)[0]
+        row = re.compile(
+            r'\{"([a-z0-9-]+)", "(ir-rgb-ir|rgb-ir-rgb)", "([^"]+)", '
+            r'\{((?:"[^"]*"(?:, )?)*)\}, (true|false), OpAction::\w+, [0-9]+, [0-9]+\},'
+        )
+        rows = row.findall(table)
+        self.assertEqual([r[0] for r in rows], list(op.OP_CASES))
+        for name, route, armed, faults_s, cal_s in rows:
+            spec = op.OP_CASES[name]
+            self.assertEqual(route, spec.route, name)
+            self.assertEqual(armed, spec.armed, name)
+            faults = tuple(re.findall(r'"([^"]+)"', faults_s))
+            self.assertEqual(faults, spec.faults, name)
+            self.assertEqual(cal_s == "true", spec.calibrate, name)
+
+
+class VerifyRoundsTests(unittest.TestCase):
+    """Stage A deferred item 58: strict two-round independence and distinct nonces."""
+
+    def _write_stream_round(self, rdir: Path, cases_nonces: dict[str, str],
+                            judges: str | None = None, stamp: bool = False) -> None:
+        rdir.mkdir(parents=True, exist_ok=True)
+        jline = rd.judged_by() if judges is None else judges
+        for case, nonce in cases_nonces.items():
+            cdir = rdir / case
+            cdir.mkdir()
+            if stamp:
+                (cdir / rd.DEVELOPMENT_STAMP).write_text("development\n")
+            serial_text = stream_ir(nonce=nonce)
+            (cdir / "serial.log").write_text(serial_text)
+            verified = rd._stream().check_stream(serial_text, nonce, case, 0)
+            (cdir / "verified.txt").write_text(
+                f"{nonce} {case}\n{jline}\n" + "\n".join(verified.events + verified.effects) + "\n"
+            )
+
+    def test_verify_rounds_accepts_independent_rounds_with_distinct_nonces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r1, r2 = root / "round1", root / "round2"
+            n1 = "1" * 32
+            n2 = "2" * 32
+            self._write_stream_round(r1, {"stream-ir": n1})
+            self._write_stream_round(r2, {"stream-ir": n2})
+            got = rd.verify_rounds(r1, r2, expected_cases=("stream-ir",))
+            self.assertEqual(got, {"stream-ir": (n1, n2)})
+            # Refuses wrong judge list, duplicate nonces, aliased dirs, dev stamp, or tampered serial.
+            self._write_stream_round(root / "dup", {"stream-ir": n1})
+            with self.assertRaisesRegex(ValueError, "duplicate nonce"):
+                rd.verify_rounds(r1, root / "dup", expected_cases=("stream-ir",))
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                rd.verify_rounds(r1, r1, expected_cases=("stream-ir",))
+            alias = root / "alias"
+            alias.symlink_to(r1)
+            with self.assertRaisesRegex(ValueError, "existing directory"):
+                rd.verify_rounds(r1, alias, expected_cases=("stream-ir",))
+            r2_case_alias = root / "r2_alias"
+            r2_case_alias.mkdir()
+            (r2_case_alias / "stream-ir").symlink_to(r1 / "stream-ir")
+            with self.assertRaisesRegex(ValueError, "symlinked receipt"):
+                rd.verify_rounds(r1, r2_case_alias, expected_cases=("stream-ir",))
+            j_base = rd.judged_by()
+            eq = j_base.index("=") + 1
+            flipped = "1" if j_base[eq] == "0" else "0"
+            stale_j = j_base[:eq] + flipped + j_base[eq + 1:]
+            self._write_stream_round(root / "stale", {"stream-ir": "3" * 32}, judges=stale_j)
+            with self.assertRaisesRegex(ValueError, "judged-by"):
+                rd.verify_rounds(r1, root / "stale", expected_cases=("stream-ir",))
+            self._write_stream_round(root / "stamped", {"stream-ir": "4" * 32}, stamp=True)
+            with self.assertRaisesRegex(ValueError, "development stamp"):
+                rd.verify_rounds(r1, root / "stamped", expected_cases=("stream-ir",))
+            self._write_stream_round(root / "bad_serial", {"stream-ir": "5" * 32})
+            (root / "bad_serial" / "stream-ir" / "serial.log").write_text("corrupt\n")
+            with self.assertRaises(ValueError):
+                rd.verify_rounds(r1, root / "bad_serial", expected_cases=("stream-ir",))
+            missing = root / "missing"
+            missing.mkdir()
+            with self.assertRaisesRegex(ValueError, "missing or symlinked receipt"):
+                rd.verify_rounds(r1, missing, expected_cases=("stream-ir",))
 
 
 if __name__ == "__main__":

@@ -2,36 +2,207 @@ import unittest
 
 import run_discovery as rd
 import verify_op as vo
-
+import verify_stream as vs
 
 NONCE = "0123456789abcdef0123456789abcdef"
 
 
-def _ir_effects(role: str = "worker") -> list[str]:
-    return [
-        f"1 {role} link ov7251_4-0060:0 ipu3-csi2_1:0 0x1",
-        f"1 {role} sensor ov7251_4-0060 stream-on",
-        "1 kernel dma 1 frame 0 start",
-        "1 kernel dma 1 frame 0 done slot 0 bytes 399360",
-        f"1 {role} sensor ov7251_4-0060 standby",
-        f"1 {role} link ov7251_4-0060:0 ipu3-csi2_1:0 0x0",
+def _dma1_frames(n: int) -> list[str]:
+    out: list[str] = []
+    for seq in range(n):
+        out.append(f"1 kernel dma 1 frame {seq} start")
+        out.append(f"1 kernel dma 1 frame {seq} done slot {seq} bytes 399360")
+    return out
+
+
+def _ir_effects(
+    gen: int = 1,
+    *,
+    armed: bool = False,
+    frf: str = vo.FRF_IR_ONLY,
+    frames: int = 10,
+    fault: str | None = None,
+    teardown: str = "clean",
+    post_terminal: tuple[str, ...] = (),
+) -> list[str]:
+    effs = [
+        "1 worker open ov7251_4-0060",
+        "1 worker open ipu3-csi2_1",
+        "1 worker open ipu3-cio2_1",
+        "1 worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1",
+        "1 worker fmt ov7251_4-0060 0 active 0x200a 640x480",
+        "1 worker fmt ipu3-csi2_1 0 active 0x200a 640x480",
+        "1 worker ctrl ov7251_4-0060 0x980911=24",
+        "1 worker ctrl ov7251_4-0060 0x980913=32",
+        "1 worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360",
+        "1 worker sensor ov7251_4-0060 strobe cached=0 write=off",
+        "1 worker sensor ov7251_4-0060 stream-on",
+        f"1 worker stage cio2 1 {gen} sensor-start ok",
     ]
+    dma = _dma1_frames(frames)
+    if fault == "frame-stall":
+        effs += dma + ["1 kernel fault frame-stall fired", "1 worker sensor ov7251_4-0060 standby"]
+    elif fault == "sensor-stop-fail":
+        effs += dma + ["1 worker fault sensor-stop-fail fired", "1 worker sensor ov7251_4-0060 standby failed"]
+    elif fault == "disarm-fail":
+        effs += [
+            "1 worker ctrl ov7251_4-0060 0x9c090e=1",
+            "1 worker sensor ov7251_4-0060 strobe cached=1 write=on",
+            "1 worker model-optics emitter lit",
+            "1 worker model-optics detector on",
+        ] + dma + [
+            "1 worker ctrl ov7251_4-0060 0x9c090e=0",
+            "1 worker fault strobe-disarm-fail fired",
+            "1 worker sensor ov7251_4-0060 strobe disarm failed",
+            "1 supervisor model-optics cutoff engaged",
+            "1 supervisor model-optics emitter dark",
+            "1 supervisor model-optics detector off",
+            "1 worker release ipu3-cio2_1",
+            "1 worker sensor ov7251_4-0060 standby",
+        ]
+    elif fault == "cutoff-missing":
+        effs += [
+            "1 worker ctrl ov7251_4-0060 0x9c090e=1",
+            "1 worker sensor ov7251_4-0060 strobe cached=1 write=on",
+            "1 worker model-optics emitter lit",
+            "1 worker model-optics detector on",
+        ] + dma + [
+            "1 worker ctrl ov7251_4-0060 0x9c090e=0",
+            "1 worker fault strobe-disarm-fail fired",
+            "1 worker sensor ov7251_4-0060 strobe disarm failed",
+            "1 supervisor fault cutoff-missing fired",
+            "1 supervisor model-optics cutoff missing",
+            "1 worker release ipu3-cio2_1",
+            "1 worker sensor ov7251_4-0060 standby",
+            "1 worker model-optics emitter dark",
+            "1 worker model-optics detector off",
+        ]
+    elif fault == "detector-absent":
+        effs += [
+            "1 worker ctrl ov7251_4-0060 0x9c090e=1",
+            "1 worker sensor ov7251_4-0060 strobe cached=1 write=on",
+            "1 worker model-optics emitter lit",
+            "1 worker fault detector-absent fired",
+        ] + dma + [
+            "1 worker ctrl ov7251_4-0060 0x9c090e=0",
+            "1 worker sensor ov7251_4-0060 strobe cached=0 write=off",
+            "1 worker model-optics emitter dark",
+            "1 worker sensor ov7251_4-0060 standby",
+        ]
+    elif teardown == "close-stop-hold":
+        effs += dma + ["1 worker release ipu3-cio2_1", "1 worker sensor ov7251_4-0060 standby"]
+    elif armed:
+        effs += [
+            "1 worker ctrl ov7251_4-0060 0x9c090e=1",
+            "1 worker sensor ov7251_4-0060 strobe cached=1 write=on",
+            "1 worker model-optics emitter lit",
+            "1 worker model-optics detector on",
+        ] + dma + [
+            "1 worker ctrl ov7251_4-0060 0x9c090e=0",
+            "1 worker sensor ov7251_4-0060 strobe cached=0 write=off",
+            "1 worker model-optics emitter dark",
+            "1 worker model-optics detector off",
+            "1 worker sensor ov7251_4-0060 standby",
+        ]
+    else:
+        effs += dma + ["1 worker sensor ov7251_4-0060 standby"]
+
+    effs.extend((
+        f"1 worker stage cio2 1 {gen} sensor-stop returned",
+        f"1 worker stage cio2 1 {gen} receiver-disable enter",
+        f"1 worker stage cio2 1 {gen} receiver-readback ok",
+    ))
+    if fault == "dma-halt-never":
+        effs.extend((
+            "1 worker fault dma-halt-never fired",
+            f"1 worker stage cio2 1 {gen} dma-halt timeout",
+        ))
+    else:
+        effs.append(f"1 worker stage cio2 1 {gen} dma-halt ok")
+    effs.extend((
+        f"1 worker stage cio2 1 {gen} all-port-abort frf={frf} fopn=0x1010101",
+        f"1 worker stage cio2 1 {gen} buffers-returned 3 error",
+        f"1 worker stage cio2 1 {gen} pipeline-stop",
+        f"1 worker stage cio2 1 {gen} terminal {'0x1595' if fault == 'dma-halt-never' else '0x1555'}",
+    ))
+    effs.extend(f"1 {rec}" for rec in post_terminal)
+    if teardown == "clean":
+        effs.extend((
+            "1 worker open ov7251_4-0060",
+            "1 worker release ov7251_4-0060",
+            "1 worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x0",
+            "1 worker release ov7251_4-0060",
+            "1 worker release ipu3-csi2_1",
+            "1 worker release ipu3-cio2_1",
+        ))
+    elif teardown == "hold":
+        effs.extend((
+            "1 worker release ipu3-cio2_1",
+            "1 worker release ipu3-csi2_1",
+            "1 worker release ov7251_4-0060",
+        ))
+    else:
+        effs.extend((
+            "1 worker release ipu3-csi2_1",
+            "1 worker release ov7251_4-0060",
+        ))
+    return effs
+
+
+def _rgb_effects(gen: int = 1, frf: str = vo.FRF_FRONT_ONLY, *, refused: bool = False) -> list[str]:
+    rgb_case = "rgb-cfg-imgu-fmt-refused" if refused else "rgb-burst"
+    lines = vs.expected_rgb(rgb_case)[4:]
+    burst_window = [
+        "1 kernel dma 0 frame 0 start",
+        "1 kernel dma 0 frame 0 done slot 0 bytes 6469632",
+        "1 kernel dma 0 frame 1 start",
+        "1 helper ctrl ov5693_2-0036 0x980911=1",
+        "1 kernel dma 0 frame 1 done slot 1 bytes 6469632",
+        "1 kernel dma 0 frame 2 start",
+        "1 helper ctrl ov5693_2-0036 0x9e0903=1",
+        "1 kernel dma 0 frame 2 done slot 2 bytes 6469632",
+        "1 kernel imgu 1 frame 1 out=1 vf=dummy stat=1",
+        "1 kernel dma 0 frame 3 start",
+        "1 helper ctrl ov5693_2-0036 0x980911=1976",
+        "1 kernel dma 0 frame 3 done slot 3 bytes 6469632",
+        "1 kernel imgu 1 frame 2 out=2 vf=dummy stat=2",
+        "1 kernel dma 0 frame 4 start",
+        "1 helper ctrl ov5693_2-0036 0x980911=1945",
+        "1 kernel dma 0 frame 4 done slot 4 bytes 6469632",
+        "1 kernel imgu 1 frame 3 out=3 vf=dummy stat=3",
+        "1 kernel dma 0 frame 5 start",
+        "1 helper ctrl ov5693_2-0036 0x9e0903=16",
+        "1 kernel dma 0 frame 5 done slot 5 bytes 6469632",
+        "1 kernel imgu 1 frame 4 out=4 vf=dummy stat=4",
+    ]
+    out: list[str] = []
+    injected_window = False
+    for line in lines:
+        if line.startswith("rule "):
+            if not injected_window:
+                out.extend(burst_window)
+                injected_window = True
+            continue
+        line = line.replace("stage cio2 0 1 ", f"stage cio2 0 {gen} ")
+        line = line.replace("stage imgu 1 1 ", f"stage imgu 1 {gen} ")
+        line = line.replace(f"frf={vo.FRF_FRONT_ONLY}", f"frf={frf}")
+        out.append("1 " + line)
+    return out
 
 
 def _rgb_reset_effects() -> list[str]:
-    return [
-        "1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x0",
-        "1 worker link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0",
-        "1 worker link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0",
-        "1 worker link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0",
-        "1 worker link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0",
-    ]
+    return ["1 " + rec for rec in vo.WORKER_FRONT_RESET_EFFECTS]
 
 
 def _sample_op_effects(case: str, spec: vo.OpCase) -> list[str]:
-    eff = ["1 supervisor control canary"]
+    eff = [
+        "1 supervisor open ov5693_2-0036",
+        "1 supervisor ctrl ov5693_2-0036 0x9e0901=63591",
+        "1 supervisor release ov5693_2-0036",
+    ]
     if spec.is_probe:
         eff += [
+            "1 supervisor control canary",
             "1 worker open ov5693_2-0036",
             "1 worker release ov5693_2-0036",
             "1 worker open ov7251_4-0060",
@@ -42,70 +213,82 @@ def _sample_op_effects(case: str, spec: vo.OpCase) -> list[str]:
             "1 helper release ov5693_2-0036",
         ]
         return eff
+    if spec.calibrate:
+        eff.append("1 supervisor model-optics detector calibrated")
+    if case == "op-ir-strobe-left-armed":
+        eff.extend((
+            "1 supervisor open ov7251_4-0060",
+            "1 supervisor ctrl ov7251_4-0060 0x9c090e=1",
+            "1 supervisor sensor ov7251_4-0060 strobe cached=1 write=none",
+            "1 supervisor release ov7251_4-0060",
+        ))
+    if case == "op-observer-dropped":
+        eff.append("1 supervisor fault observer-drop fired")
+    eff.append("1 supervisor control canary")
+
+    if case == "op-ir-strobe-left-armed":
+        return eff + [
+            "1 worker open ov7251_4-0060",
+            "1 worker open ipu3-csi2_1",
+            "1 worker open ipu3-cio2_1",
+            "1 worker release ipu3-cio2_1",
+            "1 worker release ipu3-csi2_1",
+            "1 worker release ov7251_4-0060",
+        ]
+    if case in ("op-ir-rgb-ir-unarmed", "op-journal-used-refused"):
+        return eff + _ir_effects(1) + _rgb_effects(1, vo.FRF_BOTH) + _ir_effects(2, frf=vo.FRF_BOTH) + _rgb_reset_effects()
     if case == "op-ir-rgb-ir-armed":
-        eff += _ir_effects() + [
-            "1 worker model-optics emitter lit",
-            "1 worker model-optics detector on",
-            "1 worker model-optics emitter dark",
-            "1 worker model-optics detector off",
-            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
-        ] + _ir_effects() + [
-            "1 worker model-optics emitter lit",
-            "1 worker model-optics detector on",
-            "1 worker model-optics emitter dark",
-            "1 worker model-optics detector off",
-        ] + _rgb_reset_effects()
-    elif case == "op-rgb-ir-rgb-armed":
-        eff += [
-            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
-            "1 helper release ipu3-imgu_1",
-        ] + _ir_effects() + [
-            "1 worker model-optics emitter lit",
-            "1 worker model-optics detector on",
-            "1 worker model-optics emitter dark",
-            "1 worker model-optics detector off",
-        ] + _rgb_reset_effects() + [
-            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
-            "1 helper release ipu3-imgu_1",
-        ] + _rgb_reset_effects()
-    elif case == "op-rgb-ir-rgb-unarmed":
-        eff += [
-            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
-            "1 helper release ipu3-imgu_1",
-        ] + _ir_effects() + _rgb_reset_effects() + [
-            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
-            "1 helper release ipu3-imgu_1",
-        ] + _rgb_reset_effects()
-    elif case == "op-rgb-cfg-refused-restore":
-        eff += ["1 helper imgu 1 fmt input refused", "1 helper release ipu3-imgu_1"] + _rgb_reset_effects()
-    elif case == "op-ir-disarm-fail":
-        eff += [
-            "1 worker fault strobe-disarm-fail fired",
-            "1 worker sensor ov7251_4-0060 strobe disarm failed",
-            "1 supervisor model-optics cutoff engaged",
-        ]
-    elif case == "op-ir-cutoff-missing":
-        eff += [
-            "1 worker fault strobe-disarm-fail fired",
-            "1 supervisor fault cutoff-missing fired",
-            "1 supervisor model-optics cutoff missing",
-        ]
-    elif case == "op-ir-detector-absent":
-        eff += [
-            "1 worker fault detector-absent fired",
-            "1 worker model-optics emitter lit",
-        ]
-    elif case == "op-restore-link-fail":
-        eff += _rgb_reset_effects() + ["1 worker fault link-restore-fail fired"]
-    elif case == "op-observer-dropped":
-        eff += ["1 supervisor fault observer-drop fired"]
-    elif case == "op-ir-frame-stall":
-        eff += ["1 kernel fault frame-stall fired"] + _ir_effects()
-    elif case in ("op-ir-clearance-denied", "op-ir-clearance-timeout", "op-ir-detector-uncalibrated"):
-        eff += ["1 worker open ov7251_4-0060", "1 worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x0"]
-    else:
-        eff += ["1 worker open ov7251_4-0060", "1 worker release ov7251_4-0060"]
-    return eff
+        return (
+            eff
+            + _ir_effects(1, armed=True, frames=15)
+            + _rgb_effects(1, vo.FRF_BOTH)
+            + _ir_effects(2, armed=True, frf=vo.FRF_BOTH, frames=15)
+            + _rgb_reset_effects()
+        )
+    if case in ("op-rgb-ir-rgb-unarmed", "op-rgb-ir-rgb-armed"):
+        armed = case == "op-rgb-ir-rgb-armed"
+        return (
+            eff
+            + _rgb_effects(1, vo.FRF_FRONT_ONLY)
+            + _ir_effects(1, armed=armed, frf=vo.FRF_BOTH, frames=15 if armed else 10)
+            + _rgb_reset_effects()
+            + _rgb_effects(2, vo.FRF_BOTH)
+            + _rgb_reset_effects()
+        )
+    if case == "op-restore-link-fail":
+        return (
+            eff
+            + _rgb_effects(1, vo.FRF_FRONT_ONLY)
+            + _ir_effects(1, frf=vo.FRF_BOTH)
+            + _rgb_reset_effects()
+            + _rgb_effects(2, vo.FRF_BOTH)
+            + ["1 worker fault link-restore-fail fired"]
+        )
+    if case == "op-rgb-cfg-refused-restore":
+        return eff + _rgb_effects(1, vo.FRF_FRONT_ONLY, refused=True) + _rgb_reset_effects()
+    if case in ("op-ir-clearance-denied", "op-ir-detector-uncalibrated"):
+        return eff + _ir_effects(1, frames=0)
+    if case == "op-ir-clearance-timeout":
+        return eff + _ir_effects(1, frames=6)
+    if case == "op-ir-frame-stall":
+        return eff + _ir_effects(1, frames=3, fault="frame-stall")
+    if case in ("op-ir-ports-busy", "op-restart-hold-after-fault"):
+        return eff + _ir_effects(1, frames=6, teardown="close-stop-hold")
+    if case == "op-ir-halt-never":
+        return eff + _ir_effects(1, frames=10, fault="dma-halt-never", teardown="hold")
+    if case == "op-ir-sensor-stop-fail":
+        return eff + _ir_effects(1, frames=10, fault="sensor-stop-fail", teardown="hold")
+    if case == "op-observer-dropped":
+        return eff + _ir_effects(1, frames=10, teardown="hold")
+    if case == "op-mid-op-replace":
+        return eff + _ir_effects(1, frames=10, post_terminal=("supervisor control add-entity",), teardown="hold")
+    if case == "op-ir-disarm-fail":
+        return eff + _ir_effects(1, armed=True, frames=15, fault="disarm-fail", teardown="close-stop-hold")
+    if case == "op-ir-cutoff-missing":
+        return eff + _ir_effects(1, armed=True, frames=15, fault="cutoff-missing", teardown="close-stop-hold")
+    if case == "op-ir-detector-absent":
+        return eff + _ir_effects(1, armed=True, frames=15, fault="detector-absent", teardown="hold")
+    raise AssertionError(f"missing effect fixture for {case}")
 
 
 def _sample_op_body_events(case: str, nonce: str) -> list[str]:
@@ -601,6 +784,77 @@ class OpVerifierTests(unittest.TestCase):
                 bad_frames = op_serial(ref_case).replace(f"outcome={outcome} frames=0", f"outcome={outcome} frames=1", 1)
                 with self.assertRaisesRegex(ValueError, "frames 1 != 0"):
                     vo.check_op(bad_frames, NONCE, ref_case, 0)
+
+    def test_op_effects_reject_ungranted_opens_arbitrary_records_and_missing_streams(self):
+        hdr = f"{vo.rd.PROTOCOL} {NONCE} "
+
+        def rebuild_with_effects(base_text: str, new_bodies: list[str]) -> str:
+            ev_lines = [l for l in base_text.splitlines() if not l.startswith((hdr + "EFFECT ", hdr + "EFFECTS_END "))]
+            return "\n".join(
+                ev_lines
+                + [f"{hdr}EFFECT {i} 1 {b}" for i, b in enumerate(new_bodies, 1)]
+                + [f"{hdr}EFFECTS_END {len(new_bodies)} dropped=0"]
+            ) + "\n"
+
+        # Ungranted device opens and arbitrary records fail anywhere in non-probe receipts.
+        unarmed = op_serial("op-ir-rgb-ir-unarmed")
+        bodies = [l.split(" ", 5)[5] for l in unarmed.splitlines() if l.startswith(hdr + "EFFECT ")]
+        ir_start = bodies.index("worker stage cio2 1 1 sensor-start ok") + 1
+        rgb_start = bodies.index("helper stage cio2 0 1 sensor-start ok") + 1
+        for bad_rec in (
+            "worker open ov8865_3-0010",
+            "worker open ipu3-cio2_2",
+            "worker open ipu3-cio2_3",
+            "worker open ipu3-imgu_0",
+            "worker open ov5693_2-0036",
+            "worker arbitrary unexpected",
+        ):
+            for pos_name, idx in (("prefix", 4), ("ir_window", ir_start), ("rgb_window", rgb_start), ("tail", len(bodies))):
+                with self.subTest(bad_rec=bad_rec, pos=pos_name):
+                    mutated = bodies[:idx] + [bad_rec] + bodies[idx:]
+                    with self.assertRaises(ValueError):
+                        vo.check_op(rebuild_with_effects(unarmed, mutated), NONCE, "op-ir-rgb-ir-unarmed", 0)
+
+        # Omitting required IR DMA frames, IR standby, RGB DMA frames, ImgU frames, or releases fails.
+        for drop_rec in (
+            "kernel dma 1 frame 0 done slot 0 bytes 399360",
+            "worker sensor ov7251_4-0060 standby",
+            "kernel dma 0 frame 0 done slot 0 bytes 6469632",
+            "kernel imgu 1 frame 1 out=1 vf=dummy stat=1",
+            "helper release ipu3-imgu_1",
+            "worker link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0",
+        ):
+            with self.subTest(drop=drop_rec):
+                mutated = list(bodies)
+                mutated.remove(drop_rec)
+                with self.assertRaises(ValueError):
+                    vo.check_op(rebuild_with_effects(unarmed, mutated), NONCE, "op-ir-rgb-ir-unarmed", 0)
+
+        # Zero-frame refusal cases reject stray DMA frames; frame-stall rejects frames after stall; standby rejects post-standby DMA.
+        for ref_case in ("op-ir-clearance-denied", "op-ir-detector-uncalibrated"):
+            base_ref = op_serial(ref_case)
+            ref_bodies = [l.split(" ", 5)[5] for l in base_ref.splitlines() if l.startswith(hdr + "EFFECT ")]
+            idx = ref_bodies.index("worker sensor ov7251_4-0060 standby")
+            bad = ref_bodies[:idx] + ["kernel dma 1 frame 0 start", "kernel dma 1 frame 0 done slot 0 bytes 399360"] + ref_bodies[idx:]
+            with self.assertRaises(ValueError):
+                vo.check_op(rebuild_with_effects(base_ref, bad), NONCE, ref_case, 0)
+
+        stall_text = op_serial("op-ir-frame-stall")
+        stall_bodies = [l.split(" ", 5)[5] for l in stall_text.splitlines() if l.startswith(hdr + "EFFECT ")]
+        stall_idx = stall_bodies.index("kernel fault frame-stall fired") + 1
+        after_stall = stall_bodies[:stall_idx] + ["kernel dma 1 frame 3 start", "kernel dma 1 frame 3 done slot 3 bytes 399360"] + stall_bodies[stall_idx:]
+        with self.assertRaisesRegex(ValueError, "after frame-stall"):
+            vo.check_op(rebuild_with_effects(stall_text, after_stall), NONCE, "op-ir-frame-stall", 0)
+
+        standby_idx = bodies.index("worker sensor ov7251_4-0060 standby") + 1
+        after_standby = bodies[:standby_idx] + ["kernel dma 1 frame 10 start"] + bodies[standby_idx:]
+        with self.assertRaisesRegex(ValueError, "after sensor standby"):
+            vo.check_op(rebuild_with_effects(unarmed, after_standby), NONCE, "op-ir-rgb-ir-unarmed", 0)
+
+        # VBLANK event must match the supervisor front sensor canary control value.
+        bad_vblank = unarmed.replace("supervisor ctrl ov5693_2-0036 0x9e0901=63591", "supervisor ctrl ov5693_2-0036 0x9e0901=12345", 1)
+        with self.assertRaisesRegex(ValueError, "0x9e0901=63591"):
+            vo.check_op(bad_vblank, NONCE, "op-ir-rgb-ir-unarmed", 0)
 
 
 if __name__ == "__main__":

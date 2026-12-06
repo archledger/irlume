@@ -1,5 +1,6 @@
 """Receipt verifier for Stage C full-operation cases (OP_CASES) of the Book 2 lab guest (lab.cpio)."""
 
+from collections import Counter
 from dataclasses import dataclass
 import re
 
@@ -8,6 +9,26 @@ from run_guest import NON_PRINTABLE, receipt_lines
 import verify_stream as vs
 
 OP_EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (supervisor|worker|worker2|helper|kernel|other) (\S.*)")
+FRF_IR_ONLY = "0x4,0x784,0x4,0x4"
+FRF_FRONT_ONLY = "0x784,0x4,0x4,0x4"
+FRF_BOTH = "0x784,0x784,0x4,0x4"
+SUPERVISOR_RGB_PREFIX = (
+    "supervisor open ov5693_2-0036",
+    "supervisor ctrl ov5693_2-0036 0x9e0901=63591",
+    "supervisor release ov5693_2-0036",
+    "supervisor control canary",
+)
+WORKER_FRONT_RESET_EFFECTS = (
+    "worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x0",
+    "worker imgu 1 enable input 0",
+    "worker link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0",
+    "worker imgu 1 enable parameters 0",
+    "worker link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0",
+    "worker imgu 1 enable viewfinder 0",
+    "worker link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0",
+    "worker imgu 1 enable 3a_stat 0",
+    "worker link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0",
+)
 IR_ENTITIES = ("ov7251_4-0060", "ipu3-csi2_1", "ipu3-cio2_1")
 IR_PARKED_COUNTS = ("ipu3-cio2_1=1", "ipu3-csi2_1=1", "ov7251_4-0060=1")
 FRONT_LINK_ENDPOINTS = (
@@ -434,7 +455,402 @@ def _check_front_links_reset_in_window(
             raise ValueError(f"{case}: missing or overwritten {label} front-link reset for {endpoints}: {hit!r}")
 
 
-def _check_op_effects(case: str, spec: OpCase, eff_records: list[str]) -> None:
+@dataclass(frozen=True)
+class _IrStreamWindow:
+    gen: int
+    min_done: int
+    exact_done: int | None
+    non_dma: tuple[str, ...]
+    stall_after_done: int | None = None
+
+
+@dataclass(frozen=True)
+class _Cio2BuffersReturned:
+    role: str
+    port: int
+    gen: int
+    lo: int = 0
+    hi: int = 4
+
+
+@dataclass(frozen=True)
+class _Releases:
+    expected: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _RgbWindow:
+    rules: tuple
+
+
+def _supervisor_setup_effects(case: str, spec: OpCase, vblank: str) -> list[str]:
+    items = [
+        "supervisor open ov5693_2-0036",
+        f"supervisor ctrl ov5693_2-0036 0x9e0901={vblank}",
+        "supervisor release ov5693_2-0036",
+    ]
+    if spec.calibrate:
+        items.append("supervisor model-optics detector calibrated")
+    if case == "op-ir-strobe-left-armed":
+        items.extend((
+            "supervisor open ov7251_4-0060",
+            "supervisor ctrl ov7251_4-0060 0x9c090e=1",
+            "supervisor sensor ov7251_4-0060 strobe cached=1 write=none",
+            "supervisor release ov7251_4-0060",
+        ))
+    if case == "op-observer-dropped":
+        items.append("supervisor fault observer-drop fired")
+    items.append("supervisor control canary")
+    return items
+
+
+def _rgb_phase_effects(gen: int, frf: str, *, refused: bool = False) -> list:
+    rgb_case = "rgb-cfg-imgu-fmt-refused" if refused else "rgb-burst"
+    lines = vs.expected_rgb(rgb_case)
+    if lines[:len(SUPERVISOR_RGB_PREFIX)] != SUPERVISOR_RGB_PREFIX:
+        raise ValueError(f"unexpected supervisor prefix in {rgb_case} expectation")
+    rewritten: list[str] = []
+    for line in lines[len(SUPERVISOR_RGB_PREFIX):]:
+        line = line.replace("stage cio2 0 1 ", f"stage cio2 0 {gen} ")
+        line = line.replace("stage imgu 1 1 ", f"stage imgu 1 {gen} ")
+        line = line.replace(f"frf={FRF_FRONT_ONLY}", f"frf={frf}")
+        rewritten.append(line)
+
+    window_types = (vs.Rule, vs._ImgUFrameRule, vs._StreamingCtrlRule)
+    parsed = [vs._parse_rgb_item(line) for line in rewritten]
+    items: list = []
+    i = 0
+    while i < len(parsed):
+        item = parsed[i]
+        if isinstance(item, window_types):
+            win = []
+            while i < len(parsed) and isinstance(parsed[i], window_types):
+                win.append(parsed[i])
+                i += 1
+            items.append(_RgbWindow(tuple(win)))
+        elif isinstance(item, str) and item.startswith("helper release "):
+            rels = []
+            while i < len(parsed) and isinstance(parsed[i], str) and parsed[i].startswith("helper release "):
+                rels.append(parsed[i])
+                i += 1
+            items.append(_Releases(tuple(rels)))
+        elif isinstance(item, str) and re.fullmatch(rf"helper stage cio2 0 {gen} buffers-returned [0-9]+ error", item):
+            items.append(_Cio2BuffersReturned("helper", 0, gen, 0, 4))
+            i += 1
+        else:
+            items.append(item)
+            i += 1
+    return items
+
+
+def _ir_phase_effects(
+    gen: int,
+    *,
+    armed: bool,
+    frf: str,
+    min_done: int = 10,
+    exact_done: int | None = None,
+    fault: str | None = None,
+    teardown: str = "clean",
+    post_terminal: tuple[str, ...] = (),
+) -> list:
+    items: list = [
+        "worker open ov7251_4-0060",
+        "worker open ipu3-csi2_1",
+        "worker open ipu3-cio2_1",
+        "worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x1",
+        "worker fmt ov7251_4-0060 0 active 0x200a 640x480",
+        "worker fmt ipu3-csi2_1 0 active 0x200a 640x480",
+        "worker ctrl ov7251_4-0060 0x980911=24",
+        "worker ctrl ov7251_4-0060 0x980913=32",
+        "worker fmt ipu3-cio2_1 video 0x79337069 640x480 832 399360",
+        "worker sensor ov7251_4-0060 strobe cached=0 write=off",
+        "worker sensor ov7251_4-0060 stream-on",
+        f"worker stage cio2 1 {gen} sensor-start ok",
+    ]
+
+    stall_after: int | None = None
+    if fault == "frame-stall":
+        non_dma: tuple[str, ...] = (
+            "kernel fault frame-stall fired",
+            "worker sensor ov7251_4-0060 standby",
+        )
+        stall_after = 3
+    elif fault == "sensor-stop-fail":
+        non_dma = (
+            "worker fault sensor-stop-fail fired",
+            "worker sensor ov7251_4-0060 standby failed",
+        )
+    elif fault == "disarm-fail":
+        non_dma = (
+            "worker ctrl ov7251_4-0060 0x9c090e=1",
+            "worker sensor ov7251_4-0060 strobe cached=1 write=on",
+            "worker model-optics emitter lit",
+            "worker model-optics detector on",
+            "worker ctrl ov7251_4-0060 0x9c090e=0",
+            "worker fault strobe-disarm-fail fired",
+            "worker sensor ov7251_4-0060 strobe disarm failed",
+            "supervisor model-optics cutoff engaged",
+            "supervisor model-optics emitter dark",
+            "supervisor model-optics detector off",
+            "worker release ipu3-cio2_1",
+            "worker sensor ov7251_4-0060 standby",
+        )
+    elif fault == "cutoff-missing":
+        non_dma = (
+            "worker ctrl ov7251_4-0060 0x9c090e=1",
+            "worker sensor ov7251_4-0060 strobe cached=1 write=on",
+            "worker model-optics emitter lit",
+            "worker model-optics detector on",
+            "worker ctrl ov7251_4-0060 0x9c090e=0",
+            "worker fault strobe-disarm-fail fired",
+            "worker sensor ov7251_4-0060 strobe disarm failed",
+            "supervisor fault cutoff-missing fired",
+            "supervisor model-optics cutoff missing",
+            "worker release ipu3-cio2_1",
+            "worker sensor ov7251_4-0060 standby",
+            "worker model-optics emitter dark",
+            "worker model-optics detector off",
+        )
+    elif fault == "detector-absent":
+        non_dma = (
+            "worker ctrl ov7251_4-0060 0x9c090e=1",
+            "worker sensor ov7251_4-0060 strobe cached=1 write=on",
+            "worker model-optics emitter lit",
+            "worker fault detector-absent fired",
+            "worker ctrl ov7251_4-0060 0x9c090e=0",
+            "worker sensor ov7251_4-0060 strobe cached=0 write=off",
+            "worker model-optics emitter dark",
+            "worker sensor ov7251_4-0060 standby",
+        )
+    elif teardown == "close-stop-hold":
+        non_dma = (
+            "worker release ipu3-cio2_1",
+            "worker sensor ov7251_4-0060 standby",
+        )
+    elif armed:
+        non_dma = (
+            "worker ctrl ov7251_4-0060 0x9c090e=1",
+            "worker sensor ov7251_4-0060 strobe cached=1 write=on",
+            "worker model-optics emitter lit",
+            "worker model-optics detector on",
+            "worker ctrl ov7251_4-0060 0x9c090e=0",
+            "worker sensor ov7251_4-0060 strobe cached=0 write=off",
+            "worker model-optics emitter dark",
+            "worker model-optics detector off",
+            "worker sensor ov7251_4-0060 standby",
+        )
+    else:
+        non_dma = ("worker sensor ov7251_4-0060 standby",)
+
+    items.append(_IrStreamWindow(gen, min_done, exact_done, non_dma, stall_after))
+    items.extend((
+        f"worker stage cio2 1 {gen} sensor-stop returned",
+        f"worker stage cio2 1 {gen} receiver-disable enter",
+        f"worker stage cio2 1 {gen} receiver-readback ok",
+    ))
+    if fault == "dma-halt-never":
+        items.extend((
+            "worker fault dma-halt-never fired",
+            f"worker stage cio2 1 {gen} dma-halt timeout",
+        ))
+    else:
+        items.append(f"worker stage cio2 1 {gen} dma-halt ok")
+    items.extend((
+        f"worker stage cio2 1 {gen} all-port-abort frf={frf} fopn=0x1010101",
+        _Cio2BuffersReturned("worker", 1, gen, 0, 4),
+        f"worker stage cio2 1 {gen} pipeline-stop",
+        f"worker stage cio2 1 {gen} terminal {'0x1595' if fault == 'dma-halt-never' else '0x1555'}",
+    ))
+    items.extend(post_terminal)
+    if teardown == "clean":
+        items.extend((
+            "worker open ov7251_4-0060",
+            "worker release ov7251_4-0060",
+            "worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x0",
+            "worker release ov7251_4-0060",
+            "worker release ipu3-csi2_1",
+            "worker release ipu3-cio2_1",
+        ))
+    elif teardown == "hold":
+        items.extend((
+            "worker release ipu3-cio2_1",
+            "worker release ipu3-csi2_1",
+            "worker release ov7251_4-0060",
+        ))
+    elif teardown == "close-stop-hold":
+        items.extend((
+            "worker release ipu3-csi2_1",
+            "worker release ov7251_4-0060",
+        ))
+    else:
+        raise ValueError(f"unknown teardown kind {teardown!r}")
+    return items
+
+
+def _expected_case_effects(case: str, spec: OpCase, vblank: str) -> list:
+    items: list = _supervisor_setup_effects(case, spec, vblank)
+    if case == "op-ir-strobe-left-armed":
+        return items + [
+            "worker open ov7251_4-0060",
+            "worker open ipu3-csi2_1",
+            "worker open ipu3-cio2_1",
+            "worker release ipu3-cio2_1",
+            "worker release ipu3-csi2_1",
+            "worker release ov7251_4-0060",
+        ]
+    if case in ("op-ir-rgb-ir-unarmed", "op-journal-used-refused"):
+        return (
+            items
+            + _ir_phase_effects(1, armed=False, frf=FRF_IR_ONLY, min_done=10)
+            + _rgb_phase_effects(1, FRF_BOTH)
+            + _ir_phase_effects(2, armed=False, frf=FRF_BOTH, min_done=10)
+            + list(WORKER_FRONT_RESET_EFFECTS)
+        )
+    if case == "op-ir-rgb-ir-armed":
+        return (
+            items
+            + _ir_phase_effects(1, armed=True, frf=FRF_IR_ONLY, min_done=15)
+            + _rgb_phase_effects(1, FRF_BOTH)
+            + _ir_phase_effects(2, armed=True, frf=FRF_BOTH, min_done=15)
+            + list(WORKER_FRONT_RESET_EFFECTS)
+        )
+    if case in ("op-rgb-ir-rgb-unarmed", "op-rgb-ir-rgb-armed"):
+        armed = case == "op-rgb-ir-rgb-armed"
+        return (
+            items
+            + _rgb_phase_effects(1, FRF_FRONT_ONLY)
+            + _ir_phase_effects(1, armed=armed, frf=FRF_BOTH, min_done=15 if armed else 10)
+            + list(WORKER_FRONT_RESET_EFFECTS)
+            + _rgb_phase_effects(2, FRF_BOTH)
+            + list(WORKER_FRONT_RESET_EFFECTS)
+        )
+    if case == "op-restore-link-fail":
+        return (
+            items
+            + _rgb_phase_effects(1, FRF_FRONT_ONLY)
+            + _ir_phase_effects(1, armed=False, frf=FRF_BOTH, min_done=10)
+            + list(WORKER_FRONT_RESET_EFFECTS)
+            + _rgb_phase_effects(2, FRF_BOTH)
+            + ["worker fault link-restore-fail fired"]
+        )
+    if case == "op-rgb-cfg-refused-restore":
+        return items + _rgb_phase_effects(1, FRF_FRONT_ONLY, refused=True) + list(WORKER_FRONT_RESET_EFFECTS)
+    if case in ("op-ir-clearance-denied", "op-ir-detector-uncalibrated"):
+        return items + _ir_phase_effects(1, armed=False, frf=FRF_IR_ONLY, exact_done=0)
+    if case == "op-ir-clearance-timeout":
+        return items + _ir_phase_effects(1, armed=False, frf=FRF_IR_ONLY, min_done=1)
+    if case == "op-ir-frame-stall":
+        return items + _ir_phase_effects(1, armed=False, frf=FRF_IR_ONLY, exact_done=3, fault="frame-stall")
+    if case in ("op-ir-ports-busy", "op-restart-hold-after-fault"):
+        return items + _ir_phase_effects(1, armed=False, frf=FRF_IR_ONLY, min_done=1, teardown="close-stop-hold")
+    if case == "op-ir-halt-never":
+        return items + _ir_phase_effects(1, armed=False, frf=FRF_IR_ONLY, min_done=10, fault="dma-halt-never", teardown="hold")
+    if case == "op-ir-sensor-stop-fail":
+        return items + _ir_phase_effects(1, armed=False, frf=FRF_IR_ONLY, min_done=10, fault="sensor-stop-fail", teardown="hold")
+    if case == "op-observer-dropped":
+        return items + _ir_phase_effects(1, armed=False, frf=FRF_IR_ONLY, min_done=10, teardown="hold")
+    if case == "op-mid-op-replace":
+        return items + _ir_phase_effects(
+            1, armed=False, frf=FRF_IR_ONLY, min_done=10,
+            post_terminal=("supervisor control add-entity",), teardown="hold",
+        )
+    if case == "op-ir-disarm-fail":
+        return items + _ir_phase_effects(
+            1, armed=True, frf=FRF_IR_ONLY, min_done=15, fault="disarm-fail", teardown="close-stop-hold",
+        )
+    if case == "op-ir-cutoff-missing":
+        return items + _ir_phase_effects(
+            1, armed=True, frf=FRF_IR_ONLY, min_done=15, fault="cutoff-missing", teardown="close-stop-hold",
+        )
+    if case == "op-ir-detector-absent":
+        return items + _ir_phase_effects(
+            1, armed=True, frf=FRF_IR_ONLY, min_done=15, fault="detector-absent", teardown="hold",
+        )
+    raise ValueError(f"{case}: no effect grammar defined")
+
+
+def _judge_ir_window(case: str, item: _IrStreamWindow, chunk: list[str]) -> None:
+    dma_recs: list[str] = []
+    other_recs: list[str] = []
+    stopped = False
+    for rec in chunk:
+        if rec.startswith("kernel dma 1 frame "):
+            if stopped:
+                raise ValueError(f"{case}: DMA 1 frame record emitted after sensor standby: {rec!r}")
+            dma_recs.append(rec)
+        else:
+            other_recs.append(rec)
+            if rec in ("worker sensor ov7251_4-0060 standby", "worker sensor ov7251_4-0060 standby failed"):
+                stopped = True
+    if tuple(other_recs) != item.non_dma:
+        raise ValueError(f"{case}: unexpected IR stream records {other_recs!r} != {list(item.non_dma)!r}")
+    if item.stall_after_done is not None:
+        stall_idx = chunk.index("kernel fault frame-stall fired")
+        done_before = sum(1 for r in chunk[:stall_idx] if r.startswith("kernel dma 1 frame ") and " done " in r)
+        if done_before != item.stall_after_done:
+            raise ValueError(f"{case}: expected {item.stall_after_done} DMA frames before stall, got {done_before}")
+        if any(r.startswith("kernel dma 1 ") for r in chunk[stall_idx + 1:]):
+            raise ValueError(f"{case}: DMA 1 frame record emitted after frame-stall fault")
+    count = item.exact_done if item.exact_done is not None else item.min_done
+    slots = tuple(range(min(6, count)))
+    vs.judge_rule(vs.Rule(1, False, item.exact_done is not None, count, 399360, slots), dma_recs)
+
+
+def _match_op_effects_grammar(case: str, spec: OpCase, eff_records: list[str], vblank: str) -> None:
+    grammar = _expected_case_effects(case, spec, vblank)
+    pos = 0
+    for item in grammar:
+        if isinstance(item, _Releases):
+            end = pos + len(item.expected)
+            if Counter(eff_records[pos:end]) != Counter(item.expected):
+                raise ValueError(f"{case}: helper release mismatch near index {pos}: {eff_records[pos:end]!r}")
+            pos = end
+        elif isinstance(item, _RgbWindow):
+            ctrl_entities = {r.entity for r in item.rules if isinstance(r, vs._StreamingCtrlRule)}
+            start = pos
+            while pos < len(eff_records):
+                _, _, text = eff_records[pos].partition(" ")
+                m_dma = vs.FRAME.match(text)
+                in_dma = m_dma is not None and any(isinstance(r, vs.Rule) and r.port == int(m_dma[1]) for r in item.rules)
+                m_imgu = vs.IMGU_FRAME.match(text)
+                in_imgu = m_imgu is not None and any(
+                    isinstance(r, vs._ImgUFrameRule) and r.pipe == int(m_imgu[1]) for r in item.rules
+                )
+                parts = text.split(" ", 2)
+                in_ctrl = text.startswith("ctrl ") and len(parts) == 3 and parts[1] in ctrl_entities
+                if not (in_dma or in_imgu or in_ctrl):
+                    break
+                pos += 1
+            vs._judge_window(list(item.rules), eff_records[start:pos])
+        elif isinstance(item, _IrStreamWindow):
+            stop_marker = f"worker stage cio2 1 {item.gen} sensor-stop returned"
+            try:
+                end = eff_records.index(stop_marker, pos)
+            except ValueError as exc:
+                raise ValueError(f"{case}: missing {stop_marker!r} from index {pos}") from exc
+            _judge_ir_window(case, item, eff_records[pos:end])
+            pos = end
+        elif isinstance(item, _Cio2BuffersReturned):
+            if pos >= len(eff_records):
+                raise ValueError(f"{case}: missing {item.role} buffers-returned record at index {pos}")
+            m = re.fullmatch(
+                rf"{item.role} stage cio2 {item.port} {item.gen} buffers-returned ([0-9]+) error",
+                eff_records[pos],
+            )
+            if m is None or not (item.lo <= int(m[1]) <= item.hi):
+                raise ValueError(f"{case}: unexpected buffers-returned record at {pos}: {eff_records[pos]!r}")
+            pos += 1
+        else:
+            if pos >= len(eff_records) or eff_records[pos] != item:
+                got = eff_records[pos] if pos < len(eff_records) else "<eof>"
+                raise ValueError(f"{case}: unexpected effect record at {pos}: got {got!r}, expected {item!r}")
+            pos += 1
+    if pos != len(eff_records):
+        raise ValueError(f"{case}: unexpected trailing effect records starting at index {pos}: {eff_records[pos:]!r}")
+
+
+def _check_op_effects(case: str, spec: OpCase, eff_records: list[str], vblank: str) -> None:
     if "supervisor control canary" not in eff_records:
         raise ValueError(f"{case}: missing supervisor control canary record")
     if any(rec.startswith("worker2 ") for rec in eff_records):
@@ -514,6 +930,8 @@ def _check_op_effects(case: str, spec: OpCase, eff_records: list[str]) -> None:
     )
     if unarmed_no_lit and any("model-optics emitter lit" in rec for rec in eff_records):
         raise ValueError(f"{case}: emitter lit unexpectedly")
+
+    _match_op_effects_grammar(case, spec, eff_records, vblank)
 
 
 def _ir_phase_events(ord_num: int, armed: bool, outcome: str) -> list[str | re.Pattern[str]]:
@@ -715,7 +1133,7 @@ def _expected_case_body(case: str, spec: OpCase) -> list[str | re.Pattern[str]]:
     raise ValueError(f"{case}: no grammar defined")
 
 
-def _check_op_events(case: str, spec: OpCase, events: list[str], development: bool = False) -> None:
+def _check_op_events(case: str, spec: OpCase, events: list[str], development: bool = False) -> str:
     events = _strip_optional_audit_tail(case, events, development)
     if spec.expected_cutoff == "engaged" and "CUTOFF_ENGAGED" not in events:
         raise ValueError(f"{case}: missing CUTOFF_ENGAGED")
@@ -732,7 +1150,7 @@ def _check_op_events(case: str, spec: OpCase, events: list[str], development: bo
 
     expected: list[str | re.Pattern[str]] = [
         *rd.PREFIX,
-        re.compile(r"VBLANK [0-9]+"),
+        re.compile(r"VBLANK ([0-9]+)"),
         "RESERVED",
     ]
     if spec.calibrate:
@@ -759,6 +1177,7 @@ def _check_op_events(case: str, spec: OpCase, events: list[str], development: bo
     if len(events) != len(expected):
         raise ValueError(f"{case}: unexpected event count {len(events)} != {len(expected)}: {events!r}")
 
+    vblank: str | None = None
     cleared_tokens: list[str] = []
     receipt_idx = 0
     for idx, (got, want) in enumerate(zip(events, expected)):
@@ -769,7 +1188,9 @@ def _check_op_events(case: str, spec: OpCase, events: list[str], development: bo
             m = want.fullmatch(got)
             if m is None:
                 raise ValueError(f"{case}: event[{idx}] {got!r} did not match {want.pattern!r}")
-            if got.startswith("OP_CLEARED "):
+            if got.startswith("VBLANK "):
+                vblank = m[1]
+            elif got.startswith("OP_CLEARED "):
                 cleared_tokens.append(m[1])
             elif got.startswith("OP_RECEIPT "):
                 ord_num, _, _, min_frames, _ = spec.expected_receipts[receipt_idx]
@@ -782,6 +1203,9 @@ def _check_op_events(case: str, spec: OpCase, events: list[str], development: bo
 
     if len(set(cleared_tokens)) != len(cleared_tokens):
         raise ValueError(f"{case}: invalid or reused clearance tokens {cleared_tokens!r}")
+    if vblank is None:
+        raise ValueError(f"{case}: missing VBLANK value")
+    return vblank
 
 
 def check_op(text: str, nonce: str, case: str, returncode: int, development: bool = False) -> rd.Receipt:
@@ -799,6 +1223,6 @@ def check_op(text: str, nonce: str, case: str, returncode: int, development: boo
         if "supervisor control canary" not in eff_records:
             raise ValueError(f"{case}: missing supervisor control canary record")
     else:
-        _check_op_events(case, spec, events, development)
-        _check_op_effects(case, spec, eff_records)
+        vblank = _check_op_events(case, spec, events, development)
+        _check_op_effects(case, spec, eff_records, vblank)
     return rd.Receipt(tuple(events), tuple(eff_records), ())

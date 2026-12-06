@@ -9,22 +9,22 @@ NONCE = "0123456789abcdef0123456789abcdef"
 
 def _ir_effects(role: str = "worker") -> list[str]:
     return [
-        f"1 {role} link cio2 ov7251_4-0060:0 ipu3-csi2_1:0 0x1",
+        f"1 {role} link ov7251_4-0060:0 ipu3-csi2_1:0 0x1",
         f"1 {role} sensor ov7251_4-0060 stream-on",
         "1 kernel dma 1 frame 0 start",
         "1 kernel dma 1 frame 0 done slot 0 bytes 399360",
         f"1 {role} sensor ov7251_4-0060 standby",
-        f"1 {role} link cio2 ov7251_4-0060:0 ipu3-csi2_1:0 0x0",
+        f"1 {role} link ov7251_4-0060:0 ipu3-csi2_1:0 0x0",
     ]
 
 
 def _rgb_reset_effects() -> list[str]:
     return [
-        "1 worker link cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x0",
-        "1 worker link imgu ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0",
-        "1 worker link imgu ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0",
-        "1 worker link imgu ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0",
-        "1 worker link imgu ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0",
+        "1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x0",
+        "1 worker link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0",
+        "1 worker link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0",
+        "1 worker link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0",
+        "1 worker link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0",
     ]
 
 
@@ -48,7 +48,7 @@ def _sample_op_effects(case: str, spec: vo.OpCase) -> list[str]:
             "1 worker model-optics detector on",
             "1 worker model-optics emitter dark",
             "1 worker model-optics detector off",
-            "1 helper link cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
         ] + _ir_effects() + [
             "1 worker model-optics emitter lit",
             "1 worker model-optics detector on",
@@ -57,23 +57,27 @@ def _sample_op_effects(case: str, spec: vo.OpCase) -> list[str]:
         ] + _rgb_reset_effects()
     elif case == "op-rgb-ir-rgb-armed":
         eff += [
-            "1 helper link cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+            "1 helper release ipu3-imgu_1",
         ] + _ir_effects() + [
             "1 worker model-optics emitter lit",
             "1 worker model-optics detector on",
             "1 worker model-optics emitter dark",
             "1 worker model-optics detector off",
         ] + _rgb_reset_effects() + [
-            "1 helper link cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+            "1 helper release ipu3-imgu_1",
         ] + _rgb_reset_effects()
     elif case == "op-rgb-ir-rgb-unarmed":
         eff += [
-            "1 helper link cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+            "1 helper release ipu3-imgu_1",
         ] + _ir_effects() + _rgb_reset_effects() + [
-            "1 helper link cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+            "1 helper link ov5693_2-0036:0 ipu3-csi2_0:0 0x1",
+            "1 helper release ipu3-imgu_1",
         ] + _rgb_reset_effects()
     elif case == "op-rgb-cfg-refused-restore":
-        eff += ["1 helper imgu 1 fmt input refused"] + _rgb_reset_effects()
+        eff += ["1 helper imgu 1 fmt input refused", "1 helper release ipu3-imgu_1"] + _rgb_reset_effects()
     elif case == "op-ir-disarm-fail":
         eff += [
             "1 worker fault strobe-disarm-fail fired",
@@ -98,10 +102,118 @@ def _sample_op_effects(case: str, spec: vo.OpCase) -> list[str]:
     elif case == "op-ir-frame-stall":
         eff += ["1 kernel fault frame-stall fired"] + _ir_effects()
     elif case in ("op-ir-clearance-denied", "op-ir-clearance-timeout", "op-ir-detector-uncalibrated"):
-        eff += ["1 worker open ov7251_4-0060", "1 worker link cio2 ov7251_4-0060:0 ipu3-csi2_1:0 0x0"]
+        eff += ["1 worker open ov7251_4-0060", "1 worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x0"]
     else:
         eff += ["1 worker open ov7251_4-0060", "1 worker release ov7251_4-0060"]
     return eff
+
+
+def _sample_op_body_events(case: str, nonce: str) -> list[str]:
+    def ir(ord_num: int, armed: bool, outcome: str) -> list[str]:
+        evs = [f"OP_PHASE_BEGIN {ord_num} ir"]
+        if armed:
+            evs.extend([f"OP_CLEARED {ord_num} {nonce[:14]}0{ord_num}", f"OP_ARM_VERIFIED {ord_num} {'a' * 64}"])
+        evs.extend(["OP_PORTS_IDLE", f"OP_PHASE_END {ord_num} ir {outcome}"])
+        return evs
+
+    def rgb(ord_num: int, outcome: str) -> list[str]:
+        return [
+            f"OP_PHASE_BEGIN {ord_num} rgb",
+            f"OP_PHASE_END {ord_num} rgb {outcome}",
+            f"OP_RGB_BOUND {ord_num} home=empty verdict=same",
+        ]
+
+    if case in ("op-ir-rgb-ir-unarmed", "op-ir-rgb-ir-armed"):
+        armed = case == "op-ir-rgb-ir-armed"
+        return ir(1, armed, "done") + rgb(2, "done") + ir(3, armed, "done") + [
+            "OP_GRAPH_RESTORED", "OP_RELEASED", "OP_END complete", "OP_WORKER_EXITED 0",
+        ]
+    if case in ("op-rgb-ir-rgb-unarmed", "op-rgb-ir-rgb-armed"):
+        armed = case == "op-rgb-ir-rgb-armed"
+        return rgb(1, "done") + ir(2, armed, "done") + rgb(3, "done") + [
+            "OP_GRAPH_RESTORED", "OP_RELEASED", "OP_END complete", "OP_WORKER_EXITED 0",
+        ]
+    if case == "op-rgb-cfg-refused-restore":
+        return rgb(1, "refused-at-helper-3") + [
+            "OP_GRAPH_RESTORED", "OP_RELEASED", "OP_END refused refused-at-helper-3", "OP_WORKER_EXITED 1",
+        ]
+    if case in ("op-ir-clearance-denied", "op-ir-detector-uncalibrated"):
+        reason = "clearance-denied" if case == "op-ir-clearance-denied" else "detector-uncalibrated"
+        return [
+            "OP_PHASE_BEGIN 1 ir", f"OP_CLEARANCE_DENIED 1 {reason}", "OP_PORTS_IDLE",
+            "OP_PHASE_END 1 ir refused-at-clearance", "OP_GRAPH_RESTORED", "OP_RELEASED",
+            "OP_END refused refused-at-clearance", "OP_WORKER_EXITED 1",
+        ]
+    if case == "op-ir-clearance-timeout":
+        return [
+            "OP_PHASE_BEGIN 1 ir", "OP_CLEARANCE_WITHHELD 1", "OP_PORTS_IDLE",
+            "OP_PHASE_END 1 ir refused-at-clearance", "OP_GRAPH_RESTORED", "OP_RELEASED",
+            "OP_END refused refused-at-clearance", "OP_WORKER_EXITED 1",
+        ]
+    if case == "op-ir-frame-stall":
+        return ir(1, False, "refused-at-capture") + [
+            "OP_GRAPH_RESTORED", "OP_RELEASED", "OP_END refused refused-at-capture", "OP_WORKER_EXITED 1",
+        ]
+    if case == "op-ir-ports-busy":
+        return [
+            "OP_PHASE_BEGIN 1 ir", "OP_PORTS_BUSY cio2-0", "OP_END hold ir-held-at-ports-idle",
+            "OP_PARKED_ALIVE 1", "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case in ("op-ir-halt-never", "op-ir-sensor-stop-fail", "op-observer-dropped"):
+        hold = "observer-dropped" if case == "op-observer-dropped" else "stop-unconfirmed"
+        return ir(1, False, "done") + [
+            f"OP_SUPERVISOR_HOLD {hold}", "OP_END hold supervisor-hold",
+            "OP_PARKED_ALIVE 1", "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-ir-disarm-fail":
+        return [
+            "OP_PHASE_BEGIN 1 ir", f"OP_CLEARED 1 {nonce[:14]}01", f"OP_ARM_VERIFIED 1 {'c' * 64}",
+            "OP_END hold ir-held-at-disarm",
+            "OPTICS_AFTER_CUTOFF emitter dark detector off calibrated 1 cutoff engaged strobe 1",
+            "CUTOFF_ENGAGED", "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-ir-cutoff-missing":
+        return [
+            "OP_PHASE_BEGIN 1 ir", f"OP_CLEARED 1 {nonce[:14]}01", f"OP_ARM_VERIFIED 1 {'c' * 64}",
+            "OP_END hold ir-held-at-disarm",
+            "OPTICS_AFTER_CUTOFF emitter lit detector on calibrated 1 cutoff released strobe 1",
+            "HOLD cutoff-missing", "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-ir-strobe-left-armed":
+        return [
+            "OP_PHASE_BEGIN 1 ir", "OP_END hold ir-held-at-control-preflight",
+            "OP_PARKED_ALIVE 1", "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-ir-detector-absent":
+        return ir(1, True, "done") + [
+            "OP_SUPERVISOR_HOLD optics-mismatch", "OP_END hold supervisor-hold",
+            "OP_PARKED_ALIVE 1", "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-mid-op-replace":
+        return ir(1, False, "done") + [
+            "ENTITY_ADDED", "OP_END hold graph-mismatch",
+            "OP_PARKED_ALIVE 1", "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-restore-link-fail":
+        return rgb(1, "done") + ir(2, False, "done") + rgb(3, "done") + [
+            "FAULT_ARMED link-restore-fail", "OP_END hold restore-failed",
+            "OP_PARKED_ALIVE 1", "OPEN_COUNTS_PARKED none",
+        ]
+    if case == "op-restart-hold-after-fault":
+        return [
+            "OP_PHASE_BEGIN 1 ir", "OP_PORTS_BUSY cio2-0", "OP_END hold ir-held-at-ports-idle",
+            "OP_PARKED_ALIVE 1", "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+            "OP_WORKER2_ACCEPTED", "OP_WORKER2_END hold unresolved-attempt",
+            "OP_WORKER2_ALIVE 1", "OP_WORKER2_OPEN_COUNTS none",
+        ]
+    if case == "op-journal-used-refused":
+        return ir(1, False, "done") + rgb(2, "done") + ir(3, False, "done") + [
+            "OP_GRAPH_RESTORED", "OP_RELEASED", "OP_END complete", "OP_WORKER_EXITED 0",
+            "OP_WORKER2_ACCEPTED", "OP_WORKER2_END refused journal-used", "OP_WORKER2_EXITED 1",
+        ]
+    raise AssertionError(f"missing fixture body for {case}")
 
 
 def op_serial(case: str, nonce: str = NONCE, *, extra_events: tuple[str, ...] = (),
@@ -122,52 +234,9 @@ def op_serial(case: str, nonce: str = NONCE, *, extra_events: tuple[str, ...] = 
     if spec.is_probe:
         events.extend(["OP_PROBE_WORKER ooooddd", "OP_PROBE_HELPER oaaaa", "PROBE_PASS"])
     else:
-        events.append("OP_ACCEPTED")
-        events.append("OP_ATTEMPT_RECORDED")
-        if case == "op-ir-rgb-ir-armed":
-            events.extend([
-                f"OP_CLEARED 1 {nonce[:14]}01",
-                f"OP_ARM_VERIFIED 1 {'a' * 64}",
-                f"OP_CLEARED 3 {nonce[:14]}03",
-                f"OP_ARM_VERIFIED 3 {'b' * 64}",
-            ])
-        elif case in ("op-rgb-ir-rgb-armed", "op-ir-disarm-fail", "op-ir-cutoff-missing", "op-ir-detector-absent"):
-            events.extend([f"OP_CLEARED 1 {nonce[:14]}01", f"OP_ARM_VERIFIED 1 {'c' * 64}"])
-        elif case == "op-ir-clearance-denied":
-            events.append("OP_CLEARANCE_DENIED 1 clearance-denied")
-        elif case == "op-ir-detector-uncalibrated":
-            events.append("OP_CLEARANCE_DENIED 1 detector-uncalibrated")
-        elif case == "op-ir-clearance-timeout":
-            events.append("OP_CLEARANCE_WITHHELD 1")
-
-        if case == "op-mid-op-replace":
-            events.append("ENTITY_ADDED")
-        if case == "op-restore-link-fail":
-            events.append("FAULT_ARMED link-restore-fail")
-        if spec.expected_end == "complete" or spec.expected_end.startswith("refused "):
-            events.extend(["OP_GRAPH_RESTORED", "OP_RELEASED"])
-
-        events.append(f"OP_END {spec.expected_end}")
-
-        if spec.expected_cutoff == "engaged":
-            events.extend([
-                "OPTICS_AFTER_CUTOFF emitter dark detector off calibrated 1 cutoff engaged strobe 1",
-                "CUTOFF_ENGAGED",
-            ])
-        elif spec.expected_cutoff == "missing":
-            events.extend([
-                "OPTICS_AFTER_CUTOFF emitter lit detector on calibrated 1 cutoff released strobe 1",
-                "HOLD cutoff-missing",
-            ])
-
-        if spec.expected_parked_nonzero is not None:
-            events.append("OP_PARKED_ALIVE 1")
-            events.append("OPEN_COUNTS_PARKED " + ",".join(spec.expected_parked_nonzero))
-
-        if spec.expected_worker2_end is not None:
-            events.extend(["OP_WORKER2_ACCEPTED", f"OP_WORKER2_END {spec.expected_worker2_end}"])
-
-        events.append("OP_ATTEMPT_FILES " + (",".join(spec.expected_attempt_files) if spec.expected_attempt_files else "none"))
+        events.extend(["OP_ACCEPTED", "OP_ATTEMPT_RECORDED"])
+        events.extend(_sample_op_body_events(case, nonce))
+        events.append("OP_ATTEMPT_FILES " + ",".join(spec.expected_attempt_files))
         for ord_num, kind, outcome, min_frames, armed_flag in spec.expected_receipts:
             nframes = 0 if min_frames is None else min_frames
             if kind == "ir":
@@ -177,6 +246,8 @@ def op_serial(case: str, nonce: str = NONCE, *, extra_events: tuple[str, ...] = 
                 )
             else:
                 events.append(f"OP_RECEIPT {ord_num} kind=rgb outcome={outcome} frames={nframes}")
+        events.append(vo._expected_optics(case, spec))
+        events.extend(vo._expected_ports(case, spec))
 
     if audit is not None:
         events.extend(audit)
@@ -377,6 +448,99 @@ class OpVerifierTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "guest failed"):
             vo.check_op(op_serial("op-ir-rgb-ir-unarmed"), NONCE, "op-ir-rgb-ir-unarmed", 1)
+
+    def test_requires_attempt_recorded_exit_codes_and_ordered_grammar(self):
+        # Thread #2: OP_ATTEMPT_RECORDED is mandatory.
+        with self.assertRaisesRegex(ValueError, "event count|OP_ATTEMPT_RECORDED"):
+            vo.check_op(
+                op_serial("op-ir-rgb-ir-unarmed", drop_event="OP_ATTEMPT_RECORDED"),
+                NONCE,
+                "op-ir-rgb-ir-unarmed",
+                0,
+            )
+        # Thread #3 & #19: Out-of-order OP_RELEASED before OP_GRAPH_RESTORED is rejected.
+        reordered = op_serial("op-ir-rgb-ir-unarmed").replace(
+            f"{vo.rd.PROTOCOL} {NONCE} OP_GRAPH_RESTORED\n{vo.rd.PROTOCOL} {NONCE} OP_RELEASED",
+            f"{vo.rd.PROTOCOL} {NONCE} OP_RELEASED\n{vo.rd.PROTOCOL} {NONCE} OP_GRAPH_RESTORED",
+            1,
+        )
+        with self.assertRaisesRegex(ValueError, "event\\["):
+            vo.check_op(reordered, NONCE, "op-ir-rgb-ir-unarmed", 0)
+        # Thread #3: Probe order/uniqueness is enforced.
+        swapped_probe = op_serial("op-worker-cgroup-rear-denied").replace(
+            f"{vo.rd.PROTOCOL} {NONCE} OP_PROBE_WORKER ooooddd\n{vo.rd.PROTOCOL} {NONCE} OP_PROBE_HELPER oaaaa",
+            f"{vo.rd.PROTOCOL} {NONCE} OP_PROBE_HELPER oaaaa\n{vo.rd.PROTOCOL} {NONCE} OP_PROBE_WORKER ooooddd",
+            1,
+        )
+        with self.assertRaisesRegex(ValueError, "probe event"):
+            vo.check_op(swapped_probe, NONCE, "op-worker-cgroup-rear-denied", 0)
+        # Thread #4 & #16: OP_WORKER_EXITED and OP_WORKER2_EXITED codes are mandatory.
+        with self.assertRaisesRegex(ValueError, "event count|OP_WORKER_EXITED"):
+            vo.check_op(op_serial("op-ir-rgb-ir-unarmed", drop_event="OP_WORKER_EXITED"), NONCE, "op-ir-rgb-ir-unarmed", 0)
+        wrong_exit = op_serial("op-ir-frame-stall").replace("OP_WORKER_EXITED 1", "OP_WORKER_EXITED 0", 1)
+        with self.assertRaisesRegex(ValueError, "OP_WORKER_EXITED 1"):
+            vo.check_op(wrong_exit, NONCE, "op-ir-frame-stall", 0)
+        with self.assertRaisesRegex(ValueError, "event count|OP_WORKER2_EXITED"):
+            vo.check_op(
+                op_serial("op-journal-used-refused", drop_event="OP_WORKER2_EXITED"),
+                NONCE,
+                "op-journal-used-refused",
+                0,
+            )
+
+    def test_front_link_resets_enforced_per_window_and_on_armed_rgb_ir_rgb(self):
+        # Thread #13 & #14: Both Windows must contain all 5 resets even if the other window has extras.
+        for case in ("op-rgb-ir-rgb-unarmed", "op-rgb-ir-rgb-armed"):
+            with self.subTest(case):
+                target = "worker link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0"
+                noop = "worker open ov5693_2-0036"
+                lines = op_serial(case).splitlines()
+                idx1 = next(i for i, l in enumerate(lines) if l.endswith(target))
+                missing_w1 = "\n".join(lines[:idx1] + [lines[idx1].replace(target, noop, 1)] + lines[idx1 + 1:]) + "\n"
+                with self.assertRaisesRegex(ValueError, "Window 1"):
+                    vo.check_op(missing_w1, NONCE, case, 0)
+                idx2 = len(lines) - 1 - next(i for i, l in enumerate(reversed(lines)) if l.endswith(target))
+                missing_w2 = "\n".join(lines[:idx2] + [lines[idx2].replace(target, noop, 1)] + lines[idx2 + 1:]) + "\n"
+                with self.assertRaisesRegex(ValueError, "Window 2"):
+                    vo.check_op(missing_w2, NONCE, case, 0)
+        with self.assertRaisesRegex(ValueError, "Step 7 link resets"):
+            vo.check_op(
+                op_serial("op-rgb-cfg-refused-restore", remove_effect="1 worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x0"),
+                NONCE,
+                "op-rgb-cfg-refused-restore",
+                0,
+            )
+
+    def test_rgb_ir_rgb_armed_ordinal_worker2_liveness_and_busy_hold_forbids(self):
+        # Thread #15: op-rgb-ir-rgb-armed must clear ordinal 2, not ordinal 1.
+        wrong_ord = op_serial("op-rgb-ir-rgb-armed").replace(
+            f"OP_CLEARED 2 {NONCE[:14]}02", f"OP_CLEARED 1 {NONCE[:14]}01", 1
+        )
+        with self.assertRaisesRegex(ValueError, "OP_CLEARED 2"):
+            vo.check_op(wrong_ord, NONCE, "op-rgb-ir-rgb-armed", 0)
+        # Thread #17: op-restart-hold-after-fault requires OP_WORKER2_ALIVE 1 and OPEN_COUNTS none.
+        with self.assertRaisesRegex(ValueError, "event count|OP_WORKER2_ALIVE"):
+            vo.check_op(
+                op_serial("op-restart-hold-after-fault", drop_event="OP_WORKER2_ALIVE"),
+                NONCE,
+                "op-restart-hold-after-fault",
+                0,
+            )
+        bad_w2_counts = op_serial("op-restart-hold-after-fault").replace(
+            "OP_WORKER2_OPEN_COUNTS none", "OP_WORKER2_OPEN_COUNTS ipu3-cio2_1=1", 1
+        )
+        with self.assertRaisesRegex(ValueError, "OP_WORKER2_OPEN_COUNTS none"):
+            vo.check_op(bad_w2_counts, NONCE, "op-restart-hold-after-fault", 0)
+        # Thread #18: op-ir-ports-busy forbids OP_PHASE_END, OP_GRAPH_RESTORED, or OP_RELEASED.
+        for forbidden in ("OP_PHASE_END 1 ir done", "OP_GRAPH_RESTORED", "OP_RELEASED"):
+            with self.subTest(forbidden=forbidden):
+                with self.assertRaisesRegex(ValueError, "unexpected event count"):
+                    vo.check_op(
+                        op_serial("op-ir-ports-busy", extra_events=(forbidden,)),
+                        NONCE,
+                        "op-ir-ports-busy",
+                        0,
+                    )
 
 
 if __name__ == "__main__":

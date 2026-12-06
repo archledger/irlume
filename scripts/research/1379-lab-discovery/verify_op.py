@@ -10,8 +10,17 @@ import verify_stream as vs
 OP_EFFECT = re.compile(r"EFFECT ([0-9]+) ([0-9]+) (supervisor|worker|worker2|helper|kernel|other) (\S.*)")
 IR_ENTITIES = ("ov7251_4-0060", "ipu3-csi2_1", "ipu3-cio2_1")
 IR_PARKED_COUNTS = ("ipu3-cio2_1=1", "ipu3-csi2_1=1", "ov7251_4-0060=1")
+FRONT_LINK_RESETS = frozenset({
+    "worker link ov5693_2-0036:0 ipu3-csi2_0:0 0x0",
+    "worker link ipu3-imgu_1_input:0 ipu3-imgu_1:0 0x0",
+    "worker link ipu3-imgu_1_parameters:0 ipu3-imgu_1:1 0x0",
+    "worker link ipu3-imgu_1:3 ipu3-imgu_1_viewfinder:0 0x0",
+    "worker link ipu3-imgu_1:4 ipu3-imgu_1_3a_stat:0 0x0",
+})
 OPTICS_IDLE_CAL = "MODEL-OPTICS emitter dark detector off calibrated 1 cutoff released strobe 0"
 OPTICS_IDLE_UNCAL = "MODEL-OPTICS emitter dark detector off calibrated 0 cutoff released strobe 0"
+OPTICS_CUTOFF_ENGAGED = "MODEL-OPTICS emitter dark detector off calibrated 1 cutoff engaged strobe 1"
+OPTICS_CUTOFF_MISSING = "MODEL-OPTICS emitter dark detector off calibrated 1 cutoff released strobe 1"
 PORTS_IR_STANDBY = tuple(
     f"PORTS {p} sensor={'standby' if p == 1 else 'off'} receiver=0 backend=0" for p in range(4)
 )
@@ -354,15 +363,35 @@ def _parse_op_lines(lines: list[str], nonce: str, spec: OpCase, development: boo
     return events, effects
 
 
-def _check_probe(events: list[str], eff_records: list[str]) -> None:
-    for required in rd.PREFIX + ("RESERVED", "OP_PROBE_WORKER ooooddd", "PROBE_PASS"):
-        if required not in events:
-            raise ValueError(f"probe missing {required}")
-    if not any(re.fullmatch(r"VBLANK [0-9]+", e) for e in events):
-        raise ValueError("probe missing VBLANK event")
-    helper_probe = next((e for e in events if e.startswith("OP_PROBE_HELPER ")), None)
-    if helper_probe is None or re.fullmatch(r"OP_PROBE_HELPER oaaa[ad]", helper_probe) is None:
-        raise ValueError(f"unexpected helper probe result: {helper_probe!r}")
+def _strip_optional_audit_tail(case: str, events: list[str], development: bool) -> list[str]:
+    if not development:
+        return events
+    clean: list[str] = []
+    for ev in events:
+        if ev.startswith("AUDIT ") or ev.startswith("AUDIT_END "):
+            continue
+        clean.append(ev)
+    return clean
+
+
+def _check_probe(events: list[str], eff_records: list[str], development: bool = False) -> None:
+    events = _strip_optional_audit_tail("op-worker-cgroup-rear-denied", events, development)
+    expected = [
+        *rd.PREFIX,
+        re.compile(r"VBLANK [0-9]+"),
+        "RESERVED",
+        "OP_PROBE_WORKER ooooddd",
+        re.compile(r"OP_PROBE_HELPER oaaa[ad]"),
+        "PROBE_PASS",
+    ]
+    if len(events) != len(expected):
+        raise ValueError(f"op-worker-cgroup-rear-denied: unexpected probe event count {len(events)} != {len(expected)}: {events!r}")
+    for got, want in zip(events, expected):
+        if isinstance(want, str):
+            if got != want:
+                raise ValueError(f"op-worker-cgroup-rear-denied: expected probe event {want!r}, got {got!r}")
+        elif want.fullmatch(got) is None:
+            raise ValueError(f"op-worker-cgroup-rear-denied: unexpected probe event {got!r} (expected {want.pattern})")
     worker_opens = {rec.split(" ", 2)[2] for rec in eff_records if rec.startswith("worker open ")}
     helper_opens = {rec.split(" ", 2)[2] for rec in eff_records if rec.startswith("helper open ")}
     if not {"ov5693_2-0036", "ov7251_4-0060", "ipu3-cio2_1"} <= worker_opens:
@@ -446,21 +475,31 @@ def _check_op_effects(case: str, spec: OpCase, eff_records: list[str]) -> None:
     elif case == "op-ir-frame-stall":
         if "kernel fault frame-stall fired" not in eff_records:
             raise ValueError(f"{case}: missing kernel fault frame-stall fired")
-    elif case in ("op-rgb-ir-rgb-unarmed", "op-rgb-ir-rgb-armed"):
-        front_resets = [
-            rec for rec in eff_records
-            if rec.startswith("worker link ") and rec.endswith(" 0x0")
-            and "ov7251_4-0060" not in rec
-        ]
-        if len(front_resets) < 10:
-            raise ValueError(f"{case}: expected front-link resets before Phase 3 and in Step 7, got {len(front_resets)}")
+
+    if case in ("op-rgb-ir-rgb-unarmed", "op-rgb-ir-rgb-armed"):
+        ir_link_reset = "worker link ov7251_4-0060:0 ipu3-csi2_1:0 0x0"
+        if ir_link_reset not in eff_records:
+            raise ValueError(f"{case}: missing Phase 2 IR link reset record")
+        ir_end = eff_records.index(ir_link_reset)
+        p3_helpers = [i for i, rec in enumerate(eff_records) if i > ir_end and rec.startswith("helper ")]
+        if not p3_helpers:
+            raise ValueError(f"{case}: missing Phase 3 helper effect records after IR phase")
+        w1 = set(eff_records[ir_end + 1 : p3_helpers[0]])
+        w2 = set(eff_records[p3_helpers[-1] + 1 :])
+        if not FRONT_LINK_RESETS <= w1:
+            missing = sorted(FRONT_LINK_RESETS - w1)
+            raise ValueError(f"{case}: missing Phase 3 pre-helper front-link resets in Window 1: {missing}")
+        if not FRONT_LINK_RESETS <= w2:
+            missing = sorted(FRONT_LINK_RESETS - w2)
+            raise ValueError(f"{case}: missing Step 7 front-link resets in Window 2: {missing}")
     elif case == "op-rgb-cfg-refused-restore":
-        step7_resets = [
-            rec for rec in eff_records
-            if rec.startswith("worker link ") and rec.endswith(" 0x0")
-        ]
-        if len(step7_resets) < 5:
-            raise ValueError(f"{case}: expected Step 7 link resets after refusal, got {len(step7_resets)}")
+        p1_helpers = [i for i, rec in enumerate(eff_records) if rec.startswith("helper ")]
+        if not p1_helpers:
+            raise ValueError(f"{case}: missing helper effect records")
+        w_after = set(eff_records[p1_helpers[-1] + 1 :])
+        if not FRONT_LINK_RESETS <= w_after:
+            missing = sorted(FRONT_LINK_RESETS - w_after)
+            raise ValueError(f"{case}: missing Step 7 link resets after refusal: {missing}")
 
     unarmed_no_lit = (
         spec.armed == "none"
@@ -472,105 +511,269 @@ def _check_op_effects(case: str, spec: OpCase, eff_records: list[str]) -> None:
         raise ValueError(f"{case}: emitter lit unexpectedly")
 
 
-def _check_op_events(case: str, spec: OpCase, events: list[str]) -> None:
-    for pfx in rd.PREFIX + ("RESERVED", "OP_ACCEPTED", f"OP_END {spec.expected_end}"):
-        if pfx not in events:
-            raise ValueError(f"{case}: missing required event {pfx}")
-    if not any(re.fullmatch(r"VBLANK [0-9]+", e) for e in events):
-        raise ValueError(f"{case}: missing VBLANK event")
-    if spec.calibrate != ("DETECTOR_CALIBRATED" in events):
-        raise ValueError(f"{case}: DETECTOR_CALIBRATED mismatch")
-    expected_faults = list(spec.faults) + (["link-restore-fail"] if case == "op-restore-link-fail" else [])
-    armed_faults = [e[len("FAULT_ARMED "):] for e in events if e.startswith("FAULT_ARMED ")]
-    if armed_faults != expected_faults:
-        raise ValueError(f"{case}: FAULT_ARMED {armed_faults} != {expected_faults}")
-    if (case == "op-ir-strobe-left-armed") != ("STROBE_PREARMED 1" in events):
-        raise ValueError(f"{case}: STROBE_PREARMED 1 mismatch")
-    if (case == "op-mid-op-replace") != ("ENTITY_ADDED" in events):
-        raise ValueError(f"{case}: ENTITY_ADDED mismatch")
+def _ir_phase_events(ord_num: int, armed: bool, outcome: str) -> list[str | re.Pattern[str]]:
+    seq: list[str | re.Pattern[str]] = [f"OP_PHASE_BEGIN {ord_num} ir"]
+    if armed:
+        seq.extend([
+            re.compile(rf"OP_CLEARED {ord_num} ([0-9a-f]{{16}})"),
+            re.compile(rf"OP_ARM_VERIFIED {ord_num} [0-9a-f]{{64}}"),
+        ])
+    seq.extend(["OP_PORTS_IDLE", f"OP_PHASE_END {ord_num} ir {outcome}"])
+    return seq
 
-    files_ev = next((e for e in events if e.startswith("OP_ATTEMPT_FILES ")), None)
-    want_files = "OP_ATTEMPT_FILES " + (",".join(spec.expected_attempt_files) if spec.expected_attempt_files else "none")
-    if files_ev != want_files:
-        raise ValueError(f"{case}: {files_ev!r} != {want_files!r}")
 
-    receipts = [e for e in events if e.startswith("OP_RECEIPT ")]
-    if len(receipts) != len(spec.expected_receipts):
-        raise ValueError(f"{case}: receipt count {len(receipts)} != {len(spec.expected_receipts)}")
-    for line, (ord_num, kind, outcome, min_frames, armed_flag) in zip(receipts, spec.expected_receipts):
-        if kind == "ir":
-            pat = (rf"OP_RECEIPT {ord_num} kind=ir outcome={re.escape(outcome)} "
-                   rf"frames=([0-9]+) armed={armed_flag} formats=checked")
-        else:
-            pat = rf"OP_RECEIPT {ord_num} kind=rgb outcome={re.escape(outcome)} frames=([0-9]+)"
-        m = re.fullmatch(pat, line)
-        if m is None:
-            raise ValueError(f"{case}: unexpected receipt line {line!r}")
-        if min_frames is not None and int(m[1]) < min_frames:
-            raise ValueError(f"{case}: receipt {ord_num} frames {m[1]} < {min_frames}")
+def _rgb_phase_events(ord_num: int, outcome: str) -> list[str | re.Pattern[str]]:
+    return [
+        f"OP_PHASE_BEGIN {ord_num} rgb",
+        f"OP_PHASE_END {ord_num} rgb {outcome}",
+        f"OP_RGB_BOUND {ord_num} home=empty verdict=same",
+    ]
 
-    cleared = [e for e in events if e.startswith("OP_CLEARED ")]
-    arm_verified = [e for e in events if e.startswith("OP_ARM_VERIFIED ")]
-    if case == "op-ir-rgb-ir-armed":
-        if len(cleared) != 2 or len(arm_verified) != 2:
-            raise ValueError(f"{case}: expected 2 clearances and 2 arm verifications")
-        t1, t3 = cleared[0].split()[2], cleared[1].split()[2]
-        if t1 == t3 or re.fullmatch(r"[0-9a-f]{16}", t1) is None or re.fullmatch(r"[0-9a-f]{16}", t3) is None:
-            raise ValueError(f"{case}: invalid or reused clearance tokens {(t1, t3)}")
-    elif case in ("op-rgb-ir-rgb-armed", "op-ir-disarm-fail", "op-ir-cutoff-missing", "op-ir-detector-absent"):
-        if len(cleared) != 1 or len(arm_verified) != 1:
-            raise ValueError(f"{case}: expected 1 clearance and 1 arm verification")
-    else:
-        if cleared or arm_verified:
-            raise ValueError(f"{case}: unexpected clearance/arm verification: {cleared + arm_verified}")
 
-    if case == "op-ir-clearance-denied" and "OP_CLEARANCE_DENIED 1 clearance-denied" not in events:
-        raise ValueError(f"{case}: missing OP_CLEARANCE_DENIED 1 clearance-denied")
-    if case == "op-ir-detector-uncalibrated" and "OP_CLEARANCE_DENIED 1 detector-uncalibrated" not in events:
-        raise ValueError(f"{case}: missing OP_CLEARANCE_DENIED 1 detector-uncalibrated")
-    if case == "op-ir-clearance-timeout" and "OP_CLEARANCE_WITHHELD 1" not in events:
-        raise ValueError(f"{case}: missing OP_CLEARANCE_WITHHELD 1")
+def _expected_optics(case: str, spec: OpCase) -> str:
+    if case == "op-ir-disarm-fail":
+        return OPTICS_CUTOFF_ENGAGED
+    if case == "op-ir-cutoff-missing":
+        return OPTICS_CUTOFF_MISSING
+    return OPTICS_IDLE_CAL if spec.calibrate else OPTICS_IDLE_UNCAL
 
-    if spec.expected_cutoff == "engaged":
-        if "CUTOFF_ENGAGED" not in events or "HOLD cutoff-missing" in events:
-            raise ValueError(f"{case}: missing CUTOFF_ENGAGED or unexpected HOLD cutoff-missing")
-        if "OPTICS_AFTER_CUTOFF emitter dark detector off calibrated 1 cutoff engaged strobe 1" not in events:
-            raise ValueError(f"{case}: wrong OPTICS_AFTER_CUTOFF for cutoff engaged")
-    elif spec.expected_cutoff == "missing":
-        if "HOLD cutoff-missing" not in events or "CUTOFF_ENGAGED" in events:
-            raise ValueError(f"{case}: missing HOLD cutoff-missing or false CUTOFF_ENGAGED")
-        if "OPTICS_AFTER_CUTOFF emitter lit detector on calibrated 1 cutoff released strobe 1" not in events:
-            raise ValueError(f"{case}: wrong OPTICS_AFTER_CUTOFF for cutoff missing")
-    else:
-        if "CUTOFF_ENGAGED" in events or "HOLD cutoff-missing" in events:
-            raise ValueError(f"{case}: unexpected cutoff event")
 
+def _expected_ports(case: str, spec: OpCase) -> tuple[str, ...]:
+    if spec.expected_end == "complete" or case == "op-restore-link-fail":
+        return PORTS_BOTH_STANDBY
+    if case in ("op-rgb-cfg-refused-restore", "op-ir-strobe-left-armed"):
+        return PORTS_IR_OFF
+    if case == "op-ir-sensor-stop-fail":
+        return PORTS_IR_STREAMING
+    return PORTS_IR_STANDBY
+
+
+def _expected_case_body(case: str, spec: OpCase) -> list[str | re.Pattern[str]]:
+    if case in ("op-ir-rgb-ir-unarmed", "op-ir-rgb-ir-armed"):
+        armed = case == "op-ir-rgb-ir-armed"
+        return [
+            *_ir_phase_events(1, armed, "done"),
+            *_rgb_phase_events(2, "done"),
+            *_ir_phase_events(3, armed, "done"),
+            "OP_GRAPH_RESTORED",
+            "OP_RELEASED",
+            "OP_END complete",
+            "OP_WORKER_EXITED 0",
+        ]
+    if case in ("op-rgb-ir-rgb-unarmed", "op-rgb-ir-rgb-armed"):
+        armed = case == "op-rgb-ir-rgb-armed"
+        return [
+            *_rgb_phase_events(1, "done"),
+            *_ir_phase_events(2, armed, "done"),
+            *_rgb_phase_events(3, "done"),
+            "OP_GRAPH_RESTORED",
+            "OP_RELEASED",
+            "OP_END complete",
+            "OP_WORKER_EXITED 0",
+        ]
+    if case == "op-rgb-cfg-refused-restore":
+        return [
+            *_rgb_phase_events(1, "refused-at-helper-3"),
+            "OP_GRAPH_RESTORED",
+            "OP_RELEASED",
+            "OP_END refused refused-at-helper-3",
+            "OP_WORKER_EXITED 1",
+        ]
+    if case in ("op-ir-clearance-denied", "op-ir-detector-uncalibrated"):
+        reason = "clearance-denied" if case == "op-ir-clearance-denied" else "detector-uncalibrated"
+        return [
+            "OP_PHASE_BEGIN 1 ir",
+            f"OP_CLEARANCE_DENIED 1 {reason}",
+            "OP_PORTS_IDLE",
+            "OP_PHASE_END 1 ir refused-at-clearance",
+            "OP_GRAPH_RESTORED",
+            "OP_RELEASED",
+            "OP_END refused refused-at-clearance",
+            "OP_WORKER_EXITED 1",
+        ]
+    if case == "op-ir-clearance-timeout":
+        return [
+            "OP_PHASE_BEGIN 1 ir",
+            "OP_CLEARANCE_WITHHELD 1",
+            "OP_PORTS_IDLE",
+            "OP_PHASE_END 1 ir refused-at-clearance",
+            "OP_GRAPH_RESTORED",
+            "OP_RELEASED",
+            "OP_END refused refused-at-clearance",
+            "OP_WORKER_EXITED 1",
+        ]
+    if case == "op-ir-frame-stall":
+        return [
+            *_ir_phase_events(1, False, "refused-at-capture"),
+            "OP_GRAPH_RESTORED",
+            "OP_RELEASED",
+            "OP_END refused refused-at-capture",
+            "OP_WORKER_EXITED 1",
+        ]
+    if case == "op-ir-ports-busy":
+        return [
+            "OP_PHASE_BEGIN 1 ir",
+            "OP_PORTS_BUSY cio2-0",
+            "OP_END hold ir-held-at-ports-idle",
+            "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case in ("op-ir-halt-never", "op-ir-sensor-stop-fail", "op-observer-dropped"):
+        hold_reason = "observer-dropped" if case == "op-observer-dropped" else "stop-unconfirmed"
+        return [
+            *_ir_phase_events(1, False, "done"),
+            f"OP_SUPERVISOR_HOLD {hold_reason}",
+            "OP_END hold supervisor-hold",
+            "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-ir-disarm-fail":
+        return [
+            "OP_PHASE_BEGIN 1 ir",
+            re.compile(r"OP_CLEARED 1 ([0-9a-f]{16})"),
+            re.compile(r"OP_ARM_VERIFIED 1 [0-9a-f]{64}"),
+            "OP_END hold ir-held-at-disarm",
+            "OPTICS_AFTER_CUTOFF emitter dark detector off calibrated 1 cutoff engaged strobe 1",
+            "CUTOFF_ENGAGED",
+            "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-ir-cutoff-missing":
+        return [
+            "OP_PHASE_BEGIN 1 ir",
+            re.compile(r"OP_CLEARED 1 ([0-9a-f]{16})"),
+            re.compile(r"OP_ARM_VERIFIED 1 [0-9a-f]{64}"),
+            "OP_END hold ir-held-at-disarm",
+            "OPTICS_AFTER_CUTOFF emitter lit detector on calibrated 1 cutoff released strobe 1",
+            "HOLD cutoff-missing",
+            "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-ir-strobe-left-armed":
+        return [
+            "OP_PHASE_BEGIN 1 ir",
+            "OP_END hold ir-held-at-control-preflight",
+            "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-ir-detector-absent":
+        return [
+            *_ir_phase_events(1, True, "done"),
+            "OP_SUPERVISOR_HOLD optics-mismatch",
+            "OP_END hold supervisor-hold",
+            "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-mid-op-replace":
+        return [
+            *_ir_phase_events(1, False, "done"),
+            "ENTITY_ADDED",
+            "OP_END hold graph-mismatch",
+            "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+        ]
+    if case == "op-restore-link-fail":
+        return [
+            *_rgb_phase_events(1, "done"),
+            *_ir_phase_events(2, False, "done"),
+            *_rgb_phase_events(3, "done"),
+            "FAULT_ARMED link-restore-fail",
+            "OP_END hold restore-failed",
+            "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED none",
+        ]
+    if case == "op-restart-hold-after-fault":
+        return [
+            "OP_PHASE_BEGIN 1 ir",
+            "OP_PORTS_BUSY cio2-0",
+            "OP_END hold ir-held-at-ports-idle",
+            "OP_PARKED_ALIVE 1",
+            "OPEN_COUNTS_PARKED ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1",
+            "OP_WORKER2_ACCEPTED",
+            "OP_WORKER2_END hold unresolved-attempt",
+            "OP_WORKER2_ALIVE 1",
+            "OP_WORKER2_OPEN_COUNTS none",
+        ]
+    if case == "op-journal-used-refused":
+        return [
+            *_ir_phase_events(1, False, "done"),
+            *_rgb_phase_events(2, "done"),
+            *_ir_phase_events(3, False, "done"),
+            "OP_GRAPH_RESTORED",
+            "OP_RELEASED",
+            "OP_END complete",
+            "OP_WORKER_EXITED 0",
+            "OP_WORKER2_ACCEPTED",
+            "OP_WORKER2_END refused journal-used",
+            "OP_WORKER2_EXITED 1",
+        ]
+    raise ValueError(f"{case}: no grammar defined")
+
+
+def _check_op_events(case: str, spec: OpCase, events: list[str], development: bool = False) -> None:
+    events = _strip_optional_audit_tail(case, events, development)
+    if spec.expected_cutoff == "engaged" and "CUTOFF_ENGAGED" not in events:
+        raise ValueError(f"{case}: missing CUTOFF_ENGAGED")
+    if spec.expected_cutoff == "missing":
+        if "CUTOFF_ENGAGED" in events:
+            raise ValueError(f"{case}: false CUTOFF_ENGAGED")
+        if "HOLD cutoff-missing" not in events:
+            raise ValueError(f"{case}: missing HOLD cutoff-missing")
     if spec.expected_parked_nonzero is not None:
         if "OP_PARKED_ALIVE 1" not in events:
             raise ValueError(f"{case}: missing OP_PARKED_ALIVE 1")
-        parked = next((e for e in events if e.startswith("OPEN_COUNTS_PARKED ")), None)
-        if parked is None:
-            raise ValueError(f"{case}: missing OPEN_COUNTS_PARKED")
-        if spec.expected_parked_nonzero != ("none",) and parked == "OPEN_COUNTS_PARKED none":
+        if spec.expected_parked_nonzero != ("none",) and "OPEN_COUNTS_PARKED none" in events:
             raise ValueError(f"{case}: expected non-zero parked handles")
-        items = set(parked[len("OPEN_COUNTS_PARKED "):].split(","))
-        if not set(spec.expected_parked_nonzero) <= items:
-            raise ValueError(f"{case}: OPEN_COUNTS_PARKED {items} lacks {spec.expected_parked_nonzero}")
 
-    if spec.expected_worker2_end is not None:
-        if "OP_WORKER2_ACCEPTED" not in events:
-            raise ValueError(f"{case}: missing OP_WORKER2_ACCEPTED")
-        if f"OP_WORKER2_END {spec.expected_worker2_end}" not in events:
-            raise ValueError(f"{case}: missing OP_WORKER2_END {spec.expected_worker2_end}")
-    elif any(e.startswith("OP_WORKER2_") for e in events):
-        raise ValueError(f"{case}: unexpected second worker event")
+    expected: list[str | re.Pattern[str]] = [
+        *rd.PREFIX,
+        re.compile(r"VBLANK [0-9]+"),
+        "RESERVED",
+    ]
+    if spec.calibrate:
+        expected.append("DETECTOR_CALIBRATED")
+    if case == "op-ir-strobe-left-armed":
+        expected.append("STROBE_PREARMED 1")
+    expected.extend(f"FAULT_ARMED {f}" for f in spec.faults)
+    expected.extend(["OP_ACCEPTED", "OP_ATTEMPT_RECORDED"])
+    expected.extend(_expected_case_body(case, spec))
+    expected.append("OP_ATTEMPT_FILES " + ",".join(spec.expected_attempt_files))
+    for ord_num, kind, outcome, _, armed_flag in spec.expected_receipts:
+        if kind == "ir":
+            expected.append(re.compile(
+                rf"OP_RECEIPT {ord_num} kind=ir outcome={re.escape(outcome)} "
+                rf"frames=([0-9]+) armed={armed_flag} formats=checked"
+            ))
+        else:
+            expected.append(re.compile(
+                rf"OP_RECEIPT {ord_num} kind=rgb outcome={re.escape(outcome)} frames=([0-9]+)"
+            ))
+    expected.append(_expected_optics(case, spec))
+    expected.extend(_expected_ports(case, spec))
 
-    if case == "op-restore-link-fail":
-        if "OP_GRAPH_RESTORED" in events or "OP_RELEASED" in events:
-            raise ValueError(f"{case}: released/restored despite link-restore-fail")
-    elif spec.expected_end == "complete" or spec.expected_end.startswith("refused "):
-        if "OP_GRAPH_RESTORED" not in events or "OP_RELEASED" not in events:
-            raise ValueError(f"{case}: missing OP_GRAPH_RESTORED or OP_RELEASED")
+    if len(events) != len(expected):
+        raise ValueError(f"{case}: unexpected event count {len(events)} != {len(expected)}: {events!r}")
+
+    cleared_tokens: list[str] = []
+    receipt_idx = 0
+    for idx, (got, want) in enumerate(zip(events, expected)):
+        if isinstance(want, str):
+            if got != want:
+                raise ValueError(f"{case}: event[{idx}] {got!r} != expected {want!r}")
+        else:
+            m = want.fullmatch(got)
+            if m is None:
+                raise ValueError(f"{case}: event[{idx}] {got!r} did not match {want.pattern!r}")
+            if got.startswith("OP_CLEARED "):
+                cleared_tokens.append(m[1])
+            elif got.startswith("OP_RECEIPT "):
+                ord_num, _, _, min_frames, _ = spec.expected_receipts[receipt_idx]
+                if min_frames is not None and int(m[1]) < min_frames:
+                    raise ValueError(f"{case}: receipt {ord_num} frames {m[1]} < {min_frames}")
+                receipt_idx += 1
+
+    if len(set(cleared_tokens)) != len(cleared_tokens):
+        raise ValueError(f"{case}: invalid or reused clearance tokens {cleared_tokens!r}")
 
 
 def check_op(text: str, nonce: str, case: str, returncode: int, development: bool = False) -> rd.Receipt:
@@ -584,10 +787,10 @@ def check_op(text: str, nonce: str, case: str, returncode: int, development: boo
     _check_serial_diagnostics(text, lines, case, spec)
     events, eff_records = _parse_op_lines(lines, nonce, spec, development)
     if spec.is_probe:
-        _check_probe(events, eff_records)
+        _check_probe(events, eff_records, development)
         if "supervisor control canary" not in eff_records:
             raise ValueError(f"{case}: missing supervisor control canary record")
     else:
-        _check_op_events(case, spec, events)
+        _check_op_events(case, spec, events, development)
         _check_op_effects(case, spec, eff_records)
     return rd.Receipt(tuple(events), tuple(eff_records), ())

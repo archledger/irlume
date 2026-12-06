@@ -628,15 +628,17 @@ def _verify_round_receipt(receipt_dir: Path, case: str, want_judges: str, ipa_di
                 digest = ipa_line.split()[2]
             else:
                 digest = "0" * 64
-        check_discovery(serial_text, nonce, case, 0, digest)
+        verdict = check_discovery(serial_text, nonce, case, 0, digest)
     elif case in RGB_CASES:
-        check_rgb(serial_text, nonce, case, 0, development=False)
+        verdict = check_rgb(serial_text, nonce, case, 0, development=False)
     elif case in _op().OP_CASES:
-        _op().check_op(serial_text, nonce, case, 0, development=False)
+        verdict = _op().check_op(serial_text, nonce, case, 0, development=False)
     elif case in _stream().STREAM_CASES:
-        _stream().check_stream(serial_text, nonce, case, 0)
+        verdict = _stream().check_stream(serial_text, nonce, case, 0)
     else:
         raise ValueError(f"unknown proof case {case!r}")
+    if list(verdict.events + verdict.effects) != lines[2:]:
+        raise ValueError(f"{case}: verified.txt body does not match re-verified serial log")
     return nonce
 
 

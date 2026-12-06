@@ -1790,6 +1790,18 @@ class VerifyRoundsTests(unittest.TestCase):
             (root / "bad_serial" / "stream-ir" / "serial.log").write_text("corrupt\n")
             with self.assertRaises(ValueError):
                 rd.verify_rounds(r1, root / "bad_serial", expected_cases=("stream-ir",))
+            self._write_stream_round(root / "truncated", {"stream-ir": "6" * 32})
+            trunc_v = root / "truncated" / "stream-ir" / "verified.txt"
+            trunc_v.write_text("\n".join(trunc_v.read_text().splitlines()[:2]) + "\n")
+            with self.assertRaisesRegex(ValueError, "does not match re-verified serial log"):
+                rd.verify_rounds(r1, root / "truncated", expected_cases=("stream-ir",))
+            self._write_stream_round(root / "altered", {"stream-ir": "7" * 32})
+            alt_v = root / "altered" / "stream-ir" / "verified.txt"
+            alt_lines = alt_v.read_text().splitlines()
+            alt_lines[-1] = "other altered-effect"
+            alt_v.write_text("\n".join(alt_lines) + "\n")
+            with self.assertRaisesRegex(ValueError, "does not match re-verified serial log"):
+                rd.verify_rounds(r1, root / "altered", expected_cases=("stream-ir",))
             missing = root / "missing"
             missing.mkdir()
             with self.assertRaisesRegex(ValueError, "missing or symlinked receipt"):

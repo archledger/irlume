@@ -24,7 +24,13 @@ This rung is host code and tests only:
   hardware, camera, strobe or TPM is involved.
 - Every frame is synthetic. Journal records, receipts and logs carry
   metadata and SHA-256 digests, never pixel bytes.
-- There is no worker binary: its `main.rs` is rung 2.
+- Rung 2 Stage C adds `/lab/capture-worker` (`src/worker.rs` and
+  `examples/capture_worker.rs`), unifies `SysNode::open` and `same_node` on
+  `/sys/dev/char/<major>:<minor>` `kernfs` inodes, aligns `rgb_phase` with
+  supervisor-bound `helper-home.<ord>` directories, checks `KIND_STOP_REPORT`
+  for `status == 0`, resets Phase-1 front links before Phase 3 in `rgb-ir-rgb`,
+  parks unreaped child pidfds in `Exit::Hold`, and eliminates all `cpp-unknown`
+  oracle exceptions in `fixtures/reservation/validity.txt` (`14/14` exact).
 
 ## Layout
 
@@ -33,6 +39,7 @@ This rung is host code and tests only:
 | `src/uapi/` | `#[repr(C)]` mirrors of the media, V4L2 and subdevice UAPI with size, offset and request-number assertions |
 | `src/sha256.rs` | SHA-256 for receipts, records and the operation digest |
 | `src/reservation.rs`, `src/operation.rs` | The reservation parser, the operation line parser, `accept_operation` and `run_operation` |
+| `src/worker.rs`, `examples/capture_worker.rs` | The Stage C guest capture worker, `/lab/capture-worker`: accepts one `operation v1` line on fds 4 and 5, runs `run_operation`, and parks held handles in `pause()` until teardown |
 | `src/journal.rs` | Attempt, undo and per-arm records, resolve, refusal of a follow-up start |
 | `src/ip3y.rs` | Geometry, validation and unpacking of `ip3y` frames |
 | `src/channel.rs` | Line framing and the worker side of the supervisor protocol |

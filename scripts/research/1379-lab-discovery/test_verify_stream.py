@@ -62,6 +62,8 @@ def reverify_receipt(directory):
         verdict = rd.check_discovery(text, header[1], case, 0, digests.pop() if digests else "0" * 64)
     elif case in rd.RGB_CASES:
         verdict = rd.check_rgb(text, header[1], case, 0)
+    elif case in rd._op().OP_CASES:
+        verdict = rd._op().check_op(text, header[1], case, 0)
     else:
         verdict = vs.check_stream(text, header[1], case, 0)
     if list(verdict.events + verdict.effects) != body:

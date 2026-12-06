@@ -153,69 +153,82 @@ All 22 cases boot `lab.cpio` (except where noted, all run under `-DBOOK2_LAB_EVI
 ## Tasks (TDD Breakdown)
 
 ### Task 1: Unify `kernfs` inode identity in `1379-lab-capture`
-- [ ] Write failing unit test in `1379-lab-capture/src/dev/sys.rs` and `src/operation.rs`: `/dev/...` inode mismatch alone or `/sys/dev/char/<maj>:<min>` change before/after `open` or during `check_reservation` refuses `binding-changed` / `InvalidInput`.
-- [ ] Update `SysNode::open` (`src/dev/sys.rs`) and `same_node` (`src/operation.rs`) to verify `/sys/dev/char/<major>:<minor>` kernfs inode via injectable `sysfs_char_dir` root (default `/sys/dev/char`), plus `S_ISCHR` + `st_rdev` check.
-- [ ] Verify via `python3 -B run_host.py ...` (clean commit first) and confirm all unit tests + 4 guards pass.
+- [x] Write failing unit test in `1379-lab-capture/src/dev/sys.rs` and `src/operation.rs`: `/dev/...` inode mismatch alone or `/sys/dev/char/<maj>:<min>` change before/after `open` or during `check_reservation` refuses `binding-changed` / `InvalidInput`.
+- [x] Update `SysNode::open` (`src/dev/sys.rs`) and `same_node` (`src/operation.rs`) to verify `/sys/dev/char/<major>:<minor>` kernfs inode via injectable `sysfs_char_dir` root (default `/sys/dev/char`), plus `S_ISCHR` + `st_rdev` check.
+- [x] Verify via `python3 -B run_host.py ...` (clean commit first) and confirm all unit tests + 4 guards pass.
 
 ### Task 2: Align `operation.rs` RGB phase with supervisor bindings, `KIND_STOP_REPORT`, Phase-3 reset, and `Unreaped` pidfd parking
-- [ ] Write failing unit tests in `1379-lab-capture/src/operation.rs` covering:
+- [x] Write failing unit tests in `1379-lab-capture/src/operation.rs` covering:
   1. Using pre-bound `helper_bindings[&phase.ordinal]` when non-empty (verifying `lstat` mode `0700`, uid `65532`, empty dir, matching `major:minor:inode`),
   2. Holding `helper-malformed-output` when helper exits `0` without `KIND_STOP_REPORT (stage=0, status=0)`,
   3. Calling `self.restore(reservation)` before Phase 3 RGB in `rgb-ir-rgb` when `helper_bindings` is non-empty (resetting only differing front links),
   4. Parking unreaped child pidfd on `HelperOutcome::Unreaped` (`README.md:669-673`).
-- [ ] Implement the minimal changes in `src/operation.rs` and `src/helper/spawn.rs`.
-- [ ] Run `python3 -B run_host.py ...` and confirm all unit tests + guards pass.
+- [x] Implement the minimal changes in `src/operation.rs` and `src/helper/spawn.rs`.
+- [x] Run `python3 -B run_host.py ...` and confirm all unit tests + guards pass.
 
 ### Task 3: Extend C++ `lab_contract` (`ir`, `state`, `make_phase_bindings`, `is_front_node`) and remove `cpp-unknown` oracle exceptions
-- [ ] Write failing C++ tests in `1379-lab-discovery/lab/test_lab_contract.cpp` for `ir`, `state` (link & fmt), `serialize()` round-trip, `make_phase_bindings({1, 3})` / `({2})`, `is_front_node`, and IR/op observer helpers.
-- [ ] Update `1379-lab-discovery/lab/lab_contract.h` and `lab_contract.cpp`; update `1379-lab-capture/fixtures/reservation/validity.txt` (`ir-route.txt` -> `valid`, `ir-unbound.txt` -> `invalid`, `valid-lab.txt` -> `valid`).
-- [ ] Run `test_lab_contract` (ASan/UBSan) and `1379-lab-capture/run_host.py` oracle gate; confirm 0 `cpp-unknown` fixtures remain.
+- [x] Write failing C++ tests in `1379-lab-discovery/lab/test_lab_contract.cpp` for `ir`, `state` (link & fmt), `serialize()` round-trip, `make_phase_bindings({1, 3})` / `({2})`, `is_front_node`, and IR/op observer helpers.
+- [x] Update `1379-lab-discovery/lab/lab_contract.h` and `lab_contract.cpp`; update `1379-lab-capture/fixtures/reservation/validity.txt` (`ir-route.txt` -> `invalid` per `reservation.rs:1488`, `ir-unbound.txt` -> `invalid`, `valid-lab.txt` -> `valid`, synced `0 cpp-unknown`).
+- [x] Run `test_lab_contract` (ASan/UBSan) and `1379-lab-capture/run_host.py` oracle gate; confirm 0 `cpp-unknown` fixtures remain.
 
 ### Task 4: Restrict `/lab/rgb-helper` Landlock & Guard from IR nodes (`is_front_node`), and add `worker_op_filter()` (`F_W`)
-- [ ] Write failing unit tests in `1379-lab-discovery/rgb-helper/test_rgb_helper.cpp`:
+- [x] Write failing unit tests in `1379-lab-discovery/rgb-helper/test_rgb_helper.cpp`:
   - `landlock_rules(dual_route_res, 1)` excludes `ov7251_4-0060`, `ipu3-csi2_1`, `ipu3-cio2_1` paths;
   - `worker_op_filter()` is a strict superset of `launcher_filter()` + `helper_filter()`, kills `fork`/`vfork`/`ptrace`/non-`AF_UNIX` `socket`, and permits `guard_requests()` ioctls + worker journal/IR syscalls.
-- [ ] Update `rgb_helper_sandbox.{h,cpp}` (`is_front_node` filter + `worker_op_filter()`) and `libcamera/lab_guard.cpp:admitOpen()` (`is_front_node` check when `!ir.sensor.empty()`).
-- [ ] Run `test_rgb_helper` and `test_lab_contract` (both evidence and dev-audit compile modes).
+- [x] Update `rgb_helper_sandbox.{h,cpp}` (`is_front_node` filter + `worker_op_filter()`) and `libcamera/lab_guard.cpp:admitOpen()` (`is_front_node` check when `!ir.sensor.empty()`).
+- [x] Run `test_rgb_helper` and `test_lab_contract` (both evidence and dev-audit compile modes).
 
 ### Task 5: Implement `/lab/capture-worker` (`src/worker.rs` + `examples/capture_worker.rs`) and stage it in `build_discovery_guest.sh`
-- [ ] Add `[[example]] name = "capture_worker" test = false` in `1379-lab-capture/Cargo.toml`, `src/worker.rs` + unit tests inside `irlume_book2_lab_capture`, and thin `examples/capture_worker.rs` (zero `std::env`, fds 4/5 channel, `/lab/rgb-helper`, uid 0, holding/parking `Exit::Hold` in `pause()` wait loop).
-- [ ] Update `build_discovery_guest.sh` to build `cargo build --locked --offline --release --example capture_worker`, run `needed_gate` + RPATH/dev-symbol checks, and stage `/lab/capture-worker` into `lab.cpio`.
-- [ ] Run `1379-lab-capture/run_host.py` (verifies Guard 4 on `examples/capture_worker.rs` and Gate 6 single `profile.test` executable).
+- [x] Add `[[example]] name = "capture_worker" test = false` in `1379-lab-capture/Cargo.toml`, `src/worker.rs` + unit tests inside `irlume_book2_lab_capture`, and thin `examples/capture_worker.rs` (zero `std::env`, fds 4/5 channel, `/lab/rgb-helper`, uid 0, holding/parking `Exit::Hold` in `pause()` wait loop).
+- [x] Update `build_discovery_guest.sh` to build `cargo build --locked --offline --release --example capture_worker`, run `needed_gate` + RPATH/dev-symbol checks, and stage `/lab/capture-worker` into `lab.cpio`.
+- [x] Run `1379-lab-capture/run_host.py` (verifies Guard 4 on `examples/capture_worker.rs` and Gate 6 single `profile.test` executable).
 
 ### Task 6: Add the 3 minimal kernel simulator faults (`strobe-disarm-fail`, `observer-drop`, `link-restore-fail`)
-- [ ] Write host tests in `1379-lab-discovery/test_lab_cio2.py` verifying fault name routing and contract expectations.
-- [ ] Implement:
+- [x] Write host tests in `1379-lab-discovery/test_lab_cio2.py` verifying fault name routing and contract expectations.
+- [x] Implement:
   - `strobe-disarm-fail` in `book2_lab_sensor.c` (with `-EIO` propagated back through `sim_try_ctrl` / `s_ctrl` in `book2_lab_sim.c`),
   - `observer-drop` in `book2_lab_log.{h,c}` + `book2_lab_sim.c`,
   - `link-restore-fail` (`MEDIA_DEV_NOTIFY_PRE_LINK_CH`) in `book2_lab_log.{h,c}` + `book2_lab_sim.c`.
-- [ ] Run host Python tests (`test_lab_cio2.py`, `test_verify_stream.py`).
+- [x] Run host Python tests (`test_lab_cio2.py`, `test_verify_stream.py`).
 
 ### Task 7: Implement Stage C supervisor loop and 22-case `kOpCases` table in `guest/discovery_supervisor.cpp`
-- [ ] Raise `read_line` cap from 256 to `512` bytes and add `fsync` + directory `fsync` in `write_reservation`.
-- [ ] Implement `run_op_case(...)` with strict quiet-channel protocol handling, SHA-256 verification of `operation-accepted` and `/run/book2-lab/attempt/arm.<ord>`, `cutoff engage` immediate response on disarm holds while keeping parked worker handles inspected via `open_counts` before teardown `SIGKILL`, `op-restart-hold-after-fault` / `op-journal-used-refused` sequential worker launches on preserved `/run/book2-lab/attempt`, and `op-worker-cgroup-rear-denied` boundary probe.
+- [x] Raise `read_line` cap from 256 to `512` bytes and add `fsync` + directory `fsync` in `write_reservation`.
+- [x] Implement `run_op_case(...)` with strict quiet-channel protocol handling, SHA-256 verification of `operation-accepted` and `/run/book2-lab/attempt/arm.<ord>`, `cutoff engage` immediate response on disarm holds while keeping parked worker handles inspected via `open_counts` before teardown `SIGKILL`, `op-restart-hold-after-fault` / `op-journal-used-refused` sequential worker launches on preserved `/run/book2-lab/attempt`, and `op-worker-cgroup-rear-denied` boundary probe.
 
 ### Task 8: Implement host verifier `verify_op.py`, wire into `run_discovery.py` (`OP_CASES` & `verify_rounds` for item 58)
-- [ ] Write failing tests in `1379-lab-discovery/test_verify_op.py` and `test_run_discovery.py` (negative tests for every missing receipt field, missing disarm cutoff, dropped observer record, wrong effect order, second-worker device touch, and duplicate/identical round nonces for Stage A item 58).
-- [ ] Implement `verify_op.py`, register `OP_CASES` + `OP_TIMEOUT = 420` + `"verify_op.py"` in `JUDGES` + `verify_rounds()` in `run_discovery.py`.
-- [ ] Run all host Python tests with `IRLUME_LAB_LINUX=<CLEAN_LINUX_CHECKOUT>` (zero skips!).
+- [x] Write failing tests in `1379-lab-discovery/test_verify_op.py` and `test_run_discovery.py` (negative tests for every missing receipt field, missing disarm cutoff, dropped observer record, wrong effect order, second-worker device touch, and duplicate/identical round nonces for Stage A item 58).
+- [x] Implement `verify_op.py`, register `OP_CASES` + `OP_TIMEOUT = 420` + `"verify_op.py"` in `JUDGES` + `verify_rounds()` in `run_discovery.py`.
+- [x] Run all host Python tests with `IRLUME_LAB_LINUX=<CLEAN_LINUX_CHECKOUT>` (zero skips!).
 
 ### Task 9: Bounded Development Build 1 (`--dev-audit`) -- full 22-case `OP_CASES` trace & seccomp/Landlock audit
-- [ ] Build `--dev-audit` images in a fresh `<SCRATCH>/book2-r2c-dev1/` directory under `/tmp` and boot each of the 22 `OP_CASES` once with `run_discovery.py --development`.
-- [ ] Verify zero unexpected audit records for `/lab/capture-worker`, `/lab/rgb-helper`, and `libcamera`, peak effects count well below `8192`, `dropped=0` on all 21 non-drop cases, and exact agreement with this plan. If any disagreement appears, stop and amend this plan before continuing.
+- [x] Build `--dev-audit` images in a fresh `<SCRATCH>/book2-r2c-dev1/` directory under `/tmp` and boot each of the 22 `OP_CASES` once with `run_discovery.py --development`.
+- [x] Verify zero unexpected audit records for `/lab/capture-worker`, `/lab/rgb-helper`, and `libcamera`, peak effects count well below `8192`, `dropped=0` on all 21 non-drop cases, and exact agreement with this plan. If any disagreement appears, stop and amend this plan before continuing.
 
 ### Task 10: Bounded Development Build 2 (kill-mode pre-evidence check of `OP_CASES`)
-- [ ] Build clean kill-mode images (with zero dev macros) or verify Task 9 audit adjustments under kill-mode `F_W`/`F_H` across all 22 `OP_CASES`. Confirm 0 `signalled`, 0 `AUDIT`, 0 kernel faults.
+- [x] Build clean kill-mode images (with zero dev macros) and verify kill-mode `F_W`/`F_H` across all 22 `OP_CASES`. Confirm 0 `signalled`, 0 `AUDIT`, 0 kernel faults.
 
 ### Task 11: Evidence Build (`-DBOOK2_LAB_EVIDENCE`) & Two Independent Verified Rounds of All 85 Proof Cases
-- [ ] Clean build under `-DBOOK2_LAB_EVIDENCE` (0 warnings; produces all 4 images `bzImage`, `sim.cpio`, `lab.cpio`, `stock.cpio`).
-- [ ] Boot Round 1 (all `85` cases: `22 B03 + 28 Stage A + 13 Stage B + 22 Stage C`) and Round 2 (all `85` cases) sequentially (zero concurrent VMs), archiving under `/mnt/archledger-gp/artifacts/irlume/<date>-1379-rung2-stage-c/`.
-- [ ] Run `verify_rounds` across Round 1 and Round 2 (`nonce_1 != nonce_2`, all `judged-by` current, zero `DEVELOPMENT-RUN`, zero `KERNEL_FAULT` excluding cmdline, zero unexpected `dropped`).
+- [x] Clean build under `-DBOOK2_LAB_EVIDENCE` (0 warnings; produces all 4 images `bzImage`, `sim.cpio`, `lab.cpio`, `stock.cpio`).
+- [x] Boot Round 1 (all `85` cases: `22 B03 + 28 Stage A + 13 Stage B + 22 Stage C`) and Round 2 (all `85` cases) sequentially (zero concurrent VMs), archiving under `/mnt/archledger-gp/artifacts/irlume/2026-12-06-1379-rung2-stage-c/final/`.
+- [x] Run `verify_rounds` across Round 1 and Round 2 (`nonce_1 != nonce_2`, all `judged-by` current, zero `DEVELOPMENT-RUN`, zero `KERNEL_FAULT` excluding cmdline, zero unexpected `dropped`).
 
 ### Task 12: Docs, host verification suites, and Stage C PR
-- [ ] Update `scripts/research/1379-lab-discovery/README.md`, `scripts/research/1379-lab-capture/README.md`, copy approved plan to `docs/superpowers/plans/2026-12-05-embedded-book2-native-backend-rung-2-stage-c.md`, run `sync-docs.py` and `check-agents-md.py --root ...`.
-- [ ] Re-run ALL host suites after final edits: `1379-lab-capture/run_host.py`, `test_lab_contract`, `test_rgb_helper`, `pytest`/`unittest` on `test_lab_cio2.py` + `test_verify_stream.py` + `test_verify_op.py` + `test_run_discovery.py` (including `ProofTests` against Round 1 + Round 2 archives).
-- [ ] Verify zero AI attribution, zero `U+2014` em-dashes, single owner DCO `Signed-off-by: Wisbendji Fimerlus <archledger236@gmail.com>`, GPG-signed commits, and open PR without `Closes`/`Fixes`/`Resolves` `#1379`.
+- [x] Update `scripts/research/1379-lab-discovery/README.md`, `scripts/research/1379-lab-capture/README.md`, copy approved plan updates, run `sync-docs.py --check` and `check-agents-md.py`.
+- [x] Re-run ALL host suites after final edits: `1379-lab-capture/run_host.py`, `test_lab_contract`, `test_rgb_helper`, `unittest` suites + `ProofTests` against archived Round 1 + Round 2.
+- [x] Verify zero AI attribution, zero `U+2014` em-dashes, single owner DCO `Signed-off-by: Wisbendji Fimerlus <archledger236@gmail.com>`, GPG-signed commits, and open PR without `Closes`/`Fixes`/`Resolves` `#1379`.
+
+---
+
+## Execution Amendments and Final Proof
+
+- **Dev Build 1 (`--dev-audit`, `1/4` budget used) at `1f0da79c`:** Zero warnings (`kernel 381 s`, `libcamera-stock 34 s`, `libcamera-lab 38 s`), `22/22` `OP_CASES` passed under `--development`, `AUDIT_END 0 of 0` on every case (`0` seccomp/Landlock audit hits across all workers, helpers, and sandbox probes), peak effects `354 / 8192` (`op-rgb-ir-rgb-armed`), `dropped=0` on 21 non-drop cases and `dropped=1` strictly on `op-observer-dropped`.
+- **Console-drain amendment (`6409f70b`):** On the first `-DBOOK2_LAB_EVIDENCE` attempt at `1f0da79c`, Round 1 passed `85/85` and Round 2 passed `70/85` before `[71/85] op-ir-sensor-stop-fail` exposed a `ttyS0` interleaving race where `tell(w_wr, "ports-idle")` woke `/lab/capture-worker` before `OP_PORTS_IDLE\r\n` finished transmitting, allowing `dev_warn("disabling streaming failed (-5)")` to splice into the line. Fixed in `guest/discovery_supervisor.cpp` with `drain_console()` (`tcdrain(STDOUT_FILENO)`) inside `reply_worker()`, ordering every `event(...)` and UART drain before `tell(w_wr, ...)` with TDD regression test `test_op_supervisor_drains_console_before_waking_worker`.
+- **Final Evidence Proof (`PROOF_HEAD` `6409f70b8307b29b0f1353ca5eb8a08dc3e17ca1`):**
+  - Clean `-DBOOK2_LAB_EVIDENCE` build on QEMU `11.1.4` (`0` warnings, `kernel 377 s`, `libcamera-stock 37 s`, `libcamera-lab 42 s`, all 4 images verified, zero dev flags).
+  - Sequential execution of `round1/` (`85/85`), `round2/` (`85/85`), and standalone `ro-media-link` (`171` total guest boots, all attempt 1, `0` reruns).
+  - `kernel-log-scan.txt`: `0` kernel faults across `171/171` serial logs, `0` merged console lines, `171/171` lockdep + `panic_on_warn=1`, `0` `AUDIT`, `0` `signalled` and `0` unexpected `EACCES` across all RGB & OP receipts, peak OP effects `354 / 8192`, `dropped=1` only on `op-observer-dropped` x2.
+  - `run_discovery.py --verify-rounds`: `Verified 2 independent rounds across 85 cases (170 distinct nonces)` (`Stage A` item 58 resolved).
+  - Archived `719` files (`SHA256SUMS` `sha256sum -c` OK, archived `--verify-rounds` OK) at `/mnt/archledger-gp/artifacts/irlume/2026-12-06-1379-rung2-stage-c/final/`.
 
 ---
 

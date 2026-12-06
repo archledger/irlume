@@ -35,6 +35,7 @@ Three options were evaluated:
 4. `scripts/research/1379-lab-capture/guards.py`: extend `ALLOWED` with `scripts/research/1379-lab-boot/` and exact path `ALLOWED_EXACT = {".github/workflows/book2-lab.yml"}`, keeping all other workflows and `scripts/` paths rejected.
 5. `scripts/research/1379-lab-capture/src/dev/sys.rs`: fix a latent tmpfs inode-number collision in `sys_node_binds_devnum_and_kernfs_inode_on_a_non_camera_device` where the first file created in a fresh bubblewrap scratch directory could inherit the same inode (`4`) as `/dev/null` on devtmpfs.
 6. `scripts/research/1379-lab-discovery/{test_run_discovery.py,test_verify_stream.py}`: honor optional `BOOK2_LAB_UAPI` in host C++ test compiles (and `FAKE_MAKE` header export) so Ubuntu 24.04 runners with 6.8 `linux-libc-dev` compile against the exported Linux `7.3.5` UAPI headers (`V4L2_CID_FLASH_STROBE_OE`, `LANDLOCK_ACCESS_FS_IOCTL_DEV`) without changing local default behavior.
+7. `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_sandbox.cpp`: intercept `TCGETS` (`0x5401`) -> `SECCOMP_RET_ERRNO | ENOTTY` immediately alongside `TCGETS2` (`0x802c542a`) so glibc 2.39 `isatty(STDERR_FILENO)` on Ubuntu 24.04 receives `ENOTTY` without entering kernel ioctl dispatch or triggering `SECCOMP_RET_KILL_PROCESS`.
 
 ## Defined 15-Case TCG Subset (`ci_book2_lab.py`)
 

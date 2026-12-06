@@ -52,6 +52,22 @@ struct Front {
     std::string sensor, csi2, video, imgu;
 };
 
+struct IrRoute {
+    std::string sensor, csi2, video;
+    uint32_t code = 0;
+    bool operator==(const IrRoute &) const = default;
+};
+
+struct State {
+    enum class Kind { Link, Format };
+    uint8_t ordinal = 0;
+    Kind kind = Kind::Link;
+    std::string role, source, sink, entity;
+    uint32_t source_pad = 0, sink_pad = 0, flags = 0;
+    uint32_t pad = 0, code = 0, width = 0, height = 0;
+    bool operator==(const State &) const = default;
+};
+
 // Discovery is B03's: its effect lines carry no phase word. The others are
 // the lab handler's configure, start and stop, entered in that order.
 enum class Phase { Discovery, Configure, Start, Stop };
@@ -117,10 +133,12 @@ struct Reservation {
     std::string nonce;               // empty for a bare contract
     std::vector<std::string> graph;  // media, entity, node and link records
     Front front;
+    IrRoute ir;
     std::vector<std::string> grants; // entity labels or media roles
     std::vector<Effect> effects;     // a multiset: each entry is used once
     Ipa ipa;
     std::vector<Node> nodes;
+    std::vector<State> states;
     std::optional<BindIpa> bind_ipa;
     // Launch ordinal to its helper-home and guard-verdict records.
     std::map<uint32_t, std::pair<BoundPath, BoundPath>> helper_bindings;
@@ -215,6 +233,16 @@ Verdict check_helper_home(const BoundPath &home);
 // must select one whose home passes check_helper_home; *ordinal names it.
 Verdict check_helper_environment(const Reservation &r, const char *const *envp,
                                  const std::vector<std::string> &config_paths, uint32_t *ordinal);
+// Whether node `n` belongs to the RGB front route (true for all media devices
+// and every non-IR bound node; excludes IR sensor/csi2/video when `r.ir` is set).
+bool is_front_node(const Reservation &r, const Node &n);
+
+// Creates the journal directory (0711) and one helper-home.<n> (0700) +
+// guard-verdict.<n> (0600) pair for each distinct non-zero ordinal in `ordinals`.
+Verdict make_phase_bindings(const std::string &journal, const std::vector<uint32_t> &ordinals, uint32_t uid,
+                            std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out,
+                            std::optional<uint32_t> gid = std::nullopt);
+
 // Makes the journal directory, mode 0711, owned by the caller, and for each
 // launch 1 to `launches` an empty home (0700) and an empty verdict file
 // (0600), owned by `uid` and `gid` (defaulting to `uid`), with their

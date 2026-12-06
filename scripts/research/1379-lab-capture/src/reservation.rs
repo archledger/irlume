@@ -1656,8 +1656,9 @@ mod tests {
 
     /// The verdicts of `validity.txt`, which the host runner checks against
     /// the C++ parser, hold for this one: every `invalid` fixture is
-    /// refused, and every `valid` one is refused only for the `ir` record
-    /// the C++ grammar does not know and parses with it added.
+    /// refused (even with a dummy `ir` record added), and every `valid`
+    /// fixture either parses directly (when it already carries `ir`) or
+    /// refuses only for missing `ir` and parses with it added.
     #[test]
     fn validity_verdicts_hold_for_the_rust_parser() {
         const VALIDITY: &str = include_str!("../fixtures/reservation/validity.txt");
@@ -1688,23 +1689,26 @@ mod tests {
             match verdict {
                 "invalid" => {
                     assert!(parse_reservation(text).is_err(), "{name}");
-                    // Refused for more than the missing `ir` record.
+                    // Refused for more than a missing `ir` record.
                     let with_ir = format!("{text}{B03_IR_LINE}");
                     assert!(parse_reservation(&with_ir).is_err(), "{name}");
                     judged[0] += 1;
                 }
                 "valid" => {
-                    let refusal = parse_reservation(text).map(|_| ()).map_err(|e| e.refusal);
-                    assert_eq!(refusal, Err(Refusal::Missing("ir")), "{name}");
-                    let with_ir = format!("{text}{B03_IR_LINE}");
-                    assert!(parse_reservation(&with_ir).is_ok(), "{name}");
+                    if text.lines().any(|l| l.starts_with("ir ")) {
+                        assert!(parse_reservation(text).is_ok(), "{name}");
+                    } else {
+                        let refusal = parse_reservation(text).map(|_| ()).map_err(|e| e.refusal);
+                        assert_eq!(refusal, Err(Refusal::Missing("ir")), "{name}");
+                        let with_ir = format!("{text}{B03_IR_LINE}");
+                        assert!(parse_reservation(&with_ir).is_ok(), "{name}");
+                    }
                     judged[1] += 1;
                 }
-                "cpp-unknown" => {}
                 other => panic!("unknown verdict {other} for {name}"),
             }
         }
-        assert_eq!(judged, [8, 3], "invalid and valid fixtures judged");
+        assert_eq!(judged, [10, 4], "invalid and valid fixtures judged");
     }
 
     /// Refusals of the ported grammar the fixtures do not cover, most from

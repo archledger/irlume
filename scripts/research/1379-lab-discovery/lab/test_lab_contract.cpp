@@ -3334,6 +3334,162 @@ void classify_holds_on_refusal_with_nonzero_frames()
     CHECK(checked == 2);
 }
 
+std::string dual_route_reservation_text()
+{
+    return R"(BOOK2_LAB_RESERVATION_V1 0123456789abcdef0123456789abcdef
+media cio2 ipu3-cio2 Intel_IPU3_CIO2
+media imgu ipu3-imgu ipu3-imgu
+entity cio2 ipu3-csi2_0 0x5002 must-connect-sink source
+entity cio2 ipu3-csi2_1 0x5002 must-connect-sink source
+entity cio2 ipu3-cio2_0 0x10001 must-connect-sink
+entity cio2 ipu3-cio2_1 0x10001 must-connect-sink
+entity cio2 ov5693_2-0036 0x20001 source
+entity cio2 ov7251_4-0060 0x20001 source
+entity imgu ipu3-imgu_0 0x4006 sink
+entity imgu ipu3-imgu_0_output 0x10001 source
+node ipu3-csi2_0 subdev
+node ipu3-csi2_1 subdev
+node ipu3-cio2_0 video
+node ipu3-cio2_1 video
+node ov5693_2-0036 subdev
+node ov7251_4-0060 subdev
+node ipu3-imgu_0 subdev
+node ipu3-imgu_0_output video
+link cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x0
+link cio2 ipu3-csi2_0:1 ipu3-cio2_0:0 0x3
+link cio2 ov7251_4-0060:0 ipu3-csi2_1:0 0x0
+link cio2 ipu3-csi2_1:1 ipu3-cio2_1:0 0x3
+front ov5693_2-0036 ipu3-csi2_0 ipu3-cio2_0 ipu3-imgu_0
+ir ov7251_4-0060 ipu3-csi2_1 ipu3-cio2_1 0x200a
+grant cio2
+grant imgu
+grant ov5693_2-0036
+grant ipu3-csi2_0
+grant ipu3-cio2_0
+grant ov7251_4-0060
+grant ipu3-csi2_1
+grant ipu3-cio2_1
+effect ctrl ov5693_2-0036 0x980914=0,0x980915=0
+ipa /usr/lib/libcamera/ipa/ipa_ipu3.so ipu3 ipu3 1
+state 1 cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1
+state 1 fmt ov7251_4-0060 0 0x200a 640x480
+bind-media cio2 250:0 1001 40 /dev/media0
+bind-media imgu 250:1 1002 7 /dev/media1
+bind-node ov5693_2-0036 42 81:3 1003 /dev/v4l-subdev2
+bind-node ipu3-csi2_0 1 81:4 1004 /dev/v4l-subdev0
+bind-node ipu3-cio2_0 3 81:0 1000 /dev/video0
+bind-node ipu3-imgu_0 20 81:8 1008 /dev/v4l-subdev8
+bind-node ipu3-imgu_0_output 21 81:22 1022 /dev/video12
+bind-node ov7251_4-0060 44 81:5 1005 /dev/v4l-subdev5
+bind-node ipu3-csi2_1 7 81:6 1006 /dev/v4l-subdev1
+bind-node ipu3-cio2_1 9 81:1 1001 /dev/video1
+bind-ipa /usr/lib/libcamera/ipa/ipa_ipu3.so 2 77 4096 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+)";
+}
+
+void ir_and_state_records_parse_and_roundtrip()
+{
+    const std::string text = dual_route_reservation_text();
+    const auto parsed = parse_reservation(text);
+    CHECK(parsed.has_value());
+    if (!parsed)
+        return;
+    CHECK(parsed->ir == (IrRoute {"ov7251_4-0060", "ipu3-csi2_1", "ipu3-cio2_1", 0x200a}));
+    CHECK(parsed->states.size() == 2);
+    if (parsed->states.size() == 2) {
+        CHECK(parsed->states[0].kind == State::Kind::Link && parsed->states[0].ordinal == 1 &&
+              parsed->states[0].role == "cio2" && parsed->states[0].source == "ov5693_2-0036" &&
+              parsed->states[0].flags == 0x1);
+        CHECK(parsed->states[1].kind == State::Kind::Format && parsed->states[1].ordinal == 1 &&
+              parsed->states[1].entity == "ov7251_4-0060" && parsed->states[1].code == 0x200a &&
+              parsed->states[1].width == 640 && parsed->states[1].height == 480);
+    }
+    const std::string again_text = serialize(*parsed);
+    const auto again = parse_reservation(again_text);
+    CHECK(again.has_value());
+    if (again) {
+        CHECK(again->ir == parsed->ir);
+        CHECK(again->states == parsed->states);
+        CHECK(serialize(*again) == again_text);
+    }
+}
+
+void ir_and_state_validation_refuses()
+{
+    const std::string base = dual_route_reservation_text();
+    // Duplicate ir
+    CHECK(!parse_reservation(base + "ir ov7251_4-0060 ipu3-csi2_1 ipu3-cio2_1 0x200a\n"));
+    // Non-cio2 entity in ir (like ir-route.txt)
+    {
+        std::string bad = base;
+        const size_t pos = bad.find("ir ov7251_4-0060 ipu3-csi2_1 ipu3-cio2_1 0x200a");
+        CHECK(pos != std::string::npos);
+        bad.replace(pos, 45, "ir ov7251_4-0060 ipu3-csi2_1 ipu3-imgu_0_output 0x200a");
+        CHECK(!parse_reservation(bad));
+    }
+    // Ungranted IR node
+    {
+        std::string bad = base;
+        const size_t pos = bad.find("grant ipu3-cio2_1\n");
+        CHECK(pos != std::string::npos);
+        bad.erase(pos, 18);
+        CHECK(!parse_reservation(bad));
+    }
+    // Unbound IR node (like ir-unbound.txt)
+    {
+        std::string bad = base;
+        const size_t pos = bad.find("bind-node ipu3-cio2_1 9 81:1 1001 /dev/video1\n");
+        CHECK(pos != std::string::npos);
+        bad.erase(pos, 46);
+        CHECK(!parse_reservation(bad));
+    }
+    // Bad state ordinals, duplicate keys, unknown link, unknown entity
+    CHECK(!parse_reservation(base + "state 0 cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1\n"));
+    CHECK(!parse_reservation(base + "state 4 cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x1\n"));
+    CHECK(!parse_reservation(base + "state 1 cio2 ov5693_2-0036:0 ipu3-csi2_0:0 0x0\n"));
+    CHECK(!parse_reservation(base + "state 1 fmt ov7251_4-0060 0 0x200a 640x480\n"));
+    CHECK(!parse_reservation(base + "state 2 cio2 ov5693_2-0036:0 ov7251_4-0060:0 0x0\n"));
+    CHECK(!parse_reservation(base + "state 2 fmt nonexistent 0 0x200a 640x480\n"));
+}
+
+void phase_bindings_and_is_front_node()
+{
+    const auto r = parse_reservation(dual_route_reservation_text());
+    CHECK(r.has_value());
+    if (r) {
+        for (const Node &n : r->nodes) {
+            const bool want = n.media || (n.entity != "ov7251_4-0060" && n.entity != "ipu3-csi2_1" &&
+                                          n.entity != "ipu3-cio2_1");
+            CHECK(is_front_node(*r, n) == want);
+        }
+    }
+    char dir[] = "/tmp/book2-lab-phase-bind-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    const std::string j13 = std::string(dir) + "/j13";
+    std::map<uint32_t, std::pair<BoundPath, BoundPath>> b13;
+    CHECK(make_phase_bindings(j13, {1, 3}, getuid(), &b13, getgid()).ok);
+    CHECK(b13.size() == 2 && b13.count(1) == 1 && b13.count(3) == 1 && b13.count(2) == 0);
+    for (uint32_t ord : {1U, 3U}) {
+        unlink(b13.at(ord).second.path.c_str());
+        rmdir(b13.at(ord).first.path.c_str());
+    }
+    rmdir(j13.c_str());
+
+    const std::string j2 = std::string(dir) + "/j2";
+    std::map<uint32_t, std::pair<BoundPath, BoundPath>> b2;
+    CHECK(make_phase_bindings(j2, {2}, getuid(), &b2, getgid()).ok);
+    CHECK(b2.size() == 1 && b2.count(2) == 1);
+    unlink(b2.at(2).second.path.c_str());
+    rmdir(b2.at(2).first.path.c_str());
+    rmdir(j2.c_str());
+
+    std::map<uint32_t, std::pair<BoundPath, BoundPath>> bad;
+    CHECK(!make_phase_bindings(std::string(dir) + "/empty", {}, getuid(), &bad).ok);
+    CHECK(!make_phase_bindings(std::string(dir) + "/zero", {0}, getuid(), &bad).ok);
+    CHECK(!make_phase_bindings(std::string(dir) + "/dup", {1, 1}, getuid(), &bad).ok);
+    rmdir(dir);
+}
+
 } // namespace
 
 int main()
@@ -3428,6 +3584,9 @@ int main()
         {"classify_holds_on_exit_zero_without_stop_report", classify_holds_on_exit_zero_without_stop_report},
         {"classify_holds_on_non_front_sensor_active", classify_holds_on_non_front_sensor_active},
         {"classify_holds_on_refusal_with_nonzero_frames", classify_holds_on_refusal_with_nonzero_frames},
+        {"ir_and_state_records_parse_and_roundtrip", ir_and_state_records_parse_and_roundtrip},
+        {"ir_and_state_validation_refuses", ir_and_state_validation_refuses},
+        {"phase_bindings_and_is_front_node", phase_bindings_and_is_front_node},
 #ifdef BOOK2_LAB_DEV_RECORD_ALL
         {"record_all_admits_and_records_what_enforcement_refuses",
          record_all_admits_and_records_what_enforcement_refuses},

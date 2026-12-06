@@ -1698,5 +1698,46 @@ class LineSeparatorTests(unittest.TestCase):
             self.assertEqual(lc.read_source(path), "Jörg\rx\n")
 
 
+class StageCFaultTests(unittest.TestCase):
+    """Host checks for the three Stage C simulator faults (strobe-disarm-fail, observer-drop, link-restore-fail)."""
+
+    def test_strobe_disarm_fail_propagates_eio_while_streaming(self):
+        hw_h = (lc.SIM / "book2_lab_hw.h").read_text()
+        sensor = (lc.SIM / "book2_lab_sensor.c").read_text()
+        sim = (lc.SIM / "book2_lab_sim.c").read_text()
+        self.assertIn("int book2_lab_sensor_strobe(struct lab_sensor *s, bool on);", hw_h)
+        strobe_body = dict(lc.function_bodies(sensor))["book2_lab_sensor_strobe"]
+        self.assertIn("!on && READ_ONCE(s->power) == LAB_SENSOR_STREAMING", strobe_body)
+        self.assertIn("book2_lab_optics.strobe_disarm_fail", strobe_body)
+        self.assertIn('fault strobe-disarm-fail fired', strobe_body)
+        self.assertIn('strobe disarm failed', strobe_body)
+        self.assertIn("return -EIO;", strobe_body)
+        self.assertLess(strobe_body.index("return -EIO;"), strobe_body.index("s->strobe_cached = on;"))
+        arm_body = dict(lc.function_bodies(sensor))["book2_lab_optics_arm"]
+        self.assertIn('"strobe-disarm-fail"', arm_body)
+        s_ctrl_body = dict(lc.function_bodies(sim))["sim_s_ctrl"]
+        self.assertIn("return book2_lab_sensor_strobe(", s_ctrl_body)
+
+    def test_observer_drop_and_link_restore_fail_hooks(self):
+        log_h = (lc.SIM / "book2_lab_log.h").read_text()
+        log_c = (lc.SIM / "book2_lab_log.c").read_text()
+        sim = (lc.SIM / "book2_lab_sim.c").read_text()
+        self.assertIn("void book2_lab_log_inject_drop(u32 instance);", log_h)
+        self.assertIn("void book2_lab_log_arm_link_restore_fail(void);", log_h)
+        drop_body = dict(lc.function_bodies(log_c))["book2_lab_log_inject_drop"]
+        self.assertIn('fault observer-drop fired', drop_body)
+        self.assertIn("book2_lab_drop();", drop_body)
+        notify_body = dict(lc.function_bodies(log_c))["book2_lab_link_notify"]
+        self.assertIn("MEDIA_DEV_NOTIFY_PRE_LINK_CH", notify_body)
+        self.assertIn("atomic_cmpxchg(&book2_lab_link_restore_fail, 1, 0) == 1", notify_body)
+        self.assertIn('fault link-restore-fail fired', notify_body)
+        self.assertIn("return -EIO;", notify_body)
+        fault_body = dict(lc.function_bodies(sim))["sim_fault"]
+        for name in ('"strobe-disarm-fail"', '"observer-drop"', '"link-restore-fail"'):
+            self.assertIn(name, fault_body)
+        self.assertIn("book2_lab_log_inject_drop(inst->id);", fault_body)
+        self.assertIn("book2_lab_log_arm_link_restore_fail();", fault_body)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -111,7 +111,7 @@ unset KCONFIG_CONFIG KBUILD_OUTPUT CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH KCFLA
 # the bytes the build used. From here on $here, $boot and $capture name the snapshot.
 snap="$out/inputs"
 mkdir -- "$snap" "$snap/1379-lab-discovery" "$snap/1379-lab-boot" "$snap/1379-lab-capture"
-(cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
+(cd -- "$here" && cp --parents -- kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py verify_op.py \
     kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* rgb-helper/* "$snap/1379-lab-discovery/")
 (cd -- "$boot" && cp --parents -- guest/cgroup_device.c guest/lab.h "$snap/1379-lab-boot/")
 # The capture crate's manifest, lockfile and sources, never a build directory it may hold.
@@ -120,7 +120,7 @@ mapfile -d '' crate_files < <(cd -- "$capture" && find src examples fixtures -ty
 here="$snap/1379-lab-discovery"
 boot="$snap/1379-lab-boot"
 capture="$snap/1379-lab-capture"
-(cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py \
+(cd -- "$here" && sha256sum kernel-discovery.config build_discovery_guest.sh lab_cio2.py verify_stream.py verify_op.py \
     kernel/book2-lab-sim/* guest/* lab/* libcamera/* contract/* rgb-helper/* >"$out/inputs.sha256")
 (cd -- "$boot" && sha256sum guest/cgroup_device.c guest/lab.h >>"$out/inputs.sha256")
 (cd -- "$capture" && sha256sum Cargo.lock Cargo.toml "${crate_files[@]}" >>"$out/inputs.sha256")
@@ -223,7 +223,8 @@ dev_symbol_gate() {
 }
 "${strict_c[@]}" -c "$boot/guest/cgroup_device.c" -o "$out/cgroup_device.o"
 "${strict_cxx[@]}" -static -I "$boot/guest" -I "$here/lab" -I "$here/rgb-helper" "$here/guest/discovery_supervisor.cpp" \
-    "$here/lab/lab_contract.cpp" "$here/rgb-helper/rgb_helper_sandbox.cpp" "$out/cgroup_device.o" -o "$out/supervisor"
+    "$here/lab/lab_contract.cpp" "$here/rgb-helper/rgb_helper_sandbox.cpp" "$here/rgb-helper/rgb_helper_output.cpp" \
+    "$out/cgroup_device.o" -o "$out/supervisor"
 dev_symbol_gate "$out/supervisor"
 readelf -l -d "$out/supervisor" >"$out/supervisor-elf.txt"
 "${strict_c[@]}" -static "$here/guest/ir_stub.c" -o "$out/ir-stub"
@@ -380,6 +381,16 @@ if (( ! kernel_only )); then
     needed_gate "$launcher" "$out/rgb-phase-dynamic.txt" ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1 ||
         die "RGB phase launcher NEEDED gate refused"
     if readelf -dW "$launcher/rgb-phase" | grep -Eq '\((RUNPATH|RPATH)\)'; then die "RGB phase launcher keeps a build rpath"; fi
+
+    # The full-operation capture worker: the capture crate's example, offline.
+    (cd -- "$capture" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTC_WRAPPER CARGO_TARGET_DIR="$out/cargo-target" cargo +1.88.0 build --locked --offline --release --manifest-path "$capture/Cargo.toml" --example capture_worker) \
+        >"$out/capture-worker-build.log" 2>&1 || { tail -30 "$out/capture-worker-build.log" >&2; exit 1; }
+    op_worker="$out/capture-worker.d"
+    mkdir -- "$op_worker"
+    cp -- "$out/cargo-target/release/examples/capture_worker" "$op_worker/capture-worker"
+    needed_gate "$op_worker" "$out/capture-worker-dynamic.txt" ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1 ||
+        die "Capture worker NEEDED gate refused"
+    if readelf -dW "$op_worker/capture-worker" | grep -Eq '\((RUNPATH|RPATH)\)'; then die "Capture worker keeps a build rpath"; fi
 fi
 
 # Runtime closure from NEEDED entries, resolved in /usr/lib without running anything.
@@ -482,6 +493,7 @@ if (( ! kernel_only )); then
         "file /lab/ipa_ipu3.sha256 $out/ipa_ipu3.sha256 644 0 0" "file /lab/ir-stub $out/ir-stub 755 0 0" \
         "file /lab/rgb-helper $out/rgb-helper.d/rgb-helper 755 0 0" \
         "file /lab/rgb-phase $out/rgb-phase.d/rgb-phase 755 0 0" \
+        "file /lab/capture-worker $out/capture-worker.d/capture-worker 755 0 0" \
         >>"$out/lab.list"
     if grep -q ipa_proxy "$out/lab.list"; then die "lab image ships an isolated IPA proxy"; fi
     "$out/gen_init_cpio" "$out/lab.list" >"$out/lab.cpio"

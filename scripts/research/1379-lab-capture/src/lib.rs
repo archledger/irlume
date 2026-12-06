@@ -14,6 +14,7 @@ pub mod rgb_phase;
 pub mod sha256;
 pub mod topology;
 pub mod uapi;
+pub mod worker;
 
 #[cfg(test)]
 #[expect(

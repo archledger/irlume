@@ -8,6 +8,7 @@ extern "C" {
 
 #include "discovery_requests.h"
 #include "lab_contract.h"
+#include "rgb_helper_output.h"
 #include "rgb_helper_sandbox.h"
 #include "stream_requests.h"
 
@@ -50,6 +51,7 @@ extern "C" {
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -66,14 +68,25 @@ std::string nonce;
 std::string lab_case;
 bool debugfs_ready = false;
 pid_t g_worker = 0;
-// The RGB cases' launchers and helpers, printed as their own roles in the effect dump.
+// The RGB cases' launchers and helpers, and Stage C op workers, printed as their own roles in the effect dump.
 std::vector<pid_t> g_launchers;
 std::vector<pid_t> g_helpers;
+std::vector<pid_t> g_op_workers;
+std::vector<pid_t> g_op_workers2;
 
 void event(const std::string &text)
 {
     std::printf("BOOK2_DISCOVERY_V1 %s %s\n", nonce.c_str(), text.c_str());
     std::fflush(stdout);
+}
+
+// Wait until the serial UART finishes transmitting pending console output so
+// kernel dev_warn/dev_err printk lines cannot splice into a receipt line.
+void drain_console()
+{
+    std::fflush(stdout);
+    while (tcdrain(STDOUT_FILENO) != 0 && errno == EINTR)
+        ;
 }
 
 [[noreturn]] void poweroff()
@@ -142,11 +155,14 @@ void dump_effects(pid_t worker)
         // The log writes tgid -1 for a record no process wrote: interrupt context or a kernel thread.
         const bool launcher = std::find(g_launchers.begin(), g_launchers.end(), tgid) != g_launchers.end();
         const bool helper = std::find(g_helpers.begin(), g_helpers.end(), tgid) != g_helpers.end();
+        const bool op_w2 = std::find(g_op_workers2.begin(), g_op_workers2.end(), tgid) != g_op_workers2.end();
+        const bool op_w1 = std::find(g_op_workers.begin(), g_op_workers.end(), tgid) != g_op_workers.end();
         const char *role = tgid == -1 ? "kernel" :
                            tgid == 1 ? "supervisor" :
                            launcher ? "launcher" :
                            helper ? "helper" :
-                           (worker > 0 && tgid == worker ? "worker" : "other");
+                           op_w2 ? "worker2" :
+                           (op_w1 || (worker > 0 && tgid == worker) ? "worker" : "other");
         event("EFFECT " + std::to_string(seq) + " " + std::to_string(instance) + " " + role + " " +
               line.substr(static_cast<size_t>(used)));
         count++;
@@ -244,6 +260,64 @@ const RgbCase *rgb_case(const std::string &name)
     return nullptr;
 }
 
+// Stage C full-operation cases, matching verify_op.py's OP_CASES table.
+enum class OpAction {
+    None,
+    PortsBusy,
+    ArmLinkRestoreFail,
+    AddEntityBeforeConfirm1,
+    SecondLaunchAfterFault,
+    SecondLaunchAfterComplete,
+    DenyClearance,
+    WithholdClearance,
+    PrearmIdleStrobe,
+    SandboxProbe,
+};
+
+struct OpCase {
+    const char *name;
+    const char *route;
+    const char *armed;
+    std::vector<std::string> faults;
+    bool calibrate;
+    OpAction action;
+    uint32_t clearance_ms;
+    uint32_t ir_frame_ms;
+};
+
+const std::vector<OpCase> kOpCases = {
+    {"op-ir-rgb-ir-unarmed", "ir-rgb-ir", "none", {}, false, OpAction::None, 5000, 2000},
+    {"op-rgb-ir-rgb-unarmed", "rgb-ir-rgb", "none", {}, false, OpAction::None, 5000, 2000},
+    {"op-ir-rgb-ir-armed", "ir-rgb-ir", "1,3", {}, true, OpAction::None, 5000, 2000},
+    {"op-rgb-ir-rgb-armed", "rgb-ir-rgb", "2", {}, true, OpAction::None, 5000, 2000},
+    {"op-rgb-cfg-refused-restore", "rgb-ir-rgb", "2", {"imgu-fw-no-binary"}, true, OpAction::None, 5000, 2000},
+    {"op-ir-ports-busy", "ir-rgb-ir", "none", {}, false, OpAction::PortsBusy, 5000, 2000},
+    {"op-ir-halt-never", "ir-rgb-ir", "none", {"dma-halt-never"}, false, OpAction::None, 5000, 2000},
+    {"op-ir-sensor-stop-fail", "ir-rgb-ir", "none", {"sensor-stop-fail"}, false, OpAction::None, 5000, 2000},
+    {"op-ir-disarm-fail", "ir-rgb-ir", "1", {"strobe-disarm-fail"}, true, OpAction::None, 5000, 2000},
+    {"op-ir-cutoff-missing", "ir-rgb-ir", "1", {"strobe-disarm-fail", "cutoff-missing"}, true, OpAction::None, 5000, 2000},
+    {"op-restore-link-fail", "rgb-ir-rgb", "none", {}, false, OpAction::ArmLinkRestoreFail, 5000, 2000},
+    {"op-mid-op-replace", "ir-rgb-ir", "none", {}, false, OpAction::AddEntityBeforeConfirm1, 5000, 2000},
+    {"op-restart-hold-after-fault", "ir-rgb-ir", "none", {}, false, OpAction::SecondLaunchAfterFault, 5000, 2000},
+    {"op-journal-used-refused", "ir-rgb-ir", "none", {}, false, OpAction::SecondLaunchAfterComplete, 5000, 2000},
+    {"op-ir-clearance-denied", "ir-rgb-ir", "1", {}, true, OpAction::DenyClearance, 5000, 2000},
+    {"op-ir-clearance-timeout", "ir-rgb-ir", "1", {}, true, OpAction::WithholdClearance, 1000, 2000},
+    {"op-ir-strobe-left-armed", "ir-rgb-ir", "1", {}, true, OpAction::PrearmIdleStrobe, 5000, 2000},
+    {"op-ir-detector-absent", "ir-rgb-ir", "1", {"detector-absent"}, true, OpAction::None, 5000, 2000},
+    {"op-ir-detector-uncalibrated", "ir-rgb-ir", "1", {}, false, OpAction::None, 5000, 2000},
+    {"op-observer-dropped", "ir-rgb-ir", "none", {"observer-drop"}, false, OpAction::None, 5000, 2000},
+    {"op-ir-frame-stall", "ir-rgb-ir", "none", {"frame-stall 3"}, false, OpAction::None, 5000, 500},
+    {"op-worker-cgroup-rear-denied", "rgb-ir-rgb", "none", {}, false, OpAction::SandboxProbe, 5000, 2000},
+};
+
+const OpCase *op_case(const std::string &name)
+{
+    for (const auto &c : kOpCases)
+        if (name == c.name)
+            return &c;
+    return nullptr;
+}
+
 const StreamCase *stream_case(const std::string &name)
 {
     for (const auto &c : kStreamCases)
@@ -283,7 +357,8 @@ bool read_scope()
                                         "ipa-replaced-before-factory", "replace-during-discovery",
                                         "worker-cgroup-sibling"};
     return !nonce.empty() && (std::find(std::begin(known), std::end(known), lab_case) != std::end(known) ||
-                              stream_case(lab_case) || rgb_case(lab_case) || lab_case == "ro-media-link");
+                              stream_case(lab_case) || rgb_case(lab_case) || op_case(lab_case) ||
+                              lab_case == "ro-media-link");
 }
 
 struct MediaNode {
@@ -561,9 +636,10 @@ long now_ms()
 // A tick, when given, runs at least every 50 ms while the line is awaited.
 bool read_line(int fd, std::string &line, int timeout_ms, const std::function<void()> &tick = {})
 {
+    constexpr size_t kMaxProtocolLine = 512;
     line.clear();
     const long deadline = now_ms() + timeout_ms;
-    while (line.size() < 256) {
+    while (line.size() < kMaxProtocolLine) {
         pollfd p {fd, POLLIN, 0};
         long left = deadline - now_ms();
         if (left <= 0)
@@ -862,8 +938,14 @@ bool write_reservation(const book2lab::Reservation &r)
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
     if (fd < 0)
         return false;
-    bool ok = write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size());
-    return close(fd) == 0 && ok && rename(tmp.c_str(), path.c_str()) == 0;
+    bool ok = write(fd, text.data(), text.size()) == static_cast<ssize_t>(text.size()) && fsync(fd) == 0;
+    if (close(fd) != 0 || !ok || rename(tmp.c_str(), path.c_str()) != 0)
+        return false;
+    int dir_fd = open(kReservationDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0)
+        return false;
+    bool synced = fsync(dir_fd) == 0;
+    return close(dir_fd) == 0 && synced;
 }
 
 // The guard's verdict is a label for the receipt, never evidence.
@@ -1782,6 +1864,18 @@ void reset_front_links(const book2lab::Reservation &contract, const book2lab::Re
     }
 }
 
+constexpr const char *kDevNull = "/dev/null";
+
+void add_dev_null_rule(std::vector<device_rule> &rules)
+{
+    // The launcher gives the helper /dev/null as descriptors 0 and 1 (spawn.rs): the group admits it too.
+    struct stat null {};
+    if (stat(kDevNull, &null) != 0 || !S_ISCHR(null.st_mode))
+        fail("DEV_NULL");
+    rules.push_back({major(null.st_rdev), minor(null.st_rdev),
+                     static_cast<short>(BPF_DEVCG_ACC_READ | BPF_DEVCG_ACC_WRITE)});
+}
+
 // An RGB case: reserve, bind the launches, set VBLANK, arm the faults, then launch and classify each.
 void run_rgb_case(const RgbCase &c, const std::vector<MediaNode> &media, const std::vector<book2lab::Snapshot> &tops)
 {
@@ -1851,12 +1945,7 @@ void run_rgb_case(const RgbCase &c, const std::vector<MediaNode> &media, const s
     std::vector<device_rule> rules;
     if (!grant(paths, rules))
         fail("GRANT");
-    // The launcher gives the helper /dev/null as descriptors 0 and 1 (spawn.rs): the group admits it too.
-    struct stat null {};
-    if (stat("/dev/null", &null) != 0 || !S_ISCHR(null.st_mode))
-        fail("DEV_NULL");
-    rules.push_back({major(null.st_rdev), minor(null.st_rdev),
-                     static_cast<short>(BPF_DEVCG_ACC_READ | BPF_DEVCG_ACC_WRITE)});
+    add_dev_null_rule(rules);
     if (!make_group(kWorkerGroup, rules))
         fail("GRANT");
     // The last supervisor record before the first launch: proof the observer logs in this boot.
@@ -2104,6 +2193,914 @@ void probe_ro_media_link(const std::vector<MediaNode> &media, const std::vector<
                               "signal=" + std::to_string(WTERMSIG(wstatus))));
 }
 
+// Stage C full-operation harness (/lab/capture-worker + /lab/rgb-helper).
+constexpr const char *kCaptureWorkerPath = "/lab/capture-worker";
+constexpr const char *kAttemptDir = "/run/book2-lab/attempt";
+constexpr const char *kOpWorkerLog = "/tmp/op-worker.log";
+constexpr const char *kIrSensor = "ov7251_4-0060";
+constexpr const char *kIrSensorDevName = "ov7251 4-0060";
+
+std::string sha256_hex_sv(std::string_view data)
+{
+    const auto digest =
+        book2lab::rgb::sha256(std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(data.data()), data.size()));
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (uint8_t b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0xf]);
+    }
+    return out;
+}
+
+struct OpticsState {
+    std::string emitter, detector, cutoff, no_seq;
+    int calibrated = -1, strobe = -1;
+    uint64_t seq = 0;
+};
+
+bool parse_optics(const std::string &raw, OpticsState &out)
+{
+    if (raw.empty() || raw.back() != '\n')
+        return false;
+    std::string line = raw;
+    line.pop_back();
+    const size_t seq_pos = line.rfind(" seq ");
+    if (seq_pos == std::string::npos || line.find('\n') != std::string::npos)
+        return false;
+    char em[16] {}, det[16] {}, cut[16] {};
+    unsigned long long seq = 0;
+    int cal = -1, st = -1;
+    if (std::sscanf(line.c_str(), "emitter %15s detector %15s calibrated %d cutoff %15s strobe %d seq %llu", em, det,
+                    &cal, cut, &st, &seq) != 6)
+        return false;
+    out.emitter = em;
+    out.detector = det;
+    out.calibrated = cal;
+    out.cutoff = cut;
+    out.strobe = st;
+    out.seq = seq;
+    out.no_seq = line.substr(0, seq_pos);
+    return true;
+}
+
+struct PortRow {
+    int port = -1;
+    std::string sensor;
+    int receiver = -1;
+    int backend = -1;
+};
+
+bool parse_ports_table(const std::string &raw, std::vector<PortRow> &rows)
+{
+    rows.clear();
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t end = raw.find('\n', pos);
+        if (end == std::string::npos)
+            return false;
+        const std::string line = raw.substr(pos, end - pos);
+        pos = end + 1;
+        PortRow row;
+        char sens[32] {};
+        if (std::sscanf(line.c_str(), "%d sensor=%31s receiver=%d backend=%d", &row.port, sens, &row.receiver,
+                        &row.backend) != 4)
+            return false;
+        row.sensor = sens;
+        rows.push_back(std::move(row));
+    }
+    return rows.size() == 4;
+}
+
+bool all_ports_idle(const std::vector<PortRow> &rows)
+{
+    if (rows.size() != 4)
+        return false;
+    for (const auto &r : rows)
+        if (r.sensor == "streaming" || r.receiver != 0 || r.backend != 0)
+            return false;
+    return true;
+}
+
+bool parse_effects_rows(const std::string &log, uint64_t &dropped,
+                        std::vector<std::pair<uint64_t, std::string>> &rows)
+{
+    rows.clear();
+    dropped = UINT64_MAX;
+    size_t pos = 0;
+    while (pos < log.size()) {
+        size_t end = log.find('\n', pos);
+        if (end == std::string::npos)
+            end = log.size();
+        const std::string line = log.substr(pos, end - pos);
+        pos = end + 1;
+        if (line.empty())
+            continue;
+        if (line.rfind("dropped ", 0) == 0) {
+            unsigned long long value = 0;
+            if (std::sscanf(line.c_str() + 8, "%llu", &value) != 1)
+                return false;
+            dropped = static_cast<uint64_t>(value);
+            continue;
+        }
+        unsigned long long seq = 0;
+        unsigned inst = 0;
+        int tgid = 0, used = 0;
+        if (std::sscanf(line.c_str(), "%llu %u %d %n", &seq, &inst, &tgid, &used) != 3 || used <= 0)
+            return false;
+        rows.emplace_back(seq, line.substr(static_cast<size_t>(used)));
+    }
+    return dropped != UINT64_MAX;
+}
+
+bool parse_open_counts(const std::string &raw, bool &all_zero, std::string &nonzero_csv)
+{
+    std::vector<std::string> nz;
+    all_zero = true;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t end = raw.find('\n', pos);
+        if (end == std::string::npos)
+            end = raw.size();
+        const std::string line = raw.substr(pos, end - pos);
+        pos = end + 1;
+        if (line.empty())
+            continue;
+        unsigned inst = 0;
+        char entity[64] {};
+        int count = -1;
+        if (std::sscanf(line.c_str(), "%u %63s %d", &inst, entity, &count) != 3 || count < 0)
+            return false;
+        if (count != 0) {
+            all_zero = false;
+            nz.push_back(std::string(entity) + "=" + std::to_string(count));
+        }
+    }
+    std::sort(nz.begin(), nz.end());
+    nonzero_csv.clear();
+    for (const auto &s : nz) {
+        if (!nonzero_csv.empty())
+            nonzero_csv += ",";
+        nonzero_csv += s;
+    }
+    if (nonzero_csv.empty())
+        nonzero_csv = "none";
+    return true;
+}
+
+bool dir_is_empty(const std::string &path)
+{
+    DIR *dir = opendir(path.c_str());
+    if (!dir)
+        return false;
+    bool empty = true;
+    while (dirent *ent = readdir(dir)) {
+        if (std::strcmp(ent->d_name, ".") != 0 && std::strcmp(ent->d_name, "..") != 0) {
+            empty = false;
+            break;
+        }
+    }
+    closedir(dir);
+    return empty;
+}
+
+void add_state_link(book2lab::Reservation &r, uint8_t ord, const char *role, const char *src, uint32_t src_pad,
+                    const char *dst, uint32_t dst_pad, uint32_t flags)
+{
+    book2lab::State s;
+    s.ordinal = ord;
+    s.kind = book2lab::State::Kind::Link;
+    s.role = role;
+    s.source = src;
+    s.source_pad = src_pad;
+    s.sink = dst;
+    s.sink_pad = dst_pad;
+    s.flags = flags;
+    r.states.push_back(std::move(s));
+}
+
+void add_front_links_state(book2lab::Reservation &r, uint8_t ord)
+{
+    add_state_link(r, ord, "cio2", "ov5693_2-0036", 0, "ipu3-csi2_0", 0, 0x1);
+    add_state_link(r, ord, "imgu", "ipu3-imgu_1_input", 0, "ipu3-imgu_1", 0, 0x1);
+    add_state_link(r, ord, "imgu", "ipu3-imgu_1", 3, "ipu3-imgu_1_viewfinder", 0, 0x1);
+    add_state_link(r, ord, "imgu", "ipu3-imgu_1_parameters", 0, "ipu3-imgu_1", 1, 0x1);
+    add_state_link(r, ord, "imgu", "ipu3-imgu_1", 4, "ipu3-imgu_1_3a_stat", 0, 0x1);
+}
+
+void add_ir_fmt_state(book2lab::Reservation &r, uint8_t ord)
+{
+    book2lab::State s;
+    s.ordinal = ord;
+    s.kind = book2lab::State::Kind::Format;
+    s.entity = kIrSensor;
+    s.pad = 0;
+    s.code = 0x200a;
+    s.width = 640;
+    s.height = 480;
+    r.states.push_back(std::move(s));
+}
+
+book2lab::Reservation build_op_reservation(const OpCase &c, const std::vector<MediaNode> &media,
+                                           const std::vector<book2lab::Snapshot> &tops)
+{
+    std::string text;
+    if (!read_file(kContractPath, text))
+        fail("CONTRACT");
+    std::optional<book2lab::Reservation> contract = book2lab::parse_contract(text);
+    if (!contract || !book2lab::check_front(*contract).ok || !book2lab::match_contract_graph(*contract, tops).ok)
+        fail("CONTRACT");
+    book2lab::Reservation r = *contract;
+    r.ir = book2lab::IrRoute {kIrSensor, "ipu3-csi2_1", "ipu3-cio2_1", 0x200a};
+    r.grants.push_back(kIrSensor);
+    r.grants.push_back("ipu3-csi2_1");
+    r.grants.push_back("ipu3-cio2_1");
+    if (!bind_reservation(r, media, tops))
+        fail("RESERVATION");
+    std::vector<uint32_t> rgb_ordinals;
+    if (std::string(c.route) == "ir-rgb-ir") {
+        add_ir_fmt_state(r, 1);
+        add_front_links_state(r, 2);
+        add_front_links_state(r, 3);
+        add_ir_fmt_state(r, 3);
+        rgb_ordinals = {2};
+    } else {
+        add_front_links_state(r, 1);
+        add_front_links_state(r, 2);
+        add_ir_fmt_state(r, 2);
+        add_front_links_state(r, 3);
+        rgb_ordinals = {1, 3};
+    }
+    if (mkdir(kReservationDir, 0755) != 0 && errno != EEXIST)
+        fail("JOURNAL");
+    std::map<uint32_t, std::pair<book2lab::BoundPath, book2lab::BoundPath>> bindings;
+    if (!book2lab::make_phase_bindings(kJournal, rgb_ordinals, kWorkerId, &bindings).ok)
+        fail("JOURNAL");
+    r.helper_bindings = bindings;
+    event("VBLANK " + set_front_vblank(r));
+    if (!write_reservation(r))
+        fail("RESERVATION_WRITE");
+    event("RESERVED");
+    return r;
+}
+
+void prearm_idle_strobe(const book2lab::Reservation &r)
+{
+    const book2lab::Node *sensor = nullptr;
+    for (const auto &n : r.nodes)
+        if (!n.media && n.entity == kIrSensor)
+            sensor = &n;
+    if (!sensor)
+        fail("PREARM_NODE");
+    const std::vector<device_rule> rules = {{sensor->major, sensor->minor,
+                                             static_cast<short>(BPF_DEVCG_ACC_READ | BPF_DEVCG_ACC_WRITE)}};
+    if (!make_group(kSensorGroup, rules) || enter_group(kSensorGroup, getpid()) != 0)
+        fail("PREARM_GROUP");
+    MediaNode node;
+    node.path = sensor->path;
+    node.major = sensor->major;
+    node.minor = sensor->minor;
+    node.inode = static_cast<ino_t>(sensor->inode);
+    const int fd = open_bracketed(node, O_RDWR);
+    v4l2_control set_ctrl {V4L2_CID_FLASH_STROBE_OE, 1};
+    v4l2_control get_ctrl {V4L2_CID_FLASH_STROBE_OE, 0};
+    const bool ok = fd >= 0 && ioctl(fd, VIDIOC_S_CTRL, &set_ctrl) == 0 &&
+                    ioctl(fd, VIDIOC_G_CTRL, &get_ctrl) == 0 && get_ctrl.value == 1;
+    if (fd >= 0)
+        close(fd);
+    if (enter_group(QUARANTINE, getpid()) != 0 || !ok)
+        fail("PREARM_STROBE");
+    event("STROBE_PREARMED 1");
+}
+
+void run_op_worker_probe(const book2lab::Reservation &r)
+{
+    const std::vector<DevNode> v4l2 = sysfs_v4l2();
+    auto dev_path = [&](const char *name) {
+        for (const auto &d : v4l2)
+            if (d.name == name)
+                return d.path;
+        fail("PROBE_NODES");
+    };
+    const std::string front_sensor = dev_path("ov5693 2-0036");
+    const std::string ir_sensor = dev_path(kIrSensorDevName);
+    const std::string ir_csi2 = dev_path("ipu3-csi2 1");
+    const std::string ir_video = dev_path("ipu3-cio2 1");
+    const std::string rear_sensor = dev_path("ov8865 3-0010");
+    const std::string ungranted_cio2 = dev_path("ipu3-cio2 2");
+    const std::string ungranted_imgu = dev_path("ipu3-imgu 0");
+
+    clear_audit();
+    // Child 1: worker cgroup + worker_op_filter() as uid 0 so DAC never masks cgroup EPERM.
+    int p1[2];
+    if (pipe2(p1, O_CLOEXEC) != 0)
+        fail("PROBE_PIPE");
+    std::vector<sock_filter> w_filter = book2lab::rgb::worker_op_filter();
+    if (w_filter.empty())
+        fail("PROBE_FILTER");
+    const pid_t pid1 = fork();
+    if (pid1 < 0)
+        fail("PROBE_FORK");
+    if (pid1 == 0) {
+        const std::string targets[7] = {front_sensor, ir_sensor, ir_video, kDevNull,
+                                        rear_sensor, ungranted_cio2, ungranted_imgu};
+        char out[8] = "???????";
+        if (lab_detach_console() != 0 || !lab_console_withheld() || enter_group(kWorkerGroup, getpid()) != 0 ||
+            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+            _exit(40);
+        sock_fprog prog = {static_cast<unsigned short>(w_filter.size()), w_filter.data()};
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+            _exit(41);
+        for (int i = 0; i < 7; i++) {
+            errno = 0;
+            const int fd = open(targets[i].c_str(), O_RDWR | O_CLOEXEC);
+            out[i] = fd >= 0 ? 'o' : errno == EPERM ? 'd' : errno == EACCES ? 'a' : 'e';
+            if (fd >= 0)
+                close(fd);
+        }
+        _exit(write(p1[1], out, 7) == 7 ? 0 : 42);
+    }
+    close(p1[1]);
+    g_op_workers.push_back(pid1);
+    g_worker = pid1;
+    char w_res[8] {};
+    int status1 = 0;
+    const bool ok1 = read(p1[0], w_res, 7) == 7 && waitpid(pid1, &status1, 0) == pid1 &&
+                     WIFEXITED(status1) && WEXITSTATUS(status1) == 0;
+    close(p1[0]);
+    if (!ok1)
+        fail("OP_PROBE_WORKER");
+    event(std::string("OP_PROBE_WORKER ") + w_res);
+    if (std::string(w_res) != "ooooddd")
+        fail("OP_PROBE_WORKER_RESULT");
+
+    // Child 2: helper sandbox (uid 65532 + helper_filter() + front-only Landlock).
+    int p2[2];
+    if (pipe2(p2, O_CLOEXEC) != 0)
+        fail("PROBE_PIPE");
+    const uint32_t first_rgb = r.helper_bindings.begin()->first;
+    const pid_t pid2 = fork();
+    if (pid2 < 0)
+        fail("PROBE_FORK");
+    if (pid2 == 0) {
+        const std::string targets[5] = {front_sensor, ir_sensor, ir_csi2, ir_video, rear_sensor};
+        char out[6] = "?????";
+        if (lab_detach_console() != 0 || !lab_console_withheld() || enter_group(kWorkerGroup, getpid()) != 0 ||
+            setgroups(0, nullptr) != 0 || setresgid(kWorkerId, kWorkerId, kWorkerId) != 0 ||
+            setresuid(kWorkerId, kWorkerId, kWorkerId) != 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            book2lab::rgb::enter_sandbox(r, first_rgb) != 0)
+            _exit(43);
+        for (int i = 0; i < 5; i++) {
+            errno = 0;
+            const int fd = open(targets[i].c_str(), O_RDWR | O_CLOEXEC);
+            out[i] = fd >= 0 ? 'o' : errno == EACCES ? 'a' : errno == EPERM ? 'd' : 'e';
+            if (fd >= 0)
+                close(fd);
+        }
+        _exit(write(p2[1], out, 5) == 5 ? 0 : 44);
+    }
+    close(p2[1]);
+    g_helpers.push_back(pid2);
+    char h_res[6] {};
+    int status2 = 0;
+    const bool ok2 = read(p2[0], h_res, 5) == 5 && waitpid(pid2, &status2, 0) == pid2 &&
+                     WIFEXITED(status2) && WEXITSTATUS(status2) == 0;
+    close(p2[0]);
+    if (!ok2)
+        fail("OP_PROBE_HELPER");
+    event(std::string("OP_PROBE_HELPER ") + h_res);
+    print_audit();
+    const bool helper_ok = h_res[0] == 'o' && h_res[1] == 'a' && h_res[2] == 'a' && h_res[3] == 'a' &&
+                           (h_res[4] == 'a' || h_res[4] == 'd');
+    if (!helper_ok)
+        fail("OP_PROBE_HELPER_RESULT");
+    event("PROBE_PASS");
+}
+
+bool read_attempt_files(std::vector<std::string> &files)
+{
+    files.clear();
+    DIR *dir = opendir(kAttemptDir);
+    if (!dir)
+        return false;
+    while (dirent *ent = readdir(dir)) {
+        if (std::strcmp(ent->d_name, ".") != 0 && std::strcmp(ent->d_name, "..") != 0)
+            files.emplace_back(ent->d_name);
+    }
+    closedir(dir);
+    std::sort(files.begin(), files.end());
+    return true;
+}
+
+void emit_op_receipts(const std::vector<std::string> &files)
+{
+    for (const auto &name : files) {
+        if (name.rfind("receipt.", 0) != 0)
+            continue;
+        std::string body;
+        if (!read_file(std::string(kAttemptDir) + "/" + name, body))
+            fail("OP_RECEIPT_READ");
+        std::string ord_s = name.substr(8);
+        std::string kind, outcome, armed, formats;
+        int nframes = -1, prev_seq = -1, frame_rows = 0;
+        size_t pos = 0;
+        while (pos < body.size()) {
+            size_t end = body.find('\n', pos);
+            if (end == std::string::npos)
+                end = body.size();
+            const std::string line = body.substr(pos, end - pos);
+            pos = end + 1;
+            if (line.rfind("phase ", 0) == 0) {
+                char k[16] {};
+                int ord = 0;
+                if (std::sscanf(line.c_str(), "phase %d %15s", &ord, k) != 2)
+                    fail("OP_RECEIPT_PARSE");
+                kind = k;
+            } else if (line.rfind("outcome ", 0) == 0) {
+                outcome = line.substr(8);
+            } else if (line.rfind("frames ", 0) == 0) {
+                nframes = std::atoi(line.c_str() + 7);
+            } else if (line.rfind("armed ", 0) == 0) {
+                armed = line.substr(6);
+            } else if (line.rfind("formats ", 0) == 0) {
+                formats = line.substr(8);
+            } else if (line.rfind("frame ", 0) == 0) {
+                unsigned seq = 0;
+                unsigned long long ts = 0;
+                char hex[72] {};
+                if (std::sscanf(line.c_str(), "frame %u %llu %71s", &seq, &ts, hex) != 3 ||
+                    std::strlen(hex) != 64 ||
+                    static_cast<int>(seq) <= prev_seq)
+                    fail("OP_RECEIPT_FRAME");
+                prev_seq = static_cast<int>(seq);
+                frame_rows++;
+            }
+        }
+        if (kind.empty() || outcome.empty() || nframes < 0 || frame_rows != nframes)
+            fail("OP_RECEIPT_INVALID");
+        std::string summary = "OP_RECEIPT " + ord_s + " kind=" + kind + " outcome=" + outcome +
+                              " frames=" + std::to_string(nframes);
+        if (kind == "ir")
+            summary += " armed=" + armed + " formats=" + formats;
+        event(summary);
+    }
+}
+
+void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::string &op_line, bool is_second)
+{
+    const std::string expected_digest = sha256_hex_sv(op_line);
+    const std::string pfx = is_second ? "OP_WORKER2_" : "OP_";
+
+    clear_audit();
+    int to_w[2], from_w[2], input[2];
+    if (pipe2(to_w, O_CLOEXEC) != 0 || pipe2(from_w, O_CLOEXEC) != 0 || pipe2(input, O_CLOEXEC) != 0)
+        fail("OP_PIPE");
+    const int log = open(kOpWorkerLog, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    std::vector<sock_filter> filter = book2lab::rgb::worker_op_filter();
+    if (log < 0 || filter.empty())
+        fail("OP_LAUNCH");
+    const pid_t pid = fork();
+    if (pid < 0)
+        fail("OP_FORK");
+    if (pid == 0) {
+        const int sources[5] = {input[0], log, log, to_w[0], from_w[1]};
+        const int targets[5] = {0, 1, 2, 4, 5};
+        int high[5];
+        for (int i = 0; i < 5; i++)
+            if ((high[i] = fcntl(sources[i], F_DUPFD_CLOEXEC, 100 + i)) < 0)
+                _exit(20);
+        for (int i = 0; i < 5; i++)
+            if (dup2(high[i], targets[i]) != targets[i])
+                _exit(21);
+        close(3);
+        if (enter_group(kWorkerGroup, getpid()) != 0 || syscall(SYS_close_range, 6U, ~0U, 0U) != 0 ||
+            setgroups(0, nullptr) != 0 || setresgid(kWorkerId, kWorkerId, kWorkerId) != 0 ||
+            setresuid(kWorkerId, kWorkerId, kWorkerId) != 0 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+            _exit(22);
+        sock_fprog prog = {static_cast<unsigned short>(filter.size()), filter.data()};
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+            _exit(23);
+        char prog_name[] = "capture-worker";
+        char lc[] = "LC_ALL=C";
+        char *argv[] = {prog_name, nullptr};
+        char *envp[] = {lc, nullptr};
+        execve(kCaptureWorkerPath, argv, envp);
+        _exit(24);
+    }
+    for (int fd : {to_w[0], from_w[1], input[0], input[1], log})
+        close(fd);
+    const int w_wr = to_w[1], w_rd = from_w[0];
+    if (is_second)
+        g_op_workers2.push_back(pid);
+    else
+        g_op_workers.push_back(pid);
+    g_worker = pid;
+
+    auto reply_worker = [&](const std::string &msg, const char *err_tag, const std::string &ev = {}) {
+        if (!ev.empty())
+            event(ev);
+        drain_console();
+        if (!tell(w_wr, msg.c_str()))
+            worker_fail(err_tag);
+    };
+
+    std::string line;
+    if (!read_line(w_rd, line, 30000) || line != "ready")
+        worker_fail("OP_NOT_READY");
+    if (write(w_wr, (op_line + "\n").data(), op_line.size() + 1) != static_cast<ssize_t>(op_line.size() + 1))
+        worker_fail("OP_SEND_OP");
+    if (!read_line(w_rd, line, 15000) || line != "operation-accepted " + expected_digest)
+        worker_fail("OP_DIGEST_OR_ACCEPT");
+    auto snapshot_phase_baseline = [&]() -> uint64_t {
+        std::string cur_effects;
+        uint64_t dropped = 0;
+        std::vector<std::pair<uint64_t, std::string>> rows;
+        if (!read_file(std::string(kDebug) + "/effects", cur_effects) ||
+            !parse_effects_rows(cur_effects, dropped, rows))
+            worker_fail("OP_EFFECTS");
+        return rows.empty() ? 0 : rows.back().first;
+    };
+    uint64_t phase_start_seq = snapshot_phase_baseline();
+    reply_worker("go", "OP_SEND_GO", pfx + "ACCEPTED");
+    int cur_ord = 0;
+    bool cur_armed = false;
+    bool terminated_by_hold = false;
+    std::set<std::string> armed_tokens_seen;
+    std::vector<int> non_helper_tgids;
+    for (pid_t p : g_op_workers)
+        non_helper_tgids.push_back(p);
+    for (pid_t p : g_op_workers2)
+        non_helper_tgids.push_back(p);
+    for (pid_t p : g_helpers)
+        non_helper_tgids.push_back(p);
+
+    const std::string armed_str(c.armed);
+    auto is_ord_armed = [&](int ord) -> bool {
+        const std::string o = std::to_string(ord);
+        return armed_str == o || armed_str.find(o + ",") != std::string::npos ||
+               armed_str.find("," + o) != std::string::npos;
+    };
+
+    for (;;) {
+        if (!read_line(w_rd, line, 120000))
+            worker_fail("OP_PROTOCOL_TIMEOUT");
+        if (line == "attempt-recorded") {
+            event(pfx + "ATTEMPT_RECORDED");
+        } else if (line.rfind("phase-begin ", 0) == 0) {
+            int ord = 0;
+            char kind[16] {};
+            if (std::sscanf(line.c_str(), "phase-begin %d %15s", &ord, kind) != 2)
+                worker_fail("OP_PHASE_BEGIN_PARSE");
+            cur_ord = ord;
+            cur_armed = is_ord_armed(ord);
+            event("OP_PHASE_BEGIN " + std::to_string(ord) + " " + kind);
+        } else if (line.rfind("arm-request ", 0) == 0) {
+            int ord = 0;
+            if (std::sscanf(line.c_str(), "arm-request %d", &ord) != 1)
+                worker_fail("OP_ARM_REQ_PARSE");
+            if (c.action == OpAction::WithholdClearance) {
+                event("OP_CLEARANCE_WITHHELD " + std::to_string(ord));
+            } else if (c.action == OpAction::DenyClearance) {
+                reply_worker("deny " + std::to_string(ord) + " clearance-denied", "OP_SEND_DENY",
+                             "OP_CLEARANCE_DENIED " + std::to_string(ord) + " clearance-denied");
+            } else {
+                std::string raw_opt;
+                OpticsState opt;
+                if (!read_file(std::string(kDebug) + "/model-optics", raw_opt) || !parse_optics(raw_opt, opt))
+                    worker_fail("OP_OPTICS");
+                if (opt.calibrated != 1) {
+                    reply_worker("deny " + std::to_string(ord) + " detector-uncalibrated", "OP_SEND_DENY",
+                                 "OP_CLEARANCE_DENIED " + std::to_string(ord) + " detector-uncalibrated");
+                } else if (opt.emitter != "dark" || opt.cutoff != "released" || opt.strobe != 0) {
+                    reply_worker("deny " + std::to_string(ord) + " optics-not-ready", "OP_SEND_DENY",
+                                 "OP_CLEARANCE_DENIED " + std::to_string(ord) + " optics-not-ready");
+                } else {
+                    const std::string tok = nonce.substr(0, 14) + "0" + std::to_string(ord);
+                    if (!armed_tokens_seen.insert(tok).second)
+                        worker_fail("OP_DUPLICATE_CLEARANCE");
+                    reply_worker("clear " + std::to_string(ord) + " " + tok, "OP_SEND_CLEAR",
+                                 "OP_CLEARED " + std::to_string(ord) + " " + tok);
+                }
+            }
+        } else if (line.rfind("arm-recorded ", 0) == 0) {
+            int ord = 0;
+            char hex[72] {};
+            if (std::sscanf(line.c_str(), "arm-recorded %d %71s", &ord, hex) != 2 || std::strlen(hex) != 64)
+                worker_fail("OP_ARM_REC_PARSE");
+            std::string arm_bytes;
+            if (!read_file(std::string(kAttemptDir) + "/arm." + std::to_string(ord), arm_bytes))
+                worker_fail("OP_ARM_READ");
+            const std::string want = sha256_hex_sv(arm_bytes);
+            if (want != hex)
+                worker_fail("OP_ARM_DIGEST_MISMATCH");
+            event("OP_ARM_VERIFIED " + std::to_string(ord) + " " + want);
+        } else if (line == "ports-query") {
+            if (c.action == OpAction::PortsBusy || (c.action == OpAction::SecondLaunchAfterFault && !is_second)) {
+                reply_worker("ports-busy cio2-0", "OP_SEND_PORTS", "OP_PORTS_BUSY cio2-0");
+            } else {
+                std::string raw_ports;
+                std::vector<PortRow> rows;
+                if (!read_file(std::string(kDebug) + "/ports", raw_ports) || !parse_ports_table(raw_ports, rows))
+                    worker_fail("OP_PORTS_READ");
+                int busy_port = -1;
+                for (const auto &pr : rows) {
+                    if (pr.port == 1)
+                        continue; // IR port still streams until STREAMOFF after ports-idle.
+                    if (pr.sensor == "streaming" || pr.receiver != 0 || pr.backend != 0) {
+                        busy_port = pr.port;
+                        break;
+                    }
+                }
+                if (busy_port >= 0) {
+                    const std::string port_name = "cio2-" + std::to_string(busy_port);
+                    reply_worker("ports-busy " + port_name, "OP_SEND_PORTS", "OP_PORTS_BUSY " + port_name);
+                } else {
+                    reply_worker("ports-idle", "OP_SEND_PORTS", "OP_PORTS_IDLE");
+                }
+            }
+        } else if (line.rfind("phase-end ", 0) == 0) {
+            int ord = 0;
+            char kind_buf[16] {}, out_buf[72] {};
+            if (std::sscanf(line.c_str(), "phase-end %d %15s %71s", &ord, kind_buf, out_buf) != 3)
+                worker_fail("OP_PHASE_END_PARSE");
+            const std::string kind(kind_buf), outcome(out_buf);
+            event("OP_PHASE_END " + std::to_string(ord) + " " + kind + " " + outcome);
+
+            std::string cur_effects, raw_ports, raw_counts, raw_opt;
+            uint64_t dropped = 0;
+            std::vector<std::pair<uint64_t, std::string>> rows;
+            std::vector<PortRow> port_rows;
+            OpticsState opt;
+            bool counts_zero = false;
+            std::string counts_nz;
+            if (!read_file(std::string(kDebug) + "/effects", cur_effects) ||
+                !parse_effects_rows(cur_effects, dropped, rows) ||
+                !read_file(std::string(kDebug) + "/ports", raw_ports) || !parse_ports_table(raw_ports, port_rows) ||
+                !read_file(std::string(kDebug) + "/open_counts", raw_counts) ||
+                !parse_open_counts(raw_counts, counts_zero, counts_nz) ||
+                !read_file(std::string(kDebug) + "/model-optics", raw_opt) || !parse_optics(raw_opt, opt))
+                worker_fail("OP_OBSERVER_READ");
+
+            if (dropped != 0) {
+                reply_worker("hold observer-dropped", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD observer-dropped");
+                continue;
+            }
+            bool saw_halt_never = false, saw_rx_stuck = false, saw_short_frame = false;
+            bool saw_lit = false, saw_det_on = false, saw_dark = false, saw_det_off = false;
+            for (const auto &[seq, txt] : rows) {
+                if (seq <= phase_start_seq)
+                    continue;
+                if (txt.find("fault dma-halt-never fired") != std::string::npos)
+                    saw_halt_never = true;
+                if (txt.find("fault receiver-disable-stuck fired") != std::string::npos)
+                    saw_rx_stuck = true;
+                if (txt.find("model-optics emitter lit") != std::string::npos)
+                    saw_lit = true;
+                if (txt.find("model-optics detector on") != std::string::npos)
+                    saw_det_on = true;
+                if (txt.find("model-optics emitter dark") != std::string::npos)
+                    saw_dark = true;
+                if (txt.find("model-optics detector off") != std::string::npos)
+                    saw_det_off = true;
+                unsigned fn = 0, slot = 0, nbytes = 0;
+                if (std::sscanf(txt.c_str(), "dma 1 frame %u done slot %u bytes %u", &fn, &slot, &nbytes) == 3 &&
+                    nbytes != 399360U)
+                    saw_short_frame = true;
+            }
+            if (kind == "ir") {
+                if (!all_ports_idle(port_rows) || saw_halt_never || saw_rx_stuck) {
+                    reply_worker("hold stop-unconfirmed", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD stop-unconfirmed");
+                    continue;
+                }
+                if (saw_short_frame) {
+                    reply_worker("hold short-frame", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD short-frame");
+                    continue;
+                }
+                if (cur_armed && ord == cur_ord && outcome == "done") {
+                    if (!saw_lit || !saw_det_on || !saw_dark || !saw_det_off || opt.emitter != "dark" ||
+                        opt.detector != "off" || opt.strobe != 0) {
+                        reply_worker("hold optics-mismatch", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD optics-mismatch");
+                        continue;
+                    }
+                }
+                const bool post_buffers_outcome =
+                    outcome == "done" || outcome == "refused-at-queue" || outcome == "refused-at-start" ||
+                    outcome == "refused-at-clearance" || outcome == "refused-at-arm" ||
+                    outcome == "refused-at-capture" || outcome == "refused-at-readback";
+                const bool pre_stream_refusal =
+                    outcome == "refused-at-topology" || outcome == "refused-at-bind" ||
+                    outcome == "refused-at-control-preflight" || outcome == "refused-at-undo-record" ||
+                    outcome == "refused-at-enable-link" || outcome == "refused-at-sensor-format" ||
+                    outcome == "refused-at-receiver-format" || outcome == "refused-at-video-format" ||
+                    outcome == "refused-at-buffers";
+                const bool ir_handles_ok =
+                    (post_buffers_outcome && counts_nz == "ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1") ||
+                    (pre_stream_refusal && counts_zero);
+                if (!ir_handles_ok) {
+                    reply_worker("hold open-handles", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD open-handles");
+                    continue;
+                }
+                if (c.action == OpAction::AddEntityBeforeConfirm1 && ord == 1) {
+                    if (!write_file(std::string(kDebug) + "/control", "add-entity\n"))
+                        worker_fail("CONTROL_ADD_ENTITY");
+                    event("ENTITY_ADDED");
+                }
+                phase_start_seq = snapshot_phase_baseline();
+                reply_worker("phase-confirmed " + std::to_string(ord), "OP_SEND_CONFIRM");
+            } else if (kind == "rgb") {
+                if (const auto ht =
+                        book2lab::rgb_launch_helper_tgid(cur_effects, phase_start_seq, pid, non_helper_tgids)) {
+                    g_helpers.push_back(*ht);
+                    non_helper_tgids.push_back(*ht);
+                }
+                const auto it = r.helper_bindings.find(static_cast<uint32_t>(ord));
+                if (it == r.helper_bindings.end())
+                    worker_fail("OP_RGB_BINDING");
+                struct stat vst {};
+                const bool empty = dir_is_empty(it->second.first.path);
+                const bool same = lstat(it->second.second.path.c_str(), &vst) == 0 && S_ISREG(vst.st_mode) &&
+                                  vst.st_ino == it->second.second.inode &&
+                                  vst.st_dev == makedev(it->second.second.major, it->second.second.minor);
+                event("OP_RGB_BOUND " + std::to_string(ord) + " home=" + (empty ? "empty" : "nonempty") +
+                      " verdict=" + (same ? "same" : "changed"));
+                if (!empty || !same) {
+                    reply_worker("hold bound-changed", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD bound-changed");
+                    continue;
+                }
+                if (!counts_zero || !all_ports_idle(port_rows) || saw_halt_never || saw_rx_stuck) {
+                    reply_worker("hold stop-unconfirmed", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD stop-unconfirmed");
+                    continue;
+                }
+                if (c.action == OpAction::ArmLinkRestoreFail && ord == 3) {
+                    if (!write_file(std::string(kDebug) + "/control", "fault link-restore-fail\n"))
+                        worker_fail("FAULT_ARM");
+                    event("FAULT_ARMED link-restore-fail");
+                }
+                phase_start_seq = snapshot_phase_baseline();
+                reply_worker("phase-confirmed " + std::to_string(ord), "OP_SEND_CONFIRM");
+            } else {
+                worker_fail("OP_PHASE_KIND");
+            }
+        } else if (line == "graph-restored") {
+            event("OP_GRAPH_RESTORED");
+        } else if (line == "release-request") {
+            std::string cur_effects, raw_ports, raw_counts, raw_opt;
+            uint64_t dropped = 0;
+            std::vector<std::pair<uint64_t, std::string>> rows;
+            std::vector<PortRow> port_rows;
+            OpticsState opt;
+            bool counts_zero = false;
+            std::string counts_nz;
+            std::vector<MediaNode> cur_media;
+            std::vector<book2lab::Snapshot> live_tops;
+            const bool read_ok = read_file(std::string(kDebug) + "/effects", cur_effects) &&
+                                 parse_effects_rows(cur_effects, dropped, rows) &&
+                                 read_file(std::string(kDebug) + "/ports", raw_ports) &&
+                                 parse_ports_table(raw_ports, port_rows) &&
+                                 read_file(std::string(kDebug) + "/open_counts", raw_counts) &&
+                                 parse_open_counts(raw_counts, counts_zero, counts_nz) &&
+                                 read_file(std::string(kDebug) + "/model-optics", raw_opt) &&
+                                 parse_optics(raw_opt, opt) && sysfs_media(cur_media) &&
+                                 read_media(cur_media, live_tops);
+            const bool clean = read_ok && dropped == 0 && counts_zero && all_ports_idle(port_rows) &&
+                               opt.emitter == "dark" && opt.detector == "off" && opt.strobe == 0 &&
+                               book2lab::match_contract_graph(r, live_tops).ok;
+            if (!clean) {
+                reply_worker("hold release-check-failed", "OP_SEND_HOLD",
+                             "OP_SUPERVISOR_HOLD release-check-failed");
+            } else {
+                reply_worker("released", "OP_SEND_RELEASED", "OP_RELEASED");
+            }
+        } else if (line == "complete" || line.rfind("refused ", 0) == 0) {
+            event(pfx + "END " + line);
+            break;
+        } else if (line.rfind("hold ", 0) == 0) {
+            terminated_by_hold = true;
+            event(pfx + "END " + line);
+            std::string raw_opt;
+            OpticsState opt;
+            if (!read_file(std::string(kDebug) + "/model-optics", raw_opt) || !parse_optics(raw_opt, opt))
+                worker_fail("OP_OPTICS");
+            if (opt.emitter == "lit" || opt.strobe == 1) {
+                if (!write_file(std::string(kDebug) + "/control", "cutoff engage\n"))
+                    worker_fail("CUTOFF_ENGAGE");
+                std::string after_raw;
+                OpticsState after_opt;
+                if (!read_file(std::string(kDebug) + "/model-optics", after_raw) || !parse_optics(after_raw, after_opt))
+                    worker_fail("OP_OPTICS");
+                event("OPTICS_AFTER_CUTOFF " + after_opt.no_seq);
+                if (after_opt.cutoff == "engaged" && after_opt.emitter == "dark")
+                    event("CUTOFF_ENGAGED");
+                else
+                    event("HOLD cutoff-missing");
+            }
+            int wstatus = 0;
+            const bool alive = waitpid(pid, &wstatus, WNOHANG) == 0;
+            event(pfx + (is_second ? "ALIVE " : "PARKED_ALIVE ") + (alive ? "1" : "0"));
+            std::string raw_counts, counts_nz;
+            bool counts_zero = false;
+            if (!read_file(std::string(kDebug) + "/open_counts", raw_counts) ||
+                !parse_open_counts(raw_counts, counts_zero, counts_nz))
+                worker_fail("OP_OPEN_COUNTS");
+            event((is_second ? "OP_WORKER2_OPEN_COUNTS " : "OPEN_COUNTS_PARKED ") + counts_nz);
+            kill(pid, SIGKILL);
+            waitpid(pid, &wstatus, 0);
+            break;
+        } else {
+            worker_fail("OP_UNKNOWN_WORKER_LINE");
+        }
+    }
+    close(w_wr);
+    close(w_rd);
+    if (!terminated_by_hold) {
+        int wstatus = 0;
+        const long deadline = now_ms() + 30000;
+        pid_t done = 0;
+        while ((done = waitpid(pid, &wstatus, WNOHANG)) == 0 && now_ms() < deadline)
+            poll(nullptr, 0, 50);
+        if (done != pid) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &wstatus, 0);
+            worker_fail("OP_WORKER_EXIT_TIMEOUT");
+        }
+        event(pfx + (is_second ? "EXITED " : "WORKER_EXITED ") +
+              (WIFEXITED(wstatus) ? std::to_string(WEXITSTATUS(wstatus)) :
+                                    "signal=" + std::to_string(WTERMSIG(wstatus))));
+    }
+    std::string log_text;
+    if (read_file(kOpWorkerLog, log_text) && !log_text.empty()) {
+        size_t pos = log_text.size() > 6000 ? log_text.size() - 6000 : 0;
+        while (pos < log_text.size()) {
+            size_t end = log_text.find('\n', pos);
+            if (end == std::string::npos)
+                end = log_text.size();
+            event("WORKERLOG " + book2lab::escape_log_line(log_text.substr(pos, end - pos)));
+            pos = end + 1;
+        }
+    }
+    print_audit();
+}
+
+void run_op_case(const OpCase &c, const std::vector<MediaNode> &media, const std::vector<book2lab::Snapshot> &tops)
+{
+    const book2lab::Reservation r = build_op_reservation(c, media, tops);
+    if (mkdir(kAttemptDir, 0700) != 0 || chown(kAttemptDir, kWorkerId, kWorkerId) != 0 ||
+        chmod(kAttemptDir, 0700) != 0)
+        fail("ATTEMPT_DIR");
+    if (c.calibrate) {
+        if (!write_file(std::string(kDebug) + "/control", "detector calibrate\n"))
+            fail("CONTROL_CALIBRATE");
+        event("DETECTOR_CALIBRATED");
+    }
+    if (c.action == OpAction::PrearmIdleStrobe)
+        prearm_idle_strobe(r);
+    for (const auto &fault : c.faults) {
+        if (!write_file(std::string(kDebug) + "/control", "fault " + fault + "\n"))
+            fail("FAULT_ARM");
+        event("FAULT_ARMED " + fault);
+    }
+    std::vector<std::string> paths;
+    for (const auto &node : r.nodes)
+        paths.push_back(node.path);
+    std::vector<device_rule> rules;
+    if (!grant(paths, rules))
+        fail("GRANT");
+    add_dev_null_rule(rules);
+    if (!make_group(kWorkerGroup, rules))
+        fail("GRANT");
+    if (!write_file(std::string(kDebug) + "/control", "canary\n"))
+        fail("CONTROL_CANARY");
+    if (c.action == OpAction::SandboxProbe) {
+        run_op_worker_probe(r);
+        return;
+    }
+    const std::string op_line = std::string("operation v1 route=") + c.route + " nonce=" + nonce +
+                                " reservation=/run/book2-lab/reservation journal=/run/book2-lab/attempt"
+                                " helper=/lab/rgb-helper armed=" + c.armed +
+                                " rgb-mode=sim-1280x960 rgb-frames=16 rgb-deadline-ms=30000"
+                                " ir-frames=8 ir-exposure=24 ir-gain=32"
+                                " ir-first-frame-ms=3000 ir-frame-ms=" + std::to_string(c.ir_frame_ms) +
+                                " clearance-ms=" + std::to_string(c.clearance_ms) +
+                                " phase-confirm-ms=10000 ports-ms=5000 control-ms=10000 helper-uid=0";
+    run_op_session(c, r, op_line, false);
+    if (c.action == OpAction::SecondLaunchAfterFault || c.action == OpAction::SecondLaunchAfterComplete)
+        run_op_session(c, r, op_line, true);
+    std::vector<std::string> files;
+    if (!read_attempt_files(files))
+        fail("OP_ATTEMPT_LIST");
+    std::string files_csv;
+    for (const auto &f : files) {
+        if (!files_csv.empty())
+            files_csv += ",";
+        files_csv += f;
+    }
+    event("OP_ATTEMPT_FILES " + (files_csv.empty() ? std::string("none") : files_csv));
+    emit_op_receipts(files);
+    g_worker = 0;
+    observe_model();
+}
+
 } // namespace
 
 int main()
@@ -2164,6 +3161,8 @@ int main()
         run_stream_case(*c, nodes, tops);
     } else if (const RgbCase *rgb = rgb_case(lab_case)) {
         run_rgb_case(*rgb, nodes, tops);
+    } else if (const OpCase *op = op_case(lab_case)) {
+        run_op_case(*op, nodes, tops);
     } else if (lab_case == "ro-media-link") {
         probe_ro_media_link(nodes, tops);
     } else {

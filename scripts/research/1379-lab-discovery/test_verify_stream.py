@@ -62,6 +62,8 @@ def reverify_receipt(directory):
         verdict = rd.check_discovery(text, header[1], case, 0, digests.pop() if digests else "0" * 64)
     elif case in rd.RGB_CASES:
         verdict = rd.check_rgb(text, header[1], case, 0)
+    elif case in rd._op().OP_CASES:
+        verdict = rd._op().check_op(text, header[1], case, 0)
     else:
         verdict = vs.check_stream(text, header[1], case, 0)
     if list(verdict.events + verdict.effects) != body:
@@ -1420,7 +1422,8 @@ int main()
                             ("g++", "-std=c++20", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror", "-I", str(boot),
                              "-I", str(rd.HERE / "guest"), "-I", str(rd.HERE / "lab"), "-I", str(rd.HERE / "rgb-helper"),
                              str(path), str(rd.HERE / "lab" / "lab_contract.cpp"),
-                             str(rd.HERE / "rgb-helper" / "rgb_helper_sandbox.cpp"), str(cgroup), "-o", str(binary))):
+                             str(rd.HERE / "rgb-helper" / "rgb_helper_sandbox.cpp"),
+                             str(rd.HERE / "rgb-helper" / "rgb_helper_output.cpp"), str(cgroup), "-o", str(binary))):
                 build = subprocess.run(command, capture_output=True, text=True, timeout=180)
                 self.assertEqual(build.returncode, 0, build.stderr)
             run = subprocess.run((str(binary),), capture_output=True, text=True, timeout=10, env={"PATH": "/usr/bin"})

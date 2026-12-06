@@ -8,7 +8,11 @@
 //! the pinned `ipu3-cio2` registers (`ipu3-cio2.c:1561` and `:1506`).
 
 use std::fmt;
+use std::fs;
 use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -412,6 +416,15 @@ pub trait NodeFactory {
     ///
     /// The open or identity check error.
     fn open_node(&self, bind: &BindNode) -> io::Result<Box<dyn NodeIo>>;
+
+    /// Whether `path`, not followed if a symlink, names the reserved device
+    /// node `(major, minor, inode)` without opening it.
+    fn same_node(&self, path: &Path, major: u32, minor: u32, inode: u64) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            let rdev = meta.rdev();
+            (libc::major(rdev), libc::minor(rdev), meta.ino()) == (major, minor, inode)
+        })
+    }
 }
 
 /// Time on `CLOCK_MONOTONIC`.
@@ -448,37 +461,55 @@ impl Clock for crate::testing::FakeClock {
     }
 }
 
-/// Open nodes held so their descriptors stay open: closing a video node
-/// would make the kernel stop its stream. Dropping it closes them and
-/// issues no ioctl. The buffer mappings of a held burst stay mapped: a
-/// [`Mapping`] unmaps nothing when dropped, and a hold never unmaps.
+/// Open nodes and process handles held so their descriptors stay open:
+/// closing a video node would make the kernel stop its stream, and keeping
+/// an unreaped helper's pidfd retains its process handle. Dropping it closes
+/// them and issues no ioctl. The buffer mappings of a held burst stay
+/// mapped: a [`Mapping`] unmaps nothing when dropped, and a hold never unmaps.
 pub struct Parked {
     nodes: Vec<Box<dyn NodeIo>>,
+    fds: Vec<OwnedFd>,
 }
 
 impl Parked {
     /// Takes ownership of `nodes`.
     #[must_use]
     pub fn new(nodes: Vec<Box<dyn NodeIo>>) -> Self {
-        Self { nodes }
+        Self {
+            nodes,
+            fds: Vec::new(),
+        }
     }
 
-    /// Moves `other`'s nodes into `self`, leaving `other` empty, so that
-    /// dropping `other` afterwards closes nothing.
+    /// Retains an extra owned file descriptor (such as an unreaped child's
+    /// pidfd) alongside any parked device nodes.
+    pub fn park_fd(&mut self, fd: OwnedFd) {
+        self.fds.push(fd);
+    }
+
+    /// Moves `other`'s nodes and descriptors into `self`, leaving `other`
+    /// empty, so that dropping `other` afterwards closes nothing.
     pub fn absorb(&mut self, mut other: Parked) {
         self.nodes.append(&mut other.nodes);
+        self.fds.append(&mut other.fds);
     }
 
-    /// How many nodes are held.
+    /// How many device nodes are held.
     #[must_use]
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
-    /// Whether no node is held.
+    /// How many extra descriptors (such as pidfds) are held.
+    #[must_use]
+    pub fn fd_len(&self) -> usize {
+        self.fds.len()
+    }
+
+    /// Whether neither a node nor a descriptor is held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.nodes.is_empty() && self.fds.is_empty()
     }
 }
 
@@ -486,6 +517,7 @@ impl fmt::Debug for Parked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Parked")
             .field("nodes", &self.nodes.len())
+            .field("fds", &self.fds.len())
             .finish()
     }
 }

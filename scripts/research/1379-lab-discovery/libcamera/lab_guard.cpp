@@ -200,7 +200,7 @@ int Guard::admitOpen(const std::string &path, int flags, const Node **node)
 		return core_.refuse(core_.latch());
 	const Node *match = nullptr;
 	for (const Node &n : core_.reservation()->nodes)
-		if (n.path == path)
+		if (n.path == path && ::book2lab::is_front_node(*core_.reservation(), n))
 			match = &n;
 	if (!match)
 		return core_.refuse("unreserved-open");

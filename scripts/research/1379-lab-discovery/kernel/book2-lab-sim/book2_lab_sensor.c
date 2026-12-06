@@ -49,6 +49,7 @@ static DEFINE_MUTEX(book2_lab_optics_lock);
 static struct {
 	bool lit, detector, calibrated, cutoff;
 	bool cutoff_missing, absent_armed, absent;	/* the two faults: armed, and fired and lasting */
+	bool strobe_disarm_fail;
 	u64 seq;	/* the last model-optics record */
 } book2_lab_optics;
 /* The armed sensor faults, for the sensors of one CIO2 device. */
@@ -195,19 +196,27 @@ static void book2_lab_optics_settle(void)
 	book2_lab_optics_update();
 }
 
-void book2_lab_sensor_strobe(struct lab_sensor *s, bool on)
+int book2_lab_sensor_strobe(struct lab_sensor *s, bool on)
 {
 	guard(mutex)(&book2_lab_optics_lock);
+	if (!on && READ_ONCE(s->power) == LAB_SENSOR_STREAMING &&
+	    book2_lab_optics.strobe_disarm_fail) {
+		book2_lab_optics.strobe_disarm_fail = false;
+		book2_lab_record(s->dev, "fault strobe-disarm-fail fired");
+		book2_lab_dev_record(s->dev, s->name, "sensor", "strobe disarm failed");
+		return -EIO;
+	}
 	s->strobe_cached = on;
 	if (READ_ONCE(s->power) != LAB_SENSOR_STREAMING) {
 		/* Idle: the backport writes no register and keeps the value for the next s_stream(1). */
 		book2_lab_dev_record(s->dev, s->name, "sensor", "strobe cached=%d write=none", on);
-		return;
+		return 0;
 	}
 	s->strobe_reg = on;
 	book2_lab_dev_record(s->dev, s->name, "sensor", "strobe cached=%d write=%s", on,
 			     on ? "on" : "off");
 	book2_lab_optics_update();
+	return 0;
 }
 
 int book2_lab_optics_arm(const char *name)
@@ -217,6 +226,8 @@ int book2_lab_optics_arm(const char *name)
 		book2_lab_optics.cutoff_missing = true;
 	else if (!strcmp(name, "detector-absent"))
 		book2_lab_optics.absent_armed = true;
+	else if (!strcmp(name, "strobe-disarm-fail"))
+		book2_lab_optics.strobe_disarm_fail = true;
 	else
 		return -EINVAL;
 	return 0;

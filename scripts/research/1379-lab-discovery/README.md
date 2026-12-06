@@ -226,11 +226,13 @@ proxy after the sensor effects. Only the worker's seccomp filter, which
 refuses the proxy's socket pair, then keeps the proxy process from
 starting.
 
-Run the complete set in two recorded rounds, B03's cases, the [stream cases](#stream-cases),
-and the Stage B RGB cases, each case in a fresh emulator instance:
+Run the complete set in two independent rounds, B03's cases, the [stream cases](#stream-cases),
+the Stage B RGB cases, and the Stage C [full-operation cases](#stage-c-full-operation-cases-op_cases),
+each case in a fresh emulator instance, then enforce round independence:
 
 ```sh
 for round in 1 2; do
+    mkdir -p "$scratch/round$round"
     for case in topology sim-controls stock-baseline lab-front graph-ir-link-enabled \
         graph-extra-entity hotplug-extra-media sim-port-variant effect-unlisted-link \
         effect-unlisted-ctrl effect-unlisted-fmt replace-before-discovery \
@@ -247,27 +249,36 @@ for round in 1 2; do
         rgb-burst rgb-twice rgb-env-scrubbed rgb-cfg-unlisted-link \
         rgb-cfg-imgu-fmt-refused rgb-alloc-refused rgb-start-input-refused \
         rgb-start-teardown-refused rgb-imgu-css-start-fail rgb-qbuf-sensor-start-fail \
-        rgb-ctrl-unlisted rgb-imgu-stop-timeout rgb-front-halt-never; do
-        python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/r$round-$case" "$case" || exit 1
+        rgb-ctrl-unlisted rgb-imgu-stop-timeout rgb-front-halt-never \
+        op-ir-rgb-ir-unarmed op-rgb-ir-rgb-unarmed op-ir-rgb-ir-armed \
+        op-rgb-ir-rgb-armed op-rgb-cfg-refused-restore op-ir-ports-busy \
+        op-ir-halt-never op-ir-sensor-stop-fail op-ir-disarm-fail \
+        op-ir-cutoff-missing op-restore-link-fail op-mid-op-replace \
+        op-restart-hold-after-fault op-journal-used-refused op-ir-clearance-denied \
+        op-ir-clearance-timeout op-ir-strobe-left-armed op-ir-detector-absent \
+        op-ir-detector-uncalibrated op-observer-dropped op-ir-frame-stall \
+        op-worker-cgroup-rear-denied; do
+        python3 -B "$lab/run_discovery.py" "$scratch/build" "$scratch/round$round/$case" "$case" || exit 1
     done
 done
+python3 -B "$lab/run_discovery.py" --verify-rounds "$scratch/round1" "$scratch/round2"
 ```
 
 Every run needs a new receipt directory and uses its own nonce. The
 runner writes the receipt's verdict to `verified.txt`: the nonce and the
-case, then a line `judged-by <file>=<sha256> ...` naming the six files
+case, then a line `judged-by <file>=<sha256> ...` naming the seven files
 that judge a receipt, by their paths from this directory, as the
-checkout that ran holds them: `verify_stream.py`, `run_discovery.py`,
+checkout that ran holds them: `verify_stream.py`, `verify_op.py`, `run_discovery.py`,
 `contract/expected-stream.txt`, `contract/expected-effects.txt`,
 `contract/front.contract` and `../1379-lab-boot/run_guest.py`, whose
-serial helpers both verifiers use. Then come the events and the records.
-Receipts of the first proof predate that line. The proof runs 63 cases per
-round across two recorded rounds (22 B03, 20 Stage A stream, 8 Stage B ImgU
-stream, and 13 Stage B RGB = 126 receipts; two recorded rounds do not claim
-round independence until the verifier rejects reuse of a prior round's
-receipts), and the five B01/B02 cases in `scripts/research/1379-lab-boot`
-pass once each on an image built from the same revision (131 proof guest
-runs in total). Keep `build.sha256`, `inputs.sha256`, `guest.config`,
+serial helpers all verifiers use. Then come the events and the records.
+Receipts of the first proof predate that line. The Stage C proof runs
+85 cases per round across two independent verified rounds (22 B03, 20 Stage A
+stream, 8 Stage B ImgU stream, 13 Stage B RGB, and 22 Stage C OP = 170 receipts,
+with `run_discovery.py --verify-rounds` rejecting reused nonces, aliased receipt
+directories, mixed `judged-by` digests, and development stamps), plus standalone
+`ro-media-link`, and the five B01/B02 cases in `scripts/research/1379-lab-boot`
+if unchanged. Keep `build.sha256`, `inputs.sha256`, `guest.config`,
 all build logs, the watcher/run log, and each case's `serial.log`,
 `verified.txt`, `qemu.log`, and `invocation.txt` with the signed source
 revision and tool versions. Do not attach a guest image to a support issue.
@@ -435,6 +446,47 @@ three unseeded calls and established exact rules beyond the worker seed set:
 | Landlock closure | `/usr/lib` | `READ_FILE \| EXECUTE` | Dynamic loader `NEEDED` closure and threaded `ipa_ipu3.so` (all 13 `RGB_CASES`) |
 | Landlock IPA modules | `/usr/lib/libcamera/ipa` (`READ_DIR`), `/usr/share/libcamera` (`READ_FILE`) | Read-only | `IPAManager` enumerates `/usr/lib/libcamera/ipa` (`ipa_manager.cpp:181-185`) and `IPAProxy` falls back to `/usr/share/libcamera/ipa/ipu3/uncalibrated.yaml` (`ipa_proxy.cpp:84,196`, all 13 `RGB_CASES`) |
 | Landlock journal pair | `helper-home.<n>` (`READ_DIR`), `guard-verdict.<n>` (`WRITE_FILE`) | Directory list / verdict write only | Guard verifies `helper-home.<n>` is empty (`READ_DIR`) and appends verdict/trace lines to the launch's bound `guard-verdict.<n>` (`WRITE_FILE`, `rgb-twice` isolates `.1` from `.2`) |
+| Helper IR exclusion | `ov7251_4-0060`, `ipu3-csi2_1`, `ipu3-cio2_1` omitted when `Reservation::ir` is present | `EACCES` (Landlock) / guard refusal | `is_front_node()` restricts `landlock_rules()` and `Guard::admitOpen()` to front nodes even when `/lab/capture-worker` grants IR devices in the shared device cgroup |
+| Worker `F_W` extra calls | `worker_op_filter()` adds `fsync`, `fdatasync`, `renameat`, `renameat2`, `unlinkat`, `mkdirat`, `fchmod`, `fchmodat`, `fchmodat2`, `chmod`, `fstatfs`, `pause`, `rt_sigsuspend` beyond `F_L`, plus `VIDIOC_G_CTRL`, `VIDIOC_S_CTRL`, `VIDIOC_QUERYCTRL`, `VIDIOC_TRY_FMT` | `SECCOMP_RET_ALLOW` | Full-operation worker journal durability (`fsync`/`renameat2`), parked `Exit::Hold` wait (`pause`), and IR sensor control preflight/arm/disarm (`OP_CASES`); confirmed zero `AUDIT` records in `--dev-audit` across all 22 `OP_CASES` |
+
+## Stage C full-operation cases (`OP_CASES`)
+
+Stage C runs `/lab/capture-worker` (`1379-lab-capture/examples/capture_worker.rs`)
+from `lab.cpio` under the worker device cgroup (front + IR + `/dev/null`, still
+denying rear `ov8865_3-0010` and ungranted nodes) and seccomp filter `F_W`.
+The supervisor writes the dual-route reservation (`front`, `ir`, `state`, and
+phase-scoped `helper-home.<n>` / `guard-verdict.<n>`), drives the bidirectional
+`operation v1` protocol over fds 4 and 5 while draining `/dev/console` via
+`tcdrain(STDOUT_FILENO)` before waking the worker, verifies `operation-accepted`
+and `/run/book2-lab/attempt/arm.<ord>` SHA-256 digests, triggers immediate
+`cutoff engage` on any hold with a live emitter or strobe, inspects parked FDs
+via `open_counts` before `SIGKILL`, and emits observer/receipt lines checked by
+`verify_op.py` (`check_op`) across boundaries `B04`--`B11`:
+
+| Case | Setup | Required result |
+| --- | --- | --- |
+| `op-ir-rgb-ir-unarmed` | Clean `ir-rgb-ir`, `armed=none` | `complete`; `attempt.complete`, 3 receipts, graphs == reservation, `open_counts=0` |
+| `op-rgb-ir-rgb-unarmed` | Clean `rgb-ir-rgb`, `armed=none` (Phase 3 pre-RGB front reset) | `complete`; `attempt.complete`, 2 RGB + 1 IR receipts, `open_counts=0` |
+| `op-ir-rgb-ir-armed` | `ir-rgb-ir`, `armed=1,3`, detector calibrated | `complete`; 2 distinct clearance tokens, `arm.1` + `arm.3` verified, optics cycles x2 |
+| `op-rgb-ir-rgb-armed` | `rgb-ir-rgb`, `armed=2`, detector calibrated | `complete`; 3 receipts, `arm.2` verified, emitter/detector transitions x1 |
+| `op-rgb-cfg-refused-restore` | `rgb-ir-rgb`, `armed=2`, `fault imgu-fw-no-binary` | `refused refused-at-helper-3`; Step 7 `restore()` resets partial configure links, `released`, `attempt.refused` |
+| `op-ir-ports-busy` | `ir-rgb-ir`, supervisor answers `ports-busy cio2-0` | `hold ir-held-at-ports-idle`; parked IR + media nodes alive (`OPEN_COUNTS_PARKED` nonzero), `undo.1` + `attempt.unresolved` |
+| `op-ir-halt-never` | `ir-rgb-ir`, `fault dma-halt-never` | `hold supervisor-hold` (`stop-unconfirmed`), `DMA 0 can not be halted`, parked handles kept |
+| `op-ir-sensor-stop-fail` | `ir-rgb-ir`, `fault sensor-stop-fail` | `hold supervisor-hold` (`stop-unconfirmed`), `disabling streaming failed (-5)`, parked handles kept |
+| `op-ir-disarm-fail` | `ir-rgb-ir`, `armed=1`, `fault strobe-disarm-fail` | `hold ir-held-at-disarm`; immediate `cutoff engage` -> `CUTOFF_ENGAGED`, `arm.1` + `undo.1` + `attempt.unresolved` |
+| `op-ir-cutoff-missing` | `ir-rgb-ir`, `armed=1`, `fault strobe-disarm-fail` + `cutoff-missing` | `hold ir-held-at-disarm`; `cutoff engage` fails -> `HOLD cutoff-missing` (refuses safe cutoff claim) |
+| `op-restore-link-fail` | `rgb-ir-rgb`, `fault link-restore-fail` armed before Step 7 | `hold restore-failed`; Step 7 fails before `graph-restored` / `release-request`, `attempt.unresolved` kept |
+| `op-mid-op-replace` | `ir-rgb-ir`, `control add-entity` before `phase-confirmed 1` | `hold graph-mismatch`; `after_phase` catches bumped topology version and parks IR nodes |
+| `op-restart-hold-after-fault` | 1st worker hits `op-ir-ports-busy`; 2nd worker launched on same journal | 2nd: `hold unresolved-attempt`; 0 device touches by 2nd worker |
+| `op-journal-used-refused` | 1st worker completes (`attempt.complete`); 2nd worker launched on same journal | 2nd: `refused journal-used`; 0 device touches by 2nd worker |
+| `op-ir-clearance-denied` | `ir-rgb-ir`, `armed=1`, supervisor answers `deny 1 clearance-denied` | `refused refused-at-clearance`; no `arm.1`, emitter dark, Step 7 restores, `attempt.refused` |
+| `op-ir-clearance-timeout` | `ir-rgb-ir`, `armed=1`, supervisor withholds clearance past `clearance-ms` | `refused refused-at-clearance`; timeout refusal, emitter dark, `attempt.refused` |
+| `op-ir-strobe-left-armed` | `ir-rgb-ir`, `armed=1`, OV7251 strobe prearmed at 1 while idle | `hold ir-held-at-control-preflight`; preflight holds before `undo.1` or link enable |
+| `op-ir-detector-absent` | `ir-rgb-ir`, `armed=1`, calibrated + `fault detector-absent` | `hold supervisor-hold` (`optics-mismatch`); emitter lit without detector transition |
+| `op-ir-detector-uncalibrated` | `ir-rgb-ir`, `armed=1`, detector uncalibrated (`calibrated=0`) | `refused refused-at-clearance`; supervisor denies clearance (`detector-uncalibrated`), emitter dark |
+| `op-observer-dropped` | `ir-rgb-ir`, `fault observer-drop` | `hold supervisor-hold` (`observer-dropped`); `dropped=1` verified by supervisor and `verify_op.py` |
+| `op-ir-frame-stall` | `ir-rgb-ir`, `fault frame-stall 3` (`ir-frame-ms=500`) | `refused refused-at-capture`; dequeue timeout, clean stream drain + release, `attempt.refused` |
+| `op-worker-cgroup-rear-denied` | Probe inside worker + helper sandboxes | `PROBE_PASS`; worker `ooooddd` (rear + ungranted CIO2/ImgU0 `EPERM`), helper `oaaaa` (IR `EACCES`) |
 
 Development modes, never evidence:
 
@@ -822,6 +874,16 @@ Limits of Stage B (RGB side):
   runs are acceptance); daemon confinement belongs to the product integration design.
 - Stage B covers the front RGB path only: no IR phase, handover to IR,
   clearance, or optical claim (Stage C and later).
-- The 63 proof cases run in two recorded rounds without claiming round
-  independence until the verifier rejects reuse of a prior round's
-  receipts (Stage A deferred item 58).
+
+Limits of Stage C (full-operation worker & supervisor loop):
+
+- All `85` proof cases (`22 B03 + 28 Stage A + 13 Stage B + 22 Stage C`) pass in
+  two independent `-DBOOK2_LAB_EVIDENCE` rounds (`170` distinct nonces verified
+  by `run_discovery.py --verify-rounds`, resolving Stage A deferred item 58),
+  plus standalone `ro-media-link` (`171` boots, `0` reruns, `0` kernel faults,
+  `0` `AUDIT` / `signalled` / unexpected `EACCES`, peak `354 / 8192` effects).
+- Stage C exercises boundaries `B04` through `B11` only in the simulated QEMU
+  guest (`book2-lab-sim`, modeled ImgU, modeled OV7251/cutoff/detector optics,
+  synthetic frame digests); real Book 2 hardware, real optics, OV7251 `0xaa`
+  strobe pattern behavior, and daemon/product integration (`B12`) remain out of
+  scope until an explicit attended-device plan and decision.

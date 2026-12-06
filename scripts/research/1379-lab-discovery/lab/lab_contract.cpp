@@ -281,12 +281,58 @@ std::map<std::string, std::string> entity_roles(const Reservation &r)
     return roles;
 }
 
+bool parse_state(const std::vector<std::string> &t, State *out)
+{
+    uint32_t ordinal = 0;
+    if (t.size() < 2 || !parse_u32(t[1], &ordinal, false) || ordinal < 1 || ordinal > 3)
+        return false;
+    State s;
+    s.ordinal = static_cast<uint8_t>(ordinal);
+    if (t.size() == 7 && t[2] == "fmt") {
+        s.kind = State::Kind::Format;
+        s.entity = t[3];
+        if (!is_name(s.entity) || !parse_u32(t[4], &s.pad, false) || !parse_u32(t[5], &s.code, true) ||
+            !parse_size(t[6], &s.width, &s.height))
+            return false;
+        *out = std::move(s);
+        return true;
+    }
+    if (t.size() == 6 && is_role(t[2])) {
+        s.kind = State::Kind::Link;
+        s.role = t[2];
+        if (!parse_endpoint(t[3], &s.source, &s.source_pad) || !parse_endpoint(t[4], &s.sink, &s.sink_pad) ||
+            !parse_u32(t[5], &s.flags, true))
+            return false;
+        *out = std::move(s);
+        return true;
+    }
+    return false;
+}
+
+std::string state_key(const State &s)
+{
+    if (s.kind == State::Kind::Format)
+        return std::to_string(s.ordinal) + " fmt " + s.entity + " " + std::to_string(s.pad);
+    return std::to_string(s.ordinal) + " " + s.role + " " + s.source + ":" + std::to_string(s.source_pad) + " " +
+           s.sink + ":" + std::to_string(s.sink_pad);
+}
+
+bool names_link(const std::string &g, const State &s)
+{
+    auto t = split(g);
+    std::string src, sink;
+    uint32_t src_pad = 0, sink_pad = 0;
+    return t.size() == 5 && t[0] == "link" && t[1] == s.role && parse_endpoint(t[2], &src, &src_pad) &&
+           parse_endpoint(t[3], &sink, &sink_pad) && src == s.source && src_pad == s.source_pad &&
+           sink == s.sink && sink_pad == s.sink_pad;
+}
+
 std::optional<Reservation> parse(std::string_view text, bool reservation)
 {
     Reservation r;
     std::map<uint32_t, BoundPath> helper_homes, guard_verdicts;
-    std::set<std::string> graph_seen, grants_seen, media_roles, bound_media, bound_nodes;
-    bool header = false, front = false, ipa = false;
+    std::set<std::string> graph_seen, grants_seen, media_roles, bound_media, bound_nodes, states_seen;
+    bool header = false, front = false, ipa = false, has_ir = false;
     size_t pos = 0;
     while (pos < text.size()) {
         size_t end = text.find('\n', pos);
@@ -333,6 +379,18 @@ std::optional<Reservation> parse(std::string_view text, bool reservation)
                 return std::nullopt;
             r.front = {t[1], t[2], t[3], t[4]};
             front = true;
+        } else if (reservation && kind == "ir") {
+            uint32_t code = 0;
+            if (has_ir || t.size() != 5 || !is_name(t[1]) || !is_name(t[2]) || !is_name(t[3]) ||
+                !parse_u32(t[4], &code, true))
+                return std::nullopt;
+            r.ir = {t[1], t[2], t[3], code};
+            has_ir = true;
+        } else if (reservation && kind == "state") {
+            State s;
+            if (!parse_state(t, &s) || !states_seen.insert(state_key(s)).second)
+                return std::nullopt;
+            r.states.push_back(std::move(s));
         } else if (kind == "grant") {
             if (t.size() != 2 || !grants_seen.insert(t[1]).second)
                 return std::nullopt;
@@ -400,6 +458,24 @@ std::optional<Reservation> parse(std::string_view text, bool reservation)
         if (!is_role(g) && !roles.count(g))
             return std::nullopt;
     if (reservation) {
+        if (has_ir) {
+            for (const std::string *name : {&r.ir.sensor, &r.ir.csi2, &r.ir.video}) {
+                const auto it = roles.find(*name);
+                if (it == roles.end() || it->second != "cio2" || !grants_seen.count(*name) ||
+                    !bound_nodes.count(*name))
+                    return std::nullopt;
+            }
+        }
+        for (const State &s : r.states) {
+            if (s.kind == State::Kind::Link) {
+                const bool found = std::any_of(r.graph.begin(), r.graph.end(),
+                                               [&](const std::string &g) { return names_link(g, s); });
+                if (!found)
+                    return std::nullopt;
+            } else if (!roles.count(s.entity)) {
+                return std::nullopt;
+            }
+        }
         if (helper_homes.size() != guard_verdicts.size())
             return std::nullopt;
         for (auto &[ordinal, home] : helper_homes) {
@@ -633,11 +709,23 @@ std::string serialize(const Reservation &r)
     for (const auto &g : r.graph)
         out += g + "\n";
     out += "front " + r.front.sensor + " " + r.front.csi2 + " " + r.front.video + " " + r.front.imgu + "\n";
+    if (!r.ir.sensor.empty())
+        out += "ir " + r.ir.sensor + " " + r.ir.csi2 + " " + r.ir.video + " " + hex(r.ir.code) + "\n";
     for (const auto &g : r.grants)
         out += "grant " + g + "\n";
     for (const auto &e : r.effects)
         out += "effect " + format_effect(e) + (e.kind == Effect::Kind::Fmt ? " " + hex(e.result_code) : "") + "\n";
     out += "ipa " + r.ipa.path + " " + r.ipa.pipeline + " " + r.ipa.name + " " + std::to_string(r.ipa.version) + "\n";
+    for (const State &s : r.states) {
+        if (s.kind == State::Kind::Link) {
+            out += "state " + std::to_string(s.ordinal) + " " + s.role + " " + s.source + ":" +
+                   std::to_string(s.source_pad) + " " + s.sink + ":" + std::to_string(s.sink_pad) + " " +
+                   hex(s.flags) + "\n";
+        } else {
+            out += "state " + std::to_string(s.ordinal) + " fmt " + s.entity + " " + std::to_string(s.pad) + " " +
+                   hex(s.code) + " " + std::to_string(s.width) + "x" + std::to_string(s.height) + "\n";
+        }
+    }
     for (const auto &n : r.nodes) {
         std::string devt = std::to_string(n.major) + ":" + std::to_string(n.minor);
         if (n.media)
@@ -1221,17 +1309,31 @@ bool identify(const std::string &path, BoundPath *out)
 
 } // namespace
 
-Verdict make_launch_bindings(const std::string &journal, uint32_t launches, uint32_t uid,
-                             std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out,
-                             std::optional<uint32_t> gid)
+bool is_front_node(const Reservation &r, const Node &n)
+{
+    if (n.media || r.ir.sensor.empty())
+        return true;
+    return n.entity != r.ir.sensor && n.entity != r.ir.csi2 && n.entity != r.ir.video;
+}
+
+Verdict make_phase_bindings(const std::string &journal, const std::vector<uint32_t> &ordinals, uint32_t uid,
+                            std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out,
+                            std::optional<uint32_t> gid)
 {
     const uint32_t group = gid.value_or(uid);
     const Verdict refused {false, "journal"};
+    if (ordinals.empty())
+        return refused;
+    std::set<uint32_t> seen;
+    for (uint32_t n : ordinals) {
+        if (!n || !seen.insert(n).second)
+            return refused;
+    }
     // mkdir fails on an existing path, so nothing already there is reused; chmod undoes the umask.
-    if (!launches || mkdir(journal.c_str(), 0711) != 0 || chmod(journal.c_str(), 0711) != 0)
+    if (mkdir(journal.c_str(), 0711) != 0 || chmod(journal.c_str(), 0711) != 0)
         return refused;
     std::map<uint32_t, std::pair<BoundPath, BoundPath>> made;
-    for (uint32_t n = 1; n <= launches; n++) {
+    for (uint32_t n : ordinals) {
         BoundPath home, verdict;
         const std::string home_path = journal + "/helper-home." + std::to_string(n);
         const std::string verdict_path = journal + "/guard-verdict." + std::to_string(n);
@@ -1251,6 +1353,17 @@ Verdict make_launch_bindings(const std::string &journal, uint32_t launches, uint
     }
     *out = std::move(made);
     return {};
+}
+
+Verdict make_launch_bindings(const std::string &journal, uint32_t launches, uint32_t uid,
+                             std::map<uint32_t, std::pair<BoundPath, BoundPath>> *out,
+                             std::optional<uint32_t> gid)
+{
+    std::vector<uint32_t> ordinals;
+    ordinals.reserve(launches);
+    for (uint32_t n = 1; n <= launches; n++)
+        ordinals.push_back(n);
+    return make_phase_bindings(journal, ordinals, uid, out, gid);
 }
 
 int open_bound_verdict(const BoundPath &verdict)

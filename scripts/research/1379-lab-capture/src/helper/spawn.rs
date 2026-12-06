@@ -91,8 +91,9 @@ pub enum HelperOutcome {
         messages: Vec<Message>,
     },
     /// The helper had not exited [`KILL_WAIT_MS`] after the `SIGKILL`; it is
-    /// left unreaped.
-    Unreaped,
+    /// left unreaped and `pidfd`, when available, keeps its handle open on
+    /// hold.
+    Unreaped { pidfd: Option<OwnedFd> },
     /// The helper ran and sent a malformed control record: a datagram of
     /// another length than 32 bytes, an empty one included, one that does
     /// not decode, or more than 1024. Reported once the helper is reaped, in
@@ -352,7 +353,7 @@ pub fn run_helper(
             let _ = child.kill();
             return match reap_within(&mut child, Duration::from_millis(KILL_WAIT_MS)) {
                 Ok(Some(_)) => Err(error),
-                _ => Ok(HelperOutcome::Unreaped),
+                _ => Ok(HelperOutcome::Unreaped { pidfd: None }),
             };
         }
     };
@@ -369,7 +370,7 @@ pub fn run_helper(
     let exited = reader.until_exit(&pidfd, deadline, &mut Instant::now);
     let killed = !matches!(exited, Ok(true));
     if killed && !kill_and_wait(&pidfd) {
-        return Ok(HelperOutcome::Unreaped);
+        return Ok(HelperOutcome::Unreaped { pidfd: Some(pidfd) });
     }
     let status = child.wait()?;
     reader.drain();

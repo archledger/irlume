@@ -431,7 +431,7 @@ pub fn outcome_result(
         HelperOutcome::Killed {
             stderr, messages, ..
         } => other("killed", &messages, stderr),
-        HelperOutcome::Unreaped => other("unreaped", &[], Vec::new()),
+        HelperOutcome::Unreaped { .. } => other("unreaped", &[], Vec::new()),
         HelperOutcome::MalformedControl {
             stderr, messages, ..
         } => other("malformed", &messages, stderr),
@@ -902,7 +902,7 @@ mod tests {
                 EXIT_OTHER
             )
         );
-        let unreaped = outcome_result(1, HelperOutcome::Unreaped, &contract(2));
+        let unreaped = outcome_result(1, HelperOutcome::Unreaped { pidfd: None }, &contract(2));
         assert_eq!(
             (unreaped.line.as_str(), unreaped.status),
             (

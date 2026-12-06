@@ -477,7 +477,7 @@ mod tests {
             HelperOutcome::Exited { code, stderr, .. } => (format!("Exited({code})"), &stderr[..]),
             HelperOutcome::Signalled { stderr, .. } => ("Signalled".to_owned(), &stderr[..]),
             HelperOutcome::Killed { stderr, .. } => ("Killed".to_owned(), &stderr[..]),
-            HelperOutcome::Unreaped => ("Unreaped".to_owned(), &[][..]),
+            HelperOutcome::Unreaped { .. } => ("Unreaped".to_owned(), &[][..]),
             HelperOutcome::MalformedControl { reason, stderr, .. } => {
                 (format!("MalformedControl({reason})"), &stderr[..])
             }

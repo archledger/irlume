@@ -14,21 +14,25 @@
 //! passes its after-phase checks, restores the graph, releases and resolves
 //! the attempt, or holds with every open node parked.
 
+use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs;
 use std::io;
+use std::mem::MaybeUninit;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::channel::{Channel, PhaseOutcome, ProtocolError, SupervisorLine, WorkerLine};
 use crate::dev::{zeroed, Clock, NodeFactory, NodeIo, Parked};
 use crate::helper::memfd::{HelperContract, CONTRACT_ID};
+use crate::helper::protocol::KIND_STOP_REPORT;
 use crate::helper::spawn::{check_helper, run_helper, HelperOutcome, HelperSpec};
 use crate::ip3y::Geometry;
 use crate::ir::{BurstPlan, FaultOutcome, IrFault, IrPhase, IrSpec, Observed, PhaseIo};
 use crate::journal::{Disposition, Journal, Unresolved};
 use crate::receipts::{write_receipt, IrCounts, Receipt, ReceiptFrame};
-use crate::reservation::{parse_reservation, Reservation, State};
+use crate::reservation::{parse_reservation, HelperBinding, Reservation, State};
 use crate::sha256;
 use crate::topology::{check_binding, graph_records, read_topology};
 use crate::uapi::{
@@ -493,6 +497,7 @@ pub fn run_operation(env: &OperationEnv, io: &mut OperationIo, channel: &mut Cha
 
 /// Why the operation stops early: a refusal before anything is open or
 /// written, or a hold with the nodes it must keep beyond the media nodes.
+#[derive(Debug)]
 enum End {
     Refused(String),
     Hold(String, Option<Parked>),
@@ -613,7 +618,7 @@ impl Run<'_> {
                 kind: phase.kind,
             })?;
             let result = match phase.kind {
-                PhaseKind::Rgb => self.rgb_phase(phase)?,
+                PhaseKind::Rgb => self.rgb_phase(phase, &reservation)?,
                 PhaseKind::Ir => self.ir_phase(phase, &spec, &reservation)?,
             };
             let end = WorkerLine::PhaseEnd {
@@ -745,17 +750,37 @@ impl Run<'_> {
         Ok(sorted(records))
     }
 
+    /// Resets any phase-1 front links before a subsequent RGB phase when running
+    /// under supervisor-bound helper directories (`rgb-ir-rgb` Phase 3).
+    fn restore_before_rgb(&mut self, reservation: &Reservation, ordinal: u8) -> Result<(), End> {
+        if !reservation.helper_bindings.is_empty() && ordinal > 1 {
+            self.restore(reservation)?;
+        }
+        Ok(())
+    }
+
     /// An RGB phase through the helper, as the helper outcome table says,
     /// and its receipt, which the caller writes after the after-phase checks.
-    fn rgb_phase(&mut self, phase: Phase) -> Result<PhaseResult, End> {
+    fn rgb_phase(&mut self, phase: Phase, reservation: &Reservation) -> Result<PhaseResult, End> {
+        self.restore_before_rgb(reservation, phase.ordinal)?;
         let op = self.op;
-        // Made through the held journal directory; the helper itself is
-        // still given the home only as a path (rung 2 handoff).
-        let name = format!("helper-home.{}", phase.ordinal);
-        self.journal
-            .create_dir(&name, 0o700)
-            .map_err(|_| hold("helper-home-failed"))?;
-        let home = op.journal.join(name);
+        let home = if !reservation.helper_bindings.is_empty() {
+            let (home_binding, _) = reservation
+                .helper_bindings
+                .get(&u32::from(phase.ordinal))
+                .ok_or_else(|| hold("helper-home-failed"))?;
+            if op.helper_uid != 0 && op.helper_uid != home_binding.uid {
+                return Err(hold("helper-home-failed"));
+            }
+            check_bound_home(home_binding, None).map_err(|_| hold("helper-home-failed"))?
+        } else {
+            // Made through the held journal directory when no supervisor binding exists.
+            let name = format!("helper-home.{}", phase.ordinal);
+            self.journal
+                .create_dir(&name, 0o700)
+                .map_err(|_| hold("helper-home-failed"))?;
+            op.journal.join(name)
+        };
         let spec = HelperSpec {
             program: op.helper.clone(),
             prefix_args: Vec::new(),
@@ -773,8 +798,19 @@ impl Run<'_> {
         let (outcome, frames) = match self.helper.run(&spec, &contract) {
             Err(_) => return Err(hold("helper-spawn-failed")),
             Ok(HelperOutcome::Exited {
-                code: 0, output, ..
+                code: 0,
+                output,
+                messages,
+                ..
             }) => {
+                let clean_stop = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.kind == KIND_STOP_REPORT)
+                    .is_some_and(|m| m.code == 0 && m.arg == 0);
+                if !clean_stop {
+                    return Err(hold("helper-malformed-output"));
+                }
                 let frames = output
                     .parse(&contract)
                     .map_err(|_| hold("helper-malformed-output"))?;
@@ -792,7 +828,13 @@ impl Run<'_> {
             Ok(HelperOutcome::Exited { .. }) => return Err(hold("helper-exited")),
             Ok(HelperOutcome::Signalled { .. }) => return Err(hold("helper-signalled")),
             Ok(HelperOutcome::Killed { .. }) => return Err(hold("helper-killed")),
-            Ok(HelperOutcome::Unreaped) => return Err(hold("helper-unreaped")),
+            Ok(HelperOutcome::Unreaped { pidfd }) => {
+                let mut parked = Parked::new(Vec::new());
+                if let Some(fd) = pidfd {
+                    parked.park_fd(fd);
+                }
+                return Err(hold_with("helper-unreaped", parked));
+            }
             Ok(HelperOutcome::MalformedControl { .. }) => {
                 return Err(hold("helper-malformed-output"))
             }
@@ -1127,6 +1169,84 @@ fn restore_links(media: &MediaNode, recorded: &[(String, u32)]) -> Result<Vec<Re
         differing.push((desc, endpoints));
     }
     Ok(differing)
+}
+
+/// Verifies a supervisor-bound `helper-home.<ordinal>` directory without following
+/// symlinks: `0700` directory, owned by `expected_uid.unwrap_or(binding.uid)`,
+/// matching `major:minor:inode`, and containing no entries other than `.` and `..`.
+fn check_bound_home(binding: &HelperBinding, expected_uid: Option<u32>) -> io::Result<PathBuf> {
+    struct DirStream(*mut libc::DIR);
+    impl Drop for DirStream {
+        fn drop(&mut self) {
+            // SAFETY: pointer was returned by fdopendir and has not been closed yet.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    let c_path = CString::new(binding.path.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in helper home"))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: c_path is NUL-terminated; open with O_DIRECTORY | O_NOFOLLOW rejects symlinks.
+    let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: raw_fd was just opened above and is exclusively owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fd is an open directory descriptor; stat points to valid uninitialized storage.
+    if unsafe { libc::fstat(raw_fd, stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstat returned 0 and initialized stat.
+    let stat = unsafe { stat.assume_init() };
+    let uid = expected_uid.unwrap_or(binding.uid);
+    let dev = (libc::major(stat.st_dev), libc::minor(stat.st_dev));
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || (stat.st_mode & 0o7777) != 0o700
+        || stat.st_uid != uid
+        || dev != (binding.major, binding.minor)
+        || stat.st_ino != binding.inode
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bound helper home mismatch",
+        ));
+    }
+    let dir_fd = fd.into_raw_fd();
+    // SAFETY: dir_fd is an open directory descriptor; fdopendir takes ownership on success.
+    let stream = unsafe { libc::fdopendir(dir_fd) };
+    if stream.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so dir_fd is still owned by us.
+        unsafe { libc::close(dir_fd) };
+        return Err(err);
+    }
+    let stream = DirStream(stream);
+    loop {
+        // SAFETY: clearing errno before readdir distinguishes EOF from an error.
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: stream.0 is a live DIR pointer until DirStream drops.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(0) {
+                return Err(err);
+            }
+            break;
+        }
+        // SAFETY: d_name is a NUL-terminated C string within dirent.
+        let name =
+            unsafe { CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast::<libc::c_char>()) }
+                .to_bytes();
+        if name != b"." && name != b".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bound helper home is not empty",
+            ));
+        }
+    }
+    Ok(PathBuf::from(&binding.path))
 }
 
 /// The cap on the reservation file's bytes.
@@ -1520,9 +1640,11 @@ mod tests {
 mod run_tests {
     use super::{accept_operation, run_operation, Exit, HelperRunner, OperationEnv, OperationIo};
     use crate::dev::fake::{Call, FailMode, Sim};
+    use crate::dev::NodeFactory;
     use crate::helper::memfd::{
         HelperContract, OutputMemfd, CONTRACT_ID, HEADER_LEN, MAGIC, RECORD_LEN, VERSION,
     };
+    use crate::helper::protocol::{Message, KIND_STOP_REPORT};
     use crate::helper::spawn::{HelperOutcome, HelperSpec};
     use crate::journal::Journal;
     use crate::reservation::parse_reservation;
@@ -1571,6 +1693,12 @@ mod run_tests {
         /// Exits 0 with one good frame, while a writable shared mapping of
         /// its output, made after the helper wrote it, is still alive.
         WritableMapping,
+        /// Exits 0 without sending `KIND_STOP_REPORT`.
+        MissingStopReport,
+        /// Exits 0 with `KIND_STOP_REPORT` claiming partial teardown (`code=1`).
+        PartialStopReport,
+        /// Unreaped child carrying an open fd to park on hold.
+        UnreapedWithFd,
     }
 
     /// A writable shared mapping of one page, unmapped when dropped.
@@ -1732,7 +1860,12 @@ mod run_tests {
             let play = self.plays.pop_front().expect("a play for every run");
             let output = || OutputMemfd::create(contract);
             Ok(match play {
-                Play::Good | Play::WrongDigest | Play::RepeatedSequence | Play::WritableMapping => {
+                Play::Good
+                | Play::WrongDigest
+                | Play::RepeatedSequence
+                | Play::WritableMapping
+                | Play::MissingStopReport
+                | Play::PartialStopReport => {
                     let memfd = output()?;
                     let sequences: &[u32] = match play {
                         Play::RepeatedSequence => &[4, 4],
@@ -1747,11 +1880,24 @@ mod run_tests {
                     if matches!(play, Play::WritableMapping) {
                         self.mappings.push(SharedMapping::of(&memfd));
                     }
+                    let messages = match play {
+                        Play::MissingStopReport => Vec::new(),
+                        Play::PartialStopReport => vec![Message {
+                            kind: KIND_STOP_REPORT,
+                            code: 1,
+                            arg: 0,
+                        }],
+                        _ => vec![Message {
+                            kind: KIND_STOP_REPORT,
+                            code: 0,
+                            arg: 0,
+                        }],
+                    };
                     HelperOutcome::Exited {
                         code: 0,
                         output: memfd,
                         stderr: Vec::new(),
-                        messages: Vec::new(),
+                        messages,
                     }
                 }
                 Play::Exit(code) => HelperOutcome::Exited {
@@ -1769,7 +1915,10 @@ mod run_tests {
                     stderr: Vec::new(),
                     messages: Vec::new(),
                 },
-                Play::Unreaped => HelperOutcome::Unreaped,
+                Play::Unreaped => HelperOutcome::Unreaped { pidfd: None },
+                Play::UnreapedWithFd => HelperOutcome::Unreaped {
+                    pidfd: Some(File::open("/dev/null").expect("/dev/null").into()),
+                },
                 Play::MalformedControl => HelperOutcome::MalformedControl {
                     reason: "helper control message of 31 bytes".into(),
                     stderr: Vec::new(),
@@ -3657,5 +3806,156 @@ mod run_tests {
             assert!(ir.lines().any(|l| l == want), "{want}: {ir}");
         }
         assert_eq!(ir.lines().filter(|l| l.starts_with("frame ")).count(), 8);
+    }
+
+    #[test]
+    fn helper_exit_zero_requires_clean_stop_report() {
+        for play in [Play::MissingStopReport, Play::PartialStopReport] {
+            let lab = Lab::new(&[]);
+            let line = lab.line("rgb-ir-rgb", "none", &[]);
+            let mut script = opening(&line);
+            script.extend([expect("phase-begin 1"), expect("hold")]);
+            let exit = lab.run(script, ScriptedHelper::new(vec![play])).exit();
+            assert_held(&lab, exit, "helper-malformed-output", 2);
+            assert_eq!(lab.count("wrk> phase-end"), 0);
+            assert!(!lab.exists("receipt.1"));
+        }
+    }
+
+    #[test]
+    fn unreaped_helper_parks_its_pidfd_on_hold() {
+        let lab = Lab::new(&[]);
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([expect("phase-begin 1"), expect("hold")]);
+        let exit = lab
+            .run(script, ScriptedHelper::new(vec![Play::UnreapedWithFd]))
+            .exit();
+        let Exit::Hold { reason, parked } = exit else {
+            panic!("expected hold, got {exit:?}");
+        };
+        assert_eq!(reason, "helper-unreaped");
+        assert_eq!(parked.len(), 2);
+        assert_eq!(parked.fd_len(), 1);
+    }
+
+    #[test]
+    fn check_bound_home_enforces_mode_owner_identity_and_emptiness() {
+        use super::check_bound_home;
+        use crate::reservation::HelperBinding;
+        let case = CaseDir::new();
+        let home = case.join("helper-home.1");
+        DirBuilder::new().mode(0o700).create(&home).unwrap();
+        let meta = fs::symlink_metadata(&home).unwrap();
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let good = HelperBinding {
+            path: home.to_str().unwrap().to_owned(),
+            major: libc::major(meta.dev()),
+            minor: libc::minor(meta.dev()),
+            inode: meta.ino(),
+            uid,
+        };
+        assert_eq!(check_bound_home(&good, Some(uid)).unwrap(), home);
+        assert!(check_bound_home(&good, Some(uid + 1)).is_err());
+
+        let wrong_ino = HelperBinding {
+            inode: meta.ino().wrapping_add(1),
+            ..good.clone()
+        };
+        assert!(check_bound_home(&wrong_ino, Some(uid)).is_err());
+
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_bound_home(&good, Some(uid)).is_err());
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let stray = home.join("stray");
+        fs::write(&stray, b"x").unwrap();
+        assert!(check_bound_home(&good, Some(uid)).is_err());
+        fs::remove_file(&stray).unwrap();
+        assert!(check_bound_home(&good, Some(uid)).is_ok());
+
+        let link = case.join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let sym = HelperBinding {
+            path: link.to_str().unwrap().to_owned(),
+            ..good
+        };
+        assert!(check_bound_home(&sym, Some(uid)).is_err());
+    }
+
+    #[test]
+    fn supervisor_bound_reservation_uses_prebound_home_and_resets_before_phase_3() {
+        // When helper-home bindings exist, missing the bound path on disk fails
+        // closed as helper-home-failed without mkdir helper-home in op.journal.
+        let lab = Lab::with_text(&[], |t| {
+            format!(
+                "{t}helper-home 1 /run/book2-lab/journal/helper-home.1 0:1 9001 65532\n\
+                 guard-verdict 1 /run/book2-lab/journal/guard-verdict.1 0:1 9002\n"
+            )
+        });
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let mut script = opening(&line);
+        script.extend([expect("phase-begin 1"), expect("hold")]);
+        let exit = lab.run(script, ScriptedHelper::good()).exit();
+        assert_held(&lab, exit, "helper-home-failed", 2);
+        assert_eq!(lab.count("jrn mkdir"), 0);
+    }
+
+    #[test]
+    fn restore_before_rgb_clears_phase1_front_links_only_when_supervisor_bound() {
+        let lab = Lab::new(&[]);
+        let mut parsed = parse_reservation(&lab.fixture.text).unwrap();
+        let line = lab.line("rgb-ir-rgb", "none", &[]);
+        let op = super::parse_operation(&line).unwrap();
+        let mut channel = ScriptedSupervisor::start(Vec::new(), lab.clock.clone())
+            .unwrap()
+            .1;
+        let mut helper = ScriptedHelper::good();
+        let mut run = super::Run {
+            op: &op,
+            factory: &lab.sim,
+            journal: &lab.journal(),
+            clock: &lab.clock,
+            helper: &mut helper,
+            channel: &mut channel,
+            media: parsed
+                .media
+                .iter()
+                .map(|m| super::MediaNode {
+                    role: m.role.clone(),
+                    version: m.version,
+                    node: lab.sim.open_media(m).unwrap(),
+                })
+                .collect(),
+        };
+        // Simulate Phase 1 leaving FRONT enabled (0x1):
+        lab.sim.mutate_link(FRONT, 0, MEDIA_LNK_FL_ENABLED);
+        // Without helper_bindings, restore_before_rgb is a no-op.
+        run.restore_before_rgb(&parsed, 3).unwrap();
+        assert_eq!(lab.count("dev setup-link 0x0"), 0);
+        // With helper_bindings, Phase 3 triggers restore of differing front links.
+        parsed.helper_bindings.insert(
+            3,
+            (
+                crate::reservation::HelperBinding {
+                    path: "/run/book2-lab/journal/helper-home.3".into(),
+                    major: 0,
+                    minor: 1,
+                    inode: 9003,
+                    uid: 65532,
+                },
+                crate::reservation::HelperBinding {
+                    path: "/run/book2-lab/journal/guard-verdict.3".into(),
+                    major: 0,
+                    minor: 1,
+                    inode: 9004,
+                    uid: 0,
+                },
+            ),
+        );
+        run.restore_before_rgb(&parsed, 3).unwrap();
+        assert_eq!(lab.count("dev setup-link 0x0"), 1);
+        drop(channel);
     }
 }

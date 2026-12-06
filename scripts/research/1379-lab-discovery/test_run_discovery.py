@@ -1710,6 +1710,27 @@ class OpCaseTests(unittest.TestCase):
         self.assertLess(helper_decl.index("drain_console()"), helper_decl.index("tell(w_wr,"))
         self.assertNotIn("tell(w_wr,", rest)
 
+    def test_op_supervisor_fixes_phase_baseline_open_counts_and_dropped_scan(self):
+        supervisor = (rd.HERE / "guest" / "discovery_supervisor.cpp").read_text()
+        parse_eff = supervisor.split("bool parse_effects_rows(", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("reinterpret_cast<unsigned long long *>", parse_eff)
+        self.assertIn("unsigned long long value = 0;", parse_eff)
+        session = supervisor.split("void run_op_session(", 1)[1].split("void run_op_case(", 1)[0]
+        self.assertIn("uint64_t phase_start_seq = snapshot_phase_baseline();", session)
+        phase_begin = session.split('else if (line.rfind("phase-begin ", 0) == 0)', 1)[1].split(
+            'else if (line.rfind("arm-request ", 0) == 0)', 1
+        )[0]
+        self.assertNotIn("phase_start_seq =", phase_begin)
+        phase_end = session.split('else if (line.rfind("phase-end ", 0) == 0)', 1)[1].split(
+            'else if (line == "graph-restored")', 1
+        )[0]
+        self.assertIn('ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1', phase_end)
+        self.assertIn('"refused-at-clearance"', phase_end)
+        self.assertIn('"refused-at-capture"', phase_end)
+        self.assertIn('"refused-at-buffers"', phase_end)
+        self.assertIn("hold open-handles", phase_end)
+        self.assertEqual(phase_end.count("phase_start_seq = snapshot_phase_baseline();"), 2)
+
 
 class VerifyRoundsTests(unittest.TestCase):
     """Stage A deferred item 58: strict two-round independence and distinct nonces."""

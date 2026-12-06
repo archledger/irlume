@@ -2298,8 +2298,10 @@ bool parse_effects_rows(const std::string &log, uint64_t &dropped,
         if (line.empty())
             continue;
         if (line.rfind("dropped ", 0) == 0) {
-            if (std::sscanf(line.c_str() + 8, "%llu", reinterpret_cast<unsigned long long *>(&dropped)) != 1)
+            unsigned long long value = 0;
+            if (std::sscanf(line.c_str() + 8, "%llu", &value) != 1)
                 return false;
+            dropped = static_cast<uint64_t>(value);
             continue;
         }
         unsigned long long seq = 0;
@@ -2710,9 +2712,17 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
         worker_fail("OP_SEND_OP");
     if (!read_line(w_rd, line, 15000) || line != "operation-accepted " + expected_digest)
         worker_fail("OP_DIGEST_OR_ACCEPT");
+    auto snapshot_phase_baseline = [&]() -> uint64_t {
+        std::string cur_effects;
+        uint64_t dropped = 0;
+        std::vector<std::pair<uint64_t, std::string>> rows;
+        if (!read_file(std::string(kDebug) + "/effects", cur_effects) ||
+            !parse_effects_rows(cur_effects, dropped, rows))
+            worker_fail("OP_EFFECTS");
+        return rows.empty() ? 0 : rows.back().first;
+    };
+    uint64_t phase_start_seq = snapshot_phase_baseline();
     reply_worker("go", "OP_SEND_GO", pfx + "ACCEPTED");
-
-    uint64_t phase_start_seq = 0;
     int cur_ord = 0;
     bool cur_armed = false;
     bool terminated_by_hold = false;
@@ -2742,13 +2752,6 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
             char kind[16] {};
             if (std::sscanf(line.c_str(), "phase-begin %d %15s", &ord, kind) != 2)
                 worker_fail("OP_PHASE_BEGIN_PARSE");
-            std::string cur_effects;
-            uint64_t dropped = 0;
-            std::vector<std::pair<uint64_t, std::string>> rows;
-            if (!read_file(std::string(kDebug) + "/effects", cur_effects) ||
-                !parse_effects_rows(cur_effects, dropped, rows))
-                worker_fail("OP_EFFECTS");
-            phase_start_seq = rows.empty() ? 0 : rows.back().first;
             cur_ord = ord;
             cur_armed = is_ord_armed(ord);
             event("OP_PHASE_BEGIN " + std::to_string(ord) + " " + kind);
@@ -2881,11 +2884,29 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
                         continue;
                     }
                 }
+                const bool post_buffers_outcome =
+                    outcome == "done" || outcome == "refused-at-queue" || outcome == "refused-at-start" ||
+                    outcome == "refused-at-clearance" || outcome == "refused-at-capture" ||
+                    outcome == "refused-at-readback";
+                const bool pre_stream_refusal =
+                    outcome == "refused-at-topology" || outcome == "refused-at-bind" ||
+                    outcome == "refused-at-control-preflight" || outcome == "refused-at-undo-record" ||
+                    outcome == "refused-at-enable-link" || outcome == "refused-at-sensor-format" ||
+                    outcome == "refused-at-receiver-format" || outcome == "refused-at-video-format" ||
+                    outcome == "refused-at-buffers";
+                const bool ir_handles_ok =
+                    (post_buffers_outcome && counts_nz == "ipu3-cio2_1=1,ipu3-csi2_1=1,ov7251_4-0060=1") ||
+                    (pre_stream_refusal && counts_zero);
+                if (!ir_handles_ok) {
+                    reply_worker("hold open-handles", "OP_SEND_HOLD", "OP_SUPERVISOR_HOLD open-handles");
+                    continue;
+                }
                 if (c.action == OpAction::AddEntityBeforeConfirm1 && ord == 1) {
                     if (!write_file(std::string(kDebug) + "/control", "add-entity\n"))
                         worker_fail("CONTROL_ADD_ENTITY");
                     event("ENTITY_ADDED");
                 }
+                phase_start_seq = snapshot_phase_baseline();
                 reply_worker("phase-confirmed " + std::to_string(ord), "OP_SEND_CONFIRM");
             } else if (kind == "rgb") {
                 if (const auto ht =
@@ -2916,6 +2937,7 @@ void run_op_session(const OpCase &c, const book2lab::Reservation &r, const std::
                         worker_fail("FAULT_ARM");
                     event("FAULT_ARMED link-restore-fail");
                 }
+                phase_start_seq = snapshot_phase_baseline();
                 reply_worker("phase-confirmed " + std::to_string(ord), "OP_SEND_CONFIRM");
             } else {
                 worker_fail("OP_PHASE_KIND");

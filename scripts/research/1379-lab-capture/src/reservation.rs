@@ -12,6 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::uapi::{MEDIA_LNK_FL_ANCILLARY_LINK, MEDIA_LNK_FL_LINK_TYPE};
+
 /// A `bind-media` record: the media device reserved for one role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindMedia {
@@ -107,8 +109,8 @@ pub struct Reservation {
     pub nonce: String,
     pub media: Vec<BindMedia>,
     pub nodes: Vec<BindNode>,
-    /// The normalized `media`, `entity`, `node` and `link` records, as the
-    /// C++ `Reservation.graph` holds them.
+    /// The normalized `media`, `entity`, `node`, `link` and `ancillary`
+    /// records, as the C++ `Reservation.graph` holds them.
     pub graph: Vec<String>,
     pub front: Front,
     pub ir: IrRoute,
@@ -609,6 +611,7 @@ fn at(line: usize, refusal: Refusal) -> ReservationError {
 fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError> {
     let mut nonce = String::new();
     let mut graph = Vec::new();
+    let mut ancillary_lines: Vec<(String, String, String, usize)> = Vec::new();
     let mut front = None;
     let mut grants: Vec<(String, usize)> = Vec::new();
     let mut effects = Vec::new();
@@ -623,8 +626,12 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
     let mut phase_effects = Vec::new();
     let mut helper_homes = BTreeMap::new();
     let mut guard_verdicts = BTreeMap::new();
-    let (mut graph_seen, mut grants_seen, mut media_roles) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut graph_seen, mut ancillary_seen, mut grants_seen, mut media_roles) = (
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
     let (mut bound_media, mut bound_nodes, mut states_seen) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut header = false;
@@ -663,7 +670,7 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
         let malformed = Err(at(number, Refusal::Malformed));
         let duplicate = Err(at(number, Refusal::Duplicate));
         match t[0].as_str() {
-            kind @ ("media" | "entity" | "node" | "link") => {
+            kind @ ("media" | "entity" | "node" | "link" | "ancillary") => {
                 let ok = match kind {
                     "media" => {
                         if !(t.len() == 4 && is_role(&t[1])) {
@@ -686,6 +693,18 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
                     "node" => {
                         t.len() == 3 && is_name(&t[1]) && (t[2] == "video" || t[2] == "subdev")
                     }
+                    "ancillary" => {
+                        t.len() == 5
+                            && is_role(&t[1])
+                            && is_name(&t[2])
+                            && is_name(&t[3])
+                            && t[2] != t[3]
+                            && !t[2].contains(':')
+                            && !t[3].contains(':')
+                            && parse_u32(&t[4], true).is_some_and(|flags| {
+                                flags & MEDIA_LNK_FL_LINK_TYPE == MEDIA_LNK_FL_ANCILLARY_LINK
+                            })
+                    }
                     _ => {
                         t.len() == 5
                             && is_role(&t[1])
@@ -700,6 +719,13 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
                 let normalized = join(&t);
                 if !graph_seen.insert(normalized.clone()) {
                     return duplicate;
+                }
+                if kind == "ancillary" {
+                    let key = (t[1].clone(), t[2].clone(), t[3].clone());
+                    if !ancillary_seen.insert(key.clone()) {
+                        return duplicate;
+                    }
+                    ancillary_lines.push((key.0, key.1, key.2, number));
                 }
                 graph.push(normalized);
             }
@@ -903,6 +929,11 @@ fn parse(text: &str, reservation: bool) -> Result<Reservation, ReservationError>
         return Err(at(effect_lines[i], Refusal::ConflictingEffect));
     }
     let roles = entity_roles(&graph);
+    for (role, primary, ancillary, line) in &ancillary_lines {
+        if roles.get(primary) != Some(role) || roles.get(ancillary) != Some(role) {
+            return Err(at(*line, Refusal::Malformed));
+        }
+    }
     for (g, line) in &grants {
         if !is_role(g) && !roles.contains_key(g) {
             return Err(at(*line, Refusal::UnknownGrant));
@@ -999,6 +1030,11 @@ mod tests {
     const PHASE_EFFECTS: &str = include_str!("../fixtures/reservation/phase-effects.txt");
     const PHASE_MISSING: &str = include_str!("../fixtures/reservation/phase-missing.txt");
     const PHASE_CONFLICT: &str = include_str!("../fixtures/reservation/phase-conflict.txt");
+    const ANCILLARY_VALID: &str = include_str!("../fixtures/reservation/ancillary-valid.txt");
+    const ANCILLARY_BAD_FLAGS: &str =
+        include_str!("../fixtures/reservation/ancillary-bad-flags.txt");
+    const ANCILLARY_UNKNOWN_ENTITY: &str =
+        include_str!("../fixtures/reservation/ancillary-unknown-entity.txt");
     /// The `ir` record a fixture the C++ parser judges lacks: its grammar
     /// does not know the record, and this one requires it.
     const B03_IR_LINE: &str = "ir ov5693_2-0036 ipu3-csi2_0 ipu3-cio2_0 0x3007\n";
@@ -1663,6 +1699,9 @@ mod tests {
     fn validity_verdicts_hold_for_the_rust_parser() {
         const VALIDITY: &str = include_str!("../fixtures/reservation/validity.txt");
         let fixtures = [
+            ("ancillary-bad-flags.txt", ANCILLARY_BAD_FLAGS),
+            ("ancillary-unknown-entity.txt", ANCILLARY_UNKNOWN_ENTITY),
+            ("ancillary-valid.txt", ANCILLARY_VALID),
             ("bad-nonce.txt", BAD_NONCE),
             ("duplicate-record.txt", DUPLICATE_RECORD),
             ("helper-bound.txt", HELPER_BOUND),
@@ -1708,7 +1747,89 @@ mod tests {
                 other => panic!("unknown verdict {other} for {name}"),
             }
         }
-        assert_eq!(judged, [10, 4], "invalid and valid fixtures judged");
+        assert_eq!(judged, [12, 5], "invalid and valid fixtures judged");
+    }
+
+    #[test]
+    fn ancillary_records_parse_and_refuse_invalid_forms() {
+        let parsed = parse_reservation(ANCILLARY_VALID).expect("ancillary-valid.txt parses");
+        assert!(parsed
+            .graph
+            .iter()
+            .any(|g| g == "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x20000003"));
+
+        // Contract grammar also accepts ancillary records.
+        let contract = format!(
+            "{}\n",
+            FRONT_CONTRACT
+                .replace(
+                    "entity cio2 ov8865_3-0010 0x20001 source\n",
+                    "entity cio2 ov8865_3-0010 0x20001 source\nentity cio2 dw9719_6-000c 0x20003\n",
+                )
+                .replace(
+                    "node ov8865_3-0010 subdev\n",
+                    "node ov8865_3-0010 subdev\nnode dw9719_6-000c subdev\n",
+                )
+                .trim_end()
+        ) + "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x20000003\n";
+        let contract = parse_contract(&contract).expect("contract with ancillary parses");
+        assert!(contract
+            .graph
+            .iter()
+            .any(|g| g == "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x20000003"));
+
+        // Invalid flags, self-links, pad suffixes, wrong role, unknown entity, duplicates.
+        let base_without = ANCILLARY_VALID.replace(
+            "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x20000003\n",
+            "",
+        );
+        for (bad, want) in [
+            (
+                "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x0",
+                Refusal::Malformed,
+            ),
+            (
+                "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x3",
+                Refusal::Malformed,
+            ),
+            (
+                "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x4",
+                Refusal::Malformed,
+            ),
+            (
+                "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x10000003",
+                Refusal::Malformed,
+            ),
+            (
+                "ancillary cio2 ov8865_3-0010 ov8865_3-0010 0x20000003",
+                Refusal::Malformed,
+            ),
+            (
+                "ancillary cio2 ov8865_3-0010:0 dw9719_6-000c 0x20000003",
+                Refusal::Malformed,
+            ),
+            (
+                "ancillary imgu ov8865_3-0010 dw9719_6-000c 0x20000003",
+                Refusal::Malformed,
+            ),
+            (
+                "ancillary cio2 ov8865_3-0010 missing_lens 0x20000003",
+                Refusal::Malformed,
+            ),
+        ] {
+            let text = format!("{base_without}{bad}\n");
+            let err = parse_reservation(&text).expect_err(bad);
+            assert_eq!(err.refusal, want, "{bad}");
+        }
+        // Duplicate exact or conflicting flags on the same pair both refuse as Duplicate.
+        for dup in [
+            "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x20000003",
+            "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x20000001",
+        ] {
+            let text = format!("{ANCILLARY_VALID}{dup}\n");
+            let err = parse_reservation(&text).expect_err(dup);
+            assert_eq!(err.refusal, Refusal::Duplicate, "{dup}");
+        }
     }
 
     /// Refusals of the ported grammar the fixtures do not cover, most from

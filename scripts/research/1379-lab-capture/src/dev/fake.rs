@@ -32,15 +32,15 @@ use crate::uapi::{
     V4l2Capability, V4l2MbusFramefmt, V4l2PixFormatMplane, V4l2QueryCtrl,
     MEDIA_BUS_FMT_SBGGR10_1X10, MEDIA_BUS_FMT_SGBRG10_1X10, MEDIA_BUS_FMT_SGRBG10_1X10,
     MEDIA_BUS_FMT_SRGGB10_1X10, MEDIA_BUS_FMT_Y10_1X10, MEDIA_INTF_T_V4L_SUBDEV,
-    MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DYNAMIC, MEDIA_LNK_FL_ENABLED, MEDIA_LNK_FL_IMMUTABLE,
-    MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_PAD_FL_MUST_CONNECT, MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE,
-    V4L2_BUF_FLAG_ERROR, V4L2_BUF_FLAG_MAPPED, V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC,
-    V4L2_BUF_FLAG_TSTAMP_SRC_EOF, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING,
-    V4L2_CAP_VIDEO_CAPTURE_MPLANE, V4L2_CID_ANALOGUE_GAIN, V4L2_CID_EXPOSURE,
-    V4L2_CID_FLASH_STROBE_OE, V4L2_CID_GAIN, V4L2_CID_VBLANK, V4L2_CTRL_TYPE_BOOLEAN,
-    V4L2_CTRL_TYPE_INTEGER, V4L2_FIELD_NONE, V4L2_PIX_FMT_IPU3_SBGGR10, V4L2_PIX_FMT_IPU3_SGBRG10,
-    V4L2_PIX_FMT_IPU3_SGRBG10, V4L2_PIX_FMT_IPU3_SRGGB10, V4L2_PIX_FMT_IPU3_Y10,
-    V4L2_SUBDEV_FORMAT_ACTIVE,
+    MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DATA_LINK, MEDIA_LNK_FL_DYNAMIC, MEDIA_LNK_FL_ENABLED,
+    MEDIA_LNK_FL_IMMUTABLE, MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_LNK_FL_LINK_TYPE,
+    MEDIA_PAD_FL_MUST_CONNECT, MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE, V4L2_BUF_FLAG_ERROR,
+    V4L2_BUF_FLAG_MAPPED, V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC, V4L2_BUF_FLAG_TSTAMP_SRC_EOF,
+    V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE_MPLANE,
+    V4L2_CID_ANALOGUE_GAIN, V4L2_CID_EXPOSURE, V4L2_CID_FLASH_STROBE_OE, V4L2_CID_GAIN,
+    V4L2_CID_VBLANK, V4L2_CTRL_TYPE_BOOLEAN, V4L2_CTRL_TYPE_INTEGER, V4L2_FIELD_NONE,
+    V4L2_PIX_FMT_IPU3_SBGGR10, V4L2_PIX_FMT_IPU3_SGBRG10, V4L2_PIX_FMT_IPU3_SGRBG10,
+    V4L2_PIX_FMT_IPU3_SRGGB10, V4L2_PIX_FMT_IPU3_Y10, V4L2_SUBDEV_FORMAT_ACTIVE,
 };
 
 const LAB: &str = include_str!("../../fixtures/reservation/valid-lab.txt");
@@ -78,7 +78,8 @@ const SENSOR_HEIGHT: u32 = 480;
 const SENSOR_VTS: i32 = 1724;
 /// The exposure range is the backport's, 1 to 1704, while the lab
 /// simulator's is 1 to 32 (`book2_lab_sim.c:278`); only the gain, 16 to 1023,
-/// is the lab's. No code checks exposure or gain against its queried range.
+/// is the lab's. `IrPhase::preflight` checks requested exposure and gain
+/// against each queried `[minimum, maximum]` range.
 const EXPOSURE_MAX: i32 = 1704;
 const EXPOSURE_DEF: i32 = 504;
 const GAIN_DEF: i32 = 16;
@@ -198,7 +199,9 @@ impl Device {
 
     fn data_link(&self, source: u32, sink: u32) -> Option<usize> {
         self.links.iter().position(|l| {
-            l.flags & MEDIA_LNK_FL_INTERFACE_LINK == 0 && l.source_id == source && l.sink_id == sink
+            l.flags & MEDIA_LNK_FL_LINK_TYPE == MEDIA_LNK_FL_DATA_LINK
+                && l.source_id == source
+                && l.sink_id == sink
         })
     }
 }
@@ -309,6 +312,18 @@ fn lab_devices(reservation: &crate::reservation::Reservation) -> Vec<Device> {
         next_object += 1;
         link.source_id = pad_id(source, source_pad);
         link.sink_id = pad_id(sink, sink_pad);
+        link.flags = hex(t[4]);
+        devices[d].links.push(link);
+    }
+    for t in records.iter().filter(|t| t[0] == "ancillary") {
+        let d = device_of(&mut devices, t[1]);
+        let primary = devices[d].entity(t[2]).expect("ancillary primary").id;
+        let ancillary = devices[d].entity(t[3]).expect("ancillary entity").id;
+        let mut link: MediaV2Link = zeroed();
+        link.id = 0x0200_0000 | next_object;
+        next_object += 1;
+        link.source_id = primary;
+        link.sink_id = ancillary;
         link.flags = hex(t[4]);
         devices[d].links.push(link);
     }
@@ -1038,6 +1053,15 @@ impl Sim {
             };
             let gain = Control::new(id, name, V4L2_CTRL_TYPE_INTEGER, (16, 1023, 1), GAIN_DEF);
             state.controls.push(gain);
+        }
+    }
+
+    /// Sets the `QUERYCTRL` `[minimum, maximum]` bounds reported for control
+    /// `id`; its value is untouched.
+    pub fn control_range(&self, id: u32, minimum: i32, maximum: i32) {
+        if let Some(c) = self.lock().control(id) {
+            c.minimum = minimum;
+            c.maximum = maximum;
         }
     }
 

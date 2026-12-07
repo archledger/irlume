@@ -48,6 +48,19 @@ constexpr uint16_t kMessageVersion = 1;
 constexpr uint8_t kImageMagic[8] = {'B', '2', 'L', 'A', 'B', 'R', 'G', '1'};
 constexpr uint32_t kImageVersion = 1;
 
+constexpr size_t kMaxCameraIdLen = 256;
+
+bool valid_camera_id(std::string_view s)
+{
+    if (s.empty() || s.size() > kMaxCameraIdLen)
+        return false;
+    for (unsigned char c : s) {
+        if (c < 0x21 || c > 0x7e)
+            return false;
+    }
+    return true;
+}
+
 } // namespace
 
 Geometry geometry(Mode mode)
@@ -70,9 +83,9 @@ uint64_t Contract::total_bytes() const
 std::optional<Contract> parse_arguments(int argc, const char *const *argv)
 {
     static constexpr std::string_view kNames[] = {"--contract", "--mode", "--frames", "--deadline-ms"};
-    if (argc != 9 || !argv)
+    if ((argc != 9 && argc != 11) || !argv)
         return std::nullopt;
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < argc; i++) {
         if (!argv[i])
             return std::nullopt;
     }
@@ -97,9 +110,19 @@ std::optional<Contract> parse_arguments(int argc, const char *const *argv)
         return std::nullopt;
     if (!parse_decimal(argv[8], &deadline) || deadline < 1 || deadline > UINT32_MAX)
         return std::nullopt;
+    if (argc == 11) {
+        if (std::string_view(argv[9]) != "--camera-id" || !valid_camera_id(argv[10]))
+            return std::nullopt;
+        contract.camera_id = std::string(argv[10]);
+    }
     contract.frames = static_cast<uint32_t>(frames);
     contract.deadline_ms = static_cast<uint32_t>(deadline);
     return contract;
+}
+
+bool camera_id_matches(const Contract &contract, std::string_view observed_id)
+{
+    return !contract.camera_id || observed_id == *contract.camera_id;
 }
 
 std::array<uint8_t, kMessageLen> encode_message(Kind kind, uint8_t code, uint64_t arg)

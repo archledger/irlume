@@ -24,8 +24,8 @@ use crate::uapi::{
     V4l2QueryCtrl, MEDIA_INTF_T_V4L_SUBDEV, MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DATA_LINK,
     MEDIA_LNK_FL_ENABLED, MEDIA_LNK_FL_IMMUTABLE, MEDIA_LNK_FL_LINK_TYPE, V4L2_CAP_DEVICE_CAPS,
     V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE_MPLANE, V4L2_CID_ANALOGUE_GAIN, V4L2_CID_EXPOSURE,
-    V4L2_CID_FLASH_STROBE_OE, V4L2_CID_GAIN, V4L2_CTRL_TYPE_BOOLEAN, V4L2_FIELD_NONE,
-    V4L2_PIX_FMT_IPU3_Y10, V4L2_SUBDEV_FORMAT_ACTIVE,
+    V4L2_CID_FLASH_STROBE_OE, V4L2_CID_GAIN, V4L2_CTRL_TYPE_BOOLEAN, V4L2_CTRL_TYPE_INTEGER,
+    V4L2_FIELD_NONE, V4L2_PIX_FMT_IPU3_Y10, V4L2_SUBDEV_FORMAT_ACTIVE,
 };
 
 /// The gain controls in the order they are tried: the reporter's backport
@@ -191,6 +191,15 @@ fn format_state(f: &V4l2MbusFramefmt) -> FormatState {
     }
 }
 
+/// Whether `value` falls within the queried integer control's `[minimum, maximum]`
+/// range. Non-integer controls or inverted bounds fail closed.
+fn control_in_bounds(q: &V4l2QueryCtrl, value: i32) -> bool {
+    q.type_ == V4L2_CTRL_TYPE_INTEGER
+        && q.minimum <= q.maximum
+        && value >= q.minimum
+        && value <= q.maximum
+}
+
 impl IrPhase {
     /// Steps 1 to 5 of design section 4: reads the topology, which must
     /// report the version the spec reserved, binds the sensor, receiver
@@ -265,7 +274,7 @@ impl IrPhase {
 
     fn configure(&mut self, spec: &IrSpec, io: &PhaseIo<'_>) -> Result<(), Stop> {
         self.check_caps()?;
-        let gain = self.preflight()?;
+        let gain = self.preflight(spec)?;
         self.write_undo(io)?;
         self.enable_link(io)?;
         if let Err(stop) = self.set_formats(spec, gain) {
@@ -298,14 +307,16 @@ impl IrPhase {
     }
 
     /// Design step 2: the strobe is a boolean from 0 to 1 with default 0
-    /// and reads 0, the exposure control exists, and the gain control is
-    /// the first of [`GAINS`] that exists, which is returned. Once the
+    /// and reads 0, the exposure control exists and accepts `spec.exposure`,
+    /// and the gain control is the first of [`GAINS`] that exists and
+    /// accepts `spec.gain`, which is returned. Once the
     /// strobe control answers its query, its value is read before its shape
     /// is judged: any value other than 0 holds, whatever the shape, because
     /// a refusal lets the operation restore and release while the strobe
     /// may be on. A failed query or read refuses, and so does a misshaped
-    /// control that reads 0.
-    fn preflight(&self) -> Result<u32, Stop> {
+    /// control that reads 0 or an exposure or gain value outside the queried
+    /// `[minimum, maximum]` range.
+    fn preflight(&self, spec: &IrSpec) -> Result<u32, Stop> {
         let step = IrStep::ControlPreflight;
         let query = |id: u32| {
             let mut q: V4l2QueryCtrl = zeroed();
@@ -327,16 +338,28 @@ impl IrPhase {
         if !shaped {
             return Err(Stop::refused(step, None));
         }
-        query(V4L2_CID_EXPOSURE).map_err(refuse(step))?;
+        let exposure = query(V4L2_CID_EXPOSURE).map_err(refuse(step))?;
+        if !control_in_bounds(&exposure, spec.exposure) {
+            return Err(Stop::refused(step, None));
+        }
         let mut missing = None;
+        let mut out_of_bounds = false;
         for id in GAINS {
             match query(id) {
-                Ok(_) => return Ok(id),
+                Ok(gain) => {
+                    if control_in_bounds(&gain, spec.gain) {
+                        return Ok(id);
+                    }
+                    out_of_bounds = true;
+                }
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) => missing = errno(&e),
                 Err(e) => return Err(Stop::refused(step, errno(&e))),
             }
         }
-        Err(Stop::refused(step, missing))
+        Err(Stop::refused(
+            step,
+            if out_of_bounds { None } else { missing },
+        ))
     }
 
     /// Design step 3: reads the prior formats and writes and syncs the undo
@@ -777,6 +800,74 @@ mod tests {
         assert_eq!(fault.errno, Some(libc::EINVAL));
         let lines = rig.lines();
         assert!(lines.iter().any(|l| l == "dev queryctrl 0x980913"));
+        no_effect(&rig, 3);
+    }
+
+    #[test]
+    fn exposure_and_gain_bounds_are_checked_at_preflight() {
+        // Fake sensor bounds: exposure [1, 1704], gain [16, 1023].
+        for bad_exposure in [0, -1, 1705] {
+            let mut rig = Rig::new();
+            rig.spec.exposure = bad_exposure;
+            let fault = refused(rig.bind(), IrStep::ControlPreflight);
+            assert_eq!(fault.errno, None, "exposure {bad_exposure}");
+            no_effect(&rig, 3);
+        }
+        for offered in [V4L2_CID_GAIN, V4L2_CID_ANALOGUE_GAIN] {
+            for bad_gain in [15, 0, 1024] {
+                let mut rig = Rig::new();
+                rig.sim.gain_controls(&[offered]);
+                rig.spec.gain = bad_gain;
+                let fault = refused(rig.bind(), IrStep::ControlPreflight);
+                assert_eq!(fault.errno, None, "gain 0x{offered:x} value {bad_gain}");
+                no_effect(&rig, 3);
+            }
+        }
+        // Inclusive endpoints pass preflight and bind cleanly.
+        for (exposure, gain) in [(1, 16), (1704, 1023)] {
+            let mut rig = Rig::new();
+            rig.spec.exposure = exposure;
+            rig.spec.gain = gain;
+            let phase = rig.bind().expect("boundary exposure and gain bind");
+            drop(phase);
+            rig.unarmed();
+        }
+    }
+
+    #[test]
+    fn gain_preflight_falls_back_when_first_control_is_out_of_bounds() {
+        // When V4L2_CID_ANALOGUE_GAIN exists but rejects spec.gain, preflight
+        // tries V4L2_CID_GAIN and selects it when in range.
+        let mut rig = Rig::new();
+        rig.sim
+            .gain_controls(&[V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN]);
+        rig.sim.control_range(V4L2_CID_ANALOGUE_GAIN, 16, 100);
+        rig.spec.gain = 200;
+        let phase = rig
+            .bind()
+            .expect("falls back to V4L2_CID_GAIN when V4L2_CID_ANALOGUE_GAIN is out of range");
+        let lines = rig.lines();
+        assert!(
+            lines.iter().any(|l| l == "dev s-ctrl 0x980913 200"),
+            "fallback V4L2_CID_GAIN write missing in {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l == "dev s-ctrl 0x9e0903 200"),
+            "out-of-range V4L2_CID_ANALOGUE_GAIN must not be written in {lines:?}"
+        );
+        drop(phase);
+        rig.unarmed();
+
+        // When every offered gain control rejects spec.gain, preflight refuses
+        // cleanly with no errno and zero side effects.
+        let mut rig = Rig::new();
+        rig.sim
+            .gain_controls(&[V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN]);
+        rig.sim.control_range(V4L2_CID_ANALOGUE_GAIN, 16, 100);
+        rig.sim.control_range(V4L2_CID_GAIN, 16, 150);
+        rig.spec.gain = 200;
+        let fault = refused(rig.bind(), IrStep::ControlPreflight);
+        assert_eq!(fault.errno, None);
         no_effect(&rig, 3);
     }
 

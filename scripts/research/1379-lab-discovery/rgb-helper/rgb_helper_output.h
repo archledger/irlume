@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace book2lab::rgb {
@@ -44,14 +46,17 @@ struct Contract {
     Mode mode = Mode::Sim1280x960;
     uint32_t frames = 0;      // the frame budget, 1 to kMaxFrames
     uint32_t deadline_ms = 0; // the launcher's deadline for the whole run
+    std::optional<std::string> camera_id; // optional exact libcamera Camera::id() constraint
     // The image's size: the header and a record and frame for the whole budget.
     uint64_t total_bytes() const;
 };
 
-// `--contract <id> --mode <token> --frames <n> --deadline-ms <ms>` after the
-// program name, in that order and nothing else: the launcher's argv. Numbers
-// are plain decimal without sign or leading zero.
+// `--contract <id> --mode <token> --frames <n> --deadline-ms <ms>` followed
+// optionally by `--camera-id <id>`, in that exact order and nothing else.
+// Numbers are plain decimal without sign or leading zero.
 std::optional<Contract> parse_arguments(int argc, const char *const *argv);
+// True when no camera_id constraint was given, or when observed_id matches exactly.
+bool camera_id_matches(const Contract &contract, std::string_view observed_id);
 
 // A stage message's number, sent once the stage has succeeded, in the order
 // the helper reaches them. A refusal names the stage that refused.

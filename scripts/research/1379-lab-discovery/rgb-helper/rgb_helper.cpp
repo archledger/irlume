@@ -285,7 +285,8 @@ int capture(const Contract &contract, libcamera::CameraManager &manager)
     const auto model = camera->properties().get(libcamera::properties::Model);
     const auto location = camera->properties().get(libcamera::properties::Location);
     std::fprintf(stderr, "rgb-helper: camera id %s\n", camera->id().c_str());
-    if (!model || *model != kModel || !location || *location != libcamera::properties::LocationFront) {
+    if (!model || *model != kModel || !location || *location != libcamera::properties::LocationFront ||
+        !camera_id_matches(contract, camera->id())) {
         refused(Stage::Discovery, EINVAL);
         return kExitFailed;
     }

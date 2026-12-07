@@ -211,6 +211,7 @@ mod tests {
             "V4L2_CTRL_TYPE_BOOLEAN" => V4L2_CTRL_TYPE_BOOLEAN,
             "V4L2_CTRL_TYPE_INTEGER" => V4L2_CTRL_TYPE_INTEGER,
             "MEDIA_ENT_F_CAM_SENSOR" => MEDIA_ENT_F_CAM_SENSOR,
+            "MEDIA_ENT_F_LENS" => MEDIA_ENT_F_LENS,
             "MEDIA_ENT_F_VID_IF_BRIDGE" => MEDIA_ENT_F_VID_IF_BRIDGE,
             "MEDIA_ENT_F_IO_V4L" => MEDIA_ENT_F_IO_V4L,
             "MEDIA_ENT_F_PROC_VIDEO_STATISTICS" => MEDIA_ENT_F_PROC_VIDEO_STATISTICS,
@@ -218,6 +219,7 @@ mod tests {
             "MEDIA_LNK_FL_IMMUTABLE" => MEDIA_LNK_FL_IMMUTABLE,
             "MEDIA_LNK_FL_DYNAMIC" => MEDIA_LNK_FL_DYNAMIC,
             "MEDIA_LNK_FL_INTERFACE_LINK" => MEDIA_LNK_FL_INTERFACE_LINK,
+            "MEDIA_LNK_FL_ANCILLARY_LINK" => MEDIA_LNK_FL_ANCILLARY_LINK,
             "MEDIA_PAD_FL_SINK" => MEDIA_PAD_FL_SINK,
             "MEDIA_PAD_FL_SOURCE" => MEDIA_PAD_FL_SOURCE,
             "MEDIA_PAD_FL_MUST_CONNECT" => MEDIA_PAD_FL_MUST_CONNECT,
@@ -327,7 +329,7 @@ mod tests {
             assert_eq!(got, want, "{line}");
             counts[slot] += 1;
         }
-        assert_eq!(counts, [22, 79, 45, 20], "witness line counts");
+        assert_eq!(counts, [22, 79, 47, 20], "witness line counts");
 
         assert_eq!(core::mem::size_of::<V4l2Buffer>(), 88);
         assert_eq!(core::mem::offset_of!(V4l2Buffer, sequence), 56);

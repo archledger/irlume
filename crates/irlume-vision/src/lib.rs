@@ -4231,23 +4231,23 @@ mod tflite_dependency_graph_tests {
     //! the reviewed version, registry source and package checksums, without
     //! restoring an older ZIP dependency; the fuzz lockfile must not resolve
     //! irlume-vision, either tflite crate or zip (#1339). See
-    //! docs/research/tflite-0.11.1-audit.md.
+    //! docs/research/tflite-0.11.2-audit.md.
 
     use toml::Value;
 
     const ROOT_LOCK: &str = include_str!("../../../Cargo.lock");
     const FUZZ_LOCK: &str = include_str!("../../../fuzz/Cargo.lock");
 
-    const TFLITE_VERSION: &str = "0.11.1";
+    const TFLITE_VERSION: &str = "0.11.2";
     const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
     const TFLITE_PACKAGES: [(&str, &str); 2] = [
         (
             "edgefirst-tflite",
-            "78b51ae77d80311356e835829fe72d324f7033d8b7f06f8d82d6c7c06ca434e2",
+            "ed0d4d671158bc464ce314e7776b4353128971944084caff4442490c7dccefe8",
         ),
         (
             "edgefirst-tflite-sys",
-            "3e992e8d4f4b0f7ae18b6aacef45b412fed1a451943b1a30f1c0215bbfdbf1e5",
+            "bdb6766e6c972f39299529f70eaea8233985d5c67a2dee11debea02426e60bad",
         ),
     ];
 
@@ -4313,7 +4313,7 @@ mod tflite_dependency_graph_tests {
                 version_tuple(version) >= ZIP_FLOOR,
                 "{label}: zip {version} is below the advisory floor \
                  {ZIP_FLOOR:?}; review the resolved dependency graph \
-                 (see docs/research/tflite-0.11.1-audit.md)"
+                 (see docs/research/tflite-0.11.2-audit.md)"
             );
         }
     }
@@ -4377,7 +4377,7 @@ mod tflite_dependency_graph_tests {
             present.is_empty(),
             "{label}: {present:?} entered the fuzz graph; give {label} the \
              reviewed-release and advisory-floor checks Cargo.lock has \
-             (docs/research/tflite-0.11.1-audit.md) before accepting them"
+             (docs/research/tflite-0.11.2-audit.md) before accepting them"
         );
     }
 

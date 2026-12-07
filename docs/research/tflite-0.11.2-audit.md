@@ -51,10 +51,14 @@ construction, and C-API buffer ownership in `TfliteSession` are unchanged.
 - Update root `Cargo.lock` strictly for `edgefirst-tflite` (`0.11.1 -> 0.11.2`),
   `edgefirst-tflite-sys` (`0.11.1 -> 0.11.2`), and `flate2` (`1.1.10 -> 1.1.11`,
   bug-fix release fixing sync flush across buffer boundaries and write-decoder
-  incomplete stream handling). Cargo also updated `tempfile`'s Windows-only
-  dependency edge from already-locked `getrandom 0.3.4` to already-locked
-  `getrandom 0.4.3`, adding zero new crates.
+  incomplete stream handling). Cargo also updated `tempfile`'s optional
+  `getrandom` dependency edge (enabled by default on Unix, Windows, and WASI)
+  from already-locked `getrandom 0.3.4` to already-locked `getrandom 0.4.3`,
+  adding zero new crates.
 - Update `fuzz/Cargo.lock` for `flate2` (`1.1.10 -> 1.1.11`) only.
+- Refresh the tracked per-crate CycloneDX SBOMs (`crates/*/irlume-*.cdx.json`)
+  with `scripts/refresh-tracked-sboms.py` (`cargo-cyclonedx 0.5.9`) so they
+  match the current `Cargo.lock`, leaving `Cargo.lock` unchanged.
 - Retain `zip 9.2.2` (`>= 9.0.5` floor), unchanged `libc 0.2.191`, and all
   existing graph guards in `irlume-vision::tflite_dependency_graph_tests` and
   `cargo-deny`. Keep vendoring, archive, DMA-BUF, and custom-delegate paths

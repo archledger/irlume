@@ -397,7 +397,9 @@ def check_cio2_patch(
         findings.append(f"IRLUME_LAB_LINUX directory does not exist: {linux_dir}")
         return findings
 
-    if (linux_dir / ".git").exists():
+    if not (linux_dir / ".git").exists():
+        findings.append(f"pinned Linux path is not a git checkout (missing .git): {linux_dir}")
+    else:
         head = subprocess.run(
             ("git", "-C", str(linux_dir), "rev-parse", "HEAD"),
             capture_output=True, text=True, env=_clean_git_env(), timeout=15,
@@ -460,6 +462,13 @@ def check_cio2_patch(
             lab_cio2.check_pristine(linux_dir, pristine_dir, instrumentation=instr)
         except (lab_cio2.LabError, OSError, subprocess.SubprocessError) as err:
             findings.append(f"lab_cio2 check-pristine failed: {err}")
+
+        materialized_dir = tmp_root / "materialized"
+        materialized_dir.mkdir()
+        try:
+            lab_cio2.materialize(linux_dir, materialized_dir, port=port, instrumentation=instr)
+        except (lab_cio2.LabError, OSError, subprocess.SubprocessError) as err:
+            findings.append(f"lab_cio2 materialize failed: {err}")
 
     return findings
 

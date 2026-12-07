@@ -311,6 +311,41 @@ class VerifyG1StackTamperRejectionTests(unittest.TestCase):
             )
             self.assertTrue(any("git apply --check failed" in f for f in bad_findings), bad_findings)
 
+    def test_non_git_pinned_linux_dir_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            linux_root, digests = _make_synthetic_linux_tree(root / "plain-linux")
+            findings = vgs.check_cio2_patch(root, linux_dir=linux_root, upstream_digests=digests)
+            self.assertTrue(
+                any("not a git checkout (missing .git)" in f for f in findings),
+                findings,
+            )
+
+    @unittest.skipUnless(HAVE_PINNED_LINUX, "pinned Linux 988117cc checkout unavailable (set IRLUME_LAB_LINUX)")
+    def test_tampered_cio2_port_patch_fails_materialize_on_real_pinned_linux(self):
+        assert PINNED_LINUX is not None
+        cio2_c = PINNED_LINUX / lab_cio2.DRIVER_DIR / "ipu3-cio2.c"
+        before_digest = hashlib.sha256(cio2_c.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            upstream_digests, pin_findings = vgs.check_upstream_pins(root)
+            self.assertEqual(pin_findings, [])
+
+            port = root / vgs.PORT_PATCH_REL
+            original = port.read_text(encoding="utf-8")
+            tampered = original.replace("cio2_pci_probe", "cio2_pci_probe_drifted", 1)
+            self.assertNotEqual(tampered, original)
+            port.write_text(tampered, encoding="utf-8")
+
+            bad_findings = vgs.check_cio2_patch(
+                root, linux_dir=PINNED_LINUX, upstream_digests=upstream_digests,
+            )
+            self.assertTrue(any("lab_cio2 materialize failed" in f for f in bad_findings), bad_findings)
+        after_digest = hashlib.sha256(cio2_c.read_bytes()).hexdigest()
+        self.assertEqual(before_digest, after_digest)
+
     @unittest.skipUnless(HAVE_PINNED_LINUX, "pinned Linux 988117cc checkout unavailable (set IRLUME_LAB_LINUX)")
     def test_tampered_cio2_instrumentation_patch_fails_git_apply_on_real_pinned_linux(self):
         assert PINNED_LINUX is not None

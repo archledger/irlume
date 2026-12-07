@@ -166,7 +166,7 @@ The table below distinguishes the **44 core line-audited files** (`Core (line-au
 | `scripts/research/1379-lab-capture/native/uapi_witness.c` | Supporting (tree-locked): Host UAPI witness / C++ oracle | `395d165bf8ade934bde8e620ecffcb8e488379a7b36fc865a2ea8393a5977b95` |
 | `scripts/research/1379-lab-capture/run_host.py` | Supporting (tree-locked): Lab runner / verifier script | `a8c8881acaa753e79d76dc3725ec83eaf43707a5a18baf821d99ec5afa3b6a99` |
 | `scripts/research/1379-lab-capture/src/channel.rs` | Supporting (tree-locked): Lab capture crate support module | `afd3fcc41dd5489464469e14b5015a51328ceae5bc6ccca52c5b3641d23485d5` |
-| `scripts/research/1379-lab-capture/src/dev/fake.rs` | Supporting (tree-locked): Device abstraction / fake backend | `da0b3a5a69d50f2531a68f16a6bba200d94bdd83980cd1775ee5300d32965f91` |
+| `scripts/research/1379-lab-capture/src/dev/fake.rs` | Supporting (tree-locked): Device abstraction / fake backend | `26ad17fabff1f244559908a8cb2ba3424a13dbc21b307650e26ed306d4e12c66` |
 | `scripts/research/1379-lab-capture/src/dev/mod.rs` | Supporting (tree-locked): Device abstraction / fake backend | `263bf3d8a07521e271ce8bdc2a37286a67f07ff9db1fd55ece72973f16dfa769` |
 | `scripts/research/1379-lab-capture/src/dev/sys.rs` | Core (line-audited): Bracketed kernfs device open | `9338d426f22a5e4b39c466e583da7587abe69c904aa2c004ddc0f6271b156c0a` |
 | `scripts/research/1379-lab-capture/src/helper/memfd.rs` | Core (line-audited): Two-stage sealed output memfd | `355329ca3ae6eeaa08ccff8ac8f768eaaecea33724b018f121bb0dbe4f7ed726` |
@@ -174,7 +174,7 @@ The table below distinguishes the **44 core line-audited files** (`Core (line-au
 | `scripts/research/1379-lab-capture/src/helper/protocol.rs` | Supporting (tree-locked): RGB helper protocol / module wiring | `caec69a061e41964642f5ef168b289ea8639e7163db0a35ad5e27eacc6638802` |
 | `scripts/research/1379-lab-capture/src/helper/spawn.rs` | Core (line-audited): Helper path check, pidfd & kill | `45d1c8d9c1a428eee483215403e3750aa4f438493e4e0e3a52ec3bea49b3af0e` |
 | `scripts/research/1379-lab-capture/src/ip3y.rs` | Core (line-audited): 10-bit ip3y decoder | `ec18d38f41d5fe8ed4170eaf26cdc4d65b1c0970f0a06037393519458213937d` |
-| `scripts/research/1379-lab-capture/src/ir/bind.rs` | Core (line-audited): IR node bind & strobe preflight | `2c5791d1701adb51a0e0a00ae7b56075fd0ee63aad945eadbc2e63ea0e1f77a0` |
+| `scripts/research/1379-lab-capture/src/ir/bind.rs` | Core (line-audited): IR node bind & strobe preflight | `7a2122cbe1d53b2df22f095189d10e2b3cb498e386f85e859ea07c08eff8d02e` |
 | `scripts/research/1379-lab-capture/src/ir/burst.rs` | Core (line-audited): IR streaming arm/disarm state | `59c4191af8bb665fea60d9348b2f16fbdd3311690c4425891d3c585881abc169` |
 | `scripts/research/1379-lab-capture/src/ir/finish.rs` | Core (line-audited): IR teardown & link restoration | `d44a8156b22f362aef61cf1181e123e1d2466171a192710ce4c80361feb0fc35` |
 | `scripts/research/1379-lab-capture/src/ir/mod.rs` | Supporting (tree-locked): IR adapter module wiring | `01abb73978b8b7dfb090bb7d7a8096f172d41ac87a7e6b9fea480cf8c5ac7426` |
@@ -226,7 +226,7 @@ The table below distinguishes the **44 core line-audited files** (`Core (line-au
 | `scripts/research/1379-lab-discovery/libcamera/lab_guard.cpp` | Core (line-audited): libcamera guard implementation | `bed7b341c52a3796eefe8664cd4f30f44d81ecf1663375c269f4a7702f4b59ab` |
 | `scripts/research/1379-lab-discovery/libcamera/lab_guard.h` | Core (line-audited): libcamera guard header | `f75fb3ca7f892cdb57283c639230e822e84f1770961d0b6bd113fb50ece2096c` |
 | `scripts/research/1379-lab-discovery/meson-requirements.txt` | Supporting (tree-locked): Hash-pinned Meson requirements | `0188982b0452160c9ee4c3674c35b04926dae3ae1daa83651e1cd0ac5b3554b5` |
-| `scripts/research/1379-lab-discovery/passive_inventory.py` | Core (line-audited): Read-only passive inventory collector | `08a0c84267e3fcd35c180933bb784198f01b223dd3b5ea37daaead96381e663a` |
+| `scripts/research/1379-lab-discovery/passive_inventory.py` | Core (line-audited): Read-only passive inventory collector | `db00f0afd6755f148b6ba786bb59b8366f9d8e4ed0aa0bc809db158f755d45c4` |
 | `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper.cpp` | Core (line-audited): Single-burst RGB helper | `1bbde1547cf19a070e671d012a9ef67ee689f9612516423b5ac8cc1ed44e03e1` |
 | `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_output.cpp` | Supporting (tree-locked): RGB helper output / test source | `7665479e0d1640f594d6a2ae2d2a79cc1309d336984d7c23212591a436ae3b8e` |
 | `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_output.h` | Supporting (tree-locked): RGB helper output / test source | `cb10d10fa7f74b7d2ff4e070794cd286cb3d410b118ba6354b0864d9a90c2b58` |
@@ -236,7 +236,7 @@ The table below distinguishes the **44 core line-audited files** (`Core (line-au
 | `scripts/research/1379-lab-discovery/run_discovery.py` | Supporting (tree-locked): Lab runner / verifier script | `f4c02e3c7abeaf08508dec6b8096dc6883daf7cf30142c3a20ddcccb3394b7fc` |
 | `scripts/research/1379-lab-discovery/test_ci_workflow.py` | Supporting (tree-locked): Host unit test suite | `8bd63e5a32f2270c152a0a25494592f7a28b7e8f2567061858c17f565a9de067` |
 | `scripts/research/1379-lab-discovery/test_lab_cio2.py` | Supporting (tree-locked): Host unit test suite | `078ded4a75cdf2d9b33856410edda31738f35abdb56fde091df0dd044e8ba82a` |
-| `scripts/research/1379-lab-discovery/test_passive_inventory.py` | Supporting (tree-locked): Host unit test suite | `67670b67482bf915a833bdd8288feb86debea09a9481b16c5ae19fa2d82a116a` |
+| `scripts/research/1379-lab-discovery/test_passive_inventory.py` | Supporting (tree-locked): Host unit test suite | `875ec6a774a68e6307a53a1a0f12f004d216a36de6c74702a92427f96684c922` |
 | `scripts/research/1379-lab-discovery/test_run_discovery.py` | Supporting (tree-locked): Host unit test suite | `dc8246b3d704a6b7364a70059fbacf85e6606c687e9466f2850e9f9bfe7153a1` |
 | `scripts/research/1379-lab-discovery/test_verify_op.py` | Supporting (tree-locked): Host unit test suite | `07ad659b0a1c50fe0b9b58abad38037e458d5d072139da77484bf81d2e0afdfe` |
 | `scripts/research/1379-lab-discovery/test_verify_stream.py` | Supporting (tree-locked): Host unit test suite | `4b4a3032e2373d459f3eab88495420b84cc536d8b1c6ea14fda5c8abe3d924cb` |

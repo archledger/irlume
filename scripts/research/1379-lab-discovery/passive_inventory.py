@@ -22,6 +22,7 @@ import argparse
 import ctypes
 import errno
 import fcntl
+import fnmatch
 import hashlib
 import hmac
 import json
@@ -40,6 +41,10 @@ SCHEMA_VERSION = "book2-passive-inventory-v1"
 
 # Strictly read-only open flags: zero write, create, or truncate bits.
 READONLY_OPEN_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
+READONLY_DIR_OPEN_FLAGS = READONLY_OPEN_FLAGS | os.O_DIRECTORY
+READONLY_DIR_NOFOLLOW_OPEN_FLAGS = READONLY_DIR_OPEN_FLAGS | os.O_NOFOLLOW
+READONLY_NOFOLLOW_OPEN_FLAGS = READONLY_OPEN_FLAGS | os.O_NOFOLLOW
+MAX_SYMLINK_DEPTH = 40
 
 # Kernel UAPI constants verified against pinned Linux v7.3.5 (988117cc).
 MEDIA_IOC_DEVICE_INFO = 0xC1007C00
@@ -190,6 +195,21 @@ class ShareSafetyError(ValueError):
     """Raised when collected output fails share-safety redaction checks."""
 
 
+def _relative_parts_under_root(path: Path, root: Path, root_resolved: Path) -> tuple[str, ...]:
+    """Extract lexical path components relative to root without resolving symlinks on disk."""
+    for base in (root, root_resolved):
+        try:
+            return path.relative_to(base).parts
+        except ValueError:
+            continue
+    if path.is_absolute():
+        try:
+            return path.relative_to(root.absolute()).parts
+        except ValueError:
+            pass
+    raise PermissionError("path escapes synthetic root")
+
+
 def _ensure_within_root(path: Path, root: Path | None) -> Path:
     """Block symlink or path escapes outside root whenever root != /."""
     if root is None:
@@ -203,26 +223,95 @@ def _ensure_within_root(path: Path, root: Path | None) -> Path:
     return resolved
 
 
+def _open_readonly(path: Path, *, root: Path | None = None) -> int:
+    """Open path strictly read-only with O_RDONLY | O_NONBLOCK | O_CLOEXEC.
+
+    When root is a synthetic root (root != /), walks every component from an opened
+    root directory fd using dir_fd + O_NOFOLLOW, resolving only relative symlinks
+    within root_fd up to MAX_SYMLINK_DEPTH so symlink races cannot escape root.
+    Normal host symlinks are preserved when root is None or /.
+    """
+    if root is None:
+        return os.open(os.fspath(path), READONLY_OPEN_FLAGS)
+    root_resolved = root.resolve()
+    if root_resolved == Path("/"):
+        return os.open(os.fspath(path), READONLY_OPEN_FLAGS)
+
+    rel_parts = _relative_parts_under_root(path, root, root_resolved)
+    root_fd = os.open(os.fspath(root_resolved), READONLY_DIR_OPEN_FLAGS)
+    dir_stack: list[int] = [root_fd]
+    pending: list[str] = [p for p in rel_parts if p not in ("", ".")]
+    symlinks_followed = 0
+    try:
+        if not pending:
+            return os.open(".", READONLY_OPEN_FLAGS, dir_fd=root_fd)
+        while pending:
+            comp = pending.pop(0)
+            if comp in ("", "."):
+                continue
+            if comp == "..":
+                if len(dir_stack) == 1:
+                    raise PermissionError("path escapes synthetic root")
+                os.close(dir_stack.pop())
+                continue
+            is_last = not pending
+            cur_fd = dir_stack[-1]
+            try:
+                if is_last:
+                    next_fd = os.open(comp, READONLY_NOFOLLOW_OPEN_FLAGS, dir_fd=cur_fd)
+                else:
+                    next_fd = os.open(comp, READONLY_DIR_NOFOLLOW_OPEN_FLAGS, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    raise
+                try:
+                    st = os.lstat(comp, dir_fd=cur_fd)
+                except OSError:
+                    raise exc from None
+                if not stat.S_ISLNK(st.st_mode):
+                    raise
+                symlinks_followed += 1
+                if symlinks_followed > MAX_SYMLINK_DEPTH:
+                    raise PermissionError("symlink loop in synthetic root") from exc
+                target = os.readlink(comp, dir_fd=cur_fd)
+                if not target or os.path.isabs(target):
+                    raise PermissionError("symlink escapes synthetic root") from exc
+                target_parts = [p for p in Path(target).parts if p not in ("", ".")]
+                pending = target_parts + pending
+                continue
+            if is_last:
+                return next_fd
+            dir_stack.append(next_fd)
+        return os.open(".", READONLY_OPEN_FLAGS, dir_fd=dir_stack[-1])
+    finally:
+        for fd in dir_stack:
+            os.close(fd)
+
+
 def _is_dir_within_root(path: Path, root: Path | None) -> bool:
     try:
-        target = _ensure_within_root(path, root)
-        return target.is_dir()
+        fd = _open_readonly(path, root=root)
     except OSError:
         return False
+    try:
+        return stat.S_ISDIR(os.fstat(fd).st_mode)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def _is_file_within_root(path: Path, root: Path | None) -> bool:
     try:
-        target = _ensure_within_root(path, root)
-        return target.is_file()
+        fd = _open_readonly(path, root=root)
     except OSError:
         return False
-
-
-def _open_readonly(path: Path, *, root: Path | None = None) -> int:
-    """Open path strictly read-only with O_RDONLY | O_NONBLOCK | O_CLOEXEC."""
-    target = _ensure_within_root(path, root)
-    return os.open(os.fspath(target), READONLY_OPEN_FLAGS)
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def _read_bytes_readonly(path: Path, max_bytes: int = MAX_READ_BYTES, *, root: Path | None = None) -> bytes:
@@ -608,21 +697,33 @@ def collect_modules(root: Path, module_names: tuple[str, ...] = TARGET_MODULES) 
 
         params: dict[str, Any] = {}
         param_dir = mod_dir / "parameters"
-        if _is_dir_within_root(param_dir, root):
+        param_names: list[str] = []
+        pfd: int | None = None
+        try:
+            pfd = _open_readonly(param_dir, root=root)
+        except FileNotFoundError:
+            pfd = None
+        except PermissionError:
+            info["parameters_error"] = "permission_denied"
+        except OSError as exc:
+            if exc.errno != errno.ENOTDIR:
+                info["parameters_error"] = f"os_error:{exc.errno}"
+        if pfd is not None:
             try:
-                param_entries = sorted(_ensure_within_root(param_dir, root).iterdir(), key=lambda p: p.name)
+                if stat.S_ISDIR(os.fstat(pfd).st_mode):
+                    param_names = sorted(os.listdir(pfd))
             except PermissionError:
                 info["parameters_error"] = "permission_denied"
-                param_entries = []
             except OSError as exc:
                 info["parameters_error"] = f"os_error:{exc.errno}"
-                param_entries = []
-            for entry in param_entries:
-                val, err = _read_text_optional(entry, 4096, root=root)
-                if val is not None:
-                    params[entry.name] = val
-                elif err:
-                    params[entry.name] = f"<{err}>"
+            finally:
+                os.close(pfd)
+        for pname in param_names:
+            val, err = _read_text_optional(param_dir / pname, 4096, root=root)
+            if val is not None:
+                params[pname] = val
+            elif err:
+                params[pname] = f"<{err}>"
         info["parameters"] = params
         out[mod] = info
     return out
@@ -630,25 +731,22 @@ def collect_modules(root: Path, module_names: tuple[str, ...] = TARGET_MODULES) 
 
 def _safe_iterdir(directory: Path, *, root: Path | None = None) -> list[Path]:
     try:
-        target = _ensure_within_root(directory, root)
-        return sorted(target.iterdir(), key=lambda p: p.name)
+        fd = _open_readonly(directory, root=root)
     except OSError:
         return []
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            return []
+        names = sorted(os.listdir(fd))
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+    return [directory / name for name in names]
 
 
 def _safe_glob(directory: Path, pattern: str, *, root: Path | None = None) -> list[Path]:
-    try:
-        target = _ensure_within_root(directory, root)
-        out: list[Path] = []
-        for match in sorted(target.glob(pattern), key=lambda p: p.name):
-            try:
-                _ensure_within_root(match, root)
-                out.append(match)
-            except OSError:
-                continue
-        return out
-    except OSError:
-        return []
+    return [p for p in _safe_iterdir(directory, root=root) if fnmatch.fnmatchcase(p.name, pattern)]
 
 
 def _readlink_name(path: Path) -> str | None:
@@ -977,7 +1075,7 @@ def _read_media_device_topology(
     _ensure_within_root(dev_path, root)
     if verify_chr:
         _verify_char_devnode_path(dev_path, expected_devt)
-    fd = open_fn(dev_path)
+    fd = _open_readonly(dev_path, root=root) if open_fn is _open_readonly else open_fn(dev_path)
     try:
         if verify_chr:
             _verify_char_devnode_fd(fd, dev_path, expected_devt)
@@ -1053,7 +1151,7 @@ def _query_video_caps(
     _ensure_within_root(dev_path, root)
     if verify_chr:
         _verify_char_devnode_path(dev_path, expected_devt)
-    fd = open_fn(dev_path)
+    fd = _open_readonly(dev_path, root=root) if open_fn is _open_readonly else open_fn(dev_path)
     try:
         if verify_chr:
             _verify_char_devnode_fd(fd, dev_path, expected_devt)
@@ -1088,7 +1186,7 @@ def _query_sensor_controls(
     _ensure_within_root(dev_path, root)
     if verify_chr:
         _verify_char_devnode_path(dev_path, expected_devt)
-    fd = open_fn(dev_path)
+    fd = _open_readonly(dev_path, root=root) if open_fn is _open_readonly else open_fn(dev_path)
     try:
         if verify_chr:
             _verify_char_devnode_fd(fd, dev_path, expected_devt)
@@ -1408,20 +1506,28 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
     version_raw: str | None = None
     version_valid = False
     force_isolation = False
-    module_paths: list[str] = []
-    module_paths_ambiguous = False
+    ipa_lists: dict[str, list[str]] = {
+        "module_paths": [],
+        "proxy_paths": [],
+        "config_paths": [],
+    }
+    ipa_ambiguous: dict[str, bool] = {
+        "module_paths": False,
+        "proxy_paths": False,
+        "config_paths": False,
+    }
     has_ipa_paths = False
     has_pipelines_match_list = False
 
     stack: list[tuple[int, str]] = []
-    in_module_paths_block = False
-    module_paths_indent = -1
+    active_list_key: str | None = None
+    active_list_indent = -1
 
     for raw_line in text.splitlines():
         if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]:
-            # Tabs in YAML indentation are invalid; fail closed if inside module_paths.
-            if in_module_paths_block:
-                module_paths_ambiguous = True
+            # Tabs in YAML indentation are invalid; fail closed if inside an IPA path list.
+            if active_list_key is not None:
+                ipa_ambiguous[active_list_key] = True
             continue
         cleaned = _strip_yaml_comment(raw_line).rstrip()
         if not cleaned.strip():
@@ -1431,27 +1537,27 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
             continue
         indent = len(cleaned) - len(stripped)
 
-        if in_module_paths_block:
-            if stripped.startswith("-") and (len(stripped) == 1 or stripped[1].isspace()) and indent >= module_paths_indent:
+        if active_list_key is not None:
+            if stripped.startswith("-") and (len(stripped) == 1 or stripped[1].isspace()) and indent >= active_list_indent:
                 item_raw = stripped[1:].strip()
                 item_val = _unquote_yaml_scalar(item_raw)
                 if item_val is None:
-                    module_paths_ambiguous = True
+                    ipa_ambiguous[active_list_key] = True
                 else:
-                    module_paths.append(item_val)
+                    ipa_lists[active_list_key].append(item_val)
                 continue
-            if indent > module_paths_indent:
-                # Unexpected nested/complex content inside module_paths.
-                module_paths_ambiguous = True
+            if indent > active_list_indent:
+                # Unexpected nested/complex content inside IPA path list.
+                ipa_ambiguous[active_list_key] = True
                 continue
-            in_module_paths_block = False
-            module_paths_indent = -1
+            active_list_key = None
+            active_list_indent = -1
 
         while stack and stack[-1][0] >= indent:
             stack.pop()
 
         if stripped.startswith("-") and (len(stripped) == 1 or stripped[1].isspace()):
-            # Sequence item outside configuration.ipa.module_paths.
+            # Sequence item outside configuration.ipa.{module,proxy,config}_paths.
             continue
 
         if ":" not in stripped:
@@ -1470,12 +1576,10 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
             continue
 
         if not val:
-            if parent_path == ("configuration", "ipa") and key == "module_paths":
+            if parent_path == ("configuration", "ipa") and key in ipa_lists:
                 has_ipa_paths = True
-                in_module_paths_block = True
-                module_paths_indent = indent
-            elif parent_path == ("configuration", "ipa") and key in ("proxy_paths", "config_paths"):
-                has_ipa_paths = True
+                active_list_key = key
+                active_list_indent = indent
             elif parent_path == ("configuration",) and key == "pipelines_match_list":
                 has_pipelines_match_list = True
             stack.append((indent, key))
@@ -1483,9 +1587,11 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
 
         # Key with inline value.
         if parent_path == () and key == "configuration" and val.startswith(("{", "&", "*")):
-            module_paths_ambiguous = True
+            for k in ipa_ambiguous:
+                ipa_ambiguous[k] = True
         elif parent_path == ("configuration",) and key == "ipa" and val.startswith(("{", "&", "*")):
-            module_paths_ambiguous = True
+            for k in ipa_ambiguous:
+                ipa_ambiguous[k] = True
         elif parent_path == ("configuration", "ipa") and key == "force_isolation":
             # libcamera v0.8.0 src/libcamera/value_node.cpp:176-181:
             # ValueNode::Accessor<bool>::get() accepts ONLY exact case-sensitive
@@ -1498,18 +1604,16 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
                 force_isolation = False
             else:
                 force_isolation = False
-        elif parent_path == ("configuration", "ipa") and key == "module_paths":
+        elif parent_path == ("configuration", "ipa") and key in ipa_lists:
             has_ipa_paths = True
             if val.startswith("["):
                 parsed_list, ambig = _parse_yaml_flow_list(val)
                 if ambig:
-                    module_paths_ambiguous = True
+                    ipa_ambiguous[key] = True
                 else:
-                    module_paths.extend(parsed_list)
+                    ipa_lists[key].extend(parsed_list)
             else:
-                module_paths_ambiguous = True
-        elif parent_path == ("configuration", "ipa") and key in ("proxy_paths", "config_paths"):
-            has_ipa_paths = True
+                ipa_ambiguous[key] = True
         elif parent_path == ("configuration",) and key == "pipelines_match_list":
             has_pipelines_match_list = True
 
@@ -1520,6 +1624,10 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
             "force_isolation": False,
             "module_paths": [],
             "module_paths_ambiguous": False,
+            "proxy_paths": [],
+            "proxy_paths_ambiguous": False,
+            "config_paths": [],
+            "config_paths_ambiguous": False,
             "mentions_ipa_paths": False,
             "mentions_pipelines_match_list": False,
             "sha256": sha,
@@ -1528,8 +1636,12 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
         "version_valid": True,
         "version_raw": version_raw,
         "force_isolation": force_isolation,
-        "module_paths": module_paths,
-        "module_paths_ambiguous": module_paths_ambiguous,
+        "module_paths": ipa_lists["module_paths"],
+        "module_paths_ambiguous": ipa_ambiguous["module_paths"],
+        "proxy_paths": ipa_lists["proxy_paths"],
+        "proxy_paths_ambiguous": ipa_ambiguous["proxy_paths"],
+        "config_paths": ipa_lists["config_paths"],
+        "config_paths_ambiguous": ipa_ambiguous["config_paths"],
         "mentions_ipa_paths": has_ipa_paths,
         "mentions_pipelines_match_list": has_pipelines_match_list,
         "sha256": sha,
@@ -1537,25 +1649,30 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
 
 
 def _confine_path_to_root(candidate: Path, root_resolved: Path, is_synthetic_root: bool) -> Path | None:
-    """Confine environment- or config-derived paths under root when --root != /."""
+    """Confine environment- or config-derived paths lexically under root when --root != /."""
     if not is_synthetic_root:
         return candidate
     if not candidate.is_absolute():
         return None
+    norm = Path(os.path.normpath(os.fspath(candidate)))
     try:
-        resolved = candidate.resolve(strict=False)
-        if resolved.is_relative_to(root_resolved):
-            return resolved
-    except OSError:
-        return None
-    remapped = root_resolved / str(candidate).lstrip("/")
-    try:
-        remapped_resolved = remapped.resolve(strict=False)
-        if not remapped_resolved.is_relative_to(root_resolved):
-            return None
-    except OSError:
-        return None
-    return remapped_resolved
+        rel = norm.relative_to(root_resolved)
+        return root_resolved / rel
+    except ValueError:
+        pass
+    rel_str = os.fspath(norm).lstrip("/")
+    return root_resolved / rel_str if rel_str else root_resolved
+
+
+def _dedupe_paths(paths: list[Path]) -> list[Path]:
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in paths:
+        key = os.fspath(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
 
 
 def collect_libcamera_posture(
@@ -1565,6 +1682,7 @@ def collect_libcamera_posture(
     libcamera_paths: tuple[Path, ...] | None = None,
     ipa_paths: tuple[Path, ...] | None = None,
     proxy_paths: tuple[Path, ...] | None = None,
+    ipa_config_dirs: tuple[Path, ...] | None = None,
 ) -> dict[str, Any]:
     """Inspect libcamera IPA signature and isolation posture strictly via read-only file I/O."""
     eff_env = dict(os.environ) if env is None else dict(env)
@@ -1609,6 +1727,10 @@ def collect_libcamera_posture(
     config_force_isolation = False
     config_module_paths: list[str] = []
     config_module_paths_ambiguous = False
+    config_proxy_paths: list[str] = []
+    config_proxy_paths_ambiguous = False
+    config_ipa_config_paths: list[str] = []
+    config_ipa_config_paths_ambiguous = False
     for cfg in config_candidates:
         text, err = _read_text_optional(cfg, max_bytes=262144, root=root)
         if text is not None:
@@ -1616,9 +1738,19 @@ def collect_libcamera_posture(
             config_force_isolation = parsed["force_isolation"]
             config_module_paths = list(parsed["module_paths"])
             config_module_paths_ambiguous = bool(parsed["module_paths_ambiguous"])
+            config_proxy_paths = list(parsed["proxy_paths"])
+            config_proxy_paths_ambiguous = bool(parsed["proxy_paths_ambiguous"])
+            config_ipa_config_paths = list(parsed["config_paths"])
+            config_ipa_config_paths_ambiguous = bool(parsed["config_paths_ambiguous"])
             redacted_parsed = dict(parsed)
             redacted_parsed["module_paths"] = [
                 redact_path(p, home_dir=home_dir, username=username) for p in config_module_paths
+            ]
+            redacted_parsed["proxy_paths"] = [
+                redact_path(p, home_dir=home_dir, username=username) for p in config_proxy_paths
+            ]
+            redacted_parsed["config_paths"] = [
+                redact_path(p, home_dir=home_dir, username=username) for p in config_ipa_config_paths
             ]
             active_config = {
                 "path": redact_path(str(cfg), home_dir=home_dir, username=username),
@@ -1632,7 +1764,7 @@ def collect_libcamera_posture(
             }
             break
 
-    # Locate libcamera.so*, ipa_ipu3.so, ipa_ipu3.so.sign, and ipu3_ipa_proxy.
+    # Locate libcamera.so*, ipa_ipu3.so, ipa_ipu3.so.sign, ipu3_ipa_proxy, and IPU3 IPA configs.
     if libcamera_paths is None:
         lib_candidates: list[Path] = []
         for libdir in (root / "usr/lib", root / "usr/lib64", root / "usr/lib/x86_64-linux-gnu"):
@@ -1669,14 +1801,65 @@ def collect_libcamera_posture(
             root / "usr/lib/x86_64-linux-gnu/libcamera/ipa",
         ):
             ipa_candidates.append(base / "ipa_ipu3.so")
-        ipa_paths = tuple(ipa_candidates)
+        ipa_paths = tuple(_dedupe_paths(ipa_candidates))
 
+    env_proxy_dir = eff_env.get("LIBCAMERA_IPA_PROXY_PATH")
+    effective_proxy_paths_ambiguous = False
     if proxy_paths is None:
-        proxy_paths = (
+        proxy_candidates: list[Path] = []
+        # Precedence (global_configuration.cpp envListOption & ipa_proxy.cpp resolvePath):
+        # non-empty LIBCAMERA_IPA_PROXY_PATH overrides configuration.ipa.proxy_paths;
+        # either is searched before installed IPA_PROXY_DIR defaults.
+        if env_proxy_dir:
+            for item in env_proxy_dir.split(":"):
+                if item:
+                    confined = _confine_path_to_root(Path(item) / "ipu3_ipa_proxy", root_resolved, is_synthetic_root)
+                    if confined is not None:
+                        proxy_candidates.append(confined)
+        elif config_proxy_paths_ambiguous:
+            effective_proxy_paths_ambiguous = True
+        elif config_proxy_paths:
+            for item in config_proxy_paths:
+                if item:
+                    confined = _confine_path_to_root(Path(item) / "ipu3_ipa_proxy", root_resolved, is_synthetic_root)
+                    if confined is not None:
+                        proxy_candidates.append(confined)
+        proxy_candidates.extend([
             root / "usr/lib/libcamera/ipu3_ipa_proxy",
             root / "usr/libexec/libcamera/ipu3_ipa_proxy",
             root / "usr/lib/x86_64-linux-gnu/libcamera/ipu3_ipa_proxy",
-        )
+        ])
+        proxy_paths = tuple(_dedupe_paths(proxy_candidates))
+
+    env_config_dir = eff_env.get("LIBCAMERA_IPA_CONFIG_PATH")
+    effective_config_paths_ambiguous = False
+    if ipa_config_dirs is None:
+        cfg_dir_candidates: list[Path] = []
+        # Precedence (global_configuration.cpp envListOption & ipa_proxy.cpp configurationFile):
+        # non-empty LIBCAMERA_IPA_CONFIG_PATH overrides configuration.ipa.config_paths;
+        # user dirs are searched before installed LIBCAMERA_SYSCONF_DIR/ipa/ipu3 and IPA_DATA_DIR/ipu3.
+        if env_config_dir:
+            for item in env_config_dir.split(":"):
+                if item:
+                    confined = _confine_path_to_root(Path(item), root_resolved, is_synthetic_root)
+                    if confined is not None:
+                        cfg_dir_candidates.append(confined)
+                        cfg_dir_candidates.append(confined / "ipu3")
+        elif config_ipa_config_paths_ambiguous:
+            effective_config_paths_ambiguous = True
+        elif config_ipa_config_paths:
+            for item in config_ipa_config_paths:
+                if item:
+                    confined = _confine_path_to_root(Path(item), root_resolved, is_synthetic_root)
+                    if confined is not None:
+                        cfg_dir_candidates.append(confined)
+                        cfg_dir_candidates.append(confined / "ipu3")
+        cfg_dir_candidates.extend([
+            root / "etc/libcamera/ipa/ipu3",
+            root / "usr/share/libcamera/ipa/ipu3",
+            root / "usr/local/share/libcamera/ipa/ipu3",
+        ])
+        ipa_config_dirs = tuple(_dedupe_paths(cfg_dir_candidates))
 
     pubkey_der: bytes | None = None
     pubkey_source = "absent"
@@ -1742,11 +1925,57 @@ def collect_libcamera_posture(
         }
         break
 
-    proxy_present_paths = [
-        redact_path(str(p), home_dir=home_dir, username=username)
-        for p in proxy_paths
-        if _is_file_within_root(p, root)
-    ]
+    proxy_present_paths: list[str] = []
+    effective_proxy: dict[str, Any] | None = None
+    for p in proxy_paths:
+        if not _is_file_within_root(p, root):
+            continue
+        redacted_p = redact_path(str(p), home_dir=home_dir, username=username)
+        proxy_present_paths.append(redacted_p)
+        if effective_proxy is None:
+            try:
+                proxy_raw = _read_bytes_readonly(p, max_bytes=MAX_READ_BYTES, root=root)
+                effective_proxy = {
+                    "path": redacted_p,
+                    "size": len(proxy_raw),
+                    "sha256": hashlib.sha256(proxy_raw).hexdigest(),
+                }
+            except PermissionError:
+                effective_proxy = {"path": redacted_p, "error": "permission_denied"}
+            except ValueError:
+                effective_proxy = {"path": redacted_p, "error": "exceeds_read_limit"}
+            except OSError as exc:
+                effective_proxy = {"path": redacted_p, "error": f"os_error:{exc.errno}"}
+
+    ipu3_config_files: list[dict[str, Any]] = []
+    seen_cfg_files: set[str] = set()
+    for cfg_dir in ipa_config_dirs:
+        if not _is_dir_within_root(cfg_dir, root):
+            continue
+        for entry in _safe_iterdir(cfg_dir, root=root):
+            if entry.suffix.lower() not in (".yaml", ".yml", ".json"):
+                continue
+            if not _is_file_within_root(entry, root):
+                continue
+            key = os.fspath(entry)
+            if key in seen_cfg_files:
+                continue
+            seen_cfg_files.add(key)
+            redacted_e = redact_path(str(entry), home_dir=home_dir, username=username)
+            try:
+                cfg_raw = _read_bytes_readonly(entry, max_bytes=262144, root=root)
+                ipu3_config_files.append({
+                    "name": entry.name,
+                    "path": redacted_e,
+                    "size": len(cfg_raw),
+                    "sha256": hashlib.sha256(cfg_raw).hexdigest(),
+                })
+            except PermissionError:
+                ipu3_config_files.append({"name": entry.name, "path": redacted_e, "error": "permission_denied"})
+            except ValueError:
+                ipu3_config_files.append({"name": entry.name, "path": redacted_e, "error": "exceeds_read_limit"})
+            except OSError as exc:
+                ipu3_config_files.append({"name": entry.name, "path": redacted_e, "error": f"os_error:{exc.errno}"})
 
     force_isolation = env_force_isolation or config_force_isolation
     if effective_module_paths_ambiguous and not force_isolation:
@@ -1764,6 +1993,10 @@ def collect_libcamera_posture(
         "libcamera_library": libcamera_found,
         "ipa_ipu3": ipa_found,
         "ipu3_ipa_proxy_paths": proxy_present_paths,
+        "effective_ipu3_ipa_proxy": effective_proxy,
+        "proxy_paths_ambiguous": effective_proxy_paths_ambiguous,
+        "ipu3_ipa_config_files": ipu3_config_files,
+        "config_paths_ambiguous": effective_config_paths_ambiguous,
         "pubkey_source": pubkey_source,
         "force_isolation": force_isolation,
         "predicted_ipa_mode": predicted_mode,
@@ -1837,9 +2070,11 @@ STATIC_SCHEMA_KEYS: frozenset[str] = frozenset({
     "maximum", "step", "default_value", "current_value", "query_error",
     "g_ctrl_error", "reason", "libcamera", "env_overrides",
     "active_configuration", "libcamera_library", "ipa_ipu3",
-    "ipu3_ipa_proxy_paths", "pubkey_source", "force_isolation",
-    "predicted_ipa_mode", "set", "non_empty", "version_valid", "version_raw",
-    "module_paths", "module_paths_ambiguous", "mentions_ipa_paths",
+    "ipu3_ipa_proxy_paths", "effective_ipu3_ipa_proxy", "proxy_paths_ambiguous",
+    "ipu3_ipa_config_files", "config_paths_ambiguous", "pubkey_source",
+    "force_isolation", "predicted_ipa_mode", "set", "non_empty", "version_valid",
+    "version_raw", "module_paths", "module_paths_ambiguous", "proxy_paths",
+    "config_paths", "mentions_ipa_paths",
     "mentions_pipelines_match_list", "sha256", "size", "pubkey_present",
     "pubkey_sha256", "module_info", "layout", "module_api_version",
     "pipeline_version", "pipeline_name", "sign_present", "sign_size",

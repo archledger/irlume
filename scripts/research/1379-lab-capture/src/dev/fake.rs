@@ -1056,6 +1056,15 @@ impl Sim {
         }
     }
 
+    /// Sets the `QUERYCTRL` `[minimum, maximum]` bounds reported for control
+    /// `id`; its value is untouched.
+    pub fn control_range(&self, id: u32, minimum: i32, maximum: i32) {
+        if let Some(c) = self.lock().control(id) {
+            c.minimum = minimum;
+            c.maximum = maximum;
+        }
+    }
+
     /// Makes the strobe control's `QUERYCTRL` answer report `kind`,
     /// `maximum` and `default`; its value is untouched.
     pub fn strobe_query(&self, kind: u32, maximum: i32, default: i32) {

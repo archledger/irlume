@@ -343,19 +343,23 @@ impl IrPhase {
             return Err(Stop::refused(step, None));
         }
         let mut missing = None;
+        let mut out_of_bounds = false;
         for id in GAINS {
             match query(id) {
                 Ok(gain) => {
-                    if !control_in_bounds(&gain, spec.gain) {
-                        return Err(Stop::refused(step, None));
+                    if control_in_bounds(&gain, spec.gain) {
+                        return Ok(id);
                     }
-                    return Ok(id);
+                    out_of_bounds = true;
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) => missing = errno(&e),
                 Err(e) => return Err(Stop::refused(step, errno(&e))),
             }
         }
-        Err(Stop::refused(step, missing))
+        Err(Stop::refused(
+            step,
+            if out_of_bounds { None } else { missing },
+        ))
     }
 
     /// Design step 3: reads the prior formats and writes and syncs the undo
@@ -828,6 +832,43 @@ mod tests {
             drop(phase);
             rig.unarmed();
         }
+    }
+
+    #[test]
+    fn gain_preflight_falls_back_when_first_control_is_out_of_bounds() {
+        // When V4L2_CID_ANALOGUE_GAIN exists but rejects spec.gain, preflight
+        // tries V4L2_CID_GAIN and selects it when in range.
+        let mut rig = Rig::new();
+        rig.sim
+            .gain_controls(&[V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN]);
+        rig.sim.control_range(V4L2_CID_ANALOGUE_GAIN, 16, 100);
+        rig.spec.gain = 200;
+        let phase = rig
+            .bind()
+            .expect("falls back to V4L2_CID_GAIN when V4L2_CID_ANALOGUE_GAIN is out of range");
+        let lines = rig.lines();
+        assert!(
+            lines.iter().any(|l| l == "dev s-ctrl 0x980913 200"),
+            "fallback V4L2_CID_GAIN write missing in {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l == "dev s-ctrl 0x9e0903 200"),
+            "out-of-range V4L2_CID_ANALOGUE_GAIN must not be written in {lines:?}"
+        );
+        drop(phase);
+        rig.unarmed();
+
+        // When every offered gain control rejects spec.gain, preflight refuses
+        // cleanly with no errno and zero side effects.
+        let mut rig = Rig::new();
+        rig.sim
+            .gain_controls(&[V4L2_CID_ANALOGUE_GAIN, V4L2_CID_GAIN]);
+        rig.sim.control_range(V4L2_CID_ANALOGUE_GAIN, 16, 100);
+        rig.sim.control_range(V4L2_CID_GAIN, 16, 150);
+        rig.spec.gain = 200;
+        let fault = refused(rig.bind(), IrStep::ControlPreflight);
+        assert_eq!(fault.errno, None);
+        no_effect(&rig, 3);
     }
 
     #[test]

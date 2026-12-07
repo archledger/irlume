@@ -9,8 +9,8 @@ replace the reviewed `0.11.1` registry pin described in
 [tflite-0.11.1-audit.md](tflite-0.11.1-audit.md).
 
 Both crates.io archives verify against `.cargo_vcs_info.json` commit
-`f16dfefe4642703bc4462216f8a77491eaaa4d8f`, matching dereferenced upstream tag
-`v0.11.2` (`efb84f2b29505412e02b37fe5b14b9a340d23513`):
+`f16dfefe4642703bc4462216f8a77491eaaa4d8f`, the target commit of annotated
+upstream tag `v0.11.2` (tag object `efb84f2b29505412e02b37fe5b14b9a340d23513`):
 
 | Package | SHA-256 |
 |---|---|

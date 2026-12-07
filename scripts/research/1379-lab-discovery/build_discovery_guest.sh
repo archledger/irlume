@@ -203,9 +203,10 @@ while IFS= read -r setting; do
         die "missing requested guest setting: $setting"
     fi
 done <"$here/kernel-discovery.config"
-make "${make_args[@]}" -j12 bzImage >"$out/kernel.log" 2>&1 || { tail -40 "$out/kernel.log" >&2; exit 1; }
+jobs=$(nproc)
+make "${make_args[@]}" -j"$jobs" bzImage >"$out/kernel.log" 2>&1 || { tail -40 "$out/kernel.log" >&2; exit 1; }
 printf 'kernel %s s\n' "$((SECONDS - started))" >"$out/durations.txt"
-make "${make_args[@]}" INSTALL_HDR_PATH="$uapi" -j12 headers_install >"$out/uapi.log" 2>&1 ||
+make "${make_args[@]}" INSTALL_HDR_PATH="$uapi" -j"$jobs" headers_install >"$out/uapi.log" 2>&1 ||
     { tail -25 "$out/uapi.log" >&2; exit 1; }
 status=$(git -C "$linux" status --porcelain) || die "could not recheck the pinned Linux checkout"
 [[ -z $status ]] || die "pinned Linux checkout changed during the build"
@@ -237,9 +238,11 @@ if (( ! kernel_only )); then
     # libcamera sees only gnutls, yaml-0.1 and the .pc files they require.
     : "${MESON:?set MESON to the verified Meson 1.9.1 binary}"
     [[ $("$MESON" --version) == 1.9.1 ]] || die "Meson 1.9.1 required"
-    for tool in ninja nm openssl readelf pacman pkg-config; do
+    for tool in ninja nm openssl readelf pkg-config; do
         command -v "$tool" >/dev/null || die "missing build tool: $tool"
     done
+    command -v pacman >/dev/null || command -v dpkg-query >/dev/null ||
+        die "missing package database tool: pacman or dpkg-query"
     rm -rf -- "$pkgview"
     mkdir -- "$pkgview"
     declare -A seen=()
@@ -300,7 +303,7 @@ build_libcamera() {
     if [[ $name == lab ]]; then mode=(-Dcpp_args="${mode_defines[*]}"); fi
     rm -rf -- "$bdir" "$stage"
     PATH="$(dirname -- "$MESON"):$PATH" PKG_CONFIG_LIBDIR="$pkgview" PKG_CONFIG_PATH='' \
-        "$MESON" setup "$bdir" "$source" "${mode[@]}" --prefix=/usr --buildtype=debugoptimized --wrap-mode=nodownload \
+        "$MESON" setup "$bdir" "$source" "${mode[@]}" --prefix=/usr --libdir=lib --libexecdir=libexec --buildtype=debugoptimized --wrap-mode=nodownload \
         --native-file "$native" -Dforce_fallback_for=libyuv -Dpipelines=ipu3 -Dipas=ipu3 -Dudev=disabled -Dlibdw=disabled -Dlibunwind=disabled \
         -Dtracing=disabled -Dcam=disabled -Dqcam=disabled -Dgstreamer=disabled -Dv4l2=disabled \
         -Dpycamera=disabled -Dlc-compliance=disabled -Ddocumentation=disabled -Dtest=false \
@@ -414,8 +417,13 @@ while todo:
     for name in re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", run("readelf", "-dW", todo.pop())):
         if name in names or name in host:
             continue
-        src = os.path.join("/usr/lib", name)
-        if not os.path.isfile(src):
+        src = None
+        for libdir in ("/usr/lib", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu"):
+            cand = os.path.join(libdir, name)
+            if os.path.isfile(cand):
+                src = cand
+                break
+        if src is None:
             sys.exit(f"unresolved shared library {name}")
         host[name] = os.path.realpath(src)
         todo.append(host[name])
@@ -456,7 +464,7 @@ if closure != "-":
     for line in open(closure):
         kind, name, real = line.split()
         if kind == "interp":
-            out += ["dir /lib64 755 0 0", f"slink {name} {real} 777 0 0"]
+            out += ["dir /lib64 755 0 0", f"slink {name} /usr/lib/{os.path.basename(real)} 777 0 0"]
             name = os.path.basename(real)
         if f"/usr/lib/{name}" not in staged:
             staged.add(f"/usr/lib/{name}")
@@ -466,10 +474,24 @@ PY
 }
 
 record_host_libs() {
-    local list=$1 kind name real pkg
+    local list=$1 kind name real pkg pkg_ver query
     while read -r kind name real; do
-        pkg=$(pacman -Qoq -- "$real") || die "host library $real is not owned by a package"
-        printf '%s %s %s %s\n' "$(sha256sum -- "$real" | cut -d' ' -f1)" "$(pacman -Q -- "$pkg")" "$kind" "$real"
+        if command -v pacman >/dev/null; then
+            pkg=$(pacman -Qoq -- "$real") || die "host library $real is not owned by a package"
+            pkg_ver=$(pacman -Q -- "$pkg") || die "could not query package version for $pkg"
+        else
+            pkg=""
+            for query in "$real" "${real#/usr}"; do
+                [[ $query == /* ]] || continue
+                pkg=$(dpkg-query -S -- "$query" 2>/dev/null |
+                    awk -F': ' -v p="$query" '$2 == p { print $1; exit }') || pkg=""
+                [[ -z $pkg ]] || break
+            done
+            [[ -n $pkg ]] || die "host library $real is not owned by a package"
+            pkg_ver=$(dpkg-query -W -f='${Package} ${Version}\n' -- "$pkg") ||
+                die "could not query package version for $pkg"
+        fi
+        printf '%s %s %s %s\n' "$(sha256sum -- "$real" | cut -d' ' -f1)" "$pkg_ver" "$kind" "$real"
     done <"$list"
 }
 

@@ -24,6 +24,16 @@ SIM_DIR = "drivers/media/test-drivers/book2-lab-sim"
 SCRATCH = Path("/tmp/opencode")
 
 
+def uapi_flags() -> tuple[str, ...]:
+    root = os.environ.get("BOOK2_LAB_UAPI")
+    if not root:
+        return ()
+    inc = Path(root) / "include"
+    if not inc.is_dir():
+        raise ValueError(f"BOOK2_LAB_UAPI names {root}, which lacks include/")
+    return ("-isystem", str(inc))
+
+
 def lab_scratch(test) -> Path:
     """A private directory under SCRATCH, removed after TEST. Where SCRATCH is absent TEST skips: the build
     script and the runner refuse any other scratch by the plan's rule, so no other directory can stand in."""
@@ -75,7 +85,12 @@ echo "$target $state" >>"$FAKE_MAKE_LOG"
 case "$target" in
 x86_64_defconfig) : >"$kbuild/.config";;
 bzImage) mkdir -p "$kbuild/arch/x86/boot" && echo kernel >"$kbuild/arch/x86/boot/bzImage";;
-headers_install) mkdir -p "$hdr/include";;
+headers_install)
+    if [ -n "${BOOK2_LAB_UAPI:-}" ] && [ -d "$BOOK2_LAB_UAPI/include" ]; then
+        rm -rf "$hdr/include" && mkdir -p "$hdr" && ln -s "$BOOK2_LAB_UAPI/include" "$hdr/include"
+    else
+        mkdir -p "$hdr/include"
+    fi;;
 esac
 """
 
@@ -1040,8 +1055,8 @@ class DevelopmentModeTests(unittest.TestCase):
 
             def cxx(name, *arguments):
                 out = work / name
-                subprocess.run(("g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", *arguments, "-o", str(out)),
-                               check=True, capture_output=True, text=True, timeout=300)
+                subprocess.run(("g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", *uapi_flags(), *arguments,
+                                "-o", str(out)), check=True, capture_output=True, text=True, timeout=300)
                 return out
 
             source = str(lab / "lab_contract.cpp")
@@ -1202,8 +1217,9 @@ class HelperBuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             for define in ("-DBOOK2_LAB_EVIDENCE", "-DBOOK2_LAB_DEV_SECCOMP_LOG"):
                 binary = Path(temp) / ("tests" + define)
-                subprocess.run(("g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", define, "-I", str(lab),
-                                *sources, "-o", str(binary)), check=True, capture_output=True, text=True, timeout=300)
+                subprocess.run(("g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", *uapi_flags(), define,
+                                "-I", str(lab), *sources, "-o", str(binary)),
+                               check=True, capture_output=True, text=True, timeout=300)
                 run = subprocess.run((str(binary), str(golden)), capture_output=True, text=True, timeout=300)
                 self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
                 self.assertRegex(run.stdout.splitlines()[-1], r"^13 tests, 0 failed checks$")
@@ -1214,7 +1230,7 @@ class HelperBuildTests(unittest.TestCase):
                 # Only the log-mode build skips the kill probes of calls its filter merely logs.
                 self.assertEqual("log-mode build" in run.stdout, define == "-DBOOK2_LAB_DEV_SECCOMP_LOG")
             # The helper's log mode is a development switch like the trace: never beside evidence.
-            both = subprocess.run(("g++", "-std=c++20", "-fsyntax-only", "-DBOOK2_LAB_EVIDENCE",
+            both = subprocess.run(("g++", "-std=c++20", "-fsyntax-only", *uapi_flags(), "-DBOOK2_LAB_EVIDENCE",
                                    "-DBOOK2_LAB_DEV_SECCOMP_LOG", "-I", str(lab), str(helper / "rgb_helper_sandbox.cpp")),
                                   capture_output=True, text=True, timeout=120)
             self.assertNotEqual(both.returncode, 0)

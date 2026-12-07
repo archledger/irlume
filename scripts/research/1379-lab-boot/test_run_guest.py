@@ -7,7 +7,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from run_guest import QEMU, VERSION, POLICY_EVENTS, check_receipt, qemu_args, run_guest, verify_build
+from run_guest import (
+    QEMU, REVIEWED_VERSIONS, VERSION, POLICY_EVENTS, check_receipt, is_reviewed_qemu_version,
+    qemu_args, run_guest, verify_build,
+)
 
 
 NONCE = "f00dbeef00112233445566778899aabb"
@@ -79,7 +82,7 @@ class ReceiptTests(unittest.TestCase):
     def test_unreviewed_qemu_versions_do_not_boot(self):
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
             root = Path(temp)
-            for version in ("11.1.3", "11.1.40", "11.1.5"):
+            for version in ("11.1.3", "11.1.40", "11.1.5", "8.2.1", "8.2.20", "8.2.3"):
                 with self.subTest(version=version), \
                         patch("run_guest.verify_build", return_value=(root / "k", root / "c")), \
                         patch("run_guest.subprocess.run") as call:
@@ -88,6 +91,22 @@ class ReceiptTests(unittest.TestCase):
                         run_guest(root, root / version, "smoke")
                     self.assertEqual(call.call_args.args, ((QEMU, "--version"),))
                     call.assert_called_once()
+
+    def test_reviewed_qemu_versions_match_exact_tokens_only(self):
+        self.assertIn(VERSION, REVIEWED_VERSIONS)
+        for line in (
+            VERSION,
+            "QEMU emulator version 8.2.2",
+            "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.10)",
+        ):
+            self.assertTrue(is_reviewed_qemu_version(line), line)
+        for line in (
+            "",
+            "QEMU emulator version 8.2.20",
+            "QEMU emulator version 8.2.2-rc0",
+            "QEMU emulator version 11.1.40",
+        ):
+            self.assertFalse(is_reviewed_qemu_version(line), line)
 
     def test_verify_build_refuses_corruption_and_swapped_input(self):
         with tempfile.TemporaryDirectory() as temp:

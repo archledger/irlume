@@ -559,11 +559,14 @@ void helper_rights_are_within_the_design()
     // Another architecture's numbering is never read.
     CHECK(run_filter(f, AUDIT_ARCH_I386, SYS_read) == kill);
     // A device request passes only when the guard knows it, whole 64 bits compared.
-    // TCGETS2 (glibc isatty on stderr) gets ENOTTY instead of entering ioctl dispatch.
+    // TCGETS2 / TCGETS (glibc isatty on stderr) get ENOTTY instead of entering ioctl dispatch.
     const std::vector<unsigned long> ioctls = helper_ioctls();
     CHECK(std::find(ioctls.begin(), ioctls.end(), static_cast<unsigned long>(TCGETS2)) == ioctls.end());
+    CHECK(std::find(ioctls.begin(), ioctls.end(), static_cast<unsigned long>(TCGETS)) == ioctls.end());
     CHECK(run_filter(f, x86, SYS_ioctl, 2, TCGETS2) == (SECCOMP_RET_ERRNO | ENOTTY));
     CHECK(run_filter(f, x86, SYS_ioctl, 2, static_cast<uint64_t>(TCGETS2) | (1ULL << 32)) == other);
+    CHECK(run_filter(f, x86, SYS_ioctl, 2, TCGETS) == (SECCOMP_RET_ERRNO | ENOTTY));
+    CHECK(run_filter(f, x86, SYS_ioctl, 2, static_cast<uint64_t>(TCGETS) | (1ULL << 32)) == other);
     for (unsigned long request : {VIDIOC_QUERYCAP, VIDIOC_REQBUFS, VIDIOC_QBUF, VIDIOC_DQBUF, VIDIOC_STREAMON,
                                   VIDIOC_STREAMOFF, VIDIOC_S_FMT, VIDIOC_S_EXT_CTRLS, VIDIOC_SUBSCRIBE_EVENT,
                                   VIDIOC_UNSUBSCRIBE_EVENT, VIDIOC_DQEVENT, VIDIOC_EXPBUF, VIDIOC_QUERYBUF,
@@ -784,6 +787,9 @@ void launcher_rights_are_a_superset_of_helper()
     CHECK(run_filter(fh, x86, SYS_ioctl, 2, TCGETS2) == (SECCOMP_RET_ERRNO | ENOTTY));
     CHECK(run_filter(fl, x86, SYS_ioctl, 2, TCGETS2) == (SECCOMP_RET_ERRNO | ENOTTY));
     CHECK(run_filter(fl, x86, SYS_ioctl, 2, static_cast<uint64_t>(TCGETS2) | (1ULL << 32)) == other);
+    CHECK(run_filter(fh, x86, SYS_ioctl, 2, TCGETS) == (SECCOMP_RET_ERRNO | ENOTTY));
+    CHECK(run_filter(fl, x86, SYS_ioctl, 2, TCGETS) == (SECCOMP_RET_ERRNO | ENOTTY));
+    CHECK(run_filter(fl, x86, SYS_ioctl, 2, static_cast<uint64_t>(TCGETS) | (1ULL << 32)) == other);
 
     // Exact launcher contract: killed calls, domain-bounded socketpair, option-bounded setsockopt,
     // spawn/memfd/wait/Landlock syscalls, and fail-closed default.
@@ -949,6 +955,8 @@ void helper_isolates_ir_nodes_and_worker_filter_extends_launcher()
         CHECK(run_filter(fw, x86, SYS_ioctl, 5, req | (1ULL << 32)) == other);
     }
     CHECK(run_filter(fw, x86, SYS_ioctl, 2, TCGETS2) == (SECCOMP_RET_ERRNO | ENOTTY));
+    CHECK(run_filter(fw, x86, SYS_ioctl, 2, TCGETS) == (SECCOMP_RET_ERRNO | ENOTTY));
+    CHECK(run_filter(fw, x86, SYS_ioctl, 2, static_cast<uint64_t>(TCGETS) | (1ULL << 32)) == other);
     CHECK(run_filter(fw, x86, SYS_clone3) == (SECCOMP_RET_ERRNO | ENOSYS));
     CHECK(run_filter(fw, x86, SYS_socketpair, AF_UNIX) == allow);
     CHECK(run_filter(fw, x86, SYS_socketpair, AF_INET) == kill);

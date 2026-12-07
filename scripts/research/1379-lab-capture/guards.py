@@ -17,7 +17,13 @@ import re
 import subprocess
 
 LAB = "scripts/research/1379-lab-capture/"
-ALLOWED = (LAB, "scripts/research/1379-lab-discovery/", "docs/superpowers/")
+ALLOWED = (
+    LAB,
+    "scripts/research/1379-lab-discovery/",
+    "scripts/research/1379-lab-boot/",
+    "docs/superpowers/",
+)
+ALLOWED_EXACT = frozenset({".github/workflows/book2-lab.yml"})
 LAB_PACKAGE = "irlume-book2-lab-capture"
 # The crate name, the shared prefix of its test case directories, the
 # package name and the directory name: a product file naming any of them
@@ -165,8 +171,14 @@ def _git(repo, *args):
     ).stdout
 
 
-def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
-    """Every path outside the crate, the discovery lab and the plans that differs from `base`.
+def changes_outside_allowlist(
+    repo: Path,
+    base: str,
+    *,
+    extra_allowed: tuple[str, ...] = (),
+    extra_exact: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Every path outside the lab directories, plans, and book2-lab workflow that differs from `base`.
 
     The union of four lists: the working tree against `base` (staged and
     unstaged changes), the index against `base` (staged changes, even when
@@ -175,6 +187,11 @@ def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
     files that are not ignored, which a build would see as much as a
     tracked one.
     """
+    for prefix in extra_allowed:
+        if not prefix or not prefix.endswith("/"):
+            raise ValueError(f"extra_allowed prefix must end with '/': {prefix!r}")
+    allowed = ALLOWED + tuple(extra_allowed)
+    allowed_exact = ALLOWED_EXACT | frozenset(extra_exact)
     _git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
     paths = set()
     for args in (
@@ -187,7 +204,7 @@ def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
     return [
         f"changed outside the allowlist: {path}"
         for path in sorted(paths)
-        if path and not path.startswith(ALLOWED)
+        if path and not path.startswith(allowed) and path not in allowed_exact
     ]
 
 

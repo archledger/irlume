@@ -563,7 +563,7 @@ def run_discovery(build: Path, receipt: Path, case: str, development: bool = Fal
     opts = dict(stdin=subprocess.DEVNULL, close_fds=True, env=env)
     version = subprocess.run((run_guest.QEMU, "--version"), capture_output=True, text=True,
                              check=True, timeout=10, **opts).stdout.splitlines()
-    if not version or not (version[0] == run_guest.VERSION or version[0].startswith(run_guest.VERSION + " ")):
+    if not version or not run_guest.is_reviewed_qemu_version(version[0]):
         raise ValueError("QEMU version drift: review the exact invocation before boot")
     (receipt / "invocation.txt").write_text(version[0] + "\n" + "\n".join(args) + "\n")
     with (receipt / "qemu.log").open("w") as log:

@@ -552,7 +552,7 @@ plan must resolve.
   rung 2 stage B, `rgb-helper/rgb_helper_sandbox.cpp` defines both `F_L`
   (`launcher_filter()`, admitting `/lab/rgb-phase` process creation,
   `ftruncate`, `AF_UNIX` `socketpair`, `SOL_SOCKET`/`SO_PASSCRED`
-  `setsockopt`, `capget`, `landlock_*`, `guard_requests()`, `TCGETS2 -> ENOTTY`)
+  `setsockopt`, `capget`, `landlock_*`, `guard_requests()`, `TCGETS2 / TCGETS -> ENOTTY`)
   and its subset `F_H` (`helper_filter()`, plus Landlock `landlock_rules()`);
   both run in `SECCOMP_RET_KILL_PROCESS` form across all 13 `RGB_CASES`. The
   worker binary's remaining filesystem/journal syscalls (`fsync`, `renameat2`,

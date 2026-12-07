@@ -145,16 +145,24 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(changes_outside_allowlist(self.fixture.root, "base"), [])
 
     def test_change_in_the_discovery_lab_is_not_a_finding(self):
-        # Rung 2 extends the discovery lab beside the crate.
+        # Rung 2 extends the discovery lab beside the crate; Rung 3 adds lab boot and book2-lab workflow.
         self.fixture.write({
             "scripts/research/1379-lab-discovery/contract/front.contract": "x\n",
             "scripts/research/1379-lab-discovery/lab/lab_contract.cpp": "",
+            "scripts/research/1379-lab-boot/run_guest.py": "# boot\n",
+            ".github/workflows/book2-lab.yml": "name: Book 2 lab\n",
         })
         self.fixture.commit("discovery")
         self.assertEqual(changes_outside_allowlist(self.fixture.root, "base"), [])
 
     def test_change_elsewhere_in_scripts_is_still_a_finding(self):
-        changed = ("scripts/ci/x.sh", "scripts/research/other/x.py")
+        changed = (
+            ".github/workflows/book2-lab.yml.extra",
+            ".github/workflows/ci.yml",
+            "scripts/ci/x.sh",
+            "scripts/research/1379-lab-boot-extra/x",
+            "scripts/research/other/x.py",
+        )
         self.fixture.write({name: "x\n" for name in changed})
         self.fixture.commit("elsewhere")
         self.assertEqual(
@@ -203,6 +211,47 @@ class GuardTests(unittest.TestCase):
     def test_missing_base_ref_is_an_error(self):
         with self.assertRaises(subprocess.CalledProcessError):
             changes_outside_allowlist(self.fixture.root, "no-such-ref")
+
+    def test_extra_allowlist_stays_opt_in_and_keeps_default_strict(self):
+        deps = (
+            "scripts/ci-bubblewrap.sh",
+            "scripts/ci/prefer-ubuntu-archive.py",
+            "scripts/research/1379-stage-a/README.md",
+        )
+        outside = (
+            "scripts/research/1379-stage-a-extra/x",
+            "scripts/ci-bubblewrap.sh.extra",
+            "scripts/ci/x.sh",
+            "crates/x/src/lib.rs",
+            ".github/workflows/ci.yml",
+        )
+        self.fixture.write({name: "x\n" for name in (*deps, *outside)})
+        self.fixture.commit("deps-and-outside")
+        # Default guard contract still rejects all three dependency paths.
+        default_findings = changes_outside_allowlist(self.fixture.root, "base")
+        self.assertEqual(
+            default_findings,
+            [f"changed outside the allowlist: {name}" for name in sorted((*deps, *outside))],
+        )
+        # Opting into extra CI trigger dependencies admits only those exact paths.
+        ci_findings = changes_outside_allowlist(
+            self.fixture.root,
+            "base",
+            extra_allowed=("scripts/research/1379-stage-a/",),
+            extra_exact=frozenset({
+                "scripts/ci-bubblewrap.sh",
+                "scripts/ci/prefer-ubuntu-archive.py",
+            }),
+        )
+        self.assertEqual(
+            ci_findings,
+            [f"changed outside the allowlist: {name}" for name in sorted(outside)],
+        )
+
+    def test_extra_allowed_prefix_requires_trailing_slash(self):
+        for bad in ("", "scripts/research/1379-stage-a"):
+            with self.subTest(bad), self.assertRaisesRegex(ValueError, "trailing|end with '/'"):
+                changes_outside_allowlist(self.fixture.root, "base", extra_allowed=(bad,))
 
     def test_path_dependency_is_a_finding(self):
         self.assertEqual(no_workspace_dependency(self.fixture.root), [])

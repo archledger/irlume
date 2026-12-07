@@ -23,6 +23,7 @@ namespace book2lab::rgb {
 namespace {
 
 static_assert(TCGETS2 == 0x802c542aUL);
+static_assert(TCGETS == 0x5401UL);
 
 constexpr uint64_t kNode = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_IOCTL_DEV;
 constexpr uint64_t kRead = LANDLOCK_ACCESS_FS_READ_FILE;
@@ -30,7 +31,7 @@ constexpr uint64_t kList = LANDLOCK_ACCESS_FS_READ_DIR;
 
 // F_H's plain allowed system calls: the discovery worker's list (discovery_supervisor.cpp,
 // worker_filter) without execve and seccomp, plus pwrite64 for the image and sendto for the
-// control messages. Thread clone, clone3->ENOSYS, TCGETS2->ENOTTY and guard ioctls follow apart.
+// control messages. Thread clone, clone3->ENOSYS, TCGETS2/TCGETS->ENOTTY and guard ioctls follow apart.
 constexpr int kAllowed[] = {
     SYS_read, SYS_write, SYS_close, SYS_fstat, SYS_stat, SYS_lstat, SYS_lseek, SYS_mmap,
     SYS_mprotect, SYS_munmap, SYS_brk, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn,
@@ -105,14 +106,17 @@ void append_ioctl_rules(std::vector<sock_filter> &f, const std::vector<unsigned 
     const auto load = [](size_t offset) {
         return sock_filter BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(offset));
     };
-    // ioctl: upper 32 bits must be zero; TCGETS2 (glibc isatty on stderr) gets ENOTTY without
-    // entering kernel ioctl dispatch; guard requests are allowed; anything else takes kOther.
-    f.push_back(jeq(SYS_ioctl, 0, static_cast<uint8_t>(2 * requests.size() + 7)));
+    // ioctl: upper 32 bits must be zero; TCGETS2 and TCGETS (glibc isatty on stderr)
+    // get ENOTTY without entering kernel ioctl dispatch; guard requests are allowed;
+    // anything else takes kOther.
+    f.push_back(jeq(SYS_ioctl, 0, static_cast<uint8_t>(2 * requests.size() + 9)));
     f.push_back(load(offsetof(seccomp_data, args[1]) + 4));
     f.push_back(jeq(0, 1, 0));
     f.push_back(ret(kOther));
     f.push_back(load(offsetof(seccomp_data, args[1])));
     f.push_back(jeq(static_cast<uint32_t>(TCGETS2), 0, 1));
+    f.push_back(ret(SECCOMP_RET_ERRNO | ENOTTY));
+    f.push_back(jeq(static_cast<uint32_t>(TCGETS), 0, 1));
     f.push_back(ret(SECCOMP_RET_ERRNO | ENOTTY));
     for (unsigned long request : requests) {
         f.push_back(jeq(static_cast<uint32_t>(request), 0, 1));
@@ -191,7 +195,7 @@ std::vector<sock_filter> helper_filter()
     };
     const std::vector<unsigned long> requests = helper_ioctls();
     // The request list is jumped over in one conditional jump, which reaches 255 instructions.
-    if (2 * requests.size() + 7 > 255)
+    if (2 * requests.size() + 9 > 255)
         return {};
     std::vector<sock_filter> f = {
         load(offsetof(seccomp_data, arch)),
@@ -247,7 +251,7 @@ std::vector<sock_filter> build_process_filter(const std::vector<int> &allowed, s
     const auto load = [](size_t offset) {
         return sock_filter BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(offset));
     };
-    if (2 * requests.size() + 7 > 255)
+    if (2 * requests.size() + 9 > 255)
         return {};
     std::vector<sock_filter> f = {
         load(offsetof(seccomp_data, arch)),

@@ -93,6 +93,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Update `edgefirst-tflite` and `edgefirst-tflite-sys` from `0.11.1` to
+  `0.11.2` and `flate2` from `1.1.10` to `1.1.11`, refresh the tracked
+  per-crate CycloneDX SBOMs to match `Cargo.lock`, and preserve the exact
+  registry pin, checksum guards, `zip >= 9.0.5` floor, and pinned CPU
+  TFLite runtime integration (#1103, #1339,
+  `docs/research/tflite-0.11.2-audit.md`).
+
 - LiteRT admission on Debian 12 with LightDM checks the loaded unit's
   required properties and verifies Irlume's drop-in and
   `pam_irlume_view.so` against their package records. It validates the

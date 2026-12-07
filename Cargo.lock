@@ -662,9 +662,9 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-tflite"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78b51ae77d80311356e835829fe72d324f7033d8b7f06f8d82d6c7c06ca434e2"
+checksum = "ed0d4d671158bc464ce314e7776b4353128971944084caff4442490c7dccefe8"
 dependencies = [
  "edgefirst-tflite-sys",
  "flatbuffers",
@@ -676,9 +676,9 @@ dependencies = [
 
 [[package]]
 name = "edgefirst-tflite-sys"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e992e8d4f4b0f7ae18b6aacef45b412fed1a451943b1a30f1c0215bbfdbf1e5"
+checksum = "bdb6766e6c972f39299529f70eaea8233985d5c67a2dee11debea02426e60bad"
 dependencies = [
  "flate2",
  "libloading 0.9.0",
@@ -857,9 +857,9 @@ dependencies = [
 
 [[package]]
 name = "flate2"
-version = "1.1.10"
+version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
@@ -2841,7 +2841,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

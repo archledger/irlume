@@ -3490,6 +3490,106 @@ void phase_bindings_and_is_front_node()
     rmdir(dir);
 }
 
+void ancillary_links_parse_render_and_compare()
+{
+    std::string contract_text = kContract;
+    const size_t pos = contract_text.find("entity cio2 ov7251_4-0060 0x20001 source\n");
+    CHECK(pos != std::string::npos);
+    contract_text.insert(pos, "entity cio2 dw9719_6-000c 0x20003\n");
+    const size_t node_pos = contract_text.find("node ov5693_2-0036 subdev\n");
+    CHECK(node_pos != std::string::npos);
+    contract_text.insert(node_pos, "node dw9719_6-000c subdev\n");
+    const std::string with_anc = contract_text + "ancillary cio2 ov5693_2-0036 dw9719_6-000c 0x20000003\n";
+    const auto parsed = parse_contract(with_anc);
+    CHECK(parsed.has_value());
+    const auto parsed_res = parse_reservation(reservation_text(with_anc));
+    CHECK(parsed_res.has_value());
+    if (parsed_res) {
+        const auto roundtrip = parse_reservation(serialize(*parsed_res));
+        CHECK(roundtrip.has_value() && roundtrip->graph == parsed_res->graph);
+    }
+
+    // Invalid ancillary flags (0x4 is MEDIA_LNK_FL_DYNAMIC), self-link, pad suffix, wrong role,
+    // undeclared entity, and duplicate pair with same or different flags all fail closed.
+    for (const char *bad : {
+             "ancillary cio2 ov5693_2-0036 dw9719_6-000c 0x0\n",
+             "ancillary cio2 ov5693_2-0036 dw9719_6-000c 0x3\n",
+             "ancillary cio2 ov5693_2-0036 dw9719_6-000c 0x4\n",
+             "ancillary cio2 ov5693_2-0036 dw9719_6-000c 0x10000003\n",
+             "ancillary cio2 ov5693_2-0036 ov5693_2-0036 0x20000003\n",
+             "ancillary cio2 ov5693_2-0036:0 dw9719_6-000c 0x20000003\n",
+             "ancillary imgu ov5693_2-0036 dw9719_6-000c 0x20000003\n",
+             "ancillary cio2 ov5693_2-0036 missing_lens 0x20000003\n",
+         }) {
+        CHECK(!parse_contract(contract_text + bad).has_value());
+        CHECK(!parse_reservation(reservation_text(contract_text + bad)).has_value());
+    }
+    CHECK(!parse_contract(with_anc + "ancillary cio2 ov5693_2-0036 dw9719_6-000c 0x20000003\n").has_value());
+    CHECK(!parse_contract(with_anc + "ancillary cio2 ov5693_2-0036 dw9719_6-000c 0x20000001\n").has_value());
+
+    // Live snapshot comparison: matching ancillary link passes, missing or unexpected fails with
+    // link-set, wrong flags fails with link-state, and unknown link type bits fail graph_records.
+    Snapshot base = cio2_graph();
+    auto add_lens = [&](Snapshot s, uint32_t anc_flags, bool add_link) {
+        media_v2_entity lens {};
+        lens.id = 900;
+        std::snprintf(lens.name, sizeof(lens.name), "dw9719 6-000c");
+        lens.function = MEDIA_ENT_F_LENS;
+        s.entities.push_back(lens);
+        media_v2_interface intf {};
+        intf.id = 901;
+        intf.intf_type = MEDIA_INTF_T_V4L_SUBDEV;
+        intf.devnode.major = 81;
+        intf.devnode.minor = 9;
+        s.interfaces.push_back(intf);
+        media_v2_link ilink {};
+        ilink.id = 902;
+        ilink.source_id = intf.id;
+        ilink.sink_id = lens.id;
+        ilink.flags = MEDIA_LNK_FL_INTERFACE_LINK | MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE;
+        s.links.push_back(ilink);
+        if (add_link) {
+            media_v2_link alink {};
+            alink.id = 903;
+            alink.source_id = 42;
+            alink.sink_id = lens.id;
+            alink.flags = anc_flags;
+            s.links.push_back(alink);
+        }
+        return s;
+    };
+
+    if (parsed_res) {
+        const EffectLedger empty;
+        const Snapshot ok_snap = add_lens(base, MEDIA_LNK_FL_ANCILLARY_LINK | MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED, true);
+        std::vector<std::string> recs;
+        CHECK(graph_records(ok_snap, &recs));
+        CHECK(std::find(recs.begin(), recs.end(), "ancillary cio2 ov5693_2-0036 dw9719_6-000c 0x20000003") != recs.end());
+        CHECK(compare_graph(*parsed_res, Role::Cio2, ok_snap, empty).ok);
+
+        const Snapshot missing_anc = add_lens(base, 0, false);
+        const Verdict v_missing = compare_graph(*parsed_res, Role::Cio2, missing_anc, empty);
+        CHECK(!v_missing.ok && v_missing.reason == "link-set");
+
+        const Snapshot wrong_flags = add_lens(base, MEDIA_LNK_FL_ANCILLARY_LINK | MEDIA_LNK_FL_ENABLED, true);
+        const Verdict v_flags = compare_graph(*parsed_res, Role::Cio2, wrong_flags, empty);
+        CHECK(!v_flags.ok && v_flags.reason == "link-state");
+
+        // Unexpected ancillary link against a contract without one still fails with link-set.
+        const auto no_anc_res = parse_reservation(reservation_text(contract_text));
+        CHECK(no_anc_res.has_value());
+        if (no_anc_res) {
+            const Verdict v_extra = compare_graph(*no_anc_res, Role::Cio2, ok_snap, empty);
+            CHECK(!v_extra.ok && v_extra.reason == "link-set");
+        }
+
+        // Unknown link type bits (3 << 28) fail closed in graph_records.
+        const Snapshot unknown_type = add_lens(base, (3U << 28) | MEDIA_LNK_FL_ENABLED, true);
+        std::vector<std::string> bad_recs;
+        CHECK(!graph_records(unknown_type, &bad_recs));
+    }
+}
+
 } // namespace
 
 int main()
@@ -3587,6 +3687,7 @@ int main()
         {"ir_and_state_records_parse_and_roundtrip", ir_and_state_records_parse_and_roundtrip},
         {"ir_and_state_validation_refuses", ir_and_state_validation_refuses},
         {"phase_bindings_and_is_front_node", phase_bindings_and_is_front_node},
+        {"ancillary_links_parse_render_and_compare", ancillary_links_parse_render_and_compare},
 #ifdef BOOK2_LAB_DEV_RECORD_ALL
         {"record_all_admits_and_records_what_enforcement_refuses",
          record_all_admits_and_records_what_enforcement_refuses},

@@ -86,15 +86,22 @@ std::vector<sock_filter> worker_op_filter();
 // Whether this build's F_W only logs what it does not name.
 bool worker_op_filter_logs();
 
+// Clears ambient capabilities and drops any non-empty effective, permitted or
+// inheritable capability sets before verifying unprivileged state. When all
+// three sets are already zero, SYS_capset is not called (keeping F_L/F_W
+// compatibility). 0 or a negative errno.
+int drop_capabilities();
 // 0 when no_new_privs is set and the effective, permitted and inheritable
 // capability sets are empty; a negative errno otherwise.
 int require_unprivileged();
-// Creates the ruleset, adds each rule and restricts this process. A path
-// that cannot be opened refuses the whole sandbox. 0 or a negative errno.
+// Creates the ruleset, adds each rule (refusing symlinks with -ELOOP) and
+// restricts this process. A path that cannot be opened refuses the whole
+// sandbox. 0 or a negative errno.
 int install_landlock(const std::vector<PathRule> &rules);
 // Installs F_H. 0 or a negative errno.
 int install_filter();
-// All of the above in order, with PR_SET_DUMPABLE 0 after the first check.
+// Drops capabilities, checks unprivileged state, locks PR_SET_DUMPABLE=0
+// (verified via PR_GET_DUMPABLE==0), installs Landlock and installs F_H.
 int enter_sandbox(const Reservation &r, uint32_t launch);
 
 } // namespace book2lab::rgb

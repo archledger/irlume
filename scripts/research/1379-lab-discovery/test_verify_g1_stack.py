@@ -34,6 +34,8 @@ def _copy_g1_subset(dst: Path) -> None:
     needed = {
         vgs.G1_PLAN_REL,
         vgs.G1_SPEC_REL,
+        vgs.PRE_G3Q_PLAN_REL,
+        vgs.PRE_G3Q_SPEC_REL,
         vgs.DESIGN_SPEC_REL,
         vgs.BUILD_SCRIPT_REL,
         vgs.WORKFLOW_REL,
@@ -472,12 +474,26 @@ class VerifyG1StackTamperRejectionTests(unittest.TestCase):
             self.assertTrue(any("broken link target" in f for f in findings), findings)
             self.assertTrue(any("broken heading anchor" in f for f in findings), findings)
 
+    def test_pre_g3q_docs_reject_overclaims_and_em_dashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            pre_spec = root / vgs.PRE_G3Q_SPEC_REL
+            pre_spec.write_text(
+                pre_spec.read_text(encoding="utf-8") + "\nBad \u2014 dash.\nG1 authorizes B12 on hardware.\n",
+                encoding="utf-8",
+            )
+            findings = vgs.check_g1_documents(root)
+            self.assertTrue(any("2026-12-07" in f and "U+2014" in f for f in findings), findings)
+            self.assertTrue(any("2026-12-07" in f and "prohibited overclaim" in f for f in findings), findings)
+
     def test_rgb_phase_files_are_mandatory_in_audited_digests(self):
-        self.assertEqual(len(vgs.MANDATORY_AUDITED_FILES), 43)
-        self.assertEqual(len(vgs.discover_lab_stack_files(REPO)), 114)
+        self.assertEqual(len(vgs.MANDATORY_AUDITED_FILES), 44)
+        self.assertEqual(len(vgs.discover_lab_stack_files(REPO)), 119)
         for rel in (
             "scripts/research/1379-lab-capture/examples/rgb_phase.rs",
             "scripts/research/1379-lab-capture/src/rgb_phase.rs",
+            "scripts/research/1379-lab-discovery/passive_inventory.py",
         ):
             self.assertIn(rel, vgs.MANDATORY_AUDITED_FILES)
             with tempfile.TemporaryDirectory() as tmp:

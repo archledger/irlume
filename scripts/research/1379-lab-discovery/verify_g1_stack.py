@@ -26,6 +26,8 @@ import lab_cio2  # noqa: E402
 REPO_DEFAULT = Path(__file__).resolve().parents[3]
 G1_PLAN_REL = Path("docs/superpowers/plans/2026-12-06-embedded-book2-native-backend-rung-4-g1.md")
 G1_SPEC_REL = Path("docs/superpowers/specs/2026-12-06-embedded-book2-g1-instrumented-stack-and-safety-review.md")
+PRE_G3Q_PLAN_REL = Path("docs/superpowers/plans/2026-12-07-embedded-book2-passive-inventory-and-pre-g3q.md")
+PRE_G3Q_SPEC_REL = Path("docs/superpowers/specs/2026-12-07-embedded-book2-passive-inventory-and-observer-design.md")
 DESIGN_SPEC_REL = Path("docs/superpowers/specs/2026-11-28-embedded-book2-native-backend-design.md")
 BUILD_SCRIPT_REL = Path("scripts/research/1379-lab-discovery/build_discovery_guest.sh")
 WORKFLOW_REL = Path(".github/workflows/book2-lab.yml")
@@ -71,6 +73,7 @@ HARNESS_EXCLUDED = frozenset({
 # (excluding HARNESS_EXCLUDED and build/bytecode caches) plus LOCKED_STACK_EXACT.
 MANDATORY_AUDITED_FILES = frozenset({
     "scripts/research/1379-lab-discovery/lab_cio2.py",
+    "scripts/research/1379-lab-discovery/passive_inventory.py",
     "scripts/research/1379-lab-discovery/kernel-discovery.config",
     "scripts/research/1379-lab-discovery/kernel/book2-lab-sim/cio2-instrumentation.patch",
     "scripts/research/1379-lab-discovery/kernel/book2-lab-sim/cio2-port.patch",
@@ -172,6 +175,17 @@ REQUIRED_SPEC_MARKERS = (
     ("CIO2_PBM_FOPN_FRAMEOPEN", re.compile(r"\bCIO2_PBM_FOPN_FRAMEOPEN\b")),
     ("Hunk 18 book2_lab_media_ops real-kernel prohibition", re.compile(r"MUST\s+NEVER\s+link\s+`book2_lab_log\.c`")),
     ("dw9719 ancillary link residual", re.compile(r"MEDIA_LNK_FL_ANCILLARY_LINK")),
+)
+
+REQUIRED_PRE_G3Q_MARKERS = (
+    ("Part of #1379 reference", re.compile(r"Part of #1379\.")),
+    ("read-only O_RDONLY passive inventory invariant", re.compile(r"\bO_RDONLY\b")),
+    ("explicit absence of physical cutoff", re.compile(r"no\s+independent\s+physical\s+end-of-emission\s+cutoff", re.I)),
+    ("explicit absence of calibrated optical detector", re.compile(r"no\s+calibrated\s+independent\s+optical\s+detector", re.I)),
+    (
+        "explicit non-contact with reporter",
+        re.compile(r"(?:not|never|zero|-\s+authorize)[^\n]{0,60}contact(?:ing)?\s+(?:with\s+)?the\s+reporter", re.I),
+    ),
 )
 
 CLAUSE_BOUNDARY = re.compile(
@@ -625,14 +639,18 @@ def check_g1_documents(
     plan_path: Path | None = None,
     spec_path: Path | None = None,
     design_path: Path | None = None,
+    pre_g3q_plan_path: Path | None = None,
+    pre_g3q_spec_path: Path | None = None,
 ) -> list[str]:
-    """Verify G1 plan, G1 review spec, and design spec hygiene, links, and anti-goal markers."""
+    """Verify G1 and Pre-G3q plans, review/observer specs, and design spec hygiene, links, and anti-goal markers."""
     plan = plan_path or (repo / G1_PLAN_REL)
     spec = spec_path or (repo / G1_SPEC_REL)
+    pre_g3q_plan = pre_g3q_plan_path or (repo / PRE_G3Q_PLAN_REL)
+    pre_g3q_spec = pre_g3q_spec_path or (repo / PRE_G3Q_SPEC_REL)
     design = design_path or (repo / DESIGN_SPEC_REL)
     findings: list[str] = []
 
-    for doc in (plan, spec, design):
+    for doc in (plan, spec, pre_g3q_plan, pre_g3q_spec, design):
         if not doc.is_file():
             findings.append(f"missing required document: {doc}")
             continue
@@ -658,6 +676,15 @@ def check_g1_documents(
             if not pattern.search(text):
                 findings.append(f"{rel}: missing required G1 safety/scope marker: {label}")
 
+    for doc in (pre_g3q_plan, pre_g3q_spec):
+        if not doc.is_file():
+            continue
+        text = doc.read_text(encoding="utf-8")
+        rel = doc.resolve().relative_to(repo.resolve()).as_posix()
+        for label, pattern in REQUIRED_PRE_G3Q_MARKERS:
+            if not pattern.search(text):
+                findings.append(f"{rel}: missing required Pre-G3q safety/scope marker: {label}")
+
     if spec.is_file():
         spec_text = spec.read_text(encoding="utf-8")
         rel_spec = spec.resolve().relative_to(repo.resolve()).as_posix()
@@ -670,6 +697,8 @@ def check_g1_documents(
         rel_design = design.resolve().relative_to(repo.resolve()).as_posix()
         if "2026-12-06-embedded-book2-g1-instrumented-stack-and-safety-review.md" not in design_text:
             findings.append(f"{rel_design}: does not link the Rung 4 (G1) review spec")
+        if "2026-12-07-embedded-book2-passive-inventory-and-observer-design.md" not in design_text:
+            findings.append(f"{rel_design}: does not link the Pre-G3q passive-inventory/observer spec")
         if "neither of the last two exists today" not in design_text:
             findings.append(f"{rel_design}: Rung 5 missing-cutoff/detector gate text was altered")
 

@@ -7,6 +7,7 @@ use core::mem::{offset_of, size_of};
 
 pub const MEDIA_ENT_F_IO_V4L: u32 = 0x0001_0001;
 pub const MEDIA_ENT_F_CAM_SENSOR: u32 = 0x0002_0001;
+pub const MEDIA_ENT_F_LENS: u32 = 0x0002_0003;
 pub const MEDIA_ENT_F_VID_IF_BRIDGE: u32 = 0x0000_5002;
 /// The function `check_binding` requires of the front route's ImgU entity.
 pub const MEDIA_ENT_F_PROC_VIDEO_STATISTICS: u32 = 0x0000_4006;
@@ -40,6 +41,7 @@ pub const fn media_iowr(nr: u8, size: usize) -> u32 {
 }
 
 pub const MEDIA_LNK_FL_INTERFACE_LINK: u32 = 1 << 28;
+pub const MEDIA_LNK_FL_ANCILLARY_LINK: u32 = 2 << 28;
 /// The link-type field is the top nibble of the flags word, and DATA_LINK is
 /// its ZERO value, so link kinds are told apart by mask-and-compare with this
 /// mask, never by testing a bit. The header's `(0xf << 28)` is a signed

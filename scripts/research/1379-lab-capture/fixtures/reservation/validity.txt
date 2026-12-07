@@ -1,5 +1,8 @@
 # <fixture> <verdict>, one per line. The verdict is what the C++
 # parse_reservation (lab_contract.cpp) returns: valid or invalid.
+ancillary-bad-flags.txt invalid
+ancillary-unknown-entity.txt invalid
+ancillary-valid.txt valid
 bad-nonce.txt invalid
 duplicate-record.txt invalid
 helper-bound.txt valid

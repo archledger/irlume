@@ -1,0 +1,875 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright the irlume contributors.
+"""Unit and read-only safety audit tests for passive_inventory.py."""
+
+from __future__ import annotations
+
+import ast
+import ctypes
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import passive_inventory as pi  # noqa: E402
+
+# Deterministic 1024-bit test primes (unit test fixture only, never a real key).
+_TEST_RSA_P = (
+    0xF4E9AB40C59919B187CF4087CD3D58F0D49C9C8004A74EB60B73AA938E493CEA
+    << 768
+) | (
+    0xBB489C18D4E1598E6DF3C37DEA7A409649A0EEA5C480DB9945D1FCCAF4D8C9FB
+    << 512
+) | (
+    0xB70BA15FBC9C9A311DD98BEBA6DCE089245DE3940EF4C1CCEE84293E5B9C590C
+    << 256
+) | 0xF356FE400B56C9610919A6AB49F1D5B3A52C25F8C5D56FEB34C2E9A71BB2353F
+_TEST_RSA_Q = (
+    0xF0358D85E05870962C27AA099E88C41E3F3A9F58ECA74A889379B42C2E7F6EEB
+    << 768
+) | (
+    0x64DF3044228C9FB84E1802B6E51417D871438755E5AE86238F713A0057B48145
+    << 512
+) | (
+    0x4169D7D06E92ED75728861C7F1D35467ECC38E9E3EE3A4C633FD2D51C82E444B
+    << 256
+) | 0x029F957C0E37677E66E8F066B5BBF55AA703B015EE2D4EA6309809854BBFB14D
+_TEST_RSA_E = 65537
+_TEST_RSA_N = _TEST_RSA_P * _TEST_RSA_Q
+_TEST_RSA_D = pow(_TEST_RSA_E, -1, (_TEST_RSA_P - 1) * (_TEST_RSA_Q - 1))
+
+
+def _der_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(raw)]) + raw
+
+
+def _der_int(val: int) -> bytes:
+    raw = val.to_bytes((val.bit_length() + 7) // 8, "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return b"\x02" + _der_len(len(raw)) + raw
+
+
+def _make_rsa2048_spki_der(n: int = _TEST_RSA_N, e: int = _TEST_RSA_E) -> bytes:
+    rsa_pub = _der_int(n) + _der_int(e)
+    rsa_seq = b"\x30" + _der_len(len(rsa_pub)) + rsa_pub
+    bit_str = b"\x03" + _der_len(len(rsa_seq) + 1) + b"\x00" + rsa_seq
+    alg_id = bytes.fromhex("300d06092a864886f70d0101010500")
+    body = alg_id + bit_str
+    return b"\x30" + _der_len(len(body)) + body
+
+
+def _rsa_sign_sha256(payload: bytes, n: int = _TEST_RSA_N, d: int = _TEST_RSA_D) -> bytes:
+    k = (n.bit_length() + 7) // 8
+    digest_info = pi.SHA256_DER_PREFIX + hashlib.sha256(payload).digest()
+    ps_len = k - len(digest_info) - 3
+    em = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + digest_info
+    sig_int = pow(int.from_bytes(em, "big"), d, n)
+    return sig_int.to_bytes(k, "big")
+
+
+def _make_elf64_with_symbol(symbol_name: str | None, payload: bytes) -> bytes:
+    """Build a minimal valid ELF64 LE shared object with .rodata, .dynstr, and .dynsym."""
+    ehdr_size = 64
+    rodata_off = 64
+    rodata_addr = 0x1000
+    rodata_padded = payload + b"\x00" * ((8 - len(payload) % 8) % 8)
+
+    if symbol_name is not None:
+        dynstr = b"\x00" + symbol_name.encode("ascii") + b"\x00"
+        name_idx = 1
+    else:
+        dynstr = b"\x00"
+        name_idx = 0
+    dynstr_off = rodata_off + len(rodata_padded)
+    dynstr_padded = dynstr + b"\x00" * ((8 - len(dynstr) % 8) % 8)
+
+    dynsym_off = dynstr_off + len(dynstr_padded)
+    null_sym = b"\x00" * 24
+    if symbol_name is not None:
+        # st_name, st_info (STB_GLOBAL<<4 | STT_OBJECT), st_other, st_shndx=1 (.rodata), st_value, st_size
+        sym = struct.pack("<IBBHQQ", name_idx, (1 << 4) | 1, 0, 1, rodata_addr, len(payload))
+        dynsym = null_sym + sym
+    else:
+        dynsym = null_sym
+
+    shoff = dynsym_off + len(dynsym)
+    # 4 sections: NULL, .rodata (idx 1), .dynstr (idx 2), .dynsym (idx 3)
+    sh_null = b"\x00" * 64
+    sh_rodata = struct.pack("<IIQQQQIIQQ", 0, 1, 2, rodata_addr, rodata_off, len(payload), 0, 0, 8, 0)
+    sh_dynstr = struct.pack("<IIQQQQIIQQ", 0, 3, 2, 0x2000, dynstr_off, len(dynstr), 0, 0, 1, 0)
+    sh_dynsym = struct.pack("<IIQQQQIIQQ", 0, 11, 2, 0x3000, dynsym_off, len(dynsym), 2, 1, 8, 24)
+
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        3,       # ET_DYN
+        62,      # EM_X86_64
+        1,       # EV_CURRENT
+        0,       # e_entry
+        0,       # e_phoff
+        shoff,   # e_shoff
+        0,       # e_flags
+        ehdr_size,
+        56,      # e_phentsize
+        0,       # e_phnum
+        64,      # e_shentsize
+        4,       # e_shnum
+        0,       # e_shstrndx
+    )
+    return ehdr + rodata_padded + dynstr_padded + dynsym + sh_null + sh_rodata + sh_dynstr + sh_dynsym
+
+
+def _make_gnu_build_id_note(digest: bytes) -> bytes:
+    name = b"GNU\x00"
+    pad_desc = digest + b"\x00" * ((4 - len(digest) % 4) % 4)
+    return struct.pack("<III", len(name), len(digest), 3) + name + pad_desc
+
+
+def _pack_media_device_info(driver: str, model: str, serial: str = "", bus_info: str = "PCI:0000:00:14.3") -> bytes:
+    buf = bytearray(256)
+    buf[0 : len(driver)] = driver.encode("ascii")
+    buf[16 : 16 + len(model)] = model.encode("ascii")
+    buf[48 : 48 + len(serial)] = serial.encode("ascii")
+    buf[88 : 88 + len(bus_info)] = bus_info.encode("ascii")
+    struct.pack_into("<III", buf, 120, 0x00070305, 0, 0x00070305)
+    return bytes(buf)
+
+
+def _pack_entity(ent_id: int, name: str, func: int, flags: int = 0) -> bytes:
+    buf = bytearray(96)
+    struct.pack_into("<I", buf, 0, ent_id)
+    buf[4 : 4 + len(name)] = name.encode("ascii")
+    struct.pack_into("<II", buf, 68, func, flags)
+    return bytes(buf)
+
+
+def _pack_interface(intf_id: int, intf_type: int, major: int, minor: int) -> bytes:
+    buf = bytearray(112)
+    struct.pack_into("<III", buf, 0, intf_id, intf_type, 0)
+    struct.pack_into("<II", buf, 48, major, minor)
+    return bytes(buf)
+
+
+def _pack_pad(pad_id: int, entity_id: int, flags: int, index: int) -> bytes:
+    buf = bytearray(32)
+    struct.pack_into("<IIII", buf, 0, pad_id, entity_id, flags, index)
+    return bytes(buf)
+
+
+def _pack_link(link_id: int, source_id: int, sink_id: int, flags: int) -> bytes:
+    buf = bytearray(40)
+    struct.pack_into("<IIII", buf, 0, link_id, source_id, sink_id, flags)
+    return bytes(buf)
+
+
+def _pack_ipa_module_info_v08(api_ver: int, pipeline_ver: int, name: str) -> bytes:
+    """Pack libcamera v0.8.0+ struct IPAModuleInfo (264 bytes: int + u32 + char[256])."""
+    buf = bytearray(264)
+    struct.pack_into("<iI", buf, 0, api_ver, pipeline_ver)
+    buf[8 : 8 + len(name)] = name.encode("ascii")
+    return bytes(buf)
+
+
+def _pack_ipa_module_info_v07(api_ver: int, pipeline_ver: int, pipeline: str, name: str) -> bytes:
+    """Pack libcamera <= v0.7 struct IPAModuleInfo (520 bytes: int + u32 + char[256] + char[256])."""
+    buf = bytearray(520)
+    struct.pack_into("<iI", buf, 0, api_ver, pipeline_ver)
+    buf[8 : 8 + len(pipeline)] = pipeline.encode("ascii")
+    buf[264 : 264 + len(name)] = name.encode("ascii")
+    return bytes(buf)
+
+
+class StaticReadOnlyAuditTests(unittest.TestCase):
+    """Static and runtime audits proving passive_inventory.py cannot write or mutate."""
+
+    def test_ast_contains_zero_write_or_mutating_calls(self):
+        source = (HERE / "passive_inventory.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+
+        forbidden_attrs = {
+            "O_RDWR", "O_WRONLY", "O_CREAT", "O_TRUNC", "O_APPEND",
+            "write_text", "write_bytes", "mkdir", "unlink", "rename", "replace", "chmod",
+            "CDLL", "LoadLibrary", "dlopen",
+        }
+        forbidden_names = {
+            "MEDIA_IOC_SETUP_LINK", "VIDIOC_S_FMT", "VIDIOC_TRY_FMT", "VIDIOC_S_CTRL",
+            "VIDIOC_S_EXT_CTRLS", "VIDIOC_SUBDEV_S_FMT", "VIDIOC_REQBUFS",
+            "VIDIOC_QBUF", "VIDIOC_DQBUF", "VIDIOC_STREAMON", "VIDIOC_STREAMOFF",
+        }
+        forbidden_imports = {"subprocess", "libcamera", "shutil"}
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn(alias.name.split(".")[0], forbidden_imports)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn(node.module.split(".")[0], forbidden_imports)
+            elif isinstance(node, ast.Attribute):
+                self.assertNotIn(node.attr, forbidden_attrs, f"forbidden attribute {node.attr}")
+            elif isinstance(node, ast.Name):
+                self.assertNotIn(node.id, forbidden_names, f"forbidden symbol {node.id}")
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    self.assertNotEqual(node.func.id, "open", "builtin open() forbidden; use _open_readonly")
+                elif isinstance(node.func, ast.Attribute):
+                    if node.func.attr == "open":
+                        # Only os.open inside _open_readonly is permitted.
+                        self.assertIsInstance(node.func.value, ast.Name)
+                        self.assertEqual(node.func.value.id, "os")
+                        self.assertEqual(len(node.args), 2)
+                        self.assertIsInstance(node.args[1], ast.Name)
+                        self.assertEqual(node.args[1].id, "READONLY_OPEN_FLAGS")
+                    if node.func.attr == "write":
+                        # Only sys.stdout.write is allowed.
+                        self.assertIsInstance(node.func.value, ast.Attribute)
+                        self.assertEqual(node.func.value.attr, "stdout")
+
+        self.assertEqual(pi.READONLY_OPEN_FLAGS & (os.O_RDWR | os.O_WRONLY | os.O_CREAT | os.O_TRUNC), 0)
+
+    def test_ioctl_wrapper_rejects_every_mutating_ioctl(self):
+        mutating = (
+            0xC0347C03,  # MEDIA_IOC_SETUP_LINK
+            0xC008561C,  # VIDIOC_S_CTRL
+            0xC0205648,  # VIDIOC_S_EXT_CTRLS
+            0xC0D05605,  # VIDIOC_S_FMT
+            0xC0D05640,  # VIDIOC_TRY_FMT
+            0xC0145608,  # VIDIOC_REQBUFS
+            0x40045612,  # VIDIOC_STREAMON
+            0x40045613,  # VIDIOC_STREAMOFF
+            0xC058560F,  # VIDIOC_QBUF
+            0xC0585611,  # VIDIOC_DQBUF
+        )
+        for req in mutating:
+            with self.assertRaises(PermissionError):
+                pi._ioctl_readonly(-1, req, bytearray(256))
+
+
+class SyntheticPassiveInventoryTests(unittest.TestCase):
+    """End-to-end synthetic sysfs/procfs/media/V4L2/ELF tests."""
+
+    def _build_synthetic_book2_root(self, root: Path, *, tamper_sig: bool = False, missing_sig: bool = False,
+                                    stripped_pubkey: bool = False, ipa_v08: bool = True) -> dict[str, bytes]:
+        # DMI allowlist + forbidden PII sentinels.
+        dmi = root / "sys/class/dmi/id"
+        dmi.mkdir(parents=True)
+        (dmi / "sys_vendor").write_text("Microsoft Corporation\n", encoding="utf-8")
+        (dmi / "product_name").write_text("Surface Book 2\n", encoding="utf-8")
+        (dmi / "product_sku").write_text("Surface_Book_1832\n", encoding="utf-8")
+        (dmi / "bios_version").write_text("394.779.768\n", encoding="utf-8")
+        # Forbidden PII files that MUST NEVER be opened or emitted.
+        (dmi / "product_serial").write_text("SECRET-SERIAL-999999\n", encoding="utf-8")
+        (dmi / "product_uuid").write_text("12345678-1234-5678-1234-567812345678\n", encoding="utf-8")
+        (dmi / "board_serial").write_text("BOARD-SECRET-888888\n", encoding="utf-8")
+        (dmi / "chassis_asset_tag").write_text("CORP-TAG-777\n", encoding="utf-8")
+
+        # Kernel posture + ELF build-ID note.
+        (root / "proc/sys/kernel").mkdir(parents=True)
+        (root / "proc/sys/kernel/osrelease").write_text("7.3.5-arch1-1-surface\n", encoding="utf-8")
+        (root / "proc/version").write_text(
+            "Linux version 7.3.5-arch1-1-surface (alice@secret-laptop) (gcc 15.2.0) #1 SMP\n",
+            encoding="utf-8",
+        )
+        (root / "proc/sys/kernel/tainted").write_text("12288\n", encoding="utf-8")
+        (root / "sys/kernel/security").mkdir(parents=True)
+        (root / "sys/kernel/security/lockdown").write_text("[none] integrity confidentiality\n", encoding="utf-8")
+        (root / "sys/module/module/parameters").mkdir(parents=True)
+        (root / "sys/module/module/parameters/sig_enforce").write_text("N\n", encoding="utf-8")
+        (root / "sys/kernel/notes").write_bytes(_make_gnu_build_id_note(bytes.fromhex("aabbccddeeff00112233445566778899aabbccdd")))
+
+        # Loaded modules.
+        for mod, taint in (("ipu3_cio2", ""), ("ipu3_imgu", "C"), ("ov7251", "OE"), ("dw9719", "")):
+            mdir = root / "sys/module" / mod
+            (mdir / "notes").mkdir(parents=True)
+            (mdir / "parameters").mkdir(parents=True)
+            (mdir / "srcversion").write_text(f"SRCVER_{mod.upper()}\n", encoding="utf-8")
+            (mdir / "taint").write_text(f"{taint}\n", encoding="utf-8")
+            (mdir / "initstate").write_text("live\n", encoding="utf-8")
+            (mdir / "notes/.note.gnu.build-id").write_bytes(
+                _make_gnu_build_id_note(hashlib.sha256(mod.encode()).digest()[:20])
+            )
+            (mdir / "parameters/debug").write_text("0\n", encoding="utf-8")
+
+        # ACPI / I2C / discrete INT3472 / regulator-dummy / privacy LEDs / TPM.
+        for acpi_name, hid, path_str in (
+            ("INT33BE:00", "INT33BE", r"\_SB.PCI0.I2C2.CAMF"),
+            ("INT347A:00", "INT347A", r"\_SB.PCI0.I2C3.CAMR"),
+            ("INT347E:00", "INT347E", r"\_SB.PCI0.I2C3.CAM3"),
+            ("INT3472:00", "INT3472", r"\_SB.PCI0.SKC0"),
+            ("MSFT0101:00", "MSFT0101", r"\_SB.TPM"),
+        ):
+            adir = root / "sys/bus/acpi/devices" / acpi_name
+            adir.mkdir(parents=True)
+            (adir / "hid").write_text(f"{hid}\n", encoding="utf-8")
+            (adir / "path").write_text(f"{path_str}\n", encoding="utf-8")
+            (adir / "status").write_text("15\n", encoding="utf-8")
+
+        for dev_name, drv_name, panel in (
+            ("i2c-INT33BE:00", "ov5693", "FRONT"),
+            ("i2c-INT347A:00", "ov8865", "BACK"),
+            ("i2c-INT347A:00-VCM", "dw9719", None),
+            ("i2c-INT347E:00", "ov7251", "FRONT"),
+        ):
+            idir = root / "sys/bus/i2c/devices" / dev_name
+            (idir / "power").mkdir(parents=True)
+            (idir / "name").write_text(f"{drv_name}\n", encoding="utf-8")
+            (idir / "power/runtime_status").write_text("suspended\n", encoding="utf-8")
+            (idir / "power/autosuspend_delay_ms").write_text("1000\n", encoding="utf-8")
+            if panel:
+                (idir / "physical_location").mkdir()
+                (idir / "physical_location/panel").write_text(f"{panel}\n", encoding="utf-8")
+            if dev_name == "i2c-INT347A:00-VCM":
+                (idir / "supplier:i2c:i2c-INT347A:00").mkdir()
+
+        disc_drv = root / "sys/bus/platform/drivers/int3472-discrete"
+        disc_drv.mkdir(parents=True)
+        for idx in range(3):
+            os.symlink(f"/sys/devices/platform/INT3472:0{idx}", disc_drv / f"INT3472:0{idx}")
+        (root / "sys/bus/i2c/drivers/int3472-tps68470").mkdir(parents=True)
+
+        reg0 = root / "sys/class/regulator/regulator.0"
+        reg0.mkdir(parents=True)
+        (reg0 / "name").write_text("regulator-dummy\n", encoding="utf-8")
+        (reg0 / "state").write_text("enabled\n", encoding="utf-8")
+        os.symlink("/sys/bus/i2c/devices/i2c-INT347E:00", reg0 / "i2c-INT347E:00-vdda")
+
+        led = root / "sys/class/leds/INT33BE_00::privacy_led"
+        led.mkdir(parents=True)
+        (led / "brightness").write_text("0\n", encoding="utf-8")
+        (led / "max_brightness").write_text("1\n", encoding="utf-8")
+
+        tpm0 = root / "sys/class/tpm/tpm0"
+        tpm0.mkdir(parents=True)
+        (tpm0 / "tpm_version_major").write_text("2\n", encoding="utf-8")
+
+        # Media bus + /sys/dev/char uevents + fake /dev files.
+        media0 = root / "sys/bus/media/devices/media0"
+        media0.mkdir(parents=True)
+        (media0 / "dev").write_text("250:0\n", encoding="utf-8")
+        (media0 / "model").write_text("Intel IPU3 CIO2\n", encoding="utf-8")
+        (root / "dev").mkdir(parents=True)
+        (root / "dev/media0").write_bytes(b"")
+
+        dev_nodes = (
+            (81, 0, "video0"),
+            (81, 1, "v4l-subdev0"),  # ipu3-csi2 0
+            (81, 2, "v4l-subdev1"),  # ov5693 5-0036
+            (81, 3, "v4l-subdev2"),  # ov8865 6-0010
+            (81, 4, "v4l-subdev3"),  # dw9719 6-000c (MUST NEVER BE OPENED!)
+            (81, 5, "v4l-subdev4"),  # ov7251 6-0060
+        )
+        for maj, minor, devname in dev_nodes:
+            cdir = root / f"sys/dev/char/{maj}:{minor}"
+            cdir.mkdir(parents=True)
+            (cdir / "uevent").write_text(f"MAJOR={maj}\nMINOR={minor}\nDEVNAME={devname}\n", encoding="utf-8")
+            (root / "dev" / devname).write_bytes(b"")
+
+        # libcamera.so.0.8.0 + ipa_ipu3.so + ipa_ipu3.so.sign + proxy.
+        spki_der = _make_rsa2048_spki_der()
+        self.assertEqual(len(spki_der), pi.RSA2048_SPKI_LEN)
+        self.assertTrue(spki_der.startswith(pi.RSA2048_SPKI_PREFIX))
+
+        lib_dir = root / "usr/lib"
+        ipa_dir = lib_dir / "libcamera/ipa"
+        ipa_dir.mkdir(parents=True)
+        libcam_elf = _make_elf64_with_symbol(None if stripped_pubkey else pi.LIBCAMERA_PUBKEY_SYMBOL, spki_der)
+        (lib_dir / "libcamera.so.0.8.0").write_bytes(libcam_elf)
+
+        ipa_info = (
+            _pack_ipa_module_info_v08(1, 1, "ipu3")
+            if ipa_v08
+            else _pack_ipa_module_info_v07(1, 1, "ipu3", "ipu3")
+        )
+        ipa_elf = _make_elf64_with_symbol("ipaModuleInfo", ipa_info)
+        (ipa_dir / "ipa_ipu3.so").write_bytes(ipa_elf)
+        sig = bytearray(_rsa_sign_sha256(ipa_elf))
+        if tamper_sig:
+            sig[-1] ^= 0x01
+        if not missing_sig:
+            (ipa_dir / "ipa_ipu3.so.sign").write_bytes(bytes(sig))
+        (lib_dir / "libcamera/ipu3_ipa_proxy").write_bytes(b"\x7fELF")
+
+        return {"spki_der": spki_der, "ipa_elf": ipa_elf}
+
+    def _make_fake_media_harness(self, root: Path, *, enospc_once: bool = False):
+        opened_paths: list[str] = []
+        seen_ioctls: list[int] = []
+        fd_to_name: dict[int, str] = {}
+        state = {"enospc_done": False}
+
+        entities_bytes = b"".join([
+            _pack_entity(1, "ipu3-cio2 0", pi.MEDIA_ENT_F_IO_V4L),
+            _pack_entity(2, "ipu3-csi2 0", pi.MEDIA_ENT_F_VID_IF_BRIDGE),
+            _pack_entity(3, "ov5693 5-0036", pi.MEDIA_ENT_F_CAM_SENSOR),
+            _pack_entity(4, "ov8865 6-0010", pi.MEDIA_ENT_F_CAM_SENSOR),
+            _pack_entity(5, "dw9719 6-000c", pi.MEDIA_ENT_F_LENS),
+            _pack_entity(6, "ov7251 6-0060", pi.MEDIA_ENT_F_CAM_SENSOR),
+        ])
+        interfaces_bytes = b"".join([
+            _pack_interface(0x3000001, pi.MEDIA_INTF_T_V4L_VIDEO, 81, 0),
+            _pack_interface(0x3000002, pi.MEDIA_INTF_T_V4L_SUBDEV, 81, 1),
+            _pack_interface(0x3000003, pi.MEDIA_INTF_T_V4L_SUBDEV, 81, 2),
+            _pack_interface(0x3000004, pi.MEDIA_INTF_T_V4L_SUBDEV, 81, 3),
+            _pack_interface(0x3000005, pi.MEDIA_INTF_T_V4L_SUBDEV, 81, 4),  # dw9719!
+            _pack_interface(0x3000006, pi.MEDIA_INTF_T_V4L_SUBDEV, 81, 5),  # ov7251
+        ])
+        pads_bytes = b"".join([
+            _pack_pad(0x1000001, 1, pi.MEDIA_PAD_FL_SINK | pi.MEDIA_PAD_FL_MUST_CONNECT, 0),
+            _pack_pad(0x1000002, 2, pi.MEDIA_PAD_FL_SINK | pi.MEDIA_PAD_FL_MUST_CONNECT, 0),
+            _pack_pad(0x1000003, 2, pi.MEDIA_PAD_FL_SOURCE, 1),
+            _pack_pad(0x1000004, 3, pi.MEDIA_PAD_FL_SOURCE, 0),
+            _pack_pad(0x1000005, 4, pi.MEDIA_PAD_FL_SOURCE, 0),
+            _pack_pad(0x1000006, 6, pi.MEDIA_PAD_FL_SOURCE, 0),
+        ])
+        links_bytes = b"".join([
+            _pack_link(0x2000001, 0x3000001, 1, pi.MEDIA_LNK_FL_INTERFACE_LINK | pi.MEDIA_LNK_FL_ENABLED | pi.MEDIA_LNK_FL_IMMUTABLE),
+            _pack_link(0x2000002, 0x3000002, 2, pi.MEDIA_LNK_FL_INTERFACE_LINK | pi.MEDIA_LNK_FL_ENABLED | pi.MEDIA_LNK_FL_IMMUTABLE),
+            _pack_link(0x2000003, 0x3000003, 3, pi.MEDIA_LNK_FL_INTERFACE_LINK | pi.MEDIA_LNK_FL_ENABLED | pi.MEDIA_LNK_FL_IMMUTABLE),
+            _pack_link(0x2000004, 0x3000004, 4, pi.MEDIA_LNK_FL_INTERFACE_LINK | pi.MEDIA_LNK_FL_ENABLED | pi.MEDIA_LNK_FL_IMMUTABLE),
+            _pack_link(0x2000005, 0x3000005, 5, pi.MEDIA_LNK_FL_INTERFACE_LINK | pi.MEDIA_LNK_FL_ENABLED | pi.MEDIA_LNK_FL_IMMUTABLE),
+            _pack_link(0x2000006, 0x3000006, 6, pi.MEDIA_LNK_FL_INTERFACE_LINK | pi.MEDIA_LNK_FL_ENABLED | pi.MEDIA_LNK_FL_IMMUTABLE),
+            # Data link with MEDIA_LNK_FL_DYNAMIC (0x4): MUST decode as DATA_LINK, NOT ancillary!
+            _pack_link(0x2000010, 0x1000005, 0x1000002, pi.MEDIA_LNK_FL_DYNAMIC),
+            _pack_link(0x2000011, 0x1000003, 0x1000001, pi.MEDIA_LNK_FL_ENABLED | pi.MEDIA_LNK_FL_IMMUTABLE),
+            # Ancillary link (0x20000003): entity 4 (ov8865) -> entity 5 (dw9719)!
+            _pack_link(
+                0x2000012,
+                4,
+                5,
+                pi.MEDIA_LNK_FL_ANCILLARY_LINK | pi.MEDIA_LNK_FL_IMMUTABLE | pi.MEDIA_LNK_FL_ENABLED,
+            ),
+        ])
+
+        def fake_open(path: Path) -> int:
+            opened_paths.append(path.name)
+            fd = os.open(os.fspath(path), pi.READONLY_OPEN_FLAGS)
+            fd_to_name[fd] = path.name
+            return fd
+
+        def fake_ioctl(fd: int, req: int, buf: bytearray) -> int:
+            if req not in pi.ALLOWED_READONLY_IOCTLS:
+                raise PermissionError(f"forbidden ioctl 0x{req:x}")
+            seen_ioctls.append(req)
+            node = fd_to_name[fd]
+            if node == "media0":
+                if req == pi.MEDIA_IOC_DEVICE_INFO:
+                    buf[:] = _pack_media_device_info("ipu3-cio2", "Intel IPU3 CIO2", serial="MEDIA-SERIAL-SECRET")
+                    return 0
+                if req == pi.MEDIA_IOC_G_TOPOLOGY:
+                    _, num_e, _, ptr_e, num_i, _, ptr_i, num_p, _, ptr_p, num_l, _, ptr_l = struct.unpack("<QIIQIIQIIQIIQ", buf)
+                    if ptr_e == 0 and ptr_i == 0 and ptr_p == 0 and ptr_l == 0:
+                        struct.pack_into("<QIIQIIQIIQIIQ", buf, 0, 7, 6, 0, 0, 6, 0, 0, 6, 0, 0, 9, 0, 0)
+                        return 0
+                    if enospc_once and not state["enospc_done"]:
+                        state["enospc_done"] = True
+                        raise OSError(errno.ENOSPC, "topology grew")
+                    ctypes.memmove(ptr_e, entities_bytes, len(entities_bytes))
+                    ctypes.memmove(ptr_i, interfaces_bytes, len(interfaces_bytes))
+                    ctypes.memmove(ptr_p, pads_bytes, len(pads_bytes))
+                    ctypes.memmove(ptr_l, links_bytes, len(links_bytes))
+                    struct.pack_into("<QIIQIIQIIQIIQ", buf, 0, 7, 6, 0, ptr_e, 6, 0, ptr_i, 6, 0, ptr_p, 9, 0, ptr_l)
+                    return 0
+            elif node == "video0" and req == pi.VIDIOC_QUERYCAP:
+                buf[0:9] = b"ipu3-cio2"
+                buf[16:31] = b"Intel IPU3 CIO2"
+                buf[48:64] = b"PCI:0000:00:14.3"
+                struct.pack_into("<III", buf, 80, 0x00070305, 0x84201000, 0x04201000)
+                return 0
+            elif node == "v4l-subdev4":  # ov7251 6-0060
+                cid = struct.unpack_from("<I", buf, 0)[0]
+                if req == pi.VIDIOC_QUERY_EXT_CTRL:
+                    if cid == pi.V4L2_CID_FLASH_STROBE_OE:
+                        struct.pack_into("<II", buf, 0, cid, 2)
+                        buf[8:28] = b"Strobe Output Enable"
+                        struct.pack_into("<qqQqI", buf, 40, 0, 1, 1, 0, 0)
+                        return 0
+                    if cid == pi.V4L2_CID_ANALOGUE_GAIN:
+                        struct.pack_into("<II", buf, 0, cid, 1)
+                        buf[8:21] = b"Analogue Gain"
+                        struct.pack_into("<qqQqI", buf, 40, 16, 1023, 1, 16, 0)
+                        return 0
+                    raise OSError(errno.EINVAL, "unsupported control")
+                if req == pi.VIDIOC_G_CTRL:
+                    val = 0 if cid == pi.V4L2_CID_FLASH_STROBE_OE else 16
+                    struct.pack_into("<Ii", buf, 0, cid, val)
+                    return 0
+            elif node == "v4l-subdev1":  # ov5693 5-0036: test ENOTTY fallback to VIDIOC_QUERYCTRL
+                cid = struct.unpack_from("<I", buf, 0)[0]
+                if req == pi.VIDIOC_QUERY_EXT_CTRL:
+                    raise OSError(errno.ENOTTY, "use legacy QUERYCTRL")
+                if req == pi.VIDIOC_QUERYCTRL:
+                    if cid == pi.V4L2_CID_CAMERA_SENSOR_ROTATION:
+                        struct.pack_into("<II", buf, 0, cid, 1)
+                        buf[8:31] = b"Camera Sensor Rotation\x00"
+                        struct.pack_into("<iiiiI", buf, 40, 0, 360, 1, 180, 0x0004)
+                        return 0
+                    raise OSError(errno.EINVAL, "unsupported control")
+                if req == pi.VIDIOC_G_CTRL:
+                    struct.pack_into("<Ii", buf, 0, cid, 180)
+                    return 0
+            elif node == "v4l-subdev2":  # ov8865 6-0010
+                raise OSError(errno.EINVAL, "unsupported control")
+            raise OSError(errno.ENOTTY, f"unexpected ioctl 0x{req:x} on {node}")
+
+        return fake_open, fake_ioctl, opened_paths, seen_ioctls
+
+    def test_full_synthetic_book2_inventory_passes_and_never_opens_dw9719(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_book2_root(root)
+            fake_open, fake_ioctl, opened_paths, seen_ioctls = self._make_fake_media_harness(root, enospc_once=True)
+
+            report = pi.collect_inventory(
+                root=root,
+                env={"HOME": "/home/alice", "USER": "alice"},
+                open_fn=fake_open,
+                ioctl_fn=fake_ioctl,
+                verify_chr=False,
+                forbidden_literals=("secret-laptop", "alice", "/home/alice"),
+            )
+
+            # DMI allowlist populated; zero PII leaked.
+            self.assertEqual(report["dmi"]["fields"]["product_sku"], "Surface_Book_1832")
+            self.assertEqual(report["dmi"]["fields"]["bios_version"], "394.779.768")
+            serialized = pi.format_inventory_json(report)
+            for secret in ("SECRET-SERIAL-999999", "12345678-1234-5678-1234-567812345678",
+                           "BOARD-SECRET-888888", "CORP-TAG-777", "MEDIA-SERIAL-SECRET",
+                           "secret-laptop", "alice"):
+                self.assertNotIn(secret, serialized)
+            self.assertIn("(<builder-redacted>)", report["kernel"]["version"])
+            self.assertEqual(report["kernel"]["kernel_build_id"], "aabbccddeeff00112233445566778899aabbccdd")
+
+            # Loaded modules + build-ID.
+            self.assertTrue(report["modules"]["ov7251"]["loaded"])
+            self.assertEqual(report["modules"]["ov7251"]["taint"], "OE")
+            self.assertEqual(len(report["modules"]["ov7251"]["build_id"]), 40)
+
+            # Discrete INT3472 bound, TPS68470 empty, regulator-dummy has OV7251 consumer.
+            self.assertEqual(
+                report["acpi_i2c_power"]["int3472_bindings"]["int3472_discrete_devices"],
+                ["INT3472:00", "INT3472:01", "INT3472:02"],
+            )
+            self.assertEqual(report["acpi_i2c_power"]["int3472_bindings"]["int3472_tps68470_devices"], [])
+            self.assertEqual(
+                report["acpi_i2c_power"]["regulators"]["regulator.0"]["camera_consumers"],
+                ["i2c-INT347E:00-vdda"],
+            )
+            self.assertEqual(report["acpi_i2c_power"]["tpm_devices"]["tpm0"]["tpm_version_major"], "2")
+
+            # CRITICAL: dw9719 (v4l-subdev3) MUST NEVER BE OPENED; ipu3-csi2 (v4l-subdev0) skipped too!
+            self.assertNotIn("v4l-subdev3", opened_paths)
+            self.assertNotIn("v4l-subdev0", opened_paths)
+            self.assertIn("v4l-subdev4", opened_paths)  # ov7251
+            self.assertIn("v4l-subdev1", opened_paths)  # ov5693
+            self.assertTrue(all(req in pi.ALLOWED_READONLY_IOCTLS for req in seen_ioctls))
+
+            skipped = {s["entity"]: s["reason"] for s in report["media_v4l2"]["skipped_subdevs"]}
+            self.assertEqual(skipped["dw9719 6-000c"], "pm_resume_hazard_lens_never_opened")
+            self.assertEqual(skipped["ipu3-csi2 0"], "non_sensor_subdev_not_opened")
+
+            # Media topology decoded ancillary link (0x20000003) by entity ID and kept 0x4 as DATA_LINK!
+            topo = report["media_v4l2"]["media_devices"][0]["topology"]
+            self.assertTrue(topo["serial_present"])
+            self.assertEqual(len(topo["ancillary_links"]), 1)
+            anc = topo["ancillary_links"][0]
+            self.assertEqual(anc["primary_entity"], "ov8865 6-0010")
+            self.assertEqual(anc["ancillary_entity"], "dw9719 6-000c")
+            self.assertEqual(anc["ancillary_function"], "0x20003")
+            self.assertEqual(anc["flags"], "0x20000003")
+            self.assertTrue(anc["enabled"] and anc["immutable"])
+
+            dyn_links = [l for l in topo["data_links"] if l["dynamic"]]
+            self.assertEqual(len(dyn_links), 1)
+            self.assertEqual(dyn_links[0]["flags"], "0x4")
+
+            # Sensor controls decoded (both EXT and QUERYCTRL fallback).
+            ov7251_ctrls = report["media_v4l2"]["sensor_controls"]["ov7251 6-0060"]
+            self.assertTrue(ov7251_ctrls["V4L2_CID_FLASH_STROBE_OE"]["present"])
+            self.assertEqual(ov7251_ctrls["V4L2_CID_FLASH_STROBE_OE"]["current_value"], 0)
+            self.assertTrue(ov7251_ctrls["V4L2_CID_ANALOGUE_GAIN"]["present"])
+            self.assertFalse(ov7251_ctrls["V4L2_CID_GAIN"]["present"])
+
+            ov5693_ctrls = report["media_v4l2"]["sensor_controls"]["ov5693 5-0036"]
+            self.assertEqual(ov5693_ctrls["V4L2_CID_CAMERA_SENSOR_ROTATION"]["query_ioctl"], "VIDIOC_QUERYCTRL")
+            self.assertEqual(ov5693_ctrls["V4L2_CID_CAMERA_SENSOR_ROTATION"]["current_value"], 180)
+
+            # libcamera pure-file RSA-2048 signature verification -> threaded (v0.8.0 264-byte IPAModuleInfo).
+            lc = report["libcamera"]
+            self.assertEqual(lc["predicted_ipa_mode"], "threaded")
+            self.assertEqual(lc["pubkey_source"], "dynsym")
+            self.assertTrue(lc["ipa_ipu3"]["signature_valid"])
+            self.assertEqual(lc["ipa_ipu3"]["module_info"]["layout"], "v0.8_264b")
+            self.assertIsNone(lc["ipa_ipu3"]["module_info"]["pipeline_name"])
+            self.assertEqual(lc["ipa_ipu3"]["module_info"]["name"], "ipu3")
+
+            # Deterministic JSON serialization.
+            self.assertEqual(serialized, pi.format_inventory_json(report))
+            self.assertEqual(json.loads(serialized)["schema"], pi.SCHEMA_VERSION)
+
+    def test_libcamera_isolation_cases_and_rodata_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_book2_root(root, stripped_pubkey=True)
+            lc = pi.collect_libcamera_posture(root, env={"LIBCAMERA_IPA_FORCE_ISOLATION": ""})
+            self.assertEqual(lc["pubkey_source"], "rodata_der_scan")
+            self.assertTrue(lc["ipa_ipu3"]["signature_valid"])
+            self.assertEqual(lc["predicted_ipa_mode"], "threaded")
+
+            # Any non-empty LIBCAMERA_IPA_FORCE_ISOLATION (even "0") forces isolation!
+            lc_zero = pi.collect_libcamera_posture(root, env={"LIBCAMERA_IPA_FORCE_ISOLATION": "0"})
+            self.assertTrue(lc_zero["force_isolation"])
+            self.assertEqual(lc_zero["predicted_ipa_mode"], "isolated")
+
+            # YAML configuration force_isolation: true and pipelines_match_list detection!
+            cfg = root / "etc/libcamera/configuration.yaml"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(
+                "version: 1.0\nconfiguration:\n  pipelines_match_list: ipu3\n  ipa:\n    force_isolation: true\n",
+                encoding="utf-8",
+            )
+            lc_yaml = pi.collect_libcamera_posture(root, env={})
+            self.assertTrue(lc_yaml["force_isolation"])
+            self.assertTrue(lc_yaml["active_configuration"]["mentions_pipelines_match_list"])
+            self.assertEqual(lc_yaml["predicted_ipa_mode"], "isolated")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_book2_root(root, tamper_sig=True)
+            lc_bad = pi.collect_libcamera_posture(root, env={})
+            self.assertFalse(lc_bad["ipa_ipu3"]["signature_valid"])
+            self.assertEqual(lc_bad["predicted_ipa_mode"], "isolated")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_book2_root(root, missing_sig=True)
+            lc_nosig = pi.collect_libcamera_posture(root, env={})
+            self.assertFalse(lc_nosig["ipa_ipu3"]["sign_present"])
+            self.assertEqual(lc_nosig["predicted_ipa_mode"], "isolated")
+
+    def test_unreadable_module_parameter_recorded_without_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "sys/module/ov7251/parameters"
+            pdir.mkdir(parents=True)
+            secret_param = pdir / "restricted"
+            secret_param.write_text("1\n", encoding="utf-8")
+            os.chmod(secret_param, 0o000)
+            try:
+                mods = pi.collect_modules(root, module_names=("ov7251",))
+                if os.geteuid() != 0:
+                    self.assertEqual(mods["ov7251"]["parameters"]["restricted"], "<permission_denied>")
+            finally:
+                os.chmod(secret_param, 0o600)
+
+    def test_share_safety_validator_rejects_forbidden_pii(self):
+        self.assertTrue(pi.validate_share_safe({"dmi": {"product_serial": "ABC"}}))
+        self.assertTrue(pi.validate_share_safe({"media": {"serial": "XYZ"}}))
+        self.assertTrue(pi.validate_share_safe({"note": "12345678-1234-5678-1234-567812345678"}))
+        self.assertTrue(pi.validate_share_safe({"path": "/home/alice/.config/libcamera"}))
+        self.assertTrue(
+            pi.validate_share_safe({"text": "running on myhost"}, forbidden_literals=("myhost",))
+        )
+        # Word-boundary matching prevents false positives on substrings like 'arch' in 'arch1'.
+        self.assertEqual(
+            pi.validate_share_safe({"osrelease": "7.3.5-arch1-1-surface"}, forbidden_literals=("arch",)),
+            [],
+        )
+
+    def test_topology_bounds_unknown_link_type_and_cli_exit_codes(self):
+        # Unknown top-nibble link type (3 << 28) is separated into unknown_links.
+        topo = pi.decode_media_topology(
+            _pack_media_device_info("ipu3-cio2", "Intel IPU3 CIO2"),
+            1,
+            _pack_entity(1, "ov8865 6-0010", pi.MEDIA_ENT_F_CAM_SENSOR),
+            b"",
+            b"",
+            _pack_link(99, 1, 1, 3 << 28),
+        )
+        self.assertEqual(len(topo["unknown_links"]), 1)
+        self.assertEqual(topo["unknown_links"][0]["link_type"], "0x30000000")
+        self.assertEqual(topo["ancillary_links"], [])
+
+        # Oversized object count (> MAX_TOPOLOGY_OBJECTS) fails closed before allocating.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            media0 = root / "sys/bus/media/devices/media0"
+            media0.mkdir(parents=True)
+            (media0 / "dev").write_text("250:0\n", encoding="utf-8")
+            (root / "dev").mkdir()
+            (root / "dev/media0").write_bytes(b"")
+
+            def oversized_ioctl(_fd: int, req: int, buf: bytearray) -> int:
+                if req == pi.MEDIA_IOC_DEVICE_INFO:
+                    buf[:] = _pack_media_device_info("ipu3-cio2", "Intel IPU3 CIO2")
+                    return 0
+                if req == pi.MEDIA_IOC_G_TOPOLOGY:
+                    struct.pack_into("<QIIQIIQIIQIIQ", buf, 0, 1, pi.MAX_TOPOLOGY_OBJECTS + 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                    return 0
+                raise OSError(errno.ENOTTY, "unexpected")
+
+            res = pi.collect_media_and_v4l2(root, ioctl_fn=oversized_ioctl, verify_chr=False)
+            self.assertIn("exceeds safety bound", res["media_devices"][0]["error"])
+
+            # CLI on an empty synthetic root succeeds deterministically with exit 0.
+            empty_root = root / "empty"
+            empty_root.mkdir()
+            import contextlib
+            import io as _io
+            buf_out = _io.StringIO()
+            with contextlib.redirect_stdout(buf_out):
+                rc = pi.main(["--root", str(empty_root)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf_out.getvalue())["schema"], pi.SCHEMA_VERSION)
+
+    def test_ipa_module_info_supports_both_v08_264b_and_v07_520b_layouts(self):
+        v08_elf = _make_elf64_with_symbol("ipaModuleInfo", _pack_ipa_module_info_v08(1, 2, "ipu3"))
+        v08 = pi.parse_ipa_module_info(v08_elf)
+        self.assertEqual(
+            v08,
+            {
+                "layout": "v0.8_264b",
+                "module_api_version": 1,
+                "pipeline_version": 2,
+                "pipeline_name": None,
+                "name": "ipu3",
+            },
+        )
+
+        v07_elf = _make_elf64_with_symbol("ipaModuleInfo", _pack_ipa_module_info_v07(1, 1, "ipu3", "ipu3"))
+        v07 = pi.parse_ipa_module_info(v07_elf)
+        self.assertEqual(
+            v07,
+            {
+                "layout": "v0.7_520b",
+                "module_api_version": 1,
+                "pipeline_version": 1,
+                "pipeline_name": "ipu3",
+                "name": "ipu3",
+            },
+        )
+
+        # Truncated or intermediate sizes fail closed to None.
+        self.assertIsNone(pi.parse_ipa_module_info(_make_elf64_with_symbol("ipaModuleInfo", b"\x00" * 263)))
+        self.assertIsNone(pi.parse_ipa_module_info(_make_elf64_with_symbol("ipaModuleInfo", b"\x00" * 400)))
+
+    def test_common_book2_hostnames_and_usernames_do_not_self_refuse_while_real_leaks_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_book2_root(root)
+            fake_open, fake_ioctl, _, _ = self._make_fake_media_harness(root)
+
+            # Common Book 2 hostnames/usernames ("surface", "book2", "linux") must not trip
+            # static schema/osrelease/module/multiarch fields.
+            report = pi.collect_inventory(
+                root=root,
+                env={"HOME": "/home/book2", "USER": "book2"},
+                open_fn=fake_open,
+                ioctl_fn=fake_ioctl,
+                verify_chr=False,
+                forbidden_literals=("surface", "book2", "linux", "/home/book2"),
+            )
+            self.assertEqual(report["schema"], "book2-passive-inventory-v1")
+            self.assertEqual(report["kernel"]["osrelease"], "7.3.5-arch1-1-surface")
+
+            # Real leaks of those same literals into kernel.version, dmi.fields, libcamera env,
+            # or a global $HOME path leak anywhere (even inside modules) MUST still be rejected.
+            self.assertTrue(
+                pi.validate_share_safe(
+                    {"kernel": {"version": "#1 SMP built on surface"}},
+                    forbidden_literals=("surface",),
+                )
+            )
+            self.assertTrue(
+                pi.validate_share_safe(
+                    {"libcamera": {"env_overrides": {"LIBCAMERA_LOG_FILE": "/tmp/book2.log"}}},
+                    forbidden_literals=("book2",),
+                )
+            )
+            self.assertTrue(
+                pi.validate_share_safe(
+                    {"modules": {"ov7251": {"parameters": {"path": "/home/book2/secret"}}}},
+                    forbidden_literals=("/home/book2",),
+                )
+            )
+            # Multiarch triplet under libcamera does not false-positive on literal "linux",
+            # while an actual "linux" token outside the triplet still fails.
+            self.assertEqual(
+                pi.validate_share_safe(
+                    {"libcamera": {"libcamera_library": {"path": "/usr/lib/x86_64-linux-gnu/libcamera.so.0.8"}}},
+                    forbidden_literals=("linux",),
+                ),
+                [],
+            )
+            self.assertTrue(
+                pi.validate_share_safe(
+                    {"libcamera": {"env_overrides": {"LIBCAMERA_LOG_FILE": "/var/tmp/linux/out.log"}}},
+                    forbidden_literals=("linux",),
+                )
+            )
+
+    def test_synthetic_root_hermeticity_non_elf_sidecar_skip_and_unreadable_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "synth-root"
+            outside = base / "host-outside"
+            root.mkdir()
+            self._build_synthetic_book2_root(root)
+
+            # Create real files OUTSIDE synthetic root pointed to by XDG/HOME/LIBCAMERA_IPA_MODULE_PATH.
+            (outside / "xdg/libcamera").mkdir(parents=True)
+            (outside / "xdg/libcamera/configuration.yaml").write_text(
+                "version: 1.0\nconfiguration:\n  ipa:\n    force_isolation: true\n",
+                encoding="utf-8",
+            )
+            (outside / "ext-ipa").mkdir(parents=True)
+            (outside / "ext-ipa/ipa_ipu3.so").write_bytes(b"\x7fELF" + b"\x00" * 64)
+
+            # Place a non-ELF sidecar sorting alphabetically BEFORE libcamera.so.0.8.0.
+            (root / "usr/lib/libcamera.so.0.0.ldscript").write_text("GROUP ( libcamera.so.0.8.0 )\n", encoding="utf-8")
+
+            lc = pi.collect_libcamera_posture(
+                root,
+                env={
+                    "XDG_CONFIG_HOME": str(outside / "xdg"),
+                    "HOME": str(outside),
+                    "LIBCAMERA_IPA_MODULE_PATH": str(outside / "ext-ipa"),
+                },
+            )
+            # Outside host config and IPA were never read; non-ELF sidecar was skipped cleanly.
+            self.assertIsNone(lc["active_configuration"])
+            self.assertFalse(lc["force_isolation"])
+            self.assertTrue(lc["libcamera_library"]["path"].endswith("libcamera.so.0.8.0"))
+            self.assertEqual(lc["predicted_ipa_mode"], "threaded")
+
+            # Unreadable 0000 sysfs subdirectories do not crash non-root runs.
+            locked_param_dir = root / "sys/module/ov7251/parameters"
+            locked_acpi_dir = root / "sys/bus/acpi/devices"
+            os.chmod(locked_param_dir, 0o000)
+            os.chmod(locked_acpi_dir, 0o000)
+            try:
+                mods = pi.collect_modules(root, module_names=("ov7251",))
+                acpi = pi.collect_acpi_i2c_power(root)
+                if os.geteuid() != 0:
+                    self.assertEqual(mods["ov7251"].get("parameters_error"), "permission_denied")
+                    self.assertEqual(acpi["acpi_devices"], {})
+            finally:
+                os.chmod(locked_param_dir, 0o700)
+                os.chmod(locked_acpi_dir, 0o700)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -331,7 +331,7 @@ std::optional<Reservation> parse(std::string_view text, bool reservation)
 {
     Reservation r;
     std::map<uint32_t, BoundPath> helper_homes, guard_verdicts;
-    std::set<std::string> graph_seen, grants_seen, media_roles, bound_media, bound_nodes, states_seen;
+    std::set<std::string> graph_seen, ancillary_seen, grants_seen, media_roles, bound_media, bound_nodes, states_seen;
     bool header = false, front = false, ipa = false, has_ir = false;
     size_t pos = 0;
     while (pos < text.size()) {
@@ -354,7 +354,7 @@ std::optional<Reservation> parse(std::string_view text, bool reservation)
             continue;
         }
         const std::string &kind = t[0];
-        if (kind == "media" || kind == "entity" || kind == "node" || kind == "link") {
+        if (kind == "media" || kind == "entity" || kind == "node" || kind == "link" || kind == "ancillary") {
             uint32_t value = 0;
             std::string name;
             bool ok = false;
@@ -367,6 +367,12 @@ std::optional<Reservation> parse(std::string_view text, bool reservation)
                      });
             else if (kind == "node")
                 ok = t.size() == 3 && is_name(t[1]) && (t[2] == "video" || t[2] == "subdev");
+            else if (kind == "ancillary")
+                ok = t.size() == 5 && is_role(t[1]) && is_name(t[2]) && is_name(t[3]) && t[2] != t[3] &&
+                     t[2].find(':') == std::string::npos && t[3].find(':') == std::string::npos &&
+                     parse_u32(t[4], &value, true) &&
+                     (value & MEDIA_LNK_FL_LINK_TYPE) == MEDIA_LNK_FL_ANCILLARY_LINK &&
+                     ancillary_seen.insert(t[1] + " " + t[2] + " " + t[3]).second;
             else
                 ok = t.size() == 5 && is_role(t[1]) && parse_endpoint(t[2], &name, &value) &&
                      parse_endpoint(t[3], &name, &value) && parse_u32(t[4], &value, true);
@@ -454,6 +460,16 @@ std::optional<Reservation> parse(std::string_view text, bool reservation)
     if (!header || !front || !ipa || media_roles.size() != 2 || !consistent_targets(r.effects))
         return std::nullopt;
     auto roles = entity_roles(r);
+    for (const auto &g : r.graph) {
+        auto t = split(g);
+        if (t[0] == "ancillary") {
+            const auto primary = roles.find(t[2]);
+            const auto secondary = roles.find(t[3]);
+            if (primary == roles.end() || primary->second != t[1] ||
+                secondary == roles.end() || secondary->second != t[1])
+                return std::nullopt;
+        }
+    }
     for (const auto &g : r.grants)
         if (!is_role(g) && !roles.count(g))
             return std::nullopt;
@@ -647,11 +663,13 @@ bool graph_records(const Snapshot &t, std::vector<std::string> *out)
                 return false;
             out->push_back("link " + role + " " + a + ":" + std::to_string(src->index) + " " + b + ":" +
                            std::to_string(sink->index) + " " + hex(l.flags));
-        } else {
+        } else if (type == MEDIA_LNK_FL_ANCILLARY_LINK) {
             std::string a, b;
             if (!entity_name(l.source_id, &a) || !entity_name(l.sink_id, &b))
                 return false;
             out->push_back("ancillary " + role + " " + a + " " + b + " " + hex(l.flags));
+        } else {
+            return false;
         }
     }
     return true;
@@ -780,6 +798,10 @@ Verdict compare_graph(const Reservation &r, Role role, const Snapshot &s, const 
             std::string key = "link " + t[1] + " " + t[2] + " " + t[3];
             want[3].insert(key + " " + link_flags[key]);
             want_links.insert(key);
+        } else if (t[0] == "ancillary") {
+            std::string key = "ancillary " + t[1] + " " + t[2] + " " + t[3];
+            want[3].insert(g);
+            want_links.insert(key);
         } else {
             want[bucket(t[0])].insert(g);
             if (t[0] == "entity")
@@ -788,14 +810,12 @@ Verdict compare_graph(const Reservation &r, Role role, const Snapshot &s, const 
     }
     for (const auto &g : actual) {
         auto t = split(g);
-        if (t[0] == "ancillary")
-            return {false, "link-set"};
         if (!have[bucket(t[0])].insert(g).second)
             return {false, "graph-duplicate"};
         if (t[0] == "entity")
             have_names.insert(t[2]);
-        if (t[0] == "link")
-            have_links.insert("link " + t[1] + " " + t[2] + " " + t[3]);
+        if (t[0] == "link" || t[0] == "ancillary")
+            have_links.insert(t[0] + " " + t[1] + " " + t[2] + " " + t[3]);
     }
     if (want[0] != have[0])
         return {false, "device-info"};

@@ -15,6 +15,7 @@
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -330,6 +331,30 @@ std::vector<sock_filter> worker_op_filter()
     return build_process_filter(worker_op_syscalls(), kLauncherKilled, worker_op_ioctls());
 }
 
+int drop_capabilities()
+{
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0 && errno != EINVAL)
+        return -errno;
+    __user_cap_header_struct header {};
+    header.version = _LINUX_CAPABILITY_VERSION_3;
+    __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3] {};
+    if (syscall(SYS_capget, &header, data) != 0)
+        return -errno;
+    bool any = false;
+    for (const __user_cap_data_struct &set : data) {
+        if (set.effective || set.permitted || set.inheritable)
+            any = true;
+    }
+    if (!any)
+        return 0;
+    __user_cap_data_struct none[_LINUX_CAPABILITY_U32S_3] {};
+    header.version = _LINUX_CAPABILITY_VERSION_3;
+    header.pid = 0;
+    if (syscall(SYS_capset, &header, none) != 0)
+        return -errno;
+    return 0;
+}
+
 int require_unprivileged()
 {
     if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)
@@ -367,13 +392,19 @@ int install_landlock(const std::vector<PathRule> &rules)
     for (const PathRule &rule : rules) {
         landlock_path_beneath_attr beneath {};
         beneath.allowed_access = rule.access;
-        beneath.parent_fd = open(rule.path.c_str(), O_PATH | O_CLOEXEC);
+        beneath.parent_fd = open(rule.path.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW);
         if (beneath.parent_fd < 0) {
             result = -errno;
             break;
         }
-        if (syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &beneath, 0) != 0)
+        struct stat st {};
+        if (fstat(beneath.parent_fd, &st) != 0) {
             result = -errno;
+        } else if (S_ISLNK(st.st_mode)) {
+            result = -ELOOP;
+        } else if (syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &beneath, 0) != 0) {
+            result = -errno;
+        }
         close(beneath.parent_fd);
         if (result)
             break;
@@ -395,11 +426,16 @@ int install_filter()
 
 int enter_sandbox(const Reservation &r, uint32_t launch)
 {
-    int ret = require_unprivileged();
+    int ret = drop_capabilities();
+    if (ret)
+        return ret;
+    ret = require_unprivileged();
     if (ret)
         return ret;
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
         return -errno;
+    if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0)
+        return -EPERM;
     const std::vector<PathRule> rules = landlock_rules(r, launch);
     if (rules.empty())
         return -EINVAL;

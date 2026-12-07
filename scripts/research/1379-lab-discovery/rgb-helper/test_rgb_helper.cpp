@@ -965,6 +965,104 @@ void helper_isolates_ir_nodes_and_worker_filter_extends_launcher()
     CHECK(run_filter(fw, x86, SYS_getpriority) == other);
 }
 
+void camera_id_argument_and_exact_match()
+{
+    const char *const base[] = {"/lab/rgb-helper", "--contract", "4769958798508050225", "--mode", "sim-1280x960",
+                                "--frames", "16", "--deadline-ms", "10000"};
+    const auto unconstrained = parse_arguments(9, base);
+    CHECK(unconstrained.has_value());
+    if (unconstrained) {
+        CHECK(!unconstrained->camera_id.has_value());
+        CHECK(camera_id_matches(*unconstrained, "\\_SB_.PCI0.I2C2.CAM0"));
+        CHECK(camera_id_matches(*unconstrained, "any-other-id"));
+    }
+
+    const char *const pinned[] = {"/lab/rgb-helper", "--contract", "4769958798508050225", "--mode", "sim-1280x960",
+                                  "--frames", "16", "--deadline-ms", "10000", "--camera-id", "\\_SB_.PCI0.I2C2.CAM0"};
+    const auto c = parse_arguments(11, pinned);
+    CHECK(c.has_value());
+    if (c) {
+        CHECK(c->camera_id.has_value() && *c->camera_id == "\\_SB_.PCI0.I2C2.CAM0");
+        CHECK(camera_id_matches(*c, "\\_SB_.PCI0.I2C2.CAM0"));
+        CHECK(!camera_id_matches(*c, "\\_SB_.PCI0.I2C2.CAM1"));
+        CHECK(!camera_id_matches(*c, ""));
+    }
+
+    // Wrong flag name, missing value, empty value, whitespace, control byte, oversized value, or extra args refuse.
+    const std::string too_long(257, 'a');
+    for (const auto &[flag, value] : std::vector<std::pair<const char *, const char *>> {
+             {"--camera", "cam0"},
+             {"--camera-id", ""},
+             {"--camera-id", "cam 0"},
+             {"--camera-id", "cam\n0"},
+             {"--camera-id", too_long.c_str()},
+         }) {
+        const char *const bad[] = {"/lab/rgb-helper", "--contract", "4769958798508050225", "--mode", "sim-1280x960",
+                                   "--frames", "16", "--deadline-ms", "10000", flag, value};
+        CHECK(!parse_arguments(11, bad).has_value());
+    }
+    CHECK(!parse_arguments(10, pinned).has_value());
+    const char *const extra[] = {"/lab/rgb-helper", "--contract", "4769958798508050225", "--mode", "sim-1280x960",
+                                 "--frames", "16", "--deadline-ms", "10000", "--camera-id", "cam0", "--more"};
+    CHECK(!parse_arguments(12, extra).has_value());
+}
+
+void sandbox_rejects_symlinks_drops_caps_and_locks_dumpable()
+{
+    char dir[] = "/tmp/book2-lab-r14-XXXXXX";
+    CHECK(mkdtemp(dir) != nullptr);
+    const std::string root = dir;
+    const std::string real_file = root + "/real";
+    const std::string denied = root + "/denied";
+    const std::string link_path = root + "/symlink";
+    for (const std::string &path : {real_file, denied}) {
+        const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        CHECK(fd >= 0);
+        close(fd);
+    }
+    CHECK(symlink(real_file.c_str(), link_path.c_str()) == 0);
+
+    // install_landlock must refuse any symlink rule with -ELOOP and leave the process unrestricted.
+    CHECK(exited_with(in_child([&] {
+        const std::vector<PathRule> rules = {{link_path, LANDLOCK_ACCESS_FS_READ_FILE}};
+        if (install_landlock(rules) != -ELOOP)
+            return 1;
+        const int fd = open(denied.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            return 2;
+        close(fd);
+        return 0;
+    }), 0));
+
+    // drop_capabilities clears any inherited sets so require_unprivileged passes, and stays a
+    // SYS_capset-free no-op under F_L once sets are empty.
+    CHECK(exited_with(in_child([] {
+        if (drop_capabilities() != 0)
+            return 1;
+        if (require_unprivileged() != 0)
+            return 2;
+        if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
+            return 3;
+        if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0)
+            return 4;
+        std::vector<sock_filter> fl = launcher_filter();
+        if (fl.empty())
+            return 5;
+        sock_fprog prog = {static_cast<unsigned short>(fl.size()), fl.data()};
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+            return 6;
+        // Under F_L, SYS_capset is not allowed; drop_capabilities must succeed without calling it.
+        if (drop_capabilities() != 0)
+            return 7;
+        return require_unprivileged() == 0 ? 0 : 8;
+    }), 0));
+
+    unlink(link_path.c_str());
+    unlink(real_file.c_str());
+    unlink(denied.c_str());
+    rmdir(root.c_str());
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -985,6 +1083,9 @@ int main(int argc, char **argv)
         {"launcher_rights_are_a_superset_of_helper", launcher_rights_are_a_superset_of_helper},
         {"helper_isolates_ir_nodes_and_worker_filter_extends_launcher",
          helper_isolates_ir_nodes_and_worker_filter_extends_launcher},
+        {"camera_id_argument_and_exact_match", camera_id_argument_and_exact_match},
+        {"sandbox_rejects_symlinks_drops_caps_and_locks_dumpable",
+         sandbox_rejects_symlinks_drops_caps_and_locks_dumpable},
     };
     for (const auto &[name, test] : tests) {
         int before = failures;

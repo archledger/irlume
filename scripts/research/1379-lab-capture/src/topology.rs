@@ -16,9 +16,9 @@ use crate::dev::{zeroed, NodeIo, TopologyBufs};
 use crate::reservation::{Front, IrRoute, Reservation};
 use crate::uapi::{
     MediaDeviceInfo, MediaV2Entity, MediaV2Interface, MediaV2Link, MediaV2Pad, MediaV2Topology,
-    MEDIA_INTF_T_V4L_SUBDEV, MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_DATA_LINK,
-    MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_LNK_FL_LINK_TYPE, MEDIA_PAD_FL_MUST_CONNECT,
-    MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE,
+    MEDIA_INTF_T_V4L_SUBDEV, MEDIA_INTF_T_V4L_VIDEO, MEDIA_LNK_FL_ANCILLARY_LINK,
+    MEDIA_LNK_FL_DATA_LINK, MEDIA_LNK_FL_INTERFACE_LINK, MEDIA_LNK_FL_LINK_TYPE,
+    MEDIA_PAD_FL_MUST_CONNECT, MEDIA_PAD_FL_SINK, MEDIA_PAD_FL_SOURCE,
 };
 
 /// How many count-and-fill pairs [`read_topology`] tries.
@@ -257,9 +257,11 @@ pub fn graph_records(top: &Topology) -> Result<Vec<String>, GraphError> {
                 "link {role} {a}:{} {b}:{} 0x{:x}",
                 src.index, sink.index, l.flags
             ));
-        } else {
+        } else if kind == MEDIA_LNK_FL_ANCILLARY_LINK {
             let (a, b) = (entity_name(l.source_id)?, entity_name(l.sink_id)?);
             out.push(format!("ancillary {role} {a} {b} 0x{:x}", l.flags));
+        } else {
+            return Err(GraphError::Dangling);
         }
     }
     Ok(out)
@@ -860,5 +862,55 @@ mod tests {
             parse_reservation(&LAB.replace("must-connect-sink", "must-connect-source")).is_err()
         );
         assert!(parse_reservation(&LAB.replace("must-connect-sink", "must-connect")).is_err());
+    }
+
+    #[test]
+    fn graph_records_render_ancillary_links_and_reject_unknown_link_types() {
+        use crate::uapi::{
+            MEDIA_ENT_F_CAM_SENSOR, MEDIA_ENT_F_LENS, MEDIA_LNK_FL_ENABLED, MEDIA_LNK_FL_IMMUTABLE,
+        };
+        let mut info: MediaDeviceInfo = zeroed();
+        info.driver[..9].copy_from_slice(b"ipu3-cio2");
+        info.model[..15].copy_from_slice(b"Intel IPU3 CIO2");
+        let mut sensor: MediaV2Entity = zeroed();
+        sensor.id = 10;
+        sensor.name[..13].copy_from_slice(b"ov8865 3-0010");
+        sensor.function = MEDIA_ENT_F_CAM_SENSOR;
+        let mut lens: MediaV2Entity = zeroed();
+        lens.id = 20;
+        lens.name[..13].copy_from_slice(b"dw9719 6-000c");
+        lens.function = MEDIA_ENT_F_LENS;
+        let mut pad: MediaV2Pad = zeroed();
+        pad.id = 0x0100_0001;
+        pad.entity_id = 10;
+        pad.index = 0;
+        pad.flags = MEDIA_PAD_FL_SOURCE;
+        let mut anc: MediaV2Link = zeroed();
+        anc.id = 0x0200_0001;
+        anc.source_id = 10;
+        anc.sink_id = 20;
+        anc.flags = MEDIA_LNK_FL_ANCILLARY_LINK | MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED;
+
+        let top = Topology {
+            version: 1,
+            info,
+            entities: vec![sensor, lens],
+            interfaces: Vec::new(),
+            pads: vec![pad],
+            links: vec![anc],
+        };
+        assert_eq!(
+            graph_records(&top),
+            Ok(vec![
+                "media cio2 ipu3-cio2 Intel_IPU3_CIO2".to_string(),
+                "entity cio2 ov8865_3-0010 0x20001 source".to_string(),
+                "entity cio2 dw9719_6-000c 0x20003".to_string(),
+                "ancillary cio2 ov8865_3-0010 dw9719_6-000c 0x20000003".to_string(),
+            ])
+        );
+
+        let mut bad_top = top;
+        bad_top.links[0].flags = (3 << 28) | MEDIA_LNK_FL_ENABLED;
+        assert_eq!(graph_records(&bad_top), Err(GraphError::Dangling));
     }
 }

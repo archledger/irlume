@@ -486,9 +486,10 @@ int install_filter()
 
 int enter_sandbox(const Reservation &r, uint32_t launch)
 {
-    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0 && errno != EINVAL)
-        return -errno;
-    int ret = require_unprivileged();
+    int ret = drop_capabilities();
+    if (ret)
+        return ret;
+    ret = require_unprivileged();
     if (ret)
         return ret;
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)

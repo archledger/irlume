@@ -223,12 +223,45 @@ def _ensure_within_root(path: Path, root: Path | None) -> Path:
     return resolved
 
 
+def _open_root_fd(root_resolved: Path) -> int:
+    """Open synthetic root directory fd by walking every component from / with O_NOFOLLOW."""
+    if not root_resolved.is_absolute():
+        raise PermissionError("synthetic root must be absolute")
+    cur_fd = os.open("/", READONLY_DIR_OPEN_FLAGS)
+    try:
+        for comp in root_resolved.parts[1:]:
+            if comp in ("", "."):
+                continue
+            if comp == "..":
+                raise PermissionError("synthetic root path cannot contain parent traversal")
+            try:
+                next_fd = os.open(comp, READONLY_DIR_NOFOLLOW_OPEN_FLAGS, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    try:
+                        st = os.lstat(comp, dir_fd=cur_fd)
+                    except OSError:
+                        st = None
+                    if st is not None and stat.S_ISLNK(st.st_mode):
+                        raise PermissionError("synthetic root component replaced by symlink") from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, "synthetic root is not a directory")
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
 def _open_readonly(path: Path, *, root: Path | None = None) -> int:
     """Open path strictly read-only with O_RDONLY | O_NONBLOCK | O_CLOEXEC.
 
-    When root is a synthetic root (root != /), walks every component from an opened
-    root directory fd using dir_fd + O_NOFOLLOW, resolving only relative symlinks
-    within root_fd up to MAX_SYMLINK_DEPTH so symlink races cannot escape root.
+    When root is a synthetic root (root != /), walks every component of root_resolved
+    from / with O_NOFOLLOW via _open_root_fd(), then walks every relative component
+    from root_fd using dir_fd + O_NOFOLLOW, resolving only relative symlinks within
+    root_fd up to MAX_SYMLINK_DEPTH so symlink races cannot escape root.
     Normal host symlinks are preserved when root is None or /.
     """
     if root is None:
@@ -238,7 +271,7 @@ def _open_readonly(path: Path, *, root: Path | None = None) -> int:
         return os.open(os.fspath(path), READONLY_OPEN_FLAGS)
 
     rel_parts = _relative_parts_under_root(path, root, root_resolved)
-    root_fd = os.open(os.fspath(root_resolved), READONLY_DIR_OPEN_FLAGS)
+    root_fd = _open_root_fd(root_resolved)
     dir_stack: list[int] = [root_fd]
     pending: list[str] = [p for p in rel_parts if p not in ("", ".")]
     symlinks_followed = 0

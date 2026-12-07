@@ -245,8 +245,8 @@ class StaticReadOnlyAuditTests(unittest.TestCase):
                     self.assertNotEqual(node.func.id, "ioctl", "direct ioctl() forbidden; use _ioctl_readonly")
                 elif isinstance(node.func, ast.Attribute):
                     if node.func.attr == "open":
-                        # Only os.open inside _open_readonly with strictly read-only flag constants is permitted.
-                        self.assertEqual(_enclosing_func(node), "_open_readonly")
+                        # Only os.open inside _open_readonly/_open_root_fd with strictly read-only flag constants is permitted.
+                        self.assertIn(_enclosing_func(node), {"_open_readonly", "_open_root_fd"})
                         self.assertIsInstance(node.func.value, ast.Name)
                         self.assertEqual(node.func.value.id, "os")
                         self.assertEqual(len(node.args), 2)
@@ -974,6 +974,16 @@ class SyntheticPassiveInventoryTests(unittest.TestCase):
             txt, err = pi._read_text_optional(root / "etc/libcamera/in_root_link.txt", 256, root=root)
             self.assertEqual(err, None)
             self.assertEqual(txt, "IN-ROOT-OK")
+
+            # _open_root_fd walks every component from / with O_NOFOLLOW and refuses any symlink component.
+            sym_root = base / "symlink-root"
+            os.symlink(root, sym_root)
+            with self.assertRaises(PermissionError):
+                pi._open_root_fd(Path(os.path.realpath(base)) / "symlink-root")
+            with self.assertRaises(PermissionError):
+                pi._open_root_fd(Path(os.path.realpath(base)) / "symlink-root/etc")
+            rfd = pi._open_root_fd(Path(os.path.realpath(root)))
+            os.close(rfd)
 
     def test_rsa_verifier_requires_exact_2048_bit_modulus(self):
         # 1024-bit RSA key must be refused by parse_rsa_spki_der, verify_rsa_sha256_pkcs1v15,

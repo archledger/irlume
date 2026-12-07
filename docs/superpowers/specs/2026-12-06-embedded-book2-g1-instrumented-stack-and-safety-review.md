@@ -226,17 +226,17 @@ The table below distinguishes the **44 core line-audited files** (`Core (line-au
 | `scripts/research/1379-lab-discovery/libcamera/lab_guard.cpp` | Core (line-audited): libcamera guard implementation | `bed7b341c52a3796eefe8664cd4f30f44d81ecf1663375c269f4a7702f4b59ab` |
 | `scripts/research/1379-lab-discovery/libcamera/lab_guard.h` | Core (line-audited): libcamera guard header | `f75fb3ca7f892cdb57283c639230e822e84f1770961d0b6bd113fb50ece2096c` |
 | `scripts/research/1379-lab-discovery/meson-requirements.txt` | Supporting (tree-locked): Hash-pinned Meson requirements | `0188982b0452160c9ee4c3674c35b04926dae3ae1daa83651e1cd0ac5b3554b5` |
-| `scripts/research/1379-lab-discovery/passive_inventory.py` | Core (line-audited): Read-only passive inventory collector | `ae8859f351ba03a028809c09233ff9c1ba693cfbd25d8bb2c341b0f92033b657` |
+| `scripts/research/1379-lab-discovery/passive_inventory.py` | Core (line-audited): Read-only passive inventory collector | `07f6913c2dfd60c9f2bba23d4def84273db3ebf0fa6b6b951b31375c93e28961` |
 | `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper.cpp` | Core (line-audited): Single-burst RGB helper | `1bbde1547cf19a070e671d012a9ef67ee689f9612516423b5ac8cc1ed44e03e1` |
 | `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_output.cpp` | Supporting (tree-locked): RGB helper output / test source | `7665479e0d1640f594d6a2ae2d2a79cc1309d336984d7c23212591a436ae3b8e` |
 | `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_output.h` | Supporting (tree-locked): RGB helper output / test source | `cb10d10fa7f74b7d2ff4e070794cd286cb3d410b118ba6354b0864d9a90c2b58` |
-| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_sandbox.cpp` | Core (line-audited): F_H/F_L/F_W BPF & Landlock | `f3752772a8f7751df2c68010752c5edc2d74fa66350aee0876859e5106ec7576` |
+| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_sandbox.cpp` | Core (line-audited): F_H/F_L/F_W BPF & Landlock | `64b5ba235965df4d424e499b6fb970195ddb22a044cf7208b107ac715301b11b` |
 | `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_sandbox.h` | Core (line-audited): Seccomp/Landlock sandbox header | `df989979cb1130ecf680571c274246fd03172c7f83b26e73de44f63db25b392e` |
 | `scripts/research/1379-lab-discovery/rgb-helper/test_rgb_helper.cpp` | Supporting (tree-locked): RGB helper output / test source | `f6c101d9f1efcac980a360fba056cd05ecbd637d9ee116ed921bc839d926d1fc` |
 | `scripts/research/1379-lab-discovery/run_discovery.py` | Supporting (tree-locked): Lab runner / verifier script | `f4c02e3c7abeaf08508dec6b8096dc6883daf7cf30142c3a20ddcccb3394b7fc` |
 | `scripts/research/1379-lab-discovery/test_ci_workflow.py` | Supporting (tree-locked): Host unit test suite | `8bd63e5a32f2270c152a0a25494592f7a28b7e8f2567061858c17f565a9de067` |
 | `scripts/research/1379-lab-discovery/test_lab_cio2.py` | Supporting (tree-locked): Host unit test suite | `078ded4a75cdf2d9b33856410edda31738f35abdb56fde091df0dd044e8ba82a` |
-| `scripts/research/1379-lab-discovery/test_passive_inventory.py` | Supporting (tree-locked): Host unit test suite | `b7bf61287fd5570e54e79667adc215614ab75ebc0b3be89c5cd09fb059a7c2d3` |
+| `scripts/research/1379-lab-discovery/test_passive_inventory.py` | Supporting (tree-locked): Host unit test suite | `f1fe20acd89eb8864a298e86cc56da6ce43da044a41eeae47520ef4a90b10b88` |
 | `scripts/research/1379-lab-discovery/test_run_discovery.py` | Supporting (tree-locked): Host unit test suite | `dc8246b3d704a6b7364a70059fbacf85e6606c687e9466f2850e9f9bfe7153a1` |
 | `scripts/research/1379-lab-discovery/test_verify_op.py` | Supporting (tree-locked): Host unit test suite | `07ad659b0a1c50fe0b9b58abad38037e458d5d072139da77484bf81d2e0afdfe` |
 | `scripts/research/1379-lab-discovery/test_verify_stream.py` | Supporting (tree-locked): Host unit test suite | `4b4a3032e2373d459f3eab88495420b84cc536d8b1c6ea14fda5c8abe3d924cb` |

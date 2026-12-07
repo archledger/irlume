@@ -126,6 +126,66 @@ void append_ioctl_rules(std::vector<sock_filter> &f, const std::vector<unsigned 
     f.push_back(ret(kOther));
 }
 
+// Walk every path component from "/" using only openat(O_PATH|O_CLOEXEC|O_NOFOLLOW),
+// fstat, and close (all allowed under F_L/F_W/F_H; avoids SYS_openat2). Rejects
+// relative paths, empty components, ".", and ".." with -EINVAL, any intermediate
+// or final symlink with -ELOOP, and non-directory intermediate components with -ENOTDIR.
+int open_path_nofollow_all(const std::string &path)
+{
+    if (path.empty() || path[0] != '/')
+        return -EINVAL;
+    int dirfd = openat(AT_FDCWD, "/", O_PATH | O_CLOEXEC | O_DIRECTORY);
+    if (dirfd < 0)
+        return -errno;
+    if (path.size() == 1)
+        return dirfd;
+
+    size_t pos = 1;
+    while (pos < path.size()) {
+        const size_t slash = path.find('/', pos);
+        const bool is_last = (slash == std::string::npos);
+        const std::string comp = is_last ? path.substr(pos) : path.substr(pos, slash - pos);
+        if (comp.empty() || comp == "." || comp == "..") {
+            close(dirfd);
+            return -EINVAL;
+        }
+        const int next_fd = openat(dirfd, comp.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW);
+        if (next_fd < 0) {
+            const int err = -errno;
+            close(dirfd);
+            return err;
+        }
+        struct stat st {};
+        if (fstat(next_fd, &st) != 0) {
+            const int err = -errno;
+            close(next_fd);
+            close(dirfd);
+            return err;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            close(next_fd);
+            close(dirfd);
+            return -ELOOP;
+        }
+        if (!is_last && !S_ISDIR(st.st_mode)) {
+            close(next_fd);
+            close(dirfd);
+            return -ENOTDIR;
+        }
+        close(dirfd);
+        dirfd = next_fd;
+        if (is_last)
+            return dirfd;
+        pos = slash + 1;
+        if (pos == path.size()) {
+            // Trailing slash on a non-root path is malformed for Landlock rule paths.
+            close(dirfd);
+            return -EINVAL;
+        }
+    }
+    return dirfd;
+}
+
 } // namespace
 
 uint64_t handled_access()
@@ -347,6 +407,11 @@ int drop_capabilities()
     }
     if (!any)
         return 0;
+    // Under an active seccomp filter (such as F_L, which forbids SYS_capset), return a
+    // clean -EPERM refusal instead of letting SYS_capset kill the process with SIGSYS.
+    const int seccomp_mode = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
+    if (seccomp_mode != 0)
+        return -EPERM;
     __user_cap_data_struct none[_LINUX_CAPABILITY_U32S_3] {};
     header.version = _LINUX_CAPABILITY_VERSION_3;
     header.pid = 0;
@@ -392,19 +457,14 @@ int install_landlock(const std::vector<PathRule> &rules)
     for (const PathRule &rule : rules) {
         landlock_path_beneath_attr beneath {};
         beneath.allowed_access = rule.access;
-        beneath.parent_fd = open(rule.path.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW);
-        if (beneath.parent_fd < 0) {
-            result = -errno;
+        const int fd = open_path_nofollow_all(rule.path);
+        if (fd < 0) {
+            result = fd;
             break;
         }
-        struct stat st {};
-        if (fstat(beneath.parent_fd, &st) != 0) {
+        beneath.parent_fd = fd;
+        if (syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &beneath, 0) != 0)
             result = -errno;
-        } else if (S_ISLNK(st.st_mode)) {
-            result = -ELOOP;
-        } else if (syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &beneath, 0) != 0) {
-            result = -errno;
-        }
         close(beneath.parent_fd);
         if (result)
             break;
@@ -426,10 +486,9 @@ int install_filter()
 
 int enter_sandbox(const Reservation &r, uint32_t launch)
 {
-    int ret = drop_capabilities();
-    if (ret)
-        return ret;
-    ret = require_unprivileged();
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0 && errno != EINVAL)
+        return -errno;
+    int ret = require_unprivileged();
     if (ret)
         return ret;
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)

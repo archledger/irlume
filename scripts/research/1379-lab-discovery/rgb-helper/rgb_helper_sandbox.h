@@ -86,22 +86,26 @@ std::vector<sock_filter> worker_op_filter();
 // Whether this build's F_W only logs what it does not name.
 bool worker_op_filter_logs();
 
-// Clears ambient capabilities and drops any non-empty effective, permitted or
-// inheritable capability sets before verifying unprivileged state. When all
-// three sets are already zero, SYS_capset is not called (keeping F_L/F_W
-// compatibility). 0 or a negative errno.
+// Clears ambient capabilities and, when not already under a seccomp filter,
+// drops any non-empty effective, permitted or inheritable capability sets.
+// When all three sets are already zero, SYS_capset is not called; when sets
+// are non-empty under an active seccomp filter (such as F_L, where SYS_capset
+// is disallowed), returns -EPERM cleanly without calling SYS_capset.
 int drop_capabilities();
 // 0 when no_new_privs is set and the effective, permitted and inheritable
 // capability sets are empty; a negative errno otherwise.
 int require_unprivileged();
-// Creates the ruleset, adds each rule (refusing symlinks with -ELOOP) and
-// restricts this process. A path that cannot be opened refuses the whole
-// sandbox. 0 or a negative errno.
+// Creates the ruleset, walks every component of each absolute rule path from
+// "/" with O_PATH|O_CLOEXEC|O_NOFOLLOW + fstat !S_ISLNK (refusing any
+// intermediate or final symlink with -ELOOP and relative/"."/".." paths with
+// -EINVAL), adds each rule, and restricts this process. 0 or a negative errno.
 int install_landlock(const std::vector<PathRule> &rules);
 // Installs F_H. 0 or a negative errno.
 int install_filter();
-// Drops capabilities, checks unprivileged state, locks PR_SET_DUMPABLE=0
-// (verified via PR_GET_DUMPABLE==0), installs Landlock and installs F_H.
+// Clears ambient capabilities, requires no_new_privs and empty capability sets
+// (returning -EPERM cleanly under F_L without calling SYS_capset), locks
+// PR_SET_DUMPABLE=0 (verified via PR_GET_DUMPABLE==0), installs Landlock, and
+// installs F_H.
 int enter_sandbox(const Reservation &r, uint32_t launch);
 
 } // namespace book2lab::rgb

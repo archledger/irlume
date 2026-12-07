@@ -190,14 +190,44 @@ class ShareSafetyError(ValueError):
     """Raised when collected output fails share-safety redaction checks."""
 
 
-def _open_readonly(path: Path) -> int:
+def _ensure_within_root(path: Path, root: Path | None) -> Path:
+    """Block symlink or path escapes outside root whenever root != /."""
+    if root is None:
+        return path
+    root_resolved = root.resolve()
+    if root_resolved == Path("/"):
+        return path
+    resolved = path.resolve(strict=False)
+    if not resolved.is_relative_to(root_resolved):
+        raise PermissionError("path escapes synthetic root")
+    return resolved
+
+
+def _is_dir_within_root(path: Path, root: Path | None) -> bool:
+    try:
+        target = _ensure_within_root(path, root)
+        return target.is_dir()
+    except OSError:
+        return False
+
+
+def _is_file_within_root(path: Path, root: Path | None) -> bool:
+    try:
+        target = _ensure_within_root(path, root)
+        return target.is_file()
+    except OSError:
+        return False
+
+
+def _open_readonly(path: Path, *, root: Path | None = None) -> int:
     """Open path strictly read-only with O_RDONLY | O_NONBLOCK | O_CLOEXEC."""
-    return os.open(os.fspath(path), READONLY_OPEN_FLAGS)
+    target = _ensure_within_root(path, root)
+    return os.open(os.fspath(target), READONLY_OPEN_FLAGS)
 
 
-def _read_bytes_readonly(path: Path, max_bytes: int = MAX_READ_BYTES) -> bytes:
+def _read_bytes_readonly(path: Path, max_bytes: int = MAX_READ_BYTES, *, root: Path | None = None) -> bytes:
     """Read up to max_bytes from path using _open_readonly."""
-    fd = _open_readonly(path)
+    fd = _open_readonly(path, root=root)
     try:
         chunks: list[bytes] = []
         total = 0
@@ -207,21 +237,28 @@ def _read_bytes_readonly(path: Path, max_bytes: int = MAX_READ_BYTES) -> bytes:
                 break
             total += len(chunk)
             if total > max_bytes:
-                raise ValueError(f"file exceeds {max_bytes} byte read limit: {path}")
+                raise ValueError(f"file exceeds {max_bytes} byte read limit: {path.name}")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
         os.close(fd)
 
 
-def _read_text_optional(path: Path, max_bytes: int = 65536) -> tuple[str | None, str | None]:
+def _read_text_optional(
+    path: Path,
+    max_bytes: int = 65536,
+    *,
+    root: Path | None = None,
+) -> tuple[str | None, str | None]:
     """Read UTF-8 text from path; returns (text, error_tag)."""
     try:
-        raw = _read_bytes_readonly(path, max_bytes=max_bytes)
+        raw = _read_bytes_readonly(path, max_bytes=max_bytes, root=root)
     except FileNotFoundError:
         return None, "missing"
     except PermissionError:
         return None, "permission_denied"
+    except ValueError:
+        return None, "exceeds_read_limit"
     except OSError as exc:
         return None, f"os_error:{exc.errno}"
     return raw.decode("utf-8", errors="replace").strip(), None
@@ -379,19 +416,19 @@ def parse_rsa_spki_der(der: bytes) -> tuple[int, int]:
         raise ValueError("RSAPublicKey integers malformed")
     n = int.from_bytes(n_bytes, "big")
     e = int.from_bytes(e_bytes, "big")
-    if n <= 0 or e < 3 or (e & 1) == 0:
-        raise ValueError("RSAPublicKey parameters out of range")
+    if n <= 0 or n.bit_length() != 2048 or e < 3 or (e & 1) == 0:
+        raise ValueError("RSAPublicKey must be a 2048-bit RSA modulus with odd exponent >= 3")
     return n, e
 
 
 def verify_rsa_sha256_pkcs1v15(spki_der: bytes, payload: bytes, signature: bytes) -> bool:
-    """Verify raw PKCS#1 v1.5 RSA-SHA256 signature in pure Python stdlib (RFC 8017)."""
+    """Verify raw 256-byte PKCS#1 v1.5 RSA-2048 SHA-256 signature in pure Python stdlib (RFC 8017)."""
     try:
         n, e = parse_rsa_spki_der(spki_der)
     except ValueError:
         return False
     k = (n.bit_length() + 7) // 8
-    if k < 128 or len(signature) != k:
+    if n.bit_length() != 2048 or k != 256 or len(signature) != 256:
         return False
     sig_int = int.from_bytes(signature, "big")
     if sig_int >= n:
@@ -470,7 +507,7 @@ def collect_dmi(root: Path) -> dict[str, Any]:
     errors: dict[str, str] = {}
     for name in DMI_ALLOWLIST:
         assert name not in DMI_DENYLIST
-        text, err = _read_text_optional(dmi_dir / name, max_bytes=4096)
+        text, err = _read_text_optional(dmi_dir / name, max_bytes=4096, root=root)
         if text is not None:
             fields[name] = text
         elif err and err != "missing":
@@ -485,25 +522,27 @@ def collect_dmi(root: Path) -> dict[str, Any]:
 
 def collect_kernel_posture(root: Path) -> dict[str, Any]:
     """Collect kernel release, version, taint, lockdown, sig_enforce, and build-ID."""
-    osrelease, osrelease_err = _read_text_optional(root / "proc/sys/kernel/osrelease", 4096)
-    version, version_err = _read_text_optional(root / "proc/version", 4096)
+    osrelease, osrelease_err = _read_text_optional(root / "proc/sys/kernel/osrelease", 4096, root=root)
+    version, version_err = _read_text_optional(root / "proc/version", 4096, root=root)
     if version is not None:
         version = PROC_VERSION_BUILDER_RE.sub("(<builder-redacted>)", version)
-    tainted_raw, tainted_err = _read_text_optional(root / "proc/sys/kernel/tainted", 256)
-    lockdown, lockdown_err = _read_text_optional(root / "sys/kernel/security/lockdown", 256)
+    tainted_raw, tainted_err = _read_text_optional(root / "proc/sys/kernel/tainted", 256, root=root)
+    lockdown, lockdown_err = _read_text_optional(root / "sys/kernel/security/lockdown", 256, root=root)
     sig_enforce, sig_enforce_err = _read_text_optional(
-        root / "sys/module/module/parameters/sig_enforce", 256
+        root / "sys/module/module/parameters/sig_enforce", 256, root=root
     )
 
     kernel_build_id: str | None = None
     kernel_notes_err: str | None = None
     try:
-        notes_bytes = _read_bytes_readonly(root / "sys/kernel/notes", max_bytes=1024 * 1024)
+        notes_bytes = _read_bytes_readonly(root / "sys/kernel/notes", max_bytes=1024 * 1024, root=root)
         kernel_build_id = parse_elf_build_id_note(notes_bytes)
     except FileNotFoundError:
         kernel_notes_err = "missing"
     except PermissionError:
         kernel_notes_err = "permission_denied"
+    except ValueError:
+        kernel_notes_err = "exceeds_read_limit"
     except OSError as exc:
         kernel_notes_err = f"os_error:{exc.errno}"
 
@@ -543,12 +582,12 @@ def collect_modules(root: Path, module_names: tuple[str, ...] = TARGET_MODULES) 
     out: dict[str, Any] = {}
     for mod in module_names:
         mod_dir = modules_dir / mod
-        if not mod_dir.is_dir():
+        if not _is_dir_within_root(mod_dir, root):
             out[mod] = {"loaded": False}
             continue
         info: dict[str, Any] = {"loaded": True}
         for attr in ("srcversion", "taint", "version", "initstate", "refcnt", "coresize"):
-            val, err = _read_text_optional(mod_dir / attr, 4096)
+            val, err = _read_text_optional(mod_dir / attr, 4096, root=root)
             if val is not None:
                 info[attr] = val
             elif err and err != "missing":
@@ -556,20 +595,22 @@ def collect_modules(root: Path, module_names: tuple[str, ...] = TARGET_MODULES) 
 
         build_id_path = mod_dir / "notes/.note.gnu.build-id"
         try:
-            note_bytes = _read_bytes_readonly(build_id_path, max_bytes=65536)
+            note_bytes = _read_bytes_readonly(build_id_path, max_bytes=65536, root=root)
             info["build_id"] = parse_elf_build_id_note(note_bytes)
         except FileNotFoundError:
             info["build_id"] = None
         except PermissionError:
             info["build_id_error"] = "permission_denied"
+        except ValueError:
+            info["build_id_error"] = "exceeds_read_limit"
         except OSError as exc:
             info["build_id_error"] = f"os_error:{exc.errno}"
 
         params: dict[str, Any] = {}
         param_dir = mod_dir / "parameters"
-        if param_dir.is_dir():
+        if _is_dir_within_root(param_dir, root):
             try:
-                param_entries = sorted(param_dir.iterdir(), key=lambda p: p.name)
+                param_entries = sorted(_ensure_within_root(param_dir, root).iterdir(), key=lambda p: p.name)
             except PermissionError:
                 info["parameters_error"] = "permission_denied"
                 param_entries = []
@@ -577,7 +618,7 @@ def collect_modules(root: Path, module_names: tuple[str, ...] = TARGET_MODULES) 
                 info["parameters_error"] = f"os_error:{exc.errno}"
                 param_entries = []
             for entry in param_entries:
-                val, err = _read_text_optional(entry, 4096)
+                val, err = _read_text_optional(entry, 4096, root=root)
                 if val is not None:
                     params[entry.name] = val
                 elif err:
@@ -587,16 +628,25 @@ def collect_modules(root: Path, module_names: tuple[str, ...] = TARGET_MODULES) 
     return out
 
 
-def _safe_iterdir(directory: Path) -> list[Path]:
+def _safe_iterdir(directory: Path, *, root: Path | None = None) -> list[Path]:
     try:
-        return sorted(directory.iterdir(), key=lambda p: p.name)
+        target = _ensure_within_root(directory, root)
+        return sorted(target.iterdir(), key=lambda p: p.name)
     except OSError:
         return []
 
 
-def _safe_glob(directory: Path, pattern: str) -> list[Path]:
+def _safe_glob(directory: Path, pattern: str, *, root: Path | None = None) -> list[Path]:
     try:
-        return sorted(directory.glob(pattern), key=lambda p: p.name)
+        target = _ensure_within_root(directory, root)
+        out: list[Path] = []
+        for match in sorted(target.glob(pattern), key=lambda p: p.name):
+            try:
+                _ensure_within_root(match, root)
+                out.append(match)
+            except OSError:
+                continue
+        return out
     except OSError:
         return []
 
@@ -612,13 +662,13 @@ def collect_acpi_i2c_power(root: Path) -> dict[str, Any]:
     """Collect read-only ACPI camera/INT3472/TPM, I2C, regulator, and privacy-LED sysfs facts."""
     acpi_devices: dict[str, Any] = {}
     acpi_dir = root / "sys/bus/acpi/devices"
-    if acpi_dir.is_dir():
-        for entry in _safe_iterdir(acpi_dir):
+    if _is_dir_within_root(acpi_dir, root):
+        for entry in _safe_iterdir(acpi_dir, root=root):
             if not entry.name.startswith(ACPI_CAMERA_PREFIXES):
                 continue
             item: dict[str, Any] = {}
             for attr in ("hid", "cid", "uid", "path", "status", "modalias", "power_state", "real_power_state"):
-                val, _ = _read_text_optional(entry / attr, 4096)
+                val, _ = _read_text_optional(entry / attr, 4096, root=root)
                 if val is not None:
                     item[attr] = val
             phys = _readlink_name(entry / "physical_node")
@@ -628,9 +678,9 @@ def collect_acpi_i2c_power(root: Path) -> dict[str, Any]:
 
     i2c_devices: dict[str, Any] = {}
     i2c_dir = root / "sys/bus/i2c/devices"
-    if i2c_dir.is_dir():
-        for entry in _safe_iterdir(i2c_dir):
-            name_val, _ = _read_text_optional(entry / "name", 1024)
+    if _is_dir_within_root(i2c_dir, root):
+        for entry in _safe_iterdir(i2c_dir, root=root):
+            name_val, _ = _read_text_optional(entry / "name", 1024, root=root)
             is_camera = entry.name.startswith(("i2c-INT33BE", "i2c-INT347A", "i2c-INT347E", "i2c-INT3472")) or (
                 name_val in ("ov5693", "ov8865", "ov7251", "dw9719", "tps68470")
             )
@@ -638,24 +688,24 @@ def collect_acpi_i2c_power(root: Path) -> dict[str, Any]:
                 continue
             item = {
                 "name": name_val,
-                "modalias": _read_text_optional(entry / "modalias", 1024)[0],
+                "modalias": _read_text_optional(entry / "modalias", 1024, root=root)[0],
                 "driver": _readlink_name(entry / "driver"),
                 "firmware_node": _readlink_name(entry / "firmware_node"),
-                "runtime_status": _read_text_optional(entry / "power/runtime_status", 256)[0],
-                "autosuspend_delay_ms": _read_text_optional(entry / "power/autosuspend_delay_ms", 256)[0],
+                "runtime_status": _read_text_optional(entry / "power/runtime_status", 256, root=root)[0],
+                "autosuspend_delay_ms": _read_text_optional(entry / "power/autosuspend_delay_ms", 256, root=root)[0],
             }
             phys_loc: dict[str, str] = {}
             pl_dir = entry / "physical_location"
-            if pl_dir.is_dir():
+            if _is_dir_within_root(pl_dir, root):
                 for pl_attr in ("panel", "vertical_position", "horizontal_position", "dock", "lid"):
-                    val, _ = _read_text_optional(pl_dir / pl_attr, 256)
+                    val, _ = _read_text_optional(pl_dir / pl_attr, 256, root=root)
                     if val is not None:
                         phys_loc[pl_attr] = val
             item["physical_location"] = phys_loc
 
             suppliers: list[str] = []
             consumers: list[str] = []
-            for child in _safe_iterdir(entry):
+            for child in _safe_iterdir(entry, root=root):
                 if child.name.startswith("supplier:"):
                     suppliers.append(child.name)
                 elif child.name.startswith("consumer:"):
@@ -665,10 +715,10 @@ def collect_acpi_i2c_power(root: Path) -> dict[str, Any]:
             i2c_devices[entry.name] = item
 
     def _driver_bound(driver_path: Path) -> list[str]:
-        if not driver_path.is_dir():
+        if not _is_dir_within_root(driver_path, root):
             return []
         bound: list[str] = []
-        for child in _safe_iterdir(driver_path):
+        for child in _safe_iterdir(driver_path, root=root):
             if child.is_symlink() and child.name != "module":
                 bound.append(child.name)
         return bound
@@ -680,13 +730,13 @@ def collect_acpi_i2c_power(root: Path) -> dict[str, Any]:
 
     regulators: dict[str, Any] = {}
     reg_dir = root / "sys/class/regulator"
-    if reg_dir.is_dir():
-        for entry in _safe_iterdir(reg_dir):
+    if _is_dir_within_root(reg_dir, root):
+        for entry in _safe_iterdir(reg_dir, root=root):
             if not entry.name.startswith("regulator."):
                 continue
-            rname = _read_text_optional(entry / "name", 1024)[0]
+            rname = _read_text_optional(entry / "name", 1024, root=root)[0]
             r_consumers: list[str] = []
-            for child in _safe_iterdir(entry):
+            for child in _safe_iterdir(entry, root=root):
                 if child.is_symlink() and "-" in child.name and child.name not in ("device", "subsystem"):
                     r_consumers.append(child.name)
             camera_consumers = [
@@ -697,34 +747,34 @@ def collect_acpi_i2c_power(root: Path) -> dict[str, Any]:
             if rname == "regulator-dummy" or camera_consumers or (rname and "int3472" in rname.lower()) or (rname and "tps68470" in rname.lower()):
                 regulators[entry.name] = {
                     "name": rname,
-                    "state": _read_text_optional(entry / "state", 256)[0],
-                    "status": _read_text_optional(entry / "status", 256)[0],
-                    "type": _read_text_optional(entry / "type", 256)[0],
-                    "num_users": _read_text_optional(entry / "num_users", 256)[0],
-                    "microvolts": _read_text_optional(entry / "microvolts", 256)[0],
+                    "state": _read_text_optional(entry / "state", 256, root=root)[0],
+                    "status": _read_text_optional(entry / "status", 256, root=root)[0],
+                    "type": _read_text_optional(entry / "type", 256, root=root)[0],
+                    "num_users": _read_text_optional(entry / "num_users", 256, root=root)[0],
+                    "microvolts": _read_text_optional(entry / "microvolts", 256, root=root)[0],
                     "camera_consumers": camera_consumers,
                 }
 
     privacy_leds: dict[str, Any] = {}
     leds_dir = root / "sys/class/leds"
-    if leds_dir.is_dir():
-        for entry in _safe_iterdir(leds_dir):
+    if _is_dir_within_root(leds_dir, root):
+        for entry in _safe_iterdir(leds_dir, root=root):
             if "privacy_led" not in entry.name:
                 continue
             privacy_leds[entry.name] = {
-                "brightness": _read_text_optional(entry / "brightness", 128)[0],
-                "max_brightness": _read_text_optional(entry / "max_brightness", 128)[0],
+                "brightness": _read_text_optional(entry / "brightness", 128, root=root)[0],
+                "max_brightness": _read_text_optional(entry / "max_brightness", 128, root=root)[0],
             }
 
     tpm_devices: dict[str, Any] = {}
     tpm_dir = root / "sys/class/tpm"
-    if tpm_dir.is_dir():
-        for entry in _safe_iterdir(tpm_dir):
+    if _is_dir_within_root(tpm_dir, root):
+        for entry in _safe_iterdir(tpm_dir, root=root):
             if not entry.name.startswith("tpm"):
                 continue
             tpm_devices[entry.name] = {
-                "tpm_version_major": _read_text_optional(entry / "tpm_version_major", 128)[0],
-                "enabled": _read_text_optional(entry / "enabled", 128)[0],
+                "tpm_version_major": _read_text_optional(entry / "tpm_version_major", 128, root=root)[0],
+                "enabled": _read_text_optional(entry / "enabled", 128, root=root)[0],
             }
 
     return {
@@ -896,6 +946,24 @@ def decode_media_topology(
     }
 
 
+def _verify_char_devnode_path(dev_path: Path, expected_devt: tuple[int, int] | None) -> None:
+    """Verify dev_path is a char device with expected major:minor BEFORE opening it."""
+    st = os.stat(dev_path)
+    if not stat.S_ISCHR(st.st_mode):
+        raise ValueError(f"not a character device: {dev_path.name}")
+    if expected_devt is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != expected_devt:
+        raise ValueError(f"devnode mismatch for {dev_path.name}")
+
+
+def _verify_char_devnode_fd(fd: int, dev_path: Path, expected_devt: tuple[int, int] | None) -> None:
+    """Re-verify opened descriptor via fstat to close pre-open TOCTOU."""
+    st = os.fstat(fd)
+    if not stat.S_ISCHR(st.st_mode):
+        raise ValueError(f"not a character device: {dev_path.name}")
+    if expected_devt is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != expected_devt:
+        raise ValueError(f"devnode mismatch for {dev_path.name}")
+
+
 def _read_media_device_topology(
     dev_path: Path,
     *,
@@ -903,16 +971,16 @@ def _read_media_device_topology(
     open_fn: Callable[[Path], int] = _open_readonly,
     ioctl_fn: Callable[[int, int, bytearray], int] = _ioctl_readonly,
     verify_chr: bool = True,
+    root: Path | None = None,
 ) -> dict[str, Any]:
     """Read media device info and topology strictly via O_RDONLY + read-only ioctls."""
+    _ensure_within_root(dev_path, root)
+    if verify_chr:
+        _verify_char_devnode_path(dev_path, expected_devt)
     fd = open_fn(dev_path)
     try:
         if verify_chr:
-            st = os.fstat(fd)
-            if not stat.S_ISCHR(st.st_mode):
-                raise ValueError(f"not a character device: {dev_path}")
-            if expected_devt is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != expected_devt:
-                raise ValueError(f"devnode mismatch for {dev_path}")
+            _verify_char_devnode_fd(fd, dev_path, expected_devt)
         info_buf = bytearray(256)
         ioctl_fn(fd, MEDIA_IOC_DEVICE_INFO, info_buf)
 
@@ -979,16 +1047,16 @@ def _query_video_caps(
     open_fn: Callable[[Path], int] = _open_readonly,
     ioctl_fn: Callable[[int, int, bytearray], int] = _ioctl_readonly,
     verify_chr: bool = True,
+    root: Path | None = None,
 ) -> dict[str, Any]:
     """Run read-only VIDIOC_QUERYCAP on a verified MEDIA_ENT_F_IO_V4L video node."""
+    _ensure_within_root(dev_path, root)
+    if verify_chr:
+        _verify_char_devnode_path(dev_path, expected_devt)
     fd = open_fn(dev_path)
     try:
         if verify_chr:
-            st = os.fstat(fd)
-            if not stat.S_ISCHR(st.st_mode):
-                raise ValueError(f"not a character device: {dev_path}")
-            if expected_devt is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != expected_devt:
-                raise ValueError(f"devnode mismatch for {dev_path}")
+            _verify_char_devnode_fd(fd, dev_path, expected_devt)
         buf = bytearray(104)
         ioctl_fn(fd, VIDIOC_QUERYCAP, buf)
         driver = _c_str(bytes(buf[0:16]))
@@ -1014,16 +1082,16 @@ def _query_sensor_controls(
     open_fn: Callable[[Path], int] = _open_readonly,
     ioctl_fn: Callable[[int, int, bytearray], int] = _ioctl_readonly,
     verify_chr: bool = True,
+    root: Path | None = None,
 ) -> dict[str, Any]:
     """Run strictly read-only QUERY_EXT_CTRL/QUERYCTRL + G_CTRL on a verified sensor subdev."""
+    _ensure_within_root(dev_path, root)
+    if verify_chr:
+        _verify_char_devnode_path(dev_path, expected_devt)
     fd = open_fn(dev_path)
     try:
         if verify_chr:
-            st = os.fstat(fd)
-            if not stat.S_ISCHR(st.st_mode):
-                raise ValueError(f"not a character device: {dev_path}")
-            if expected_devt is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != expected_devt:
-                raise ValueError(f"devnode mismatch for {dev_path}")
+            _verify_char_devnode_fd(fd, dev_path, expected_devt)
         controls: dict[str, Any] = {}
         for cname, cid in QUERIED_SENSOR_CONTROLS:
             entry: dict[str, Any] = {"id": f"0x{cid:x}", "present": False}
@@ -1091,7 +1159,7 @@ def _query_sensor_controls(
 
 def _resolve_v4l_devnode_path(root: Path, major: int, minor: int) -> Path | None:
     """Locate /dev/<name> for (major, minor) via /sys/dev/char/<maj>:<min>/uevent."""
-    uevent, _ = _read_text_optional(root / f"sys/dev/char/{major}:{minor}/uevent", 4096)
+    uevent, _ = _read_text_optional(root / f"sys/dev/char/{major}:{minor}/uevent", 4096, root=root)
     if uevent is not None:
         for line in uevent.splitlines():
             if line.startswith("DEVNAME="):
@@ -1119,7 +1187,7 @@ def collect_media_and_v4l2(
     sensor_controls: dict[str, Any] = {}
     skipped_subdevs: list[dict[str, Any]] = []
 
-    if not media_bus.is_dir():
+    if not _is_dir_within_root(media_bus, root):
         return {
             "media_devices": media_devices,
             "video_caps": video_caps,
@@ -1127,16 +1195,16 @@ def collect_media_and_v4l2(
             "skipped_subdevs": skipped_subdevs,
         }
 
-    for entry in _safe_iterdir(media_bus):
+    for entry in _safe_iterdir(media_bus, root=root):
         if not entry.name.startswith("media"):
             continue
-        dev_attr, _ = _read_text_optional(entry / "dev", 64)
+        dev_attr, _ = _read_text_optional(entry / "dev", 64, root=root)
         expected_devt: tuple[int, int] | None = None
         if dev_attr and ":" in dev_attr:
             a, b = dev_attr.split(":", 1)
             if a.isdigit() and b.isdigit():
                 expected_devt = (int(a), int(b))
-        model_sysfs, _ = _read_text_optional(entry / "model", 256)
+        model_sysfs, _ = _read_text_optional(entry / "model", 256, root=root)
         dev_path = root / "dev" / entry.name
         record: dict[str, Any] = {
             "sysfs_name": entry.name,
@@ -1150,6 +1218,7 @@ def collect_media_and_v4l2(
                 open_fn=open_fn,
                 ioctl_fn=ioctl_fn,
                 verify_chr=verify_chr,
+                root=root,
             )
             record["topology"] = topo
         except PermissionError:
@@ -1206,6 +1275,7 @@ def collect_media_and_v4l2(
                         open_fn=open_fn,
                         ioctl_fn=ioctl_fn,
                         verify_chr=verify_chr,
+                        root=root,
                     )
                 except PermissionError:
                     sensor_controls[ent["name"]] = {"error": "permission_denied"}
@@ -1224,6 +1294,7 @@ def collect_media_and_v4l2(
                         open_fn=open_fn,
                         ioctl_fn=ioctl_fn,
                         verify_chr=verify_chr,
+                        root=root,
                     )
                 except PermissionError:
                     video_caps[ent["name"]] = {"error": "permission_denied"}
@@ -1240,49 +1311,251 @@ def collect_media_and_v4l2(
     }
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted trailing # comment from a YAML line."""
+    in_single = False
+    in_double = False
+    escape = False
+    for idx, ch in enumerate(line):
+        if escape:
+            escape = False
+            continue
+        if in_double and ch == "\\":
+            escape = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx]
+    return line
+
+
+def _unquote_yaml_scalar(raw: str) -> str | None:
+    """Unquote a simple single- or double-quoted YAML scalar, or return raw if plain."""
+    s = raw.strip()
+    if not s:
+        return None
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        if len(s) < 2:
+            return None
+        return s[1:-1]
+    if s[0] in ("&", "*", "{", "[", "!", "|", ">"):
+        return None
+    return s
+
+
+def _parse_yaml_flow_list(raw: str) -> tuple[list[str], bool]:
+    """Parse a flat YAML flow list like '[/a, "/b"]'; returns (items, ambiguous)."""
+    s = raw.strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        return [], True
+    inner = s[1:-1].strip()
+    if not inner:
+        return [], False
+    items: list[str] = []
+    cur: list[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    for ch in inner:
+        if escape:
+            cur.append(ch)
+            escape = False
+            continue
+        if in_double and ch == "\\":
+            cur.append(ch)
+            escape = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            cur.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            cur.append(ch)
+        elif ch in ("[", "]", "{", "}") and not in_single and not in_double:
+            return [], True
+        elif ch == "," and not in_single and not in_double:
+            val = _unquote_yaml_scalar("".join(cur))
+            if val is None:
+                return [], True
+            items.append(val)
+            cur = []
+        else:
+            cur.append(ch)
+    if in_single or in_double:
+        return [], True
+    val = _unquote_yaml_scalar("".join(cur))
+    if val is None:
+        return [], True
+    items.append(val)
+    return items, False
+
+
 def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
-    """Extract configuration.ipa.* and pipelines_match_list indicators without PyYAML."""
+    """Indentation-aware YAML parser for libcamera v0.8.0 configuration.yaml (no PyYAML).
+
+    Matches libcamera v0.8.0 global_configuration.cpp:229-234:
+    - Accepts configuration ONLY when top-level `version` is exact integer `1`
+      (rejects `version: 1.0`, `version: 2`, missing `version`, etc.).
+    - Reads `force_isolation`, `module_paths`, `proxy_paths`, `config_paths` ONLY under
+      `configuration.ipa`, and `pipelines_match_list` ONLY under `configuration`.
+    """
+    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    version_seen = 0
+    version_raw: str | None = None
+    version_valid = False
     force_isolation = False
+    module_paths: list[str] = []
+    module_paths_ambiguous = False
     has_ipa_paths = False
     has_pipelines_match_list = False
-    lines = text.splitlines()
-    for line in lines:
-        stripped = line.split("#", 1)[0].strip()
-        if not stripped:
+
+    stack: list[tuple[int, str]] = []
+    in_module_paths_block = False
+    module_paths_indent = -1
+
+    for raw_line in text.splitlines():
+        if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]:
+            # Tabs in YAML indentation are invalid; fail closed if inside module_paths.
+            if in_module_paths_block:
+                module_paths_ambiguous = True
             continue
-        if re.match(r"^force_isolation\s*:\s*(?:true|yes|1)\s*$", stripped, re.I):
-            force_isolation = True
-        if re.match(r"^(?:module_paths|proxy_paths|config_paths)\s*:", stripped):
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        if not cleaned.strip():
+            continue
+        stripped = cleaned.lstrip(" ")
+        if stripped in ("---", "..."):
+            continue
+        indent = len(cleaned) - len(stripped)
+
+        if in_module_paths_block:
+            if stripped.startswith("-") and (len(stripped) == 1 or stripped[1].isspace()) and indent >= module_paths_indent:
+                item_raw = stripped[1:].strip()
+                item_val = _unquote_yaml_scalar(item_raw)
+                if item_val is None:
+                    module_paths_ambiguous = True
+                else:
+                    module_paths.append(item_val)
+                continue
+            if indent > module_paths_indent:
+                # Unexpected nested/complex content inside module_paths.
+                module_paths_ambiguous = True
+                continue
+            in_module_paths_block = False
+            module_paths_indent = -1
+
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+
+        if stripped.startswith("-") and (len(stripped) == 1 or stripped[1].isspace()):
+            # Sequence item outside configuration.ipa.module_paths.
+            continue
+
+        if ":" not in stripped:
+            continue
+        key_part, val_part = stripped.split(":", 1)
+        key = key_part.strip()
+        if (key.startswith('"') and key.endswith('"')) or (key.startswith("'") and key.endswith("'")):
+            key = key[1:-1]
+        val = val_part.strip()
+        parent_path = tuple(k for _, k in stack)
+
+        if not parent_path and indent == 0 and key == "version":
+            version_seen += 1
+            version_raw = val
+            version_valid = version_seen == 1 and re.fullmatch(r"1", val) is not None
+            continue
+
+        if not val:
+            if parent_path == ("configuration", "ipa") and key == "module_paths":
+                has_ipa_paths = True
+                in_module_paths_block = True
+                module_paths_indent = indent
+            elif parent_path == ("configuration", "ipa") and key in ("proxy_paths", "config_paths"):
+                has_ipa_paths = True
+            elif parent_path == ("configuration",) and key == "pipelines_match_list":
+                has_pipelines_match_list = True
+            stack.append((indent, key))
+            continue
+
+        # Key with inline value.
+        if parent_path == () and key == "configuration" and val.startswith(("{", "&", "*")):
+            module_paths_ambiguous = True
+        elif parent_path == ("configuration",) and key == "ipa" and val.startswith(("{", "&", "*")):
+            module_paths_ambiguous = True
+        elif parent_path == ("configuration", "ipa") and key == "force_isolation":
+            # libcamera v0.8.0 src/libcamera/value_node.cpp:176-181:
+            # ValueNode::Accessor<bool>::get() accepts ONLY exact case-sensitive
+            # "true" / "false"; values like "yes", "on", "1", or "True" return
+            # std::nullopt -> forceIsolation_ defaults to false (threaded).
+            scalar = _unquote_yaml_scalar(val)
+            if scalar == "true":
+                force_isolation = True
+            elif scalar == "false":
+                force_isolation = False
+            else:
+                force_isolation = False
+        elif parent_path == ("configuration", "ipa") and key == "module_paths":
             has_ipa_paths = True
-        if re.match(r"^pipelines_match_list\s*:", stripped):
+            if val.startswith("["):
+                parsed_list, ambig = _parse_yaml_flow_list(val)
+                if ambig:
+                    module_paths_ambiguous = True
+                else:
+                    module_paths.extend(parsed_list)
+            else:
+                module_paths_ambiguous = True
+        elif parent_path == ("configuration", "ipa") and key in ("proxy_paths", "config_paths"):
+            has_ipa_paths = True
+        elif parent_path == ("configuration",) and key == "pipelines_match_list":
             has_pipelines_match_list = True
+
+    if not version_valid:
+        return {
+            "version_valid": False,
+            "version_raw": version_raw,
+            "force_isolation": False,
+            "module_paths": [],
+            "module_paths_ambiguous": False,
+            "mentions_ipa_paths": False,
+            "mentions_pipelines_match_list": False,
+            "sha256": sha,
+        }
     return {
+        "version_valid": True,
+        "version_raw": version_raw,
         "force_isolation": force_isolation,
+        "module_paths": module_paths,
+        "module_paths_ambiguous": module_paths_ambiguous,
         "mentions_ipa_paths": has_ipa_paths,
         "mentions_pipelines_match_list": has_pipelines_match_list,
-        "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "sha256": sha,
     }
 
 
 def _confine_path_to_root(candidate: Path, root_resolved: Path, is_synthetic_root: bool) -> Path | None:
-    """Confine environment-derived paths under root when --root != / so host files are never read."""
+    """Confine environment- or config-derived paths under root when --root != /."""
     if not is_synthetic_root:
         return candidate
     if not candidate.is_absolute():
         return None
     try:
-        resolved = candidate.resolve()
+        resolved = candidate.resolve(strict=False)
         if resolved.is_relative_to(root_resolved):
-            return candidate
+            return resolved
     except OSError:
         return None
     remapped = root_resolved / str(candidate).lstrip("/")
     try:
-        if not remapped.resolve().is_relative_to(root_resolved):
+        remapped_resolved = remapped.resolve(strict=False)
+        if not remapped_resolved.is_relative_to(root_resolved):
             return None
     except OSError:
         return None
-    return remapped
+    return remapped_resolved
 
 
 def collect_libcamera_posture(
@@ -1300,7 +1573,7 @@ def collect_libcamera_posture(
     root_resolved = root.resolve()
     is_synthetic_root = root_resolved != Path("/")
 
-    # Environment overrides (libcamera global_configuration.cpp:99-125).
+    # Environment overrides (libcamera global_configuration.cpp:99-125, 167-181).
     env_state: dict[str, Any] = {}
     env_force_isolation = False
     for var in LIBCAMERA_ENV_VARS:
@@ -1334,14 +1607,22 @@ def collect_libcamera_posture(
 
     active_config: dict[str, Any] | None = None
     config_force_isolation = False
+    config_module_paths: list[str] = []
+    config_module_paths_ambiguous = False
     for cfg in config_candidates:
-        text, err = _read_text_optional(cfg, max_bytes=262144)
+        text, err = _read_text_optional(cfg, max_bytes=262144, root=root)
         if text is not None:
             parsed = _parse_simple_yaml_ipa_config(text)
             config_force_isolation = parsed["force_isolation"]
+            config_module_paths = list(parsed["module_paths"])
+            config_module_paths_ambiguous = bool(parsed["module_paths_ambiguous"])
+            redacted_parsed = dict(parsed)
+            redacted_parsed["module_paths"] = [
+                redact_path(p, home_dir=home_dir, username=username) for p in config_module_paths
+            ]
             active_config = {
                 "path": redact_path(str(cfg), home_dir=home_dir, username=username),
-                **parsed,
+                **redacted_parsed,
             }
             break
         if err == "permission_denied":
@@ -1355,17 +1636,29 @@ def collect_libcamera_posture(
     if libcamera_paths is None:
         lib_candidates: list[Path] = []
         for libdir in (root / "usr/lib", root / "usr/lib64", root / "usr/lib/x86_64-linux-gnu"):
-            if libdir.is_dir():
-                for match in _safe_glob(libdir, "libcamera.so*"):
-                    if match.is_file():
+            if _is_dir_within_root(libdir, root):
+                for match in _safe_glob(libdir, "libcamera.so*", root=root):
+                    if _is_file_within_root(match, root):
                         lib_candidates.append(match)
         libcamera_paths = tuple(lib_candidates)
 
+    env_ipa_dir = eff_env.get("LIBCAMERA_IPA_MODULE_PATH")
+    effective_module_paths_ambiguous = False
     if ipa_paths is None:
         ipa_candidates: list[Path] = []
-        env_ipa_dir = eff_env.get("LIBCAMERA_IPA_MODULE_PATH")
+        # Precedence (global_configuration.cpp:167-181 & ipa_manager.cpp:122-155):
+        # non-empty LIBCAMERA_IPA_MODULE_PATH overrides configuration.ipa.module_paths;
+        # either is searched before the installed default IPA_MODULE_DIR.
         if env_ipa_dir:
             for item in env_ipa_dir.split(":"):
+                if item:
+                    confined = _confine_path_to_root(Path(item) / "ipa_ipu3.so", root_resolved, is_synthetic_root)
+                    if confined is not None:
+                        ipa_candidates.append(confined)
+        elif config_module_paths_ambiguous:
+            effective_module_paths_ambiguous = True
+        elif config_module_paths:
+            for item in config_module_paths:
                 if item:
                     confined = _confine_path_to_root(Path(item) / "ipa_ipu3.so", root_resolved, is_synthetic_root)
                     if confined is not None:
@@ -1390,7 +1683,7 @@ def collect_libcamera_posture(
     libcamera_found: dict[str, Any] | None = None
     for cand in libcamera_paths:
         try:
-            raw = _read_bytes_readonly(cand, max_bytes=MAX_READ_BYTES)
+            raw = _read_bytes_readonly(cand, max_bytes=MAX_READ_BYTES, root=root)
         except (OSError, ValueError):
             continue
         if not raw.startswith(b"\x7fELF"):
@@ -1412,7 +1705,7 @@ def collect_libcamera_posture(
     sig_valid: bool | None = None
     for cand in ipa_paths:
         try:
-            ipa_raw = _read_bytes_readonly(cand, max_bytes=MAX_READ_BYTES)
+            ipa_raw = _read_bytes_readonly(cand, max_bytes=MAX_READ_BYTES, root=root)
         except (OSError, ValueError):
             continue
         if not ipa_raw.startswith(b"\x7fELF"):
@@ -1421,18 +1714,18 @@ def collect_libcamera_posture(
         sign_raw: bytes | None = None
         sign_err: str | None = None
         try:
-            sign_raw = _read_bytes_readonly(sign_path, max_bytes=4096)
+            sign_raw = _read_bytes_readonly(sign_path, max_bytes=4096, root=root)
         except FileNotFoundError:
             sign_err = "missing"
         except PermissionError:
             sign_err = "permission_denied"
+        except ValueError:
+            sign_err = "exceeds_read_limit"
         except OSError as exc:
             sign_err = f"os_error:{exc.errno}"
 
         if pubkey_der is not None and sign_raw is not None:
             sig_valid = verify_rsa_sha256_pkcs1v15(pubkey_der, ipa_raw, sign_raw)
-        elif sign_raw is None:
-            sig_valid = False
         else:
             sig_valid = False
 
@@ -1452,11 +1745,13 @@ def collect_libcamera_posture(
     proxy_present_paths = [
         redact_path(str(p), home_dir=home_dir, username=username)
         for p in proxy_paths
-        if p.is_file()
+        if _is_file_within_root(p, root)
     ]
 
     force_isolation = env_force_isolation or config_force_isolation
-    if libcamera_found is None or ipa_found is None:
+    if effective_module_paths_ambiguous and not force_isolation:
+        predicted_mode = "indeterminate_configured_module_paths"
+    elif libcamera_found is None or ipa_found is None:
         predicted_mode = "indeterminate_missing_files"
     elif (pubkey_der is None) or force_isolation or (sig_valid is not True):
         predicted_mode = "isolated"
@@ -1475,26 +1770,168 @@ def collect_libcamera_posture(
     }
 
 
-STATIC_NON_PII_LITERAL_EXEMPT_PREFIXES = (
-    "$.schema",
-    "$.read_only_contract.",
-    "$.dmi.allowlist",
-    "$.dmi.excluded_pii_fields",
-    "$.kernel.osrelease",
-    "$.modules.",
-    "$.acpi_i2c_power.",
-    "$.media_v4l2.",
+UPSTREAM_OSRELEASE_TOKENS = (
+    "linux",
+    "arch",
+    "surface",
+    "lts",
+    "generic",
+    "ubuntu",
+    "fedora",
+    "zen",
+    "hardened",
 )
+UPSTREAM_OSRELEASE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:" + "|".join(UPSTREAM_OSRELEASE_TOKENS) + r")(?![A-Za-z0-9])"
+)
+KERNEL_VERSION_RELEASE_PREFIX_RE = re.compile(r"^(Linux version )(\S+)")
+
+# Parent paths whose immediate children are dynamic keys (device names, module names,
+# parameter names, sensor/control labels, etc.).
+DYNAMIC_KEY_CONTAINER_PATHS: frozenset[tuple[str, ...]] = frozenset({
+    ("dmi", "fields"),
+    ("dmi", "errors"),
+    ("kernel", "errors"),
+    ("modules",),
+    ("modules", "*", "parameters"),
+    ("acpi_i2c_power", "acpi_devices"),
+    ("acpi_i2c_power", "i2c_devices"),
+    ("acpi_i2c_power", "regulators"),
+    ("acpi_i2c_power", "privacy_leds"),
+    ("acpi_i2c_power", "tpm_devices"),
+    ("media_v4l2", "video_caps"),
+    ("media_v4l2", "sensor_controls"),
+    ("media_v4l2", "sensor_controls", "*"),
+    ("libcamera", "env_overrides"),
+})
+
+# Static schema key names (safe constant keys, never user/host dynamic strings).
+STATIC_SCHEMA_KEYS: frozenset[str] = frozenset({
+    "schema", "read_only_contract", "open_flags", "allowed_ioctls",
+    "lens_subdev_open_policy", "libcamera_loaded", "dmi", "allowlist",
+    "excluded_pii_fields", "fields", "errors", "kernel", "osrelease", "version",
+    "tainted", "tainted_raw", "lockdown", "sig_enforce", "kernel_build_id",
+    "modules", "loaded", "srcversion", "srcversion_error", "taint", "taint_error",
+    "version_error", "initstate", "initstate_error", "refcnt", "refcnt_error",
+    "coresize", "coresize_error", "build_id", "build_id_error", "parameters",
+    "parameters_error", "acpi_i2c_power", "acpi_devices", "i2c_devices",
+    "int3472_bindings", "int3472_discrete_devices", "int3472_tps68470_devices",
+    "regulators", "privacy_leds", "tpm_devices", "hid", "cid", "uid", "path",
+    "status", "modalias", "power_state", "real_power_state", "physical_node",
+    "name", "driver", "firmware_node", "runtime_status", "autosuspend_delay_ms",
+    "physical_location", "panel", "vertical_position", "horizontal_position",
+    "dock", "lid", "suppliers", "consumers", "state", "type", "num_users",
+    "microvolts", "camera_consumers", "brightness", "max_brightness",
+    "tpm_version_major", "enabled", "media_v4l2", "media_devices", "video_caps",
+    "sensor_controls", "skipped_subdevs", "sysfs_name", "sysfs_model", "devt",
+    "topology", "error", "model", "bus_info", "driver_version", "media_version",
+    "hw_revision", "serial_present", "topology_version", "entities", "interfaces",
+    "pads", "data_links", "interface_links", "ancillary_links", "unknown_links",
+    "id", "function", "function_int", "flags", "flags_int", "intf_type",
+    "intf_type_int", "interface_id", "major", "minor", "entity_id", "entity_name",
+    "index", "source_id", "sink_id", "source_pad_id", "sink_pad_id",
+    "source_entity", "source_pad_index", "sink_entity", "sink_pad_index",
+    "immutable", "dynamic", "entity", "primary_entity_id", "ancillary_entity_id",
+    "primary_entity", "ancillary_entity", "ancillary_function", "link_type",
+    "card", "capabilities", "device_caps", "present", "query_ioctl", "minimum",
+    "maximum", "step", "default_value", "current_value", "query_error",
+    "g_ctrl_error", "reason", "libcamera", "env_overrides",
+    "active_configuration", "libcamera_library", "ipa_ipu3",
+    "ipu3_ipa_proxy_paths", "pubkey_source", "force_isolation",
+    "predicted_ipa_mode", "set", "non_empty", "version_valid", "version_raw",
+    "module_paths", "module_paths_ambiguous", "mentions_ipa_paths",
+    "mentions_pipelines_match_list", "sha256", "size", "pubkey_present",
+    "pubkey_sha256", "module_info", "layout", "module_api_version",
+    "pipeline_version", "pipeline_name", "sign_present", "sign_size",
+    "sign_sha256", "sign_error", "signature_valid",
+})
+
+# Exact fixed schema/contract and kernel hardware-identifier leaf paths exempt from
+# bare hostname/username literal matching. NEVER exempts parameters.*, error/*_error,
+# free-form consumer/path strings, kernel.osrelease, kernel.version, dmi.fields, or libcamera.*.
+EXACT_NON_PII_LEAF_PATHS: frozenset[tuple[str, ...]] = frozenset({
+    ("schema",),
+    ("read_only_contract", "open_flags"),
+    ("read_only_contract", "allowed_ioctls", "*"),
+    ("read_only_contract", "lens_subdev_open_policy"),
+    ("dmi", "allowlist", "*"),
+    ("dmi", "excluded_pii_fields", "*"),
+    ("modules", "*", "initstate"),
+    ("modules", "*", "taint"),
+    ("modules", "*", "srcversion"),
+    ("modules", "*", "build_id"),
+    ("modules", "*", "coresize"),
+    ("modules", "*", "refcnt"),
+    ("acpi_i2c_power", "acpi_devices", "*", "hid"),
+    ("acpi_i2c_power", "acpi_devices", "*", "cid"),
+    ("acpi_i2c_power", "acpi_devices", "*", "uid"),
+    ("acpi_i2c_power", "acpi_devices", "*", "modalias"),
+    ("acpi_i2c_power", "acpi_devices", "*", "status"),
+    ("acpi_i2c_power", "acpi_devices", "*", "power_state"),
+    ("acpi_i2c_power", "acpi_devices", "*", "real_power_state"),
+    ("acpi_i2c_power", "i2c_devices", "*", "name"),
+    ("acpi_i2c_power", "i2c_devices", "*", "modalias"),
+    ("acpi_i2c_power", "i2c_devices", "*", "driver"),
+    ("acpi_i2c_power", "i2c_devices", "*", "firmware_node"),
+    ("acpi_i2c_power", "i2c_devices", "*", "runtime_status"),
+    ("acpi_i2c_power", "i2c_devices", "*", "autosuspend_delay_ms"),
+    ("acpi_i2c_power", "i2c_devices", "*", "physical_location", "panel"),
+    ("acpi_i2c_power", "i2c_devices", "*", "physical_location", "vertical_position"),
+    ("acpi_i2c_power", "i2c_devices", "*", "physical_location", "horizontal_position"),
+    ("acpi_i2c_power", "i2c_devices", "*", "physical_location", "dock"),
+    ("acpi_i2c_power", "i2c_devices", "*", "physical_location", "lid"),
+    ("acpi_i2c_power", "regulators", "*", "name"),
+    ("acpi_i2c_power", "regulators", "*", "state"),
+    ("acpi_i2c_power", "regulators", "*", "status"),
+    ("acpi_i2c_power", "regulators", "*", "type"),
+    ("acpi_i2c_power", "regulators", "*", "num_users"),
+    ("acpi_i2c_power", "regulators", "*", "microvolts"),
+    ("acpi_i2c_power", "tpm_devices", "*", "tpm_version_major"),
+    ("acpi_i2c_power", "tpm_devices", "*", "enabled"),
+    ("media_v4l2", "media_devices", "*", "sysfs_name"),
+    ("media_v4l2", "media_devices", "*", "sysfs_model"),
+    ("media_v4l2", "media_devices", "*", "devt"),
+    ("media_v4l2", "media_devices", "*", "topology", "driver"),
+    ("media_v4l2", "media_devices", "*", "topology", "model"),
+    ("media_v4l2", "media_devices", "*", "topology", "bus_info"),
+    ("media_v4l2", "media_devices", "*", "topology", "driver_version"),
+    ("media_v4l2", "media_devices", "*", "topology", "media_version"),
+    ("media_v4l2", "media_devices", "*", "topology", "hw_revision"),
+    ("media_v4l2", "media_devices", "*", "topology", "entities", "*", "name"),
+    ("media_v4l2", "media_devices", "*", "topology", "entities", "*", "function"),
+    ("media_v4l2", "media_devices", "*", "topology", "entities", "*", "flags"),
+    ("media_v4l2", "media_devices", "*", "topology", "interfaces", "*", "intf_type"),
+    ("media_v4l2", "media_devices", "*", "topology", "pads", "*", "flags"),
+    ("media_v4l2", "media_devices", "*", "topology", "data_links", "*", "source_entity"),
+    ("media_v4l2", "media_devices", "*", "topology", "data_links", "*", "sink_entity"),
+    ("media_v4l2", "media_devices", "*", "topology", "data_links", "*", "flags"),
+    ("media_v4l2", "media_devices", "*", "topology", "interface_links", "*", "entity_name"),
+    ("media_v4l2", "media_devices", "*", "topology", "interface_links", "*", "intf_type"),
+    ("media_v4l2", "media_devices", "*", "topology", "interface_links", "*", "flags"),
+    ("media_v4l2", "media_devices", "*", "topology", "ancillary_links", "*", "primary_entity"),
+    ("media_v4l2", "media_devices", "*", "topology", "ancillary_links", "*", "ancillary_entity"),
+    ("media_v4l2", "media_devices", "*", "topology", "ancillary_links", "*", "ancillary_function"),
+    ("media_v4l2", "media_devices", "*", "topology", "ancillary_links", "*", "flags"),
+    ("media_v4l2", "media_devices", "*", "topology", "unknown_links", "*", "link_type"),
+    ("media_v4l2", "media_devices", "*", "topology", "unknown_links", "*", "flags"),
+    ("media_v4l2", "video_caps", "*", "driver"),
+    ("media_v4l2", "video_caps", "*", "card"),
+    ("media_v4l2", "video_caps", "*", "bus_info"),
+    ("media_v4l2", "video_caps", "*", "version"),
+    ("media_v4l2", "video_caps", "*", "capabilities"),
+    ("media_v4l2", "video_caps", "*", "device_caps"),
+    ("media_v4l2", "sensor_controls", "*", "*", "id"),
+    ("media_v4l2", "sensor_controls", "*", "*", "query_ioctl"),
+    ("media_v4l2", "sensor_controls", "*", "*", "name"),
+    ("media_v4l2", "sensor_controls", "*", "*", "flags"),
+    ("media_v4l2", "skipped_subdevs", "*", "entity"),
+    ("media_v4l2", "skipped_subdevs", "*", "function"),
+    ("media_v4l2", "skipped_subdevs", "*", "reason"),
+})
 
 
-def _is_bare_literal_exempt_path(path: str) -> bool:
-    for prefix in STATIC_NON_PII_LITERAL_EXEMPT_PREFIXES:
-        if prefix.endswith("."):
-            if path.startswith(prefix):
-                return True
-        elif path == prefix or path.startswith(prefix + "["):
-            return True
-    return False
+def _mask_upstream_osrelease_tokens(release_str: str) -> str:
+    return UPSTREAM_OSRELEASE_TOKEN_RE.sub("<tok>", release_str)
 
 
 def validate_share_safe(
@@ -1502,14 +1939,15 @@ def validate_share_safe(
     *,
     forbidden_literals: tuple[str, ...] = (),
 ) -> list[str]:
-    """Verify payload contains zero forbidden PII keys, UUIDs, home paths, or host/user strings.
+    """Verify payload keys and values contain zero forbidden PII, UUIDs, home paths, or host/user leaks.
 
     FORBIDDEN_SHARE_KEYS, UUID_RE, HOME_PATH_RE, and path-like literals (such as $HOME)
-    are enforced globally at every JSON path. Bare hostname/username literals are skipped
-    on fixed schema/kernel-release/module/ACPI/media-v4l2 hardware-identifier fields so
-    common Book 2 hostnames or usernames like 'surface', 'book2', or 'linux' do not
-    self-refuse on static kernel/schema identifiers while real leaks in kernel.version,
-    dmi.fields, libcamera.*, or error strings are still rejected.
+    are enforced globally on both dictionary keys and string values. Bare hostname/username
+    literals are checked on all dynamic dictionary keys and all non-fixed leaf values
+    (including modules.*.parameters.*, all error fields, dmi.fields.*, kernel.osrelease,
+    kernel.version, and libcamera.*), exempting only EXACT_NON_PII_LEAF_PATHS and masking
+    only known upstream release tokens in kernel.osrelease / kernel.version's release prefix
+    and x86_64-linux-gnu in libcamera.* paths. Diagnostics never echo rejected dynamic keys.
     """
     findings: list[str] = []
     global_path_literals = tuple(
@@ -1523,41 +1961,57 @@ def validate_share_safe(
         if lit and not lit.startswith("/") and len(lit) >= 3
     )
 
-    kernel_osrelease: str | None = None
-    if isinstance(payload, dict):
-        kernel_section = payload.get("kernel")
-        if isinstance(kernel_section, dict) and isinstance(kernel_section.get("osrelease"), str):
-            kernel_osrelease = kernel_section["osrelease"]
-
-    def _walk(node: Any, path: str) -> None:
+    def _walk(node: Any, diag_path: str, schema_path: tuple[str, ...]) -> None:
         if isinstance(node, dict):
-            for key, value in node.items():
-                key_l = str(key).lower()
+            is_dynamic_parent = schema_path in DYNAMIC_KEY_CONTAINER_PATHS
+            for idx, (key, value) in enumerate(node.items()):
+                key_str = str(key)
+                key_l = key_str.lower()
+                is_static_key = (not is_dynamic_parent) and (key_str in STATIC_SCHEMA_KEYS)
+                key_diag = f"{diag_path}.{key_str}" if is_static_key else f"{diag_path}[key#{idx}]"
                 if key_l in FORBIDDEN_SHARE_KEYS:
-                    findings.append(f"forbidden key at {path}.{key}")
-                _walk(value, f"{path}.{key}")
+                    findings.append(f"forbidden key at {key_diag}")
+                if UUID_RE.search(key_str):
+                    findings.append(f"UUID pattern in key at {key_diag}")
+                if HOME_PATH_RE.search(key_str):
+                    findings.append(f"unredacted home path in key at {key_diag}")
+                for path_lit in global_path_literals:
+                    if path_lit in key_str:
+                        findings.append(f"forbidden path literal in key at {key_diag}")
+                if not is_static_key:
+                    for lit_re in bare_literals:
+                        if lit_re.search(key_str):
+                            findings.append(f"forbidden host/user literal in key at {key_diag}")
+                child_schema = schema_path + ("*" if is_dynamic_parent else key_str,)
+                child_diag = f"{diag_path}.{key_str}" if is_static_key else f"{diag_path}[entry#{idx}]"
+                _walk(value, child_diag, child_schema)
         elif isinstance(node, list):
             for idx, item in enumerate(node):
-                _walk(item, f"{path}[{idx}]")
+                _walk(item, f"{diag_path}[{idx}]", schema_path + ("*",))
         elif isinstance(node, str):
             if UUID_RE.search(node):
-                findings.append(f"UUID pattern detected at {path}")
+                findings.append(f"UUID pattern detected at {diag_path}")
             if HOME_PATH_RE.search(node):
-                findings.append(f"unredacted home path detected at {path}")
+                findings.append(f"unredacted home path detected at {diag_path}")
             for path_lit in global_path_literals:
                 if path_lit in node:
-                    findings.append(f"forbidden path literal detected at {path}")
-            if not _is_bare_literal_exempt_path(path):
+                    findings.append(f"forbidden path literal detected at {diag_path}")
+            if schema_path not in EXACT_NON_PII_LEAF_PATHS:
                 checked = node
-                if path == "$.kernel.version" and kernel_osrelease:
-                    checked = re.sub(re.escape(kernel_osrelease), "<osrelease>", checked)
-                if path.startswith("$.libcamera."):
+                if schema_path == ("kernel", "osrelease"):
+                    checked = _mask_upstream_osrelease_tokens(checked)
+                elif schema_path == ("kernel", "version"):
+                    checked = KERNEL_VERSION_RELEASE_PREFIX_RE.sub(
+                        lambda m: m.group(1) + _mask_upstream_osrelease_tokens(m.group(2)),
+                        checked,
+                    )
+                elif schema_path and schema_path[0] == "libcamera":
                     checked = re.sub(r"x86_64-linux-gnu", "<triplet>", checked)
                 for lit_re in bare_literals:
                     if lit_re.search(checked):
-                        findings.append(f"forbidden host/user literal detected at {path}")
+                        findings.append(f"forbidden host/user literal detected at {diag_path}")
 
-    _walk(payload, "$")
+    _walk(payload, "$", ())
     return findings
 
 

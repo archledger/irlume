@@ -15,6 +15,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -213,6 +214,21 @@ class StaticReadOnlyAuditTests(unittest.TestCase):
         }
         forbidden_imports = {"subprocess", "libcamera", "shutil"}
 
+        # Track enclosing function for every node to enforce that fcntl.ioctl is ONLY
+        # called inside _ioctl_readonly.
+        parent_map: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parent_map[child] = parent
+
+        def _enclosing_func(node: ast.AST) -> str | None:
+            cur = parent_map.get(node)
+            while cur is not None:
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    return cur.name
+                cur = parent_map.get(cur)
+            return None
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -226,14 +242,22 @@ class StaticReadOnlyAuditTests(unittest.TestCase):
             elif isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name):
                     self.assertNotEqual(node.func.id, "open", "builtin open() forbidden; use _open_readonly")
+                    self.assertNotEqual(node.func.id, "ioctl", "direct ioctl() forbidden; use _ioctl_readonly")
                 elif isinstance(node.func, ast.Attribute):
                     if node.func.attr == "open":
                         # Only os.open inside _open_readonly is permitted.
+                        self.assertEqual(_enclosing_func(node), "_open_readonly")
                         self.assertIsInstance(node.func.value, ast.Name)
                         self.assertEqual(node.func.value.id, "os")
                         self.assertEqual(len(node.args), 2)
                         self.assertIsInstance(node.args[1], ast.Name)
                         self.assertEqual(node.args[1].id, "READONLY_OPEN_FLAGS")
+                    if node.func.attr == "ioctl":
+                        self.assertEqual(
+                            _enclosing_func(node),
+                            "_ioctl_readonly",
+                            "fcntl.ioctl may only be called inside _ioctl_readonly",
+                        )
                     if node.func.attr == "write":
                         # Only sys.stdout.write is allowed.
                         self.assertIsInstance(node.func.value, ast.Attribute)
@@ -254,9 +278,18 @@ class StaticReadOnlyAuditTests(unittest.TestCase):
             0xC058560F,  # VIDIOC_QBUF
             0xC0585611,  # VIDIOC_DQBUF
         )
-        for req in mutating:
-            with self.assertRaises(PermissionError):
-                pi._ioctl_readonly(-1, req, bytearray(256))
+        with mock.patch.object(pi.fcntl, "ioctl", return_value=0) as mock_ioctl:
+            for req in mutating:
+                with self.assertRaises(PermissionError):
+                    pi._ioctl_readonly(7, req, bytearray(256))
+            mock_ioctl.assert_not_called()
+
+            for req in sorted(pi.ALLOWED_READONLY_IOCTLS):
+                buf = bytearray(64)
+                rc = pi._ioctl_readonly(7, req, buf)
+                self.assertEqual(rc, 0)
+                mock_ioctl.assert_called_with(7, req, buf, True)
+            self.assertEqual(mock_ioctl.call_count, len(pi.ALLOWED_READONLY_IOCTLS))
 
 
 class SyntheticPassiveInventoryTests(unittest.TestCase):
@@ -634,14 +667,15 @@ class SyntheticPassiveInventoryTests(unittest.TestCase):
             self.assertTrue(lc_zero["force_isolation"])
             self.assertEqual(lc_zero["predicted_ipa_mode"], "isolated")
 
-            # YAML configuration force_isolation: true and pipelines_match_list detection!
+            # YAML configuration (exact version: 1) force_isolation: true and pipelines_match_list detection!
             cfg = root / "etc/libcamera/configuration.yaml"
             cfg.parent.mkdir(parents=True)
             cfg.write_text(
-                "version: 1.0\nconfiguration:\n  pipelines_match_list: ipu3\n  ipa:\n    force_isolation: true\n",
+                "version: 1\nconfiguration:\n  pipelines_match_list: ipu3\n  ipa:\n    force_isolation: true\n",
                 encoding="utf-8",
             )
             lc_yaml = pi.collect_libcamera_posture(root, env={})
+            self.assertTrue(lc_yaml["active_configuration"]["version_valid"])
             self.assertTrue(lc_yaml["force_isolation"])
             self.assertTrue(lc_yaml["active_configuration"]["mentions_pipelines_match_list"])
             self.assertEqual(lc_yaml["predicted_ipa_mode"], "isolated")
@@ -832,7 +866,7 @@ class SyntheticPassiveInventoryTests(unittest.TestCase):
             # Create real files OUTSIDE synthetic root pointed to by XDG/HOME/LIBCAMERA_IPA_MODULE_PATH.
             (outside / "xdg/libcamera").mkdir(parents=True)
             (outside / "xdg/libcamera/configuration.yaml").write_text(
-                "version: 1.0\nconfiguration:\n  ipa:\n    force_isolation: true\n",
+                "version: 1\nconfiguration:\n  ipa:\n    force_isolation: true\n",
                 encoding="utf-8",
             )
             (outside / "ext-ipa").mkdir(parents=True)
@@ -869,6 +903,255 @@ class SyntheticPassiveInventoryTests(unittest.TestCase):
             finally:
                 os.chmod(locked_param_dir, 0o700)
                 os.chmod(locked_acpi_dir, 0o700)
+
+    def test_synthetic_root_blocks_escaping_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "synth-root"
+            outside = base / "outside-secret.txt"
+            outside.write_text("HOST-SECRET-OUTSIDE-ROOT\n", encoding="utf-8")
+            root.mkdir()
+            (root / "proc/sys/kernel").mkdir(parents=True)
+            (root / "sys/class/dmi/id").mkdir(parents=True)
+            (root / "etc/libcamera").mkdir(parents=True)
+            os.symlink(outside, root / "proc/version")
+            os.symlink(outside, root / "sys/class/dmi/id/product_name")
+            os.symlink(outside, root / "etc/libcamera/configuration.yaml")
+
+            kernel = pi.collect_kernel_posture(root)
+            dmi = pi.collect_dmi(root)
+            lc = pi.collect_libcamera_posture(root, env={})
+            self.assertIsNone(kernel["version"])
+            self.assertEqual(kernel["errors"]["version"], "permission_denied")
+            self.assertNotIn("product_name", dmi["fields"])
+            self.assertEqual(dmi["errors"]["product_name"], "permission_denied")
+            self.assertEqual(lc["active_configuration"]["error"], "permission_denied")
+            with self.assertRaises(PermissionError):
+                pi._open_readonly(root / "proc/version", root=root)
+
+    def test_rsa_verifier_requires_exact_2048_bit_modulus(self):
+        # 1024-bit RSA key must be refused by parse_rsa_spki_der, verify_rsa_sha256_pkcs1v15,
+        # and extract_libcamera_pubkey (.dynsym).
+        p1024 = (3 << 510) + 111
+        q1024 = (3 << 510) + 123
+        n1024 = p1024 * q1024
+        self.assertEqual(n1024.bit_length(), 1024)
+        der1024 = _make_rsa2048_spki_der(n=n1024, e=65537)
+        with self.assertRaises(ValueError):
+            pi.parse_rsa_spki_der(der1024)
+        self.assertFalse(pi.verify_rsa_sha256_pkcs1v15(der1024, b"payload", b"\x00" * 128))
+        elf1024 = _make_elf64_with_symbol(pi.LIBCAMERA_PUBKEY_SYMBOL, der1024)
+        pk, src = pi.extract_libcamera_pubkey(elf1024)
+        self.assertIsNone(pk)
+        self.assertEqual(src, "absent")
+
+    def test_preopen_char_devnode_check_refuses_before_opening(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_node = root / "dev/media0"
+            fake_node.parent.mkdir(parents=True)
+            fake_node.write_bytes(b"regular-file-not-chr")
+            opened: list[Path] = []
+
+            def spy_open(p: Path) -> int:
+                opened.append(p)
+                return pi._open_readonly(p)
+
+            with self.assertRaises(ValueError):
+                pi._read_media_device_topology(fake_node, expected_devt=(250, 0), open_fn=spy_open, verify_chr=True, root=root)
+            with self.assertRaises(ValueError):
+                pi._query_video_caps(fake_node, expected_devt=(81, 0), open_fn=spy_open, verify_chr=True, root=root)
+            with self.assertRaises(ValueError):
+                pi._query_sensor_controls(fake_node, expected_devt=(81, 5), open_fn=spy_open, verify_chr=True, root=root)
+            self.assertEqual(opened, [], "pre-open os.stat must reject non-chr node before open_fn runs")
+
+    def test_yaml_version_scope_module_paths_precedence_and_oversized_sign(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_book2_root(root)
+            cfg = root / "etc/libcamera/configuration.yaml"
+            cfg.parent.mkdir(parents=True)
+
+            # 1) version: 1.0 (float, not exact integer 1) must be ignored by libcamera v0.8.0.
+            cfg.write_text("version: 1.0\nconfiguration:\n  ipa:\n    force_isolation: true\n", encoding="utf-8")
+            lc_v10 = pi.collect_libcamera_posture(root, env={})
+            self.assertFalse(lc_v10["active_configuration"]["version_valid"])
+            self.assertFalse(lc_v10["force_isolation"])
+            self.assertEqual(lc_v10["predicted_ipa_mode"], "threaded")
+
+            # 2) force_isolation: true outside configuration.ipa must be ignored.
+            cfg.write_text(
+                "version: 1\nother:\n  ipa:\n    force_isolation: true\nconfiguration:\n  other:\n    force_isolation: true\n",
+                encoding="utf-8",
+            )
+            lc_scope = pi.collect_libcamera_posture(root, env={})
+            self.assertTrue(lc_scope["active_configuration"]["version_valid"])
+            self.assertFalse(lc_scope["force_isolation"])
+            self.assertEqual(lc_scope["predicted_ipa_mode"], "threaded")
+
+            # 3) configuration.ipa.module_paths takes precedence over default IPA_MODULE_DIR:
+            # an unsigned ipa_ipu3.so in the configured path forces isolated mode even when
+            # /usr/lib/libcamera/ipa/ipa_ipu3.so is properly signed.
+            custom_ipa_dir = root / "opt/custom-ipa"
+            custom_ipa_dir.mkdir(parents=True)
+            unsigned_ipa = _make_elf64_with_symbol("ipaModuleInfo", _pack_ipa_module_info_v08(1, 1, "ipu3"))
+            (custom_ipa_dir / "ipa_ipu3.so").write_bytes(unsigned_ipa)
+            cfg.write_text(
+                "version: 1\nconfiguration:\n  ipa:\n    module_paths:\n      - /opt/custom-ipa\n",
+                encoding="utf-8",
+            )
+            lc_modpath = pi.collect_libcamera_posture(root, env={})
+            self.assertTrue(lc_modpath["ipa_ipu3"]["path"].endswith("/opt/custom-ipa/ipa_ipu3.so"))
+            self.assertFalse(lc_modpath["ipa_ipu3"]["sign_present"])
+            self.assertEqual(lc_modpath["predicted_ipa_mode"], "isolated")
+
+            # Non-empty LIBCAMERA_IPA_MODULE_PATH overrides YAML module_paths.
+            lc_env_override = pi.collect_libcamera_posture(
+                root, env={"LIBCAMERA_IPA_MODULE_PATH": "/usr/lib/libcamera/ipa"}
+            )
+            self.assertTrue(lc_env_override["ipa_ipu3"]["signature_valid"])
+            self.assertEqual(lc_env_override["predicted_ipa_mode"], "threaded")
+
+            # 4) Ambiguous/unparseable configuration.ipa.module_paths fails closed to indeterminate.
+            cfg.write_text(
+                "version: 1\nconfiguration:\n  ipa:\n    module_paths: &anchor_paths\n      - *alias\n",
+                encoding="utf-8",
+            )
+            lc_ambig = pi.collect_libcamera_posture(root, env={})
+            self.assertTrue(lc_ambig["active_configuration"]["module_paths_ambiguous"])
+            self.assertEqual(lc_ambig["predicted_ipa_mode"], "indeterminate_configured_module_paths")
+
+            # 5) Oversized (>4096 B) .sign sidecar sets sign_err="exceeds_read_limit" without crashing.
+            cfg.unlink()
+            (root / "usr/lib/libcamera/ipa/ipa_ipu3.so.sign").write_bytes(b"\x00" * 5000)
+            lc_bigsig = pi.collect_libcamera_posture(root, env={})
+            self.assertFalse(lc_bigsig["ipa_ipu3"]["sign_present"])
+            self.assertEqual(lc_bigsig["ipa_ipu3"]["sign_error"], "exceeds_read_limit")
+            self.assertEqual(lc_bigsig["predicted_ipa_mode"], "isolated")
+
+    def test_narrowed_share_safety_catches_param_error_osrelease_and_dynamic_key_leaks(self):
+        # Narrowed exemptions: modules.*.parameters.* and error fields MUST NOT be exempt.
+        self.assertTrue(
+            pi.validate_share_safe(
+                {"modules": {"ov7251": {"parameters": {"debug": "myhost"}}}},
+                forbidden_literals=("myhost",),
+            )
+        )
+        self.assertTrue(
+            pi.validate_share_safe(
+                {"media_v4l2": {"media_devices": [{"error": "failed on myhost"}]}},
+                forbidden_literals=("myhost",),
+            )
+        )
+        # Custom hostname inside kernel.osrelease MUST be rejected, while known upstream token
+        # ("surface") in 7.3.5-arch1-1-surface passes for host "surface".
+        self.assertTrue(
+            pi.validate_share_safe(
+                {"kernel": {"osrelease": "7.3.5-myhost-custom"}},
+                forbidden_literals=("myhost",),
+            )
+        )
+        self.assertEqual(
+            pi.validate_share_safe(
+                {"kernel": {"osrelease": "7.3.5-arch1-1-surface"}},
+                forbidden_literals=("surface",),
+            ),
+            [],
+        )
+        # Dynamic dictionary keys leaking hostname, UUID, or /home path MUST be rejected
+        # without echoing the offending key text in diagnostics.
+        secret_key = "param_secretbox_1"
+        key_findings = pi.validate_share_safe(
+            {"modules": {"ov7251": {"parameters": {secret_key: "0"}}}},
+            forbidden_literals=("secretbox",),
+        )
+        self.assertTrue(key_findings)
+        for msg in key_findings:
+            self.assertNotIn(secret_key, msg)
+            self.assertNotIn("secretbox", msg)
+
+        uuid_key = "12345678-1234-5678-1234-567812345678"
+        uuid_findings = pi.validate_share_safe(
+            {"acpi_i2c_power": {"i2c_devices": {uuid_key: {"name": "ov7251"}}}}
+        )
+        self.assertTrue(uuid_findings)
+        for msg in uuid_findings:
+            self.assertNotIn(uuid_key, msg)
+
+    def test_yaml_force_isolation_strict_libcamera_bool_semantics(self):
+        # libcamera v0.8.0 ValueNode::Accessor<bool>::get() accepts ONLY exact
+        # case-sensitive "true" / "false"; yes/on/1/True return std::nullopt -> threaded.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_book2_root(root)
+            cfg = root / "etc/libcamera/configuration.yaml"
+            cfg.parent.mkdir(parents=True)
+
+            for non_true in ("yes", "on", "1", "True", "TRUE", "false", "no", "0"):
+                cfg.write_text(
+                    f"version: 1\nconfiguration:\n  ipa:\n    force_isolation: {non_true}\n",
+                    encoding="utf-8",
+                )
+                lc = pi.collect_libcamera_posture(root, env={})
+                self.assertFalse(lc["force_isolation"], f"expected False for {non_true!r}")
+                self.assertEqual(lc["predicted_ipa_mode"], "threaded", f"expected threaded for {non_true!r}")
+
+            for exact_true in ("true", '"true"', "'true'"):
+                cfg.write_text(
+                    f"version: 1\nconfiguration:\n  ipa:\n    force_isolation: {exact_true}\n",
+                    encoding="utf-8",
+                )
+                lc = pi.collect_libcamera_posture(root, env={})
+                self.assertTrue(lc["force_isolation"], f"expected True for {exact_true!r}")
+                self.assertEqual(lc["predicted_ipa_mode"], "isolated", f"expected isolated for {exact_true!r}")
+
+    def test_all_non_dynamic_report_keys_are_in_static_schema_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_book2_root(root)
+            fake_open, fake_ioctl, _, _ = self._make_fake_media_harness(root)
+
+            # Force a module attribute read error when non-root to exercise *_error keys.
+            srcver = root / "sys/module/ov7251/srcversion"
+            os.chmod(srcver, 0o000)
+            try:
+                report = pi.collect_inventory(
+                    root=root,
+                    env={"HOME": "/home/alice", "USER": "alice"},
+                    open_fn=fake_open,
+                    ioctl_fn=fake_ioctl,
+                    verify_chr=False,
+                    # Literals overlapping topology/module static key names must not trigger
+                    # dynamic-key misclassification when those keys are in STATIC_SCHEMA_KEYS.
+                    forbidden_literals=("ancillary", "primary", "interface", "source", "sink", "flags", "srcversion"),
+                )
+            finally:
+                os.chmod(srcver, 0o600)
+
+            missing_static_keys: list[tuple[tuple[str, ...], str]] = []
+
+            def _audit(node: object, schema_path: tuple[str, ...]) -> None:
+                if isinstance(node, dict):
+                    is_dynamic = schema_path in pi.DYNAMIC_KEY_CONTAINER_PATHS
+                    for key, value in node.items():
+                        key_str = str(key)
+                        if not is_dynamic and key_str not in pi.STATIC_SCHEMA_KEYS:
+                            missing_static_keys.append((schema_path, key_str))
+                        child_seg = "*" if is_dynamic else key_str
+                        _audit(value, schema_path + (child_seg,))
+                elif isinstance(node, list):
+                    for item in node:
+                        _audit(item, schema_path + ("*",))
+
+            _audit(report, ())
+            self.assertEqual(missing_static_keys, [])
+            self.assertIn(
+                ("media_v4l2", "media_devices", "*", "topology", "interface_links", "*", "entity_name"),
+                pi.EXACT_NON_PII_LEAF_PATHS,
+            )
+            # Every emitted module attr error key is also registered in STATIC_SCHEMA_KEYS.
+            for attr in ("srcversion", "taint", "version", "initstate", "refcnt", "coresize"):
+                self.assertIn(f"{attr}_error", pi.STATIC_SCHEMA_KEYS)
 
 
 if __name__ == "__main__":

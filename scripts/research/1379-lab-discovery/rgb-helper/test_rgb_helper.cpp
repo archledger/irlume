@@ -1012,30 +1012,44 @@ void sandbox_rejects_symlinks_drops_caps_and_locks_dumpable()
     char dir[] = "/tmp/book2-lab-r14-XXXXXX";
     CHECK(mkdtemp(dir) != nullptr);
     const std::string root = dir;
+    const std::string subdir = root + "/sub";
+    const std::string dir_link = root + "/dirlink";
     const std::string real_file = root + "/real";
+    const std::string nested_file = subdir + "/nested";
     const std::string denied = root + "/denied";
     const std::string link_path = root + "/symlink";
-    for (const std::string &path : {real_file, denied}) {
+    CHECK(mkdir(subdir.c_str(), 0700) == 0);
+    for (const std::string &path : {real_file, nested_file, denied}) {
         const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         CHECK(fd >= 0);
         close(fd);
     }
     CHECK(symlink(real_file.c_str(), link_path.c_str()) == 0);
+    CHECK(symlink(subdir.c_str(), dir_link.c_str()) == 0);
 
-    // install_landlock must refuse any symlink rule with -ELOOP and leave the process unrestricted.
+    // install_landlock must refuse final symlinks, intermediate symlinks (-ELOOP), and
+    // relative / ".." paths (-EINVAL) while leaving the process unrestricted.
     CHECK(exited_with(in_child([&] {
-        const std::vector<PathRule> rules = {{link_path, LANDLOCK_ACCESS_FS_READ_FILE}};
-        if (install_landlock(rules) != -ELOOP)
+        if (install_landlock({{link_path, LANDLOCK_ACCESS_FS_READ_FILE}}) != -ELOOP)
             return 1;
+        if (install_landlock({{dir_link + "/nested", LANDLOCK_ACCESS_FS_READ_FILE}}) != -ELOOP)
+            return 2;
+        if (install_landlock({{"relative/path", LANDLOCK_ACCESS_FS_READ_FILE}}) != -EINVAL)
+            return 3;
+        if (install_landlock({{subdir + "/../real", LANDLOCK_ACCESS_FS_READ_FILE}}) != -EINVAL)
+            return 4;
         const int fd = open(denied.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0)
-            return 2;
+            return 5;
         close(fd);
         return 0;
     }), 0));
 
-    // drop_capabilities clears any inherited sets so require_unprivileged passes, and stays a
-    // SYS_capset-free no-op under F_L once sets are empty.
+    // Confirm SYS_capset is not permitted by F_L, and that drop_capabilities + enter_sandbox
+    // never die with SIGSYS under F_L (returning 0 when empty, clean -EPERM when non-empty).
+    const std::vector<sock_filter> fl_check = launcher_filter();
+    CHECK(run_filter(fl_check, AUDIT_ARCH_X86_64, SYS_capset) != SECCOMP_RET_ALLOW);
+
     CHECK(exited_with(in_child([] {
         if (drop_capabilities() != 0)
             return 1;
@@ -1051,15 +1065,57 @@ void sandbox_rejects_symlinks_drops_caps_and_locks_dumpable()
         sock_fprog prog = {static_cast<unsigned short>(fl.size()), fl.data()};
         if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
             return 6;
-        // Under F_L, SYS_capset is not allowed; drop_capabilities must succeed without calling it.
+        // Under F_L with empty sets, drop_capabilities must succeed without calling SYS_capset.
         if (drop_capabilities() != 0)
             return 7;
         return require_unprivileged() == 0 ? 0 : 8;
     }), 0));
 
+    // Non-empty capability sets under F_L must return clean -EPERM (never SIGSYS from SYS_capset).
+    const book2lab::Reservation res = bound_reservation();
+    CHECK(exited_with(in_child([&] {
+        bool have_nonzero = false;
+        __user_cap_header_struct hdr {};
+        hdr.version = _LINUX_CAPABILITY_VERSION_3;
+        __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] {};
+        if (syscall(SYS_capget, &hdr, caps) == 0 &&
+            (caps[0].effective || caps[0].permitted || caps[0].inheritable ||
+             caps[1].effective || caps[1].permitted || caps[1].inheritable)) {
+            have_nonzero = true;
+        }
+        if (!have_nonzero && unshare(CLONE_NEWUSER) == 0) {
+            hdr = {};
+            hdr.version = _LINUX_CAPABILITY_VERSION_3;
+            __user_cap_data_struct ns_caps[_LINUX_CAPABILITY_U32S_3] {};
+            if (syscall(SYS_capget, &hdr, ns_caps) == 0 &&
+                (ns_caps[0].effective || ns_caps[0].permitted || ns_caps[0].inheritable ||
+                 ns_caps[1].effective || ns_caps[1].permitted || ns_caps[1].inheritable)) {
+                have_nonzero = true;
+            }
+        }
+        if (!have_nonzero)
+            return 0;
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+            return 10;
+        std::vector<sock_filter> fl = launcher_filter();
+        if (fl.empty())
+            return 11;
+        sock_fprog prog = {static_cast<unsigned short>(fl.size()), fl.data()};
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+            return 12;
+        if (drop_capabilities() != -EPERM)
+            return 13;
+        if (enter_sandbox(res, 1) != -EPERM)
+            return 14;
+        return 0;
+    }, false), 0));
+
     unlink(link_path.c_str());
+    unlink(dir_link.c_str());
+    unlink(nested_file.c_str());
     unlink(real_file.c_str());
     unlink(denied.c_str());
+    rmdir(subdir.c_str());
     rmdir(root.c_str());
 }
 

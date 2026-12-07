@@ -487,6 +487,32 @@ class VerifyG1StackTamperRejectionTests(unittest.TestCase):
             self.assertTrue(any("2026-12-07" in f and "U+2014" in f for f in findings), findings)
             self.assertTrue(any("2026-12-07" in f and "prohibited overclaim" in f for f in findings), findings)
 
+    def test_pre_g3q_markers_require_negative_context_and_ignore_comments_and_fences(self):
+        # Stripping the negative lead-in ("This specification **does not**:") while keeping the
+        # bullet list must fail REQUIRED_PRE_G3Q_MARKERS.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            pre_spec = root / vgs.PRE_G3Q_SPEC_REL
+            original = pre_spec.read_text(encoding="utf-8")
+            stripped = original.replace("This specification **does not**:", "This specification covers:")
+            self.assertNotEqual(stripped, original)
+            pre_spec.write_text(stripped, encoding="utf-8")
+            findings = vgs.check_g1_documents(root)
+            self.assertTrue(any("explicit negative non-authorization" in f for f in findings), findings)
+
+        # Hiding a required marker inside an HTML comment or fenced code block must fail.
+        for wrapper in ("<!--\n{}\n-->", "```text\n{}\n```"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _copy_g1_subset(root)
+                pre_spec = root / vgs.PRE_G3Q_SPEC_REL
+                text = pre_spec.read_text(encoding="utf-8")
+                hidden = text.replace("O_RDONLY", "READONLY_ONLY") + "\n" + wrapper.format("O_RDONLY") + "\n"
+                pre_spec.write_text(hidden, encoding="utf-8")
+                findings = vgs.check_g1_documents(root)
+                self.assertTrue(any("O_RDONLY" in f for f in findings), (wrapper, findings))
+
     def test_rgb_phase_files_are_mandatory_in_audited_digests(self):
         self.assertEqual(len(vgs.MANDATORY_AUDITED_FILES), 44)
         self.assertEqual(len(vgs.discover_lab_stack_files(REPO)), 119)

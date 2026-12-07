@@ -60,7 +60,7 @@ Closing Precondition #1 (owner G1 approval) does **not** authorize Rung 5. Preco
 
 - **Precondition #2 (Proposal):** Separately approved execution and review of a passive inventory on the exact `Surface_Book_1832` i5-7300U unit.
 - **Precondition #3 (Proposal):** Built and audited real-unit Book 2 boot image, real-kernel `ipu3-cio2`/`ipu3-imgu`/`ov7251` tracefs observer patches, persistent rollback-witness storage selection, and attended G3q recovery protocol.
-- **Precondition #4 (Execution, non-arming):** Authorized hardware documentation + calibrated measurement of STROBE standby/power-up pad levels and the emitter driver IC + separately reviewed independent non-arming barrier (or explicit Precondition #7 owner decision on the sealed-chassis fork).
+- **Precondition #4 (Execution, non-arming):** Authorized hardware documentation + calibrated measurement of STROBE standby/power-up pad levels and the emitter driver IC + separately reviewed independent non-arming barrier.
 - **Precondition #5 (Execution, armed):** Designed, reviewed, and verified **independent physical end-of-emission cutoff** (does not exist today).
 - **Precondition #6 (Execution, armed):** Designed, reviewed, and verified **calibrated independent optical detector** and continuous monitoring protocol (does not exist today).
 - **Precondition #7 (Approval):** Separate owner approval of the exact runnable B12 / G3q protocol.

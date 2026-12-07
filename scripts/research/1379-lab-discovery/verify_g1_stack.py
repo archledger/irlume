@@ -183,8 +183,13 @@ REQUIRED_PRE_G3Q_MARKERS = (
     ("explicit absence of physical cutoff", re.compile(r"no\s+independent\s+physical\s+end-of-emission\s+cutoff", re.I)),
     ("explicit absence of calibrated optical detector", re.compile(r"no\s+calibrated\s+independent\s+optical\s+detector", re.I)),
     (
-        "explicit non-contact with reporter",
-        re.compile(r"(?:not|never|zero|-\s+authorize)[^\n]{0,60}contact(?:ing)?\s+(?:with\s+)?the\s+reporter", re.I),
+        "explicit negative non-authorization of Rung 5, passive inventory, device access, and reporter contact",
+        re.compile(
+            r"\*{0,2}does\s+\*{0,2}not\*{0,2}:?\s*(?:authorize|\n\s*\n?\s*-\s+authorize)\s+Rung\s+5\s*\(B12\s*/\s*G3q\)"
+            r"[\s\S]{0,160}passive\s+hardware\s+inventory[\s\S]{0,120}device\s+access"
+            r"[\s\S]{0,600}contact(?:ing)?\s+the\s+reporter",
+            re.I,
+        ),
     ),
 )
 
@@ -670,19 +675,19 @@ def check_g1_documents(
     for doc in (plan, spec):
         if not doc.is_file():
             continue
-        text = doc.read_text(encoding="utf-8")
+        prose = _strip_fences_and_comments(doc.read_text(encoding="utf-8"))
         rel = doc.resolve().relative_to(repo.resolve()).as_posix()
         for label, pattern in REQUIRED_G1_MARKERS:
-            if not pattern.search(text):
+            if not pattern.search(prose):
                 findings.append(f"{rel}: missing required G1 safety/scope marker: {label}")
 
     for doc in (pre_g3q_plan, pre_g3q_spec):
         if not doc.is_file():
             continue
-        text = doc.read_text(encoding="utf-8")
+        prose = _strip_fences_and_comments(doc.read_text(encoding="utf-8"))
         rel = doc.resolve().relative_to(repo.resolve()).as_posix()
         for label, pattern in REQUIRED_PRE_G3Q_MARKERS:
-            if not pattern.search(text):
+            if not pattern.search(prose):
                 findings.append(f"{rel}: missing required Pre-G3q safety/scope marker: {label}")
 
     if spec.is_file():

@@ -92,7 +92,7 @@ Every fact in this review belongs strictly to one of four provenance tiers. Neve
 
 ## 2. Exact Instrumented Stack Audit and Cryptographic Inventory
 
-Every pinned upstream commit and the 43 audited runtime, build, patch, simulator, sandbox, supervisor, and worker input files in the Rung 1 through Rung 3 lab stack at `fae6ef48` are recorded below and machine-verified by [`verify_g1_stack.py`](../../../scripts/research/1379-lab-discovery/verify_g1_stack.py). Any unreviewed edit to any of those 43 audited stack inputs causes `test_verify_g1_stack.py` to fail until re-audited. (`verify_g1_stack.py` and `test_verify_g1_stack.py` are the offline verification harness itself, governed by signed PR review, B11 allowlist guards, and Rung 3 CI discovery rather than self-hashing.)
+Every pinned upstream commit and the entire Rung 1 through Rung 3 lab stack at `fae6ef48` (**114 locked files total**: **43 core security-critical files** audited line by line in Sections 2.3 through 2.5 plus **71 supporting runtime, build, contract, runner, fixture, workflow, and test files** covering the remainder of `scripts/research/1379-lab-{boot,capture,discovery}/` and `.github/workflows/book2-lab.yml`) are recorded below and machine-verified by [`verify_g1_stack.py`](../../../scripts/research/1379-lab-discovery/verify_g1_stack.py). Any unreviewed edit to any of the 114 locked files, or any unlisted file added anywhere under `scripts/research/1379-lab-{boot,capture,discovery}/`, causes `test_verify_g1_stack.py` to fail until re-audited. (`verify_g1_stack.py` and `test_verify_g1_stack.py` are the offline verification harness itself, governed by signed PR review, B11 allowlist guards, and Rung 3 CI discovery rather than self-hashing.)
 
 ### 2.1 Pinned Upstream Inputs
 
@@ -117,52 +117,125 @@ Offline verification pins all four upstream digests above against `verify_g1_sta
 
 ### 2.2 Audited Repository Stack Digests
 
+The table below distinguishes the **43 core line-audited files** (`Core (line-audited)`) examined in Sections 2.3 through 2.5 from the **71 supporting files** (`Supporting (tree-locked)`) locked by the full-tree SHA-256 inventory across `scripts/research/1379-lab-{boot,capture,discovery}/` and `.github/workflows/book2-lab.yml` (`114` locked files total; only `verify_g1_stack.py` and `test_verify_g1_stack.py` are excluded as the non-self-hashing harness).
+
 <!-- g1-stack-digests:start -->
-| Repository Path | Component | SHA-256 |
+| Repository Path | Audit Tier / Role | SHA-256 |
 | --- | --- | --- |
-| `scripts/research/1379-lab-discovery/lab_cio2.py` | CIO2 patch boundary verifier | `02fbcdae06d5813dc2a28004818d75eb776f3212d9345bcb2ad2afbeb3891412` |
-| `scripts/research/1379-lab-discovery/kernel-discovery.config` | Guest kernel config fragment | `be838c362b3c9bd827a357e5045d2ce4aa9c3a49db94a6222000c02f7a5647e2` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/cio2-instrumentation.patch` | CIO2 stage-record instrumentation | `9a9fe0b84e339109fbea631a6e33987455494b54685de8eca688bae0bcbe0f8f` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/cio2-port.patch` | CIO2 simulator HAL port patch | `c598fe29065e3b295c69424bacb612855bf9711741c8616068f93d42dba95c4c` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_cio2_hw.c` | Simulated CIO2 MMIO/DMA HAL | `5e0ad891d5f0c3a313e4c57ae29d734613b73992a351c640f1fa8c27dd91fe07` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_hw.h` | Simulator HAL declarations | `c480a09680cbeadef6a9963e1095a6355ac66a6d42050b03c5f1eb31643934f6` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_imgu.c` | Behavioral ImgU model | `6ab8a1efbb2a95360062427cc51e2d54725e600da753652f421d857879f39b28` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_sensor.c` | Synthetic sensor & modeled optics | `214adb24c9e48c9a342a56558cffd0966e8eccc25aa42c41901dc2fd07c5c54e` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_sim.c` | Simulator top-level & fault controls | `8863aed0ade8d502a0118a181cdd122a3104a71efb0d6a9ceac055a6fa648ebe` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_log.c` | Simulator debugfs ring & media ops | `7b6afc1f14cd5436a14712b409eb8af111a83adf5109358943af9be154a2c152` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_log.h` | Simulator log declarations | `65f7d4b931d17b6543734338789acf3e9ab6f43754b82ed74603bf06ba0dfd52` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/Kconfig` | Simulator Kconfig | `0effbe185edef603e5edf6b72e3b14af20fff4e84d2b645b588a42454fb54719` |
-| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/Makefile` | Simulator Makefile (GPL-2.0) | `d0de8b4ff986eb4fc2a6e2c4c8f202dc6d89c3e22e4917401786b229cd045858` |
-| `scripts/research/1379-lab-discovery/libcamera/book2-lab.patch` | libcamera v0.8.0 lab guard patch | `47857132245a087ad0bbc009f6be2b3bde4765521e4af9978e41f16bb5e6bc48` |
-| `scripts/research/1379-lab-discovery/libcamera/lab_guard.h` | libcamera guard header | `f75fb3ca7f892cdb57283c639230e822e84f1770961d0b6bd113fb50ece2096c` |
-| `scripts/research/1379-lab-discovery/libcamera/lab_guard.cpp` | libcamera guard implementation | `bed7b341c52a3796eefe8664cd4f30f44d81ecf1663375c269f4a7702f4b59ab` |
-| `scripts/research/1379-lab-discovery/lab/lab_contract.h` | Reservation & GuardCore header | `efba62a8f3731255bb991c71cb56386ffdaff62bd9db5ebf9f98b64c2b1b43dc` |
-| `scripts/research/1379-lab-discovery/lab/lab_contract.cpp` | Reservation, GuardCore & RGB judge | `7751dc67104ebd8f37e93599d9d4705cf5d3970dc8c840f3355218d1723e047d` |
-| `scripts/research/1379-lab-discovery/lab/discovery_requests.h` | Allowed V4L2/MC ioctl table | `334af5b3c6fc2e4a98e6a4be5c57ea21c56630cbab80c76441747721a24b5ed1` |
-| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper.cpp` | Single-burst RGB helper | `0ef71fded72b8a5c931a5cf1857bf171ce78420e1fda6365889f17a02ecc8c4b` |
-| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_sandbox.h` | Seccomp/Landlock sandbox header | `b118f5c72700c58367968e2809fbc5eb7b6be8887cc0a0b7eca1899ec82049c8` |
-| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_sandbox.cpp` | `F_H`/`F_L`/`F_W` BPF & Landlock | `c3e378af8096614b0e8fa8f8b91199867be2db4b070cae5334cd695792f022cb` |
-| `scripts/research/1379-lab-discovery/guest/discovery_supervisor.cpp` | Guest PID 1 supervisor | `633be890810f2989ee0ed28f9943051657d79e1abc64cf809a5ee20261213c0d` |
-| `scripts/research/1379-lab-discovery/contract/front.contract` | Synthetic lab graph contract | `4f5f9346f131a3c093949ba0d458eec9169445fd789c4bb1c9e2b51afa5bc565` |
-| `scripts/research/1379-lab-discovery/build_discovery_guest.sh` | Pinned guest image builder | `7adfd3f0644258c06a86a4b37ea89e3d0e8ef762e2f9f45b2c4b3a4ce614b4f4` |
-| `scripts/research/1379-lab-boot/guest/cgroup_device.c` | cgroup v2 BPF device policy | `6928b25785236068e1bb480721fe1892b20229dc5a5f7c7d7991782942b3a37e` |
-| `scripts/research/1379-lab-capture/Cargo.toml` | Lab capture crate manifest | `7d7a437cc924538d2a71127b150ded331556272131454e576b9bb943aee60730` |
-| `scripts/research/1379-lab-capture/Cargo.lock` | Lab capture crate lockfile | `f2741e77869a6e74698348a0fb696c09ec5b9845049ccc6fa149e9bc1bef5892` |
-| `scripts/research/1379-lab-capture/guards.py` | B11 zero-product-reachability guards | `628fa6b653bf956411164a79bd261cbf0e8c6a2f8353c4c0f69af912f525de25` |
-| `scripts/research/1379-lab-capture/examples/capture_worker.rs` | Guest worker entrypoint | `3e5543a9ef399e7676421ec0698b01946b2d97e3814a0969046bcee26dbe88d4` |
-| `scripts/research/1379-lab-capture/examples/rgb_phase.rs` | Guest RGB phase launcher entrypoint | `7e52807c93036787b9ef866bb3d28f6bd71a29fd51f94585fc2f39fa9a2bf930` |
-| `scripts/research/1379-lab-capture/src/worker.rs` | Worker harness & `Exit::Hold` park | `a2ed3750aeadf22a24f7ca53b74ff86ff51b963fe8e34f80bdea6ecb378a0b70` |
-| `scripts/research/1379-lab-capture/src/rgb_phase.rs` | RGB phase launcher & memfd summary | `bfd2e5c01910c73859d9524a4c9a54ea8376cc21faa586599f9bab676ddbf377` |
-| `scripts/research/1379-lab-capture/src/operation.rs` | Sequential schedule & hold state | `f7f000f9eea7942d462df56fe87d7b3119fbb215c733acb792c0c0f47aa8bf72` |
-| `scripts/research/1379-lab-capture/src/journal.rs` | Synced `*at` attempt/arm journal | `58a13d08d95934a97479b0febe9cda748bd756a52eb8b9e6b8b61d29647e24f5` |
-| `scripts/research/1379-lab-capture/src/receipts.rs` | Digest-only receipt writer | `9acecfbc2cb6ca1f25f1a917067e36213e63acc31b919805116ce12b04138ff3` |
-| `scripts/research/1379-lab-capture/src/ip3y.rs` | 10-bit `ip3y` decoder | `ec18d38f41d5fe8ed4170eaf26cdc4d65b1c0970f0a06037393519458213937d` |
-| `scripts/research/1379-lab-capture/src/ir/bind.rs` | IR node bind & strobe preflight | `cb3bbc9535438e41e7348d708c49ef01b69246b997fb8e3280b72c2d70b95fd9` |
-| `scripts/research/1379-lab-capture/src/ir/burst.rs` | IR streaming arm/disarm state | `59c4191af8bb665fea60d9348b2f16fbdd3311690c4425891d3c585881abc169` |
-| `scripts/research/1379-lab-capture/src/ir/finish.rs` | IR teardown & link restoration | `d44a8156b22f362aef61cf1181e123e1d2466171a192710ce4c80361feb0fc35` |
-| `scripts/research/1379-lab-capture/src/helper/spawn.rs` | Helper path check, `pidfd` & kill | `45d1c8d9c1a428eee483215403e3750aa4f438493e4e0e3a52ec3bea49b3af0e` |
-| `scripts/research/1379-lab-capture/src/helper/memfd.rs` | Two-stage sealed output memfd | `355329ca3ae6eeaa08ccff8ac8f768eaaecea33724b018f121bb0dbe4f7ed726` |
-| `scripts/research/1379-lab-capture/src/dev/sys.rs` | Bracketed kernfs device open | `9338d426f22a5e4b39c466e583da7587abe69c904aa2c004ddc0f6271b156c0a` |
+| `.github/workflows/book2-lab.yml` | Supporting (tree-locked): Rung 3 QEMU TCG CI workflow | `c8997c88955f32c3a234d69a6d1e96f948c4ce4f4515b8cbf390dfa964cbdc76` |
+| `scripts/research/1379-lab-boot/README.md` | Supporting (tree-locked): Lab module documentation | `d61fe597eda1f951d3b1e5dc34e7c858f88a2f06cc5efbe505da6083adcce6e5` |
+| `scripts/research/1379-lab-boot/build_guest.sh` | Supporting (tree-locked): Boot guest builder script | `1d18915749245e13d9e36b61665b61c969f7a100b35c6ad944458daaea87a492` |
+| `scripts/research/1379-lab-boot/guest/cgroup_device.c` | Core (line-audited): cgroup v2 BPF device policy | `6928b25785236068e1bb480721fe1892b20229dc5a5f7c7d7991782942b3a37e` |
+| `scripts/research/1379-lab-boot/guest/device_policy.c` | Supporting (tree-locked): Guest binary / boot test source | `9127033708b8c9ac53f9fe41c33ebedc28a6c716c7f6070457d1ce12f0cc1bfe` |
+| `scripts/research/1379-lab-boot/guest/init.c` | Supporting (tree-locked): Guest binary / boot test source | `b53b910f3be4b0a22b4044e363d82153d947a2323986d74a97cbe2f8f1111eee` |
+| `scripts/research/1379-lab-boot/guest/lab.h` | Supporting (tree-locked): Guest binary / boot test source | `25c6d531ba43b9a8bf6d4aa1df990cee969d85b8837e0899aad783132f8246b0` |
+| `scripts/research/1379-lab-boot/guest/worker.c` | Supporting (tree-locked): Guest binary / boot test source | `8a5d38abde215135c46bb2b9a88300891d0aece29b1a7926e19112e5045d2fca` |
+| `scripts/research/1379-lab-boot/kernel.config` | Supporting (tree-locked): Boot guest kernel config | `f4f50522e674d35bfaf0c39cec907ef9f5499adf1018986c62f58e3b4e516926` |
+| `scripts/research/1379-lab-boot/run_guest.py` | Supporting (tree-locked): Lab runner / verifier script | `3dc6f2f94995ef44f3adf94c54843c47487905a56b229ff83ed859bb993fef2d` |
+| `scripts/research/1379-lab-boot/test_run_guest.py` | Supporting (tree-locked): Host unit test suite | `a86f18a750687dca8c4bb242ef7b4106e51f54ccd28982620e96e6cd0f7a45d5` |
+| `scripts/research/1379-lab-capture/.gitignore` | Supporting (tree-locked): Lab crate ignore rules | `b17a6bc18c322dbe28555bf47027e23e60616fef88e076b1a4be43e9f1d79c8d` |
+| `scripts/research/1379-lab-capture/Cargo.lock` | Core (line-audited): Lab capture crate lockfile | `f2741e77869a6e74698348a0fb696c09ec5b9845049ccc6fa149e9bc1bef5892` |
+| `scripts/research/1379-lab-capture/Cargo.toml` | Core (line-audited): Lab capture crate manifest | `7d7a437cc924538d2a71127b150ded331556272131454e576b9bb943aee60730` |
+| `scripts/research/1379-lab-capture/README.md` | Supporting (tree-locked): Lab module documentation | `81242741dfc55115813e3730a5b163cf771593962f73c7556b6e425a81c159fd` |
+| `scripts/research/1379-lab-capture/examples/capture_worker.rs` | Core (line-audited): Guest worker entrypoint | `3e5543a9ef399e7676421ec0698b01946b2d97e3814a0969046bcee26dbe88d4` |
+| `scripts/research/1379-lab-capture/examples/rgb_phase.rs` | Core (line-audited): Guest RGB phase launcher entrypoint | `7e52807c93036787b9ef866bb3d28f6bd71a29fd51f94585fc2f39fa9a2bf930` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/bad-nonce.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `aaa7ca4c107e9cdbbf8ed4cc6e9600e70977f94af6a654486621799caef84196` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/duplicate-record.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `37732b0a8ecefe48d39ba94b1cafe43aa21329cdec4e5491f7ea04dd757adee1` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/helper-bound.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `7521b03742566e3c96ecf3ededbd7267f3d011f5b590b3da410bfc587bd6f173` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/helper-unpaired.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `eb14d3b13bfc86ef0f87d031596ac83ff42553ccddebf66a7d515fbf690f35f8` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/helper-wrong-path.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `7531fbfd0eb8c27065480df31783b70536dea90454f0d3afbb500f825865c026` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/ir-route.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `1b510e534669566290606a1f17e789b1d5cc5eba86e8b7b56ae22225975f3ae0` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/ir-unbound.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `f1ad4b71b76af70d4e4070e46384bfda55652537ef41c53334a84808393be539` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/no-front.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `9852fd83b2aec044b02441bb9db35019b973e976060427874856df754b99607d` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/phase-conflict.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `452be2c41ecd21bfa2b2e1fd65a85775fbd48d957b07531a5c53f1c252f324b8` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/phase-effects.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `f14fb8c3d4628f8c576f0d9e1fb5fcdbe4f528dc03ba770f4090242920c321a8` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/phase-missing.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `4d08f233d4e59d7cdae2c83e3b9229947e41b098549a5dee1a25151fbc64d8ab` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/valid-b03.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `cf087750cf617040ce416ec742f2cad0382433d52e3b6db1cbc11c61f3846d74` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/valid-lab.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `60967cfa1156854674bbd2e6d2febd39bf45794fec2ec53ac9964e9882cc3f94` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/validity.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `20c1f4d190f639ab93686bf72f6f5e835e20c8b3d4919f123c9d265df5377896` |
+| `scripts/research/1379-lab-capture/fixtures/reservation/whitespace-line.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `ea24d0ac1f8759a1bc242d6f465133f2d59f759c9c4c98f755380f7182a5547e` |
+| `scripts/research/1379-lab-capture/fixtures/rgb-memfd-golden.sha256` | Supporting (tree-locked): Lab contract/oracle fixture | `a9c8148f50af520b88833e7fe837470bc82a65db1d96724872f8c2c0a2e39c2b` |
+| `scripts/research/1379-lab-capture/fixtures/uapi-host.txt` | Supporting (tree-locked): Lab contract/oracle fixture | `bcd26ebf01516d7b1e0293ff7606e6325d8b06de44922c51519f97c801d3f907` |
+| `scripts/research/1379-lab-capture/guards.py` | Core (line-audited): B11 zero-product-reachability guards | `628fa6b653bf956411164a79bd261cbf0e8c6a2f8353c4c0f69af912f525de25` |
+| `scripts/research/1379-lab-capture/native/check_uapi.sh` | Supporting (tree-locked): Host UAPI witness / C++ oracle | `e63308aff1482f0c453e13bbe74a6ee08ac609dcd0393fd3c50799d9624afdfc` |
+| `scripts/research/1379-lab-capture/native/reservation_oracle.cpp` | Supporting (tree-locked): Host UAPI witness / C++ oracle | `61a269dad8b87cc3cc45489ffea27875b67d0f8d8859faf3c6d29e1b59fd483f` |
+| `scripts/research/1379-lab-capture/native/uapi_witness.c` | Supporting (tree-locked): Host UAPI witness / C++ oracle | `e0347ff09e9a955d578673868a28a829591328d72c0e1ec41cd4791890f48ba9` |
+| `scripts/research/1379-lab-capture/run_host.py` | Supporting (tree-locked): Lab runner / verifier script | `a8c8881acaa753e79d76dc3725ec83eaf43707a5a18baf821d99ec5afa3b6a99` |
+| `scripts/research/1379-lab-capture/src/channel.rs` | Supporting (tree-locked): Lab capture crate support module | `afd3fcc41dd5489464469e14b5015a51328ceae5bc6ccca52c5b3641d23485d5` |
+| `scripts/research/1379-lab-capture/src/dev/fake.rs` | Supporting (tree-locked): Device abstraction / fake backend | `c763224d50dda59961ae53589a1ad44c8daf7a75c0808a8cfb8dfb33ab5abd11` |
+| `scripts/research/1379-lab-capture/src/dev/mod.rs` | Supporting (tree-locked): Device abstraction / fake backend | `263bf3d8a07521e271ce8bdc2a37286a67f07ff9db1fd55ece72973f16dfa769` |
+| `scripts/research/1379-lab-capture/src/dev/sys.rs` | Core (line-audited): Bracketed kernfs device open | `9338d426f22a5e4b39c466e583da7587abe69c904aa2c004ddc0f6271b156c0a` |
+| `scripts/research/1379-lab-capture/src/helper/memfd.rs` | Core (line-audited): Two-stage sealed output memfd | `355329ca3ae6eeaa08ccff8ac8f768eaaecea33724b018f121bb0dbe4f7ed726` |
+| `scripts/research/1379-lab-capture/src/helper/mod.rs` | Supporting (tree-locked): RGB helper protocol / module wiring | `44a9086e1d48a46ed0ff1d53ee41f56f87ff56c53ab33979aebcc52754a7e6dc` |
+| `scripts/research/1379-lab-capture/src/helper/protocol.rs` | Supporting (tree-locked): RGB helper protocol / module wiring | `caec69a061e41964642f5ef168b289ea8639e7163db0a35ad5e27eacc6638802` |
+| `scripts/research/1379-lab-capture/src/helper/spawn.rs` | Core (line-audited): Helper path check, pidfd & kill | `45d1c8d9c1a428eee483215403e3750aa4f438493e4e0e3a52ec3bea49b3af0e` |
+| `scripts/research/1379-lab-capture/src/ip3y.rs` | Core (line-audited): 10-bit ip3y decoder | `ec18d38f41d5fe8ed4170eaf26cdc4d65b1c0970f0a06037393519458213937d` |
+| `scripts/research/1379-lab-capture/src/ir/bind.rs` | Core (line-audited): IR node bind & strobe preflight | `cb3bbc9535438e41e7348d708c49ef01b69246b997fb8e3280b72c2d70b95fd9` |
+| `scripts/research/1379-lab-capture/src/ir/burst.rs` | Core (line-audited): IR streaming arm/disarm state | `59c4191af8bb665fea60d9348b2f16fbdd3311690c4425891d3c585881abc169` |
+| `scripts/research/1379-lab-capture/src/ir/finish.rs` | Core (line-audited): IR teardown & link restoration | `d44a8156b22f362aef61cf1181e123e1d2466171a192710ce4c80361feb0fc35` |
+| `scripts/research/1379-lab-capture/src/ir/mod.rs` | Supporting (tree-locked): IR adapter module wiring | `01abb73978b8b7dfb090bb7d7a8096f172d41ac87a7e6b9fea480cf8c5ac7426` |
+| `scripts/research/1379-lab-capture/src/journal.rs` | Core (line-audited): Synced *at attempt/arm journal | `58a13d08d95934a97479b0febe9cda748bd756a52eb8b9e6b8b61d29647e24f5` |
+| `scripts/research/1379-lab-capture/src/lib.rs` | Supporting (tree-locked): Lab capture crate support module | `265e324f2e3199a9c68dd87bdd9546b07daf1a46483ed7eae226a19776f047cb` |
+| `scripts/research/1379-lab-capture/src/operation.rs` | Core (line-audited): Sequential schedule & hold state | `f7f000f9eea7942d462df56fe87d7b3119fbb215c733acb792c0c0f47aa8bf72` |
+| `scripts/research/1379-lab-capture/src/receipts.rs` | Core (line-audited): Digest-only receipt writer | `9acecfbc2cb6ca1f25f1a917067e36213e63acc31b919805116ce12b04138ff3` |
+| `scripts/research/1379-lab-capture/src/reservation.rs` | Supporting (tree-locked): Lab capture crate support module | `a19eb047303ed745fa9c40c8921e1fdce771c0c551715932335d055abe59fd63` |
+| `scripts/research/1379-lab-capture/src/rgb_phase.rs` | Core (line-audited): RGB phase launcher & memfd summary | `bfd2e5c01910c73859d9524a4c9a54ea8376cc21faa586599f9bab676ddbf377` |
+| `scripts/research/1379-lab-capture/src/sha256.rs` | Supporting (tree-locked): Lab capture crate support module | `9f8b17f934de12a571d6ec31df56b67b93a0aa817465ab30d5ef931d82e6311e` |
+| `scripts/research/1379-lab-capture/src/testing.rs` | Supporting (tree-locked): Lab capture crate support module | `8f620a073d429d742ff0d643911b5da859dbf9306dd6504cf6475f79cdab5ee9` |
+| `scripts/research/1379-lab-capture/src/topology.rs` | Supporting (tree-locked): Lab capture crate support module | `e2c39df5ab393cfef0e8ea8dcf4a0d2d41c5aa903a0e5099ade5a91fb936806b` |
+| `scripts/research/1379-lab-capture/src/uapi/media.rs` | Supporting (tree-locked): Linux UAPI struct bindings | `6383619f66b7c598f837b79476e0e3fc2c01eb9d8a61759880c86325fca63c53` |
+| `scripts/research/1379-lab-capture/src/uapi/mod.rs` | Supporting (tree-locked): Linux UAPI struct bindings | `0ed0c2a8d14ffae334d9c87bdb2bd58b30640b521fe30a76566bec54bfa47775` |
+| `scripts/research/1379-lab-capture/src/uapi/subdev.rs` | Supporting (tree-locked): Linux UAPI struct bindings | `85df5dde4a645478a4cfee4503ad5cd7b703d3369f6a7afff7ec0f7eeb6948e3` |
+| `scripts/research/1379-lab-capture/src/uapi/videodev2.rs` | Supporting (tree-locked): Linux UAPI struct bindings | `6214a03787ce97f6c5d9ba465b78c9b2566cf0a0c6115914c5dfbb6ea39d8031` |
+| `scripts/research/1379-lab-capture/src/worker.rs` | Core (line-audited): Worker harness & Exit::Hold park | `a2ed3750aeadf22a24f7ca53b74ff86ff51b963fe8e34f80bdea6ecb378a0b70` |
+| `scripts/research/1379-lab-capture/test_guards.py` | Supporting (tree-locked): Host unit test suite | `7eb3daf6985216471914482c034920c5000fdfe332764869648730c747607a99` |
+| `scripts/research/1379-lab-capture/test_run_host.py` | Supporting (tree-locked): Host unit test suite | `962a8f62c22ece237a4604147f5c371628f6a94181265752638464fbf9163426` |
+| `scripts/research/1379-lab-discovery/README.md` | Supporting (tree-locked): Lab module documentation | `45a5531cac77fa5d027be0114d109839a656bb4d1b7a0c6ee6646a49730812ea` |
+| `scripts/research/1379-lab-discovery/build_discovery_guest.sh` | Core (line-audited): Pinned guest image builder | `7adfd3f0644258c06a86a4b37ea89e3d0e8ef762e2f9f45b2c4b3a4ce614b4f4` |
+| `scripts/research/1379-lab-discovery/ci_book2_lab.py` | Supporting (tree-locked): Lab runner / verifier script | `30bae8d6e24869791d8396e94fc44f260b198cb4df045169e97f19537b0466fe` |
+| `scripts/research/1379-lab-discovery/contract/expected-effects.txt` | Supporting (tree-locked): Expected lab effects / stream contract | `a08807982950804fe2603b5b3884fe33213d5bcd63f56b254bd24bf719509526` |
+| `scripts/research/1379-lab-discovery/contract/expected-stream.txt` | Supporting (tree-locked): Expected lab effects / stream contract | `1ab5f3791638c2538f8a49b651f720986954701fe5e5ac22c082d145dea09722` |
+| `scripts/research/1379-lab-discovery/contract/front.contract` | Core (line-audited): Synthetic lab graph contract | `4f5f9346f131a3c093949ba0d458eec9169445fd789c4bb1c9e2b51afa5bc565` |
+| `scripts/research/1379-lab-discovery/guest/discovery_supervisor.cpp` | Core (line-audited): Guest PID 1 supervisor | `633be890810f2989ee0ed28f9943051657d79e1abc64cf809a5ee20261213c0d` |
+| `scripts/research/1379-lab-discovery/guest/discovery_worker.cpp` | Supporting (tree-locked): Guest binary / boot test source | `49eeb99d3d56e2b89c68d79349fcaa1f562d0b14b8f408a6f89e70bcaadd79f4` |
+| `scripts/research/1379-lab-discovery/guest/ir_stub.c` | Supporting (tree-locked): Guest binary / boot test source | `7cd817b7795a949745de508ec9cd1043b542c5ebab3e0f9a0007fa665cd69061` |
+| `scripts/research/1379-lab-discovery/guest/stream_worker.cpp` | Supporting (tree-locked): Guest binary / boot test source | `0efabfbae7a9b8f6e5f5e047ba14d8fb88c3b9ea3fe3c4dd9c11275008064118` |
+| `scripts/research/1379-lab-discovery/kernel-discovery.config` | Core (line-audited): Guest kernel config fragment | `be838c362b3c9bd827a357e5045d2ce4aa9c3a49db94a6222000c02f7a5647e2` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/Kconfig` | Core (line-audited): Simulator Kconfig | `0effbe185edef603e5edf6b72e3b14af20fff4e84d2b645b588a42454fb54719` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/Makefile` | Core (line-audited): Simulator Makefile (GPL-2.0) | `d0de8b4ff986eb4fc2a6e2c4c8f202dc6d89c3e22e4917401786b229cd045858` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_cio2_hw.c` | Core (line-audited): Simulated CIO2 MMIO/DMA HAL | `5e0ad891d5f0c3a313e4c57ae29d734613b73992a351c640f1fa8c27dd91fe07` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_hw.h` | Core (line-audited): Simulator HAL declarations | `c480a09680cbeadef6a9963e1095a6355ac66a6d42050b03c5f1eb31643934f6` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_imgu.c` | Core (line-audited): Behavioral ImgU model | `6ab8a1efbb2a95360062427cc51e2d54725e600da753652f421d857879f39b28` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_log.c` | Core (line-audited): Simulator debugfs ring & media ops | `7b6afc1f14cd5436a14712b409eb8af111a83adf5109358943af9be154a2c152` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_log.h` | Core (line-audited): Simulator log declarations | `65f7d4b931d17b6543734338789acf3e9ab6f43754b82ed74603bf06ba0dfd52` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_sensor.c` | Core (line-audited): Synthetic sensor & modeled optics | `214adb24c9e48c9a342a56558cffd0966e8eccc25aa42c41901dc2fd07c5c54e` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/book2_lab_sim.c` | Core (line-audited): Simulator top-level & fault controls | `8863aed0ade8d502a0118a181cdd122a3104a71efb0d6a9ceac055a6fa648ebe` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/cio2-instrumentation.patch` | Core (line-audited): CIO2 stage-record instrumentation | `9a9fe0b84e339109fbea631a6e33987455494b54685de8eca688bae0bcbe0f8f` |
+| `scripts/research/1379-lab-discovery/kernel/book2-lab-sim/cio2-port.patch` | Core (line-audited): CIO2 simulator HAL port patch | `c598fe29065e3b295c69424bacb612855bf9711741c8616068f93d42dba95c4c` |
+| `scripts/research/1379-lab-discovery/lab/discovery_requests.h` | Core (line-audited): Allowed V4L2/MC ioctl table | `334af5b3c6fc2e4a98e6a4be5c57ea21c56630cbab80c76441747721a24b5ed1` |
+| `scripts/research/1379-lab-discovery/lab/lab_contract.cpp` | Core (line-audited): Reservation, GuardCore & RGB judge | `7751dc67104ebd8f37e93599d9d4705cf5d3970dc8c840f3355218d1723e047d` |
+| `scripts/research/1379-lab-discovery/lab/lab_contract.h` | Core (line-audited): Reservation & GuardCore header | `efba62a8f3731255bb991c71cb56386ffdaff62bd9db5ebf9f98b64c2b1b43dc` |
+| `scripts/research/1379-lab-discovery/lab/stream_requests.h` | Supporting (tree-locked): Lab request / contract support | `bcaf9718bac1e3b18f9ec61cf8c73f2fa86bd882a2b87569e82e8754f1813d13` |
+| `scripts/research/1379-lab-discovery/lab/test_lab_contract.cpp` | Supporting (tree-locked): Lab request / contract support | `9a02af4651e94904fedfba020bdd3a74b1df69995b6c24ffb0909ecda4993ab0` |
+| `scripts/research/1379-lab-discovery/lab_cio2.py` | Core (line-audited): CIO2 patch boundary verifier | `02fbcdae06d5813dc2a28004818d75eb776f3212d9345bcb2ad2afbeb3891412` |
+| `scripts/research/1379-lab-discovery/libcamera/book2-lab.patch` | Core (line-audited): libcamera v0.8.0 lab guard patch | `47857132245a087ad0bbc009f6be2b3bde4765521e4af9978e41f16bb5e6bc48` |
+| `scripts/research/1379-lab-discovery/libcamera/lab_guard.cpp` | Core (line-audited): libcamera guard implementation | `bed7b341c52a3796eefe8664cd4f30f44d81ecf1663375c269f4a7702f4b59ab` |
+| `scripts/research/1379-lab-discovery/libcamera/lab_guard.h` | Core (line-audited): libcamera guard header | `f75fb3ca7f892cdb57283c639230e822e84f1770961d0b6bd113fb50ece2096c` |
+| `scripts/research/1379-lab-discovery/meson-requirements.txt` | Supporting (tree-locked): Hash-pinned Meson requirements | `0188982b0452160c9ee4c3674c35b04926dae3ae1daa83651e1cd0ac5b3554b5` |
+| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper.cpp` | Core (line-audited): Single-burst RGB helper | `0ef71fded72b8a5c931a5cf1857bf171ce78420e1fda6365889f17a02ecc8c4b` |
+| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_output.cpp` | Supporting (tree-locked): RGB helper output / test source | `2bb306b075816c2421bfb3d616c7d0a6255254eae9d8a9ea4b3e1f95c3ed8a76` |
+| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_output.h` | Supporting (tree-locked): RGB helper output / test source | `974f7f399c8c923ff98b870156ba87fdc7330d9216bc0a5dac969aba16db4077` |
+| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_sandbox.cpp` | Core (line-audited): F_H/F_L/F_W BPF & Landlock | `c3e378af8096614b0e8fa8f8b91199867be2db4b070cae5334cd695792f022cb` |
+| `scripts/research/1379-lab-discovery/rgb-helper/rgb_helper_sandbox.h` | Core (line-audited): Seccomp/Landlock sandbox header | `b118f5c72700c58367968e2809fbc5eb7b6be8887cc0a0b7eca1899ec82049c8` |
+| `scripts/research/1379-lab-discovery/rgb-helper/test_rgb_helper.cpp` | Supporting (tree-locked): RGB helper output / test source | `6a015e75a99c20359d5825485bdc1a1f8ba4a6119fa939180355e0fe3c231aae` |
+| `scripts/research/1379-lab-discovery/run_discovery.py` | Supporting (tree-locked): Lab runner / verifier script | `f4c02e3c7abeaf08508dec6b8096dc6883daf7cf30142c3a20ddcccb3394b7fc` |
+| `scripts/research/1379-lab-discovery/test_ci_workflow.py` | Supporting (tree-locked): Host unit test suite | `8bd63e5a32f2270c152a0a25494592f7a28b7e8f2567061858c17f565a9de067` |
+| `scripts/research/1379-lab-discovery/test_lab_cio2.py` | Supporting (tree-locked): Host unit test suite | `078ded4a75cdf2d9b33856410edda31738f35abdb56fde091df0dd044e8ba82a` |
+| `scripts/research/1379-lab-discovery/test_run_discovery.py` | Supporting (tree-locked): Host unit test suite | `cd590ae388ed310b4c69509d050487c94deb9ee50204a6e43f01367a1259b67a` |
+| `scripts/research/1379-lab-discovery/test_verify_op.py` | Supporting (tree-locked): Host unit test suite | `07ad659b0a1c50fe0b9b58abad38037e458d5d072139da77484bf81d2e0afdfe` |
+| `scripts/research/1379-lab-discovery/test_verify_stream.py` | Supporting (tree-locked): Host unit test suite | `4b4a3032e2373d459f3eab88495420b84cc536d8b1c6ea14fda5c8abe3d924cb` |
+| `scripts/research/1379-lab-discovery/verify_op.py` | Supporting (tree-locked): Lab runner / verifier script | `227db904b5d0a44bb6f64fdf5f3a3022fd2db903e31e2ce14bcca398e1a73c42` |
+| `scripts/research/1379-lab-discovery/verify_stream.py` | Supporting (tree-locked): Lab runner / verifier script | `1c051441ca71f065df01fc3448a538c0a6fb5abb1fdeafcc9636ffe756185778` |
 <!-- g1-stack-digests:end -->
 
 ### 2.3 Kernel and CIO2 Patch Audit (`cio2-instrumentation.patch` and `cio2-port.patch`)
@@ -457,7 +530,7 @@ Every concrete gap discovered by the kernel, userspace, and safety audits betwee
 [`scripts/research/1379-lab-discovery/verify_g1_stack.py`](../../../scripts/research/1379-lab-discovery/verify_g1_stack.py) and its unit test suite [`scripts/research/1379-lab-discovery/test_verify_g1_stack.py`](../../../scripts/research/1379-lab-discovery/test_verify_g1_stack.py) machine-enforce this review against the repository tree:
 
 1. **Upstream pin and manifest digest parity:** Parses Section 2.1 (`g1-upstream-pins` and `g1-upstream-digests`) and asserts exact 40-hex SHAs for Linux `v7.3.5` (`988117cc...`), libcamera `v0.8.0` (`df8e348d...`), and `antoine79/surface-ir-camera` (`0126416f...`) plus all four pinned upstream file SHA-256 digests against the verifier's hardcoded expectations offline, cross-checking `build_discovery_guest.sh` and `.github/workflows/book2-lab.yml`.
-2. **Audited stack SHA-256 lock:** Parses Section 2.2 (`g1-stack-digests`), requires all 43 mandatory audited stack inputs (patches, kernel/simulator sources, libcamera guard, sandboxes, supervisor, build script, cgroup BPF, and Rust capture-worker/rgb-phase/B11 guard inputs) with zero duplicates, and verifies every listed file's live SHA-256 matches its recorded digest byte for byte. (`verify_g1_stack.py` and `test_verify_g1_stack.py` are the verification harness itself and are governed by signed PR review and CI `unittest discover`, not self-hashed.)
+2. **Full-tree stack SHA-256 lock:** Parses Section 2.2 (`g1-stack-digests`), dynamically discovers every file under `scripts/research/1379-lab-{boot,capture,discovery}/` (excluding only `verify_g1_stack.py`, `test_verify_g1_stack.py`, `__pycache__/`, `*.pyc`, and `target/`) plus `.github/workflows/book2-lab.yml` (`114` locked files total: `43` core line-audited + `71` supporting tree-locked), rejects duplicates, missing files, or unlisted files on disk, and verifies every file's live SHA-256 matches its recorded digest byte for byte. (`verify_g1_stack.py` and `test_verify_g1_stack.py` are the verification harness itself and are governed by signed PR review and CI `unittest discover`, not self-hashed.)
 3. **CIO2 patch applicability and upstream byte checks:** Runs `lab_cio2.check_patches()` offline; when `IRLUME_LAB_LINUX` is set to pinned Linux `988117cc`, requires a clean Git checkout (`.git` present, `HEAD == 988117cc...`, empty `git status --porcelain`), verifies byte-for-byte SHA-256 digests of `ipu3-cio2.c`, `ipu3-cio2.h`, and `ov7251.c`, verifies `git apply --check` of `cio2-instrumentation.patch` on a temporary pristine copy without mutating `IRLUME_LAB_LINUX`, verifies `lab_cio2.check_pristine()`, and verifies `lab_cio2.materialize()` (applying `cio2-port.patch` + port-boundary proof + `cio2-instrumentation.patch`). When `--backport-ov7251` (or `IRLUME_LAB_BACKPORT_OV7251`) is provided, also verifies the local `surface-ir-camera` `kernel/backport/ov7251.c` bytes against its pinned SHA-256.
 4. **Document integrity and anti-goal guard:** Rejects `U+2014` em-dashes, forbidden scratch paths, issue auto-close triggers, broken relative Markdown links or heading anchors, prohibited overclaims, or missing non-authorization / Rung 5 hard-blocker markers across the G1 plan, this specification, and the updated native backend design specification.
-5. **Synthetic tamper tests:** `test_verify_g1_stack.py` verifies every failure mode on isolated temporary copies (single-byte file drift, deleted digest row, drifted upstream SHA pin or upstream file digest offline, non-git or dirty pinned-Linux checkout, backport file mismatch, tampered CIO2 instrumentation and port patches rejected by `lab_cio2.check_patches`, `git apply --check`, `lab_cio2.check_pristine`, and `lab_cio2.materialize`, em-dash injection, forbidden scratch path, auto-close wording, missing blocker markers, overclaim injection across all three docs including contrast-clause cases, and broken relative links/anchors).
+5. **Synthetic tamper tests:** `test_verify_g1_stack.py` verifies every failure mode on isolated temporary copies (single-byte file drift on both core and supporting files, deleted digest row, unlisted new file added under `1379-lab-discovery/guest/`, drifted upstream SHA pin or upstream file digest offline, non-git or dirty pinned-Linux checkout, backport file mismatch, tampered CIO2 instrumentation and port patches rejected by `lab_cio2.check_patches`, `git apply --check`, `lab_cio2.check_pristine`, and `lab_cio2.materialize`, em-dash injection, forbidden scratch path, auto-close wording, missing blocker markers, overclaim injection across all three docs including contrast-clause cases, and broken relative links/anchors).

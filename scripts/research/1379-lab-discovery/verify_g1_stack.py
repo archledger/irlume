@@ -55,6 +55,20 @@ EXPECTED_UPSTREAM_DIGESTS = {
 MANDATORY_UPSTREAM_DIGEST_KEYS = frozenset(EXPECTED_UPSTREAM_DIGESTS)
 BACKPORT_OV7251_KEY = "surface-ir-camera:kernel/backport/ov7251.c"
 
+LOCKED_STACK_DIRS = (
+    "scripts/research/1379-lab-boot",
+    "scripts/research/1379-lab-capture",
+    "scripts/research/1379-lab-discovery",
+)
+LOCKED_STACK_EXACT = frozenset({".github/workflows/book2-lab.yml"})
+HARNESS_EXCLUDED = frozenset({
+    "scripts/research/1379-lab-discovery/verify_g1_stack.py",
+    "scripts/research/1379-lab-discovery/test_verify_g1_stack.py",
+})
+
+# Core security-critical files audited line by line in G1 review Sections 2.3-2.5.
+# In addition, check_stack_digests() dynamically locks every file under LOCKED_STACK_DIRS
+# (excluding HARNESS_EXCLUDED and build/bytecode caches) plus LOCKED_STACK_EXACT.
 MANDATORY_AUDITED_FILES = frozenset({
     "scripts/research/1379-lab-discovery/lab_cio2.py",
     "scripts/research/1379-lab-discovery/kernel-discovery.config",
@@ -331,13 +345,48 @@ def check_backport_ov7251(
     return []
 
 
+def discover_lab_stack_files(repo: Path) -> set[str]:
+    """Return every tracked/present lab stack file under LOCKED_STACK_DIRS plus LOCKED_STACK_EXACT.
+
+    Excludes only the verification harness itself (HARNESS_EXCLUDED) and reproducible
+    bytecode/Cargo target caches (__pycache__, 1379-lab-capture/target, *.pyc).
+    """
+    repo_resolved = repo.resolve()
+    discovered: set[str] = set()
+    for rel_dir in LOCKED_STACK_DIRS:
+        base = repo_resolved / rel_dir
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*"):
+            if not (path.is_file() or path.is_symlink()):
+                continue
+            rel_parts = path.relative_to(repo_resolved).parts
+            if (
+                "__pycache__" in rel_parts
+                or rel_parts[:4] == ("scripts", "research", "1379-lab-capture", "target")
+                or path.suffix == ".pyc"
+            ):
+                continue
+            rel = path.relative_to(repo_resolved).as_posix()
+            if rel in HARNESS_EXCLUDED:
+                continue
+            discovered.add(rel)
+    for exact in LOCKED_STACK_EXACT:
+        exact_path = repo_resolved / exact
+        if exact_path.is_file() or exact_path.is_symlink():
+            discovered.add(exact)
+    return discovered
+
+
 def check_stack_digests(repo: Path, spec_path: Path | None = None) -> list[str]:
-    """Verify every SHA-256 digest in g1-stack-digests matches the repository files byte for byte."""
+    """Verify g1-stack-digests locks the complete lab stack and matches every file byte for byte."""
     spec = spec_path or (repo / G1_SPEC_REL)
     text = spec.read_text(encoding="utf-8")
     rows, findings = parse_marked_table(text, "g1-stack-digests")
     seen: set[str] = set()
     repo_resolved = repo.resolve()
+    discovered = discover_lab_stack_files(repo_resolved)
+    allowed_scope = discovered | MANDATORY_AUDITED_FILES | LOCKED_STACK_EXACT
 
     for row in rows:
         if len(row) != 3:
@@ -354,7 +403,14 @@ def check_stack_digests(repo: Path, spec_path: Path | None = None) -> list[str]:
         if rel_path.startswith("/") or ".." in Path(rel_path).parts:
             findings.append(f"g1-stack-digests illegal path: {rel_path}")
             continue
-        full = (repo / rel_path).resolve()
+        if rel_path not in allowed_scope:
+            findings.append(f"g1-stack-digests unexpected entry outside locked stack scope: {rel_path}")
+            continue
+        rel_parts = Path(rel_path).parts
+        if any(repo_resolved.joinpath(*rel_parts[:i]).is_symlink() for i in range(1, len(rel_parts) + 1)):
+            findings.append(f"g1-stack-digests symlink forbidden: {rel_path}")
+            continue
+        full = (repo_resolved / rel_path).resolve()
         if not full.is_relative_to(repo_resolved) or not full.is_file():
             findings.append(f"g1-stack-digests missing file: {rel_path}")
             continue
@@ -364,9 +420,13 @@ def check_stack_digests(repo: Path, spec_path: Path | None = None) -> list[str]:
                 f"g1-stack-digests drift for {rel_path}: recorded {expected}, actual {actual}"
             )
 
-    missing = sorted(MANDATORY_AUDITED_FILES - seen)
-    for rel_path in missing:
+    missing_core = sorted(MANDATORY_AUDITED_FILES - seen)
+    for rel_path in missing_core:
         findings.append(f"g1-stack-digests missing mandatory audited file: {rel_path}")
+
+    unlisted = sorted((discovered | LOCKED_STACK_EXACT) - seen - set(missing_core))
+    for rel_path in unlisted:
+        findings.append(f"g1-stack-digests unlisted lab stack file on disk: {rel_path}")
 
     return findings
 
@@ -669,7 +729,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"G1 VERIFY FAIL: {item}", file=sys.stderr)
         return 1
     scope = f"with pinned Linux ({linux_dir})" if linux_dir is not None else "offline (IRLUME_LAB_LINUX unset)"
-    print(f"G1 stack-integrity verification passed ({len(MANDATORY_AUDITED_FILES)} audited files, {scope}).")
+    locked_count = len(discover_lab_stack_files(args.repo.resolve()))
+    print(
+        f"G1 stack-integrity verification passed "
+        f"({locked_count} locked stack files, {len(MANDATORY_AUDITED_FILES)} core line-audited, {scope})."
+    )
     return 0
 
 

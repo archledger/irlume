@@ -45,12 +45,8 @@ def _copy_g1_subset(dst: Path) -> None:
         Path("scripts/research/1379-lab-discovery/verify_g1_stack.py"),
         Path("scripts/research/1379-lab-discovery/test_verify_g1_stack.py"),
     }
+    needed.update(Path(rel) for rel in vgs.discover_lab_stack_files(REPO))
     needed.update(Path(rel) for rel in vgs.MANDATORY_AUDITED_FILES)
-    # Also create target stubs for links referenced by 2026-11-28-embedded-book2-native-backend-design.md.
-    needed.update({
-        Path("scripts/research/1379-lab-discovery/README.md"),
-        Path("scripts/research/1379-lab-capture/README.md"),
-    })
     for rel in sorted(needed):
         src = REPO / rel
         target = dst / rel
@@ -478,6 +474,7 @@ class VerifyG1StackTamperRejectionTests(unittest.TestCase):
 
     def test_rgb_phase_files_are_mandatory_in_audited_digests(self):
         self.assertEqual(len(vgs.MANDATORY_AUDITED_FILES), 43)
+        self.assertEqual(len(vgs.discover_lab_stack_files(REPO)), 114)
         for rel in (
             "scripts/research/1379-lab-capture/examples/rgb_phase.rs",
             "scripts/research/1379-lab-capture/src/rgb_phase.rs",
@@ -494,6 +491,72 @@ class VerifyG1StackTamperRejectionTests(unittest.TestCase):
                 spec.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 findings = vgs.check_stack_digests(root)
                 self.assertTrue(any(f"missing mandatory audited file: {rel}" in f for f in findings), findings)
+
+    def test_unlisted_new_file_and_supporting_file_drift_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            rogue = root / "scripts/research/1379-lab-discovery/guest/unreviewed_helper.c"
+            rogue.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            findings = vgs.check_stack_digests(root)
+            self.assertTrue(
+                any("unlisted lab stack file on disk: scripts/research/1379-lab-discovery/guest/unreviewed_helper.c"
+                    in f for f in findings),
+                findings,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            support_rel = "scripts/research/1379-lab-discovery/guest/ir_stub.c"
+            target = root / support_rel
+            target.write_bytes(target.read_bytes() + b"\n")
+            drift_findings = vgs.check_stack_digests(root)
+            self.assertTrue(any(f"drift for {support_rel}" in f for f in drift_findings), drift_findings)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            support_rel = "scripts/research/1379-lab-capture/src/channel.rs"
+            spec = root / vgs.G1_SPEC_REL
+            lines = [
+                line for line in spec.read_text(encoding="utf-8").splitlines()
+                if support_rel not in line
+            ]
+            spec.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            drop_findings = vgs.check_stack_digests(root)
+            self.assertTrue(
+                any(f"unlisted lab stack file on disk: {support_rel}" in f for f in drop_findings),
+                drop_findings,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            rogue_target = root / "scripts/research/1379-lab-discovery/target/unreviewed.py"
+            rogue_target.parent.mkdir(parents=True, exist_ok=True)
+            rogue_target.write_text("# unreviewed target dir file\n", encoding="utf-8")
+            findings = vgs.check_stack_digests(root)
+            self.assertTrue(
+                any(
+                    "unlisted lab stack file on disk: scripts/research/1379-lab-discovery/target/unreviewed.py" in f
+                    for f in findings
+                ),
+                findings,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            support_rel = "scripts/research/1379-lab-discovery/guest/ir_stub.c"
+            target = root / support_rel
+            target.unlink()
+            target.symlink_to(root / "scripts/research/1379-lab-discovery/README.md")
+            findings = vgs.check_stack_digests(root)
+            self.assertTrue(
+                any(f"symlink forbidden: {support_rel}" in f for f in findings),
+                findings,
+            )
 
     def test_contrast_clause_overclaim_is_not_masked_by_earlier_negation(self):
         for sentence in (

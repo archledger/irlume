@@ -1,13 +1,16 @@
 """Host runner for the Book 2 lab capture crate.
 
-python3 -B run_host.py SCRATCH UAPI runs every gate in order and stops at
-the first failure: a clean tree at one commit, the four guards, an export of
-that commit, the UAPI witness against fixtures/uapi-host.txt, the C++
-reservation oracle against validity.txt, the test build, and the crate's
-tests inside the Stage A sandbox. Every gate that compiles or runs crate
-code reads the export, never the working tree. The test executable never
-runs on the host. Everything the runner writes goes to a fresh run-host.*
-directory under SCRATCH.
+python3 -B run_host.py [--allow-ci-trigger-deps] SCRATCH UAPI runs every gate in
+order and stops at the first failure: a clean tree at one commit, the four
+guards, an export of that commit, the UAPI witness against
+fixtures/uapi-host.txt, the C++ reservation oracle against validity.txt, the
+test build, and the crate's tests inside the Stage A sandbox. Passing
+--allow-ci-trigger-deps (used only by .github/workflows/book2-lab.yml) also
+admits that workflow's non-lab trigger dependencies in the scope guard while
+keeping local proof runs strict. Every gate that compiles or runs crate code
+reads the export, never the working tree. The test executable never runs on the
+host. Everything the runner writes goes to a fresh run-host.* directory under
+SCRATCH.
 """
 
 import difflib
@@ -57,6 +60,13 @@ GUARDS = (
     "changes_outside_allowlist", "no_workspace_dependency",
     "no_lab_types_in_product", "no_environment_reads",
 )
+# Workflow-trigger dependency paths admitted only under --allow-ci-trigger-deps
+# in .github/workflows/book2-lab.yml; local proof runs keep guards.ALLOWED strict.
+CI_TRIGGER_ALLOWED = ("scripts/research/1379-stage-a/",)
+CI_TRIGGER_EXACT = frozenset({
+    "scripts/ci-bubblewrap.sh",
+    "scripts/ci/prefer-ubuntu-archive.py",
+})
 VERDICTS = ("valid", "invalid", "cpp-unknown")
 RUNNING = re.compile(r"^running (\d+) tests?$", re.M)
 RESULT = re.compile(
@@ -143,9 +153,15 @@ def export_tree(repo: Path, head: str, work: Path) -> Path:
     return export
 
 
-def run_guards(repo: Path, base: str) -> None:
+def run_guards(repo: Path, base: str, *, allow_ci_trigger_deps: bool = False) -> None:
+    if allow_ci_trigger_deps:
+        scope_findings = changes_outside_allowlist(
+            repo, base, extra_allowed=CI_TRIGGER_ALLOWED, extra_exact=CI_TRIGGER_EXACT,
+        )
+    else:
+        scope_findings = changes_outside_allowlist(repo, base)
     findings = [
-        *changes_outside_allowlist(repo, base),
+        *scope_findings,
         *no_workspace_dependency(repo),
         *no_lab_types_in_product(repo),
         *no_environment_reads(HERE),
@@ -384,7 +400,7 @@ def _gate(name: str, step, *args):
         raise GateFailure(f"{name}: {type(error).__name__}: {error}") from error
 
 
-def run_gates(scratch: Path, uapi: Path) -> int:
+def run_gates(scratch: Path, uapi: Path, *, allow_ci_trigger_deps: bool = False) -> int:
     work = Path(tempfile.mkdtemp(prefix="run-host.", dir=scratch))
     summary = Summary(work / "summary.txt")
     summary.add(f"work {work}")
@@ -392,8 +408,12 @@ def run_gates(scratch: Path, uapi: Path) -> int:
     head = _gate("commit", check_tree, repo)
     summary.add(f"commit {head} with a clean tree")
     base = _gate("guards", resolve_base, repo)
-    _gate("guards", run_guards, repo, base)
-    summary.add(f"guards 4 passed against base {base}")
+    if allow_ci_trigger_deps:
+        _gate("guards", lambda: run_guards(repo, base, allow_ci_trigger_deps=True))
+        summary.add(f"guards 4 passed against base {base} (ci-trigger-deps)")
+    else:
+        _gate("guards", run_guards, repo, base)
+        summary.add(f"guards 4 passed against base {base}")
     export = _gate("export", export_tree, repo, head, work)
     crate, lab = export / CRATE, export / LAB_DIR / "lab"
     summary.add(f"export {export} holds commit {head} ({', '.join(EXPORTED)});"
@@ -423,14 +443,19 @@ def run_gates(scratch: Path, uapi: Path) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("usage: run_host.py SCRATCH UAPI", file=sys.stderr)
+    allow_ci_trigger_deps = False
+    args = list(argv)
+    if args and args[0] == "--allow-ci-trigger-deps":
+        allow_ci_trigger_deps = True
+        args = args[1:]
+    if len(args) != 2 or any(arg.startswith("-") for arg in args):
+        print("usage: run_host.py [--allow-ci-trigger-deps] SCRATCH UAPI", file=sys.stderr)
         return 2
     try:
         if os.geteuid() == 0:
             raise GateFailure("arguments: refusing to run as root")
-        scratch, uapi = (_gate("arguments", _scratch_path, value) for value in argv)
-        count = run_gates(scratch, uapi)
+        scratch, uapi = (_gate("arguments", _scratch_path, value) for value in args)
+        count = run_gates(scratch, uapi, allow_ci_trigger_deps=allow_ci_trigger_deps)
     except GateFailure as error:
         print(f"Host run refused at {error}", file=sys.stderr)
         return 1

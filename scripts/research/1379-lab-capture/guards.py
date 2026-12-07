@@ -171,7 +171,13 @@ def _git(repo, *args):
     ).stdout
 
 
-def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
+def changes_outside_allowlist(
+    repo: Path,
+    base: str,
+    *,
+    extra_allowed: tuple[str, ...] = (),
+    extra_exact: frozenset[str] = frozenset(),
+) -> list[str]:
     """Every path outside the lab directories, plans, and book2-lab workflow that differs from `base`.
 
     The union of four lists: the working tree against `base` (staged and
@@ -181,6 +187,11 @@ def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
     files that are not ignored, which a build would see as much as a
     tracked one.
     """
+    for prefix in extra_allowed:
+        if not prefix or not prefix.endswith("/"):
+            raise ValueError(f"extra_allowed prefix must end with '/': {prefix!r}")
+    allowed = ALLOWED + tuple(extra_allowed)
+    allowed_exact = ALLOWED_EXACT | frozenset(extra_exact)
     _git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
     paths = set()
     for args in (
@@ -193,7 +204,7 @@ def changes_outside_allowlist(repo: Path, base: str) -> list[str]:
     return [
         f"changed outside the allowlist: {path}"
         for path in sorted(paths)
-        if path and not path.startswith(ALLOWED) and path not in ALLOWED_EXACT
+        if path and not path.startswith(allowed) and path not in allowed_exact
     ]
 
 

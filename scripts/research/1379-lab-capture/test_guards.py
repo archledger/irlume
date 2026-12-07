@@ -212,6 +212,47 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             changes_outside_allowlist(self.fixture.root, "no-such-ref")
 
+    def test_extra_allowlist_stays_opt_in_and_keeps_default_strict(self):
+        deps = (
+            "scripts/ci-bubblewrap.sh",
+            "scripts/ci/prefer-ubuntu-archive.py",
+            "scripts/research/1379-stage-a/README.md",
+        )
+        outside = (
+            "scripts/research/1379-stage-a-extra/x",
+            "scripts/ci-bubblewrap.sh.extra",
+            "scripts/ci/x.sh",
+            "crates/x/src/lib.rs",
+            ".github/workflows/ci.yml",
+        )
+        self.fixture.write({name: "x\n" for name in (*deps, *outside)})
+        self.fixture.commit("deps-and-outside")
+        # Default guard contract still rejects all three dependency paths.
+        default_findings = changes_outside_allowlist(self.fixture.root, "base")
+        self.assertEqual(
+            default_findings,
+            [f"changed outside the allowlist: {name}" for name in sorted((*deps, *outside))],
+        )
+        # Opting into extra CI trigger dependencies admits only those exact paths.
+        ci_findings = changes_outside_allowlist(
+            self.fixture.root,
+            "base",
+            extra_allowed=("scripts/research/1379-stage-a/",),
+            extra_exact=frozenset({
+                "scripts/ci-bubblewrap.sh",
+                "scripts/ci/prefer-ubuntu-archive.py",
+            }),
+        )
+        self.assertEqual(
+            ci_findings,
+            [f"changed outside the allowlist: {name}" for name in sorted(outside)],
+        )
+
+    def test_extra_allowed_prefix_requires_trailing_slash(self):
+        for bad in ("", "scripts/research/1379-stage-a"):
+            with self.subTest(bad), self.assertRaisesRegex(ValueError, "trailing|end with '/'"):
+                changes_outside_allowlist(self.fixture.root, "base", extra_allowed=(bad,))
+
     def test_path_dependency_is_a_finding(self):
         self.assertEqual(no_workspace_dependency(self.fixture.root), [])
         self.fixture.write({

@@ -42,10 +42,10 @@ def fake_test_binary(root: Path) -> tuple[Path, Path]:
     return binary, marker
 
 
-def run_main(scratch: Path, uapi: Path) -> tuple[int, str, str]:
+def run_main(scratch: Path, uapi: Path, *extra: str) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = run_host.main([str(scratch), str(uapi)])
+        code = run_host.main([*extra, str(scratch), str(uapi)])
     return code, out.getvalue(), err.getvalue()
 
 
@@ -750,6 +750,82 @@ class RunHostTests(Case):
                 mock.patch.object(Path, "resolve", resolve_bad):
             with self.assertRaisesRegex(ValueError, "unexpected loader path /lib64"):
                 run_host.sandbox_run(("/bin/true",))
+
+    def test_allow_ci_trigger_deps_flag_and_argument_errors(self):
+        binary, marker = fake_test_binary(self.root)
+        self.pass_gates_before_isolation(binary)
+        self.patch("check_isolation", return_value=SANDBOXED.splitlines())
+        self.patch(
+            "sandbox_run",
+            return_value=subprocess.CompletedProcess(("/lab-test",), 0, GOOD_RUN, ""),
+        )
+        code, out, err = run_main(self.scratch, self.uapi, "--allow-ci-trigger-deps")
+        self.assertEqual((code, err), (0, ""))
+        self.assertFalse(marker.exists())
+        run_host.changes_outside_allowlist.assert_called_once_with(
+            self.root,
+            "base",
+            extra_allowed=run_host.CI_TRIGGER_ALLOWED,
+            extra_exact=run_host.CI_TRIGGER_EXACT,
+        )
+        for guard in run_host.GUARDS[1:]:
+            self.assertEqual(getattr(run_host, guard).call_count, 1, guard)
+        work, = self.scratch.glob("run-host.*")
+        summary = (work / "summary.txt").read_text(encoding="utf-8")
+        self.assertIn("guards 4 passed against base base (ci-trigger-deps)\n", summary)
+        self.assertIn("Host run passed: every runner gate, 3 tests in the sandbox.", out)
+
+        for bad_args in (
+            ["--unknown", str(self.scratch), str(self.uapi)],
+            ["--allow-ci-trigger-deps", "--allow-ci-trigger-deps", str(self.scratch), str(self.uapi)],
+            ["--allow-ci-trigger-deps", str(self.scratch)],
+        ):
+            with self.subTest(bad_args):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    self.assertEqual(run_host.main(bad_args), 2)
+                self.assertIn("usage: run_host.py [--allow-ci-trigger-deps] SCRATCH UAPI", err_buf.getvalue())
+
+    def test_run_guards_end_to_end_with_ci_trigger_deps(self):
+        repo = self.git_repo(self.export_files())
+        env = {
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@invalid",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@invalid",
+            "PATH": "/usr/bin",
+        }
+        subprocess.run(("git", "-C", str(repo), "tag", "base"), check=True, env=env, capture_output=True)
+        for rel in (
+            "scripts/ci-bubblewrap.sh",
+            "scripts/ci/prefer-ubuntu-archive.py",
+            "scripts/research/1379-stage-a/x.py",
+        ):
+            write(repo / rel, "# ci dep\n")
+        for args in (("add", "-A"), ("commit", "-q", "--no-gpg-sign", "-m", "ci-deps")):
+            subprocess.run(("git", "-C", str(repo), *args), check=True, env=env, capture_output=True)
+        self.patch("no_workspace_dependency", return_value=[])
+        self.patch("no_lab_types_in_product", return_value=[])
+        self.patch("no_environment_reads", return_value=[])
+        with self.assertRaises(run_host.GateFailure) as strict_err:
+            run_host.run_guards(repo, "base")
+        for rel in (
+            "scripts/ci-bubblewrap.sh",
+            "scripts/ci/prefer-ubuntu-archive.py",
+            "scripts/research/1379-stage-a/x.py",
+        ):
+            self.assertIn(rel, str(strict_err.exception))
+        run_host.run_guards(repo, "base", allow_ci_trigger_deps=True)
+        write(repo / "crates/x/src/lib.rs", "pub fn x() {}\n")
+        write(repo / "scripts/ci/other.sh", "exit 0\n")
+        for args in (("add", "-A"), ("commit", "-q", "--no-gpg-sign", "-m", "outside")):
+            subprocess.run(("git", "-C", str(repo), *args), check=True, env=env, capture_output=True)
+        with self.assertRaises(run_host.GateFailure) as ci_err:
+            run_host.run_guards(repo, "base", allow_ci_trigger_deps=True)
+        self.assertIn("crates/x/src/lib.rs", str(ci_err.exception))
+        self.assertIn("scripts/ci/other.sh", str(ci_err.exception))
 
 
 if __name__ == "__main__":

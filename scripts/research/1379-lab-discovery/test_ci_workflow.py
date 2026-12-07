@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -109,13 +110,30 @@ class WorkflowContractTests(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("\t", text)
         self.assertNotIn("\u2014", text)
-        self.assertNotIn("/tmp/opencode" if False else "actions/cache@v", text)
+        self.assertNotIn("actions/cache@v", text)
 
         # Verify every uses: reference is SHA-pinned and every checkout sets persist-credentials: false.
         uses_refs = re.findall(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)", text, re.M)
         self.assertGreaterEqual(len(uses_refs), 5)
         for ref in uses_refs:
             self.assertRegex(ref, SHA_PIN)
+
+        capture_dir = REPO / "scripts" / "research" / "1379-lab-capture"
+        stage_a_dir = REPO / "scripts" / "research" / "1379-stage-a"
+        prev_no_bytecode = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            with mock.patch.object(sys, "path", [str(capture_dir), str(stage_a_dir), *sys.path]):
+                import guards as lab_guards
+                import run_host as lab_run_host
+        finally:
+            sys.dont_write_bytecode = prev_no_bytecode
+
+        self.assertNotIn("scripts/research/1379-stage-a/", lab_guards.ALLOWED)
+        self.assertNotIn("scripts/ci-bubblewrap.sh", lab_guards.ALLOWED_EXACT)
+        self.assertNotIn("scripts/ci/prefer-ubuntu-archive.py", lab_guards.ALLOWED_EXACT)
+        ci_allowed = lab_guards.ALLOWED + lab_run_host.CI_TRIGGER_ALLOWED
+        ci_exact = lab_guards.ALLOWED_EXACT | lab_run_host.CI_TRIGGER_EXACT
 
         if yaml is not None:
             data = yaml.safe_load(text)
@@ -139,6 +157,14 @@ class WorkflowContractTests(unittest.TestCase):
             }
             self.assertEqual(set(on_block["pull_request"]["paths"]), expected_paths)
             self.assertEqual(set(on_block["push"]["paths"]), expected_paths)
+            for trigger_path in expected_paths:
+                normalized = trigger_path.removesuffix("**")
+                covered = (
+                    normalized in ci_allowed
+                    or normalized.startswith(ci_allowed)
+                    or normalized in ci_exact
+                )
+                self.assertTrue(covered, f"trigger path not covered by CI guard scope: {trigger_path}")
             self.assertEqual(on_block["push"]["branches"], ["main"])
             self.assertIn("workflow_dispatch", on_block)
             self.assertEqual(data["permissions"], {"contents": "read"})
@@ -147,11 +173,19 @@ class WorkflowContractTests(unittest.TestCase):
             job = jobs["book2-lab"]
             self.assertEqual(job["runs-on"], "ubuntu-24.04")
             self.assertLessEqual(job["timeout-minutes"], 60)
+            host_step = None
             for step in job["steps"]:
                 if "uses" in step and step["uses"].startswith("actions/checkout@"):
                     self.assertIs(step["with"]["persist-credentials"], False)
                 if "run" in step:
                     self.assertNotIn("${{", step["run"], f"expression in run block: {step.get('name')}")
+                if step.get("name") == "Run lab crate static checks and B11 host runner":
+                    host_step = step
+            self.assertIsNotNone(host_step)
+            self.assertRegex(
+                host_step["run"],
+                r"python3\s+-B\s+scripts/research/1379-lab-capture/run_host\.py\s+--allow-ci-trigger-deps\s+",
+            )
 
 
 if __name__ == "__main__":

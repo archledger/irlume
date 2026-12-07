@@ -184,7 +184,7 @@ jobs:
             git fetch --no-tags origin main:refs/remotes/origin/main
           fi
           mkdir -p -- /tmp/opencode/book2-ci-host
-          python3 -B scripts/research/1379-lab-capture/run_host.py /tmp/opencode/book2-ci-host /tmp/opencode/book2-ci-uapi
+          python3 -B scripts/research/1379-lab-capture/run_host.py --allow-ci-trigger-deps /tmp/opencode/book2-ci-host /tmp/opencode/book2-ci-uapi
 
       - name: Run lab Python and C++ unit suites
         run: |

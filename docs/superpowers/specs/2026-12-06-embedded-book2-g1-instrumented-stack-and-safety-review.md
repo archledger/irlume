@@ -113,6 +113,8 @@ Every pinned upstream commit and every reviewed file in the Rung 1 through Rung 
 | `surface-ir-camera:kernel/backport/ov7251.c` | `eeab5cae8da15316b6ad17e5127fd2c95e9b15dd4705f506189b35a67b457a5c` |
 <!-- g1-upstream-digests:end -->
 
+Offline verification pins all four upstream digests above against `verify_g1_stack.py`'s expected manifest; when `IRLUME_LAB_LINUX` is supplied, the three `linux:` entries are additionally compared byte for byte against the clean pinned Linux checkout, and when `--backport-ov7251` (or `IRLUME_LAB_BACKPORT_OV7251`) is supplied, `surface-ir-camera:kernel/backport/ov7251.c` is compared byte for byte against the local snapshot file.
+
 ### 2.2 Audited Repository Stack Digests
 
 <!-- g1-stack-digests:start -->
@@ -148,7 +150,9 @@ Every pinned upstream commit and every reviewed file in the Rung 1 through Rung 
 | `scripts/research/1379-lab-capture/Cargo.lock` | Lab capture crate lockfile | `f2741e77869a6e74698348a0fb696c09ec5b9845049ccc6fa149e9bc1bef5892` |
 | `scripts/research/1379-lab-capture/guards.py` | B11 zero-product-reachability guards | `628fa6b653bf956411164a79bd261cbf0e8c6a2f8353c4c0f69af912f525de25` |
 | `scripts/research/1379-lab-capture/examples/capture_worker.rs` | Guest worker entrypoint | `3e5543a9ef399e7676421ec0698b01946b2d97e3814a0969046bcee26dbe88d4` |
+| `scripts/research/1379-lab-capture/examples/rgb_phase.rs` | Guest RGB phase launcher entrypoint | `7e52807c93036787b9ef866bb3d28f6bd71a29fd51f94585fc2f39fa9a2bf930` |
 | `scripts/research/1379-lab-capture/src/worker.rs` | Worker harness & `Exit::Hold` park | `a2ed3750aeadf22a24f7ca53b74ff86ff51b963fe8e34f80bdea6ecb378a0b70` |
+| `scripts/research/1379-lab-capture/src/rgb_phase.rs` | RGB phase launcher & memfd summary | `bfd2e5c01910c73859d9524a4c9a54ea8376cc21faa586599f9bab676ddbf377` |
 | `scripts/research/1379-lab-capture/src/operation.rs` | Sequential schedule & hold state | `f7f000f9eea7942d462df56fe87d7b3119fbb215c733acb792c0c0f47aa8bf72` |
 | `scripts/research/1379-lab-capture/src/journal.rs` | Synced `*at` attempt/arm journal | `58a13d08d95934a97479b0febe9cda748bd756a52eb8b9e6b8b61d29647e24f5` |
 | `scripts/research/1379-lab-capture/src/receipts.rs` | Digest-only receipt writer | `9acecfbc2cb6ca1f25f1a917067e36213e63acc31b919805116ce12b04138ff3` |
@@ -172,7 +176,7 @@ Every pinned upstream commit and every reviewed file in the Rung 1 through Rung 
 
 #### Line-by-Line Audit of `cio2-instrumentation.patch` (18 Hunks in `ipu3-cio2.c`, 1 Hunk in `ipu3-cio2.h`)
 
-All 19 hunks preserve upstream control flow, locking, error returns, and DMA/IRQ logic unchanged vs `988117cc`:
+Hunks 1 to 17 and Hunk 19 preserve upstream control flow, locking, error returns, and DMA/IRQ logic unchanged vs `988117cc`; Hunk 18 binds `cio2->media_dev.ops = &book2_lab_media_ops`, which in the lab simulator tree injects `-EIO` on `MEDIA_DEV_NOTIFY_PRE_LINK_CH` when `book2_lab_link_restore_fail` is armed and invokes `book2_lab_sim_link_changed()` (critical real-hardware exclusion detailed below):
 
 - **Hunk 1 (`patch:5-10`, upstream `:32-36`):** Includes `"book2_lab_log.h"`.
 - **Hunk 2 (`patch:11-37`, upstream `:521-524`):** Adds read-only `cio2_lab_receiver_off()` (4 `readl` calls: `CIO2_REG_IRQCTRL_MASK`, `CIO2_REG_IRQCTRL_ENABLE`, `CIO2_REG_CSIRX_ENABLE`, `CIO2_REG_MIPIBE_ENABLE`) and `cio2_lab_all_aborted()` (5 `readl` calls: `CIO2_REG_PBM_FOPN_ABORT`, `CIO2_REG_PXM_FRF_CFG(0..3)`). Zero MMIO writes; flushes PCIe posted writes on real BARs without changing control flow or error returns.
@@ -234,7 +238,7 @@ Before any G3q trial on real hardware, the supervisor must collect and pin the f
 2. **Loaded ELF build-ID notes:** `/sys/module/<mod>/notes/.note.gnu.build-id` (`kernel/module/sysfs.c:137-223`, requires `CONFIG_KALLSYMS=y`) and `/sys/kernel/notes`. On-disk `modinfo` is admissible only when its `NT_GNU_BUILD_ID` matches the loaded note. Never query nonexistent `/sys/module/<mod>/signer` or `/sys/module/<mod>/vermagic`.
 3. **Taint posture:** `/sys/module/<mod>/taint` (expect `C` on staging `ipu3_imgu`, and `O` / possibly `E` on out-of-tree `ov7251`; refuse unexpected `F` force-load or `P` proprietary) plus `/proc/sys/kernel/tainted`.
 4. **Module state and parameters:** `/sys/module/<mod>/initstate` (`live`), `/sys/module/<mod>/import_ns`, and full enumeration of `/sys/module/<mod>/parameters/*` (refuse unreadable parameters or unreviewed parameter forks).
-5. **Kernel release, command line, signature enforcement, and lockdown:** `/proc/sys/kernel/osrelease`, `/proc/version`, `/proc/cmdline`, `/sys/module/module/parameters/sig_enforce` (`Y`/`N`), and `/sys/kernel/security/lockdown` (`[none]`/`[integrity]`/`[confidentiality]`). If G3q uses a monolithic signed lab kernel (`CONFIG_MODULES=n`), bind `/sys/kernel/notes`, `osrelease`, `cmdline`, `sig_enforce`, `lockdown`, and built-in `/sys/module/*/parameters`.
+5. **Kernel release, command line, signature enforcement, and lockdown:** `/proc/sys/kernel/osrelease`, `/proc/version`, `/proc/cmdline`, `/sys/kernel/security/lockdown` (`[none]`/`[integrity]`/`[confidentiality]`), and (on modular kernels) `/sys/module/module/parameters/sig_enforce` (`Y`/`N`). If G3q uses a monolithic signed lab kernel (`CONFIG_MODULES=n`, where `/sys/module/module/parameters/sig_enforce` does not exist), bind `/sys/kernel/notes`, `osrelease`, `cmdline`, `lockdown`, Secure Boot / kernel image digest, and built-in `/sys/module/*/parameters`.
 
 #### Real-Kernel Observer Seam Requirements (Lab Boundary Design Section 2)
 
@@ -267,6 +271,7 @@ The lab simulator's debugfs ring (`/sys/kernel/debug/book2_lab_sim/effects`, fix
   - Two-stage memfd sealing (`src/helper/memfd.rs:42-65,205-228`): `F_SEAL_GROW | F_SEAL_SHRINK` before spawn, then `F_SEAL_WRITE | F_SEAL_SEAL` after exit before reading a byte (`EBUSY`/`EPERM` holds `helper-malformed-output`), plus required single `KIND_STOP_REPORT` (`operation.rs:806-813`).
   - Journal (`src/journal.rs`, `src/receipts.rs`): `O_DIRECTORY | O_NOFOLLOW` `0700` dir, `*at` `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` `0600` files with `file.sync_all()` + `dir.sync_all()`, `renameat2(..., RENAME_NOREPLACE)`, zero hold-reset commands, digest-only receipts (never pixels).
   - IR safety invariants (`src/operation.rs`, `src/ir/{bind,burst,finish}.rs`, `src/worker.rs`): `check_journal()` holds on any leftover `attempt.unresolved`/`undo.*`/`arm.*` and refuses `journal-used` before any device open; `attempt.unresolved` synced before first open; strobe preflight holds if nonzero; arming happens strictly after `STREAMON` with fresh unique clearance token, `clearance-ms` window check, synced `arm.<ord>` SHA-256 verified by supervisor, and `queued_after_arm` bitmask separating pre-arm/partial frames; disarming is gated on `if run.armed` (zero OFF write for unarmed bursts) and executes while streaming before `ports-query` and `STREAMOFF`; every link write rechecks `topology_version`; `Exit::Hold` keeps all open descriptors parked via `libc::pause()` until supervisor `SIGKILL`.
+  - Standalone RGB launcher (`examples/rgb_phase.rs`, `src/rgb_phase.rs`, staged as `/lab/rgb-phase`): checks fd 3 via `fcntl(F_GETFD)`, reads one bounded parameter line (`<= 512` printable ASCII bytes) and closes fd 3 before spawn, asserts `PR_GET_NO_NEW_PRIVS == 1`, validates bound `helper-home.<n>` and `guard-verdict.<n>` device/inode identities via `fstatat(AT_SYMLINK_NOFOLLOW)`, invokes `check_helper()` + `run_helper()` with `RgbMode::Sim1280x960` and `STDERR_CAP = 64 KiB`, parses the frozen memfd on exit 0, and emits digest-only advisory output (`frames_digest`, zero pixels, zero `std::env`).
   - B11 confinement (`guards.py:31-413`): enforces allowlist diff vs `origin/main`, offline `cargo +1.88.0 metadata --no-deps` workspace isolation, product-path scan (`crates/`, `fuzz/`, `kcm/`, `nix/`, `packaging/`) for `LAB_NAMES`, and non-test `std::env` ban across `src/` and `examples/`.
 
 ---
@@ -403,14 +408,22 @@ Aligned strictly to [Lab Boundary Design Section 4](2026-11-28-embedded-book2-la
 
 ### 5.3 Rung 5 (B12 and G3q) Hard-Gate Preconditions
 
-None of the following eight preconditions is satisfied by Rungs 1 through 4. All eight remain **strictly closed** before Rung 5 (B12 / G3q) can be proposed or approved ([ADR-0042 Phasing](../../architecture/adr/0042-embedded-book2-rgb-ir-class.md#phasing), [Lab Boundary Design Sections 3 and 4](2026-11-28-embedded-book2-lab-boundary-design.md#4-offline-acceptance-and-separate-device-gate), [Native Backend Design Sections 9 and 10](2026-11-28-embedded-book2-native-backend-design.md#9-delivery-ladder)):
+None of the following eight preconditions is satisfied by Rungs 1 through 4 ([ADR-0042 Phasing](../../architecture/adr/0042-embedded-book2-rgb-ir-class.md#phasing), [Lab Boundary Design Sections 3 and 4](2026-11-28-embedded-book2-lab-boundary-design.md#4-offline-acceptance-and-separate-device-gate), [Native Backend Design Sections 9 and 10](2026-11-28-embedded-book2-native-backend-design.md#9-delivery-ladder)). Proposal prerequisites (1 to 3) must close before proposing a concrete Rung 5 runnable protocol; hardware-test execution safety gates (4 before any non-arming real-unit test; 5 and 6 before any armed real-unit test) and final approval/consent gates (7 and 8) must all close before approving or executing any physical-unit run:
+
+**Proposal prerequisites (before proposing a concrete B12 / G3q runnable protocol):**
 
 1. **Owner approval of Rung 4 (G1)** (this candidate contract, instrumented stack audit, and independent bounded safety review).
 2. **Separately approved passive inventory of the exact `Surface_Book_1832` i5-7300U unit** (exact media graphs including `dw9719` ancillary lens link, front camera ID, rotation/mirroring, shared power rails/GPIOs, exact loaded kernel and OV7251 module build-ID/`srcversion`/taint/params/lockdown/`sig_enforce`, and actual libcamera IPA threaded-vs-isolated state).
-3. **Before any non-arming real-unit test:** authorized documentation + calibrated measurement of STROBE standby/power-up pad levels and the emitter driver IC + separately reviewed independent hardware/electrical non-arming barrier.
-4. **Before any armed real-unit test:** designed, reviewed, and verified **independent physical end-of-emission cutoff** (does not exist today).
-5. **Before any armed real-unit test:** designed, reviewed, and verified **calibrated independent optical detector** and continuous monitoring protocol (does not exist today).
-6. **Real-unit dedicated boot, observer, storage, and recovery design:** exact Book 2 dedicated boot image, fault-free/sim-free real-kernel tracefs/ftrace observer (`ipu3-cio2` with 5 status reads, real `ipu3-imgu` stop seam, real `ov7251` I2C/standby seam, per-CPU zero-drop/overrun checks), `dw9719` ancillary-link contract support, persistent rollback-witness storage decision, and attended G3q recovery protocol (non-person target).
+3. **Real-unit dedicated boot, observer, storage, and recovery design:** exact Book 2 dedicated boot image, fault-free/sim-free real-kernel tracefs/ftrace observer (`ipu3-cio2` with 5 status reads, real `ipu3-imgu` stop seam, real `ov7251` I2C/standby seam, per-CPU zero-drop/overrun checks), `dw9719` ancillary-link contract support, persistent rollback-witness storage decision, and attended G3q recovery protocol (non-person target).
+
+**Hardware-test execution safety gates:**
+
+4. **Before any non-arming real-unit test:** authorized documentation + calibrated measurement of STROBE standby/power-up pad levels and the emitter driver IC + separately reviewed independent hardware/electrical non-arming barrier.
+5. **Before any armed real-unit test:** designed, reviewed, and verified **independent physical end-of-emission cutoff** (does not exist today).
+6. **Before any armed real-unit test:** designed, reviewed, and verified **calibrated independent optical detector** and continuous monitoring protocol (does not exist today).
+
+**Approval and execution gates (for the exact reviewed runnable protocol):**
+
 7. **Separate owner approval** of that exact B12 / G3q boot, scope, optical limits, evidence handling, and recovery protocol.
 8. **Explicit, informed consent** from the exact-unit operator to that exact reviewed runnable protocol (never inferred from prior willingness to test; zero contact with the reporter during Rung 4).
 
@@ -443,8 +456,8 @@ Every concrete gap discovered by the kernel, userspace, and safety audits betwee
 
 [`scripts/research/1379-lab-discovery/verify_g1_stack.py`](../../../scripts/research/1379-lab-discovery/verify_g1_stack.py) and its unit test suite [`scripts/research/1379-lab-discovery/test_verify_g1_stack.py`](../../../scripts/research/1379-lab-discovery/test_verify_g1_stack.py) machine-enforce this review against the repository tree:
 
-1. **Upstream pin parity:** Parses Section 2.1 (`g1-upstream-pins`) and asserts exact 40-hex SHAs for Linux `v7.3.5` (`988117cc...`), libcamera `v0.8.0` (`df8e348d...`), and `antoine79/surface-ir-camera` (`0126416f...`), cross-checking `build_discovery_guest.sh` and `.github/workflows/book2-lab.yml`.
+1. **Upstream pin and manifest digest parity:** Parses Section 2.1 (`g1-upstream-pins` and `g1-upstream-digests`) and asserts exact 40-hex SHAs for Linux `v7.3.5` (`988117cc...`), libcamera `v0.8.0` (`df8e348d...`), and `antoine79/surface-ir-camera` (`0126416f...`) plus all four pinned upstream file SHA-256 digests against the verifier's hardcoded expectations offline, cross-checking `build_discovery_guest.sh` and `.github/workflows/book2-lab.yml`.
 2. **Audited stack SHA-256 lock:** Parses Section 2.2 (`g1-stack-digests`), requires all mandatory audited paths with zero duplicates, and verifies every file's live SHA-256 matches its recorded digest byte for byte.
-3. **CIO2 patch applicability and boundary check:** Runs `lab_cio2.check_patches()` offline; when `IRLUME_LAB_LINUX` is set to pinned Linux `988117cc`, verifies the upstream file digests of `ipu3-cio2.c`, `ipu3-cio2.h`, and `ov7251.c`, verifies `git apply --check` of `cio2-instrumentation.patch` on a temporary pristine copy without mutating `IRLUME_LAB_LINUX`, and verifies `lab_cio2.check_pristine()`.
+3. **CIO2 patch applicability and upstream byte checks:** Runs `lab_cio2.check_patches()` offline; when `IRLUME_LAB_LINUX` is set to pinned Linux `988117cc`, verifies `HEAD == 988117cc...`, clean `git status --porcelain`, byte-for-byte SHA-256 digests of `ipu3-cio2.c`, `ipu3-cio2.h`, and `ov7251.c`, `git apply --check` of `cio2-instrumentation.patch` on a temporary pristine copy without mutating `IRLUME_LAB_LINUX`, and `lab_cio2.check_pristine()`. When `--backport-ov7251` (or `IRLUME_LAB_BACKPORT_OV7251`) is provided, also verifies the local `surface-ir-camera` `kernel/backport/ov7251.c` bytes against its pinned SHA-256.
 4. **Document integrity and anti-goal guard:** Rejects `U+2014` em-dashes, forbidden scratch paths, issue auto-close triggers, broken relative Markdown links or heading anchors, prohibited overclaims, or missing non-authorization / Rung 5 hard-blocker markers across the G1 plan, this specification, and the updated native backend design specification.
-5. **Synthetic tamper tests:** `test_verify_g1_stack.py` verifies every failure mode on isolated temporary copies (single-byte file drift, deleted digest row, drifted upstream pin, tampered CIO2 patch rejected by both `lab_cio2.check_patches` and `git apply --check`, em-dash injection, forbidden scratch path, auto-close wording, missing blocker markers, overclaim injection, and broken relative links/anchors).
+5. **Synthetic tamper tests:** `test_verify_g1_stack.py` verifies every failure mode on isolated temporary copies (single-byte file drift, deleted digest row, drifted upstream SHA pin or upstream file digest offline, dirty pinned-Linux git checkout, backport file mismatch, tampered CIO2 patch rejected by both `lab_cio2.check_patches` and `git apply --check`, em-dash injection, forbidden scratch path, auto-close wording, missing blocker markers, overclaim injection, and broken relative links/anchors).

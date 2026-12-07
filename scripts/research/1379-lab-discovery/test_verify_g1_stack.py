@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -94,6 +95,7 @@ class VerifyG1StackLiveTests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("IRLUME_LAB_LINUX", None)
+            os.environ.pop("IRLUME_LAB_BACKPORT_OV7251", None)
             with contextlib.redirect_stdout(out):
                 rc = vgs.main(["--repo", str(REPO)])
         self.assertEqual(rc, 0)
@@ -184,6 +186,72 @@ class VerifyG1StackTamperRejectionTests(unittest.TestCase):
             wf.write_text(text.replace(vgs.EXPECTED_UPSTREAM_PINS["libcamera"], "f" * 40), encoding="utf-8")
             _, findings = vgs.check_upstream_pins(root)
             self.assertTrue(any("libcamera_pin" in f for f in findings), findings)
+
+    def test_drifted_upstream_file_digest_in_spec_fails_offline(self):
+        for key in (
+            "linux:drivers/media/i2c/ov7251.c",
+            "surface-ir-camera:kernel/backport/ov7251.c",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _copy_g1_subset(root)
+                spec = root / vgs.G1_SPEC_REL
+                text = spec.read_text(encoding="utf-8")
+                expected = vgs.EXPECTED_UPSTREAM_DIGESTS[key]
+                spec.write_text(text.replace(expected, "b" * 64), encoding="utf-8")
+                _, findings = vgs.check_upstream_pins(root)
+                self.assertTrue(
+                    any(f"g1-upstream-digests mismatch for {key}" in f for f in findings),
+                    (key, findings),
+                )
+
+    def test_backport_ov7251_file_verification_passes_and_rejects_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = root / "ov7251.c"
+            content = b"/* synthetic backport snapshot */\n"
+            sample.write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            custom_digests = {vgs.BACKPORT_OV7251_KEY: digest}
+            self.assertEqual(vgs.check_backport_ov7251(sample, upstream_digests=custom_digests), [])
+
+            sample.write_bytes(content + b"drift\n")
+            drift_findings = vgs.check_backport_ov7251(sample, upstream_digests=custom_digests)
+            self.assertTrue(any("backport ov7251 drift" in f for f in drift_findings), drift_findings)
+
+            missing_findings = vgs.check_backport_ov7251(root / "missing.c", upstream_digests=custom_digests)
+            self.assertTrue(any("does not exist" in f for f in missing_findings), missing_findings)
+
+    def test_dirty_pinned_linux_git_checkout_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            linux_root, digests = _make_synthetic_linux_tree(root / "dirty-linux")
+            git_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "LC_ALL": "C",
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            }
+            for cmd in (
+                ("git", "-C", str(linux_root), "init", "-q"),
+                ("git", "-C", str(linux_root), "add", "."),
+                ("git", "-C", str(linux_root), "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"),
+            ):
+                subprocess.run(cmd, check=True, env=git_env)
+
+            # Untracked file must trip git status --porcelain check.
+            (linux_root / "untracked.tmp").write_text("dirty\n", encoding="utf-8")
+            findings_untracked = vgs.check_cio2_patch(root, linux_dir=linux_root, upstream_digests=digests)
+            self.assertTrue(any("linux checkout is not clean" in f for f in findings_untracked), findings_untracked)
+
+            # Modified tracked file outside cio2 must also trip git status --porcelain check.
+            (linux_root / "untracked.tmp").unlink()
+            (linux_root / "drivers/media/i2c/ov7251.c").write_text("/* modified */\n", encoding="utf-8")
+            findings_modified = vgs.check_cio2_patch(root, linux_dir=linux_root, upstream_digests=digests)
+            self.assertTrue(any("linux checkout is not clean" in f for f in findings_modified), findings_modified)
 
     def test_tampered_cio2_instrumentation_patch_fails_lab_cio2_offline(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -372,6 +440,69 @@ class VerifyG1StackTamperRejectionTests(unittest.TestCase):
             findings = vgs.check_g1_documents(root)
             self.assertTrue(any("broken link target" in f for f in findings), findings)
             self.assertTrue(any("broken heading anchor" in f for f in findings), findings)
+
+    def test_rgb_phase_files_are_mandatory_in_audited_digests(self):
+        self.assertEqual(len(vgs.MANDATORY_AUDITED_FILES), 43)
+        for rel in (
+            "scripts/research/1379-lab-capture/examples/rgb_phase.rs",
+            "scripts/research/1379-lab-capture/src/rgb_phase.rs",
+        ):
+            self.assertIn(rel, vgs.MANDATORY_AUDITED_FILES)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _copy_g1_subset(root)
+                spec = root / vgs.G1_SPEC_REL
+                lines = [
+                    line for line in spec.read_text(encoding="utf-8").splitlines()
+                    if rel not in line
+                ]
+                spec.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                findings = vgs.check_stack_digests(root)
+                self.assertTrue(any(f"missing mandatory audited file: {rel}" in f for f in findings), findings)
+
+    def test_contrast_clause_overclaim_is_not_masked_by_earlier_negation(self):
+        for sentence in (
+            "No cutoff exists but G1 authorizes B12.",
+            "G1 does not authorize Rung 5 but G1 authorizes B12.",
+            "No physical cutoff exists, yet a calibrated optical detector exists.",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _copy_g1_subset(root)
+                spec = root / vgs.G1_SPEC_REL
+                spec.write_text(spec.read_text(encoding="utf-8") + f"\n{sentence}\n", encoding="utf-8")
+                findings = vgs.check_g1_documents(root)
+                self.assertTrue(any("prohibited overclaim" in f for f in findings), (sentence, findings))
+
+    def test_prohibited_overclaim_in_design_spec_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            design = root / vgs.DESIGN_SPEC_REL
+            design.write_text(
+                design.read_text(encoding="utf-8") + "\nG1 authorizes B12 on the unit.\n",
+                encoding="utf-8",
+            )
+            findings = vgs.check_g1_documents(root)
+            self.assertTrue(
+                any("2026-11-28-embedded-book2-native-backend-design.md: prohibited overclaim" in f
+                    for f in findings),
+                findings,
+            )
+
+    def test_github_slug_preserves_underscores_in_heading_anchors(self):
+        self.assertEqual(vgs._github_slug("Surface_Book_1832 Contract"), "surface_book_1832-contract")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _copy_g1_subset(root)
+            plan = root / vgs.G1_PLAN_REL
+            plan.write_text(
+                plan.read_text(encoding="utf-8")
+                + "\n## Surface_Book_1832 Anchor Check\n\n[ok](#surface_book_1832-anchor-check)\n",
+                encoding="utf-8",
+            )
+            findings = vgs.check_g1_documents(root)
+            self.assertEqual(findings, [], findings)
 
 
 if __name__ == "__main__":

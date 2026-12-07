@@ -38,12 +38,22 @@ EXPECTED_UPSTREAM_PINS = {
     "surface-ir-camera": "0126416f472674c47f652f4062ca4e69db4e70a8",
 }
 
-MANDATORY_UPSTREAM_DIGEST_KEYS = frozenset({
-    "linux:drivers/media/pci/intel/ipu3/ipu3-cio2.c",
-    "linux:drivers/media/pci/intel/ipu3/ipu3-cio2.h",
-    "linux:drivers/media/i2c/ov7251.c",
-    "surface-ir-camera:kernel/backport/ov7251.c",
-})
+EXPECTED_UPSTREAM_DIGESTS = {
+    "linux:drivers/media/pci/intel/ipu3/ipu3-cio2.c": (
+        "f546277812a23266eb94f1f84d1aa28d359009aaf815edf5c14829b560a7dccf"
+    ),
+    "linux:drivers/media/pci/intel/ipu3/ipu3-cio2.h": (
+        "8e37d9781dddb39e405aaa21848e058917c8bed384e63cff67174b637503affc"
+    ),
+    "linux:drivers/media/i2c/ov7251.c": (
+        "cf0f867e17e66ac87aa124b955f20d2915fee51baacd4ba67309de96e6806e75"
+    ),
+    "surface-ir-camera:kernel/backport/ov7251.c": (
+        "eeab5cae8da15316b6ad17e5127fd2c95e9b15dd4705f506189b35a67b457a5c"
+    ),
+}
+MANDATORY_UPSTREAM_DIGEST_KEYS = frozenset(EXPECTED_UPSTREAM_DIGESTS)
+BACKPORT_OV7251_KEY = "surface-ir-camera:kernel/backport/ov7251.c"
 
 MANDATORY_AUDITED_FILES = frozenset({
     "scripts/research/1379-lab-discovery/lab_cio2.py",
@@ -76,7 +86,9 @@ MANDATORY_AUDITED_FILES = frozenset({
     "scripts/research/1379-lab-capture/Cargo.lock",
     "scripts/research/1379-lab-capture/guards.py",
     "scripts/research/1379-lab-capture/examples/capture_worker.rs",
+    "scripts/research/1379-lab-capture/examples/rgb_phase.rs",
     "scripts/research/1379-lab-capture/src/worker.rs",
+    "scripts/research/1379-lab-capture/src/rgb_phase.rs",
     "scripts/research/1379-lab-capture/src/operation.rs",
     "scripts/research/1379-lab-capture/src/journal.rs",
     "scripts/research/1379-lab-capture/src/receipts.rs",
@@ -148,10 +160,11 @@ REQUIRED_SPEC_MARKERS = (
     ("dw9719 ancillary link residual", re.compile(r"MEDIA_LNK_FL_ANCILLARY_LINK")),
 )
 
-NEGATION_BEFORE = re.compile(
-    r"(?:^|[.;:,\n])[^.;:,\n]*\b(?:no|not|never|neither|without)\b[^.;:,\n]*$",
+CLAUSE_BOUNDARY = re.compile(
+    r"[.;:,\n(]|\b(?:but|however|yet|although|though|whereas|while)\b",
     re.I,
 )
+NEGATION_TOKEN = re.compile(r"\b(?:no|not|never|neither|without)\b", re.I)
 
 PROHIBITED_OVERCLAIMS = (
     ("G1 authorizes B12/G3q/G2/device access", re.compile(
@@ -174,11 +187,12 @@ PROHIBITED_OVERCLAIMS = (
 
 
 def _find_overclaim(text: str, pattern: re.Pattern[str]) -> str | None:
-    """Return the matched overclaim text unless negated earlier in the same clause."""
+    """Return the matched overclaim text unless negated earlier in the same local clause."""
     for match in pattern.finditer(text):
         line_start = text.rfind("\n", 0, match.start()) + 1
         prefix = text[line_start:match.start()]
-        if NEGATION_BEFORE.search(prefix):
+        local_clause = CLAUSE_BOUNDARY.split(prefix)[-1]
+        if NEGATION_TOKEN.search(local_clause):
             continue
         return match.group(0)
     return None
@@ -283,8 +297,38 @@ def check_upstream_pins(repo: Path, spec_path: Path | None = None) -> tuple[dict
     missing_upstream = sorted(MANDATORY_UPSTREAM_DIGEST_KEYS - set(upstream_digests))
     if missing_upstream:
         findings.append(f"g1-upstream-digests missing mandatory entries: {missing_upstream}")
+    extra_upstream = sorted(set(upstream_digests) - MANDATORY_UPSTREAM_DIGEST_KEYS)
+    if extra_upstream:
+        findings.append(f"g1-upstream-digests unexpected entries: {extra_upstream}")
+    for key, expected_digest in sorted(EXPECTED_UPSTREAM_DIGESTS.items()):
+        actual_digest = upstream_digests.get(key)
+        if actual_digest is not None and actual_digest != expected_digest:
+            findings.append(
+                f"g1-upstream-digests mismatch for {key}: expected {expected_digest}, got {actual_digest!r}"
+            )
 
     return upstream_digests, findings
+
+
+def check_backport_ov7251(
+    backport_path: Path | None,
+    upstream_digests: dict[str, str] | None = None,
+) -> list[str]:
+    """Verify an optional local copy of surface-ir-camera kernel/backport/ov7251.c against its pinned SHA-256."""
+    if backport_path is None:
+        return []
+    target = Path(backport_path)
+    if not target.is_file():
+        return [f"backport ov7251 file does not exist: {target}"]
+    expected = (upstream_digests or EXPECTED_UPSTREAM_DIGESTS).get(
+        BACKPORT_OV7251_KEY, EXPECTED_UPSTREAM_DIGESTS[BACKPORT_OV7251_KEY]
+    )
+    actual = _sha256_file(target)
+    if actual != expected:
+        return [
+            f"backport ov7251 drift for {target}: expected {expected}, actual {actual}"
+        ]
+    return []
 
 
 def check_stack_digests(repo: Path, spec_path: Path | None = None) -> list[str]:
@@ -364,6 +408,15 @@ def check_cio2_patch(
             findings.append(
                 f"linux HEAD mismatch: expected {EXPECTED_UPSTREAM_PINS['linux']}, got {head.stdout.strip()}"
             )
+        status = subprocess.run(
+            ("git", "-C", str(linux_dir), "status", "--porcelain"),
+            capture_output=True, text=True, env=_clean_git_env(), timeout=15,
+        )
+        if status.returncode != 0:
+            findings.append(f"git status --porcelain failed in {linux_dir}: {status.stderr.strip()}")
+        elif status.stdout.strip():
+            first_line = status.stdout.splitlines()[0]
+            findings.append(f"linux checkout is not clean in {linux_dir}: {first_line}")
 
     if upstream_digests:
         for key, expected in sorted(upstream_digests.items()):
@@ -436,7 +489,7 @@ def _github_slug(heading_text: str) -> str:
     plain = plain.strip().lower()
     out_chars: list[str] = []
     for ch in plain:
-        if ch.isalnum() or ch in (" ", "-"):
+        if ch.isalnum() or ch in (" ", "-", "_"):
             out_chars.append(ch)
     return "".join(out_chars).replace(" ", "-")
 
@@ -522,6 +575,9 @@ def check_g1_documents(
             findings.append(f"{rel}: contains forbidden scratch path prefix")
         if match := AUTO_CLOSE_ISSUE.search(text):
             findings.append(f"{rel}: contains forbidden issue-closing phrase: {match.group(0)!r}")
+        for label, pattern in PROHIBITED_OVERCLAIMS:
+            if hit := _find_overclaim(text, pattern):
+                findings.append(f"{rel}: prohibited overclaim ({label}): {hit!r}")
         findings.extend(_check_relative_links(repo, doc))
 
     for doc in (plan, spec):
@@ -532,9 +588,6 @@ def check_g1_documents(
         for label, pattern in REQUIRED_G1_MARKERS:
             if not pattern.search(text):
                 findings.append(f"{rel}: missing required G1 safety/scope marker: {label}")
-        for label, pattern in PROHIBITED_OVERCLAIMS:
-            if hit := _find_overclaim(text, pattern):
-                findings.append(f"{rel}: prohibited overclaim ({label}): {hit!r}")
 
     if spec.is_file():
         spec_text = spec.read_text(encoding="utf-8")
@@ -554,11 +607,16 @@ def check_g1_documents(
     return findings
 
 
-def verify_all(repo: Path, linux_dir: Path | None = None) -> list[str]:
+def verify_all(
+    repo: Path,
+    linux_dir: Path | None = None,
+    backport_ov7251: Path | None = None,
+) -> list[str]:
     """Run all G1 stack-integrity, patch, and document-hygiene checks."""
     upstream_digests, findings = check_upstream_pins(repo)
     findings.extend(check_stack_digests(repo))
     findings.extend(check_cio2_patch(repo, linux_dir=linux_dir, upstream_digests=upstream_digests))
+    findings.extend(check_backport_ov7251(backport_ov7251, upstream_digests=upstream_digests))
     findings.extend(check_g1_documents(repo))
     return findings
 
@@ -572,13 +630,31 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional read-only path to pinned Linux 988117cc checkout (defaults to IRLUME_LAB_LINUX when set).",
     )
+    parser.add_argument(
+        "--backport-ov7251",
+        type=Path,
+        default=None,
+        help=(
+            "Optional read-only path to local surface-ir-camera kernel/backport/ov7251.c "
+            "(defaults to IRLUME_LAB_BACKPORT_OV7251 when set)."
+        ),
+    )
     args = parser.parse_args(argv)
     linux_dir = args.linux
     if linux_dir is None:
         env_linux = os.environ.get("IRLUME_LAB_LINUX")
         if env_linux:
             linux_dir = Path(env_linux)
-    findings = verify_all(args.repo.resolve(), linux_dir=linux_dir)
+    backport_ov7251 = args.backport_ov7251
+    if backport_ov7251 is None:
+        env_backport = os.environ.get("IRLUME_LAB_BACKPORT_OV7251")
+        if env_backport:
+            backport_ov7251 = Path(env_backport)
+    findings = verify_all(
+        args.repo.resolve(),
+        linux_dir=linux_dir,
+        backport_ov7251=backport_ov7251,
+    )
     if findings:
         for item in findings:
             print(f"G1 VERIFY FAIL: {item}", file=sys.stderr)

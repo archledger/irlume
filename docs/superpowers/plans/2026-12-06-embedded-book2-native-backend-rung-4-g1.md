@@ -65,13 +65,13 @@ Because `.github/workflows/book2-lab.yml` runs `unittest discover -s scripts/res
 
 ## Explicit Non-Goals and Rung 5 (B12 / G3q) Hard Blockers
 
-Completing and merging Rung 4 (G1) does **not** advance to Rung 5. All eight hard-gate preconditions enumerated in [Section 5.3 of the G1 review specification](../specs/2026-12-06-embedded-book2-g1-instrumented-stack-and-safety-review.md#53-rung-5-b12-and-g3q-hard-gate-preconditions) remain closed today:
+Completing and merging Rung 4 (G1) does **not** advance to Rung 5. All eight hard-gate preconditions enumerated in [Section 5.3 of the G1 review specification](../specs/2026-12-06-embedded-book2-g1-instrumented-stack-and-safety-review.md#53-rung-5-b12-and-g3q-hard-gate-preconditions) remain closed today, separated into proposal prerequisites (1 to 3), hardware-test execution safety gates (4 to 6), and final approval/execution gates (7 to 8):
 
-1. Explicit owner approval of this Rung 4 (G1) review package.
-2. Separate approval and completion of a passive inventory of the exact `Surface_Book_1832` i5-7300U unit.
-3. Before any non-arming real-unit test: authorized hardware documentation + calibrated measurement of STROBE standby/power-up pad levels and the emitter driver IC, plus a separately reviewed independent hardware/electrical non-arming barrier.
-4. Before any armed real-unit test: a designed, reviewed, and verified **independent physical end-of-emission cutoff** (does not exist today).
-5. Before any armed real-unit test: a designed, reviewed, and verified **calibrated independent optical detector** and continuous monitoring protocol (does not exist today).
-6. A real-unit dedicated Book 2 boot, fault-free real-kernel tracefs/ftrace observer (`ipu3-cio2`, `ipu3-imgu`, `ov7251` with per-CPU drop/overrun counters and zero `book2_lab_sim` coupling), real-hardware ancillary lens link handling (`dw9719`), persistent rollback-resistant hold store design, and attended G3q recovery protocol.
-7. Separate owner approval of that exact B12 / G3q boot, scope, optical limits, evidence handling, and recovery protocol.
-8. Explicit, informed consent from the exact-unit operator to that exact reviewed runnable protocol (never inferred from prior willingness to test; zero contact with the reporter during Rung 4).
+1. **Proposal:** Explicit owner approval of this Rung 4 (G1) review package.
+2. **Proposal:** Separate approval and completion of a passive inventory of the exact `Surface_Book_1832` i5-7300U unit.
+3. **Proposal:** A real-unit dedicated Book 2 boot, fault-free real-kernel tracefs/ftrace observer (`ipu3-cio2`, `ipu3-imgu`, `ov7251` with per-CPU drop/overrun counters and zero `book2_lab_sim` coupling), real-hardware ancillary lens link handling (`dw9719`), persistent rollback-resistant hold store design, and attended G3q recovery protocol.
+4. **Execution (non-arming):** Authorized hardware documentation + calibrated measurement of STROBE standby/power-up pad levels and the emitter driver IC, plus a separately reviewed independent hardware/electrical non-arming barrier.
+5. **Execution (armed):** A designed, reviewed, and verified **independent physical end-of-emission cutoff** (does not exist today).
+6. **Execution (armed):** A designed, reviewed, and verified **calibrated independent optical detector** and continuous monitoring protocol (does not exist today).
+7. **Approval and execution:** Separate owner approval of that exact B12 / G3q boot, scope, optical limits, evidence handling, and recovery protocol.
+8. **Approval and execution:** Explicit, informed consent from the exact-unit operator to that exact reviewed runnable protocol (never inferred from prior willingness to test; zero contact with the reporter during Rung 4).

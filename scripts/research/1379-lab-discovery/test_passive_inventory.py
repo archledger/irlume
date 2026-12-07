@@ -264,7 +264,8 @@ class StaticReadOnlyAuditTests(unittest.TestCase):
                             flag_val & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND),
                             0,
                         )
-                        self.assertEqual(flag_val & pi.READONLY_OPEN_FLAGS, pi.READONLY_OPEN_FLAGS)
+                        required_flags = os.O_NONBLOCK | os.O_CLOEXEC
+                        self.assertEqual(flag_val & required_flags, required_flags)
                     if node.func.attr == "ioctl":
                         self.assertEqual(
                             _enclosing_func(node),
@@ -447,7 +448,9 @@ class SyntheticPassiveInventoryTests(unittest.TestCase):
             sig[-1] ^= 0x01
         if not missing_sig:
             (ipa_dir / "ipa_ipu3.so.sign").write_bytes(bytes(sig))
-        (lib_dir / "libcamera/ipu3_ipa_proxy").write_bytes(b"\x7fELF-default-proxy")
+        default_proxy = lib_dir / "libcamera/ipu3_ipa_proxy"
+        default_proxy.write_bytes(b"\x7fELF-default-proxy")
+        os.chmod(default_proxy, 0o755)
         ipa_cfg_dir = root / "usr/share/libcamera/ipa/ipu3"
         ipa_cfg_dir.mkdir(parents=True)
         (ipa_cfg_dir / "uncalibrated.yaml").write_text("version: 1\nalgorithms: []\n", encoding="utf-8")
@@ -1204,52 +1207,71 @@ class SyntheticPassiveInventoryTests(unittest.TestCase):
             cfg.parent.mkdir(parents=True)
 
             # Create YAML-configured and env-configured proxy + IPA config files inside root.
+            nonexec_proxy_dir = root / "opt/nonexec-proxy"
+            nonexec_proxy_dir.mkdir(parents=True)
+            nonexec_proxy = nonexec_proxy_dir / "ipu3_ipa_proxy"
+            nonexec_proxy.write_bytes(b"\x7fELF-nonexec-proxy")
+            os.chmod(nonexec_proxy, 0o644)
+
             yaml_proxy_dir = root / "opt/yaml-proxy"
             yaml_proxy_dir.mkdir(parents=True)
             yaml_proxy_bytes = b"\x7fELF-yaml-proxy"
-            (yaml_proxy_dir / "ipu3_ipa_proxy").write_bytes(yaml_proxy_bytes)
+            yaml_proxy = yaml_proxy_dir / "ipu3_ipa_proxy"
+            yaml_proxy.write_bytes(yaml_proxy_bytes)
+            os.chmod(yaml_proxy, 0o755)
 
             env_proxy_dir = root / "opt/env-proxy"
             env_proxy_dir.mkdir(parents=True)
             env_proxy_bytes = b"\x7fELF-env-proxy"
-            (env_proxy_dir / "ipu3_ipa_proxy").write_bytes(env_proxy_bytes)
+            env_proxy = env_proxy_dir / "ipu3_ipa_proxy"
+            env_proxy.write_bytes(env_proxy_bytes)
+            os.chmod(env_proxy, 0o755)
 
+            # Config paths search `<dir>/ipu3/` only (parent-level files must be ignored).
             yaml_cfg_dir = root / "opt/yaml-ipa-cfg"
-            yaml_cfg_dir.mkdir(parents=True)
+            (yaml_cfg_dir / "ipu3").mkdir(parents=True)
+            (yaml_cfg_dir / "parent_ignored.yaml").write_text("ignored: true\n", encoding="utf-8")
             yaml_tuning = b"version: 1\ntuning: yaml\n"
-            (yaml_cfg_dir / "ov5693.yaml").write_bytes(yaml_tuning)
+            (yaml_cfg_dir / "ipu3/ov5693.yaml").write_bytes(yaml_tuning)
 
             env_cfg_dir = root / "opt/env-ipa-cfg"
-            env_cfg_dir.mkdir(parents=True)
+            (env_cfg_dir / "ipu3").mkdir(parents=True)
+            (env_cfg_dir / "parent_ignored.yaml").write_text("ignored: true\n", encoding="utf-8")
             env_tuning = b"version: 1\ntuning: env\n"
-            (env_cfg_dir / "ov5693.yaml").write_bytes(env_tuning)
+            (env_cfg_dir / "ipu3/ov5693.yaml").write_bytes(env_tuning)
 
-            # 1) Default system proxy and system IPU3 IPA config file discovered cleanly.
+            # 1) Default system executable proxy and system IPU3 IPA config file discovered cleanly.
             lc_default = pi.collect_libcamera_posture(root, env={})
             self.assertTrue(lc_default["effective_ipu3_ipa_proxy"]["path"].endswith("/usr/lib/libcamera/ipu3_ipa_proxy"))
             self.assertEqual(len(lc_default["ipu3_ipa_config_files"]), 1)
             self.assertEqual(lc_default["ipu3_ipa_config_files"][0]["name"], "uncalibrated.yaml")
 
-            # 2) YAML configuration.ipa.{proxy_paths, config_paths} take precedence over defaults.
+            # 2) YAML configuration.ipa.{proxy_paths, config_paths} take precedence over defaults;
+            # non-executable proxy in higher-precedence dir is listed in ipu3_ipa_proxy_paths
+            # but skipped when selecting effective_ipu3_ipa_proxy.
             cfg.write_text(
                 "version: 1\nconfiguration:\n  ipa:\n"
-                "    proxy_paths:\n      - /opt/yaml-proxy\n"
+                "    proxy_paths:\n      - /opt/nonexec-proxy\n      - /opt/yaml-proxy\n"
                 "    config_paths:\n      - /opt/yaml-ipa-cfg\n",
                 encoding="utf-8",
             )
             lc_yaml = pi.collect_libcamera_posture(root, env={})
-            self.assertEqual(lc_yaml["active_configuration"]["proxy_paths"], ["/opt/yaml-proxy"])
+            self.assertEqual(lc_yaml["active_configuration"]["proxy_paths"], ["/opt/nonexec-proxy", "/opt/yaml-proxy"])
             self.assertEqual(lc_yaml["active_configuration"]["config_paths"], ["/opt/yaml-ipa-cfg"])
             self.assertTrue(lc_yaml["effective_ipu3_ipa_proxy"]["path"].endswith("/opt/yaml-proxy/ipu3_ipa_proxy"))
             self.assertEqual(
                 lc_yaml["effective_ipu3_ipa_proxy"]["sha256"],
                 hashlib.sha256(yaml_proxy_bytes).hexdigest(),
             )
-            self.assertEqual(len(lc_yaml["ipu3_ipa_proxy_paths"]), 2)
-            self.assertTrue(lc_yaml["ipu3_ipa_config_files"][0]["path"].endswith("/opt/yaml-ipa-cfg/ov5693.yaml"))
+            self.assertEqual(len(lc_yaml["ipu3_ipa_proxy_paths"]), 3)
+            self.assertTrue(lc_yaml["ipu3_ipa_proxy_paths"][0].endswith("/opt/nonexec-proxy/ipu3_ipa_proxy"))
+            self.assertTrue(lc_yaml["ipu3_ipa_config_files"][0]["path"].endswith("/opt/yaml-ipa-cfg/ipu3/ov5693.yaml"))
             self.assertEqual(
                 lc_yaml["ipu3_ipa_config_files"][0]["sha256"],
                 hashlib.sha256(yaml_tuning).hexdigest(),
+            )
+            self.assertFalse(
+                any(item["name"] == "parent_ignored.yaml" for item in lc_yaml["ipu3_ipa_config_files"])
             )
 
             # 3) Non-empty LIBCAMERA_IPA_PROXY_PATH and LIBCAMERA_IPA_CONFIG_PATH override YAML lists.
@@ -1265,16 +1287,48 @@ class SyntheticPassiveInventoryTests(unittest.TestCase):
                 lc_env["effective_ipu3_ipa_proxy"]["sha256"],
                 hashlib.sha256(env_proxy_bytes).hexdigest(),
             )
-            self.assertTrue(lc_env["ipu3_ipa_config_files"][0]["path"].endswith("/opt/env-ipa-cfg/ov5693.yaml"))
+            self.assertTrue(lc_env["ipu3_ipa_config_files"][0]["path"].endswith("/opt/env-ipa-cfg/ipu3/ov5693.yaml"))
             self.assertEqual(
                 lc_env["ipu3_ipa_config_files"][0]["sha256"],
                 hashlib.sha256(env_tuning).hexdigest(),
+            )
+            self.assertFalse(
+                any(item["name"] == "parent_ignored.yaml" for item in lc_env["ipu3_ipa_config_files"])
             )
             # YAML-only paths were overridden by env, so only env + system default appear.
             self.assertFalse(any("/opt/yaml-proxy/" in p for p in lc_env["ipu3_ipa_proxy_paths"]))
             self.assertFalse(any("/opt/yaml-ipa-cfg/" in item["path"] for item in lc_env["ipu3_ipa_config_files"]))
 
-            # 4) Ambiguous YAML proxy_paths / config_paths set ambiguity flags cleanly.
+            # 4) LIBCAMERA_IPU3_TUNING_FILE overrides config search directly without substituting
+            # fallback tuning files (both when present and when missing).
+            custom_tuning_file = root / "opt/custom-tuning.yaml"
+            custom_tuning_bytes = b"version: 1\ntuning: direct-override\n"
+            custom_tuning_file.write_bytes(custom_tuning_bytes)
+            lc_tune_ok = pi.collect_libcamera_posture(
+                root,
+                env={
+                    "LIBCAMERA_IPU3_TUNING_FILE": "/opt/custom-tuning.yaml",
+                    "LIBCAMERA_IPA_CONFIG_PATH": "/opt/env-ipa-cfg",
+                },
+            )
+            self.assertIsNotNone(lc_tune_ok["ipu3_tuning_file_override"])
+            self.assertEqual(
+                lc_tune_ok["ipu3_tuning_file_override"]["sha256"],
+                hashlib.sha256(custom_tuning_bytes).hexdigest(),
+            )
+            self.assertEqual(lc_tune_ok["ipu3_ipa_config_files"], [lc_tune_ok["ipu3_tuning_file_override"]])
+
+            lc_tune_missing = pi.collect_libcamera_posture(
+                root,
+                env={
+                    "LIBCAMERA_IPU3_TUNING_FILE": "/opt/does-not-exist.yaml",
+                    "LIBCAMERA_IPA_CONFIG_PATH": "/opt/env-ipa-cfg",
+                },
+            )
+            self.assertEqual(lc_tune_missing["ipu3_tuning_file_override"]["error"], "missing")
+            self.assertEqual(lc_tune_missing["ipu3_ipa_config_files"], [lc_tune_missing["ipu3_tuning_file_override"]])
+
+            # 5) Ambiguous YAML proxy_paths / config_paths set ambiguity flags cleanly.
             cfg.write_text(
                 "version: 1\nconfiguration:\n  ipa:\n"
                 "    proxy_paths: &p_anchor\n      - *p_alias\n"
@@ -1284,6 +1338,141 @@ class SyntheticPassiveInventoryTests(unittest.TestCase):
             lc_ambig = pi.collect_libcamera_posture(root, env={})
             self.assertTrue(lc_ambig["proxy_paths_ambiguous"])
             self.assertTrue(lc_ambig["config_paths_ambiguous"])
+
+    def test_review_hardening_devt_readlink_yaml_and_share_safety_edge_cases(self):
+        # 1) Missing or invalid sysfs dev attribute refuses media open (0 opens) and
+        #    devnode verifiers require expected_devt != None when verify_chr=True.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sys/bus/media/devices/media0").mkdir(parents=True)
+            (root / "sys/bus/media/devices/media1").mkdir(parents=True)
+            (root / "sys/bus/media/devices/media1/dev").write_text("bad:devt\n", encoding="utf-8")
+            (root / "dev").mkdir()
+            (root / "dev/media0").write_bytes(b"")
+            (root / "dev/media1").write_bytes(b"")
+            opened: list[Path] = []
+
+            def spy_open(p: Path) -> int:
+                opened.append(p)
+                return pi._open_readonly(p)
+
+            res = pi.collect_media_and_v4l2(root, open_fn=spy_open, verify_chr=True)
+            self.assertEqual(opened, [])
+            errs = {d["sysfs_name"]: d.get("error") for d in res["media_devices"]}
+            self.assertEqual(errs["media0"], "missing_or_invalid_devt")
+            self.assertEqual(errs["media1"], "missing_or_invalid_devt")
+            with self.assertRaises(ValueError):
+                pi._verify_char_devnode_path(root / "dev/media0", None)
+            fd = pi._open_readonly(root / "dev/media0", root=root)
+            try:
+                with self.assertRaises(ValueError):
+                    pi._verify_char_devnode_fd(fd, root / "dev/media0", None)
+            finally:
+                os.close(fd)
+
+        # 2) _ensure_within_root on symlink loop never raises uncaught RuntimeError, and
+        #    _readlink_name confines ACPI/I2C reads under synthetic --root.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "synth-root"
+            outside_dev = base / "outside-acpi"
+            outside_dev.mkdir()
+            os.symlink("/outside/target/secret_phys", outside_dev / "physical_node")
+            os.symlink("/outside/target/secret_drv", outside_dev / "driver")
+            (root / "sys/bus/acpi/devices").mkdir(parents=True)
+            (root / "sys/bus/i2c/devices").mkdir(parents=True)
+            os.symlink(outside_dev, root / "sys/bus/acpi/devices/INT347E:00")
+            os.symlink(outside_dev, root / "sys/bus/i2c/devices/i2c-INT347E:00")
+            os.symlink("loop_b", root / "loop_a")
+            os.symlink("loop_a", root / "loop_b")
+
+            # Must not raise RuntimeError on symlink loop.
+            resolved_loop = pi._ensure_within_root(root / "loop_a", root)
+            self.assertTrue(resolved_loop.is_relative_to(Path(os.path.realpath(root))))
+            self.assertIsNone(pi._readlink_name(root / "sys/bus/acpi/devices/INT347E:00/physical_node", root=root))
+            self.assertIsNone(pi._readlink_name(root / "sys/bus/i2c/devices/i2c-INT347E:00/driver", root=root))
+            acpi = pi.collect_acpi_i2c_power(root)
+            self.assertNotIn("physical_node", acpi["acpi_devices"].get("INT347E:00", {}))
+
+        # 3) Quoted YAML version ("1"/'1' accepted, "1.0" rejected), inline flow
+        #    configuration.ipa fails closed on force_isolation_ambiguous, and oversized
+        #    configuration.yaml stops fallback and fails closed to indeterminate.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_book2_root(root)
+            etc_cfg = root / "etc/libcamera/configuration.yaml"
+            share_cfg = root / "usr/share/libcamera/configuration.yaml"
+            etc_cfg.parent.mkdir(parents=True)
+            share_cfg.parent.mkdir(parents=True, exist_ok=True)
+            share_cfg.write_text("version: 1\nconfiguration:\n  ipa:\n    force_isolation: true\n", encoding="utf-8")
+
+            for quoted_one in ('"1"', "'1'"):
+                etc_cfg.write_text(
+                    f"version: {quoted_one}\nconfiguration:\n  ipa:\n    force_isolation: true\n",
+                    encoding="utf-8",
+                )
+                lc_q = pi.collect_libcamera_posture(root, env={})
+                self.assertTrue(lc_q["active_configuration"]["version_valid"], quoted_one)
+                self.assertTrue(lc_q["force_isolation"], quoted_one)
+                self.assertEqual(lc_q["predicted_ipa_mode"], "isolated")
+
+            etc_cfg.write_text('version: "1.0"\nconfiguration:\n  ipa:\n    force_isolation: true\n', encoding="utf-8")
+            lc_q10 = pi.collect_libcamera_posture(root, env={})
+            self.assertFalse(lc_q10["active_configuration"]["version_valid"])
+            self.assertFalse(lc_q10["force_isolation"])
+
+            etc_cfg.write_text("version: 1\nconfiguration:\n  ipa: { force_isolation: true }\n", encoding="utf-8")
+            lc_flow = pi.collect_libcamera_posture(root, env={})
+            self.assertTrue(lc_flow["force_isolation_ambiguous"])
+            self.assertEqual(lc_flow["predicted_ipa_mode"], "indeterminate_ambiguous_force_isolation")
+            # Env override still takes precedence over ambiguous config.
+            lc_flow_env = pi.collect_libcamera_posture(root, env={"LIBCAMERA_IPA_FORCE_ISOLATION": "1"})
+            self.assertEqual(lc_flow_env["predicted_ipa_mode"], "isolated")
+
+            # Oversized etc/configuration.yaml must stop search (not fall through to share_cfg)
+            # and fail closed to indeterminate_unreadable_configuration.
+            etc_cfg.write_text("x" * 300000, encoding="utf-8")
+            lc_big = pi.collect_libcamera_posture(root, env={})
+            self.assertEqual(lc_big["active_configuration"]["error"], "exceeds_read_limit")
+            self.assertTrue(lc_big["active_configuration"]["path"].endswith("/etc/libcamera/configuration.yaml"))
+            self.assertEqual(lc_big["predicted_ipa_mode"], "indeterminate_unreadable_configuration")
+
+        # 4) Underscore-adjacent UUID, 2-char hostname/username ("pc"), and compound
+        #    hostname containing an upstream release token ("my-linux-box") are all rejected.
+        self.assertTrue(
+            pi.validate_share_safe({"kernel": {"osrelease": "7.3.5_12345678-1234-4678-9234-567812345678"}})
+        )
+        self.assertTrue(
+            pi.validate_share_safe(
+                {"modules": {"ov7251": {"parameters": {"host": "pc"}}}},
+                forbidden_literals=("pc",),
+            )
+        )
+        self.assertTrue(
+            pi.validate_share_safe(
+                {"modules": {"ov7251": {"parameters": {"pc_debug": "1"}}}},
+                forbidden_literals=("pc",),
+            )
+        )
+        self.assertTrue(
+            pi.validate_share_safe(
+                {"kernel": {"osrelease": "7.3.5-my-linux-box"}},
+                forbidden_literals=("my-linux-box",),
+            )
+        )
+        self.assertTrue(
+            pi.validate_share_safe(
+                {"kernel": {"version": "Linux version 7.3.5-my-linux-box (<builder-redacted>) #1 SMP"}},
+                forbidden_literals=("my-linux-box",),
+            )
+        )
+        self.assertEqual(
+            pi.validate_share_safe(
+                {"kernel": {"osrelease": "7.3.5-arch1-1-surface"}},
+                forbidden_literals=("surface",),
+            ),
+            [],
+        )
 
 
 if __name__ == "__main__":

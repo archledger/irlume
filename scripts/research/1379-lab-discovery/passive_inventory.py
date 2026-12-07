@@ -185,7 +185,7 @@ SHA256_DER_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 LIBCAMERA_PUBKEY_SYMBOL = "_ZN9libcamera10IPAManager14publicKeyData_E"
 
 UUID_RE = re.compile(
-    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"
 )
 HOME_PATH_RE = re.compile(r"/(?:home|Users)/[^/\s:\"']+")
 PROC_VERSION_BUILDER_RE = re.compile(r"\([^()\s]+@[^()\s]+\)")
@@ -214,10 +214,10 @@ def _ensure_within_root(path: Path, root: Path | None) -> Path:
     """Block symlink or path escapes outside root whenever root != /."""
     if root is None:
         return path
-    root_resolved = root.resolve()
+    root_resolved = Path(os.path.realpath(root))
     if root_resolved == Path("/"):
         return path
-    resolved = path.resolve(strict=False)
+    resolved = Path(os.path.realpath(path))
     if not resolved.is_relative_to(root_resolved):
         raise PermissionError("path escapes synthetic root")
     return resolved
@@ -233,7 +233,7 @@ def _open_readonly(path: Path, *, root: Path | None = None) -> int:
     """
     if root is None:
         return os.open(os.fspath(path), READONLY_OPEN_FLAGS)
-    root_resolved = root.resolve()
+    root_resolved = Path(os.path.realpath(root))
     if root_resolved == Path("/"):
         return os.open(os.fspath(path), READONLY_OPEN_FLAGS)
 
@@ -314,21 +314,26 @@ def _is_file_within_root(path: Path, root: Path | None) -> bool:
         os.close(fd)
 
 
+def _read_fd_bounded(fd: int, *, max_bytes: int, name: str) -> bytes:
+    """Read up to max_bytes from an already-open read-only file descriptor."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, min(65536, max_bytes - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"file exceeds {max_bytes} byte read limit: {name}")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _read_bytes_readonly(path: Path, max_bytes: int = MAX_READ_BYTES, *, root: Path | None = None) -> bytes:
     """Read up to max_bytes from path using _open_readonly."""
     fd = _open_readonly(path, root=root)
     try:
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, min(65536, max_bytes - total + 1))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"file exceeds {max_bytes} byte read limit: {path.name}")
-            chunks.append(chunk)
-        return b"".join(chunks)
+        return _read_fd_bounded(fd, max_bytes=max_bytes, name=path.name)
     finally:
         os.close(fd)
 
@@ -749,11 +754,25 @@ def _safe_glob(directory: Path, pattern: str, *, root: Path | None = None) -> li
     return [p for p in _safe_iterdir(directory, root=root) if fnmatch.fnmatchcase(p.name, pattern)]
 
 
-def _readlink_name(path: Path) -> str | None:
+def _readlink_name(path: Path, *, root: Path | None = None) -> str | None:
+    """Read a symlink basename confined to synthetic root via dir_fd without opening the target."""
+    if root is None or Path(os.path.realpath(root)) == Path("/"):
+        try:
+            return Path(os.readlink(path)).name
+        except OSError:
+            return None
     try:
-        return Path(os.readlink(path)).name
+        parent_fd = _open_readonly(path.parent, root=root)
     except OSError:
         return None
+    try:
+        if not stat.S_ISDIR(os.fstat(parent_fd).st_mode):
+            return None
+        return Path(os.readlink(path.name, dir_fd=parent_fd)).name
+    except OSError:
+        return None
+    finally:
+        os.close(parent_fd)
 
 
 def collect_acpi_i2c_power(root: Path) -> dict[str, Any]:
@@ -769,7 +788,7 @@ def collect_acpi_i2c_power(root: Path) -> dict[str, Any]:
                 val, _ = _read_text_optional(entry / attr, 4096, root=root)
                 if val is not None:
                     item[attr] = val
-            phys = _readlink_name(entry / "physical_node")
+            phys = _readlink_name(entry / "physical_node", root=root)
             if phys is not None:
                 item["physical_node"] = phys
             acpi_devices[entry.name] = item
@@ -787,8 +806,8 @@ def collect_acpi_i2c_power(root: Path) -> dict[str, Any]:
             item = {
                 "name": name_val,
                 "modalias": _read_text_optional(entry / "modalias", 1024, root=root)[0],
-                "driver": _readlink_name(entry / "driver"),
-                "firmware_node": _readlink_name(entry / "firmware_node"),
+                "driver": _readlink_name(entry / "driver", root=root),
+                "firmware_node": _readlink_name(entry / "firmware_node", root=root),
                 "runtime_status": _read_text_optional(entry / "power/runtime_status", 256, root=root)[0],
                 "autosuspend_delay_ms": _read_text_optional(entry / "power/autosuspend_delay_ms", 256, root=root)[0],
             }
@@ -1046,19 +1065,23 @@ def decode_media_topology(
 
 def _verify_char_devnode_path(dev_path: Path, expected_devt: tuple[int, int] | None) -> None:
     """Verify dev_path is a char device with expected major:minor BEFORE opening it."""
+    if expected_devt is None:
+        raise ValueError(f"missing expected devt for {dev_path.name}")
     st = os.stat(dev_path)
     if not stat.S_ISCHR(st.st_mode):
         raise ValueError(f"not a character device: {dev_path.name}")
-    if expected_devt is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != expected_devt:
+    if (os.major(st.st_rdev), os.minor(st.st_rdev)) != expected_devt:
         raise ValueError(f"devnode mismatch for {dev_path.name}")
 
 
 def _verify_char_devnode_fd(fd: int, dev_path: Path, expected_devt: tuple[int, int] | None) -> None:
     """Re-verify opened descriptor via fstat to close pre-open TOCTOU."""
+    if expected_devt is None:
+        raise ValueError(f"missing expected devt for {dev_path.name}")
     st = os.fstat(fd)
     if not stat.S_ISCHR(st.st_mode):
         raise ValueError(f"not a character device: {dev_path.name}")
-    if expected_devt is not None and (os.major(st.st_rdev), os.minor(st.st_rdev)) != expected_devt:
+    if (os.major(st.st_rdev), os.minor(st.st_rdev)) != expected_devt:
         raise ValueError(f"devnode mismatch for {dev_path.name}")
 
 
@@ -1309,6 +1332,10 @@ def collect_media_and_v4l2(
             "sysfs_model": model_sysfs,
             "devt": f"{expected_devt[0]}:{expected_devt[1]}" if expected_devt else None,
         }
+        if expected_devt is None:
+            record["error"] = "missing_or_invalid_devt"
+            media_devices.append(record)
+            continue
         try:
             topo = _read_media_device_topology(
                 dev_path,
@@ -1506,6 +1533,7 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
     version_raw: str | None = None
     version_valid = False
     force_isolation = False
+    force_isolation_ambiguous = False
     ipa_lists: dict[str, list[str]] = {
         "module_paths": [],
         "proxy_paths": [],
@@ -1525,9 +1553,12 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
 
     for raw_line in text.splitlines():
         if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]:
-            # Tabs in YAML indentation are invalid; fail closed if inside an IPA path list.
+            # Tabs in YAML indentation are invalid; fail closed inside configuration/IPA blocks.
             if active_list_key is not None:
                 ipa_ambiguous[active_list_key] = True
+            cur_path = tuple(k for _, k in stack)
+            if cur_path[:1] == ("configuration",):
+                force_isolation_ambiguous = True
             continue
         cleaned = _strip_yaml_comment(raw_line).rstrip()
         if not cleaned.strip():
@@ -1572,7 +1603,12 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
         if not parent_path and indent == 0 and key == "version":
             version_seen += 1
             version_raw = val
-            version_valid = version_seen == 1 and re.fullmatch(r"1", val) is not None
+            # libcamera v0.8.0 yaml_parser.cpp:200-204,264-267 & value_node.cpp:208-214
+            # decode quoted or unquoted scalar "1" as integer 1, rejecting "1.0" / 1.0.
+            ver_scalar = _unquote_yaml_scalar(val)
+            version_valid = (
+                version_seen == 1 and ver_scalar is not None and re.fullmatch(r"1", ver_scalar) is not None
+            )
             continue
 
         if not val:
@@ -1587,23 +1623,28 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
 
         # Key with inline value.
         if parent_path == () and key == "configuration" and val.startswith(("{", "&", "*")):
+            force_isolation_ambiguous = True
             for k in ipa_ambiguous:
                 ipa_ambiguous[k] = True
         elif parent_path == ("configuration",) and key == "ipa" and val.startswith(("{", "&", "*")):
+            force_isolation_ambiguous = True
             for k in ipa_ambiguous:
                 ipa_ambiguous[k] = True
         elif parent_path == ("configuration", "ipa") and key == "force_isolation":
-            # libcamera v0.8.0 src/libcamera/value_node.cpp:176-181:
-            # ValueNode::Accessor<bool>::get() accepts ONLY exact case-sensitive
-            # "true" / "false"; values like "yes", "on", "1", or "True" return
-            # std::nullopt -> forceIsolation_ defaults to false (threaded).
-            scalar = _unquote_yaml_scalar(val)
-            if scalar == "true":
-                force_isolation = True
-            elif scalar == "false":
-                force_isolation = False
+            if val.startswith(("{", "[", "&", "*")):
+                force_isolation_ambiguous = True
             else:
-                force_isolation = False
+                # libcamera v0.8.0 src/libcamera/value_node.cpp:176-181:
+                # ValueNode::Accessor<bool>::get() accepts ONLY exact case-sensitive
+                # "true" / "false"; values like "yes", "on", "1", or "True" return
+                # std::nullopt -> forceIsolation_ defaults to false (threaded).
+                scalar = _unquote_yaml_scalar(val)
+                if scalar == "true":
+                    force_isolation = True
+                elif scalar == "false":
+                    force_isolation = False
+                else:
+                    force_isolation = False
         elif parent_path == ("configuration", "ipa") and key in ipa_lists:
             has_ipa_paths = True
             if val.startswith("["):
@@ -1622,6 +1663,7 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
             "version_valid": False,
             "version_raw": version_raw,
             "force_isolation": False,
+            "force_isolation_ambiguous": False,
             "module_paths": [],
             "module_paths_ambiguous": False,
             "proxy_paths": [],
@@ -1636,6 +1678,7 @@ def _parse_simple_yaml_ipa_config(text: str) -> dict[str, Any]:
         "version_valid": True,
         "version_raw": version_raw,
         "force_isolation": force_isolation,
+        "force_isolation_ambiguous": force_isolation_ambiguous,
         "module_paths": ipa_lists["module_paths"],
         "module_paths_ambiguous": ipa_ambiguous["module_paths"],
         "proxy_paths": ipa_lists["proxy_paths"],
@@ -1688,7 +1731,7 @@ def collect_libcamera_posture(
     eff_env = dict(os.environ) if env is None else dict(env)
     home_dir = eff_env.get("HOME")
     username = eff_env.get("USER")
-    root_resolved = root.resolve()
+    root_resolved = Path(os.path.realpath(root))
     is_synthetic_root = root_resolved != Path("/")
 
     # Environment overrides (libcamera global_configuration.cpp:99-125, 167-181).
@@ -1724,7 +1767,9 @@ def collect_libcamera_posture(
     ])
 
     active_config: dict[str, Any] | None = None
+    config_unreadable = False
     config_force_isolation = False
+    config_force_isolation_ambiguous = False
     config_module_paths: list[str] = []
     config_module_paths_ambiguous = False
     config_proxy_paths: list[str] = []
@@ -1736,6 +1781,7 @@ def collect_libcamera_posture(
         if text is not None:
             parsed = _parse_simple_yaml_ipa_config(text)
             config_force_isolation = parsed["force_isolation"]
+            config_force_isolation_ambiguous = bool(parsed["force_isolation_ambiguous"])
             config_module_paths = list(parsed["module_paths"])
             config_module_paths_ambiguous = bool(parsed["module_paths_ambiguous"])
             config_proxy_paths = list(parsed["proxy_paths"])
@@ -1757,7 +1803,9 @@ def collect_libcamera_posture(
                 **redacted_parsed,
             }
             break
-        if err == "permission_denied":
+        # Match libcamera global_configuration.cpp:210-239: fall through ONLY on ENOENT ("missing").
+        if err is not None and err != "missing":
+            config_unreadable = True
             active_config = {
                 "path": redact_path(str(cfg), home_dir=home_dir, username=username),
                 "error": err,
@@ -1831,19 +1879,19 @@ def collect_libcamera_posture(
         ])
         proxy_paths = tuple(_dedupe_paths(proxy_candidates))
 
+    env_tuning_file = eff_env.get("LIBCAMERA_IPU3_TUNING_FILE")
     env_config_dir = eff_env.get("LIBCAMERA_IPA_CONFIG_PATH")
     effective_config_paths_ambiguous = False
     if ipa_config_dirs is None:
         cfg_dir_candidates: list[Path] = []
-        # Precedence (global_configuration.cpp envListOption & ipa_proxy.cpp configurationFile):
+        # Precedence (global_configuration.cpp envListOption & ipa_proxy.cpp:53-60):
         # non-empty LIBCAMERA_IPA_CONFIG_PATH overrides configuration.ipa.config_paths;
-        # user dirs are searched before installed LIBCAMERA_SYSCONF_DIR/ipa/ipu3 and IPA_DATA_DIR/ipu3.
+        # each configured root searches its `ipu3/` subdirectory before system defaults.
         if env_config_dir:
             for item in env_config_dir.split(":"):
                 if item:
                     confined = _confine_path_to_root(Path(item), root_resolved, is_synthetic_root)
                     if confined is not None:
-                        cfg_dir_candidates.append(confined)
                         cfg_dir_candidates.append(confined / "ipu3")
         elif config_ipa_config_paths_ambiguous:
             effective_config_paths_ambiguous = True
@@ -1852,7 +1900,6 @@ def collect_libcamera_posture(
                 if item:
                     confined = _confine_path_to_root(Path(item), root_resolved, is_synthetic_root)
                     if confined is not None:
-                        cfg_dir_candidates.append(confined)
                         cfg_dir_candidates.append(confined / "ipu3")
         cfg_dir_candidates.extend([
             root / "etc/libcamera/ipa/ipu3",
@@ -1928,57 +1975,135 @@ def collect_libcamera_posture(
     proxy_present_paths: list[str] = []
     effective_proxy: dict[str, Any] | None = None
     for p in proxy_paths:
-        if not _is_file_within_root(p, root):
+        try:
+            pfd = _open_readonly(p, root=root)
+        except OSError:
             continue
         redacted_p = redact_path(str(p), home_dir=home_dir, username=username)
-        proxy_present_paths.append(redacted_p)
-        if effective_proxy is None:
-            try:
-                proxy_raw = _read_bytes_readonly(p, max_bytes=MAX_READ_BYTES, root=root)
-                effective_proxy = {
-                    "path": redacted_p,
-                    "size": len(proxy_raw),
-                    "sha256": hashlib.sha256(proxy_raw).hexdigest(),
-                }
-            except PermissionError:
-                effective_proxy = {"path": redacted_p, "error": "permission_denied"}
-            except ValueError:
-                effective_proxy = {"path": redacted_p, "error": "exceeds_read_limit"}
-            except OSError as exc:
-                effective_proxy = {"path": redacted_p, "error": f"os_error:{exc.errno}"}
+        try:
+            st = os.fstat(pfd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            proxy_present_paths.append(redacted_p)
+            if effective_proxy is not None:
+                continue
+            # Require execute permission via confined fstat (plus os.access on live host /).
+            is_exec = bool(st.st_mode & 0o111) and (is_synthetic_root or os.access(p, os.X_OK))
+            if not is_exec:
+                continue
+            proxy_raw = _read_fd_bounded(pfd, max_bytes=MAX_READ_BYTES, name=p.name)
+            effective_proxy = {
+                "path": redacted_p,
+                "size": len(proxy_raw),
+                "sha256": hashlib.sha256(proxy_raw).hexdigest(),
+            }
+        except PermissionError:
+            effective_proxy = {"path": redacted_p, "error": "permission_denied"}
+        except ValueError:
+            effective_proxy = {"path": redacted_p, "error": "exceeds_read_limit"}
+        except OSError as exc:
+            effective_proxy = {"path": redacted_p, "error": f"os_error:{exc.errno}"}
+        finally:
+            os.close(pfd)
 
+    ipu3_tuning_file_override: dict[str, Any] | None = None
     ipu3_config_files: list[dict[str, Any]] = []
-    seen_cfg_files: set[str] = set()
-    for cfg_dir in ipa_config_dirs:
-        if not _is_dir_within_root(cfg_dir, root):
-            continue
-        for entry in _safe_iterdir(cfg_dir, root=root):
-            if entry.suffix.lower() not in (".yaml", ".yml", ".json"):
-                continue
-            if not _is_file_within_root(entry, root):
-                continue
-            key = os.fspath(entry)
-            if key in seen_cfg_files:
-                continue
-            seen_cfg_files.add(key)
-            redacted_e = redact_path(str(entry), home_dir=home_dir, username=username)
+    if env_tuning_file:
+        # Match ipa_proxy.cpp:33-48: LIBCAMERA_IPU3_TUNING_FILE overrides config search
+        # directly without substituting another tuning file if missing or unreadable.
+        confined_tuning = _confine_path_to_root(Path(env_tuning_file), root_resolved, is_synthetic_root)
+        if confined_tuning is None:
+            ipu3_tuning_file_override = {
+                "name": Path(env_tuning_file).name,
+                "path": redact_path(env_tuning_file, home_dir=home_dir, username=username),
+                "error": "unconfined_or_relative_path",
+            }
+        else:
+            redacted_t = redact_path(str(confined_tuning), home_dir=home_dir, username=username)
             try:
-                cfg_raw = _read_bytes_readonly(entry, max_bytes=262144, root=root)
-                ipu3_config_files.append({
-                    "name": entry.name,
-                    "path": redacted_e,
-                    "size": len(cfg_raw),
-                    "sha256": hashlib.sha256(cfg_raw).hexdigest(),
-                })
+                tfd = _open_readonly(confined_tuning, root=root)
+            except FileNotFoundError:
+                ipu3_tuning_file_override = {"name": confined_tuning.name, "path": redacted_t, "error": "missing"}
             except PermissionError:
-                ipu3_config_files.append({"name": entry.name, "path": redacted_e, "error": "permission_denied"})
-            except ValueError:
-                ipu3_config_files.append({"name": entry.name, "path": redacted_e, "error": "exceeds_read_limit"})
+                ipu3_tuning_file_override = {
+                    "name": confined_tuning.name,
+                    "path": redacted_t,
+                    "error": "permission_denied",
+                }
             except OSError as exc:
-                ipu3_config_files.append({"name": entry.name, "path": redacted_e, "error": f"os_error:{exc.errno}"})
+                ipu3_tuning_file_override = {
+                    "name": confined_tuning.name,
+                    "path": redacted_t,
+                    "error": f"os_error:{exc.errno}",
+                }
+            else:
+                try:
+                    st_t = os.fstat(tfd)
+                    if not stat.S_ISREG(st_t.st_mode):
+                        ipu3_tuning_file_override = {
+                            "name": confined_tuning.name,
+                            "path": redacted_t,
+                            "error": "not_regular_file",
+                        }
+                    else:
+                        t_raw = _read_fd_bounded(tfd, max_bytes=262144, name=confined_tuning.name)
+                        ipu3_tuning_file_override = {
+                            "name": confined_tuning.name,
+                            "path": redacted_t,
+                            "size": len(t_raw),
+                            "sha256": hashlib.sha256(t_raw).hexdigest(),
+                        }
+                except ValueError:
+                    ipu3_tuning_file_override = {
+                        "name": confined_tuning.name,
+                        "path": redacted_t,
+                        "error": "exceeds_read_limit",
+                    }
+                except OSError as exc:
+                    ipu3_tuning_file_override = {
+                        "name": confined_tuning.name,
+                        "path": redacted_t,
+                        "error": f"os_error:{exc.errno}",
+                    }
+                finally:
+                    os.close(tfd)
+        ipu3_config_files.append(ipu3_tuning_file_override)
+    else:
+        seen_cfg_files: set[str] = set()
+        for cfg_dir in ipa_config_dirs:
+            if not _is_dir_within_root(cfg_dir, root):
+                continue
+            for entry in _safe_iterdir(cfg_dir, root=root):
+                if entry.suffix.lower() not in (".yaml", ".yml", ".json"):
+                    continue
+                if not _is_file_within_root(entry, root):
+                    continue
+                key = os.fspath(entry)
+                if key in seen_cfg_files:
+                    continue
+                seen_cfg_files.add(key)
+                redacted_e = redact_path(str(entry), home_dir=home_dir, username=username)
+                try:
+                    cfg_raw = _read_bytes_readonly(entry, max_bytes=262144, root=root)
+                    ipu3_config_files.append({
+                        "name": entry.name,
+                        "path": redacted_e,
+                        "size": len(cfg_raw),
+                        "sha256": hashlib.sha256(cfg_raw).hexdigest(),
+                    })
+                except PermissionError:
+                    ipu3_config_files.append({"name": entry.name, "path": redacted_e, "error": "permission_denied"})
+                except ValueError:
+                    ipu3_config_files.append({"name": entry.name, "path": redacted_e, "error": "exceeds_read_limit"})
+                except OSError as exc:
+                    ipu3_config_files.append({"name": entry.name, "path": redacted_e, "error": f"os_error:{exc.errno}"})
 
     force_isolation = env_force_isolation or config_force_isolation
-    if effective_module_paths_ambiguous and not force_isolation:
+    if config_unreadable and not env_force_isolation:
+        predicted_mode = "indeterminate_unreadable_configuration"
+    elif config_force_isolation_ambiguous and not env_force_isolation:
+        predicted_mode = "indeterminate_ambiguous_force_isolation"
+    elif effective_module_paths_ambiguous and not force_isolation:
         predicted_mode = "indeterminate_configured_module_paths"
     elif libcamera_found is None or ipa_found is None:
         predicted_mode = "indeterminate_missing_files"
@@ -1995,10 +2120,12 @@ def collect_libcamera_posture(
         "ipu3_ipa_proxy_paths": proxy_present_paths,
         "effective_ipu3_ipa_proxy": effective_proxy,
         "proxy_paths_ambiguous": effective_proxy_paths_ambiguous,
+        "ipu3_tuning_file_override": ipu3_tuning_file_override,
         "ipu3_ipa_config_files": ipu3_config_files,
         "config_paths_ambiguous": effective_config_paths_ambiguous,
         "pubkey_source": pubkey_source,
         "force_isolation": force_isolation,
+        "force_isolation_ambiguous": config_force_isolation_ambiguous,
         "predicted_ipa_mode": predicted_mode,
     }
 
@@ -2071,8 +2198,9 @@ STATIC_SCHEMA_KEYS: frozenset[str] = frozenset({
     "g_ctrl_error", "reason", "libcamera", "env_overrides",
     "active_configuration", "libcamera_library", "ipa_ipu3",
     "ipu3_ipa_proxy_paths", "effective_ipu3_ipa_proxy", "proxy_paths_ambiguous",
-    "ipu3_ipa_config_files", "config_paths_ambiguous", "pubkey_source",
-    "force_isolation", "predicted_ipa_mode", "set", "non_empty", "version_valid",
+    "ipu3_tuning_file_override", "ipu3_ipa_config_files", "config_paths_ambiguous",
+    "pubkey_source", "force_isolation", "force_isolation_ambiguous",
+    "predicted_ipa_mode", "set", "non_empty", "version_valid",
     "version_raw", "module_paths", "module_paths_ambiguous", "proxy_paths",
     "config_paths", "mentions_ipa_paths",
     "mentions_pipelines_match_list", "sha256", "size", "pubkey_present",
@@ -2191,9 +2319,9 @@ def validate_share_safe(
         if lit and lit.startswith("/") and len(lit.rstrip("/")) >= 2
     )
     bare_literals = tuple(
-        re.compile(rf"(?<![A-Za-z0-9]){re.escape(lit)}(?![A-Za-z0-9])")
+        (lit.lower(), re.compile(rf"(?<![A-Za-z0-9]){re.escape(lit)}(?![A-Za-z0-9])"))
         for lit in forbidden_literals
-        if lit and not lit.startswith("/") and len(lit) >= 3
+        if lit and not lit.startswith("/") and len(lit) >= 2
     )
 
     def _walk(node: Any, diag_path: str, schema_path: tuple[str, ...]) -> None:
@@ -2214,7 +2342,7 @@ def validate_share_safe(
                     if path_lit in key_str:
                         findings.append(f"forbidden path literal in key at {key_diag}")
                 if not is_static_key:
-                    for lit_re in bare_literals:
+                    for _, lit_re in bare_literals:
                         if lit_re.search(key_str):
                             findings.append(f"forbidden host/user literal in key at {key_diag}")
                 child_schema = schema_path + ("*" if is_dynamic_parent else key_str,)
@@ -2232,17 +2360,31 @@ def validate_share_safe(
                 if path_lit in node:
                     findings.append(f"forbidden path literal detected at {diag_path}")
             if schema_path not in EXACT_NON_PII_LEAF_PATHS:
-                checked = node
-                if schema_path == ("kernel", "osrelease"):
-                    checked = _mask_upstream_osrelease_tokens(checked)
-                elif schema_path == ("kernel", "version"):
-                    checked = KERNEL_VERSION_RELEASE_PREFIX_RE.sub(
-                        lambda m: m.group(1) + _mask_upstream_osrelease_tokens(m.group(2)),
-                        checked,
-                    )
-                elif schema_path and schema_path[0] == "libcamera":
-                    checked = re.sub(r"x86_64-linux-gnu", "<triplet>", checked)
-                for lit_re in bare_literals:
+                version_prefix_masked: str | None = None
+                libcamera_triplet_masked: str | None = None
+                for lit_lower, lit_re in bare_literals:
+                    if schema_path == ("kernel", "osrelease"):
+                        # Exempt ONLY an exact single-token match in UPSTREAM_OSRELEASE_TOKENS;
+                        # match compound hostnames (e.g. "my-linux-box") against the original string.
+                        if lit_lower in UPSTREAM_OSRELEASE_TOKENS:
+                            continue
+                        checked = node
+                    elif schema_path == ("kernel", "version"):
+                        if lit_lower in UPSTREAM_OSRELEASE_TOKENS:
+                            if version_prefix_masked is None:
+                                version_prefix_masked = KERNEL_VERSION_RELEASE_PREFIX_RE.sub(
+                                    lambda m: m.group(1) + _mask_upstream_osrelease_tokens(m.group(2)),
+                                    node,
+                                )
+                            checked = version_prefix_masked
+                        else:
+                            checked = node
+                    elif schema_path and schema_path[0] == "libcamera" and lit_lower in ("x86_64", "linux", "gnu"):
+                        if libcamera_triplet_masked is None:
+                            libcamera_triplet_masked = re.sub(r"x86_64-linux-gnu", "<triplet>", node)
+                        checked = libcamera_triplet_masked
+                    else:
+                        checked = node
                     if lit_re.search(checked):
                         findings.append(f"forbidden host/user literal detected at {diag_path}")
 

@@ -82,7 +82,13 @@ jobs:
     # Two #1418 runs hit the 45-minute limit during or just after virtual-camera
     # setup. Nearby runs needed another 6-7 minutes for the integration lanes,
     # so leave headroom for a cold runner without dropping any gates.
-    timeout-minutes: 60
+    # Two runs of the 0.17.0 candidate (CI run 48090788678, attempts 1 and 2)
+    # then hit 60 minutes when the runner's Ubuntu mirror was slow: the package
+    # step alone took about 14 and 24 minutes, against 2, and a healthy run
+    # takes about 36. The slowness did not follow one mirror host (us-west-2
+    # was slow in one of those runs and fast in the third), so the headroom is
+    # what covers it.
+    timeout-minutes: 90
     steps:
       # Actions are pinned to a commit SHA (the tag in the comment is what it
       # was) so a moved tag cannot change what runs. Dependabot bumps these.
@@ -948,7 +954,11 @@ jobs:
   fuzz:
     name: fuzz (untrusted-input parsers)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Two runs of the 0.17.0 candidate (CI run 48090788678, attempts 1 and 2)
+    # hit the 20-minute limit while the runner's Ubuntu mirror was slow (apt
+    # output spans about 16 minutes in each); a healthy run takes about 9
+    # minutes, so the headroom is what covers it.
+    timeout-minutes: 30
     env:
       # Every cargo/rustc in this job (including the child rustc that
       # cargo-fuzz spawns, which otherwise resolves the runner's default

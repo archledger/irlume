@@ -355,6 +355,12 @@ restorecon /run/irlume.sock 2>/dev/null || :
 
 
 %changelog
+* Tue Dec 08 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.17.0-1
+- Add irlume auth backend status and preflight for the machine-wide inference backend
+- Name known software TPMs in irlume doctor and the journal
+- Add irlume profiles delete --all and irlume trace explain
+- Bound irlumed's wait for ordinary requests and harden scripts/install.sh
+
 * Wed Nov 11 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.16.0-1
 - Seal under a second TPM storage key that the TPM lockout does not apply to
 - Add TPM and Secure Boot checks to irlume doctor

@@ -59,6 +59,15 @@ carries the checks 0.16.0 adds (TPM, boot chain, IR node access) with that
 guest's values, and the same one deliberate substitution applies to their
 bytes.
 
+The `*-0.17.0.json` fixtures were captured the same way from the installed
+0.17.0 candidate: as root, in a disposable Ubuntu 24.04 guest, right after a
+clean install (no upgrade trial ran in that guest). That guest has an emulated
+TPM and no camera, enrollment, graphical login manager or armed wallet. The
+set differs from the 0.16.0 one in `engine_version` and in two `doctor` checks:
+`tpm-endorsement`, which now reports the software TPM, and `sealed-storage`,
+whose text now names no account, so these files needed no substitution, unlike
+the 0.16.0 ones.
+
 Three things are not verbatim, and all are deliberate:
 
 - the account name in the sealed-storage detail is replaced with `user`,

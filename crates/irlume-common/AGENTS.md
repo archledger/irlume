@@ -2,9 +2,10 @@
 
 The root [AGENTS.md](../../AGENTS.md) applies. This crate is the single home of
 the wire protocol (`Request`, `Response` in `src/lib.rs`), the socket client
-(`src/client.rs`), config (`src/config.rs`) and shared tables. It depends on no
-other irlume crate, and nearly every crate depends on it
-([crates/README.md](../README.md)).
+(`src/client.rs`), config (`src/config.rs`), the machine-wide inference
+backend record, receipt and status types (`src/backend*.rs`, ADR-0043) and
+shared tables. It depends on no other irlume crate, and nearly every crate
+depends on it ([crates/README.md](../README.md)).
 
 ## Rules
 

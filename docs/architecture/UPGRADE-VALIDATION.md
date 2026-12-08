@@ -258,8 +258,9 @@ usability. Keep an independent working password/admin path; do not promise
 transparent rollback.
 
 Before accepting the release, separately qualify old-to-candidate migration,
-candidate use, the expected old-reader refusal after downgrade and intact
-password fallback in a disposable software-TPM fixture using synthetic state.
+candidate use, the old reader's behaviour after downgrade (for 0.16.0 against
+0.15.0, a refusal) and intact password fallback in a disposable software-TPM
+fixture using synthetic state.
 Also qualify the supported template recovery/re-enrollment path, the separate
 keyring verified-login reseal/arming path, and interrupted migration behavior.
 Do not use owner enrollment or recovery material for that test. The storage

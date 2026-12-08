@@ -169,9 +169,13 @@ login or locks a person out. It is critical-tier
   cargo build -p irlume-pam --locked
   cargo test -p irlume-daemon --locked -- --ignored shared_greeter_real_daemon --test-threads=1
   ```
-- One test, `try_verify_prompts_one_action_line_from_the_reply_situation`,
-  reads `src/lib.rs` as text; keep the markers it searches for in and just
-  after `try_verify`, or update the test in the same change.
+- Two tests read `src/lib.rs` as text:
+  `try_verify_prompts_one_action_line_from_the_reply_situation`, whose markers
+  stay in and just after `try_verify`, and
+  `daemon_reply_budget_is_the_recorded_bound`, which pins the 25 s
+  `DAEMON_REPLY_BUDGET` and requires `request` to pass it to
+  `request_with_reply_budget`, never to `request_with_timeout`. Keep them, or
+  update the test in the same change.
 - pamtester cannot drive `setcred` or a real display manager's conversation;
   that needs maintainer hardware validation, so say so in the PR.
 - Never install the module or edit `/etc/pam.d` on your machine to try it.

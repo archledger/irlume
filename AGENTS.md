@@ -21,8 +21,8 @@ code, and say so in the PR. `ADR-NNNN` means `docs/architecture/adr/NNNN-*.md`. 
 | Path | What it is | Start at |
 |---|---|---|
 | `crates/irlume-common` | Wire types (`Request`, `Response`), socket client, config. Depends on no other irlume crate. | [its AGENTS.md](crates/irlume-common/AGENTS.md), [docs/user/SETUP.md](docs/user/SETUP.md) |
-| `crates/irlume-camera` | V4L2/UVC capture, IR emitter, device pinning, inventory. | `crates/irlume-camera/src/lib.rs`; ADR-0007, 0023, 0024, 0027, 0028, 0029, 0032 (split-pair authorization, admission posture and activation gates) |
-| `crates/irlume-vision`, `-liveness` | Detection, alignment, embedding; liveness cues and PAD. | ADR-0013, ADR-0019, [docs/security/PAD_SELFTEST.md](docs/security/PAD_SELFTEST.md) |
+| `crates/irlume-camera` | V4L2/UVC capture, IR emitter, device pinning, inventory. | `crates/irlume-camera/src/lib.rs`; ADR-0007, 0023, 0024, 0027, 0028, 0029, 0032, 0041, 0042 (split-pair authorization, admission posture and activation gates; embedded RGB and IR cameras) |
+| `crates/irlume-vision`, `-liveness` | Detection, alignment, embedding; liveness cues and PAD. | ADR-0013, ADR-0019, ADR-0043 (inference backend), [docs/security/PAD_SELFTEST.md](docs/security/PAD_SELFTEST.md) |
 | `crates/irlume-core` | Encrypted templates, TPM sealing, keyring and recovery envelopes. | ADR-0025, [docs/security/SECURITY_AT_REST.md](docs/security/SECURITY_AT_REST.md) |
 | `crates/irlume-auth` | The `Engine`: the only place a face grant is decided (pam_fprintd verifies fingerprints). | [docs/architecture/ARCHITECTURE.md](docs/architecture/ARCHITECTURE.md) "Authentication flow" |
 | `crates/irlume-daemon` | `irlumed`: socket, per-request authorization, the single worker. | [its AGENTS.md](crates/irlume-daemon/AGENTS.md) |
@@ -34,14 +34,14 @@ code, and say so in the PR. `ADR-NNNN` means `docs/architecture/adr/NNNN-*.md`. 
 | `fuzz/` | Separate nightly cargo-fuzz workspace with its own `Cargo.lock`. | `fuzz/fuzz_targets/`, `fuzz/seeds/` |
 | `packaging/`, `nix/` | Distro and Nix lanes, systemd units, AppArmor, SELinux, polkit. | [packaging/README.md](packaging/README.md) |
 | `schemas/`, `models/` | Machine API schema and fixtures, and the nightly-candidate schema; model hashes and BOM. | [models/README.md](models/README.md) |
-| `scripts/` | User-facing and packaging entrypoints, maintainer tooling, and automation. CI-specific helpers go under `scripts/ci/`. Existing entrypoint paths stay stable. | [scripts/README.md](scripts/README.md) |
+| `scripts/` | User-facing and packaging entrypoints, maintainer tooling, and automation. CI-specific helpers go under `scripts/ci/`. Existing entrypoint paths stay stable. `scripts/research/1379-lab-capture` is a separate Cargo workspace with its own `Cargo.lock`, outside the root gate. | [scripts/README.md](scripts/README.md) |
 | `tasks/` | Planning and tracking notes, not executable automation. | `tasks/plan.md`, `tasks/todo.md` |
 
 The public flake stays at the root; `nix/` stays with its established paths
 because the flake, packaging checks, and Rust tests consume them directly.
 
 Design: [docs/architecture/ARCHITECTURE.md](docs/architecture/ARCHITECTURE.md).
-The main TUI, camera, daemon and auth files run 18k to 29k lines: search, do not read them whole.
+The main TUI, camera, daemon and auth files run 18k to 31k lines: search, do not read them whole.
 
 ## Terminology
 
@@ -66,10 +66,11 @@ The main TUI, camera, daemon and auth files run 18k to 29k lines: search, do not
   base Ubuntu list is the `check` job's "Install system build dependencies"
   step in `ci.yml` (later steps add swtpm, ffmpeg and more).
 - The CLI's fixed-path root-probe tests, its tests that bind fixture PAM
-  directories at system paths, and the daemon's activation-startup,
+  directories at system paths, the daemon's activation-startup,
   token-delivery private-root (build `irlume-cli` first), shared-greeter
-  runtime-directory and software-TPM eyes-open tests, and the
-  optional auth request-evaluator fixture exec `/usr/bin/bwrap` (Ubuntu 24.04:
+  runtime-directory and software-TPM eyes-open tests, its `backend_startup::*`
+  cases in `crates/irlume-daemon/tests/shutdown.rs`, and the optional auth
+  request-evaluator fixture exec `/usr/bin/bwrap` (Ubuntu 24.04:
   `bash scripts/ci-bubblewrap.sh --check`). The CLI's other black-box tests
   do not. Without pamtester and pam_wrapper most PAM end-to-end tests pass
   vacuously and the COSMIC ones fail; `IRLUME_REQUIRE_PAM_TOOLS=1`, set in CI,
@@ -110,12 +111,13 @@ cargo build --release --locked
 | `irlume-vision` features, any dependency bump | `cargo check -p irlume-vision --all-features --locked` |
 | `--json` output, `schemas/` | `python3 scripts/test-machine-api-conformance.py && bash scripts/test-machine-api-isolated.sh "${CARGO_TARGET_DIR:-target}/release/irlume"` (needs Python `jsonschema`, pax-utils `lddtree`, a C compiler and bubblewrap; refuses host fallback); for `schemas/nightly-candidate-v1.schema.json` run `python3 -B scripts/ci/test-nightly-snapshot.py` instead (needs Python `jsonschema` and `yaml`) |
 | `scripts/ir-evaluation/` | `python3 -m unittest discover -s scripts/ir-evaluation -p 'test_*.py'` |
-| `packaging/`, versions, `docs/hardware/`, `known_control` in `crates/irlume-camera/src/ir_emitter.rs`, `crates/irlume-cli/src/uninstall.rs` | `bash scripts/check-packaging-parity.sh` (needs `desktop-file-validate`); for `packaging/apparmor/` also `apparmor_parser -QK <profile>`; for maintainer scripts also `python3 scripts/test-package-service-hooks.py` and `python3 scripts/test-ppa-service-hooks.py` (CI runs it in an Ubuntu container) |
+| `packaging/`, versions, `docs/hardware/`, `known_control` in `crates/irlume-camera/src/ir_emitter.rs`, `crates/irlume-cli/src/uninstall.rs` | `bash scripts/check-packaging-parity.sh` (needs `desktop-file-validate`); for `packaging/apparmor/` also `apparmor_parser -QK <profile>`; for maintainer scripts also `python3 scripts/test-package-service-hooks.py` and `python3 scripts/test-ppa-service-hooks.py` (CI runs it in an Ubuntu container); for `packaging/debian/` also `bash scripts/test-deb-container-build.sh` and `python3 -B packaging/debian/test-litert-backend-package.py` |
 | systemd units | `systemd-analyze verify packaging/systemd/<unit>` for each changed unit (CI first stubs `/usr/bin/irlumed` and `/usr/bin/irlume` with `/bin/true` when absent), then `systemd-analyze security --offline=true --threshold=37 packaging/systemd/irlumed.service` (94 for `packaging/systemd/irlume-reconcile.service`) |
 | dependencies | `cargo deny check advisories bans licenses sources`, `cargo deny --manifest-path fuzz/Cargo.toml check advisories` (`audit.yml` scans the fuzz lockfile) and `(cd fuzz && cargo fetch --locked)` |
 | fuzzed parsers | in `fuzz/`: `cargo fetch --locked`, then `mkdir -p corpus/<t> && cp -n seeds/<t>/* corpus/<t>/`; then `cargo +nightly-2026-07-15 fuzz run <t> -- -max_total_time=45 -rss_limit_mb=4096` (targets in `fuzz/fuzz_targets/`, seed details in `fuzz/README.md`); the `fuzz` job in `ci.yml` runs only the targets its fuzz step lists, so add a new target there (`python3 -B scripts/ci/test-fuzz-targets-contract.py` fails when that list, `fuzz/Cargo.toml`, `fuzz/fuzz_targets/` and `fuzz/seeds/` differ) |
 | `scripts/install.sh` | `bash scripts/test-install-script.sh` |
-| `.github/workflows/` | `bash scripts/check-action-pins.sh`, `zizmor .github/workflows` and `actionlint` (as in `workflow-audit.yml`); for `hardware-suite.yml` also `python3 scripts/test-nightly-ir-capture.py`, `python3 scripts/ci/test-setup-coverage-tools.py` and `python3 scripts/ci/test-nightly-coverage-contract.py`; for `coverage.yml` also `python3 scripts/ci/test-setup-coverage-tools.py` and `python3 scripts/ci/test-hosted-coverage-contract.py`; use `persist-credentials: false`, least-privilege `permissions`, and pass untrusted values through `env:`; never interpolate an untrusted `${{ }}` expression inside `run:` (`workflow-audit.yml`) |
+| `scripts/research/1379-lab-capture/` | only `book2-lab.yml` runs its gate: `cargo +1.88.0 fmt --manifest-path scripts/research/1379-lab-capture/Cargo.toml -- --check`, `cargo +1.88.0 clippy --manifest-path scripts/research/1379-lab-capture/Cargo.toml --locked --offline --all-targets -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo +1.88.0 doc --manifest-path scripts/research/1379-lab-capture/Cargo.toml --locked --offline --no-deps`, then `python3 -B scripts/research/1379-lab-capture/run_host.py --allow-ci-trigger-deps` with its `SCRATCH` and `UAPI` arguments (`UAPI` is a prepared input, not an output; "Running it" in [scripts/research/1379-lab-capture/README.md](scripts/research/1379-lab-capture/README.md) says how to prepare it), and `python3 -B -m unittest discover -s scripts/research/1379-lab-capture -v` |
+| `.github/workflows/` | `bash scripts/check-action-pins.sh`, `zizmor .github/workflows` and `actionlint` (as in `workflow-audit.yml`); for `hardware-suite.yml` also `python3 scripts/test-nightly-ir-capture.py`, `python3 scripts/ci/test-setup-coverage-tools.py` and `python3 scripts/ci/test-nightly-coverage-contract.py`; for `coverage.yml` also `python3 scripts/ci/test-setup-coverage-tools.py` and `python3 scripts/ci/test-hosted-coverage-contract.py`; for `kcm.yml`, `litert-preview-build.yml` and `litert-runtime-provenance.yml` also the contract tests that read them, run by `ci.yml` (`python3 -B scripts/ci/test-kcm-workflow-contract.py` and `python3 -E -B -m unittest discover -s scripts/ci/litert-provenance -p 'test_*.py'`); for `book2-lab.yml` also `python3 -B -m unittest discover -s scripts/research/1379-lab-discovery -v`; use `persist-credentials: false`, least-privilege `permissions`, and pass untrusted values through `env:`; never interpolate an untrusted `${{ }}` expression inside `run:` (`workflow-audit.yml`) |
 | `flake.nix`, `nix/` | `nix flake check --no-build --show-trace` and `nix build .#default --no-link --print-out-paths --show-trace`; after a dependency or fork bump also `nix build --no-link .#default.cargoDeps .#onnxruntime-bin` |
 | `kcm/` | `cmake -S kcm -B target/kcm-build -DBUILD_TESTING=ON && cmake --build target/kcm-build`, then the bridge, page and load test, `kcmshell6` and qmllint steps of `kcm.yml` |
 | `crates/irlume-gkr-unlock` | after `cargo build --release --locked`, as an ordinary user with no display: `env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY bash scripts/gkr-token-waiter-check.sh` (needs gnome-keyring, `dbus-daemon`, `dbus-monitor`, `secret-tool`, `systemd-socket-activate`, Python `jeepney`, a C compiler, pkg-config with gio-2.0 and gcr's `libgcr-base-3.so.1`; a missing tool fails it) |
@@ -153,9 +155,10 @@ cargo build --release --locked
 - CI selects ignored tests by name substring (`loopback_`, `bench_`, `tpm_`,
   `pinned_`, `shared_greeter_real_daemon`), listed name (checked by
   `--require`, or `--exact` in `scripts/test-password-helper.sh`) or whole
-  target (`irlume-pam`), from `ci.yml`, the hardware workflows and the scripts
-  they call; a few ignored child tests run in a fresh process from a parent
-  test (`--ignored --exact <path>`, e.g.
+  target (`irlume-pam`; the `shutdown` target in `coverage.yml` and
+  `hardware-suite.yml`), from `ci.yml`, `coverage.yml`, the hardware workflows
+  and the scripts they call; a few ignored child tests run in a fresh process
+  from a parent test (`--ignored --exact <path>`, e.g.
   `wallet_stdin_child` in `crates/irlume-kwallet-init/src/main.rs`). No other
   ignored test runs in CI. A rename can pass silently (a `--min` lane may
   still meet its floor; a parent that checks only the exit status passes when
@@ -347,7 +350,8 @@ documentation applies; it does not bypass the generation or link checks.
   ([CONTRIBUTING.md](.github/CONTRIBUTING.md) "Changes that touch cameras, PAM, or the daemon").
 - Subject `type(scope): summary` (scope optional), e.g.
   `fix(config): safe writes (ADR-0029 B1)`; types
-  `fix feat docs perf ci test deps chore refactor bench build diag` (`git log`).
+  `fix feat docs perf ci test deps chore refactor bench build diag research
+  packaging` (`git log`).
   The PR title, or a lone commit's subject, becomes the squash subject; GitHub
   appends `(#N)`. Body: a short paragraph, then `- ` bullets wrapped near 72
   columns; every commit message lands in the squash.

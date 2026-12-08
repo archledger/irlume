@@ -2,7 +2,7 @@
 
 The root [AGENTS.md](../../AGENTS.md) applies; this adds socket protocol and
 posture rules for `irlumed`, a critical-tier component ([SECURITY.md](../../.github/SECURITY.md)).
-`src/main.rs` is about 29k lines: search for the names below.
+`src/main.rs` is about 31k lines: search for the names below.
 
 ## Wire compatibility
 
@@ -43,13 +43,17 @@ the `Request::ListProfiles` doc in `crates/irlume-common/src/lib.rs`).
   have the `Unknown` arm;
   other reply enums, such as `KeyringSecretKind`, have none.
 - Never add a field to a `#[serde(deny_unknown_fields)]` wire type
-  (`EnrollmentDecision` in `crates/irlume-common/src/lib.rs`, the `*Wire` types
-  in `crates/irlume-common/src/live_camera.rs` and
-  `crates/irlume-common/src/split_wire.rs`): an older peer rejects the whole
-  message. Add a new variant or request instead. The `LiveStatus` and
-  `SupportSnapshot` decoders also reject any other `live_schema` or
-  `support_schema` and any value over their `MAX_*` bounds: bumping a schema
-  or raising a bound breaks every released client.
+  (`EnrollmentDecision` and `BackendProfileMutation` in
+  `crates/irlume-common/src/lib.rs`, the `*Wire` types in
+  `crates/irlume-common/src/live_camera.rs` and
+  `crates/irlume-common/src/split_wire.rs`, `Selection` and `BackendStatus` in
+  `crates/irlume-common/src/backend*.rs`): an older peer
+  rejects the whole message. Add a new variant or request instead. `Receipt`
+  in `crates/irlume-common/src/backend_receipt.rs` is a file document that
+  carries the attribute too. The `LiveStatus` and `SupportSnapshot` decoders
+  also reject any other `live_schema` or `support_schema` and any value over
+  their `MAX_*` bounds: bumping a schema or raising a bound breaks every
+  released client.
 - A new reply field that reaches a non-root peer carries no `/dev` path or
   serial; use handles and `vid:pid` (ADR-0030 §4 and its "Wire boundary"
   acceptance test). Existing fields that do (`Health.rgb_dev`, `ir_dev` and

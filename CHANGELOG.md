@@ -5,6 +5,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-08
+
 ### Added
 
 - LiteRT admission accepts Arch on systemd 262 with Plasma Login or
@@ -7602,7 +7604,8 @@ is always the fallback: no lockout, ever.
 
 - Not lab-certified: self-tested against ISO/IEC 30107-3, no paid iBeta pass.
 
-[Unreleased]: https://github.com/archledger/irlume/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/archledger/irlume/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/archledger/irlume/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/archledger/irlume/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/archledger/irlume/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/archledger/irlume/compare/v0.13.0...v0.14.0

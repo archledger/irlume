@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "irlume-camera"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "irlume-common",
  "libc",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "irlume-common"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "flate2",
  "libc",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "irlume-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "aes",
  "aes-gcm",

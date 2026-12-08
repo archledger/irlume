@@ -8,8 +8,8 @@ four real package transactions in one disposable systemd guest:
 3. Restore the complete old package (`old-rollback`).
 4. Upgrade to the candidate again (`candidate-reupgrade`).
 
-The current harness requires upstream versions **0.15.0 → 0.16.0 → 0.15.0 →
-0.16.0**. It checks package metadata and installed CLI versions; renaming an
+The current harness requires upstream versions **0.16.0 → 0.17.0 → 0.16.0 →
+0.17.0**. It checks package metadata and installed CLI versions; renaming an
 artifact does not change its version. For a later release pair, review and
 update the harness's version and state-format assertions before running it.
 This document describes a procedure, not a completed qualification result.
@@ -249,14 +249,18 @@ The four-stage harness seeds retry records and synthetic preservation files,
 not enrolled templates or sealed keyring/recovery envelopes. Its passing
 receipt does not establish that an older daemon can use migrated sealed state.
 
-Some eligible envelopes rewritten under the candidate's DA-exempt TPM parent
-cannot be opened by v0.15.0 after downgrade. Restoring the old package while
-retaining those bytes does not restore their cryptographic usability. Keep an
-independent working password/admin path; do not promise transparent rollback.
+Some eligible envelopes rewritten under the 0.16.0 candidate's DA-exempt TPM
+parent cannot be opened by v0.15.0 after downgrade. Whether 0.17.0 rewrites
+envelopes that a downgraded 0.16.0 daemon cannot open is established per
+release and recorded with the release evidence, not here. Restoring the old
+package while retaining such bytes does not restore their cryptographic
+usability. Keep an independent working password/admin path; do not promise
+transparent rollback.
 
 Before accepting the release, separately qualify old-to-candidate migration,
-candidate use, the expected old-reader refusal after downgrade and intact
-password fallback in a disposable software-TPM fixture using synthetic state.
+candidate use, the old reader's behaviour after downgrade (for 0.16.0 against
+0.15.0, a refusal) and intact password fallback in a disposable software-TPM
+fixture using synthetic state.
 Also qualify the supported template recovery/re-enrollment path, the separate
 keyring verified-login reseal/arming path, and interrupted migration behavior.
 Do not use owner enrollment or recovery material for that test. The storage

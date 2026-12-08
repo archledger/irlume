@@ -353,6 +353,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- The upgrade validation procedure asks for the old reader's observed
+  behaviour after a downgrade instead of an expected refusal for every
+  release pair, and names the release its sealed-state finding was
+  established for (0.16.0 against 0.15.0). What a downgraded 0.16.0
+  daemon can still open after 0.17.0 is recorded with the release
+  evidence (`docs/architecture/UPGRADE-VALIDATION.md`).
+
 - LiteRT status stays admitted when it skips an admission check, even if a
   matching qualification record exists. Login wiring exits with an error
   if it cannot save or remove the PAM recipe record and says that applied

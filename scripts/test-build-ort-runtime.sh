@@ -13,7 +13,8 @@
 #     is started
 #   - model weights that are missing or do not verify: exit 1, no container
 #   - a valid call: the container gets the thread count, the models read-only
-#     and the build script at its mounted path
+#     and the build script at its mounted path, and the builder's user is the
+#     invoking user's own, so the outputs stay that user's
 #   - a relative MODELS is mounted by its absolute path
 #   - a checkout at another commit than the pinned one: exit 1
 #   - a checkout with a changed file, an untracked file or an ignored file,
@@ -96,6 +97,8 @@ check "valid call: the container command ran" "$rc" 99
 first_call="$(head -n 1 "$BUILD_ORT_TEST_LOG")"
 check "valid call: the platform is named, whatever the host is" \
   "$(printf '%s' "$first_call" | grep -c -F -- '--platform linux/amd64')" 1
+check "valid call: the invoking user keeps the work directory and its outputs" \
+  "$(printf '%s' "$first_call" | grep -c -F -- '--userns=keep-id:uid=1001,gid=1001 --user 0:0')" 1
 check "valid call: the image by the digest of the design" \
   "$(printf '%s' "$first_call" | grep -c -F -- 'docker.io/library/ubuntu@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9')" 1
 check "valid call: as many CPUs as threads" "$(grep -c -- '--cpus 2' "$BUILD_ORT_TEST_LOG")" 1

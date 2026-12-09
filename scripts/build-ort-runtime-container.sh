@@ -44,8 +44,13 @@ WORK="$(cd "$WORK" && pwd)"
 # scripts/ goes in whole: the build script finds the gate and its symbol lists
 # beside it. The container starts as root and makes itself the build user.
 # The platform is named, and the build refuses any other: the archive is for
-# x64, whatever the host is.
-exec podman run --rm --platform linux/amd64 --cpus "$THREADS" --memory 16g -e THREADS="$THREADS" \
+# x64, whatever the host is. The builder's user in the container is the
+# invoking user's own outside it, so the work directory and its outputs stay
+# that user's; under the default mapping they would belong to a subordinate
+# user, and the invoking user could read them but not remove them. The
+# container still starts as its root, which the build's first stage needs.
+exec podman run --rm --platform linux/amd64 --userns=keep-id:uid=1001,gid=1001 --user 0:0 \
+  --cpus "$THREADS" --memory 16g -e THREADS="$THREADS" \
   -v "$REPO/scripts:/irlume-scripts:ro,z" \
   -v "$MODELS:/models:ro,z" \
   -v "$WORK:/work:Z" \

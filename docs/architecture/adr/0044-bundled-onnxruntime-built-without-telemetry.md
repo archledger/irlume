@@ -52,8 +52,9 @@ which blocked hosted CI until the dependency mirror was introduced.
    a pinned `ubuntu:22.04` container, by `scripts/build-ort-runtime.sh`. The
    source is never patched.
 2. Microsoft's official binary is not bundled with only a run-time switch.
-3. Gates on the artifact prove the result: no socket import, every imported
-   and exported symbol on a committed list, no telemetry marker, no needed
+3. Gates on the artifact prove the result: no import of the 22 named socket
+   functions, every imported and exported symbol exactly on a committed list
+   (so no other socket function enters without the owner's decision), no telemetry marker, no needed
    library beyond upstream's, hardened linking. They run in the build, in CI
    on every fetched archive and in every lane that bundles the runtime, on
    every ELF file of the archive.

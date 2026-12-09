@@ -49,8 +49,11 @@ Goals:
 - G2 No irlume program enables telemetry in whichever runtime it loads: ours,
   Arch's distribution build, or a `ORT_DYLIB_PATH` of the user's choice. Three
   layers give that (5.8). It is proven for Microsoft's 1.32.0 and for ours.
-- G3 Nothing that irlume's builds consume depends on Microsoft's repository
-  being available. The mirror `archledger/irlume-ci-assets` is permanent.
+- G3 Nothing that irlume's packages and CI consume depends on Microsoft's
+  repository being available: each fetches the runtime from the mirror
+  `archledger/irlume-ci-assets`, which is permanent. A rebuild of the runtime
+  is the one exception: it clones the upstream repository at its tag and
+  commit (5.1), and the mirror keeps a snapshot of that source (5.6).
 - G4 irlume's behavior stays the same: API level 24 is served, the archive
   keeps upstream's layout and name so every lane moves only a version and a
   digest, the recorded scores and embeddings stay within their tolerances,
@@ -214,7 +217,8 @@ Anti-goals (a failure even if it works):
 
 ### 5.1 The build: `scripts/build-ort-runtime.sh`
 
-Runs inside the container (5.2) and does, failing at the first broken check:
+Runs inside the container (5.2), on x86_64 only, and does, failing at the first
+broken check:
 
 1. Clone `https://github.com/microsoft/onnxruntime.git` at tag `v1.32.0` and
    refuse a `HEAD` other than `fab30a46491a40f5e4c968b80e8a59acbbb91b53`. A tag
@@ -291,7 +295,7 @@ claimed bit-reproducible.
 
 ### 5.2 The container: `scripts/build-ort-runtime-container.sh`
 
-`podman run` of `docker.io/library/ubuntu@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9`
+`podman run --platform linux/amd64` of `docker.io/library/ubuntu@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9`
 (`ubuntu:22.04` of 2026-11-17), mounting the repository's `scripts/` directory
 read-only (the build script finds the gate and its symbol lists beside it),
 the model weights read-only, and a work directory. The wrapper downloads
@@ -371,10 +375,13 @@ markers, 5 telemetry lines, the two entry points exported, `BIND_NOW`, one
 GLIBCXX up to 3.4.30. The trial's bridge passes them too, with no needed
 library and no telemetry string.
 
-Where the constants come from. Gates 1, 3, 4 and 7 do not depend on this
+Where the constants come from. Gates 1, 3 and 4 do not depend on this
 build: they follow from what the upstream source compiles with telemetry off,
 and they are accepted
-only if they fail on Microsoft's 1.32.0 and pass on Microsoft's 1.28.1. Gates
+only if they fail on Microsoft's 1.32.0 and pass on Microsoft's 1.28.1 and on
+ours. Gate 7 does not depend on this build either, and it separates nothing:
+it holds of any correctly linked library, passes on all three, and is
+accepted only if the gate's test has a fixture that breaks it and fails it. Gates
 2 and 6 are this build's lists, written once from a build that passed the
 other gates and read in that build's pull request; both official binaries
 fail gate 2, as they should, since they are not this build. Gates 5 and 6
@@ -414,17 +421,24 @@ binutils and no network.
 - The Debian, PPA and Fedora lanes run the gate on the library they unpack.
   In `packaging/debian/build-deb.sh` the gate stands where its two staging
   branches join (line 126), so that a runtime taken from a donor package is
-  gated like one downloaded.
+  gated like one downloaded. The donor of today, the released 0.16.0, carries
+  Microsoft's 1.28.1, which fails the gate: an offline build from that donor
+  stops there until a release that carries irlume's runtime is the donor. That
+  is the intent, since the offline route must not bundle a runtime nobody
+  gated; the donor is moved with the release that first carries the runtime.
   `packaging/debian/build-deb.sh` (lines 104 to 108) and
   `scripts/build-ppa-source.sh` (lines 71 to 76) keep an override: for any
   `ORT_VER` other than the pinned one they fetch Microsoft's own release, with
   a digest check only. For 1.29 or newer that would bundle the provider into
   the privileged daemon's package. A digest proves which bytes arrived; the
   gate proves what they contain.
-- The Nix derivations of `flake.nix` and `nix/module.nix` run the gate in
-  their build, before they install the library: the script and the lists are
-  inputs of the derivation and binutils a build input. A Nix build outside CI
-  gates what it installs.
+- The Nix derivations of `flake.nix` and `nix/module.nix` gate the library
+  they install, in the install-check phase: it runs after the fixup phase, in
+  which `autoPatchelfHook` may rewrite the file. (That hook appends to
+  `postFixupHooks`, which run after a derivation's own `postFixup`, so the
+  gate would run too early there.) The script and the lists are inputs of
+  the derivation and binutils a build input. A Nix build outside CI gates
+  what it installs.
 - The parity script requires that gate call in each of these six files.
 
 ### 5.6 The mirror release
@@ -487,8 +501,8 @@ builds from source with the option off; a distribution that turned it on is
 covered by layers 2 and 3 in the same way as Microsoft's.
 
 Where layer 3 does not run: only the two programs call it. The vision
-crate's test helper sets the switch as well, before its first load, so that
-crate's test binary is covered like a program, and every test of that
+crate's test helper sets the switch as well, whatever it held, before its first load, so
+that crate's test binary is covered like a program, and every test of that
 crate that builds a session calls the helper first: a test on the source
 holds them to it. The examples under
 `crates/irlume-auth/examples` and the test binaries of the other crates have
@@ -572,7 +586,7 @@ Before the mirror release is signed:
      irlume: the positive control. The provider's files, `deviceid` and
      `onnxruntime.db`, must appear under the throwaway home, or the trace
      proves nothing. The program exits before the provider's first connect
-     attempt; a run kept alive for 40 seconds shows that attempt as well.
+     attempt, so a connect attempt is not required of this run.
    - Microsoft's 1.32.0 through irlume: no connect attempt, and no file
      written under the home directory.
    - Ours through irlume: the same, and no socket call that is not
@@ -683,9 +697,10 @@ document within the facts above.
   - The camera identify gates the merge, not the mirror release: the release
     is a build dependency and reaches users only through a package.
 - After the trial:
-  - The recipe builds only the library and the providers bridge and installs
-    with `cmake --install`. The default target spent 24 more minutes on
-    Microsoft's test programs.
+  - The recipe builds only the library and the providers bridge. The default
+    target spent 24 more minutes on Microsoft's test programs. The archive is
+    assembled from the build tree, since `cmake --install` stops at a test
+    runner this build does not make.
   - Gate 4 is "every library of ours is one of upstream's", not equality:
     ours needs five of upstream's eight, because libdl, librt and libpthread
     are part of libc since glibc 2.34.

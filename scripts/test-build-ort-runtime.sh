@@ -42,6 +42,8 @@ exit 99
 EOF
 cat > "$work/bin/objdump" <<'EOF'
 #!/usr/bin/env bash
+# Like the real one: no file, no symbols, and a failing status.
+[ -f "${@: -1}" ] || exit 1
 printf 'g    DF *ABS*  0000000000000000  GLIBC_%s  fixture\n' "$BUILD_ORT_TEST_GLIBC"
 printf 'g    DF *ABS*  0000000000000000  GLIBC_2.2.5  fixture\n'
 printf 'w    DF *ABS*  0000000000000000  GLIBCXX_%s  _Zfixture\n' "$BUILD_ORT_TEST_GLIBCXX"
@@ -117,6 +119,9 @@ run "$inner" --check-source "$work/repo"
 check "a changed file: exit status" "$rc" 1
 check "a changed file: refuses and names the change" \
   "$(printf '%s\n' "$out" | grep -c '^refusing: .* differs from its own commit:  M file')" 1
+# The build calls the check in a way that turns errexit off inside it, so the
+# refusal has to end the check by itself.
+check "a changed file: one refusal, then stop" "$(printf '%s\n' "$out" | grep -c '^refusing:')" 1
 # A .git directory that is no repository: an empty answer must not read as clean.
 mkdir -p "$work/not-a-repo/.git"
 run "$inner" --check-source "$work/not-a-repo"
@@ -189,6 +194,34 @@ check "above the libstdc++ floor: names it" \
 export BUILD_ORT_TEST_GLIBC=2.34 BUILD_ORT_TEST_GLIBCXX=3.4.30
 run "$inner" --check-floors "$work/empty"
 check "within the floors: exit status" "$rc" 0
+run "$inner" --check-floors "$work/no-such-library"
+check "a library that is not there: exit status" "$rc" 1
+check "a library that is not there: names what could not be read" \
+  "$(printf '%s\n' "$out" | grep -c "^refusing: cannot read the GLIBC symbols of $work/no-such-library\$")" 1
+
+echo "== the build tree's checks =="
+t="$work/tree"
+mkdir -p "$t/CMakeFiles/x" "$t/vcpkg_installed"
+printf 'onnxruntime_USE_TELEMETRY:BOOL=OFF\n' > "$t/CMakeCache.txt"
+run "$inner" --check-tree "$t"
+check "telemetry off and nothing of the provider: exit status" "$rc" 0
+printf 'CXX_FLAGS = -DORT_USE_TELEMETRY=1\n' > "$t/CMakeFiles/x/flags.make"
+run "$inner" --check-tree "$t"
+check "a build file that defines telemetry: exit status" "$rc" 1
+check "a build file that defines telemetry: names the file" \
+  "$(printf '%s\n' "$out" | grep -c '^refusing: a generated build file mentions a telemetry definition: .*flags\.make')" 1
+rm "$t/CMakeFiles/x/flags.make"
+: > "$t/telemetry_1ds.o"
+run "$inner" --check-tree "$t"
+check "an object file of the provider: exit status" "$rc" 1
+rm "$t/telemetry_1ds.o"
+: > "$t/vcpkg_installed/libcurl.so"
+run "$inner" --check-tree "$t"
+check "a library of the provider: exit status" "$rc" 1
+rm "$t/vcpkg_installed/libcurl.so"
+sed -i 's/=OFF/=ON/' "$t/CMakeCache.txt"
+run "$inner" --check-tree "$t"
+check "telemetry on in the cache: exit status" "$rc" 1
 
 echo "== an unknown mode and no argument =="
 run "$inner" --check-nothing

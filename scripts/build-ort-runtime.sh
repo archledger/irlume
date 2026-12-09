@@ -22,6 +22,7 @@
 # Usage: scripts/build-ort-runtime.sh <work_dir>
 #        scripts/build-ort-runtime.sh --check-source <checkout>
 #        scripts/build-ort-runtime.sh --check-submodules <checkout>
+#        scripts/build-ort-runtime.sh --check-tree <release_dir>
 #        scripts/build-ort-runtime.sh --check-floors <library>
 # Output, in <work_dir>/out/: onnxruntime-linux-x64-1.32.0.tgz,
 # BUILD-INFO.txt, the Eigen source archive vcpkg fetched (Eigen is compiled
@@ -116,9 +117,9 @@ check_source() {
   # with no changed file and no file, tracked or not, that the commit lacks.
   changes="$(git -C "$dir" status --porcelain --untracked-files=all --ignored=matching)" \
     || { refuse "cannot read the state of $dir"; return 1; }
-  [ -z "$changes" ] || refuse "$dir differs from its own commit: $(printf '%s' "$changes" | tr '\n' ' ')"
+  [ -z "$changes" ] || { refuse "$dir differs from its own commit: $(printf '%s' "$changes" | tr '\n' ' ')"; return 1; }
   head="$(git -C "$dir" rev-parse HEAD)" || return 1
-  [ "$head" = "$ORT_COMMIT" ] || refuse "checkout is $head, expected $ORT_COMMIT ($ORT_TAG)"
+  [ "$head" = "$ORT_COMMIT" ] || { refuse "checkout is $head, expected $ORT_COMMIT ($ORT_TAG)"; return 1; }
 }
 
 # git submodule status prefixes a line with a space when the submodule is at
@@ -146,8 +147,11 @@ check_submodules() {
 }
 
 max_symbol_version() {
-  # Highest versioned-symbol requirement with the given prefix.
-  { objdump -T "$2" || true; } | grep -o "${1}_[0-9][0-9.]*" | sed "s/^${1}_//" | sort -Vu | tail -n1
+  # Highest versioned-symbol requirement with the given prefix. Fails when the
+  # library cannot be read or names none.
+  local symbols
+  symbols="$(objdump -T "$2" 2>/dev/null)" || return 1
+  printf '%s\n' "$symbols" | grep -o "${1}_[0-9][0-9.]*" | sed "s/^${1}_//" | sort -Vu | tail -n1 | grep .
 }
 
 require_at_most() {
@@ -157,8 +161,38 @@ require_at_most() {
 }
 
 check_floors() {
-  require_at_most GLIBC "$(max_symbol_version GLIBC "$1")" "$GLIBC_MAX" || return 1
-  require_at_most GLIBCXX "$(max_symbol_version GLIBCXX "$1")" "$GLIBCXX_MAX" || return 1
+  local glibc glibcxx
+  glibc="$(max_symbol_version GLIBC "$1")" || { refuse "cannot read the GLIBC symbols of $1"; return 1; }
+  glibcxx="$(max_symbol_version GLIBCXX "$1")" || { refuse "cannot read the GLIBCXX symbols of $1"; return 1; }
+  require_at_most GLIBC "$glibc" "$GLIBC_MAX" || return 1
+  require_at_most GLIBCXX "$glibcxx" "$GLIBCXX_MAX" || return 1
+}
+
+# The build tree: telemetry is off, and nothing of the provider was built.
+# The second argument takes the list of generated build files that mention a
+# telemetry definition.
+check_tree() {
+  local release="$1" list="$2" first rc=0
+  grep --quiet --extended-regexp '^onnxruntime_USE_TELEMETRY:BOOL=OFF[[:space:]]*$' "$release/CMakeCache.txt" \
+    || { refuse "CMakeCache.txt does not hold onnxruntime_USE_TELEMETRY:BOOL=OFF"; return 1; }
+  # The alternation is the point: without extended expressions the pipes are
+  # three literal characters and nothing matches.
+  grep --recursive --extended-regexp --files-with-matches \
+    --regexp='USE_1DS_TELEMETRY|ORT_USE_TELEMETRY|ORT_TELEMETRY_USES_STATIC_CURL' \
+    "$release/CMakeFiles" > "$list" || rc=$?
+  case "$rc" in
+    0) refuse "a generated build file mentions a telemetry definition: $(head -n 3 "$list" | tr '\n' ' ')"; return 1 ;;
+    1) ;;
+    *) refuse "cannot search the generated build files of $release/CMakeFiles"; return 1 ;;
+  esac
+  first="$(find "$release" \( -name 'telemetry_1ds*.o' -o -name 'device_id*.o' \) -print -quit)"
+  [ -z "$first" ] || { refuse "an object file of a telemetry source was built: $first"; return 1; }
+  # vcpkg's own port catalogue names all four, so the search stops at the
+  # project's build directory and what vcpkg installed.
+  first="$(find "$release" "$release/vcpkg_installed" \
+    \( -iname '*cpp_client_telemetry*' -o -iname 'libcurl*' -o -iname 'libmbed*' -o -iname '*sqlite3*' \) \
+    -print -quit)"
+  [ -z "$first" ] || { refuse "the build tree holds $first"; return 1; }
 }
 
 install_tools() {
@@ -188,7 +222,7 @@ full_build() {
   local src="$work/src" build="$work/build"
   local release="$build/Release"
   local stage="$work/stage/$ARCHIVE" out="$work/out"
-  local submodules header first epoch target sha eigens
+  local submodules header epoch target sha eigens
   local cmd=("${BUILD_FLAGS[@]}" --build_dir "$build" --parallel "$THREADS")
   mkdir -p "$work" "$out"
   cd "$work"
@@ -222,22 +256,7 @@ full_build() {
   fi
 
   # 4. The build tree: telemetry is off, and nothing of the provider was built.
-  grep --quiet --extended-regexp '^onnxruntime_USE_TELEMETRY:BOOL=OFF[[:space:]]*$' "$release/CMakeCache.txt" \
-    || { refuse "CMakeCache.txt does not hold onnxruntime_USE_TELEMETRY:BOOL=OFF"; exit 1; }
-  if grep --recursive --files-with-matches \
-    --regexp='USE_1DS_TELEMETRY|ORT_USE_TELEMETRY|ORT_TELEMETRY_USES_STATIC_CURL' \
-    "$release/CMakeFiles" > "$work/telemetry-definitions.txt"; then
-    refuse "a generated build file mentions a telemetry definition: $(tr '\n' ' ' < "$work/telemetry-definitions.txt")"
-    exit 1
-  fi
-  first="$(find "$release" \( -name 'telemetry_1ds*.o' -o -name 'device_id*.o' \) -print -quit)"
-  [ -z "$first" ] || { refuse "an object file of a telemetry source was built: $first"; exit 1; }
-  # vcpkg's own port catalogue names all four, so the search stops at the
-  # project's build directory and what vcpkg installed.
-  first="$(find "$release" "$release/vcpkg_installed" \
-    \( -iname '*cpp_client_telemetry*' -o -iname 'libcurl*' -o -iname 'libmbed*' -o -iname '*sqlite3*' \) \
-    -print -quit)"
-  [ -z "$first" ] || { refuse "the build tree holds $first"; exit 1; }
+  check_tree "$release" "$work/telemetry-definitions.txt" || exit 1
 
   # 5. The archive, with upstream's layout: the files the install would write.
   # cmake --install is not run: its script also installs a test runner that
@@ -339,10 +358,12 @@ PROVENANCE
   echo "$sha"
 }
 
+# Each check is called as the build calls it, with errexit off inside it.
 case "${1:-}" in
-  --check-source) [ "$#" -eq 2 ] || usage; check_source "$2" ;;
-  --check-submodules) [ "$#" -eq 2 ] || usage; check_submodules "$2" ;;
-  --check-floors) [ "$#" -eq 2 ] || usage; check_floors "$2" ;;
+  --check-source) [ "$#" -eq 2 ] || usage; check_source "$2" || exit 1 ;;
+  --check-submodules) [ "$#" -eq 2 ] || usage; check_submodules "$2" || exit 1 ;;
+  --check-tree) [ "$#" -eq 2 ] || usage; check_tree "$2" "$(mktemp)" || exit 1 ;;
+  --check-floors) [ "$#" -eq 2 ] || usage; check_floors "$2" || exit 1 ;;
   -*) usage ;;
   *) [ "$#" -eq 1 ] && [ -n "$1" ] || usage; full_build "$1" ;;
 esac

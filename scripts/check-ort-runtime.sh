@@ -11,7 +11,7 @@
 #
 #   scripts/check-ort-runtime.sh <archive.tgz | directory | library>
 #
-# Seven checks per ELF file under lib/, at any depth:
+# Seven checks per ELF file of the tree, at any depth:
 #   socket-import        none of 22 named socket functions is imported
 #   imports-not-listed   every undefined symbol is on scripts/ort-runtime-symbols/<name>
 #   telemetry-marker     none of the telemetry provider's strings is present
@@ -20,11 +20,11 @@
 #   exports-not-listed   the defined symbols are exactly scripts/ort-runtime-symbols/<name>.exports
 #   hardening            BIND_NOW, a GNU_RELRO segment and no executable stack
 # <name> is the soname, else the file name; a soname that names a path has no
-# list. A list that cannot be read is no list. A link below lib/ must lead to
-# a file below lib/, and lib/libonnxruntime.so has to be an ELF file of the
-# tree. An archive or a directory must
-# also carry PROVENANCE, LICENSE and ThirdPartyNotices.txt, readable and not
-# links.
+# list. A list that cannot be read is no list. Every file of the tree is
+# looked at and every link in it must lead to a file in it, and
+# lib/libonnxruntime.so has to lead to an ELF file that exports OrtGetApiBase
+# (FAIL runtime). An archive or a directory must also carry PROVENANCE,
+# LICENSE and ThirdPartyNotices.txt, readable and not links.
 # Exit: 0 when every check passed, 1 when one failed (each failure is one
 # line, "check-ort-runtime: FAIL <check>: <detail>"), 2 on a usage error or a
 # missing tool. The lists are read from beside this script and from nowhere
@@ -117,28 +117,29 @@ if [ "$mode" = dir ]; then
   [ -d "$target/lib" ] || { fail unpack "no lib/ directory under $target"; exit 1; }
   # find's own errors matter: a directory it cannot read would hide its files.
   # The arguments are the file type and the name of the listing.
-  list_below_lib() {
-    if ! find "$target/lib" -type "$1" > "$tmp/$2" 2> "$tmp/find.err"; then
-      fail unpack "cannot list the files below lib/: $(head -n 1 "$tmp/find.err")"
+  list_in_tree() {
+    if ! find "$target" -type "$1" > "$tmp/$2" 2> "$tmp/find.err"; then
+      fail unpack "cannot list the files of the tree: $(head -n 1 "$tmp/find.err")"
       exit 1
     fi
   }
-  list_below_lib f files
-  list_below_lib l links
-  # A link is shipped as it is by the lanes, so it must lead to a file below
-  # lib/ and nowhere else.
+  list_in_tree f files
+  list_in_tree l links
+  # A link is shipped as it is by the lanes, so it must lead to a file of the
+  # tree and nowhere else.
   root="$(realpath -m -- "$target")"
   while IFS= read -r l; do
     where="$(realpath -m -- "$l")"
-    if [ "${where#"$root/lib/"}" = "$where" ]; then
-      fail unpack "${l#"$target"/} is a link out of lib/"
+    if [ "${where#"$root"/}" = "$where" ]; then
+      fail unpack "${l#"$target"/} is a link out of the tree"
     elif [ ! -f "$l" ]; then
-      fail unpack "${l#"$target"/} is a link to no file under lib/"
+      fail unpack "${l#"$target"/} is a link to no file in the tree"
     fi
   done < <(LC_ALL=C sort < "$tmp/links")
   elves=()
-  # Every file below lib/, at any depth: the PPA lane ships the whole
-  # directory. A file that cannot be read is not passed over as no ELF.
+  # Every file of the tree, at any depth: the lanes unpack the whole archive,
+  # so an ELF is checked wherever it is. A file that cannot be read is not
+  # passed over as no ELF.
   while IFS= read -r f; do
     if ! magic="$(head -c 4 -- "$f" 2>/dev/null)"; then
       fail unpack "cannot read ${f#"$target"/}"
@@ -154,6 +155,7 @@ if [ "$mode" = dir ]; then
     fail unpack "lib/libonnxruntime.so is missing or is not an ELF file"
     exit 1
   fi
+  runtime_real="$(realpath -m -- "$runtime")"
   if [ "${#elves[@]}" -eq 0 ]; then
     fail unpack "no ELF file under $target/lib"
     exit 1
@@ -162,6 +164,7 @@ else
   [ "$(head -c 4 -- "$target" 2>/dev/null || true)" = $'\x7fELF' ] \
     || { fail unpack "$target is not an ELF file"; exit 1; }
   elves=("$target")
+  runtime_real=""
 fi
 
 # The lines of stdin that are on one of the fixed-string list's lines, and
@@ -201,6 +204,14 @@ for f in "${elves[@]}"; do
   undef="$(nm -D --undefined-only "$f" | awk '{ print $2 }' | sort -u)"
   undef_names="$(printf '%s\n' "$undef" | sed 's/@.*//' | sort -u)"
   defs="$(nm -D --defined-only "$f" | awk '{ print $3 }' | sed 's/@.*//' | grep -v '^VERS_' | sort -u)"
+
+  # The name every consumer loads has to lead to the runtime itself. An ELF
+  # of another kind under that name, the bridge for one, is checked against
+  # the lists its own soname names, and would pass them all.
+  if [ -n "$runtime_real" ] && [ "$(realpath -m -- "$f")" = "$runtime_real" ] \
+    && ! grep -q -x -F OrtGetApiBase <<< "$defs"; then
+    fail runtime "lib/libonnxruntime.so leads to $rel, which exports no OrtGetApiBase"
+  fi
 
   bad="$(printf '%s\n' "$undef_names" | on_list <(printf '%s\n' "${SOCKET_NAMES[@]}") | tr '\n' ' ')"
   [ -z "$bad" ] || fail socket-import "$rel imports $bad"

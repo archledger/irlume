@@ -17,8 +17,9 @@
 #     first line names the gate and the offending name
 #   - a library with no symbol list; a directory without its provenance file
 #   - what the gate must not pass: a tree whose lib/libonnxruntime.so is
-#     missing or is not an ELF file, an ELF file below the first level of lib/,
-#     a link below lib/ that leads out of it or to nothing, an export list
+#     missing, is not an ELF file or leads to a file that is not the runtime,
+#     an ELF file below the first level of lib/ or outside it, a link in the
+#     tree that leads out of it or to nothing, an export list
 #     naming a symbol the library does not define, a soname that names a
 #     path, a library without a GNU_STACK header, and (not as root, which
 #     reads every file) a file, a directory, a notice or a list the gate
@@ -301,9 +302,19 @@ run "$work/lists-dir" "$dir"
 check "no runtime library, only the bridge: exit status" "$rc" 1
 # Its link leads to nothing and the library is missing: the gate says both.
 check "no runtime library, only the bridge: names it twice" \
-  "$(printf '%s\n' "$out" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so is (a link to no file under lib/|missing or is not an ELF file)$')" 2
+  "$(printf '%s\n' "$out" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so is (a link to no file in the tree|missing or is not an ELF file)$')" 2
 mv "$work/runtime.so" "$dir/lib/libonnxruntime.so.1.32.0"
 
+# An ELF of another kind under the runtime's name: the bridge's bytes. Each
+# file is checked against the lists its own soname names, so all of that
+# passes. What refuses is the rule that the name every consumer loads leads
+# to the runtime, which exports the entry point.
+cp "$fix/v_bridge.so" "$dir/lib/libonnxruntime.so.1.32.0"
+run "$work/lists-dir" "$dir"
+check "the bridge under the runtime's name: exit status" "$rc" 1
+check "the bridge under the runtime's name: names the rule" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL runtime: lib/libonnxruntime\.so leads to lib/libonnxruntime\.so\.1\.32\.0, which exports no OrtGetApiBase$')" 1
+cp "$fix/clean.so" "$dir/lib/libonnxruntime.so.1.32.0"
 
 echo "== what the gate cannot read (root reads every file, so not as root) =="
 if [ "$(id -u)" -eq 0 ]; then
@@ -323,8 +334,8 @@ else
   chmod 000 "$dir/lib/hidden"
   run "$work/lists-dir" "$dir"
   check "directory under lib/ that cannot be read: exit status" "$rc" 1
-  check "directory under lib/ that cannot be read: names lib/" \
-    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: cannot list the files below lib/')" 1
+  check "directory under lib/ that cannot be read: names the listing" \
+    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: cannot list the files of the tree')" 1
   chmod 755 "$dir/lib/hidden"
   rm -r "$dir/lib/hidden"
 
@@ -359,9 +370,9 @@ check "links to the checked file inside lib/: exit status" "$rc" 0
 rm "$dir/lib/libonnxruntime.so.1"
 ln -s ../../elsewhere/libonnxruntime.so.1 "$dir/lib/libonnxruntime.so.1"
 run "$work/lists-dir" "$dir"
-check "a link out of lib/: exit status" "$rc" 1
-check "a link out of lib/: names it" \
-  "$(printf '%s\n' "$out" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so\.1 is a link out of lib/$')" 1
+check "a link below lib/ out of the tree: exit status" "$rc" 1
+check "a link below lib/ out of the tree: names it" \
+  "$(printf '%s\n' "$out" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so\.1 is a link out of the tree$')" 1
 rm "$dir/lib/libonnxruntime.so.1"
 ln -s libonnxruntime.so.1.32.0 "$dir/lib/libonnxruntime.so.1"
 rm "$dir/lib/libonnxruntime.so"
@@ -369,9 +380,27 @@ ln -s nowhere.so "$dir/lib/libonnxruntime.so"
 run "$work/lists-dir" "$dir"
 check "a link that leads to nothing: exit status" "$rc" 1
 check "a link that leads to nothing: names it" \
-  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so is a link to no file under lib/$')" 1
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so is a link to no file in the tree$')" 1
 rm "$dir/lib/libonnxruntime.so"
 ln -s libonnxruntime.so.1 "$dir/lib/libonnxruntime.so"
+
+echo "== the rest of the tree =="
+# The lanes unpack the whole archive and gate the directory, so an ELF is
+# checked wherever it is: one under include/ must not escape by its place.
+mkdir "$dir/include"
+cp "$fix/v_marker.so" "$dir/include/onnxruntime_c_api.h"
+run "$work/lists-dir" "$dir"
+fails_with "ELF file outside lib/" telemetry-marker "include/"
+rm "$dir/include/onnxruntime_c_api.h"
+# A link anywhere in the tree is shipped as it is, like a link below lib/.
+: > "$work/outside-the-tree"
+ln -s ../../outside-the-tree "$dir/include/outside"
+ln -s nowhere "$dir/include/dangling"
+run "$work/lists-dir" "$dir"
+check "links outside lib/: exit status" "$rc" 1
+check "links outside lib/: both are named" \
+  "$(printf '%s\n' "$out" | grep -c -E '^check-ort-runtime: FAIL unpack: include/(outside is a link out of the tree|dangling is a link to no file in the tree)$')" 2
+rm -r "$dir/include" "$work/outside-the-tree"
 
 echo "== a list that grep cannot read =="
 # The gate's test only: grep fails as it does on a read error, for one list.
@@ -427,8 +456,8 @@ if [ "$(id -u)" -ne 0 ]; then
   gzip -c "$work/hidden.tar" > "$work/hidden.tgz"
   run "$work/lists-dir" "$work/hidden.tgz"
   check "archive with a directory under lib/ that cannot be read: exit status" "$rc" 1
-  check "archive with a directory under lib/ that cannot be read: names lib/" \
-    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: cannot list the files below lib/')" 1
+  check "archive with a directory under lib/ that cannot be read: names the listing" \
+    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: cannot list the files of the tree')" 1
   check "the gate still removes what it unpacked" \
     "$(printf '%s\n' "$out" | grep -c 'cannot remove')" 0
   rm -r "$dir/lib/hidden"

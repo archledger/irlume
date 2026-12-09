@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright the irlume contributors.
+#
+# Gate for a bundled ONNX Runtime: the archive, a directory unpacked from it,
+# or one ELF file of it. irlume builds the runtime it bundles without
+# upstream's telemetry provider (scripts/build-ort-runtime.sh, ADR-0044), and
+# these checks prove that on the file itself instead of trusting the recipe.
+# The build runs them on what it packs, CI on every archive it fetches, and
+# every lane that bundles the runtime on what it unpacks.
+#
+#   scripts/check-ort-runtime.sh <archive.tgz | directory | library>
+#
+# Seven checks per ELF file under lib/:
+#   socket-import        no socket-related function is imported
+#   imports-not-listed   every undefined symbol is on scripts/ort-runtime-symbols/<name>
+#   telemetry-marker     none of the telemetry provider's strings is present
+#   telemetry-strings    at most 8 lines containing "telemetry" (a clean build has 5)
+#   needed-library       every needed library is one of upstream's eight
+#   exports-not-listed   the defined symbols are exactly scripts/ort-runtime-symbols/<name>.exports
+#   hardening            BIND_NOW, a GNU_RELRO segment and no executable stack
+# <name> is the soname, else the file name. An archive or a directory must
+# also carry PROVENANCE, LICENSE and ThirdPartyNotices.txt.
+# Exit: 0 when every check passed, 1 when one failed (each failure is one
+# line, "check-ort-runtime: FAIL <check>: <detail>"), 2 on a usage error or a
+# missing tool. ORT_RUNTIME_SYMBOLS_DIR replaces the list directory; only
+# scripts/test-check-ort-runtime.sh sets it.
+set -euo pipefail
+
+fail() {
+  printf 'check-ort-runtime: FAIL %s: %s\n' "$1" "$2"
+  failed=1
+}
+
+[ "$#" -eq 1 ] && [ -n "$1" ] || {
+  echo "usage: $0 <archive.tgz | directory | library>" >&2
+  exit 2
+}
+for tool in nm objdump strings readelf; do
+  command -v "$tool" >/dev/null || { echo "check-ort-runtime: need $tool (binutils)" >&2; exit 2; }
+done
+
+# Every socket-related symbol in the difference between Microsoft's official
+# 1.28.1 and 1.32.0 Linux x64 libraries: 1.28.1 has none, 1.32.0 has all.
+SOCKET_NAMES=(
+  accept4 bind connect freeaddrinfo freeifaddrs getaddrinfo gethostname
+  getifaddrs getpeername getsockname getsockopt if_nametoindex inet_pton
+  listen poll recv recvfrom select send sendto setsockopt socket
+)
+# Strings of the 1DS provider and of what it links.
+MARKERS=(
+  'events.data.microsoft.com' OneCollector ORT_DISABLE_TELEMETRY
+  OneDsTelemetry sqlite_master mbedtls 'CLIENT libcurl' SSL_CERT_FILE
+  'Microsoft::Applications::Events'
+)
+# What upstream's library needs; libdl, librt and libpthread are part of libc
+# since glibc 2.34, so a build there needs fewer.
+UPSTREAM_LIBS=(
+  libdl.so.2 librt.so.1 libpthread.so.0 libstdc++.so.6 libm.so.6
+  libgcc_s.so.1 libc.so.6 ld-linux-x86-64.so.2
+)
+MAX_TELEMETRY_LINES=8
+
+lists="${ORT_RUNTIME_SYMBOLS_DIR:-$(cd "$(dirname "$0")" && pwd)/ort-runtime-symbols}"
+
+failed=0
+target="$1"
+tmp=""
+mode=""
+trap '[ -z "$tmp" ] || rm -rf -- "$tmp"' EXIT
+
+if [ -d "$target" ]; then
+  mode=dir
+elif [ -f "$target" ]; then
+  case "$target" in
+    *.tgz)
+      command -v tar >/dev/null || { echo "check-ort-runtime: need tar for an archive" >&2; exit 2; }
+      tmp="$(mktemp -d)"
+      tar -xzf "$target" -C "$tmp" || { fail unpack "cannot unpack $target"; exit 1; }
+      top="$(ls -A "$tmp")"
+      if [ "$(printf '%s\n' "$top" | grep -c .)" -ne 1 ] || [ ! -d "$tmp/$top" ]; then
+        fail unpack "$target does not hold exactly one top directory"
+        exit 1
+      fi
+      target="$tmp/$top"
+      mode=dir
+      ;;
+    *) mode="file" ;;
+  esac
+else
+  echo "check-ort-runtime: no such file or directory: $target" >&2
+  exit 2
+fi
+
+if [ "$mode" = dir ]; then
+  for notice in PROVENANCE LICENSE ThirdPartyNotices.txt; do
+    [ -f "$target/$notice" ] || fail notices "missing $notice"
+  done
+  [ -d "$target/lib" ] || { fail unpack "no lib/ directory under $target"; exit 1; }
+  elves=()
+  while IFS= read -r f; do
+    [ "$(head -c 4 -- "$f" 2>/dev/null || true)" = $'\x7fELF' ] && elves+=("$f")
+  done < <(find "$target/lib" -maxdepth 1 -type f | LC_ALL=C sort)
+  if [ "${#elves[@]}" -eq 0 ]; then
+    fail unpack "no ELF file under $target/lib"
+    exit 1
+  fi
+else
+  [ "$(head -c 4 -- "$target" 2>/dev/null || true)" = $'\x7fELF' ] \
+    || { fail unpack "$target is not an ELF file"; exit 1; }
+  elves=("$target")
+fi
+
+# The lines of stdin that are on one of the fixed-string list's lines, and
+# those on none of them.
+on_list() { grep -x -F -f "$1" | grep . || true; }
+not_on() { grep -v -x -F -f "$1" | grep . || true; }
+
+# Verdicts are printed after every file was checked, so that a failure is
+# always the first line.
+ok_lines=()
+for f in "${elves[@]}"; do
+  rel="${f#"$target"/}"
+  soname="$(objdump -p "$f" | awk '$1 == "SONAME" { print $2 }')"
+  # Read once in full: a `grep -q` on a pipe from `strings` would cut it short,
+  # and under pipefail that reads as "not found".
+  text="$(strings -a "$f")"
+  name="${soname:-$(basename "$f")}"
+  undef="$(nm -D --undefined-only "$f" | awk '{ print $2 }' | sort -u)"
+  undef_names="$(printf '%s\n' "$undef" | sed 's/@.*//' | sort -u)"
+  defs="$(nm -D --defined-only "$f" | awk '{ print $3 }' | sed 's/@.*//' | grep -v '^VERS_' | sort -u)"
+
+  bad="$(printf '%s\n' "$undef_names" | on_list <(printf '%s\n' "${SOCKET_NAMES[@]}") | tr '\n' ' ')"
+  [ -z "$bad" ] || fail socket-import "$rel imports $bad"
+
+  list="$lists/$name"
+  if [ ! -f "$list" ]; then
+    fail imports-not-listed "$rel: no symbol list for $name in $lists"
+  else
+    missing="$(printf '%s\n' "$undef" | not_on "$list" | head -n 10 | tr '\n' ' ')"
+    [ -z "$missing" ] || fail imports-not-listed "$rel imports names that are on no list: $missing"
+  fi
+
+  for marker in "${MARKERS[@]}"; do
+    if printf '%s\n' "$text" | grep -c -F -- "$marker" > /dev/null; then
+      fail telemetry-marker "$rel contains $marker"
+      break
+    fi
+  done
+
+  count="$(printf '%s\n' "$text" | grep -c -i telemetry || true)"
+  [ "$count" -le "$MAX_TELEMETRY_LINES" ] \
+    || fail telemetry-strings "$rel has $count lines containing \"telemetry\" (at most $MAX_TELEMETRY_LINES)"
+
+  extra="$(objdump -p "$f" | awk '$1 == "NEEDED" { print $2 }' \
+    | not_on <(printf '%s\n' "${UPSTREAM_LIBS[@]}") | tr '\n' ' ')"
+  [ -z "$extra" ] || fail needed-library "$rel needs $extra, which upstream's library does not"
+
+  exports="$lists/$name.exports"
+  if [ ! -f "$exports" ]; then
+    fail exports-not-listed "$rel: no export list for $name in $lists"
+  else
+    missing="$(printf '%s\n' "$defs" | not_on "$exports" | head -n 10 | tr '\n' ' ')"
+    [ -z "$missing" ] || fail exports-not-listed "$rel exports names that are on no list: $missing"
+  fi
+
+  grep -q -E 'BIND_NOW|FLAGS_1.*NOW' < <(readelf -d "$f") || fail hardening "$rel is bound lazily"
+  grep -q GNU_RELRO < <(readelf -lW "$f") || fail hardening "$rel has no GNU_RELRO segment"
+  stack="$(readelf -lW "$f" | awk '$1 == "GNU_STACK" { print $7 }')"
+  case "$stack" in
+    *E*) fail hardening "$rel has an executable stack" ;;
+  esac
+
+  ok_lines+=("check-ort-runtime: $rel: 7 checks ok")
+done
+
+[ "$failed" -ne 0 ] || printf '%s\n' "${ok_lines[@]}"
+[ "$failed" -eq 0 ]

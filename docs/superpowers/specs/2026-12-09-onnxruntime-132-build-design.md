@@ -282,8 +282,10 @@ broken check:
    directory, run the gates on what was unpacked, and compile
    `scripts/ort-runtime-smoke.c` against its headers.
    The program is committed so that the build and the trace of 5.10 run the
-   same code: it asks for API level 24, creates an environment and a session
-   from a shipped model, and runs it once. The packaging
+   same code: it sets the telemetry switch first, as every program does, asks
+   for API level 24, creates an environment and a session from a shipped
+   model, and runs it once. (The positive control of 5.10 is a throwaway
+   copy without the lines that set the switch.) The packaging
    lanes download the archive from the release's address and cannot run
    before the release exists; this stands in for them.
 9. Copy out of vcpkg's download cache the Eigen archive and vcpkg's installed
@@ -322,9 +324,11 @@ wherever it was built.
 ### 5.3 The floors
 
 As in `scripts/build-tflite-runtime.sh`: no `GLIBC_` symbol version above
-2.35 and no `GLIBCXX_` above 3.4.30 in the library's undefined symbols. A
-library that cannot be read, or that names none, is refused instead of
-being read as within the floors.
+2.35 and no `GLIBCXX_` above 3.4.30 in the undefined symbols of every ELF
+library the archive ships, the bridge beside the library. A library that
+cannot be read is refused instead of being read as within the floors; one
+that names no versioned symbol of a kind is within them, as the bridge
+names no versioned libstdc++ symbol.
 
 ### 5.4 The gates: `scripts/check-ort-runtime.sh <archive or library>`
 
@@ -582,8 +586,10 @@ Before the mirror release is signed:
    throwaway home directory and inside an empty network namespace
    (`unshare -rn`), outside CI and with `ORT_RUNNING_UNIT_TESTS` unset, so
    nothing leaves the machine and no device id is written in a real home:
-   - Microsoft's 1.32.0, loaded by `scripts/ort-runtime-smoke.c` without
-     irlume: the positive control. The provider's files, `deviceid` and
+   - Microsoft's 1.32.0, loaded by a throwaway copy of
+     `scripts/ort-runtime-smoke.c` without the lines that set the switch, and
+     without irlume: the positive control. (The program as committed sets the
+     switch, as every program does.) The provider's files, `deviceid` and
      `onnxruntime.db`, must appear under the throwaway home, or the trace
      proves nothing. The program exits before the provider's first connect
      attempt, so a connect attempt is not required of this run.

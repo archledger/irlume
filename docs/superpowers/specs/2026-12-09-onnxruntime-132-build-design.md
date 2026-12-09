@@ -218,13 +218,17 @@ Runs inside the container (5.2) and does, failing at the first broken check:
 
 1. Clone `https://github.com/microsoft/onnxruntime.git` at tag `v1.32.0` and
    refuse a `HEAD` other than `fab30a46491a40f5e4c968b80e8a59acbbb91b53`. A tag
-   name alone proves nothing (#297 review). The checkout must be unmodified
-   too: one left behind by an earlier run with a changed file is refused,
-   because `PROVENANCE` calls the source unmodified.
+   name alone proves nothing (#297 review). Every run clones afresh: a
+   checkout left behind by an earlier run is removed, because `PROVENANCE`
+   calls the source unmodified and a build leaves files in its tree. The
+   new clone is checked all the same: no changed file, and no file the
+   commit does not hold.
 2. Check out the submodules the build reads, at the commits the superproject
    records: `cmake/external/onnx` and `cmake/external/libprotobuf-mutator`.
    `cmake/external/emsdk` is read by the WebAssembly build only. Their
    status is checked after that: each must be at the commit the source names.
+   Whether a submodule's files are what that commit holds is left to the
+   fresh clone, which is all the build uses.
 3. Run `python3 tools/ci_build/build.py --build_dir <work>/build --config
    Release --parallel <threads> --skip_submodule_sync --use_vcpkg
    --use_binskim_compliant_compile_flags --build_shared_lib --enable_lto
@@ -318,7 +322,8 @@ As in `scripts/build-tflite-runtime.sh`: no `GLIBC_` symbol version above
 
 Each is a hard failure naming itself, and each is applied to every ELF file
 in the archive: the library and the providers bridge. The gate lists every
-regular file below `lib/`, at any depth, and refuses one it cannot read. The
+regular file below `lib/`, at any depth, and refuses a file or a directory
+it cannot read. The
 PPA lane ships the whole `lib/` directory, so gating the library alone would
 leave a file unchecked.
 

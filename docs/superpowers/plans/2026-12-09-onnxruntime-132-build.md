@@ -129,9 +129,11 @@ Checks, each asserting the exit status and, for a failure, that the first output
 | lazy `clean.so` | its own | exit 1, FAIL `hardening` |
 | a fixture compiled with `-Wl,-soname,libunknown.so.1` | a directory without that name | exit 1, FAIL `imports-not-listed`, detail says there is no list |
 | no argument | | exit 2 |
-| a directory `onnxruntime-linux-x64-1.32.0/` with `lib/libonnxruntime.so.1.32.0` (the clean fixture), `lib/libonnxruntime_providers_shared.so` (a fixture with that soname and its two lists), and `PROVENANCE`, `LICENSE`, `ThirdPartyNotices.txt` | that directory's two pairs | exit 0, one `7 checks ok` line per ELF |
+| a directory `onnxruntime-linux-x64-1.32.0/` with `lib/libonnxruntime.so.1.32.0` (the clean fixture), upstream's two links to it (`lib/libonnxruntime.so.1` and `lib/libonnxruntime.so`), `lib/libonnxruntime_providers_shared.so` (a fixture with that soname and its two lists), and `PROVENANCE`, `LICENSE`, `ThirdPartyNotices.txt` | that directory's two pairs | exit 0, one `7 checks ok` line per ELF |
 | the same directory without `PROVENANCE` | | exit 1, FAIL `notices` |
 | the same directory without the bridge's list | | exit 1, FAIL `imports-not-listed`, detail names the bridge |
+| the same directory with its runtime replaced by a text file under its name | | exit 1, FAIL `unpack`, detail `lib/libonnxruntime.so is missing or is not an ELF file` |
+| the same directory without its runtime and its two links | | exit 1, FAIL `unpack`, naming the library |
 | the same directory, complete, packed as `onnxruntime-linux-x64-1.32.0.tgz` | | exit 0 |
 
 - [ ] **Step 3: Run the test to verify it fails**
@@ -354,6 +356,7 @@ git commit -s -m "fix(vision): disable ONNX Runtime telemetry in the environment
 - Modify: `crates/irlume-common/src/process.rs` (the function and its test)
 - Modify: `crates/irlume-cli/src/main.rs` (first statement of `fn main`, line 160; a test in its test module)
 - Modify: `crates/irlume-daemon/src/main.rs` (first statement of `fn main`, line 759; a test beside those that read `include_str!("main.rs")`)
+- Modify: `crates/irlume-vision/src/lib.rs` (the test helper, one test, and a test on the source)
 
 **Interfaces:**
 - Produces: `pub fn deny_third_party_telemetry()` in `irlume_common::process`. The vision crate's test helper (Task 3) calls it from here on, in place of its own line, and its test on the source looks for the call.
@@ -400,9 +403,11 @@ Expected: the first does not compile; the other two fail on the assertion.
 
 `deny_third_party_telemetry` sets `ORT_DISABLE_TELEMETRY` to `1`, with a doc comment of two sentences: ONNX Runtime's documented switch, read once when the library initializes, so it must be set before any thread can load a runtime; call it as the first statement of `main`. Both `main` functions call it as their first statement.
 
+In the vision crate's tests: `model_tests::ort_init` becomes `pub(crate)` and its own line is replaced by a call to the shared function; and `a_refused_affinity_loads_at_the_small_pool`, the one test that built a session without the helper and so could load a runtime before the switch was set, calls the helper first. A test on the source, `a_session_is_not_built_before_the_test_helper_ran`, holds every test that builds a session without a model loader to that order.
+
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: the three commands of Step 2.
+Run: the three commands of Step 2, and `cargo +1.88.0 test --locked -p irlume-vision --lib` with `ORT_DYLIB_PATH` on a runtime.
 Expected: pass.
 
 - [ ] **Step 5: Run the workspace checks these files need**
@@ -415,6 +420,8 @@ Expected: clean.
 ```bash
 git add crates/irlume-common/src/process.rs crates/irlume-cli/src/main.rs crates/irlume-daemon/src/main.rs
 git commit -s -m "fix: set the ONNX Runtime telemetry switch before irlume starts"
+git add crates/irlume-vision/src/lib.rs
+git commit -s -m "fix(vision): the test helper calls the shared function, and no test loads the runtime before it"
 ```
 
 ### Task 5: CI steps and documents for pull request 2, the repository gate, the pull request

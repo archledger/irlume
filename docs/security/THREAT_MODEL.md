@@ -23,9 +23,9 @@ formal certification stays optional.
 - **No telemetry through a bundled library.** No irlume program enables
   telemetry in an ONNX Runtime, whichever runtime it loads: the loader
   disables the provider's events in the environment it commits, and
-  `irlume`, `irlumed` and the vision crate's tests set the runtime's
-  switch, `ORT_DISABLE_TELEMETRY=1`, before it can initialize
-  (ADR-0044 §1).
+  `irlume`, `irlumed` and the tests of the vision, auth and daemon
+  crates set the runtime's switch, `ORT_DISABLE_TELEMETRY=1`, before it
+  can initialize (ADR-0044 §1).
 
 ## Acceptance-rule evidence limits
 

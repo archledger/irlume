@@ -120,9 +120,11 @@ export ORT_DYLIB_PATH="$PWD/onnxruntime-linux-x64-1.28.1/lib/libonnxruntime.so"
 
 `irlume` and `irlumed` set `ORT_DISABLE_TELEMETRY=1` as the first statement
 of `main`, and `irlume-vision` commits the runtime's environment with
-telemetry disabled; the crate's tests set the switch too (ADR-0044 §1). A
+telemetry disabled; the tests of the vision, auth and daemon crates, the
+ones whose test binaries load a model, set the switch too (ADR-0044 §1). A
 program that loads a runtime through `irlume-vision` gets that environment
-and should set the variable itself before the first load.
+and should set the variable itself before the first load. The examples
+under `crates/irlume-auth/examples` do not set it.
 
 ## Option C: Container (Podman/Docker)
 

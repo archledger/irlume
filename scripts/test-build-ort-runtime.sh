@@ -227,6 +227,21 @@ rm "$t/vcpkg_installed/libcurl.so"
 sed -i 's/=OFF/=ON/' "$t/CMakeCache.txt"
 run "$inner" --check-tree "$t"
 check "telemetry on in the cache: exit status" "$rc" 1
+sed -i 's/=ON/=OFF/' "$t/CMakeCache.txt"
+if [ "$(id -u)" -ne 0 ]; then
+  # find reports a directory it cannot read and goes on: that must not read
+  # as a tree without the provider.
+  mkdir -p "$t/hidden"
+  : > "$t/hidden/telemetry_1ds.o"
+  chmod 000 "$t/hidden"
+  run "$inner" --check-tree "$t"
+  check "a directory of the tree the search cannot read: exit status" "$rc" 1
+  check "a directory of the tree the search cannot read: says so" \
+    "$(printf '%s\n' "$out" | grep -c '^refusing: cannot search .* for an object file of a telemetry source')" 1
+  chmod 755 "$t/hidden"
+  rm "$t/hidden/telemetry_1ds.o"
+  rmdir "$t/hidden"
+fi
 
 echo "== an unknown mode and no argument =="
 run "$inner" --check-nothing

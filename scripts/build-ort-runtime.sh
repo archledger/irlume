@@ -185,13 +185,16 @@ check_tree() {
     1) ;;
     *) refuse "cannot search the generated build files of $release/CMakeFiles"; return 1 ;;
   esac
-  first="$(find "$release" \( -name 'telemetry_1ds*.o' -o -name 'device_id*.o' \) -print -quit)"
+  # find's own errors matter here too: a directory it cannot read must not
+  # read as a tree without the provider.
+  first="$(find "$release" \( -name 'telemetry_1ds*.o' -o -name 'device_id*.o' \) -print -quit)" \
+    || { refuse "cannot search $release for an object file of a telemetry source"; return 1; }
   [ -z "$first" ] || { refuse "an object file of a telemetry source was built: $first"; return 1; }
   # vcpkg's own port catalogue names all four, so the search stops at the
   # project's build directory and what vcpkg installed.
   first="$(find "$release" "$release/vcpkg_installed" \
     \( -iname '*cpp_client_telemetry*' -o -iname 'libcurl*' -o -iname 'libmbed*' -o -iname '*sqlite3*' \) \
-    -print -quit)"
+    -print -quit)" || { refuse "cannot search the build tree for a library of the provider"; return 1; }
   [ -z "$first" ] || { refuse "the build tree holds $first"; return 1; }
 }
 

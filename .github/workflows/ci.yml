@@ -232,6 +232,12 @@ jobs:
       - name: ONNX runtime fetcher test (fixtures only, no network)
         run: bash scripts/test-fetch-ort.sh
 
+      - name: ONNX runtime gate test (compiled fixtures, no network)
+        run: bash scripts/test-check-ort-runtime.sh
+
+      - name: ONNX runtime build script test (stand-ins, no build)
+        run: bash scripts/test-build-ort-runtime.sh
+
       - name: Installer channel choice (no network)
         run: bash scripts/test-install-script.sh
 

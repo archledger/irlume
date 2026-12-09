@@ -5,6 +5,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- No irlume program enables telemetry in an ONNX Runtime, whichever
+  runtime it loads. irlume's loader commits the runtime's environment
+  with telemetry disabled, and `irlume`, `irlumed` and the vision
+  crate's tests set `ORT_DISABLE_TELEMETRY=1` before the library can
+  initialize; the pinned `ort` binding enabled the provider's events by
+  default (ADR-0044 §1).
+
 ## [0.17.0] - 2026-12-08
 
 ### Added

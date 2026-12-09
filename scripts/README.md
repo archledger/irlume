@@ -19,6 +19,8 @@ pages, so it must never move.
 | `build-tflite-runtime.sh` | Builds the bundled TFLite C runtime from a pinned TensorFlow tag. Google publishes no stable Linux C-API artifact. |
 | `update-tpm-ek-anchors.py` | Refreshes the TPM vendor CA certificates irlume ships for the `tpm-endorsement` check (ADR-0036) from the vendors' own HTTPS PKI pages, verifies every intermediate chains to a listed root, and rewrites `crates/irlume-core/tpm-ek-anchors/` and the generated `shipped.rs`, keeping (as retained) any certificate its URL stops serving; `--check` verifies offline. Run before each release; CI runs `--check` and `test-update-tpm-ek-anchors.py`. |
 | `build-tflite-runtime-container.sh` | Runs the above inside `ubuntu:22.04`, the oldest system the universal `.deb` advertises, so the glibc and libstdc++ floors hold. |
+| `build-ort-runtime.sh` | Builds the bundled ONNX Runtime for Linux x64 from the unmodified upstream source at a pinned tag and commit, with upstream's own flags and `--no_telemetry`, and puts the gate on the packed archive before it is done. Its output is not claimed to be bit-reproducible; the recipe, the published digest and the gate on the published file are the trust chain (ADR-0044). |
+| `build-ort-runtime-container.sh` | Runs the above inside `ubuntu:22.04` pinned by digest, as an ordinary user, with the model weights mounted and nothing downloaded. `ort-runtime-smoke.c` beside it loads a packed archive through API level 24 and runs one inference; the build runs it on its own archive. |
 
 ## Checks that CI runs
 
@@ -26,6 +28,7 @@ pages, so it must never move.
 |---|---|
 | `run-tests-guarded.sh` | Runs a test command and fails if it selected no tests. `cargo test <name>` exits 0 when the filter matches nothing, which reads as a pass. |
 | `fetch-ort.sh` | Fetches the ONNX Runtime tarball CI loads through `ORT_DYLIB_PATH`, checks its pinned sha256, and only then unpacks it. Every CI job that needs the runtime calls it; `test-fetch-ort.sh` covers it without the network on every PR. |
+| `check-ort-runtime.sh` | Proves on the file that a bundled ONNX Runtime carries no telemetry: seven checks on every ELF file of its archive, of a directory unpacked from it or of one library. The build runs it on what it packs, CI on every archive it fetches. `test-check-ort-runtime.sh` covers each check with a compiled fixture that breaks only that one, and `test-build-ort-runtime.sh` the build scripts' argument check, model check, source pin and floors; neither needs a network. |
 | `check-packaging-parity.sh` | Every systemd unit and AppArmor rule must ship in every lane, every lane must agree on the version, and CI, the lanes and the developer guide must check the same ONNX Runtime sha256. |
 | `test-systemd-boot-order.py` | Pins the packaged daemon/reconciliation startup order without changing services, preserving boot activation and disabled-daemon behavior. |
 | `check-action-pins.sh` | Enforces SHA-pinning on every GitHub Action `uses:` reference; no exceptions. |

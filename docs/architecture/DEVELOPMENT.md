@@ -118,6 +118,12 @@ echo '2529aef968d0ad0603365054bc46ebefa7f0fe3bc12f28c5f729c99ddffe2a81  onnxrunt
 export ORT_DYLIB_PATH="$PWD/onnxruntime-linux-x64-1.28.1/lib/libonnxruntime.so"
 ```
 
+`irlume` and `irlumed` set `ORT_DISABLE_TELEMETRY=1` as the first statement
+of `main`, and `irlume-vision` commits the runtime's environment with
+telemetry disabled; the crate's tests set the switch too (ADR-0044 §1). A
+program that loads a runtime through `irlume-vision` gets that environment
+and should set the variable itself before the first load.
+
 ## Option C: Container (Podman/Docker)
 
 A throwaway distro container gives you a clean-room build without touching

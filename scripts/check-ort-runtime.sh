@@ -12,7 +12,7 @@
 #   scripts/check-ort-runtime.sh <archive.tgz | directory | library>
 #
 # Seven checks per ELF file under lib/:
-#   socket-import        no socket-related function is imported
+#   socket-import        none of 22 named socket functions is imported
 #   imports-not-listed   every undefined symbol is on scripts/ort-runtime-symbols/<name>
 #   telemetry-marker     none of the telemetry provider's strings is present
 #   telemetry-strings    at most 8 lines containing "telemetry" (a clean build has 5)
@@ -41,7 +41,9 @@ for tool in nm objdump strings readelf; do
 done
 
 # Every socket-related symbol in the difference between Microsoft's official
-# 1.28.1 and 1.32.0 Linux x64 libraries: 1.28.1 has none, 1.32.0 has all.
+# 1.28.1 and 1.32.0 Linux x64 libraries: 1.28.1 has none, 1.32.0 has all. A
+# floor that never changes, not a complete list of socket functions: the
+# symbol list of the second check holds every other import.
 SOCKET_NAMES=(
   accept4 bind connect freeaddrinfo freeifaddrs getaddrinfo gethostname
   getifaddrs getpeername getsockname getsockopt if_nametoindex inet_pton

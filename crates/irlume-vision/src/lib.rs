@@ -665,17 +665,42 @@ mod onnx {
     /// ever against a runtime the probe passed). Measured 2026-08-06, #187:
     /// before the probe checked the floor, a below-floor runtime made this
     /// call park forever instead of returning.
+    ///
+    /// The environment is committed here, with telemetry disabled: the
+    /// pinned binding enables the provider's events by default, and a dropped
+    /// builder leaves that default in place (ADR-0044 §1). The process
+    /// environment is still never written.
     fn load_ort(path: &std::path::Path) -> Result<String, String> {
         let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| format!("{} contains a NUL byte", path.display()))?;
         let version = probe_runtime(&name)
             .map_err(|why| format!("cannot load ONNX Runtime from {}: {why}", path.display()))?;
-        ort::init_from(path).map(|_| version).map_err(|e| {
-            format!(
-                "cannot initialize ONNX Runtime from {}: {e}",
-                path.display()
+        ort::init_from(path)
+            .map(|builder| builder.with_telemetry(false).commit())
+            .map_err(|e| {
+                format!(
+                    "cannot initialize ONNX Runtime from {}: {e}",
+                    path.display()
+                )
+            })
+            .and_then(|inserted| environment_committed(inserted, version))
+    }
+
+    /// The verdict on the environment builder's `commit`: `Ok(version)` when
+    /// irlume's builder is the one the crate took. Otherwise another
+    /// environment was configured before the loader ran, and nothing says
+    /// its telemetry is off, so the runtime is refused.
+    fn environment_committed(inserted: bool, version: String) -> Result<String, String> {
+        if inserted {
+            Ok(version)
+        } else {
+            Err(
+                "an ONNX Runtime environment was configured before irlume could disable its \
+                 telemetry; load models through irlume_vision, which commits the environment \
+                 itself"
+                    .to_string(),
             )
-        })
+        }
     }
 
     static ORT_VERDICT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
@@ -3360,6 +3385,38 @@ mod onnx {
                 "expected the null-base refusal, got: {err}"
             );
         }
+
+        #[test]
+        fn only_a_builder_irlume_committed_is_accepted() {
+            assert_eq!(
+                environment_committed(true, "1.32.0".into()).unwrap(),
+                "1.32.0"
+            );
+            let error = environment_committed(false, "1.32.0".into()).unwrap_err();
+            assert!(error.contains("telemetry"), "{error}");
+        }
+
+        #[test]
+        fn load_ort_commits_the_environment_with_telemetry_disabled() {
+            let source = include_str!("lib.rs");
+            let start = source
+                .find("fn load_ort(path: &std::path::Path)")
+                .expect("fn load_ort");
+            let body = &source[start..];
+            let end = body.find("\n    }\n").expect("the end of load_ort");
+            let body = &body[..end];
+            let commit = body
+                .find(".with_telemetry(false).commit()")
+                .expect("telemetry off before the commit");
+            assert!(
+                !body.contains(".map(|_| version)"),
+                "the builder must not be dropped"
+            );
+            assert!(
+                body[commit..].contains("environment_committed("),
+                "the commit's verdict is checked"
+            );
+        }
     }
 }
 
@@ -3538,6 +3595,13 @@ mod model_tests {
     fn ort_init() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
+            // A test against a runtime that has the telemetry provider must
+            // not send its initialization event, whichever library the
+            // environment names (ADR-0044 §1): the switch is set before
+            // anything loads.
+            if std::env::var_os("ORT_DISABLE_TELEMETRY").is_none() {
+                std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
+            }
             if std::env::var_os("ORT_DYLIB_PATH").is_some() {
                 return;
             }
@@ -3553,6 +3617,21 @@ mod model_tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn the_test_helper_sets_the_telemetry_switch_before_any_load() {
+        let source = include_str!("lib.rs");
+        let start = source.find("fn ort_init()").expect("fn ort_init");
+        let body = &source[start..];
+        let set = body
+            .find("set_var(\"ORT_DISABLE_TELEMETRY\", \"1\")")
+            .expect("the switch is set");
+        let dylib = body.find("ORT_DYLIB_PATH").expect("the library path");
+        assert!(
+            set < dylib,
+            "the switch comes first, whatever ORT_DYLIB_PATH holds"
+        );
     }
 
     fn embedder() -> MutexGuard<'static, Embedder> {

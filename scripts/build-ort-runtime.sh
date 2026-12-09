@@ -112,9 +112,9 @@ refuse() {
 check_source() {
   local dir="$1" head changes
   [ -d "$dir/.git" ] || { refuse "$dir is not a git checkout"; return 1; }
-  # PROVENANCE calls the source unmodified, so a checkout that an earlier run
-  # left behind must still hold exactly what its commit holds.
-  changes="$(git -C "$dir" status --porcelain --untracked-files=no)" \
+  # PROVENANCE calls the source unmodified: the checkout is exactly its commit,
+  # with no changed file and no file, tracked or not, that the commit lacks.
+  changes="$(git -C "$dir" status --porcelain --untracked-files=all --ignored=matching)" \
     || { refuse "cannot read the state of $dir"; return 1; }
   [ -z "$changes" ] || refuse "$dir differs from its own commit: $(printf '%s' "$changes" | tr '\n' ' ')"
   head="$(git -C "$dir" rev-parse HEAD)" || return 1
@@ -123,7 +123,10 @@ check_source() {
 
 # git submodule status prefixes a line with a space when the submodule is at
 # the commit the source names, with '-' when it is not checked out, '+' when
-# it is at another commit and 'U' when a merge is in progress.
+# it is at another commit and 'U' when a merge is in progress. It says which
+# commit a submodule holds, not whether its files were changed since: the
+# build runs this on a clone made for that run alone, so nothing stands
+# between the two.
 check_submodules() {
   local dir="$1" lines line
   # shellcheck disable=SC2086  # a list of paths
@@ -190,17 +193,16 @@ full_build() {
   mkdir -p "$work" "$out"
   cd "$work"
 
-  # 1. The source, at its tag and commit.
-  if [ ! -d "$src/.git" ]; then
-    git clone --depth 1 --branch "$ORT_TAG" "$ORT_URL" "$src"
-  fi
+  # 1. The source, fresh for this run, at its tag and commit. A checkout left
+  # behind by an earlier run is not reused: the build compiles the pinned
+  # commit, and nothing that was added or changed beside it.
+  rm -rf "$src"
+  git clone --depth 1 --branch "$ORT_TAG" "$ORT_URL" "$src"
   check_source "$src" || exit 1
 
   # 2. The two submodules the build reads, at the commits the superproject names.
-  if [ ! -e "$src/cmake/external/onnx/.git" ]; then
-    # shellcheck disable=SC2086  # a list of paths
-    git -C "$src" submodule update --init --depth 1 $ORT_SUBMODULES
-  fi
+  # shellcheck disable=SC2086  # a list of paths
+  git -C "$src" submodule update --init --depth 1 $ORT_SUBMODULES
   check_submodules "$src" || exit 1
   # shellcheck disable=SC2086  # a list of paths
   submodules="$(git -C "$src" submodule status -- $ORT_SUBMODULES | tr '\n' ';')"

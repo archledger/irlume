@@ -16,8 +16,8 @@
 #     and the build script at its mounted path
 #   - a relative MODELS is mounted by its absolute path
 #   - a checkout at another commit than the pinned one: exit 1
-#   - a checkout with a changed file, which PROVENANCE would still call
-#     unmodified: exit 1
+#   - a checkout with a changed file, an untracked file or an ignored file,
+#     which PROVENANCE would still call unmodified: exit 1
 #   - submodules at the commits the source names: exit 0; one at another
 #     commit, one not checked out, or a checkout without them: exit 1
 #   - a library above the floors: exit 1, naming the floor; within them: 0
@@ -123,6 +123,27 @@ run "$inner" --check-source "$work/not-a-repo"
 check "a state git cannot read: exit status" "$rc" 1
 check "a state git cannot read: refuses and says so" \
   "$(printf '%s\n' "$out" | grep -c '^refusing: cannot read the state of ')" 1
+# What the commit does not hold: a file git does not know, and an ignored one.
+git -C "$work/repo" checkout -q -- file
+printf 'new\n' > "$work/repo/untracked"
+run "$inner" --check-source "$work/repo"
+check "an untracked file: exit status" "$rc" 1
+check "an untracked file: refuses and names it" \
+  "$(printf '%s\n' "$out" | grep -c '^refusing: .* differs from its own commit: ?? untracked')" 1
+rm "$work/repo/untracked"
+printf '*.log\n' > "$work/repo/.gitignore"
+git -C "$work/repo" add .gitignore
+git -C "$work/repo" -c user.name=fixture -c user.email=fixture@example.invalid \
+  commit -q -m ignore
+printf 'line\n' > "$work/repo/run.log"
+run "$inner" --check-source "$work/repo"
+check "an ignored file: exit status" "$rc" 1
+check "an ignored file: refuses and names it" \
+  "$(printf '%s\n' "$out" | grep -c '^refusing: .* differs from its own commit: !! run.log')" 1
+rm "$work/repo/run.log"
+run "$inner" --check-source "$work/repo"
+check "a clean checkout again: only the pin refuses" \
+  "$(printf '%s\n' "$out" | grep -c '^refusing: checkout is ')" 1
 
 echo "== the submodules =="
 for m in a b; do

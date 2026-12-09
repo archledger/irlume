@@ -34,10 +34,6 @@
 # TFLite runtime (scripts/build-tflite-runtime.sh).
 set -euo pipefail
 
-# The gate reads the lists committed beside this script, whatever the caller's
-# environment holds (only scripts/test-check-ort-runtime.sh sets the variable).
-unset ORT_RUNTIME_SYMBOLS_DIR
-
 # The source every consumer of the archive is pinned to. Bump deliberately:
 # scripts/fetch-ort.sh, the lanes and scripts/ort-runtime-symbols move with it.
 # A tag name alone proves nothing (#297 review): the commit is checked too.

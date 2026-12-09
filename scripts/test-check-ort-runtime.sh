@@ -24,6 +24,8 @@
 #     reads every file) a file, a directory, a notice or a list the gate
 #     cannot read
 #   - a list that grep cannot read, by a stand-in grep that fails on it
+#   - the lists beside the gate are the gate's own: no variable of the
+#     environment replaces them
 #   - no argument: exit 2
 set -euo pipefail
 
@@ -66,12 +68,24 @@ lists_for() {
     | grep -v '^VERS_' | sort -u > "$dir/$name.exports"
 }
 
+# gate_for <lists-dir>: the gate's path for a case, with <lists-dir> linked
+# beside it as the lists, as the committed lists stand beside the committed
+# gate. A case may then move or lock a list between two runs.
+gate_for() {
+  local dir
+  dir="$work/gate-for/$(basename "$1")"
+  mkdir -p "$dir"
+  ln -sfn "$gate" "$dir/check-ort-runtime.sh"
+  ln -sfn "$1" "$dir/ort-runtime-symbols"
+  printf '%s\n' "$dir/check-ort-runtime.sh"
+}
+
 # run <lists-dir> <argument>...: run the gate; sets rc, out and first.
 run() {
   local lists="$1"
   shift
   rc=0
-  out="$(ORT_RUNTIME_SYMBOLS_DIR="$lists" bash "$gate" "$@" 2>&1)" || rc=$?
+  out="$(bash "$(gate_for "$lists")" "$@" 2>&1)" || rc=$?
   first="$(printf '%s\n' "$out" | head -n 1)"
 }
 
@@ -233,6 +247,14 @@ fails_with "library without a list" imports-not-listed "no readable symbol list"
 run "$work/lists-clean"
 check "no argument: exit status" "$rc" 2
 
+echo "== the lists are the gate's own =="
+# No variable of the environment replaces them: a lane that inherited one
+# would gate its runtime against lists nobody committed. The lists beside the
+# gate here name an export the clean fixture lacks.
+rc=0
+out="$(ORT_RUNTIME_SYMBOLS_DIR="$work/lists-clean" bash "$(gate_for "$work/lists-absent")" "$fix/clean.so" 2>&1)" || rc=$?
+check "a variable naming other lists: the gate keeps the lists beside it" "$rc" 1
+
 echo "== an unpacked directory and an archive =="
 dir="$work/onnxruntime-linux-x64-1.32.0"
 mkdir -p "$dir/lib" "$work/lists-dir"
@@ -357,13 +379,13 @@ mkdir -p "$work/bin"
 cat > "$work/bin/grep" <<EOF
 #!/bin/bash
 for arg in "\$@"; do
-  [ "\$arg" = "$work/lists-dir/libonnxruntime.so.1" ] && exit 2
+  [ "\$arg" = "$work/gate-for/lists-dir/ort-runtime-symbols/libonnxruntime.so.1" ] && exit 2
 done
 exec /usr/bin/grep "\$@"
 EOF
 chmod +x "$work/bin/grep"
 rc=0
-out="$(PATH="$work/bin:$PATH" ORT_RUNTIME_SYMBOLS_DIR="$work/lists-dir" bash "$gate" "$dir" 2>&1)" || rc=$?
+out="$(PATH="$work/bin:$PATH" bash "$(gate_for "$work/lists-dir")" "$dir" 2>&1)" || rc=$?
 check "a list grep cannot read: exit status" "$rc" 1
 check "a list grep cannot read: the gate says so" \
   "$(printf '%s\n' "$out" | grep -c 'cannot read the symbol list')" 1

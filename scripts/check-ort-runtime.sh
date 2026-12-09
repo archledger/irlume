@@ -27,8 +27,9 @@
 # links.
 # Exit: 0 when every check passed, 1 when one failed (each failure is one
 # line, "check-ort-runtime: FAIL <check>: <detail>"), 2 on a usage error or a
-# missing tool. ORT_RUNTIME_SYMBOLS_DIR replaces the list directory; only
-# scripts/test-check-ort-runtime.sh sets it.
+# missing tool. The lists are read from beside this script and from nowhere
+# else: no variable of the environment replaces them, since a lane could
+# inherit one and gate its runtime against lists nobody committed.
 set -euo pipefail
 
 fail() {
@@ -67,7 +68,7 @@ UPSTREAM_LIBS=(
 )
 MAX_TELEMETRY_LINES=8
 
-lists="${ORT_RUNTIME_SYMBOLS_DIR:-$(cd "$(dirname "$0")" && pwd)/ort-runtime-symbols}"
+lists="$(cd "$(dirname "$0")" && pwd)/ort-runtime-symbols"
 
 failed=0
 target="$1"

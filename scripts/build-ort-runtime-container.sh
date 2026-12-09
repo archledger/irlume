@@ -43,7 +43,9 @@ WORK="$(cd "$WORK" && pwd)"
 
 # scripts/ goes in whole: the build script finds the gate and its symbol lists
 # beside it. The container starts as root and makes itself the build user.
-exec podman run --rm --cpus "$THREADS" --memory 16g -e THREADS="$THREADS" \
+# The platform is named, and the build refuses any other: the archive is for
+# x64, whatever the host is.
+exec podman run --rm --platform linux/amd64 --cpus "$THREADS" --memory 16g -e THREADS="$THREADS" \
   -v "$REPO/scripts:/irlume-scripts:ro,z" \
   -v "$MODELS:/models:ro,z" \
   -v "$WORK:/work:Z" \

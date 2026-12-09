@@ -223,6 +223,9 @@ full_build() {
   local release="$build/Release"
   local stage="$work/stage/$ARCHIVE" out="$work/out"
   local submodules header epoch target sha eigens
+  # The archive is for x64, and everything recorded about it says so.
+  [ "$(uname -m)" = x86_64 ] \
+    || { refuse "this build is for x86_64, and it is running on $(uname -m)"; exit 1; }
   local cmd=("${BUILD_FLAGS[@]}" --build_dir "$build" --parallel "$THREADS")
   mkdir -p "$work" "$out"
   cd "$work"

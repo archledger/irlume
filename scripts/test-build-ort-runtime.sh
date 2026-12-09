@@ -93,6 +93,11 @@ printf 'weight\n' > "$work/models/a.onnx"
 (cd "$work/models" && sha256sum a.onnx > SHA256SUMS)
 MODELS="$work/models" run "$wrapper" "$(mktemp -d)" 2
 check "valid call: the container command ran" "$rc" 99
+first_call="$(head -n 1 "$BUILD_ORT_TEST_LOG")"
+check "valid call: the platform is named, whatever the host is" \
+  "$(printf '%s' "$first_call" | grep -c -F -- '--platform linux/amd64')" 1
+check "valid call: the image by the digest of the design" \
+  "$(printf '%s' "$first_call" | grep -c -F -- 'docker.io/library/ubuntu@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9')" 1
 check "valid call: as many CPUs as threads" "$(grep -c -- '--cpus 2' "$BUILD_ORT_TEST_LOG")" 1
 check "valid call: the thread count is handed over" "$(grep -c 'THREADS=2' "$BUILD_ORT_TEST_LOG")" 1
 check "valid call: the models are mounted read-only" \

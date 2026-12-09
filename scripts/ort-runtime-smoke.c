@@ -30,6 +30,13 @@ static const OrtApi *api;
     } while (0)
 
 int main(int argc, char **argv) {
+    /* irlume's one rule for every program (ADR-0044): the switch is set before
+     * anything creates the runtime's environment. The validation's positive
+     * control is a throwaway copy of this file without these lines. */
+    if (setenv("ORT_DISABLE_TELEMETRY", "1", 1) != 0) {
+        fprintf(stderr, "ort-runtime-smoke: cannot set ORT_DISABLE_TELEMETRY\n");
+        return 1;
+    }
     OrtEnv *env = NULL;
     OrtSessionOptions *options = NULL;
     OrtSession *session = NULL;

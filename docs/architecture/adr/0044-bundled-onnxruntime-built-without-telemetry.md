@@ -39,11 +39,16 @@ which blocked hosted CI until the dependency mirror was introduced.
    process in which another environment was configured first.
 2. `irlume` and `irlumed` set `ORT_DISABLE_TELEMETRY` to `1` as the first
    statement of `main`, before any thread exists. It is the only suppression
-   upstream documents as complete. The vision crate's test helper sets the
-   same variable before its first load, so a test run against a self-chosen
+   upstream documents as complete. The test helpers of the vision, auth and
+   daemon crates, the three whose test binaries load a model, set the same
+   variable before their first load, so a test run against a self-chosen
    runtime is covered like a program.
 3. These hold for whichever runtime is loaded: the one irlume bundles, a
-   distribution's build, or a `ORT_DYLIB_PATH` of the user's choice.
+   distribution's build, or a `ORT_DYLIB_PATH` of the user's choice. That is
+   the scope of this decision: the two shipped programs and the test binaries
+   of the workspace. The examples under `crates/irlume-auth/examples` have
+   their own entry points and keep the first two layers only; no shipped
+   binary is like them.
 
 ### 2. The bundled runtime is irlume's build, with the provider left out
 
@@ -76,10 +81,11 @@ moved embedding is a release decision.
 
 ## Consequences
 
-- No program of irlume enables telemetry in an ONNX Runtime, whatever runtime
-  a machine provides. For Microsoft's 1.32.0 the provider stays off once the
-  switch was seen; for the binaries of 1.29 to 1.31 that was not checked, and
-  the loader's own setting holds there regardless.
+- No shipped program of irlume, and no test binary of its workspace, enables
+  telemetry in an ONNX Runtime, whatever runtime a machine provides. For
+  Microsoft's 1.32.0 the provider stays off once the switch was seen; for the
+  binaries of 1.29 to 1.31 that was not checked, and the loader's own setting
+  holds there regardless.
 - irlume builds and publishes native code that runs inside the privileged
   daemon. The build is not bit-reproducible: the recipe, the published digest
   and the gates on the published file are the trust chain, as for the TFLite
@@ -97,6 +103,9 @@ moved embedding is a release decision.
 - `crates/irlume-common/src/process.rs`: `third_party_telemetry_is_denied_whatever_the_variable_held`.
 - `crates/irlume-cli/src/main.rs` and `crates/irlume-daemon/src/main.rs`:
   `main_denies_third_party_telemetry_before_anything_else`.
+- `crates/irlume-vision/src/lib.rs`, `crates/irlume-auth/src/lib.rs` and
+  `crates/irlume-daemon/src/main.rs`:
+  `the_test_helper_sets_the_telemetry_switch_before_any_load`.
 - `scripts/check-ort-runtime.sh`, covered by `scripts/test-check-ort-runtime.sh`
   on compiled fixtures; it must fail on Microsoft's official 1.32.0 and pass
   on irlume's build.

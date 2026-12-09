@@ -188,7 +188,10 @@ Anti-goals (a failure even if it works):
   loader closes both, so the design has both (5.8).
 - **Where the gate lives.** One script, `scripts/check-ort-runtime.sh`, used
   by the build, by CI, by the lanes that bundle the runtime, and by its own
-  test. Copies in each place would drift.
+  test. Copies in each place would drift. Its lists are read from beside it
+  and from nowhere else: no variable of the environment replaces them, since
+  a lane could inherit one and gate its runtime against lists nobody
+  committed.
 - **Denylist or allowlist for imports.** A list of network functions to
   refuse can never be complete. Every undefined symbol of the shipped
   libraries being on a committed list makes any new import at the next bump a
@@ -280,12 +283,17 @@ broken check:
    duration and the peak memory.
 8. Smoke-test the packed archive, not the build tree: unpack it into a clean
    directory, run the gates on what was unpacked, and compile
-   `scripts/ort-runtime-smoke.c` against its headers.
+   `scripts/ort-runtime-smoke.c` against its headers, without linking the
+   runtime.
    The program is committed so that the build and the trace of 5.10 run the
-   same code: it sets the telemetry switch first, as every program does, asks
-   for API level 24, creates an environment and a session from a shipped
-   model, and runs it once. (The positive control of 5.10 is a throwaway
-   copy without the lines that set the switch.) The packaging
+   same code: it sets the telemetry switch first, as every program does, then
+   loads the library by its path with `dlopen`, as irlume loads it, asks for
+   API level 24, creates an environment and a session from a shipped model,
+   and runs it once. Linked into the program, the runtime would be mapped
+   before `main` runs, and when it first read the switch would be its own
+   affair: 1.32.0 reads it when its first environment is created, and the
+   program does not depend on that. (The positive control of 5.10 is a
+   throwaway copy without the lines that set the switch.) The packaging
    lanes download the archive from the release's address and cannot run
    before the release exists; this stands in for them.
 9. Copy out of vcpkg's download cache the Eigen archive and vcpkg's installed
@@ -412,8 +420,9 @@ binutils and no network.
 
 - After each of the five fetches (`ci.yml` lines 240 and 672, `asan.yml` 144,
   `coverage.yml` 130, `install-matrix.yml` 144), the step runs
-  `scripts/check-ort-runtime.sh` on the archive it fetched, so CI tests the
-  same file the packages bundle.
+  `scripts/check-ort-runtime.sh` on the archive it fetched, the `.tgz` the
+  fetcher leaves beside what it unpacked, so CI tests the same file the
+  packages bundle.
 - The `check` job runs `scripts/test-check-ort-runtime.sh`.
 - `scripts/check-packaging-parity.sh` requires one gate call per fetch call in
   a workflow, counted the way it counts the fetcher's digest calls, so a new
@@ -504,15 +513,16 @@ not run. For the binaries of 1.29 to 1.31 the switch was not checked; layers
 builds from source with the option off; a distribution that turned it on is
 covered by layers 2 and 3 in the same way as Microsoft's.
 
-Where layer 3 does not run: only the two programs call it. The vision
-crate's test helper sets the switch as well, whatever it held, before its first load, so
-that crate's test binary is covered like a program, and every test of that
-crate that builds a session calls the helper first: a test on the source
-holds them to it. The examples under
-`crates/irlume-auth/examples` and the test binaries of the other crates have
-their own entry points and get layers 1 and 2 only: with a runtime that has the provider, one of them can
-let the provider's single initialization event through before layer 2's call.
-No shipped binary is in that position.
+Where layer 3 does not run: only the two programs call it as the first
+statement of `main`. The test binaries of the three crates that load a model
+are covered like a program: the test helper of `irlume-vision`, of
+`irlume-auth` and of `irlume-daemon` sets the switch as well, whatever it
+held, before its first load, and every load of a model in their test binaries
+passes through that helper; a test on the source holds each helper to that
+order. The examples under `crates/irlume-auth/examples` have their own entry
+points and get layers 1 and 2 only: with a runtime that has the provider,
+one of them can let the provider's single initialization event through
+before layer 2's call. No shipped binary is in that position.
 
 ### 5.9 Documents and notices
 
@@ -589,7 +599,7 @@ Before the mirror release is signed:
    - Microsoft's 1.32.0, loaded by a throwaway copy of
      `scripts/ort-runtime-smoke.c` without the lines that set the switch, and
      without irlume: the positive control. (The program as committed sets the
-     switch, as every program does.) The provider's files, `deviceid` and
+     switch, as every program does, and then loads the library by its path.) The provider's files, `deviceid` and
      `onnxruntime.db`, must appear under the throwaway home, or the trace
      proves nothing. The program exits before the provider's first connect
      attempt, so a connect attempt is not required of this run.
@@ -615,9 +625,12 @@ enrolled face keeps matching under the new runtime.
    merges it.
 2. A pull request with the gate script and its test, the symbol lists, the
    build scripts, and the three layers of 5.8 with their tests and documents.
-   It changes no pin: CI still fetches 1.28.1 and the repository gate runs on
-   it. The maintainer merges it. From then on every irlume program keeps
-   telemetry off in any runtime it loads.
+   It changes no pin: CI still fetches 1.28.1 and runs the workspace's tests
+   on it. No workflow calls the runtime gate in this pull request: the gate
+   refuses Microsoft's archive by design, with no `PROVENANCE` and with
+   symbols off the lists, and meets only irlume's, with the pins of the
+   third pull request (7). The maintainer merges it. From then on every
+   irlume program keeps telemetry off in any runtime it loads.
 3. The final archive is built once, from the merged commit and by the merged
    script. Its gates, its smoke test and the numbers of 5.10 (5) are recorded.
 4. Three named approvals, one step each, performed by the agent the maintainer
@@ -751,8 +764,8 @@ document within the facts above.
     join.
   - The threat model's sentence about the bundled runtime waits for the third
     pull request.
-  - The vision crate's test helper sets the switch, and the design says where
-    layer 3 does not run.
+  - The test helpers of the vision, auth and daemon crates set the switch,
+    and the design says where layer 3 does not run.
   - Found while starting the build scripts: upstream's archive has 19
     headers, two of them nested, and not 17; the archive is assembled from
     the build tree because `cmake --install` needs a test runner this build

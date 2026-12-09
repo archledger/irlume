@@ -3590,18 +3590,20 @@ mod model_tests {
         format!("{}/../../models/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
-    /// Point `ort` (load-dynamic) at the packaged onnxruntime when the test env
-    /// doesn't already provide `ORT_DYLIB_PATH`.
+    /// Set the telemetry switch, then point `ort` (load-dynamic) at the
+    /// packaged onnxruntime when the test env doesn't already provide
+    /// `ORT_DYLIB_PATH`.
     fn ort_init() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             // A test against a runtime that has the telemetry provider must
             // not send its initialization event, whichever library the
-            // environment names (ADR-0044 §1): the switch is set before
-            // anything loads.
-            if std::env::var_os("ORT_DISABLE_TELEMETRY").is_none() {
-                std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
-            }
+            // environment names and whatever the switch held (ADR-0044 §1):
+            // it is set before anything loads, through the function the
+            // programs use. That function's rule, "before any thread exists",
+            // does not hold in a test binary; the write of the library path
+            // below has always had the same caveat.
+            irlume_common::process::deny_third_party_telemetry();
             if std::env::var_os("ORT_DYLIB_PATH").is_some() {
                 return;
             }
@@ -3625,9 +3627,11 @@ mod model_tests {
         let start = source.find("fn ort_init()").expect("fn ort_init");
         let body = &source[start..];
         let set = body
-            .find("set_var(\"ORT_DISABLE_TELEMETRY\", \"1\")")
-            .expect("the switch is set");
-        let dylib = body.find("ORT_DYLIB_PATH").expect("the library path");
+            .find("irlume_common::process::deny_third_party_telemetry();")
+            .expect("the switch is set through the one function that overwrites it");
+        let dylib = body
+            .find("std::env::var_os(\"ORT_DYLIB_PATH\")")
+            .expect("the library path check");
         assert!(
             set < dylib,
             "the switch comes first, whatever ORT_DYLIB_PATH holds"

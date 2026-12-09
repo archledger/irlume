@@ -36,6 +36,8 @@ if [ ! -f "$MODELS/SHA256SUMS" ] \
   echo "no model weights that verify in $MODELS: run scripts/fetch-models.sh first, or set MODELS" >&2
   exit 1
 fi
+# A relative source would be a named volume to podman, mounted empty.
+MODELS="$(cd "$MODELS" && pwd)"
 mkdir -p "$WORK"
 WORK="$(cd "$WORK" && pwd)"
 

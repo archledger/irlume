@@ -9,7 +9,7 @@
 # id and a cache and sends events to Microsoft. irlume builds the runtime it
 # bundles instead: the source at a pinned tag and commit, upstream's own Linux
 # x64 CPU flags, and --no_telemetry. scripts/check-ort-runtime.sh then proves,
-# on the packed archive, that no provider is in it.
+# on the staged tree and again on the packed archive, that no provider is in it.
 #
 # The recipe is Microsoft's
 # tools/ci_build/github/azure-pipelines/templates/c-api-linux-cpu.yml without
@@ -21,6 +21,7 @@
 #
 # Usage: scripts/build-ort-runtime.sh <work_dir>
 #        scripts/build-ort-runtime.sh --check-source <checkout>
+#        scripts/build-ort-runtime.sh --check-submodules <checkout>
 #        scripts/build-ort-runtime.sh --check-floors <library>
 # Output, in <work_dir>/out/: onnxruntime-linux-x64-1.32.0.tgz,
 # BUILD-INFO.txt, the Eigen source archive vcpkg fetched (Eigen is compiled
@@ -31,6 +32,10 @@
 # digest and the gate on the published file are the trust chain, as for the
 # TFLite runtime (scripts/build-tflite-runtime.sh).
 set -euo pipefail
+
+# The gate reads the lists committed beside this script, whatever the caller's
+# environment holds (only scripts/test-check-ort-runtime.sh sets the variable).
+unset ORT_RUNTIME_SYMBOLS_DIR
 
 # The source every consumer of the archive is pinned to. Bump deliberately:
 # scripts/fetch-ort.sh, the lanes and scripts/ort-runtime-symbols move with it.
@@ -105,10 +110,36 @@ refuse() {
 }
 
 check_source() {
-  local dir="$1" head
+  local dir="$1" head changes
   [ -d "$dir/.git" ] || { refuse "$dir is not a git checkout"; return 1; }
+  # PROVENANCE calls the source unmodified, so a checkout that an earlier run
+  # left behind must still hold exactly what its commit holds.
+  changes="$(git -C "$dir" status --porcelain --untracked-files=no)" \
+    || { refuse "cannot read the state of $dir"; return 1; }
+  [ -z "$changes" ] || refuse "$dir differs from its own commit: $(printf '%s' "$changes" | tr '\n' ' ')"
   head="$(git -C "$dir" rev-parse HEAD)" || return 1
   [ "$head" = "$ORT_COMMIT" ] || refuse "checkout is $head, expected $ORT_COMMIT ($ORT_TAG)"
+}
+
+# git submodule status prefixes a line with a space when the submodule is at
+# the commit the source names, with '-' when it is not checked out, '+' when
+# it is at another commit and 'U' when a merge is in progress.
+check_submodules() {
+  local dir="$1" lines line
+  # shellcheck disable=SC2086  # a list of paths
+  lines="$(git -C "$dir" submodule status -- $ORT_SUBMODULES)" \
+    || { refuse "cannot read the submodules of $dir"; return 1; }
+  # shellcheck disable=SC2086  # a list of paths
+  if [ "$(printf '%s\n' "$lines" | grep -c .)" -ne "$(printf '%s\n' $ORT_SUBMODULES | grep -c .)" ]; then
+    refuse "$dir does not hold the submodules the build reads: $ORT_SUBMODULES"
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      ' '*) ;;
+      *) refuse "a submodule is not at the commit the source names: $line"; return 1 ;;
+    esac
+  done <<< "$lines"
 }
 
 max_symbol_version() {
@@ -170,6 +201,7 @@ full_build() {
     # shellcheck disable=SC2086  # a list of paths
     git -C "$src" submodule update --init --depth 1 $ORT_SUBMODULES
   fi
+  check_submodules "$src" || exit 1
   # shellcheck disable=SC2086  # a list of paths
   submodules="$(git -C "$src" submodule status -- $ORT_SUBMODULES | tr '\n' ';')"
 
@@ -181,7 +213,9 @@ full_build() {
   echo "==> building ONNX Runtime $ORT_VERSION from $ORT_COMMIT with $THREADS threads"
   if ! (cd "$src" && /usr/bin/time --verbose python3 tools/ci_build/build.py "${cmd[@]}") \
     > "$work/build.log" 2> "$work/build.time.log"; then
+    # The driver's errors are on standard error, so in the second file.
     tail -n 40 "$work/build.log" >&2
+    tail -n 60 "$work/build.time.log" >&2
     exit 1
   fi
 
@@ -223,7 +257,7 @@ full_build() {
   cp "$src/include/onnxruntime/core/providers/custom_op_context.h" \
     "$src/include/onnxruntime/core/providers/resource.h" "$stage/include/core/providers/"
   cp "$src/LICENSE" "$stage/LICENSE"
-  cp "$src/ThirdPartyNotices" "$stage/ThirdPartyNotices.txt"
+  cp "$src/ThirdPartyNotices.txt" "$stage/ThirdPartyNotices.txt"
   cp "$src/VERSION_NUMBER" "$stage/VERSION_NUMBER"
   git -C "$src" rev-parse HEAD > "$stage/GIT_COMMIT_ID"
   cat > "$stage/PROVENANCE" <<PROVENANCE
@@ -241,9 +275,10 @@ PROVENANCE
     exit 1
   fi
 
-  # 6. The floors, then the gates on every ELF file.
+  # 6. The floors, then the gates on the staged tree, which takes the archive's
+  # top directory as theirs.
   check_floors "$stage/lib/libonnxruntime.so.$ORT_VERSION" || exit 1
-  bash "$(dirname "$0")/check-ort-runtime.sh" "$work/stage"
+  bash "$(dirname "$0")/check-ort-runtime.sh" "$stage"
 
   # 7. Packed deterministically; a second pack must give the same bytes.
   epoch="$(git -C "$src" show -s --format=%ct HEAD)"
@@ -259,10 +294,12 @@ PROVENANCE
   fi
   rm -f "$work/second.tgz"
 
-  # 8. The packed archive loads through API level 24 and runs one inference.
+  # 8. The packed archive passes the gates, loads through API level 24 and
+  # runs one inference.
   rm -rf "$work/smoke"
   mkdir -p "$work/smoke/home"
   tar -xzf "$out/$ARCHIVE.tgz" -C "$work/smoke"
+  bash "$(dirname "$0")/check-ort-runtime.sh" "$work/smoke/$ARCHIVE"
   cc -O2 -Wall -Wextra -Werror -o "$work/smoke/ort-runtime-smoke" "$(dirname "$0")/ort-runtime-smoke.c" \
     -I"$work/smoke/$ARCHIVE/include" -L"$work/smoke/$ARCHIVE/lib" \
     "-Wl,-rpath,$work/smoke/$ARCHIVE/lib" -lonnxruntime
@@ -302,6 +339,7 @@ PROVENANCE
 
 case "${1:-}" in
   --check-source) [ "$#" -eq 2 ] || usage; check_source "$2" ;;
+  --check-submodules) [ "$#" -eq 2 ] || usage; check_submodules "$2" ;;
   --check-floors) [ "$#" -eq 2 ] || usage; check_floors "$2" ;;
   -*) usage ;;
   *) [ "$#" -eq 1 ] && [ -n "$1" ] || usage; full_build "$1" ;;

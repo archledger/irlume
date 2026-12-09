@@ -14,7 +14,12 @@
 #   - model weights that are missing or do not verify: exit 1, no container
 #   - a valid call: the container gets the thread count, the models read-only
 #     and the build script at its mounted path
+#   - a relative MODELS is mounted by its absolute path
 #   - a checkout at another commit than the pinned one: exit 1
+#   - a checkout with a changed file, which PROVENANCE would still call
+#     unmodified: exit 1
+#   - submodules at the commits the source names: exit 0; one at another
+#     commit, one not checked out, or a checkout without them: exit 1
 #   - a library above the floors: exit 1, naming the floor; within them: 0
 #   - an unknown mode and no argument: exit 2
 set -euo pipefail
@@ -92,15 +97,61 @@ check "valid call: the models are mounted read-only" \
   "$(grep -c -F -- "$work/models:/models:ro" "$BUILD_ORT_TEST_LOG")" 1
 check "valid call: the build script at its mounted path" \
   "$(grep -c -F -- '/irlume-scripts/build-ort-runtime.sh /work' "$BUILD_ORT_TEST_LOG")" 1
+# podman would take a relative source for a named volume, and mount it empty.
+(cd "$work" && MODELS=models bash "$wrapper" "$(mktemp -d)" 2) > "$work/relative.log" 2>&1 || true
+check "a relative MODELS is mounted by its absolute path" \
+  "$(grep -c -F -- "$work/models:/models:ro" "$BUILD_ORT_TEST_LOG")" 2
 
 echo "== the source pin =="
 git init -q "$work/repo"
+printf 'tracked\n' > "$work/repo/file"
+git -C "$work/repo" add file
 git -C "$work/repo" -c user.name=fixture -c user.email=fixture@example.invalid \
-  commit -q --allow-empty -m one
+  commit -q -m one
 run "$inner" --check-source "$work/repo"
 check "another commit: exit status" "$rc" 1
 check "another commit: refuses and says which checkout" \
   "$(printf '%s\n' "$out" | grep -c '^refusing: checkout is ')" 1
+printf 'changed\n' >> "$work/repo/file"
+run "$inner" --check-source "$work/repo"
+check "a changed file: exit status" "$rc" 1
+check "a changed file: refuses and names the change" \
+  "$(printf '%s\n' "$out" | grep -c '^refusing: .* differs from its own commit:  M file')" 1
+# A .git directory that is no repository: an empty answer must not read as clean.
+mkdir -p "$work/not-a-repo/.git"
+run "$inner" --check-source "$work/not-a-repo"
+check "a state git cannot read: exit status" "$rc" 1
+check "a state git cannot read: refuses and says so" \
+  "$(printf '%s\n' "$out" | grep -c '^refusing: cannot read the state of ')" 1
+
+echo "== the submodules =="
+for m in a b; do
+  git init -q "$work/mod-$m"
+  git -C "$work/mod-$m" -c user.name=fixture -c user.email=fixture@example.invalid \
+    commit -q --allow-empty -m one
+done
+git init -q "$work/super"
+# A local path is a submodule source only with file transfers allowed.
+git -C "$work/super" -c protocol.file.allow=always submodule add -q "$work/mod-a" cmake/external/onnx
+git -C "$work/super" -c protocol.file.allow=always submodule add -q "$work/mod-b" cmake/external/libprotobuf-mutator
+git -C "$work/super" -c user.name=fixture -c user.email=fixture@example.invalid commit -q -m submodules
+run "$inner" --check-submodules "$work/super"
+check "at their commits: exit status" "$rc" 0
+git -C "$work/mod-a" -c user.name=fixture -c user.email=fixture@example.invalid \
+  commit -q --allow-empty -m two
+git -C "$work/super/cmake/external/onnx" -c protocol.file.allow=always fetch -q origin
+git -C "$work/super/cmake/external/onnx" checkout -q FETCH_HEAD
+run "$inner" --check-submodules "$work/super"
+check "at another commit: exit status" "$rc" 1
+check "at another commit: names the submodule" \
+  "$(printf '%s\n' "$out" | grep -c '^refusing: a submodule is not at the commit the source names: +[0-9a-f]* cmake/external/onnx')" 1
+git -C "$work/super" submodule deinit -q -f cmake/external/onnx
+run "$inner" --check-submodules "$work/super"
+check "not checked out: exit status" "$rc" 1
+check "not checked out: names the submodule" \
+  "$(printf '%s\n' "$out" | grep -c '^refusing: a submodule is not at the commit the source names: -[0-9a-f]* cmake/external/onnx')" 1
+run "$inner" --check-submodules "$work/repo"
+check "a checkout without them: exit status" "$rc" 1
 
 echo "== the floors =="
 : > "$work/empty"

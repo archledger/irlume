@@ -340,6 +340,26 @@ check "a list grep cannot read: exit status" "$rc" 1
 check "a list grep cannot read: the gate says so" \
   "$(printf '%s\n' "$out" | grep -c 'cannot read the symbol list')" 1
 
+echo "== what an archive may not be made of =="
+# tar can hold a link as its only entry; -d follows it, so the gate would
+# check a tree that is not in the archive.
+ln -s "$dir" "$work/link-root"
+tar czf "$work/link.tgz" -C "$work" link-root
+run "$work/lists-dir" "$work/link.tgz"
+check "an archive whose one entry is a link: exit status" "$rc" 1
+check "an archive whose one entry is a link: says so" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: .*link\.tgz does not hold exactly one top directory$')" 1
+rm "$work/link-root" "$work/link.tgz"
+# The notices are carried into the packages: a link is not a file the tree holds.
+mv "$dir/PROVENANCE" "$work/PROVENANCE"
+ln -s "$work/PROVENANCE" "$dir/PROVENANCE"
+run "$work/lists-dir" "$dir"
+check "a notice that is a link: exit status" "$rc" 1
+check "a notice that is a link: names it" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL notices: PROVENANCE is a link$')" 1
+rm "$dir/PROVENANCE"
+mv "$work/PROVENANCE" "$dir/PROVENANCE"
+
 tar czf "$work/onnxruntime-linux-x64-1.32.0.tgz" -C "$work" "$(basename "$dir")"
 run "$work/lists-dir" "$work/onnxruntime-linux-x64-1.32.0.tgz"
 check "archive: exit status" "$rc" 0

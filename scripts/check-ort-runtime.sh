@@ -22,7 +22,8 @@
 # <name> is the soname, else the file name; a soname that names a path has no
 # list. A list that cannot be read is no list. A link below lib/ must lead to
 # a file below lib/. An archive or a directory must
-# also carry PROVENANCE, LICENSE and ThirdPartyNotices.txt, readable.
+# also carry PROVENANCE, LICENSE and ThirdPartyNotices.txt, readable and not
+# links.
 # Exit: 0 when every check passed, 1 when one failed (each failure is one
 # line, "check-ort-runtime: FAIL <check>: <detail>"), 2 on a usage error or a
 # missing tool. ORT_RUNTIME_SYMBOLS_DIR replaces the list directory; only
@@ -84,7 +85,10 @@ elif [ -f "$target" ]; then
       mkdir "$tmp/tree"
       tar -xzf "$target" -C "$tmp/tree" || { fail unpack "cannot unpack $target"; exit 1; }
       top="$(ls -A "$tmp/tree")"
-      if [ "$(printf '%s\n' "$top" | grep -c .)" -ne 1 ] || [ ! -d "$tmp/tree/$top" ]; then
+      # A link for the one entry would have the gate follow it out of the
+      # archive and check a tree the archive does not hold.
+      if [ "$(printf '%s\n' "$top" | grep -c .)" -ne 1 ] || [ -L "$tmp/tree/$top" ] \
+        || [ ! -d "$tmp/tree/$top" ]; then
         fail unpack "$target does not hold exactly one top directory"
         exit 1
       fi
@@ -100,7 +104,9 @@ fi
 
 if [ "$mode" = dir ]; then
   for notice in PROVENANCE LICENSE ThirdPartyNotices.txt; do
-    if [ ! -f "$target/$notice" ]; then
+    if [ -L "$target/$notice" ]; then
+      fail notices "$notice is a link"
+    elif [ ! -f "$target/$notice" ]; then
       fail notices "missing $notice"
     elif [ ! -r "$target/$notice" ]; then
       fail notices "cannot read $notice"

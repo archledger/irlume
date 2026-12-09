@@ -245,7 +245,9 @@ Runs inside the container (5.2) and does, failing at the first broken check:
    `ORT_TELEMETRY_USES_STATIC_CURL`; no object file of a 1DS source exists;
    no file under the project's build directory or vcpkg's installed tree is
    named like the SDK, curl, mbedTLS or SQLite. vcpkg's own port catalogue
-   names all of those, so the search stops at those two trees.
+   names all of those, so the search stops at those two trees. The search
+   of the generated build files uses extended expressions: without them
+   the pipes of its pattern are literal and nothing matches.
 5. Take from the build tree and the source tree the files the install would
    write, into a staging directory, and assemble
    `onnxruntime-linux-x64-1.32.0/` with upstream's layout: 33 paths, the 34
@@ -316,14 +318,16 @@ wherever it was built.
 ### 5.3 The floors
 
 As in `scripts/build-tflite-runtime.sh`: no `GLIBC_` symbol version above
-2.35 and no `GLIBCXX_` above 3.4.30 in the library's undefined symbols.
+2.35 and no `GLIBCXX_` above 3.4.30 in the library's undefined symbols. A
+library that cannot be read, or that names none, is refused instead of
+being read as within the floors.
 
 ### 5.4 The gates: `scripts/check-ort-runtime.sh <archive or library>`
 
 Each is a hard failure naming itself, and each is applied to every ELF file
 in the archive: the library and the providers bridge. The gate lists every
 regular file below `lib/`, at any depth, and refuses a file or a directory
-it cannot read. The
+it cannot read, and a link below `lib/` must lead to a file below it. The
 PPA lane ships the whole `lib/` directory, so gating the library alone would
 leave a file unchecked.
 
@@ -484,7 +488,9 @@ covered by layers 2 and 3 in the same way as Microsoft's.
 
 Where layer 3 does not run: only the two programs call it. The vision
 crate's test helper sets the switch as well, before its first load, so that
-crate's test binary is covered like a program. The examples under
+crate's test binary is covered like a program, and every test of that
+crate that builds a session calls the helper first: a test on the source
+holds them to it. The examples under
 `crates/irlume-auth/examples` and the test binaries of the other crates have
 their own entry points and get layers 1 and 2 only: with a runtime that has the provider, one of them can
 let the provider's single initialization event through before layer 2's call.

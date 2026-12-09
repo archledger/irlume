@@ -25,7 +25,10 @@ formal certification stays optional.
   disables the provider's events in the environment it commits, and
   `irlume`, `irlumed` and the tests of the vision, auth and daemon
   crates set the runtime's switch, `ORT_DISABLE_TELEMETRY=1`, before it
-  can initialize (ADR-0044 §1).
+  can initialize (ADR-0044 §1). The examples under
+  `crates/irlume-auth/examples` do not set the switch: with a runtime
+  that has the provider, one of them can let the provider's single
+  initialization event through. None of them is shipped.
 
 ## Acceptance-rule evidence limits
 

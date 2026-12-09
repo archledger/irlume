@@ -1377,6 +1377,9 @@ mod onnx {
         /// of failing the model load.
         #[test]
         fn a_refused_affinity_loads_at_the_small_pool() {
+            // The helper first, as for every model the tests load: this test
+            // initializes the runtime by itself.
+            crate::model_tests::ort_init();
             let path = format!(
                 "{}/../../models/face_detection_yunet_2023mar.onnx",
                 env!("CARGO_MANIFEST_DIR")
@@ -1413,6 +1416,66 @@ mod onnx {
                 .expect("session build");
             assert!(session.contains(".with_intra_threads(pool.threads)"));
             assert!(session.contains("(\"session.intra_op_thread_affinities\", affinity)"));
+        }
+
+        /// The runtime reads the telemetry switch when it initializes, and the
+        /// test helper sets it. A test that builds a session without a model
+        /// loader has to call the helper first, or it can be the one that
+        /// initializes the runtime, before the switch is there. No output
+        /// shows the order, so the source is checked.
+        #[test]
+        fn a_session_is_not_built_before_the_test_helper_ran() {
+            let source = include_str!("lib.rs");
+            // Split so this test's own text never matches.
+            let session = [
+                concat!("build_sess", "ion(&"),
+                concat!("bui", "ld(&"),
+                concat!("comparison_", "session("),
+            ];
+            let helper = concat!("ort_", "init()");
+            let lines: Vec<&str> = source.lines().collect();
+            let mut checked = 0;
+            let mut depth = 0usize;
+            for (i, line) in lines.iter().enumerate() {
+                match line.trim() {
+                    "#[test]" => depth = 1,
+                    _ if depth == 1 && line.starts_with("#[") => {}
+                    _ if depth == 1
+                        && line.trim_start().starts_with("fn ")
+                        && line.ends_with("() {") =>
+                    {
+                        depth = 2;
+                        let indent = line.len() - line.trim_start().len();
+                        let body: Vec<&str> = lines[i + 1..]
+                            .iter()
+                            .copied()
+                            .take_while(|l| {
+                                !(l.trim() == "}" && l.len() - l.trim_start().len() == indent)
+                            })
+                            .collect();
+                        let text = body.join("\n");
+                        if let Some((at, _)) = session
+                            .iter()
+                            .filter_map(|n| text.find(n).map(|at| (at, *n)))
+                            .min()
+                        {
+                            checked += 1;
+                            let first = text.find(helper).unwrap_or(usize::MAX);
+                            assert!(
+                                first < at,
+                                "{} builds a session before the test helper ran",
+                                line.trim()
+                            );
+                        }
+                    }
+                    _ if depth == 2 => {}
+                    _ => depth = 0,
+                }
+            }
+            assert!(
+                checked >= 1,
+                "no test builds a session without a model loader any more"
+            );
         }
     }
 
@@ -3593,7 +3656,7 @@ mod model_tests {
     /// Set the telemetry switch, then point `ort` (load-dynamic) at the
     /// packaged onnxruntime when the test env doesn't already provide
     /// `ORT_DYLIB_PATH`.
-    fn ort_init() {
+    pub(crate) fn ort_init() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             // A test against a runtime that has the telemetry provider must

@@ -658,7 +658,7 @@ Expected: the recorded tests pass; record the largest absolute element differenc
 
 - [ ] **Step 5: The network trace**
 
-Build `cargo +1.88.0 build --release --locked --bin irlume`. Use a non-face image and the two shipped models: `irlume eval --image <image> --det models/face_detection_yunet_2023mar.onnx --model models/glintr100.onnx`. Each run inside `unshare -rn`, with `HOME` a fresh empty directory and `GITHUB_ACTIONS`, `TF_BUILD` and `ORT_RUNNING_UNIT_TESTS` unset, under `strace -f -e trace=network -o <log>`:
+Build `cargo +1.88.0 build --release --locked --bin irlume`. Use a non-face image and the two shipped models: `IRLUME_DEV=1 irlume eval --image <image> --det models/face_detection_yunet_2023mar.onnx --model models/glintr100.onnx`. `eval` is a developer tool and refuses without `IRLUME_DEV`; a refused run loads no model and proves nothing, so each trace is checked for the run having loaded the models. Each run inside `unshare -rn`, with `HOME` a fresh empty directory and `GITHUB_ACTIONS`, `TF_BUILD` and `ORT_RUNNING_UNIT_TESTS` unset, under `strace -f -e trace=network -o <log>`:
 
 | Run | Library and program | Expected |
 |---|---|---|
@@ -666,7 +666,9 @@ Build `cargo +1.88.0 build --release --locked --bin irlume`. Use a non-face imag
 | Microsoft's 1.32.0 through irlume | the same library, `irlume eval` | no such call; nothing written under `HOME` |
 | ours | `<ours>`, `irlume eval` | no such call; nothing written under `HOME` |
 
-If the positive control writes neither file under its home, the trace proves nothing: check the environment before drawing any conclusion.
+If the positive control writes neither file under its home, the trace proves nothing: check the environment before drawing any conclusion. The control makes no network call in its short run, since the program exits before the provider's first attempt. To show that the trace can see an attempt, a throwaway copy of the smoke program that sleeps 40 seconds before it releases the environment is run the same way: it tries to connect, to the local resolver and to the name server, and in the empty namespace every attempt fails. The copy is not committed.
+
+Measured once this way, on 2026-12-09, against the archive of the rehearsal (the branch of #1513 at `a52455b0`): the two files under the control's home, 30 attempts to connect in the held control, and through irlume, for Microsoft's 1.32.0 and for ours alike, nothing under the home and no network call. The repository gate and the numbers of this task were run against the same archive then as well, and are recorded in the handoff.
 
 - [ ] **Step 6: Record**
 

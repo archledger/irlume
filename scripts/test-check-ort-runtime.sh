@@ -200,6 +200,12 @@ fails_with "unlisted export" exports-not-listed fixture_exported
 run "$work/lists-lazy" "$fix/v_lazy.so"
 fails_with "lazy binding" hardening ""
 
+# The word alone must not do: a lazy-bound library whose run path holds it.
+cc -shared -fPIC -O0 -Wl,-z,relro,-z,defs -Wl,-soname,libonnxruntime.so.1 \
+  -Wl,-rpath,/nowhere/BIND_NOW -o "$fix/v_decoy.so" "$fix/clean.c"
+run "$work/lists-clean" "$fix/v_decoy.so"
+fails_with "the flag's name in a string, not the flag" hardening "bound lazily"
+
 echo "== what must not pass =="
 run "$work/lists-clean" "$fix/v_nostack.so"
 fails_with "no GNU_STACK header" hardening "no GNU_STACK header"

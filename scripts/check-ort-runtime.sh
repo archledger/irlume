@@ -230,8 +230,14 @@ for f in "${elves[@]}"; do
     [ -z "$absent" ] || fail exports-not-listed "$rel does not export names on its list: $absent"
   fi
 
-  grep -q -E 'BIND_NOW|FLAGS_1.*NOW' < <(readelf -d "$f") || fail hardening "$rel is bound lazily"
-  grep -q GNU_RELRO < <(readelf -lW "$f") || fail hardening "$rel has no GNU_RELRO segment"
+  # Only the dynamic tags count: a soname, a run path or any other string of
+  # the section could hold the same letters.
+  flags="$(LC_ALL=C readelf -dW "$f" | awk '$2 == "(FLAGS)" || $2 == "(FLAGS_1)"')"
+  case "$flags" in
+    *BIND_NOW* | *NOW*) ;;
+    *) fail hardening "$rel is bound lazily" ;;
+  esac
+  grep -q GNU_RELRO < <(LC_ALL=C readelf -lW "$f") || fail hardening "$rel has no GNU_RELRO segment"
   # Without the header a loader gives the library an executable stack.
   stack="$(readelf -lW "$f" | awk '$1 == "GNU_STACK" { print $7 }')"
   [ -n "$stack" ] || fail hardening "$rel has no GNU_STACK header"

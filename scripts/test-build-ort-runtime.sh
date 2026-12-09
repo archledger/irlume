@@ -22,6 +22,8 @@
 #   - submodules at the commits the source names: exit 0; one at another
 #     commit, one not checked out, or a checkout without them: exit 1
 #   - a library above the floors: exit 1, naming the floor; within them: 0
+#   - the smoke program sets the telemetry switch before it loads the
+#     runtime, and the build compiles the program without linking the runtime
 #   - an unknown mode and no argument: exit 2
 set -euo pipefail
 
@@ -249,6 +251,16 @@ if [ "$(id -u)" -ne 0 ]; then
   rm "$t/hidden/telemetry_1ds.o"
   rmdir "$t/hidden"
 fi
+
+echo "== the smoke program sets the switch before the runtime is loaded =="
+# Linked into the program, the runtime would be mapped before main runs, and
+# when it first read the switch would be its own affair. The program loads it
+# by its path after the switch is set; a replay runs the compiled program.
+smoke="$root/scripts/ort-runtime-smoke.c"
+check "the switch is set before the library is loaded" \
+  "$(awk '/setenv\("ORT_DISABLE_TELEMETRY"/ { set = NR } /dlopen\(/ { load = NR } END { print (set && load && set < load) ? 1 : 0 }' "$smoke")" 1
+check "the build compiles the program without linking the runtime" \
+  "$(grep -c -E '(^|[[:space:]])-lonnxruntime([[:space:]]|$)' "$inner")" 0
 
 echo "== an unknown mode and no argument =="
 run "$inner" --check-nothing

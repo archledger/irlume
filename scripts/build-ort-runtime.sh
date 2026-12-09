@@ -327,16 +327,16 @@ PROVENANCE
   fi
   rm -f "$work/second.tgz"
 
-  # 8. The packed archive passes the gates, loads through API level 24 and
-  # runs one inference.
+  # 8. The packed archive passes the gates; its runtime, loaded by its path
+  # after the telemetry switch is set, runs one inference through API level 24.
   rm -rf "$work/smoke"
   mkdir -p "$work/smoke/home"
   tar -xzf "$out/$ARCHIVE.tgz" -C "$work/smoke"
   bash "$(dirname "$0")/check-ort-runtime.sh" "$work/smoke/$ARCHIVE"
   cc -O2 -Wall -Wextra -Werror -o "$work/smoke/ort-runtime-smoke" "$(dirname "$0")/ort-runtime-smoke.c" \
-    -I"$work/smoke/$ARCHIVE/include" -L"$work/smoke/$ARCHIVE/lib" \
-    "-Wl,-rpath,$work/smoke/$ARCHIVE/lib" -lonnxruntime
-  HOME="$work/smoke/home" "$work/smoke/ort-runtime-smoke" /models/glintr100.onnx
+    -I"$work/smoke/$ARCHIVE/include" -ldl
+  HOME="$work/smoke/home" "$work/smoke/ort-runtime-smoke" \
+    "$work/smoke/$ARCHIVE/lib/libonnxruntime.so" /models/glintr100.onnx
 
   # 9. What the release publishes beside the archive.
   eigens=("$build"/vcpkg/downloads/libeigen-*.tar.gz)

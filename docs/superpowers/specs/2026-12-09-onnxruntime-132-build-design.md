@@ -55,8 +55,9 @@ Goals:
   is the one exception: it clones the upstream repository at its tag and
   commit (5.1), and the mirror keeps a snapshot of that source (5.6).
 - G4 irlume's behavior stays the same: API level 24 is served, the archive
-  keeps upstream's layout and name so every lane moves only a version and a
-  digest, the recorded scores and embeddings stay within their tolerances,
+  keeps upstream's layout and name, which the build checks path by path (5.1)
+  and the pinned digest preserves, so every lane moves only a version and a
+  digest; the recorded scores and embeddings stay within their tolerances,
   and the existing timing budgets hold.
 - G5 Anyone can see what was built from which source with which recipe and
   toolchain, re-run the gates, and find the notices and the source of the
@@ -363,6 +364,17 @@ name would pass every other check and ship no runtime. The
 PPA lane ships the whole `lib/` directory, so gating the library alone would
 leave a file unchecked.
 
+What the gate does not compare is the set of paths with upstream's. It proves
+what a tree contains, and not that it contains nothing else: a tree with more
+files passes if every file is readable, no ELF escapes its lists, and the
+runtime is where its name leads. The layout is fixed one step earlier. The
+build stages an explicit list of paths and refuses when the staged paths are
+not exactly the 33 (5.1), and every fetch, in CI and in a lane, is compared
+with the pinned digest of that archive: what a lane unpacks is what the build
+made, or nothing the gate passes. A tree taken from a donor package is an
+installed tree, `lib/` and the three notices, and the gate takes it as a
+directory and checks what it contains.
+
 1. No import of 22 named functions: accept4, bind, connect, freeaddrinfo,
    freeifaddrs, getaddrinfo, gethostname, getifaddrs, getpeername, getsockname,
    getsockopt, if_nametoindex, inet_pton, listen, poll, recv, recvfrom, select,
@@ -479,8 +491,13 @@ every consumer already addresses, so only versions and digests move:
   `ThirdPartyNotices.txt` and `PROVENANCE` inside.
 - `SOURCE-ACCESS.md`: says it is irlume's build, not Microsoft's binary; the
   unmodified upstream commit; the flag; where each companion file came from.
-- `onnxruntime-fab30a46491a40f5e4c968b80e8a59acbbb91b53.tar.gz`: the source
-  snapshot of that commit.
+- `onnxruntime-fab30a46491a40f5e4c968b80e8a59acbbb91b53.tar.gz`,
+  `onnx-e1ac8e74b620bbdc7ba07f0440806bd93f651a28.tar.gz` and
+  `libprotobuf-mutator-4373c81cd7d50a65f7fbd8dc3779c0c3b1dc9d72.tar.gz`: the
+  source snapshot of the commit and of its two submodules, made with
+  `git archive` from the checkout the build verified, each carrying the commit
+  it was made from. Nothing is downloaded for them: GitHub's generated archive
+  of a commit is checked against nothing.
 - The Eigen source archive from vcpkg's cache, which is under MPL 2.0 and is
   compiled into the library; its source must stay available.
 - `LICENSE`, `ThirdPartyNotices.txt`, `BUILD-INFO.txt`, and vcpkg's installed
@@ -514,8 +531,15 @@ Three layers, and each is needed:
    with `with_telemetry(false)` instead of dropping the builder, so the
    environment that the first session creates (line 848) calls
    `DisableTelemetryEvents`, never `EnableTelemetryEvents`. Every program,
-   example and test that loads the runtime goes through this one function,
-   and no process environment is written. A test pins the call; the
+   example and test that creates a session loads the runtime through this one
+   function, and no process environment is written. One load creates none:
+   `runtime_resolution()`, for `irlume doctor`, opens the library itself to
+   read its version and creates no environment. In 1.32.0 the provider starts
+   with the first environment and not at load, so the probe starts nothing:
+   with nothing set in the environment, a probe of Microsoft's 1.32.0 writes
+   nothing under a throwaway home and makes no network call. In `irlume` the
+   switch is set before the probe runs (layer 3), and the one example that
+   calls it is one of the examples below. A test pins the call; the
    repository's source-shape tests are the precedent.
 3. The entry points set the documented switch. `fn main` of `irlume`
    (`crates/irlume-cli/src/main.rs`, line 160) and of `irlumed`
@@ -627,12 +651,15 @@ Before the mirror release is signed:
    - Ours through irlume: the same, and no socket call that is not
      `AF_UNIX`.
 8. The inventory of licences, taken from the final build's tree before it is
-   removed: the libraries the link of the library was given, each with the
-   port that provided it, its version and licence, and the component of
-   `ThirdPartyNotices.txt` that names it. It is published as `LICENCES.txt`
-   beside the archive (5.6). A linked component the notices do not name, or
-   one under a licence that asks for more than notices, stops the release
-   before anything is signed and goes to the owner.
+   removed: the libraries the link of the library was given and the headers
+   its objects were compiled with (the build's dependency log, `ninja -t
+   deps`, which names the components compiled in without a library of their
+   own, Eigen among them), each with the port that provided it, its version
+   and licence, and the component of `ThirdPartyNotices.txt` that names it.
+   It is published as `LICENCES.txt` beside the archive (5.6). A compiled-in
+   component the notices do not name, or one under a licence that asks for
+   more than notices, stops the release before anything is signed and goes
+   to the owner.
 
 After the release is published and before the pull request is pushed: the
 Debian container build and `nix build .#onnxruntime-bin`, which download from

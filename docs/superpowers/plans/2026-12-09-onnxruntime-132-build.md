@@ -518,9 +518,19 @@ Expected: `7 checks ok` for the library and for the bridge. A failure at `import
 Run, from that worktree, with `U` an empty directory holding the archive unpacked (`tar -xzf <the tgz> -C "$U"`): `ORT_DYLIB_PATH="$U/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so" cargo +1.88.0 test --locked -p irlume-vision --lib --no-run`, then the newest `target/debug/deps/irlume_vision-*` that is not a `.d` file with the same `ORT_DYLIB_PATH` and `--test-threads 1 the_recognizer_embedding_of_a_fixed_input_has_not_moved pad_vit_textured_fixture_frames_reproduce_recorded_scores`.
 Expected: `2 passed`. The two tests print their numbers only through the throwaway print of Task 11, Step 4, which records them on this archive.
 
-- [ ] **Step 3: Record**
+- [ ] **Step 3: Make the source snapshots from the checkout the build verified**
 
-Write the commit built from, the sha256, the sizes, `BUILD-INFO.txt` and the gate output into the evidence on the share (`/mnt/archledger-gp/artifacts/irlume/2026-12-09-onnxruntime-1.32.0-upgrade/final-build/`).
+Nothing is downloaded for them. GitHub's generated archive of a commit is checked against nothing, and GitHub promises its bytes for no more than a year: they changed once without the commit changing (its changelog of 2023-01-30, and its update of 2023-02-21). An archive made from the checkout is the tree that was built, by construction.
+
+Run: `git -C /home/wisbfime/.local-tasks/irlume-ort-132-20261209/final/src rev-parse HEAD`; `bash scripts/build-ort-runtime.sh --check-source /home/wisbfime/.local-tasks/irlume-ort-132-20261209/final/src`; `bash scripts/build-ort-runtime.sh --check-submodules /home/wisbfime/.local-tasks/irlume-ort-132-20261209/final/src`
+Expected: `fab30a46491a40f5e4c968b80e8a59acbbb91b53`, then exit 0 twice.
+
+Run, with `S` that checkout and `O` `final/out`: `git -C "$S" archive --format=tar.gz --prefix=onnxruntime-fab30a46491a40f5e4c968b80e8a59acbbb91b53/ -o "$O/onnxruntime-fab30a46491a40f5e4c968b80e8a59acbbb91b53.tar.gz" fab30a46491a40f5e4c968b80e8a59acbbb91b53`; the same in `$S/cmake/external/onnx` for `e1ac8e74b620bbdc7ba07f0440806bd93f651a28`, with the prefix `onnx-e1ac8e74b620bbdc7ba07f0440806bd93f651a28/`; and in `$S/cmake/external/libprotobuf-mutator` for `4373c81cd7d50a65f7fbd8dc3779c0c3b1dc9d72`, with the prefix `libprotobuf-mutator-4373c81cd7d50a65f7fbd8dc3779c0c3b1dc9d72/`.
+Expected: three archives in `final/out/`, and for each `git get-tar-commit-id < <(gunzip -c <archive>)` prints the commit it was made from. The two submodules are part of what the build checked out and what `BUILD-INFO.txt` records: ONNX's source is compiled in, and a `git archive` of the commit holds neither.
+
+- [ ] **Step 4: Record**
+
+Write the commit built from, the sha256, the sizes, `BUILD-INFO.txt`, the gate output and the sha256 of the three snapshots into the evidence on the share (`/mnt/archledger-gp/artifacts/irlume/2026-12-09-onnxruntime-1.32.0-upgrade/final-build/`).
 The work directory stays as it is until the inventory of licences (Task 11, Step 6) is taken from its build tree.
 
 ---
@@ -717,11 +727,11 @@ Measured once this way, on 2026-12-09, against the archive of the rehearsal (the
 
 - [ ] **Step 6: The inventory of licences**
 
-Taken from the final build's work directory before it is removed (Task 6, Step 3). Four records: the ninja files of the build hold the link command of `libonnxruntime.so`, whose `LINK_LIBRARIES` name every library the link was given; `out/vcpkg-status` names every port vcpkg installed with its version; for an installed port, `vcpkg_installed/x64-linux/share/<port>/copyright` holds the licence text vcpkg installed with it, where the port provides one; and `ThirdPartyNotices.txt` names its components, each after a rule of underscores.
+Taken from the final build's work directory before it is removed (Task 6, Step 4). Five records: the ninja files of the build hold the link command of `libonnxruntime.so`, whose `LINK_LIBRARIES` name every library the link was given; `ninja -t deps` in the build directory names, for every object, each header it was compiled with, and a header under `vcpkg_installed/x64-linux/include/` names a component that is compiled in without a library of its own (Eigen is one, and no link line names it); `out/vcpkg-status` names every port vcpkg installed with its version; for an installed port, `vcpkg_installed/x64-linux/share/<port>/copyright` holds the licence text vcpkg installed with it, where the port provides one; and `ThirdPartyNotices.txt` names its components, each after a rule of underscores.
 
-Write `LICENCES.txt`: one line per library the link was given, with the port that provides it and its version, its licence, and the component of `ThirdPartyNotices.txt` that names it; then the ports vcpkg installed that no link was given, each with the reason it is there (tests, Python bindings, a provider not built, vcpkg's own).
+Write `LICENCES.txt`: one line for every port that a library of the link or a compiled header belongs to, with its version, its licence, and the component of `ThirdPartyNotices.txt` that names it; then the ports vcpkg installed that neither names, each with the reason it is there (tests, Python bindings, a provider not built, vcpkg's own). Those are not compiled in and need no notice.
 
-Expected, from the reading of 2026-12-09 on the inputs of the trial and the rehearsal: twelve components are linked, Abseil, ONNX, Protocol Buffers, re2, FlatBuffers, nlohmann json, date, Eigen, Boost's mp11, SafeInt, the Guidelines Support Library and cpuinfo; each is named in the notices; Eigen alone is under MPL 2.0, whose source the release publishes. A linked component the notices do not name, or one under a licence that asks for more than notices, stops the release: it goes to the owner before Task 12, and nothing is signed.
+Expected, from the reading of 2026-12-09 on the inputs of the trial and the rehearsal: twelve components are compiled in, Abseil, ONNX, Protocol Buffers, re2, FlatBuffers, nlohmann json, date, Eigen, Boost's mp11, SafeInt, the Guidelines Support Library and cpuinfo; each is named in the notices; Eigen alone is under MPL 2.0, whose source the release publishes. A compiled-in component the notices do not name, or one under a licence that asks for more than notices, stops the release: it goes to the owner before Task 12, and nothing is signed.
 
 - [ ] **Step 7: Record**
 
@@ -733,7 +743,7 @@ Performed by the agent the owner answered, never by a subagent. Each of the thre
 
 - [ ] **Step 1: Assemble the release directory**
 
-From `final/out/`: the archive, `BUILD-INFO.txt`, the Eigen archive, vcpkg's `status` file, `LICENCES.txt` (the inventory of Task 11, Step 6), `SOURCE-ACCESS.md` (the text of the 1.28.1 release's file, rewritten for irlume's build: the unmodified commit, the flag, where each companion file came from, that it is not Microsoft's binary), the source snapshot `onnxruntime-fab30a46491a40f5e4c968b80e8a59acbbb91b53.tar.gz` (GitHub's archive of the commit, downloaded once and kept), `LICENSE`, `ThirdPartyNotices.txt`; then `sha256sum` of all of them, names sorted, as `SHA256SUMS`. Also the release notes: what it is, that it is not an Irlume application release, and how to verify.
+From `final/out/`: the archive, `BUILD-INFO.txt`, the Eigen archive, vcpkg's `status` file, `LICENCES.txt` (the inventory of Task 11, Step 6), `SOURCE-ACCESS.md` (the text of the 1.28.1 release's file, rewritten for irlume's build: the unmodified commit, the flag, where each companion file came from, that it is not Microsoft's binary), the three source snapshots of Task 6, Step 3, `LICENSE`, `ThirdPartyNotices.txt`; then `sha256sum` of all of them, names sorted, as `SHA256SUMS`. Also the release notes: what it is, that it is not an Irlume application release, and how to verify.
 
 - [ ] **Step 2: Approval 1, then sign**
 

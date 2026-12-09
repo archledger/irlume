@@ -12,7 +12,8 @@ and the steps in its
 
 ## Context
 
-Every package but Arch bundles an ONNX Runtime, and every CI job loads one.
+Every package but Arch bundles an ONNX Runtime, and so does every CI job
+that runs the tests or builds a package.
 At the time of this decision it is Microsoft's official 1.28.1 binary,
 mirrored byte for byte on the project's dependency mirror. Microsoft's official Linux
 binaries have carried the 1DS telemetry provider since 1.29, on by default:
@@ -64,9 +65,10 @@ which blocked hosted CI until the dependency mirror was introduced.
    on every fetched archive and in every lane that bundles the runtime, on
    every ELF file of the archive.
 4. The archive is published on the dependency mirror
-   `archledger/irlume-ci-assets`, signed, with its source snapshot, the
-   Eigen source compiled into it, the notices, a provenance file and an
-   inventory of what was compiled in and under which licence. Its licence
+   `archledger/irlume-ci-assets`, signed, with its source snapshots (the
+   commit and its two submodules), the Eigen source compiled into it, the
+   notices, a provenance file and an inventory of what was compiled in and
+   under which licence. Its licence
    notices and provenance are installed beside the library in every
    package.
 5. Every lane that bundles the runtime gates what it unpacks, including an
@@ -114,9 +116,10 @@ moved embedding is a release decision.
 - `scripts/build-ort-runtime.sh`, covered by `scripts/test-build-ort-runtime.sh`.
 - `scripts/check-packaging-parity.sh`: one gate call per fetch call in every
   workflow, and a gate call in every lane that unpacks the archive.
-- The release's `LICENCES.txt`: every library the link of the final build
-  was given is named in `ThirdPartyNotices.txt`, and only Eigen is under a
-  licence that asks for its source.
+- The release's `LICENCES.txt`: every component compiled into the library of
+  the final build, by its link line or by the headers its objects were
+  compiled with, is named in `ThirdPartyNotices.txt`, and only Eigen is under
+  a licence that asks for its source.
 - The recorded numbers: `the_recognizer_embedding_of_a_fixed_input_has_not_moved`
   and `pad_vit_textured_fixture_frames_reproduce_recorded_scores` pass under
   the bundled runtime.

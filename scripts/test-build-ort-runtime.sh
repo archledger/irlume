@@ -47,7 +47,7 @@ cat > "$work/bin/objdump" <<'EOF'
 [ -f "${@: -1}" ] || exit 1
 printf 'g    DF *ABS*  0000000000000000  GLIBC_%s  fixture\n' "$BUILD_ORT_TEST_GLIBC"
 printf 'g    DF *ABS*  0000000000000000  GLIBC_2.2.5  fixture\n'
-printf 'w    DF *ABS*  0000000000000000  GLIBCXX_%s  _Zfixture\n' "$BUILD_ORT_TEST_GLIBCXX"
+[ -n "${BUILD_ORT_TEST_NO_CXX:-}" ] || printf 'w    DF *ABS*  0000000000000000  GLIBCXX_%s  _Zfixture\n' "$BUILD_ORT_TEST_GLIBCXX"
 EOF
 chmod +x "$work/bin/podman" "$work/bin/objdump"
 export PATH="$work/bin:$PATH"
@@ -205,7 +205,11 @@ check "within the floors: exit status" "$rc" 0
 run "$inner" --check-floors "$work/no-such-library"
 check "a library that is not there: exit status" "$rc" 1
 check "a library that is not there: names what could not be read" \
-  "$(printf '%s\n' "$out" | grep -c "^refusing: cannot read the GLIBC symbols of $work/no-such-library\$")" 1
+  "$(printf '%s\n' "$out" | grep -c "^refusing: cannot read the dynamic symbols of $work/no-such-library\$")" 1
+# The archive's providers bridge names no versioned libstdc++ symbol: that is
+# a library within the floors, not one the check could not read.
+BUILD_ORT_TEST_NO_CXX=1 run "$inner" --check-floors "$work/empty"
+check "a library that names no libstdc++ version: exit status" "$rc" 0
 
 echo "== the build tree's checks =="
 t="$work/tree"

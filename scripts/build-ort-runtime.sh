@@ -146,26 +146,32 @@ check_submodules() {
   done <<< "$lines"
 }
 
-max_symbol_version() {
-  # Highest versioned-symbol requirement with the given prefix. Fails when the
-  # library cannot be read or names none.
+# The dynamic symbols of a library. Fails when it cannot be read.
+dynamic_symbols() {
   local symbols
-  symbols="$(objdump -T "$2" 2>/dev/null)" || return 1
-  printf '%s\n' "$symbols" | grep -o "${1}_[0-9][0-9.]*" | sed "s/^${1}_//" | sort -Vu | tail -n1 | grep .
+  symbols="$(objdump -T "$1" 2>/dev/null)" || return 1
+  [ -n "$symbols" ] || return 1
+  printf '%s\n' "$symbols"
+}
+
+# Highest versioned-symbol requirement with the given prefix among symbols
+# already read; empty when there is none, as in the providers bridge.
+max_symbol_version() {
+  printf '%s\n' "$2" | grep -o "${1}_[0-9][0-9.]*" | sed "s/^${1}_//" | sort -Vu | tail -n1 | grep . \
+    || true
 }
 
 require_at_most() {
-  if [ "$(printf '%s\n%s\n' "$2" "$3" | sort -V | tail -n1)" != "$3" ]; then
+  if [ -n "$2" ] && [ "$(printf '%s\n%s\n' "$2" "$3" | sort -V | tail -n1)" != "$3" ]; then
     refuse "$1 floor $2 exceeds supported maximum $3"
   fi
 }
 
 check_floors() {
-  local glibc glibcxx
-  glibc="$(max_symbol_version GLIBC "$1")" || { refuse "cannot read the GLIBC symbols of $1"; return 1; }
-  glibcxx="$(max_symbol_version GLIBCXX "$1")" || { refuse "cannot read the GLIBCXX symbols of $1"; return 1; }
-  require_at_most GLIBC "$glibc" "$GLIBC_MAX" || return 1
-  require_at_most GLIBCXX "$glibcxx" "$GLIBCXX_MAX" || return 1
+  local symbols
+  symbols="$(dynamic_symbols "$1")" || { refuse "cannot read the dynamic symbols of $1"; return 1; }
+  require_at_most GLIBC "$(max_symbol_version GLIBC "$symbols")" "$GLIBC_MAX" || return 1
+  require_at_most GLIBCXX "$(max_symbol_version GLIBCXX "$symbols")" "$GLIBCXX_MAX" || return 1
 }
 
 # The build tree: telemetry is off, and nothing of the provider was built.
@@ -302,9 +308,13 @@ PROVENANCE
     exit 1
   fi
 
-  # 6. The floors, then the gates on the staged tree, which takes the archive's
-  # top directory as theirs.
-  check_floors "$stage/lib/libonnxruntime.so.$ORT_VERSION" || exit 1
+  # 6. The floors, on every ELF file the archive ships (the daemon loads the
+  # providers bridge beside the library), then the gates on the staged tree,
+  # which takes the archive's top directory as theirs.
+  while IFS= read -r lib; do
+    [ "$(head -c 4 -- "$lib" 2>/dev/null)" = $'\x7fELF' ] || continue
+    check_floors "$lib" || exit 1
+  done < <(find "$stage/lib" -type f | LC_ALL=C sort)
   bash "$(dirname "$0")/check-ort-runtime.sh" "$stage"
 
   # 7. Packed deterministically; a second pack must give the same bytes.

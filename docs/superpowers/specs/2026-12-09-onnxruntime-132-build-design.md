@@ -218,10 +218,13 @@ Runs inside the container (5.2) and does, failing at the first broken check:
 
 1. Clone `https://github.com/microsoft/onnxruntime.git` at tag `v1.32.0` and
    refuse a `HEAD` other than `fab30a46491a40f5e4c968b80e8a59acbbb91b53`. A tag
-   name alone proves nothing (#297 review).
+   name alone proves nothing (#297 review). The checkout must be unmodified
+   too: one left behind by an earlier run with a changed file is refused,
+   because `PROVENANCE` calls the source unmodified.
 2. Check out the submodules the build reads, at the commits the superproject
    records: `cmake/external/onnx` and `cmake/external/libprotobuf-mutator`.
-   `cmake/external/emsdk` is read by the WebAssembly build only.
+   `cmake/external/emsdk` is read by the WebAssembly build only. Their
+   status is checked after that: each must be at the commit the source names.
 3. Run `python3 tools/ci_build/build.py --build_dir <work>/build --config
    Release --parallel <threads> --skip_submodule_sync --use_vcpkg
    --use_binskim_compliant_compile_flags --build_shared_lib --enable_lto
@@ -246,8 +249,8 @@ Runs inside the container (5.2) and does, failing at the first broken check:
    and `PROVENANCE` added. `lib/` holds the library with its two links, the
    providers bridge, the four CMake package files and the pkg-config file;
    `include/` holds the 19 headers upstream ships, two of them under
-   `core/providers/`; `LICENSE`, `ThirdPartyNotices.txt` (the tree's
-   `ThirdPartyNotices`), `VERSION_NUMBER` and `GIT_COMMIT_ID` complete it.
+   `core/providers/`; `LICENSE`, `ThirdPartyNotices.txt`, `VERSION_NUMBER`
+   and `GIT_COMMIT_ID` complete it.
    `cmake --install` is not run: its script also installs a test runner that
    this build does not make, and stops there. The script refuses a staging
    tree whose paths differ from that list. `PROVENANCE` says this is irlume's
@@ -256,8 +259,8 @@ Runs inside the container (5.2) and does, failing at the first broken check:
    Upstream's `Privacy.md` is left out on purpose: it describes telemetry that
    this library does not contain. Its `README.md` is left out for the same
    reason.
-6. Check the archive with the gates (5.4), every ELF file in it, and the
-   floors (5.3).
+6. Check the staged tree with the gates (5.4), every ELF file in it, and
+   the floors (5.3).
 7. Pack it deterministically (sorted names, fixed owner and times) as
    `onnxruntime-linux-x64-1.32.0.tgz` and print its sha256. Beside it write
    `BUILD-INFO.txt`: the date, the commit, the submodules, every flag, the
@@ -266,7 +269,8 @@ Runs inside the container (5.2) and does, failing at the first broken check:
    Python versions, every Python package installed and its version, the
    duration and the peak memory.
 8. Smoke-test the packed archive, not the build tree: unpack it into a clean
-   directory and compile `scripts/ort-runtime-smoke.c` against its headers.
+   directory, run the gates on what was unpacked, and compile
+   `scripts/ort-runtime-smoke.c` against its headers.
    The program is committed so that the build and the trace of 5.10 run the
    same code: it asks for API level 24, creates an environment and a session
    from a shipped model, and runs it once. The packaging
@@ -287,7 +291,9 @@ read-only (the build script finds the gate and its symbol lists beside it),
 the model weights read-only, and a work directory. The wrapper downloads
 nothing: the weights are the repository's `models/` directory, which
 `scripts/fetch-models.sh` has filled and which the wrapper checks against its
-`SHA256SUMS` before it starts; `MODELS` names another directory. It installs git, make, g++, python3 with pip, binutils, ninja,
+`SHA256SUMS` before it starts; `MODELS` names another directory, which the
+wrapper resolves to its absolute path (podman takes a relative one for a
+named volume and mounts it empty). It installs git, make, g++, python3 with pip, binutils, ninja,
 pkg-config, curl, unzip, zip, tar, xz and time; the Python packages `build.py`
 imports at Microsoft's pins (`numpy` 2.2.6, `sympy` 1.14, `protobuf` 6.33.6,
 `onnx` 1.23.2, and `flatbuffers`, `packaging`, `psutil`); and CMake 3.31.8 from `https://github.com/kitware/cmake/releases/download/v3.31.8/cmake-3.31.8-linux-x86_64.tar.gz`,
@@ -311,9 +317,10 @@ As in `scripts/build-tflite-runtime.sh`: no `GLIBC_` symbol version above
 ### 5.4 The gates: `scripts/check-ort-runtime.sh <archive or library>`
 
 Each is a hard failure naming itself, and each is applied to every ELF file
-in the archive: the library and the providers bridge. The PPA lane ships the
-whole `lib/` directory, so gating the library alone would leave a file
-unchecked.
+in the archive: the library and the providers bridge. The gate lists every
+regular file below `lib/`, at any depth, and refuses one it cannot read. The
+PPA lane ships the whole `lib/` directory, so gating the library alone would
+leave a file unchecked.
 
 1. No import of 22 named functions: accept4, bind, connect, freeaddrinfo,
    freeifaddrs, getaddrinfo, gethostname, getifaddrs, getpeername, getsockname,
@@ -329,7 +336,8 @@ unchecked.
    (`scripts/ort-runtime-symbols/`, one list per ELF library, named by its
    soname, and a `README` that says what may not be added): this build's, 416
    names for the library and 4 for the bridge. A library without a list
-   fails. Any import that appears at a bump is a
+   fails, and so does a list that cannot be read; a soname that names a path
+   has no list. Any import that appears at a bump is a
    finding to review, not a detail.
 3. None of these strings: `events.data.microsoft.com`, `OneCollector`,
    `ORT_DISABLE_TELEMETRY`, `OneDsTelemetry`, `sqlite_master`, `mbedtls`,
@@ -344,7 +352,9 @@ unchecked.
    (`scripts/ort-runtime-symbols/<name>.exports`), besides the version node:
    `OrtGetApiBase` and `OrtSessionOptionsAppendExecutionProvider_CPU` for the
    library; `Provider_GetHost` and `Provider_SetHost` for the bridge.
-7. `BIND_NOW` and a `GNU_RELRO` segment, and no executable stack.
+7. `BIND_NOW` and a `GNU_RELRO` segment, and a `GNU_STACK` header that is
+   not executable (a loader gives a library without the header an executable
+   stack).
 
 The trial library passes all seven: 0 of the 22 network symbols, 0 of the 9
 markers, 5 telemetry lines, the two entry points exported, `BIND_NOW`, one
@@ -468,10 +478,10 @@ builds from source with the option off; a distribution that turned it on is
 covered by layers 2 and 3 in the same way as Microsoft's.
 
 Where layer 3 does not run: only the two programs call it. The vision
-crate's test helper sets the switch as well, before its first load, so a test
-run against a self-chosen `ORT_DYLIB_PATH` is covered like a program. The
-examples under `crates/irlume-auth/examples` have their own `main` and get
-layers 1 and 2 only: with a runtime that has the provider, one of them can
+crate's test helper sets the switch as well, before its first load, so that
+crate's test binary is covered like a program. The examples under
+`crates/irlume-auth/examples` and the test binaries of the other crates have
+their own entry points and get layers 1 and 2 only: with a runtime that has the provider, one of them can
 let the provider's single initialization event through before layer 2's call.
 No shipped binary is in that position.
 
@@ -548,8 +558,10 @@ Before the mirror release is signed:
    (`unshare -rn`), outside CI and with `ORT_RUNNING_UNIT_TESTS` unset, so
    nothing leaves the machine and no device id is written in a real home:
    - Microsoft's 1.32.0, loaded by `scripts/ort-runtime-smoke.c` without
-     irlume: the positive control. Connect attempts must appear, or the trace
-     proves nothing.
+     irlume: the positive control. The provider's files, `deviceid` and
+     `onnxruntime.db`, must appear under the throwaway home, or the trace
+     proves nothing. The program exits before the provider's first connect
+     attempt; a run kept alive for 40 seconds shows that attempt as well.
    - Microsoft's 1.32.0 through irlume: no connect attempt, and no file
      written under the home directory.
    - Ours through irlume: the same, and no socket call that is not

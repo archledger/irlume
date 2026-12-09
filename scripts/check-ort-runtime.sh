@@ -6,12 +6,12 @@
 # or one ELF file of it. irlume builds the runtime it bundles without
 # upstream's telemetry provider (scripts/build-ort-runtime.sh, ADR-0044), and
 # these checks prove that on the file itself instead of trusting the recipe.
-# The build runs them on what it packs, CI on every archive it fetches, and
-# every lane that bundles the runtime on what it unpacks.
+# scripts/build-ort-runtime.sh runs them on what it packs. A lane that fetchs
+# or bundles a runtime must run them on what it unpacks (ADR-0044).
 #
 #   scripts/check-ort-runtime.sh <archive.tgz | directory | library>
 #
-# Seven checks per ELF file under lib/:
+# Seven checks per ELF file under lib/, at any depth:
 #   socket-import        none of 22 named socket functions is imported
 #   imports-not-listed   every undefined symbol is on scripts/ort-runtime-symbols/<name>
 #   telemetry-marker     none of the telemetry provider's strings is present
@@ -19,7 +19,8 @@
 #   needed-library       every needed library is one of upstream's eight
 #   exports-not-listed   the defined symbols are exactly scripts/ort-runtime-symbols/<name>.exports
 #   hardening            BIND_NOW, a GNU_RELRO segment and no executable stack
-# <name> is the soname, else the file name. An archive or a directory must
+# <name> is the soname, else the file name; a soname that names a path has no
+# list. A list that cannot be read is no list. An archive or a directory must
 # also carry PROVENANCE, LICENSE and ThirdPartyNotices.txt.
 # Exit: 0 when every check passed, 1 when one failed (each failure is one
 # line, "check-ort-runtime: FAIL <check>: <detail>"), 2 on a usage error or a
@@ -101,8 +102,14 @@ if [ "$mode" = dir ]; then
   [ -d "$target/lib" ] || { fail unpack "no lib/ directory under $target"; exit 1; }
   elves=()
   while IFS= read -r f; do
-    [ "$(head -c 4 -- "$f" 2>/dev/null || true)" = $'\x7fELF' ] && elves+=("$f")
-  done < <(find "$target/lib" -maxdepth 1 -type f | LC_ALL=C sort)
+    # Every file below lib/, at any depth: the PPA lane ships the whole
+    # directory. A file that cannot be read is not passed over as no ELF.
+    if ! magic="$(head -c 4 -- "$f" 2>/dev/null)"; then
+      fail unpack "cannot read ${f#"$target"/}"
+    elif [ "$magic" = $'\x7fELF' ]; then
+      elves+=("$f")
+    fi
+  done < <(find "$target/lib" -type f | LC_ALL=C sort)
   if [ "${#elves[@]}" -eq 0 ]; then
     fail unpack "no ELF file under $target/lib"
     exit 1
@@ -128,6 +135,14 @@ for f in "${elves[@]}"; do
   # and under pipefail that reads as "not found".
   text="$(strings -a "$f")"
   name="${soname:-$(basename "$f")}"
+  case "$name" in
+    */*)
+      # A soname is a name. One that names a path would have its lists read
+      # from wherever it points.
+      fail imports-not-listed "$rel: soname $name names a path"
+      continue
+      ;;
+  esac
   undef="$(nm -D --undefined-only "$f" | awk '{ print $2 }' | sort -u)"
   undef_names="$(printf '%s\n' "$undef" | sed 's/@.*//' | sort -u)"
   defs="$(nm -D --defined-only "$f" | awk '{ print $3 }' | sed 's/@.*//' | grep -v '^VERS_' | sort -u)"
@@ -136,8 +151,8 @@ for f in "${elves[@]}"; do
   [ -z "$bad" ] || fail socket-import "$rel imports $bad"
 
   list="$lists/$name"
-  if [ ! -f "$list" ]; then
-    fail imports-not-listed "$rel: no symbol list for $name in $lists"
+  if [ ! -f "$list" ] || [ ! -r "$list" ]; then
+    fail imports-not-listed "$rel: no readable symbol list for $name in $lists"
   else
     missing="$(printf '%s\n' "$undef" | not_on "$list" | head -n 10 | tr '\n' ' ')"
     [ -z "$missing" ] || fail imports-not-listed "$rel imports names that are on no list: $missing"
@@ -159,16 +174,22 @@ for f in "${elves[@]}"; do
   [ -z "$extra" ] || fail needed-library "$rel needs $extra, which upstream's library does not"
 
   exports="$lists/$name.exports"
-  if [ ! -f "$exports" ]; then
-    fail exports-not-listed "$rel: no export list for $name in $lists"
+  if [ ! -f "$exports" ] || [ ! -r "$exports" ]; then
+    fail exports-not-listed "$rel: no readable export list for $name in $lists"
   else
     missing="$(printf '%s\n' "$defs" | not_on "$exports" | head -n 10 | tr '\n' ' ')"
     [ -z "$missing" ] || fail exports-not-listed "$rel exports names that are on no list: $missing"
+    # The other direction: a listed name the library no longer defines.
+    # The patterns are the defined names, empty when there are none.
+    absent="$(not_on <(printf '%s\n' "$defs" | grep .) < "$exports" | head -n 10 | tr '\n' ' ')"
+    [ -z "$absent" ] || fail exports-not-listed "$rel does not export names on its list: $absent"
   fi
 
   grep -q -E 'BIND_NOW|FLAGS_1.*NOW' < <(readelf -d "$f") || fail hardening "$rel is bound lazily"
   grep -q GNU_RELRO < <(readelf -lW "$f") || fail hardening "$rel has no GNU_RELRO segment"
+  # Without the header a loader gives the library an executable stack.
   stack="$(readelf -lW "$f" | awk '$1 == "GNU_STACK" { print $7 }')"
+  [ -n "$stack" ] || fail hardening "$rel has no GNU_STACK header"
   case "$stack" in
     *E*) fail hardening "$rel has an executable stack" ;;
   esac

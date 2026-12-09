@@ -16,12 +16,17 @@
 #   - each gate, by a fixture that breaks only that gate: exit 1, and the
 #     first line names the gate and the offending name
 #   - a library with no symbol list; a directory without its provenance file
+#   - what the gate must not pass: an ELF file below the first level of lib/,
+#     an export list naming a symbol the library does not define, a soname
+#     that names a path, a library without a GNU_STACK header, and (not as
+#     root, which reads every file) a file or list the gate cannot read
 #   - no argument: exit 2
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 gate="$root/scripts/check-ort-runtime.sh"
 command -v cc >/dev/null || { echo "test-check-ort-runtime: need cc" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "test-check-ort-runtime: need python3" >&2; exit 1; }
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -136,6 +141,24 @@ cc -shared -fPIC -O0 -Wl,-z,relro,-z,defs -Wl,-soname,libonnxruntime_providers_s
   -o "$fix/v_bridge.so" "$fix/bridge.c"
 cc -shared -fPIC -O0 -Wl,-z,relro,-z,defs -Wl,-soname,libunknown.so.1 "$now" \
   -o "$fix/v_unknown.so" "$fix/clean.c"
+cc -shared -fPIC -O0 -Wl,-z,relro,-z,defs "$now" -Wl,-soname,../evil.so \
+  -o "$fix/v_slash.so" "$fix/clean.c"
+# No linker here drops the GNU_STACK header, so this fixture turns the header
+# into PT_NULL (the program header table: offset 0x20, entry size 0x36, count 0x38).
+python3 - "$fix/clean.so" "$fix/v_nostack.so" <<'EOF'
+import struct, sys
+data = bytearray(open(sys.argv[1], 'rb').read())
+phoff = struct.unpack_from('<Q', data, 0x20)[0]
+phentsize, phnum = struct.unpack_from('<HH', data, 0x36)
+for i in range(phnum):
+    at = phoff + i * phentsize
+    if struct.unpack_from('<I', data, at)[0] == 0x6474E551:  # PT_GNU_STACK
+        struct.pack_into('<I', data, at, 0)  # PT_NULL
+        break
+else:
+    sys.exit('no PT_GNU_STACK in the fixture')
+open(sys.argv[2], 'wb').write(data)
+EOF
 
 lists_for clean "$fix/clean.so"
 lists_for network "$fix/v_network.so"
@@ -174,9 +197,29 @@ fails_with "unlisted export" exports-not-listed fixture_exported
 run "$work/lists-lazy" "$fix/v_lazy.so"
 fails_with "lazy binding" hardening ""
 
+echo "== what must not pass =="
+run "$work/lists-clean" "$fix/v_nostack.so"
+fails_with "no GNU_STACK header" hardening "no GNU_STACK header"
+
+# The export list of this run names a symbol the fixture never defines.
+mkdir -p "$work/lists-absent"
+cp "$work"/lists-clean/* "$work/lists-absent/"
+printf 'fixture_never_defined\n' >> "$work/lists-absent/libonnxruntime.so.1.exports"
+run "$work/lists-absent" "$fix/clean.so"
+fails_with "export on the list, not in the library" exports-not-listed fixture_never_defined
+
+# The soname would resolve ../evil.so to a list beside the lists directory,
+# where the gate must never read one from.
+mkdir -p "$work/lists-slash"
+cp "$work"/lists-clean/* "$work/lists-slash/"
+cp "$work/lists-clean/libonnxruntime.so.1" "$work/evil.so"
+cp "$work/lists-clean/libonnxruntime.so.1.exports" "$work/evil.so.exports"
+run "$work/lists-slash" "$fix/v_slash.so"
+fails_with "soname that names a path" imports-not-listed "names a path"
+
 echo "== what has no list, and what has no argument =="
 run "$work/lists-clean" "$fix/v_unknown.so"
-fails_with "library without a list" imports-not-listed "no symbol list"
+fails_with "library without a list" imports-not-listed "no readable symbol list"
 run "$work/lists-clean"
 check "no argument: exit status" "$rc" 2
 
@@ -203,6 +246,40 @@ mv "$work/lists-dir/libonnxruntime_providers_shared.so" "$work/bridge-list"
 run "$work/lists-dir" "$dir"
 fails_with "directory without the bridge's list" imports-not-listed libonnxruntime_providers_shared.so
 mv "$work/bridge-list" "$work/lists-dir/libonnxruntime_providers_shared.so"
+
+# The PPA lane ships lib/ recursively: a provider below the first level is checked.
+mkdir -p "$dir/lib/deep"
+cp "$fix/v_marker.so" "$dir/lib/deep/libonnxruntime.so.1.32.0"
+run "$work/lists-dir" "$dir"
+fails_with "ELF file below the first level of lib/" telemetry-marker "lib/deep/"
+rm -r "$dir/lib/deep"
+
+echo "== what the gate cannot read (root reads every file, so not as root) =="
+if [ "$(id -u)" -eq 0 ]; then
+  echo "  skipped: this test runs as root"
+else
+  cp "$fix/clean.so" "$dir/lib/unreadable.so"
+  chmod 000 "$dir/lib/unreadable.so"
+  run "$work/lists-dir" "$dir"
+  check "file under lib/ that cannot be read: exit status" "$rc" 1
+  check "file under lib/ that cannot be read: names the file" \
+    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: cannot read lib/unreadable\.so$')" 1
+  rm "$dir/lib/unreadable.so"
+
+  chmod 000 "$work/lists-dir/libonnxruntime.so.1"
+  run "$work/lists-dir" "$dir"
+  check "symbol list that cannot be read: exit status" "$rc" 1
+  check "symbol list that cannot be read: names the gate and the list" \
+    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL imports-not-listed: .*no readable symbol list for libonnxruntime\.so\.1 ')" 1
+  chmod 644 "$work/lists-dir/libonnxruntime.so.1"
+
+  chmod 000 "$work/lists-dir/libonnxruntime.so.1.exports"
+  run "$work/lists-dir" "$dir"
+  check "export list that cannot be read: exit status" "$rc" 1
+  check "export list that cannot be read: names the gate and the list" \
+    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL exports-not-listed: .*no readable export list for libonnxruntime\.so\.1 ')" 1
+  chmod 644 "$work/lists-dir/libonnxruntime.so.1.exports"
+fi
 
 tar czf "$work/onnxruntime-linux-x64-1.32.0.tgz" -C "$work" "$(basename "$dir")"
 run "$work/lists-dir" "$work/onnxruntime-linux-x64-1.32.0.tgz"

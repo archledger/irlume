@@ -39,7 +39,9 @@ which blocked hosted CI until the dependency mirror was introduced.
    process in which another environment was configured first.
 2. `irlume` and `irlumed` set `ORT_DISABLE_TELEMETRY` to `1` as the first
    statement of `main`, before any thread exists. It is the only suppression
-   upstream documents as complete.
+   upstream documents as complete. The vision crate's test helper sets the
+   same variable before its first load, so a test run against a self-chosen
+   runtime is covered like a program.
 3. These hold for whichever runtime is loaded: the one irlume bundles, a
    distribution's build, or a `ORT_DYLIB_PATH` of the user's choice.
 

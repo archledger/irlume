@@ -21,7 +21,8 @@
 #   hardening            BIND_NOW, a GNU_RELRO segment and no executable stack
 # <name> is the soname, else the file name; a soname that names a path has no
 # list. A list that cannot be read is no list. A link below lib/ must lead to
-# a file below lib/. An archive or a directory must
+# a file below lib/, and lib/libonnxruntime.so has to be an ELF file of the
+# tree. An archive or a directory must
 # also carry PROVENANCE, LICENSE and ThirdPartyNotices.txt, readable and not
 # links.
 # Exit: 0 when every check passed, 1 when one failed (each failure is one
@@ -144,6 +145,14 @@ if [ "$mode" = dir ]; then
       elves+=("$f")
     fi
   done < <(LC_ALL=C sort < "$tmp/files")
+  # The library every consumer loads by name has to be one of the files
+  # checked: a tree with the bridge alone, or with a file of another kind
+  # under that name, would ship no runtime.
+  runtime="$target/lib/libonnxruntime.so"
+  if [ ! -f "$runtime" ] || [ "$(head -c 4 -- "$runtime" 2>/dev/null)" != $'\x7fELF' ]; then
+    fail unpack "lib/libonnxruntime.so is missing or is not an ELF file"
+    exit 1
+  fi
   if [ "${#elves[@]}" -eq 0 ]; then
     fail unpack "no ELF file under $target/lib"
     exit 1

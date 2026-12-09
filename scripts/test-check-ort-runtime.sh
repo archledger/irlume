@@ -16,7 +16,8 @@
 #   - each gate, by a fixture that breaks only that gate: exit 1, and the
 #     first line names the gate and the offending name
 #   - a library with no symbol list; a directory without its provenance file
-#   - what the gate must not pass: an ELF file below the first level of lib/,
+#   - what the gate must not pass: a tree whose lib/libonnxruntime.so is
+#     missing or is not an ELF file, an ELF file below the first level of lib/,
 #     a link below lib/ that leads out of it or to nothing, an export list
 #     naming a symbol the library does not define, a soname that names a
 #     path, a library without a GNU_STACK header, and (not as root, which
@@ -236,6 +237,8 @@ echo "== an unpacked directory and an archive =="
 dir="$work/onnxruntime-linux-x64-1.32.0"
 mkdir -p "$dir/lib" "$work/lists-dir"
 cp "$fix/clean.so" "$dir/lib/libonnxruntime.so.1.32.0"
+ln -s libonnxruntime.so.1.32.0 "$dir/lib/libonnxruntime.so.1"
+ln -s libonnxruntime.so.1 "$dir/lib/libonnxruntime.so"
 cp "$fix/v_bridge.so" "$dir/lib/libonnxruntime_providers_shared.so"
 printf 'built by irlume\n' > "$dir/PROVENANCE"
 printf 'MIT\n' > "$dir/LICENSE"
@@ -262,6 +265,23 @@ cp "$fix/v_marker.so" "$dir/lib/deep/libonnxruntime.so.1.32.0"
 run "$work/lists-dir" "$dir"
 fails_with "ELF file below the first level of lib/" telemetry-marker "lib/deep/"
 rm -r "$dir/lib/deep"
+
+# The library every consumer loads by name: a text file under that name, with
+# a bridge that passes beside it, must not pass the tree.
+mv "$dir/lib/libonnxruntime.so.1.32.0" "$work/runtime.so"
+printf 'not a library\n' > "$dir/lib/libonnxruntime.so.1.32.0"
+run "$work/lists-dir" "$dir"
+check "a runtime library that is not an ELF file: exit status" "$rc" 1
+check "a runtime library that is not an ELF file: names it" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so is missing or is not an ELF file$')" 1
+rm "$dir/lib/libonnxruntime.so.1.32.0"
+run "$work/lists-dir" "$dir"
+check "no runtime library, only the bridge: exit status" "$rc" 1
+# Its link leads to nothing and the library is missing: the gate says both.
+check "no runtime library, only the bridge: names it twice" \
+  "$(printf '%s\n' "$out" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so is (a link to no file under lib/|missing or is not an ELF file)$')" 2
+mv "$work/runtime.so" "$dir/lib/libonnxruntime.so.1.32.0"
+
 
 echo "== what the gate cannot read (root reads every file, so not as root) =="
 if [ "$(id -u)" -eq 0 ]; then
@@ -309,25 +329,27 @@ else
 fi
 
 echo "== links below lib/ =="
-# Upstream's own layout: two links to the one file the gate checks.
-ln -s libonnxruntime.so.1.32.0 "$dir/lib/libonnxruntime.so.1"
-ln -s libonnxruntime.so.1 "$dir/lib/libonnxruntime.so"
+# Upstream's own layout is in the fixture, two links to the one file the gate
+# checks, and passed with it above.
 run "$work/lists-dir" "$dir"
 check "links to the checked file inside lib/: exit status" "$rc" 0
-rm "$dir/lib/libonnxruntime.so.1" "$dir/lib/libonnxruntime.so"
 # The lanes copy lib/ as it is, links included.
+rm "$dir/lib/libonnxruntime.so.1"
 ln -s ../../elsewhere/libonnxruntime.so.1 "$dir/lib/libonnxruntime.so.1"
 run "$work/lists-dir" "$dir"
 check "a link out of lib/: exit status" "$rc" 1
 check "a link out of lib/: names it" \
-  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so\.1 is a link out of lib/$')" 1
+  "$(printf '%s\n' "$out" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so\.1 is a link out of lib/$')" 1
 rm "$dir/lib/libonnxruntime.so.1"
+ln -s libonnxruntime.so.1.32.0 "$dir/lib/libonnxruntime.so.1"
+rm "$dir/lib/libonnxruntime.so"
 ln -s nowhere.so "$dir/lib/libonnxruntime.so"
 run "$work/lists-dir" "$dir"
 check "a link that leads to nothing: exit status" "$rc" 1
 check "a link that leads to nothing: names it" \
   "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so is a link to no file under lib/$')" 1
 rm "$dir/lib/libonnxruntime.so"
+ln -s libonnxruntime.so.1 "$dir/lib/libonnxruntime.so"
 
 echo "== a list that grep cannot read =="
 # The gate's test only: grep fails as it does on a read error, for one list.

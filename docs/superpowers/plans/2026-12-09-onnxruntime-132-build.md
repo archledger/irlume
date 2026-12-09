@@ -18,11 +18,11 @@
 - CMake 3.31.8: `https://github.com/kitware/cmake/releases/download/v3.31.8/cmake-3.31.8-linux-x86_64.tar.gz`, sha256 `630615d8e98ac33eba7fbe472626dff5c899c85af3c024585ae109166a6909d0`.
 - Python packages: `numpy==2.2.6`, `sympy==1.14`, `protobuf==6.33.6`, `onnx==1.23.2`, and `flatbuffers`, `packaging`, `psutil` unpinned but recorded.
 - Floors: `GLIBC_MAX="2.35"`, `GLIBCXX_MAX="3.4.30"`.
-- Gate 1 names (22): accept4, bind, connect, freeaddrinfo, freeifaddrs, getaddrinfo, gethostname, getifaddrs, getpeername, getsockname, getsockopt, if_nametoindex, inet_pton, listen, poll, recv, recvfrom, select, send, sendto, setsockopt, socket.
+- Gate 1 names (22), a floor that never changes and not a complete list of socket functions (gate 2 holds every other import, and a socket, name-resolution or event-poll function is added to a symbol list only by the owner's decision): accept4, bind, connect, freeaddrinfo, freeifaddrs, getaddrinfo, gethostname, getifaddrs, getpeername, getsockname, getsockopt, if_nametoindex, inet_pton, listen, poll, recv, recvfrom, select, send, sendto, setsockopt, socket.
 - Gate 3 strings (9): `events.data.microsoft.com`, `OneCollector`, `ORT_DISABLE_TELEMETRY`, `OneDsTelemetry`, `sqlite_master`, `mbedtls`, `CLIENT libcurl`, `SSL_CERT_FILE`, `Microsoft::Applications::Events`.
 - Gate 4: at most 8 lines containing "telemetry", case-insensitive.
 - Gate 5, upstream's eight: libdl.so.2, librt.so.1, libpthread.so.0, libstdc++.so.6, libm.so.6, libgcc_s.so.1, libc.so.6, ld-linux-x86-64.so.2.
-- Archive: `onnxruntime-linux-x64-1.32.0.tgz`, top directory `onnxruntime-linux-x64-1.32.0/`, with `PROVENANCE` and without `Privacy.md`.
+- Archive: `onnxruntime-linux-x64-1.32.0.tgz`, top directory `onnxruntime-linux-x64-1.32.0/`: 33 paths, the 34 of upstream's official archive with `README.md` and `Privacy.md` left out and `PROVENANCE` added; 19 headers under `include/`, two of them under `core/providers/`.
 - Mirror: `archledger/irlume-ci-assets`, release and tag `onnxruntime-1.32.0-linux-x64`, address pattern `https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-<version>-linux-x64/onnxruntime-linux-x64-<version>.tgz`.
 - Repository rules: Rust 1.88.0 (`cargo +1.88.0`), edition 2021; no em dashes; subject `type(scope): summary`; exactly one `Signed-off-by: Wisbendji Fimerlus <archledger236@gmail.com>` per commit, no attribution of any tool; tests never write real system paths and use the crate's environment lock; no limit is widened and no recorded value is regenerated to make a test pass.
 - Signing, creating the tag or the release, publishing, and pushing a branch need the owner's approval; the first three as named steps in the order of Task 12, performed by the agent the owner answered, never by a subagent.
@@ -42,17 +42,18 @@
 Pull request 2 (no pin moves):
 
 - Create `scripts/check-ort-runtime.sh`: the seven gates on an archive, an unpacked directory or one ELF file.
-- Create `scripts/ort-runtime-symbols/libonnxruntime.so.1` and `.exports`, `libonnxruntime_providers_shared.so` and `.exports`: this build's symbol lists.
+- Create `scripts/ort-runtime-symbols/libonnxruntime.so.1` and `.exports`, `libonnxruntime_providers_shared.so` and `.exports`: this build's symbol lists; and `scripts/ort-runtime-symbols/README`: what may not be added to them.
+- Create `scripts/ort-runtime-smoke.c`: loads an archive through API level 24 and runs one inference; the build's smoke test and Task 11's positive control.
 - Create `scripts/test-check-ort-runtime.sh`: the gates on compiled fixtures.
 - Create `scripts/build-ort-runtime.sh`: the recipe, with two check modes its test uses.
 - Create `scripts/build-ort-runtime-container.sh`: the wrapper.
 - Create `scripts/test-build-ort-runtime.sh`: the wrapper's usage, the source pin and the floors.
-- Modify `crates/irlume-vision/src/lib.rs` (`load_ort` and its tests), `crates/irlume-common/src/process.rs` (the switch), `crates/irlume-cli/src/main.rs` and `crates/irlume-daemon/src/main.rs` (the first statement of `main`, and a test each).
+- Modify `crates/irlume-vision/src/lib.rs` (`load_ort`, its tests, and the test helper that points at a runtime), `crates/irlume-common/src/process.rs` (the switch), `crates/irlume-cli/src/main.rs` and `crates/irlume-daemon/src/main.rs` (the first statement of `main`, and a test each).
 - Modify `.github/workflows/ci.yml` (two test steps), `CHANGELOG.md`, `docs/security/THREAT_MODEL.md`, `docs/architecture/DEVELOPMENT.md`, `scripts/README.md`, `AGENTS.md`.
 
 Pull request 3 (the pins, CI, the lanes, the notices):
 
-- Modify `scripts/fetch-ort.sh`, the five workflow fetch sites, `flake.nix`, `nix/module.nix`, `packaging/fedora/irlume.spec`, `packaging/debian/build-deb.sh`, `packaging/debian/nfpm.yaml`, `scripts/build-ppa-source.sh`, `packaging/ppa/debian/rules`, `packaging/ppa/debian/copyright`, `scripts/check-packaging-parity.sh`, `CHANGELOG.md`, `docs/architecture/DEVELOPMENT.md`, `docs/security/REPRODUCIBILITY.md`, `packaging/README.md`, `AGENTS.md`, `docs/architecture/RELEASING.md`, the comment at `crates/irlume-vision/src/lib.rs` line 3647.
+- Modify `scripts/fetch-ort.sh`, the five workflow fetch sites, `flake.nix` and `nix/module.nix` (pins, notices, and the gate in the derivation's build), `packaging/fedora/irlume.spec`, `packaging/debian/build-deb.sh`, `packaging/debian/nfpm.yaml`, `scripts/build-ppa-source.sh`, `packaging/ppa/debian/rules`, `packaging/ppa/debian/copyright`, `scripts/check-packaging-parity.sh`, `CHANGELOG.md`, `docs/architecture/DEVELOPMENT.md`, `docs/security/REPRODUCIBILITY.md`, `packaging/README.md`, `AGENTS.md`, `docs/architecture/RELEASING.md`, the comment at `crates/irlume-vision/src/lib.rs` line 3647.
 
 ## Pull request 1: the documents
 
@@ -92,6 +93,8 @@ wc -l scripts/ort-runtime-symbols/*
 ```
 
 Expected: 416, 2, 4 and 2 lines; the library's exports are `OrtGetApiBase` and `OrtSessionOptionsAppendExecutionProvider_CPU`; the bridge's are `Provider_GetHost` and `Provider_SetHost`; no line of either undefined list is one of the 22 names of gate 1.
+
+Write `scripts/ort-runtime-symbols/README` (plain text, a few lines): these are the undefined and the defined dynamic symbols of irlume's build of ONNX Runtime 1.32.0, read by `scripts/check-ort-runtime.sh`; a name is added or removed only in the pull request of a runtime bump, with the reason; no socket, name-resolution or event-poll function, and no function that writes a file or reads an account, is added without the owner's decision.
 
 - [ ] **Step 2: Write the failing test**
 
@@ -155,7 +158,7 @@ Expected: every case `ok`, last line `check-ort-runtime.sh test: OK`.
 Run: `bash scripts/check-ort-runtime.sh /home/wisbfime/.local-tasks/irlume-ort-132-20261209/trial-1/out/libonnxruntime.so`
 Expected: `7 checks ok`.
 Run the same on `/tmp/opencode/irlume-interim/ort128/onnxruntime-linux-x64-1.28.1/lib/libonnxruntime.so.1.28.1` and on `/tmp/opencode/irlume-interim/ort132/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so.1.32.0`.
-Expected: 1.28.1 fails `imports-not-listed` only; 1.32.0 fails `socket-import`, `telemetry-marker` and `telemetry-strings`. Record the three outputs in the pull request. If either official library fails another gate, stop: the spec's reference points are wrong and the owner decides.
+Expected: 1.28.1 fails `imports-not-listed` only; 1.32.0 fails `socket-import`, `imports-not-listed`, `telemetry-marker` and `telemetry-strings` (both official binaries are not this build, so both fail the symbol list). Record the three outputs in the pull request. If either official library fails another gate, stop: the spec's reference points are wrong and the owner decides.
 
 - [ ] **Step 7: Commit**
 
@@ -169,57 +172,76 @@ git commit -s -m "build(ort): add the gate for a bundled ONNX Runtime without te
 **Files:**
 - Create: `scripts/build-ort-runtime.sh`
 - Create: `scripts/build-ort-runtime-container.sh`
+- Create: `scripts/ort-runtime-smoke.c`
 - Create: `scripts/test-build-ort-runtime.sh`
 - Test: `bash scripts/test-build-ort-runtime.sh`
 
 **Interfaces:**
-- Produces: `scripts/build-ort-runtime-container.sh [work_dir] [threads]`; `threads` a positive integer, default 8; exit 2 otherwise, before any container starts. `scripts/build-ort-runtime.sh <work_dir>` (the full build, run inside the container as the ordinary user) and two modes the test calls: `scripts/build-ort-runtime.sh --check-source <checkout>` and `scripts/build-ort-runtime.sh --check-floors <library>`, both exit 0 or 1 with a line starting `refusing:`.
-- Produces, in `<work_dir>/out/`: `onnxruntime-linux-x64-1.32.0.tgz`, `BUILD-INFO.txt`, the Eigen archive from vcpkg's download cache, and vcpkg's installed `status` file. The script prints the archive's sha256 as its last line.
+- Produces: `scripts/build-ort-runtime-container.sh [work_dir] [threads]`; `threads` a positive integer, default 8; exit 2 otherwise, before any container starts. The wrapper downloads nothing: it mounts a models directory read-only (the repository's `models/`, or `MODELS`) after checking it against its `SHA256SUMS`, and exits 1 without one. It hands `threads` to the container as `THREADS` and limits the container to as many CPUs.
+- Produces: `scripts/build-ort-runtime.sh <work_dir>` (the full build, run inside the container) and two modes the test calls, `--check-source <checkout>` and `--check-floors <library>`, which exit 0 or 1 with a line starting `refusing:`; any other option or no argument exits 2.
+- Produces, in `<work_dir>/out/`: `onnxruntime-linux-x64-1.32.0.tgz`, `BUILD-INFO.txt`, `libeigen-eigen-<version>.tar.gz` (the archive vcpkg fetched) and `vcpkg-status` (vcpkg's installed status file). The script prints the archive's sha256 as its last line.
 
 - [ ] **Step 1: Write the failing test**
 
-`scripts/test-build-ort-runtime.sh`, in the form of `scripts/test-fetch-ort.sh`. Checks:
+`scripts/test-build-ort-runtime.sh`, in the form of `scripts/test-fetch-ort.sh`. Two stand-ins first on `PATH`: `podman`, which appends its arguments to `$BUILD_ORT_TEST_LOG` and exits 99, and `objdump`, whose `-T` output names the versions in `$BUILD_ORT_TEST_GLIBC` and `$BUILD_ORT_TEST_GLIBCXX`. Checks:
 
 | Case | How | Expected |
 |---|---|---|
-| thread count `0`, `abc`, `-1` | `bash scripts/build-ort-runtime-container.sh "$(mktemp -d)" <value>` | exit 2, output contains `threads`, and `podman` was not run (put a stand-in `podman` first on `PATH` that writes to a log; the log stays empty) |
+| thread count `0`, `abc`, `-1` | `bash scripts/build-ort-runtime-container.sh "$(mktemp -d)" <value>` | exit 2, output contains `threads`, and the podman log stays empty |
+| no models | `MODELS=<empty directory>`, thread count `2` | exit 1, output contains `models`, podman log empty |
+| models that do not verify | `MODELS=<directory>` with a `SHA256SUMS` that names a file it lacks | exit 1, podman log empty |
+| a valid call | `MODELS=<directory>` holding one file named in its `SHA256SUMS`, thread count `2` | the stand-in's exit 99; its log has `--cpus 2`, `THREADS=2`, the models directory with `:ro`, and `/irlume-scripts/build-ort-runtime.sh` |
 | a checkout at another commit | a temporary git repository with one commit; `bash scripts/build-ort-runtime.sh --check-source <repo>` | exit 1, output starts `refusing: checkout is` |
-| a library above the floors | a stand-in `objdump` first on `PATH` whose `-T` output names `GLIBC_2.36` and `GLIBCXX_3.4.31`; `--check-floors` on an empty file | exit 1, output starts `refusing: GLIBC floor 2.36 exceeds supported maximum 2.35` |
+| a library above the floors | the stand-in names `GLIBC_2.36` and `GLIBCXX_3.4.31`; `--check-floors` on an empty file | exit 1, output starts `refusing: GLIBC floor 2.36 exceeds supported maximum 2.35` |
+| above the libstdc++ floor | the stand-in names `GLIBC_2.35` and `GLIBCXX_3.4.32` | exit 1, output starts `refusing: GLIBCXX floor 3.4.32 exceeds supported maximum 3.4.30` |
 | a library within the floors | the stand-in names `GLIBC_2.34` and `GLIBCXX_3.4.30` | exit 0 |
-| unknown mode | `bash scripts/build-ort-runtime.sh --check-nothing` | exit 2 |
+| unknown mode, no argument | `bash scripts/build-ort-runtime.sh --check-nothing`, then with no argument | exit 2 |
 
 - [ ] **Step 2: Run the test to verify it fails**
 
 Run: `bash scripts/test-build-ort-runtime.sh`
-Expected: exit 1; the scripts are not found.
+Expected: exit 1; the checks fail because the scripts are not found.
 
 - [ ] **Step 3: Implement `scripts/build-ort-runtime-container.sh`**
 
-Modeled on `scripts/build-tflite-runtime-container.sh`. Validate `threads` first. Run `bash "$REPO/scripts/fetch-models.sh" "$WORK/models"` so the smoke test has a model. Then `podman run --rm --cpus "$threads" --memory 16g`, mounting the repository's `scripts/` directory read-only at `/irlume-scripts` (the build script and the gate with its symbol lists find each other beside it), the models read-only at `/models`, and the work directory at `/work`. The image is the digest of Global Constraints. The container command: `apt-get update -q`, install `git make g++ python3 python3-pip ca-certificates binutils ninja-build pkg-config curl unzip zip tar xz-utils time`; upgrade pip; install the Python packages of Global Constraints; download CMake at its pinned address, check its sha256, unpack it into `/opt` and put it first on `PATH`; `useradd --uid 1001 --create-home --shell /bin/bash builder; chown -R builder:builder /work`; `exec runuser -u builder -- env PATH=/opt/cmake/bin:$PATH bash /irlume-scripts/build-ort-runtime.sh /work`.
+Modeled on `scripts/build-tflite-runtime-container.sh`. Validate `threads` first. Then `MODELS="${MODELS:-$REPO/models}"`; without a `SHA256SUMS` there, or when `sha256sum --quiet --strict -c` fails in that directory, exit 1 naming the directory and `scripts/fetch-models.sh`. Then `podman run --rm --cpus "$threads" --memory 16g -e THREADS="$threads"`, mounting the repository's `scripts/` directory read-only at `/irlume-scripts` (the build script finds the gate and its symbol lists beside it), the models directory read-only at `/models`, and the work directory at `/work`. The image is the digest of Global Constraints. The container command: `apt-get update -q`, install `git make g++ python3 python3-pip ca-certificates binutils ninja-build pkg-config curl unzip zip tar xz-utils time`; upgrade pip; install the Python packages of Global Constraints; download CMake at its pinned address, check its sha256, unpack it into `/opt` and link it as `/opt/cmake`; `useradd --uid 1001 --create-home --shell /bin/bash builder; chown -R builder:builder /work`; `exec runuser -u builder -- env PATH=/opt/cmake/bin:$PATH THREADS="$THREADS" bash /irlume-scripts/build-ort-runtime.sh /work`.
 
-- [ ] **Step 4: Implement `scripts/build-ort-runtime.sh`**
+- [ ] **Step 4: Implement `scripts/ort-runtime-smoke.c`**
 
-Constants at the top, each on one line: `ORT_TAG="v1.32.0"`, `ORT_COMMIT`, `ORT_VERSION="1.32.0"`, `ORT_SUBMODULES="cmake/external/onnx cmake/external/libprotobuf-mutator"`, `THREADS="${THREADS:-8}"`, `CMAKE_VERSION`, `CMAKE_SHA256`, `GLIBC_MAX="2.35"`, `GLIBCXX_MAX="3.4.30"`, `IMAGE_DIGEST`, and the flags of Global Constraints as one array.
+The program of the design's section 5.1, step 8: asks `OrtGetApiBase()->GetApi(24)` and fails when it is null; creates an environment and a session from its one argument; asks the session for the input's name, type and shape and fails on a dynamic dimension or a non-float input; builds a zero tensor; runs the session once and fetches the first output. One line on standard output says what ran; a failure names the call on standard error. Exit 0, 1 or 2 (usage).
 
-- The two check modes come first in the script and exit: `--check-source` runs only the pin check (`.git` present, `git rev-parse HEAD` equal to `ORT_COMMIT`, else `refusing: checkout is <sha>, expected <ORT_COMMIT> (<ORT_TAG>)`); `--check-floors` runs only `max_symbol_version` and `require_at_most`, copied from `scripts/build-tflite-runtime.sh`, with the library's name in the message.
-- The full build follows the nine steps of the design's section 5.1: clone (`--depth 1 --branch "$ORT_TAG"`), pin check, `git submodule update --init --depth 1 $ORT_SUBMODULES`, record the submodule commits, the build command on `/work/build`, the build-tree checks, `DESTDIR=<stage> cmake --install /work/build/Release --prefix /usr`, the archive assembly (`lib/` from `usr/lib/`; `include/` with the 17 headers named in the design's step 5 taken flat from `usr/include/onnxruntime/`; `LICENSE`; `ThirdPartyNotices` as `ThirdPartyNotices.txt`; `VERSION_NUMBER`; `GIT_COMMIT_ID`; `PROVENANCE` with four lines: built by irlume from the unmodified upstream source, the commit, the flag, and the mirror's address of the source snapshot), the floors and the gate (`bash /gate.sh <the packed archive>`, then a second pack whose bytes must equal the first, as the deterministic-packing check), `BUILD-INFO.txt` with everything the design's step 7 lists, and the copies of step 9.
-- The smoke test of step 8 compiles a C program against the archive's headers, with `cc -I<archive>/include -L<archive>/lib -lonnxruntime -Wl,-rpath,<archive>/lib`, that calls `OrtGetApiBase`, requires `GetApi(24)` to be non-null, creates an environment, a session from `/models/glintr100.onnx`, asks the session for its input's type, shape and name rather than assuming them, and runs it once; it runs in the container with a clean `HOME`, and a failure is a failure of the build.
+- [ ] **Step 5: Implement `scripts/build-ort-runtime.sh`**
+
+Constants at the top, each on one line: `ORT_TAG="v1.32.0"`, `ORT_COMMIT`, `ORT_VERSION="1.32.0"`, `ORT_SUBMODULES="cmake/external/onnx cmake/external/libprotobuf-mutator"`, `ORT_TARGETS="onnxruntime onnxruntime_providers_shared"`, `THREADS="${THREADS:-8}"`, `CMAKE_VERSION`, `CMAKE_SHA256`, `GLIBC_MAX="2.35"`, `GLIBCXX_MAX="3.4.30"`, `IMAGE_DIGEST`, the Python pins and packages of Global Constraints, and the build flags of Global Constraints as one array.
+
+- The two check modes come first and exit: `--check-source` runs only the pin check (a `.git` directory, and `git rev-parse HEAD` equal to `ORT_COMMIT`, else `refusing: checkout is <sha>, expected <ORT_COMMIT> (<ORT_TAG>)`); `--check-floors` runs only `max_symbol_version` and `require_at_most`, copied from `scripts/build-tflite-runtime.sh`, with the message `refusing: <GLIBC or GLIBCXX> floor <found> exceeds supported maximum <limit>`.
+- The full build, as root inside the container, does what the design's section 5.2 lists (tools, Python packages, CMake at its digest, the ordinary user) and runs itself again as that user with `THREADS` in its environment.
+- As that user it follows the nine steps of the design's section 5.1: clone (`--depth 1 --branch "$ORT_TAG"`) into `<work>/src` when absent; the pin check; `git submodule update --init --depth 1` of `ORT_SUBMODULES`, their commits recorded; on a fresh `<work>/build`, `(cd src && /usr/bin/time -v python3 tools/ci_build/build.py <flags>)` with the flags of Global Constraints, output in `<work>/build.log`; the build-tree checks of step 4; the archive of step 5, taken from `build/Release` (`libonnxruntime.so`, its link, `libonnxruntime.so.1.32.0`, `libonnxruntime_providers_shared.so`, `libonnxruntime.pc` as `lib/pkgconfig/`, `onnxruntimeConfig.cmake`, `onnxruntimeConfigVersion.cmake`, and `onnxruntimeTargets.cmake` with `onnxruntimeTargets-release.cmake` from `CMakeFiles/Export/*/`, as `lib/cmake/onnxruntime/`) and from the source's `include/onnxruntime/` (the 15 names under `core/session/` that upstream ships, `core/providers/cpu/cpu_provider_factory.h`, `core/framework/provider_options.h`, all at the top of `include/`; `core/providers/custom_op_context.h` and `core/providers/resource.h` under `include/core/providers/`), plus `LICENSE`, `ThirdPartyNotices.txt` (the tree's `ThirdPartyNotices`), `VERSION_NUMBER`, `GIT_COMMIT_ID` and `PROVENANCE` (five lines: built by irlume from the unmodified upstream source; the commit; the flag; the mirror's address of the source snapshot; the recipe's path in the irlume repository). It refuses when the staged paths are not exactly the 33 of Global Constraints.
+- Step 6: the floors on the staged library, then `ORT_RUNTIME_SYMBOLS_DIR` unset, so that the gate reads the lists beside it: `bash "$(dirname "$0")/check-ort-runtime.sh" "<work>/stage"`.
+- Step 7: pack with `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@<commit time>"` through `gzip -9n` into `<work>/out/onnxruntime-linux-x64-1.32.0.tgz`, pack a second time into `<work>/second.tgz`, and refuse when the two differ. `BUILD-INFO.txt` holds everything the design's step 7 lists.
+- Step 8: unpack the packed archive into `<work>/smoke`, compile `scripts/ort-runtime-smoke.c` against it (`cc -O2 -Wall -Wextra -Werror`, `-I<smoke>/<archive>/include`, `-L.../lib -Wl,-rpath,.../lib -lonnxruntime`), and run it with a fresh empty `HOME` on `/models/glintr100.onnx`.
+- Step 9: copy the Eigen archive from `build/vcpkg/downloads/libeigen-*.tar.gz` and `build/Release/vcpkg_installed/vcpkg/status` as `vcpkg-status` into `out/`.
 - Last line: the archive's sha256.
 
-- [ ] **Step 5: Run the test to verify it passes**
+- [ ] **Step 6: Run the test to verify it passes**
 
 Run: `bash scripts/test-build-ort-runtime.sh`
 Expected: every case `ok`, last line `build-ort-runtime.sh test: OK`.
 
-- [ ] **Step 6: Run both scripts' shell checks**
+- [ ] **Step 7: Compile and run the smoke program against Microsoft's official archive on this host**
 
-Run: `bash -n scripts/build-ort-runtime.sh scripts/build-ort-runtime-container.sh scripts/check-ort-runtime.sh scripts/test-check-ort-runtime.sh scripts/test-build-ort-runtime.sh && shellcheck scripts/build-ort-runtime.sh scripts/build-ort-runtime-container.sh scripts/check-ort-runtime.sh scripts/test-check-ort-runtime.sh scripts/test-build-ort-runtime.sh`
-Expected: no output from `bash -n`; `shellcheck` reports nothing new (compare with `shellcheck scripts/build-tflite-runtime.sh`, which may have findings of its own).
+Run, with `$O` = `/tmp/opencode/irlume-interim/ort132/onnxruntime-linux-x64-1.32.0`: `cc -O2 -Wall -Wextra -Werror -o /tmp/opencode/irlume-interim/smoke scripts/ort-runtime-smoke.c -I"$O/include" -L"$O/lib" -Wl,-rpath,"$O/lib" -lonnxruntime && env -i HOME="$(mktemp -d)" PATH=/usr/bin /tmp/opencode/irlume-interim/smoke <the worktree's models/glintr100.onnx>`
+Expected: compiles without a warning; one line `ort-runtime-smoke: ran ... once: input ... element(s), output present: yes`. (It runs the official binary without irlume, in an empty environment: do this on the build host only, and delete nothing but the binary afterwards. This is the same program the design's trace uses as its positive control, so a connect attempt may appear on the host's network.)
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 8: Run the shell checks**
+
+Run: `bash -n` on the five scripts, then `shellcheck` on the five scripts.
+Expected: no output from `bash -n`; `shellcheck` reports nothing.
+
+- [ ] **Step 9: Commit**
 
 ```bash
-git add scripts/build-ort-runtime.sh scripts/build-ort-runtime-container.sh scripts/test-build-ort-runtime.sh
+git add scripts/build-ort-runtime.sh scripts/build-ort-runtime-container.sh scripts/ort-runtime-smoke.c scripts/test-build-ort-runtime.sh
 git commit -s -m "build(ort): build the bundled ONNX Runtime from source without telemetry"
 ```
 
@@ -276,17 +298,42 @@ Expected: compile error, `environment_committed` not found.
 
 with a doc comment on `load_ort` of one paragraph: the pinned binding enables the provider's events by default, so irlume commits the environment itself with them disabled; the process environment is still never written here.
 
-- [ ] **Step 4: Run the tests to verify they pass**
+- [ ] **Step 4: Write the failing test for the test helper**
+
+The crate's test helper `ort_init()` returns early when `ORT_DYLIB_PATH` is already set, which is how a test run reaches a self-chosen runtime. It must set the switch first. In the test module that holds the helper:
+
+```rust
+#[test]
+fn the_test_helper_sets_the_telemetry_switch_before_any_load() {
+    let source = include_str!("lib.rs");
+    let start = source.find("fn ort_init()").expect("fn ort_init");
+    let body = &source[start..];
+    let set = body
+        .find("set_var(\"ORT_DISABLE_TELEMETRY\", \"1\")")
+        .expect("the switch is set");
+    let dylib = body.find("ORT_DYLIB_PATH").expect("the library path");
+    assert!(set < dylib, "the switch comes first, whatever ORT_DYLIB_PATH holds");
+}
+```
+
+- [ ] **Step 5: Run it to verify it fails, then make the helper set the switch**
+
+Run: `cargo +1.88.0 test --locked -p irlume-vision --lib -- the_test_helper_sets`
+Expected: FAIL on `expect("the switch is set")`.
+
+In `ort_init()`, before the `ORT_DYLIB_PATH` check: when `ORT_DISABLE_TELEMETRY` is unset, `std::env::set_var("ORT_DISABLE_TELEMETRY", "1")`, in the same `Once` closure and with a one-line comment saying why (the design's section 5.8: a test against a runtime that has the provider must not send its initialization event).
+
+- [ ] **Step 6: Run the tests to verify they pass**
 
 Run: the command of Step 2 without the two names.
-Expected: all `irlume-vision` unit tests pass (121 passed, 4 ignored, plus the two new).
+Expected: all `irlume-vision` unit tests pass (121 passed, 4 ignored, plus the three new).
 
-- [ ] **Step 5: Run the crate's other checks**
+- [ ] **Step 7: Run the crate's other checks**
 
 Run: `cargo +1.88.0 check -p irlume-vision --all-features --locked` and `cargo +1.88.0 clippy --locked -p irlume-vision --all-targets -- -D warnings`
 Expected: no error, no warning.
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
 git add crates/irlume-vision/src/lib.rs
@@ -383,7 +430,7 @@ git commit -s -m "fix: set the ONNX Runtime telemetry switch before irlume start
 - `scripts/README.md`: the rows say "the archive" and do not spell its file name, which the parity script's last rule would otherwise require to be checked against a digest. In the build table, rows for `build-ort-runtime.sh` (what it builds, from which commit, with which flag, and that its output is not bit-reproducible) and `build-ort-runtime-container.sh`; in the checks table, rows for `check-ort-runtime.sh` (the seven gates, every ELF, called by the build, by CI and by the lanes), `test-check-ort-runtime.sh` and `test-build-ort-runtime.sh`.
 - `AGENTS.md`: one row in "When you touch": `scripts/check-ort-runtime.sh`, `scripts/build-ort-runtime*.sh` or `scripts/ort-runtime-symbols/` also run `bash scripts/test-check-ort-runtime.sh && bash scripts/test-build-ort-runtime.sh`.
 - `CHANGELOG.md`: under `## [Unreleased]`, a `### Changed` section with one bullet: no irlume program enables telemetry in an ONNX Runtime, whichever runtime it loads; the loader commits the environment with telemetry disabled and `irlume` and `irlumed` set `ORT_DISABLE_TELEMETRY=1` before the library can initialize; the pinned `ort` binding enabled the events by default (ADR-0044 §1).
-- `docs/security/THREAT_MODEL.md`, in the list that holds "No network calls in the auth loop" (line 20): one bullet saying that the bundled ONNX Runtime is irlume's build without Microsoft's telemetry provider, that every program of irlume disables the provider's events in the environment it commits and sets the runtime's switch before it initializes, and that this holds for whichever runtime is loaded (ADR-0044).
+- `docs/security/THREAT_MODEL.md`, in the list that holds "No network calls in the auth loop" (line 20): one bullet saying that no irlume program enables telemetry in an ONNX Runtime, whichever runtime it loads: every program disables the provider's events in the environment it commits, `irlume`, `irlumed` and the vision crate's tests set the runtime's switch before it can initialize (ADR-0044 §1). This pull request still bundles Microsoft's official 1.28.1, and the bullet does not say otherwise.
 - `docs/architecture/DEVELOPMENT.md`, at the end of "ONNX runtime (non-Nix)" (after line 118's code block): a paragraph naming `ORT_DISABLE_TELEMETRY` and saying what sets it and why.
 
 - [ ] **Step 3: Run the checks these files need**
@@ -420,8 +467,8 @@ Expected: exit 0; the last line is the sha256 of `out/onnxruntime-linux-x64-1.32
 Run: `bash scripts/check-ort-runtime.sh /home/wisbfime/.local-tasks/irlume-ort-132-20261209/final/out/onnxruntime-linux-x64-1.32.0.tgz`
 Expected: `7 checks ok` for the library and for the bridge. A failure at `imports-not-listed` or `exports-not-listed` means the rebuild differs from the trial: stop and bring the difference to the owner; the lists are not edited to make it pass.
 
-Run: the test binary of Task 11, Step 4 against `out/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so` for the two recorded tests.
-Expected: the embedding's largest element difference 0; PAD scores 0.496063083 and 0.466777980.
+Run, from that worktree, with `U` an empty directory holding the archive unpacked (`tar -xzf <the tgz> -C "$U"`): `ORT_DYLIB_PATH="$U/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so" cargo +1.88.0 test --locked -p irlume-vision --lib --no-run`, then the newest `target/debug/deps/irlume_vision-*` that is not a `.d` file with the same `ORT_DYLIB_PATH` and `--test-threads 1 the_recognizer_embedding_of_a_fixed_input_has_not_moved pad_vit_textured_fixture_frames_reproduce_recorded_scores`.
+Expected: `2 passed`. The two tests print their numbers only through the throwaway print of Task 11, Step 4, which records them on this archive.
 
 - [ ] **Step 3: Record**
 
@@ -496,8 +543,7 @@ and in `install-matrix.yml`, which fetches from `/tmp`:
 
 - Add `.github/workflows/coverage.yml` to the workflow list of `ort_pin_of`, to `ORT_PINNED_BY`, to `ORT_PIN_COUNT` (1) and to the workflow list of `ort_sha_of`.
 - Add `scripts/check-ort-runtime.sh`, `scripts/test-check-ort-runtime.sh`, `scripts/build-ort-runtime.sh` and `scripts/build-ort-runtime-container.sh` to the exemption that lets `scripts/check-packaging-parity.sh` and `scripts/test-fetch-ort.sh` name the tarball without downloading it.
-- A new block after the digest block: for each of the five workflows, the number of lines that are the whole gate call (`^[[:space:]]*bash[[:space:]]+([^[:space:]]*/)?scripts/check-ort-runtime\.sh[[:space:]]+"[^"]*onnxruntime-linux-x64-\$\{ver\}"[[:space:]]*$`, under a `# shellcheck disable=SC2016` comment) equals the number of fetch calls; a `MISS` names the workflow and both counts.
-- The same block: `packaging/debian/build-deb.sh`, `scripts/build-ppa-source.sh`, `packaging/ppa/debian/rules` and `packaging/fedora/irlume.spec` each name `scripts/check-ort-runtime.sh` at least once (their calls are added in Task 9; this step is verified there).
+- A new block after the digest block: for each of the five workflows, the number of lines that are the whole gate call (`^[[:space:]]*bash[[:space:]]+([^[:space:]]*/)?scripts/check-ort-runtime\.sh[[:space:]]+"[^"]*onnxruntime-linux-x64-\$\{ver\}"[[:space:]]*$`, under a `# shellcheck disable=SC2016` comment) equals the number of fetch calls; a `MISS` names the workflow and both counts. The rule for the lanes is added in Task 9, with the lane calls it requires.
 
 - [ ] **Step 4: Verify**
 
@@ -518,7 +564,7 @@ git commit -s -m "ci(ort): gate every fetched ONNX Runtime and cover coverage.ym
 
 - [ ] **Step 1: Gate after each unpack**
 
-- `build-deb.sh`, after the unpack into `$STAGE/onnxruntime`: `bash "$REPO/scripts/check-ort-runtime.sh" "$STAGE/onnxruntime" || exit 1`.
+- `build-deb.sh`, after its `if [[ -n "$donor" ]]` block ends (line 126), where a runtime taken from a donor package and one downloaded are both staged: `bash "$REPO/scripts/check-ort-runtime.sh" "$STAGE/onnxruntime"`.
 - `build-ppa-source.sh`, after the unpack into `$TREE/ort-prebuilt` and before the `include` directory is removed: `bash "$REPO/scripts/check-ort-runtime.sh" "$TREE/ort-prebuilt"`.
 - `packaging/ppa/debian/rules`, before `cp -a ort-prebuilt/lib ...`: `bash scripts/check-ort-runtime.sh ort-prebuilt`.
 - The spec, in `%prep` after `tar -xzf %{SOURCE1}`: `bash scripts/check-ort-runtime.sh onnxruntime-linux-x64-%{ort_ver}`.
@@ -529,21 +575,26 @@ git commit -s -m "ci(ort): gate every fetched ONNX Runtime and cover coverage.ym
 - `debian/rules`: `install -m0644 ort-prebuilt/LICENSE ort-prebuilt/ThirdPartyNotices.txt ort-prebuilt/PROVENANCE debian/irlume/opt/irlume/onnxruntime/`.
 - The spec: the three files into `%{buildroot}%{_datadir}/%{name}/onnxruntime/`; in `%files`, `%license` for `LICENSE` and `ThirdPartyNotices.txt` and a plain entry for `PROVENANCE`.
 - Both Nix files: `mkdir -p $out/share/onnxruntime` and the three files copied there, before `runHook postInstall`.
+- Both Nix files: the derivation gates the runtime before it installs it. `nativeBuildInputs` gains `pkgs.binutils` and `pkgs.gawk`, and a `buildPhase` runs, on the directory the derivation's unpack step made, `ORT_RUNTIME_SYMBOLS_DIR=${./scripts/ort-runtime-symbols} bash ${./scripts/check-ort-runtime.sh} onnxruntime-linux-x64-${ortVersion}`. The script and the lists become inputs of the derivation, so a change to either is a new build.
 - The spec's comment at lines 23 to 28: the runtime is irlume's build from the unmodified upstream source with the telemetry provider left out, as `PROVENANCE` beside it says.
 
-- [ ] **Step 3: Correct the PPA copyright**
+- [ ] **Step 3: Add the parity rule for the lanes**
+
+In `scripts/check-packaging-parity.sh`, after the workflow gate rule: `packaging/debian/build-deb.sh`, `scripts/build-ppa-source.sh`, `packaging/ppa/debian/rules`, `packaging/fedora/irlume.spec`, `flake.nix` and `nix/module.nix` each name `scripts/check-ort-runtime.sh` at least once; a `MISS` names the file.
+
+- [ ] **Step 4: Correct the PPA copyright**
 
 `Files: ort-prebuilt/*`: `Copyright: the ONNX Runtime contributors and Microsoft Corporation`; `License: MIT and MPL-2.0`; the comment says it is ONNX Runtime 1.32.0 built by irlume from the unmodified upstream source with its telemetry provider left out, that Eigen (MPL-2.0) is compiled into it, that `PROVENANCE` beside the library names the commit, and the mirror's address.
 
-- [ ] **Step 4: Verify**
+- [ ] **Step 5: Verify**
 
-Run: `bash scripts/check-packaging-parity.sh` (the lane rule of Task 8 now passes), `python3 scripts/test-package-service-hooks.py`, `python3 scripts/test-ppa-service-hooks.py`, `bash scripts/test-deb-container-build.sh`, `python3 -B packaging/debian/test-litert-backend-package.py`, and `rpmspec -P packaging/fedora/irlume.spec` in a `fedora:44` container.
-Expected: all pass.
+Run: `bash scripts/check-packaging-parity.sh` (the lane rule of Step 3 passes now that the calls exist), `python3 scripts/test-package-service-hooks.py`, `python3 scripts/test-ppa-service-hooks.py`, `bash scripts/test-deb-container-build.sh`, `python3 -B packaging/debian/test-litert-backend-package.py`, `nix flake check --no-build --show-trace`, and `rpmspec -P packaging/fedora/irlume.spec` in a `fedora:44` container.
+Expected: all pass. The Nix derivations' own gate first runs in Task 12, Step 6, when the archive is at its address; say so in the pull request.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
-git add packaging/debian packaging/ppa scripts/build-ppa-source.sh packaging/fedora/irlume.spec flake.nix nix
+git add packaging/debian packaging/ppa scripts/build-ppa-source.sh packaging/fedora/irlume.spec flake.nix nix scripts/check-packaging-parity.sh
 git commit -s -m "packaging: gate the bundled ONNX Runtime in every lane and ship its notices"
 ```
 
@@ -556,6 +607,7 @@ git commit -s -m "packaging: gate the bundled ONNX Runtime in every lane and shi
 
 - `DEVELOPMENT.md` line 66: `onnxruntime **1.32.0**`; lines 108 to 118: "fetch irlume's build of it from the dependency mirror", the recipe with the new version and digest; line 298: the package ships `libonnxruntime.so.1.32.0`, irlume's build without the telemetry provider. The parity script requires the five exact strings it lists in `doc_needs`; keep each.
 - `REPRODUCIBILITY.md` line 27: `| ONNX Runtime | 1.32.0, built by \`scripts/build-ort-runtime.sh\` from upstream commit `fab30a46491a`; archive sha256 (\`scripts/fetch-ort.sh\`) |`; line 208: `1.32.0`.
+- `docs/security/THREAT_MODEL.md`: the bullet of pull request 2 opens with a new sentence: the bundled ONNX Runtime is irlume's build without Microsoft's telemetry provider, gated in the build, in CI and in every lane that bundles it (ADR-0044 §2).
 - `packaging/README.md` line 63; `AGENTS.md` line 64; the comment at `lib.rs` line 3647 gains "and 1.32.0".
 - `RELEASING.md`: a paragraph "Bundled ONNX Runtime" after the numbered list that ends at line 33, with the bump recipe: build, gate, sign, publish, move the pins, in that order, and a pointer to the design.
 - `CHANGELOG.md`, under `### Changed`: the bundled ONNX Runtime is 1.32.0, built by irlume from the unmodified upstream source with Microsoft's telemetry provider left out, gated in the build, in CI and in every lane that bundles it (ADR-0044 §2).
@@ -579,7 +631,7 @@ On the branch of pull request 3, with `<ours>` the library unpacked from the fin
 - [ ] **Step 1: The gates on three libraries**
 
 Run: `bash scripts/check-ort-runtime.sh <ours>`; the same on Microsoft's 1.32.0 and 1.28.1 libraries.
-Expected: all seven pass; fail at `socket-import`, `telemetry-marker` and `telemetry-strings`; fail at `imports-not-listed` only.
+Expected: all seven pass; the official 1.32.0 fails at `socket-import`, `imports-not-listed`, `telemetry-marker` and `telemetry-strings`; the official 1.28.1 fails at `imports-not-listed` only.
 
 - [ ] **Step 2: The repository gate on the new library**
 
@@ -593,7 +645,7 @@ Expected: the existing budget tests pass under `<ours>`; record both sets of med
 
 - [ ] **Step 4: Numbers over more than the pinned chip**
 
-With a throwaway print as on 2026-12-09 (`git checkout -- crates/irlume-vision/src/lib.rs` afterwards): the two recorded tests, plus the embeddings of the chips `chip(0)` to `chip(19)` under 1.28.1, Microsoft's 1.32.0 and `<ours>`.
+Build the vision crate's test binary with a throwaway print of each embedding's values (`cargo +1.88.0 test --locked -p irlume-vision --lib --no-run`; `git checkout -- crates/irlume-vision/src/lib.rs` and rebuild afterwards): the two recorded tests, plus the embeddings of the chips `chip(0)` to `chip(19)`, each run by the newest `target/debug/deps/irlume_vision-*` binary with `ORT_DYLIB_PATH` set to 1.28.1, to Microsoft's 1.32.0 and to `<ours>` in turn.
 Expected: the recorded tests pass; record the largest absolute element difference between `<ours>` and each official binary over the 20 chips.
 
 - [ ] **Step 5: The network trace**
@@ -602,7 +654,7 @@ Build `cargo +1.88.0 build --release --locked --bin irlume`. Use a non-face imag
 
 | Run | Library and program | Expected |
 |---|---|---|
-| positive control | Microsoft's 1.32.0, loaded by the smoke-test C program of Task 2 (no irlume) | `socket` and `connect` calls that are not `AF_UNIX` appear in the log |
+| positive control | Microsoft's 1.32.0, loaded by `scripts/ort-runtime-smoke.c`, compiled against that library's headers (no irlume) | `socket` and `connect` calls that are not `AF_UNIX` appear in the log |
 | Microsoft's 1.32.0 through irlume | the same library, `irlume eval` | no such call; nothing written under `HOME` |
 | ours | `<ours>`, `irlume eval` | no such call; nothing written under `HOME` |
 

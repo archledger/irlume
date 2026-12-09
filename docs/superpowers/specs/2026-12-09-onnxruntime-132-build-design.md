@@ -239,19 +239,23 @@ Runs inside the container (5.2) and does, failing at the first broken check:
    no file under the project's build directory or vcpkg's installed tree is
    named like the SDK, curl, mbedTLS or SQLite. vcpkg's own port catalogue
    names all of those, so the search stops at those two trees.
-5. Install with `cmake --install`, which builds nothing (a plain install
-   target would build every test program), into a staging directory, then
-   assemble `onnxruntime-linux-x64-1.32.0/` with upstream's layout: `lib/` as
-   installed (the library, the bridge, the CMake package files and the
-   pkg-config file); `include/` with the 17 headers upstream ships, flat (the
-   install also writes a test runner, `onnx_test_runner`, and two headers
-   under `core/providers/`, which stay out); `LICENSE`, `ThirdPartyNotices.txt`
-   (the tree's `ThirdPartyNotices`), `VERSION_NUMBER` and `GIT_COMMIT_ID`. To these
-   the archive adds `PROVENANCE`, a short file saying this is irlume's build,
-   not Microsoft's binary: the upstream commit, the unmodified source, the
-   flag that left the provider out, and where the source snapshot is. Upstream's
-   `Privacy.md` is left out on purpose: it describes telemetry that this
-   library does not contain.
+5. Take from the build tree and the source tree the files the install would
+   write, into a staging directory, and assemble
+   `onnxruntime-linux-x64-1.32.0/` with upstream's layout: 33 paths, the 34
+   of Microsoft's official archive with `README.md` and `Privacy.md` left out
+   and `PROVENANCE` added. `lib/` holds the library with its two links, the
+   providers bridge, the four CMake package files and the pkg-config file;
+   `include/` holds the 19 headers upstream ships, two of them under
+   `core/providers/`; `LICENSE`, `ThirdPartyNotices.txt` (the tree's
+   `ThirdPartyNotices`), `VERSION_NUMBER` and `GIT_COMMIT_ID` complete it.
+   `cmake --install` is not run: its script also installs a test runner that
+   this build does not make, and stops there. The script refuses a staging
+   tree whose paths differ from that list. `PROVENANCE` says this is irlume's
+   build, not Microsoft's binary: the upstream commit, the unmodified source,
+   the flag that left the provider out, and where the source snapshot is.
+   Upstream's `Privacy.md` is left out on purpose: it describes telemetry that
+   this library does not contain. Its `README.md` is left out for the same
+   reason.
 6. Check the archive with the gates (5.4), every ELF file in it, and the
    floors (5.3).
 7. Pack it deterministically (sorted names, fixed owner and times) as
@@ -262,9 +266,10 @@ Runs inside the container (5.2) and does, failing at the first broken check:
    Python versions, every Python package installed and its version, the
    duration and the peak memory.
 8. Smoke-test the packed archive, not the build tree: unpack it into a clean
-   directory and compile a small C program against its headers that creates
-   an environment and a session through API level 24 and runs one inference
-   on a model the build fetches with `scripts/fetch-models.sh`. The packaging
+   directory and compile `scripts/ort-runtime-smoke.c` against its headers.
+   The program is committed so that the build and the trace of 5.10 run the
+   same code: it asks for API level 24, creates an environment and a session
+   from a shipped model, and runs it once. The packaging
    lanes download the archive from the release's address and cannot run
    before the release exists; this stands in for them.
 9. Copy out of vcpkg's download cache the Eigen archive and vcpkg's installed
@@ -277,8 +282,12 @@ claimed bit-reproducible.
 ### 5.2 The container: `scripts/build-ort-runtime-container.sh`
 
 `podman run` of `docker.io/library/ubuntu@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9`
-(`ubuntu:22.04` of 2026-11-17), mounting the build script read-only and a work
-directory. It installs git, make, g++, python3 with pip, binutils, ninja,
+(`ubuntu:22.04` of 2026-11-17), mounting the repository's `scripts/` directory
+read-only (the build script finds the gate and its symbol lists beside it),
+the model weights read-only, and a work directory. The wrapper downloads
+nothing: the weights are the repository's `models/` directory, which
+`scripts/fetch-models.sh` has filled and which the wrapper checks against its
+`SHA256SUMS` before it starts; `MODELS` names another directory. It installs git, make, g++, python3 with pip, binutils, ninja,
 pkg-config, curl, unzip, zip, tar, xz and time; the Python packages `build.py`
 imports at Microsoft's pins (`numpy` 2.2.6, `sympy` 1.14, `protobuf` 6.33.6,
 `onnx` 1.23.2, and `flatbuffers`, `packaging`, `psutil`); and CMake 3.31.8 from `https://github.com/kitware/cmake/releases/download/v3.31.8/cmake-3.31.8-linux-x86_64.tar.gz`,
@@ -286,8 +295,9 @@ sha256 `630615d8e98ac33eba7fbe472626dff5c899c85af3c024585ae109166a6909d0`.
 In that image the compiler is g++ 11.4.0 with binutils 2.38, ninja is 1.10.1
 and Python is 3.10.12. After installing, the script creates an ordinary user
 and runs the build as that user. The wrapper takes the thread count as its
-argument (default 8), limits the container to as many CPUs and passes the
-count to `build.py`, so the recipe gives the same parallelism on every host.
+argument (default 8), limits the container to as many CPUs and hands the
+count to the build script as `THREADS`, which passes it to `build.py`, so the
+recipe gives the same parallelism on every host.
 With 8 threads the trial peaked at 12.3 GiB under a 12 GiB cap, which it
 touched repeatedly, so the wrapper gives the container 16 GiB. The script's
 floor guards refuse an output that exceeds Debian 12 and Ubuntu 22.04
@@ -305,16 +315,21 @@ in the archive: the library and the providers bridge. The PPA lane ships the
 whole `lib/` directory, so gating the library alone would leave a file
 unchecked.
 
-1. No socket-related import: none of accept4, bind, connect, freeaddrinfo,
+1. No import of 22 named functions: accept4, bind, connect, freeaddrinfo,
    freeifaddrs, getaddrinfo, gethostname, getifaddrs, getpeername, getsockname,
    getsockopt, if_nametoindex, inet_pton, listen, poll, recv, recvfrom, select,
-   send, sendto, setsockopt, socket. This is every socket-related symbol in
+   send, sendto, setsockopt, socket. They are every socket-related symbol in
    the difference between Microsoft's two libraries: 1.28.1 has none, 1.32.0
-   has all.
+   has all. The list is a floor that never changes, not a complete list of
+   socket functions (`sendmsg`, `recvmsg`, `socketpair` and the name-resolution
+   functions are not in it). Gate 2 is what holds every import, and putting
+   one of those on a symbol list is a decision for the owner in the pull
+   request of that bump, as the `README` beside the lists says.
 2. Every undefined dynamic symbol is on the committed list for that file
    (`scripts/ort-runtime-symbols/`, one list per ELF library, named by its
-   soname): this build's, 416 names for the library and 4 for the bridge. A
-   library without a list fails. Any import that appears at a bump is a
+   soname, and a `README` that says what may not be added): this build's, 416
+   names for the library and 4 for the bridge. A library without a list
+   fails. Any import that appears at a bump is a
    finding to review, not a detail.
 3. None of these strings: `events.data.microsoft.com`, `OneCollector`,
    `ORT_DISABLE_TELEMETRY`, `OneDsTelemetry`, `sqlite_master`, `mbedtls`,
@@ -337,8 +352,9 @@ markers, 5 telemetry lines, the two entry points exported, `BIND_NOW`, one
 GLIBCXX up to 3.4.30. The trial's bridge passes them too, with no needed
 library and no telemetry string.
 
-Where the constants come from. Gates 1, 3, 4 and 7 are absolute: they follow from
-what the upstream source compiles with telemetry off, and they are accepted
+Where the constants come from. Gates 1, 3, 4 and 7 do not depend on this
+build: they follow from what the upstream source compiles with telemetry off,
+and they are accepted
 only if they fail on Microsoft's 1.32.0 and pass on Microsoft's 1.28.1. Gates
 2 and 6 are this build's lists, written once from a build that passed the
 other gates and read in that build's pull request; both official binaries
@@ -377,12 +393,20 @@ binutils and no network.
   fetch calls it counts for the digest. It is added to all three. Until then
   one of the five `ver=` lines is checked by nothing.
 - The Debian, PPA and Fedora lanes run the gate on the library they unpack.
+  In `packaging/debian/build-deb.sh` the gate stands where its two staging
+  branches join (line 126), so that a runtime taken from a donor package is
+  gated like one downloaded.
   `packaging/debian/build-deb.sh` (lines 104 to 108) and
   `scripts/build-ppa-source.sh` (lines 71 to 76) keep an override: for any
   `ORT_VER` other than the pinned one they fetch Microsoft's own release, with
   a digest check only. For 1.29 or newer that would bundle the provider into
   the privileged daemon's package. A digest proves which bytes arrived; the
   gate proves what they contain.
+- The Nix derivations of `flake.nix` and `nix/module.nix` run the gate in
+  their build, before they install the library: the script and the lists are
+  inputs of the derivation and binutils a build input. A Nix build outside CI
+  gates what it installs.
+- The parity script requires that gate call in each of these six files.
 
 ### 5.6 The mirror release
 
@@ -443,14 +467,23 @@ not run. For the binaries of 1.29 to 1.31 the switch was not checked; layers
 builds from source with the option off; a distribution that turned it on is
 covered by layers 2 and 3 in the same way as Microsoft's.
 
+Where layer 3 does not run: only the two programs call it. The vision
+crate's test helper sets the switch as well, before its first load, so a test
+run against a self-chosen `ORT_DYLIB_PATH` is covered like a program. The
+examples under `crates/irlume-auth/examples` have their own `main` and get
+layers 1 and 2 only: with a runtime that has the provider, one of them can
+let the provider's single initialization event through before layer 2's call.
+No shipped binary is in that position.
+
 ### 5.9 Documents and notices
 
 - `CHANGELOG.md`, under `Changed`: the bundled runtime is 1.32.0, built by
   irlume without Microsoft's telemetry provider, and no irlume program enables
   telemetry in a runtime.
-- `docs/security/THREAT_MODEL.md`: a short paragraph beside "No network calls
-  in the auth loop" saying what the bundled runtime is and what the three
-  layers do.
+- `docs/security/THREAT_MODEL.md`: a bullet beside "No network calls in the
+  auth loop" saying what the three layers do. Its sentence that the bundled
+  runtime is irlume's build joins it with the third pull request, when it is
+  true.
 - `docs/security/REPRODUCIBILITY.md`: the runtime row of "Pinned inputs" and
   the two places that describe the runtime as the upstream archive (lines 27
   and 208).
@@ -482,7 +515,7 @@ Before the mirror release is signed:
 
 1. The archive smoke test of 5.1, which the build script runs itself.
 2. The gates on our archive (all seven pass), on Microsoft's 1.32.0 (fails
-   gates 1, 3 and 4) and on Microsoft's 1.28.1 (fails gate 2 only).
+   gates 1, 2, 3 and 4) and on Microsoft's 1.28.1 (fails gate 2 only).
 3. The repository gate with `ORT_DYLIB_PATH` on our library: fmt, clippy, doc,
    `cargo build --release --locked`, `./scripts/run-tests-guarded.sh --min
    2720 -- cargo test --workspace --locked`, `cargo check -p irlume-vision
@@ -514,8 +547,9 @@ Before the mirror release is signed:
    throwaway home directory and inside an empty network namespace
    (`unshare -rn`), outside CI and with `ORT_RUNNING_UNIT_TESTS` unset, so
    nothing leaves the machine and no device id is written in a real home:
-   - Microsoft's 1.32.0, loaded directly without irlume: the positive control.
-     Connect attempts must appear, or the trace proves nothing.
+   - Microsoft's 1.32.0, loaded by `scripts/ort-runtime-smoke.c` without
+     irlume: the positive control. Connect attempts must appear, or the trace
+     proves nothing.
    - Microsoft's 1.32.0 through irlume: no connect attempt, and no file
      written under the home directory.
    - Ours through irlume: the same, and no socket call that is not
@@ -642,9 +676,10 @@ document within the facts above.
   - The loader commits environment options with telemetry disabled (5.8,
     layer 2). Before, irlume relied on the entry-point switch alone while its
     own binding turned the events on.
-  - Gate 2 is an allowlist of every undefined symbol, beside the absolute list
+  - Gate 2 is an allowlist of every undefined symbol, beside the fixed floor
     of the 22 socket functions (gate 1): a denylist alone missed `sendmsg`,
-    `recvmsg`, `socketpair` and the name-resolution functions.
+    `recvmsg`, `socketpair` and the name-resolution functions, and the floor
+    alone would not refuse them; gate 2 does.
   - The gates cover every ELF file in the archive.
   - The Debian, PPA and Fedora lanes gate what they unpack, because two of
     them keep an override that fetches Microsoft's release.
@@ -658,6 +693,26 @@ document within the facts above.
     step.
   - The three-way comparison uses at least 20 generated chips besides the
     pinned one.
+  - After the pull request's review (14 threads, each verified against the
+    files):
+  - Gate 1 is a floor of 22 names, not a complete list of socket functions;
+    gate 2 holds every import, and a socket, name-resolution or event-poll
+    function is added to a list only by the owner's decision.
+  - The Nix derivations gate the runtime too.
+  - The wrapper hands the thread count to the build script as `THREADS` and
+    mounts the repository's `models/` instead of downloading the weights.
+  - Microsoft's official 1.32.0 is expected to fail the symbol-list gate as
+    well as the other three.
+  - The Debian gate stands after the donor branch and the download branch
+    join.
+  - The threat model's sentence about the bundled runtime waits for the third
+    pull request.
+  - The vision crate's test helper sets the switch, and the design says where
+    layer 3 does not run.
+  - Found while starting the build scripts: upstream's archive has 19
+    headers, two of them nested, and not 17; the archive is assembled from
+    the build tree because `cmake --install` needs a test runner this build
+    does not make; upstream's `README.md` is left out with its `Privacy.md`.
   - An ADR is not required by the repository's rules: no guarantee is
     weakened, and the change is not among the posture changes they list; the
     TFLite runtime build has none. A short one is drafted with the change all

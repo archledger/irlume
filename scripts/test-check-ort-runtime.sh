@@ -17,10 +17,12 @@
 #     first line names the gate and the offending name
 #   - a library with no symbol list; a directory without its provenance file
 #   - what the gate must not pass: an ELF file below the first level of lib/,
-#     an export list naming a symbol the library does not define, a soname
-#     that names a path, a library without a GNU_STACK header, and (not as
-#     root, which reads every file) a file, a directory or a list the gate
+#     a link below lib/ that leads out of it or to nothing, an export list
+#     naming a symbol the library does not define, a soname that names a
+#     path, a library without a GNU_STACK header, and (not as root, which
+#     reads every file) a file, a directory, a notice or a list the gate
 #     cannot read
+#   - a list that grep cannot read, by a stand-in grep that fails on it
 #   - no argument: exit 2
 set -euo pipefail
 
@@ -291,7 +293,52 @@ else
   check "export list that cannot be read: names the gate and the list" \
     "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL exports-not-listed: .*no readable export list for libonnxruntime\.so\.1 ')" 1
   chmod 644 "$work/lists-dir/libonnxruntime.so.1.exports"
+
+  chmod 000 "$dir/PROVENANCE"
+  run "$work/lists-dir" "$dir"
+  check "notice that cannot be read: exit status" "$rc" 1
+  check "notice that cannot be read: names it" \
+    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL notices: cannot read PROVENANCE$')" 1
+  chmod 644 "$dir/PROVENANCE"
 fi
+
+echo "== links below lib/ =="
+# Upstream's own layout: two links to the one file the gate checks.
+ln -s libonnxruntime.so.1.32.0 "$dir/lib/libonnxruntime.so.1"
+ln -s libonnxruntime.so.1 "$dir/lib/libonnxruntime.so"
+run "$work/lists-dir" "$dir"
+check "links to the checked file inside lib/: exit status" "$rc" 0
+rm "$dir/lib/libonnxruntime.so.1" "$dir/lib/libonnxruntime.so"
+# The lanes copy lib/ as it is, links included.
+ln -s ../../elsewhere/libonnxruntime.so.1 "$dir/lib/libonnxruntime.so.1"
+run "$work/lists-dir" "$dir"
+check "a link out of lib/: exit status" "$rc" 1
+check "a link out of lib/: names it" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so\.1 is a link out of lib/$')" 1
+rm "$dir/lib/libonnxruntime.so.1"
+ln -s nowhere.so "$dir/lib/libonnxruntime.so"
+run "$work/lists-dir" "$dir"
+check "a link that leads to nothing: exit status" "$rc" 1
+check "a link that leads to nothing: names it" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: lib/libonnxruntime\.so is a link to no file under lib/$')" 1
+rm "$dir/lib/libonnxruntime.so"
+
+echo "== a list that grep cannot read =="
+# The gate's test only: grep fails as it does on a read error, for one list.
+mkdir -p "$work/bin"
+cat > "$work/bin/grep" <<EOF
+#!/bin/bash
+for arg in "\$@"; do
+  [ "\$arg" = "$work/lists-dir/libonnxruntime.so.1" ] && exit 2
+done
+exec /usr/bin/grep "\$@"
+EOF
+chmod +x "$work/bin/grep"
+rc=0
+out="$(PATH="$work/bin:$PATH" ORT_RUNTIME_SYMBOLS_DIR="$work/lists-dir" bash "$gate" "$dir" 2>&1)" || rc=$?
+check "a list grep cannot read: exit status" "$rc" 1
+check "a list grep cannot read: the gate says so" \
+  "$(printf '%s\n' "$out" | grep -c 'cannot read the symbol list')" 1
 
 tar czf "$work/onnxruntime-linux-x64-1.32.0.tgz" -C "$work" "$(basename "$dir")"
 run "$work/lists-dir" "$work/onnxruntime-linux-x64-1.32.0.tgz"

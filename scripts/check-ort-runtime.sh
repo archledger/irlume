@@ -20,8 +20,9 @@
 #   exports-not-listed   the defined symbols are exactly scripts/ort-runtime-symbols/<name>.exports
 #   hardening            BIND_NOW, a GNU_RELRO segment and no executable stack
 # <name> is the soname, else the file name; a soname that names a path has no
-# list. A list that cannot be read is no list. An archive or a directory must
-# also carry PROVENANCE, LICENSE and ThirdPartyNotices.txt.
+# list. A list that cannot be read is no list. A link below lib/ must lead to
+# a file below lib/. An archive or a directory must
+# also carry PROVENANCE, LICENSE and ThirdPartyNotices.txt, readable.
 # Exit: 0 when every check passed, 1 when one failed (each failure is one
 # line, "check-ort-runtime: FAIL <check>: <detail>"), 2 on a usage error or a
 # missing tool. ORT_RUNTIME_SYMBOLS_DIR replaces the list directory; only
@@ -37,7 +38,7 @@ fail() {
   echo "usage: $0 <archive.tgz | directory | library>" >&2
   exit 2
 }
-for tool in nm objdump strings readelf; do
+for tool in nm objdump strings readelf realpath; do
   command -v "$tool" >/dev/null || { echo "check-ort-runtime: need $tool (binutils)" >&2; exit 2; }
 done
 
@@ -99,14 +100,34 @@ fi
 
 if [ "$mode" = dir ]; then
   for notice in PROVENANCE LICENSE ThirdPartyNotices.txt; do
-    [ -f "$target/$notice" ] || fail notices "missing $notice"
+    if [ ! -f "$target/$notice" ]; then
+      fail notices "missing $notice"
+    elif [ ! -r "$target/$notice" ]; then
+      fail notices "cannot read $notice"
+    fi
   done
   [ -d "$target/lib" ] || { fail unpack "no lib/ directory under $target"; exit 1; }
   # find's own errors matter: a directory it cannot read would hide its files.
-  if ! find "$target/lib" -type f > "$tmp/files" 2> "$tmp/find.err"; then
-    fail unpack "cannot list the files below lib/: $(head -n 1 "$tmp/find.err")"
-    exit 1
-  fi
+  # The arguments are the file type and the name of the listing.
+  list_below_lib() {
+    if ! find "$target/lib" -type "$1" > "$tmp/$2" 2> "$tmp/find.err"; then
+      fail unpack "cannot list the files below lib/: $(head -n 1 "$tmp/find.err")"
+      exit 1
+    fi
+  }
+  list_below_lib f files
+  list_below_lib l links
+  # A link is shipped as it is by the lanes, so it must lead to a file below
+  # lib/ and nowhere else.
+  root="$(realpath -m -- "$target")"
+  while IFS= read -r l; do
+    where="$(realpath -m -- "$l")"
+    if [ "${where#"$root/lib/"}" = "$where" ]; then
+      fail unpack "${l#"$target"/} is a link out of lib/"
+    elif [ ! -f "$l" ]; then
+      fail unpack "${l#"$target"/} is a link to no file under lib/"
+    fi
+  done < <(LC_ALL=C sort < "$tmp/links")
   elves=()
   # Every file below lib/, at any depth: the PPA lane ships the whole
   # directory. A file that cannot be read is not passed over as no ELF.
@@ -128,9 +149,20 @@ else
 fi
 
 # The lines of stdin that are on one of the fixed-string list's lines, and
-# those on none of them.
-on_list() { grep -x -F -f "$1" | grep . || true; }
-not_on() { grep -v -x -F -f "$1" | grep . || true; }
+# those on none of them. grep's own error is neither: it becomes a line that
+# says so, which no caller can take for a name.
+on_list() {
+  local rc=0
+  grep -x -F -f "$1" > "$tmp/on.out" 2> "$tmp/on.err" || rc=$?
+  grep . < "$tmp/on.out" || true
+  [ "$rc" -le 1 ] || echo "cannot read the symbol list ($1)"
+}
+not_on() {
+  local rc=0
+  grep -v -x -F -f "$1" > "$tmp/off.out" 2> "$tmp/off.err" || rc=$?
+  grep . < "$tmp/off.out" || true
+  [ "$rc" -le 1 ] || echo "cannot read the symbol list ($1)"
+}
 
 # Verdicts are printed after every file was checked, so that a failure is
 # always the first line.

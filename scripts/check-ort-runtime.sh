@@ -6,7 +6,7 @@
 # or one ELF file of it. irlume builds the runtime it bundles without
 # upstream's telemetry provider (scripts/build-ort-runtime.sh, ADR-0044), and
 # these checks prove that on the file itself instead of trusting the recipe.
-# scripts/build-ort-runtime.sh runs them on what it packs. A lane that fetchs
+# scripts/build-ort-runtime.sh runs them on what it packs. A lane that fetches
 # or bundles a runtime must run them on what it unpacks (ADR-0044).
 #
 #   scripts/check-ort-runtime.sh <archive.tgz | directory | library>
@@ -68,9 +68,11 @@ lists="${ORT_RUNTIME_SYMBOLS_DIR:-$(cd "$(dirname "$0")" && pwd)/ort-runtime-sym
 
 failed=0
 target="$1"
-tmp=""
+# Scratch space: the unpacked archive, and the listing of lib/.
+tmp="$(mktemp -d)"
 mode=""
-trap '[ -z "$tmp" ] || rm -rf -- "$tmp"' EXIT
+# A directory of an archive may be unreadable: make the tree removable first.
+trap 'find "$tmp" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$tmp"' EXIT
 
 if [ -d "$target" ]; then
   mode=dir
@@ -78,14 +80,14 @@ elif [ -f "$target" ]; then
   case "$target" in
     *.tgz)
       command -v tar >/dev/null || { echo "check-ort-runtime: need tar for an archive" >&2; exit 2; }
-      tmp="$(mktemp -d)"
-      tar -xzf "$target" -C "$tmp" || { fail unpack "cannot unpack $target"; exit 1; }
-      top="$(ls -A "$tmp")"
-      if [ "$(printf '%s\n' "$top" | grep -c .)" -ne 1 ] || [ ! -d "$tmp/$top" ]; then
+      mkdir "$tmp/tree"
+      tar -xzf "$target" -C "$tmp/tree" || { fail unpack "cannot unpack $target"; exit 1; }
+      top="$(ls -A "$tmp/tree")"
+      if [ "$(printf '%s\n' "$top" | grep -c .)" -ne 1 ] || [ ! -d "$tmp/tree/$top" ]; then
         fail unpack "$target does not hold exactly one top directory"
         exit 1
       fi
-      target="$tmp/$top"
+      target="$tmp/tree/$top"
       mode=dir
       ;;
     *) mode="file" ;;
@@ -100,16 +102,21 @@ if [ "$mode" = dir ]; then
     [ -f "$target/$notice" ] || fail notices "missing $notice"
   done
   [ -d "$target/lib" ] || { fail unpack "no lib/ directory under $target"; exit 1; }
+  # find's own errors matter: a directory it cannot read would hide its files.
+  if ! find "$target/lib" -type f > "$tmp/files" 2> "$tmp/find.err"; then
+    fail unpack "cannot list the files below lib/: $(head -n 1 "$tmp/find.err")"
+    exit 1
+  fi
   elves=()
+  # Every file below lib/, at any depth: the PPA lane ships the whole
+  # directory. A file that cannot be read is not passed over as no ELF.
   while IFS= read -r f; do
-    # Every file below lib/, at any depth: the PPA lane ships the whole
-    # directory. A file that cannot be read is not passed over as no ELF.
     if ! magic="$(head -c 4 -- "$f" 2>/dev/null)"; then
       fail unpack "cannot read ${f#"$target"/}"
     elif [ "$magic" = $'\x7fELF' ]; then
       elves+=("$f")
     fi
-  done < <(find "$target/lib" -type f | LC_ALL=C sort)
+  done < <(LC_ALL=C sort < "$tmp/files")
   if [ "${#elves[@]}" -eq 0 ]; then
     fail unpack "no ELF file under $target/lib"
     exit 1

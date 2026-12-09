@@ -19,7 +19,8 @@
 #   - what the gate must not pass: an ELF file below the first level of lib/,
 #     an export list naming a symbol the library does not define, a soname
 #     that names a path, a library without a GNU_STACK header, and (not as
-#     root, which reads every file) a file or list the gate cannot read
+#     root, which reads every file) a file, a directory or a list the gate
+#     cannot read
 #   - no argument: exit 2
 set -euo pipefail
 
@@ -266,6 +267,17 @@ else
     "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: cannot read lib/unreadable\.so$')" 1
   rm "$dir/lib/unreadable.so"
 
+  # find would report the directory and go on, leaving what it holds unchecked.
+  mkdir -p "$dir/lib/hidden"
+  cp "$fix/v_marker.so" "$dir/lib/hidden/libonnxruntime.so.1.32.0"
+  chmod 000 "$dir/lib/hidden"
+  run "$work/lists-dir" "$dir"
+  check "directory under lib/ that cannot be read: exit status" "$rc" 1
+  check "directory under lib/ that cannot be read: names lib/" \
+    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: cannot list the files below lib/')" 1
+  chmod 755 "$dir/lib/hidden"
+  rm -r "$dir/lib/hidden"
+
   chmod 000 "$work/lists-dir/libonnxruntime.so.1"
   run "$work/lists-dir" "$dir"
   check "symbol list that cannot be read: exit status" "$rc" 1
@@ -286,6 +298,24 @@ run "$work/lists-dir" "$work/onnxruntime-linux-x64-1.32.0.tgz"
 check "archive: exit status" "$rc" 0
 check "archive: one verdict per ELF" \
   "$(printf '%s\n' "$out" | grep -c 'check-ort-runtime: .*: 7 checks ok')" 2
+
+if [ "$(id -u)" -ne 0 ]; then
+  # A lane unpacks an archive as a user, and tar keeps a directory's mode.
+  # The directory is appended unreadable, since tar cannot archive what it
+  # cannot read.
+  mkdir -p "$dir/lib/hidden"
+  cp "$fix/v_marker.so" "$dir/lib/hidden/libonnxruntime.so.1.32.0"
+  tar cf "$work/hidden.tar" -C "$work" --exclude="$(basename "$dir")/lib/hidden" "$(basename "$dir")"
+  tar rf "$work/hidden.tar" -C "$work" --mode=000 "$(basename "$dir")/lib/hidden"
+  gzip -c "$work/hidden.tar" > "$work/hidden.tgz"
+  run "$work/lists-dir" "$work/hidden.tgz"
+  check "archive with a directory under lib/ that cannot be read: exit status" "$rc" 1
+  check "archive with a directory under lib/ that cannot be read: names lib/" \
+    "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: cannot list the files below lib/')" 1
+  check "the gate still removes what it unpacked" \
+    "$(printf '%s\n' "$out" | grep -c 'cannot remove')" 0
+  rm -r "$dir/lib/hidden"
+fi
 
 if [ "$failures" -ne 0 ]; then
   echo "check-ort-runtime.sh test: $failures check(s) FAILED"

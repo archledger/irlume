@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Bounded output collection for short observation helpers.
+//! Bounded output collection for short observation helpers, and the one
+//! process-wide setting a program must make before anything else starts.
 
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -350,11 +351,30 @@ impl Drop for ObservedChild {
     }
 }
 
+/// Keep ONNX Runtime's telemetry provider from being created in this process.
+///
+/// The runtime reads `ORT_DISABLE_TELEMETRY` once, when it initializes, and
+/// its events may begin before any API call could stop them, so a program
+/// calls this as the first statement of its `main`, before any thread exists
+/// (ADR-0044 §1). It overwrites whatever the variable held.
+pub fn deny_third_party_telemetry() {
+    std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn third_party_telemetry_is_denied_whatever_the_variable_held() {
+        let _guard = crate::testenv::lock();
+        std::env::set_var("ORT_DISABLE_TELEMETRY", "0");
+        super::deny_third_party_telemetry();
+        assert_eq!(std::env::var("ORT_DISABLE_TELEMETRY").as_deref(), Ok("1"));
+        std::env::remove_var("ORT_DISABLE_TELEMETRY");
+    }
 
     #[test]
     fn supplied_stdin_socket_remains_bidirectional() {

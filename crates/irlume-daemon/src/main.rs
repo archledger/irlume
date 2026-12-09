@@ -757,6 +757,8 @@ fn explicit_transport_note() -> Option<&'static str> {
 }
 
 fn main() {
+    // First, before any thread can load a runtime (ADR-0044 §1).
+    irlume_common::process::deny_third_party_telemetry();
     // Before any model, template or request is touched: no core dumps
     // (`disable_core_dumps`). A daemon that stays dumpable does not start:
     // face authentication is then unavailable and the password still works.
@@ -12153,6 +12155,21 @@ fn journal_safe(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_denies_third_party_telemetry_before_anything_else() {
+        let source = include_str!("main.rs");
+        let after = source.split("fn main() {").nth(1).expect("fn main");
+        let first = after
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//"))
+            .expect("a first statement");
+        assert_eq!(
+            first,
+            "irlume_common::process::deny_third_party_telemetry();"
+        );
+    }
 
     fn plain_reply(reason: &str) -> WorkerReply {
         WorkerReply {

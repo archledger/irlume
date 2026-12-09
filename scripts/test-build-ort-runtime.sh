@@ -23,7 +23,8 @@
 #     commit, one not checked out, or a checkout without them: exit 1
 #   - a library above the floors: exit 1, naming the floor; within them: 0
 #   - the smoke program sets the telemetry switch before it loads the
-#     runtime, and the build compiles the program without linking the runtime
+#     runtime, the build compiles the program without linking the runtime, and
+#     the program checks the entry a library gives before it uses it
 #   - an unknown mode and no argument: exit 2
 set -euo pipefail
 
@@ -261,6 +262,8 @@ check "the switch is set before the library is loaded" \
   "$(awk '/setenv\("ORT_DISABLE_TELEMETRY"/ { set = NR } /dlopen\(/ { load = NR } END { print (set && load && set < load) ? 1 : 0 }' "$smoke")" 1
 check "the build compiles the program without linking the runtime" \
   "$(grep -c -E '(^|[[:space:]])-lonnxruntime([[:space:]]|$)' "$inner")" 0
+check "the entry a library gives is checked before it is used" \
+  "$(awk '/[(]base == NULL/ { checked = NR } /base->GetApi\(24\)/ { used = NR } END { print (checked && used && checked < used) ? 1 : 0 }' "$smoke")" 1
 
 echo "== an unknown mode and no argument =="
 run "$inner" --check-nothing

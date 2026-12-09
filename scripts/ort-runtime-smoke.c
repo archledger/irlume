@@ -76,6 +76,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     base = get_api_base();
+    if (base == NULL || base->GetApi == NULL) {
+        fprintf(stderr, "ort-runtime-smoke: %s: OrtGetApiBase gives no API table\n", argv[1]);
+        return 1;
+    }
     api = base->GetApi(24);
     if (api == NULL) {
         fprintf(stderr, "ort-runtime-smoke: ONNX Runtime %s has no API level 24\n",

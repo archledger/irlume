@@ -61,7 +61,8 @@ Goals:
 - G5 Anyone can see what was built from which source with which recipe and
   toolchain, re-run the gates, and find the notices and the source of the
   parts whose licences require it: on the mirror release and inside every
-  package.
+  package. The inventory of 5.10 (8) is what shows that nothing compiled in
+  is missing from either.
 - G6 Every path by which a runtime reaches a package is gated, including the
   version override the packaging scripts keep.
 
@@ -126,9 +127,17 @@ Anti-goals (a failure even if it works):
   file. Microsoft pins vcpkg `2026.07.29` in the same file, and the registry
   baseline `84297877a7c1a155661ea562462f1b72fab080d1` in
   `cmake/vcpkg-configuration.json`. vcpkg fetches its own tools regardless:
-  in the trial CMake 4.4.0, ninja 1.13.2 and patchelf. So every input is fixed
-  by the one commit except the container image, Ubuntu's packages, PyPI,
-  Kitware's release and vcpkg's tools; the build records what it used (5.1).
+  in the trial CMake 4.4.0, ninja 1.13.2 and patchelf. So the source, its
+  submodules, vcpkg's ports and the Python versions the recipe pins are fixed
+  by the one commit; the recipe itself pins the container image by digest and
+  CMake by version and hash; and three things are neither fixed nor verified
+  before the build runs: Ubuntu's packages, `pip`, and the three Python
+  packages the recipe names without a version. The build records the tools
+  it used (5.1), and that is the accepted limit of its provenance, decided by
+  the maintainer on 2026-12-09: those run inside the build container, which
+  holds no credential, and what they could change is the archive, which is
+  then gated, digested and signed, and fetched by that digest by everything
+  that loads it. A rebuild is a deliberate act and gives a digest of its own.
 - **Root is refused.** `build.py` stops when it runs as root unless it is told
   to allow that. Microsoft's image builds as an ordinary user; so does this
   recipe, with no override.
@@ -289,7 +298,8 @@ broken check:
    same code: it sets the telemetry switch first, as every program does, then
    loads the library by its path with `dlopen`, as irlume loads it, asks for
    API level 24, creates an environment and a session from a shipped model,
-   and runs it once. Linked into the program, the runtime would be mapped
+   and runs it once; a library that gives no API table makes it refuse.
+   Linked into the program, the runtime would be mapped
    before `main` runs, and when it first read the switch would be its own
    affair: 1.32.0 reads it when its first environment is created, and the
    program does not depend on that. (The positive control of 5.10 is a
@@ -341,9 +351,15 @@ names no versioned libstdc++ symbol.
 ### 5.4 The gates: `scripts/check-ort-runtime.sh <archive or library>`
 
 Each is a hard failure naming itself, and each is applied to every ELF file
-in the archive: the library and the providers bridge. The gate lists every
-regular file below `lib/`, at any depth, and refuses a file or a directory
-it cannot read, and a link below `lib/` must lead to a file below it. The
+in the archive, wherever it is: the library and the providers bridge. The
+gate lists every regular file of the tree, at any depth, and refuses a file
+or a directory it cannot read, and a link in the tree must lead to a file in
+it. The lanes unpack the whole archive, and with Microsoft's library put
+where a header was, a gate that looked only below `lib/` passed the tree.
+And `lib/libonnxruntime.so`, the name every consumer loads, has to lead to
+the file that exports `OrtGetApiBase` (`runtime`): each file is checked
+against the lists its own soname names, so an ELF of another kind under that
+name would pass every other check and ship no runtime. The
 PPA lane ships the whole `lib/` directory, so gating the library alone would
 leave a file unchecked.
 
@@ -470,6 +486,9 @@ every consumer already addresses, so only versions and digests move:
 - `LICENSE`, `ThirdPartyNotices.txt`, `BUILD-INFO.txt`, and vcpkg's installed
   status file, which lists every port vcpkg installed, not only the ones
   compiled in.
+- `LICENCES.txt`, the inventory of 5.10 (8): the libraries the link was
+  given, each with its port, version and licence, and the component of
+  `ThirdPartyNotices.txt` that names it.
 - `SHA256SUMS` of all of these, and `SHA256SUMS.asc` signed with the release
   key, as the `tflite-runtime-v2.19.0` release is.
 
@@ -607,6 +626,13 @@ Before the mirror release is signed:
      written under the home directory.
    - Ours through irlume: the same, and no socket call that is not
      `AF_UNIX`.
+8. The inventory of licences, taken from the final build's tree before it is
+   removed: the libraries the link of the library was given, each with the
+   port that provided it, its version and licence, and the component of
+   `ThirdPartyNotices.txt` that names it. It is published as `LICENCES.txt`
+   beside the archive (5.6). A linked component the notices do not name, or
+   one under a licence that asks for more than notices, stops the release
+   before anything is signed and goes to the owner.
 
 After the release is published and before the pull request is pushed: the
 Debian container build and `nix build .#onnxruntime-bin`, which download from
@@ -825,7 +851,16 @@ Still open:
 - Whether the binaries of 1.29 to 1.31 honor `ORT_DISABLE_TELEMETRY`, and
   whether Arch's package turns the option on: no source or binary at hand.
   Layers 1 and 2 do not depend on either.
-- Not known: whether every statically linked port is named in
-  `ThirdPartyNotices.txt`; only Eigen's presence was checked. Whether any
-  default vcpkg port pulls curl transitively: the artifact gates would catch
-  it.
+- Read on 2026-12-09, before the final build: by the link list that
+  upstream's build gives the library
+  (`cmake/external/onnxruntime_external_deps.cmake`, lines 650 to 652) and
+  by the library's own strings, twelve external components are compiled
+  into it: Abseil, ONNX, Protocol Buffers, re2, FlatBuffers, nlohmann json,
+  date, Eigen, Boost's mp11, SafeInt, the Guidelines Support Library and
+  cpuinfo. Each is named in `ThirdPartyNotices.txt`, and by the licence of
+  the port that provided it, Eigen alone is under MPL 2.0; the others are
+  under Apache 2.0, BSD, MIT or Boost terms, which ask for notices and no
+  more.
+  The link line of the final build is the record (5.10 (8)).
+- Whether any default vcpkg port pulls curl transitively: the artifact gates
+  would catch it.

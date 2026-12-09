@@ -65,8 +65,9 @@ which blocked hosted CI until the dependency mirror was introduced.
    every ELF file of the archive.
 4. The archive is published on the dependency mirror
    `archledger/irlume-ci-assets`, signed, with its source snapshot, the
-   Eigen source compiled into it, the notices and a provenance file. Its
-   licence notices and provenance are installed beside the library in every
+   Eigen source compiled into it, the notices, a provenance file and an
+   inventory of what was compiled in and under which licence. Its licence
+   notices and provenance are installed beside the library in every
    package.
 5. Every lane that bundles the runtime gates what it unpacks, including an
    explicit version override.
@@ -87,9 +88,10 @@ moved embedding is a release decision.
   binaries of 1.29 to 1.31 that was not checked, and the loader's own setting
   holds there regardless.
 - irlume builds and publishes native code that runs inside the privileged
-  daemon. The build is not bit-reproducible: the recipe, the published digest
-  and the gates on the published file are the trust chain, as for the TFLite
-  runtime.
+  daemon. The build is not bit-reproducible, and Ubuntu's packages and three
+  Python packages of it are not pinned: the recipe, the
+  published digest and the gates on the published file are the trust chain,
+  as for the TFLite runtime.
 - A rebuild that imports or exports one new symbol, or needs one more
   library, fails its gate until the list is reviewed.
 - Arch packages keep using the distribution's `onnxruntime`.
@@ -112,6 +114,9 @@ moved embedding is a release decision.
 - `scripts/build-ort-runtime.sh`, covered by `scripts/test-build-ort-runtime.sh`.
 - `scripts/check-packaging-parity.sh`: one gate call per fetch call in every
   workflow, and a gate call in every lane that unpacks the archive.
+- The release's `LICENCES.txt`: every library the link of the final build
+  was given is named in `ThirdPartyNotices.txt`, and only Eigen is under a
+  licence that asks for its source.
 - The recorded numbers: `the_recognizer_embedding_of_a_fixed_input_has_not_moved`
   and `pad_vit_textured_fixture_frames_reproduce_recorded_scores` pass under
   the bundled runtime.

@@ -16,7 +16,7 @@
 - Build command: `python3 tools/ci_build/build.py --build_dir <work>/build --config Release --parallel <threads> --skip_submodule_sync --use_vcpkg --use_binskim_compliant_compile_flags --build_shared_lib --enable_lto --no_telemetry --skip_tests --target onnxruntime --target onnxruntime_providers_shared`.
 - Container: `docker.io/library/ubuntu@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9`, memory 16 GiB, default 8 threads, build as an ordinary user (uid 1001).
 - CMake 3.31.8: `https://github.com/kitware/cmake/releases/download/v3.31.8/cmake-3.31.8-linux-x86_64.tar.gz`, sha256 `630615d8e98ac33eba7fbe472626dff5c899c85af3c024585ae109166a6909d0`.
-- Python packages: `numpy==2.2.6`, `sympy==1.14`, `protobuf==6.33.6`, `onnx==1.23.2`, and `flatbuffers`, `packaging`, `psutil` unpinned but recorded.
+- Python packages: `numpy==2.2.6`, `sympy==1.14`, `protobuf==6.33.6`, `onnx==1.23.2`; `flatbuffers` and `packaging`, which upstream's own requirements file lists without a version, `psutil`, which it does not list, and `pip` itself are installed at whatever version the index serves on the day and recorded in `BUILD-INFO.txt`. That is the limit of the build's provenance, as the design's constraints state it and the maintainer accepted it on 2026-12-09: these run inside the build container, which holds no credential, and what they could change is the archive, which is then gated, digested and signed, and fetched by that digest.
 - Floors: `GLIBC_MAX="2.35"`, `GLIBCXX_MAX="3.4.30"`.
 - Gate 1 names (22), a floor that never changes and not a complete list of socket functions (gate 2 holds every other import, and a socket, name-resolution or event-poll function is added to a symbol list only by the owner's decision): accept4, bind, connect, freeaddrinfo, freeifaddrs, getaddrinfo, gethostname, getifaddrs, getpeername, getsockname, getsockopt, if_nametoindex, inet_pton, listen, poll, recv, recvfrom, select, send, sendto, setsockopt, socket.
 - Gate 3 strings (9): `events.data.microsoft.com`, `OneCollector`, `ORT_DISABLE_TELEMETRY`, `OneDsTelemetry`, `sqlite_master`, `mbedtls`, `CLIENT libcurl`, `SSL_CERT_FILE`, `Microsoft::Applications::Events`.
@@ -135,7 +135,10 @@ Checks, each asserting the exit status and, for a failure, that the first output
 | the same directory without the bridge's list | | exit 1, FAIL `imports-not-listed`, detail names the bridge |
 | the same directory with its runtime replaced by a text file under its name | | exit 1, FAIL `unpack`, detail `lib/libonnxruntime.so is missing or is not an ELF file` |
 | the same directory without its runtime and its two links | | exit 1, FAIL `unpack`, naming the library |
+| the same directory with the bridge's bytes under the runtime's name | | exit 1, FAIL `runtime`, detail names the file under the runtime's name |
 | the same directory, complete, packed as `onnxruntime-linux-x64-1.32.0.tgz` | | exit 0 |
+| the same directory with an ELF under `include/`, where a header was, that carries a telemetry marker | | exit 1, FAIL `telemetry-marker`, detail names the file under `include/` |
+| the same directory with a link under `include/` to a file outside the tree, and one to nothing | | exit 1, FAIL `unpack`, two lines: `is a link out of the tree` and `is a link to no file in the tree` |
 
 - [ ] **Step 3: Run the test to verify it fails**
 
@@ -146,7 +149,7 @@ Expected: exit 1, every case FAIL because `scripts/check-ort-runtime.sh` is not 
 
 Header as the other scripts (SPDX line, copyright line, a comment block stating what it checks and why, the usage). Then:
 
-1. One argument, else exit 2. Resolve it: a `.tgz` is unpacked with `tar -xzf` into a `mktemp -d` directory (removed on exit); a directory is used as is; a regular file is the only ELF to check. For an archive or a directory, `PROVENANCE`, `LICENSE` and `ThirdPartyNotices.txt` must exist at the top level (check `notices`), and the ELF files are the regular files under `lib/`, at any depth, whose first four bytes are `\x7fELF`; `lib/libonnxruntime.so`, the name every consumer loads, has to be an ELF file of the tree (`unpack`, `is missing or is not an ELF file`), or the lanes would ship no runtime; a file there that cannot be read fails (`unpack`, `cannot read`), and so does a directory the listing cannot read (`unpack`, `cannot list the files below lib/`); a link below `lib/` must lead to a file below it, a notice must be readable, and a list grep fails to read is reported and never taken for an empty answer.
+1. One argument, else exit 2. Resolve it: a `.tgz` is unpacked with `tar -xzf` into a `mktemp -d` directory (removed on exit); a directory is used as is; a regular file is the only ELF to check. For an archive or a directory, `PROVENANCE`, `LICENSE` and `ThirdPartyNotices.txt` must exist at the top level (check `notices`), and the ELF files are the regular files of the tree, at any depth, whose first four bytes are `\x7fELF`, for the lanes unpack the whole archive and an ELF must not escape by its place (with Microsoft's library put where a header was, the gate as it first was passed the tree); `lib/libonnxruntime.so`, the name every consumer loads, has to be an ELF file of the tree (`unpack`, `is missing or is not an ELF file`) that exports `OrtGetApiBase` (a rule of its own, `runtime`: `lib/libonnxruntime.so leads to <file>, which exports no OrtGetApiBase`), for each file is checked against the lists its own soname names and the bridge under that name passes every other check; a file that cannot be read fails (`unpack`, `cannot read`), and so does a directory the listing cannot read (`unpack`, `cannot list the files of the tree`); a link in the tree must lead to a file in it (`unpack`, `is a link out of the tree`, `is a link to no file in the tree`), a notice must be readable, and a list grep fails to read is reported and never taken for an empty answer.
 2. For each ELF: soname from `objdump -p` (`SONAME`), else the file name. Undefined symbols: `nm -D --undefined-only`, second column, `sort -u`. Defined symbols: `nm -D --defined-only`, third column, `@` and after removed, `VERS_` names dropped, `sort -u`.
 3. The seven gates in the order of the spec, each printing nothing on success and one `check-ort-runtime: FAIL <check>: <detail>` line on failure: `socket-import` (names without their version against the 22), `imports-not-listed` (a list file that is missing or cannot be read is a failure that says so, and so is a soname that names a path; up to 10 unlisted names in the detail), `telemetry-marker`, `telemetry-strings`, `needed-library`, `exports-not-listed` (a defined name on no list, and a listed name the library does not define), `hardening` (`readelf -d` shows `BIND_NOW`, or a `FLAGS_1` line with `NOW`; `readelf -lW` shows a `GNU_RELRO` segment; a `GNU_STACK` line exists and does not contain `E`).
 4. End with `check-ort-runtime: <file>: 7 checks ok` per ELF, and exit with 1 if any gate failed.
@@ -207,7 +210,7 @@ git commit -s -m "build(ort): add the gate for a bundled ONNX Runtime without te
 | above the libstdc++ floor | the stand-in names `GLIBC_2.35` and `GLIBCXX_3.4.32` | exit 1, output starts `refusing: GLIBCXX floor 3.4.32 exceeds supported maximum 3.4.30` |
 | a library within the floors | the stand-in names `GLIBC_2.34` and `GLIBCXX_3.4.30` | exit 0 |
 | a library that names no versioned libstdc++ symbol | the stand-in prints no `GLIBCXX_` line, as the archive's providers bridge names none; `--check-floors` on an empty file | exit 0: within the floors, and not a library the check could not read |
-| the smoke program | its source, and the build script's | the switch is set before the library is loaded; the build compiles the program without linking the runtime (`-ldl`, no `-lonnxruntime`) |
+| the smoke program | its source, and the build script's | the switch is set before the library is loaded; the build compiles the program without linking the runtime (`-ldl`, no `-lonnxruntime`); the table a library gives is checked before it is used |
 | unknown mode, no argument | `bash scripts/build-ort-runtime.sh --check-nothing`, then with no argument | exit 2 |
 
 - [ ] **Step 2: Run the test to verify it fails**
@@ -232,7 +235,7 @@ Constants at the top, each on one line: `ORT_TAG="v1.32.0"`, `ORT_COMMIT`, `ORT_
 - As that user it follows the nine steps of the design's section 5.1: clone (`--depth 1 --branch "$ORT_TAG"`) into `<work>/src`, afresh for every run (a checkout left behind by an earlier run is removed); the unmodified check, which counts files the commit does not hold, and the pin check; `git submodule update --init --depth 1` of `ORT_SUBMODULES`, then their status checked and their commits recorded; on a fresh `<work>/build`, `(cd src && /usr/bin/time -v python3 tools/ci_build/build.py <flags>)` with the flags of Global Constraints, output in `<work>/build.log`; the build-tree checks of step 4; the archive of step 5, taken from `build/Release` (`libonnxruntime.so`, its link, `libonnxruntime.so.1.32.0`, `libonnxruntime_providers_shared.so`, `libonnxruntime.pc` as `lib/pkgconfig/`, `onnxruntimeConfig.cmake`, `onnxruntimeConfigVersion.cmake`, and `onnxruntimeTargets.cmake` with `onnxruntimeTargets-release.cmake` from `CMakeFiles/Export/*/`, as `lib/cmake/onnxruntime/`) and from the source's `include/onnxruntime/` (the 15 names under `core/session/` that upstream ships, `core/providers/cpu/cpu_provider_factory.h`, `core/framework/provider_options.h`, all at the top of `include/`; `core/providers/custom_op_context.h` and `core/providers/resource.h` under `include/core/providers/`), plus `LICENSE`, `ThirdPartyNotices.txt`, `VERSION_NUMBER`, `GIT_COMMIT_ID` and `PROVENANCE` (five lines: built by irlume from the unmodified upstream source; the commit; the flag; the mirror's address of the source snapshot; the recipe's path in the irlume repository). It refuses when the staged paths are not exactly the 33 of Global Constraints.
 - Step 6: the floors on every ELF file under the staged `lib/`, the bridge beside the library, then the gate, which reads the lists beside itself and from nowhere else: `bash "$(dirname "$0")/check-ort-runtime.sh" "<work>/stage/onnxruntime-linux-x64-1.32.0"` (the gate takes the archive's top directory).
 - Step 7: pack with `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@<commit time>"` through `gzip -9n` into `<work>/out/onnxruntime-linux-x64-1.32.0.tgz`, pack a second time into `<work>/second.tgz`, and refuse when the two differ. `BUILD-INFO.txt` holds everything the design's step 7 lists.
-- Step 8: unpack the packed archive into `<work>/smoke`, run the gate on `<work>/smoke/onnxruntime-linux-x64-1.32.0`, compile `scripts/ort-runtime-smoke.c` against its headers (`cc -O2 -Wall -Wextra -Werror`, `-I<smoke>/<archive>/include -ldl`) without linking the runtime, and run it with a fresh empty `HOME` on `<smoke>/<archive>/lib/libonnxruntime.so` and `/models/glintr100.onnx`. The program sets the switch, then loads the library by its path with `dlopen` and asks for API level 24: linked into the program, the runtime would be mapped before `main` runs, and when it first read the switch would be its own affair.
+- Step 8: unpack the packed archive into `<work>/smoke`, run the gate on `<work>/smoke/onnxruntime-linux-x64-1.32.0`, compile `scripts/ort-runtime-smoke.c` against its headers (`cc -O2 -Wall -Wextra -Werror`, `-I<smoke>/<archive>/include -ldl`) without linking the runtime, and run it with a fresh empty `HOME` on `<smoke>/<archive>/lib/libonnxruntime.so` and `/models/glintr100.onnx`. The program sets the switch, then loads the library by its path with `dlopen` and asks for API level 24: linked into the program, the runtime would be mapped before `main` runs, and when it first read the switch would be its own affair. It refuses, with exit 1, a library that gives no table or one without `GetApi`; the pointers in the table that `GetApi(24)` gives are the contract of API level 24 in the header it is compiled against.
 - Step 9: copy the Eigen archive from `build/vcpkg/downloads/libeigen-*.tar.gz` and `build/Release/vcpkg_installed/vcpkg/status` as `vcpkg-status` into `out/`.
 - Last line: the archive's sha256.
 
@@ -475,7 +478,7 @@ git commit -s -m "fix: the auth and daemon test helpers set the telemetry switch
 - `scripts/README.md`: the rows say "the archive" and do not spell its file name, which the parity script's last rule would otherwise require to be checked against a digest. In the build table, rows for `build-ort-runtime.sh` (what it builds, from which commit, with which flag, and that its output is not bit-reproducible) and `build-ort-runtime-container.sh`; in the checks table, rows for `check-ort-runtime.sh` (the seven gates, every ELF, called by the build, by CI and by the lanes), `test-check-ort-runtime.sh` and `test-build-ort-runtime.sh`.
 - `AGENTS.md`: one row in "When you touch": `scripts/check-ort-runtime.sh`, `scripts/build-ort-runtime*.sh` or `scripts/ort-runtime-symbols/` also run `bash scripts/test-check-ort-runtime.sh && bash scripts/test-build-ort-runtime.sh`.
 - `CHANGELOG.md`: under `## [Unreleased]`, a `### Changed` section with one bullet: no irlume program enables telemetry in an ONNX Runtime, whichever runtime it loads; the loader commits the environment with telemetry disabled and `irlume` and `irlumed` set `ORT_DISABLE_TELEMETRY=1` before the library can initialize; the pinned `ort` binding enabled the events by default (ADR-0044 §1).
-- `docs/security/THREAT_MODEL.md`, in the list that holds "No network calls in the auth loop" (line 20): one bullet saying that no irlume program enables telemetry in an ONNX Runtime, whichever runtime it loads: every program disables the provider's events in the environment it commits, `irlume`, `irlumed` and the tests of the three crates that load a model set the runtime's switch before it can initialize (ADR-0044 §1). This pull request still bundles Microsoft's official 1.28.1, and the bullet does not say otherwise.
+- `docs/security/THREAT_MODEL.md`, in the list that holds "No network calls in the auth loop" (line 20): one bullet saying that no irlume program enables telemetry in an ONNX Runtime, whichever runtime it loads: every program disables the provider's events in the environment it commits, `irlume`, `irlumed` and the tests of the three crates that load a model set the runtime's switch before it can initialize (ADR-0044 §1); the examples under `crates/irlume-auth/examples` do not set it, and none of them is shipped. This pull request still bundles Microsoft's official 1.28.1, and the bullet does not say otherwise.
 - `docs/architecture/DEVELOPMENT.md`, at the end of "ONNX runtime (non-Nix)" (after line 118's code block): a paragraph naming `ORT_DISABLE_TELEMETRY` and saying what sets it and why.
 
 - [ ] **Step 3: Run the checks these files need**
@@ -504,8 +507,8 @@ Open the pull request from the template. Under Testing list the commands of Step
 
 - [ ] **Step 1: Build**
 
-After pull request 2 merges: `git -C /home/wisbfime/archledger-gp/irlume fetch origin main`, a linked worktree at `origin/main` under `/home/wisbfime/.local-tasks/irlume-ort-132-20261209/final-src`, `bash scripts/fetch-models.sh` there, then `bash scripts/build-ort-runtime-container.sh /home/wisbfime/.local-tasks/irlume-ort-132-20261209/final 8` from that worktree. The host must have 16 GiB free for the container; check `free -g` first and wait for other work to finish.
-Expected: exit 0; the last line is the sha256 of `out/onnxruntime-linux-x64-1.32.0.tgz`; about 35 minutes.
+After pull request 2 merges: `git -C /home/wisbfime/archledger-gp/irlume fetch origin main`, a linked worktree at `origin/main` under `/home/wisbfime/.local-tasks/irlume-ort-132-20261209/final-src`, `bash scripts/fetch-models.sh` there, then `bash scripts/build-ort-runtime-container.sh /home/wisbfime/.local-tasks/irlume-ort-132-20261209/final 4` from that worktree: the rehearsal took 30 minutes with 4 threads, as the trial did with 8, and peaked at 10.33 GiB. The host must have 16 GiB free, the wrapper's cap for the container; check `free -g` first and wait for other work to finish.
+Expected: exit 0; the last line is the sha256 of `out/onnxruntime-linux-x64-1.32.0.tgz`; about 30 minutes.
 
 - [ ] **Step 2: Verify the result against the committed lists and the trial**
 
@@ -518,6 +521,7 @@ Expected: `2 passed`. The two tests print their numbers only through the throwaw
 - [ ] **Step 3: Record**
 
 Write the commit built from, the sha256, the sizes, `BUILD-INFO.txt` and the gate output into the evidence on the share (`/mnt/archledger-gp/artifacts/irlume/2026-12-09-onnxruntime-1.32.0-upgrade/final-build/`).
+The work directory stays as it is until the inventory of licences (Task 11, Step 6) is taken from its build tree.
 
 ---
 
@@ -616,6 +620,8 @@ git commit -s -m "ci(ort): gate every fetched ONNX Runtime and cover coverage.ym
 - `packaging/ppa/debian/rules`, before `cp -a ort-prebuilt/lib ...`: `bash scripts/check-ort-runtime.sh ort-prebuilt`.
 - The spec, in `%prep` after `tar -xzf %{SOURCE1}`: `bash scripts/check-ort-runtime.sh onnxruntime-linux-x64-%{ort_ver}`.
 
+What Fedora and Nix install is the library alone, as it is today with Microsoft's archive, which ships the bridge beside it too. Nothing in a package loads the bridge: the CPU provider is part of the library, and the bridge is for a provider built as a library of its own, which irlume does not load. Shown against the archive of the rehearsal: with the bridge removed from the tree, the smoke program and `irlume eval` create their session and run, and neither opens a file naming the bridge.
+
 - [ ] **Step 2: Ship the notices beside the library**
 
 - `nfpm.yaml`: three entries after the `lib/` one, `../../.deb-staging/onnxruntime/LICENSE`, `ThirdPartyNotices.txt` and `PROVENANCE` to `/opt/irlume/onnxruntime/<name>`.
@@ -709,9 +715,17 @@ If the positive control writes neither file under its home, the trace proves not
 
 Measured once this way, on 2026-12-09, against the archive of the rehearsal (the branch of #1513 at `a52455b0`): the two files under the control's home, 30 attempts to connect in the held control, and through irlume, for Microsoft's 1.32.0 and for ours alike, nothing under the home and no network call. The repository gate and the numbers of this task were run against the same archive then as well, and are recorded in the handoff.
 
-- [ ] **Step 6: Record**
+- [ ] **Step 6: The inventory of licences**
 
-Write all outputs to `/mnt/archledger-gp/artifacts/irlume/2026-12-09-onnxruntime-1.32.0-upgrade/validation/`.
+Taken from the final build's work directory before it is removed (Task 6, Step 3). Four records: the ninja files of the build hold the link command of `libonnxruntime.so`, whose `LINK_LIBRARIES` name every library the link was given; `out/vcpkg-status` names every port vcpkg installed with its version; for an installed port, `vcpkg_installed/x64-linux/share/<port>/copyright` holds the licence text vcpkg installed with it, where the port provides one; and `ThirdPartyNotices.txt` names its components, each after a rule of underscores.
+
+Write `LICENCES.txt`: one line per library the link was given, with the port that provides it and its version, its licence, and the component of `ThirdPartyNotices.txt` that names it; then the ports vcpkg installed that no link was given, each with the reason it is there (tests, Python bindings, a provider not built, vcpkg's own).
+
+Expected, from the reading of 2026-12-09 on the inputs of the trial and the rehearsal: twelve components are linked, Abseil, ONNX, Protocol Buffers, re2, FlatBuffers, nlohmann json, date, Eigen, Boost's mp11, SafeInt, the Guidelines Support Library and cpuinfo; each is named in the notices; Eigen alone is under MPL 2.0, whose source the release publishes. A linked component the notices do not name, or one under a licence that asks for more than notices, stops the release: it goes to the owner before Task 12, and nothing is signed.
+
+- [ ] **Step 7: Record**
+
+Write all outputs to `/mnt/archledger-gp/artifacts/irlume/2026-12-09-onnxruntime-1.32.0-upgrade/validation/`, and `LICENCES.txt` also to `final/out/`, for the release directory of Task 12.
 
 ### Task 12: Sign, draft, verify, publish, then the lanes and the pull request
 
@@ -719,7 +733,7 @@ Performed by the agent the owner answered, never by a subagent. Each of the thre
 
 - [ ] **Step 1: Assemble the release directory**
 
-From `final/out/`: the archive, `BUILD-INFO.txt`, the Eigen archive, vcpkg's `status` file, `SOURCE-ACCESS.md` (the text of the 1.28.1 release's file, rewritten for irlume's build: the unmodified commit, the flag, where each companion file came from, that it is not Microsoft's binary), the source snapshot `onnxruntime-fab30a46491a40f5e4c968b80e8a59acbbb91b53.tar.gz` (GitHub's archive of the commit, downloaded once and kept), `LICENSE`, `ThirdPartyNotices.txt`; then `sha256sum` of all of them, names sorted, as `SHA256SUMS`. Also the release notes: what it is, that it is not an Irlume application release, and how to verify.
+From `final/out/`: the archive, `BUILD-INFO.txt`, the Eigen archive, vcpkg's `status` file, `LICENCES.txt` (the inventory of Task 11, Step 6), `SOURCE-ACCESS.md` (the text of the 1.28.1 release's file, rewritten for irlume's build: the unmodified commit, the flag, where each companion file came from, that it is not Microsoft's binary), the source snapshot `onnxruntime-fab30a46491a40f5e4c968b80e8a59acbbb91b53.tar.gz` (GitHub's archive of the commit, downloaded once and kept), `LICENSE`, `ThirdPartyNotices.txt`; then `sha256sum` of all of them, names sorted, as `SHA256SUMS`. Also the release notes: what it is, that it is not an Irlume application release, and how to verify.
 
 - [ ] **Step 2: Approval 1, then sign**
 

@@ -160,6 +160,9 @@ fn probability(logits: &[f32], class: usize) -> f64 {
 #[test]
 #[ignore = "requires the private pinned payload and both shipped runtimes in an isolated root"]
 fn backend_litert_reports_synthetic_numerical_comparison() {
+    // Run alone, this would be the first load of the runtime in its process:
+    // the helper sets the telemetry switch before any session does.
+    crate::model_tests::ort_init();
     use ort::value::TensorRef;
 
     let VerifiedLiteRtPayload {

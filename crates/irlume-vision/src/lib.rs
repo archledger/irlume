@@ -1422,10 +1422,10 @@ mod onnx {
         /// test helper sets it. A test that builds a session without a model
         /// loader has to call the helper first, or it can be the one that
         /// initializes the runtime, before the switch is there. No output
-        /// shows the order, so the source is checked.
+        /// shows the order, so the source is checked: in every file of the
+        /// crate, since a test outside this one builds a session too.
         #[test]
         fn a_session_is_not_built_before_the_test_helper_ran() {
-            let source = include_str!("lib.rs");
             // Split so this test's own text never matches.
             let session = [
                 concat!("build_sess", "ion(&"),
@@ -1433,9 +1433,57 @@ mod onnx {
                 concat!("comparison_", "session("),
             ];
             let helper = concat!("ort_", "init()");
-            let lines: Vec<&str> = source.lines().collect();
             let mut checked = 0;
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            for file in rust_files_below(&root) {
+                let source = std::fs::read_to_string(&file).expect("the source of this crate");
+                for (function, body) in test_functions_of(&source) {
+                    if let Some((at, _)) = session
+                        .iter()
+                        .filter_map(|n| body.find(n).map(|at| (at, *n)))
+                        .min()
+                    {
+                        checked += 1;
+                        let first = body.find(helper).unwrap_or(usize::MAX);
+                        assert!(
+                            first < at,
+                            "{} in {} builds a session before the test helper ran",
+                            function,
+                            file.strip_prefix(&root).unwrap_or(&file).display()
+                        );
+                    }
+                }
+            }
+            assert!(
+                checked >= 1,
+                "no test builds a session without a model loader any more"
+            );
+        }
+
+        /// Every Rust file below `dir`, in a stable order.
+        fn rust_files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+            fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+                for entry in std::fs::read_dir(dir).expect("a directory of this crate") {
+                    let path = entry.expect("an entry of this crate").path();
+                    if path.is_dir() {
+                        walk(&path, out);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        out.push(path);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(dir, &mut out);
+            out.sort();
+            out
+        }
+
+        /// The name and the body of every test function in `source`, from the
+        /// line after its first to the brace that closes it.
+        fn test_functions_of(source: &str) -> Vec<(&str, String)> {
+            let mut found = Vec::new();
             let mut depth = 0usize;
+            let lines: Vec<&str> = source.lines().collect();
             for (i, line) in lines.iter().enumerate() {
                 match line.trim() {
                     "#[test]" => depth = 1,
@@ -1453,29 +1501,13 @@ mod onnx {
                                 !(l.trim() == "}" && l.len() - l.trim_start().len() == indent)
                             })
                             .collect();
-                        let text = body.join("\n");
-                        if let Some((at, _)) = session
-                            .iter()
-                            .filter_map(|n| text.find(n).map(|at| (at, *n)))
-                            .min()
-                        {
-                            checked += 1;
-                            let first = text.find(helper).unwrap_or(usize::MAX);
-                            assert!(
-                                first < at,
-                                "{} builds a session before the test helper ran",
-                                line.trim()
-                            );
-                        }
+                        found.push((line.trim(), body.join("\n")));
                     }
                     _ if depth == 2 => {}
                     _ => depth = 0,
                 }
             }
-            assert!(
-                checked >= 1,
-                "no test builds a session without a model loader any more"
-            );
+            found
         }
     }
 

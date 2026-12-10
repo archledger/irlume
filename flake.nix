@@ -63,6 +63,7 @@
           installPhase = ''
             runHook preInstall
             mkdir -p $out/lib $out/share/onnxruntime
+            # The providers bridge is left out on purpose: nothing in irlume loads it.
             cp -a lib/libonnxruntime.so* $out/lib/
             cp LICENSE ThirdPartyNotices.txt PROVENANCE $out/share/onnxruntime/
             runHook postInstall

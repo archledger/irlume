@@ -189,6 +189,8 @@ install -Dm0644 packaging/lightdm/50-irlume-pam.conf %{buildroot}%{_unitdir}/lig
 # Bundled onnxruntime runtime + a drop-in pointing ORT_DYLIB_PATH at it (cp -a
 # to preserve the .so version symlinks).
 install -d %{buildroot}%{_datadir}/%{name}/onnxruntime/lib
+# The providers bridge (libonnxruntime_providers_shared.so) is left out on
+# purpose: nothing in irlume loads it.
 cp -a onnxruntime-linux-x64-%{ort_ver}/lib/libonnxruntime.so* %{buildroot}%{_datadir}/%{name}/onnxruntime/lib/
 install -m0644 onnxruntime-linux-x64-%{ort_ver}/LICENSE %{buildroot}%{_datadir}/%{name}/onnxruntime/LICENSE
 install -m0644 onnxruntime-linux-x64-%{ort_ver}/ThirdPartyNotices.txt %{buildroot}%{_datadir}/%{name}/onnxruntime/ThirdPartyNotices.txt

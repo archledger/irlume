@@ -636,8 +636,12 @@ ORT_GATED_LANES=(
   nix/module.nix
 )
 for lane in "${ORT_GATED_LANES[@]}"; do
-  if grep -Fq 'scripts/check-ort-runtime.sh' < <(uncommented "$lane"); then
-    printf '  ok    %-42s calls scripts/check-ort-runtime.sh\n' "$lane"
+  # The call itself, `bash <path>/check-ort-runtime.sh <argument>`, and not a
+  # line that names the script: the Nix derivations also copy it beside its
+  # lists, and that line alone passed this rule with no call in the file.
+  if grep -E -q -- '^[[:space:]]*bash[[:space:]]+"?([^"[:space:]]*/)?check-ort-runtime\.sh"?[[:space:]]+"?[^"[:space:]]+"?' \
+    < <(uncommented "$lane"); then
+    printf '  ok    %-42s runs scripts/check-ort-runtime.sh on what it unpacks\n' "$lane"
   else
     printf '  MISS  %-42s must call scripts/check-ort-runtime.sh\n' "$lane"
     fail=1

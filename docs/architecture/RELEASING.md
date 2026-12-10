@@ -25,9 +25,13 @@ carries that release's version label.
    not close check 2. Record in the handoff which runner ran each hardware
    job. Fork PR jobs stay hosted.
 4. Build the actual Debian, Arch, Fedora and Nix outputs for the channels being
-   released. Inspect package contents, ownership, runtime dependencies and version
-   metadata. The recipe parity script checks declarations; it does not replace
-   inspecting built artifacts or running installation transactions.
+   released. Build the Arch release packages (`irlume` and `irlume-kcm`) with
+   `bash packaging/arch/build-arch-container.sh` rather than host `makepkg`, so
+   `.BUILDINFO` uses a fixed `/build` path, sets a real `packager`, and lists
+   only the clean container's packages rather than the build host's package
+   inventory. Inspect package contents, ownership, runtime dependencies and
+   version metadata. The recipe parity script checks declarations; it does not
+   replace inspecting built artifacts or running installation transactions.
 5. Reread the `AGENTS.md` files against the changes since the previous release.
    CI checks their paths, links and gate commands, not their rules, test lanes
    or versions (MSRV, ONNX Runtime, the fuzz nightly, the models release).

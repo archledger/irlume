@@ -360,6 +360,9 @@ jobs:
       - name: Universal Debian source and timestamp regressions
         run: bash scripts/test-deb-container-build.sh
 
+      - name: Arch container release build regressions
+        run: bash scripts/test-arch-container-build.sh
+
       - name: Package service hook and state preservation regressions
         run: |
           # Ubuntu ships vercmp in makepkg, a recommendation of pacman-package-manager.

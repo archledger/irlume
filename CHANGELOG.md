@@ -23,6 +23,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- `packaging/arch/build-arch-container.sh` builds the Arch release packages
+  (`irlume` and `irlume-kcm`) from `packaging/arch/PKGBUILD` inside a clean,
+  digest-pinned `archlinux:base-devel` container under `/build`, with a real
+  `packager` and only the recipe's dependencies installed, so published Arch
+  `.BUILDINFO` metadata no longer records the build account's `/home/` path,
+  `Unknown Packager`, or the build host's installed package list (#1525).
+
 - The Arch recipes (`packaging/arch/PKGBUILD` and the generated
   `irlume-git` recipe) map the home directory and the source checkout to
   `/build` with rustc's `--remap-path-prefix`, so `irlume`, `irlumed`, the

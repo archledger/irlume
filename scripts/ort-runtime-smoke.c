@@ -55,6 +55,7 @@ int main(int argc, char **argv) {
     enum ONNXTensorElementDataType element;
     const OrtApiBase *base = NULL;
     const OrtApiBase *(*get_api_base)(void) = NULL;
+    const char *version = NULL;
     void *library = NULL;
 
     if (argc != 3) {
@@ -76,17 +77,21 @@ int main(int argc, char **argv) {
         return 1;
     }
     base = get_api_base();
-    if (base == NULL || base->GetApi == NULL) {
+    if (base == NULL || base->GetApi == NULL || base->GetVersionString == NULL) {
         fprintf(stderr, "ort-runtime-smoke: %s: OrtGetApiBase gives no API table\n", argv[1]);
+        return 1;
+    }
+    version = base->GetVersionString();
+    if (version == NULL) {
+        fprintf(stderr, "ort-runtime-smoke: %s: GetVersionString gives no version\n", argv[1]);
         return 1;
     }
     api = base->GetApi(24);
     if (api == NULL) {
-        fprintf(stderr, "ort-runtime-smoke: ONNX Runtime %s has no API level 24\n",
-                base->GetVersionString());
+        fprintf(stderr, "ort-runtime-smoke: ONNX Runtime %s has no API level 24\n", version);
         return 1;
     }
-    printf("ort-runtime-smoke: ONNX Runtime %s, API level 24\n", base->GetVersionString());
+    printf("ort-runtime-smoke: ONNX Runtime %s, API level 24\n", version);
 
     CHECK(api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "irlume-smoke", &env));
     CHECK(api->CreateSessionOptions(&options));

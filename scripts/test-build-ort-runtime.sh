@@ -24,7 +24,8 @@
 #   - a library above the floors: exit 1, naming the floor; within them: 0
 #   - the smoke program sets the telemetry switch before it loads the
 #     runtime, the build compiles the program without linking the runtime, and
-#     the program checks the entry a library gives before it uses it
+#     the program checks the entry a library gives before it uses it, its
+#     version call included
 #   - an unknown mode and no argument: exit 2
 set -euo pipefail
 
@@ -264,6 +265,10 @@ check "the build compiles the program without linking the runtime" \
   "$(grep -c -E '(^|[[:space:]])-lonnxruntime([[:space:]]|$)' "$inner")" 0
 check "the entry a library gives is checked before it is used" \
   "$(awk '/[(]base == NULL/ { checked = NR } /base->GetApi\(24\)/ { used = NR } END { print (checked && used && checked < used) ? 1 : 0 }' "$smoke")" 1
+check "the version call of the table is checked before it is used" \
+  "$(awk '/GetVersionString == NULL/ { checked = NR } /base->GetVersionString\(\)/ { used = NR } END { print (checked && used && checked < used) ? 1 : 0 }' "$smoke")" 1
+check "a null version string is checked before it is printed" \
+  "$(awk '/version == NULL/ { checked = NR } /ONNX Runtime %s/ && !used { used = NR } END { print (checked && used && checked < used) ? 1 : 0 }' "$smoke")" 1
 
 echo "== an unknown mode and no argument =="
 run "$inner" --check-nothing

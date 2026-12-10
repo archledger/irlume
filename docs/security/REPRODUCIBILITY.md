@@ -164,12 +164,14 @@ machine and compare those digests.
 1. **Release packages.** Download the release assets, `SHA256SUMS` and its
    detached `SHA256SUMS.asc`, then run
    `python3 scripts/verify-release-assets.py <asset-dir>` (it needs
-   GnuPG, `dpkg-deb`, `tar` with zstd support, the separate `zstd`
-   executable for the Arch assets, and `rpm` when an RPM
-   asset is present) to check the signature and coverage. A historical
-   release may need the verifier's conditional options: `--require deb`
-   when it has no Arch asset, and `--allow-no-metadata` when it predates
-   the SBOM/VEX policy (the script's `--help` states the defaults). Check out the
+   GnuPG, `dpkg-deb`, `zstd` for Arch assets, and `rpm` with `rpm2cpio`
+   when an RPM asset is present) to check the signature, coverage,
+   package structure and absence of builder `/home/` paths in ELF binaries
+   and Arch `.BUILDINFO`. A historical release may need the verifier's
+   conditional options: `--require deb` when it has no Arch asset,
+   `--allow-no-metadata` when it predates the SBOM/VEX policy, and
+   `--allow-builder-paths` when it predates the clean-builder policy (the
+   script's `--help` states the defaults). Check out the
    release tag you are comparing first: another revision represents a
    different artifact. For tags with the snapshot-based recipe, run
    `bash packaging/debian/build-deb-container.sh` from a clean committed

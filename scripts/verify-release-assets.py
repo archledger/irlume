@@ -3,9 +3,10 @@
 # Copyright the irlume contributors.
 """Verify a complete downloaded release; optionally emit SLSA subjects.
 
-Requires GnuPG, dpkg-deb, tar/zstd, and rpm if an RPM is present. Packages are
-inspected, never installed or executed. Missing assets always fail, including
-manual finalization. Python 3.11+; no third-party Python dependencies.
+Requires GnuPG, dpkg-deb, zstd, and rpm (with rpm2cpio) if an RPM is present.
+Packages are inspected, never installed or executed. Missing assets always
+fail, including manual finalization. Python 3.11+; no third-party Python
+dependencies.
 """
 import argparse
 import base64
@@ -13,8 +14,10 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 from release_sbom import validate_sbom
@@ -22,6 +25,14 @@ from release_sbom import validate_sbom
 ROOT = Path(__file__).resolve().parent.parent
 FINGERPRINT = "F35053398E3C80FE20891B82C10B8492BD7F30C6"
 LINE = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)")
+ELF_MAGIC = b"\x7fELF"
+HOME_PATH_BYTES = b"/home/"
+HOME_PATH_REDACT = re.compile(r"(^|/)home/[^\s/\"':;,)}\]>]+")
+SCAN_CHUNK_BYTES = 1024 * 1024
+MAX_BUILDINFO_BYTES = 10 * 1024 * 1024
+CPIO_NEWC_MAGICS = {b"070701", b"070702"}
+CPIO_HEADER_SIZE = 110
+CPIO_MAX_NAME_SIZE = 65536
 
 
 def regular(path):
@@ -36,6 +47,216 @@ def command(args, failure):
     return result.stdout
 
 
+def redact_home(text):
+    return HOME_PATH_REDACT.sub(r"\1home/<redacted>", text)
+
+
+def format_elf_finding(member_name, count):
+    clean_name = redact_home(member_name.removeprefix("./"))
+    noun = "match" if count == 1 else "matches"
+    return f"{clean_name} ({count} /home/ {noun})"
+
+
+def read_exact(stream, size):
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise EOFError("unexpected end of stream")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def skip_exact(stream, size):
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(min(SCAN_CHUNK_BYTES, remaining))
+        if not chunk:
+            raise EOFError("unexpected end of stream")
+        remaining -= len(chunk)
+
+
+def count_home_paths(stream, remaining=None):
+    """Count non-overlapping b'/home/' occurrences in bounded memory."""
+    needle = HOME_PATH_BYTES
+    overlap = len(needle) - 1
+    tail = b""
+    count = 0
+    while True:
+        if remaining is not None:
+            if remaining == 0:
+                break
+            chunk = stream.read(min(SCAN_CHUNK_BYTES, remaining))
+            if not chunk:
+                raise EOFError("unexpected end of archive entry")
+            remaining -= len(chunk)
+        else:
+            chunk = stream.read(SCAN_CHUNK_BYTES)
+            if not chunk:
+                break
+        buf = tail + chunk
+        pos = 0
+        while True:
+            idx = buf.find(needle, pos)
+            if idx < 0:
+                break
+            count += 1
+            pos = idx + len(needle)
+        tail = buf[max(pos, len(buf) - overlap):]
+    return count
+
+
+def inspect_buildinfo(raw, failure):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(failure + " (non-UTF-8 .BUILDINFO)") from error
+    seen_builddir = False
+    seen_startdir = False
+    findings = []
+
+    def record(item):
+        if item not in findings:
+            findings.append(item)
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        key, sep, value = line.partition("=")
+        if sep:
+            key = key.strip()
+            value = value.strip()
+            if key == "builddir" and value:
+                seen_builddir = True
+            elif key == "startdir" and value:
+                seen_startdir = True
+            if key in {"builddir", "startdir"}:
+                if value == "/home" or "/home/" in value:
+                    record(f".BUILDINFO {key}")
+            elif "/home/" in line:
+                label = redact_home(key) if key else f"line {lineno}"
+                record(f".BUILDINFO {label}")
+        elif "/home/" in line:
+            record(f".BUILDINFO line {lineno}")
+    if not seen_builddir:
+        raise ValueError(failure + " (missing builddir in .BUILDINFO)")
+    if not seen_startdir:
+        raise ValueError(failure + " (missing startdir in .BUILDINFO)")
+    return findings
+
+
+def inspect_tar_stream(args, failure, *, require_arch_metadata=False, check_builder_paths=True):
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    seen_pkginfo = False
+    seen_buildinfo = False
+    findings = []
+    try:
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+                for member in archive:
+                    if not member.isreg():
+                        continue
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        continue
+                    if require_arch_metadata and member.name in {".PKGINFO", "./.PKGINFO"}:
+                        seen_pkginfo = True
+                        continue
+                    if require_arch_metadata and member.name in {".BUILDINFO", "./.BUILDINFO"}:
+                        if member.size > MAX_BUILDINFO_BYTES:
+                            raise ValueError(failure + " (.BUILDINFO too large)")
+                        seen_buildinfo = True
+                        buildinfo_findings = inspect_buildinfo(stream.read(), failure)
+                        if check_builder_paths:
+                            for item in buildinfo_findings:
+                                if item not in findings:
+                                    findings.append(item)
+                        continue
+                    if not check_builder_paths or member.size < len(ELF_MAGIC):
+                        continue
+                    if stream.read(len(ELF_MAGIC)) != ELF_MAGIC:
+                        continue
+                    matches = count_home_paths(stream)
+                    if matches:
+                        findings.append(format_elf_finding(member.name, matches))
+            while proc.stdout.read(SCAN_CHUNK_BYTES):
+                pass
+        except (tarfile.TarError, EOFError, OSError) as error:
+            raise ValueError(failure) from error
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdout.close()
+        proc.wait()
+        raise
+    proc.stdout.close()
+    if proc.wait():
+        raise ValueError(failure)
+    if require_arch_metadata:
+        if not seen_pkginfo:
+            raise ValueError(failure + " (missing .PKGINFO)")
+        if not seen_buildinfo:
+            raise ValueError(failure + " (missing .BUILDINFO)")
+    return findings
+
+
+def inspect_rpm_stream(path, failure, *, check_builder_paths=True):
+    proc = subprocess.Popen(["rpm2cpio", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    findings = []
+    saw_trailer = False
+    try:
+        try:
+            stream = proc.stdout
+            while True:
+                header = read_exact(stream, CPIO_HEADER_SIZE)
+                if header[:6] not in CPIO_NEWC_MAGICS:
+                    raise ValueError(failure + " (unsupported CPIO archive header)")
+                try:
+                    mode = int(header[14:22], 16)
+                    filesize = int(header[54:62], 16)
+                    namesize = int(header[94:102], 16)
+                except ValueError as error:
+                    raise ValueError(failure) from error
+                if namesize == 0 or namesize > CPIO_MAX_NAME_SIZE:
+                    raise ValueError(failure + " (invalid CPIO entry name length)")
+                raw_name = read_exact(stream, namesize)
+                name_pad = (-(CPIO_HEADER_SIZE + namesize)) % 4
+                if name_pad:
+                    skip_exact(stream, name_pad)
+                name = raw_name.rstrip(b"\x00").decode("utf-8", errors="replace")
+                if name == "TRAILER!!!":
+                    saw_trailer = True
+                    break
+                if check_builder_paths and stat.S_ISREG(mode) and filesize >= len(ELF_MAGIC):
+                    head = read_exact(stream, len(ELF_MAGIC))
+                    rem = filesize - len(ELF_MAGIC)
+                    if head == ELF_MAGIC:
+                        matches = count_home_paths(stream, remaining=rem)
+                        if matches:
+                            findings.append(format_elf_finding(name, matches))
+                    elif rem:
+                        skip_exact(stream, rem)
+                elif filesize:
+                    skip_exact(stream, filesize)
+                data_pad = (-filesize) % 4
+                if data_pad:
+                    skip_exact(stream, data_pad)
+            while stream.read(SCAN_CHUNK_BYTES):
+                pass
+        except (EOFError, OSError) as error:
+            raise ValueError(failure) from error
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdout.close()
+        proc.wait()
+        raise
+    proc.stdout.close()
+    if proc.wait() or not saw_trailer:
+        raise ValueError(failure)
+    return findings
+
+
 def package_format(name):
     if name.startswith("irlume_") and name.endswith(".deb"):
         return "deb"
@@ -48,7 +269,8 @@ def package_format(name):
     raise ValueError(f"unsupported package: {name}")
 
 
-def verify(directory, key, fingerprint, required, require_metadata=True, allow_no_metadata=False):
+def verify(directory, key, fingerprint, required, require_metadata=True,
+           allow_no_metadata=False, allow_builder_paths=False):
     directory = directory.resolve(strict=True)
     manifest = directory / "SHA256SUMS"
     signature = directory / "SHA256SUMS.asc"
@@ -95,6 +317,8 @@ def verify(directory, key, fingerprint, required, require_metadata=True, allow_n
         if path.name not in packages:
             raise ValueError(f"unsigned asset: {path.name}")
 
+    check_builder_paths = not allow_builder_paths
+    builder_path_findings = []
     for name in sorted(packages):
         path = str(directory / name)
         failure = f"package structure check failed: {name}"
@@ -118,14 +342,34 @@ def verify(directory, key, fingerprint, required, require_metadata=True, allow_n
             continue
         if kind == "deb":
             command(["dpkg-deb", "--info", path], failure)
-            command(["dpkg-deb", "--contents", path], failure)
+            findings = inspect_tar_stream(
+                ["dpkg-deb", "--fsys-tarfile", path],
+                failure,
+                check_builder_paths=check_builder_paths,
+            )
         elif kind == "arch":
-            entries = command(["tar", "--zstd", "--list", "--file", path], failure).splitlines()
-            if not any(entry in {".PKGINFO", "./.PKGINFO"} for entry in entries):
-                raise ValueError(failure + " (missing .PKGINFO)")
+            findings = inspect_tar_stream(
+                ["zstd", "-dc", "--", path],
+                failure,
+                require_arch_metadata=True,
+                check_builder_paths=check_builder_paths,
+            )
         else:
             command(["rpm", "-qip", path], failure)
             command(["rpm", "-qlp", path], failure)
+            findings = inspect_rpm_stream(
+                path,
+                failure,
+                check_builder_paths=check_builder_paths,
+            )
+        if findings:
+            builder_path_findings.append((name, findings))
+    if builder_path_findings:
+        summary = "; ".join(f"{pkg}: {', '.join(items)}" for pkg, items in builder_path_findings)
+        raise ValueError(
+            f"builder home path found ({summary}); "
+            "use --allow-builder-paths only for historical releases"
+        )
     return packages
 
 
@@ -140,11 +384,15 @@ def main():
     parser.add_argument("--allow-no-metadata", action="store_true",
                         help="permit a manifest without SBOM/VEX metadata assets "
                              "(historical releases predating the metadata policy only)")
+    parser.add_argument("--allow-builder-paths", action="store_true",
+                        help="permit /home/ builder paths in ELF binaries and Arch .BUILDINFO "
+                             "(historical releases predating the clean-builder policy only)")
     args = parser.parse_args()
     try:
         packages = verify(args.directory, args.key, args.fingerprint,
                           args.require or ["deb", "arch"],
-                          allow_no_metadata=args.allow_no_metadata)
+                          allow_no_metadata=args.allow_no_metadata,
+                          allow_builder_paths=args.allow_builder_paths)
     except (ValueError, OSError, UnicodeError) as error:
         print(f"release verification failed: {error}", file=sys.stderr)
         return 1

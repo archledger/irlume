@@ -12,9 +12,77 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("verify-release-assets.py")
+CLEAN_PKGINFO = "pkgname = irlume\npkgver = 99.0.0-1\narch = x86_64\n"
+CLEAN_BUILDINFO = (
+    "format = 2\n"
+    "pkgname = irlume\n"
+    "pkgver = 99.0.0-1\n"
+    "builddir = /build\n"
+    "startdir = /startdir\n"
+)
+CLEAN_ELF = b"\x7fELF\x02\x01\x01\x00/build/crates/irlume/src/main.rs\x00"
 
 
 class ReleaseTests(unittest.TestCase):
+    @staticmethod
+    def build_deb(staging, output, files=None):
+        (staging / "DEBIAN").mkdir(parents=True, exist_ok=True)
+        (staging / "DEBIAN/control").write_text(
+            "Package: irlume\nVersion: 99.0.0\nArchitecture: amd64\n"
+            "Maintainer: Fixture <fixture@example.invalid>\n"
+            "Description: Disposable release regression fixture\n"
+        )
+        for rel, content in (files or {}).items():
+            dest = staging / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+        subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(staging), str(output)],
+                       check=True, capture_output=True)
+
+    @staticmethod
+    def build_arch(staging, output, files=None, symlinks=None):
+        staging.mkdir(parents=True, exist_ok=True)
+        members = []
+        for rel, content in (files or {}).items():
+            dest = staging / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+            members.append(rel)
+        for rel, target in (symlinks or {}).items():
+            dest = staging / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.symlink_to(target)
+            members.append(rel)
+        subprocess.run(["tar", "--zstd", "-cf", str(output), "-C", str(staging), *members],
+                       check=True, capture_output=True)
+
+    @staticmethod
+    def build_rpm(work, extra_install="", extra_files=""):
+        spec = work / "fixture.spec"
+        spec.write_text(f"""%global debug_package %{{nil}}
+%global __strip /bin/true
+AutoReqProv: no
+Name: irlume-selinux
+Version: 99.0.0
+Release: 1
+Summary: Disposable release regression fixture
+License: MIT
+BuildArch: noarch
+%description
+Disposable fixture; never installed.
+%install
+mkdir -p %{{buildroot}}/usr/share/irlume-fixture
+printf fixture > %{{buildroot}}/usr/share/irlume-fixture/policy
+{extra_install}
+%files
+/usr/share/irlume-fixture/policy
+{extra_files}
+""")
+        topdir = work / "rpmbuild"
+        subprocess.run(["rpmbuild", "--define", "_topdir " + str(topdir),
+                        "-bb", str(spec)], check=True, capture_output=True)
+        return next((topdir / "RPMS/noarch").glob("*.rpm"))
+
     @classmethod
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="irlume-release-tests-")
@@ -27,35 +95,15 @@ class ReleaseTests(unittest.TestCase):
         cls.fingerprint = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
         cls.key = cls.root / "public.asc"
         cls.key.write_bytes(subprocess.check_output(cls.gpg + ["--armor", "--export", cls.fingerprint]))
-        deb = cls.root / "deb"
-        (deb / "DEBIAN").mkdir(parents=True)
-        (deb / "DEBIAN/control").write_text("Package: irlume\nVersion: 99.0.0\nArchitecture: amd64\nMaintainer: Fixture <fixture@example.invalid>\nDescription: Disposable release regression fixture\n")
         cls.deb = cls.root / "fixture.deb"
-        subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(deb), str(cls.deb)], check=True, capture_output=True)
-        arch = cls.root / "arch"
-        arch.mkdir()
-        (arch / ".PKGINFO").write_text("pkgname = irlume\npkgver = 99.0.0-1\narch = x86_64\n")
+        cls.build_deb(cls.root / "deb", cls.deb, files={"usr/bin/irlume": CLEAN_ELF})
         cls.arch = cls.root / "fixture.pkg.tar.zst"
-        subprocess.run(["tar", "--zstd", "-cf", str(cls.arch), "-C", str(arch), ".PKGINFO"], check=True, capture_output=True)
-
-        spec = cls.root / "fixture.spec"
-        spec.write_text("""Name: irlume-selinux
-Version: 99.0.0
-Release: 1
-Summary: Disposable release regression fixture
-License: MIT
-BuildArch: noarch
-%description
-Disposable fixture; never installed.
-%install
-mkdir -p %{buildroot}/usr/share/irlume-fixture
-printf fixture > %{buildroot}/usr/share/irlume-fixture/policy
-%files
-/usr/share/irlume-fixture/policy
-""")
-        subprocess.run(["rpmbuild", "--define", "_topdir " + str(cls.root / "rpmbuild"),
-                        "-bb", str(spec)], check=True, capture_output=True)
-        cls.rpm = next((cls.root / "rpmbuild/RPMS/noarch").glob("*.rpm"))
+        cls.build_arch(cls.root / "arch", cls.arch, files={
+            ".PKGINFO": CLEAN_PKGINFO,
+            ".BUILDINFO": CLEAN_BUILDINFO,
+            "usr/bin/irlume": CLEAN_ELF,
+        })
+        cls.rpm = cls.build_rpm(cls.root)
 
     @classmethod
     def tearDownClass(cls):
@@ -265,6 +313,161 @@ printf fixture > %{buildroot}/usr/share/irlume-fixture/policy
         (self.assets / self.arch_name).write_bytes(b"not an archive")
         self.sign()
         self.refuses("package structure check failed")
+
+    def stage_dir(self, prefix):
+        temp = tempfile.TemporaryDirectory(dir=self.root, prefix=prefix)
+        self.addCleanup(temp.cleanup)
+        return Path(temp.name)
+
+    def test_arch_elf_builder_path_is_refused(self):
+        dirty_elf = CLEAN_ELF + b"/home/alice/work/src/main.rs\x00"
+        self.build_arch(self.stage_dir("arch-elf-"), self.assets / self.arch_name, files={
+            ".PKGINFO": CLEAN_PKGINFO,
+            ".BUILDINFO": CLEAN_BUILDINFO,
+            "usr/bin/irlume": dirty_elf,
+        })
+        self.sign()
+        got = self.verify()
+        self.assertNotEqual(got.returncode, 0)
+        self.assertEqual(got.stdout, "")
+        self.assertIn(self.arch_name, got.stderr)
+        self.assertIn("usr/bin/irlume (1 /home/ match)", got.stderr)
+        self.assertNotIn("alice", got.stderr)
+        allowed = self.verify("--allow-builder-paths")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_arch_elf_builder_path_across_chunk_boundary_is_refused(self):
+        # Place b"/home/" across the 1 MiB streaming chunk boundary after the 4-byte ELF magic.
+        dirty_elf = b"\x7fELF" + (b"\x00" * (1024 * 1024 - 3)) + b"/home/alice/x\x00"
+        self.build_arch(self.stage_dir("arch-chunk-"), self.assets / self.arch_name, files={
+            ".PKGINFO": CLEAN_PKGINFO,
+            ".BUILDINFO": CLEAN_BUILDINFO,
+            "usr/bin/irlume": dirty_elf,
+        })
+        self.sign()
+        got = self.verify()
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn("usr/bin/irlume (1 /home/ match)", got.stderr)
+        self.assertNotIn("alice", got.stderr)
+
+    def test_arch_buildinfo_home_paths_are_refused(self):
+        cases = [
+            ("builddir", "format = 2\nbuilddir = /home/alice/work\nstartdir = /build\n", ".BUILDINFO builddir"),
+            ("startdir", "format = 2\nbuilddir = /build\nstartdir = /home/alice/work\n", ".BUILDINFO startdir"),
+            ("exact_home", "format = 2\nbuilddir = /home\nstartdir = /build\n", ".BUILDINFO builddir"),
+            ("other_field", "format = 2\nbuilddir = /build\nstartdir = /build\npackager = /home/alice\n", ".BUILDINFO packager"),
+        ]
+        for label, buildinfo, expected in cases:
+            with self.subTest(case=label):
+                self.build_arch(self.stage_dir(f"arch-bi-{label}-"), self.assets / self.arch_name, files={
+                    ".PKGINFO": CLEAN_PKGINFO,
+                    ".BUILDINFO": buildinfo,
+                    "usr/bin/irlume": CLEAN_ELF,
+                })
+                self.sign()
+                got = self.verify()
+                self.assertNotEqual(got.returncode, 0)
+                self.assertEqual(got.stdout, "")
+                self.assertIn(self.arch_name, got.stderr)
+                self.assertIn(expected, got.stderr)
+                self.assertNotIn("alice", got.stderr)
+                allowed = self.verify("--allow-builder-paths")
+                self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_arch_missing_or_malformed_buildinfo_fails(self):
+        cases = [
+            ("missing", {".PKGINFO": CLEAN_PKGINFO}, None, "missing .BUILDINFO"),
+            ("symlink", {".PKGINFO": CLEAN_PKGINFO}, {".BUILDINFO": ".PKGINFO"}, "missing .BUILDINFO"),
+            ("no_builddir", {".PKGINFO": CLEAN_PKGINFO, ".BUILDINFO": "format = 2\nstartdir = /build\n"}, None, "missing builddir in .BUILDINFO"),
+            ("no_startdir", {".PKGINFO": CLEAN_PKGINFO, ".BUILDINFO": "format = 2\nbuilddir = /build\n"}, None, "missing startdir in .BUILDINFO"),
+            ("non_utf8", {".PKGINFO": CLEAN_PKGINFO, ".BUILDINFO": b"\xff\xfe"}, None, "non-UTF-8 .BUILDINFO"),
+        ]
+        for label, files, symlinks, expected in cases:
+            with self.subTest(case=label):
+                self.build_arch(self.stage_dir(f"arch-badbi-{label}-"), self.assets / self.arch_name,
+                                files=files, symlinks=symlinks)
+                self.sign()
+                self.refuses(expected)
+                still_refused = self.verify("--allow-builder-paths")
+                self.assertNotEqual(still_refused.returncode, 0)
+                self.assertIn(expected, still_refused.stderr)
+
+    def test_deb_elf_builder_path_is_refused(self):
+        dirty_elf = CLEAN_ELF + b"/home/alice/a.rs\x00/home/alice/b.rs\x00"
+        self.build_deb(self.stage_dir("deb-elf-"), self.assets / self.deb_name, files={
+            "usr/bin/irlume": dirty_elf,
+        })
+        self.sign()
+        got = self.verify()
+        self.assertNotEqual(got.returncode, 0)
+        self.assertEqual(got.stdout, "")
+        self.assertIn(self.deb_name, got.stderr)
+        self.assertIn("usr/bin/irlume (2 /home/ matches)", got.stderr)
+        self.assertNotIn("alice", got.stderr)
+        allowed = self.verify("--allow-builder-paths")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_rpm_elf_builder_path_is_refused(self):
+        work = self.stage_dir("rpm-elf-")
+        rpm_path = self.build_rpm(
+            work,
+            extra_install=(
+                "mkdir -p %{buildroot}/usr/bin\n"
+                "python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes("
+                "b\"\\x7fELF\\x02/home/alice/src/helper.c\\x00\")' %{buildroot}/usr/bin/irlume-helper\n"
+                "ln -s /usr/bin/irlume-helper %{buildroot}/usr/bin/irlume-helper-link\n"
+            ),
+            extra_files="/usr/bin/irlume-helper\n/usr/bin/irlume-helper-link",
+        )
+        rpm_name = "irlume-selinux-99.0.0-1.noarch.rpm"
+        (self.assets / rpm_name).write_bytes(rpm_path.read_bytes())
+        self.sign()
+        got = self.verify()
+        self.assertNotEqual(got.returncode, 0)
+        self.assertEqual(got.stdout, "")
+        self.assertIn(rpm_name, got.stderr)
+        self.assertIn("usr/bin/irlume-helper (1 /home/ match)", got.stderr)
+        self.assertNotIn("alice", got.stderr)
+        allowed = self.verify("--allow-builder-paths")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_non_elf_files_with_home_paths_pass(self):
+        apparmor = b"deny /home/alice/** rwlkmx,\n"
+        large_non_elf = b"ONNX" + (b"\x00" * (2 * 1024 * 1024)) + b"/home/alice/model\n"
+        self.build_arch(self.stage_dir("arch-nonelf-"), self.assets / self.arch_name, files={
+            ".PKGINFO": CLEAN_PKGINFO,
+            ".BUILDINFO": CLEAN_BUILDINFO,
+            "usr/bin/irlume": CLEAN_ELF,
+            "etc/apparmor.d/usr.bin.irlumed": apparmor,
+            "usr/share/irlume/models/fixture.onnx": large_non_elf,
+        })
+        self.build_deb(self.stage_dir("deb-nonelf-"), self.assets / self.deb_name, files={
+            "usr/bin/irlume": CLEAN_ELF,
+            "etc/apparmor.d/usr.bin.irlumed": apparmor,
+            "usr/share/irlume/models/fixture.onnx": large_non_elf,
+        })
+        self.sign()
+        got = self.verify()
+        self.assertEqual(got.returncode, 0, got.stderr)
+
+    def test_findings_reported_across_multiple_packages(self):
+        dirty_elf = CLEAN_ELF + b"/home/alice/src/lib.rs\x00"
+        self.build_arch(self.stage_dir("arch-multi-"), self.assets / self.arch_name, files={
+            ".PKGINFO": CLEAN_PKGINFO,
+            ".BUILDINFO": "format = 2\nbuilddir = /home/alice/arch\nstartdir = /build\n",
+            "usr/bin/irlume": CLEAN_ELF,
+        })
+        self.build_deb(self.stage_dir("deb-multi-"), self.assets / self.deb_name, files={
+            "usr/bin/irlume": dirty_elf,
+        })
+        self.sign()
+        got = self.verify()
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn(self.arch_name, got.stderr)
+        self.assertIn(".BUILDINFO builddir", got.stderr)
+        self.assertIn(self.deb_name, got.stderr)
+        self.assertIn("usr/bin/irlume (1 /home/ match)", got.stderr)
+        self.assertNotIn("alice", got.stderr)
 
 
 if __name__ == "__main__":

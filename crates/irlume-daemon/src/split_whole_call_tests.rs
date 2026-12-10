@@ -448,11 +448,8 @@ mod split_whole_call {
         assert!(!irlume_core::multi_camera::commit::intent_path_for(&secondary).exists());
     }
 
-    fn run_publication(
-        _guard: &std::sync::RwLockWriteGuard<'static, ()>,
-        reset: bool,
-        add_group: bool,
-    ) {
+    fn run_publication(reset: bool, add_group: bool) {
+        let _guard = env_lock();
         let mut engine = engine();
         let _environment = Environment::clear();
         let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
@@ -569,20 +566,17 @@ mod split_whole_call {
 
     #[test]
     fn split_whole_nonreset_publishes_and_the_next_authenticate_routes() {
-        let _guard = env_lock();
-        run_publication(&_guard, false, false);
+        run_publication(false, false);
     }
 
     #[test]
     fn split_whole_reset_publishes_and_the_next_authenticate_routes() {
-        let _guard = env_lock();
-        run_publication(&_guard, true, false);
+        run_publication(true, false);
     }
 
     #[test]
     fn split_whole_add_group_publishes_and_the_next_authenticate_routes() {
-        let _guard = env_lock();
-        run_publication(&_guard, false, true);
+        run_publication(false, true);
     }
 
     #[test]

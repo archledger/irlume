@@ -14204,20 +14204,7 @@ mod tests {
         let Some(open_brace) = stripped.find('{') else {
             return (0, 0, Vec::new());
         };
-        let sig_compact: String = stripped[..open_brace]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
         let mut active_guards: Vec<(i32, EnvLockKind, String)> = Vec::new();
-        if sig_compact.contains("&std::sync::RwLockWriteGuard")
-            || sig_compact.contains("&RwLockWriteGuard")
-        {
-            active_guards.push((1, EnvLockKind::Write, "<caller>".into()));
-        } else if sig_compact.contains("&std::sync::RwLockReadGuard")
-            || sig_compact.contains("&RwLockReadGuard")
-        {
-            active_guards.push((1, EnvLockKind::Read, "<caller>".into()));
-        }
         let mut active_pins: Vec<(i32, String)> = Vec::new();
         let mut probes = 0usize;
         let mut pins = 0usize;
@@ -14490,13 +14477,13 @@ mod tests {
             "dropping pin before env_lock() is valid"
         );
         assert!(
-            check(&[
+            !check(&[
                 "fn helper(_g: &std::sync::RwLockWriteGuard<'static, ()>) {",
                 "    let _pin = TpmPresence::force(false);",
                 "}",
             ])
             .is_empty(),
-            "helper taking exclusive write guard witness is valid"
+            "arbitrary RwLockWriteGuard parameter must not be accepted as ENV_LOCK"
         );
     }
 

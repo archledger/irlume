@@ -270,6 +270,10 @@ check "the version call of the table is checked before it is used" \
 check "a null version string is checked before it is printed" \
   "$(awk '/version == NULL/ { checked = NR } /ONNX Runtime %s/ && !used { used = NR } END { print (checked && used && checked < used) ? 1 : 0 }' "$smoke")" 1
 
+echo "== staged layout check enumerates every non-directory entry =="
+check "staged layout find lists all non-directory entries" \
+  "$(grep -c -F "find \"\$ARCHIVE\" ! -type d" "$inner")" 1
+
 echo "== an unknown mode and no argument =="
 run "$inner" --check-nothing
 check "unknown mode: exit status" "$rc" 2

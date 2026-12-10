@@ -27,6 +27,7 @@
 #   - a list that grep cannot read, by a stand-in grep that fails on it
 #   - a path that is a link: refused, the file or the directory itself is
 #     wanted
+#   - a special file (FIFO) in a directory or archive: refused
 #   - a name that holds a newline does not take an ELF out of the listing
 #   - the gate removes what it unpacked, also after a refusal
 #   - the lists beside the gate are the gate's own: no variable of the
@@ -437,6 +438,21 @@ check "a link to a directory with a trailing slash: exit status" "$rc" 1
 check "a link to a directory with a trailing slash: names it" \
   "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: .*dir-link/ is a link: name the file or the directory itself$')" 1
 rm "$work/clean-link.so" "$work/dir-link"
+
+echo "== a special file (FIFO) in the tree or archive =="
+# Only regular files, directories and links belong in the tree: a FIFO, device
+# node or socket would otherwise be skipped by the -type f and -type l walks.
+mkfifo "$dir/lib/extra-fifo"
+run "$work/lists-dir" "$dir"
+check "a FIFO in a directory: exit status" "$rc" 1
+check "a FIFO in a directory: names it" \
+  "$(printf '%s\n' "$first" | grep -c -F 'check-ort-runtime: FAIL unpack: lib/extra-fifo is not a regular file, directory or link')" 1
+tar czf "$work/fifo.tgz" -C "$(dirname "$dir")" "$(basename "$dir")"
+run "$work/lists-dir" "$work/fifo.tgz"
+check "a FIFO in an archive: exit status" "$rc" 1
+check "a FIFO in an archive: names it" \
+  "$(printf '%s\n' "$first" | grep -c -F 'check-ort-runtime: FAIL unpack: lib/extra-fifo is not a regular file, directory or link')" 1
+rm "$dir/lib/extra-fifo" "$work/fifo.tgz"
 
 echo "== a list that grep cannot read =="
 # The gate's test only: grep fails as it does on a read error, for one list.

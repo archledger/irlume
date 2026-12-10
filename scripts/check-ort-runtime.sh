@@ -21,7 +21,8 @@
 #   hardening            BIND_NOW, a GNU_RELRO segment and no executable stack
 # <name> is the soname, else the file name; a soname that names a path has no
 # list. A list that cannot be read is no list. Every file of the tree is
-# looked at and every link in it must lead to a file in it, and
+# looked at and every link in it must lead to a file in it, any entry that is
+# neither a regular file, a directory nor a link fails (FAIL unpack), and
 # lib/libonnxruntime.so has to lead to an ELF file that exports OrtGetApiBase
 # (FAIL runtime). An archive or a directory must also carry PROVENANCE,
 # LICENSE and ThirdPartyNotices.txt, readable and not links. The path given is
@@ -144,6 +145,15 @@ if [ "$mode" = dir ]; then
   }
   list_in_tree f files
   list_in_tree l links
+  # Only directories, regular files and symlinks belong in the tree: a FIFO,
+  # device node or socket would escape the file and link checks.
+  if ! find "$target" ! -type d ! -type f ! -type l -print0 > "$tmp/other" 2> "$tmp/find.err"; then
+    fail unpack "cannot list the files of the tree: $(head -n 1 "$tmp/find.err")"
+    exit 1
+  fi
+  while IFS= read -r -d '' o; do
+    fail unpack "${o#"$target"/} is not a regular file, directory or link"
+  done < <(LC_ALL=C sort -z < "$tmp/other")
   # A link is shipped as it is by the lanes, so it must lead to a file of the
   # tree and nowhere else.
   root="$(realpath -m -- "$target")"

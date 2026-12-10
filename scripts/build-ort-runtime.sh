@@ -296,11 +296,11 @@ Built with upstream's --no_telemetry flag: no telemetry provider is in this libr
 Source snapshot: https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-$ORT_VERSION-linux-x64/onnxruntime-$ORT_COMMIT.tar.gz
 Recipe: scripts/build-ort-runtime.sh in https://github.com/archledger/irlume
 PROVENANCE
-  first="$(cd "$work/stage" && find "$ARCHIVE" \( -type f -o -type l \) | sed "s#^$ARCHIVE/##" | LC_ALL=C sort)"
+  first="$(cd "$work/stage" && find "$ARCHIVE" ! -type d | sed "s#^$ARCHIVE/##" | LC_ALL=C sort)"
   # shellcheck disable=SC2086  # each path is one word
   if [ "$first" != "$(printf '%s\n' $ARCHIVE_PATHS | LC_ALL=C sort)" ]; then
     # shellcheck disable=SC2086
-    refuse "the staged paths differ from upstream's layout (paths only here, then only upstream): $(diff <(printf '%s\n' $first) <(printf '%s\n' $ARCHIVE_PATHS) | grep -E '^[<>]' | tr '\n' ' ')"
+    refuse "the staged paths differ from upstream's layout (paths only here, then only upstream): $(diff <(printf '%s\n' "$first") <(printf '%s\n' $ARCHIVE_PATHS) | grep -E '^[<>]' | tr '\n' ' ')"
     exit 1
   fi
 

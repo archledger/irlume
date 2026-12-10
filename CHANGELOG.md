@@ -26,6 +26,16 @@ All notable changes to irlume are documented here. This project adheres to
   `irlume-selinux` or to pass the module with `IRLUME_SELINUX_PP`; a
   debug build still says to build it in the source tree.
 
+### Removed
+
+- The separate Arch KCM native-dependency SBOM release asset
+  (`irlume-<version>-sbom-kcm-arch.cdx.json`), which had no in-tree generator
+  and recorded build-host package versions for distribution-provided Qt 6 and
+  KDE Frameworks 6 libraries (#1510). Future releases ship only the per-crate
+  Rust CycloneDX 1.3 SBOMs and the OpenVEX document; historical v0.14.0
+  through v0.17.0 releases retain their published assets as shipped, and
+  `scripts/verify-release-assets.py` continues to validate them.
+
 ## [0.17.0] - 2026-12-08
 
 ### Added

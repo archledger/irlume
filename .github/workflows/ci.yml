@@ -238,6 +238,9 @@ jobs:
       - name: ONNX runtime build script test (stand-ins, no build)
         run: bash scripts/test-build-ort-runtime.sh
 
+      - name: TFLite runtime build script test (fixtures and stand-ins, no build)
+        run: bash scripts/test-build-tflite-runtime.sh
+
       - name: Installer channel choice (no network)
         run: bash scripts/test-install-script.sh
 

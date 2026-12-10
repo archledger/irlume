@@ -185,11 +185,13 @@ From a reviewed checkout, verify a directory containing all downloaded assets:
 python3 scripts/verify-release-assets.py /path/to/downloaded-assets
 ```
 
-This requires Python 3.11+, GnuPG, `dpkg-deb`, `tar` and `zstd` (also `rpm` when
-an RPM is present). It verifies the signer, exact checksums, coverage and package
-structure without installing packages. Both Debian and Arch packages are required;
-missing assets fail. For an explicitly selected historical Debian-only release,
-use `--require deb`; that exception is not used by the current release workflows.
+This requires Python 3.11+, GnuPG, `dpkg-deb`, and `zstd` (also `rpm` with
+`rpm2cpio` when an RPM is present). It verifies the signer, exact checksums,
+coverage, package structure, and that no ELF binary or Arch `.BUILDINFO` embeds
+a builder `/home/` path, without installing packages. Both Debian and Arch
+packages are required; missing assets fail. Historical releases may need
+`--require deb`, `--allow-no-metadata`, or `--allow-builder-paths`; those
+exceptions are not used by the current release workflows.
 
 The provenance workflow separately attests these verified digests as GitHub
 artifact attestations. Every entry in `SHA256SUMS` is a subject: the `.deb`,

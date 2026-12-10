@@ -124,9 +124,10 @@ pub(crate) fn cleanup_sandbox(root: &Path) {
 /// deliberately ignores PATH cannot reach the host's privileged tools. Each
 /// directory in `hidden` that exists on the host is covered by an empty tmpfs,
 /// so a test can present a machine without what the host ships there (a PAM
-/// service, say). Each `(source, destination)` in `binds` puts a test's own
+/// service, say); installed host irlume directories are hidden the same way
+/// when present. Each `(source, destination)` in `binds` puts a test's own
 /// directory at a fixed system path, writable, so the CLI works on fixture
-/// PAM files where it looks for the real ones.
+/// PAM files where it looks for the real ones, even on top of a hidden path.
 pub(crate) fn isolated_root_command(
     root: &Path,
     bin: &str,
@@ -177,6 +178,53 @@ pub(crate) fn isolated_root_command_with_host_pids(
 /// Where the namespace sees the whole host root, read-only, while a missing
 /// destination's parent is rebuilt ([`rebuild_parent`]).
 const HOST_VIEW: &str = "/run/irlume-test-host";
+
+/// Host directories owned by an installed irlume package. Covered by an empty
+/// tmpfs when present on the host so an installed receipt, backend selection,
+/// payload or login recipe does not leak through `--ro-bind / /`.
+const HOST_INSTALL_DIRS: [&str; 4] = [
+    "/usr/share/irlume",
+    "/usr/local/share/irlume",
+    "/usr/lib/irlume",
+    "/etc/irlume",
+];
+
+/// Canonicalize each existing directory to hide, dropping absent paths (which
+/// stay absent under the read-only root and cannot be tmpfs mount points) and
+/// collapsing duplicates or nested subdirectories already covered by an outer
+/// hidden tmpfs.
+fn resolve_hidden_dirs(dirs: &[&str], extra: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .filter(|canonical| canonical.is_dir())
+        .chain(extra)
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then(a.cmp(b))
+    });
+    let mut resolved: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        if !resolved.iter().any(|outer| dir.starts_with(outer)) {
+            resolved.push(dir);
+        }
+    }
+    resolved
+}
+
+/// Whether `path` lies inside `/run` or a hidden directory, which are mounted
+/// as writable tmpfs layers before `binds` run.
+fn covered_by_tmpfs(path: &Path, hidden: &[PathBuf]) -> bool {
+    if path.starts_with("/run") || hidden.iter().any(|dir| path.starts_with(dir)) {
+        return true;
+    }
+    path.ancestors()
+        .find_map(|ancestor| std::fs::canonicalize(ancestor).ok())
+        .is_some_and(|canonical| hidden.iter().any(|dir| canonical.starts_with(dir)))
+}
 
 /// Give the missing destinations under one host `parent` somewhere to be
 /// created, without hiding anything else there.
@@ -340,37 +388,69 @@ fn namespace_command(
     }
     // A bind to a destination the host lacks rebuilds its parent
     // (`rebuild_parent`), which would cover a hidden directory or an earlier
-    // bind below that parent. Those parents go first, so the hidden
-    // directories and the other binds land on top of them, and each rebuilt
-    // parent keeps a real directory for every such mount directly below it.
+    // bind below that parent. Those parents go first, then hidden tmpfs
+    // layers, then all explicit binds so a caller's bind onto or inside a
+    // hidden directory always lands on top.
     let (missing, present): (Vec<_>, Vec<_>) = binds
         .iter()
         .partition(|(_, destination)| !Path::new(destination).is_dir());
     // Same canonical spelling rule as the tool prefixes below; a directory the
-    // host lacks is already absent under the read-only root.
-    let mut hidden: Vec<PathBuf> = hidden
-        .iter()
-        .filter_map(|dir| std::fs::canonicalize(dir).ok())
-        .filter(|canonical| canonical.is_dir())
-        .collect();
-    // Another account's home this user cannot list is emptied for the same
-    // reason as /root: its owner is outside the namespace, and the sweep of
-    // every account's ~/.local/share/irlume would meet the permission error
-    // a root-squashed home gives real root, and refuse (CI runner images
-    // ship such a home).
-    for home in unreadable_account_homes() {
-        if !hidden.contains(&home) {
-            hidden.push(home);
-        }
-    }
-    let mut parents: Vec<(&Path, Vec<&str>)> = Vec::new();
+    // host lacks is already absent under the read-only root. Installed host
+    // irlume directories and unreadable account homes (whose owners sit outside
+    // the namespace, like /root) are emptied alongside caller-requested hides.
+    let mut all_hidden = Vec::with_capacity(hidden.len() + HOST_INSTALL_DIRS.len());
+    all_hidden.extend_from_slice(hidden);
+    all_hidden.extend_from_slice(&HOST_INSTALL_DIRS);
+    let hidden = resolve_hidden_dirs(&all_hidden, unreadable_account_homes());
+    let mut parents: Vec<(PathBuf, Vec<&str>)> = Vec::new();
     for (_, destination) in &missing {
         let parent = Path::new(destination)
             .parent()
             .expect("a destination below /");
-        match parents.iter_mut().find(|(p, _)| *p == parent) {
+        // /run and hidden directories are fresh writable tmpfs layers.
+        // Rebuilding them from host entries would expose host files behind a
+        // read-only parent bind instead of mounting inside the tmpfs.
+        if covered_by_tmpfs(parent, &hidden) {
+            continue;
+        }
+        match parents.iter_mut().find(|(p, _)| p == parent) {
             Some((_, names)) => names.push(destination),
-            None => parents.push((parent, vec![destination])),
+            None => parents.push((parent.to_path_buf(), vec![destination])),
+        }
+    }
+    // If a rebuilt parent is an ancestor of any later mount (hidden, present,
+    // masked, or another rebuilt parent), also rebuild every intermediate
+    // directory between them so the later mount lands on a real directory
+    // rather than through a symlink into HOST_VIEW.
+    let initial_parents: Vec<PathBuf> = parents
+        .iter()
+        .map(|(p, _)| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let descendants: Vec<PathBuf> = hidden
+        .iter()
+        .cloned()
+        .chain(
+            present
+                .iter()
+                .map(|(_, destination)| PathBuf::from(destination)),
+        )
+        .chain(masked.iter().cloned())
+        .chain(parents.iter().map(|(parent, _)| parent.clone()))
+        .collect();
+    for mount in &descendants {
+        let mut cursor = mount.parent();
+        let mut intermediates = Vec::new();
+        while let Some(ancestor) = cursor {
+            if initial_parents.iter().any(|p| p == ancestor) {
+                for dir in intermediates {
+                    if !parents.iter().any(|(p, _)| p == &dir) {
+                        parents.push((dir, Vec::new()));
+                    }
+                }
+                break;
+            }
+            intermediates.push(ancestor.to_path_buf());
+            cursor = ancestor.parent();
         }
     }
     // An ancestor is rebuilt before a parent nested in it, and keeps a real
@@ -386,27 +466,24 @@ fn namespace_command(
                 .map(|(_, destination)| PathBuf::from(destination)),
         )
         .chain(masked.iter().cloned())
-        .chain(parents.iter().map(|(parent, _)| parent.to_path_buf()))
+        .chain(parents.iter().map(|(parent, _)| parent.clone()))
         .collect();
     if !parents.is_empty() {
         command.args(["--ro-bind", "/", HOST_VIEW]);
     }
     for (parent, names) in &parents {
-        if parent.starts_with("/run") {
-            // /run is already a fresh writable tmpfs. Rebuilding it from host
-            // entries would hide that tmpfs behind a read-only parent bind.
-            command.args(["--dir", parent.to_str().unwrap()]);
-        } else {
-            rebuild_parent(&mut command, root, parent, names, &later);
-        }
-    }
-    for (source, destination) in &missing {
-        command.args(["--bind", source.to_str().unwrap(), destination]);
+        rebuild_parent(&mut command, root, parent, names, &later);
     }
     for dir in &hidden {
         command.args(["--tmpfs", dir.to_str().unwrap()]);
     }
-    for (source, destination) in &present {
+    for (source, destination) in binds {
+        let parent = Path::new(destination)
+            .parent()
+            .expect("a destination below /");
+        if covered_by_tmpfs(parent, &hidden) {
+            command.args(["--dir", parent.to_str().unwrap()]);
+        }
         command.args(["--bind", source.to_str().unwrap(), destination]);
     }
     for prefix in masked {
@@ -873,5 +950,65 @@ mod parent_tests {
         let parent = fixture.0.join("file");
         std::fs::write(&parent, "not a directory\n").unwrap();
         fixture.refuses(&parent);
+    }
+
+    #[test]
+    fn hidden_dirs_include_installed_irlume_paths_only_when_present() {
+        for expected in [
+            "/usr/share/irlume",
+            "/usr/local/share/irlume",
+            "/usr/lib/irlume",
+            "/etc/irlume",
+        ] {
+            assert!(
+                HOST_INSTALL_DIRS.contains(&expected),
+                "missing default hidden directory {expected}"
+            );
+        }
+        let fixture = Fixture::new();
+        let outer = fixture.0.join("outer");
+        let nested = outer.join("nested");
+        let link = fixture.0.join("link");
+        let file = fixture.0.join("file");
+        let absent = fixture.0.join("absent");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(&outer, &link).unwrap();
+        std::fs::write(&file, "not a directory\n").unwrap();
+        let resolved = resolve_hidden_dirs(
+            &[
+                nested.to_str().unwrap(),
+                link.to_str().unwrap(),
+                outer.to_str().unwrap(),
+                file.to_str().unwrap(),
+                absent.to_str().unwrap(),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(resolved, vec![std::fs::canonicalize(&outer).unwrap()]);
+
+        let command = isolated_root_command(&fixture.0, "/usr/bin/sh", &[], &[], &[], &[]);
+        let argv: Vec<&std::ffi::OsStr> = command.get_args().collect();
+        for dir in HOST_INSTALL_DIRS {
+            let existing = std::fs::canonicalize(dir).ok().filter(|p| p.is_dir());
+            let has_tmpfs = |target: &Path| {
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--tmpfs" && pair[1] == target.as_os_str())
+            };
+            let covered_by_tmpfs_mount = |target: &Path| {
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--tmpfs" && target.starts_with(Path::new(pair[1])))
+            };
+            match existing {
+                Some(canonical) => assert!(
+                    covered_by_tmpfs_mount(&canonical),
+                    "existing host dir {} was not hidden in {argv:?}",
+                    canonical.display()
+                ),
+                None => assert!(
+                    !has_tmpfs(Path::new(dir)),
+                    "absent host dir {dir} must not be passed to --tmpfs: {argv:?}"
+                ),
+            }
+        }
     }
 }

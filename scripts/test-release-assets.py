@@ -470,5 +470,98 @@ printf fixture > %{{buildroot}}/usr/share/irlume-fixture/policy
         self.assertNotIn("alice", got.stderr)
 
 
+    def test_arch_duplicate_normalized_buildinfo_is_checked(self):
+        # Clean .BUILDINFO plus a ././.BUILDINFO alias carrying /home/ must both be inspected.
+        import io, tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, content in (
+                (".PKGINFO", CLEAN_PKGINFO.encode("utf-8")),
+                (".BUILDINFO", CLEAN_BUILDINFO.encode("utf-8")),
+                ("././.BUILDINFO", b"format = 2\nbuilddir = /home/alice/work\nstartdir = /build\n"),
+                ("usr/bin/irlume", CLEAN_ELF),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+        compressed = subprocess.check_output(["zstd", "-q", "-c"], input=buf.getvalue())
+        (self.assets / self.arch_name).write_bytes(compressed)
+        self.sign()
+        got = self.verify()
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn(".BUILDINFO builddir", got.stderr)
+        self.assertNotIn("alice", got.stderr)
+
+    def test_truncated_tar_without_end_blocks_is_refused(self):
+        # A tar ending immediately after the last member (missing the two 512-byte zero blocks)
+        # or carrying a hidden member after two zero blocks must fail structure verification.
+        import io, tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, content in (
+                (".PKGINFO", CLEAN_PKGINFO.encode("utf-8")),
+                (".BUILDINFO", CLEAN_BUILDINFO.encode("utf-8")),
+                ("usr/bin/irlume", CLEAN_ELF + b"\x00" * 1024),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+        full = buf.getvalue()
+        # Strip all trailing zero blocks so archive ends right at the padded end of usr/bin/irlume.
+        with tarfile.open(fileobj=io.BytesIO(full), mode="r:") as tf:
+            last = tf.getmembers()[-1]
+            last_end = last.offset_data + ((last.size + 511) // 512) * 512
+        truncated = full[:last_end]
+        smuggled = full[:last_end] + (b"\x00" * 1024) + full[:last_end]
+        for label, raw in (("missing_eof_blocks", truncated), ("data_after_eof_blocks", smuggled)):
+            with self.subTest(case=label):
+                compressed = subprocess.check_output(["zstd", "-q", "-c"], input=raw)
+                (self.assets / self.arch_name).write_bytes(compressed)
+                self.sign()
+                self.refuses("truncated or malformed tar end marker")
+                still = self.verify("--allow-builder-paths")
+                self.assertNotEqual(still.returncode, 0)
+                self.assertIn("truncated or malformed tar end marker", still.stderr)
+
+    def test_cpio_malformed_trailer_and_trailing_data_are_refused(self):
+        import importlib.util, io
+        spec = importlib.util.spec_from_file_location("verify_mod", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def newc_entry(name, data, mode=0o100644):
+            raw_name = name.encode("utf-8") + b"\x00"
+            hdr = (
+                f"07070100000000{mode:08x}00000000000000000000000100000000"
+                f"{len(data):08x}00000000000000000000000000000000"
+                f"{len(raw_name):08x}00000000"
+            ).encode("ascii")
+            name_pad = b"\x00" * ((-(110 + len(raw_name))) % 4)
+            data_pad = b"\x00" * ((-len(data)) % 4)
+            return hdr + raw_name + name_pad + data + data_pad
+
+        canonical_trailer = newc_entry("TRAILER!!!", b"", mode=0)
+        dirty_member = newc_entry("usr/bin/hidden", CLEAN_ELF + b"/home/alice/x\x00")
+        cases = [
+            ("nonzero_mode_trailer", newc_entry("TRAILER!!!", b"", mode=0o100644) + dirty_member, "malformed CPIO trailer"),
+            ("nonzero_size_trailer", newc_entry("TRAILER!!!", b"x", mode=0) + dirty_member, "malformed CPIO trailer"),
+            ("data_after_trailer", newc_entry("usr/bin/ok", CLEAN_ELF) + canonical_trailer + dirty_member, "unexpected trailing data after CPIO trailer"),
+        ]
+        for label, payload, expected in cases:
+            with self.subTest(case=label):
+                fake_bin = self.stage_dir(f"cpio-{label}-")
+                (fake_bin / "payload.cpio").write_bytes(payload)
+                shim = fake_bin / "rpm2cpio"
+                shim.write_text(f"#!/bin/sh\ncat '{fake_bin / 'payload.cpio'}'\n")
+                shim.chmod(0o755)
+                old_path = __import__("os").environ.get("PATH", "")
+                try:
+                    __import__("os").environ["PATH"] = f"{fake_bin}:{old_path}"
+                    with self.assertRaises(ValueError) as ctx:
+                        mod.inspect_rpm_stream("dummy.rpm", "package structure check failed: dummy.rpm")
+                    self.assertIn(expected, str(ctx.exception))
+                finally:
+                    __import__("os").environ["PATH"] = old_path
+
 if __name__ == "__main__":
     unittest.main()

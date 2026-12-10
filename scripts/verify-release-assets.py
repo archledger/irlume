@@ -13,6 +13,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import posixpath
 import re
 import stat
 import subprocess
@@ -33,6 +34,8 @@ MAX_BUILDINFO_BYTES = 10 * 1024 * 1024
 CPIO_NEWC_MAGICS = {b"070701", b"070702"}
 CPIO_HEADER_SIZE = 110
 CPIO_MAX_NAME_SIZE = 65536
+TAR_BLOCK_BYTES = 512
+TAR_EOF_BYTES = TAR_BLOCK_BYTES * 2
 
 
 def regular(path):
@@ -145,24 +148,51 @@ def inspect_buildinfo(raw, failure):
     return findings
 
 
+def normalize_member_name(name):
+    return posixpath.normpath(name)
+
+
+class TarStreamTracker:
+    """Track stream length and highest non-zero byte offset in O(1) memory."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self.total = 0
+        self.last_nonzero = 0
+
+    def read(self, size=-1):
+        data = self._stream.read(size)
+        if data:
+            stripped = data.rstrip(b"\x00")
+            if stripped:
+                self.last_nonzero = self.total + len(stripped)
+            self.total += len(data)
+        return data
+
+
 def inspect_tar_stream(args, failure, *, require_arch_metadata=False, check_builder_paths=True):
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    tracker = TarStreamTracker(proc.stdout)
     seen_pkginfo = False
     seen_buildinfo = False
+    last_member_end = 0
     findings = []
     try:
         try:
-            with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            with tarfile.open(fileobj=tracker, mode="r|") as archive:
                 for member in archive:
+                    padded = ((member.size + TAR_BLOCK_BYTES - 1) // TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES
+                    last_member_end = max(last_member_end, member.offset_data + padded)
                     if not member.isreg():
                         continue
                     stream = archive.extractfile(member)
                     if stream is None:
                         continue
-                    if require_arch_metadata and member.name in {".PKGINFO", "./.PKGINFO"}:
+                    norm_name = normalize_member_name(member.name)
+                    if require_arch_metadata and norm_name == ".PKGINFO":
                         seen_pkginfo = True
                         continue
-                    if require_arch_metadata and member.name in {".BUILDINFO", "./.BUILDINFO"}:
+                    if require_arch_metadata and norm_name == ".BUILDINFO":
                         if member.size > MAX_BUILDINFO_BYTES:
                             raise ValueError(failure + " (.BUILDINFO too large)")
                         seen_buildinfo = True
@@ -178,8 +208,8 @@ def inspect_tar_stream(args, failure, *, require_arch_metadata=False, check_buil
                         continue
                     matches = count_home_paths(stream)
                     if matches:
-                        findings.append(format_elf_finding(member.name, matches))
-            while proc.stdout.read(SCAN_CHUNK_BYTES):
+                        findings.append(format_elf_finding(norm_name, matches))
+            while tracker.read(SCAN_CHUNK_BYTES):
                 pass
         except (tarfile.TarError, EOFError, OSError) as error:
             raise ValueError(failure) from error
@@ -192,6 +222,13 @@ def inspect_tar_stream(args, failure, *, require_arch_metadata=False, check_buil
     proc.stdout.close()
     if proc.wait():
         raise ValueError(failure)
+    if (
+        tracker.total == 0
+        or tracker.total % TAR_BLOCK_BYTES != 0
+        or tracker.total - last_member_end < TAR_EOF_BYTES
+        or tracker.last_nonzero > last_member_end
+    ):
+        raise ValueError(failure + " (truncated or malformed tar end marker)")
     if require_arch_metadata:
         if not seen_pkginfo:
             raise ValueError(failure + " (missing .PKGINFO)")
@@ -225,6 +262,8 @@ def inspect_rpm_stream(path, failure, *, check_builder_paths=True):
                     skip_exact(stream, name_pad)
                 name = raw_name.rstrip(b"\x00").decode("utf-8", errors="replace")
                 if name == "TRAILER!!!":
+                    if mode != 0 or filesize != 0:
+                        raise ValueError(failure + " (malformed CPIO trailer)")
                     saw_trailer = True
                     break
                 if check_builder_paths and stat.S_ISREG(mode) and filesize >= len(ELF_MAGIC):
@@ -233,7 +272,7 @@ def inspect_rpm_stream(path, failure, *, check_builder_paths=True):
                     if head == ELF_MAGIC:
                         matches = count_home_paths(stream, remaining=rem)
                         if matches:
-                            findings.append(format_elf_finding(name, matches))
+                            findings.append(format_elf_finding(normalize_member_name(name), matches))
                     elif rem:
                         skip_exact(stream, rem)
                 elif filesize:
@@ -241,8 +280,12 @@ def inspect_rpm_stream(path, failure, *, check_builder_paths=True):
                 data_pad = (-filesize) % 4
                 if data_pad:
                     skip_exact(stream, data_pad)
-            while stream.read(SCAN_CHUNK_BYTES):
-                pass
+            while True:
+                tail = stream.read(SCAN_CHUNK_BYTES)
+                if not tail:
+                    break
+                if tail.strip(b"\x00"):
+                    raise ValueError(failure + " (unexpected trailing data after CPIO trailer)")
         except (EOFError, OSError) as error:
             raise ValueError(failure) from error
     except BaseException:

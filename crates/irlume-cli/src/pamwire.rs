@@ -4210,18 +4210,13 @@ fn selinux_loaded() -> Option<bool> {
             .any(|l| l.split_whitespace().next() == Some("irlume")),
     )
 }
-/// Locate the compiled SELinux policy module. Packaged installs ship it under
-/// /usr/share/irlume/selinux; an env override and the in-repo build dir cover
-/// dev/source builds. (The old hardcoded developer home path never existed on a
-/// user's machine, so the module silently never loaded.)
-fn selinux_pp() -> Option<String> {
-    if let Some(p) = std::env::var_os("IRLUME_SELINUX_PP") {
-        let p = p.to_string_lossy().into_owned();
-        if Path::new(&p).exists() {
-            return Some(p);
-        }
-    }
-    for p in [
+/// Candidate paths searched by `selinux_pp` when `IRLUME_SELINUX_PP` is unset
+/// or points at a missing file. Release builds search only installed system
+/// locations so packaged binaries never embed the builder's absolute source
+/// path; debug builds keep the compile-time source-tree fallback instead of a
+/// CWD-relative path.
+fn selinux_pp_candidates() -> &'static [&'static str] {
+    &[
         // Where the irlume-selinux rpm actually installs it (the standard
         // SELinux packages dir). Missing here meant a Copr install could
         // never re-load the module after `login disable` removed it; the
@@ -4229,13 +4224,30 @@ fn selinux_pp() -> Option<String> {
         "/usr/share/selinux/packages/irlume.pp",
         "/usr/share/irlume/selinux/irlume.pp",
         "/usr/lib/irlume/selinux/irlume.pp",
+        // Debug builds only: kept out of release builds so packaged binaries
+        // never embed the builder's absolute path (#1509). Never use a bare
+        // relative path ("packaging/selinux/irlume.pp").
+        #[cfg(debug_assertions)]
         concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../packaging/selinux/irlume.pp"
         ),
-    ] {
+    ]
+}
+
+/// Locate the compiled SELinux policy module. Packaged installs ship it under
+/// /usr/share/selinux/packages or /usr/share/irlume/selinux; an env override
+/// and (in debug builds) the in-repo build dir cover dev/source builds.
+fn selinux_pp() -> Option<String> {
+    if let Some(p) = std::env::var_os("IRLUME_SELINUX_PP") {
+        let p = p.to_string_lossy().into_owned();
+        if Path::new(&p).exists() {
+            return Some(p);
+        }
+    }
+    for p in selinux_pp_candidates() {
         if Path::new(p).exists() {
-            return Some(p.to_string());
+            return Some((*p).to_string());
         }
     }
     None
@@ -11660,6 +11672,52 @@ auth required pam_fprintd.so\n\
         match old {
             Some(v) => std::env::set_var("IRLUME_SELINUX_PP", v),
             None => std::env::remove_var("IRLUME_SELINUX_PP"),
+        }
+    }
+
+    /// #1509: release binaries must never embed the build tree's absolute path
+    /// (`CARGO_MANIFEST_DIR`), while never falling back to a CWD-relative path.
+    #[test]
+    fn selinux_pp_candidates_keep_installed_order_and_omit_build_path_in_release() {
+        let candidates = selinux_pp_candidates();
+        let installed = [
+            "/usr/share/selinux/packages/irlume.pp",
+            "/usr/share/irlume/selinux/irlume.pp",
+            "/usr/lib/irlume/selinux/irlume.pp",
+        ];
+        assert!(
+            candidates.starts_with(&installed),
+            "installed system policy paths must come first in priority order: {candidates:?}"
+        );
+        for path in candidates {
+            assert!(
+                Path::new(path).is_absolute(),
+                "every SELinux policy candidate must be absolute, never cwd-relative: {path}"
+            );
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(candidates.len(), 4, "{candidates:?}");
+            assert_eq!(
+                candidates[3],
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../packaging/selinux/irlume.pp"
+                )
+            );
+        }
+
+        #[cfg(not(debug_assertions))]
+        {
+            assert_eq!(candidates, &installed);
+            let manifest_dir = env!("CARGO_MANIFEST_DIR");
+            for path in candidates {
+                assert!(
+                    !path.contains(manifest_dir),
+                    "release candidates must not embed CARGO_MANIFEST_DIR: {path}"
+                );
+            }
         }
     }
 

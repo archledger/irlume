@@ -665,17 +665,42 @@ mod onnx {
     /// ever against a runtime the probe passed). Measured 2026-08-06, #187:
     /// before the probe checked the floor, a below-floor runtime made this
     /// call park forever instead of returning.
+    ///
+    /// The environment is committed here, with telemetry disabled: the
+    /// pinned binding enables the provider's events by default, and a dropped
+    /// builder leaves that default in place (ADR-0044 §1). The process
+    /// environment is still never written.
     fn load_ort(path: &std::path::Path) -> Result<String, String> {
         let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| format!("{} contains a NUL byte", path.display()))?;
         let version = probe_runtime(&name)
             .map_err(|why| format!("cannot load ONNX Runtime from {}: {why}", path.display()))?;
-        ort::init_from(path).map(|_| version).map_err(|e| {
-            format!(
-                "cannot initialize ONNX Runtime from {}: {e}",
-                path.display()
+        ort::init_from(path)
+            .map(|builder| builder.with_telemetry(false).commit())
+            .map_err(|e| {
+                format!(
+                    "cannot initialize ONNX Runtime from {}: {e}",
+                    path.display()
+                )
+            })
+            .and_then(|inserted| environment_committed(inserted, version))
+    }
+
+    /// The verdict on the environment builder's `commit`: `Ok(version)` when
+    /// irlume's builder is the one the crate took. Otherwise another
+    /// environment was configured before the loader ran, and nothing says
+    /// its telemetry is off, so the runtime is refused.
+    fn environment_committed(inserted: bool, version: String) -> Result<String, String> {
+        if inserted {
+            Ok(version)
+        } else {
+            Err(
+                "an ONNX Runtime environment was configured before irlume could disable its \
+                 telemetry; load models through irlume_vision, which commits the environment \
+                 itself"
+                    .to_string(),
             )
-        })
+        }
     }
 
     static ORT_VERDICT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
@@ -1352,6 +1377,9 @@ mod onnx {
         /// of failing the model load.
         #[test]
         fn a_refused_affinity_loads_at_the_small_pool() {
+            // The helper first, as for every model the tests load: this test
+            // initializes the runtime by itself.
+            crate::model_tests::ort_init();
             let path = format!(
                 "{}/../../models/face_detection_yunet_2023mar.onnx",
                 env!("CARGO_MANIFEST_DIR")
@@ -1388,6 +1416,98 @@ mod onnx {
                 .expect("session build");
             assert!(session.contains(".with_intra_threads(pool.threads)"));
             assert!(session.contains("(\"session.intra_op_thread_affinities\", affinity)"));
+        }
+
+        /// The runtime reads the telemetry switch when it initializes, and the
+        /// test helper sets it. A test that builds a session without a model
+        /// loader has to call the helper first, or it can be the one that
+        /// initializes the runtime, before the switch is there. No output
+        /// shows the order, so the source is checked: in every file of the
+        /// crate, since a test outside this one builds a session too.
+        #[test]
+        fn a_session_is_not_built_before_the_test_helper_ran() {
+            // Split so this test's own text never matches.
+            let session = [
+                concat!("build_sess", "ion(&"),
+                concat!("bui", "ld(&"),
+                concat!("comparison_", "session("),
+            ];
+            let helper = concat!("ort_", "init()");
+            let mut checked = 0;
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            for file in rust_files_below(&root) {
+                let source = std::fs::read_to_string(&file).expect("the source of this crate");
+                for (function, body) in test_functions_of(&source) {
+                    if let Some((at, _)) = session
+                        .iter()
+                        .filter_map(|n| body.find(n).map(|at| (at, *n)))
+                        .min()
+                    {
+                        checked += 1;
+                        let first = body.find(helper).unwrap_or(usize::MAX);
+                        assert!(
+                            first < at,
+                            "{} in {} builds a session before the test helper ran",
+                            function,
+                            file.strip_prefix(&root).unwrap_or(&file).display()
+                        );
+                    }
+                }
+            }
+            assert!(
+                checked >= 1,
+                "no test builds a session without a model loader any more"
+            );
+        }
+
+        /// Every Rust file below `dir`, in a stable order.
+        fn rust_files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+            fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+                for entry in std::fs::read_dir(dir).expect("a directory of this crate") {
+                    let path = entry.expect("an entry of this crate").path();
+                    if path.is_dir() {
+                        walk(&path, out);
+                    } else if path.extension().is_some_and(|e| e == "rs") {
+                        out.push(path);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(dir, &mut out);
+            out.sort();
+            out
+        }
+
+        /// The name and the body of every test function in `source`, from the
+        /// line after its first to the brace that closes it.
+        fn test_functions_of(source: &str) -> Vec<(&str, String)> {
+            let mut found = Vec::new();
+            let mut depth = 0usize;
+            let lines: Vec<&str> = source.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                match line.trim() {
+                    "#[test]" => depth = 1,
+                    _ if depth == 1 && line.starts_with("#[") => {}
+                    _ if depth == 1
+                        && line.trim_start().starts_with("fn ")
+                        && line.ends_with("() {") =>
+                    {
+                        depth = 2;
+                        let indent = line.len() - line.trim_start().len();
+                        let body: Vec<&str> = lines[i + 1..]
+                            .iter()
+                            .copied()
+                            .take_while(|l| {
+                                !(l.trim() == "}" && l.len() - l.trim_start().len() == indent)
+                            })
+                            .collect();
+                        found.push((line.trim(), body.join("\n")));
+                    }
+                    _ if depth == 2 => {}
+                    _ => depth = 0,
+                }
+            }
+            found
         }
     }
 
@@ -3360,6 +3480,38 @@ mod onnx {
                 "expected the null-base refusal, got: {err}"
             );
         }
+
+        #[test]
+        fn only_a_builder_irlume_committed_is_accepted() {
+            assert_eq!(
+                environment_committed(true, "1.32.0".into()).unwrap(),
+                "1.32.0"
+            );
+            let error = environment_committed(false, "1.32.0".into()).unwrap_err();
+            assert!(error.contains("telemetry"), "{error}");
+        }
+
+        #[test]
+        fn load_ort_commits_the_environment_with_telemetry_disabled() {
+            let source = include_str!("lib.rs");
+            let start = source
+                .find("fn load_ort(path: &std::path::Path)")
+                .expect("fn load_ort");
+            let body = &source[start..];
+            let end = body.find("\n    }\n").expect("the end of load_ort");
+            let body = &body[..end];
+            let commit = body
+                .find(".with_telemetry(false).commit()")
+                .expect("telemetry off before the commit");
+            assert!(
+                !body.contains(".map(|_| version)"),
+                "the builder must not be dropped"
+            );
+            assert!(
+                body[commit..].contains("environment_committed("),
+                "the commit's verdict is checked"
+            );
+        }
     }
 }
 
@@ -3533,11 +3685,20 @@ mod model_tests {
         format!("{}/../../models/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
-    /// Point `ort` (load-dynamic) at the packaged onnxruntime when the test env
-    /// doesn't already provide `ORT_DYLIB_PATH`.
-    fn ort_init() {
+    /// Set the telemetry switch, then point `ort` (load-dynamic) at the
+    /// packaged onnxruntime when the test env doesn't already provide
+    /// `ORT_DYLIB_PATH`.
+    pub(crate) fn ort_init() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
+            // A test against a runtime that has the telemetry provider must
+            // not send its initialization event, whichever library the
+            // environment names and whatever the switch held (ADR-0044 §1):
+            // it is set before anything loads, through the function the
+            // programs use. That function's rule, "before any thread exists",
+            // does not hold in a test binary; the write of the library path
+            // below has always had the same caveat.
+            irlume_common::process::deny_third_party_telemetry();
             if std::env::var_os("ORT_DYLIB_PATH").is_some() {
                 return;
             }
@@ -3553,6 +3714,23 @@ mod model_tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn the_test_helper_sets_the_telemetry_switch_before_any_load() {
+        let source = include_str!("lib.rs");
+        let start = source.find("fn ort_init()").expect("fn ort_init");
+        let body = &source[start..];
+        let set = body
+            .find("irlume_common::process::deny_third_party_telemetry();")
+            .expect("the switch is set through the one function that overwrites it");
+        let dylib = body
+            .find("std::env::var_os(\"ORT_DYLIB_PATH\")")
+            .expect("the library path check");
+        assert!(
+            set < dylib,
+            "the switch comes first, whatever ORT_DYLIB_PATH holds"
+        );
     }
 
     fn embedder() -> MutexGuard<'static, Embedder> {

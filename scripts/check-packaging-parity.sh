@@ -537,8 +537,13 @@ for f in "${ORT_DOWNLOADERS[@]}"; do
       ;;
   esac
 done
+# The runtime's build and the gate's test name the tarball, and download
+# nothing: the build makes it, the test makes a fixture archive under that name.
 while IFS= read -r f; do
-  case "$f" in scripts/check-packaging-parity.sh|scripts/test-fetch-ort.sh) continue ;; esac
+  case "$f" in
+    scripts/check-packaging-parity.sh|scripts/test-fetch-ort.sh) continue ;;
+    scripts/build-ort-runtime.sh|scripts/test-check-ort-runtime.sh) continue ;;
+  esac
   allowed=0
   for d in "${ORT_DOWNLOADERS[@]}"; do
     if [ "$f" = "$d" ]; then allowed=1; fi

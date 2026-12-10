@@ -14706,9 +14706,14 @@ mod engine_tests {
         format!("{}/../../models/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
-    /// Point `ort` (load-dynamic) at the packaged onnxruntime when the test
-    /// env doesn't already provide `ORT_DYLIB_PATH`.
+    /// Set the telemetry switch, then point `ort` (load-dynamic) at the
+    /// packaged onnxruntime when the test env doesn't already provide
+    /// `ORT_DYLIB_PATH`.
     fn ort_init() {
+        // A test against a runtime that has the telemetry provider must not
+        // send its initialization event: the switch is set before the first
+        // load, as the vision crate's test helper sets it.
+        irlume_common::process::deny_third_party_telemetry();
         if std::env::var_os("ORT_DYLIB_PATH").is_some() {
             return;
         }
@@ -14723,6 +14728,22 @@ mod engine_tests {
                 return;
             }
         }
+    }
+
+    #[test]
+    fn the_test_helper_sets_the_telemetry_switch_before_any_load() {
+        let source = include_str!("lib.rs");
+        let body = source.split("fn ort_init() {").nth(1).expect("fn ort_init");
+        let set = body
+            .find("irlume_common::process::deny_third_party_telemetry();")
+            .expect("the switch is set through the one function that overwrites it");
+        let dylib = body
+            .find("std::env::var_os(\"ORT_DYLIB_PATH\")")
+            .expect("the library path check");
+        assert!(
+            set < dylib,
+            "the switch comes first, whatever ORT_DYLIB_PATH holds"
+        );
     }
 
     pub(crate) struct Shared {

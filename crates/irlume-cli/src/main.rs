@@ -158,6 +158,8 @@ fn machine_handler(args: &[String]) -> Option<fn(&[String]) -> std::process::Exi
 }
 
 fn main() -> std::process::ExitCode {
+    // First, before any thread can load a runtime (ADR-0044 §1).
+    irlume_common::process::deny_third_party_telemetry();
     // Rust ignores SIGPIPE by default, turning a closed stdout (`irlume … | head`,
     // `| less` then quit, `| grep -q`) into a "failed printing to stdout: Broken
     // pipe" panic + exit 101. Restore the Unix default so we exit quietly like any
@@ -7554,6 +7556,24 @@ mod tests {
     use std::io::ErrorKind;
     use std::os::unix::fs::{symlink, PermissionsExt as _};
     use std::path::Path;
+
+    #[test]
+    fn main_denies_third_party_telemetry_before_anything_else() {
+        let source = include_str!("main.rs");
+        let after = source
+            .split("fn main() -> std::process::ExitCode {")
+            .nth(1)
+            .expect("fn main");
+        let first = after
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//"))
+            .expect("a first statement");
+        assert_eq!(
+            first,
+            "irlume_common::process::deny_third_party_telemetry();"
+        );
+    }
 
     fn selector_in(dir: &Path) -> std::path::PathBuf {
         dir.join(Path::new(SELECTION_PATH).file_name().unwrap())

@@ -757,6 +757,8 @@ fn explicit_transport_note() -> Option<&'static str> {
 }
 
 fn main() {
+    // First, before any thread can load a runtime (ADR-0044 §1).
+    irlume_common::process::deny_third_party_telemetry();
     // Before any model, template or request is touched: no core dumps
     // (`disable_core_dumps`). A daemon that stays dumpable does not start:
     // face authentication is then unavailable and the password still works.
@@ -12154,6 +12156,21 @@ fn journal_safe(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn main_denies_third_party_telemetry_before_anything_else() {
+        let source = include_str!("main.rs");
+        let after = source.split("fn main() {").nth(1).expect("fn main");
+        let first = after
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//"))
+            .expect("a first statement");
+        assert_eq!(
+            first,
+            "irlume_common::process::deny_third_party_telemetry();"
+        );
+    }
+
     fn plain_reply(reason: &str) -> WorkerReply {
         WorkerReply {
             response: Response::AuthResult {
@@ -20919,10 +20936,14 @@ mod tests {
         format!("{}/../../models/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
-    /// Point `ort` (load-dynamic) at the packaged onnxruntime when the test
-    /// env doesn't already provide `ORT_DYLIB_PATH`. Same fallbacks as
-    /// irlume-auth's engine tests.
+    /// Set the telemetry switch, then point `ort` (load-dynamic) at the
+    /// packaged onnxruntime when the test env doesn't already provide
+    /// `ORT_DYLIB_PATH`. Same fallbacks as irlume-auth's engine tests.
     fn ort_init() {
+        // A test against a runtime that has the telemetry provider must not
+        // send its initialization event: the switch is set before the first
+        // load, as the vision crate's test helper sets it.
+        irlume_common::process::deny_third_party_telemetry();
         if std::env::var_os("ORT_DYLIB_PATH").is_some() {
             return;
         }
@@ -20937,6 +20958,22 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[test]
+    fn the_test_helper_sets_the_telemetry_switch_before_any_load() {
+        let source = include_str!("main.rs");
+        let body = source.split("fn ort_init() {").nth(1).expect("fn ort_init");
+        let set = body
+            .find("irlume_common::process::deny_third_party_telemetry();")
+            .expect("the switch is set through the one function that overwrites it");
+        let dylib = body
+            .find("std::env::var_os(\"ORT_DYLIB_PATH\")")
+            .expect("the library path check");
+        assert!(
+            set < dylib,
+            "the switch comes first, whatever ORT_DYLIB_PATH holds"
+        );
     }
 
     /// Process-wide shared engine, loaded once (glintr100 is big). LOCK ORDER:

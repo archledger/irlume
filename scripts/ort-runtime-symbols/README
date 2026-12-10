@@ -1,0 +1,12 @@
+Symbol lists of irlume's build of ONNX Runtime 1.32.0 for Linux x64, read by
+scripts/check-ort-runtime.sh: for each ELF library in the archive, named by
+its soname, the undefined dynamic symbols (<name>) and the defined ones
+(<name>.exports), as `nm -D` prints them. They come from the trial build of
+the unmodified upstream source with --no_telemetry (the design of
+2026-12-09, section 9).
+
+A name is added or removed only in the pull request of a runtime bump, with
+the reason. The first check of the gate refuses 22 named socket functions
+whoever lists them; these lists hold every other import. No socket,
+name-resolution or event-poll function, and no function that writes a file
+or reads an account, is added here without the owner's decision.

@@ -26,7 +26,7 @@ digests below is [`RELEASING.md`](../architecture/RELEASING.md).
 | Model weights | per-file sha256, `models-v1` release assets |
 | ONNX Runtime | 1.32.0, built by `scripts/build-ort-runtime.sh` from upstream commit `fab30a46491a`; archive sha256 (`scripts/fetch-ort.sh`) |
 | TensorFlow Lite runtime | v2.19.0 asset sha256 (`build-ppa-source.sh`) |
-| Container base images | digest-pinned `ubuntu:26.04`, `debian:12`; the PPA container's build toolchain is rustup-pinned `RUST_VER` (1.88.0, the same pin the universal `.deb` lane uses; the archive's `cargo`/`rustc` stay installed only to satisfy the source package's Build-Depends gate) |
+| Container base images | digest-pinned `ubuntu:26.04`, `debian:12`, and `archlinux:base-devel` (Arch's container runs `pacman -Syu` against rolling Arch repositories for clean `.BUILDINFO` isolation, not a frozen mirror); the PPA container's build toolchain is rustup-pinned `RUST_VER` (1.88.0, the same pin the universal `.deb` lane uses; the archive's `cargo`/`rustc` stay installed only to satisfy the source package's Build-Depends gate) |
 | Universal `.deb` build packages | Debian Bookworm, updates and security from the same dated [Debian snapshot](https://snapshot.debian.org/), verified using the Debian archive keyring |
 
 The model digests are recorded in `scripts/fetch-models.sh`,
@@ -188,6 +188,16 @@ machine and compare those digests.
    two new builds does not establish a match to an older release. In
    particular, v0.16.0 did not use this snapshot and timestamp policy, so
    these settings do not recover its original build environment.
+   For Arch release packages (`irlume` and `irlume-kcm`), run
+   `bash packaging/arch/build-arch-container.sh` from a clean committed
+   checkout without local `info/attributes` overrides (needs Git and podman
+   or Docker). `BASE` defaults to a digest-pinned `archlinux:base-devel`
+   image, and optional `MODELS_DIR` seeds verified local weights checked
+   against `models/SHA256SUMS` (unseeded weights are downloaded and verified
+   by `makepkg`). Because the container runs `pacman -Syu` against rolling
+   Arch repositories, it provides a clean `/build` environment with no
+   `/home/` paths or host package inventory in `.BUILDINFO` rather than a
+   frozen-mirror bit-identical rebuild.
 2. **PPA orig tarball.** Build from a clean disposable checkout of tag
    `vX.Y.Z` (a fresh `git clone --depth 1 --branch vX.Y.Z`, or
    `git worktree add` on the tag): `build-ppa-source.sh` stages the

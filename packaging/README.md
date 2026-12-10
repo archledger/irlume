@@ -67,13 +67,15 @@ These checks do not launch the TUI or prove desktop-session compatibility.
 - **Arch**: primary channel is the **AUR**
   ([aur.archlinux.org/packages/irlume](https://aur.archlinux.org/packages/irlume),
   builds the signed release tag); `arch/PKGBUILD` here is its source of truth
-  and also serves local source builds (`makepkg -si`). The recipe adds two
-  path mappings, so that no directory of the build account ends up in the
-  binaries, and passes the compiler flags to cargo in
-  `CARGO_ENCODED_RUSTFLAGS`: a `RUSTFLAGS` you export is carried over, a
-  `rustflags` entry of your `~/.cargo/config.toml` is not read. Depends on
-  `onnxruntime` (system pkg is current), `tpm2-tss`, `pam`; PAM to
-  `/usr/lib/security`.
+  and also serves local source builds (`makepkg -si`). Release `.pkg.tar.zst`
+  assets are built from `arch/PKGBUILD` in a clean, digest-pinned container by
+  `arch/build-arch-container.sh` at `/build`, keeping host paths and the host
+  package list out of `.BUILDINFO`. The recipe adds two path mappings, so that
+  no directory of the build account ends up in the binaries, and passes the
+  compiler flags to cargo in `CARGO_ENCODED_RUSTFLAGS`: a `RUSTFLAGS` you
+  export is carried over, a `rustflags` entry of your `~/.cargo/config.toml` is
+  not read. Depends on `onnxruntime` (system pkg is current), `tpm2-tss`,
+  `pam`; PAM to `/usr/lib/security`.
   Update path: `yay -Syu` / `paru -Syu`, driven by `irlume update`.
 - **Nightly** ([ADR-0037](../docs/architecture/adr/0037-nightly-channel.md)): builds of
   `main`, beside the release lanes and never in their place. Fedora: the

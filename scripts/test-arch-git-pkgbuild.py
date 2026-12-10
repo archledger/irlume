@@ -12,7 +12,9 @@ to the release recipe's apart from those lines.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -104,6 +106,84 @@ class ArchGitRecipe(unittest.TestCase):
                 RELEASE.split(marker, 1)[1].split(")", 1)[0],
                 marker,
             )
+
+    def test_build_passes_path_remapping_in_the_flags_cargo_reads(self) -> None:
+        # rustc stores each source file's path for panic locations, in .rodata
+        # with or without debug information (#1524). Cargo takes its flags from
+        # the first of its sources that is set: CARGO_ENCODED_RUSTFLAGS, then
+        # RUSTFLAGS, then the target.*.rustflags entries, then build.rustflags
+        # (CARGO_BUILD_RUSTFLAGS in the environment). So build() keeps the
+        # flags of the first, second or last kind that are set, reads a value
+        # to its end so that a newline loses nothing, adds the two mappings
+        # and passes the whole in CARGO_ENCODED_RUSTFLAGS, where the unit
+        # separator keeps a flag with a space in it whole. A target-specific
+        # variable is not read, as the recipe says. Rustc applies the last
+        # matching mapping, so the checkout's must follow the home directory's.
+        unit = "\x1f"
+        stub = (
+            'cargo() {\n'
+            '  printf "RUSTFLAGS=%s\\nCARGO_ENCODED_RUSTFLAGS=%s\\n"'
+            ' "${RUSTFLAGS-<unset>}" "${CARGO_ENCODED_RUSTFLAGS-<unset>}"\n'
+            '  IFS="$unit" read -r -d \'\' -a args < <(printf \'%s\\0\' "${CARGO_ENCODED_RUSTFLAGS-}")\n'
+            '  printf "ARG:%s\\n" "${args[@]}"\n'
+            '}\n'
+            "cmake() { :; }\n"
+        )
+        native = ["-C", "target-cpu=native"]
+        tuned = ["-C", "opt-level=3"]
+        for recipe, capable in ((RELEASE, ""), (NIGHTLY, ""), (NIGHTLY, "1")):
+            for spaced in ("", "src dir "):
+                with self.subTest(nightly=recipe == NIGHTLY, capable=capable, spaces=bool(spaced)), \
+                        tempfile.TemporaryDirectory(prefix=spaced) as srcdir:
+                    Path(srcdir, "irlume").mkdir()
+                    for name, home, variables, rustflags, kept in (
+                        ("nothing set", "/home/alice", {}, "<unset>", []),
+                        ("makepkg.conf RUSTFLAGS", "/home/alice", {"RUSTFLAGS": " ".join(native)},
+                         " ".join(native), native),
+                        ("RUSTFLAGS split as cargo splits it", "/home/alice",
+                         {"RUSTFLAGS": "  -C   opt-level=3  "}, "  -C   opt-level=3  ", tuned),
+                        ("an empty RUSTFLAGS", "/home/alice", {"RUSTFLAGS": ""}, "", []),
+                        ("encoded flags", "/home/alice", {"CARGO_ENCODED_RUSTFLAGS": unit.join(tuned)},
+                         "<unset>", tuned),
+                        ("an empty encoded value wins over RUSTFLAGS", "/home/alice",
+                         {"CARGO_ENCODED_RUSTFLAGS": "", "RUSTFLAGS": " ".join(native)}, " ".join(native), []),
+                        ("a home directory with a space in it", "/home/al ice", {"RUSTFLAGS": " ".join(native)},
+                         " ".join(native), native),
+                        ("RUSTFLAGS with a newline between two flags", "/home/alice",
+                         {"RUSTFLAGS": "-C opt-level=3\n-C overflow-checks=yes"},
+                         "-C opt-level=3\n-C overflow-checks=yes", ["-C", "opt-level=3", "-C", "overflow-checks=yes"]),
+                        ("an encoded flag with a newline in it", "/home/alice",
+                         {"CARGO_ENCODED_RUSTFLAGS": unit.join(["-C", "link-arg=-Wl,\n-z,now"])},
+                         "<unset>", ["-C", "link-arg=-Wl,\n-z,now"]),
+                        ("CARGO_BUILD_RUSTFLAGS", "/home/alice", {"CARGO_BUILD_RUSTFLAGS": " ".join(tuned)},
+                         "<unset>", tuned),
+                        ("RUSTFLAGS wins over CARGO_BUILD_RUSTFLAGS", "/home/alice",
+                         {"RUSTFLAGS": " ".join(native), "CARGO_BUILD_RUSTFLAGS": " ".join(tuned)},
+                         " ".join(native), native),
+                        ("the encoded value wins over CARGO_BUILD_RUSTFLAGS", "/home/alice",
+                         {"CARGO_ENCODED_RUSTFLAGS": unit.join(tuned), "CARGO_BUILD_RUSTFLAGS": " ".join(native)},
+                         "<unset>", tuned),
+                        ("a CARGO_TARGET_*_RUSTFLAGS variable is not read", "/home/alice",
+                         {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C overflow-checks=yes"}, "<unset>", []),
+                    ):
+                        with self.subTest(case=name):
+                            args = kept + [
+                                f"--remap-path-prefix={home}=/build",
+                                f"--remap-path-prefix={srcdir}/irlume=/build",
+                            ]
+                            result = subprocess.run(
+                                ["bash", "-ec",
+                                 'unit=$1; IRLUME_LITERT_CAPABLE=$2; source /dev/stdin; build', "bash", unit, capable],
+                                input=stub + f"srcdir={shlex.quote(srcdir)}\n" + recipe,
+                                env={"PATH": os.environ.get("PATH", ""), "HOME": home, **variables},
+                                capture_output=True, text=True,
+                            )
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(
+                                result.stdout,
+                                f"RUSTFLAGS={rustflags}\nCARGO_ENCODED_RUSTFLAGS={unit.join(args)}\n"
+                                + "".join(f"ARG:{arg}\n" for arg in args),
+                            )
 
     def test_only_nightly_accepts_litert_opt_in(self) -> None:
         for recipe, capable, expected_options in (

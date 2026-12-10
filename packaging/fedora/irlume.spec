@@ -20,12 +20,14 @@ Source5:        %{url}/releases/download/models-v1/blaze_face_short_range.onnx
 Source7:        %{url}/releases/download/models-v1/face_landmarks_detector.tflite
 Source8:        %{url}/releases/download/models-v1/liveness_vit.onnx
 Source9:        %{url}/releases/download/models-v1/flir.onnx
-# Bundled onnxruntime runtime (MIT). irlume needs the api-24 ABI (>=1.24);
-# Fedora's own onnxruntime is below that in every release we build for
-# (verified 2026-07-16: f43 1.20.1, f44 1.22.2; rawhide's 1.26 is the first
-# to clear the floor), so we vendor the upstream Linux build. Revisit
-# unbundling when the floor is met across our chroots. Packit/Copr fetch
-# remote sources (net-on); the dependency mirror keeps the original bytes.
+# Bundled onnxruntime runtime (MIT, with Eigen under MPL-2.0 compiled in).
+# irlume needs the api-24 ABI (>=1.24); Fedora's own onnxruntime is below
+# that in every release we build for (verified 2026-07-16: f43 1.20.1,
+# f44 1.22.2; rawhide's 1.26 is the first to clear the floor). Source1 is
+# irlume's build from the unmodified upstream source with the telemetry
+# provider left out, as PROVENANCE beside it says. Revisit unbundling when
+# the floor is met across our chroots. Packit/Copr fetch remote sources
+# (net-on) from the dependency mirror.
 Source1:        https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-%{ort_ver}-linux-x64/onnxruntime-linux-x64-%{ort_ver}.tgz
 # Bundled TFLite C runtime (Apache-2.0), for native .tflite models (#295).
 # Google publishes no prebuilt Linux C-API artifact at stable URLs, so irlume
@@ -119,6 +121,7 @@ echo '44eacf0bc5636d1568a0b158d9e0e0807efc562df5caccd87fa9912bd9fd0b73  %{SOURCE
 # Unpack the bundled onnxruntime (Source1) next to the source tree; installed
 # below into %{_datadir}/%{name}/onnxruntime.
 tar -xzf %{SOURCE1}
+bash scripts/check-ort-runtime.sh onnxruntime-linux-x64-%{ort_ver}
 # Same verify-then-unpack for the bundled TFLite C runtime (Source6).
 echo 'dd3abcdbc0f35a9466a682358955ac3826a9a81590cd6b8abcf98548e17bd311  %{SOURCE6}' | sha256sum -c -
 tar -xzf %{SOURCE6}
@@ -187,6 +190,9 @@ install -Dm0644 packaging/lightdm/50-irlume-pam.conf %{buildroot}%{_unitdir}/lig
 # to preserve the .so version symlinks).
 install -d %{buildroot}%{_datadir}/%{name}/onnxruntime/lib
 cp -a onnxruntime-linux-x64-%{ort_ver}/lib/libonnxruntime.so* %{buildroot}%{_datadir}/%{name}/onnxruntime/lib/
+install -m0644 onnxruntime-linux-x64-%{ort_ver}/LICENSE %{buildroot}%{_datadir}/%{name}/onnxruntime/LICENSE
+install -m0644 onnxruntime-linux-x64-%{ort_ver}/ThirdPartyNotices.txt %{buildroot}%{_datadir}/%{name}/onnxruntime/ThirdPartyNotices.txt
+install -m0644 onnxruntime-linux-x64-%{ort_ver}/PROVENANCE %{buildroot}%{_datadir}/%{name}/onnxruntime/PROVENANCE
 # Bundled TFLite C runtime; the daemon's resolver probes this path first, so
 # unlike onnxruntime it needs no environment drop-in.
 install -d %{buildroot}%{_datadir}/%{name}/tflite
@@ -331,6 +337,9 @@ restorecon /run/irlume.sock 2>/dev/null || :
 %{_datadir}/%{name}/models/*.onnx
 %{_datadir}/%{name}/models/*.tflite
 %{_datadir}/%{name}/onnxruntime/lib/*
+%license %{_datadir}/%{name}/onnxruntime/LICENSE
+%license %{_datadir}/%{name}/onnxruntime/ThirdPartyNotices.txt
+%{_datadir}/%{name}/onnxruntime/PROVENANCE
 %{_unitdir}/irlumed.service
 %{_unitdir}/irlumed.socket
 %{_unitdir}/irlumed.service.d/10-ort.conf

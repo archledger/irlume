@@ -56,15 +56,25 @@
             url = "https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-${ortVersion}-linux-x64/onnxruntime-linux-x64-${ortVersion}.tgz";
             hash = "sha256-ROrPC8VjbRVooLFY2eDggH78Vi31yszYf6mRK9n9C3M=";
           };
-          # A prebuilt binary: unpack it and expose just the shared library.
-          # autoPatchelf fixes its library paths so it also runs on NixOS.
-          nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+          # A prebuilt binary: unpack it, expose the shared library and its
+          # notices, and gate the installed library after autoPatchelfHook.
+          nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.binutils pkgs.gawk ];
           buildInputs = [ pkgs.stdenv.cc.cc.lib ];  # libstdc++ the .so needs
           installPhase = ''
             runHook preInstall
-            mkdir -p $out/lib
+            mkdir -p $out/lib $out/share/onnxruntime
             cp -a lib/libonnxruntime.so* $out/lib/
+            cp LICENSE ThirdPartyNotices.txt PROVENANCE $out/share/onnxruntime/
             runHook postInstall
+          '';
+          doInstallCheck = true;
+          installCheckPhase = ''
+            runHook preInstallCheck
+            mkdir -p gate/ort-runtime-symbols
+            cp ${./scripts/check-ort-runtime.sh} gate/check-ort-runtime.sh
+            cp ${./scripts/ort-runtime-symbols}/* gate/ort-runtime-symbols/
+            bash gate/check-ort-runtime.sh "$out/lib/libonnxruntime.so.${ortVersion}"
+            runHook postInstallCheck
           '';
         };
       in {

@@ -68,11 +68,16 @@ Comment: Public TPM endorsement-key CA certificates, downloaded unmodified
  `Files: *` above, which is not their licence.
 
 Files: ort-prebuilt/*
-Copyright: Microsoft Corporation
-License: MIT
-Comment: Prebuilt ONNX Runtime release binaries, bundled because Launchpad
- builders have no network and the Ubuntu archive version is older than the
- api-24 pin irlume needs. https://github.com/microsoft/onnxruntime
+Copyright: the ONNX Runtime contributors and Microsoft Corporation
+License: MIT and MPL-2.0
+Comment: ONNX Runtime 1.32.0 built by irlume from the unmodified upstream
+ source with its telemetry provider left out (scripts/build-ort-runtime.sh),
+ bundled because Launchpad builders have no network and the Ubuntu archive
+ version is older than the api-24 pin irlume needs. Eigen (MPL-2.0) is
+ compiled into the library; PROVENANCE beside the library names the upstream
+ commit and the mirror release that carries its source snapshot and Eigen's
+ source archive:
+ https://github.com/archledger/irlume-ci-assets/releases/tag/onnxruntime-1.32.0-linux-x64
 
 Files: vendor/*
 Copyright: various
@@ -118,3 +123,7 @@ License: MIT
  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
+
+License: MPL-2.0
+ On Debian systems, the complete text of the Mozilla Public License version
+ 2.0 can be found in /usr/share/common-licenses/MPL-2.0.

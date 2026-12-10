@@ -106,6 +106,12 @@ contents:
   # Bundled onnxruntime (>=1.24) staged by build-deb.sh
   - src: ../../.deb-staging/onnxruntime/lib/
     dst: /opt/irlume/onnxruntime/lib/
+  - src: ../../.deb-staging/onnxruntime/LICENSE
+    dst: /opt/irlume/onnxruntime/LICENSE
+  - src: ../../.deb-staging/onnxruntime/ThirdPartyNotices.txt
+    dst: /opt/irlume/onnxruntime/ThirdPartyNotices.txt
+  - src: ../../.deb-staging/onnxruntime/PROVENANCE
+    dst: /opt/irlume/onnxruntime/PROVENANCE
   # Bundled TFLite C runtime staged by build-deb.sh (#295); the daemon's
   # resolver probes /usr/share/irlume/tflite, so it ships at the probed path
   # rather than /opt.

@@ -80,6 +80,7 @@ echo "${ORT_SHA256}  ${ORT_TGZ}" | sha256sum -c - \
     || { echo "onnxruntime tarball failed sha256 check; refusing to bundle."; exit 1; }
 mkdir -p "$TREE/ort-prebuilt"
 tar -xzf "$ORT_TGZ" -C "$TREE/ort-prebuilt" --strip-components=1
+bash "$REPO/scripts/check-ort-runtime.sh" "$TREE/ort-prebuilt"
 rm -rf "$TREE/ort-prebuilt/include"   # headers unused (load-dynamic)
 
 echo "==> bundling tflite runtime v2.19.0"

@@ -124,6 +124,7 @@ echo "$TFLITE_SHA256  $STAGE/tflite.tgz" | sha256sum -c - \
 mkdir -p "$STAGE/tflite"
 tar -xzf "$STAGE/tflite.tgz" -C "$STAGE/tflite" --strip-components=1
 fi
+bash "$REPO/scripts/check-ort-runtime.sh" "$STAGE/onnxruntime"
 # The bundled runtime must respect the package's own declared floor: the
 # first published build (made on a current Fedora) needed GLIBC_2.43 and
 # could not load on the very systems this package declares (#297 review).

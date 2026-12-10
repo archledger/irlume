@@ -610,6 +610,25 @@ for wf in "${ORT_WORKFLOWS[@]}"; do
 done
 
 echo
+echo "== every lane that bundles ONNX Runtime gates it =="
+ORT_GATED_LANES=(
+  packaging/debian/build-deb.sh
+  scripts/build-ppa-source.sh
+  packaging/ppa/debian/rules
+  packaging/fedora/irlume.spec
+  flake.nix
+  nix/module.nix
+)
+for lane in "${ORT_GATED_LANES[@]}"; do
+  if grep -Fq 'scripts/check-ort-runtime.sh' < <(uncommented "$lane"); then
+    printf '  ok    %-42s calls scripts/check-ort-runtime.sh\n' "$lane"
+  else
+    printf '  MISS  %-42s must call scripts/check-ort-runtime.sh\n' "$lane"
+    fail=1
+  fi
+done
+
+echo
 echo
 echo "== AppArmor runtime rules in both executable-path variants =="
 APPARMOR_PROFILES=(

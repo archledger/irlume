@@ -4648,19 +4648,16 @@ fn the_namespace_hides_installed_irlume_directories_without_breaking_binds() {
     let missing_dest = host_dir.0.join("missing-sub");
     let existing_dest = host_dir.0.join("existing");
     let deep_dest = host_dir.0.join("deep/nested");
-    let h = host_dir.0.display();
-    let nested_check = format!(
-        "[ ! -e {h}/backend-activation-v1.json ] && \
-         [ ! -e {h}/existing/host-file ] && \
-         read m < {h}/missing-sub/marker && [ \"$m\" = missing ] && \
-         read e < {h}/existing/marker && [ \"$e\" = existing ] && \
-         read d < {h}/deep/nested/marker && [ \"$d\" = deep ] && \
-         echo ok > {h}/missing-sub/written"
-    );
+    let nested_check = "[ ! -e \"$1/backend-activation-v1.json\" ] && \
+         [ ! -e \"$1/existing/host-file\" ] && \
+         read m < \"$1/missing-sub/marker\" && [ \"$m\" = missing ] && \
+         read e < \"$1/existing/marker\" && [ \"$e\" = existing ] && \
+         read d < \"$1/deep/nested/marker\" && [ \"$d\" = deep ] && \
+         echo ok > \"$1/missing-sub/written\"";
     let output = support::isolated_root_command(
         &sb.root,
         "/usr/bin/sh",
-        &["-c", &nested_check],
+        &["-c", nested_check, "_", host_dir.0.to_str().unwrap()],
         &[],
         &[host_dir.0.to_str().unwrap()],
         &[

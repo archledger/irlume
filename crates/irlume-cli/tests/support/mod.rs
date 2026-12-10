@@ -955,18 +955,22 @@ mod parent_tests {
         let argv: Vec<&std::ffi::OsStr> = command.get_args().collect();
         for dir in HOST_INSTALL_DIRS {
             let existing = std::fs::canonicalize(dir).ok().filter(|p| p.is_dir());
-            let has_tmpfs = |target: &std::ffi::OsStr| {
+            let has_tmpfs = |target: &Path| {
                 argv.windows(2)
-                    .any(|pair| pair[0] == "--tmpfs" && pair[1] == target)
+                    .any(|pair| pair[0] == "--tmpfs" && pair[1] == target.as_os_str())
+            };
+            let covered_by_tmpfs_mount = |target: &Path| {
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--tmpfs" && target.starts_with(Path::new(pair[1])))
             };
             match existing {
                 Some(canonical) => assert!(
-                    has_tmpfs(canonical.as_os_str()),
+                    covered_by_tmpfs_mount(&canonical),
                     "existing host dir {} was not hidden in {argv:?}",
                     canonical.display()
                 ),
                 None => assert!(
-                    !has_tmpfs(std::ffi::OsStr::new(dir)),
+                    !has_tmpfs(Path::new(dir)),
                     "absent host dir {dir} must not be passed to --tmpfs: {argv:?}"
                 ),
             }

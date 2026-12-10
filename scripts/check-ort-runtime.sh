@@ -24,7 +24,8 @@
 # looked at and every link in it must lead to a file in it, and
 # lib/libonnxruntime.so has to lead to an ELF file that exports OrtGetApiBase
 # (FAIL runtime). An archive or a directory must also carry PROVENANCE,
-# LICENSE and ThirdPartyNotices.txt, readable and not links.
+# LICENSE and ThirdPartyNotices.txt, readable and not links. The path given is
+# the file or the directory itself, never a link to one.
 # Exit: 0 when every check passed, 1 when one failed (each failure is one
 # line, "check-ort-runtime: FAIL <check>: <detail>"), 2 on a usage error or a
 # missing tool. The lists are read from beside this script and from nowhere
@@ -81,7 +82,20 @@ mode=""
 # a failed search does not stop the removal: what was unpacked never stays.
 trap '{ find "$tmp" -type d -exec chmod u+rwx {} \; 2>/dev/null || true; }; rm -rf -- "$tmp"' EXIT
 
+# Through a link the gate would certify whatever the link leads to, outside
+# what the caller named, as a link for an archive's one entry would. Strip
+# trailing slashes before testing -L: POSIX resolves a link followed by /.
+trimmed="$target"
+while [ "$trimmed" != "/" ] && [ "${trimmed%/}" != "$trimmed" ]; do
+  trimmed="${trimmed%/}"
+done
+if [ -L "$trimmed" ]; then
+  fail unpack "$target is a link: name the file or the directory itself"
+  exit 1
+fi
+
 if [ -d "$target" ]; then
+  target="$trimmed"
   mode=dir
 elif [ -f "$target" ]; then
   case "$target" in

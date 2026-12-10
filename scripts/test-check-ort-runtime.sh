@@ -25,6 +25,8 @@
 #     reads every file) a file, a directory, a notice or a list the gate
 #     cannot read
 #   - a list that grep cannot read, by a stand-in grep that fails on it
+#   - a path that is a link: refused, the file or the directory itself is
+#     wanted
 #   - a name that holds a newline does not take an ELF out of the listing
 #   - the gate removes what it unpacked, also after a refusal
 #   - the lists beside the gate are the gate's own: no variable of the
@@ -415,6 +417,26 @@ check "an ELF whose name holds a newline: exit status" "$rc" 1
 check "an ELF whose name holds a newline: is checked, in one line" \
   "$(printf '%s\n' "$out" | grep -c -F 'check-ort-runtime: FAIL telemetry-marker: lib/decoy\n/etc/passwd contains OneCollector')" 1
 rm -r "$dir/lib/decoy" "$dir/lib/decoy"$'\n'
+
+echo "== a path that is a link =="
+# The gate is given the file or the directory itself. Given a link, it would
+# certify whatever the link leads to, outside what the caller named, as a link
+# for an archive's one entry would.
+ln -s "$fix/clean.so" "$work/clean-link.so"
+run "$work/lists-clean" "$work/clean-link.so"
+check "a link to a library: exit status" "$rc" 1
+check "a link to a library: names it" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: .*clean-link\.so is a link: name the file or the directory itself$')" 1
+ln -s "$dir" "$work/dir-link"
+run "$work/lists-dir" "$work/dir-link"
+check "a link to a directory: exit status" "$rc" 1
+check "a link to a directory: names it" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: .*dir-link is a link: name the file or the directory itself$')" 1
+run "$work/lists-dir" "$work/dir-link/"
+check "a link to a directory with a trailing slash: exit status" "$rc" 1
+check "a link to a directory with a trailing slash: names it" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: .*dir-link/ is a link: name the file or the directory itself$')" 1
+rm "$work/clean-link.so" "$work/dir-link"
 
 echo "== a list that grep cannot read =="
 # The gate's test only: grep fails as it does on a read error, for one list.

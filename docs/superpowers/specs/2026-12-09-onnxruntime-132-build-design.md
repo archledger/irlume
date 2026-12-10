@@ -298,8 +298,11 @@ broken check:
    The program is committed so that the build and the trace of 5.10 run the
    same code: it sets the telemetry switch first, as every program does, then
    loads the library by its path with `dlopen`, as irlume loads it, asks for
-   API level 24, creates an environment and a session from a shipped model,
-   and runs it once; a library that gives no API table makes it refuse.
+   API level 24, creates an environment and a session from a shipped model
+   (taking a dynamic first batch dimension as 1, as `glintr100.onnx` has, and
+   refusing any other dynamic dimension), and runs it once; a library that
+   gives no API table, lacks `GetApi` or `GetVersionString`, or returns a
+   null version string makes it refuse.
    Linked into the program, the runtime would be mapped
    before `main` runs, and when it first read the switch would be its own
    affair: 1.32.0 reads it when its first environment is created, and the
@@ -353,9 +356,11 @@ names no versioned libstdc++ symbol.
 
 Each is a hard failure naming itself, and each is applied to every ELF file
 in the archive, wherever it is: the library and the providers bridge. The
-gate lists every regular file of the tree, at any depth, and refuses a file
-or a directory it cannot read, and a link in the tree must lead to a file in
-it. The lanes unpack the whole archive, and with Microsoft's library put
+path given to the gate may not itself be a link (trailing slashes are
+stripped before `-L`, so a directory link is refused whether or not it ends
+with `/`). The gate lists every regular file of the tree, at any depth, and
+refuses a file or a directory it cannot read, and a link in the tree must
+lead to a file in it. The lanes unpack the whole archive, and with Microsoft's library put
 where a header was, a gate that looked only below `lib/` passed the tree.
 And `lib/libonnxruntime.so`, the name every consumer loads, has to lead to
 the file that exports `OrtGetApiBase` (`runtime`): each file is checked

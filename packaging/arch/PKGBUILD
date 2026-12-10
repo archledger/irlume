@@ -72,20 +72,24 @@ build() {
     # with or without debug information (#1524). By default the cargo
     # registry, cargo's git checkouts and a rustup toolchain's standard-library
     # sources lie under $HOME; the checkout is $srcdir/irlume. Both are mapped
-    # to fixed names. Cargo takes its flags from CARGO_ENCODED_RUSTFLAGS first
-    # and from RUSTFLAGS only when that is unset, and it splits RUSTFLAGS at
-    # whitespace, so a path with a space in it cannot travel that way. The
-    # flags already set are split as cargo splits them, the two mappings are
-    # added, and the whole is passed in CARGO_ENCODED_RUSTFLAGS, where the
-    # unit separator keeps a flag with a space in it whole. Of several
-    # matching mappings rustc applies the last, so the checkout's follows the
-    # home directory's.
+    # to fixed names. Cargo reads its flags from the first of these that is
+    # set: CARGO_ENCODED_RUSTFLAGS, RUSTFLAGS, the target.*.rustflags entries,
+    # then build.rustflags, whose environment form is CARGO_BUILD_RUSTFLAGS.
+    # The flags of the first, second or last kind that are set are kept, the
+    # two mappings are added, and the whole is passed in
+    # CARGO_ENCODED_RUSTFLAGS. RUSTFLAGS cannot carry a path with a space in
+    # it, since cargo splits it at whitespace; the unit separator can. A
+    # config.toml entry or a CARGO_TARGET_*_RUSTFLAGS variable is not read.
+    # Of several matching mappings rustc applies the last, so the checkout's
+    # follows the home directory's.
     local unit=$'\x1f' # separates the flags of CARGO_ENCODED_RUSTFLAGS
     local -a flags
     if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
-        IFS="$unit" read -r -a flags <<< "$CARGO_ENCODED_RUSTFLAGS"
-    else
-        read -r -a flags <<< "${RUSTFLAGS-}"
+        IFS="$unit" read -r -d '' -a flags < <(printf '%s\0' "$CARGO_ENCODED_RUSTFLAGS")
+    elif [[ -v RUSTFLAGS ]]; then
+        read -r -d '' -a flags < <(printf '%s\0' "$RUSTFLAGS")
+    elif [[ -v CARGO_BUILD_RUSTFLAGS ]]; then
+        read -r -d '' -a flags < <(printf '%s\0' "$CARGO_BUILD_RUSTFLAGS")
     fi
     flags+=("--remap-path-prefix=$HOME=/build" "--remap-path-prefix=$srcdir/irlume=/build")
     local encoded

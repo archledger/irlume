@@ -110,19 +110,21 @@ class ArchGitRecipe(unittest.TestCase):
     def test_build_passes_path_remapping_in_the_flags_cargo_reads(self) -> None:
         # rustc stores each source file's path for panic locations, in .rodata
         # with or without debug information (#1524). Cargo takes its flags from
-        # CARGO_ENCODED_RUSTFLAGS first and from RUSTFLAGS only when that is
-        # unset, and it splits RUSTFLAGS at whitespace. So build() keeps the
-        # flags already set, split as cargo splits them, adds the two mappings
+        # the first of its sources that is set: CARGO_ENCODED_RUSTFLAGS, then
+        # RUSTFLAGS, then the target.*.rustflags entries, then build.rustflags
+        # (CARGO_BUILD_RUSTFLAGS in the environment). So build() keeps the
+        # flags of the first, second or last kind that are set, reads a value
+        # to its end so that a newline loses nothing, adds the two mappings
         # and passes the whole in CARGO_ENCODED_RUSTFLAGS, where the unit
-        # separator keeps a flag with a space in it whole. Rustc applies the
-        # last matching mapping, so the checkout's must follow the home
-        # directory's.
+        # separator keeps a flag with a space in it whole. A target-specific
+        # variable is not read, as the recipe says. Rustc applies the last
+        # matching mapping, so the checkout's must follow the home directory's.
         unit = "\x1f"
         stub = (
             'cargo() {\n'
             '  printf "RUSTFLAGS=%s\\nCARGO_ENCODED_RUSTFLAGS=%s\\n"'
             ' "${RUSTFLAGS-<unset>}" "${CARGO_ENCODED_RUSTFLAGS-<unset>}"\n'
-            '  IFS="$unit" read -r -a args <<< "${CARGO_ENCODED_RUSTFLAGS-}"\n'
+            '  IFS="$unit" read -r -d \'\' -a args < <(printf \'%s\\0\' "${CARGO_ENCODED_RUSTFLAGS-}")\n'
             '  printf "ARG:%s\\n" "${args[@]}"\n'
             '}\n'
             "cmake() { :; }\n"
@@ -147,6 +149,22 @@ class ArchGitRecipe(unittest.TestCase):
                          {"CARGO_ENCODED_RUSTFLAGS": "", "RUSTFLAGS": " ".join(native)}, " ".join(native), []),
                         ("a home directory with a space in it", "/home/al ice", {"RUSTFLAGS": " ".join(native)},
                          " ".join(native), native),
+                        ("RUSTFLAGS with a newline between two flags", "/home/alice",
+                         {"RUSTFLAGS": "-C opt-level=3\n-C overflow-checks=yes"},
+                         "-C opt-level=3\n-C overflow-checks=yes", ["-C", "opt-level=3", "-C", "overflow-checks=yes"]),
+                        ("an encoded flag with a newline in it", "/home/alice",
+                         {"CARGO_ENCODED_RUSTFLAGS": unit.join(["-C", "link-arg=-Wl,\n-z,now"])},
+                         "<unset>", ["-C", "link-arg=-Wl,\n-z,now"]),
+                        ("CARGO_BUILD_RUSTFLAGS", "/home/alice", {"CARGO_BUILD_RUSTFLAGS": " ".join(tuned)},
+                         "<unset>", tuned),
+                        ("RUSTFLAGS wins over CARGO_BUILD_RUSTFLAGS", "/home/alice",
+                         {"RUSTFLAGS": " ".join(native), "CARGO_BUILD_RUSTFLAGS": " ".join(tuned)},
+                         " ".join(native), native),
+                        ("the encoded value wins over CARGO_BUILD_RUSTFLAGS", "/home/alice",
+                         {"CARGO_ENCODED_RUSTFLAGS": unit.join(tuned), "CARGO_BUILD_RUSTFLAGS": " ".join(native)},
+                         "<unset>", tuned),
+                        ("a CARGO_TARGET_*_RUSTFLAGS variable is not read", "/home/alice",
+                         {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C overflow-checks=yes"}, "<unset>", []),
                     ):
                         with self.subTest(case=name):
                             args = kept + [

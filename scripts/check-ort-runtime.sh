@@ -33,7 +33,8 @@
 set -euo pipefail
 
 fail() {
-  printf 'check-ort-runtime: FAIL %s: %s\n' "$1" "$2"
+  # One failure is one line: a name that holds a newline is shown as \n.
+  printf 'check-ort-runtime: FAIL %s: %s\n' "$1" "${2//$'\n'/\\n}"
   failed=1
 }
 
@@ -76,7 +77,9 @@ target="$1"
 tmp="$(mktemp -d)"
 mode=""
 # A directory of an archive may be unreadable: make the tree removable first.
-trap 'find "$tmp" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$tmp"' EXIT
+# Each directory is opened as it is met, before the search goes below it, and
+# a failed search does not stop the removal: what was unpacked never stays.
+trap '{ find "$tmp" -type d -exec chmod u+rwx {} \; 2>/dev/null || true; }; rm -rf -- "$tmp"' EXIT
 
 if [ -d "$target" ]; then
   mode=dir
@@ -116,9 +119,11 @@ if [ "$mode" = dir ]; then
   done
   [ -d "$target/lib" ] || { fail unpack "no lib/ directory under $target"; exit 1; }
   # find's own errors matter: a directory it cannot read would hide its files.
-  # The arguments are the file type and the name of the listing.
+  # The arguments are the file type and the name of the listing. Paths are
+  # listed between NUL bytes: a name may hold a newline, and listed line by
+  # line it would read as two other paths.
   list_in_tree() {
-    if ! find "$target" -type "$1" > "$tmp/$2" 2> "$tmp/find.err"; then
+    if ! find "$target" -type "$1" -print0 > "$tmp/$2" 2> "$tmp/find.err"; then
       fail unpack "cannot list the files of the tree: $(head -n 1 "$tmp/find.err")"
       exit 1
     fi
@@ -128,25 +133,25 @@ if [ "$mode" = dir ]; then
   # A link is shipped as it is by the lanes, so it must lead to a file of the
   # tree and nowhere else.
   root="$(realpath -m -- "$target")"
-  while IFS= read -r l; do
+  while IFS= read -r -d '' l; do
     where="$(realpath -m -- "$l")"
     if [ "${where#"$root"/}" = "$where" ]; then
       fail unpack "${l#"$target"/} is a link out of the tree"
     elif [ ! -f "$l" ]; then
       fail unpack "${l#"$target"/} is a link to no file in the tree"
     fi
-  done < <(LC_ALL=C sort < "$tmp/links")
+  done < <(LC_ALL=C sort -z < "$tmp/links")
   elves=()
   # Every file of the tree, at any depth: the lanes unpack the whole archive,
   # so an ELF is checked wherever it is. A file that cannot be read is not
   # passed over as no ELF.
-  while IFS= read -r f; do
+  while IFS= read -r -d '' f; do
     if ! magic="$(head -c 4 -- "$f" 2>/dev/null)"; then
       fail unpack "cannot read ${f#"$target"/}"
     elif [ "$magic" = $'\x7fELF' ]; then
       elves+=("$f")
     fi
-  done < <(LC_ALL=C sort < "$tmp/files")
+  done < <(LC_ALL=C sort -z < "$tmp/files")
   # The library every consumer loads by name has to be one of the files
   # checked: a tree with the bridge alone, or with a file of another kind
   # under that name, would ship no runtime.
@@ -188,6 +193,7 @@ not_on() {
 ok_lines=()
 for f in "${elves[@]}"; do
   rel="${f#"$target"/}"
+  rel="${rel//$'\n'/\\n}"
   soname="$(objdump -p "$f" | awk '$1 == "SONAME" { print $2 }')"
   # Read once in full: a `grep -q` on a pipe from `strings` would cut it short,
   # and under pipefail that reads as "not found".

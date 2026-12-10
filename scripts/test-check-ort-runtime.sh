@@ -25,6 +25,8 @@
 #     reads every file) a file, a directory, a notice or a list the gate
 #     cannot read
 #   - a list that grep cannot read, by a stand-in grep that fails on it
+#   - a name that holds a newline does not take an ELF out of the listing
+#   - the gate removes what it unpacked, also after a refusal
 #   - the lists beside the gate are the gate's own: no variable of the
 #     environment replaces them
 #   - no argument: exit 2
@@ -402,6 +404,18 @@ check "links outside lib/: both are named" \
   "$(printf '%s\n' "$out" | grep -c -E '^check-ort-runtime: FAIL unpack: include/(outside is a link out of the tree|dangling is a link to no file in the tree)$')" 2
 rm -r "$dir/include" "$work/outside-the-tree"
 
+# A name may hold a newline. Listed line by line, the ELF below would read as
+# two other paths: a benign file, and one outside the tree. The gate lists
+# paths between NUL bytes, so it is checked like any other.
+mkdir -p "$dir/lib/decoy"$'\n'"/etc"
+: > "$dir/lib/decoy"
+cp "$fix/v_marker.so" "$dir/lib/decoy"$'\n'"/etc/passwd"
+run "$work/lists-dir" "$dir"
+check "an ELF whose name holds a newline: exit status" "$rc" 1
+check "an ELF whose name holds a newline: is checked, in one line" \
+  "$(printf '%s\n' "$out" | grep -c -F 'check-ort-runtime: FAIL telemetry-marker: lib/decoy\n/etc/passwd contains OneCollector')" 1
+rm -r "$dir/lib/decoy" "$dir/lib/decoy"$'\n'
+
 echo "== a list that grep cannot read =="
 # The gate's test only: grep fails as it does on a read error, for one list.
 mkdir -p "$work/bin"
@@ -454,12 +468,18 @@ if [ "$(id -u)" -ne 0 ]; then
   tar cf "$work/hidden.tar" -C "$work" --exclude="$(basename "$dir")/lib/hidden" "$(basename "$dir")"
   tar rf "$work/hidden.tar" -C "$work" --mode=000 "$(basename "$dir")/lib/hidden"
   gzip -c "$work/hidden.tar" > "$work/hidden.tgz"
-  run "$work/lists-dir" "$work/hidden.tgz"
+  # What the gate unpacks is its own to remove, refusal or not: the run gets
+  # a temporary directory of its own, and nothing may stay in it.
+  mkdir -p "$work/tmp"
+  rc=0
+  out="$(TMPDIR="$work/tmp" bash "$(gate_for "$work/lists-dir")" "$work/hidden.tgz" 2>&1)" || rc=$?
+  first="$(printf '%s\n' "$out" | head -n 1)"
   check "archive with a directory under lib/ that cannot be read: exit status" "$rc" 1
   check "archive with a directory under lib/ that cannot be read: names the listing" \
     "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: cannot list the files of the tree')" 1
-  check "the gate still removes what it unpacked" \
-    "$(printf '%s\n' "$out" | grep -c 'cannot remove')" 0
+  check "the gate removes what it unpacked, also after a refusal" "$(find "$work/tmp" -mindepth 1 | wc -l)" 0
+  find "$work/tmp" -type d -exec chmod u+rwx {} + 2>/dev/null
+  rm -rf "$work/tmp"
   rm -r "$dir/lib/hidden"
 fi
 

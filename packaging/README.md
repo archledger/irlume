@@ -60,7 +60,7 @@ bindings. Fedora and Nix also validate their installed entry during the build.
 These checks do not launch the TUI or prove desktop-session compatibility.
 
 - **Fedora** (`fedora/irlume.spec` + `../.packit.yaml`): Packit builds in Copr
-  from signed GitHub tags. Bundles onnxruntime 1.28.1 (Source1 →
+  from signed GitHub tags. Bundles onnxruntime 1.32.0 (Source1 →
   `/usr/share/irlume/onnxruntime` + `ORT_DYLIB_PATH` drop-in); PAM to
   `/usr/lib64/security`; SELinux subpackage. Update path: `dnf upgrade` / Copr,
   driven by `irlume update`.

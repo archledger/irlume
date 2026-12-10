@@ -7,6 +7,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- The bundled ONNX Runtime is 1.32.0, built by irlume from the unmodified
+  upstream source with Microsoft's telemetry provider left out, gated in the
+  build, in CI and in every lane that bundles it, with its licence notices and
+  provenance shipped beside the library (ADR-0044 §2).
+
 - No irlume program enables telemetry in an ONNX Runtime, whichever
   runtime it loads. irlume's loader commits the runtime's environment
   with telemetry disabled, and `irlume`, `irlumed` and the tests of the

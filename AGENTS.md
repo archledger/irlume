@@ -61,7 +61,7 @@ The main TUI, camera, daemon and auth files run 18k to 31k lines: search, do not
 ## Setup
 
 - `nix develop` pins Rust 1.88.0, libclang, tpm2-tss, linux-pam and ONNX Runtime
-  1.28.1 (sets `ORT_DYLIB_PATH`), but has no pamtester, pam_wrapper, swtpm or
+  1.32.0 (sets `ORT_DYLIB_PATH`), but has no pamtester, pam_wrapper, swtpm or
   bubblewrap. Distro packages: [docs/architecture/DEVELOPMENT.md](docs/architecture/DEVELOPMENT.md); the
   base Ubuntu list is the `check` job's "Install system build dependencies"
   step in `ci.yml` (later steps add swtpm, ffmpeg and more).

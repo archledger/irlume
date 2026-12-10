@@ -22,7 +22,8 @@
 # <name> is the soname, else the file name; a soname that names a path has no
 # list. A list that cannot be read is no list. Every file of the tree is
 # looked at and every link in it must lead to a file in it, any entry that is
-# neither a regular file, a directory nor a link fails (FAIL unpack), and
+# neither a regular file, a directory nor a link fails (FAIL unpack), every ELF
+# must be ELF64 little-endian x86-64 (FAIL unpack), and
 # lib/libonnxruntime.so has to lead to an ELF file that exports OrtGetApiBase
 # (FAIL runtime). An archive or a directory must also carry PROVENANCE,
 # LICENSE and ThirdPartyNotices.txt, readable and not links. The path given is
@@ -218,6 +219,21 @@ ok_lines=()
 for f in "${elves[@]}"; do
   rel="${f#"$target"/}"
   rel="${rel//$'\n'/\\n}"
+  # The archive and symbol policy are Linux x86-64 only: verify the ELF class,
+  # endianness and machine before reading dynamic sections or symbol lists.
+  if ! elf_hdr="$(LC_ALL=C readelf -h -- "$f" 2>/dev/null)"; then
+    fail unpack "$rel: cannot read ELF header"
+    continue
+  fi
+  elf_class="$(awk -F': *' '$1 ~ /Class$/ { print $2 }' <<< "$elf_hdr")"
+  elf_data="$(awk -F': *' '$1 ~ /Data$/ { print $2 }' <<< "$elf_hdr")"
+  elf_machine="$(awk -F': *' '$1 ~ /Machine$/ { print $2 }' <<< "$elf_hdr")"
+  if [ "$elf_class" != "ELF64" ] \
+    || [ "$elf_data" != "2's complement, little endian" ] \
+    || [ "$elf_machine" != "Advanced Micro Devices X86-64" ]; then
+    fail unpack "$rel is ${elf_class:-unknown} (${elf_data:-unknown}) / ${elf_machine:-unknown}, not ELF64 little-endian x86-64"
+    continue
+  fi
   soname="$(objdump -p "$f" | awk '$1 == "SONAME" { print $2 }')"
   # Read once in full: a `grep -q` on a pipe from `strings` would cut it short,
   # and under pipefail that reads as "not found".

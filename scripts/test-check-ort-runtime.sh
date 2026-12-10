@@ -28,6 +28,7 @@
 #   - a path that is a link: refused, the file or the directory itself is
 #     wanted
 #   - a special file (FIFO) in a directory or archive: refused
+#   - a non-ELF64 / non-x86-64 or truncated ELF file: refused
 #   - a name that holds a newline does not take an ELF out of the listing
 #   - the gate removes what it unpacked, also after a refusal
 #   - the lists beside the gate are the gate's own: no variable of the
@@ -453,6 +454,28 @@ check "a FIFO in an archive: exit status" "$rc" 1
 check "a FIFO in an archive: names it" \
   "$(printf '%s\n' "$first" | grep -c -F 'check-ort-runtime: FAIL unpack: lib/extra-fifo is not a regular file, directory or link')" 1
 rm "$dir/lib/extra-fifo" "$work/fifo.tgz"
+
+echo "== a non-ELF64, non-x86-64 or truncated ELF file =="
+# The archive and symbol policy are Linux x86-64 only: another ELF class,
+# machine or an unreadable ELF header must be refused before symbol checks.
+cp "$fix/clean.so" "$work/aarch64.so"
+printf '\xb7\x00' | dd of="$work/aarch64.so" bs=1 seek=18 count=2 conv=notrunc 2>/dev/null
+run "$work/lists-clean" "$work/aarch64.so"
+check "an AArch64 ELF: exit status" "$rc" 1
+check "an AArch64 ELF: names the refusal" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: .*AArch64, not ELF64 little-endian x86-64$')" 1
+cp "$fix/clean.so" "$work/elf32.so"
+printf '\x01' | dd of="$work/elf32.so" bs=1 seek=4 count=1 conv=notrunc 2>/dev/null
+run "$work/lists-clean" "$work/elf32.so"
+check "an ELF32 file: exit status" "$rc" 1
+check "an ELF32 file: names the refusal" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: .*ELF32.*, not ELF64 little-endian x86-64$')" 1
+printf '\x7fELF' > "$work/trunc.so"
+run "$work/lists-clean" "$work/trunc.so"
+check "a truncated ELF header: exit status" "$rc" 1
+check "a truncated ELF header: names the refusal" \
+  "$(printf '%s\n' "$first" | grep -c -E '^check-ort-runtime: FAIL unpack: .*cannot read ELF header$')" 1
+rm "$work/aarch64.so" "$work/elf32.so" "$work/trunc.so"
 
 echo "== a list that grep cannot read =="
 # The gate's test only: grep fails as it does on a read error, for one list.

@@ -360,7 +360,10 @@ where a header was, a gate that looked only below `lib/` passed the tree.
 And `lib/libonnxruntime.so`, the name every consumer loads, has to lead to
 the file that exports `OrtGetApiBase` (`runtime`): each file is checked
 against the lists its own soname names, so an ELF of another kind under that
-name would pass every other check and ship no runtime. The
+name would pass every other check and ship no runtime. Paths are listed
+between NUL bytes, so a name that holds a newline cannot read as two other
+paths and take an ELF out of the listing; and what the gate unpacks it
+removes, refusal or not. The
 PPA lane ships the whole `lib/` directory, so gating the library alone would
 leave a file unchecked.
 
@@ -562,7 +565,10 @@ are covered like a program: the test helper of `irlume-vision`, of
 `irlume-auth` and of `irlume-daemon` sets the switch as well, whatever it
 held, before its first load, and every load of a model in their test binaries
 passes through that helper; a test on the source holds each helper to that
-order. The examples under `crates/irlume-auth/examples` have their own entry
+order. In the vision crate a second test on the source reads every file of
+the crate for a test that builds a session without the helper, since one
+outside `lib.rs` does build one, the LiteRT comparison test: it calls the
+helper first. The examples under `crates/irlume-auth/examples` have their own entry
 points and get layers 1 and 2 only: with a runtime that has the provider,
 one of them can let the provider's single initialization event through
 before layer 2's call. No shipped binary is in that position.

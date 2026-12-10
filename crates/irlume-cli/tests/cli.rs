@@ -4548,6 +4548,140 @@ fn the_namespace_binds_below_nested_missing_parents() {
     );
 }
 
+/// An installed irlume package on the developer's host (such as
+/// `/usr/share/irlume/backend-activation-v1.json`) must not leak through the
+/// read-only host root bind, while explicit binds onto or inside a hidden
+/// directory must still land on both installed and clean hosts.
+#[test]
+fn the_namespace_hides_installed_irlume_directories_without_breaking_binds() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let sb = Sandbox::new("hide-installed-irlume");
+    let hide_check = r#"
+        for d in /usr/share/irlume /usr/local/share/irlume /usr/lib/irlume /etc/irlume; do
+            [ -d "$d" ] || continue
+            set -- "$d"/* "$d"/.[!.]* "$d"/..?*
+            for entry do
+                if [ -e "$entry" ] || [ -L "$entry" ]; then
+                    echo "leaked host entry: $entry" >&2
+                    exit 1
+                fi
+            done
+        done
+    "#;
+    let output =
+        support::isolated_root_command(&sb.root, "/usr/bin/sh", &["-c", hide_check], &[], &[], &[])
+            .output()
+            .expect("spawn the namespace");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (share_fixture, etc_fixture) = (sb.path("share-fixture"), sb.path("etc-fixture"));
+    for dir in [&share_fixture, &etc_fixture] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("marker"), "bound\n").unwrap();
+    }
+    let direct_bind_check = r#"
+        read a < /usr/share/irlume/marker && [ "$a" = bound ] &&
+        read b < /etc/irlume/marker && [ "$b" = bound ] &&
+        [ ! -e /usr/share/irlume/backend-activation-v1.json ] &&
+        [ ! -e /etc/irlume/inference-backend-v1.json ] &&
+        echo ok > /usr/share/irlume/written &&
+        echo ok > /etc/irlume/written
+    "#;
+    let output = support::isolated_root_command(
+        &sb.root,
+        "/usr/bin/sh",
+        &["-c", direct_bind_check],
+        &[],
+        &[],
+        &[
+            (&share_fixture, "/usr/share/irlume"),
+            (&etc_fixture, "/etc/irlume"),
+        ],
+    )
+    .output()
+    .expect("spawn the namespace with direct binds");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(share_fixture.join("written")).unwrap(),
+        "ok\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(etc_fixture.join("written")).unwrap(),
+        "ok\n"
+    );
+
+    let host_dir = TempDir(std::env::temp_dir().join(format!(
+        "irlume-cli-it-hidden-parent-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&host_dir.0);
+    std::fs::create_dir_all(host_dir.0.join("existing")).unwrap();
+    std::fs::write(host_dir.0.join("backend-activation-v1.json"), "host\n").unwrap();
+    std::fs::write(host_dir.0.join("existing/host-file"), "host\n").unwrap();
+    let (missing_sub, existing_sub, deep_sub) = (
+        sb.path("missing-sub"),
+        sb.path("existing-sub"),
+        sb.path("deep-sub"),
+    );
+    for (dir, label) in [
+        (&missing_sub, "missing\n"),
+        (&existing_sub, "existing\n"),
+        (&deep_sub, "deep\n"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("marker"), label).unwrap();
+    }
+    let missing_dest = host_dir.0.join("missing-sub");
+    let existing_dest = host_dir.0.join("existing");
+    let deep_dest = host_dir.0.join("deep/nested");
+    let h = host_dir.0.display();
+    let nested_check = format!(
+        "[ ! -e {h}/backend-activation-v1.json ] && \
+         [ ! -e {h}/existing/host-file ] && \
+         read m < {h}/missing-sub/marker && [ \"$m\" = missing ] && \
+         read e < {h}/existing/marker && [ \"$e\" = existing ] && \
+         read d < {h}/deep/nested/marker && [ \"$d\" = deep ] && \
+         echo ok > {h}/missing-sub/written"
+    );
+    let output = support::isolated_root_command(
+        &sb.root,
+        "/usr/bin/sh",
+        &["-c", &nested_check],
+        &[],
+        &[host_dir.0.to_str().unwrap()],
+        &[
+            (&missing_sub, missing_dest.to_str().unwrap()),
+            (&existing_sub, existing_dest.to_str().unwrap()),
+            (&deep_sub, deep_dest.to_str().unwrap()),
+        ],
+    )
+    .output()
+    .expect("spawn the namespace with binds inside a hidden dir");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(missing_sub.join("written")).unwrap(),
+        "ok\n"
+    );
+}
+
 /// The lines of a PAM file that are irlume's, sorted: what reconcile's
 /// maintenance step must carry over when it rebuilds an override.
 fn irlume_lines(text: &str) -> Vec<String> {

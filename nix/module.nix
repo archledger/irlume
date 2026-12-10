@@ -104,27 +104,38 @@ let
 
   # The pinned onnxruntime build. NixOS stable ships 1.22.2, which is below
   # irlume's 1.24 API floor and deadlocks the `ort` loader at startup, so bundle
-  # the exact upstream release the RPM and .deb carry.
+  # irlume's build without telemetry (the same archive the RPM and .deb carry).
   #
   # One binding, interpolated into the label and the URL, the way flake.nix
   # already does it. Written out three times, a bump could change the derivation
   # label while still fetching the old archive, and the parity check in
   # scripts/check-packaging-parity.sh reads the label (#411).
-  ortVersion = "1.28.1";
+  ortVersion = "1.32.0";
   onnxruntime-bin = pkgs.stdenv.mkDerivation {
     pname = "onnxruntime-linux-x64";
     version = ortVersion;
     src = pkgs.fetchurl {
       url = "https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-${ortVersion}-linux-x64/onnxruntime-linux-x64-${ortVersion}.tgz";
-      hash = "sha256-JSmu+WjQrQYDNlBUvEbr76fw/jvBLyjF9ynJnd/+KoE=";
+      hash = "sha256-ROrPC8VjbRVooLFY2eDggH78Vi31yszYf6mRK9n9C3M=";
     };
-    nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+    nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.binutils pkgs.gawk ];
     buildInputs = [ pkgs.stdenv.cc.cc.lib ];
     installPhase = ''
       runHook preInstall
-      mkdir -p $out/lib
+      mkdir -p $out/lib $out/share/onnxruntime
+      # The providers bridge is left out on purpose: nothing in irlume loads it.
       cp -a lib/libonnxruntime.so* $out/lib/
+      cp LICENSE ThirdPartyNotices.txt PROVENANCE $out/share/onnxruntime/
       runHook postInstall
+    '';
+    doInstallCheck = true;
+    installCheckPhase = ''
+      runHook preInstallCheck
+      mkdir -p gate/ort-runtime-symbols
+      cp ${../scripts/check-ort-runtime.sh} gate/check-ort-runtime.sh
+      cp ${../scripts/ort-runtime-symbols}/* gate/ort-runtime-symbols/
+      bash gate/check-ort-runtime.sh "$out/lib/libonnxruntime.so.${ortVersion}"
+      runHook postInstallCheck
     '';
   };
 

@@ -9,8 +9,9 @@
 ##
 ## onnxruntime is NOT a build dependency: the `ort` crate uses load-dynamic,
 ## so libonnxruntime.so is only needed to run. The module supplies it via
-## ORT_DYLIB_PATH (the pinned 1.24.4 build from the flake); nixpkgs' own
-## onnxruntime is older than irlume's 1.24 floor and deadlocks at load.
+## ORT_DYLIB_PATH (the runtime pinned in the flake, irlume's own build);
+## nixpkgs' own onnxruntime is older than irlume's 1.24 floor and deadlocks
+## at load.
 {
   lib,
   stdenv,

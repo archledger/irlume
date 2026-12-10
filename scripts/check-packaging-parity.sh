@@ -279,7 +279,7 @@ echo "== every lane pins the same ONNX Runtime =="
 # nothing.
 ort_pin_of() {
   case "$1" in
-    .github/workflows/ci.yml|.github/workflows/asan.yml|.github/workflows/install-matrix.yml)
+    .github/workflows/ci.yml|.github/workflows/asan.yml|.github/workflows/coverage.yml|.github/workflows/install-matrix.yml)
       sed -n 's/^[[:space:]]*ver=\([0-9][0-9.]*\)[[:space:]]*$/\1/p' "$1" ;;
     flake.nix|nix/module.nix)
       # Only the `ortVersion` binding. Both files interpolate it into the
@@ -290,8 +290,12 @@ ort_pin_of() {
     packaging/fedora/irlume.spec)
       sed -n 's/^%global ort_ver \([0-9][0-9.]*\).*/\1/p' "$1" ;;
     packaging/debian/build-deb.sh|scripts/build-ppa-source.sh)
-      # shellcheck disable=SC2016  # ${ORT_VER:-...} is literal text in those files
-      sed -n 's/^ORT_VER="${ORT_VER:-\([0-9][0-9.]*\)}".*/\1/p' "$1" ;;
+      # Both the default and the condition that selects the dependency mirror
+      # must move together; moving only the default fetches upstream's release.
+      # shellcheck disable=SC2016  # ${ORT_VER:-...} and $ORT_VER are literal text
+      sed -n \
+        -e 's/^ORT_VER="${ORT_VER:-\([0-9][0-9.]*\)}".*/\1/p' \
+        -e 's/^if \[ "\$ORT_VER" = \([0-9][0-9.]*\) \]; then$/\1/p' "$1" ;;
     scripts/fetch-ort.sh)
       sed -n 's/^PINNED_VER=\([0-9][0-9.]*\)$/\1/p' "$1" ;;
     *)
@@ -305,6 +309,7 @@ ort_pin_of() {
 ORT_PINNED_BY=(
   .github/workflows/ci.yml
   .github/workflows/asan.yml
+  .github/workflows/coverage.yml
   .github/workflows/install-matrix.yml
   flake.nix
   nix/module.nix
@@ -322,12 +327,13 @@ ORT_PINNED_BY=(
 declare -A ORT_PIN_COUNT=(
   [.github/workflows/ci.yml]=2
   [.github/workflows/asan.yml]=1
+  [.github/workflows/coverage.yml]=1
   [.github/workflows/install-matrix.yml]=1
   [flake.nix]=1
   [nix/module.nix]=1
   [packaging/fedora/irlume.spec]=1
-  [packaging/debian/build-deb.sh]=1
-  [scripts/build-ppa-source.sh]=1
+  [packaging/debian/build-deb.sh]=2
+  [scripts/build-ppa-source.sh]=2
   [scripts/fetch-ort.sh]=1
 )
 
@@ -410,18 +416,27 @@ echo "== ONNX Runtime downloads in CI, the lanes and the dev guide check one sha
 # keep their own copy (hex, or SRI base64 in the Nix files), and so does the
 # developer guide's recipe.
 ORT_FETCHER=scripts/fetch-ort.sh
+ORT_WORKFLOWS=(
+  .github/workflows/ci.yml
+  .github/workflows/asan.yml
+  .github/workflows/coverage.yml
+  .github/workflows/install-matrix.yml
+)
+# shellcheck disable=SC2016  # "$ver" is literal text in the workflows
+ORT_FETCH_RE='^[[:space:]]*bash[[:space:]]+([^[:space:]]*/)?scripts/fetch-ort\.sh[[:space:]]+"\$ver"[[:space:]]*$'
+# shellcheck disable=SC2016  # ${ver} is literal text in the workflows
+ORT_GATE_RE='^[[:space:]]*bash[[:space:]]+([^[:space:]]*/)?scripts/check-ort-runtime\.sh[[:space:]]+"[^"]*onnxruntime-linux-x64-\$\{ver\}\.tgz"[[:space:]]*$'
 ort_sha_of() {
   local calls i
   case "$1" in
     "$ORT_FETCHER")
       sed -n 's/^PINNED_SHA256=\([0-9a-f]\{64\}\)$/\1/p' "$1" ;;
-    .github/workflows/ci.yml|.github/workflows/asan.yml|.github/workflows/install-matrix.yml)
+    .github/workflows/ci.yml|.github/workflows/asan.yml|.github/workflows/coverage.yml|.github/workflows/install-matrix.yml)
       # One fetcher digest per call that passes the step's pinned `ver`. Only
       # a line that is the whole call counts: a commented-out call checks
       # nothing, and one followed by `|| true` does not stop the step when
       # the digest differs.
-      # shellcheck disable=SC2016  # "$ver" is literal text in the workflows
-      calls="$(grep -cE '^[[:space:]]*bash[[:space:]]+([^[:space:]]*/)?scripts/fetch-ort\.sh[[:space:]]+"\$ver"[[:space:]]*$' "$1" || true)"
+      calls="$(grep -cE -- "$ORT_FETCH_RE" "$1" || true)"
       for ((i = 0; i < calls; i++)); do
         if [ -f "$ORT_FETCHER" ]; then ort_sha_of "$ORT_FETCHER"; fi
       done ;;
@@ -448,6 +463,14 @@ ort_sha_of() {
   esac
 }
 
+# build-deb.sh and build-ppa-source.sh pin the version twice (default and
+# mirror condition) against one sha256 pin; every other site checks one
+# digest per version pin.
+declare -A ORT_SHA_COUNT=(
+  [packaging/debian/build-deb.sh]=1
+  [scripts/build-ppa-source.sh]=1
+)
+
 # The fetcher first, so a drifted lane is reported against the fetcher's digest.
 ORT_SHA_SITES=("$ORT_FETCHER")
 for f in "${ORT_PINNED_BY[@]}"; do
@@ -456,7 +479,7 @@ done
 ort_sha_ref=""
 ort_sha_ref_file=""
 for f in "${ORT_SHA_SITES[@]}"; do
-  want="${ORT_PIN_COUNT[$f]}"
+  want="${ORT_SHA_COUNT[$f]:-${ORT_PIN_COUNT[$f]}}"
   if [ ! -f "$f" ]; then
     printf '  MISS  %-42s file not found\n' "$f"
     fail=1
@@ -537,12 +560,13 @@ for f in "${ORT_DOWNLOADERS[@]}"; do
       ;;
   esac
 done
-# The runtime's build and the gate's test name the tarball, and download
-# nothing: the build makes it, the test makes a fixture archive under that name.
+# The runtime's build, gate and tests name the tarball, and download nothing:
+# the build makes it, the tests make fixture archives under that name, and
+# the gated workflows pass the fetched archive to the gate.
 while IFS= read -r f; do
   case "$f" in
     scripts/check-packaging-parity.sh|scripts/test-fetch-ort.sh) continue ;;
-    scripts/build-ort-runtime.sh|scripts/test-check-ort-runtime.sh) continue ;;
+    scripts/check-ort-runtime.sh|scripts/test-check-ort-runtime.sh|scripts/build-ort-runtime.sh|scripts/build-ort-runtime-container.sh) continue ;;
   esac
   allowed=0
   for d in "${ORT_DOWNLOADERS[@]}"; do
@@ -550,13 +574,79 @@ while IFS= read -r f; do
   done
   if [ "$allowed" -eq 1 ]; then
     printf '  ok    %-42s names the tarball and checks its sha256\n' "$f"
-  else
-    printf '  MISS  %-42s names the onnxruntime tarball without a sha256 check; call %s\n' \
-      "$f" "$ORT_FETCHER"
-    fail=1
+    continue
   fi
+  in_wf=0
+  for wf in "${ORT_WORKFLOWS[@]}"; do
+    if [ "$f" = "$wf" ]; then in_wf=1; fi
+  done
+  if [ "$in_wf" -eq 1 ]; then
+    non_gate="$(grep -vE -- "$ORT_GATE_RE" "$f")"
+    if ! grep -qE -- "$ORT_UPSTREAM|$ORT_ASSET_REPO|onnxruntime-linux-x64-[^/[:space:]]*\\.tgz" <<< "$non_gate"; then
+      printf '  ok    %-42s gates the fetched tarball\n' "$f"
+      continue
+    fi
+  fi
+  printf '  MISS  %-42s names the onnxruntime tarball without a sha256 check; call %s\n' \
+    "$f" "$ORT_FETCHER"
+  fail=1
 done < <(grep -rlE -- "$ORT_UPSTREAM|$ORT_ASSET_REPO|onnxruntime-linux-x64-[^/[:space:]]*\\.tgz" \
   .github scripts packaging nix flake.nix "$ORT_DEV_GUIDE" | sort)
+
+echo
+echo "== every workflow ONNX Runtime fetch is gated =="
+# Each workflow fetch passes the downloaded archive through
+# scripts/check-ort-runtime.sh, proving the file contains no telemetry provider
+# and matches the committed symbol lists before any job loads it (ADR-0044).
+# A fetch is gated only when the next line after it that is neither blank nor
+# a comment is a gate call. Equal numbers of fetches and gates are not enough:
+# they passed a workflow that gates one fetch twice and another not at all.
+for wf in "${ORT_WORKFLOWS[@]}"; do
+  mapfile -t lines < "$wf"
+  fetches=0
+  gated=0
+  for i in "${!lines[@]}"; do
+    [[ "${lines[i]}" =~ $ORT_FETCH_RE ]] || continue
+    fetches=$((fetches + 1))
+    j=$((i + 1))
+    while [ "$j" -lt "${#lines[@]}" ] \
+      && { [ -z "${lines[j]//[[:space:]]/}" ] || [[ "${lines[j]}" =~ ^[[:space:]]*# ]]; }; do
+      j=$((j + 1))
+    done
+    if [ "$j" -lt "${#lines[@]}" ] && [[ "${lines[j]}" =~ $ORT_GATE_RE ]]; then
+      gated=$((gated + 1))
+    fi
+  done
+  if [ "$fetches" -gt 0 ] && [ "$gated" -eq "$fetches" ]; then
+    printf '  ok    %-42s %s fetch(es), %s gated right after\n' "$wf" "$fetches" "$gated"
+  else
+    printf '  MISS  %-42s %s fetch(es), %s gated right after\n' "$wf" "$fetches" "$gated"
+    fail=1
+  fi
+done
+
+echo
+echo "== every lane that bundles ONNX Runtime gates it =="
+ORT_GATED_LANES=(
+  packaging/debian/build-deb.sh
+  scripts/build-ppa-source.sh
+  packaging/ppa/debian/rules
+  packaging/fedora/irlume.spec
+  flake.nix
+  nix/module.nix
+)
+for lane in "${ORT_GATED_LANES[@]}"; do
+  # The call itself, `bash <path>/check-ort-runtime.sh <argument>`, and not a
+  # line that names the script: the Nix derivations also copy it beside its
+  # lists, and that line alone passed this rule with no call in the file.
+  if grep -E -q -- '^[[:space:]]*bash[[:space:]]+"?([^"[:space:]]*/)?check-ort-runtime\.sh"?[[:space:]]+"?[^"[:space:]]+"?' \
+    < <(uncommented "$lane"); then
+    printf '  ok    %-42s runs scripts/check-ort-runtime.sh on what it unpacks\n' "$lane"
+  else
+    printf '  MISS  %-42s must call scripts/check-ort-runtime.sh\n' "$lane"
+    fail=1
+  fi
+done
 
 echo
 echo

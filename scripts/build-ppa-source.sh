@@ -21,7 +21,7 @@
 #   dput ppa:archledger/irlume "$HOME/ppa-build/irlume_"*"~resolute1_source.changes"
 # (The deterministic orig below still lets a NEW LTS be added cleanly later.)
 #
-# Env knobs: SERIES (default resolute), PPAREV (0ppa1), ORT_VER (1.28.1),
+# Env knobs: SERIES (default resolute), PPAREV (0ppa1), ORT_VER (1.32.0),
 # BUILDROOT (~/ppa-build), SKIP_BUILD_CHECK=1 to skip the offline test build.
 # A nightly (ADR-0037, scripts/ppa-nightly.py) also sets PPA_VERSION, its
 # upstream version (0.15.0+git139.g3c162b83), and PPA_CHANGELOG, its
@@ -30,11 +30,11 @@ set -euo pipefail
 
 SERIES="${SERIES:-resolute}"
 PPAREV="${PPAREV:-0ppa1}"
-ORT_VER="${ORT_VER:-1.28.1}"
+ORT_VER="${ORT_VER:-1.32.0}"
 # sha256 of onnxruntime-linux-x64-${ORT_VER}.tgz; the bundled .so runs in the
 # privileged daemon, so verify it rather than trusting HTTPS alone. Update
 # together with ORT_VER.
-ORT_SHA256="${ORT_SHA256:-2529aef968d0ad0603365054bc46ebefa7f0fe3bc12f28c5f729c99ddffe2a81}"
+ORT_SHA256="${ORT_SHA256:-44eacf0bc5636d1568a0b158d9e0e0807efc562df5caccd87fa9912bd9fd0b73}"
 BUILDROOT="${BUILDROOT:-$HOME/ppa-build}"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -68,7 +68,7 @@ rsync -a --exclude .git --exclude /target --exclude /.deb-staging \
 
 echo "==> bundling onnxruntime $ORT_VER"
 ORT_TGZ="$BUILDROOT/onnxruntime-linux-x64-${ORT_VER}.tgz"
-if [ "$ORT_VER" = 1.28.1 ]; then
+if [ "$ORT_VER" = 1.32.0 ]; then
     ort_url="https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-${ORT_VER}-linux-x64/onnxruntime-linux-x64-${ORT_VER}.tgz"
 else
     # Other versions selected with ORT_VER/ORT_SHA256 are not mirrored.
@@ -80,6 +80,7 @@ echo "${ORT_SHA256}  ${ORT_TGZ}" | sha256sum -c - \
     || { echo "onnxruntime tarball failed sha256 check; refusing to bundle."; exit 1; }
 mkdir -p "$TREE/ort-prebuilt"
 tar -xzf "$ORT_TGZ" -C "$TREE/ort-prebuilt" --strip-components=1
+bash "$REPO/scripts/check-ort-runtime.sh" "$TREE/ort-prebuilt"
 rm -rf "$TREE/ort-prebuilt/include"   # headers unused (load-dynamic)
 
 echo "==> bundling tflite runtime v2.19.0"

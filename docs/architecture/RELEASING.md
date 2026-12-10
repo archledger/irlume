@@ -32,6 +32,32 @@ carries that release's version label.
    CI checks their paths, links and gate commands, not their rules, test lanes
    or versions (MSRV, ONNX Runtime, the fuzz nightly, the models release).
 
+### Bundled ONNX Runtime
+
+Bump the bundled ONNX Runtime in this order. First set the new release in
+`scripts/build-ort-runtime.sh` (`ORT_TAG`, `ORT_COMMIT` and `ORT_VERSION`):
+left as it is, the build step below rebuilds the release that is already
+pinned. Then build from unmodified upstream source without telemetry
+(`scripts/build-ort-runtime-container.sh` and `scripts/build-ort-runtime.sh`).
+If the build's gate (`scripts/check-ort-runtime.sh`) reports
+`imports-not-listed` or `exports-not-listed` for the new archive, review the
+symbol diff, update the per-library lists under `scripts/ort-runtime-symbols/`
+(`<soname>` and `<soname>.exports`) with the reason (per
+`scripts/ort-runtime-symbols/README`, adding no socket, name-resolution,
+event-poll, file-write or account-read import without the owner's decision),
+and rerun the build and gate. Run the validation suite against the gated
+archive, sign `SHA256SUMS` with the release key, draft, verify and publish the
+release on `archledger/irlume-ci-assets` (with named maintainer approval for
+each signing, draft and publish step), and only then move the version and
+digest pins across `scripts/fetch-ort.sh`, CI, the packaging lanes and the
+docs, landing the `scripts/build-ort-runtime.sh` and
+`scripts/ort-runtime-symbols/` updates in that runtime bump pull request.
+`scripts/build-ort-runtime.sh` holds the first pin of a release; its three
+values change before the build, not after. See
+[ADR-0044](adr/0044-bundled-onnxruntime-built-without-telemetry.md) and the
+[bundled ONNX Runtime design](../superpowers/specs/2026-12-09-onnxruntime-132-build-design.md)
+for the exact gates, provenance assets and rollback rules.
+
 On disposable systems for each supported channel, keep an independent working
 password/admin session and record these outcomes. Do not record passwords,
 recovery phrases, templates or camera frames in release evidence.

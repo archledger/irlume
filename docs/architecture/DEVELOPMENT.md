@@ -63,7 +63,7 @@ Everything irlume's messy build needs, so you don't hunt distro packages:
 | `clang` + `libclang` (`LIBCLANG_PATH`) | `v4l2-sys-mit`'s bindgen needs it |
 | kernel headers (`BINDGEN_EXTRA_CLANG_ARGS`) | bindgen parses `<linux/videodev2.h>` |
 | `linux-pam` | the `pamsm` crate links `libpam`; `pamsm` itself comes from the irlume-maintained fork [`archledger/pam_sm_rust`](https://github.com/archledger/pam_sm_rust), pinned by exact commit in `Cargo.toml`/`Cargo.lock` (ADR-0012). Offline builds vendor it like any other git dependency: `cargo vendor --locked vendor` then `--offline` builds resolve it from the vendor dir. |
-| onnxruntime **1.28.1** (`ORT_DYLIB_PATH`) | irlume needs the `api-24` ABI; nixpkgs' is older |
+| onnxruntime **1.32.0** (`ORT_DYLIB_PATH`) | irlume needs the `api-24` ABI; nixpkgs' is older |
 
 To bump the toolchain or nixpkgs later: edit the version string in `flake.nix`
 or run `nix flake update`, then commit the changed `flake.lock`.
@@ -106,16 +106,16 @@ sudo pacman -S --needed base-devel rust clang tpm2-tss pam systemd onnxruntime-c
 
 irlume needs onnxruntime **≥ 1.24** (the `api-24` ABI) and loads it dynamically
 at runtime. Arch's `onnxruntime-cpu` package is new enough. On Fedora/Ubuntu the
-distro build is older, so fetch the original upstream archive from the
-dependency mirror, check it against the sha256 CI and the packages pin,
-and point `ORT_DYLIB_PATH` at it
-(`scripts/fetch-ort.sh 1.28.1` does the same download, check and unpack):
+distro build is older, so fetch irlume's build of it from the dependency
+mirror, check it against the sha256 CI and the packages pin, and point
+`ORT_DYLIB_PATH` at it
+(`scripts/fetch-ort.sh 1.32.0` does the same download, check and unpack):
 
 ```sh
-curl -fsSLO https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-1.28.1-linux-x64/onnxruntime-linux-x64-1.28.1.tgz
-echo '2529aef968d0ad0603365054bc46ebefa7f0fe3bc12f28c5f729c99ddffe2a81  onnxruntime-linux-x64-1.28.1.tgz' | sha256sum -c - &&
-  tar xzf onnxruntime-linux-x64-1.28.1.tgz
-export ORT_DYLIB_PATH="$PWD/onnxruntime-linux-x64-1.28.1/lib/libonnxruntime.so"
+curl -fsSLO https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-1.32.0-linux-x64/onnxruntime-linux-x64-1.32.0.tgz &&
+echo '44eacf0bc5636d1568a0b158d9e0e0807efc562df5caccd87fa9912bd9fd0b73  onnxruntime-linux-x64-1.32.0.tgz' | sha256sum -c - &&
+tar xzf onnxruntime-linux-x64-1.32.0.tgz &&
+export ORT_DYLIB_PATH="$PWD/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so"
 ```
 
 `irlume` and `irlumed` set `ORT_DISABLE_TELEMETRY=1` as the first statement
@@ -303,10 +303,11 @@ The `irlume-auth` examples load ONNX models. Without `ORT_DYLIB_PATH` they
 use the first packaged runtime present
 (`/usr/share/irlume/onnxruntime/lib/libonnxruntime.so` on an installed
 Fedora/RPM box, `/opt/irlume/onnxruntime/lib/libonnxruntime.so` on a
-Debian/PPA box, which ships the upstream `libonnxruntime.so.1.28.1` beside
-that link), else the system loader; if that fails, or the runtime is
-older than 1.24, the model load fails at once with a load error. On a source
-checkout, set the variable (see the ONNX runtime section above).
+Debian/PPA box, which ships `libonnxruntime.so.1.32.0`, irlume's build
+without the telemetry provider, beside that link), else the system loader;
+if that fails, or the runtime is older than 1.24, the model load fails at
+once with a load error. On a source checkout, set the variable (see the ONNX
+runtime section above).
 
 ### Using landmark_dump
 

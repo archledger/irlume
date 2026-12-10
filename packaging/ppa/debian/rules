@@ -87,8 +87,10 @@ override_dh_auto_install:
 # omitted it made those docs wrong for every Ubuntu user.
 	install -D -m0644 schemas/machine-api-v1.schema.json \
 		debian/irlume/usr/share/irlume/schemas/machine-api-v1.schema.json
+	bash scripts/check-ort-runtime.sh ort-prebuilt
 	mkdir -p debian/irlume/opt/irlume/onnxruntime
 	cp -a ort-prebuilt/lib debian/irlume/opt/irlume/onnxruntime/
+	install -m0644 ort-prebuilt/LICENSE ort-prebuilt/ThirdPartyNotices.txt ort-prebuilt/PROVENANCE debian/irlume/opt/irlume/onnxruntime/
 	# Bundled TFLite C runtime (#295): installed at the resolver's first
 	# probed path, so no environment wiring is needed.
 	install -d debian/irlume/usr/share/irlume/tflite

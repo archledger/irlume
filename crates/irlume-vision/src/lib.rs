@@ -3822,7 +3822,7 @@ mod model_tests {
     /// them. Their input tensors are pinned bit-exact to the scorer oracle
     /// by `fixture_tensors_match_the_recorded_scorer_contract`, so these are
     /// the recorded scorer pipeline's scores on the shipped weights
-    /// (recorded under ONNX Runtime 1.28.1 and 1.29.0, equal to 9 digits).
+    /// (recorded under ONNX Runtime 1.28.1, 1.29.0 and 1.32.0, equal to 9 digits).
     /// The 1e-4 tolerance absorbs runtime and CPU kernel drift. A one-pixel
     /// crop shift moves the scores by 3.2e-3 to 3.5e-3 and must move each
     /// past twice the tolerance, so the test keeps seeing crop changes.

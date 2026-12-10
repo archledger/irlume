@@ -24,7 +24,7 @@ digests below is [`RELEASING.md`](../architecture/RELEASING.md).
 | Rust compiler | 1.88.0, the MSRV (the lanes that build with it directly: the CI check job, `nix develop`, the universal `.deb` container, the PPA container route; the nix package build uses the toolchain of the pinned nixpkgs/rust-overlay revisions) |
 | Nix package set | `flake.lock` (nixpkgs, rust-overlay, flake-utils) |
 | Model weights | per-file sha256, `models-v1` release assets |
-| ONNX Runtime | 1.28.1 tarball sha256 (`scripts/fetch-ort.sh`) |
+| ONNX Runtime | 1.32.0, built by `scripts/build-ort-runtime.sh` from upstream commit `fab30a46491a`; archive sha256 (`scripts/fetch-ort.sh`) |
 | TensorFlow Lite runtime | v2.19.0 asset sha256 (`build-ppa-source.sh`) |
 | Container base images | digest-pinned `ubuntu:26.04`, `debian:12`; the PPA container's build toolchain is rustup-pinned `RUST_VER` (1.88.0, the same pin the universal `.deb` lane uses; the archive's `cargo`/`rustc` stay installed only to satisfy the source package's Build-Depends gate) |
 | Universal `.deb` build packages | Debian Bookworm, updates and security from the same dated [Debian snapshot](https://snapshot.debian.org/), verified using the Debian archive keyring |
@@ -205,7 +205,7 @@ machine and compare those digests.
 3. **Nix.** `nix build .#default --no-link --print-out-paths` and
    `nix hash path <store-path>`, as above, on two machines.
 4. **Weights and runtime.** `bash scripts/fetch-models.sh` and
-   `bash scripts/fetch-ort.sh 1.28.1` each verify their sha256 pins and
+   `bash scripts/fetch-ort.sh 1.32.0` each verify their sha256 pins and
    refuse to proceed on a mismatch. This checks the inputs, not any binary.
 
 ## Where digests are published

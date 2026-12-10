@@ -68,11 +68,24 @@ Comment: Public TPM endorsement-key CA certificates, downloaded unmodified
  `Files: *` above, which is not their licence.
 
 Files: ort-prebuilt/*
-Copyright: Microsoft Corporation
-License: MIT
-Comment: Prebuilt ONNX Runtime release binaries, bundled because Launchpad
- builders have no network and the Ubuntu archive version is older than the
- api-24 pin irlume needs. https://github.com/microsoft/onnxruntime
+Copyright: the ONNX Runtime contributors and Microsoft Corporation
+License: MIT and MPL-2.0
+Comment: ONNX Runtime 1.32.0 built by irlume from the unmodified upstream
+ source with its telemetry provider left out (scripts/build-ort-runtime.sh),
+ bundled because Launchpad builders have no network and the Ubuntu archive
+ version is older than the api-24 pin irlume needs. The License line names
+ ONNX Runtime's own MIT licence and Eigen (MPL-2.0), the one compiled-in
+ licence that asks for more than a notice. libonnxruntime.so also has these
+ components compiled in, each under its own licence: Abseil, FlatBuffers
+ and ONNX (Apache-2.0), Protocol Buffers and re2 (BSD-3-Clause), cpuinfo
+ (BSD-2-Clause), Boost.MP11 (BSL-1.0), and date, Microsoft GSL, nlohmann json
+ and SafeInt (MIT). The licence text of each, Eigen included, is in
+ ThirdPartyNotices.txt, which ships beside the library at
+ /opt/irlume/onnxruntime/ThirdPartyNotices.txt; LICENCES.txt on the mirror
+ release maps every compiled-in component to its licence. PROVENANCE beside
+ the library names the upstream commit and the mirror release that carries
+ the source snapshots and Eigen's source archive:
+ https://github.com/archledger/irlume-ci-assets/releases/tag/onnxruntime-1.32.0-linux-x64
 
 Files: vendor/*
 Copyright: various
@@ -118,3 +131,7 @@ License: MIT
  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  DEALINGS IN THE SOFTWARE.
+
+License: MPL-2.0
+ On Debian systems, the complete text of the Mozilla Public License version
+ 2.0 can be found in /usr/share/common-licenses/MPL-2.0.

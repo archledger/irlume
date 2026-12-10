@@ -141,8 +141,9 @@ jobs:
 
       - name: Fetch the ONNX runtime (ort loads it dynamically at runtime)
         run: |
-          ver=1.28.1
+          ver=1.32.0
           bash scripts/fetch-ort.sh "$ver"
+          bash scripts/check-ort-runtime.sh "$PWD/onnxruntime-linux-x64-${ver}.tgz"
           echo "ORT_DYLIB_PATH=$PWD/onnxruntime-linux-x64-${ver}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
 
       - name: test (instrumented with AddressSanitizer + LeakSanitizer)

@@ -5,10 +5,10 @@
 #   bash packaging/debian/build-deb.sh
 set -euo pipefail
 
-ORT_VER="${ORT_VER:-1.28.1}"
+ORT_VER="${ORT_VER:-1.32.0}"
 # sha256 of onnxruntime-linux-x64-${ORT_VER}.tgz (bundled .so runs in the
 # privileged daemon); verify rather than trusting HTTPS. Update with ORT_VER.
-ORT_SHA256="${ORT_SHA256:-2529aef968d0ad0603365054bc46ebefa7f0fe3bc12f28c5f729c99ddffe2a81}"
+ORT_SHA256="${ORT_SHA256:-44eacf0bc5636d1568a0b158d9e0e0807efc562df5caccd87fa9912bd9fd0b73}"
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 STAGE="$REPO/.deb-staging"
 cd "$REPO"
@@ -101,7 +101,7 @@ if [[ -n "$donor" ]]; then
 else
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 # Bundle onnxruntime.
-if [ "$ORT_VER" = 1.28.1 ]; then
+if [ "$ORT_VER" = 1.32.0 ]; then
   ort_url="https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-${ORT_VER}-linux-x64/onnxruntime-linux-x64-${ORT_VER}.tgz"
 else
   # Other versions selected with ORT_VER/ORT_SHA256 are not mirrored.
@@ -124,6 +124,7 @@ echo "$TFLITE_SHA256  $STAGE/tflite.tgz" | sha256sum -c - \
 mkdir -p "$STAGE/tflite"
 tar -xzf "$STAGE/tflite.tgz" -C "$STAGE/tflite" --strip-components=1
 fi
+bash "$REPO/scripts/check-ort-runtime.sh" "$STAGE/onnxruntime"
 # The bundled runtime must respect the package's own declared floor: the
 # first published build (made on a current Fedora) needed GLIBC_2.43 and
 # could not load on the very systems this package declares (#297 review).

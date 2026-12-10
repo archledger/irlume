@@ -20,13 +20,14 @@ All notable changes to irlume are documented here. This project adheres to
   `irlume-git` recipe) map the home directory and the source checkout to
   `/build` with rustc's `--remap-path-prefix`, so `irlume`, `irlumed`, the
   PAM module and the keyring helpers no longer embed the build account's
-  path in the source paths rustc stores for panic locations. The mappings
-  are appended to `RUSTFLAGS`, or to `CARGO_ENCODED_RUSTFLAGS` when it is
-  set, so flags passed by the environment are kept. One behaviour changes
-  for builds of these recipes: `rustflags` set in a `config.toml`
-  (`build.rustflags`, `target.*.rustflags`) are no longer read, because
-  cargo takes its flags from the first of its four sources and an
-  environment variable comes first; such flags go in `RUSTFLAGS` (#1524).
+  path in the source paths rustc stores for panic locations. The flags
+  already passed by the environment are kept, the two mappings are added,
+  and the whole goes to cargo in `CARGO_ENCODED_RUSTFLAGS`, where a path
+  with a space in it stays one flag. One behaviour changes for builds of
+  these recipes: `rustflags` set in a `config.toml` (`build.rustflags`,
+  `target.*.rustflags`) are no longer read, because cargo takes its flags
+  from the first of its four sources and an environment variable comes
+  first; such flags go in `RUSTFLAGS` (#1524).
 
 - Release builds of `irlume` omit the compile-time `CARGO_MANIFEST_DIR`
   source-tree fallback from SELinux policy (`irlume.pp`) lookup in both

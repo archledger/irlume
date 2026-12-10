@@ -72,19 +72,25 @@ build() {
     # with or without debug information (#1524). By default the cargo
     # registry, cargo's git checkouts and a rustup toolchain's standard-library
     # sources lie under $HOME; the checkout is $srcdir/irlume. Both are mapped
-    # to fixed names. Cargo takes its flags from CARGO_ENCODED_RUSTFLAGS, or
-    # else RUSTFLAGS, and ignores the other, so the mappings are appended to
-    # whichever is set and makepkg.conf's flags are kept. Of several matching
-    # mappings rustc applies the last, so the checkout's follows the home
-    # directory's.
-    local home_remap="--remap-path-prefix=$HOME=/build"
-    local checkout_remap="--remap-path-prefix=$srcdir/irlume=/build"
+    # to fixed names. Cargo takes its flags from CARGO_ENCODED_RUSTFLAGS first
+    # and from RUSTFLAGS only when that is unset, and it splits RUSTFLAGS at
+    # whitespace, so a path with a space in it cannot travel that way. The
+    # flags already set are split as cargo splits them, the two mappings are
+    # added, and the whole is passed in CARGO_ENCODED_RUSTFLAGS, where the
+    # unit separator keeps a flag with a space in it whole. Of several
+    # matching mappings rustc applies the last, so the checkout's follows the
+    # home directory's.
     local unit=$'\x1f' # separates the flags of CARGO_ENCODED_RUSTFLAGS
+    local -a flags
     if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
-        export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+${CARGO_ENCODED_RUSTFLAGS}${unit}}$home_remap${unit}$checkout_remap"
+        IFS="$unit" read -r -a flags <<< "$CARGO_ENCODED_RUSTFLAGS"
     else
-        export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$home_remap $checkout_remap"
+        read -r -a flags <<< "${RUSTFLAGS-}"
     fi
+    flags+=("--remap-path-prefix=$HOME=/build" "--remap-path-prefix=$srcdir/irlume=/build")
+    local encoded
+    encoded="$(IFS="$unit"; printf '%s' "${flags[*]}")"
+    export CARGO_ENCODED_RUSTFLAGS="$encoded"
     local features=()
     if [[ ${IRLUME_LITERT_CAPABLE:-} == 1 ]]; then
         features=(--features irlume-daemon/litert-backend)

@@ -14,7 +14,7 @@
 # [build]
 # rustflags = ["-C", "target-cpu=native"]
 #
-#      A package built from the Arch recipes (packaging/arch/PKGBUILD) passes
-#      its flags through RUSTFLAGS, which cargo reads before this file. For
+#      A package built from the Arch recipes (packaging/arch/PKGBUILD) sets
+#      its flags in the environment, which cargo reads before this file. For
 #      such a build, put these flags in RUSTFLAGS (for example exported from
-#      makepkg.conf).
+#      makepkg.conf); the recipe carries them over.

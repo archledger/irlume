@@ -2046,6 +2046,44 @@ fn selinux_present() -> bool {
     SystemCommand::Semodule.path().is_some()
 }
 
+/// Candidate paths searched by `irlume selinux load` when `IRLUME_SELINUX_PP`
+/// is unset. Release builds search only installed system locations so packaged
+/// binaries never embed the builder's absolute source path; debug builds keep
+/// the compile-time source-tree fallback instead of a CWD-relative path.
+fn selinux_policy_candidates() -> &'static [&'static str] {
+    &[
+        // The irlume-selinux rpm's install location; without it a
+        // packaged install could not re-load after `login disable`.
+        "/usr/share/selinux/packages/irlume.pp",
+        "/usr/share/irlume/selinux/irlume.pp",
+        // Debug builds only: the repo's own build output, resolved at compile
+        // time. Kept out of release builds so packaged binaries never embed
+        // the builder's absolute path (#1509). Never use a bare relative path
+        // ("packaging/selinux/irlume.pp"), which would let `sudo irlume
+        // selinux load` install an attacker's file from the caller's cwd.
+        #[cfg(debug_assertions)]
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packaging/selinux/irlume.pp"
+        ),
+    ]
+}
+
+/// What `irlume selinux load` says when no module is where it looks. A list
+/// with the source tree in it can say "build it"; a release build's list has
+/// installed paths only, so its message says how to install the module or
+/// name one (#1509).
+fn selinux_policy_missing_hint(candidates: &[&str]) -> &'static str {
+    if candidates
+        .iter()
+        .any(|p| p.ends_with("/packaging/selinux/irlume.pp"))
+    {
+        "[selinux] irlume.pp not found; build it: make -f /usr/share/selinux/devel/Makefile -C packaging/selinux irlume.pp"
+    } else {
+        "[selinux] irlume.pp not found; install the irlume-selinux package, or pass one you built yourself: sudo env IRLUME_SELINUX_PP=/absolute/path/irlume.pp irlume selinux load"
+    }
+}
+
 /// `irlume selinux <status|load>`: manage the policy module that lets the
 /// confined greeter (`xdm_t`) reach the daemon socket at login.
 pub fn selinux(sub: Option<&str>, _args: &[String]) -> ExitCode {
@@ -2120,27 +2158,17 @@ pub fn selinux(sub: Option<&str>, _args: &[String]) -> ExitCode {
             // really exists).
             let pp = match std::env::var("IRLUME_SELINUX_PP") {
                 Ok(p) => std::path::Path::new(&p).exists().then_some(p),
-                Err(_) => [
-                    // The irlume-selinux rpm's install location; without it a
-                    // packaged install could not re-load after `login disable`.
-                    "/usr/share/selinux/packages/irlume.pp",
-                    "/usr/share/irlume/selinux/irlume.pp",
-                    // Dev builds: the repo's own build output, resolved at
-                    // COMPILE time. The old entry was the bare relative path
-                    // "packaging/selinux/irlume.pp", which made `sudo irlume
-                    // selinux load` install whatever .pp sat under the CALLER'S
-                    // working directory as system policy.
-                    concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../../packaging/selinux/irlume.pp"
-                    ),
-                ]
-                .into_iter()
-                .find(|p| std::path::Path::new(p).exists())
-                .map(String::from),
+                Err(_) => selinux_policy_candidates()
+                    .iter()
+                    .copied()
+                    .find(|p| std::path::Path::new(p).exists())
+                    .map(String::from),
             };
             let Some(pp) = pp else {
-                eprintln!("[selinux] irlume.pp not found; build it: make -f /usr/share/selinux/devel/Makefile -C packaging/selinux irlume.pp");
+                eprintln!(
+                    "{}",
+                    selinux_policy_missing_hint(selinux_policy_candidates())
+                );
                 return ExitCode::FAILURE;
             };
             eprintln!("[selinux] semodule -i {pp} (needs root)…");
@@ -4546,4 +4574,98 @@ fn the_daemon_binary_is_found_wherever_the_distro_keeps_it() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+mod selinux_tests {
+    use super::{selinux_policy_candidates, selinux_policy_missing_hint};
+    use std::path::Path;
+
+    /// A build that searches the source tree can say "build it"; one that
+    /// searches installed paths only cannot, and has to say how to install
+    /// or name the module (#1509).
+    #[test]
+    fn the_missing_module_hint_matches_the_places_the_build_searches() {
+        const SOURCE_TREE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packaging/selinux/irlume.pp"
+        );
+        const INSTALLED: [&str; 2] = [
+            "/usr/share/selinux/packages/irlume.pp",
+            "/usr/share/irlume/selinux/irlume.pp",
+        ];
+        let from_tree = selinux_policy_missing_hint(&[INSTALLED[0], SOURCE_TREE]);
+        assert!(from_tree.contains("build it"), "{from_tree}");
+        let installed_only = selinux_policy_missing_hint(&INSTALLED);
+        assert!(
+            installed_only.contains("irlume-selinux"),
+            "{installed_only}"
+        );
+        assert!(
+            installed_only.contains("IRLUME_SELINUX_PP"),
+            "{installed_only}"
+        );
+        assert!(!installed_only.contains("build it"), "{installed_only}");
+        for hint in [from_tree, installed_only] {
+            assert!(hint.starts_with("[selinux] irlume.pp not found"), "{hint}");
+        }
+        // This build's own hint agrees with its own list.
+        let candidates = selinux_policy_candidates();
+        let searches_tree = candidates.contains(&SOURCE_TREE);
+        assert_eq!(
+            selinux_policy_missing_hint(candidates).contains("build it"),
+            searches_tree
+        );
+    }
+
+    /// #1509: release binaries must never embed the build tree's absolute path
+    /// (`CARGO_MANIFEST_DIR`), while never falling back to a CWD-relative path
+    /// that `sudo irlume selinux load` could resolve inside an attacker's dir.
+    #[test]
+    fn selinux_policy_candidates_keep_installed_order_and_omit_build_path_in_release() {
+        let candidates = selinux_policy_candidates();
+        assert!(
+            candidates.starts_with(&[
+                "/usr/share/selinux/packages/irlume.pp",
+                "/usr/share/irlume/selinux/irlume.pp",
+            ]),
+            "installed system policy paths must come first in priority order: {candidates:?}"
+        );
+        for path in candidates {
+            assert!(
+                Path::new(path).is_absolute(),
+                "every SELinux policy candidate must be absolute, never cwd-relative: {path}"
+            );
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(candidates.len(), 3, "{candidates:?}");
+            assert_eq!(
+                candidates[2],
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../packaging/selinux/irlume.pp"
+                )
+            );
+        }
+
+        #[cfg(not(debug_assertions))]
+        {
+            assert_eq!(
+                candidates,
+                &[
+                    "/usr/share/selinux/packages/irlume.pp",
+                    "/usr/share/irlume/selinux/irlume.pp",
+                ]
+            );
+            let manifest_dir = env!("CARGO_MANIFEST_DIR");
+            for path in candidates {
+                assert!(
+                    !path.contains(manifest_dir),
+                    "release candidates must not embed CARGO_MANIFEST_DIR: {path}"
+                );
+            }
+        }
+    }
 }

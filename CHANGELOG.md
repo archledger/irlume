@@ -14,6 +14,18 @@ All notable changes to irlume are documented here. This project adheres to
   the library can initialize; the pinned `ort` binding enabled the
   provider's events by default (ADR-0044 §1).
 
+### Fixed
+
+- Release builds of `irlume` omit the compile-time `CARGO_MANIFEST_DIR`
+  source-tree fallback from SELinux policy (`irlume.pp`) lookup in both
+  `irlume selinux load` and `irlume login enable`, so packaged binaries
+  no longer embed the build tree through that lookup, while keeping
+  debug-build lookup and refusing CWD-relative policy paths (#1509).
+  Source paths rustc stores for panic locations are not changed. When
+  `selinux load` finds no module, a release build now says to install
+  `irlume-selinux` or to pass the module with `IRLUME_SELINUX_PP`; a
+  debug build still says to build it in the source tree.
+
 ## [0.17.0] - 2026-12-08
 
 ### Added

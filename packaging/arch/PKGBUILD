@@ -68,6 +68,23 @@ prepare() {
 
 build() {
     cd "$srcdir/irlume"
+    # rustc stores each source file's path for panic locations, in .rodata
+    # with or without debug information (#1524). By default the cargo
+    # registry, cargo's git checkouts and a rustup toolchain's standard-library
+    # sources lie under $HOME; the checkout is $srcdir/irlume. Both are mapped
+    # to fixed names. Cargo takes its flags from CARGO_ENCODED_RUSTFLAGS, or
+    # else RUSTFLAGS, and ignores the other, so the mappings are appended to
+    # whichever is set and makepkg.conf's flags are kept. Of several matching
+    # mappings rustc applies the last, so the checkout's follows the home
+    # directory's.
+    local home_remap="--remap-path-prefix=$HOME=/build"
+    local checkout_remap="--remap-path-prefix=$srcdir/irlume=/build"
+    local unit=$'\x1f' # separates the flags of CARGO_ENCODED_RUSTFLAGS
+    if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
+        export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+${CARGO_ENCODED_RUSTFLAGS}${unit}}$home_remap${unit}$checkout_remap"
+    else
+        export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$home_remap $checkout_remap"
+    fi
     local features=()
     if [[ ${IRLUME_LITERT_CAPABLE:-} == 1 ]]; then
         features=(--features irlume-daemon/litert-backend)

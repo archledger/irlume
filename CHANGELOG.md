@@ -16,12 +16,25 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- The Arch recipes (`packaging/arch/PKGBUILD` and the generated
+  `irlume-git` recipe) map the home directory and the source checkout to
+  `/build` with rustc's `--remap-path-prefix`, so `irlume`, `irlumed`, the
+  PAM module and the keyring helpers no longer embed the build account's
+  path in the source paths rustc stores for panic locations. The mappings
+  are appended to `RUSTFLAGS`, or to `CARGO_ENCODED_RUSTFLAGS` when it is
+  set, so flags passed by the environment are kept. One behaviour changes
+  for builds of these recipes: `rustflags` set in a `config.toml`
+  (`build.rustflags`, `target.*.rustflags`) are no longer read, because
+  cargo takes its flags from the first of its four sources and an
+  environment variable comes first; such flags go in `RUSTFLAGS` (#1524).
+
 - Release builds of `irlume` omit the compile-time `CARGO_MANIFEST_DIR`
   source-tree fallback from SELinux policy (`irlume.pp`) lookup in both
   `irlume selinux load` and `irlume login enable`, so packaged binaries
   no longer embed the build tree through that lookup, while keeping
   debug-build lookup and refusing CWD-relative policy paths (#1509).
-  Source paths rustc stores for panic locations are not changed. When
+  Source paths rustc stores for panic locations are not changed here; the
+  Arch recipes map them to `/build` (the entry above). When
   `selinux load` finds no module, a release build now says to install
   `irlume-selinux` or to pass the module with `IRLUME_SELINUX_PP`; a
   debug build still says to build it in the source tree.

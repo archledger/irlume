@@ -112,9 +112,9 @@ mirror, check it against the sha256 CI and the packages pin, and point
 (`scripts/fetch-ort.sh 1.32.0` does the same download, check and unpack):
 
 ```sh
-curl -fsSLO https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-1.32.0-linux-x64/onnxruntime-linux-x64-1.32.0.tgz
+curl -fsSLO https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-1.32.0-linux-x64/onnxruntime-linux-x64-1.32.0.tgz &&
 echo '44eacf0bc5636d1568a0b158d9e0e0807efc562df5caccd87fa9912bd9fd0b73  onnxruntime-linux-x64-1.32.0.tgz' | sha256sum -c - &&
-  tar xzf onnxruntime-linux-x64-1.32.0.tgz
+tar xzf onnxruntime-linux-x64-1.32.0.tgz &&
 export ORT_DYLIB_PATH="$PWD/onnxruntime-linux-x64-1.32.0/lib/libonnxruntime.so"
 ```
 

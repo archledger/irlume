@@ -488,7 +488,7 @@ Expected: the first three clean; note whether `zizmor` and `actionlint` are inst
 
 - [ ] **Step 4: Run the repository gate**
 
-Run, on this branch with `ORT_DYLIB_PATH` on Microsoft's 1.28.1: the eight "Gate commands" of `AGENTS.md`, including `./scripts/run-tests-guarded.sh --min 2720 -- cargo test --workspace --locked`.
+Run, on this branch with `ORT_DYLIB_PATH` on Microsoft's 1.28.1: the eleven "Gate commands" of `AGENTS.md` (eleven when this was written), the feature-specific clippy, doc and test commands among them, and last `./scripts/run-tests-guarded.sh --min 2720 -- cargo test --workspace --locked`.
 Expected: all pass. A test that fails because it configured an ONNX Runtime environment before irlume's loader is changed to go through the loader; no other failure is accepted.
 
 - [ ] **Step 5: Commit, push, open the pull request**
@@ -698,7 +698,7 @@ Expected: all seven pass; the official 1.32.0 fails at `socket-import`, `imports
 
 - [ ] **Step 2: The repository gate on the new library**
 
-Run: the eight "Gate commands" of `AGENTS.md` with `ORT_DYLIB_PATH=<ours>`, then `bash scripts/check-packaging-parity.sh`, `bash scripts/test-fetch-ort.sh`, `bash scripts/test-check-ort-runtime.sh`, `bash scripts/test-build-ort-runtime.sh`, `nix flake check --no-build --show-trace`, and the PPA source build with the archive placed first at `<build root>/onnxruntime-linux-x64-1.32.0.tgz`: `BUILDROOT=<build root> bash scripts/build-ppa-source.sh`.
+Run: the eleven "Gate commands" of `AGENTS.md` with `ORT_DYLIB_PATH=<ours>`, then `bash scripts/check-packaging-parity.sh`, `bash scripts/test-fetch-ort.sh`, `bash scripts/test-check-ort-runtime.sh`, `bash scripts/test-build-ort-runtime.sh`, `nix flake check --no-build --show-trace`, and the PPA source build with the archive placed first at `<build root>/onnxruntime-linux-x64-1.32.0.tgz`: `BUILDROOT=<build root> bash scripts/build-ppa-source.sh`.
 Expected: all pass.
 
 - [ ] **Step 3: Timing**

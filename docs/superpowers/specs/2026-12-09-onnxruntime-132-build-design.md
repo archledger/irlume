@@ -608,10 +608,14 @@ Before the mirror release is signed:
 1. The archive smoke test of 5.1, which the build script runs itself.
 2. The gates on our archive (all seven pass), on Microsoft's 1.32.0 (fails
    gates 1, 2, 3 and 4) and on Microsoft's 1.28.1 (fails gate 2 only).
-3. The repository gate with `ORT_DYLIB_PATH` on our library: fmt, clippy, doc,
-   `cargo build --release --locked`, `./scripts/run-tests-guarded.sh --min
-   2720 -- cargo test --workspace --locked`, `cargo check -p irlume-vision
-   --all-features --locked`.
+3. The repository gate with `ORT_DYLIB_PATH` on our library: every command of
+   the "Gate commands" block of `AGENTS.md` (eleven when this was written:
+   fmt, clippy and doc, also for the `litert-backend`, `ir-only-evaluation`
+   and `capture-timing` features; the tests of two of those features;
+   `cargo build --release --locked`; and `./scripts/run-tests-guarded.sh
+   --min 2720 -- cargo test --workspace --locked`), and its row for
+   `irlume-vision` features, `cargo check -p irlume-vision --all-features
+   --locked`.
 4. The packaging checks that do not download the archive:
    `bash scripts/check-packaging-parity.sh`, `bash scripts/test-fetch-ort.sh`,
    the gate's own test, `nix flake check --no-build`, the PPA source build with

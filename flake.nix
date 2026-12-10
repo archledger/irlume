@@ -45,15 +45,16 @@
         rustToolchain = pkgs.rust-bin.stable."1.88.0".default;
 
         # irlume needs onnxruntime >= 1.24 (the api-24 ABI). nixpkgs ships an
-        # older build, so we pin the exact upstream release the RPM/.deb bundle.
+        # older build, so we pin irlume's build without telemetry (the same
+        # archive the RPM and .deb bundle).
         # `ort` uses load-dynamic, so this is only needed to RUN, not to build.
-        ortVersion = "1.28.1";
+        ortVersion = "1.32.0";
         onnxruntime-bin = pkgs.stdenv.mkDerivation {
           pname = "onnxruntime-linux-x64";
           version = ortVersion;
           src = pkgs.fetchurl {
             url = "https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-${ortVersion}-linux-x64/onnxruntime-linux-x64-${ortVersion}.tgz";
-            hash = "sha256-JSmu+WjQrQYDNlBUvEbr76fw/jvBLyjF9ynJnd/+KoE=";
+            hash = "sha256-ROrPC8VjbRVooLFY2eDggH78Vi31yszYf6mRK9n9C3M=";
           };
           # A prebuilt binary: unpack it and expose just the shared library.
           # autoPatchelf fixes its library paths so it also runs on NixOS.

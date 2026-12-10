@@ -6,8 +6,8 @@
 # and only then unpack it into the current directory. CI runs it in the
 # checkout; locally, run it outside, because git does not ignore the tarball:
 #
-#   cd "$(mktemp -d)" && bash /path/to/irlume/scripts/fetch-ort.sh 1.28.1
-#   # ./onnxruntime-linux-x64-1.28.1.tgz and ./onnxruntime-linux-x64-1.28.1/
+#   cd "$(mktemp -d)" && bash /path/to/irlume/scripts/fetch-ort.sh 1.32.0
+#   # ./onnxruntime-linux-x64-1.32.0.tgz and ./onnxruntime-linux-x64-1.32.0/
 #
 # A directory of that name left by an earlier run is replaced, not unpacked
 # over. scripts/test-fetch-ort.sh covers this script without the network.
@@ -20,10 +20,10 @@
 # and then every site that check names.
 set -euo pipefail
 
-# sha256 of the original upstream GitHub release asset. The dependency
-# mirror preserves the archive byte for byte.
-PINNED_VER=1.28.1
-PINNED_SHA256=2529aef968d0ad0603365054bc46ebefa7f0fe3bc12f28c5f729c99ddffe2a81
+# sha256 of irlume's build (scripts/build-ort-runtime.sh), published on the
+# dependency mirror.
+PINNED_VER=1.32.0
+PINNED_SHA256=44eacf0bc5636d1568a0b158d9e0e0807efc562df5caccd87fa9912bd9fd0b73
 
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then
   echo "usage: $0 <onnxruntime version>" >&2

@@ -1,5 +1,5 @@
 %global tflite_ver v2.19.0
-%global ort_ver 1.28.1
+%global ort_ver 1.32.0
 
 Name:           irlume
 Version:        0.17.0
@@ -115,7 +115,7 @@ session.
 # Verify the bundled onnxruntime (Source1) before unpacking: the .so runs in
 # the privileged daemon, and Copr fetches remote sources without the Fedora
 # lookaside's own integrity check. Update the digest together with ort_ver.
-echo '2529aef968d0ad0603365054bc46ebefa7f0fe3bc12f28c5f729c99ddffe2a81  %{SOURCE1}' | sha256sum -c -
+echo '44eacf0bc5636d1568a0b158d9e0e0807efc562df5caccd87fa9912bd9fd0b73  %{SOURCE1}' | sha256sum -c -
 # Unpack the bundled onnxruntime (Source1) next to the source tree; installed
 # below into %{_datadir}/%{name}/onnxruntime.
 tar -xzf %{SOURCE1}

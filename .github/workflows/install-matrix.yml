@@ -141,7 +141,7 @@ jobs:
               if [ -r /proc/self/attr/current ]; then cat /proc/self/attr/current; fi
               runuser -u irlume-test -- bash scripts/ci-bubblewrap.sh --check
 
-              ver=1.28.1
+              ver=1.32.0
               cd /tmp
               bash /src/scripts/fetch-ort.sh "$ver"
               export ORT_DYLIB_PATH="/tmp/onnxruntime-linux-x64-${ver}/lib/libonnxruntime.so"

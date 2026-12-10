@@ -104,19 +104,19 @@ let
 
   # The pinned onnxruntime build. NixOS stable ships 1.22.2, which is below
   # irlume's 1.24 API floor and deadlocks the `ort` loader at startup, so bundle
-  # the exact upstream release the RPM and .deb carry.
+  # irlume's build without telemetry (the same archive the RPM and .deb carry).
   #
   # One binding, interpolated into the label and the URL, the way flake.nix
   # already does it. Written out three times, a bump could change the derivation
   # label while still fetching the old archive, and the parity check in
   # scripts/check-packaging-parity.sh reads the label (#411).
-  ortVersion = "1.28.1";
+  ortVersion = "1.32.0";
   onnxruntime-bin = pkgs.stdenv.mkDerivation {
     pname = "onnxruntime-linux-x64";
     version = ortVersion;
     src = pkgs.fetchurl {
       url = "https://github.com/archledger/irlume-ci-assets/releases/download/onnxruntime-${ortVersion}-linux-x64/onnxruntime-linux-x64-${ortVersion}.tgz";
-      hash = "sha256-JSmu+WjQrQYDNlBUvEbr76fw/jvBLyjF9ynJnd/+KoE=";
+      hash = "sha256-ROrPC8VjbRVooLFY2eDggH78Vi31yszYf6mRK9n9C3M=";
     };
     nativeBuildInputs = [ pkgs.autoPatchelfHook ];
     buildInputs = [ pkgs.stdenv.cc.cc.lib ];

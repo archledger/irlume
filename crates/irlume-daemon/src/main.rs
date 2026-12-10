@@ -14187,6 +14187,21 @@ mod tests {
         Some((ident, &after_ident[eq + 1..]))
     }
 
+    /// Function call tokens treated as TPM reachability probes across both
+    /// `tpm_guard_violations` and helper discovery in
+    /// `every_test_tpm_probe_and_pin_runs_under_the_env_lock`.
+    const TPM_PROBE_TOKENS: &[&str] = &[
+        "tpm_reachable(",
+        "startup_tpm_reachable(",
+        "tpm_available(",
+        "tpm_readiness_report(",
+        "tpm_endorsement_report(",
+    ];
+
+    fn contains_tpm_probe(fragment: &str) -> bool {
+        TPM_PROBE_TOKENS.iter().any(|tok| fragment.contains(tok))
+    }
+
     /// Checks lock ordering and drop lifetime for TPM reachability probes and
     /// `TpmPresence` pins in one function.
     ///
@@ -14210,20 +14225,13 @@ mod tests {
         let mut pins = 0usize;
         let mut violations: Vec<&'static str> = Vec::new();
 
-        let probe_tokens = [
-            "tpm_reachable(",
-            "tpm_available(",
-            "tpm_readiness_report(",
-            "tpm_endorsement_report(",
-        ];
-
         let mut check_fragment =
             |fragment: &str,
              depth: i32,
              active_guards: &mut Vec<(i32, EnvLockKind, String)>,
              active_pins: &mut Vec<(i32, String)>,
              violations: &mut Vec<&'static str>| {
-                if probe_tokens.iter().any(|tok| fragment.contains(tok)) {
+                if contains_tpm_probe(fragment) {
                     probes += 1;
                     if active_guards.is_empty() {
                         violations
@@ -14484,6 +14492,21 @@ mod tests {
             ])
             .is_empty(),
             "arbitrary RwLockWriteGuard parameter must not be accepted as ENV_LOCK"
+        );
+        assert!(
+            !check(&[
+                "fn bad_startup() {",
+                "    let _ = startup_tpm_reachable();",
+                "}",
+            ])
+            .is_empty(),
+            "unlocked startup_tpm_reachable() must be reported"
+        );
+        assert!(
+            contains_tpm_probe("let _ = tpm_readiness_report();")
+                && contains_tpm_probe("let _ = tpm_endorsement_report();")
+                && contains_tpm_probe("let _ = startup_tpm_reachable();"),
+            "shared probe predicate must cover all probe wrappers and report functions"
         );
     }
 
@@ -14783,8 +14806,7 @@ mod tests {
             for (idx, line) in lines.iter().enumerate() {
                 let s = structural_line(line);
                 let has_pin = s.contains("TpmPresence::");
-                let has_test_probe = idx >= test_start
-                    && (s.contains("tpm_reachable(") || s.contains("tpm_available("));
+                let has_test_probe = idx >= test_start && contains_tpm_probe(&s);
                 if !has_pin && !has_test_probe {
                     continue;
                 }

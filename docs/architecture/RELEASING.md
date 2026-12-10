@@ -84,8 +84,9 @@ Every release ships machine-readable composition data alongside the packages:
 
 1. **SBOM set** (CycloneDX 1.3, JSON): from the release tag checkout run
    `bash scripts/generate-release-sbom.sh <version> <asset-dir>` (requires
-   `cargo install cargo-cyclonedx --version 0.5.9 --locked`). One SBOM per crate that builds
-   a shipped binary; files are named `irlume-<version>-sbom-<crate>.cdx.json`.
+   `cargo install cargo-cyclonedx --version 0.5.9 --locked`). One SBOM per
+   Rust crate that builds a shipped binary; files are named
+   `irlume-<version>-sbom-<crate>.cdx.json`.
    The generator exports the committed revision to a temporary directory and
    invokes cargo-cyclonedx once for the whole workspace. It checks the release
    version and locked dependency graph, rejects lockfile drift, and validates
@@ -102,6 +103,16 @@ Every release ships machine-readable composition data alongside the packages:
    `scripts/verify-release-assets.py` validates coverage and JSON structure
    (CycloneDX `bomFormat`, OpenVEX `@context`) like any other asset.
 
+Releases ship only those per-crate Rust SBOMs and the OpenVEX document; do not
+publish a separate Arch KCM native-dependency SBOM
+(`irlume-<version>-sbom-kcm-arch.cdx.json`, #1510). The C++/QML plugin
+`kcm_irlume.so` links distribution-provided Qt 6 and KDE Frameworks 6 libraries
+whose versions belong to the user's distribution rather than the repository
+(historical v0.14.0 through v0.17.0 releases carried that asset, and
+`scripts/verify-release-assets.py` still validates it when verifying those
+historical releases). In release notes, list only the Rust crate SBOMs and the
+OpenVEX document, and state explicitly that the SBOMs cover Cargo dependencies
+rather than system libraries, models, or the KCM plugin.
 
 Only after candidate approval, create the signed release tag and a **draft**
 release. Upload all Debian and Arch packages, any intended SELinux RPM,

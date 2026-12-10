@@ -13923,7 +13923,594 @@ mod tests {
         crate::test_support::env_read()
     }
 
-    /// Every test that reaches a passwd lookup holds [`env_lock`].
+    /// Every module in this bin target, scanned by both the passwd-lock and
+    /// TPM-guard structural tests. `include_str!` and not a runtime read: a
+    /// renamed or deleted module is then a compile error rather than a silently
+    /// smaller scan.
+    const DAEMON_TEST_SOURCES: &[(&str, &str)] = &[
+        ("main.rs", include_str!("main.rs")),
+        ("backend_payload.rs", include_str!("backend_payload.rs")),
+        ("backend_runtime.rs", include_str!("backend_runtime.rs")),
+        ("listener_tests.rs", include_str!("listener_tests.rs")),
+        (
+            "request_preparation_tests.rs",
+            include_str!("request_preparation_tests.rs"),
+        ),
+        (
+            "camera_lease_contention_tests.rs",
+            include_str!("camera_lease_contention_tests.rs"),
+        ),
+        (
+            "split_runtime_tests.rs",
+            include_str!("split_runtime_tests.rs"),
+        ),
+        (
+            "split_authentication_runtime_tests.rs",
+            include_str!("split_authentication_runtime_tests.rs"),
+        ),
+        (
+            "split_whole_call_tests.rs",
+            include_str!("split_whole_call_tests.rs"),
+        ),
+        (
+            "split_whole_call_boundary_tests.rs",
+            include_str!("split_whole_call_boundary_tests.rs"),
+        ),
+        (
+            "split_whole_call_credential_tests.rs",
+            include_str!("split_whole_call_credential_tests.rs"),
+        ),
+        (
+            "split_whole_call_centroid_tests.rs",
+            include_str!("split_whole_call_centroid_tests.rs"),
+        ),
+        (
+            "split_whole_call_publication_tests.rs",
+            include_str!("split_whole_call_publication_tests.rs"),
+        ),
+        (
+            "split_closed_matrix_tests.rs",
+            include_str!("split_closed_matrix_tests.rs"),
+        ),
+        (
+            "split_diagnostics_tests.rs",
+            include_str!("split_diagnostics_tests.rs"),
+        ),
+        (
+            "split_liveness_tests.rs",
+            include_str!("split_liveness_tests.rs"),
+        ),
+        (
+            "attempt_record.rs",
+            concat!(
+                include_str!("attempt_record.rs"),
+                "\n",
+                include_str!("attempt_record/reply_tests.rs")
+            ),
+        ),
+        ("shared_unlock.rs", include_str!("shared_unlock.rs")),
+        (
+            "shared_greeter_tests.rs",
+            include_str!("shared_greeter_tests.rs"),
+        ),
+        ("live.rs", include_str!("live.rs")),
+        ("users.rs", include_str!("users.rs")),
+        ("token_delivery.rs", include_str!("token_delivery.rs")),
+        (
+            "role_classification.rs",
+            include_str!("role_classification.rs"),
+        ),
+        (
+            "retry_throttle.rs",
+            concat!(
+                include_str!("retry_throttle.rs"),
+                "\n",
+                include_str!("retry_throttle/tests.rs"),
+                "\n",
+                include_str!("retry_throttle/tests/contention.rs")
+            ),
+        ),
+        (
+            "recovery.rs",
+            concat!(
+                include_str!("retry_throttle/recovery.rs"),
+                "\n",
+                include_str!("retry_throttle/recovery/tests.rs")
+            ),
+        ),
+        (
+            "retry_recovery.rs",
+            concat!(
+                include_str!("retry_recovery.rs"),
+                "\n",
+                include_str!("retry_recovery/tests.rs")
+            ),
+        ),
+        ("arbiter.rs", include_str!("arbiter.rs")),
+        ("connection_slots.rs", include_str!("connection_slots.rs")),
+        ("position_session.rs", include_str!("position_session.rs")),
+        (
+            "enrollment_session.rs",
+            include_str!("enrollment_session.rs"),
+        ),
+        ("diagnostics.rs", include_str!("diagnostics.rs")),
+        (
+            "trace_lifecycle_tests.rs",
+            include_str!("trace_lifecycle_tests.rs"),
+        ),
+        ("trace_stream.rs", include_str!("trace_stream.rs")),
+        ("worker_wait.rs", include_str!("worker_wait.rs")),
+        ("reply_encoding.rs", include_str!("reply_encoding.rs")),
+        (
+            "operation_authorization.rs",
+            include_str!("operation_authorization.rs"),
+        ),
+    ];
+
+    /// Drops char literals, string literals (including raw strings) and line
+    /// comments so a brace or token inside one is not counted as structure.
+    fn structural_line(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let b: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                '/' if i + 1 < b.len() && b[i + 1] == '/' => break,
+                'r' if i == 0
+                    || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == '_')
+                    || (b[i - 1] == 'b'
+                        && (i == 1 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == '_'))) =>
+                {
+                    let mut j = i + 1;
+                    while j < b.len() && b[j] == '#' {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == '"' {
+                        let hashes = j - (i + 1);
+                        j += 1;
+                        while j < b.len() {
+                            if b[j] == '"'
+                                && j + hashes < b.len()
+                                && (1..=hashes).all(|k| b[j + k] == '#')
+                            {
+                                j += hashes + 1;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                    } else {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+                '\'' => {
+                    // A char literal, or a lifetime like `'static` (which
+                    // has no closing quote and must not eat the rest).
+                    let mut j = i + 1;
+                    if j < b.len() && b[j] == '\\' {
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == '\'' {
+                        i = j + 1;
+                    } else {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+                '"' => {
+                    let mut j = i + 1;
+                    while j < b.len() {
+                        if b[j] == '\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if b[j] == '"' {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j + 1;
+                }
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    fn function_end_line(lines: &[&str], sig: usize) -> usize {
+        let (mut depth, mut started, mut end) = (0i32, false, sig);
+        while end < lines.len() {
+            let structure = structural_line(lines[end]);
+            depth += structure.matches('{').count() as i32;
+            depth -= structure.matches('}').count() as i32;
+            if structure.contains('{') {
+                started = true;
+            }
+            if started && depth <= 0 {
+                break;
+            }
+            end += 1;
+        }
+        end.min(lines.len().saturating_sub(1))
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum EnvLockKind {
+        Read,
+        Write,
+    }
+
+    fn bound_let_binding(fragment: &str) -> Option<(&str, &str)> {
+        let rest = fragment.trim_start().strip_prefix("let")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = rest.trim_start();
+        let rest = match rest.strip_prefix("mut") {
+            Some(after) if after.starts_with(char::is_whitespace) => after.trim_start(),
+            _ => rest,
+        };
+        let ident_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let ident = &rest[..ident_len];
+        if ident.is_empty() || ident == "_" {
+            return None;
+        }
+        let after_ident = &rest[ident_len..];
+        if after_ident.starts_with("::")
+            || !after_ident.starts_with(|c: char| c.is_whitespace() || c == ':' || c == '=')
+        {
+            return None;
+        }
+        let bytes = after_ident.as_bytes();
+        let mut eq_idx = None;
+        for i in 0..bytes.len() {
+            if bytes[i] == b'=' {
+                let prev = i.checked_sub(1).map(|k| bytes[k]);
+                let next = bytes.get(i + 1).copied();
+                if !matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
+                    && !matches!(next, Some(b'=' | b'>'))
+                {
+                    eq_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        let eq = eq_idx?;
+        Some((ident, &after_ident[eq + 1..]))
+    }
+
+    /// Function call tokens treated as TPM reachability probes across both
+    /// `tpm_guard_violations` and helper discovery in
+    /// `every_test_tpm_probe_and_pin_runs_under_the_env_lock`.
+    const TPM_PROBE_TOKENS: &[&str] = &[
+        "tpm_reachable(",
+        "startup_tpm_reachable(",
+        "tpm_available(",
+        "tpm_readiness_report(",
+        "tpm_endorsement_report(",
+    ];
+
+    fn contains_tpm_probe(fragment: &str) -> bool {
+        TPM_PROBE_TOKENS.iter().any(|tok| fragment.contains(tok))
+    }
+
+    /// Checks lock ordering and drop lifetime for TPM reachability probes and
+    /// `TpmPresence` pins in one function.
+    ///
+    /// Probes (`tpm_reachable`, `tpm_available`, `tpm_readiness_report`,
+    /// `tpm_endorsement_report`) must run while a bound read or write guard on
+    /// `ENV_LOCK` is held. `TpmPresence` pins mutate the process-global
+    /// `TPM_PRESENT` override, so they require a bound exclusive write guard
+    /// declared before the pin and kept alive until after the pin drops.
+    fn tpm_guard_violations(lines: &[&str]) -> (usize, usize, Vec<&'static str>) {
+        let stripped = lines
+            .iter()
+            .map(|l| structural_line(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let Some(open_brace) = stripped.find('{') else {
+            return (0, 0, Vec::new());
+        };
+        let mut active_guards: Vec<(i32, EnvLockKind, String)> = Vec::new();
+        let mut active_pins: Vec<(i32, String)> = Vec::new();
+        let mut probes = 0usize;
+        let mut pins = 0usize;
+        let mut violations: Vec<&'static str> = Vec::new();
+
+        let mut check_fragment =
+            |fragment: &str,
+             depth: i32,
+             active_guards: &mut Vec<(i32, EnvLockKind, String)>,
+             active_pins: &mut Vec<(i32, String)>,
+             violations: &mut Vec<&'static str>| {
+                if contains_tpm_probe(fragment) {
+                    probes += 1;
+                    if active_guards.is_empty() {
+                        violations
+                            .push("TPM probe runs before or without an active env lock guard");
+                    }
+                }
+                if fragment.contains("TpmPresence::") {
+                    pins += 1;
+                    if !active_guards
+                        .iter()
+                        .any(|(_, kind, _)| *kind == EnvLockKind::Write)
+                    {
+                        violations
+                            .push("TpmPresence pin runs without an active exclusive env_lock()");
+                    }
+                    if let Some((ident, rhs)) = bound_let_binding(fragment) {
+                        if rhs.contains("TpmPresence::") {
+                            active_pins.push((depth, ident.to_string()));
+                        } else {
+                            violations.push("TpmPresence pin must be bound to a named local");
+                        }
+                    } else {
+                        violations.push("TpmPresence pin must be bound to a named local");
+                    }
+                }
+                if let Some((ident, rhs)) = bound_let_binding(fragment) {
+                    let rhs_compact: String = rhs.chars().filter(|c| !c.is_whitespace()).collect();
+                    if rhs_compact.contains("env_lock()")
+                        || rhs_compact.contains("enrollment_summary_test_lock()")
+                        || rhs_compact.contains("env_write()")
+                    {
+                        active_guards.push((depth, EnvLockKind::Write, ident.to_string()));
+                    } else if rhs_compact.contains("passwd_lock()")
+                        || rhs_compact.contains("env_read()")
+                    {
+                        active_guards.push((depth, EnvLockKind::Read, ident.to_string()));
+                    }
+                }
+                let mut rest = fragment;
+                while let Some(pos) = rest.find("drop(") {
+                    let preceded_by_ident = pos > 0
+                        && rest[..pos]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                    let after = &rest[pos + "drop(".len()..];
+                    if !preceded_by_ident {
+                        if let Some(close) = after.find(')') {
+                            let arg = after[..close].trim();
+                            active_pins.retain(|(_, name)| name != arg);
+                            if active_guards.iter().any(|(_, _, name)| name == arg) {
+                                active_guards.retain(|(_, _, name)| name != arg);
+                                if !active_pins.is_empty()
+                                    && !active_guards
+                                        .iter()
+                                        .any(|(_, kind, _)| *kind == EnvLockKind::Write)
+                                {
+                                    violations.push(
+                                    "env_lock() dropped while a TpmPresence pin is still active",
+                                );
+                                }
+                            }
+                        }
+                    }
+                    rest = after;
+                }
+            };
+
+        let mut depth = 0i32;
+        let mut stmt = String::new();
+        for ch in stripped[open_brace..].chars() {
+            match ch {
+                '{' => {
+                    check_fragment(
+                        &stmt,
+                        depth,
+                        &mut active_guards,
+                        &mut active_pins,
+                        &mut violations,
+                    );
+                    stmt.clear();
+                    depth += 1;
+                }
+                '}' => {
+                    check_fragment(
+                        &stmt,
+                        depth,
+                        &mut active_guards,
+                        &mut active_pins,
+                        &mut violations,
+                    );
+                    stmt.clear();
+                    depth -= 1;
+                    let had_write = active_guards
+                        .iter()
+                        .any(|(_, kind, _)| *kind == EnvLockKind::Write);
+                    active_pins.retain(|(d, _)| *d <= depth);
+                    active_guards.retain(|(d, _, _)| *d <= depth);
+                    let has_write = active_guards
+                        .iter()
+                        .any(|(_, kind, _)| *kind == EnvLockKind::Write);
+                    if had_write && !has_write && !active_pins.is_empty() {
+                        violations.push("TpmPresence pin outlives exclusive env_lock()");
+                    }
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                ';' => {
+                    check_fragment(
+                        &stmt,
+                        depth,
+                        &mut active_guards,
+                        &mut active_pins,
+                        &mut violations,
+                    );
+                    stmt.clear();
+                }
+                c => stmt.push(c),
+            }
+        }
+        (probes, pins, violations)
+    }
+
+    fn assert_tpm_guard_checker_catches_races() {
+        let check = |lines: &[&str]| tpm_guard_violations(lines).2;
+        assert!(
+            !check(&[
+                "fn bad() {",
+                "    if irlume_core::template_key::tpm_reachable() { return; }",
+                "    let _g = env_lock();",
+                "}",
+            ])
+            .is_empty(),
+            "probe before env_lock() must be reported"
+        );
+        assert!(
+            !check(&[
+                "fn bad() {",
+                "    if irlume_core::template_key::tpm_reachable() { return; }",
+                "    let _g = enrollment_summary_test_lock();",
+                "}",
+            ])
+            .is_empty(),
+            "probe before enrollment_summary_test_lock() must be reported"
+        );
+        assert!(
+            !check(&[
+                "fn bad() {",
+                "    let _ = env_lock();",
+                "    if irlume_core::template_key::tpm_reachable() { return; }",
+                "}",
+            ])
+            .is_empty(),
+            "immediately dropped wildcard lock must be reported"
+        );
+        assert!(
+            !check(&[
+                "fn bad() {",
+                "    { let _g = env_lock(); }",
+                "    if irlume_core::template_key::tpm_reachable() { return; }",
+                "}",
+            ])
+            .is_empty(),
+            "expired inner-block lock must be reported"
+        );
+        assert!(
+            !check(&[
+                "fn bad() {",
+                "    let _g = env_lock();",
+                "    drop(_g);",
+                "    if irlume_core::template_key::tpm_reachable() { return; }",
+                "}",
+            ])
+            .is_empty(),
+            "probe after explicit drop of lock must be reported"
+        );
+        assert!(
+            !check(&[
+                "fn bad() {",
+                "    let _pin = TpmPresence::force(false);",
+                "    let _g = env_lock();",
+                "}",
+            ])
+            .is_empty(),
+            "TpmPresence pin before env_lock() must be reported"
+        );
+        assert!(
+            !check(&[
+                "fn bad() {",
+                "    let _p = passwd_lock();",
+                "    let _pin = TpmPresence::device_node(false);",
+                "}",
+            ])
+            .is_empty(),
+            "TpmPresence pin under shared read lock must be reported"
+        );
+        assert!(
+            !check(&[
+                "fn bad() {",
+                "    let _g = env_lock();",
+                "    let _pin = TpmPresence::force(false);",
+                "    drop(_g);",
+                "}",
+            ])
+            .is_empty(),
+            "dropping env_lock() while TpmPresence pin is alive must be reported"
+        );
+        assert!(
+            !check(&[
+                "fn bad() {",
+                "    let _g = env_lock();",
+                "    let _ = TpmPresence::force(false);",
+                "}",
+            ])
+            .is_empty(),
+            "unbound TpmPresence pin must be reported"
+        );
+        assert!(
+            check(&[
+                "fn ok() {",
+                "    let _g = env_lock();",
+                "    if irlume_core::template_key::tpm_reachable() { return; }",
+                "}",
+            ])
+            .is_empty(),
+            "probe after env_lock() is valid"
+        );
+        assert!(
+            check(&[
+                "fn ok() {",
+                "    let _p = passwd_lock();",
+                "    if !irlume_core::template_key::tpm_reachable() {",
+                "        let _ = tpm_readiness_report();",
+                "    }",
+                "}",
+            ])
+            .is_empty(),
+            "read-only probe under passwd_lock() is valid"
+        );
+        assert!(
+            check(&[
+                "fn ok() {",
+                "    let _g = env_lock();",
+                "    let _pin = TpmPresence::force(false);",
+                "    drop(_pin);",
+                "    drop(_g);",
+                "}",
+            ])
+            .is_empty(),
+            "dropping pin before env_lock() is valid"
+        );
+        assert!(
+            !check(&[
+                "fn helper(_g: &std::sync::RwLockWriteGuard<'static, ()>) {",
+                "    let _pin = TpmPresence::force(false);",
+                "}",
+            ])
+            .is_empty(),
+            "arbitrary RwLockWriteGuard parameter must not be accepted as ENV_LOCK"
+        );
+        assert!(
+            !check(&[
+                "fn bad_startup() {",
+                "    let _ = startup_tpm_reachable();",
+                "}",
+            ])
+            .is_empty(),
+            "unlocked startup_tpm_reachable() must be reported"
+        );
+        assert!(
+            contains_tpm_probe("let _ = tpm_readiness_report();")
+                && contains_tpm_probe("let _ = tpm_endorsement_report();")
+                && contains_tpm_probe("let _ = startup_tpm_reachable();"),
+            "shared probe predicate must cover all probe wrappers and report functions"
+        );
+    }
+
+    /// Every test that resolves a username holds [`env_lock`].
     ///
     /// Pins the RULE, not one instance of it, because the failure mode is a
     /// NEW test added later that resolves a username and takes no lock. No
@@ -13939,128 +14526,7 @@ mod tests {
         // lookups in users.rs sat under a rule test that reported everything
         // clean, and the `scanned > 50` floor could not notice a whole file
         // was missing (#380 review).
-        //
-        // `include_str!` and not a runtime read: a renamed or deleted module
-        // is then a compile error rather than a silently smaller scan.
-        let sources: [(&str, &str); 36] = [
-            ("main.rs", include_str!("main.rs")),
-            ("backend_payload.rs", include_str!("backend_payload.rs")),
-            ("backend_runtime.rs", include_str!("backend_runtime.rs")),
-            ("listener_tests.rs", include_str!("listener_tests.rs")),
-            (
-                "request_preparation_tests.rs",
-                include_str!("request_preparation_tests.rs"),
-            ),
-            (
-                "camera_lease_contention_tests.rs",
-                include_str!("camera_lease_contention_tests.rs"),
-            ),
-            (
-                "split_runtime_tests.rs",
-                include_str!("split_runtime_tests.rs"),
-            ),
-            (
-                "split_authentication_runtime_tests.rs",
-                include_str!("split_authentication_runtime_tests.rs"),
-            ),
-            (
-                "split_whole_call_tests.rs",
-                include_str!("split_whole_call_tests.rs"),
-            ),
-            (
-                "split_whole_call_boundary_tests.rs",
-                include_str!("split_whole_call_boundary_tests.rs"),
-            ),
-            (
-                "split_whole_call_credential_tests.rs",
-                include_str!("split_whole_call_credential_tests.rs"),
-            ),
-            (
-                "split_whole_call_centroid_tests.rs",
-                include_str!("split_whole_call_centroid_tests.rs"),
-            ),
-            (
-                "split_whole_call_publication_tests.rs",
-                include_str!("split_whole_call_publication_tests.rs"),
-            ),
-            (
-                "split_closed_matrix_tests.rs",
-                include_str!("split_closed_matrix_tests.rs"),
-            ),
-            (
-                "split_diagnostics_tests.rs",
-                include_str!("split_diagnostics_tests.rs"),
-            ),
-            (
-                "split_liveness_tests.rs",
-                include_str!("split_liveness_tests.rs"),
-            ),
-            (
-                "attempt_record.rs",
-                concat!(
-                    include_str!("attempt_record.rs"),
-                    "\n",
-                    include_str!("attempt_record/reply_tests.rs")
-                ),
-            ),
-            ("shared_unlock.rs", include_str!("shared_unlock.rs")),
-            (
-                "shared_greeter_tests.rs",
-                include_str!("shared_greeter_tests.rs"),
-            ),
-            ("live.rs", include_str!("live.rs")),
-            ("users.rs", include_str!("users.rs")),
-            ("token_delivery.rs", include_str!("token_delivery.rs")),
-            (
-                "role_classification.rs",
-                include_str!("role_classification.rs"),
-            ),
-            (
-                "retry_throttle.rs",
-                concat!(
-                    include_str!("retry_throttle.rs"),
-                    "\n",
-                    include_str!("retry_throttle/tests.rs"),
-                    "\n",
-                    include_str!("retry_throttle/tests/contention.rs")
-                ),
-            ),
-            (
-                "recovery.rs",
-                concat!(
-                    include_str!("retry_throttle/recovery.rs"),
-                    "\n",
-                    include_str!("retry_throttle/recovery/tests.rs")
-                ),
-            ),
-            (
-                "retry_recovery.rs",
-                concat!(
-                    include_str!("retry_recovery.rs"),
-                    "\n",
-                    include_str!("retry_recovery/tests.rs")
-                ),
-            ),
-            ("arbiter.rs", include_str!("arbiter.rs")),
-            ("connection_slots.rs", include_str!("connection_slots.rs")),
-            ("position_session.rs", include_str!("position_session.rs")),
-            (
-                "enrollment_session.rs",
-                include_str!("enrollment_session.rs"),
-            ),
-            ("diagnostics.rs", include_str!("diagnostics.rs")),
-            (
-                "trace_lifecycle_tests.rs",
-                include_str!("trace_lifecycle_tests.rs"),
-            ),
-            ("trace_stream.rs", include_str!("trace_stream.rs")),
-            ("worker_wait.rs", include_str!("worker_wait.rs")),
-            ("reply_encoding.rs", include_str!("reply_encoding.rs")),
-            (
-                "operation_authorization.rs",
-                include_str!("operation_authorization.rs"),
-            ),
-        ];
+        let sources = DAEMON_TEST_SOURCES;
         // The calls that end in glibc's getpwnam_r/getpwuid_r. `serve(` is
         // here because it REACHES them: `dispatch_status`/`dispatch_before_engine`
         // both call `pregate`, and a test that spawns it was invisible to a
@@ -14109,62 +14575,6 @@ mod tests {
             readers.contains(&"arrival_uid("),
             "the startup attempt helper reaches NSS and needs an environment guard"
         );
-        /// Drops char literals, string literals and line comments so a brace
-        /// inside one is not counted as structure.
-        ///
-        /// The old counter counted them, and the three lines holding `'{'`,
-        /// `'}'` and `'{'` are in THIS function, so it computed its own extent
-        /// as running to the end of the file instead of stopping at its closing
-        /// brace. Measured: 4543..8122 against a real end of 4639. It happened
-        /// to report nothing wrong only because the offender check skips this
-        /// function by name; the dangerous direction is the other one, where a
-        /// stray `}` truncates a body and an offender inside it goes unseen
-        /// (#380 review).
-        fn structural(line: &str) -> String {
-            let mut out = String::with_capacity(line.len());
-            let b: Vec<char> = line.chars().collect();
-            let mut i = 0;
-            while i < b.len() {
-                match b[i] {
-                    '/' if i + 1 < b.len() && b[i + 1] == '/' => break,
-                    '\'' => {
-                        // A char literal, or a lifetime like `'static` (which
-                        // has no closing quote and must not eat the rest).
-                        let mut j = i + 1;
-                        if j < b.len() && b[j] == '\\' {
-                            j += 2;
-                        } else {
-                            j += 1;
-                        }
-                        if j < b.len() && b[j] == '\'' {
-                            i = j + 1;
-                        } else {
-                            out.push(b[i]);
-                            i += 1;
-                        }
-                    }
-                    '"' => {
-                        let mut j = i + 1;
-                        while j < b.len() {
-                            if b[j] == '\\' {
-                                j += 2;
-                                continue;
-                            }
-                            if b[j] == '"' {
-                                break;
-                            }
-                            j += 1;
-                        }
-                        i = j + 1;
-                    }
-                    c => {
-                        out.push(c);
-                        i += 1;
-                    }
-                }
-            }
-            out
-        }
 
         /// A test that hands `serve` to a bare `thread::spawn` and never joins
         /// the handle. `with_serve` is exempt: it joins inside a
@@ -14185,7 +14595,7 @@ mod tests {
         let mut per_file: std::collections::BTreeMap<&str, usize> =
             std::collections::BTreeMap::new();
         let mut scanned = 0usize;
-        for (file, src) in sources {
+        for &(file, src) in sources {
             let lines: Vec<&str> = src.lines().collect();
             // Anchor on the attribute, then take the next `fn` line: attributes
             // between the two (`#[ignore]`, `#[expect]`) are common here, so
@@ -14207,23 +14617,11 @@ mod tests {
                     .next()
                     .unwrap_or("")
                     .to_string();
-                let (mut depth, mut started, mut end) = (0i32, false, sig);
-                while end < lines.len() {
-                    let structure = structural(lines[end]);
-                    depth += structure.matches('{').count() as i32;
-                    depth -= structure.matches('}').count() as i32;
-                    if structure.contains('{') {
-                        started = true;
-                    }
-                    if started && depth <= 0 {
-                        break;
-                    }
-                    end += 1;
-                }
+                let end = function_end_line(&lines, sig);
                 // Comment lines dropped first: these guards are explained in prose
                 // right where they are taken, so a body scanned raw reports the
                 // explanation as if it were the call.
-                let body = lines[sig..=end.min(lines.len() - 1)]
+                let body = lines[sig..=end]
                     .iter()
                     .filter(|l| !l.trim_start().starts_with("//"))
                     .copied()
@@ -14289,7 +14687,7 @@ mod tests {
         // Per-file, because the total floor above cannot notice that one whole
         // module contributed nothing: main.rs alone clears 50, which is exactly
         // how users.rs went unscanned while this test reported everything clean.
-        for (file, _) in sources {
+        for &(file, _) in sources {
             assert!(
                 per_file.contains_key(file),
                 "no #[test] was found in {file}; the walk is not reaching it"
@@ -14334,6 +14732,129 @@ mod tests {
              the race with the next test's `set_var`. Keep the JoinHandle, `drop` the client end \
              so the server reads EOF, and join it:\n{}",
             undetached.join("\n")
+        );
+    }
+
+    /// Every TPM reachability probe and `TpmPresence` pin in daemon tests runs
+    /// while holding the process environment lock (#1514).
+    ///
+    /// `tpm_reachable()` reads both the process-global `TPM_PRESENT` pin and
+    /// `IRLUME_TCTI`. A test that checks `tpm_reachable()` before acquiring
+    /// `env_lock()` can observe `false` while another test holds a
+    /// `TpmPresence` pin, block on `env_lock()`, and then run `storage::save`
+    /// against the real host TPM once that pin drops.
+    #[test]
+    fn every_test_tpm_probe_and_pin_runs_under_the_env_lock() {
+        assert_tpm_guard_checker_catches_races();
+
+        fn is_fn_signature(line: &str) -> bool {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("pub(crate) fn ")
+                || trimmed.starts_with("pub(super) fn ")
+                || trimmed.starts_with("async fn ")
+                || trimmed.starts_with("pub async fn ")
+        }
+
+        let mut offenders = Vec::new();
+        let mut total_probes = 0usize;
+        let mut total_pins = 0usize;
+
+        for &(file, src) in DAEMON_TEST_SOURCES {
+            let lines: Vec<&str> = src.lines().collect();
+            let mut tested_ranges: Vec<(usize, usize)> = Vec::new();
+            for (n, _) in lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.trim() == "#[test]")
+            {
+                let Some(sig) = (n + 1..(n + 10).min(lines.len()))
+                    .find(|&k| lines[k].trim_start().starts_with("fn "))
+                else {
+                    continue;
+                };
+                let name = lines[sig]
+                    .trim_start()
+                    .trim_start_matches("fn ")
+                    .split('(')
+                    .next()
+                    .unwrap_or("");
+                let end = function_end_line(&lines, sig);
+                tested_ranges.push((sig, end));
+                if name == "every_test_tpm_probe_and_pin_runs_under_the_env_lock" {
+                    continue;
+                }
+                let (probes, pins, violations) = tpm_guard_violations(&lines[sig..=end]);
+                total_probes += probes;
+                total_pins += pins;
+                for reason in violations {
+                    offenders.push(format!("{file}:{name} (line {}): {reason}", sig + 1));
+                }
+            }
+
+            let test_start = if file.ends_with("_tests.rs") {
+                0
+            } else {
+                lines
+                    .iter()
+                    .position(|l| *l == "mod tests {")
+                    .unwrap_or(lines.len())
+            };
+            let mut checked_helpers: std::collections::BTreeSet<usize> =
+                std::collections::BTreeSet::new();
+            for (idx, line) in lines.iter().enumerate() {
+                let s = structural_line(line);
+                let has_pin = s.contains("TpmPresence::");
+                let has_test_probe = idx >= test_start && contains_tpm_probe(&s);
+                if !has_pin && !has_test_probe {
+                    continue;
+                }
+                if tested_ranges
+                    .iter()
+                    .any(|&(start, end)| idx >= start && idx <= end)
+                {
+                    continue;
+                }
+                let enclosing = (0..=idx).rev().find(|&cand| {
+                    is_fn_signature(lines[cand]) && function_end_line(&lines, cand) >= idx
+                });
+                let Some(sig) = enclosing else {
+                    offenders.push(format!(
+                        "{file}:line {}: TPM probe/pin outside any checked function",
+                        idx + 1
+                    ));
+                    continue;
+                };
+                if !checked_helpers.insert(sig) {
+                    continue;
+                }
+                let end = function_end_line(&lines, sig);
+                let name = lines[sig]
+                    .trim_start()
+                    .split("fn ")
+                    .nth(1)
+                    .and_then(|s| s.split('(').next())
+                    .unwrap_or("<helper>");
+                let (probes, pins, violations) = tpm_guard_violations(&lines[sig..=end]);
+                total_probes += probes;
+                total_pins += pins;
+                for reason in violations {
+                    offenders.push(format!("{file}:{name} (line {}): {reason}", sig + 1));
+                }
+            }
+        }
+
+        assert!(
+            total_probes >= 10 && total_pins >= 25,
+            "expected to audit daemon TPM probes ({total_probes}) and pins ({total_pins})"
+        );
+        assert!(
+            offenders.is_empty(),
+            "daemon tests must hold env_lock() (or passwd_lock() for read-only probes) before \
+             calling tpm_reachable()/TpmPresence::* and keep it alive until after any TpmPresence \
+             guard drops (#1514):\n{}",
+            offenders.join("\n")
         );
     }
 
@@ -22833,13 +23354,13 @@ mod tests {
     /// later lookup of the name answers another uid.
     #[test]
     fn a_write_records_the_uid_the_gate_established() {
+        let _g = enrollment_summary_test_lock();
         // Ends in storage::save, which seals a template key on a TPM host;
         // same convention as the other mutation tests.
         if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
-        let _g = enrollment_summary_test_lock();
         let mut e = engine();
         let sb = sandbox("gate-uid-write");
         let user = "nobody";
@@ -22870,14 +23391,14 @@ mod tests {
     /// current uid finds no enrollment of that uid's (#904).
     #[test]
     fn a_root_rewrite_acts_for_its_registered_uid_through_the_save() {
+        use diagnostics::Owner;
+        let _g = enrollment_summary_test_lock();
         // Ends in storage::save, which seals a template key on a TPM host;
         // same convention as the other mutation tests.
         if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
-        use diagnostics::Owner;
-        let _g = enrollment_summary_test_lock();
         let mut e = engine();
         let sb = sandbox("root-pin-write");
         let user = "nobody";
@@ -23028,13 +23549,13 @@ mod tests {
     /// from the cache.
     #[test]
     fn a_listing_shows_no_camera_group_of_the_enrollment_a_new_account_replaced() {
+        let _g = enrollment_summary_test_lock();
         // Ends in storage::save, which seals a template key on a TPM host;
         // same convention as the other mutation tests.
         if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
-        let _g = enrollment_summary_test_lock();
         let mut e = engine();
         let sb = sandbox("summary-replaced-camera-store");
         let user = "nobody";
@@ -24185,6 +24706,7 @@ mod tests {
 
     #[test]
     fn forget_recognizer_removes_scans_and_calibs_drops_emptied_profiles_and_erases_the_file() {
+        let _g = env_lock();
         // The keep-path ends in storage::save; on a host with /dev/tpm* that
         // would seal a real template key, so this runs on no-TPM hosts (CI,
         // the container suite). Same convention as the other mutation tests.
@@ -24192,7 +24714,6 @@ mod tests {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
-        let _g = env_lock();
         let mut e = engine();
         let sb = sandbox("forget-two-model");
         write_enrollment(&sb.dir, &two_model_enrollment("carol"));
@@ -24271,11 +24792,11 @@ mod tests {
 
     #[test]
     fn forget_recognizer_clears_a_calibration_that_outlived_its_scans() {
+        let _g = env_lock();
         if irlume_core::template_key::tpm_reachable() {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
-        let _g = env_lock();
         let mut e = engine();
         let sb = sandbox("forget-stale-calib");
         // Only shipped-space scans, but a stale model-b calibration left over
@@ -24542,6 +25063,7 @@ mod tests {
 
     #[test]
     fn require_eyes_open_off_is_idempotent_and_on_is_retired() {
+        let _g = env_lock();
         // The storage half of the refusal, which does need a TPM-free host
         // because the off arm ends in storage::save. Same convention as the
         // other save-touching tests here.
@@ -24549,7 +25071,6 @@ mod tests {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
-        let _g = env_lock();
         let mut e = engine();
         let sb = sandbox("eyes-open-refusal");
         let _ = &sb;
@@ -24636,6 +25157,7 @@ mod tests {
 
     #[test]
     fn mutations_that_rewrite_the_enrollment_roundtrip_through_dispatch() {
+        let _g = env_lock();
         // These arms end in storage::save; on a host with /dev/tpm* that would
         // seal a real template key, so this test only runs on no-TPM hosts
         // (CI runners). Same convention as irlume-core's storage tests.
@@ -24643,7 +25165,6 @@ mod tests {
             jout_debug!("skipping: TPM present; storage::save would touch real hardware");
             return;
         }
-        let _g = env_lock();
         let mut e = engine();
         let sb = sandbox("mut-save");
         let _ = &sb;

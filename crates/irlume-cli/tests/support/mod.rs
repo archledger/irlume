@@ -402,7 +402,7 @@ fn namespace_command(
     all_hidden.extend_from_slice(hidden);
     all_hidden.extend_from_slice(&HOST_INSTALL_DIRS);
     let hidden = resolve_hidden_dirs(&all_hidden, unreadable_account_homes());
-    let mut parents: Vec<(&Path, Vec<&str>)> = Vec::new();
+    let mut parents: Vec<(PathBuf, Vec<&str>)> = Vec::new();
     for (_, destination) in &missing {
         let parent = Path::new(destination)
             .parent()
@@ -413,9 +413,44 @@ fn namespace_command(
         if covered_by_tmpfs(parent, &hidden) {
             continue;
         }
-        match parents.iter_mut().find(|(p, _)| *p == parent) {
+        match parents.iter_mut().find(|(p, _)| p == parent) {
             Some((_, names)) => names.push(destination),
-            None => parents.push((parent, vec![destination])),
+            None => parents.push((parent.to_path_buf(), vec![destination])),
+        }
+    }
+    // If a rebuilt parent is an ancestor of any later mount (hidden, present,
+    // masked, or another rebuilt parent), also rebuild every intermediate
+    // directory between them so the later mount lands on a real directory
+    // rather than through a symlink into HOST_VIEW.
+    let initial_parents: Vec<PathBuf> = parents
+        .iter()
+        .map(|(p, _)| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let descendants: Vec<PathBuf> = hidden
+        .iter()
+        .cloned()
+        .chain(
+            present
+                .iter()
+                .map(|(_, destination)| PathBuf::from(destination)),
+        )
+        .chain(masked.iter().cloned())
+        .chain(parents.iter().map(|(parent, _)| parent.clone()))
+        .collect();
+    for mount in &descendants {
+        let mut cursor = mount.parent();
+        let mut intermediates = Vec::new();
+        while let Some(ancestor) = cursor {
+            if initial_parents.iter().any(|p| p == ancestor) {
+                for dir in intermediates {
+                    if !parents.iter().any(|(p, _)| p == &dir) {
+                        parents.push((dir, Vec::new()));
+                    }
+                }
+                break;
+            }
+            intermediates.push(ancestor.to_path_buf());
+            cursor = ancestor.parent();
         }
     }
     // An ancestor is rebuilt before a parent nested in it, and keeps a real
@@ -431,7 +466,7 @@ fn namespace_command(
                 .map(|(_, destination)| PathBuf::from(destination)),
         )
         .chain(masked.iter().cloned())
-        .chain(parents.iter().map(|(parent, _)| parent.to_path_buf()))
+        .chain(parents.iter().map(|(parent, _)| parent.clone()))
         .collect();
     if !parents.is_empty() {
         command.args(["--ro-bind", "/", HOST_VIEW]);

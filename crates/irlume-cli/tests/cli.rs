@@ -4677,6 +4677,47 @@ fn the_namespace_hides_installed_irlume_directories_without_breaking_binds() {
         std::fs::read_to_string(missing_sub.join("written")).unwrap(),
         "ok\n"
     );
+
+    // Rebuilding an ancestor of a hidden directory must keep intermediate
+    // ancestors real directories rather than symlinks into HOST_VIEW so
+    // --tmpfs mounts on a real directory on both Arch and Ubuntu bubblewrap.
+    let ancestor_root = TempDir(std::env::temp_dir().join(format!(
+        "irlume-test-ancestor-rebuild-{}",
+        std::process::id()
+    )));
+    let _ = std::fs::remove_dir_all(&ancestor_root.0);
+    std::fs::create_dir_all(ancestor_root.0.join("deep/hidden")).unwrap();
+    std::fs::write(ancestor_root.0.join("deep/hidden/secret"), "host\n").unwrap();
+    std::fs::write(ancestor_root.0.join("deep/keep"), "kept\n").unwrap();
+    let ancestor_bind = sb.path("ancestor-missing-bind");
+    std::fs::create_dir_all(&ancestor_bind).unwrap();
+    std::fs::write(ancestor_bind.join("marker"), "ancestor-ok\n").unwrap();
+    let missing_sibling = ancestor_root.0.join("missing-sibling");
+    let nested_hidden = ancestor_root.0.join("deep/hidden");
+    let ancestor_script = "read m < \"$1/missing-sibling/marker\" && [ \"$m\" = ancestor-ok ] && \
+        [ ! -L \"$1/deep\" ] && [ -d \"$1/deep\" ] && \
+        read k < \"$1/deep/keep\" && [ \"$k\" = kept ] && \
+        [ ! -e \"$1/deep/hidden/secret\" ]";
+    let output = support::isolated_root_command(
+        &sb.root,
+        "/usr/bin/sh",
+        &[
+            "-c",
+            ancestor_script,
+            "_",
+            ancestor_root.0.to_str().unwrap(),
+        ],
+        &[],
+        &[nested_hidden.to_str().unwrap()],
+        &[(&ancestor_bind, missing_sibling.to_str().unwrap())],
+    )
+    .output()
+    .expect("spawn the namespace with a missing bind rebuilding an ancestor of a hidden dir");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// The lines of a PAM file that are irlume's, sorted: what reconcile's

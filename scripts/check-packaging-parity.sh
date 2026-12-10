@@ -598,13 +598,29 @@ echo "== every workflow ONNX Runtime fetch is gated =="
 # Each workflow fetch passes the downloaded archive through
 # scripts/check-ort-runtime.sh, proving the file contains no telemetry provider
 # and matches the committed symbol lists before any job loads it (ADR-0044).
+# A fetch is gated only when the next line after it that is neither blank nor
+# a comment is a gate call. Equal numbers of fetches and gates are not enough:
+# they passed a workflow that gates one fetch twice and another not at all.
 for wf in "${ORT_WORKFLOWS[@]}"; do
-  fetches="$(grep -cE -- "$ORT_FETCH_RE" "$wf" || true)"
-  gates="$(grep -cE -- "$ORT_GATE_RE" "$wf" || true)"
-  if [ "$fetches" -gt 0 ] && [ "$gates" -eq "$fetches" ]; then
-    printf '  ok    %-42s %s fetch(es), %s gate(s)\n' "$wf" "$fetches" "$gates"
+  mapfile -t lines < "$wf"
+  fetches=0
+  gated=0
+  for i in "${!lines[@]}"; do
+    [[ "${lines[i]}" =~ $ORT_FETCH_RE ]] || continue
+    fetches=$((fetches + 1))
+    j=$((i + 1))
+    while [ "$j" -lt "${#lines[@]}" ] \
+      && { [ -z "${lines[j]//[[:space:]]/}" ] || [[ "${lines[j]}" =~ ^[[:space:]]*# ]]; }; do
+      j=$((j + 1))
+    done
+    if [ "$j" -lt "${#lines[@]}" ] && [[ "${lines[j]}" =~ $ORT_GATE_RE ]]; then
+      gated=$((gated + 1))
+    fi
+  done
+  if [ "$fetches" -gt 0 ] && [ "$gated" -eq "$fetches" ]; then
+    printf '  ok    %-42s %s fetch(es), %s gated right after\n' "$wf" "$fetches" "$gated"
   else
-    printf '  MISS  %-42s %s fetch(es), %s gate(s)\n' "$wf" "$fetches" "$gates"
+    printf '  MISS  %-42s %s fetch(es), %s gated right after\n' "$wf" "$fetches" "$gated"
     fail=1
   fi
 done

@@ -3046,8 +3046,12 @@ mod worker_engine {
 
     #[cfg(test)]
     mod tune_message_tests {
-        use super::super::{camera_tune_verdict_message, incomplete_probe_why};
-        use irlume_auth::{AttemptOutcome, ContentionReport, PairSample, SequentialReason};
+        use super::super::{
+            camera_tune_verdict_message, incomplete_probe_why, inconclusive_probe_why,
+        };
+        use irlume_auth::{
+            AttemptOutcome, ContentionReport, InconclusiveReason, PairSample, SequentialReason,
+        };
         use irlume_common::diagnostics::{
             CameraRoleLabel, RateShortfallEvidence, RateShortfallsByRole,
         };
@@ -3446,6 +3450,59 @@ mod worker_engine {
                 message.contains("tolerance 98%; window 30 deltas over 3000000us"),
                 "{message}"
             );
+        }
+
+        /// A bright, complete probe that lacked illumination provenance was
+        /// reported as "a dim scene (RGB mean 151)".
+        #[test]
+        fn missing_provenance_is_named_instead_of_a_dim_scene() {
+            let mut report = healthy_concurrent(6, 6);
+            report.sequential.rgb_mean = 151.0;
+            for arm in [&mut report.sequential, &mut report.concurrent] {
+                arm.active_ir_rounds = 0;
+                arm.illumination_failures = 6;
+            }
+            let message = inconclusive_probe_why(
+                &report,
+                6,
+                &AttemptOutcome::Inconclusive(InconclusiveReason::MissingProvenance),
+            );
+            assert!(!message.contains("dim scene"), "{message}");
+            assert!(message.contains("provenance"), "{message}");
+            assert!(
+                message.contains(
+                    "sequential: 6 of 6 rounds without active IR illumination evidence, \
+                     0 IR frames classified by camera metadata"
+                ),
+                "{message}"
+            );
+            assert!(message.contains("concurrent: 6 of 6 rounds"), "{message}");
+        }
+
+        #[test]
+        fn a_dim_scene_and_contract_drift_keep_their_own_wording() {
+            let mut report = healthy_concurrent(6, 6);
+            report.sequential.rgb_mean = 40.0;
+            let dim = inconclusive_probe_why(
+                &report,
+                6,
+                &AttemptOutcome::Inconclusive(InconclusiveReason::DimScene),
+            );
+            assert!(dim.contains("dim scene (RGB mean 40)"), "{dim}");
+            let drift = inconclusive_probe_why(
+                &report,
+                6,
+                &AttemptOutcome::Inconclusive(InconclusiveReason::ContractDrift),
+            );
+            assert!(drift.contains("stream contract changed"), "{drift}");
+            report.concurrent.rounds = 5;
+            report.concurrent.failed = 1;
+            let incomplete = inconclusive_probe_why(
+                &report,
+                6,
+                &AttemptOutcome::Inconclusive(InconclusiveReason::IncompleteRounds),
+            );
+            assert_eq!(incomplete, incomplete_probe_why(&report, 6));
         }
 
         #[test]
@@ -7289,15 +7346,7 @@ fn run_capture_mode_probe_selected(
         // light are different problems with different fixes. When a previous
         // verdict remains in force it must be named too (#612): "nothing was
         // stored" read as "there is nothing stored to reconsider".
-        let why = if probe_rounds_complete(report, rounds) {
-            format!(
-                "the probe ran in a dim scene (RGB mean {:.0}), where a clean \
-                  concurrent reading proves nothing",
-                report.sequential.rgb_mean
-            )
-        } else {
-            incomplete_probe_why(report, rounds)
-        };
+        let why = inconclusive_probe_why(report, rounds, &persisted_outcome);
         return Ok(inconclusive_probe_message(
             &why,
             stored.authoritative().map(|attempt| attempt.outcome()),
@@ -7375,6 +7424,98 @@ fn format_arm_rate_shortfall_facts(
         .map_or_else(String::new, |facts| {
             format!("; {arm} rate shortfalls: {facts}")
         })
+}
+
+/// Why a probe stored no new verdict, from the attempt's own outcome: a dim
+/// scene, missing provenance and a changed stream contract have different
+/// fixes, and calling every completed-but-inconclusive probe "dim" sent
+/// operators to turn on lights that were already on. Pure, so the wording is
+/// testable without hardware.
+fn inconclusive_probe_why(
+    report: &irlume_auth::ContentionReport,
+    rounds: usize,
+    outcome: &irlume_auth::AttemptOutcome,
+) -> String {
+    use irlume_auth::{AttemptOutcome, InconclusiveReason};
+    match outcome {
+        AttemptOutcome::Inconclusive(InconclusiveReason::ContractDrift) => {
+            "the camera's stream contract changed while the probe ran".to_owned()
+        }
+        AttemptOutcome::Inconclusive(InconclusiveReason::MissingProvenance) => {
+            let facts: Vec<String> = [
+                arm_provenance_facts("sequential", &report.sequential),
+                arm_provenance_facts("concurrent", &report.concurrent),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if facts.is_empty() {
+                "the probe's frames lacked the capture provenance qualification needs".to_owned()
+            } else {
+                format!(
+                    "the probe's frames lacked the capture provenance qualification needs \
+                     ({})",
+                    facts.join("; ")
+                )
+            }
+        }
+        _ if !probe_rounds_complete(report, rounds) => incomplete_probe_why(report, rounds),
+        _ => format!(
+            "the probe ran in a dim scene (RGB mean {:.0}), where a clean \
+              concurrent reading proves nothing",
+            report.sequential.rgb_mean
+        ),
+    }
+}
+
+/// One arm's provenance failures, `None` when it has none to name.
+fn arm_provenance_facts(arm: &str, sample: &irlume_auth::PairSample) -> Option<String> {
+    let mut facts = Vec::new();
+    if sample.contract_failures > 0 {
+        facts.push(format!(
+            "{} of {} rounds off the stream contract",
+            sample.contract_failures, sample.rounds
+        ));
+    }
+    if sample.rate_failures > 0 {
+        facts.push(format!(
+            "{} of {} rounds below the rate floor",
+            sample.rate_failures, sample.rounds
+        ));
+    }
+    if sample.continuity_failures > 0 {
+        facts.push(format!(
+            "{} of {} rounds discontinuous",
+            sample.continuity_failures, sample.rounds
+        ));
+    }
+    if sample.illumination_failures > 0 {
+        facts.push(format!(
+            "{} of {} rounds without active IR illumination evidence, {} IR frames \
+             classified by camera metadata",
+            sample.illumination_failures, sample.rounds, sample.ir_camera_classified_frames
+        ));
+    }
+    let recorded = [
+        sample.contract_rounds + sample.contract_failures,
+        sample.rate_floor_rounds + sample.rate_failures,
+        sample.continuous_rounds + sample.continuity_failures,
+        sample.active_ir_rounds + sample.illumination_failures,
+    ];
+    if recorded.iter().any(|&count| count < sample.rounds) {
+        facts.push("provenance not recorded for every round".to_owned());
+    }
+    let attributed = sample.open_failures
+        + sample.arm_failures
+        + sample.capture_failures
+        + sample.rate_shortfall_failures;
+    if attributed != sample.failed {
+        facts.push(format!(
+            "{} errored rounds without a recorded cause",
+            sample.failed.abs_diff(attributed)
+        ));
+    }
+    (!facts.is_empty()).then(|| format!("{arm}: {}", facts.join(", ")))
 }
 
 fn incomplete_probe_why(report: &irlume_auth::ContentionReport, rounds: usize) -> String {

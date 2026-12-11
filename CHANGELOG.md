@@ -20,6 +20,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- `irlume camera-tune` names why a probe stored no verdict: missing
+  capture provenance (with each arm's failed facts) or a changed stream
+  contract is no longer reported as "the probe ran in a dim scene".
+
 - Frame illumination metadata no longer requires Microsoft metadata items
   to be a multiple of eight bytes long. On a camera that sends an item of
   another size, for example the ASUS Zenbook 14 UX3404VA (3277:0033) with

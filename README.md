@@ -126,18 +126,27 @@ in [Hardware compatibility](docs/reference/HARDWARE.md) (generated from measured
 evidence, never hand-edited), with [newer validation records](docs/validation/2026-09-19-support-baseline.md).
 
 For changes by version and historical measurements, see the
-[changelog](CHANGELOG.md) and [release notes](https://github.com/archledger/irlume/releases).
-
-Hardware reports from laptops with IR cameras, working or not, are the most
-useful contribution right now:
+[changelog](CHANGELOG.md) and [release notes](https://github.com/archledger/irlume/releases):
 [Discussions](https://github.com/archledger/irlume/discussions) ·
 [Issues](https://github.com/archledger/irlume/issues) ·
 [Security](.github/SECURITY.md)
 
-If irlume is useful to you and you feel like it, star the repository to help
-others find it; there is also GitHub Sponsors, a Ko-fi, or PayPal, all
-through the Sponsor button.
-No obligation; the project stays free and GPL either way.
+## Support the project
+
+irlume is maintained by one person. Starring the repository, sharing working
+or broken laptop and IR camera reports in
+[Discussions](https://github.com/archledger/irlume/discussions/categories/hardware-distros)
+or [Issues](https://github.com/archledger/irlume/issues/new/choose), and
+reporting reproducible bugs all help the project grow.
+
+Maintaining a security-critical authentication daemon across Fedora, Ubuntu,
+Debian, Arch, and Nix takes real time and out-of-pocket cost: test IR cameras
+and laptops, build and test infrastructure, and ongoing security maintenance.
+If irlume saves you time every day, please consider sponsoring development
+through [GitHub Sponsors](https://github.com/sponsors/archledger),
+[Ko-fi](https://ko-fi.com/archledger), or
+[PayPal](https://www.paypal.me/WisbendjiFimerlus) (also linked from the
+Sponsor button above). The project stays free and GPL-3.0-or-later either way.
 
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-sponsor-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/archledger)
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/O3J824YGEK)

@@ -280,10 +280,19 @@ fn standalone_assess_uses_fresh_pair_with_sequential_fallback() {
     assert!(assess.contains("self.assess_with_fresh_pair("));
     assert!(assess.contains("CapturePathError::ConcurrentPair"));
     assert!(assess.contains("demote_after_concurrent_capture_failure"));
+    assert!(assess.contains("self.check_request_cancelled()?;"));
+    assert!(assess.contains("assessment.verdict != Verdict::Spoof"));
     let release = assess.find("drop(held_cams)").expect("release handles");
+    let cancel_check = assess
+        .find("self.check_request_cancelled()?;")
+        .expect("check cancellation after handle release");
     let retry = assess
         .rfind("self.assess_full(")
         .expect("sequential fallback");
+    assert!(
+        release < cancel_check,
+        "cancellation check must run after releasing held handles"
+    );
     assert!(
         release < retry,
         "fallback must release handles before reopening sequentially"

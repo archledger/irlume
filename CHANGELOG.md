@@ -25,8 +25,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 - Logitech BRIO 4K (`046d:085e`) over USB 3 now requests its concurrent-capable
   `YUYV 800x600` RGB mode (with 14-frame AE warm-up for its black startup
-  frames) instead of `640x480`, allowing `irlume camera-tune` to qualify
-  concurrent RGB+IR capture and cutting end-to-end authentication latency.
+  frames) instead of `640x480` when fd-derived USB 3 link speed is readable and
+  the driver accepts `800x600` (otherwise falling back to `640x480` with 6
+  warm-up frames), allowing `irlume camera-tune` to qualify concurrent RGB+IR
+  capture and cutting end-to-end authentication latency.
 
 - Standalone `irlume identify` now routes concurrent dual-camera capture through
   the same coordinated fresh-pair setup (`arm_pair_transactionally` and

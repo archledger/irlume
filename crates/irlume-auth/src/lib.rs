@@ -5161,7 +5161,28 @@ impl Engine {
                             diagnostics,
                             &(),
                         ) {
-                            Ok(assessment) => return Ok(assessment),
+                            Ok(assessment) => {
+                                drop(held_cams);
+                                self.check_request_cancelled()?;
+                                if assessment.embedding.is_none()
+                                    && assessment.ir_embedding.is_some()
+                                    && assessment.verdict != Verdict::Spoof
+                                {
+                                    irlume_common::dlog!(
+                                        "assess: fresh pair saw an IR face without RGB; \
+                                         retrying sequentially after releasing held handles"
+                                    );
+                                    diagnostics.emit_share_safe(
+                                        irlume_common::diagnostics::ShareSafeEventKind::CaptureFallback {
+                                            reason: irlume_common::diagnostics::RuntimeViolationLabel::ConcurrentCaptureFailure,
+                                        },
+                                    );
+                                    self.vit_scores.clear();
+                                    selection.demote_operation();
+                                } else {
+                                    return Ok(assessment);
+                                }
+                            }
                             Err(CapturePathError::ConcurrentPair(_)) => {
                                 drop(held_cams);
                                 demote_after_concurrent_capture_failure(&mut selection);

@@ -16,7 +16,7 @@ IR camera. Enrollment stores embeddings, never images. Password fallback stays a
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/13671/badge)](https://www.bestpractices.dev/projects/13671)
 [![AI-assisted](https://img.shields.io/badge/AI--assisted-human--directed-7c5cbf)](docs/user/FAQ.md)
 
-**[Setup](docs/user/SETUP.md)** · **[Commands](docs/reference/COMMANDS.md)** · **[Limits](docs/reference/LIMITATIONS.md)** · **[FAQ](docs/user/FAQ.md)** · **[Problems?](.github/SUPPORT.md)** · **[All docs](docs/README.md)**
+**[Setup](docs/user/SETUP.md)** · **[Commands](docs/reference/COMMANDS.md)** · **[Limits](docs/reference/LIMITATIONS.md)** · **[FAQ](docs/user/FAQ.md)** · **[Discussions](https://github.com/archledger/irlume/discussions)** · **[Problems?](.github/SUPPORT.md)** · **[All docs](docs/README.md)**
 
 <br>
 
@@ -149,7 +149,8 @@ through [GitHub Sponsors](https://github.com/sponsors/archledger),
 GPL-3.0-or-later either way.
 
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-sponsor-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/archledger)
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/O3J824YGEK)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-donate-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/archledger)
+[![PayPal](https://img.shields.io/badge/PayPal-donate-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.me/WisbendjiFimerlus)
 
 ---
 

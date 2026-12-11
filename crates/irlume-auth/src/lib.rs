@@ -5115,7 +5115,7 @@ impl Engine {
         // qualified_concurrent verdict never applies (#719). The diagnostic
         // open inside standalone_capture_mode_selection closes fully before
         // the streaming operation below acquires the pair.
-        let selection = if self.ir_available {
+        let mut selection = if self.ir_available {
             standalone_capture_mode_selection(&self.rgb_dev, &self.ir_dev)
         } else {
             unavailable_capture_mode_selection()
@@ -5141,11 +5141,66 @@ impl Engine {
         emit_capture_context(&selection, self.ir_available, diagnostics);
         operation
             .run(|| {
-                if self.ir_available {
-                    self.assess_full(&selection, &operation, diagnostics)
-                } else {
-                    self.assess_rgb_only_with_diagnostics(diagnostics)
+                if !self.ir_available {
+                    return self.assess_rgb_only_with_diagnostics(diagnostics);
                 }
+                if !selection.is_sequential() {
+                    let held_cams = match (
+                        operation.open_rgb(&self.rgb_dev),
+                        operation.open_ir(&self.ir_dev),
+                    ) {
+                        (Ok(rgb), Ok(ir)) => Some((rgb, ir)),
+                        _ => None,
+                    };
+                    if let Some((rgb, ir)) = held_cams.as_ref() {
+                        match self.assess_with_fresh_pair(
+                            rgb,
+                            ir,
+                            Some(&selection),
+                            &operation,
+                            diagnostics,
+                            &(),
+                        ) {
+                            Ok(assessment) => {
+                                drop(held_cams);
+                                self.check_request_cancelled()?;
+                                if assessment.embedding.is_none()
+                                    && assessment.ir_embedding.is_some()
+                                    && assessment.verdict != Verdict::Spoof
+                                {
+                                    irlume_common::dlog!(
+                                        "assess: fresh pair saw an IR face without RGB; \
+                                         retrying sequentially after releasing held handles"
+                                    );
+                                    diagnostics.emit_share_safe(
+                                        irlume_common::diagnostics::ShareSafeEventKind::CaptureFallback {
+                                            reason: irlume_common::diagnostics::RuntimeViolationLabel::ConcurrentCaptureFailure,
+                                        },
+                                    );
+                                    self.vit_scores.clear();
+                                    selection.demote_operation();
+                                } else {
+                                    return Ok(assessment);
+                                }
+                            }
+                            Err(CapturePathError::ConcurrentPair(_)) => {
+                                drop(held_cams);
+                                demote_after_concurrent_capture_failure(&mut selection);
+                            }
+                            Err(CapturePathError::Other(error)) => return Err(error),
+                        }
+                    } else {
+                        drop(held_cams);
+                        diagnostics.emit_share_safe(
+                            irlume_common::diagnostics::ShareSafeEventKind::CaptureFallback {
+                                reason:
+                                    irlume_common::diagnostics::RuntimeViolationLabel::PairOpenFailure,
+                            },
+                        );
+                        selection.demote_operation();
+                    }
+                }
+                self.assess_full(&selection, &operation, diagnostics)
             })
             .map_err(lease_unavailable)?
     }

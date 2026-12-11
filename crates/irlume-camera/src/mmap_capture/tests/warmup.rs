@@ -401,63 +401,69 @@ fn paired_startup_native_parallel_fill_keeps_two_clean_original_windows() {
 fn paired_startup_parked_exits_preparation_early_before_fresh_full_window() {
     let _guard = crate::testenv::env_lock();
     let _environment = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
-    for (parked_side, errors) in [(0, 1), (1, 1), (1, 2)] {
-        let rgb_fake = Arc::new(Mutex::new(FakeIo::default()));
-        let ir_fake = Arc::new(Mutex::new(FakeIo::default()));
-        let parked_fake = if parked_side == 0 {
-            &rgb_fake
-        } else {
-            &ir_fake
-        };
-        parked_fake.lock().unwrap().next_flags = vec![0x2040; errors].into();
-        let rgb_dev = Device::with_path("/dev/null").unwrap();
-        let ir_dev = Device::with_path("/dev/null").unwrap();
+    for (role, errors) in [
+        (crate::contracts::StreamRole::Rgb, 1),
+        (crate::contracts::StreamRole::Ir, 1),
+        (crate::contracts::StreamRole::Ir, 2),
+    ] {
+        let fake = Arc::new(Mutex::new(FakeIo::default()));
+        fake.lock().unwrap().next_flags = vec![0x2040; errors].into();
+        let dev = Device::with_path("/dev/null").unwrap();
         let control = CaptureControl::with_progress(crate::no_progress());
-        let mut rgb_native = open(State::new(&rgb_fake), &rgb_dev, &control);
-        let mut ir_native = open(State::new(&ir_fake), &ir_dev, &control);
-        let gate = Arc::new((Mutex::new([0, 0]), std::sync::Condvar::new()));
-        let mut rgb = TrackedStream::new(
-            PairedNativePaced {
-                native: rgb_native.take().unwrap(),
-                side: 0,
-                gate: gate.clone(),
-            },
-            crate::rate_gate::StreamRateConfig::new(
-                crate::contracts::StreamRole::Rgb,
-                interval(),
-                interval(),
-            ),
-        );
-        let mut ir = TrackedStream::new(
-            PairedNativePaced {
-                native: ir_native.take().unwrap(),
-                side: 1,
-                gate,
-            },
-            crate::rate_gate::StreamRateConfig::new(
-                crate::contracts::StreamRole::Ir,
-                interval(),
-                interval(),
-            ),
-        );
-        crate::establish_concurrent_rate(&mut rgb, &mut ir).unwrap();
-        // Both streams still complete a full fresh 30-delta window AFTER Pass 1
-        // clears the parked startup error(s), without wasting an entire 30-delta
-        // Pass 1 first (previously >= 62 observations each).
-        assert_eq!(rgb.rate_window.count(), 30);
-        assert_eq!(ir.rate_window.count(), 30);
-        assert!(!rgb.health_admitted);
-        assert!(!ir.health_admitted);
-        assert!(
-            rgb.observations >= 32 && rgb.observations < 45,
-            "expected early preparation exit + fresh 30-delta window on RGB, got {} observations",
-            rgb.observations
-        );
-        assert!(
-            ir.observations >= 37 && ir.observations < 50,
-            "expected early preparation exit + 5-flush + fresh 30-delta window on IR, got {} observations",
-            ir.observations
-        );
+        let mut stream = open(State::new(&fake), &dev, &control);
+        stream.rate_config = crate::rate_gate::StreamRateConfig::new(role, interval(), interval());
+        let key = crate::rate_amortization::Key::new("early-exit-park-cache", role);
+        crate::rate_amortization::record_completion(key.clone());
+        stream.amort_key = Some(key.clone());
+
+        // Pass 1 (allow_early_exit_on_park): companion is already past startup
+        // (ready = 1), so this stream exits preparation right after consuming
+        // its parked startup buffer(s) and observing one sound frame, instead
+        // of burning a full 30-delta pass only to revoke it.
+        let ready = AtomicUsize::new(1);
+        let cancelled = AtomicBool::new(false);
+        let pair_parked = AtomicBool::new(false);
+        let mut parked_count = 0;
+        let saw_park = crate::drain_until_both_ready_with_parked(
+            &mut stream,
+            &ready,
+            &cancelled,
+            &mut parked_count,
+            Some(&pair_parked),
+        )
+        .expect("parked preparation must exit after first sound frame");
+        assert!(saw_park);
+        assert!(pair_parked.load(Ordering::Acquire));
+        assert_eq!(parked_count, errors as u32);
+        assert_eq!(stream.observations, 1);
+        assert_eq!(stream.sound_observations, 1);
+        assert_eq!(stream.rate_window.count(), 0);
+        assert!(!stream.health_admitted);
+        assert_eq!(ready.load(Ordering::Acquire), 2);
+        assert_eq!(calls(&fake, "DQBUF"), errors + 1);
+
+        // Revoke preparation and run Pass 2 (early_exit = None): owes a full
+        // fresh post-park 30-delta window (plus IR's 5-frame flush).
+        crate::invalidate_paired_rate_admission(&mut stream);
+        let ready2 = AtomicUsize::new(1);
+        let mut parked2 = 0;
+        let saw_park2 = crate::drain_until_both_ready_with_parked(
+            &mut stream,
+            &ready2,
+            &cancelled,
+            &mut parked2,
+            None,
+        )
+        .expect("fresh post-park pass must establish a full 30-delta window");
+        crate::rate_amortization::invalidate(&key);
+        assert!(!saw_park2);
+        assert_eq!(parked2, 0);
+        assert_eq!(stream.rate_window.count(), 30);
+        assert_eq!(stream.rate_window.span_us(), 30_000);
+        assert!(!stream.health_admitted);
+        let expected_total = 1 + crate::rate_gate::startup_flush(role) as u64 + 31;
+        assert_eq!(stream.observations, expected_total);
+        assert_eq!(stream.sound_observations, expected_total);
     }
 }
 

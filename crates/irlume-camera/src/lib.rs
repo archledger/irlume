@@ -695,6 +695,37 @@ fn rgb_ae_warmup_for_context(
     }
 }
 
+/// Apply `preferred` RGB geometry first; if a non-default preference (e.g.
+/// BRIO 800x600) is rejected with `EINVAL` or clamped to a different size or
+/// fourcc, fall back to the historical `640x480` request and record that
+/// fallback as the request actually sent.
+fn negotiate_rgb_geometry(
+    chosen: [u8; 4],
+    preferred: (u32, u32),
+    mut apply: impl FnMut(&Format) -> std::io::Result<Format>,
+) -> std::io::Result<((u32, u32), Format)> {
+    let first = Format::new(preferred.0, preferred.1, FourCC::new(&chosen));
+    match apply(&first) {
+        Ok(fmt)
+            if fmt.fourcc.repr == chosen
+                && (preferred == (RGB_W, RGB_H) || (fmt.width, fmt.height) == preferred) =>
+        {
+            Ok((preferred, fmt))
+        }
+        Ok(_) if preferred != (RGB_W, RGB_H) => {
+            let fallback = (RGB_W, RGB_H);
+            let fmt = apply(&Format::new(fallback.0, fallback.1, FourCC::new(&chosen)))?;
+            Ok((fallback, fmt))
+        }
+        Err(err) if preferred != (RGB_W, RGB_H) && err.raw_os_error() == Some(libc::EINVAL) => {
+            let fallback = (RGB_W, RGB_H);
+            let fmt = apply(&Format::new(fallback.0, fallback.1, FourCC::new(&chosen)))?;
+            Ok((fallback, fmt))
+        }
+        result => result.map(|fmt| (preferred, fmt)),
+    }
+}
+
 /// V4L2 privacy-control id (`V4L2_CID_PRIVACY`), a hardware shutter/kill switch.
 pub const V4L2_CID_PRIVACY: u32 = 0x009a_0910;
 /// `V4L2_CID_BACKLIGHT_COMPENSATION`: makes auto-exposure favor the (face)
@@ -5886,11 +5917,10 @@ impl RgbCamera {
         // is preferred; NV12 is the common uncompressed fallback.
         let chosen = negotiate_rgb_format(device, &dev)?;
         let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
-        let requested = rgb_request_for_context(fd_context.as_ref(), chosen);
-        let fmt = Format::new(requested.0, requested.1, FourCC::new(&chosen));
-        let fmt = state
-            .set_format(&dev, &fmt)
-            .map_err(|e| map_io(device, e))?;
+        let preferred = rgb_request_for_context(fd_context.as_ref(), chosen);
+        let (requested, fmt) =
+            negotiate_rgb_geometry(chosen, preferred, |fmt| state.set_format(&dev, fmt))
+                .map_err(|e| map_io(device, e))?;
         if fmt.fourcc.repr != chosen {
             return Err(Error::Hardware(format!(
                 "{device}: driver gave {}, expected {}",
@@ -6197,12 +6227,9 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
             let chosen = negotiate_rgb_format(device, &dev)?;
             let fd_context =
                 uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
-            let requested = rgb_request_for_context(fd_context.as_ref(), chosen);
-            let fmt = try_format(
-                &dev,
-                &Format::new(requested.0, requested.1, FourCC::new(&chosen)),
-            )
-            .map_err(|e| map_io(device, e))?;
+            let preferred = rgb_request_for_context(fd_context.as_ref(), chosen);
+            let (_, fmt) = negotiate_rgb_geometry(chosen, preferred, |fmt| try_format(&dev, fmt))
+                .map_err(|e| map_io(device, e))?;
             // Mirror open()'s echo check: a driver that answers with a
             // different fourcc would fail capture, so it must not report as a
             // negotiated stream here.
@@ -12439,6 +12466,65 @@ mod tests {
                 (RGB_W, RGB_H)
             );
         }
+    }
+
+    #[test]
+    fn brio_rgb_geometry_falls_back_to_640x480_on_einval_or_clamped_size() {
+        let yuyv = *b"YUYV";
+        let f800 = v4l::Format::new(800, 600, FourCC::new(&yuyv));
+        let f640 = v4l::Format::new(640, 480, FourCC::new(&yuyv));
+        let f848 = v4l::Format::new(848, 480, FourCC::new(&yuyv));
+
+        // Preferred 800x600 accepted directly -> single call, keeps (800, 600).
+        let mut calls = Vec::new();
+        let (req, fmt) = negotiate_rgb_geometry(yuyv, (800, 600), |f| {
+            calls.push((f.width, f.height));
+            Ok::<_, std::io::Error>(f800)
+        })
+        .unwrap();
+        assert_eq!(calls, vec![(800, 600)]);
+        assert_eq!(req, (800, 600));
+        assert_eq!((fmt.width, fmt.height), (800, 600));
+
+        // EINVAL on 800x600 -> retries 640x480 and records (640, 480).
+        let mut calls = Vec::new();
+        let (req, fmt) = negotiate_rgb_geometry(yuyv, (800, 600), |f| {
+            calls.push((f.width, f.height));
+            if (f.width, f.height) == (800, 600) {
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            } else {
+                Ok(f640)
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, vec![(800, 600), (640, 480)]);
+        assert_eq!(req, (640, 480));
+        assert_eq!((fmt.width, fmt.height), (640, 480));
+
+        // Driver clamps 800x600 to another geometry -> retries 640x480.
+        let mut calls = Vec::new();
+        let (req, fmt) = negotiate_rgb_geometry(yuyv, (800, 600), |f| {
+            calls.push((f.width, f.height));
+            Ok::<_, std::io::Error>(if (f.width, f.height) == (800, 600) {
+                f848
+            } else {
+                f640
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, vec![(800, 600), (640, 480)]);
+        assert_eq!(req, (640, 480));
+        assert_eq!((fmt.width, fmt.height), (640, 480));
+
+        // Non-EINVAL I/O error (e.g. EBUSY) propagates without a fallback call.
+        let mut calls = Vec::new();
+        let err = negotiate_rgb_geometry(yuyv, (800, 600), |f| {
+            calls.push((f.width, f.height));
+            Err::<v4l::Format, _>(std::io::Error::from_raw_os_error(libc::EBUSY))
+        })
+        .unwrap_err();
+        assert_eq!(calls, vec![(800, 600)]);
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
     }
 
     #[test]

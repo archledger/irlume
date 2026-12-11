@@ -366,6 +366,12 @@ restorecon /run/irlume.sock 2>/dev/null || :
 
 
 %changelog
+* Fri Dec 11 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.17.1-1
+- Bundle ONNX Runtime 1.32.0 built without Microsoft telemetry and disable telemetry across loaders (ADR-0044)
+- Enable concurrent RGB+IR YUYV 800x600 on USB 3 Logitech BRIO 4K and coordinate standalone irlume identify pairs
+- Skip redundant RGB AE warm-up frames and exit parked paired preparation early (ADR-0021 amendment 2026-12-11)
+- Omit CARGO_MANIFEST_DIR from release SELinux policy lookup and harden release packaging
+
 * Tue Dec 08 2026 Wisbendji Fimerlus <archledger236@gmail.com> - 0.17.0-1
 - Add irlume auth backend status and preflight for the machine-wide inference backend
 - Name known software TPMs in irlume doctor and the journal

@@ -145,11 +145,14 @@ root-or-account read, ask.
 - Take `env_lock()` (`test_support::env_read()` if the test only resolves
   users), then `engine()`, and declare the guard before `sandbox()` so the
   sandbox drops under it. `engine()` uses nonexistent devices and `IRLUME_FORCE_NO_IR=1`.
-- `every_test_that_resolves_a_user_holds_the_env_lock` scans its `include_str!`
-  file list: a test calling `pregate(`, `serve(` or another listed reader holds
-  `env_lock()`, `env_read()` or `enrollment_summary_test_lock()` (which is
-  `env_lock()`: never take both). List a new module there; each listed file
-  must contain a `#[test]`.
+- `every_test_that_resolves_a_user_holds_the_env_lock` and
+  `every_test_tpm_probe_and_pin_runs_under_the_env_lock` scan their
+  `include_str!` file list: a test calling `pregate(`, `serve(`, a read-only
+  TPM reachability probe or another listed reader holds `env_lock()`,
+  `env_read()` or `enrollment_summary_test_lock()` (which is `env_lock()`:
+  never take both); a test holding a `TpmPresence` pin must take an exclusive
+  `env_lock()` or `enrollment_summary_test_lock()` until the pin drops. List
+  a new module there; each listed file must contain a `#[test]`.
 - Process-wide state crosses tests: the enrollment summary cache (`sandbox()`
   clears it), `engine()`, the per-uid camera-probe interval. Use a unique
   `sandbox(tag)`. Prefer `with_serve`; join a `serve` on a bare `thread::spawn`

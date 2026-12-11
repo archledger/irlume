@@ -5,6 +5,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-11
+
 ### Changed
 
 - The bundled ONNX Runtime is 1.32.0, built by irlume from the unmodified
@@ -7685,7 +7687,8 @@ is always the fallback: no lockout, ever.
 
 - Not lab-certified: self-tested against ISO/IEC 30107-3, no paid iBeta pass.
 
-[Unreleased]: https://github.com/archledger/irlume/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/archledger/irlume/compare/v0.17.1...HEAD
+[0.17.1]: https://github.com/archledger/irlume/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/archledger/irlume/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/archledger/irlume/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/archledger/irlume/compare/v0.14.0...v0.15.0

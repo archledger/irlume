@@ -68,6 +68,11 @@ set differs from the 0.16.0 one in `engine_version` and in two `doctor` checks:
 whose text now names no account, so these files needed no substitution, unlike
 the 0.16.0 ones.
 
+The `*-0.17.1.json` fixtures were captured the same way from the installed
+0.17.1 candidate (`1f5d4b72`) in a disposable Ubuntu 24.04 guest right after a
+clean install. The set differs from the 0.17.0 one only in `engine_version`
+and in `doctor`'s `onnxruntime` check (`1.28.1` to `1.32.0`, ADR-0044).
+
 Three things are not verbatim, and all are deliberate:
 
 - the account name in the sealed-storage detail is replaced with `user`,

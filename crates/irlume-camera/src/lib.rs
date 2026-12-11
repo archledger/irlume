@@ -2170,6 +2170,7 @@ struct TrackedStream<S> {
     rate_window: rate_gate::RateWindow,
     rate_config: rate_gate::StreamRateConfig,
     observations: u64,
+    sound_observations: u64,
     discarded_observations: u64,
     sequence_span_sum: u64,
     recovery_epoch_pending: bool,
@@ -2202,6 +2203,7 @@ impl<S> TrackedStream<S> {
             rate_window: rate_gate::RateWindow::with_capacity(rate_config.policy().window()),
             rate_config,
             observations: 0,
+            sound_observations: 0,
             discarded_observations: 0,
             sequence_span_sum: 0,
             recovery_epoch_pending: false,
@@ -2588,6 +2590,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             timestamp,
             rate_window,
             observations,
+            sound_observations,
             discarded_observations,
             sequence_span_sum,
             recovery_epoch_pending,
@@ -2629,6 +2632,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             rate_window
                 .observe_success(facts.timestamp_micros())
                 .map_err(std::io::Error::other)?;
+            *sound_observations += 1;
         }
         Ok(())
     }
@@ -2876,6 +2880,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
             rate_window,
             rate_config,
             observations,
+            sound_observations,
             discarded_observations,
             sequence_span_sum,
             recovery_epoch_pending,
@@ -2939,6 +2944,7 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 }
             })
             .map_err(|error| DeliveryError::Io(std::io::Error::other(error)))?;
+        *sound_observations += 1;
 
         let policy = rate_config.policy();
         let meets_floor = rate_window.meets_floor(
@@ -3451,7 +3457,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        if pair_parked_now() && stream.observations > 0 {
+        if pair_parked_now() && stream.sound_observations > 0 {
             break;
         }
     }
@@ -3495,7 +3501,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            if pair_parked_now() && stream.observations > 0 {
+            if pair_parked_now() && stream.sound_observations > 0 {
                 break;
             }
             attempts += 1;
@@ -3525,7 +3531,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            if pair_parked_now() && stream.observations > 0 {
+            if pair_parked_now() && stream.sound_observations > 0 {
                 break;
             }
             attempts += 1;
@@ -3581,7 +3587,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             }
         }
     }
-    if !reported && pair_parked_now() && stream.observations > 0 {
+    if !reported && pair_parked_now() && stream.sound_observations > 0 {
         ready_count.fetch_add(1, Ordering::AcqRel);
         reported = true;
     }
@@ -3599,7 +3605,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        if !reported && pair_parked_now() && stream.observations > 0 {
+        if !reported && pair_parked_now() && stream.sound_observations > 0 {
             ready_count.fetch_add(1, Ordering::AcqRel);
             reported = true;
         } else if !reported && !pair_parked_now() && stream.rate_window.ready() {
@@ -6345,9 +6351,10 @@ pub struct RgbSession<'a> {
     /// negotiates, and a plain re-assignment builds the new value first.
     stream: TrackedStream<SafeStream<'a>>,
     warmed: bool,
-    /// `stream.observations` at the start of this stream epoch (0 initially,
-    /// updated on `recover`), so `warm_up` counts frames already drained by
-    /// `establish_pair_rate` without skipping warm-up after stream recovery.
+    /// `stream.sound_observations` at the start of this stream epoch (0
+    /// initially, updated on `recover`), so `warm_up` counts sound frames
+    /// already drained by `establish_pair_rate` without counting corrupt
+    /// buffers or skipping warm-up after stream recovery.
     ae_warmup_baseline: u64,
     /// Per-window heartbeat for the lazy warm-up (#336); owned, not borrowed,
     /// so holding a session never freezes the caller's other borrows.
@@ -6410,7 +6417,7 @@ impl<'a> RgbSession<'a> {
         if let Some(restore) = self._blc_restore.as_mut() {
             restore.producer = Some(self.stream.producer());
         }
-        self.ae_warmup_baseline = self.stream.observations;
+        self.ae_warmup_baseline = self.stream.sound_observations;
         self.warmed = false;
         Ok(())
     }
@@ -6455,13 +6462,13 @@ impl<'a> RgbSession<'a> {
         let warmup_started = std::time::Instant::now();
         let mut observed = self
             .stream
-            .observations
+            .sound_observations
             .saturating_sub(self.ae_warmup_baseline);
         if observed == 0 {
             warm_up_stream(&device, &mut self.stream, &progress)?;
             observed = self
                 .stream
-                .observations
+                .sound_observations
                 .saturating_sub(self.ae_warmup_baseline);
         }
         for _ in 0..remaining_ae_warmup_discards(self.cam.ae_warmup, observed) {
@@ -12512,6 +12519,32 @@ mod tests {
     mod sequential_batch_tests {
         include!("sequential_batch_tests.rs");
     }
+    #[test]
+    fn paired_startup_early_exit_ignores_corrupt_buffers_until_sound_frame() {
+        let mut stream = rate_fill_fixture(contracts::StreamRole::Rgb, 16, 66_667);
+        // Mark the first three frames corrupt (V4L2_BUF_FLAG_ERROR).
+        for frame in stream.stream_mut().unwrap().metadata.iter_mut().take(3) {
+            frame.flags =
+                v4l::buffer::Flags::from(frame.flags.bits() | v4l::buffer::Flags::ERROR.bits());
+        }
+        let ready = std::sync::atomic::AtomicUsize::new(1);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let pair_parked = std::sync::atomic::AtomicBool::new(true);
+        drain_until_both_ready_with_parked(
+            &mut stream,
+            &ready,
+            &cancelled,
+            &mut 0,
+            Some(&pair_parked),
+        )
+        .expect("early exit must wait for a sound frame past corrupt buffers");
+        // Observations count all 4 dequeues (3 corrupt + 1 sound), while
+        // sound_observations proves exit waited for the first sound frame.
+        assert_eq!(stream.observations, 4);
+        assert_eq!(stream.sound_observations, 1);
+        assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
     #[test]
     fn remaining_ae_warmup_discards_skips_frames_already_observed_in_epoch() {
         // Standalone one-shot RGB after warm_up_stream (1 frame observed): still

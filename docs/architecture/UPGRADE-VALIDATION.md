@@ -8,8 +8,8 @@ four real package transactions in one disposable systemd guest:
 3. Restore the complete old package (`old-rollback`).
 4. Upgrade to the candidate again (`candidate-reupgrade`).
 
-The current harness requires upstream versions **0.16.0 → 0.17.0 → 0.16.0 →
-0.17.0**. It checks package metadata and installed CLI versions; renaming an
+The current harness requires upstream versions **0.17.0 → 0.17.1 → 0.17.0 →
+0.17.1**. It checks package metadata and installed CLI versions; renaming an
 artifact does not change its version. For a later release pair, review and
 update the harness's version and state-format assertions before running it.
 This document describes a procedure, not a completed qualification result.
@@ -250,8 +250,8 @@ not enrolled templates or sealed keyring/recovery envelopes. Its passing
 receipt does not establish that an older daemon can use migrated sealed state.
 
 Some eligible envelopes rewritten under the 0.16.0 candidate's DA-exempt TPM
-parent cannot be opened by v0.15.0 after downgrade. Whether 0.17.0 rewrites
-envelopes that a downgraded 0.16.0 daemon cannot open is established per
+parent cannot be opened by v0.15.0 after downgrade. Whether 0.17.1 rewrites
+envelopes that a downgraded 0.17.0 daemon cannot open is established per
 release and recorded with the release evidence, not here. Restoring the old
 package while retaining such bytes does not restore their cryptographic
 usability. Keep an independent working password/admin path; do not promise

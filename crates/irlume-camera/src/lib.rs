@@ -649,6 +649,51 @@ pub const DEFAULT_IR_DEVICE: &str = "/dev/video2";
 const RGB_W: u32 = 640;
 const RGB_H: u32 = 480;
 const AE_WARMUP: usize = 6; // discard frames while auto-exposure settles
+const BRIO_RGB_W: u32 = 800;
+const BRIO_RGB_H: u32 = 600;
+// BRIO 4K YUYV 800x600 emits 13 black sensor-init frames (f0..f12) before
+// ramping at f13 and settling at f14+; discarding 14 frames after f0 keeps
+// hot ADR-0021 bursts past sensor startup without affecting other cameras.
+const BRIO_RGB_AE_WARMUP: usize = 14;
+
+/// Logitech BRIO 4K (`046d:085e`) on USB 3 (`uvcvideo`): its firmware gates
+/// concurrent RGB+IR ISP streaming to its Windows Hello `YUY2 800x600` mode.
+fn brio_rgb_concurrent_endpoint(context: &uvc_descriptor::FdCameraContext) -> bool {
+    let identity = &context.identity;
+    (
+        identity.vid,
+        identity.pid,
+        identity.active_configuration,
+        identity.interface_number,
+    ) == (0x046d, 0x085e, 1, 0)
+        && context.connection.driver == "uvcvideo"
+        && context.connection.speed_millimbps >= 5_000_000
+}
+
+fn rgb_request_for_context(
+    context: Option<&uvc_descriptor::FdCameraContext>,
+    chosen: [u8; 4],
+) -> (u32, u32) {
+    if chosen == *b"YUYV" && context.is_some_and(brio_rgb_concurrent_endpoint) {
+        (BRIO_RGB_W, BRIO_RGB_H)
+    } else {
+        (RGB_W, RGB_H)
+    }
+}
+
+fn rgb_ae_warmup_for_context(
+    context: Option<&uvc_descriptor::FdCameraContext>,
+    negotiated: &v4l::Format,
+) -> usize {
+    if (negotiated.fourcc.repr, negotiated.width, negotiated.height)
+        == (*b"YUYV", BRIO_RGB_W, BRIO_RGB_H)
+        && context.is_some_and(brio_rgb_concurrent_endpoint)
+    {
+        BRIO_RGB_AE_WARMUP
+    } else {
+        AE_WARMUP
+    }
+}
 
 /// V4L2 privacy-control id (`V4L2_CID_PRIVACY`), a hardware shutter/kill switch.
 pub const V4L2_CID_PRIVACY: u32 = 0x009a_0910;
@@ -5778,6 +5823,10 @@ pub struct RgbCamera {
     device: String,
     dev: Device,
     chosen: [u8; 4],
+    /// Kept so the qualification contract records the real request.
+    requested: (u32, u32),
+    /// Warm-up frames discarded after the first dequeue while AE settles.
+    ae_warmup: usize,
     width: u32,
     height: u32,
     /// The whole format the driver echoed at open, kept verbatim so sessions
@@ -5836,7 +5885,9 @@ impl RgbCamera {
         // detect fine then fail at capture with a cryptic "expected YUYV". YUYV
         // is preferred; NV12 is the common uncompressed fallback.
         let chosen = negotiate_rgb_format(device, &dev)?;
-        let fmt = Format::new(RGB_W, RGB_H, FourCC::new(&chosen));
+        let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
+        let requested = rgb_request_for_context(fd_context.as_ref(), chosen);
+        let fmt = Format::new(requested.0, requested.1, FourCC::new(&chosen));
         let fmt = state
             .set_format(&dev, &fmt)
             .map_err(|e| map_io(device, e))?;
@@ -5847,6 +5898,7 @@ impl RgbCamera {
                 fourcc_str(&chosen)
             )));
         }
+        let ae_warmup = rgb_ae_warmup_for_context(fd_context.as_ref(), &fmt);
         let interval = negotiate_interval_after_format(&state, device, &dev, &fmt)?;
         Ok(Self {
             lease,
@@ -5854,6 +5906,8 @@ impl RgbCamera {
             device: device.to_string(),
             dev,
             chosen,
+            requested,
+            ae_warmup,
             width: fmt.width,
             height: fmt.height,
             negotiated: fmt,
@@ -5981,8 +6035,8 @@ impl RgbCamera {
             )?,
             capture_qualification::StreamContract::from_negotiated(
                 capture_qualification::QualifiedStreamRole::Rgb,
-                RGB_W,
-                RGB_H,
+                self.requested.0,
+                self.requested.1,
                 self.chosen,
                 self.requested_interval,
                 &self.negotiated,
@@ -6141,8 +6195,14 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
     let (fmt, fourcc) = match role {
         Role::Rgb => {
             let chosen = negotiate_rgb_format(device, &dev)?;
-            let fmt = try_format(&dev, &Format::new(RGB_W, RGB_H, FourCC::new(&chosen)))
-                .map_err(|e| map_io(device, e))?;
+            let fd_context =
+                uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
+            let requested = rgb_request_for_context(fd_context.as_ref(), chosen);
+            let fmt = try_format(
+                &dev,
+                &Format::new(requested.0, requested.1, FourCC::new(&chosen)),
+            )
+            .map_err(|e| map_io(device, e))?;
             // Mirror open()'s echo check: a driver that answers with a
             // different fourcc would fail capture, so it must not report as a
             // negotiated stream here.
@@ -6287,7 +6347,7 @@ impl<'a> RgbSession<'a> {
         let progress = self.progress.clone();
         let warmup_started = std::time::Instant::now();
         warm_up_stream(&device, &mut self.stream, &progress)?;
-        for _ in 0..AE_WARMUP {
+        for _ in 0..self.cam.ae_warmup {
             self.cam
                 .lease
                 .require_endpoint(&device)
@@ -12335,6 +12395,86 @@ mod tests {
     mod sequential_batch_tests {
         include!("sequential_batch_tests.rs");
     }
+    #[test]
+    fn brio_rgb_request_prefers_800x600_only_on_usb3_uvc_brio_yuyv() {
+        let brio = || uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid: 0x046d,
+                pid: 0x085e,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors")
+                    .to_vec(),
+                serial: None,
+                usb_devpath: "/devices/usb4/4-2".to_owned(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/controller".to_owned(),
+                speed_millimbps: 5_000_000,
+                driver: "uvcvideo".to_owned(),
+            },
+        };
+        assert_eq!(rgb_request_for_context(Some(&brio()), *b"YUYV"), (800, 600));
+        let mut gen2 = brio();
+        gen2.connection.speed_millimbps = 10_000_000;
+        assert_eq!(rgb_request_for_context(Some(&gen2), *b"YUYV"), (800, 600));
+        assert_eq!(
+            rgb_request_for_context(Some(&brio()), *b"NV12"),
+            (RGB_W, RGB_H)
+        );
+        assert_eq!(rgb_request_for_context(None, *b"YUYV"), (RGB_W, RGB_H));
+        for alter in [
+            (|c: &mut uvc_descriptor::FdCameraContext| c.identity.vid = 0x3277)
+                as fn(&mut uvc_descriptor::FdCameraContext),
+            |c| c.identity.pid = 0x085c,
+            |c| c.identity.active_configuration = 2,
+            |c| c.identity.interface_number = 2,
+            |c| c.connection.driver = "v4l2loopback".to_owned(),
+            |c| c.connection.speed_millimbps = 480_000,
+        ] {
+            let mut ctx = brio();
+            alter(&mut ctx);
+            assert_eq!(
+                rgb_request_for_context(Some(&ctx), *b"YUYV"),
+                (RGB_W, RGB_H)
+            );
+        }
+    }
+
+    #[test]
+    fn brio_rgb_ae_warmup_applies_only_to_negotiated_800x600_yuyv_on_usb3_brio() {
+        let brio = uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid: 0x046d,
+                pid: 0x085e,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors")
+                    .to_vec(),
+                serial: None,
+                usb_devpath: "/devices/usb4/4-2".to_owned(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/controller".to_owned(),
+                speed_millimbps: 5_000_000,
+                driver: "uvcvideo".to_owned(),
+            },
+        };
+        let yuyv_800 = v4l::Format::new(800, 600, FourCC::new(b"YUYV"));
+        let yuyv_640 = v4l::Format::new(640, 480, FourCC::new(b"YUYV"));
+        let nv12_800 = v4l::Format::new(800, 600, FourCC::new(b"NV12"));
+        assert_eq!(
+            rgb_ae_warmup_for_context(Some(&brio), &yuyv_800),
+            BRIO_RGB_AE_WARMUP
+        );
+        assert_eq!(rgb_ae_warmup_for_context(Some(&brio), &yuyv_640), AE_WARMUP);
+        assert_eq!(rgb_ae_warmup_for_context(Some(&brio), &nv12_800), AE_WARMUP);
+        assert_eq!(rgb_ae_warmup_for_context(None, &yuyv_800), AE_WARMUP);
+        let mut usb2 = brio;
+        usb2.connection.speed_millimbps = 480_000;
+        assert_eq!(rgb_ae_warmup_for_context(Some(&usb2), &yuyv_800), AE_WARMUP);
+    }
+
     /// #586: the round-continuity verdict is four nameable conditions; the
     /// classifier must pick the right one, in check order, for every shape.
     #[test]

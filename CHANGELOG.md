@@ -23,6 +23,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Logitech BRIO 4K (`046d:085e`) over USB 3 now requests its concurrent-capable
+  `YUYV 800x600` RGB mode (with 14-frame AE warm-up for its black startup
+  frames) instead of `640x480`, allowing `irlume camera-tune` to qualify
+  concurrent RGB+IR capture and cutting end-to-end authentication latency.
+
+- Standalone `irlume identify` now routes concurrent dual-camera capture through
+  the same coordinated fresh-pair setup (`arm_pair_transactionally` and
+  `establish_pair_rate`, with handle release before sequential fallback) as
+  authentication and enrollment, preventing single-VideoControl-interface
+  startup races on cameras such as the Logitech BRIO 4K.
+
 - `packaging/arch/build-arch-container.sh` builds the Arch release packages
   (`irlume` and `irlume-kcm`) from `packaging/arch/PKGBUILD` inside a clean,
   digest-pinned `archlinux:base-devel` container under `/build`, with a real

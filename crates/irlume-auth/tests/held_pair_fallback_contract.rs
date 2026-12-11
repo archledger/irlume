@@ -268,6 +268,29 @@ fn enrollment_fallback_restarts_without_held_sessions() {
 }
 
 #[test]
+fn standalone_assess_uses_fresh_pair_with_sequential_fallback() {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
+        .expect("read auth source");
+    let assess = function(
+        &source,
+        "    fn assess_prepared(",
+        "\n    /// Assess a selected split capture",
+    );
+
+    assert!(assess.contains("self.assess_with_fresh_pair("));
+    assert!(assess.contains("CapturePathError::ConcurrentPair"));
+    assert!(assess.contains("demote_after_concurrent_capture_failure"));
+    let release = assess.find("drop(held_cams)").expect("release handles");
+    let retry = assess
+        .rfind("self.assess_full(")
+        .expect("sequential fallback");
+    assert!(
+        release < retry,
+        "fallback must release handles before reopening sequentially"
+    );
+}
+
+#[test]
 fn support_probe_runs_every_dual_camera_assessment_inside_its_operation() {
     let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
         .expect("read auth source");

@@ -398,6 +398,70 @@ fn paired_startup_native_parallel_fill_keeps_two_clean_original_windows() {
 }
 
 #[test]
+fn paired_startup_parked_exits_preparation_early_before_fresh_full_window() {
+    let _guard = crate::testenv::env_lock();
+    let _environment = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    for (parked_side, errors) in [(0, 1), (1, 1), (1, 2)] {
+        let rgb_fake = Arc::new(Mutex::new(FakeIo::default()));
+        let ir_fake = Arc::new(Mutex::new(FakeIo::default()));
+        let parked_fake = if parked_side == 0 {
+            &rgb_fake
+        } else {
+            &ir_fake
+        };
+        parked_fake.lock().unwrap().next_flags = vec![0x2040; errors].into();
+        let rgb_dev = Device::with_path("/dev/null").unwrap();
+        let ir_dev = Device::with_path("/dev/null").unwrap();
+        let control = CaptureControl::with_progress(crate::no_progress());
+        let mut rgb_native = open(State::new(&rgb_fake), &rgb_dev, &control);
+        let mut ir_native = open(State::new(&ir_fake), &ir_dev, &control);
+        let gate = Arc::new((Mutex::new([0, 0]), std::sync::Condvar::new()));
+        let mut rgb = TrackedStream::new(
+            PairedNativePaced {
+                native: rgb_native.take().unwrap(),
+                side: 0,
+                gate: gate.clone(),
+            },
+            crate::rate_gate::StreamRateConfig::new(
+                crate::contracts::StreamRole::Rgb,
+                interval(),
+                interval(),
+            ),
+        );
+        let mut ir = TrackedStream::new(
+            PairedNativePaced {
+                native: ir_native.take().unwrap(),
+                side: 1,
+                gate,
+            },
+            crate::rate_gate::StreamRateConfig::new(
+                crate::contracts::StreamRole::Ir,
+                interval(),
+                interval(),
+            ),
+        );
+        crate::establish_concurrent_rate(&mut rgb, &mut ir).unwrap();
+        // Both streams still complete a full fresh 30-delta window AFTER Pass 1
+        // clears the parked startup error(s), without wasting an entire 30-delta
+        // Pass 1 first (previously >= 62 observations each).
+        assert_eq!(rgb.rate_window.count(), 30);
+        assert_eq!(ir.rate_window.count(), 30);
+        assert!(!rgb.health_admitted);
+        assert!(!ir.health_admitted);
+        assert!(
+            rgb.observations >= 32 && rgb.observations < 45,
+            "expected early preparation exit + fresh 30-delta window on RGB, got {} observations",
+            rgb.observations
+        );
+        assert!(
+            ir.observations >= 37 && ir.observations < 50,
+            "expected early preparation exit + 5-flush + fresh 30-delta window on IR, got {} observations",
+            ir.observations
+        );
+    }
+}
+
+#[test]
 fn paired_startup_native_park_revokes_both_cached_pair_admissions() {
     let _guard = crate::testenv::env_lock();
     let _environment = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
@@ -458,18 +522,20 @@ fn paired_startup_native_park_revokes_both_cached_pair_admissions() {
             crate::rate_amortization::invalidate(key);
         }
         result.unwrap();
-        for stream in [&rgb, &ir] {
+        for (stream, min_observations) in [(&rgb, 32), (&ir, 37)] {
             assert!(
                 !stream.health_admitted,
                 "a companion probe cannot survive paired startup invalidation"
             );
             assert_eq!(stream.rate_window.count(), 30);
             assert_eq!(stream.rate_window.span_us(), 30_000);
-            // Both have collected a wholly fresh window AFTER an initial
-            // preparation phase; old/partial readiness cannot finish this pair.
+            // Both have collected a wholly fresh 30-delta window AFTER the
+            // parked preparation phase; cached probes cannot survive.
             assert!(
-                stream.observations >= 62,
-                "fresh phase must replace both prior windows"
+                stream.observations >= min_observations,
+                "fresh phase must replace both prior windows (got {} < {})",
+                stream.observations,
+                min_observations
             );
         }
         for index in 0..errors {

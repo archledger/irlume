@@ -656,6 +656,11 @@ const BRIO_RGB_H: u32 = 600;
 // hot ADR-0021 bursts past sensor startup without affecting other cameras.
 const BRIO_RGB_AE_WARMUP: usize = 14;
 
+fn remaining_ae_warmup_discards(ae_warmup: usize, observed_in_epoch: u64) -> usize {
+    let target = 1u64.saturating_add(ae_warmup as u64);
+    usize::try_from(target.saturating_sub(observed_in_epoch)).unwrap_or(usize::MAX)
+}
+
 /// Logitech BRIO 4K (`046d:085e`) on USB 3 (`uvcvideo`): its firmware gates
 /// concurrent RGB+IR ISP streaming to its Windows Hello `YUY2 800x600` mode.
 fn brio_rgb_concurrent_endpoint(context: &uvc_descriptor::FdCameraContext) -> bool {
@@ -3259,7 +3264,8 @@ fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: Validated
     // Report collection offsets from the start of the entire paired fill,
     // including preparation that is revoked after a Parked buffer.
     let started = std::time::Instant::now();
-    let (preparation, parked) = establish_paired_rate_pass(primary, secondary, &cancelled, started);
+    let (preparation, parked) =
+        establish_paired_rate_pass(primary, secondary, &cancelled, started, true);
     if parked {
         // Neither worker's preparation readiness survives a paired Parked.
         // Both workers have joined. Revoke both contributions even if that
@@ -3270,7 +3276,8 @@ fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: Validated
     }
     preparation?;
     if parked {
-        let (fresh, pending) = establish_paired_rate_pass(primary, secondary, &cancelled, started);
+        let (fresh, pending) =
+            establish_paired_rate_pass(primary, secondary, &cancelled, started, false);
         if fresh.is_err() || pending {
             invalidate_paired_rate_admission(primary);
             invalidate_paired_rate_admission(secondary);
@@ -3299,8 +3306,11 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     secondary: &mut TrackedStream<B>,
     cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     pair_fill_started: std::time::Instant,
+    allow_early_exit_on_park: bool,
 ) -> (std::io::Result<()>, bool) {
     let ready_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pair_parked = allow_early_exit_on_park
+        .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let mut primary_parked = 0;
     let mut secondary_parked = 0;
     primary.pair_fill_started = Some(pair_fill_started);
@@ -3309,19 +3319,33 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
         let a = {
             let count = std::sync::Arc::clone(&ready_count);
             let cancelled = std::sync::Arc::clone(cancelled);
+            let pair_parked = pair_parked.clone();
             let primary = &mut *primary;
             let parked = &mut primary_parked;
             scope.spawn(hostfs::inherit(move || {
-                drain_until_both_ready(primary, &count, &cancelled, parked)
+                drain_until_both_ready_with_parked(
+                    primary,
+                    &count,
+                    &cancelled,
+                    parked,
+                    pair_parked.as_deref(),
+                )
             }))
         };
         let b = {
             let count = std::sync::Arc::clone(&ready_count);
             let cancelled = std::sync::Arc::clone(cancelled);
+            let pair_parked = pair_parked.clone();
             let secondary = &mut *secondary;
             let parked = &mut secondary_parked;
             scope.spawn(hostfs::inherit(move || {
-                drain_until_both_ready(secondary, &count, &cancelled, parked)
+                drain_until_both_ready_with_parked(
+                    secondary,
+                    &count,
+                    &cancelled,
+                    parked,
+                    pair_parked.as_deref(),
+                )
             }))
         };
         // A panic in a fill thread is a software defect, never a camera
@@ -3353,6 +3377,7 @@ fn next_paired_startup_discard<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     parked: &mut u32,
     cancelled: &std::sync::atomic::AtomicBool,
+    pair_parked: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     use std::sync::atomic::Ordering;
     loop {
@@ -3371,6 +3396,9 @@ fn next_paired_startup_discard<S: ValidatedStream>(
                 // or requeueing its mapping.
                 // Only a new pre-admission stream may consume this exact return.
                 *parked += 1;
+                if let Some(flag) = pair_parked {
+                    flag.store(true, Ordering::Release);
+                }
                 stream.rate_window.reset();
                 stream.clear_rate_evidence();
                 if let Some(key) = &stream.amort_key {
@@ -3391,13 +3419,25 @@ fn next_paired_startup_discard<S: ValidatedStream>(
 /// Those dropped frames showed up as a >1 s timestamp gap on the next delivered
 /// frame, tripping the continuity ceiling. So once this stream is ready it
 /// keeps dequeuing (the window merely slides) until the other reports ready.
+#[cfg(test)]
 fn drain_until_both_ready<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     ready_count: &std::sync::atomic::AtomicUsize,
     cancelled: &std::sync::atomic::AtomicBool,
     parked_startup: &mut u32,
 ) -> std::io::Result<bool> {
+    drain_until_both_ready_with_parked(stream, ready_count, cancelled, parked_startup, None)
+}
+
+fn drain_until_both_ready_with_parked<S: ValidatedStream>(
+    stream: &mut TrackedStream<S>,
+    ready_count: &std::sync::atomic::AtomicUsize,
+    cancelled: &std::sync::atomic::AtomicBool,
+    parked_startup: &mut u32,
+    pair_parked: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<bool> {
     use std::sync::atomic::Ordering;
+    let pair_parked_now = || pair_parked.is_some_and(|flag| flag.load(Ordering::Acquire));
     // Flush the STREAMON transient (per role, measured; see
     // [`rate_gate::startup_flush`]); its delivery pattern would poison the
     // window.
@@ -3405,9 +3445,14 @@ fn drain_until_both_ready<S: ValidatedStream>(
         if cancelled.load(Ordering::Acquire) {
             return Err(paired_rate_cancel_error());
         }
-        if let Err(error) = next_paired_startup_discard(stream, parked_startup, cancelled) {
+        if let Err(error) =
+            next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked)
+        {
             cancelled.store(true, Ordering::Release);
             return Err(error);
+        }
+        if pair_parked_now() && stream.observations > 0 {
+            break;
         }
     }
     stream.rate_window.reset();
@@ -3434,11 +3479,9 @@ fn drain_until_both_ready<S: ValidatedStream>(
     // paid under the decision this implies.
     let reuse = rate_amortization::Reuse::for_key(stream.amort_key.as_ref());
     let mut probe_missed: Option<usize> = None;
-    if let Some(key) = stream
-        .amort_key
-        .clone()
-        .filter(|_| *parked_startup == 0 && reuse == rate_amortization::Reuse::Recent)
-    {
+    if let Some(key) = stream.amort_key.clone().filter(|_| {
+        *parked_startup == 0 && !pair_parked_now() && reuse == rate_amortization::Reuse::Recent
+    }) {
         let mut attempts = 0;
         while stream.rate_window.count() < rate_amortization::CONTINUITY_PROBE_DELTAS
             && attempts < MAX_PROBE_FILL_ATTEMPTS
@@ -3446,9 +3489,14 @@ fn drain_until_both_ready<S: ValidatedStream>(
             if cancelled.load(Ordering::Acquire) {
                 return Err(paired_rate_cancel_error());
             }
-            if let Err(error) = next_paired_startup_discard(stream, parked_startup, cancelled) {
+            if let Err(error) =
+                next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked)
+            {
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
+            }
+            if pair_parked_now() && stream.observations > 0 {
+                break;
             }
             attempts += 1;
         }
@@ -3459,7 +3507,8 @@ fn drain_until_both_ready<S: ValidatedStream>(
         // queue-refill stall; a ~1.2% early-delivery slope) both pass a
         // 15-delta window and both miss a 5-delta point sample; a genuinely
         // slow stream escalates to a miss here and takes the full path.
-        while stream.rate_window.count() < rate_amortization::CONTINUITY_PROBE_ESCALATED_DELTAS
+        while !pair_parked_now()
+            && stream.rate_window.count() < rate_amortization::CONTINUITY_PROBE_ESCALATED_DELTAS
             && attempts < MAX_RATE_FILL_ATTEMPTS
             && !stream.rate_window.meets_floor(
                 policy.floor_num(),
@@ -3470,9 +3519,14 @@ fn drain_until_both_ready<S: ValidatedStream>(
             if cancelled.load(Ordering::Acquire) {
                 return Err(paired_rate_cancel_error());
             }
-            if let Err(error) = next_paired_startup_discard(stream, parked_startup, cancelled) {
+            if let Err(error) =
+                next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked)
+            {
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
+            }
+            if pair_parked_now() && stream.observations > 0 {
+                break;
             }
             attempts += 1;
         }
@@ -3480,50 +3534,56 @@ fn drain_until_both_ready<S: ValidatedStream>(
         // below `CONTINUITY_PROBE_DELTAS` carries no continuity evidence (an
         // empty window meets the floor vacuously when every dequeue was
         // driver-marked error), so it must never admit (#1034).
-        if *parked_startup == 0
-            && stream.rate_window.count() >= rate_amortization::CONTINUITY_PROBE_DELTAS
-            && stream.rate_window.meets_floor(
-                policy.floor_num(),
-                policy.floor_den(),
-                policy.tolerance_percent(),
-            )
-        {
-            stream.health_admitted = true;
-            ready_count.fetch_add(1, Ordering::AcqRel);
-            reported = true;
-            irlume_common::dlog!(
-                "[rate-fill] concurrent probe admitted after {} deltas",
-                stream.rate_window.count()
-            );
-            stream.record_rate_evidence(
-                irlume_common::diagnostics::RateEvidenceDecision::ProbeAdmitted,
-                None,
-                collected_since,
-            );
-        } else {
-            // The escalated probe missed: this session is not delivering at
-            // floor, so the cached evidence is stale in the harmful
-            // direction. Drop it and re-establish from scratch. The measured
-            // window is logged because miss distance is the design input for
-            // any future widening.
-            let (num, den) = stream.rate_window.delivered_rate();
-            irlume_common::dlog!(
-                "[rate-fill] concurrent probe missed: {} deltas, rate {}/{} us (floor {}/{} @ {}%), max delta {} us",
-                stream.rate_window.count(),
-                num,
-                den,
-                policy.floor_num(),
-                policy.floor_den(),
-                policy.tolerance_percent(),
-                stream.rate_window.max_delta_us()
-            );
-            rate_amortization::invalidate(&key);
-            probe_missed = Some(stream.rate_window.count());
-            stream.rate_window.reset();
-            stream.clear_rate_evidence();
-            // The full window that follows is a new collection.
-            collected_since = std::time::Instant::now();
+        if !pair_parked_now() {
+            if *parked_startup == 0
+                && stream.rate_window.count() >= rate_amortization::CONTINUITY_PROBE_DELTAS
+                && stream.rate_window.meets_floor(
+                    policy.floor_num(),
+                    policy.floor_den(),
+                    policy.tolerance_percent(),
+                )
+            {
+                stream.health_admitted = true;
+                ready_count.fetch_add(1, Ordering::AcqRel);
+                reported = true;
+                irlume_common::dlog!(
+                    "[rate-fill] concurrent probe admitted after {} deltas",
+                    stream.rate_window.count()
+                );
+                stream.record_rate_evidence(
+                    irlume_common::diagnostics::RateEvidenceDecision::ProbeAdmitted,
+                    None,
+                    collected_since,
+                );
+            } else {
+                // The escalated probe missed: this session is not delivering at
+                // floor, so the cached evidence is stale in the harmful
+                // direction. Drop it and re-establish from scratch. The measured
+                // window is logged because miss distance is the design input for
+                // any future widening.
+                let (num, den) = stream.rate_window.delivered_rate();
+                irlume_common::dlog!(
+                    "[rate-fill] concurrent probe missed: {} deltas, rate {}/{} us (floor {}/{} @ {}%), max delta {} us",
+                    stream.rate_window.count(),
+                    num,
+                    den,
+                    policy.floor_num(),
+                    policy.floor_den(),
+                    policy.tolerance_percent(),
+                    stream.rate_window.max_delta_us()
+                );
+                rate_amortization::invalidate(&key);
+                probe_missed = Some(stream.rate_window.count());
+                stream.rate_window.reset();
+                stream.clear_rate_evidence();
+                // The full window that follows is a new collection.
+                collected_since = std::time::Instant::now();
+            }
         }
+    }
+    if !reported && pair_parked_now() && stream.observations > 0 {
+        ready_count.fetch_add(1, Ordering::AcqRel);
+        reported = true;
     }
     let mut attempts = 0usize;
     // Fill (bounded) plus the trailing drain while the twin finishes, itself
@@ -3533,11 +3593,16 @@ fn drain_until_both_ready<S: ValidatedStream>(
         if cancelled.load(Ordering::Acquire) {
             return Err(paired_rate_cancel_error());
         }
-        if let Err(error) = next_paired_startup_discard(stream, parked_startup, cancelled) {
+        if let Err(error) =
+            next_paired_startup_discard(stream, parked_startup, cancelled, pair_parked)
+        {
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        if !reported && stream.rate_window.ready() {
+        if !reported && pair_parked_now() && stream.observations > 0 {
+            ready_count.fetch_add(1, Ordering::AcqRel);
+            reported = true;
+        } else if !reported && !pair_parked_now() && stream.rate_window.ready() {
             ready_count.fetch_add(1, Ordering::AcqRel);
             reported = true;
             stream.record_rate_evidence(
@@ -3547,6 +3612,15 @@ fn drain_until_both_ready<S: ValidatedStream>(
             );
         }
         attempts += 1;
+    }
+    if pair_parked_now() {
+        if !reported || ready_count.load(Ordering::Acquire) < 2 {
+            cancelled.store(true, Ordering::Release);
+            return Err(std::io::Error::other(
+                "paired startup remained pending after the bounded preparation phase",
+            ));
+        }
+        return Ok(*parked_startup != 0);
     }
     // A probe-admitted session carries a partial window by design; the
     // per-frame sliding judgment governs from here, exactly as after the
@@ -6025,6 +6099,7 @@ impl RgbCamera {
             .with_rate_amortization(&self.device)
             .with_control(control),
             warmed: false,
+            ae_warmup_baseline: 0,
             progress: control.progress.clone(),
             _blc_restore: blc_restore,
             _session_slot: session_slot,
@@ -6270,6 +6345,10 @@ pub struct RgbSession<'a> {
     /// negotiates, and a plain re-assignment builds the new value first.
     stream: TrackedStream<SafeStream<'a>>,
     warmed: bool,
+    /// `stream.observations` at the start of this stream epoch (0 initially,
+    /// updated on `recover`), so `warm_up` counts frames already drained by
+    /// `establish_pair_rate` without skipping warm-up after stream recovery.
+    ae_warmup_baseline: u64,
     /// Per-window heartbeat for the lazy warm-up (#336); owned, not borrowed,
     /// so holding a session never freezes the caller's other borrows.
     progress: Progress,
@@ -6331,6 +6410,7 @@ impl<'a> RgbSession<'a> {
         if let Some(restore) = self._blc_restore.as_mut() {
             restore.producer = Some(self.stream.producer());
         }
+        self.ae_warmup_baseline = self.stream.observations;
         self.warmed = false;
         Ok(())
     }
@@ -6373,8 +6453,18 @@ impl<'a> RgbSession<'a> {
         let device = self.cam.device.clone();
         let progress = self.progress.clone();
         let warmup_started = std::time::Instant::now();
-        warm_up_stream(&device, &mut self.stream, &progress)?;
-        for _ in 0..self.cam.ae_warmup {
+        let mut observed = self
+            .stream
+            .observations
+            .saturating_sub(self.ae_warmup_baseline);
+        if observed == 0 {
+            warm_up_stream(&device, &mut self.stream, &progress)?;
+            observed = self
+                .stream
+                .observations
+                .saturating_sub(self.ae_warmup_baseline);
+        }
+        for _ in 0..remaining_ae_warmup_discards(self.cam.ae_warmup, observed) {
             self.cam
                 .lease
                 .require_endpoint(&device)
@@ -12422,6 +12512,26 @@ mod tests {
     mod sequential_batch_tests {
         include!("sequential_batch_tests.rs");
     }
+    #[test]
+    fn remaining_ae_warmup_discards_skips_frames_already_observed_in_epoch() {
+        // Standalone one-shot RGB after warm_up_stream (1 frame observed): still
+        // owes the full ae_warmup count (6 default, 14 BRIO 800x600).
+        assert_eq!(remaining_ae_warmup_discards(AE_WARMUP, 1), AE_WARMUP);
+        assert_eq!(
+            remaining_ae_warmup_discards(BRIO_RGB_AE_WARMUP, 1),
+            BRIO_RGB_AE_WARMUP
+        );
+        // Hot concurrent 5-delta probe (start_rgb_before_ir + 5 = 6 observed):
+        // only the remaining gap to 1 + ae_warmup is owed.
+        assert_eq!(remaining_ae_warmup_discards(AE_WARMUP, 6), 1);
+        assert_eq!(remaining_ae_warmup_discards(BRIO_RGB_AE_WARMUP, 6), 9);
+        // Cold concurrent 30-delta fill (31+ observed): zero extra discards.
+        assert_eq!(remaining_ae_warmup_discards(AE_WARMUP, 31), 0);
+        assert_eq!(remaining_ae_warmup_discards(BRIO_RGB_AE_WARMUP, 31), 0);
+        // Unprimed (0 observed) saturates cleanly at 1 + ae_warmup.
+        assert_eq!(remaining_ae_warmup_discards(AE_WARMUP, 0), 1 + AE_WARMUP);
+    }
+
     #[test]
     fn brio_rgb_request_prefers_800x600_only_on_usb3_uvc_brio_yuyv() {
         let brio = || uvc_descriptor::FdCameraContext {

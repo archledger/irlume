@@ -130,6 +130,7 @@ For changes by version and historical measurements, see the
 
 Hardware reports from laptops with IR cameras, working or not, are the most
 useful contribution right now:
+[Discussions](https://github.com/archledger/irlume/discussions) ·
 [Issues](https://github.com/archledger/irlume/issues) ·
 [Security](.github/SECURITY.md)
 

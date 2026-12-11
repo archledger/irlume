@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright the irlume contributors.
-"""Check the issue chooser's config and the curated documents' links.
+"""Check the issue chooser's config, discussion forms, and curated links.
 
 .github/ISSUE_TEMPLATE/config.yml decides what the issue chooser offers,
-and a YAML mistake there changes what reporters see while everything else
-stays green. The curated documents tell people where to go, so one that
-links a repository feature which is turned off leads them to a page that
-accepts nothing: Discussions was turned off after #1347. The check runs
-against the repository's real files and tests itself with fixtures: no
-network, no repository changes.
+and .github/DISCUSSION_TEMPLATE/*.yml defines the discussion category forms;
+a YAML mistake there changes what reporters see while everything else stays
+green. The curated documents tell people where to go, so one that links a
+repository feature which is turned off (such as the wiki) leads them to a
+page that accepts nothing. The check runs against the repository's real files
+and tests itself with fixtures: no network, no repository changes.
 
 The pinned tool and model downloads in CI also live here (#1470). curl's
 --retry alone retries only a timeout and HTTP 408, 429, 500, 502, 503, 504,
@@ -46,12 +46,12 @@ except ImportError:
 
 # Links to repository features that are turned off. A curated document
 # carrying one points people at a page GitHub shows as unavailable.
-# Discussions went off after #1347; add a URL when another feature goes,
-# drop one when a feature returns. Both schemes are listed: an http link
-# reaches the same unavailable page.
+# Discussions returned on 2026-12-11; Wiki remains turned off. Add a URL
+# when another feature goes, drop one when a feature returns. Both schemes
+# are listed: an http link reaches the same unavailable page.
 TURNED_OFF_URLS = (
-    'https://github.com/archledger/irlume/discussions',
-    'http://github.com/archledger/irlume/discussions',
+    'https://github.com/archledger/irlume/wiki',
+    'http://github.com/archledger/irlume/wiki',
 )
 
 # Dated records and individual ADRs are archives, not directions.
@@ -63,12 +63,13 @@ CURATED_DOCUMENTS = ('README.md', 'docs/README.md', '.github/pull_request_templa
 
 
 def curated_documents(root=ROOT):
-    """Read current guides, community files, and both kinds of issue template."""
+    """Read current guides, community files, issue templates, and discussion forms."""
     paths = [root / name for name in CURATED_DOCUMENTS]
     for section in DOC_SECTIONS:
         paths += sorted((root / 'docs' / section).glob('*.md'))
     paths += sorted((root / '.github/ISSUE_TEMPLATE').glob('*.md'))
     paths += sorted((root / '.github/ISSUE_TEMPLATE').glob('*.yml'))
+    paths += sorted((root / '.github/DISCUSSION_TEMPLATE').glob('*.yml'))
     return paths
 
 
@@ -109,6 +110,64 @@ def config_problems(text, where='config.yml'):
     return problems
 
 
+def discussion_form_problems(text, where='discussion.yml'):
+    """Shape problems of a GitHub Discussion category form, [] when valid."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        return [f'{where}: not valid YAML: {str(error).splitlines()[0]}']
+    if not isinstance(data, dict):
+        return [f'{where}: expected a mapping at the top level']
+    problems = []
+    extra = set(data.keys()) - {'body', 'title', 'labels'}
+    if extra:
+        problems.append(f'{where}: unexpected top-level keys: {sorted(extra)}')
+    body = data.get('body')
+    if not isinstance(body, list) or not body:
+        problems.append(f'{where}: body must be a non-empty list')
+        return problems
+    non_md = 0
+    seen_ids = set()
+    for idx, item in enumerate(body, 1):
+        if not isinstance(item, dict):
+            problems.append(f'{where}: item {idx} must be a mapping')
+            continue
+        kind = item.get('type')
+        attrs = item.get('attributes')
+        if kind == 'markdown':
+            if not isinstance(attrs, dict) or not isinstance(attrs.get('value'), str) or not attrs['value'].strip():
+                problems.append(f'{where}: markdown item {idx} needs non-empty attributes.value')
+        elif kind in {'input', 'textarea', 'dropdown', 'checkboxes'}:
+            non_md += 1
+            field_id = item.get('id')
+            if not isinstance(field_id, str) or not field_id.strip():
+                problems.append(f'{where}: item {idx} ({kind}) needs non-empty id')
+            elif field_id in seen_ids:
+                problems.append(f'{where}: duplicate id {field_id!r}')
+            else:
+                seen_ids.add(field_id)
+            if not isinstance(attrs, dict) or not isinstance(attrs.get('label'), str) or not attrs['label'].strip():
+                problems.append(f'{where}: item {idx} ({kind}) needs non-empty attributes.label')
+            elif kind == 'dropdown':
+                opts = attrs.get('options')
+                if not isinstance(opts, list) or not opts or not all(isinstance(o, str) and o.strip() for o in opts):
+                    problems.append(f'{where}: item {idx} (dropdown) needs non-empty string attributes.options')
+                elif len(set(opts)) != len(opts):
+                    problems.append(f'{where}: item {idx} (dropdown) options must be distinct')
+            elif kind == 'checkboxes':
+                opts = attrs.get('options')
+                if not isinstance(opts, list) or not opts or not all(
+                    isinstance(o, dict) and isinstance(o.get('label'), str) and o['label'].strip()
+                    for o in opts
+                ):
+                    problems.append(f'{where}: item {idx} (checkboxes) needs non-empty attributes.options with labels')
+        else:
+            problems.append(f'{where}: item {idx} has unknown type {kind!r}')
+    if non_md == 0:
+        problems.append(f'{where}: body must contain at least one non-markdown field')
+    return problems
+
+
 def turned_off_links(text):
     """The turned-off feature URLs that appear in `text`, subpages included."""
     return [url for url in TURNED_OFF_URLS if url in text]
@@ -119,6 +178,32 @@ class ConfigShape(unittest.TestCase):
     def test_the_repositorys_config_has_the_documented_shape(self):
         self.assertEqual(config_problems(CHOOSER.read_text(),
                                          str(CHOOSER.relative_to(ROOT))), [])
+
+    def test_discussion_forms_have_the_documented_shape(self):
+        forms = sorted((ROOT / '.github/DISCUSSION_TEMPLATE').glob('*.yml'))
+        self.assertTrue(forms, 'expected at least one discussion category form')
+        for form in forms:
+            with self.subTest(form.name):
+                self.assertEqual(
+                    discussion_form_problems(form.read_text(), str(form.relative_to(ROOT))),
+                    [],
+                )
+
+    def test_a_broken_discussion_form_is_refused(self):
+        cases = {
+            'bad yaml': 'body:\n  - type: input\n   id: x\n',
+            'unexpected top-level key': 'name: Q&A\nbody:\n  - type: input\n    id: q\n    attributes:\n      label: Q\n',
+            'markdown only': 'body:\n  - type: markdown\n    attributes:\n      value: Hi\n',
+            'duplicate id': ('body:\n'
+                             '  - type: input\n    id: a\n    attributes:\n      label: A\n'
+                             '  - type: input\n    id: a\n    attributes:\n      label: B\n'),
+            'empty dropdown': ('body:\n'
+                               '  - type: dropdown\n    id: d\n    attributes:\n'
+                               '      label: D\n      options: []\n'),
+        }
+        for what, text in cases.items():
+            with self.subTest(what):
+                self.assertNotEqual(discussion_form_problems(text, 'fixture.yml'), [])
 
     def test_a_minimal_config_passes(self):
         self.assertEqual(config_problems('blank_issues_enabled: true\n'), [])
@@ -183,17 +268,18 @@ class CuratedLinks(unittest.TestCase):
                 self.assertEqual(turned_off_links(path.read_text()), [])
 
     def test_a_link_to_a_turned_off_feature_is_found(self):
-        page = ('Questions and setup help live at\n'
-                'https://github.com/archledger/irlume/discussions.')
+        page = ('Setup guides live at\n'
+                'https://github.com/archledger/irlume/wiki.')
         self.assertEqual(turned_off_links(page), [TURNED_OFF_URLS[0]])
-        subpage = 'https://github.com/archledger/irlume/discussions/new'
+        subpage = 'https://github.com/archledger/irlume/wiki/Setup'
         self.assertEqual(turned_off_links(subpage), [TURNED_OFF_URLS[0]])
         # The plain-http spelling reaches the same unavailable page.
-        insecure = 'see http://github.com/archledger/irlume/discussions'
+        insecure = 'see http://github.com/archledger/irlume/wiki'
         self.assertEqual(turned_off_links(insecure), [TURNED_OFF_URLS[1]])
         self.assertEqual(turned_off_links('https://github.com/archledger/irlume/issues'), [])
-        self.assertEqual(turned_off_links('https://github.com/another/project/discussions'), [])
-        self.assertEqual(turned_off_links('http://github.com/another/project/discussions'), [])
+        self.assertEqual(turned_off_links('https://github.com/archledger/irlume/discussions'), [])
+        self.assertEqual(turned_off_links('https://github.com/another/project/wiki'), [])
+        self.assertEqual(turned_off_links('http://github.com/another/project/wiki'), [])
 
 
 # Every pinned download, by file, with the retry options it must keep. A new

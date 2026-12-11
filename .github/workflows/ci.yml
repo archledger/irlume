@@ -842,14 +842,15 @@ jobs:
           python3 -c 'import yaml' 2>/dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends python3-yaml; }
           python3 scripts/ci/test-auto-label.py
 
-      # The issue chooser (.github/ISSUE_TEMPLATE/config.yml) and the curated
-      # documents: a YAML mistake in the chooser changes what reporters see
-      # while everything else stays green, and a link to a repository feature
-      # that is turned off (GitHub Discussions, off since #1347) leads people
-      # to a page that accepts nothing. It also pins the retry options of the
-      # pinned tool and model downloads and runs them against a loopback
-      # server (#1470). The step checks the repository's real files: fixtures
-      # only, no network.
+      # The issue chooser (.github/ISSUE_TEMPLATE/config.yml), discussion
+      # category forms (.github/DISCUSSION_TEMPLATE/*.yml), and the curated
+      # documents: a YAML mistake in a chooser or form changes what reporters
+      # see while everything else stays green, and a link to a repository
+      # feature that is turned off (such as the wiki) leads people to a page
+      # that accepts nothing. It also pins the retry options of the pinned
+      # tool and model downloads and runs them against a loopback server
+      # (#1470). The step checks the repository's real files: fixtures only,
+      # no network.
       - name: Issue chooser and curated links (fixtures only, no network)
         run: |
           set -euo pipefail

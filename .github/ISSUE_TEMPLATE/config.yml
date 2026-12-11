@@ -11,3 +11,9 @@ contact_links:
       Report it privately here, or by the e-mail address in .github/SECURITY.md.
       Not a security problem, and not sure it is a bug? Open a blank issue;
       a report in your own words is fine.
+  - name: Questions, setup help, working hardware reports, or ideas
+    url: https://github.com/archledger/irlume/discussions
+    about: >-
+      Ask in Q&A, share working camera/distro setups in Hardware & Distros, or
+      propose features in Ideas & Feedback. Never post security problems,
+      passwords, template files, or photos.

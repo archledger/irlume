@@ -1,0 +1,63 @@
+body:
+  - type: markdown
+    attributes:
+      # Folded on purpose: GitHub shows every newline of this text as a line
+      # break, so a paragraph is one folded line, and two blank lines
+      # separate paragraphs.
+      value: >
+        **Security problem, or not sure?** Never post a spoof bypass,
+        credentials, captures, embeddings, template files, `irlume trace`
+        files, photos of yourself, or the output of `irlume identify` or
+        `irlume status` here. Report security problems privately:
+        https://github.com/archledger/irlume/security/advisories/new.
+
+
+        Use **Hardware & Distros** to share working or partially working
+        laptop, camera, and distro setups that are not bugs. For misbehaving
+        hardware, use the
+        [Hardware report](https://github.com/archledger/irlume/issues/new?template=hardware-report.yml)
+        issue template instead.
+  - type: input
+    id: machine
+    attributes:
+      label: Machine and camera
+      description: Laptop or camera model, plus USB ID (`lsusb | grep -i cam`)
+      placeholder: "ASUS Zenbook S 14, 04f2:b6d9"
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distro, kernel, and desktop
+      description: Distribution, kernel (`uname -r`), desktop environment, and display manager
+      placeholder: "Arch Linux, 6.19, KDE Plasma (Wayland, Plasma Login)"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: irlume version and install channel
+      placeholder: "0.17.1, AUR"
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Result
+      options:
+        - Works (concurrent RGB+IR)
+        - Works (sequential RGB+IR)
+        - Works (RGB-only screen unlock)
+        - Partial (notes below)
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes and sanitized diagnostics
+      description: >
+        Mention `irlume camera-tune` result, optional `irlume camera census
+        --json`, lock-screen/login behavior, and any setup notes. Never paste
+        face-match scores, template files, or photos.
+    validations:
+      required: true

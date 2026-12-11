@@ -7,7 +7,14 @@ body:
       value: >
         **Security problem, or not sure?** Do not post security issues publicly.
         Report privately at
-        https://github.com/archledger/irlume/security/advisories/new.
+        https://github.com/archledger/irlume/security/advisories/new (or by the
+        e-mail address in
+        [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
+
+
+        Never paste or attach passwords, recovery passphrases, keyring tokens,
+        captures, embeddings, template files, `irlume trace` files, photos of
+        yourself, or the output of `irlume identify` or `irlume status`.
 
 
         Use **Ideas & Feedback** for feature proposals, UX or error-message

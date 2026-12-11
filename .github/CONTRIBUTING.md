@@ -9,7 +9,10 @@ Ways to help, in rough order of usefulness right now:
 - **Hardware reports** from laptops and webcams with IR sensors, working or
   not. These feed [`docs/reference/HARDWARE.md`](../docs/reference/HARDWARE.md), which is generated
   from measured evidence, and they shape which capture paths get fixed next.
-  Use the *Hardware report* issue template.
+  Use the *Hardware report* issue template for misbehaving hardware, or the
+  **Hardware & Distros** category in
+  [Discussions](https://github.com/archledger/irlume/discussions/categories/hardware-distros)
+  for working or partial setups.
 - **Bug reports** with the file `irlume support-report` writes, camera model,
   distro and package. Use the *Bug report* issue template; the more of its
   fields you fill, the faster the triage.
@@ -17,9 +20,10 @@ Ways to help, in rough order of usefulness right now:
   the ground rules below.
 - **Packaging**: the Fedora, Arch, Debian/PPA, and Nix lanes live under
   `packaging/` and `nix/`; distro-specific fixes are welcome there.
-- **Questions and triage**: setup questions and design talk happen in
-  [issues](https://github.com/archledger/irlume/issues); answering other
-  people's questions there is a real contribution.
+- **Questions and triage**: setup questions, working hardware notes, and design
+  talk happen in [Discussions](https://github.com/archledger/irlume/discussions)
+  (confirmed bugs stay in [issues](https://github.com/archledger/irlume/issues));
+  answering other people's questions there is a real contribution.
 
 How the project is run (who merges, how releases are signed and published) is
 documented in [`GOVERNANCE.md`](GOVERNANCE.md).

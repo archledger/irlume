@@ -3443,6 +3443,9 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<bool> {
     use std::sync::atomic::Ordering;
+    let start_sound_observations = stream.sound_observations;
+    let observed_sound_in_pass =
+        |s: &TrackedStream<S>| s.sound_observations > start_sound_observations;
     let pair_parked_now = || pair_parked.is_some_and(|flag| flag.load(Ordering::Acquire));
     // Flush the STREAMON transient (per role, measured; see
     // [`rate_gate::startup_flush`]); its delivery pattern would poison the
@@ -3457,7 +3460,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        if pair_parked_now() && stream.sound_observations > 0 {
+        if pair_parked_now() && observed_sound_in_pass(stream) {
             break;
         }
     }
@@ -3501,7 +3504,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            if pair_parked_now() && stream.sound_observations > 0 {
+            if pair_parked_now() && observed_sound_in_pass(stream) {
                 break;
             }
             attempts += 1;
@@ -3531,7 +3534,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 cancelled.store(true, Ordering::Release);
                 return Err(error);
             }
-            if pair_parked_now() && stream.sound_observations > 0 {
+            if pair_parked_now() && observed_sound_in_pass(stream) {
                 break;
             }
             attempts += 1;
@@ -3587,7 +3590,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             }
         }
     }
-    if !reported && pair_parked_now() && stream.sound_observations > 0 {
+    if !reported && pair_parked_now() && observed_sound_in_pass(stream) {
         ready_count.fetch_add(1, Ordering::AcqRel);
         reported = true;
     }
@@ -3605,7 +3608,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             cancelled.store(true, Ordering::Release);
             return Err(error);
         }
-        if !reported && pair_parked_now() && stream.sound_observations > 0 {
+        if !reported && pair_parked_now() && observed_sound_in_pass(stream) {
             ready_count.fetch_add(1, Ordering::AcqRel);
             reported = true;
         } else if !reported && !pair_parked_now() && stream.rate_window.ready() {
@@ -3620,7 +3623,10 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
         attempts += 1;
     }
     if pair_parked_now() {
-        if !reported || ready_count.load(Ordering::Acquire) < 2 {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(paired_rate_cancel_error());
+        }
+        if !reported {
             cancelled.store(true, Ordering::Release);
             return Err(std::io::Error::other(
                 "paired startup remained pending after the bounded preparation phase",
@@ -12543,6 +12549,59 @@ mod tests {
         assert_eq!(stream.observations, 4);
         assert_eq!(stream.sound_observations, 1);
         assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn paired_startup_parked_ready_companion_does_not_cancel_slow_twin() {
+        let frames = u32::try_from(MAX_RATE_FILL_ATTEMPTS * 2 + 16).unwrap();
+        let mut stream = rate_fill_fixture(contracts::StreamRole::Rgb, frames, 66_667);
+        // Simulate prior observations before this pass; pass must still observe
+        // a fresh sound frame and must not cancel or mask a slower twin when
+        // its trailing drain budget ends first.
+        stream.sound_observations = 6;
+        let ready = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let pair_parked = std::sync::atomic::AtomicBool::new(true);
+        let saw_park = drain_until_both_ready_with_parked(
+            &mut stream,
+            &ready,
+            &cancelled,
+            &mut 0,
+            Some(&pair_parked),
+        )
+        .expect("ready companion must not fail or cancel a slower twin");
+        assert!(!saw_park);
+        assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
+        assert!(stream.sound_observations > 6);
+    }
+
+    #[test]
+    fn paired_startup_parked_unready_stream_fails_closed_when_budget_exhausted() {
+        let frames = u32::try_from(MAX_RATE_FILL_ATTEMPTS * 2 + 16).unwrap();
+        for prior_sound in [0_u64, 6] {
+            let mut stream = rate_fill_fixture(contracts::StreamRole::Rgb, frames, 66_667);
+            stream.sound_observations = prior_sound;
+            for frame in &mut stream.stream_mut().unwrap().metadata {
+                frame.flags =
+                    v4l::buffer::Flags::from(frame.flags.bits() | v4l::buffer::Flags::ERROR.bits());
+            }
+            let ready = std::sync::atomic::AtomicUsize::new(1);
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let pair_parked = std::sync::atomic::AtomicBool::new(true);
+            let error = drain_until_both_ready_with_parked(
+                &mut stream,
+                &ready,
+                &cancelled,
+                &mut 0,
+                Some(&pair_parked),
+            )
+            .expect_err("stream with zero pass-local sound frames must fail closed");
+            assert!(error.to_string().contains("remained pending"), "{error}");
+            assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 1);
+            assert_eq!(stream.sound_observations, prior_sound);
+        }
     }
 
     #[test]

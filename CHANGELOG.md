@@ -18,6 +18,16 @@ All notable changes to irlume are documented here. This project adheres to
   Issues, and `scripts/ci/test-github-hygiene.py` now checks Wiki as the
   turned-off feature and validates discussion category forms.
 
+### Fixed
+
+- Frame illumination metadata no longer requires Microsoft metadata items
+  to be a multiple of eight bytes long. On a camera that sends an item of
+  another size, for example the ASUS Zenbook 14 UX3404VA (3277:0033) with
+  a 12-byte vendor item before every FrameIllumination record, no frame
+  was classified, `irlume camera diagnostics` reported 0 classified frames
+  and `irlume camera-tune` always ended `MissingProvenance`, keeping
+  capture sequential.
+
 ## [0.17.1] - 2026-12-11
 
 ### Changed

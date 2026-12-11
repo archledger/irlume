@@ -36,6 +36,13 @@ All notable changes to irlume are documented here. This project adheres to
   authentication and enrollment, preventing single-VideoControl-interface
   startup races on cameras such as the Logitech BRIO 4K.
 
+- Concurrent RGB+IR startup no longer discards redundant RGB AE warm-up frames
+  already drained during `establish_pair_rate`, and ends the parked-buffer
+  preparation pass as soon as both streams have observed a sound frame before
+  revoking both admissions and running the full post-park 30-delta fill (saving
+  redundant startup frames on slow-RGB pairs and cold-start cameras; ADR-0021
+  amendment 2026-12-11, #1399).
+
 - `packaging/arch/build-arch-container.sh` builds the Arch release packages
   (`irlume` and `irlume-kcm`) from `packaging/arch/PKGBUILD` inside a clean,
   digest-pinned `archlinux:base-devel` container under `/build`, with a real

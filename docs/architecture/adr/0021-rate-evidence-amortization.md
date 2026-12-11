@@ -159,3 +159,16 @@ remain out of scope here: a fill-time hard fault returned from
 `next_discarded` and a fill-time `observe_success` failure (also
 `next_discarded`) do not invalidate the amortization entry. Neither was
 introduced by this change.
+
+## Amendment 2026-12-11: end parked preparation once both streams observe a sound frame
+
+Amends the 2026-10-05 parked-buffer preparation phase: when either stream
+handles a pre-observation `Parked` return during the paired preparation phase,
+both preparation windows are unconditionally revoked before the fresh post-park
+fill. Waiting for a full 30-delta preparation pass before discarding it doubles
+startup time on slow-RGB cameras (measured at ~8.6 s on a 7.46 fps RGB stream in
+#1399). Once any `Parked` buffer has been handled in the preparation pass and
+both streams have observed at least one sound (non-corrupt, successfully
+delivered) frame, the preparation pass exits early without admitting probes or
+recording completions; both streams are still revoked before the fresh pass owes
+the full 30-delta post-park window on both sides.

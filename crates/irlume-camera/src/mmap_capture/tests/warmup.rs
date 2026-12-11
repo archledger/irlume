@@ -398,6 +398,76 @@ fn paired_startup_native_parallel_fill_keeps_two_clean_original_windows() {
 }
 
 #[test]
+fn paired_startup_parked_exits_preparation_early_before_fresh_full_window() {
+    let _guard = crate::testenv::env_lock();
+    let _environment = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    for (role, errors) in [
+        (crate::contracts::StreamRole::Rgb, 1),
+        (crate::contracts::StreamRole::Ir, 1),
+        (crate::contracts::StreamRole::Ir, 2),
+    ] {
+        let fake = Arc::new(Mutex::new(FakeIo::default()));
+        fake.lock().unwrap().next_flags = vec![0x2040; errors].into();
+        let dev = Device::with_path("/dev/null").unwrap();
+        let control = CaptureControl::with_progress(crate::no_progress());
+        let mut stream = open(State::new(&fake), &dev, &control);
+        stream.rate_config = crate::rate_gate::StreamRateConfig::new(role, interval(), interval());
+        let key = crate::rate_amortization::Key::new("early-exit-park-cache", role);
+        crate::rate_amortization::record_completion(key.clone());
+        stream.amort_key = Some(key.clone());
+
+        // Pass 1 (allow_early_exit_on_park): companion is already past startup
+        // (ready = 1), so this stream exits preparation right after consuming
+        // its parked startup buffer(s) and observing one sound frame, instead
+        // of burning a full 30-delta pass only to revoke it.
+        let ready = AtomicUsize::new(1);
+        let cancelled = AtomicBool::new(false);
+        let pair_parked = AtomicBool::new(false);
+        let mut parked_count = 0;
+        let saw_park = crate::drain_until_both_ready_with_parked(
+            &mut stream,
+            &ready,
+            &cancelled,
+            &mut parked_count,
+            Some(&pair_parked),
+        )
+        .expect("parked preparation must exit after first sound frame");
+        assert!(saw_park);
+        assert!(pair_parked.load(Ordering::Acquire));
+        assert_eq!(parked_count, errors as u32);
+        assert_eq!(stream.observations, 1);
+        assert_eq!(stream.sound_observations, 1);
+        assert_eq!(stream.rate_window.count(), 0);
+        assert!(!stream.health_admitted);
+        assert_eq!(ready.load(Ordering::Acquire), 2);
+        assert_eq!(calls(&fake, "DQBUF"), errors + 1);
+
+        // Revoke preparation and run Pass 2 (early_exit = None): owes a full
+        // fresh post-park 30-delta window (plus IR's 5-frame flush).
+        crate::invalidate_paired_rate_admission(&mut stream);
+        let ready2 = AtomicUsize::new(1);
+        let mut parked2 = 0;
+        let saw_park2 = crate::drain_until_both_ready_with_parked(
+            &mut stream,
+            &ready2,
+            &cancelled,
+            &mut parked2,
+            None,
+        )
+        .expect("fresh post-park pass must establish a full 30-delta window");
+        crate::rate_amortization::invalidate(&key);
+        assert!(!saw_park2);
+        assert_eq!(parked2, 0);
+        assert_eq!(stream.rate_window.count(), 30);
+        assert_eq!(stream.rate_window.span_us(), 30_000);
+        assert!(!stream.health_admitted);
+        let expected_total = 1 + crate::rate_gate::startup_flush(role) as u64 + 31;
+        assert_eq!(stream.observations, expected_total);
+        assert_eq!(stream.sound_observations, expected_total);
+    }
+}
+
+#[test]
 fn paired_startup_native_park_revokes_both_cached_pair_admissions() {
     let _guard = crate::testenv::env_lock();
     let _environment = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
@@ -458,18 +528,20 @@ fn paired_startup_native_park_revokes_both_cached_pair_admissions() {
             crate::rate_amortization::invalidate(key);
         }
         result.unwrap();
-        for stream in [&rgb, &ir] {
+        for (stream, min_observations) in [(&rgb, 32), (&ir, 37)] {
             assert!(
                 !stream.health_admitted,
                 "a companion probe cannot survive paired startup invalidation"
             );
             assert_eq!(stream.rate_window.count(), 30);
             assert_eq!(stream.rate_window.span_us(), 30_000);
-            // Both have collected a wholly fresh window AFTER an initial
-            // preparation phase; old/partial readiness cannot finish this pair.
+            // Both have collected a wholly fresh 30-delta window AFTER the
+            // parked preparation phase; cached probes cannot survive.
             assert!(
-                stream.observations >= 62,
-                "fresh phase must replace both prior windows"
+                stream.observations >= min_observations,
+                "fresh phase must replace both prior windows (got {} < {})",
+                stream.observations,
+                min_observations
             );
         }
         for index in 0..errors {

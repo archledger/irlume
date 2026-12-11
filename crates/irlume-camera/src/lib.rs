@@ -12579,26 +12579,29 @@ mod tests {
     #[test]
     fn paired_startup_parked_unready_stream_fails_closed_when_budget_exhausted() {
         let frames = u32::try_from(MAX_RATE_FILL_ATTEMPTS * 2 + 16).unwrap();
-        let mut stream = rate_fill_fixture(contracts::StreamRole::Rgb, frames, 66_667);
-        for frame in &mut stream.stream_mut().unwrap().metadata {
-            frame.flags =
-                v4l::buffer::Flags::from(frame.flags.bits() | v4l::buffer::Flags::ERROR.bits());
+        for prior_sound in [0_u64, 6] {
+            let mut stream = rate_fill_fixture(contracts::StreamRole::Rgb, frames, 66_667);
+            stream.sound_observations = prior_sound;
+            for frame in &mut stream.stream_mut().unwrap().metadata {
+                frame.flags =
+                    v4l::buffer::Flags::from(frame.flags.bits() | v4l::buffer::Flags::ERROR.bits());
+            }
+            let ready = std::sync::atomic::AtomicUsize::new(1);
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let pair_parked = std::sync::atomic::AtomicBool::new(true);
+            let error = drain_until_both_ready_with_parked(
+                &mut stream,
+                &ready,
+                &cancelled,
+                &mut 0,
+                Some(&pair_parked),
+            )
+            .expect_err("stream with zero pass-local sound frames must fail closed");
+            assert!(error.to_string().contains("remained pending"), "{error}");
+            assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 1);
+            assert_eq!(stream.sound_observations, prior_sound);
         }
-        let ready = std::sync::atomic::AtomicUsize::new(1);
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let pair_parked = std::sync::atomic::AtomicBool::new(true);
-        let error = drain_until_both_ready_with_parked(
-            &mut stream,
-            &ready,
-            &cancelled,
-            &mut 0,
-            Some(&pair_parked),
-        )
-        .expect_err("stream with zero sound frames must fail closed when budget expires");
-        assert!(error.to_string().contains("remained pending"), "{error}");
-        assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 1);
-        assert_eq!(stream.sound_observations, 0);
     }
 
     #[test]

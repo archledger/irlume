@@ -16,10 +16,11 @@ or the e-mail address in SECURITY.md.
 Anything else: https://github.com/archledger/irlume/issues/new/choose
 ```
 
-As links: [report privately][private] or [open an issue][issues].
+As links: [report privately][private], [open an issue][issues], or [start a discussion][discussions] (for setup help, working hardware notes, or ideas).
 
 [private]: https://github.com/archledger/irlume/security/advisories/new
 [issues]: https://github.com/archledger/irlume/issues/new/choose
+[discussions]: https://github.com/archledger/irlume/discussions
 
 The maintainer never asks for:
 

@@ -1,0 +1,62 @@
+body:
+  - type: markdown
+    attributes:
+      # Folded on purpose: GitHub shows every newline of this text as a line
+      # break, so a paragraph is one folded line, and two blank lines
+      # separate paragraphs.
+      value: >
+        **Security problem, or not sure?** If a photo, video, mask or another
+        person got in, face sign-in worked without your face, or face data was
+        exposed, do not post it publicly. Report it privately:
+        https://github.com/archledger/irlume/security/advisories/new (or by the
+        e-mail address in
+        [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
+
+
+        Use **Q&A** for setup help, PAM, distro, desktop, or TPM questions. For
+        a confirmed bug or misbehaving hardware, open an
+        [Issue](https://github.com/archledger/irlume/issues/new/choose) instead.
+
+
+        Never paste or attach passwords, recovery passphrases, keyring tokens,
+        captures, embeddings, template files, `irlume trace` files, photos of
+        yourself, or the output of `irlume identify` or `irlume status`. When
+        sharing diagnostics, prefer the share-safe file produced by
+        `irlume support-report` (run as your normal user, never with `sudo`),
+        and attach it in the "Question" box below since the diagnostics box
+        takes text only.
+  - type: input
+    id: version
+    attributes:
+      label: irlume version and install channel
+      description: "`irlume version` and how you installed (Copr, PPA, .deb, AUR, Nix, or source); leave blank if asking before installing"
+      placeholder: "0.17.1, Fedora Copr"
+    validations:
+      required: false
+  - type: input
+    id: distro
+    attributes:
+      label: Distro and desktop
+      description: Distribution, desktop environment, and display manager (if relevant)
+      placeholder: "Fedora 44 KDE (Wayland, Plasma Login)"
+    validations:
+      required: false
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: >
+        What are you trying to do, what have you tried, and where did you get
+        stuck? Attach a share-safe `irlume support-report` file here if useful.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Pasted diagnostics (optional)
+      description: >
+        Text output such as `irlume doctor` (replace your account name and any
+        second-camera serial number before pasting if you prefer).
+      render: text
+    validations:
+      required: false

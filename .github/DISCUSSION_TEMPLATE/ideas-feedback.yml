@@ -1,0 +1,38 @@
+body:
+  - type: markdown
+    attributes:
+      # Folded on purpose: GitHub shows every newline of this text as a line
+      # break, so a paragraph is one folded line, and two blank lines
+      # separate paragraphs.
+      value: >
+        **Security problem, or not sure?** Do not post security issues publicly.
+        Report privately at
+        https://github.com/archledger/irlume/security/advisories/new (or by the
+        e-mail address in
+        [SECURITY.md](https://github.com/archledger/irlume/blob/main/.github/SECURITY.md)).
+
+
+        Never paste or attach passwords, recovery passphrases, keyring tokens,
+        captures, embeddings, template files, `irlume trace` files, photos of
+        yourself, or the output of `irlume identify` or `irlume status`.
+
+
+        Use **Ideas & Feedback** for feature proposals, UX or error-message
+        improvements, and design discussion before opening an issue or pull
+        request. Remember irlume's three non-negotiable invariants:
+        authentication correctness, working password fallback, and biometric
+        privacy.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What is hard, confusing, or missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Idea or suggestion
+      description: How would you like it to work (optional if you just want to flag the problem)?
+    validations:
+      required: false

@@ -5,6 +5,19 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- GitHub Discussions is re-enabled with category forms under
+  `.github/DISCUSSION_TEMPLATE/` (`q-a.yml`, `hardware-distros.yml`, and
+  `ideas-feedback.yml`), each opening with private security reporting and
+  biometric privacy warnings. The issue chooser
+  (`.github/ISSUE_TEMPLATE/config.yml`, keeping the private security contact
+  link first), `.github/SUPPORT.md`, `.github/CONTRIBUTING.md`,
+  `.github/GOVERNANCE.md`, and `README.md` route setup questions, working
+  hardware notes, and proposals to Discussions while keeping confirmed bugs in
+  Issues, and `scripts/ci/test-github-hygiene.py` now checks Wiki as the
+  turned-off feature and validates discussion category forms.
+
 ## [0.17.1] - 2026-12-11
 
 ### Changed

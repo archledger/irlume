@@ -274,6 +274,40 @@ echo "== staged layout check enumerates every non-directory entry =="
 check "staged layout find lists all non-directory entries" \
   "$(grep -c -F "find \"\$ARCHIVE\" ! -type d" "$inner")" 1
 
+echo "== pip installs are hash-pinned =="
+req="$root/scripts/ort-runtime-requirements.txt"
+check "requirements file exists beside build-ort-runtime.sh" "$([ -r "$req" ] && echo 1 || echo 0)" 1
+check "every pip install in build-ort-runtime.sh requires hashes" \
+  "$(awk '/pip[[:space:]]+install/ && !/^[[:space:]]*#/ && !/--require-hashes/ { bad++ } END { print bad + 0 }' "$inner")" 0
+check "at least one hash-pinned pip install exists in build-ort-runtime.sh" \
+  "$(awk '/pip[[:space:]]+install/ && !/^[[:space:]]*#/ && /--require-hashes/ { ok++ } END { print (ok > 0) ? 1 : 0 }' "$inner")" 1
+check "requirements file pins every entry with == and --hash=sha256" \
+  "$(python3 - "$req" <<'PY'
+import re, sys
+lines = [l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip() and not l.lstrip().startswith("#")]
+pkgs = 0
+i = 0
+ok = bool(lines)
+while ok and i < len(lines):
+    if not re.fullmatch(r"[A-Za-z0-9._-]+==[A-Za-z0-9._+-]+\s*\\", lines[i]):
+        ok = False; break
+    i += 1
+    hashes = 0
+    while i < len(lines) and re.fullmatch(r"--hash=sha256:[0-9a-f]{64}(\s*\\)?", lines[i]):
+        cont = lines[i].endswith("\\")
+        hashes += 1
+        i += 1
+        if not cont:
+            break
+    else:
+        ok = False; break
+    if hashes == 0:
+        ok = False; break
+    pkgs += 1
+print(1 if ok and pkgs > 0 else 0)
+PY
+)" 1
+
 echo "== an unknown mode and no argument =="
 run "$inner" --check-nothing
 check "unknown mode: exit status" "$rc" 2

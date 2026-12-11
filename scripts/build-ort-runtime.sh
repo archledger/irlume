@@ -55,10 +55,8 @@ IMAGE_DIGEST="sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3
 CMAKE_VERSION="3.31.8"
 CMAKE_SHA256="630615d8e98ac33eba7fbe472626dff5c899c85af3c024585ae109166a6909d0"
 CMAKE_URL="https://github.com/kitware/cmake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz"
-# What tools/ci_build/build.py imports, at upstream's pins where it has them.
-# shellcheck disable=SC2034  # expanded into the pip command by name
-PYTHON_PINS="numpy==2.2.6 sympy==1.14 protobuf==6.33.6 onnx==1.23.2"
-PYTHON_PACKAGES="flatbuffers packaging psutil"
+# What tools/ci_build/build.py imports, hash-pinned for Ubuntu 22.04 Python 3.10.
+PYTHON_REQUIREMENTS="$(dirname "$0")/ort-runtime-requirements.txt"
 # Symbol-version ceilings for the universal .deb's floor (Ubuntu 22.04 and
 # Debian 12: glibc 2.35, GCC-12-era libstdc++), as in build-tflite-runtime.sh.
 GLIBC_MAX="2.35"
@@ -206,9 +204,9 @@ install_tools() {
   apt-get install -qy --no-install-recommends \
     git make g++ python3 python3-pip ca-certificates binutils ninja-build pkg-config \
     curl unzip zip tar xz-utils time >/dev/null
-  python3 -m pip install --no-cache-dir --quiet --upgrade pip
-  # shellcheck disable=SC2086  # each pin is one package
-  python3 -m pip install --no-cache-dir --quiet $PYTHON_PINS $PYTHON_PACKAGES
+  [ -r "$PYTHON_REQUIREMENTS" ] || { refuse "missing $PYTHON_REQUIREMENTS"; exit 1; }
+  python3 -m pip install --no-cache-dir --quiet --no-deps --only-binary=:all: --require-hashes \
+    -r "$PYTHON_REQUIREMENTS"
   curl -fsSL -o /tmp/cmake.tgz "$CMAKE_URL"
   echo "$CMAKE_SHA256  /tmp/cmake.tgz" | sha256sum --check --strict -
   tar -xzf /tmp/cmake.tgz -C /opt

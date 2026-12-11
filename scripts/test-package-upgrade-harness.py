@@ -22,13 +22,13 @@ SPEC.loader.exec_module(upgrade)
 
 
 class HarnessTests(unittest.TestCase):
-    def test_release_pair_is_016_to_017(self):
+    def test_release_pair_is_017_to_0171(self):
         self.assertEqual((upgrade.OLD_VERSION, upgrade.CANDIDATE_VERSION),
-                         ("0.16.0", "0.17.0"))
+                         ("0.17.0", "0.17.1"))
 
     def test_other_release_pairs_refused_before_output_or_transactions(self):
-        for versions in (("0.15.0", "0.16.0"), ("0.16.0", "0.16.0"),
-                         ("0.15.0", "0.17.0"), ("0.17.0", "0.17.0")):
+        for versions in (("0.16.0", "0.17.0"), ("0.17.0", "0.17.0"),
+                         ("0.16.0", "0.17.1"), ("0.17.1", "0.17.1")):
             with self.subTest(versions=versions), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 old, candidate = root / "old.deb", root / "candidate.deb"
@@ -52,19 +52,19 @@ class HarnessTests(unittest.TestCase):
                 self.assertFalse(output.with_name(output.name + ".log").exists())
 
     def test_ppa_versions_require_the_explicit_lane_and_exact_upstream(self):
-        version = "0.17.0-0ppa1~resolute1"
+        version = "0.17.1-0ppa1~resolute1"
         with patch.object(upgrade, "read_command", side_effect=["irlume", version]):
             with self.assertRaisesRegex(upgrade.Failure, "package-metadata"):
-                upgrade.package_metadata(Path("/candidate.deb"), "deb", "0.17.0")
+                upgrade.package_metadata(Path("/candidate.deb"), "deb", "0.17.1")
         with patch.object(upgrade, "read_command", side_effect=["irlume", version]):
             self.assertEqual(upgrade.package_metadata(
-                Path("/candidate.deb"), "deb", "0.17.0", deb_lane="ppa"), version)
-        for bad in ("0.16.0-0ppa1~resolute1", "0.17.0-1", "0.17.0-0ppa1~noble1",
-                    "1:0.17.0-0ppa1~resolute1", "0.17.0-0ppa1~resolute1\nextra"):
+                Path("/candidate.deb"), "deb", "0.17.1", deb_lane="ppa"), version)
+        for bad in ("0.17.0-0ppa1~resolute1", "0.17.1-1", "0.17.1-0ppa1~noble1",
+                    "1:0.17.1-0ppa1~resolute1", "0.17.1-0ppa1~resolute1\nextra"):
             with self.subTest(version=bad), \
                     patch.object(upgrade, "read_command", side_effect=["irlume", bad]):
                 with self.assertRaisesRegex(upgrade.Failure, "package-metadata"):
-                    upgrade.package_metadata(Path("/candidate.deb"), "deb", "0.17.0", deb_lane="ppa")
+                    upgrade.package_metadata(Path("/candidate.deb"), "deb", "0.17.1", deb_lane="ppa")
 
     def test_each_debian_lane_requires_its_shipped_pam_module_mode(self):
         common = {
@@ -111,7 +111,7 @@ class HarnessTests(unittest.TestCase):
             with patch.object(upgrade, "INPUT_ROOT", root), \
                     patch.object(upgrade, "admit_guest", return_value="kvm"), \
                     patch.object(upgrade, "read_command", side_effect=[
-                        "irlume", "0.16.0-0ppa1~resolute1", "irlume", "0.17.0-0ppa1~resolute1"]), \
+                        "irlume", "0.17.0-0ppa1~resolute1", "irlume", "0.17.1-0ppa1~resolute1"]), \
                     patch.object(upgrade, "Runner"), \
                     patch.object(upgrade, "execute") as execute, \
                     patch.object(upgrade.sys, "stdout", io.StringIO()):
@@ -121,13 +121,13 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(execute.call_args.kwargs["deb_lane"], "ppa")
             self.assertEqual(json.loads(output.read_text())["deb_lane"], "ppa")
 
-    def test_release_policy_packages_match_the_016_to_017_main_packages(self):
-        metadata = ["irlume-selinux\t(none)\t0.16.0\t1.fc44\tnoarch",
-                    "irlume-selinux\t(none)\t0.17.0\t1.fc44\tnoarch"]
+    def test_release_policy_packages_match_the_017_to_0171_main_packages(self):
+        metadata = ["irlume-selinux\t(none)\t0.17.0\t1.fc44\tnoarch",
+                    "irlume-selinux\t(none)\t0.17.1\t1.fc44\tnoarch"]
         with patch.object(upgrade, "package_path", side_effect=[Path("/old.rpm"), Path("/new.rpm")]), \
                 patch.object(upgrade, "read_command", side_effect=metadata):
             self.assertEqual(upgrade.rpm_companions(
-                "/old.rpm", "/new.rpm", ("0.16.0-1.fc44", "0.17.0-1.fc44")),
+                "/old.rpm", "/new.rpm", ("0.17.0-1.fc44", "0.17.1-1.fc44")),
                 (Path("/old.rpm"), Path("/new.rpm")))
 
     def test_rpm_metadata_checks_upstream_name_epoch_and_architecture(self):
@@ -440,7 +440,7 @@ class HarnessTests(unittest.TestCase):
                 processes.append(process)
             with patch.object(upgrade, "INPUT_ROOT", root), \
                  patch.object(upgrade, "admit_guest", return_value="kvm"), \
-                 patch.object(upgrade, "read_command", side_effect=["irlume", "0.16.0", "irlume", "0.17.0"]), \
+                 patch.object(upgrade, "read_command", side_effect=["irlume", "0.17.0", "irlume", "0.17.1"]), \
                  patch.object(upgrade.subprocess, "Popen", side_effect=processes) as command, \
                  patch.object(upgrade.sys, "stdout", io.StringIO()):
                 self.assertEqual(upgrade.main(["--old", str(old), "--candidate", str(candidate),

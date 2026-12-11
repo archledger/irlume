@@ -145,8 +145,8 @@ and laptops, build and test infrastructure, and ongoing security maintenance.
 If irlume saves you time every day, please consider sponsoring development
 through [GitHub Sponsors](https://github.com/sponsors/archledger),
 [Ko-fi](https://ko-fi.com/archledger), or
-[PayPal](https://www.paypal.me/WisbendjiFimerlus) (also linked from the
-Sponsor button above). The project stays free and GPL-3.0-or-later either way.
+[PayPal](https://www.paypal.me/WisbendjiFimerlus). The project stays free and
+GPL-3.0-or-later either way.
 
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-sponsor-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/archledger)
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/O3J824YGEK)

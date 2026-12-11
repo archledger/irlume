@@ -11707,12 +11707,18 @@ fn accumulate(
     };
     let rgb_provenance = rgb.provenance();
     let ir_provenance = ir.provenance();
-    if context.rgb_stream().matches_runtime(rgb_provenance)
-        && context.ir_stream().matches_runtime(ir_provenance)
-    {
+    let rgb_contract = context.rgb_stream().matches_runtime(rgb_provenance);
+    let ir_contract = context.ir_stream().matches_runtime(ir_provenance);
+    if rgb_contract && ir_contract {
         into.contract_rounds += 1;
     } else {
         into.contract_failures += 1;
+        irlume_common::dlog!(
+            "qualification round: stream contract failed: rgb {}, ir {} (arm round {})",
+            if rgb_contract { "matches" } else { "differs" },
+            if ir_contract { "matches" } else { "differs" },
+            into.rounds
+        );
     }
     if rgb_provenance.rate_evidence().meets_floor() && ir_provenance.rate_evidence().meets_floor() {
         into.rate_floor_rounds += 1;
@@ -11738,6 +11744,14 @@ fn accumulate(
         into.active_ir_rounds += 1;
     } else {
         into.illumination_failures += 1;
+        // Unknown with 0 classified frames means the camera's metadata
+        // never classified a frame; Ambient means the chosen frame was dark.
+        irlume_common::dlog!(
+            "qualification round: illumination not active IR: {:?}, {} camera-classified IR frames (arm round {})",
+            ir_provenance.illumination(),
+            ir_stats.camera_classified_frames,
+            into.rounds
+        );
     }
 }
 

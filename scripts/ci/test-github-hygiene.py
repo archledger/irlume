@@ -54,6 +54,14 @@ TURNED_OFF_URLS = (
     'http://github.com/archledger/irlume/wiki',
 )
 
+# Discussion category forms whose filenames must match the live category slugs
+# (`announcements` is maintainer-only and intentionally has no form).
+DISCUSSION_FORMS = (
+    'hardware-distros.yml',
+    'ideas-feedback.yml',
+    'q-a.yml',
+)
+
 # Dated records and individual ADRs are archives, not directions.
 DOC_SECTIONS = ('user', 'reference', 'security', 'architecture')
 COMMUNITY_DOCUMENTS = ('CODE_OF_CONDUCT.md', 'CONTRIBUTING.md', 'GOVERNANCE.md',
@@ -182,7 +190,7 @@ class ConfigShape(unittest.TestCase):
 
     def test_discussion_forms_have_the_documented_shape(self):
         forms = sorted((ROOT / '.github/DISCUSSION_TEMPLATE').glob('*.yml'))
-        self.assertTrue(forms, 'expected at least one discussion category form')
+        self.assertEqual([form.name for form in forms], list(DISCUSSION_FORMS))
         for form in forms:
             with self.subTest(form.name):
                 self.assertEqual(

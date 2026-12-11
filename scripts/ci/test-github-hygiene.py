@@ -139,13 +139,14 @@ def discussion_form_problems(text, where='discussion.yml'):
                 problems.append(f'{where}: markdown item {idx} needs non-empty attributes.value')
         elif kind in {'input', 'textarea', 'dropdown', 'checkboxes'}:
             non_md += 1
-            field_id = item.get('id')
-            if not isinstance(field_id, str) or not field_id.strip():
-                problems.append(f'{where}: item {idx} ({kind}) needs non-empty id')
-            elif field_id in seen_ids:
-                problems.append(f'{where}: duplicate id {field_id!r}')
-            else:
-                seen_ids.add(field_id)
+            if 'id' in item:
+                field_id = item['id']
+                if not isinstance(field_id, str) or not field_id.strip():
+                    problems.append(f'{where}: item {idx} ({kind}) needs non-empty id')
+                elif field_id in seen_ids:
+                    problems.append(f'{where}: duplicate id {field_id!r}')
+                else:
+                    seen_ids.add(field_id)
             if not isinstance(attrs, dict) or not isinstance(attrs.get('label'), str) or not attrs['label'].strip():
                 problems.append(f'{where}: item {idx} ({kind}) needs non-empty attributes.label')
             elif kind == 'dropdown':
@@ -189,11 +190,25 @@ class ConfigShape(unittest.TestCase):
                     [],
                 )
 
+    def test_a_minimal_discussion_form_without_ids_passes(self):
+        form = ('body:\n'
+                '  - type: input\n'
+                '    attributes:\n'
+                '      label: Question\n'
+                '  - type: checkboxes\n'
+                '    attributes:\n'
+                '      label: Checks\n'
+                '      options:\n'
+                '        - label: Confirmed\n')
+        self.assertEqual(discussion_form_problems(form, 'fixture.yml'), [])
+
     def test_a_broken_discussion_form_is_refused(self):
         cases = {
             'bad yaml': 'body:\n  - type: input\n   id: x\n',
             'unexpected top-level key': 'name: Q&A\nbody:\n  - type: input\n    id: q\n    attributes:\n      label: Q\n',
             'markdown only': 'body:\n  - type: markdown\n    attributes:\n      value: Hi\n',
+            'empty id': ('body:\n'
+                         '  - type: input\n    id: ""\n    attributes:\n      label: A\n'),
             'duplicate id': ('body:\n'
                              '  - type: input\n    id: a\n    attributes:\n      label: A\n'
                              '  - type: input\n    id: a\n    attributes:\n      label: B\n'),

@@ -569,6 +569,7 @@ pub fn uniform_ir_stats() -> crate::IrCaptureStats {
         ambient_saturated_frac: None,
         persistent_saturated_frac: None,
         saturation_frame: None,
+        ambient_partner_frame: None,
     }
 }
 

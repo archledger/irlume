@@ -5,6 +5,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `IrCaptureStats::ambient_partner_frame` and `strobe_differential_in_bbox`
+  record debug-only (`IRLUME_LOG=debug`) D1 active-strobe differential
+  contrast (`mean`/`std`/`keep` of `lit - dark` inside the detected IR face
+  box) when the camera's illumination metadata confirms an adjacent
+  emitter-off partner frame. Telemetry only (no threshold or grant change),
+  laying the empirical groundwork for an active-strobe defense against
+  emissive NIR display spoofs (CVE-2025-26644).
+
 ### Changed
 
 - Managed concurrent authentication now reuses the already-armed, actively

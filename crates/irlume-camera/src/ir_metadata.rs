@@ -314,9 +314,9 @@ const UVC_META_BUF_HEADER: usize = 12;
 
 /// Walk the assembled Microsoft metadata item stream for one frame.
 ///
-/// Require the complete 16-byte FrameIllumination structure and eight-byte
-/// item alignment. Preserve compatibility with aligned extensions and unknown
-/// flag/reserved bits: only the defined illumination bit is interpreted.
+/// Require the complete 16-byte FrameIllumination structure. Preserve
+/// compatibility with extensions and unknown flag/reserved bits: only the
+/// defined illumination bit is interpreted.
 fn illumination_in_frame(extra: &[u8]) -> Option<Illumination> {
     let mut at = 0usize;
     let mut found = None;
@@ -327,7 +327,7 @@ fn illumination_in_frame(extra: &[u8]) -> Option<Illumination> {
         // A record must at least contain its own header, and must fit. Either
         // failure means this is not a record stream, so stop rather than
         // resynchronise onto whatever the bytes happen to look like.
-        if size < 8 || size % 8 != 0 {
+        if size < 8 {
             return None;
         }
         let end = at.checked_add(size)?;
@@ -1769,7 +1769,8 @@ mod tests {
             frame.extend(tail);
             assert_eq!(parse_illumination(&frame), None);
         }
-        for size in [0u32, 4, 9, u32::MAX] {
+        // One byte follows the trailing header, so 10 overruns by one.
+        for size in [0u32, 4, 10, u32::MAX] {
             let mut items = illumination_item(true);
             items.extend_from_slice(&0x8000_0000u32.to_le_bytes());
             items.extend_from_slice(&size.to_le_bytes());
@@ -1869,6 +1870,27 @@ mod tests {
             parse_illumination(&real_buffer(false, DARK_FLAGS)),
             Some(Illumination::Dark)
         );
+    }
+
+    /// A custom item is skipped by its declared size to reach the
+    /// FrameIllumination item after it.
+    #[test]
+    fn metadata_custom_item_of_any_size_is_skipped() {
+        let mut items = vec![4, 0, 0, 0x80, 12, 0, 0, 0, 0, 0, 0, 0];
+        items.extend(illumination_item(true));
+        assert_eq!(
+            parse_illumination(&metadata_fragment(&items, 0x8c)),
+            Some(Illumination::Lit)
+        );
+        for split in 1..items.len() {
+            let mut frame = metadata_fragment(&items[..split], 0x8c);
+            frame.extend(metadata_fragment(&items[split..], 0x8c));
+            assert_eq!(
+                parse_illumination(&frame),
+                Some(Illumination::Lit),
+                "split {split}"
+            );
+        }
     }
 
     #[test]

@@ -7,6 +7,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Paired RGB and IR identity inference now runs the RGB chip, its horizontal
+  mirror, and the IR chip in a single `[3, 3, 112, 112]` ONNX Runtime pass
+  (and standalone RGB test-time augmentation in a single `[2, 3, 112, 112]`
+  pass), producing bit-identical embeddings while trimming CPU identity
+  latency (~26 ms on an 8-core Ryzen 7 5700G). LiteRT keeps its single-chip
+  calls.
+
 - GitHub Discussions is re-enabled with category forms under
   `.github/DISCUSSION_TEMPLATE/` (`q-a.yml`, `hardware-distros.yml`, and
   `ideas-feedback.yml`), each opening with private security reporting and

@@ -401,6 +401,62 @@ fn identity_timing_preserves_empty_input_and_deadline_refusal() {
     }
 }
 
+#[test]
+fn materialize_pair_identity_matches_single_spectrum_embeddings_bit_for_bit() {
+    let _guard = env_guard();
+    let mut state = shared();
+    let make_rgb = || synthetic_identity(align::ARCFACE_REF_112);
+    let make_ir = || {
+        let mut ir = synthetic_identity(align::ARCFACE_REF_112);
+        for (idx, px) in ir.data.iter_mut().enumerate() {
+            *px = px.wrapping_add((idx % 73) as u8);
+        }
+        ir
+    };
+
+    let make_assessment = || {
+        let (_, mut assessment) = pad_matching_fixture(0.2, false);
+        assessment.embedding = None;
+        assessment.ir_embedding = None;
+        assessment
+    };
+
+    let sink = RecordingSink::default();
+    let rgb_only = state
+        .engine
+        .materialize_pair_identity(
+            DeferredAssessment {
+                assessment: make_assessment(),
+                identity: (Some(make_rgb()), None),
+            },
+            &sink,
+        )
+        .unwrap();
+    let ir_only = state
+        .engine
+        .materialize_pair_identity(
+            DeferredAssessment {
+                assessment: make_assessment(),
+                identity: (None, Some(make_ir())),
+            },
+            &sink,
+        )
+        .unwrap();
+    let paired = state
+        .engine
+        .materialize_pair_identity(
+            DeferredAssessment {
+                assessment: make_assessment(),
+                identity: (Some(make_rgb()), Some(make_ir())),
+            },
+            &sink,
+        )
+        .unwrap();
+
+    assert_eq!(paired.embedding, rgb_only.embedding);
+    assert_eq!(paired.ir_embedding, ir_only.ir_embedding);
+}
+
 pub(super) fn visible_pair_sample(
     engine: &mut Engine,
     sample: u8,

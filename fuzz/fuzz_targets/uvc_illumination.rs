@@ -125,13 +125,12 @@ fuzz_target!(|data: &[u8]| {
     );
 
     // An independent expected-value oracle prevents "always unknown" from
-    // satisfying equivalence. Opaque custom bytes may themselves look like
-    // records; the only actual illumination item follows the custom item.
-    let payload_len = items.len().div_ceil(8) * 8;
+    // satisfying equivalence. Opaque custom bytes of any length (not only
+    // 8-byte multiples, #1540) may themselves look like records; the only
+    // actual illumination item follows the custom item.
     let mut valid = 0x8000_0000u32.to_le_bytes().to_vec();
-    valid.extend_from_slice(&((8 + payload_len) as u32).to_le_bytes());
+    valid.extend_from_slice(&((8 + items.len()) as u32).to_le_bytes());
     valid.extend_from_slice(items);
-    valid.resize(8 + payload_len, 0);
     valid.extend_from_slice(&[6, 0, 0, 0, 16, 0, 0, 0]);
     valid.extend_from_slice(&u32::from(data[0] & 1).to_le_bytes());
     valid.extend_from_slice(&[0; 4]);

@@ -327,6 +327,10 @@ fn illumination_in_frame(extra: &[u8]) -> Option<Illumination> {
         // A record must at least contain its own header, and must fit. Either
         // failure means this is not a record stream, so stop rather than
         // resynchronise onto whatever the bytes happen to look like.
+        // Microsoft's KSCAMERA_METADATA_ITEMHEADER (ksmedia.h) doc calls for
+        // 8-byte alignment, but shipped Windows Hello firmware (for example
+        // 3277:0033 on the ASUS Zenbook 14X) emits 12-byte custom items before
+        // FrameIllumination, so alignment is deliberately not enforced here.
         if size < 8 {
             return None;
         }

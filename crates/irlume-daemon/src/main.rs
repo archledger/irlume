@@ -3506,6 +3506,27 @@ mod worker_engine {
         }
 
         #[test]
+        fn missing_trailing_sequential_control_is_named_in_missing_provenance() {
+            let mut report = healthy_concurrent(6, 6);
+            report.concurrent = PairSample {
+                rounds: 0,
+                failed: 6,
+                open_failures: 6,
+                ..PairSample::default()
+            };
+            report.trailing_sequential_control = false;
+            let message = inconclusive_probe_why(
+                &report,
+                6,
+                &AttemptOutcome::Inconclusive(InconclusiveReason::MissingProvenance),
+            );
+            assert!(
+                message.contains("no trailing sequential control"),
+                "{message}"
+            );
+        }
+
+        #[test]
         fn rate_shortfall_inconclusive_message_reports_one_of_five_partial_facts() {
             let mut report = healthy_concurrent(5, 5);
             report.concurrent.rounds = 1;
@@ -7442,13 +7463,16 @@ fn inconclusive_probe_why(
             "the camera's stream contract changed while the probe ran".to_owned()
         }
         AttemptOutcome::Inconclusive(InconclusiveReason::MissingProvenance) => {
-            let facts: Vec<String> = [
+            let mut facts: Vec<String> = [
                 arm_provenance_facts("sequential", &report.sequential),
                 arm_provenance_facts("concurrent", &report.concurrent),
             ]
             .into_iter()
             .flatten()
             .collect();
+            if report.concurrent_impossible() && !report.trailing_sequential_control {
+                facts.push("no trailing sequential control".to_owned());
+            }
             if facts.is_empty() {
                 "the probe's frames lacked the capture provenance qualification needs".to_owned()
             } else {
@@ -7459,12 +7483,21 @@ fn inconclusive_probe_why(
                 )
             }
         }
-        _ if !probe_rounds_complete(report, rounds) => incomplete_probe_why(report, rounds),
-        _ => format!(
+        AttemptOutcome::Inconclusive(InconclusiveReason::IncompleteRounds) => {
+            incomplete_probe_why(report, rounds)
+        }
+        AttemptOutcome::Inconclusive(InconclusiveReason::DimScene) => format!(
             "the probe ran in a dim scene (RGB mean {:.0}), where a clean \
               concurrent reading proves nothing",
             report.sequential.rgb_mean
         ),
+        AttemptOutcome::ConcurrentQualified | AttemptOutcome::SequentialRequired(_) => {
+            if !probe_rounds_complete(report, rounds) {
+                incomplete_probe_why(report, rounds)
+            } else {
+                "the probe did not store a qualifying verdict".to_owned()
+            }
+        }
     }
 }
 

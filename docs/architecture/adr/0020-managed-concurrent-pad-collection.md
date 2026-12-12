@@ -147,3 +147,29 @@ modality requirements, identity thresholds, PAD operating points, finite
 score settlement and teardown ordering remain unchanged. The request keeps
 its reserved durable charge and uses the existing `RuntimeUnavailable`
 short-strike policy.
+
+## Amendment 2026-12-12: presence retries reuse the held concurrent pair
+
+Before this amendment, any non-Live sample (including a transient `NoFace`,
+framing `Uncertain`, or `SpoofNoIrFace` while a user leaned into frame)
+ended the managed collection, tore down both healthy concurrent streams, and
+forced the outer grace loop to re-arm and re-establish both streams from
+scratch (measured at +1.7 s on Logitech BRIO 4K and +4.8 s on #1399's
+laptop).
+
+The managed concurrent collector may now continue on the same armed,
+rate-established, actively-drained pair when a sample yields a pure
+presence-retryable refusal (`NoFace`, framing `Uncertain`, or
+`SpoofNoIrFace`) and enough time remains in the request deadline for another
+sample (`remaining >= costliest_sample`, capped by a defensive upper bound):
+
+- Partial RGB PAD votes are cleared (`vit_scores.clear()`) and the pending
+  sample counter resets to zero before the next sample, so interrupted
+  presentations never share votes (ADR-0013).
+- `Live` outcomes, dark-IR candidates (`!has_rgb && has_ir`, ADR-0016),
+  non-`NoIrFace` `Spoof` verdicts, `ExposureUnmeasurable`, required PAD
+  execution failures (ADR-0019 / amendment 2026-11-17), and transport or
+  contract faults all exit immediately under existing precedence.
+- Every retried sample still passes `process_pair_while_draining`, live
+  runtime-contract checks, and strictly advancing disjoint `PairWindows`.
+  No threshold, vote count, retry ceiling, or teardown ordering changes.

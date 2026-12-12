@@ -7,6 +7,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Managed concurrent authentication now reuses the already-armed, actively
+  drained camera pair across transient presence retries (`NoFace`, framing
+  `Uncertain`, and `SpoofNoIrFace`) inside the grace window instead of
+  tearing down and re-establishing both streams per retry (ADR-0020
+  amendment 2026-12-12). Partial RGB PAD votes are cleared on every
+  presence retry; Live, dark-IR, non-retryable Spoof, unmeasurable
+  exposure, and required PAD execution failures still exit immediately.
+
 - RGB capture sessions now temporarily disable `V4L2_CID_EXPOSURE_AUTO_PRIORITY`
   (dynamic frame-rate drop) when supported and active, confirming the write and
   restoring the displaced value on teardown (`IRLUME_RGB_FIXED_FRAMERATE=0`

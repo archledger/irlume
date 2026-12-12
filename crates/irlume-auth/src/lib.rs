@@ -1986,11 +1986,18 @@ fn emit_authentication_refusal(
     diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     outcome: &Outcome,
 ) {
-    use irlume_common::diagnostics::{TraceEventKind, TraceRefusalReason};
     if outcome.granted {
         return;
     }
-    let reason = match outcome.kind {
+    emit_authentication_refusal_kind(diagnostics, outcome.kind);
+}
+
+fn emit_authentication_refusal_kind(
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    kind: OutcomeKind,
+) {
+    use irlume_common::diagnostics::{TraceEventKind, TraceRefusalReason};
+    let reason = match kind {
         OutcomeKind::Granted => return,
         OutcomeKind::RgbPadPending => TraceRefusalReason::RgbPadPending,
         OutcomeKind::NoFace => TraceRefusalReason::NoFace,

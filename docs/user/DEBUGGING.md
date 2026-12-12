@@ -218,6 +218,10 @@ start of this stream's own window collection, after its startup flush, and
 `elapsed_us` how long that collection took: two small offsets with
 overlapping durations mean both windows were collected at once, and a second
 offset about equal to the first duration means one followed the other.
+If Irlume sets aside a faulty buffer during paired rate establishment,
+both offsets include that preparation time. Each stream can still use a fresh
+probe if its earlier full measurement is valid. Neither the offset nor
+`full_window` alone tells you whether Irlume set a buffer aside.
 `deltas` over `elapsed_us` is the rate the stream delivered while its window
 was collected. The records are telemetry: no capture, admission or fallback
 decision reads them, and the sequential routes, whose fills sit inside their

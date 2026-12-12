@@ -118,10 +118,14 @@ pub(crate) fn amortizable(key: &Key) -> bool {
 
 /// Record that a full 30-delta window completed for this key now.
 pub(crate) fn record_completion(key: Key) {
+    record_completion_at(key, Instant::now());
+}
+
+pub(crate) fn record_completion_at(key: Key, completed_at: Instant) {
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, Instant::now());
+        .insert(key, completed_at);
 }
 
 /// Remove any cached evidence for this key. Called on every invalidating
@@ -146,10 +150,8 @@ pub(crate) fn full_window_decision(
     match reuse {
         Reuse::Disabled => Decision::DisabledFullWindow,
         Reuse::Stale => Decision::StaleFullWindow,
-        // A recent completion without an admission: the paired fill skipped
-        // the probe for a stream that parked a startup buffer (which revoked
-        // the entry as well), or the entry lapsed between a fill's two
-        // checks. Either way a full window established the session.
+        // A recent entry can lapse between checks. Only an actual probe
+        // admission or miss changes how the fill is reported.
         Reuse::Unrecorded | Reuse::Recent => Decision::FullWindow,
     }
 }

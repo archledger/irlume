@@ -68,13 +68,14 @@ fn floor_deltas(count: usize) -> Vec<i64> {
 }
 
 /// A queue that delivers each frame after a real pause, so a test can read
-/// the wall time a window's collection took. In a pair, rendezvous on the
-/// first dequeue after the startup flush.
+/// the wall time a window's collection took. A pair can rendezvous on a
+/// specific dequeue to control which stream reports readiness first.
 struct PacedQueue {
     inner: QueuedContinuityFixture,
     interval: Duration,
-    startup_left: usize,
+    before_rendezvous: usize,
     rendezvous: Option<FillRendezvous>,
+    park_delay: Option<Duration>,
 }
 
 type FillRendezvous = (mpsc::Sender<()>, mpsc::Receiver<()>);
@@ -83,7 +84,7 @@ impl ValidatedStream for PacedQueue {
     fn next_validated(
         &mut self,
     ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
-        if self.startup_left == 0 {
+        if self.before_rendezvous == 0 {
             if let Some((entered, peer_entered)) = self.rendezvous.take() {
                 entered.send(()).expect("peer still connected");
                 // A hang guard, not a bound on the recorded timing.
@@ -92,7 +93,13 @@ impl ValidatedStream for PacedQueue {
                     .expect("peer entered its collection");
             }
         } else {
-            self.startup_left -= 1;
+            self.before_rendezvous -= 1;
+        }
+        if let Some(delay) = self.park_delay.take() {
+            std::thread::sleep(delay);
+            return Err(ValidatedDequeueError::Io(
+                mmap_capture::parked_error_for_test(),
+            ));
         }
         std::thread::sleep(self.interval);
         self.inner.next_validated()
@@ -106,11 +113,12 @@ fn paced_stream(
 ) -> TrackedStream<PacedQueue> {
     TrackedStream::new(
         PacedQueue {
-            // Either stream may drain up to its bounded attempt budget.
-            inner: delta_queue(&floor_deltas(200)),
+            // Allow for the trailing drain budget on both passes.
+            inner: delta_queue(&floor_deltas(400)),
             interval,
-            startup_left: rate_gate::startup_flush(role),
+            before_rendezvous: rate_gate::startup_flush(role),
             rendezvous,
+            park_delay: None,
         },
         role_config(role),
     )
@@ -537,45 +545,54 @@ fn rate_evidence_a_standalone_fill_uses_no_offset_after_a_failed_pair() {
     }
 }
 
+// Park IR only once RGB enters its trailing drain. IR then needs exactly
+// one sound frame in preparation, regardless of worker scheduling.
+fn parked_pair(
+    rgb_ready_after: usize,
+    ir_deltas: &[i64],
+    delay: Duration,
+) -> (TrackedStream<PacedQueue>, TrackedStream<PacedQueue>) {
+    use contracts::StreamRole::{Ir, Rgb};
+    let (rgb_entered, ir_peer) = mpsc::channel();
+    let (ir_entered, rgb_peer) = mpsc::channel();
+    let mut rgb = paced_stream(Rgb, Duration::ZERO, Some((rgb_entered, rgb_peer)));
+    rgb.stream_mut().unwrap().before_rendezvous = rgb_ready_after;
+    let ir = TrackedStream::new(
+        PacedQueue {
+            inner: delta_queue(ir_deltas),
+            interval: Duration::ZERO,
+            before_rendezvous: 0,
+            rendezvous: Some((ir_entered, ir_peer)),
+            park_delay: Some(delay),
+        },
+        role_config(Ir),
+    );
+    (rgb, ir)
+}
+
 #[test]
 fn rate_evidence_offsets_include_parked_pair_preparation() {
-    struct ParkOnce {
-        inner: PacedQueue,
-        delay: Option<Duration>,
-    }
-
-    impl ValidatedStream for ParkOnce {
-        fn next_validated(
-            &mut self,
-        ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
-            if let Some(delay) = self.delay.take() {
-                std::thread::sleep(delay);
-                return Err(ValidatedDequeueError::Io(
-                    mmap_capture::parked_error_for_test(),
-                ));
-            }
-            self.inner.next_validated()
-        }
-    }
-
-    let interval = Duration::from_millis(2);
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
     let preparation = Duration::from_millis(100);
-    let mut rgb = paced_stream(contracts::StreamRole::Rgb, interval, None);
-    let mut ir = TrackedStream::new(
-        ParkOnce {
-            inner: PacedQueue {
-                inner: delta_queue(&floor_deltas(200)),
-                interval,
-                startup_left: 0,
-                rendezvous: None,
-            },
-            delay: Some(preparation),
-        },
-        role_config(contracts::StreamRole::Ir),
-    );
+    let (mut rgb, mut ir) = parked_pair(31, &floor_deltas(200), preparation);
+    let rgb_key = rate_amortization::Key::new("park-cold", contracts::StreamRole::Rgb);
+    let ir_key = rate_amortization::Key::new("park-stale", contracts::StreamRole::Ir);
+    let stale =
+        std::time::Instant::now() - rate_amortization::MAX_STALENESS - Duration::from_secs(1);
+    rate_amortization::test_support::force_completion(ir_key.clone(), Some(stale));
+    rgb.amort_key = Some(rgb_key.clone());
+    ir.amort_key = Some(ir_key.clone());
 
     establish_concurrent_rate(&mut rgb, &mut ir).expect("fresh fill after Parked");
-    assert!(ir.stream_mut().unwrap().delay.is_none());
+    rate_amortization::invalidate(&rgb_key);
+    rate_amortization::invalidate(&ir_key);
+    assert!(ir.stream_mut().unwrap().park_delay.is_none());
+    assert_eq!(recorded_evidence(&rgb).0, RateEvidenceDecision::FullWindow);
+    assert_eq!(
+        recorded_evidence(&ir).0,
+        RateEvidenceDecision::StaleFullWindow
+    );
     let minimum = preparation.as_micros() as u64;
     for (role, evidence) in [
         ("RGB", recorded_evidence(&rgb)),
@@ -590,6 +607,131 @@ fn rate_evidence_offsets_include_parked_pair_preparation() {
     }
     assert!(rgb.pair_fill_started.is_none());
     assert!(ir.pair_fill_started.is_none());
+}
+
+#[test]
+fn rate_evidence_warm_parked_pair_admits_on_post_park_probe_with_preparation_offset() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+
+    let preparation = Duration::from_millis(80);
+    let rgb_key = rate_amortization::Key::new("rate-ev-warm-park-rgb", contracts::StreamRole::Rgb);
+    let ir_key = rate_amortization::Key::new("rate-ev-warm-park-ir", contracts::StreamRole::Ir);
+    rate_amortization::record_completion(rgb_key.clone());
+    rate_amortization::record_completion(ir_key.clone());
+
+    let (mut rgb, mut ir) = parked_pair(6, &floor_deltas(200), preparation);
+    rgb.amort_key = Some(rgb_key.clone());
+    ir.amort_key = Some(ir_key.clone());
+
+    let result = establish_concurrent_rate(&mut rgb, &mut ir);
+    rate_amortization::invalidate(&rgb_key);
+    rate_amortization::invalidate(&ir_key);
+    result.expect("warm post-park pair must admit on continuity probe");
+
+    let minimum = preparation.as_micros() as u64;
+    for (role, evidence) in [
+        ("RGB", recorded_evidence(&rgb)),
+        ("IR", recorded_evidence(&ir)),
+    ] {
+        let (decision, deltas, probe_deltas, offset_us, _) = evidence;
+        assert_eq!(decision, RateEvidenceDecision::ProbeAdmitted, "{role}");
+        assert_eq!(deltas, 5, "{role}");
+        assert_eq!(probe_deltas, None, "{role}");
+        assert!(
+            offset_us >= minimum,
+            "{role} offset {offset_us} us must include at least {minimum} us of parked preparation"
+        );
+    }
+}
+
+#[test]
+fn rate_evidence_warm_parked_slow_post_park_probe_misses_and_falls_back_to_full_window() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+
+    let key = rate_amortization::Key::new("park-miss", contracts::StreamRole::Ir);
+    for recovers in [false, true] {
+        rate_amortization::record_completion(key.clone());
+        // IR: one preparation frame, five flushes, seed and 15 slow deltas.
+        let mut deltas = vec![120_000; 200];
+        if recovers {
+            deltas[21..].fill(66_667);
+        }
+        let (mut rgb, mut ir) = parked_pair(31, &deltas, Duration::ZERO);
+        ir.amort_key = Some(key.clone());
+        establish_concurrent_rate(&mut rgb, &mut ir).expect("completed full fill");
+        let cached = rate_amortization::amortizable(&key);
+        rate_amortization::invalidate(&key);
+        let (decision, deltas, probe_deltas, _, _) = recorded_evidence(&ir);
+        assert_eq!(
+            (decision, deltas, probe_deltas),
+            (RateEvidenceDecision::ProbeMissed, 30, Some(15))
+        );
+        assert!(!ir.health_admitted);
+        assert_eq!(cached, recovers);
+        if recovers {
+            assert!(ir.next().is_ok());
+        } else {
+            assert!(matches!(ir.next(), Err(DeliveryError::BelowFloor(_))));
+        }
+    }
+}
+
+#[test]
+fn paired_preparation_cannot_publish_a_full_window_before_its_peer_reports() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let node = "park-late-companion";
+    let key = rate_amortization::Key::new(node, contracts::StreamRole::Rgb);
+    let aged = std::time::Instant::now() - Duration::from_secs(10);
+    for previous in [None, Some(aged)] {
+        rate_amortization::test_support::force_completion(key.clone(), previous);
+        let mut rgb = stream_with_deltas(contracts::StreamRole::Rgb, &floor_deltas(200))
+            .with_rate_amortization(node);
+        // This side drains to its budget before the peer has even dequeued.
+        // A late Parked on the peer can still revoke this entire pass.
+        let completed_at = drain_until_both_ready_with_parked(
+            &mut rgb,
+            &std::sync::atomic::AtomicUsize::new(0),
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut 0,
+            Some(&std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        let recorded = rate_amortization::test_support::completion_instant(&key);
+        rate_amortization::invalidate(&key);
+        assert!(rgb.rate_window.ready());
+        assert_eq!(recorded, previous);
+
+        // The peer's remaining work must not extend the 24-hour limit.
+        record_paired_rate_completion(&rgb, completed_at);
+        let published = rate_amortization::test_support::completion_instant(&key).unwrap();
+        rate_amortization::invalidate(&key);
+        assert_eq!(published, completed_at);
+    }
+}
+
+#[test]
+fn failed_post_park_fill_revokes_both_cached_completions_and_admissions() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let rgb_key = rate_amortization::Key::new("park-fail", contracts::StreamRole::Rgb);
+    let ir_key = rate_amortization::Key::new("park-fail", contracts::StreamRole::Ir);
+    rate_amortization::record_completion(rgb_key.clone());
+    rate_amortization::record_completion(ir_key.clone());
+    // Only enough IR frames to begin the fresh probe, never to complete it.
+    let (mut rgb, mut ir) = parked_pair(6, &floor_deltas(9), Duration::ZERO);
+    rgb.amort_key = Some(rgb_key.clone());
+    ir.amort_key = Some(ir_key.clone());
+    let err = establish_concurrent_rate(&mut rgb, &mut ir).unwrap_err();
+    assert!(err.to_string().contains("fixture exhausted"), "{err}");
+    for key in [rgb_key, ir_key] {
+        assert!(!rate_amortization::amortizable(&key));
+    }
+    assert!(!rgb.health_admitted && !ir.health_admitted);
+    assert_eq!((rgb.rate_window.count(), ir.rate_window.count()), (0, 0));
+    assert!(rgb.rate_evidence.is_none() && ir.rate_evidence.is_none());
 }
 
 #[test]

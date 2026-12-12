@@ -172,3 +172,36 @@ both streams have observed at least one sound (non-corrupt, successfully
 delivered) frame, the preparation pass exits early without admitting probes or
 recording completions; both streams are still revoked before the fresh pass owes
 the full 30-delta post-park window on both sides.
+
+## Amendment 2026-12-12: allow a fresh continuity probe after parked preparation
+
+This replaces the unconditional cache revocation and full refill in the
+2026-10-05 and 2026-12-11 amendments. A bounded `Parked` return before the
+first observation tells us nothing about the rate of subsequent frames.
+Requiring both streams to repeat a full measurement can be expensive:
+#1399 reports 4.89 s in rate establishment. That trace does not establish
+whether Irlume parked a buffer.
+
+After both workers join, discard both preparation windows, probe admissions
+and trace records. Keep the original streams and continuity trackers. A fast
+worker can finish a full window before its peer reports `Parked`, so neither
+worker may publish a completion until the pair finishes a successful pass
+without a parked buffer. Date each window when its worker finishes so the
+wait for its peer cannot extend the 24-hour limit.
+
+Run one fresh pass. Each stream repeats its startup flush, checks its own
+node and role in the process-local cache and takes a new seed. Only a still
+valid full window from before preparation, at most 24 hours old, permits a
+5-delta probe. Widen it to at most 15 deltas if needed. A miss revokes that
+entry and starts a fresh 30-delta window. Missing or stale entries and
+`IRLUME_RATE_AMORTIZATION=0` require the full window directly. Only a full
+window that meets the floor can renew an entry, including one completed
+while draining for the other stream.
+
+If parked preparation or the fresh pass fails, revoke both admissions and
+both cache entries and return the error. Count a parked return even if the
+post-dequeue control check reports cancellation or an expired deadline;
+the control error still takes precedence. A second pending phase also fails.
+The two-buffer limit, per-frame sliding floor checks, device pinning and
+required anti-spoofing samples still apply. `RateEvidence` describes the
+fresh pass; its offset includes the time spent in preparation.

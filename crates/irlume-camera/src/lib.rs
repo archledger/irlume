@@ -11735,7 +11735,7 @@ fn accumulate(
         irlume_common::dlog!(
             "qualification round: continuity failed: {} (arm round {})",
             fact.as_str(),
-            into.rounds + 1
+            into.rounds
         );
     } else {
         into.continuous_rounds += 1;

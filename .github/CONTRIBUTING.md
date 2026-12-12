@@ -47,6 +47,11 @@ The check wants **exactly one** `Signed-off-by` trailer per commit. If you
 rebase or cherry-pick and the trailer gets duplicated, the build fails until it
 is back to one; `git commit --amend -s --no-edit` fixes a missing one.
 
+`main` also enforces signed commits (GPG or SSH signature verified by GitHub),
+so sign commits with `git commit -S -s` (or configure `commit.gpgsign = true`).
+If your fork PR arrives unsigned, a maintainer can either ask you to sign it or
+re-sign the commits as committer while preserving your authorship and DCO.
+
 Commits carry no AI co-author trailers and no "Generated with" lines; the one
 `Signed-off-by` is yours, and you are responsible for every line under it.
 Your PR description says briefly whether and how an AI tool helped.

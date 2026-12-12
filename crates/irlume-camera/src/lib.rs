@@ -2768,6 +2768,10 @@ fn begin_recovered_continuity_epoch(
 
 impl<S: ValidatedStream> TrackedStream<S> {
     fn next_discarded(&mut self) -> std::io::Result<()> {
+        self.next_discarded_tracking_parks(&mut 0)
+    }
+
+    fn next_discarded_tracking_parks(&mut self, parked: &mut u32) -> std::io::Result<()> {
         self.control.check_io()?;
         let Self {
             control,
@@ -2786,6 +2790,11 @@ impl<S: ValidatedStream> TrackedStream<S> {
             .as_mut()
             .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?
             .next_validated();
+        // Cancellation takes precedence, but the pair must still revoke
+        // both admissions if this dequeue parked a buffer.
+        if matches!(&dequeued, Err(ValidatedDequeueError::Io(e)) if mmap_capture::parked(e)) {
+            *parked += 1;
+        }
         control.check_io()?;
         let (facts, delivered) = match dequeued {
             Ok((_, facts)) => {
@@ -3458,39 +3467,41 @@ fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: Validated
     let started = std::time::Instant::now();
     let (preparation, parked) =
         establish_paired_rate_pass(primary, secondary, &cancelled, started, true);
-    if parked {
-        // Neither worker's preparation readiness survives a paired Parked.
-        // Both workers have joined. Revoke both contributions even if that
-        // preparation failed. On success, owe a single new full paired fill
-        // entirely after the last Parked, without reopening either stream.
-        invalidate_paired_rate_admission(primary);
-        invalidate_paired_rate_admission(secondary);
+    if !parked {
+        return preparation;
     }
-    preparation?;
-    if parked {
+
+    // Discard both workers' observations for rate admission. Only a full
+    // completion from before this pair started can qualify a fresh probe.
+    let result = preparation.and_then(|()| {
+        reset_paired_rate_admission(primary);
+        reset_paired_rate_admission(secondary);
         let (fresh, pending) =
             establish_paired_rate_pass(primary, secondary, &cancelled, started, false);
-        if fresh.is_err() || pending {
-            invalidate_paired_rate_admission(primary);
-            invalidate_paired_rate_admission(secondary);
-        }
         fresh?;
         if pending {
             return Err(std::io::Error::other(
                 "paired startup remained pending after the bounded preparation phase",
             ));
         }
+        Ok(())
+    });
+    if result.is_err() {
+        invalidate_paired_rate_admission(primary);
+        invalidate_paired_rate_admission(secondary);
     }
-    Ok(())
+    result
 }
 
-fn invalidate_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStream<S>) {
+fn reset_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStream<S>) {
     stream.health_admitted = false;
     stream.rate_window.reset();
     stream.clear_rate_evidence();
-    if let Some(key) = &stream.amort_key {
-        rate_amortization::invalidate(key);
-    }
+}
+
+fn invalidate_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStream<S>) {
+    reset_paired_rate_admission(stream);
+    stream.invalidate_rate_evidence();
 }
 
 fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Send>(
@@ -3549,7 +3560,7 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         match (a, b) {
-            (Ok(_), Ok(_)) => Ok(()),
+            (Ok(primary_done), Ok(secondary_done)) => Ok((primary_done, secondary_done)),
             (Err(_), Err(b)) if is_privacy_boundary_error(&b) => Err(b),
             (Err(a), Err(b)) if paired_rate_fill_cancelled(&a) => Err(b),
             (Err(a), _) => Err(a),
@@ -3559,8 +3570,16 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     // Keep the completed records, but not the clock origin for a later fill.
     primary.pair_fill_started = None;
     secondary.pair_fill_started = None;
-    // Preserve the handled-Parked evidence even when preparation failed.
-    (result, primary_parked != 0 || secondary_parked != 0)
+    // A fast worker can exhaust its drain budget before its peer reports
+    // Parked. Never publish a completion from a pass we have to discard.
+    let parked = primary_parked != 0 || secondary_parked != 0;
+    let result = result.map(|(primary_done, secondary_done)| {
+        if !parked {
+            record_paired_rate_completion(primary, primary_done);
+            record_paired_rate_completion(secondary, secondary_done);
+        }
+    });
+    (result, parked)
 }
 
 // Consume only bounded native Parked returns before this original stream has
@@ -3576,10 +3595,10 @@ fn next_paired_startup_discard<S: ValidatedStream>(
         if cancelled.load(Ordering::Acquire) {
             return Err(paired_rate_cancel_error());
         }
-        match stream.next_discarded() {
+        match stream.next_discarded_tracking_parks(parked) {
             Err(error)
                 if mmap_capture::parked(&error)
-                    && *parked < mmap_capture::MAX_PARKED_STARTUP_ERRORS
+                    && *parked <= mmap_capture::MAX_PARKED_STARTUP_ERRORS
                     && stream.observations == 0
                     && !stream.health_admitted
                     && !stream.recovery_epoch_pending =>
@@ -3587,15 +3606,14 @@ fn next_paired_startup_discard<S: ValidatedStream>(
                 // The original ring retains the parked index without exposing
                 // or requeueing its mapping.
                 // Only a new pre-admission stream may consume this exact return.
-                *parked += 1;
                 if let Some(flag) = pair_parked {
                     flag.store(true, Ordering::Release);
+                } else {
+                    // No preparation barrier is available for a fresh pass.
+                    stream.invalidate_rate_evidence();
                 }
                 stream.rate_window.reset();
                 stream.clear_rate_evidence();
-                if let Some(key) = &stream.amort_key {
-                    rate_amortization::invalidate(key);
-                }
                 // next_discarded checks cancellation/deadline/privacy/lease
                 // boundaries on every attempt; no sleep or hidden restart here.
             }
@@ -3618,16 +3636,20 @@ fn drain_until_both_ready<S: ValidatedStream>(
     cancelled: &std::sync::atomic::AtomicBool,
     parked_startup: &mut u32,
 ) -> std::io::Result<bool> {
-    drain_until_both_ready_with_parked(stream, ready_count, cancelled, parked_startup, None)
+    let completed_at =
+        drain_until_both_ready_with_parked(stream, ready_count, cancelled, parked_startup, None)?;
+    record_paired_rate_completion(stream, completed_at);
+    Ok(*parked_startup != 0)
 }
 
+// Date the window at the worker's last drain, not the later pair join.
 fn drain_until_both_ready_with_parked<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     ready_count: &std::sync::atomic::AtomicUsize,
     cancelled: &std::sync::atomic::AtomicBool,
     parked_startup: &mut u32,
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
-) -> std::io::Result<bool> {
+) -> std::io::Result<std::time::Instant> {
     use std::sync::atomic::Ordering;
     let start_sound_observations = stream.sound_observations;
     let observed_sound_in_pass =
@@ -3818,7 +3840,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 "paired startup remained pending after the bounded preparation phase",
             ));
         }
-        return Ok(*parked_startup != 0);
+        return Ok(std::time::Instant::now());
     }
     // A probe-admitted session carries a partial window by design; the
     // per-frame sliding judgment governs from here, exactly as after the
@@ -3828,15 +3850,15 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             "could not establish delivered-rate evidence within the bounded fill",
         ));
     }
-    // A completed floor-passing window is reusable evidence for the NEXT
-    // session's probe (ADR-0021, same rule as the single-stream fill): the
-    // concurrent path used to never record, so its keys never amortized -
-    // every attempt re-owed the full fill. Completion means the FULL 30-delta
-    // window: a probe-admitted partial window must never renew the entry, or
-    // the staleness bound would attest a full shape the process never
-    // observed (#1034). A side whose trailing drain slid the admitted window
-    // to full capacity does record: that ring is exactly the evidence the
-    // next session's probe consumes.
+    Ok(std::time::Instant::now())
+}
+
+fn record_paired_rate_completion<S: ValidatedStream>(
+    stream: &TrackedStream<S>,
+    completed_at: std::time::Instant,
+) {
+    // A trailing drain can complete a probe's window. A partial probe
+    // alone must never renew the 24-hour bound (#1034).
     if let Some(key) = &stream.amort_key {
         let policy = stream.rate_config.policy();
         if stream.rate_window.ready()
@@ -3846,10 +3868,9 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 policy.tolerance_percent(),
             )
         {
-            rate_amortization::record_completion(key.clone());
+            rate_amortization::record_completion_at(key.clone(), completed_at);
         }
     }
-    Ok(*parked_startup != 0)
 }
 
 fn install_recovered_resources<S, M, G, E>(
@@ -12834,15 +12855,16 @@ mod tests {
         let ready = std::sync::atomic::AtomicUsize::new(0);
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let pair_parked = std::sync::atomic::AtomicBool::new(true);
-        let saw_park = drain_until_both_ready_with_parked(
+        let mut parked = 0;
+        drain_until_both_ready_with_parked(
             &mut stream,
             &ready,
             &cancelled,
-            &mut 0,
+            &mut parked,
             Some(&pair_parked),
         )
         .expect("ready companion must not fail or cancel a slower twin");
-        assert!(!saw_park);
+        assert_eq!(parked, 0);
         assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 1);
         assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
         assert!(stream.sound_observations > 6);
@@ -23709,8 +23731,7 @@ mod tests {
         };
         for role in [StreamRole::Rgb, StreamRole::Ir] {
             // Probe admission is hardware-timing-sensitive by design: a
-            // startup Parked return or a below-floor sample skips the probe
-            // and falls back to a safe full fill (no admission). The
+            // below-floor probe falls back to a fresh full fill. The
             // measurement needs an admitted pair, so re-arm until one probe
             // admits both sides; the fill re-records the completion each
             // attempt. Failures carry both sides' counters.

@@ -3349,14 +3349,30 @@ fn median_drain_ready<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>
         .stream
         .as_mut()
         .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?;
-    native.state.require_dequeue_boundary(native.dev)?;
-    let ready = native
-        .inner
-        .as_mut()
-        .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::StoppedStream))?
-        .median_drain_ready();
-    stream.control.check_io()?;
-    native.state.require_dequeue_boundary(native.dev)?;
+    let poll = native
+        .state
+        .require_dequeue_boundary(native.dev)
+        .and_then(|()| {
+            native
+                .inner
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::StoppedStream))?
+                .median_drain_ready()
+        });
+    // Cancellation wins, but an observed transport failure still revokes
+    // the cached rate even on paths without a paired capture owner.
+    let control = stream.control.check_io();
+    let ready = match poll {
+        Ok(ready) if control.is_ok() => native
+            .state
+            .require_dequeue_boundary(native.dev)
+            .map(|()| ready),
+        result => result,
+    };
+    if ready.is_err() {
+        stream.invalidate_rate_evidence();
+    }
+    control?;
     ready
 }
 

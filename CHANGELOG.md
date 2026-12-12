@@ -53,8 +53,8 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
-- Irlume no longer waits for a sixth RGB frame when the five-frame median
-  finishes during a 2 ms check and the camera queue is empty. Ready frames
+- Computing the five-frame RGB median no longer adds a sixth frame wait
+  when it finishes during a 2 ms check and the queue is empty. Ready frames
   still go through the usual checks, and a slow median still drains the
   queue (ADR-0020, #1144, #1399).
 

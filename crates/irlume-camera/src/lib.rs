@@ -583,6 +583,14 @@ pub struct IrCaptureStats {
     ///
     /// `None` means the returned frame IS the raw gate frame, so measure that.
     pub saturation_frame: Option<Vec<u8>>,
+    /// The adjacent metadata-flagged emitter-off (`Dark`) frame paired with a
+    /// metadata-flagged `Lit` gate frame, when both were explicitly classified
+    /// by the camera, share the same decoded length, and debug tracing
+    /// (`irlume_common::dbglog::on()`) is enabled. Retained for diagnostic
+    /// active-strobe differential telemetry (`lit - dark` spatial contrast
+    /// against emissive NIR displays); `None` when debug tracing is off or D1
+    /// metadata did not confirm an adjacent dark partner.
+    pub ambient_partner_frame: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -590,6 +598,29 @@ struct PairedSaturationEvidence {
     lit_saturated_frac: Option<f32>,
     ambient_saturated_frac: Option<f32>,
     persistent_saturated_frac: Option<f32>,
+}
+
+fn adjacent_dark_partner(
+    frames: &[Vec<u8>],
+    means: &[f64],
+    flags: &[Option<ir_metadata::Illumination>],
+    lit_i: usize,
+) -> Option<Vec<u8>> {
+    if !matches!(flags.get(lit_i), Some(Some(ir_metadata::Illumination::Lit))) {
+        return None;
+    }
+    let lit = frames.get(lit_i).filter(|frame| !frame.is_empty())?;
+    let ambient_i = ir_metadata::ambient_partner(lit_i, means, flags)?;
+    if !matches!(
+        flags.get(ambient_i),
+        Some(Some(ir_metadata::Illumination::Dark))
+    ) {
+        return None;
+    }
+    let ambient = frames
+        .get(ambient_i)
+        .filter(|frame| frame.len() == lit.len())?;
+    Some(ambient.clone())
 }
 
 fn paired_saturation_evidence(
@@ -8640,6 +8671,11 @@ impl IrSession<'_> {
             ir_metadata::best_gate_frame(&means, &flags, clipped_fracs.as_deref()).unwrap_or(0);
         let paired_saturation =
             paired_saturation_evidence(&frames, &means, &flags, best_i, white_level);
+        let ambient_partner_frame = if irlume_common::dbglog::on() {
+            adjacent_dark_partner(&frames, &means, &flags, best_i)
+        } else {
+            None
+        };
         let mut best = Some(frames[best_i].clone());
 
         // Windows-Hello-style ambient subtraction. EXPERIMENTAL, opt-in. On a
@@ -8691,12 +8727,12 @@ impl IrSession<'_> {
                     // handing downstream a blank one.
                     if sub_mean >= SUBTRACT_MIN_RESULT {
                         // Keep the raw gate frame BEFORE handing back the
-                        // subtracted one: saturation is only measurable in the
-                        // pixels that actually hit the ceiling, and subtraction
-                        // moves every one of them below it. Cloned only on this
-                        // branch, the one where the returned pixels stop being
-                        // the raw ones.
-                        saturation_frame = white_level.map(|_| frames[best_i].clone());
+                        // subtracted one, unconditionally (even when
+                        // `white_level` is `None`, e.g. Y16): both clipping
+                        // checks and D1 active-strobe differential telemetry
+                        // rely on `saturation_frame.as_deref().unwrap_or(&ir.data)`
+                        // always naming the unsubtracted lit pixels.
+                        saturation_frame = Some(frames[best_i].clone());
                         best = Some(sub);
                         ambient_used = Some(ai);
                         // The result now carries pixels from BOTH frames.
@@ -8843,6 +8879,7 @@ impl IrSession<'_> {
             Frame::from_provenance(w, h, Spectrum::Ir, grey, provenance)?,
             IrCaptureStats {
                 saturation_frame,
+                ambient_partner_frame,
                 lit_mean: lit_level as f32,
                 ambient_mean: ambient_level as f32,
                 ambient_observed: flags
@@ -13233,6 +13270,7 @@ mod tests {
             ambient_saturated_frac: None,
             persistent_saturated_frac: None,
             saturation_frame: None,
+            ambient_partner_frame: None,
         };
         let state = illumination_state(Present, Some(&stats));
         assert_eq!(state.node, irlume_common::CameraIlluminationNode::Present);
@@ -13245,6 +13283,78 @@ mod tests {
         assert_eq!(bare.frames_classified, None);
         assert_eq!(bare.frames_lit, None);
         assert_eq!(bare.ambient_observed, None);
+    }
+
+    #[test]
+    fn adjacent_dark_partner_requires_explicit_lit_and_adjacent_dark_metadata() {
+        use ir_metadata::Illumination::{Dark, Lit};
+        let dark = vec![2u8; 16];
+        let lit = vec![120u8; 16];
+        let other = vec![60u8; 16];
+
+        assert_eq!(
+            adjacent_dark_partner(
+                &[dark.clone(), lit.clone(), other.clone()],
+                &[2.0, 120.0, 60.0],
+                &[Some(Dark), Some(Lit), Some(Lit)],
+                1,
+            ),
+            Some(dark.clone())
+        );
+        assert_eq!(
+            adjacent_dark_partner(
+                &[dark.clone(), lit.clone(), dark.clone()],
+                &[2.0, 120.0, 2.0],
+                &[None, None, None],
+                1,
+            ),
+            None
+        );
+        assert_eq!(
+            adjacent_dark_partner(
+                &[dark.clone(), lit.clone()],
+                &[2.0, 120.0],
+                &[Some(Dark), Some(Dark)],
+                1,
+            ),
+            None
+        );
+        assert_eq!(
+            adjacent_dark_partner(
+                &[dark.clone(), other, lit.clone()],
+                &[2.0, 60.0, 120.0],
+                &[Some(Dark), Some(Lit), Some(Lit)],
+                2,
+            ),
+            None
+        );
+        assert_eq!(
+            adjacent_dark_partner(
+                &[vec![2u8; 8], lit],
+                &[2.0, 120.0],
+                &[Some(Dark), Some(Lit)],
+                1,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ambient_subtraction_branch_preserves_raw_gate_frame_without_white_level() {
+        let src = include_str!("lib.rs");
+        let block = src
+            .split("if sub_mean >= SUBTRACT_MIN_RESULT {")
+            .nth(1)
+            .and_then(|rest| rest.split("ambient_used = Some(ai);").next())
+            .expect("ambient subtraction replacement block");
+        assert!(
+            block.contains("saturation_frame = Some(frames[best_i].clone());"),
+            "ambient subtraction must preserve raw lit pixels even when white_level is None"
+        );
+        assert!(
+            !block.contains("white_level.map"),
+            "raw lit preservation must not be gated on white_level"
+        );
     }
 
     #[test]
@@ -18569,6 +18679,7 @@ mod tests {
             ambient_saturated_frac: None,
             persistent_saturated_frac: None,
             saturation_frame: None,
+            ambient_partner_frame: None,
         }
     }
 

@@ -6893,8 +6893,22 @@ impl Engine {
         let deny_cause = cues.deny_cause;
         // Log the cue values on PASS too; a near-miss on a genuine user is
         // invisible in the outcome line but obvious here.
+        let strobe_diff = if irlume_common::dbglog::on() {
+            match (ir_top.as_ref(), ir_stats.ambient_partner_frame.as_deref()) {
+                (Some(face), Some(dark)) => strobe_differential_in_bbox(
+                    ir_stats.saturation_frame.as_deref().unwrap_or(&ir.data),
+                    dark,
+                    ir.width,
+                    ir.height,
+                    &face.bbox,
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
         irlume_common::dlog!(
-            "liveness(cross-spectrum): {verdict:?} ({reason}); ir_bright={:.0} ir_center_edge_ratio={:.2} glint={} ambient={:.0} yaw_asym={:.2} pitch={:.2} face_frac={:.3} ir_clipped={} (face_frac #174, recorded only; clipped #237, refused past the limit)",
+            "liveness(cross-spectrum): {verdict:?} ({reason}); ir_bright={:.0} ir_center_edge_ratio={:.2} glint={} ambient={:.0} yaw_asym={:.2} pitch={:.2} face_frac={:.3} ir_clipped={} strobe_diff={} (face_frac #174 and strobe_diff recorded only; clipped #237, refused past the limit)",
             signals.ir_face_brightness, signals.ir_center_edge_ratio,
             // Same "n/a" rule as ir_clipped: a peak that railed measured
             // nothing, and printing a number would claim otherwise (#222).
@@ -6909,6 +6923,12 @@ impl Engine {
             signals
                 .ir_saturated_frac
                 .map(|f| format!("{:.1}%", f * 100.0))
+                .unwrap_or_else(|| "n/a".into()),
+            strobe_diff
+                .map(|d| format!(
+                    "mean={:.1}/std={:.1}/lit_std={:.1}/keep={:.2}",
+                    d.diff_mean, d.diff_std, d.lit_std, d.contrast_keep
+                ))
                 .unwrap_or_else(|| "n/a".into()));
         // Shipped IR PAD cue (ADR-0013, default-on), deny-only on the lit IR
         // frame. Scored even when the gate did not say Live so the dark path
@@ -11765,6 +11785,88 @@ pub fn mean_in_bbox(grey: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> f32 {
     }
 }
 
+/// Active-strobe differential contrast measured over a detected IR face box
+/// between a raw metadata-lit frame and its adjacent metadata-dark partner
+/// (`lit.saturating_sub(dark)`). Recorded for fleet telemetry before any PAD
+/// gating threshold is chosen: an unsynchronized emissive NIR display emits
+/// the spoofed face in both phases, collapsing `diff_std` and `contrast_keep`
+/// near zero while a 3D face under the camera's 850 nm strobe retains relief.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StrobeDifferential {
+    /// Mean of `lit.saturating_sub(dark)` inside the clamped face box.
+    pub diff_mean: f32,
+    /// Spatial standard deviation of `lit.saturating_sub(dark)` inside the box.
+    pub diff_std: f32,
+    /// Spatial standard deviation of the raw `lit` frame inside the box.
+    pub lit_std: f32,
+    /// Ratio `diff_std / lit_std` (`0.0` when `lit_std < 1.0`).
+    pub contrast_keep: f32,
+}
+
+/// Compute [`StrobeDifferential`] over `bbox` from a raw metadata-lit frame
+/// and its adjacent metadata-dark partner. Returns `None` when dimensions,
+/// buffer lengths, or `bbox` coordinates are invalid or yield zero pixels.
+pub fn strobe_differential_in_bbox(
+    lit_raw: &[u8],
+    dark: &[u8],
+    w: u32,
+    h: u32,
+    bbox: &[f32; 4],
+) -> Option<StrobeDifferential> {
+    if w == 0 || h == 0 || !bbox.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?;
+    if lit_raw.len() < expected || dark.len() < expected {
+        return None;
+    }
+    let x1 = (bbox[0].max(0.0) as u32).min(w);
+    let y1 = (bbox[1].max(0.0) as u32).min(h);
+    let x2 = (bbox[2].max(0.0) as u32).min(w);
+    let y2 = (bbox[3].max(0.0) as u32).min(h);
+    if x1 >= x2 || y1 >= y2 {
+        return None;
+    }
+    let (mut sum_lit, mut sum_lit_sq, mut sum_diff, mut sum_diff_sq) = (0u64, 0u64, 0u64, 0u64);
+    let mut n = 0u64;
+    for y in y1..y2 {
+        let row = (y as usize) * (w as usize);
+        for x in x1..x2 {
+            let idx = row + x as usize;
+            let l = u64::from(lit_raw[idx]);
+            let d = u64::from(lit_raw[idx].saturating_sub(dark[idx]));
+            sum_lit += l;
+            sum_lit_sq += l * l;
+            sum_diff += d;
+            sum_diff_sq += d * d;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let nf = n as f64;
+    let lit_mean = sum_lit as f64 / nf;
+    let diff_mean = sum_diff as f64 / nf;
+    let lit_std = ((sum_lit_sq as f64 / nf) - lit_mean * lit_mean)
+        .max(0.0)
+        .sqrt();
+    let diff_std = ((sum_diff_sq as f64 / nf) - diff_mean * diff_mean)
+        .max(0.0)
+        .sqrt();
+    let contrast_keep = if lit_std >= 1.0 {
+        diff_std / lit_std
+    } else {
+        0.0
+    };
+    Some(StrobeDifferential {
+        diff_mean: diff_mean as f32,
+        diff_std: diff_std as f32,
+        lit_std: lit_std as f32,
+        contrast_keep: contrast_keep as f32,
+    })
+}
+
 /// Fraction (0-1) of pixels at or above `white` inside `bbox`: how much of the
 /// face region the sensor clipped.
 ///
@@ -14216,6 +14318,80 @@ mod tests {
             saturated_frac_of(&raw, 4, 4, Some(&bbox), Some(255)),
             Some(0.25),
             "the raw gate frame is where the clipping is still measurable"
+        );
+    }
+
+    #[test]
+    fn strobe_differential_separates_active_3d_face_from_emissive_nir_display() {
+        let (w, h) = (8u32, 8u32);
+        let bbox = [0.0f32, 0.0, 8.0, 8.0];
+        // Synthetic 3D-like face reflectance relief: bright center/nose,
+        // medium cheeks, darker chin/sockets.
+        let mut face = Vec::with_capacity(64);
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let v: u8 = match (y, x) {
+                    (2..=4, 3..=4) => 145,
+                    (1..=5, 2..=5) => 110,
+                    _ => 50,
+                };
+                face.push(v);
+            }
+        }
+
+        // Genuine indoor D1 capture (dark frame ~1, lit frame = face + 1).
+        let dark_indoor = vec![1u8; 64];
+        let lit_indoor: Vec<u8> = face.iter().map(|&p| p.saturating_add(1)).collect();
+        let indoor = strobe_differential_in_bbox(&lit_indoor, &dark_indoor, w, h, &bbox)
+            .expect("indoor diff");
+        assert!(indoor.diff_std > 25.0, "{indoor:?}");
+        assert!(indoor.contrast_keep > 0.98, "{indoor:?}");
+        assert!(indoor.diff_mean > 70.0, "{indoor:?}");
+
+        // Genuine window daylight D1 capture (ambient + active strobe).
+        let dark_win: Vec<u8> = face
+            .iter()
+            .map(|&p| 40u8.saturating_add(((u16::from(p) * 3) / 10) as u8))
+            .collect();
+        let lit_win: Vec<u8> = dark_win
+            .iter()
+            .zip(&face)
+            .map(|(&d, &p)| d.saturating_add(((u16::from(p) * 7) / 10) as u8))
+            .collect();
+        let window =
+            strobe_differential_in_bbox(&lit_win, &dark_win, w, h, &bbox).expect("window diff");
+        assert!(window.diff_std > 18.0, "{window:?}");
+        assert!(window.contrast_keep > 0.65, "{window:?}");
+
+        // Red Bleed (CVE-2025-26644) emissive NIR-LCD spoof: face is emitted
+        // continuously in BOTH dark and lit frames; strobe adds uniform flat
+        // glass glare (+15).
+        let dark_lcd: Vec<u8> = face.iter().map(|&p| p.saturating_add(1)).collect();
+        let lit_lcd: Vec<u8> = dark_lcd.iter().map(|&p| p.saturating_add(15)).collect();
+        let lcd = strobe_differential_in_bbox(&lit_lcd, &dark_lcd, w, h, &bbox).expect("lcd diff");
+        assert!(
+            lcd.lit_std > 25.0,
+            "raw lit frame still looks like a face: {lcd:?}"
+        );
+        assert!(
+            lcd.diff_std < 0.5,
+            "emissive LCD contrast must collapse in lit-dark: {lcd:?}"
+        );
+        assert!(lcd.contrast_keep < 0.02, "{lcd:?}");
+    }
+
+    #[test]
+    fn strobe_differential_returns_none_on_invalid_or_empty_inputs() {
+        let buf = vec![80u8; 16];
+        let bbox = [0.0f32, 0.0, 4.0, 4.0];
+        assert!(strobe_differential_in_bbox(&buf[..15], &buf, 4, 4, &bbox).is_none());
+        assert!(strobe_differential_in_bbox(&buf, &buf[..15], 4, 4, &bbox).is_none());
+        assert!(strobe_differential_in_bbox(&buf, &buf, 0, 4, &bbox).is_none());
+        assert!(strobe_differential_in_bbox(&buf, &buf, 4, 0, &bbox).is_none());
+        assert!(strobe_differential_in_bbox(&buf, &buf, 4, 4, &[4.0, 0.0, 4.0, 4.0]).is_none());
+        assert!(strobe_differential_in_bbox(&buf, &buf, 4, 4, &[3.0, 3.0, 1.0, 1.0]).is_none());
+        assert!(
+            strobe_differential_in_bbox(&buf, &buf, 4, 4, &[f32::NAN, 0.0, 4.0, 4.0]).is_none()
         );
     }
 

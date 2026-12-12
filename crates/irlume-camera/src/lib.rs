@@ -494,6 +494,7 @@ pub struct IrCaptureStats {
     /// NOT an emitter-off observation; callers attributing light to the room
     /// must check this first (#312 review).
     pub ambient_observed: bool,
+    /// Frames captured in this burst, including any after the selected frame.
     pub burst_frames: usize,
     /// How many burst frames the camera itself classified as lit or dark, via
     /// its UVC illumination metadata. Zero means the camera reported nothing
@@ -8883,12 +8884,12 @@ impl IrSession<'_> {
                 if dark_min.is_finite() { dark_min } else { bmin },
             )
         };
+        let burst_frames = frames.len();
         if debug_ir {
-            eprintln!("[ir_emitter] card={card:?} SET_CUR ok={lit}; burst {IR_BURST} frames, per-frame mean {bmin:.1}..{bmax:.1}");
+            eprintln!("[ir_emitter] card={card:?} SET_CUR ok={lit}; burst {burst_frames} frames, per-frame mean {bmin:.1}..{bmax:.1}");
             eprintln!(
-                "[ir] illumination: {from_camera}/{} frames classified by the camera; \
+                "[ir] illumination: {from_camera}/{burst_frames} frames classified by the camera; \
                  chose frame {best_i} (mean {best_mean:.1}{}), lit {lit_level:.1} / ambient {ambient_level:.1}",
-                means.len(),
                 match clipped_fracs.as_ref().and_then(|c| c.get(best_i)) {
                     Some(c) => format!(", clipped {:.1}%", c * 100.0),
                     None => String::new(),
@@ -8972,7 +8973,7 @@ impl IrSession<'_> {
                     && flags
                         .iter()
                         .any(|f| matches!(f, Some(ir_metadata::Illumination::Dark))),
-                burst_frames: IR_BURST,
+                burst_frames,
                 camera_classified_frames: from_camera,
                 camera_lit_frames: ir_metadata::count_lit(&flags),
                 white_level,
@@ -23984,6 +23985,29 @@ mod tests {
             assert_eq!((f.width, f.height), (RGB_W, RGB_H));
             assert_eq!(f.data.len(), (RGB_W * RGB_H * 3) as usize);
         }
+    }
+
+    #[test]
+    #[ignore = "needs GREY IR with illumination metadata and a plateau; set IRLUME_TEST_IR_DEVICE"]
+    fn ir_burst_count_matches_contributors_after_early_exit() {
+        hostfs::test::host();
+        let device = std::env::var("IRLUME_TEST_IR_DEVICE").expect("set IRLUME_TEST_IR_DEVICE");
+        let camera = IrCamera::open(&device).expect("open IR");
+        let mut session = camera.session().expect("arm IR");
+        for _ in 0..4 {
+            let (frame, stats) = session.capture_with_stats().expect("IR burst");
+            let frame_provenance::RuntimeFrameProvenance::Aggregate(burst) = frame.provenance()
+            else {
+                panic!("IR burst must retain its contributors");
+            };
+            let actual = burst.contributors().len();
+            assert_eq!(stats.burst_frames, actual);
+            assert!(stats.camera_classified_frames <= actual);
+            if actual < IR_BURST {
+                return;
+            }
+        }
+        panic!("camera did not reach an early plateau in four bursts");
     }
 
     #[test]

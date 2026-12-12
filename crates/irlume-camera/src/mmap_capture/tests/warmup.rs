@@ -856,6 +856,157 @@ fn open<'a>(
     .with_control(control)
 }
 
+fn median_stream<'a>(
+    state: State,
+    dev: &'a Device,
+    control: &CaptureControl,
+) -> TrackedStream<CameraStateStream<'a, State>> {
+    let mut stream = open(state, dev, control);
+    stream.rate_config = crate::rate_gate::StreamRateConfig::new(
+        crate::contracts::StreamRole::Rgb,
+        interval(),
+        interval(),
+    );
+    stream
+}
+
+#[test]
+fn median_wait_returns_the_last_usable_buffer_once_without_dequeuing_on_timeout() {
+    let _guard = crate::testenv::env_lock();
+    let _environment = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    let fake = Arc::new(Mutex::new(FakeIo {
+        granted: 3,
+        next_flags: [0x2040, 0x2040].into(),
+        ..Default::default()
+    }));
+    let dev = Device::with_path("/dev/null").unwrap();
+    let control = CaptureControl::with_progress(crate::no_progress());
+    let mut stream = median_stream(State::new(&fake), &dev, &control);
+    for _ in 0..2 {
+        assert!(parked(&stream.next_discarded().unwrap_err()));
+    }
+    stream.next_discarded().unwrap();
+    let before = stream.accounting();
+    let key = crate::rate_amortization::Key::new("median-idle", crate::contracts::StreamRole::Rgb);
+    crate::rate_amortization::record_completion(key.clone());
+    stream.amort_key = Some(key.clone());
+    fake.lock().unwrap().polls = [Ok(0), Ok(1)].into();
+    assert!(!crate::median_drain_ready(&mut stream).unwrap());
+    assert!(crate::rate_amortization::amortizable(&key));
+    crate::rate_amortization::invalidate(&key);
+    assert_eq!(stream.accounting(), before);
+    assert_eq!(calls(&fake, "DQBUF"), 3);
+    assert_eq!(fake.lock().unwrap().queued, [false, false, true]);
+    stream.next_discarded().unwrap();
+    assert_eq!(
+        fake.lock().unwrap().poll_timeouts,
+        [5000, 5000, 5000, 2, 5000]
+    );
+    assert_eq!(calls(&fake, "QBUF"), 4);
+    assert_eq!(calls(&fake, "view"), 2);
+    assert_eq!(calls(&fake, "STREAMON"), 1);
+}
+
+#[test]
+fn median_wait_validates_a_ready_tail_even_when_processing_has_finished() {
+    let fake = Arc::new(Mutex::new(FakeIo::default()));
+    let dev = Device::with_path("/dev/null").unwrap();
+    let control = CaptureControl::with_progress(crate::no_progress());
+    let mut stream = median_stream(State::new(&fake), &dev, &control);
+    stream.fill_rate_evidence().unwrap();
+    let before = calls(&fake, "DQBUF");
+    fake.lock().unwrap().sequence += 1;
+    let error = crate::service_processing_queue(
+        &mut stream,
+        || true,
+        |s| crate::median_drain_ready(s).map_err(|e| crate::map_io("fixture", e)),
+        |s| crate::drain_pair_frame(s, "fixture"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("continuity"), "{error}");
+    assert_eq!(calls(&fake, "DQBUF"), before + 1);
+}
+
+#[test]
+fn median_wait_preserves_queue_and_poll_failures() {
+    let _guard = crate::testenv::env_lock();
+    let _environment = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+    for op in ["QBUF", "poll"] {
+        let fake = Arc::new(Mutex::new(FakeIo::default()));
+        let dev = Device::with_path("/dev/null").unwrap();
+        let control = CaptureControl::with_progress(crate::no_progress());
+        let mut stream = median_stream(State::new(&fake), &dev, &control);
+        stream.next_discarded().unwrap();
+        let key =
+            crate::rate_amortization::Key::new("median-io", crate::contracts::StreamRole::Rgb);
+        crate::rate_amortization::record_completion(key.clone());
+        stream.amort_key = Some(key.clone());
+        if op == "QBUF" {
+            let mut io = fake.lock().unwrap();
+            io.fail = Some("QBUF");
+            io.fail_errno = libc::EIO;
+        } else {
+            fake.lock().unwrap().polls = [Err(libc::EIO)].into();
+        }
+        let error = crate::median_drain_ready(&mut stream).unwrap_err();
+        assert_eq!(source_io(&error).raw_os_error(), Some(libc::EIO));
+        assert_eq!(warmup_retry(&error), Some(op == "poll"));
+        assert!(!crate::rate_amortization::amortizable(&key), "{op}");
+        assert_eq!(calls(&fake, "DQBUF"), 1);
+        if op == "QBUF" {
+            assert!(stream.next_discarded().is_err());
+            assert_eq!(calls(&fake, "QBUF"), 5, "no retry of an uncertain queue");
+        }
+    }
+}
+
+#[test]
+fn median_wait_rechecks_control_and_endpoint_after_timeout() {
+    for reason in [
+        "cancel",
+        "lease",
+        "privacy",
+        "io-and-lease",
+        "io-and-cancel",
+    ] {
+        let fake = Arc::new(Mutex::new(FakeIo::default()));
+        let dev = Device::with_path("/dev/null").unwrap();
+        let state = State::new(&fake);
+        let (valid, private) = (state.valid.clone(), state.private.clone());
+        let observed = fake.clone();
+        let control = CaptureControl::new(
+            crate::no_progress(),
+            Arc::new(move || {
+                if calls(&observed, "poll") < 2 {
+                    return false;
+                }
+                valid.store(!reason.ends_with("lease"), Ordering::SeqCst);
+                private.store(reason == "privacy", Ordering::SeqCst);
+                reason.ends_with("cancel")
+            }),
+        );
+        let mut stream = median_stream(state, &dev, &control);
+        stream.next_discarded().unwrap();
+        let poll = if reason.starts_with("io-") {
+            Err(libc::EIO)
+        } else {
+            Ok(0)
+        };
+        fake.lock().unwrap().polls = [poll].into();
+        let error = crate::median_drain_ready(&mut stream).unwrap_err();
+        match reason {
+            "cancel" | "io-and-cancel" => assert!(crate::capture_control::is_cancelled(&error)),
+            "io-and-lease" => assert_eq!(source_io(&error).raw_os_error(), Some(libc::EIO)),
+            "privacy" => assert!(crate::is_privacy_boundary_error(&error)),
+            _ => assert!(error
+                .get_ref()
+                .unwrap()
+                .is::<crate::lease::CameraLeaseError>()),
+        }
+        assert_eq!(calls(&fake, "DQBUF"), 1);
+    }
+}
+
 fn resume_on_last_try(errno: i32, poll: bool, succeeds: bool) {
     let fake = Arc::new(Mutex::new(FakeIo::default()));
     let errors = if succeeds { 7 } else { 8 };

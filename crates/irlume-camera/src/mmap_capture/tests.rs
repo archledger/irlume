@@ -10,6 +10,7 @@ mod warmup;
 pub(super) struct FakeIo {
     queued: Vec<bool>,
     polls: VecDeque<Result<i32, i32>>,
+    poll_timeouts: Vec<i32>,
     dequeues: VecDeque<Result<u32, i32>>,
     events: Vec<String>,
     fail: Option<&'static str>,
@@ -30,6 +31,7 @@ impl Default for FakeIo {
         Self {
             queued: Vec::new(),
             polls: VecDeque::new(),
+            poll_timeouts: Vec::new(),
             dequeues: VecDeque::new(),
             events: Vec::new(),
             fail: None,
@@ -51,8 +53,9 @@ impl FakeIo {
         self.events.push("view".into());
     }
 
-    pub(super) fn poll(&mut self) -> io::Result<i32> {
+    pub(super) fn poll(&mut self, timeout_ms: i32) -> io::Result<i32> {
         self.events.push("poll".into());
+        self.poll_timeouts.push(timeout_ms);
         self.polls
             .pop_front()
             .unwrap_or(Ok(1))

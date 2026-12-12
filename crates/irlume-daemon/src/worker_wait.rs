@@ -357,13 +357,23 @@ mod tests {
             return;
         }
         let (server, client) = UnixStream::pair().unwrap();
-        let limit = libc::rlimit {
+        let mut original = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        // SAFETY: limit is initialized; only this disposable one-test process is affected.
+        // SAFETY: original is writable storage for the inherited limits.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) };
+        assert_eq!(rc, 0);
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            ..original
+        };
+        // SAFETY: limit is initialized; only this isolated child is affected.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
         let (tx, rx, wake) = channel(true);
+        // SAFETY: restore the saved limits so coverage can open its output at exit.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) };
+        assert_eq!(rc, 0);
         assert!(wake.is_none());
         let link = ClientLink::default();
         let stop = CancelToken::new();

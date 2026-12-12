@@ -2566,9 +2566,8 @@ fn emit_stage_timing(
     });
 }
 
-/// The queue-wait boundary: from the connection thread's submission to the
-/// worker taking the job. Emitted by the worker loop from the submission
-/// instant carried on the queued job.
+/// Queue wait ends when the worker takes the job or the connection thread
+/// withdraws an abandoned verification. Both use the job's submission time.
 fn note_queue_wait(scope: &diagnostics::OperationScope, enqueued_at: std::time::Instant) {
     use irlume_common::diagnostics::TraceStage;
     emit_stage_timing(scope, TraceStage::QueueWait, enqueued_at);
@@ -22431,7 +22430,7 @@ mod tests {
             assert_eq!(
                 src.matches(call).count(),
                 1,
-                "exactly the worker loop reports the queue-wait boundary from \
+                "the worker loop must report queue wait exactly once from \
                  the job's submission instant; that call moved or vanished"
             );
             assert!(

@@ -7,6 +7,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- RGB capture sessions now temporarily disable `V4L2_CID_EXPOSURE_AUTO_PRIORITY`
+  (dynamic frame-rate drop) when supported and active, confirming the write and
+  restoring the displaced value on teardown (`IRLUME_RGB_FIXED_FRAMERATE=0`
+  disables this), preventing indoor frame-rate halving (measured 15.06 fps ->
+  29.76 fps on Logitech BRIO 4K, halving RGB burst and cold rate-fill time).
+  Five-frame and three-frame RGB temporal median reduction also uses a
+  bit-identical branchless sorting network.
+
 - Paired RGB and IR identity inference now runs the RGB chip, its horizontal
   mirror, and the IR chip in a single `[3, 3, 112, 112]` ONNX Runtime pass
   (and standalone RGB test-time augmentation in a single `[2, 3, 112, 112]`

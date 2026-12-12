@@ -736,6 +736,10 @@ pub const V4L2_CID_PRIVACY: u32 = 0x009a_0910;
 /// `V4L2_CID_BACKLIGHT_COMPENSATION`: makes auto-exposure favor the (face)
 /// subject over a bright background, fixing the backlit-window case.
 pub const V4L2_CID_BACKLIGHT_COMPENSATION: u32 = 0x0098_091c;
+/// `V4L2_CID_EXPOSURE_AUTO_PRIORITY`: when enabled, UVC auto-exposure may
+/// halve frame rate indoors to lengthen exposure (measured 30 fps -> 15 fps on
+/// Logitech BRIO), doubling RGB burst and rate-window wall time.
+pub const V4L2_CID_EXPOSURE_AUTO_PRIORITY: u32 = 0x009a_0903;
 
 /// The backlight-compensation value RGB sessions apply. 2 is the strongest
 /// setting on both cameras measured (NexiGo N930W face mean 49→124; ASUS
@@ -770,13 +774,14 @@ fn blc_capability_accepts_tuning(query: &v4l::v4l_sys::v4l2_query_ext_ctrl) -> b
         && BLC_WANTED.abs_diff(query.minimum).checked_rem(query.step) == Some(0)
 }
 
-fn query_backlight_capability(
+fn query_v4l2_ext_ctrl(
     dev: &v4l::Device,
+    id: u32,
 ) -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl> {
     // SAFETY: the query has only integer scalars and arrays; the kernel API
     // requires the reserved fields to be zero.
     let mut query: v4l::v4l_sys::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
-    query.id = V4L2_CID_BACKLIGHT_COMPENSATION;
+    query.id = id;
     // SAFETY: `dev` owns this fd through the call, and this pointer is to the
     // exact initialized struct the read-only VIDIOC_QUERY_EXT_CTRL fills.
     unsafe {
@@ -787,6 +792,12 @@ fn query_backlight_capability(
         )?;
     }
     Ok(query)
+}
+
+fn query_backlight_capability(
+    dev: &v4l::Device,
+) -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl> {
+    query_v4l2_ext_ctrl(dev, V4L2_CID_BACKLIGHT_COMPENSATION)
 }
 
 /// What a restore should write back: the displaced value, but only while the
@@ -919,6 +930,150 @@ fn apply_blc_with(
     } else {
         // No image producer has started. Undo only this owned write on the
         // original surviving fd; peer loss still forbids all new capture.
+        lease.require_restore_fd(endpoint, fd).ok()?;
+        let _ = write(displaced);
+        None
+    }
+}
+
+/// Rollback valve: `IRLUME_RGB_FIXED_FRAMERATE=0` leaves
+/// `V4L2_CID_EXPOSURE_AUTO_PRIORITY` untouched (useful in very dim RGB-only
+/// rooms where halving frame rate is preferred over shorter exposure).
+fn rgb_fixed_framerate_enabled() -> bool {
+    !matches!(std::env::var("IRLUME_RGB_FIXED_FRAMERATE"), Ok(v) if v.trim() == "0")
+}
+
+/// Pure write decision for `V4L2_CID_EXPOSURE_AUTO_PRIORITY`: write `false`
+/// only when the camera currently reports `Boolean(true)`.
+fn exposure_auto_priority_write_decision(
+    read: std::io::Result<v4l::control::Control>,
+) -> Option<bool> {
+    match read.ok()?.value {
+        v4l::control::Value::Boolean(true) => Some(true),
+        _ => None,
+    }
+}
+
+fn exposure_auto_priority_capability_accepts_tuning(
+    query: &v4l::v4l_sys::v4l2_query_ext_ctrl,
+) -> bool {
+    use v4l::v4l_sys as raw;
+
+    query.id == V4L2_CID_EXPOSURE_AUTO_PRIORITY
+        && query.type_ == raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN
+        && query.flags
+            & (raw::V4L2_CTRL_FLAG_DISABLED
+                | raw::V4L2_CTRL_FLAG_READ_ONLY
+                | raw::V4L2_CTRL_FLAG_INACTIVE
+                | raw::V4L2_CTRL_FLAG_GRABBED
+                | raw::V4L2_CTRL_FLAG_HAS_PAYLOAD)
+            == 0
+        && query.minimum <= 0
+        && query.maximum >= 1
+}
+
+/// Pure restore decision for `V4L2_CID_EXPOSURE_AUTO_PRIORITY`: put back the
+/// displaced value only while the control still holds `Boolean(false)`.
+fn exposure_auto_priority_restore_decision(
+    displaced: bool,
+    read: std::io::Result<v4l::control::Control>,
+) -> Option<bool> {
+    match read.ok()?.value {
+        v4l::control::Value::Boolean(false) => Some(displaced),
+        _ => None,
+    }
+}
+
+/// Owns the one restore of a `V4L2_CID_EXPOSURE_AUTO_PRIORITY` write, using
+/// the same pre-stream guard and read-back-before-restore discipline as
+/// [`BlcRestore`].
+struct ExposurePriorityRestore<'a> {
+    cam: &'a RgbCamera,
+    displaced: bool,
+    producer: Option<capture_shutdown::Producer>,
+}
+
+impl Drop for ExposurePriorityRestore<'_> {
+    fn drop(&mut self) {
+        if self.producer.as_ref().is_some_and(|p| !p.is_quiescent()) {
+            irlume_common::jout_err!(
+                "irlume: {}: withholding exposure-auto-priority restore to {}: capture producer is not quiescent",
+                camera_text(&self.cam.device),
+                self.displaced
+            );
+            return;
+        }
+        let read = self.cam.dev.control(V4L2_CID_EXPOSURE_AUTO_PRIORITY);
+        if let Some(put_back) = exposure_auto_priority_restore_decision(self.displaced, read) {
+            if self
+                .cam
+                .lease
+                .require_restore_fd(&self.cam.device, self.cam.dev.handle().fd())
+                .is_err()
+            {
+                irlume_common::dlog!(
+                    "{}: skipped exposure-auto-priority restore after lease invalidation",
+                    self.cam.device
+                );
+                return;
+            }
+            let restored = self.cam.dev.set_control(v4l::control::Control {
+                id: V4L2_CID_EXPOSURE_AUTO_PRIORITY,
+                value: v4l::control::Value::Boolean(put_back),
+            });
+            if restored.is_err() {
+                irlume_common::dlog!(
+                    "{}: exposure-auto-priority left at false; restoring {put_back} failed",
+                    self.cam.device
+                );
+            }
+        }
+    }
+}
+
+fn apply_exposure_auto_priority(cam: &RgbCamera) -> Option<ExposurePriorityRestore<'_>> {
+    if !rgb_fixed_framerate_enabled() {
+        return None;
+    }
+    apply_exposure_auto_priority_with(
+        &cam.lease,
+        &cam.device,
+        cam.dev.handle().fd(),
+        || cam.dev.control(V4L2_CID_EXPOSURE_AUTO_PRIORITY),
+        || query_v4l2_ext_ctrl(&cam.dev, V4L2_CID_EXPOSURE_AUTO_PRIORITY),
+        |value| {
+            cam.dev.set_control(v4l::control::Control {
+                id: V4L2_CID_EXPOSURE_AUTO_PRIORITY,
+                value: v4l::control::Value::Boolean(value),
+            })
+        },
+    )
+    .map(|displaced| ExposurePriorityRestore {
+        cam,
+        displaced,
+        producer: None,
+    })
+}
+
+fn apply_exposure_auto_priority_with(
+    lease: &lease::CameraLease,
+    endpoint: &str,
+    fd: std::os::fd::RawFd,
+    mut read: impl FnMut() -> std::io::Result<v4l::control::Control>,
+    query: impl FnOnce() -> std::io::Result<v4l::v4l_sys::v4l2_query_ext_ctrl>,
+    mut write: impl FnMut(bool) -> std::io::Result<()>,
+) -> Option<bool> {
+    let displaced = exposure_auto_priority_write_decision(read())?;
+    lease.require_endpoint(endpoint).ok()?;
+    if !exposure_auto_priority_capability_accepts_tuning(&query().ok()?) {
+        return None;
+    }
+    lease.require_endpoint(endpoint).ok()?;
+    write(false).ok()?;
+    let confirm = read();
+    if exposure_auto_priority_restore_decision(displaced, confirm).is_some() {
+        Some(displaced)
+    } else {
         lease.require_restore_fd(endpoint, fd).ok()?;
         let _ = write(displaced);
         None
@@ -6082,6 +6237,7 @@ impl RgbCamera {
         // open that fails below must restore too, and the first version did
         // not (the Codex round's finding 1 on this PR).
         let mut blc_restore = apply_blc(self);
+        let mut exposure_priority_restore = apply_exposure_auto_priority(self);
         let stream = SafeStream::open(
             V4l2CameraState::with_interval(
                 &self.device,
@@ -6093,6 +6249,9 @@ impl RgbCamera {
             &self.negotiated,
         )?;
         if let Some(restore) = blc_restore.as_mut() {
+            restore.producer = Some(stream.producer());
+        }
+        if let Some(restore) = exposure_priority_restore.as_mut() {
             restore.producer = Some(stream.producer());
         }
         self.lease
@@ -6114,6 +6273,7 @@ impl RgbCamera {
             ae_warmup_baseline: 0,
             progress: control.progress.clone(),
             _blc_restore: blc_restore,
+            _exposure_priority_restore: exposure_priority_restore,
             _session_slot: session_slot,
         })
     }
@@ -6371,6 +6531,9 @@ pub struct RgbSession<'a> {
     /// drop order tears the stream down (STREAMOFF) before the control is
     /// put back.
     _blc_restore: Option<BlcRestore<'a>>,
+    /// The one restore of this session's `V4L2_CID_EXPOSURE_AUTO_PRIORITY`
+    /// write, declared after `stream` so STREAMOFF finishes before restore.
+    _exposure_priority_restore: Option<ExposurePriorityRestore<'a>>,
     /// Reset last, after STREAMOFF and control restoration have completed.
     _session_slot: SessionSlot<'a>,
 }
@@ -6421,6 +6584,9 @@ impl<'a> RgbSession<'a> {
         // The fresh stream's auto-exposure starts unsettled, like any new
         // session's.
         if let Some(restore) = self._blc_restore.as_mut() {
+            restore.producer = Some(self.stream.producer());
+        }
+        if let Some(restore) = self._exposure_priority_restore.as_mut() {
             restore.producer = Some(self.stream.producer());
         }
         self.ae_warmup_baseline = self.stream.sound_observations;
@@ -7369,6 +7535,39 @@ pub fn capture_rgb_denoised_with_control(
     Ok(frame)
 }
 
+#[inline]
+fn median3_u8(a: u8, b: u8, c: u8) -> u8 {
+    a.max(b.min(c)).min(b.max(c))
+}
+
+#[inline]
+fn sort2_u8(a: &mut u8, b: &mut u8) {
+    let lo = (*a).min(*b);
+    let hi = (*a).max(*b);
+    *a = lo;
+    *b = hi;
+}
+
+/// Optimal 6-comparison branchless median of five bytes, bit-identical to
+/// sorting and indexing `[2]`.
+#[inline]
+fn median5_u8(mut a: u8, mut b: u8, mut c: u8, mut d: u8, e: u8) -> u8 {
+    sort2_u8(&mut a, &mut b);
+    sort2_u8(&mut c, &mut d);
+    if a < c {
+        a = e;
+        sort2_u8(&mut a, &mut b);
+    } else {
+        c = e;
+        sort2_u8(&mut c, &mut d);
+    }
+    if a < c {
+        b.min(c)
+    } else {
+        a.min(d)
+    }
+}
+
 /// Per-pixel temporal median across same-sized frames (sorts each byte position
 /// across the burst, keeps the middle value). Returns the lone frame unchanged
 /// for a degenerate burst. Private on purpose: callers must pass at least one
@@ -7381,13 +7580,35 @@ fn median_frame(mut frames: Vec<Frame>) -> irlume_common::Result<Frame> {
     let (w, h, spectrum) = (frames[0].width, frames[0].height, frames[0].spectrum);
     let len = frames.iter().map(|f| f.data.len()).min().unwrap_or(0);
     let mut out = vec![0u8; len];
-    let mut col = vec![0u8; frames.len()];
-    for (i, o) in out.iter_mut().enumerate() {
-        for (k, f) in frames.iter().enumerate() {
-            col[k] = f.data[i];
+    match frames.as_slice() {
+        [f0, f1, f2, f3, f4] => {
+            let (d0, d1, d2, d3, d4) = (
+                &f0.data[..len],
+                &f1.data[..len],
+                &f2.data[..len],
+                &f3.data[..len],
+                &f4.data[..len],
+            );
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = median5_u8(d0[i], d1[i], d2[i], d3[i], d4[i]);
+            }
         }
-        col.sort_unstable();
-        *o = col[col.len() / 2];
+        [f0, f1, f2] => {
+            let (d0, d1, d2) = (&f0.data[..len], &f1.data[..len], &f2.data[..len]);
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = median3_u8(d0[i], d1[i], d2[i]);
+            }
+        }
+        _ => {
+            let mut col = vec![0u8; frames.len()];
+            for (i, o) in out.iter_mut().enumerate() {
+                for (k, f) in frames.iter().enumerate() {
+                    col[k] = f.data[i];
+                }
+                col.sort_unstable();
+                *o = col[col.len() / 2];
+            }
+        }
     }
     let contributors = frames
         .into_iter()
@@ -22193,6 +22414,108 @@ mod tests {
         query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
         query.id = V4L2_CID_PRIVACY;
         assert!(!blc_capability_accepts_tuning(&query));
+    }
+
+    #[test]
+    fn exposure_auto_priority_decisions_cover_every_arm() {
+        let ctrl = |v: bool| {
+            Ok(v4l::control::Control {
+                id: V4L2_CID_EXPOSURE_AUTO_PRIORITY,
+                value: v4l::control::Value::Boolean(v),
+            })
+        };
+        let int_ctrl = Ok(v4l::control::Control {
+            id: V4L2_CID_EXPOSURE_AUTO_PRIORITY,
+            value: v4l::control::Value::Integer(1),
+        });
+        let err = || Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+
+        assert_eq!(
+            exposure_auto_priority_write_decision(ctrl(true)),
+            Some(true),
+            "dynamic framerate enabled: displace true and arm restore"
+        );
+        assert_eq!(
+            exposure_auto_priority_write_decision(ctrl(false)),
+            None,
+            "already fixed framerate: leave untouched"
+        );
+        assert_eq!(exposure_auto_priority_write_decision(int_ctrl), None);
+        assert_eq!(exposure_auto_priority_write_decision(err()), None);
+
+        assert_eq!(
+            exposure_auto_priority_restore_decision(true, ctrl(false)),
+            Some(true),
+            "our false still held: restore true"
+        );
+        assert_eq!(
+            exposure_auto_priority_restore_decision(true, ctrl(true)),
+            None,
+            "another writer restored true: leave it alone"
+        );
+        assert_eq!(exposure_auto_priority_restore_decision(true, err()), None);
+    }
+
+    #[test]
+    fn exposure_auto_priority_tuning_requires_writable_active_boolean() {
+        use v4l::v4l_sys as raw;
+
+        // SAFETY: v4l2_query_ext_ctrl contains only integer scalars and arrays.
+        let mut query: raw::v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        query.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN;
+        query.minimum = 0;
+        query.maximum = 1;
+        assert!(exposure_auto_priority_capability_accepts_tuning(&query));
+
+        for flag in [
+            raw::V4L2_CTRL_FLAG_DISABLED,
+            raw::V4L2_CTRL_FLAG_READ_ONLY,
+            raw::V4L2_CTRL_FLAG_INACTIVE,
+            raw::V4L2_CTRL_FLAG_GRABBED,
+            raw::V4L2_CTRL_FLAG_HAS_PAYLOAD,
+        ] {
+            query.flags = flag;
+            assert!(!exposure_auto_priority_capability_accepts_tuning(&query));
+        }
+        query.flags = 0;
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_INTEGER;
+        assert!(!exposure_auto_priority_capability_accepts_tuning(&query));
+        query.type_ = raw::v4l2_ctrl_type_V4L2_CTRL_TYPE_BOOLEAN;
+        query.id = V4L2_CID_PRIVACY;
+        assert!(!exposure_auto_priority_capability_accepts_tuning(&query));
+    }
+
+    #[test]
+    fn rgb_fixed_framerate_env_switch_honors_zero_rollback() {
+        let _lock = crate::testenv::env_lock();
+        let _unset = EnvGuard::unset("IRLUME_RGB_FIXED_FRAMERATE");
+        assert!(rgb_fixed_framerate_enabled());
+        let _off = EnvGuard::set("IRLUME_RGB_FIXED_FRAMERATE", "0");
+        assert!(!rgb_fixed_framerate_enabled());
+        let _on = EnvGuard::set("IRLUME_RGB_FIXED_FRAMERATE", "1");
+        assert!(rgb_fixed_framerate_enabled());
+    }
+
+    #[test]
+    fn median5_and_median3_match_generic_sort_exhaustively() {
+        let vals = [0u8, 1, 127, 128, 255];
+        for &a in &vals {
+            for &b in &vals {
+                for &c in &vals {
+                    let mut s3 = [a, b, c];
+                    s3.sort_unstable();
+                    assert_eq!(median3_u8(a, b, c), s3[1]);
+                    for &d in &vals {
+                        for &e in &vals {
+                            let mut s5 = [a, b, c, d, e];
+                            s5.sort_unstable();
+                            assert_eq!(median5_u8(a, b, c, d, e), s5[2]);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Only the errnos the V4L2 specification assigns to "this control does

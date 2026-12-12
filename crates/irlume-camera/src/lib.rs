@@ -3341,30 +3341,67 @@ fn drain_pair_frame<S: ValidatedStream>(
     Ok(())
 }
 
-/// Process captured pixels while their owning thread continues validating the
-/// camera queue. A failed tail drain invalidates even successful processing.
+fn median_drain_ready<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
+    stream: &mut TrackedStream<CameraStateStream<'a, S>>,
+) -> std::io::Result<bool> {
+    stream.control.check_io()?;
+    let native = stream
+        .stream
+        .as_mut()
+        .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?;
+    native.state.require_dequeue_boundary(native.dev)?;
+    let ready = native
+        .inner
+        .as_mut()
+        .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::StoppedStream))?
+        .median_drain_ready();
+    stream.control.check_io()?;
+    native.state.require_dequeue_boundary(native.dev)?;
+    ready
+}
+
+fn service_processing_queue<S>(
+    source: &mut S,
+    finished: impl Fn() -> bool,
+    first_ready: impl FnOnce(&mut S) -> irlume_common::Result<bool>,
+    mut drain: impl FnMut(&mut S) -> irlume_common::Result<()>,
+) -> irlume_common::Result<()> {
+    // A ready frame must be validated even if processing finished during
+    // the poll. A timeout costs no discard and permits one completion check.
+    if !first_ready(source)? && finished() {
+        return Ok(());
+    }
+    for _ in 0..2 * MAX_RATE_FILL_ATTEMPTS {
+        drain(source)?;
+        if finished() {
+            return Ok(());
+        }
+    }
+    Err(Error::Hardware(
+        "capture processing exceeded its bounded drain".into(),
+    ))
+}
+
 fn process_while_draining<T: Send, R: Send>(
     frame: T,
     process: impl FnOnce(T) -> irlume_common::Result<R> + Send,
     mut drain: impl FnMut() -> irlume_common::Result<()>,
 ) -> irlume_common::Result<R> {
+    process_with_initial_poll(frame, process, &mut drain, |_| Ok(false), |drain| drain())
+}
+
+/// A failed tail drain invalidates even successful processing.
+fn process_with_initial_poll<T: Send, R: Send, S>(
+    frame: T,
+    process: impl FnOnce(T) -> irlume_common::Result<R> + Send,
+    source: &mut S,
+    first_ready: impl FnOnce(&mut S) -> irlume_common::Result<bool>,
+    drain: impl FnMut(&mut S) -> irlume_common::Result<()>,
+) -> irlume_common::Result<R> {
     std::thread::scope(|scope| {
         let worker = scope.spawn(hostfs::inherit(move || process(frame)));
-        let mut transport = Ok(());
-        let mut drained = 0;
-        while !worker.is_finished() {
-            if drained == 2 * MAX_RATE_FILL_ATTEMPTS {
-                transport = Err(Error::Hardware(
-                    "capture processing exceeded its bounded drain".into(),
-                ));
-                break;
-            }
-            if let Err(error) = drain() {
-                transport = Err(error);
-                break;
-            }
-            drained += 1;
-        }
+        let transport =
+            service_processing_queue(source, || worker.is_finished(), first_ready, drain);
         let processed = worker
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -6797,6 +6834,10 @@ impl<'a> RgbSession<'a> {
         process_while_draining(frame, process, || self.discard_frame())
     }
 
+    fn median_drain_ready(&mut self) -> irlume_common::Result<bool> {
+        median_drain_ready(&mut self.stream).map_err(|e| map_io(&self.cam.device, e))
+    }
+
     /// The recognition path's denoised frame: a per-pixel temporal median over
     /// the burst, so one blurry or over-exposed frame cannot decide a match.
     ///
@@ -6807,7 +6848,13 @@ impl<'a> RgbSession<'a> {
     #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
     pub fn denoised(&mut self) -> irlume_common::Result<Frame> {
         let frames = self.burst(RGB_BURST)?;
-        process_while_draining(frames, median_frame, || self.discard_frame())
+        process_with_initial_poll(
+            frames,
+            median_frame,
+            self,
+            Self::median_drain_ready,
+            Self::discard_frame,
+        )
     }
 }
 
@@ -25095,6 +25142,48 @@ mod tests {
     }
 
     #[test]
+    fn median_wait_rechecks_finished_only_when_no_frame_is_ready() {
+        for ready in [false, true] {
+            let done = std::cell::Cell::new(false);
+            let mut drains = 0;
+            let result = service_processing_queue(
+                &mut drains,
+                || done.get(),
+                |_| {
+                    done.set(true);
+                    Ok(ready)
+                },
+                |n| {
+                    *n += 1;
+                    Err(Error::Hardware("late gap".into()))
+                },
+            );
+            assert_eq!(drains, usize::from(ready));
+            assert_eq!(result.is_err(), ready, "a ready tail must still be judged");
+        }
+    }
+
+    #[test]
+    fn median_wait_timeout_does_not_spend_a_slow_workers_drain_budget() {
+        for completes in [true, false] {
+            let done = std::cell::Cell::new(false);
+            let mut drains = 0;
+            let result = service_processing_queue(
+                &mut drains,
+                || done.get(),
+                |_| Ok(false),
+                |n| {
+                    *n += 1;
+                    done.set(completes && *n == 2 * MAX_RATE_FILL_ATTEMPTS);
+                    Ok(())
+                },
+            );
+            assert_eq!(drains, 2 * MAX_RATE_FILL_ATTEMPTS);
+            assert_eq!(result.is_ok(), completes);
+        }
+    }
+
+    #[test]
     fn framing_processing_keeps_consuming_while_the_processor_waits() {
         let fixture = hostfs::test::empty_fixture();
         let expected_dev = fixture.dev().to_path_buf();
@@ -25143,8 +25232,9 @@ mod tests {
             .expect("a method that ends at column 4");
         let compact = |text: &str| text.split_whitespace().collect::<String>();
         assert!(
-            compact(&production[start..start + end])
-                .contains("process_while_draining(frames,median_frame,||self.discard_frame())"),
+            compact(&production[start..start + end]).contains(
+                "process_with_initial_poll(frames,median_frame,self,Self::median_drain_ready,Self::discard_frame,)"
+            ),
             "RgbSession::denoised must keep draining its stream while the median runs"
         );
 

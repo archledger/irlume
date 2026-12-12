@@ -53,6 +53,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Irlume no longer waits for a sixth RGB frame when the five-frame median
+  finishes during a 2 ms check and the camera queue is empty. Ready frames
+  still go through the usual checks, and a slow median still drains the
+  queue (ADR-0020, #1144, #1399).
+
 - `irlume camera-tune` names why a probe stored no verdict: missing
   capture provenance (with each arm's failed facts) or a changed stream
   contract is no longer reported as "the probe ran in a dim scene".

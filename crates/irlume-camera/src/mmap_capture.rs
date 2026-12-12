@@ -302,24 +302,15 @@ impl MmapCapture {
         .map_err(|error| operation_error(Operation::Queue, error))
     }
 
-    fn wait(&self) -> io::Result<()> {
+    fn poll_ready(&self, timeout_ms: i32) -> io::Result<bool> {
         #[cfg(test)]
-        let result = if let Some(fake) = &self.fake {
-            fake.lock().unwrap().poll()
-        } else {
-            self.handle.poll(libc::POLLIN, self.timeout_ms)
-        };
-        #[cfg(not(test))]
-        let result = self.handle.poll(libc::POLLIN, self.timeout_ms);
-        if result? == 0 {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "VIDIOC_DQBUF"));
+        if let Some(fake) = &self.fake {
+            return Ok(fake.lock().unwrap().poll(timeout_ms)? != 0);
         }
-        Ok(())
+        Ok(self.handle.poll(libc::POLLIN, timeout_ms)? != 0)
     }
-}
 
-impl CaptureDequeue for MmapCapture {
-    fn dequeue(&mut self) -> io::Result<(&[u8], Metadata)> {
+    fn prepare_wait(&mut self) -> io::Result<()> {
         self.producer.check()?;
         if self.failed {
             return Err(operation_error(
@@ -347,12 +338,35 @@ impl CaptureDequeue for MmapCapture {
             self.queue(index)?;
             self.failed = false;
         }
+        Ok(())
+    }
 
+    pub(super) fn median_drain_ready(&mut self) -> io::Result<bool> {
+        // Even the last usable buffer in a partly parked ring must be
+        // available to the producer while the median runs.
+        self.prepare_wait()?;
+        // One bounded opportunity for a fast median to finish before
+        // committing to a normal frame wait (about 134 ms at 7.46 fps).
+        self.poll_ready(2)
+            .map_err(|error| operation_error(Operation::Wait, error))
+    }
+}
+
+impl CaptureDequeue for MmapCapture {
+    fn dequeue(&mut self) -> io::Result<(&[u8], Metadata)> {
+        self.prepare_wait()?;
         // No userspace-owned buffer exists past this point until DQBUF succeeds.
         // A timeout, interruption or EAGAIN therefore retries only the wait/DQ.
         // EIO may even consume an unidentified buffer: never guess its index.
-        self.wait()
-            .map_err(|error| operation_error(Operation::Wait, error))?;
+        if !self
+            .poll_ready(self.timeout_ms)
+            .map_err(|error| operation_error(Operation::Wait, error))?
+        {
+            return Err(operation_error(
+                Operation::Wait,
+                io::Error::new(io::ErrorKind::TimedOut, "VIDIOC_DQBUF"),
+            ));
+        }
         let mut buf = buffer(0);
         self.ioctl(
             vidioc::VIDIOC_DQBUF,

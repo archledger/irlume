@@ -235,19 +235,185 @@ fn managed_pending_hard_ir_failure_stops_without_identity_or_a_sixth_sample() {
 fn managed_non_live_ends_the_collection_and_preserves_eager_preparation() {
     let _guard = env_guard();
     let mut state = shared();
-    for verdict in [Verdict::Uncertain, Verdict::Spoof] {
-        let mut samples = 0;
-        let mut identities = 0;
-        let prepared = state
-            .engine
-            .collect_concurrent_pending_with(
-                Instant::now() + Duration::from_secs(15),
+    // Non-retryable Spoof still ends the collection immediately after eager
+    // preparation, clearing accumulated votes.
+    let mut samples = 0;
+    let mut identities = 0;
+    let prepared = state
+        .engine
+        .collect_concurrent_pending_with(
+            Instant::now() + Duration::from_secs(15),
+            |engine| {
+                let mut evidence = visible_pair_sample(engine, samples, 0.2, false);
+                if samples == 1 {
+                    evidence.assessment.verdict = Verdict::Spoof;
+                }
+                samples += 1;
+                engine
+                    .prepare_pair_authentication_with(evidence, |_, evidence| {
+                        identities += 1;
+                        Ok(materialize_synthetic_pair(evidence))
+                    })
+                    .map_err(CapturePathError::from)
+            },
+            Instant::now,
+        )
+        .map_err(CapturePathError::into_inner)
+        .unwrap();
+    assert_eq!(samples, 2);
+    assert_eq!(identities, 1);
+    assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
+    assert!(state.engine.vit_scores.is_empty());
+}
+
+#[test]
+fn held_pair_presence_retry_kind_classifies_every_boundary() {
+    let base_assessment = |verdict, cause, has_rgb: bool, has_ir: bool, ir_pad| {
+        let (_, mut assessment) = pad_matching_fixture(0.2, false);
+        assessment.verdict = verdict;
+        assessment.deny_cause = cause;
+        assessment.embedding = has_rgb.then_some([0.0; 512]);
+        assessment.ir_embedding = has_ir.then_some(vec![0.0; 512]);
+        assessment.ir_pad = ir_pad;
+        PreparedPairAuthentication::Ready(Box::new(assessment))
+    };
+
+    // Retryable presence/framing cases (matching `authenticate_qualified_assessment_inner`'s
+    // `liveness_deny_kind` classification).
+    assert_eq!(
+        managed_pad::held_pair_presence_retry_kind(&base_assessment(
+            Verdict::Uncertain,
+            irlume_liveness::DenyCause::Other,
+            false,
+            false,
+            PadEvidence::NotApplicable,
+        )),
+        Some(OutcomeKind::Uncertain)
+    );
+    assert_eq!(
+        managed_pad::held_pair_presence_retry_kind(&base_assessment(
+            Verdict::Uncertain,
+            irlume_liveness::DenyCause::Other,
+            true,
+            true,
+            PadEvidence::Score(0.1),
+        )),
+        Some(OutcomeKind::Uncertain)
+    );
+    assert_eq!(
+        managed_pad::held_pair_presence_retry_kind(&base_assessment(
+            Verdict::Spoof,
+            irlume_liveness::DenyCause::NoIrFace,
+            true,
+            false,
+            PadEvidence::NotApplicable,
+        )),
+        Some(OutcomeKind::SpoofNoIrFace)
+    );
+
+    // Must NEVER retry inside the held pair: Live, dark-IR candidate,
+    // non-NoIrFace Spoof, ExposureUnmeasurable, required PAD execution failure,
+    // or Refused.
+    assert_eq!(
+        managed_pad::held_pair_presence_retry_kind(&base_assessment(
+            Verdict::Live,
+            irlume_liveness::DenyCause::default(),
+            true,
+            true,
+            PadEvidence::Score(0.1),
+        )),
+        None
+    );
+    assert_eq!(
+        managed_pad::held_pair_presence_retry_kind(&base_assessment(
+            Verdict::Uncertain,
+            irlume_liveness::DenyCause::Other,
+            false,
+            true,
+            PadEvidence::Score(0.1),
+        )),
+        None,
+        "dark-IR candidates can grant and must exit to admission"
+    );
+    assert_eq!(
+        managed_pad::held_pair_presence_retry_kind(&base_assessment(
+            Verdict::Spoof,
+            irlume_liveness::DenyCause::Other,
+            true,
+            true,
+            PadEvidence::Score(0.1),
+        )),
+        None,
+        "non-NoIrFace spoof must deny immediately"
+    );
+    assert_eq!(
+        managed_pad::held_pair_presence_retry_kind(&base_assessment(
+            Verdict::Uncertain,
+            irlume_liveness::DenyCause::ExposureUnmeasurable,
+            true,
+            true,
+            PadEvidence::Score(0.1),
+        )),
+        None,
+        "unmeasurable exposure is terminal"
+    );
+    assert_eq!(
+        managed_pad::held_pair_presence_retry_kind(&base_assessment(
+            Verdict::Uncertain,
+            irlume_liveness::DenyCause::Other,
+            true,
+            true,
+            PadEvidence::InferenceFailed,
+        )),
+        None,
+        "required PAD execution failure stops retries (ADR-0019 / 2026-11-17)"
+    );
+    assert_eq!(
+        managed_pad::held_pair_presence_retry_kind(&PreparedPairAuthentication::Refused(
+            Outcome::deny(OutcomeKind::RgbPadPending, "pending")
+        )),
+        None
+    );
+}
+
+#[test]
+fn managed_presence_retry_reuses_held_pair_and_resets_partial_votes() {
+    let _guard = env_guard();
+    let mut state = shared();
+    let mut arms = 0;
+    let mut establishes = 0;
+    let mut samples = 0u8;
+    let mut identities = 0;
+    let start = Instant::now();
+    let clock = Cell::new(start);
+
+    let (prepared, existed, release) = managed_pad::with_managed_pair(
+        || {
+            arms += 1;
+            Ok(((), ()))
+        },
+        |_, _| {
+            establishes += 1;
+            Ok(())
+        },
+        |_, _| {
+            state.engine.collect_concurrent_pending_with(
+                start + Duration::from_secs(15),
                 |engine| {
                     let mut evidence = visible_pair_sample(engine, samples, 0.2, false);
-                    if samples == 1 {
-                        evidence.assessment.verdict = verdict;
-                    }
                     samples += 1;
+                    if samples == 3 {
+                        // Framing miss after 2 pending votes.
+                        evidence.assessment.verdict = Verdict::Uncertain;
+                    } else if samples == 4 {
+                        // Absent face on the following sample.
+                        evidence.identity = (None, None);
+                        evidence.assessment.signals = Signals::default();
+                        evidence.assessment.verdict = Verdict::Uncertain;
+                        evidence.assessment.rgb_pad = PadEvidence::NotApplicable;
+                        evidence.assessment.ir_pad = PadEvidence::NotApplicable;
+                    }
+                    clock.set(clock.get() + Duration::from_millis(200));
                     engine
                         .prepare_pair_authentication_with(evidence, |_, evidence| {
                             identities += 1;
@@ -255,15 +421,66 @@ fn managed_non_live_ends_the_collection_and_preserves_eager_preparation() {
                         })
                         .map_err(CapturePathError::from)
                 },
-                Instant::now,
+                || clock.get(),
             )
-            .map_err(CapturePathError::into_inner)
-            .unwrap();
-        assert_eq!(samples, 2);
-        assert_eq!(identities, 1);
-        assert!(matches!(prepared, PreparedPairAuthentication::Ready(_)));
-        assert!(state.engine.vit_scores.is_empty());
-    }
+        },
+        &(),
+    );
+    assert!(existed);
+    assert!(release.is_some());
+    assert_eq!(arms, 1, "must not re-arm on presence retries");
+    assert_eq!(
+        establishes, 1,
+        "must not re-establish rate on presence retries"
+    );
+    // 2 pending + 1 uncertain + 1 no-face + 5 full fresh live samples = 9.
+    assert_eq!(samples, 9);
+    // Eager identity ran on the uncertain sample (3), no-face (4), and final live (9).
+    assert_eq!(identities, 3);
+    let prepared = prepared.map_err(CapturePathError::into_inner).unwrap();
+    assert!(matches!(
+        prepared,
+        PreparedPairAuthentication::Ready(ref a) if a.verdict == Verdict::Live
+    ));
+    assert!(state.engine.vit_scores.is_empty());
+}
+
+#[test]
+fn managed_presence_retry_stops_when_remaining_budget_is_below_sample_cost() {
+    let _guard = env_guard();
+    let mut state = shared();
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(900);
+    let clock = Cell::new(start);
+    let mut samples = 0u8;
+
+    let prepared = state
+        .engine
+        .collect_concurrent_pending_with(
+            deadline,
+            |engine| {
+                let mut evidence = visible_pair_sample(engine, samples, 0.2, false);
+                samples += 1;
+                evidence.assessment.verdict = Verdict::Uncertain;
+                // Each sample takes 500 ms: after 1 sample, 400 ms < 500 ms remains.
+                clock.set(clock.get() + Duration::from_millis(500));
+                engine
+                    .prepare_pair_authentication_with(evidence, |_, evidence| {
+                        Ok(materialize_synthetic_pair(evidence))
+                    })
+                    .map_err(CapturePathError::from)
+            },
+            || clock.get(),
+        )
+        .map_err(CapturePathError::into_inner)
+        .unwrap();
+
+    assert_eq!(samples, 1, "must settle rather than overrun deadline");
+    assert!(matches!(
+        prepared,
+        PreparedPairAuthentication::Ready(ref a) if a.verdict == Verdict::Uncertain
+    ));
+    assert!(state.engine.vit_scores.is_empty());
 }
 
 #[test]
@@ -643,9 +860,50 @@ fn managed_complete_batch_is_one_outer_attempt_and_preserves_final_match_decisio
 fn managed_missing_face_retires_votes_before_another_presentation() {
     let _guard = env_guard();
     let mut state = shared();
-    let mut samples = 0;
+    // 1. Inside one held pair: 4 pending Live votes followed by a missing-face
+    // sample retires all 4 votes so 5 brand-new Live samples (10 total) are
+    // required before returning Ready(Live).
+    let mut in_pair_samples = 0u8;
+    let in_pair = state
+        .engine
+        .collect_concurrent_pending_with(
+            Instant::now() + Duration::from_secs(15),
+            |engine| {
+                let mut evidence = visible_pair_sample(engine, in_pair_samples, 0.2, false);
+                in_pair_samples += 1;
+                if in_pair_samples == 5 {
+                    evidence.identity = (None, None);
+                    evidence.assessment.signals = Signals::default();
+                    evidence.assessment.verdict = Verdict::Uncertain;
+                    evidence.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    evidence.assessment.ir_pad = PadEvidence::NotApplicable;
+                }
+                engine
+                    .prepare_pair_authentication_with(evidence, |_, evidence| {
+                        Ok(materialize_synthetic_pair(evidence))
+                    })
+                    .map_err(CapturePathError::from)
+            },
+            Instant::now,
+        )
+        .map_err(CapturePathError::into_inner)
+        .unwrap();
+    assert_eq!(in_pair_samples, 10);
+    assert!(matches!(
+        in_pair,
+        PreparedPairAuthentication::Ready(ref a) if a.verdict == Verdict::Live
+    ));
+    assert!(state.engine.vit_scores.is_empty());
+
+    // 2. When remaining budget cannot fit another sample after the missing
+    // face, the held pair settles Uncertain with votes cleared and a later
+    // collection still needs all 5 fresh samples.
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(550);
+    let clock = Cell::new(start);
+    let mut samples = 0u8;
     let prepared = state.engine.collect_concurrent_pending_with(
-        Instant::now() + Duration::from_secs(15),
+        deadline,
         |engine| {
             let mut evidence = visible_pair_sample(engine, samples, 0.2, false);
             samples += 1;
@@ -656,13 +914,14 @@ fn managed_missing_face_retires_votes_before_another_presentation() {
                 evidence.assessment.rgb_pad = PadEvidence::NotApplicable;
                 evidence.assessment.ir_pad = PadEvidence::NotApplicable;
             }
+            clock.set(clock.get() + Duration::from_millis(100));
             engine
                 .prepare_pair_authentication_with(evidence, |_, evidence| {
                     Ok(materialize_synthetic_pair(evidence))
                 })
                 .map_err(CapturePathError::from)
         },
-        Instant::now,
+        || clock.get(),
     );
     let result = state
         .engine
@@ -675,6 +934,7 @@ fn managed_missing_face_retires_votes_before_another_presentation() {
             &(),
         )
         .unwrap();
+    assert_eq!(samples, 5);
     assert_eq!(result.kind, OutcomeKind::Uncertain);
     assert!(state.engine.vit_scores.is_empty());
     let mut fresh = 0;

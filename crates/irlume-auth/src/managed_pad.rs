@@ -232,24 +232,97 @@ pub(super) fn capture_with_timing<T>(
     (result, elapsed.as_millis())
 }
 
+/// Defensive cap on consecutive presence retries inside one held concurrent
+/// pair (ADR-0020 amendment 2026-12-12). Real requests are bounded by the
+/// grace deadline and `costliest_sample`; this also guarantees termination
+/// under synthetic frozen clocks in unit tests.
+const MAX_HELD_PRESENCE_RETRIES: usize = 64;
+
+/// If `prepared` is a non-Live presence/framing refusal that can never grant
+/// and carries no required PAD execution failure, returns its typed refusal
+/// kind so the managed concurrent loop can retry on the already-streaming pair
+/// without tearing down and re-establishing both streams.
+///
+/// Dark-IR candidates (`!has_rgb && has_ir`), Live assessments, non-NoIrFace
+/// spoofs, `ExposureUnmeasurable`, required PAD execution failures, and
+/// `Refused` outcomes all return `None`.
+pub(super) fn held_pair_presence_retry_kind(
+    prepared: &PreparedPairAuthentication,
+) -> Option<OutcomeKind> {
+    let PreparedPairAuthentication::Ready(assessment) = prepared else {
+        return None;
+    };
+    if assessment.verdict == Verdict::Live {
+        return None;
+    }
+    if assessment.verdict == Verdict::Spoof
+        && assessment.deny_cause != irlume_liveness::DenyCause::NoIrFace
+    {
+        return None;
+    }
+    let has_rgb = assessment.embedding.is_some();
+    let has_ir = assessment.ir_embedding.is_some();
+    // Dark-IR candidates can grant on the dark path (ADR-0016) and must reach
+    // final admission immediately.
+    if !has_rgb && has_ir {
+        return None;
+    }
+    let kind = liveness_deny_kind(assessment.verdict, assessment.deny_cause);
+    if !matches!(
+        kind,
+        OutcomeKind::NoFace | OutcomeKind::Uncertain | OutcomeKind::SpoofNoIrFace
+    ) {
+        return None;
+    }
+    // Preserve ADR-0019 / ADR-0020 amendment 2026-11-17: a required PAD
+    // execution failure stops retries immediately.
+    if has_rgb
+        && required_pad_execution_refusal(
+            PadRequirements::RgbAndIr,
+            assessment.rgb_pad,
+            assessment.ir_pad,
+        )
+        .is_some()
+    {
+        return None;
+    }
+    Some(kind)
+}
+
 impl Engine {
-    /// Only the ordinary Live + eligible RGB preparation can produce Pending.
-    /// The callback includes capture, contract checks, and completed tail drains.
-    /// Returning Ready never authorizes looking for a better identity sample.
+    /// Test-facing entry point for [`Self::collect_concurrent_with_retry_observer`]
+    /// with a no-op intermediate refusal observer.
+    #[cfg(test)]
     pub(super) fn collect_concurrent_pending_with(
         &mut self,
         deadline: Instant,
+        next: impl FnMut(&mut Self) -> Result<PreparedPairAuthentication, CapturePathError>,
+        now: impl FnMut() -> Instant,
+    ) -> Result<PreparedPairAuthentication, CapturePathError> {
+        self.collect_concurrent_with_retry_observer(deadline, next, |_, _| {}, now)
+    }
+
+    fn collect_concurrent_with_retry_observer(
+        &mut self,
+        deadline: Instant,
         mut next: impl FnMut(&mut Self) -> Result<PreparedPairAuthentication, CapturePathError>,
+        mut on_retry: impl FnMut(&mut Self, OutcomeKind),
         mut now: impl FnMut() -> Instant,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
         let mut state = CollectionState::new(self);
-        for sample in 0..VIT_PAD_VOTE_N {
+        let mut pending_samples = 0usize;
+        let mut presence_retries = 0usize;
+        let mut costliest_sample = std::time::Duration::ZERO;
+        loop {
             state.engine.check_request_active()?;
             if now() >= deadline {
                 state.engine.last_attempt_situation = Some(AttemptSituation::TimedOut);
                 return Err(irlume_common::Error::DeadlineExpired.into());
             }
+            let sample_started = now();
             let prepared = next(state.engine)?;
+            let sample_cost = now().saturating_duration_since(sample_started);
+            costliest_sample = costliest_sample.max(sample_cost);
             state.engine.check_request_cancelled()?;
             let expired = now() >= deadline
                 || state
@@ -267,21 +340,47 @@ impl Engine {
                 state.engine.last_attempt_situation = Some(AttemptSituation::TimedOut);
                 return Err(irlume_common::Error::DeadlineExpired.into());
             }
-            if sample + 1 == VIT_PAD_VOTE_N
-                || !matches!(
-                    &prepared,
-                    PreparedPairAuthentication::Refused(Outcome {
-                        kind: OutcomeKind::RgbPadPending,
-                        ..
-                    })
-                )
-            {
-                state.retain_facts = true;
-                return Ok(prepared);
+            if matches!(
+                &prepared,
+                PreparedPairAuthentication::Refused(Outcome {
+                    kind: OutcomeKind::RgbPadPending,
+                    ..
+                })
+            ) {
+                pending_samples += 1;
+                if pending_samples == VIT_PAD_VOTE_N {
+                    state.retain_facts = true;
+                    return Ok(prepared);
+                }
+                on_retry(state.engine, OutcomeKind::RgbPadPending);
+                state.engine.note_capture_boundary();
+                continue;
             }
-            state.engine.note_capture_boundary();
+            if let Some(retry_kind) = held_pair_presence_retry_kind(&prepared) {
+                // ADR-0013: retire partial votes before another presentation.
+                state.engine.vit_scores.clear();
+                pending_samples = 0;
+                let remaining = deadline.saturating_duration_since(now());
+                if presence_retries >= MAX_HELD_PRESENCE_RETRIES
+                    || remaining.is_zero()
+                    || remaining < costliest_sample
+                {
+                    state.retain_facts = true;
+                    return Ok(prepared);
+                }
+                presence_retries += 1;
+                irlume_common::dlog!(
+                    "managed-pad: held-pair presence retry {presence_retries} after {retry_kind:?} ({}ms left, costliest sample {}ms)",
+                    remaining.as_millis(),
+                    costliest_sample.as_millis()
+                );
+                on_retry(state.engine, retry_kind);
+                state.engine.note_capture_boundary();
+                continue;
+            }
+            state.retain_facts = true;
+            return Ok(prepared);
         }
-        unreachable!("the bounded final sample always returns its prepared result")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -377,29 +476,20 @@ impl Engine {
                 },
                 |rgb, ir| {
                     let mut windows = PairWindows::default();
-                    let mut sample = 0;
-                    self.collect_concurrent_pending_with(
+                    self.collect_concurrent_with_retry_observer(
                         deadline,
                         |engine| {
-                            sample += 1;
-                            let prepared = engine.prepare_managed_concurrent_sample(
+                            engine.prepare_managed_concurrent_sample(
                                 rgb,
                                 ir,
                                 mode,
                                 operation,
                                 &mut windows,
                                 diagnostics,
-                            )?;
-                            // The final selected refusal is emitted by admission below;
-                            // intermediate Pending events describe continued evidence.
-                            if sample < VIT_PAD_VOTE_N {
-                                if let PreparedPairAuthentication::Refused(outcome) = &prepared {
-                                    if outcome.kind == OutcomeKind::RgbPadPending {
-                                        emit_authentication_refusal(diagnostics, outcome);
-                                    }
-                                }
-                            }
-                            Ok(prepared)
+                            )
+                        },
+                        |_engine, retry_kind| {
+                            emit_authentication_refusal_kind(diagnostics, retry_kind);
                         },
                         Instant::now,
                     )

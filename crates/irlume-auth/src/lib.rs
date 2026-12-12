@@ -7030,43 +7030,75 @@ impl Engine {
             identity: (rgb, ir),
         } = evidence;
         self.check_request_active()?;
-        let started = std::time::Instant::now();
-        assessment.embedding = match rgb {
-            Some(image) => {
-                let view = align::RgbView {
-                    data: &image.data,
-                    width: image.width,
-                    height: image.height,
+        match (rgb, ir) {
+            (Some(rgb_image), Some(ir_image)) => {
+                let started = std::time::Instant::now();
+                let rgb_view = align::RgbView {
+                    data: &rgb_image.data,
+                    width: rgb_image.width,
+                    height: rgb_image.height,
                 };
-                let chip = align::align_to_arcface(&view, &image.face.landmarks)?;
-                Some(self.emb.embed_tta(&chip)?)
-            }
-            None => None,
-        };
-        self.check_request_active()?;
-        let rgb_embedding_ms = started.elapsed().as_millis();
-        let started = std::time::Instant::now();
-        assessment.ir_embedding = match ir {
-            Some(image) => {
-                let view = align::RgbView {
-                    data: &image.data,
-                    width: image.width,
-                    height: image.height,
+                let rgb_chip = align::align_to_arcface(&rgb_view, &rgb_image.face.landmarks)?;
+                self.check_request_active()?;
+                let ir_view = align::RgbView {
+                    data: &ir_image.data,
+                    width: ir_image.width,
+                    height: ir_image.height,
                 };
-                let chip = align::align_to_arcface(&view, &image.face.landmarks)?;
-                let raw = self.emb.embed(&chip)?;
-                Some(match &mut self.ir_adapter {
-                    Some(a) => a.apply(&raw)?,
-                    None => raw.to_vec(),
-                })
+                let ir_chip = align::align_to_arcface(&ir_view, &ir_image.face.landmarks)?;
+                self.check_request_active()?;
+                let (rgb_emb, raw_ir) = self.emb.embed_pair_with_rgb_tta(&rgb_chip, &ir_chip)?;
+                assessment.embedding = Some(rgb_emb);
+                assessment.ir_embedding = Some(match &mut self.ir_adapter {
+                    Some(a) => a.apply(&raw_ir)?,
+                    None => raw_ir.to_vec(),
+                });
+                self.check_request_active()?;
+                irlume_common::dlog!(
+                    "[assessment-stage] embeddings: pair={}ms",
+                    started.elapsed().as_millis()
+                );
             }
-            None => None,
-        };
-        self.check_request_active()?;
-        irlume_common::dlog!(
-            "[assessment-stage] embeddings: rgb={rgb_embedding_ms}ms ir={}ms",
-            started.elapsed().as_millis()
-        );
+            (rgb, ir) => {
+                let started = std::time::Instant::now();
+                assessment.embedding = match rgb {
+                    Some(image) => {
+                        let view = align::RgbView {
+                            data: &image.data,
+                            width: image.width,
+                            height: image.height,
+                        };
+                        let chip = align::align_to_arcface(&view, &image.face.landmarks)?;
+                        Some(self.emb.embed_tta(&chip)?)
+                    }
+                    None => None,
+                };
+                self.check_request_active()?;
+                let rgb_embedding_ms = started.elapsed().as_millis();
+                let started = std::time::Instant::now();
+                assessment.ir_embedding = match ir {
+                    Some(image) => {
+                        let view = align::RgbView {
+                            data: &image.data,
+                            width: image.width,
+                            height: image.height,
+                        };
+                        let chip = align::align_to_arcface(&view, &image.face.landmarks)?;
+                        let raw = self.emb.embed(&chip)?;
+                        Some(match &mut self.ir_adapter {
+                            Some(a) => a.apply(&raw)?,
+                            None => raw.to_vec(),
+                        })
+                    }
+                    None => None,
+                };
+                self.check_request_active()?;
+                irlume_common::dlog!(
+                    "[assessment-stage] embeddings: rgb={rgb_embedding_ms}ms ir={}ms",
+                    started.elapsed().as_millis()
+                );
+            }
+        }
         Ok(assessment)
     }
 

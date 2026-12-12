@@ -954,19 +954,54 @@ mod onnx {
 
         /// Test-time augmentation: embed the chip + its horizontal mirror, average,
         /// renormalize. Benchmarked on LFW to cut RGB false-rejects (~27% relative
-        /// at thr 0.50; FRR@0.55 13.6%→9.5%) with FAR unchanged (≤1e-4). RGB PATH
+        /// at thr 0.50; FRR@0.55 13.6%->9.5%) with FAR unchanged (<=1e-4). RGB PATH
         /// ONLY: on NIR it over-smooths the low-texture embedding (no EER gain,
         /// slightly worse at low FAR), so the IR path keeps plain `embed`.
         #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
         pub fn embed_tta(&mut self, chip_rgb: &[u8]) -> irlume_common::Result<Embedding> {
-            let a = self.embed(chip_rgb)?;
-            let b = self.embed(&crate::align::flip_h(chip_rgb))?;
+            let flipped = crate::align::flip_h(chip_rgb);
+            #[cfg(not(feature = "litert-backend"))]
+            let InferenceSession::Onnx(session) = &mut self.session;
             #[cfg(feature = "litert-backend")]
-            if matches!(self.session, InferenceSession::LiteRt(_)) {
-                let fused: Embedding = std::array::from_fn(|i| a[i] + b[i]);
-                return litert_embedding(&fused).map(|(embedding, _)| embedding);
-            }
+            let session = match &mut self.session {
+                InferenceSession::Onnx(session) => session,
+                InferenceSession::LiteRt(_) => {
+                    let a = self.embed(chip_rgb)?;
+                    let b = self.embed(&flipped)?;
+                    let fused: Embedding = std::array::from_fn(|i| a[i] + b[i]);
+                    return litert_embedding(&fused).map(|(embedding, _)| embedding);
+                }
+            };
+            let [a, b] = embed_batch_onnx(session, [chip_rgb, &flipped])?;
             Ok(tta_mean(&a, &b))
+        }
+
+        /// Embed an RGB chip (with flip test-time augmentation) and an IR chip
+        /// together. On ONNX Runtime, all three `[112, 112]` chips run in a
+        /// single `[3, 3, 112, 112]` forward pass, matching serial `embed_tta`
+        /// plus `embed` bit-for-bit; LiteRT keeps its single-chip calls.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if either chip cannot be preprocessed or the
+        /// runtime fails to execute or decode the output embeddings.
+        pub fn embed_pair_with_rgb_tta(
+            &mut self,
+            rgb_chip: &[u8],
+            ir_chip: &[u8],
+        ) -> irlume_common::Result<(Embedding, Embedding)> {
+            #[cfg(not(feature = "litert-backend"))]
+            let InferenceSession::Onnx(session) = &mut self.session;
+            #[cfg(feature = "litert-backend")]
+            let session = match &mut self.session {
+                InferenceSession::Onnx(session) => session,
+                InferenceSession::LiteRt(_) => {
+                    return Ok((self.embed_tta(rgb_chip)?, self.embed(ir_chip)?));
+                }
+            };
+            let flipped = crate::align::flip_h(rgb_chip);
+            let [rgb_a, rgb_b, ir] = embed_batch_onnx(session, [rgb_chip, &flipped, ir_chip])?;
+            Ok((tta_mean(&rgb_a, &rgb_b), ir))
         }
 
         /// Embed AND return the PRE-normalization L2 norm of the raw feature: an
@@ -1039,7 +1074,7 @@ mod onnx {
 
     /// The flip test-time augmentation: the renormalized sum of an embedding
     /// and its mirror's.
-    fn tta_mean(a: &Embedding, b: &Embedding) -> Embedding {
+    pub(crate) fn tta_mean(a: &Embedding, b: &Embedding) -> Embedding {
         let mut out = [0.0f32; EMBED_DIM];
         for k in 0..EMBED_DIM {
             out[k] = a[k] + b[k];
@@ -1050,7 +1085,7 @@ mod onnx {
 
     /// The recognizer's raw output as an L2-normalized embedding and the
     /// pre-normalization norm; the decoder for its output.
-    fn embedding_and_norm(raw: &[f32]) -> irlume_common::Result<(Embedding, f32)> {
+    pub(crate) fn embedding_and_norm(raw: &[f32]) -> irlume_common::Result<(Embedding, f32)> {
         if raw.len() != EMBED_DIM {
             return Err(err(format!("expected {EMBED_DIM}-D, got {}", raw.len())));
         }
@@ -1059,6 +1094,46 @@ mod onnx {
         let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt();
         l2_normalize(&mut out);
         Ok((out, norm))
+    }
+
+    pub(crate) fn decode_batch_embeddings<const N: usize>(
+        raw: &[f32],
+    ) -> irlume_common::Result<[Embedding; N]> {
+        let expected = N * EMBED_DIM;
+        if raw.len() != expected {
+            return Err(err(format!(
+                "expected {expected}-D batch, got {}",
+                raw.len()
+            )));
+        }
+        let mut out = [[0.0f32; EMBED_DIM]; N];
+        for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(EMBED_DIM)) {
+            *dst = embedding_and_norm(chunk)?.0;
+        }
+        Ok(out)
+    }
+
+    fn embed_batch_onnx<const N: usize>(
+        session: &mut Session,
+        chips: [&[u8]; N],
+    ) -> irlume_common::Result<[Embedding; N]> {
+        let side = align::OUT_SIZE as i64;
+        let per_chip = (3 * side * side) as usize;
+        let mut batch = Vec::with_capacity(N * per_chip);
+        for chip in chips {
+            let data = align::preprocess_arcface(chip);
+            if data.len() != per_chip {
+                return Err(err(format!(
+                    "preprocessed tensor len {} != expected {per_chip}",
+                    data.len()
+                )));
+            }
+            batch.extend_from_slice(&data);
+        }
+        let tensor = Tensor::from_array(([N as i64, 3, side, side], batch)).map_err(err)?;
+        let outputs = session.run(ort::inputs![tensor]).map_err(err)?;
+        let (_shape, raw) = outputs[0].try_extract_tensor::<f32>().map_err(err)?;
+        decode_batch_embeddings::<N>(raw)
     }
 
     /// Optional IR embedding adapter (512→512) applied to AuraFace IR embeddings
@@ -4002,6 +4077,54 @@ mod model_tests {
         let plain = e.embed(&c).expect("embed");
         let cos = align::cosine(&t1, &plain);
         assert!(cos > 0.5, "tta drifted implausibly far: {cos}");
+    }
+
+    #[test]
+    fn embed_tta_and_pair_batch_match_serial_calls_bit_for_bit() {
+        let mut e = embedder();
+        let rgb = chip(5);
+        let ir = chip(6);
+        let serial_a = e.embed(&rgb).expect("serial rgb");
+        let serial_b = e.embed(&align::flip_h(&rgb)).expect("serial rgb flip");
+        let serial_ir = e.embed(&ir).expect("serial ir");
+        let expected_tta = onnx::tta_mean(&serial_a, &serial_b);
+
+        let batched_tta = e.embed_tta(&rgb).expect("batched tta");
+        assert_eq!(batched_tta, expected_tta);
+
+        let (pair_rgb, pair_ir) = e.embed_pair_with_rgb_tta(&rgb, &ir).expect("batched pair");
+        assert_eq!(pair_rgb, expected_tta);
+        assert_eq!(pair_ir, serial_ir);
+    }
+
+    #[test]
+    fn decode_batch_embeddings_validates_exact_length_and_normalizes_each_row() {
+        let mut raw = vec![0.0f32; 3 * EMBED_DIM];
+        raw[0] = 3.0;
+        raw[1] = 4.0;
+        raw[EMBED_DIM + 2] = 5.0;
+        raw[2 * EMBED_DIM + 3] = 2.0;
+        let decoded = onnx::decode_batch_embeddings::<3>(&raw).expect("exact 3-row output");
+        assert_eq!(
+            decoded[0],
+            onnx::embedding_and_norm(&raw[..EMBED_DIM])
+                .expect("row 0")
+                .0
+        );
+        assert_eq!(
+            decoded[1],
+            onnx::embedding_and_norm(&raw[EMBED_DIM..2 * EMBED_DIM])
+                .expect("row 1")
+                .0
+        );
+        assert_eq!(
+            decoded[2],
+            onnx::embedding_and_norm(&raw[2 * EMBED_DIM..])
+                .expect("row 2")
+                .0
+        );
+        assert!(onnx::decode_batch_embeddings::<3>(&raw[..3 * EMBED_DIM - 1]).is_err());
+        assert!(onnx::decode_batch_embeddings::<2>(&raw).is_err());
     }
 
     #[test]

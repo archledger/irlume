@@ -59,6 +59,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- IR capture statistics and debug logs report the number of frames
+  captured when the burst ends early, instead of always reporting the
+  ten-frame limit (#739).
+
 - Computing the five-frame RGB median no longer adds a sixth frame wait
   when it finishes during a 2 ms check and the queue is empty. Ready frames
   still go through the usual checks, and a slow median still drains the

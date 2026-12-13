@@ -17,6 +17,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- On repeat unlocks, Irlume can check five fresh frame intervals per
+  eligible stream after setting aside a faulty startup buffer instead of
+  measuring 30 on both. Slow delivery still extends the check to at most
+  15 intervals, then triggers a full measurement if needed (ADR-0021
+  amendment 2026-12-12, #1399).
+
 - Managed concurrent authentication now reuses the already-armed, actively
   drained camera pair across transient presence retries (`NoFace`, framing
   `Uncertain`, and `SpoofNoIrFace`) inside the grace window instead of

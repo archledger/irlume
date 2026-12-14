@@ -718,6 +718,10 @@ pub enum Request {
     /// (convenience) device only a screen-unlock service is honoured. `None`
     /// from older callers (treated as unrestricted on IR hardware).
     Authenticate {
+        /// Allow advisory progress only for verification without a PAM service
+        /// or intent assertion. Older daemons ignore this opt-in.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guidance: bool,
         /// Opt in to typed hardware errors. Omitted/false preserves legacy
         /// Error replies; older daemons ignore this additional request field.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2038,6 +2042,13 @@ pub struct CameraGroupProfileSummary {
     pub last_captured_at: Option<u64>,
 }
 
+/// Advisory transitions for an opted-in verification. Neither is a decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthGuidance {
+    LookTowardCamera,
+    Clear,
+}
+
 /// Daemon response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Response {
@@ -2080,6 +2091,8 @@ pub enum Response {
     },
     /// Progress for an explicitly requested guided enrollment operation.
     EnrollmentSession(EnrollmentEvent),
+    /// Nonterminal, only before an opted-in verification reply.
+    AuthGuidance(AuthGuidance),
     /// Authentication decision plus the evidence behind it.
     AuthResult {
         granted: bool,
@@ -4595,6 +4608,7 @@ mod tests {
         assert!(matches!(
             old,
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user,
                 service: Some(service),
@@ -4603,6 +4617,7 @@ mod tests {
         ));
 
         let without_attestation = Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: "alice".into(),
             service: Some("kde".into()),
@@ -4616,6 +4631,7 @@ mod tests {
         );
 
         let new = Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: "alice".into(),
             service: Some("sudo".into()),
@@ -4626,6 +4642,7 @@ mod tests {
         assert!(matches!(
             round_trip,
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user,
                 service: Some(service),

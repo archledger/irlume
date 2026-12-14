@@ -4,7 +4,8 @@
 //! Blocking client for the `irlumed` socket, shared by the CLI (user session)
 //! and the PAM module (root, inside the auth stack). One request per
 //! connection: send a newline-terminated JSON [`Request`], read a
-//! newline-terminated [`Response`].
+//! newline-terminated [`Response`]. Opt-in session and guided verification
+//! clients also handle bounded progress before their terminal reply.
 //!
 //! Two protections live here so every caller gets them: a bounded CONNECT
 //! timeout (`UnixStream::connect` has none, so a stalled listener could
@@ -19,6 +20,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+mod guidance;
+pub use guidance::verify_with_guidance;
+#[cfg(test)]
+mod guidance_tests;
 mod position_session;
 pub use position_session::PositionSession;
 
@@ -950,6 +955,7 @@ mod tests {
     /// cannot complete until the peer drains it.
     fn oversized_request() -> Request {
         Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: "a".repeat(8 * 1024 * 1024),
             service: None,

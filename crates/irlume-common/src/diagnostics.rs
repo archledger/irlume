@@ -1235,6 +1235,15 @@ fn validate_trace_event(event: &TraceEventKind) -> Result<(), TraceParseError> {
 
 /// A non-blocking recipient for already-sanitized production decisions.
 pub trait DiagnosticSink: Send + Sync {
+    /// Only an opted-in verification connection consumes live advice.
+    fn wants_verification_guidance(&self) -> bool {
+        false
+    }
+
+    /// Request-local feedback only, never a trace or support event. A deadline
+    /// shows the generic positioning hint until then; `None` retires it.
+    fn verification_guidance(&self, _until: Option<std::time::Instant>) {}
+
     fn emit_share_safe(&self, _kind: ShareSafeEventKind) {}
 
     fn emit_trace(&self, _kind: TraceEventKind) {}

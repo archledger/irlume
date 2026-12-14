@@ -9,6 +9,63 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 #[test]
+fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
+    use crate::guidance::Miss;
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<Option<Instant>>>);
+    impl irlume_common::diagnostics::DiagnosticSink for Sink {
+        fn wants_verification_guidance(&self) -> bool {
+            true
+        }
+        fn verification_guidance(&self, until: Option<Instant>) {
+            self.0.lock().unwrap().push(until);
+        }
+    }
+    let _guard = env_guard();
+    let mut state = shared();
+    for (budget, expected) in [(350, false), (400, true)] {
+        let sink = Sink::default();
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let end = start + Duration::from_millis(budget);
+        let mut calls = 0;
+        let outcome = state.engine.collect_concurrent_with_retry_observer(
+            end,
+            |engine, hint| {
+                calls += 1;
+                if calls == 3 {
+                    assert_eq!(*sink.0.lock().unwrap(), [Some(end)]);
+                    return Err(CapturePathError::ConcurrentPair(
+                        irlume_common::Error::Hardware("tail".into()),
+                    ));
+                }
+                clock.set(clock.get() + Duration::from_millis(125));
+                *hint = Some(Miss::Turned);
+                let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                sample.assessment.verdict = Verdict::Uncertain;
+                sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                engine
+                    .prepare_pair_authentication_with(sample, |_, e| {
+                        Ok(materialize_synthetic_pair(e))
+                    })
+                    .map_err(Into::into)
+            },
+            &sink,
+            || clock.get(),
+        );
+        if expected {
+            assert!(matches!(outcome, Err(CapturePathError::ConcurrentPair(_))));
+            assert_eq!(*sink.0.lock().unwrap(), [Some(end), None]);
+        } else {
+            assert!(outcome.is_ok());
+            assert_eq!(calls, 2);
+            assert!(sink.0.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn managed_pending_collects_five_fresh_samples_and_materializes_only_the_last() {
     let _guard = env_guard();
     let mut state = shared();

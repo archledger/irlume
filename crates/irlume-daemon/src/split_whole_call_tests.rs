@@ -297,6 +297,7 @@ mod split_whole_call {
 
     fn authenticate(user: &str) -> Request {
         Request::Authenticate {
+            guidance: false,
             user: user.into(),
             service: Some("login".into()),
             intent_confirmation: None,

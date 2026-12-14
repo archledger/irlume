@@ -207,6 +207,7 @@ impl DiagnosticState {
             owner,
             finished: Arc::new(AtomicBool::new(false)),
             capture: Arc::new(Mutex::new(CaptureSpan::default())),
+            guidance: None,
         }
     }
 
@@ -758,6 +759,49 @@ pub(crate) struct OperationScope {
     /// §5), accumulated per capture round from the stage timings this
     /// scope relays; see [`CaptureSpan`].
     capture: Arc<Mutex<CaptureSpan>>,
+    pub(super) guidance: Option<Arc<VerificationHint>>,
+}
+
+/// The latest desired interval for this connection. The worker never waits
+/// for the reader. Only sending a hint uses up the connection's allowance.
+#[derive(Default)]
+pub(super) struct VerificationHint {
+    origin: OnceLock<Instant>,
+    until_ns: AtomicU64,
+    cleared: AtomicBool,
+}
+
+impl VerificationHint {
+    pub(super) fn visible_at(&self, now: Instant, shown: bool) -> bool {
+        // Only the waiter knows whether the show reached the socket. Before
+        // that, an unsent interval may be replaced. Afterward, latch its
+        // first clear even if a new streak starts before the next poll.
+        if !shown {
+            self.cleared.swap(false, Ordering::AcqRel);
+        }
+        self.active_until().is_some_and(|end| now < end) && !self.cleared.load(Ordering::Acquire)
+    }
+
+    pub(super) fn active_until(&self) -> Option<Instant> {
+        let ns = self.until_ns.load(Ordering::Acquire);
+        if ns == 0 {
+            return None;
+        }
+        self.origin.get()?.checked_add(Duration::from_nanos(ns))
+    }
+
+    fn publish(&self, until: Option<Instant>) {
+        let ns = until
+            .and_then(|end| {
+                let origin = *self.origin.get_or_init(Instant::now);
+                u64::try_from(end.saturating_duration_since(origin).as_nanos()).ok()
+            })
+            .unwrap_or(0);
+        self.until_ns.store(ns, Ordering::Release);
+        if ns == 0 {
+            self.cleared.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Capture time per round: a round runs from the start of its first
@@ -873,6 +917,16 @@ impl OperationScope {
 }
 
 impl DiagnosticSink for OperationScope {
+    fn wants_verification_guidance(&self) -> bool {
+        self.guidance.is_some()
+    }
+
+    fn verification_guidance(&self, until: Option<Instant>) {
+        if let Some(hint) = &self.guidance {
+            hint.publish(until);
+        }
+    }
+
     fn emit_share_safe(&self, kind: ShareSafeEventKind) {
         self.emit(kind);
     }

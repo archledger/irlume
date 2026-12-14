@@ -264,7 +264,7 @@ impl Connection {
     }
 }
 
-fn try_write_optional(stream: &UnixStream, line: &[u8]) -> io::Result<usize> {
+pub(super) fn try_write_optional(stream: &UnixStream, line: &[u8]) -> io::Result<usize> {
     // SAFETY: line is valid for the syscall; only this connection writes to
     // the socket. MSG_DONTWAIT affects only this send.
     let sent = unsafe {

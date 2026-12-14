@@ -21,6 +21,24 @@ def fixture(name):
 
 
 class ContractTests(unittest.TestCase):
+    def test_verification_guidance_is_nonterminal_and_categorical(self):
+        validate, note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        self.assertIsNotNone(validate, note)
+        path = ROOT / "schemas/fixtures/v1/auth-test-events.ndjson"
+        line = json.loads(path.read_text().splitlines()[0])
+        line["event"] = "guidance"
+        for hint in ("look-toward-camera", None):
+            line["data"] = {"hint": hint}
+            self.assertEqual(validate(line, event=True), [])
+        for invalid in ({}, {"hint": "unknown"}, {"hint": None, "score": 0.5}):
+            line["data"] = invalid
+            self.assertTrue(validate(line, event=True))
+        line["data"] = {"hint": None}
+        line["terminal"] = True
+        self.assertTrue(validate(line, event=True))
+
     def test_status_observation_fields_are_optional_booleans(self):
         validate, note = CONFORMANCE.load_validator(
             ROOT / "schemas/machine-api-v1.schema.json", strict=True

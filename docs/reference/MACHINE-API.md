@@ -637,6 +637,28 @@ promise that a retry will succeed, and it carries no suggested delay.
 
 Capability: `auth-test-events`.
 
+For live positioning advice, check for the `auth-test-guidance` CLI
+capability and run `irlume auth test --events=jsonl --guidance`. Only this
+opt-in stream can include `guidance` events between `capturing` and the
+terminal event. They use the same envelope and sequence as other events.
+The following examples show just the event name and data:
+
+```json
+{"event":"guidance","data":{"hint":"look-toward-camera"}}
+{"event":"guidance","data":{"hint":null}}
+```
+
+Show “Look toward the camera” on the first event. Clear it on the second,
+on any terminal event or on EOF. Neither hint is a decision. Expect at most
+one suggestion and one clear. A fast result, an older daemon, or a capture
+outside the managed concurrent RGB+IR path may produce neither. Do not retry
+verification just because a hint was absent.
+
+The verifier uses its existing detections. Advice can appear when consecutive
+retries for the same framing issue span at least 100 ms, measured from the
+first retry in that sequence. A brief glance away need not trigger it. The
+hint adds no centering requirement and carries no measurements or refusal details.
+
 Camera-busy authentication errors are typed at the camera I/O boundary; text
 containing "camera busy" is never treated as a code. The diagnostic client opts
 in to structured daemon errors. An older daemon may still return

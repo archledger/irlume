@@ -7,6 +7,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- `irlume auth test --events=jsonl --guidance` can suggest looking toward
+  the camera during repeated framing misses. It reuses the verifier's
+  detections and never delays a match to wait for centering (ADR-0020,
+  presence retries, #1554).
+
 - `IrCaptureStats::ambient_partner_frame` and `strobe_differential_in_bbox`
   record debug-only (`IRLUME_LOG=debug`) D1 active-strobe differential
   contrast (`mean`/`std`/`keep` of `lit - dark` inside the detected IR face

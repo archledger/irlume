@@ -1501,13 +1501,7 @@ fn main() {
                                 // queued is a cancelled attempt that reached no
                                 // camera (ADR-0030 §5); its surface was taken
                                 // at submission, while the client still existed.
-                                if let Some(attempt) = attempt {
-                                    note_pre_camera_failure(irlume_common::OutcomeCause::Cancelled);
-                                    attempt.file(
-                                        &Response::Error("client left".into()),
-                                        diagnostics::CaptureEvidence::NONE,
-                                    );
-                                }
+                                file_queued_cancellation(attempt);
                                 // The arbiter lets the job go before live status
                                 // does, so no refusal it gives for the job comes
                                 // while live status no longer shows it.
@@ -2460,7 +2454,7 @@ struct WorkerReply {
 /// that the reply already went out and the value the arm returns is only for
 /// the operation's own bookkeeping (the trace's categorical outcome).
 struct Delivery<'a> {
-    sender: Option<&'a std::sync::mpsc::Sender<WorkerReply>>,
+    sender: Option<&'a worker_wait::ReplySender>,
     delivered: bool,
     /// When the request was submitted to the worker, from which a request
     /// that bounds its own work counts its deadline, so the time it queued
@@ -2487,10 +2481,7 @@ impl<'a> Delivery<'a> {
         }
     }
 
-    fn attached(
-        sender: &'a std::sync::mpsc::Sender<WorkerReply>,
-        submitted: std::time::Instant,
-    ) -> Self {
+    fn attached(sender: &'a worker_wait::ReplySender, submitted: std::time::Instant) -> Self {
         Self {
             sender: Some(sender),
             delivered: false,
@@ -2575,9 +2566,8 @@ fn emit_stage_timing(
     });
 }
 
-/// The queue-wait boundary: from the connection thread's submission to the
-/// worker taking the job. Emitted by the worker loop from the submission
-/// instant carried on the queued job.
+/// Queue wait ends when the worker takes the job or the connection thread
+/// withdraws an abandoned verification. Both use the job's submission time.
 fn note_queue_wait(scope: &diagnostics::OperationScope, enqueued_at: std::time::Instant) {
     use irlume_common::diagnostics::TraceStage;
     emit_stage_timing(scope, TraceStage::QueueWait, enqueued_at);
@@ -2754,7 +2744,7 @@ struct Queued {
     position: Option<position_session::Worker>,
     req: Request,
     peer: Peer,
-    reply: std::sync::mpsc::Sender<WorkerReply>,
+    reply: worker_wait::ReplySender,
     /// Lets the worker learn that this request's client has gone away.
     link: std::sync::Arc<ClientLink>,
     scope: diagnostics::OperationScope,
@@ -2765,6 +2755,16 @@ struct Queued {
     /// submission while the peer's login session is still resolvable; the
     /// worker adds the camera and files it with the reply.
     attempt: Option<AttemptContext>,
+}
+
+fn file_queued_cancellation(attempt: Option<AttemptContext>) {
+    if let Some(attempt) = attempt {
+        note_pre_camera_failure(irlume_common::OutcomeCause::Cancelled);
+        attempt.file(
+            &Response::Error("client left".into()),
+            diagnostics::CaptureEvidence::NONE,
+        );
+    }
 }
 
 /// The handshake between one connection thread and the camera worker, so work a
@@ -2840,11 +2840,8 @@ impl ClientLink {
             }
             stop.request_cancel();
         }
-        // A queued request stays in the arbiter's queue until the worker
-        // reaches it and drops it (`claim` fails), so it stays shown as
-        // waiting until then: the arbiter refuses nothing for a job live
-        // status does not show. RUNNING completion is left to the worker,
-        // even after disconnect.
+        // Keep waiting visible until withdrawal or a failed worker claim.
+        // Running completion always belongs to the worker.
         running
     }
 }
@@ -4593,7 +4590,15 @@ fn serve_peer_until(
                 irlume_common::diagnostics::TraceStage::IngressParse,
                 ingress_started,
             );
-            let (reply, answer) = std::sync::mpsc::channel();
+            let verification = matches!(
+                &req,
+                Request::Authenticate {
+                    service: None,
+                    intent_confirmation: None,
+                    ..
+                }
+            );
+            let (reply, answer, wake) = worker_wait::channel(verification);
             let activity = live::request_kind(&req).map(|(kind, changes_state)| {
                 diagnostic_state.live().register(
                     scope.operation_id(),
@@ -4671,15 +4676,39 @@ fn serve_peer_until(
                 return respond(stream, &Response::Error(refusal.message().into()));
             }
             let deadline = std::time::Instant::now() + WORKER_REPLY_TIMEOUT;
-            worker_wait::wait_and_respond(
-                stream,
-                answer,
-                &link,
-                &arbiter.cancel_token(),
-                session_connection,
-                position_connection,
-                deadline,
-            )
+            let result = if let Some(wake) = wake {
+                worker_wait::wait_verification(
+                    stream,
+                    answer,
+                    &link,
+                    &arbiter.cancel_token(),
+                    wake,
+                    deadline,
+                )
+            } else {
+                worker_wait::wait_and_respond(
+                    stream,
+                    answer,
+                    &link,
+                    &arbiter.cancel_token(),
+                    session_connection,
+                    position_connection,
+                    deadline,
+                )
+            };
+            if verification && matches!(*link.lock(), ClientState::Abandoned) {
+                // If the worker already took it, it alone files and finishes it.
+                if let Some(job) =
+                    arbiter.withdraw_auth(|job| std::sync::Arc::ptr_eq(&job.link, &link))
+                {
+                    note_queue_wait(&job.scope, job.enqueued_at);
+                    file_queued_cancellation(job.attempt);
+                    link.finish_activity();
+                    job.scope
+                        .finish(irlume_common::diagnostics::CategoricalOutcome::Cancelled);
+                }
+            }
+            result
         }
     }
 }
@@ -12368,7 +12397,7 @@ mod tests {
     /// once; without one the caller is told to return it the ordinary way.
     #[test]
     fn early_delivery_sends_once_and_reports_absence_of_a_channel() {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx, _) = worker_wait::channel(false);
         let mut delivery = Delivery::attached(&tx, std::time::Instant::now());
         assert!(!delivery.delivered);
         assert!(delivery.send(plain_reply("first"), &mut None));
@@ -12392,7 +12421,7 @@ mod tests {
     /// same fate it would have reported before.
     #[test]
     fn early_delivery_on_a_closed_channel_is_not_counted_as_delivered() {
-        let (tx, rx) = std::sync::mpsc::channel::<WorkerReply>();
+        let (tx, rx, _) = worker_wait::channel(false);
         drop(rx);
         let mut delivery = Delivery::attached(&tx, std::time::Instant::now());
         assert!(!delivery.send(plain_reply("orphaned"), &mut None));
@@ -17642,7 +17671,7 @@ mod tests {
         let arbiter = std::sync::Arc::new(arbiter::Arbiter::<Queued>::new());
         let diagnostic_state = diagnostics::DiagnosticState::default();
         // Wedge: an authentication sits queued forever (no worker exists).
-        let (dead_reply, _keep) = std::sync::mpsc::channel();
+        let (dead_reply, _keep, _) = worker_wait::channel(false);
         arbiter
             .submit(
                 arbiter::Class::Auth,
@@ -19018,6 +19047,197 @@ mod tests {
     }
 
     #[test]
+    fn notified_disconnects_retire_while_worker_is_busy_and_preserve_other_jobs() {
+        let _guard = env_lock();
+        let _sandbox = sandbox("notify-busy-worker");
+        let arbiter = arbiter::Arbiter::<Queued>::new();
+        let diagnostics = diagnostics::DiagnosticState::default();
+        let ready = std::sync::atomic::AtomicBool::new(true);
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        let user = users::name_for_uid(unsafe { libc::geteuid() }).unwrap();
+        let request = Request::Authenticate {
+            user: user.clone(),
+            service: None,
+            intent_confirmation: None,
+            structured_errors: true,
+        };
+        let submit = || {
+            let (reply, rx, _) = worker_wait::channel(false);
+            let link = std::sync::Arc::new(ClientLink::default());
+            let job = Queued {
+                authorization: None,
+                session: None,
+                position: None,
+                req: request.clone(),
+                peer: peer(0),
+                reply,
+                link: link.clone(),
+                scope: diagnostics
+                    .begin(irlume_common::diagnostics::OperationClass::Authentication),
+                enqueued_at: std::time::Instant::now(),
+                attempt: None,
+            };
+            arbiter.submit(arbiter::Class::Auth, 0, job).unwrap();
+            (link, rx)
+        };
+        let (owner, _owner_rx) = submit();
+        let active = arbiter.take().unwrap();
+        assert!(active.payload.link.claim());
+        let mut queued = Vec::new();
+        for i in 0..12 {
+            if i == 6 {
+                assert!(matches!(
+                    arbiter.submit_background(Box::new(|_| {})),
+                    Err(arbiter::Refusal::Busy)
+                ));
+                queued.push(submit());
+            }
+            let (mut client, server) = UnixStream::pair().unwrap();
+            writeln!(client, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            serve_peer(server, &arbiter, &ready, &diagnostics, peer(0)).unwrap();
+            assert!(!arbiter.cancel_token().cancel_requested());
+        }
+        assert!(matches!(*owner.lock(), ClientState::Running));
+        assert!(matches!(
+            arbiter.submit_background(Box::new(|_| {})),
+            Err(arbiter::Refusal::Busy)
+        ));
+        queued.push(submit());
+        owner.released();
+        arbiter.finish(active.class, active.uid);
+        arbiter.close();
+        for (next, rx) in queued {
+            let job = arbiter.take().unwrap();
+            assert!(
+                std::sync::Arc::ptr_eq(&job.payload.link, &next),
+                "stale verification queued ahead of the next owner"
+            );
+            assert!(job.payload.link.claim());
+            assert!(!arbiter.cancel_token().stop_requested());
+            job.payload.link.released();
+            arbiter.finish(job.class, job.uid);
+            job.payload.reply.send(Response::Pong.into()).unwrap();
+            assert!(matches!(rx.try_recv().unwrap().response, Response::Pong));
+        }
+        assert!(arbiter.take().is_none());
+        let entry = attempt_record::load(&user)
+            .unwrap()
+            .latest_authenticate
+            .unwrap();
+        assert_eq!(entry.seq, 12);
+        assert_eq!(entry.result, irlume_common::AttemptResult::Failed);
+        assert_eq!(entry.cause, Some(irlume_common::OutcomeCause::Cancelled));
+        assert_eq!(entry.camera, None);
+    }
+
+    #[test]
+    fn verification_link_delivers_while_the_worker_still_owns_the_job() {
+        use std::io::{BufRead, BufReader};
+        let _guard = env_lock();
+        let _sandbox = sandbox("verification-early-wire");
+        let arbiter = arbiter::Arbiter::<Queued>::new();
+        let ready = std::sync::atomic::AtomicBool::new(true);
+        let diagnostics = diagnostics::DiagnosticState::default();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let request = Request::Authenticate {
+            user: "root".into(),
+            service: None,
+            intent_confirmation: None,
+            structured_errors: true,
+        };
+        writeln!(client, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        std::thread::scope(|threads| {
+            let queue = &arbiter;
+            let status = &diagnostics;
+            let engine_ready = &ready;
+            let connection =
+                threads.spawn(move || serve_peer(server, queue, engine_ready, status, peer(0)));
+            let (taken, work) = std::sync::mpsc::channel();
+            threads.spawn(move || {
+                let _ = taken.send(queue.take());
+            });
+            let job = work.recv_timeout(std::time::Duration::from_secs(5));
+            queue.close();
+            let job = job.unwrap().unwrap();
+            assert!(job.payload.link.claim());
+            let mut delivery = Delivery::attached(&job.payload.reply, job.payload.enqueued_at);
+            let denial = retry_verify_refusal("fixture");
+            delivery.send_or_retain_completion(&denial, None, &mut None);
+            assert!(delivery.delivered);
+            let mut reader = BufReader::new(client);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(matches!(
+                serde_json::from_str::<Response>(&line).unwrap(),
+                Response::AuthResult {
+                    granted: false,
+                    refused_by_policy: true,
+                    ..
+                }
+            ));
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+            assert!(matches!(*job.payload.link.lock(), ClientState::Running));
+            assert!(!queue.cancel_token().cancel_requested());
+            job.payload.link.released();
+            queue.finish(job.class, job.uid);
+            connection.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn verification_link_observes_disconnect_during_queue_handover() {
+        let _guard = env_lock();
+        let _sandbox = sandbox("verify-disconnect-handover");
+        for running in [false, true] {
+            let arbiter = arbiter::Arbiter::<Queued>::new();
+            let ready = std::sync::atomic::AtomicBool::new(true);
+            let diagnostics = diagnostics::DiagnosticState::default();
+            let stop = arbiter.cancel_token();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let request = Request::Authenticate {
+                user: "root".into(),
+                service: None,
+                intent_confirmation: None,
+                structured_errors: true,
+            };
+            writeln!(client, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+            std::thread::scope(|threads| {
+                let (done, completion) = std::sync::mpsc::channel();
+                let (taken, work) = std::sync::mpsc::channel();
+                let queue = &arbiter;
+                let status = &diagnostics;
+                let engine_ready = &ready;
+                threads.spawn(move || {
+                    let result = serve_peer(server, queue, engine_ready, status, peer(0));
+                    let _ = done.send(result);
+                });
+                threads.spawn(move || {
+                    let _ = taken.send(queue.take());
+                });
+                let job = work.recv_timeout(std::time::Duration::from_secs(5));
+                queue.close();
+                let job = job.unwrap().unwrap();
+                if running {
+                    assert!(job.payload.link.claim());
+                }
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                completion
+                    .recv_timeout(std::time::Duration::from_millis(150))
+                    .expect("verification client waited for the timer")
+                    .unwrap();
+                assert_eq!(stop.cancel_requested(), running);
+                assert!(!job.payload.link.claim());
+                job.payload.link.released();
+                queue.finish(job.class, job.uid);
+            });
+        }
+    }
+
+    #[test]
     fn socket_disconnect_drops_queued_auth_and_stops_running_auth() {
         // The real connection parser, peer gate, queue and disconnect poll run;
         // a synthetic worker owns the job without opening a camera or TPM.
@@ -20287,7 +20507,7 @@ mod tests {
         // worked because a worker drained the queue, the test would hang here.
         let arbiter = std::sync::Arc::new(arbiter::Arbiter::<Queued>::new());
         let diagnostic_state = diagnostics::DiagnosticState::default();
-        let (_dead_reply, _) = std::sync::mpsc::channel();
+        let (_dead_reply, _, _) = worker_wait::channel(false);
         arbiter
             .submit(
                 arbiter::Class::Auth,
@@ -22210,7 +22430,7 @@ mod tests {
             assert_eq!(
                 src.matches(call).count(),
                 1,
-                "exactly the worker loop reports the queue-wait boundary from \
+                "the worker loop must report queue wait exactly once from \
                  the job's submission instant; that call moved or vanished"
             );
             assert!(

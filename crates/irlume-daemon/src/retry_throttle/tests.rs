@@ -586,7 +586,7 @@ mod cumulative {
         let _env = crate::test_support::env_read();
         for credential in [true, false] {
             let f = Fixture::new();
-            let (sender, receiver) = std::sync::mpsc::channel();
+            let (sender, receiver, _) = crate::worker_wait::channel(false);
             drop(receiver);
             let mut delivery = crate::Delivery::attached(&sender, std::time::Instant::now());
             assert_unsent_early_reply_keeps_admission(&f, &mut delivery, credential);
@@ -605,7 +605,7 @@ mod cumulative {
             let f = Fixture::new();
             let mut prepared = early_reply(&f, credential);
             let completed = prepared.completion.take();
-            let (sender, receiver) = std::sync::mpsc::channel();
+            let (sender, receiver, _) = crate::worker_wait::channel(false);
             let mut delivery = crate::Delivery::attached(&sender, std::time::Instant::now());
             let mut fallback = None;
             delivery.send_or_retain_completion(&prepared.response, completed, &mut fallback);
@@ -647,7 +647,7 @@ mod cumulative {
                 prefix: "irlumed: synthetic: ".into(),
                 notice: false,
             });
-            let (sender, receiver) = std::sync::mpsc::channel();
+            let (sender, receiver, _) = crate::worker_wait::channel(false);
             drop(receiver);
             let mut delivery = crate::Delivery::attached(&sender, std::time::Instant::now());
             let mut fallback = None;

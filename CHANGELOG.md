@@ -17,6 +17,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- `irlumed` notices when a verification client such as `irlume auth test`
+  disconnects without waiting for the next 250 ms check. It removes that
+  client's queued request or asks the running worker to stop at its next
+  safe boundary (ADR-0027, ADR-0030 §5).
+
 - On repeat unlocks, Irlume can check five fresh frame intervals per
   eligible stream after setting aside a faulty startup buffer instead of
   measuring 30 on both. Slow delivery still extends the check to at most

@@ -413,6 +413,14 @@ impl<T> Arbiter<T> {
         Ok(())
     }
 
+    /// Removal competes with the worker's pop under the same lock. A withdrawn
+    /// job never owned the worker, so do not call `finish` or reset its token.
+    pub(super) fn withdraw_auth(&self, matches: impl Fn(&T) -> bool) -> Option<T> {
+        let mut inner = self.lock();
+        let index = inner.auth.iter().position(|job| matches(&job.payload))?;
+        inner.auth.remove(index).map(|job| job.payload)
+    }
+
     /// Block until there is work, and take the most urgent job.
     ///
     /// `None` once the arbiter is closed and drained. Never hands out

@@ -407,7 +407,7 @@ mod request_preparation_gates {
             assert_eq!(authorization.is_some(), uid != 0);
             let diagnostics = diagnostics::DiagnosticState::default();
             let scope = diagnostics.begin_for(diagnostic_operation_class(&request), diagnostic_owner(&request, &owner));
-            let (reply, _answer) = std::sync::mpsc::channel();
+            let (reply, _answer, _) = worker_wait::channel(false);
             let class = arbiter::classify(&request);
             let queued = Queued {
                 authorization, session: None, position: None, req: request, peer: owner.clone(), reply,

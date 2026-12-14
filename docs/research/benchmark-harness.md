@@ -207,8 +207,8 @@ The boundary vocabulary and what each interval covers:
   request parse, posture gate and authorization, up to the creation of the
   operation scope. Measured from before the read (the scope does not exist
   yet) and reported inside the operation.
-* `QueueWait`: from the connection thread's submission instant to the worker
-  taking the job.
+* `QueueWait`: from submission until the worker takes the job or the
+  connection thread withdraws an abandoned verification from the queue.
 * `EnrollmentLoad`: engine-side, emitted exactly where a store load (or the
   deferred TPM unseal join) completes, including a synchronous load error.
   On encrypted stores the deferred load

@@ -17,6 +17,17 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- `irlumed` notices when a verification client such as `irlume auth test`
+  disconnects without waiting for the next 250 ms check. It removes that
+  client's queued request or asks the running worker to stop at its next
+  safe boundary (ADR-0027, ADR-0030 §5).
+
+- On repeat unlocks, Irlume can check five fresh frame intervals per
+  eligible stream after setting aside a faulty startup buffer instead of
+  measuring 30 on both. Slow delivery still extends the check to at most
+  15 intervals, then triggers a full measurement if needed (ADR-0021
+  amendment 2026-12-12, #1399).
+
 - Managed concurrent authentication now reuses the already-armed, actively
   drained camera pair across transient presence retries (`NoFace`, framing
   `Uncertain`, and `SpoofNoIrFace`) inside the grace window instead of
@@ -52,6 +63,15 @@ All notable changes to irlume are documented here. This project adheres to
   turned-off feature and validates discussion category forms.
 
 ### Fixed
+
+- IR capture statistics and debug logs report the number of frames
+  captured when the burst ends early, instead of always reporting the
+  ten-frame limit (#739).
+
+- Computing the five-frame RGB median no longer adds a sixth frame wait
+  when it finishes during a 2 ms check and the queue is empty. Ready frames
+  still go through the usual checks, and a slow median still drains the
+  queue (ADR-0020, #1144, #1399).
 
 - `irlume camera-tune` names why a probe stored no verdict: missing
   capture provenance (with each arm's failed facts) or a changed stream

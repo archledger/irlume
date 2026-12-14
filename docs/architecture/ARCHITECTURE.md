@@ -108,6 +108,23 @@ for termination/reaping. This does not change socket messages or grant rules.
 Reaper initialization caches only a successfully started thread, so transient
 resource pressure does not permanently disable helper creation.
 
+### Verification disconnects
+
+For an `Authenticate` request with neither a service nor an intent
+attestation, the connection thread waits for client shutdown or a worker
+reply. The reply still travels over the worker channel. An anonymous Unix
+socket pair signals the waiter as soon as the worker publishes the reply,
+including an early decision before camera teardown (ADR-0027). The waiter
+owns both endpoints. If it cannot allocate the pair, it falls back to the
+usual timed client checks.
+
+On disconnect, the connection thread withdraws only its own queued job.
+Withdrawal and worker dequeue use the same queue lock. Whichever takes the
+job records the cancellation if the client left before claim. After claim,
+only the running job's connection can request its cancellation. A ready
+reply still goes through final delivery checks, including the peer check
+before a grant is written.
+
 ## Live interface observations
 
 `LiveStatus` is an additive, unprivileged read on the peer-checked socket. It

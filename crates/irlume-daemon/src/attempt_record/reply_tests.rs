@@ -122,6 +122,68 @@ impl Drop for ReplyState {
 }
 
 #[test]
+fn notified_reply_and_peer_shutdown_preserve_write_admission_and_history() {
+    if crate::test_support::isolated(
+        "attempt_record::reply_tests::notified_reply_and_peer_shutdown_preserve_write_admission_and_history",
+    ) {
+        return;
+    }
+    let _env = crate::tests::env_lock();
+    for early in [true, false] {
+        for closed in [false, true] {
+            let state = ReplyState::new("notified-tie");
+            let before = state.saved().next_seq;
+            let (tx, rx, wake) = crate::worker_wait::channel(true);
+            let (server, mut client) = UnixStream::pair().unwrap();
+            let link = crate::ClientLink::default();
+            let stop = crate::arbiter::CancelToken::new();
+            assert!(link.claim());
+            if early {
+                let mut delivery = crate::Delivery::attached(&tx, Instant::now());
+                assert!(delivery.send(state.reply(false), &mut None));
+            } else {
+                link.released();
+                tx.send(state.reply(false)).unwrap();
+            }
+            assert_eq!(state.budget(), 1);
+            if closed {
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            let result = crate::worker_wait::wait_verification(
+                server,
+                rx,
+                &link,
+                &stop,
+                wake.unwrap(),
+                Instant::now() + std::time::Duration::from_secs(2),
+            );
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut client, &mut bytes).unwrap();
+            let saved = state.saved();
+            assert_eq!(saved.next_seq, before + 1);
+            let latest = saved.record.latest_authenticate.unwrap();
+            if closed {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                );
+                assert!(bytes.is_empty());
+                assert_eq!(state.budget(), 1);
+                assert_eq!(latest.result, AttemptResult::Failed);
+                assert_eq!(latest.cause, Some(OutcomeCause::Cancelled));
+            } else {
+                result.unwrap();
+                assert!(crate::is_face_grant(
+                    &serde_json::from_slice(&bytes).unwrap()
+                ));
+                assert_eq!(state.budget(), 0);
+                assert_eq!(latest.result, AttemptResult::Granted);
+            }
+        }
+    }
+}
+
+#[test]
 fn accepted_reply_discarded_without_receiving_is_filed_and_journaled_once() {
     if crate::test_support::isolated(
         "attempt_record::reply_tests::accepted_reply_discarded_without_receiving_is_filed_and_journaled_once",
@@ -224,7 +286,7 @@ fn armed_early_send_error_files_once_before_ordinary_failure() {
         let response = reply.response.clone();
         // The actual Delivery::attempt path prepares this history entry.
         reply.filing = None;
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver, _) = crate::worker_wait::channel(false);
         drop(receiver);
         let mut delivery = crate::Delivery::attached(&sender, Instant::now());
         crate::reset_reply_facts();

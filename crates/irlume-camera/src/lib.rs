@@ -494,6 +494,7 @@ pub struct IrCaptureStats {
     /// NOT an emitter-off observation; callers attributing light to the room
     /// must check this first (#312 review).
     pub ambient_observed: bool,
+    /// Frames captured in this burst, including any after the selected frame.
     pub burst_frames: usize,
     /// How many burst frames the camera itself classified as lit or dark, via
     /// its UVC illumination metadata. Zero means the camera reported nothing
@@ -2768,6 +2769,10 @@ fn begin_recovered_continuity_epoch(
 
 impl<S: ValidatedStream> TrackedStream<S> {
     fn next_discarded(&mut self) -> std::io::Result<()> {
+        self.next_discarded_tracking_parks(&mut 0)
+    }
+
+    fn next_discarded_tracking_parks(&mut self, parked: &mut u32) -> std::io::Result<()> {
         self.control.check_io()?;
         let Self {
             control,
@@ -2786,6 +2791,11 @@ impl<S: ValidatedStream> TrackedStream<S> {
             .as_mut()
             .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?
             .next_validated();
+        // Cancellation takes precedence, but the pair must still revoke
+        // both admissions if this dequeue parked a buffer.
+        if matches!(&dequeued, Err(ValidatedDequeueError::Io(e)) if mmap_capture::parked(e)) {
+            *parked += 1;
+        }
         control.check_io()?;
         let (facts, delivered) = match dequeued {
             Ok((_, facts)) => {
@@ -3341,30 +3351,83 @@ fn drain_pair_frame<S: ValidatedStream>(
     Ok(())
 }
 
-/// Process captured pixels while their owning thread continues validating the
-/// camera queue. A failed tail drain invalidates even successful processing.
+fn median_drain_ready<'a, S: CameraState<Claim<'a> = mmap_capture::MmapCapture>>(
+    stream: &mut TrackedStream<CameraStateStream<'a, S>>,
+) -> std::io::Result<bool> {
+    stream.control.check_io()?;
+    let native = stream
+        .stream
+        .as_mut()
+        .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::MissingStream))?;
+    let poll = native
+        .state
+        .require_dequeue_boundary(native.dev)
+        .and_then(|()| {
+            native
+                .inner
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other(CaptureEvidenceError::StoppedStream))?
+                .median_drain_ready()
+        });
+    // Cancellation wins, but an observed transport failure still revokes
+    // the cached rate even on paths without a paired capture owner.
+    let control = stream.control.check_io();
+    let ready = match poll {
+        Ok(ready) if control.is_ok() => native
+            .state
+            .require_dequeue_boundary(native.dev)
+            .map(|()| ready),
+        result => result,
+    };
+    if ready.is_err() {
+        stream.invalidate_rate_evidence();
+    }
+    control?;
+    ready
+}
+
+fn service_processing_queue<S>(
+    source: &mut S,
+    finished: impl Fn() -> bool,
+    first_ready: impl FnOnce(&mut S) -> irlume_common::Result<bool>,
+    mut drain: impl FnMut(&mut S) -> irlume_common::Result<()>,
+) -> irlume_common::Result<()> {
+    // A ready frame must be validated even if processing finished during
+    // the poll. A timeout costs no discard and permits one completion check.
+    if !first_ready(source)? && finished() {
+        return Ok(());
+    }
+    for _ in 0..2 * MAX_RATE_FILL_ATTEMPTS {
+        drain(source)?;
+        if finished() {
+            return Ok(());
+        }
+    }
+    Err(Error::Hardware(
+        "capture processing exceeded its bounded drain".into(),
+    ))
+}
+
 fn process_while_draining<T: Send, R: Send>(
     frame: T,
     process: impl FnOnce(T) -> irlume_common::Result<R> + Send,
     mut drain: impl FnMut() -> irlume_common::Result<()>,
 ) -> irlume_common::Result<R> {
+    process_with_initial_poll(frame, process, &mut drain, |_| Ok(false), |drain| drain())
+}
+
+/// A failed tail drain invalidates even successful processing.
+fn process_with_initial_poll<T: Send, R: Send, S>(
+    frame: T,
+    process: impl FnOnce(T) -> irlume_common::Result<R> + Send,
+    source: &mut S,
+    first_ready: impl FnOnce(&mut S) -> irlume_common::Result<bool>,
+    drain: impl FnMut(&mut S) -> irlume_common::Result<()>,
+) -> irlume_common::Result<R> {
     std::thread::scope(|scope| {
         let worker = scope.spawn(hostfs::inherit(move || process(frame)));
-        let mut transport = Ok(());
-        let mut drained = 0;
-        while !worker.is_finished() {
-            if drained == 2 * MAX_RATE_FILL_ATTEMPTS {
-                transport = Err(Error::Hardware(
-                    "capture processing exceeded its bounded drain".into(),
-                ));
-                break;
-            }
-            if let Err(error) = drain() {
-                transport = Err(error);
-                break;
-            }
-            drained += 1;
-        }
+        let transport =
+            service_processing_queue(source, || worker.is_finished(), first_ready, drain);
         let processed = worker
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -3458,39 +3521,41 @@ fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: Validated
     let started = std::time::Instant::now();
     let (preparation, parked) =
         establish_paired_rate_pass(primary, secondary, &cancelled, started, true);
-    if parked {
-        // Neither worker's preparation readiness survives a paired Parked.
-        // Both workers have joined. Revoke both contributions even if that
-        // preparation failed. On success, owe a single new full paired fill
-        // entirely after the last Parked, without reopening either stream.
-        invalidate_paired_rate_admission(primary);
-        invalidate_paired_rate_admission(secondary);
+    if !parked {
+        return preparation;
     }
-    preparation?;
-    if parked {
+
+    // Discard both workers' observations for rate admission. Only a full
+    // completion from before this pair started can qualify a fresh probe.
+    let result = preparation.and_then(|()| {
+        reset_paired_rate_admission(primary);
+        reset_paired_rate_admission(secondary);
         let (fresh, pending) =
             establish_paired_rate_pass(primary, secondary, &cancelled, started, false);
-        if fresh.is_err() || pending {
-            invalidate_paired_rate_admission(primary);
-            invalidate_paired_rate_admission(secondary);
-        }
         fresh?;
         if pending {
             return Err(std::io::Error::other(
                 "paired startup remained pending after the bounded preparation phase",
             ));
         }
+        Ok(())
+    });
+    if result.is_err() {
+        invalidate_paired_rate_admission(primary);
+        invalidate_paired_rate_admission(secondary);
     }
-    Ok(())
+    result
 }
 
-fn invalidate_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStream<S>) {
+fn reset_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStream<S>) {
     stream.health_admitted = false;
     stream.rate_window.reset();
     stream.clear_rate_evidence();
-    if let Some(key) = &stream.amort_key {
-        rate_amortization::invalidate(key);
-    }
+}
+
+fn invalidate_paired_rate_admission<S: ValidatedStream>(stream: &mut TrackedStream<S>) {
+    reset_paired_rate_admission(stream);
+    stream.invalidate_rate_evidence();
 }
 
 fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Send>(
@@ -3549,7 +3614,7 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         match (a, b) {
-            (Ok(_), Ok(_)) => Ok(()),
+            (Ok(primary_done), Ok(secondary_done)) => Ok((primary_done, secondary_done)),
             (Err(_), Err(b)) if is_privacy_boundary_error(&b) => Err(b),
             (Err(a), Err(b)) if paired_rate_fill_cancelled(&a) => Err(b),
             (Err(a), _) => Err(a),
@@ -3559,8 +3624,16 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     // Keep the completed records, but not the clock origin for a later fill.
     primary.pair_fill_started = None;
     secondary.pair_fill_started = None;
-    // Preserve the handled-Parked evidence even when preparation failed.
-    (result, primary_parked != 0 || secondary_parked != 0)
+    // A fast worker can exhaust its drain budget before its peer reports
+    // Parked. Never publish a completion from a pass we have to discard.
+    let parked = primary_parked != 0 || secondary_parked != 0;
+    let result = result.map(|(primary_done, secondary_done)| {
+        if !parked {
+            record_paired_rate_completion(primary, primary_done);
+            record_paired_rate_completion(secondary, secondary_done);
+        }
+    });
+    (result, parked)
 }
 
 // Consume only bounded native Parked returns before this original stream has
@@ -3576,10 +3649,10 @@ fn next_paired_startup_discard<S: ValidatedStream>(
         if cancelled.load(Ordering::Acquire) {
             return Err(paired_rate_cancel_error());
         }
-        match stream.next_discarded() {
+        match stream.next_discarded_tracking_parks(parked) {
             Err(error)
                 if mmap_capture::parked(&error)
-                    && *parked < mmap_capture::MAX_PARKED_STARTUP_ERRORS
+                    && *parked <= mmap_capture::MAX_PARKED_STARTUP_ERRORS
                     && stream.observations == 0
                     && !stream.health_admitted
                     && !stream.recovery_epoch_pending =>
@@ -3587,15 +3660,14 @@ fn next_paired_startup_discard<S: ValidatedStream>(
                 // The original ring retains the parked index without exposing
                 // or requeueing its mapping.
                 // Only a new pre-admission stream may consume this exact return.
-                *parked += 1;
                 if let Some(flag) = pair_parked {
                     flag.store(true, Ordering::Release);
+                } else {
+                    // No preparation barrier is available for a fresh pass.
+                    stream.invalidate_rate_evidence();
                 }
                 stream.rate_window.reset();
                 stream.clear_rate_evidence();
-                if let Some(key) = &stream.amort_key {
-                    rate_amortization::invalidate(key);
-                }
                 // next_discarded checks cancellation/deadline/privacy/lease
                 // boundaries on every attempt; no sleep or hidden restart here.
             }
@@ -3618,16 +3690,20 @@ fn drain_until_both_ready<S: ValidatedStream>(
     cancelled: &std::sync::atomic::AtomicBool,
     parked_startup: &mut u32,
 ) -> std::io::Result<bool> {
-    drain_until_both_ready_with_parked(stream, ready_count, cancelled, parked_startup, None)
+    let completed_at =
+        drain_until_both_ready_with_parked(stream, ready_count, cancelled, parked_startup, None)?;
+    record_paired_rate_completion(stream, completed_at);
+    Ok(*parked_startup != 0)
 }
 
+// Date the window at the worker's last drain, not the later pair join.
 fn drain_until_both_ready_with_parked<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     ready_count: &std::sync::atomic::AtomicUsize,
     cancelled: &std::sync::atomic::AtomicBool,
     parked_startup: &mut u32,
     pair_parked: Option<&std::sync::atomic::AtomicBool>,
-) -> std::io::Result<bool> {
+) -> std::io::Result<std::time::Instant> {
     use std::sync::atomic::Ordering;
     let start_sound_observations = stream.sound_observations;
     let observed_sound_in_pass =
@@ -3818,7 +3894,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 "paired startup remained pending after the bounded preparation phase",
             ));
         }
-        return Ok(*parked_startup != 0);
+        return Ok(std::time::Instant::now());
     }
     // A probe-admitted session carries a partial window by design; the
     // per-frame sliding judgment governs from here, exactly as after the
@@ -3828,15 +3904,15 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
             "could not establish delivered-rate evidence within the bounded fill",
         ));
     }
-    // A completed floor-passing window is reusable evidence for the NEXT
-    // session's probe (ADR-0021, same rule as the single-stream fill): the
-    // concurrent path used to never record, so its keys never amortized -
-    // every attempt re-owed the full fill. Completion means the FULL 30-delta
-    // window: a probe-admitted partial window must never renew the entry, or
-    // the staleness bound would attest a full shape the process never
-    // observed (#1034). A side whose trailing drain slid the admitted window
-    // to full capacity does record: that ring is exactly the evidence the
-    // next session's probe consumes.
+    Ok(std::time::Instant::now())
+}
+
+fn record_paired_rate_completion<S: ValidatedStream>(
+    stream: &TrackedStream<S>,
+    completed_at: std::time::Instant,
+) {
+    // A trailing drain can complete a probe's window. A partial probe
+    // alone must never renew the 24-hour bound (#1034).
     if let Some(key) = &stream.amort_key {
         let policy = stream.rate_config.policy();
         if stream.rate_window.ready()
@@ -3846,10 +3922,9 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 policy.tolerance_percent(),
             )
         {
-            rate_amortization::record_completion(key.clone());
+            rate_amortization::record_completion_at(key.clone(), completed_at);
         }
     }
-    Ok(*parked_startup != 0)
 }
 
 fn install_recovered_resources<S, M, G, E>(
@@ -6797,6 +6872,10 @@ impl<'a> RgbSession<'a> {
         process_while_draining(frame, process, || self.discard_frame())
     }
 
+    fn median_drain_ready(&mut self) -> irlume_common::Result<bool> {
+        median_drain_ready(&mut self.stream).map_err(|e| map_io(&self.cam.device, e))
+    }
+
     /// The recognition path's denoised frame: a per-pixel temporal median over
     /// the burst, so one blurry or over-exposed frame cannot decide a match.
     ///
@@ -6807,7 +6886,13 @@ impl<'a> RgbSession<'a> {
     #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
     pub fn denoised(&mut self) -> irlume_common::Result<Frame> {
         let frames = self.burst(RGB_BURST)?;
-        process_while_draining(frames, median_frame, || self.discard_frame())
+        process_with_initial_poll(
+            frames,
+            median_frame,
+            self,
+            Self::median_drain_ready,
+            Self::discard_frame,
+        )
     }
 }
 
@@ -8799,12 +8884,12 @@ impl IrSession<'_> {
                 if dark_min.is_finite() { dark_min } else { bmin },
             )
         };
+        let burst_frames = frames.len();
         if debug_ir {
-            eprintln!("[ir_emitter] card={card:?} SET_CUR ok={lit}; burst {IR_BURST} frames, per-frame mean {bmin:.1}..{bmax:.1}");
+            eprintln!("[ir_emitter] card={card:?} SET_CUR ok={lit}; burst {burst_frames} frames, per-frame mean {bmin:.1}..{bmax:.1}");
             eprintln!(
-                "[ir] illumination: {from_camera}/{} frames classified by the camera; \
+                "[ir] illumination: {from_camera}/{burst_frames} frames classified by the camera; \
                  chose frame {best_i} (mean {best_mean:.1}{}), lit {lit_level:.1} / ambient {ambient_level:.1}",
-                means.len(),
                 match clipped_fracs.as_ref().and_then(|c| c.get(best_i)) {
                     Some(c) => format!(", clipped {:.1}%", c * 100.0),
                     None => String::new(),
@@ -8888,7 +8973,7 @@ impl IrSession<'_> {
                     && flags
                         .iter()
                         .any(|f| matches!(f, Some(ir_metadata::Illumination::Dark))),
-                burst_frames: IR_BURST,
+                burst_frames,
                 camera_classified_frames: from_camera,
                 camera_lit_frames: ir_metadata::count_lit(&flags),
                 white_level,
@@ -12834,15 +12919,16 @@ mod tests {
         let ready = std::sync::atomic::AtomicUsize::new(0);
         let cancelled = std::sync::atomic::AtomicBool::new(false);
         let pair_parked = std::sync::atomic::AtomicBool::new(true);
-        let saw_park = drain_until_both_ready_with_parked(
+        let mut parked = 0;
+        drain_until_both_ready_with_parked(
             &mut stream,
             &ready,
             &cancelled,
-            &mut 0,
+            &mut parked,
             Some(&pair_parked),
         )
         .expect("ready companion must not fail or cancel a slower twin");
-        assert!(!saw_park);
+        assert_eq!(parked, 0);
         assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 1);
         assert!(!cancelled.load(std::sync::atomic::Ordering::Acquire));
         assert!(stream.sound_observations > 6);
@@ -23709,8 +23795,7 @@ mod tests {
         };
         for role in [StreamRole::Rgb, StreamRole::Ir] {
             // Probe admission is hardware-timing-sensitive by design: a
-            // startup Parked return or a below-floor sample skips the probe
-            // and falls back to a safe full fill (no admission). The
+            // below-floor probe falls back to a fresh full fill. The
             // measurement needs an admitted pair, so re-arm until one probe
             // admits both sides; the fill re-records the completion each
             // attempt. Failures carry both sides' counters.
@@ -23900,6 +23985,29 @@ mod tests {
             assert_eq!((f.width, f.height), (RGB_W, RGB_H));
             assert_eq!(f.data.len(), (RGB_W * RGB_H * 3) as usize);
         }
+    }
+
+    #[test]
+    #[ignore = "needs GREY IR with illumination metadata and a plateau; set IRLUME_TEST_IR_DEVICE"]
+    fn ir_burst_count_matches_contributors_after_early_exit() {
+        hostfs::test::host();
+        let device = std::env::var("IRLUME_TEST_IR_DEVICE").expect("set IRLUME_TEST_IR_DEVICE");
+        let camera = IrCamera::open(&device).expect("open IR");
+        let mut session = camera.session().expect("arm IR");
+        for _ in 0..4 {
+            let (frame, stats) = session.capture_with_stats().expect("IR burst");
+            let frame_provenance::RuntimeFrameProvenance::Aggregate(burst) = frame.provenance()
+            else {
+                panic!("IR burst must retain its contributors");
+            };
+            let actual = burst.contributors().len();
+            assert_eq!(stats.burst_frames, actual);
+            assert!(stats.camera_classified_frames <= actual);
+            if actual < IR_BURST {
+                return;
+            }
+        }
+        panic!("camera did not reach an early plateau in four bursts");
     }
 
     #[test]
@@ -25095,6 +25203,48 @@ mod tests {
     }
 
     #[test]
+    fn median_wait_rechecks_finished_only_when_no_frame_is_ready() {
+        for ready in [false, true] {
+            let done = std::cell::Cell::new(false);
+            let mut drains = 0;
+            let result = service_processing_queue(
+                &mut drains,
+                || done.get(),
+                |_| {
+                    done.set(true);
+                    Ok(ready)
+                },
+                |n| {
+                    *n += 1;
+                    Err(Error::Hardware("late gap".into()))
+                },
+            );
+            assert_eq!(drains, usize::from(ready));
+            assert_eq!(result.is_err(), ready, "a ready tail must still be judged");
+        }
+    }
+
+    #[test]
+    fn median_wait_timeout_does_not_spend_a_slow_workers_drain_budget() {
+        for completes in [true, false] {
+            let done = std::cell::Cell::new(false);
+            let mut drains = 0;
+            let result = service_processing_queue(
+                &mut drains,
+                || done.get(),
+                |_| Ok(false),
+                |n| {
+                    *n += 1;
+                    done.set(completes && *n == 2 * MAX_RATE_FILL_ATTEMPTS);
+                    Ok(())
+                },
+            );
+            assert_eq!(drains, 2 * MAX_RATE_FILL_ATTEMPTS);
+            assert_eq!(result.is_ok(), completes);
+        }
+    }
+
+    #[test]
     fn framing_processing_keeps_consuming_while_the_processor_waits() {
         let fixture = hostfs::test::empty_fixture();
         let expected_dev = fixture.dev().to_path_buf();
@@ -25143,8 +25293,9 @@ mod tests {
             .expect("a method that ends at column 4");
         let compact = |text: &str| text.split_whitespace().collect::<String>();
         assert!(
-            compact(&production[start..start + end])
-                .contains("process_while_draining(frames,median_frame,||self.discard_frame())"),
+            compact(&production[start..start + end]).contains(
+                "process_with_initial_poll(frames,median_frame,self,Self::median_drain_ready,Self::discard_frame,)"
+            ),
             "RgbSession::denoised must keep draining its stream while the median runs"
         );
 

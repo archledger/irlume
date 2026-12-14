@@ -651,6 +651,104 @@ fn concurrent_mode() -> CaptureModeSelection {
 }
 
 #[test]
+fn ir_rate_renewal_distinguishes_five_callbacks_from_a_completed_visible_vote() {
+    let _guard = env_guard();
+    let mut state = shared();
+    let engine = &mut state.engine;
+    let previous_ir = engine.ir_available;
+    engine.ir_available = true;
+    let mode = concurrent_mode();
+    for (misses, dark) in [(0, false), (4, true), (0, true), (1, false)] {
+        let mut calls = 0;
+        let mut windows = managed_pad::PairWindows::default();
+        let start = Instant::now();
+        let prepared = engine.collect_concurrent_pending_with(
+            Instant::now() + Duration::from_secs(15),
+            |engine| {
+                let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                calls += 1;
+                let at = start + Duration::from_millis(u64::from(calls));
+                let window = irlume_camera::CaptureWindow { start: at, end: at };
+                assert!(windows.advance(window, window));
+                if calls <= misses {
+                    sample.identity = (None, None);
+                    sample.assessment.signals = Signals::default();
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    sample.assessment.ir_pad = PadEvidence::NotApplicable;
+                } else if dark && calls == 5 {
+                    sample.identity.0 = None;
+                    sample.assessment.signals.rgb_face = None;
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    sample.assessment.rgb_frame_mean = 10.0;
+                }
+                engine
+                    .prepare_pair_authentication_with(sample, |_, evidence| {
+                        Ok(materialize_synthetic_pair(evidence))
+                    })
+                    .map_err(CapturePathError::from)
+            },
+            Instant::now,
+        );
+        let complete_vote = windows.complete_vote(&prepared);
+        let outcome = engine.finish_pair_authentication(
+            &paired_enrollment(),
+            AuthenticationPurpose::Verify,
+            None,
+            prepared,
+            None,
+            &(),
+        );
+        assert!(outcome.as_ref().unwrap().granted);
+        assert_eq!(calls, if dark { 5 } else { 5 + misses });
+        assert_eq!(
+            managed_pad::renewable(
+                &mode,
+                AuthenticationPurpose::Verify,
+                None,
+                complete_vote,
+                &outcome
+            ),
+            misses == 0 && !dark,
+            "misses={misses} dark={dark}",
+        );
+    }
+    engine.ir_available = previous_ir;
+}
+
+#[test]
+fn ir_rate_renewal_needs_one_qualified_local_verification() {
+    use AuthenticationPurpose::{AppConsent, CredentialRelease, Verify};
+    let mut mode = concurrent_mode();
+    let grant = Ok(Outcome::grant(1.0, "synthetic match"));
+    let denied = Ok(Outcome::deny_live(OutcomeKind::BelowThreshold, 0.0, "miss"));
+    let failed = Err(irlume_common::Error::DeadlineExpired);
+    for (purpose, service, complete, result, expected) in [
+        (Verify, None, true, &grant, true),
+        (Verify, Some("login"), true, &grant, true),
+        (Verify, Some("kde"), true, &grant, true),
+        (Verify, None, false, &grant, false),
+        (Verify, None, true, &denied, false),
+        (Verify, None, true, &failed, false),
+        (Verify, Some("sudo"), true, &grant, false),
+        (Verify, Some("unknown-service"), true, &grant, false),
+        (AppConsent, Some("polkit-1"), true, &grant, false),
+        (CredentialRelease, Some("login"), true, &grant, false),
+    ] {
+        assert_eq!(
+            managed_pad::renewable(&mode, purpose, service, complete, result),
+            expected
+        );
+    }
+    mode.source = ENV_CAPTURE_MODE_SOURCE;
+    assert!(!managed_pad::renewable(&mode, Verify, None, true, &grant));
+    mode.source = STORED_CAPTURE_MODE_SOURCE;
+    mode.demote_operation();
+    assert!(!managed_pad::renewable(&mode, Verify, None, true, &grant));
+}
+
+#[test]
 fn managed_eligibility_preserves_authority_models_service_and_window_scope() {
     // (service, local or unknown, credential release, privileged prompt)
     for source in [

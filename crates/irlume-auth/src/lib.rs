@@ -57,6 +57,7 @@ pub use irlume_camera::present_device_identities;
 pub use irlume_camera::profiles;
 pub use irlume_camera::with_camera_inventory_publication;
 pub use irlume_camera::with_selected_camera_publication;
+pub use irlume_camera::IrRateRenewal;
 /// The role-bearing publication facts a split mutation validates its guard
 /// against (ADR-0032 §4). Re-exported so the daemon never depends on the
 /// camera crate directly.
@@ -4189,8 +4190,8 @@ mod capture_mode_switch_tests {
 }
 
 /// The two streaming owners of a concurrent attempt, kept alive past the
-/// decision so the decision can be delivered first (ADR-0027). Nothing reads
-/// from either session after it is deferred; the handle only chooses WHEN the
+/// decision so the decision can be delivered first (ADR-0027). No frames are
+/// dequeued after collection; the handle only chooses WHEN the
 /// teardown (STREAMOFF, buffer release, emitter and control restore) runs,
 /// and its drop measures it as `stream_owner_release` exactly as the
 /// immediate path does. RGB is released first, then IR: the tuple order,
@@ -4202,9 +4203,11 @@ pub(crate) struct DeferredPairRelease<'d, R, I> {
     diagnostics: &'d dyn irlume_common::diagnostics::DiagnosticSink,
 }
 
-/// The production instance: the two camera sessions of one attempt.
-pub(crate) type DeferredSessionRelease<'c, 'd> =
-    DeferredPairRelease<'d, irlume_camera::RgbSession<'c>, irlume_camera::IrSession<'c>>;
+/// A retry drops its transport observation with the sessions that measured it.
+struct DeferredSessionRelease<'c, 'd> {
+    owners: DeferredPairRelease<'d, irlume_camera::RgbSession<'c>, irlume_camera::IrSession<'c>>,
+    renewal: Option<IrRateRenewal>,
+}
 
 impl<R, I> Drop for DeferredPairRelease<'_, R, I> {
     fn drop(&mut self) {
@@ -7493,6 +7496,37 @@ impl Engine {
         admission: PreparationAdmission<'_>,
         deliver: DecisionDelivery<'_>,
     ) -> irlume_common::Result<Outcome> {
+        self.authenticate_with_rate_renewal(
+            user,
+            service,
+            purpose,
+            window,
+            policy,
+            diagnostics,
+            admission,
+            deliver,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    /// As [`Self::authenticate_for_in_window_with_policy_preparing_delivering`],
+    /// returning a transport observation only after the final completion check.
+    /// The daemon must discard it unless the grant was admitted and written.
+    ///
+    /// # Errors
+    /// Returns the same preparation, capture, policy, model and deadline errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authenticate_with_rate_renewal(
+        &mut self,
+        user: &str,
+        service: Option<&str>,
+        purpose: AuthenticationPurpose,
+        window: AuthenticationWindow,
+        policy: irlume_common::config::FaceSensorPolicy,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        admission: PreparationAdmission<'_>,
+        deliver: DecisionDelivery<'_>,
+    ) -> irlume_common::Result<(Outcome, Option<IrRateRenewal>)> {
         let previous =
             std::mem::replace(&mut self.authentication_deadline, window.capture_deadline());
         let scope = authentication_window::Scope {
@@ -7503,6 +7537,7 @@ impl Engine {
         // (ADR-0025 §3): `begin_attempt` starts it empty and this guard
         // zeroizes it on every return path, including an unwinding panic.
         let _request_key = RequestKeyGuard(std::sync::Arc::clone(&scope.engine.request_key));
+        let mut renewal = None;
         let result = scope.engine.authenticate_in_window_inner(
             user,
             service,
@@ -7512,10 +7547,11 @@ impl Engine {
             diagnostics,
             admission,
             deliver,
+            &mut renewal,
         );
         // Covers setup and cleanup paths that return before the retry loop.
         scope.engine.check_completed_attempt(&result)?;
-        result
+        result.map(|outcome| (outcome, renewal))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7529,6 +7565,7 @@ impl Engine {
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         admission: PreparationAdmission<'_>,
         deliver: DecisionDelivery<'_>,
+        renewal: &mut Option<IrRateRenewal>,
     ) -> irlume_common::Result<Outcome> {
         // The daemon reuses this engine across requests. Setup refusals and
         // errors can return before the attempt loop publishes a new situation.
@@ -7568,6 +7605,7 @@ impl Engine {
             diagnostics,
             admission,
             deliver,
+            renewal,
         )
     }
 
@@ -7582,6 +7620,7 @@ impl Engine {
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         admission: PreparationAdmission<'_>,
         deliver: DecisionDelivery<'_>,
+        renewal: &mut Option<IrRateRenewal>,
     ) -> irlume_common::Result<Outcome> {
         #[cfg(feature = "ir-only-evaluation")]
         self.validate_evaluation_request(policy)?;
@@ -7944,7 +7983,11 @@ impl Engine {
             &mut costliest_attempt,
         );
         if !held_pair_failed {
-            return self.deliver_then_release(first_result, deferred_release, deliver);
+            let owners = deferred_release.map(|release| {
+                *renewal = release.renewal;
+                release.owners
+            });
+            return self.deliver_then_release(first_result, owners, deliver);
         }
         drop(deferred_release);
         let error = first_result.expect_err("held-pair failure must return an error");
@@ -8015,11 +8058,13 @@ impl Engine {
         bool,
         Option<DeferredSessionRelease<'c, 'd>>,
     ) {
+        let mut first = true;
         self.authentication_attempt_loop_with(
             deadline,
             window,
             costliest_attempt,
             |engine| {
+                let first_attempt = std::mem::take(&mut first);
                 emit_attempt_schedule(capture_mode, engine.ir_available, diagnostics);
                 let mut held_pair_failed = false;
                 let mut deferred = None;
@@ -8046,7 +8091,12 @@ impl Engine {
                             &mut held_pair_failed,
                             diagnostics,
                         );
-                        deferred = release;
+                        deferred = release.map(|mut release| {
+                            if !first_attempt {
+                                release.renewal = None;
+                            }
+                            release
+                        });
                         return result;
                     }
                     engine.authenticate_once(

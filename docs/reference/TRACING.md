@@ -105,6 +105,11 @@ Emitted once per stream after concurrent `rate_establishment` ([ADR-0021](../arc
 - `deltas` and `probe_deltas`: window width that established the session and deltas collected before a missed probe.
 - `offset_us` and `elapsed_us`: start offset from pair fill (after startup flush) and collection duration. Two small offsets with overlapping durations show simultaneous collection; a second offset matching the first duration shows sequential fills. Setting aside a faulty startup buffer adds preparation time to both offsets without preventing valid probes. `deltas / elapsed_us` is the delivered stream rate.
 
+After a successful verification, a full IR window collected during the
+scan can refresh the daemon's IR rate record independently. A later
+request can therefore report `stale_full_window` for RGB and
+`probe_admitted` for IR. Each record describes that request's startup.
+
 ## Persistent debug logging (`irlume logs debug`)
 
 For workflows that need continuous journal debug lines instead of bounded `irlume trace`:

@@ -2378,6 +2378,8 @@ impl FacePublicationBoundary {
 }
 
 struct FaceCompletion {
+    /// Only the connection thread knows whether the early grant was written.
+    written: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     face_publication: FacePublicationBoundary,
     attempt: retry_throttle::FaceAttempt,
     window: irlume_auth::AuthenticationWindow,
@@ -2432,6 +2434,7 @@ struct WorkerReply {
 struct Delivery<'a> {
     sender: Option<&'a worker_wait::ReplySender>,
     delivered: bool,
+    written: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// When the request was submitted to the worker, from which a request
     /// that bounds its own work counts its deadline, so the time it queued
     /// counts against its client's budget (`TpmEndorsement`). Tests count
@@ -2452,6 +2455,7 @@ impl<'a> Delivery<'a> {
         Self {
             sender: None,
             delivered: false,
+            written: None,
             submitted: None,
             attempt: None,
         }
@@ -2461,9 +2465,28 @@ impl<'a> Delivery<'a> {
         Self {
             sender: Some(sender),
             delivered: false,
+            written: None,
             submitted: Some(submitted),
             attempt: None,
         }
+    }
+
+    fn verification_written(&self) -> bool {
+        self.delivered
+            && self
+                .written
+                .as_ref()
+                .is_some_and(|ack| ack.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    // The worker gets one chance after teardown. Never await a slow socket or
+    // let a late acknowledgement publish during another request.
+    fn confirmed_renewal<T>(
+        &self,
+        completed: irlume_common::Result<(irlume_auth::Outcome, Option<T>)>,
+    ) -> irlume_common::Result<Option<T>> {
+        let (outcome, renewal) = completed?;
+        Ok(renewal.filter(|_| outcome.granted && outcome.live && self.verification_written()))
     }
 
     /// Send at most one reply. Returns true once this or an earlier reply has
@@ -2487,6 +2510,19 @@ impl<'a> Delivery<'a> {
         // thread once the reply is admitted (ADR-0030 §5).
         if let Some((attempt, scope)) = self.attempt.take() {
             reply.filing = Some(attempt.prepare(&reply.response, scope.capture_evidence()));
+        }
+        if let (
+            Some(completion),
+            Response::AuthResult {
+                granted: true,
+                live: true,
+                ..
+            },
+        ) = (&mut reply.completion, &reply.response)
+        {
+            let ack = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            completion.written = Some(ack.clone());
+            self.written = Some(ack);
         }
         match sender.send(reply) {
             Ok(()) => {
@@ -2677,10 +2713,14 @@ impl WorkerReply {
         if let (Err(error), Some(line)) = (&result, &completion.withheld_line) {
             line.journal(error);
         }
-        if result.is_ok() && completion.attempt.delivered().is_err() {
-            // The admitted response cannot be retracted. Disk stays authoritative;
-            // retain conservative accounting and never send a second response.
-            jout_warn!("irlumed: delivered face response; retry reset was not confirmed");
+        if result.is_ok() {
+            if completion.attempt.delivered().is_err() {
+                // The admitted response cannot be retracted. Disk stays authoritative;
+                // retain conservative accounting and never send a second response.
+                jout_warn!("irlumed: delivered face response; retry reset was not confirmed");
+            } else if let Some(ack) = completion.written {
+                ack.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         // The record says what the client got (ADR-0030 §5): a grant that
         // was not admitted or not written is a failure, not a grant.
@@ -9503,6 +9543,7 @@ fn verify_reply(
         || {
             if o.granted {
                 *completion = Some(FaceCompletion {
+                    written: None,
                     face_publication: FacePublicationBoundary::for_user(user),
                     attempt: retry_attempt,
                     window,
@@ -9537,7 +9578,7 @@ fn authenticate_for_dispatch(
     scope: &diagnostics::OperationScope,
     admission: irlume_auth::PreparationAdmission<'_>,
     deliver: irlume_auth::DecisionDelivery<'_>,
-) -> irlume_common::Result<irlume_auth::Outcome> {
+) -> irlume_common::Result<(irlume_auth::Outcome, Option<irlume_auth::IrRateRenewal>)> {
     // The account-routed authentication scope: identical to the generic one
     // while split activation is closed, and once admitted the scope in which
     // a saved selected split routes, as it does for `UnsealPassword`.
@@ -9548,9 +9589,9 @@ fn authenticate_for_dispatch(
     #[cfg(test)]
     if let Some(outcome) = tests::shared_greeter::biometric_outcome() {
         admission(engine, window)?;
-        return Ok(outcome);
+        return Ok((outcome, None));
     }
-    engine.authenticate_for_in_window_with_policy_preparing_delivering(
+    engine.authenticate_with_rate_renewal(
         user,
         service,
         irlume_auth::AuthenticationPurpose::for_service(service),
@@ -10309,20 +10350,20 @@ fn dispatch_after_authorization(
                 t,
             );
             if let Some(response) = early {
-                // Delivered inside the engine call (or prepared there when no
-                // channel was attached). A later engine error cannot retract a
-                // reply the connection thread already owns; it is journaled.
-                if let Err(e) = &auth_result {
-                    if delivery.delivered {
+                match delivery.confirmed_renewal(auth_result) {
+                    Ok(Some(renewal)) => renewal.commit(),
+                    // A later engine error cannot retract the early decision.
+                    Err(e) if delivery.delivered => {
                         jout_warn!(
                             "irlumed: face auth '{user}': engine reported {e} after the decision was delivered"
                         );
                     }
+                    _ => {}
                 }
                 return response;
             }
             match auth_result {
-                Ok(o) => {
+                Ok((o, _)) => {
                     let inputs = reply_inputs
                         .borrow_mut()
                         .take()
@@ -12182,6 +12223,7 @@ fn unseal_reply(
         || {
             if outcome.granted {
                 *completion = Some(FaceCompletion {
+                    written: None,
                     face_publication: FacePublicationBoundary::for_user(user),
                     attempt: retry_attempt,
                     window,

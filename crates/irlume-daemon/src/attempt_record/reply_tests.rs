@@ -82,6 +82,7 @@ impl ReplyState {
         crate::WorkerReply {
             response,
             completion: Some(crate::FaceCompletion {
+                written: None,
                 face_publication: crate::FacePublicationBoundary::for_user(&self.user),
                 // cfg(test) injects this same IRLUME_STATE_DIR and its owner.
                 attempt: crate::retry_throttle::FaceAttempt::for_account(Some(self.uid))

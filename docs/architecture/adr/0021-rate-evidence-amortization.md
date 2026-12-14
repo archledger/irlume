@@ -205,3 +205,49 @@ the control error still takes precedence. A second pending phase also fails.
 The two-buffer limit, per-frame sliding floor checks, device pinning and
 required anti-spoofing samples still apply. `RateEvidence` describes the
 fresh pass; its offset includes the time spent in preparation.
+
+## Amendment 2026-12-14: renew IR from a completed verification
+
+A short probe can grow into a full window while the managed collector is
+already capturing and draining the pair. Use that measurement for a later
+IR startup. This changes neither the current admission nor the evidence
+required for a match.
+
+1. Only a stored, qualified concurrent pair on the first managed attempt
+   of an ordinary verification can contribute. Require a live grant after
+   a completed RGB PAD vote in exactly five validated pairs, with no
+   presence retry, fallback or runtime demotion. A dark grant without
+   that vote does not renew IR. This covers
+   service-less verification, greeters and screen unlocks. Credential
+   release, privileged prompts and forced schedules do not renew IR.
+2. IR must have entered on a continuity probe. RGB must also have entered
+   on a probe, or passed its own mandatory stale full window both when
+   first ready and at startup completion. In that case ordinary startup
+   records RGB and the new record is a read-only prerequisite. Neither
+   role may substitute a newer record for the one that admitted its probe.
+3. Both streams must finish with 30 positive intervals at their usual
+   floors. Neither may have a corrupt observation or a recovery epoch.
+   IR must have no sequence loss. RGB may have gaps already counted at
+   its own admission, but no further loss, including while draining for
+   IR. Preserve the original counts. A parked preparation contributes no
+   rate window or admission. Date the measurement at the last successful
+   checked dequeue, never at grant or publication.
+4. Carry only a one-use transport update through normal decision delivery
+   and RGB-first teardown (ADR-0027). A channel send is not a socket write.
+   The worker publishes only after final engine success and confirmation
+   of a complete, admitted live reply and a successful retry reset. It
+   never waits for the writer. A late acknowledgement loses the update.
+5. Recheck both controls, the rollback switch and the identity and age of
+   both records. Under the cache lock replace only the IR timestamp. If
+   either entry expired, was removed or was replaced, even at the same
+   instant, do nothing. Contention or an unconfirmed shutdown also skips
+   the update. No image, template, score or account identifier enters
+   this cache. The next request still pins the cameras, flushes and
+   measures both streams. The 24-hour limit, probe escalation, sliding
+   checks and password fallback are unchanged.
+
+In a controlled BRIO comparison with simulated cache ages, two ordinary
+starts after expiry measured 30 intervals on each role. The corresponding
+renewed starts measured 30 RGB and 5 IR intervals and reached rate readiness
+466 and 462 ms earlier. Both follow-ups still measured 5 and 5. These were
+two comparisons of the private experiment, not a desktop unlock guarantee.

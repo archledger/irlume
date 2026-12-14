@@ -12,7 +12,7 @@
 
 use crate::contracts::StreamRole;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Positive deltas in the continuity probe. Five deltas at the 15 fps floor
@@ -66,8 +66,11 @@ impl Key {
     }
 }
 
-fn cache() -> &'static Mutex<HashMap<Key, Instant>> {
-    static CACHE: OnceLock<Mutex<HashMap<Key, Instant>>> = OnceLock::new();
+// Allocation identity distinguishes a replacement even at the same clock tick.
+type Cache = Mutex<HashMap<Key, Arc<Instant>>>;
+
+fn cache() -> &'static Cache {
+    static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -91,21 +94,22 @@ impl Reuse {
     /// Why a session for `key` may or may not try the continuity probe. A
     /// session created without an amortization key has nothing recorded.
     pub(crate) fn for_key(key: Option<&Key>) -> Self {
+        Self::lookup(key).0
+    }
+
+    /// Keep the exact record that authorized a probe, without a second lookup.
+    pub(crate) fn lookup(key: Option<&Key>) -> (Self, Option<Arc<Instant>>) {
         let Some(key) = key else {
-            return Self::Unrecorded;
+            return (Self::Unrecorded, None);
         };
         if !enabled() {
-            return Self::Disabled;
+            return (Self::Disabled, None);
         }
-        match cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .copied()
-        {
-            Some(completed_at) if completed_at.elapsed() <= MAX_STALENESS => Self::Recent,
-            Some(_) => Self::Stale,
-            None => Self::Unrecorded,
+        let entries = cache().lock().unwrap_or_else(|e| e.into_inner());
+        match entries.get(key) {
+            Some(at) if at.elapsed() <= MAX_STALENESS => (Self::Recent, Some(Arc::clone(at))),
+            Some(_) => (Self::Stale, None),
+            None => (Self::Unrecorded, None),
         }
     }
 }
@@ -121,11 +125,13 @@ pub(crate) fn record_completion(key: Key) {
     record_completion_at(key, Instant::now());
 }
 
-pub(crate) fn record_completion_at(key: Key, completed_at: Instant) {
+pub(crate) fn record_completion_at(key: Key, completed_at: Instant) -> Arc<Instant> {
+    let record = Arc::new(completed_at);
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, completed_at);
+        .insert(key, Arc::clone(&record));
+    record
 }
 
 /// Remove any cached evidence for this key. Called on every invalidating
@@ -135,6 +141,124 @@ pub(crate) fn invalidate(key: &Key) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(key);
+}
+
+/// One held stream's evidence at its own startup decision, before peer drains.
+pub(super) struct Admission {
+    reference: Option<Arc<Instant>>,
+    gaps: u64,
+    pub(super) checked: Option<Instant>,
+}
+
+impl<S> crate::TrackedStream<S> {
+    pub(super) fn full_rate_passed(&self) -> bool {
+        let policy = self.rate_config.policy();
+        self.rate_window.count() == crate::rate_gate::RATE_WINDOW_CAPACITY
+            && self.rate_window.meets_floor(
+                policy.floor_num(),
+                policy.floor_den(),
+                policy.tolerance_percent(),
+            )
+    }
+
+    pub(super) fn note_rate_admission(&mut self, reference: Option<Arc<Instant>>) {
+        self.admission = self.sequence.drops_since_start().map(|gaps| Admission {
+            reference,
+            gaps,
+            checked: None,
+        });
+    }
+
+    fn take_completion(&mut self, role: StreamRole) -> Option<Completion> {
+        let admission = self.admission.take()?;
+        let key = self.amort_key.as_ref()?;
+        if self.rate_config.role() != role
+            || key.role != role
+            || self.stream.is_none()
+            || self.recovery_epoch_pending
+            || self.observations != self.sound_observations
+            || self.sequence.drops_since_start()? != admission.gaps
+            || (role == StreamRole::Ir && (!self.health_admitted || admission.gaps != 0))
+            || !self.full_rate_passed()
+            || self.control.check_io().is_err()
+        {
+            return None;
+        }
+        Some(Completion {
+            key: key.clone(),
+            previous: admission.reference?,
+            measured: admission.checked?,
+            control: self.control.clone(),
+        })
+    }
+}
+
+impl Admission {
+    pub(super) fn recorded(&mut self, record: Arc<Instant>) {
+        // Only a stale-full RGB window awaits a reference. Never rebase a
+        // probe whose trailing startup drain already replaced its record.
+        self.reference.get_or_insert(record);
+    }
+}
+
+struct Completion {
+    key: Key,
+    previous: Arc<Instant>,
+    measured: Instant,
+    control: crate::CaptureControl,
+}
+
+/// One-use transport observation. Contains no frames, scores or account data.
+#[must_use]
+pub struct IrRateRenewal {
+    rgb: Completion,
+    ir: Completion,
+}
+
+impl IrRateRenewal {
+    /// Take the evidence from the final pair, without publishing either window.
+    pub fn take(rgb: &mut crate::RgbSession<'_>, ir: &mut crate::IrSession<'_>) -> Option<Self> {
+        Self::from_streams(&mut rgb.stream, &mut ir.stream)
+    }
+
+    pub(super) fn from_streams<R, I>(
+        rgb: &mut crate::TrackedStream<R>,
+        ir: &mut crate::TrackedStream<I>,
+    ) -> Option<Self> {
+        let r = rgb.take_completion(StreamRole::Rgb);
+        let i = ir.take_completion(StreamRole::Ir);
+        Some(Self { rgb: r?, ir: i? })
+    }
+
+    /// Call on the worker only after clean release and confirmed grant delivery.
+    /// A late, invalidated or superseded measurement is discarded.
+    pub fn commit(self) {
+        self.commit_at(Instant::now);
+    }
+
+    pub(super) fn commit_at(self, clock: impl FnOnce() -> Instant) {
+        if !enabled() || self.rgb.control.check_io().is_err() || self.ir.control.check_io().is_err()
+        {
+            return;
+        }
+        let Ok(mut entries) = cache().try_lock() else {
+            return;
+        };
+        let now = clock();
+        for completion in [&self.rgb, &self.ir] {
+            let Some(current) = entries.get(&completion.key) else {
+                return;
+            };
+            if !Arc::ptr_eq(current, &completion.previous)
+                || completion.measured <= **current
+                || completion.measured > now
+                || now.duration_since(**current) > MAX_STALENESS
+            {
+                return;
+            }
+        }
+        entries.insert(self.ir.key, Arc::new(self.ir.measured));
+    }
 }
 
 /// The decision under which a session paid its full window, given what its
@@ -188,7 +312,7 @@ pub(crate) mod test_support {
         let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
         match completed_at {
             Some(at) => {
-                guard.insert(key, at);
+                guard.insert(key, Arc::new(at));
             }
             None => {
                 guard.remove(&key);
@@ -204,7 +328,7 @@ pub(crate) mod test_support {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
-            .copied()
+            .map(|at| **at)
     }
 }
 

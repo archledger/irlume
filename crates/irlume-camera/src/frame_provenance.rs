@@ -376,6 +376,12 @@ pub struct SequenceTracker {
 }
 
 impl SequenceTracker {
+    /// A later epoch cannot use an earlier admission, even after the ring turns over.
+    pub(crate) fn drops_since_start(&self) -> Option<u64> {
+        (self.stream_epoch == 0 && !self.failed && self.previous.is_some())
+            .then_some(self.cumulative_drops)
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self {

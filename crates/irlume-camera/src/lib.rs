@@ -205,6 +205,7 @@ mod paired_processing;
 pub mod profiles;
 pub use paired_processing::process_pair_while_draining;
 mod rate_amortization;
+pub use rate_amortization::IrRateRenewal;
 mod rate_gate;
 mod sequential_batch;
 mod split_capture;
@@ -2367,6 +2368,7 @@ struct TrackedStream<S> {
     /// Set when a continuity probe admitted this session; the per-frame
     /// sliding judgment keeps running either way.
     health_admitted: bool,
+    admission: Option<rate_amortization::Admission>,
     /// The start of the pair fill this stream is part of, set by the paired
     /// fill so the stream's rate evidence can say when its own window
     /// collection began relative to it.
@@ -2396,6 +2398,7 @@ impl<S> TrackedStream<S> {
             recovery_epoch_pending: false,
             amort_key: None,
             health_admitted: false,
+            admission: None,
             pair_fill_started: None,
             rate_evidence: None,
             startup_window_refused: None,
@@ -2439,6 +2442,7 @@ impl<S> TrackedStream<S> {
     /// revoked paired admission or a parked startup buffer): the record of
     /// the window it replaced no longer describes this session.
     fn clear_rate_evidence(&mut self) {
+        self.admission = None;
         self.rate_evidence = None;
     }
 
@@ -2447,6 +2451,7 @@ impl<S> TrackedStream<S> {
     /// held-side fault path (#1033) behind the sessions'
     /// `invalidate_rate_evidence`. Nothing else about the stream changes.
     fn invalidate_rate_evidence(&mut self) {
+        self.admission = None;
         if let Some(key) = &self.amort_key {
             rate_amortization::invalidate(key);
         }
@@ -2773,6 +2778,9 @@ impl<S: ValidatedStream> TrackedStream<S> {
     }
 
     fn next_discarded_tracking_parks(&mut self, parked: &mut u32) -> std::io::Result<()> {
+        if let Some(admission) = &mut self.admission {
+            admission.checked = None;
+        }
         self.control.check_io()?;
         let Self {
             control,
@@ -3066,6 +3074,8 @@ impl<S: ValidatedStream> TrackedStream<S> {
         ),
         DeliveryError,
     > {
+        // A failed delivery must not leave a previous checked window eligible.
+        let mut admission = self.admission.take();
         self.fill_rate_evidence().map_err(DeliveryError::Io)?;
 
         let Self {
@@ -3169,6 +3179,12 @@ impl<S: ValidatedStream> TrackedStream<S> {
                 rate_evidence_to_common(&rate_evidence),
             )));
         }
+        if rate_window.ready() {
+            if let Some(record) = &mut admission {
+                record.checked = Some(std::time::Instant::now());
+            }
+        }
+        self.admission = admission;
         Ok((
             payload,
             facts,
@@ -3748,7 +3764,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
     let mut reported = false;
     // What the probe could reuse, as it stands now; a full window below is
     // paid under the decision this implies.
-    let reuse = rate_amortization::Reuse::for_key(stream.amort_key.as_ref());
+    let (reuse, reference) = rate_amortization::Reuse::lookup(stream.amort_key.as_ref());
     let mut probe_missed: Option<usize> = None;
     if let Some(key) = stream.amort_key.clone().filter(|_| {
         *parked_startup == 0 && !pair_parked_now() && reuse == rate_amortization::Reuse::Recent
@@ -3815,6 +3831,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 )
             {
                 stream.health_admitted = true;
+                stream.note_rate_admission(reference);
                 ready_count.fetch_add(1, Ordering::AcqRel);
                 reported = true;
                 irlume_common::dlog!(
@@ -3881,6 +3898,14 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
                 probe_missed,
                 collected_since,
             );
+            // A stale RGB fill can anchor IR only if its first window passed,
+            // not merely a later window after draining for IR.
+            if reuse == rate_amortization::Reuse::Stale
+                && stream.rate_config.role() == contracts::StreamRole::Rgb
+                && stream.full_rate_passed()
+            {
+                stream.note_rate_admission(None);
+            }
         }
         attempts += 1;
     }
@@ -3908,7 +3933,7 @@ fn drain_until_both_ready_with_parked<S: ValidatedStream>(
 }
 
 fn record_paired_rate_completion<S: ValidatedStream>(
-    stream: &TrackedStream<S>,
+    stream: &mut TrackedStream<S>,
     completed_at: std::time::Instant,
 ) {
     // A trailing drain can complete a probe's window. A partial probe
@@ -3922,7 +3947,10 @@ fn record_paired_rate_completion<S: ValidatedStream>(
                 policy.tolerance_percent(),
             )
         {
-            rate_amortization::record_completion_at(key.clone(), completed_at);
+            let record = rate_amortization::record_completion_at(key.clone(), completed_at);
+            if let Some(admission) = &mut stream.admission {
+                admission.recorded(record);
+            }
         }
     }
 }
@@ -12873,6 +12901,9 @@ mod tests {
     include!("first_session_settle_tests.rs");
     include!("raw_burst_startup_tests.rs");
     include!("rate_evidence_tests.rs");
+    mod ir_rate_renewal {
+        include!("ir_rate_renewal_tests.rs");
+    }
     mod paired_processing_tests {
         include!("paired_processing_tests.rs");
     }
@@ -15489,6 +15520,7 @@ mod tests {
 
     #[test]
     fn a_stream_that_cannot_clear_the_probe_re_pays_the_full_window() {
+        let _guard = crate::testenv::env_lock();
         let node = "/dev/video-amort-slow";
         let key = rate_amortization::Key::new(node, contracts::StreamRole::Ir);
         rate_amortization::test_support::force_completion(key.clone(), None);

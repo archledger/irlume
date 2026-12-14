@@ -7,6 +7,31 @@
 use super::*;
 use std::time::Instant;
 
+/// Only the ordinary, qualified five-sample verification can renew IR.
+pub(super) fn renewable(
+    mode: &CaptureModeSelection,
+    purpose: AuthenticationPurpose,
+    service: Option<&str>,
+    complete_vote: bool,
+    result: &irlume_common::Result<Outcome>,
+) -> bool {
+    use irlume_common::pam_service::{classify, ServiceKind};
+    purpose == AuthenticationPurpose::Verify
+        && (service.is_none()
+            || matches!(
+                service.and_then(classify),
+                Some(ServiceKind::Greeter | ServiceKind::ScreenUnlock)
+            ))
+        && mode.source == STORED_CAPTURE_MODE_SOURCE
+        && mode.qualification_state
+            == irlume_common::diagnostics::QualificationState::QualifiedConcurrent
+        && !mode.is_sequential()
+        && complete_vote
+        && result
+            .as_ref()
+            .is_ok_and(|out| out.granted && out.live && out.kind == OutcomeKind::Granted)
+}
+
 pub(super) fn eligible(
     mode: &CaptureModeSelection,
     has_ir: bool,
@@ -116,7 +141,10 @@ impl Drop for CollectionState<'_> {
 /// Underlying tracked delivery validates intentional drain gaps. This adds
 /// distinctness of analyzed acquisition windows, not sequence adjacency.
 #[derive(Default)]
-pub(super) struct PairWindows(Option<(irlume_camera::CaptureWindow, irlume_camera::CaptureWindow)>);
+pub(super) struct PairWindows {
+    previous: Option<(irlume_camera::CaptureWindow, irlume_camera::CaptureWindow)>,
+    samples: usize,
+}
 
 impl PairWindows {
     pub(super) fn advance(
@@ -126,13 +154,26 @@ impl PairWindows {
     ) -> bool {
         let ordered = rgb.start <= rgb.end
             && ir.start <= ir.end
-            && self.0.is_none_or(|(previous_rgb, previous_ir)| {
+            && self.previous.is_none_or(|(previous_rgb, previous_ir)| {
                 rgb.start > previous_rgb.end && ir.start > previous_ir.end
             });
         if ordered {
-            self.0 = Some((rgb, ir));
+            self.previous = Some((rgb, ir));
+            self.samples += 1;
         }
         ordered
+    }
+
+    pub(super) fn complete_vote(
+        &self,
+        prepared: &Result<PreparedPairAuthentication, CapturePathError>,
+    ) -> bool {
+        // A presence retry clears the vote but not the number of pairs.
+        // A dark grant can arrive on pair five without ever completing it.
+        self.samples == VIT_PAD_VOTE_N
+            && matches!(prepared, Ok(PreparedPairAuthentication::Ready(a))
+                if a.verdict == Verdict::Live && a.embedding.is_some()
+                && matches!(a.rgb_pad, PadEvidence::Score(_)))
     }
 }
 
@@ -458,6 +499,7 @@ impl Engine {
         self.emit_capture_setup(diagnostics);
         let mut owned = false;
         let mut release = None;
+        let mut windows = PairWindows::default();
         let prepared = (|| {
             self.check_request_active()?;
             let control = self.capture_control();
@@ -498,7 +540,6 @@ impl Engine {
                     })
                 },
                 |rgb, ir| {
-                    let mut windows = PairWindows::default();
                     self.collect_concurrent_with_retry_observer(
                         deadline,
                         |engine, hint| {
@@ -519,7 +560,10 @@ impl Engine {
                 diagnostics,
             );
             owned = existed;
-            release = deferred;
+            release = deferred.map(|owners| DeferredSessionRelease {
+                owners,
+                renewal: None,
+            });
             prepared
         })();
         // The processing workers have finished and no frame is dequeued from
@@ -540,6 +584,7 @@ impl Engine {
                 return (Err(error), release);
             }
         }
+        let complete_vote = windows.complete_vote(&prepared);
         let outcome = self.finish_pair_authentication(
             enrollment,
             purpose,
@@ -548,6 +593,15 @@ impl Engine {
             Some(held_pair_failed),
             diagnostics,
         );
+        if renewable(mode, purpose, service, complete_vote, &outcome) {
+            if let Some(release) = &mut release {
+                release.renewal = release
+                    .owners
+                    .pair
+                    .as_mut()
+                    .and_then(|(rgb, ir)| IrRateRenewal::take(rgb, ir));
+            }
+        }
         (outcome, release)
     }
 

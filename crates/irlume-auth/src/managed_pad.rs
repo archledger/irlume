@@ -292,7 +292,7 @@ pub(super) fn held_pair_presence_retry_kind(
 impl Engine {
     /// Test-facing entry point for [`Self::collect_concurrent_with_retry_observer`]
     /// with a no-op intermediate refusal observer.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(super) fn collect_concurrent_pending_with(
         &mut self,
         deadline: Instant,
@@ -302,7 +302,7 @@ impl Engine {
         self.collect_concurrent_with_retry_observer(deadline, next, |_, _| {}, now)
     }
 
-    fn collect_concurrent_with_retry_observer(
+    pub(super) fn collect_concurrent_with_retry_observer(
         &mut self,
         deadline: Instant,
         mut next: impl FnMut(&mut Self) -> Result<PreparedPairAuthentication, CapturePathError>,

@@ -365,6 +365,17 @@ impl Engine {
     }
 }
 
+/// Deadline boundary to exercise in an offline managed request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ManagedTiming {
+    /// Use the original request window.
+    InWindow,
+    /// Reach the deadline between the fourth pending vote and the next capture.
+    AfterFourPending,
+    /// Expire an admitted grant before the decision callback.
+    BeforeDelivery,
+}
+
 /// Exercise the managed collector through decision handoff with arithmetic
 /// assessments in place of camera transport and inference. No installed hook,
 /// request routing, enrollment lookup or device access.
@@ -376,6 +387,7 @@ pub fn managed_pair(
     enrollment: &irlume_core::storage::Enrollment,
     purpose: crate::AuthenticationPurpose,
     window: crate::AuthenticationWindow,
+    timing: ManagedTiming,
     mut next: impl FnMut() -> Result<Assessment>,
     deliver: crate::DecisionDelivery<'_>,
 ) -> Result<()> {
@@ -386,11 +398,12 @@ pub fn managed_pair(
     let scope = crate::authentication_window::Scope { engine, previous };
     let engine = &mut *scope.engine;
     engine.begin_attempt();
+    let expired = Cell::new(false);
     let (prepared, _, release) = crate::managed_pad::with_managed_pair(
         || Ok(((), ())),
         |_, _| Ok(()),
         |_, _| {
-            engine.collect_concurrent_pending_with(
+            engine.collect_concurrent_with_retry_observer(
                 deadline,
                 |engine| {
                     let mut a = engine.settle_fixture(next()?);
@@ -420,14 +433,35 @@ pub fn managed_pair(
                         })
                         .map_err(crate::CapturePathError::from)
                 },
-                std::time::Instant::now,
+                |engine, kind| {
+                    // Advance only once the fourth pending assessment has
+                    // completed. The collector must refuse the next capture.
+                    if timing == ManagedTiming::AfterFourPending
+                        && kind == crate::OutcomeKind::RgbPadPending
+                        && engine.vit_scores.len() == 4
+                    {
+                        expired.set(true);
+                    }
+                },
+                || {
+                    if expired.get() {
+                        deadline
+                    } else {
+                        std::time::Instant::now()
+                    }
+                },
             )
         },
         &(),
     );
     let result =
         engine.finish_pair_authentication(enrollment, purpose, Some("login"), prepared, None, &());
-    engine
-        .deliver_then_release(result, release, deliver)
-        .map(|_| ())
+    if timing == ManagedTiming::BeforeDelivery && result.as_ref().is_ok_and(|o| o.granted) {
+        engine.authentication_deadline = Some(std::time::Instant::now());
+    }
+    let result = engine.deliver_then_release(result, release, deliver);
+    // Handoff can withhold a grant while preserving the original outcome.
+    // Apply the public entry's final cancellation and deadline check too.
+    engine.check_completed_attempt(&result)?;
+    result.map(|_| ())
 }

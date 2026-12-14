@@ -43,6 +43,7 @@ mod credentials {
     // An ordinary held pair, not a split route. Reuse the arithmetic scans,
     // private retry store, socket and software-TPM fixtures below.
     fn managed_retry(engine: &mut irlume_auth::Engine, entry: Entry) {
+        use irlume_auth::test_support::ManagedTiming;
         use irlume_auth::{AuthenticationPurpose, AuthenticationWindow};
         let sb = private_sandbox("managed-retry-delivery");
         let ir = sb.dir.join("synthetic-ir");
@@ -66,30 +67,47 @@ mod credentials {
         enum Case {
             Disconnect,
             DifferentIdentity,
-            Short,
+            CaptureTimeout,
+            LateGrant,
+            ExpiredVote,
             Deliver,
         }
         use Case::*;
         for (charge, case) in [
             (1, Disconnect),
             (2, DifferentIdentity),
-            (3, Short),
+            (3, CaptureTimeout),
+            // Deliver between groups so five failures do not arm cooldown.
             (4, Deliver),
+            (1, LateGrant),
+            (2, ExpiredVote),
+            (3, Deliver),
         ] {
+            let before = (observer.calls(), observer.successes());
             let started = std::time::Instant::now();
             let window = AuthenticationWindow::for_service(Some("login"));
             let mut attempt = Some(retry_throttle::FaceAttempt::for_account(uid).unwrap());
             let mut reply = None;
             let mut samples = 0;
             let interrupted = matches!(case, Disconnect | DifferentIdentity);
-            let expected = if interrupted { 8 } else { 5 };
+            let expected = match case {
+                Disconnect | DifferentIdentity => 8,
+                CaptureTimeout | ExpiredVote => 4,
+                LateGrant | Deliver => 5,
+            };
+            let timing = match case {
+                LateGrant => ManagedTiming::BeforeDelivery,
+                ExpiredVote => ManagedTiming::AfterFourPending,
+                _ => ManagedTiming::InWindow,
+            };
             let result = irlume_auth::test_support::managed_pair(
                 engine,
                 &enrollment,
                 purpose,
                 window,
+                timing,
                 || {
-                    if case == Short && samples == 4 {
+                    if case == CaptureTimeout && samples == 4 {
                         return Err(irlume_common::Error::DeadlineExpired);
                     }
                     samples += 1;
@@ -152,19 +170,20 @@ mod credentials {
                 },
             );
             assert_eq!(retry(&sb, &user)["budget"]["unsuccessful_requests"], charge);
-            if case == Short {
+            if matches!(case, CaptureTimeout | ExpiredVote | LateGrant) {
                 assert!(matches!(result, Err(irlume_common::Error::DeadlineExpired)));
-                assert_eq!(samples, 4);
+                assert_eq!(samples, expected);
                 assert!(reply.is_none() && attempt.is_some(), "no early decision");
+                assert_eq!(retry(&sb, &user)["budget"]["pending"], true);
+                assert_eq!((observer.calls(), observer.successes()), before);
                 continue;
             }
             result.unwrap();
             assert_eq!(samples, expected, "no votes carried across the boundary");
             let reply = reply.expect("one completed decision");
             if case == DifferentIdentity {
-                let before = usize::from(matches!(entry, Entry::UnsealPassword));
                 assert!(!is_face_grant(&delivered(reply)));
-                assert_eq!((observer.calls(), observer.successes()), (before, before));
+                assert_eq!((observer.calls(), observer.successes()), before);
                 let record = retry(&sb, &user);
                 assert_eq!(record["budget"]["unsuccessful_requests"], 2);
                 assert_eq!(record["budget"]["pending"], false);
@@ -200,7 +219,7 @@ mod credentials {
             }
         }
         let unseals = if matches!(entry, Entry::UnsealPassword) {
-            2
+            3
         } else {
             0
         };

@@ -4305,10 +4305,27 @@ impl Engine {
         det_path: &str,
         model: &irlume_common::HashedModel,
     ) -> irlume_common::Result<Self> {
+        Self::load_recognition(Detector::load_from_file(det_path)?, model)
+    }
+
+    /// Construct both Hybrid sessions from the caller's checked artifacts.
+    ///
+    /// # Errors
+    /// Returns the session error if either model cannot be loaded.
+    pub fn load_with_weights(
+        detector: &irlume_common::HashedModel,
+        model: &irlume_common::HashedModel,
+    ) -> irlume_common::Result<Self> {
+        Self::load_recognition(Detector::load_from_memory(detector.bytes())?, model)
+    }
+
+    fn load_recognition(
+        det: Detector,
+        model: &irlume_common::HashedModel,
+    ) -> irlume_common::Result<Self> {
         // Full digest: the tag resists an adversarial model, and truncation
         // halves its strength per dropped character.
         let embed_space = format!("embed:{}", model.sha256());
-        let det = Detector::load_from_file(det_path)?;
         let emb = Embedder::load_from_memory(model.bytes())?;
         Ok(Self::from_recognition(
             det,
@@ -4733,18 +4750,26 @@ impl Engine {
     /// Load the IR domain-adaptation adapter (improves dark recognition). If the
     /// file is absent this is a no-op (raw IR embeddings are used).
     #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
-    pub fn with_ir_adapter(mut self, path: &str) -> irlume_common::Result<Self> {
+    pub fn with_ir_adapter(self, path: &str) -> irlume_common::Result<Self> {
         if std::path::Path::new(path).exists() {
-            // One read feeds both the digest and the session, so the tag always
-            // describes the weights that are running (same reasoning as the
-            // recognizer in `load`). The 12-hex prefix is the format existing
-            // enrollments carry in `ir_space`; changing it would orphan them.
             let bytes = std::fs::read(path)
                 .map_err(|e| irlume_common::Error::Io(format!("{path}: {e}")))?;
-            let digest = irlume_common::sha256_hex(&bytes);
-            self.ir_adapter = Some(Adapter::load_from_memory(&bytes)?);
-            self.ir_space = format!("adapter:{}", &digest[..12]);
+            return self.with_ir_adapter_weights(&irlume_common::HashedModel::new(bytes));
         }
+        Ok(self)
+    }
+
+    /// Load the adapter and derive its enrollment-space tag from the same bytes.
+    ///
+    /// # Errors
+    /// Returns the session error if the adapter cannot be loaded.
+    pub fn with_ir_adapter_weights(
+        mut self,
+        model: &irlume_common::HashedModel,
+    ) -> irlume_common::Result<Self> {
+        self.ir_adapter = Some(Adapter::load_from_memory(model.bytes())?);
+        // Existing enrollments carry this 12-hex prefix.
+        self.ir_space = format!("adapter:{}", &model.sha256()[..12]);
         Ok(self)
     }
 
@@ -4875,6 +4900,20 @@ impl Engine {
         (self, None)
     }
 
+    /// Load the checked mesh, returning the engine on failure so the caller
+    /// can enforce strict refusal or allow degraded rescue.
+    #[must_use]
+    pub fn with_mesh_weights_degraded(
+        mut self,
+        model: irlume_common::HashedModel,
+    ) -> (Self, Option<irlume_common::Error>) {
+        match irlume_vision::FaceMesh::load_from_model(model) {
+            Ok(mesh) => self.mesh = Some(mesh),
+            Err(e) => return (self, Some(e)),
+        }
+        (self, None)
+    }
+
     /// Load the BlazeFace short-range rescue detector (improves detection on
     /// saturated outdoor frames). No-op if the file is absent.
     #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
@@ -4883,6 +4922,15 @@ impl Engine {
         if std::path::Path::new(path).exists() {
             self.blaze = Some(Rescue(irlume_vision::BlazeRescue::load_from_file(path)?));
         }
+        Ok(self)
+    }
+
+    /// Load the rescue detector from the caller's checked bytes.
+    ///
+    /// # Errors
+    /// Returns the session error if the detector cannot be loaded.
+    pub fn with_blaze_rescue_weights(mut self, bytes: &[u8]) -> irlume_common::Result<Self> {
+        self.blaze = Some(Rescue(irlume_vision::BlazeRescue::load_from_memory(bytes)?));
         Ok(self)
     }
 

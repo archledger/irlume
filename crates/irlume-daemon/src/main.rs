@@ -18,7 +18,7 @@
 
 use irlume_common::pam_service::ServiceKind;
 use irlume_common::{jout_debug, jout_err, jout_info, jout_notice, jout_warn};
-use irlume_common::{IntentAttestation, Request, Response, SOCKET_PATH};
+use irlume_common::{HashedModel, IntentAttestation, Request, Response, SOCKET_PATH};
 #[cfg(test)]
 use std::io::Write;
 use std::io::{BufRead, BufReader, Read};
@@ -139,8 +139,42 @@ use reply_encoding::respond_admitted;
 /// to the weights and embedded at build time).
 const MODEL_MANIFEST: &str = include_str!("../../../models/SHA256SUMS");
 
-/// Hash each configured model file and compare against the release manifest.
-/// Matching by digest (not filename) so packaging renames stay irrelevant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelRole {
+    Detector,
+    Recognizer,
+    Mesh,
+    Blaze,
+    Adapter,
+    RgbPad,
+    IrPad,
+}
+
+impl ModelRole {
+    // These are release manifest keys, never the operator's path or basename.
+    fn accepts(self, digest: &str) -> bool {
+        MODEL_MANIFEST.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next() != Some(digest) {
+                return false;
+            }
+            let name = fields.next();
+            match self {
+                Self::Detector => name == Some("face_detection_yunet_2023mar.onnx"),
+                Self::Recognizer => name == Some("glintr100.onnx"),
+                Self::Mesh => matches!(
+                    name,
+                    Some("face_landmark.onnx" | "face_landmarks_detector.tflite")
+                ),
+                Self::Blaze => name == Some("blaze_face_short_range.onnx"),
+                Self::Adapter => false, // No adapter ships (ADR-0004).
+                Self::RgbPad => name == Some("liveness_vit.onnx"),
+                Self::IrPad => name == Some("flir.onnx"),
+            }
+        })
+    }
+}
+
 /// Whether `IRLUME_MODELS_STRICT` asks for the startup refusal.
 ///
 /// Case-folded, and an unrecognised spelling is REPORTED rather than read as
@@ -176,134 +210,94 @@ fn strict_requested(raw: Option<&str>, mut out: impl std::io::Write) -> bool {
     }
 }
 
-/// Unknown weights WARN by default: operators legitimately deploy self-trained
-/// adapters, and refusing to start would turn a model swap into a lockout.
-/// `IRLUME_MODELS_STRICT=1` upgrades the warning to a startup refusal.
-///
-/// `keep` names the one model the caller wants back, returned with the digest
-/// this function checked and only when the file was actually read (an
-/// unreadable model in non-strict mode returns `None` and the loader reports
-/// it). The recognizer is what the daemon asks for: without this the 260MB file
-/// was read and sha256'd here, then read and sha256'd AGAIN inside
-/// [`irlume_auth::Engine::load`] (#346). Handing the checked artifact over is
-/// also the stronger guarantee, because what reaches the ONNX session is then
-/// what this digest was taken from, with no window for a swap in between.
-fn verify_models(paths: &[&str], keep: Option<&str>) -> Option<irlume_common::HashedModel> {
-    let known: std::collections::HashSet<&str> = MODEL_MANIFEST
-        .lines()
-        .filter_map(|l| l.split_whitespace().next())
-        .collect();
-    // Case-folded, and an unrecognised spelling is reported rather than read as
-    // "off" (#365). This is an operator-facing TAMPER gate: `=True`, `=Yes` or
-    // `=enabled` used to disable it silently, so the daemon started with a
-    // missing or altered model instead of refusing, which is the exact outcome
-    // the strict branch below exists to prevent.
-    let strict = strict_requested(
+fn models_strict() -> bool {
+    strict_requested(
         std::env::var("IRLUME_MODELS_STRICT").ok().as_deref(),
         std::io::stderr(),
-    );
-    let mut kept = None;
-    for path in paths {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                // Strict must also catch a *deleted* model: silently skipping
-                // would let removal (not just tampering) downgrade liveness.
-                if strict {
-                    jout_err!(
-                        "irlumed: IRLUME_MODELS_STRICT: cannot read model {path} ({e}); refusing to start"
-                    );
-                    std::process::exit(1);
-                }
-                // Without strict, the loader reports missing/optional models.
-                continue;
-            }
-        };
-        // Hashed once, here: the digest checked below is the same one the
-        // engine tags the embedding space with (#346).
-        let model = irlume_common::HashedModel::new(bytes);
-        let digest = model.sha256();
-        if !known.contains(digest) {
-            jout_warn!(
-                "irlumed: WARNING: {path} does not match any release model checksum (sha256 {digest})"
-            );
-            if strict {
-                // Startup and post-panic rebuilds both run this verification.
-                // Only the recognizer's verified bytes are carried into its
-                // loader; the detector, adapter, mesh and Blaze still reopen
-                // paths after checking. Root controls those paths (#346).
-                //
-                // A changed recognizer fails closed for identity matching: its
-                // full digest changes the `embed:<sha256>` space tag, so
-                // `recognizer_space_matches` excludes every stored scan from the
-                // old space. That argument does not cover the other artifacts.
-                jout_err!(
-                    "irlumed: IRLUME_MODELS_STRICT=1: refusing to start with unverified models \
-                     (verification runs before startup and post-panic rebuilds; only the recognizer \
-                     bytes are carried from this check into the loader)"
-                );
-                std::process::exit(1);
-            }
-            jout_notice!(
-                "irlumed: continuing with unverified weights (expected for custom or \
-                 self-trained models; set IRLUME_MODELS_STRICT=1 to refuse instead)"
-            );
-        }
-        // After the checks, so what is handed back is what this loop hashed
-        // and (in strict mode) accepted.
-        if keep == Some(*path) {
-            kept = Some(model);
-        }
-    }
-    kept
+    )
 }
 
-/// Build the engine on the SHIPPED-recognizer path.
-///
-/// `verified` carries what [`verify_models`] already read and checksummed at
-/// startup; handing it to the weights loader is what makes a start read and
-/// sha256 the 260MB recognizer once instead of twice (#346). It is also the
-/// tighter guarantee: [`irlume_auth::Engine::load`] re-opens the path, so a file
-/// swapped between the check and the load would reach the session unverified.
-///
-/// `None` is the fallback when verification could not retain readable bytes.
-/// Post-panic rebuilds repeat verification in [`rebuild_engine_from_config`]
-/// and pass retained bytes here when available. The caller drops that buffer
-/// before constructing auxiliary sessions, and never retains it for the
-/// daemon's lifetime.
-fn load_shipped_recognizer(
-    det_path: &str,
-    model_path: &str,
-    verified: Option<&irlume_common::HashedModel>,
-) -> irlume_common::Result<irlume_auth::Engine> {
-    match verified {
-        // The caller owns the serialized buffer and drops it after recognizer
-        // construction.
-        Some(weights) => irlume_auth::Engine::load_with_recognizer_weights(det_path, weights),
-        None => irlume_auth::Engine::load(det_path, model_path),
-    }
+/// A single startup or rebuild snapshot. Even an absent optional artifact
+/// stays absent until the next check. PAD failures are nonfatal (ADR-0019).
+struct CoreModels {
+    detector: HashedModel,
+    recognizer: HashedModel,
+    mesh: Option<HashedModel>,
+    blaze: Option<HashedModel>,
+    adapter: Option<HashedModel>,
+    strict: bool,
 }
 
-/// The model files to checksum-verify at startup. det/model/mesh/blaze ship
-/// with every package, so a missing one is a broken install
-/// (IRLUME_MODELS_STRICT rightly refuses). The IR adapter is optional (none
-/// ships since ADR-0004; user supplies their own via IRLUME_IR_ADAPTER), so it
-/// is included only when the file actually exists; otherwise strict mode would
-/// refuse to start on a normal install that never had an adapter.
-///
-/// The shipped PAD cues (ADR-0013) follow the adapter rule, not the core-four
-/// rule: they are verified when present and reported unavailable otherwise,
-/// because a tree without fetched weights (dev, partial custom installs) must
-/// still run for password fallback and repair. Face grants fail closed on that
-/// unavailable evidence (ADR-0019). Kill-switched cues skip
-/// verification entirely: an operator who disabled the cue did not ask to
-/// have its weights checked.
-fn models_to_verify<'a>(shipped: [&'a str; 4], adapter: &'a str) -> Vec<&'a str> {
-    let mut v: Vec<&str> = shipped.to_vec();
-    if std::path::Path::new(adapter).exists() {
-        v.push(adapter);
+fn read_core_model(
+    role: ModelRole,
+    path: &str,
+    strict: bool,
+) -> irlume_common::Result<Option<HashedModel>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && (role == ModelRole::Adapter
+                    || (!strict && matches!(role, ModelRole::Mesh | ModelRole::Blaze))) =>
+        {
+            return Ok(None)
+        }
+        Err(e) if strict => {
+            jout_err!(
+                "irlumed: IRLUME_MODELS_STRICT: cannot read model {path} ({e}); refusing to start"
+            );
+            std::process::exit(1);
+        }
+        Err(e) if role == ModelRole::Mesh => {
+            jout_warn!("irlumed: cannot read FaceMesh ({e}); continuing without mesh rescue");
+            return Ok(None);
+        }
+        // Only non-strict mode treats a failed metadata lookup as absence.
+        // Strict mode permits only NotFound for the optional adapter.
+        Err(_)
+            if matches!(role, ModelRole::Blaze | ModelRole::Adapter)
+                && std::fs::metadata(path).is_err() =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(irlume_common::Error::Io(format!("{path}: {e}"))),
+    };
+    let model = HashedModel::new(bytes);
+    if !role.accepts(model.sha256()) {
+        jout_warn!(
+            "irlumed: WARNING: {path} does not match a release checksum for {role:?} (sha256 {})",
+            model.sha256()
+        );
+        if strict {
+            jout_err!("irlumed: IRLUME_MODELS_STRICT=1: refusing to start with unverified models \
+                       (verification runs before startup and post-panic rebuilds; model role: {role:?})");
+            std::process::exit(1);
+        }
+        jout_notice!(
+            "irlumed: continuing with unverified weights (expected for custom or \
+                      self-trained models; set IRLUME_MODELS_STRICT=1 to refuse instead)"
+        );
     }
-    v
+    Ok(Some(model))
+}
+
+fn verify_models(
+    [det, model, mesh, blaze]: [&str; 4],
+    adapter: &str,
+) -> irlume_common::Result<CoreModels> {
+    let strict = models_strict();
+    let read = |role, path| read_core_model(role, path, strict);
+    let required = |role, path| {
+        read(role, path)?.ok_or_else(|| irlume_common::Error::Io(format!("missing {role:?} model")))
+    };
+    Ok(CoreModels {
+        detector: required(ModelRole::Detector, det)?,
+        recognizer: required(ModelRole::Recognizer, model)?,
+        mesh: read(ModelRole::Mesh, mesh)?,
+        blaze: read(ModelRole::Blaze, blaze)?,
+        adapter: read(ModelRole::Adapter, adapter)?,
+        strict,
+    })
 }
 
 /// Shipped ViT RGB PAD cue kill switch (ADR-0013). Off via
@@ -350,7 +344,7 @@ fn pad_model_status(
 
 /// Return the accepted artifact so checksum policy and parsing use one read.
 /// A refused or unreadable PAD model degrades face authentication, never exits.
-fn verified_pad_model(path: &str, strict: bool) -> Option<irlume_common::HashedModel> {
+fn verified_pad_model(role: ModelRole, path: &str, strict: bool) -> Option<HashedModel> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -362,16 +356,12 @@ fn verified_pad_model(path: &str, strict: bool) -> Option<irlume_common::HashedM
     };
     let model = irlume_common::HashedModel::new(bytes);
     let digest = model.sha256();
-    let known = MODEL_MANIFEST
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .any(|known| known == digest);
-    if known {
+    if role.accepts(digest) {
         return Some(model);
     }
 
     jout_warn!(
-        "irlumed: WARNING: {path} does not match any release model checksum (sha256 {digest})"
+        "irlumed: WARNING: {path} does not match a release checksum for {role:?} (sha256 {digest})"
     );
     if strict {
         jout_warn!(
@@ -395,14 +385,11 @@ fn load_pad_models(
     irlume_common::PadModelStatus,
     irlume_common::PadModelStatus,
 ) {
-    let strict = strict_requested(
-        std::env::var("IRLUME_MODELS_STRICT").ok().as_deref(),
-        std::io::stderr(),
-    );
+    let strict = models_strict();
     let vit_enabled = vit_pad_enabled();
     let vit_present = std::path::Path::new(vit_path).exists();
     let vit_weights = (vit_enabled && vit_present)
-        .then(|| verified_pad_model(vit_path, strict))
+        .then(|| verified_pad_model(ModelRole::RgbPad, vit_path, strict))
         .flatten();
     let vit_allowed = vit_weights.is_some();
     // Each match owns its artifact. Release the serialized RGB model before
@@ -424,7 +411,7 @@ fn load_pad_models(
     let ir_enabled = pad_ir_enabled();
     let ir_present = std::path::Path::new(ir_path).exists();
     let ir_weights = (ir_enabled && ir_present)
-        .then(|| verified_pad_model(ir_path, strict))
+        .then(|| verified_pad_model(ModelRole::IrPad, ir_path, strict))
         .flatten();
     let ir_allowed = ir_weights.is_some();
     let (engine, ir_error) = match ir_weights {
@@ -554,45 +541,49 @@ struct EngineBuildConfig {
 
 fn build_engine_from_config(
     config: &EngineBuildConfig,
-    recognizer: Option<irlume_common::HashedModel>,
+    models: CoreModels,
 ) -> irlume_common::Result<(
     irlume_auth::Engine,
     irlume_common::PadModelStatus,
     irlume_common::PadModelStatus,
 )> {
-    let engine = load_shipped_recognizer(&config.det, &config.model, recognizer.as_ref())
-        .map(|engine| engine.with_devices(&config.rgb_dev, &config.ir_dev))
-        .and_then(|engine| engine.with_ir_adapter(&config.adapter))
-        .map(|engine| engine.with_ir_adapter_required(config.adapter_required));
-    // Nothing borrows the verified bytes again. Release them before auxiliary
-    // construction on startup and post-panic rebuilds.
+    let CoreModels {
+        detector,
+        recognizer,
+        mesh,
+        blaze,
+        adapter,
+        strict,
+    } = models;
+    let mut engine = irlume_auth::Engine::load_with_weights(&detector, &recognizer)?
+        .with_devices(&config.rgb_dev, &config.ir_dev);
+    // Release the 260 MB serialized recognizer before auxiliary sessions.
     drop(recognizer);
-    engine
-        // FaceMesh load failure disables rescue alignment only; recognition
-        // and the PAM-conversation intent confirmation do not need the mesh.
-        // Outside strict mode the daemon therefore stays available; strict
-        // mode retains the explicit operator-requested refusal.
-        .and_then(|engine| {
-            if strict_requested(
-                std::env::var("IRLUME_MODELS_STRICT").ok().as_deref(),
-                std::io::stderr(),
-            ) {
-                return engine.with_mesh(&config.mesh);
+    drop(detector);
+    if let Some(adapter) = adapter {
+        engine = engine.with_ir_adapter_weights(&adapter)?;
+    }
+    engine = engine.with_ir_adapter_required(config.adapter_required);
+    if let Some(mesh) = mesh {
+        let (loaded, error) = engine.with_mesh_weights_degraded(mesh);
+        engine = loaded;
+        if let Some(error) = error {
+            if strict {
+                return Err(error);
             }
-            let (engine, error) = engine.with_mesh_degraded(&config.mesh);
-            if let Some(error) = error {
-                jout_warn!(
-                    "irlumed: FaceMesh did not load ({error}); continuing WITHOUT \
-                     the mesh: BlazeFace detection-rescue alignment is unavailable; \
-                     recognition and PAM intent confirmation are unaffected. Fix the \
-                     TFLite runtime (doctor: tflite-runtime) or \
-                     set IRLUME_MESH_MODEL to the ONNX mesh."
-                );
-            }
-            Ok(engine)
-        })
-        .and_then(|engine| engine.with_blaze_rescue(&config.blaze))
-        .map(|engine| load_pad_models(engine, &config.vit_pad, &config.pad_ir))
+            jout_warn!(
+                "irlumed: FaceMesh did not load ({error}); continuing WITHOUT \
+                 the mesh: BlazeFace detection-rescue alignment is unavailable; \
+                 recognition and PAM intent confirmation are unaffected. Fix the \
+                 TFLite runtime (doctor: tflite-runtime) or \
+                 set IRLUME_MESH_MODEL to the ONNX mesh."
+            );
+        }
+    }
+    if let Some(blaze) = blaze {
+        engine = engine.with_blaze_rescue_weights(blaze.bytes())?;
+    }
+    Ok(load_pad_models(engine, &config.vit_pad, &config.pad_ir))
 }
 
 fn rebuild_engine_from_config(
@@ -602,16 +593,11 @@ fn rebuild_engine_from_config(
     irlume_common::PadModelStatus,
     irlume_common::PadModelStatus,
 )> {
-    // Re-establish the same manifest policy as startup before rebuilding ONNX
-    // sessions. Carry the recognizer bytes we actually hashed into its loader.
-    let recognizer = verify_models(
-        &models_to_verify(
-            [&config.det, &config.model, &config.mesh, &config.blaze],
-            &config.adapter,
-        ),
-        Some(&config.model),
-    );
-    build_engine_from_config(config, recognizer)
+    let models = verify_models(
+        [&config.det, &config.model, &config.mesh, &config.blaze],
+        &config.adapter,
+    )?;
+    build_engine_from_config(config, models)
 }
 
 /// Put the camera pair `old` was using onto `fresh`, an engine rebuilt after
@@ -947,17 +933,9 @@ fn main() {
             // LiveStatus only copies an existing publication; it never starts it.
             irlume_auth::initialize_camera_monitor();
             jout_info!("irlumed: loading models (det={det}, model={model})…");
-            // The recognizer's verified bytes come back and go straight into the
-            // engine below (#346), so the 260MB file is read and hashed once per
-            // start rather than once here and once again inside the loader.
-            let verified_recognizer = if selection.backend == irlume_common::backend::Backend::Hybrid {
-                verify_models(
-                    &models_to_verify([&det, &model, &mesh, &blaze], &adapter),
-                    Some(&model),
-                )
-            } else {
-                None
-            };
+            let verified_models = (selection.backend == irlume_common::backend::Backend::Hybrid)
+                .then(|| verify_models([&det, &model, &mesh, &blaze], &adapter))
+                .transpose();
             // Auto-select the camera pair: explicit IRLUME_RGB_DEVICE/IR_DEVICE, else a
             // discovered Hello camera (built-in or external Brio/NexiGo). No node-number
             // fallback: a camera-less or RGB-only machine has no pair, and the
@@ -1099,10 +1077,8 @@ fn main() {
             // switch changes the engine, never this config, so the worker carries the
             // old engine's pair onto a rebuilt one (`carry_camera_pair`).
             //
-            // `recognizer` is what startup already read, hashed and verified
-            // (#346); None requests a fresh manifest check for a post-panic
-            // rebuild. Verified recognizer bytes are released once the recognizer
-            // is constructed.
+            // Startup supplies the checked artifacts. None requests fresh
+            // verification on a post-panic Hybrid rebuild.
             let engine_config = EngineBuildConfig {
                 det,
                 model,
@@ -1115,8 +1091,8 @@ fn main() {
                 rgb_dev,
                 ir_dev,
             };
-            let build_engine = move |recognizer: Option<irlume_common::HashedModel>| {
-                let built = backend_payload::build_selected(&engine_config, selection, recognizer)?;
+            let build_engine = move |models| {
+                let built = backend_payload::build_selected(&engine_config, selection, models)?;
                 if built.0.profile_selection() != selection {
                     return Err(irlume_common::Error::Policy(
                         "constructed inference engine does not match the applied selection".into(),
@@ -1126,7 +1102,7 @@ fn main() {
             };
             // Bits are published before the socket binds (bind happens after the
             // models load), so no connection can observe the default EngineBits.
-            let engine = match build_engine(verified_recognizer) {
+            let engine = match verified_models.and_then(&build_engine) {
                 Ok((e, rgb_pad_status, ir_pad_status)) => {
                     jout_info!(
                         "irlumed: IR adapter {}",
@@ -13137,17 +13113,13 @@ mod tests {
     // from verification; a present one is still verified.
     #[test]
     fn missing_optional_adapter_is_not_verified() {
-        let shipped = [
-            "/etc/irlume/det.onnx",
-            "/etc/irlume/face.onnx",
-            "/etc/irlume/face_landmarks_detector.tflite",
-            "/etc/irlume/blaze_face_short_range.onnx",
-        ];
-        assert_eq!(
-            models_to_verify(shipped, "/nonexistent/irlume-test/ir_adapter.onnx"),
-            shipped.to_vec(),
-            "a missing optional adapter must not reach verify_models"
-        );
+        assert!(read_core_model(
+            ModelRole::Adapter,
+            "/nonexistent/irlume-test/ir_adapter.onnx",
+            true
+        )
+        .unwrap()
+        .is_none());
         // An adapter that actually exists is still checked.
         let dir =
             std::env::temp_dir().join(format!("irlume-daemon-adapter-{}", std::process::id()));
@@ -13156,10 +13128,72 @@ mod tests {
         let adapter = dir.join("ir_adapter.onnx");
         std::fs::write(&adapter, b"weights").unwrap();
         let ap = adapter.to_string_lossy().into_owned();
-        let v = models_to_verify(shipped, &ap);
-        assert_eq!(v.len(), 5);
-        assert_eq!(v[4], ap);
+        let v = read_core_model(ModelRole::Adapter, &ap, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.bytes(), b"weights");
+        assert!(!ModelRole::Adapter.accepts(v.sha256()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn check_optional_model_path(role: ModelRole) {
+        let _guard = env_lock();
+        let sb = sandbox("optional-model-path");
+        let path = sb.dir.join("model");
+        let read = || read_core_model(role, path.to_str().unwrap(), false);
+        assert!(read().unwrap().is_none());
+
+        std::os::unix::fs::symlink("model", &path).unwrap();
+        assert!(read().unwrap().is_none(), "{role:?} symlink loop");
+        std::fs::remove_file(&path).unwrap();
+
+        // A directory resolves but cannot be read as weights, even as root.
+        std::fs::create_dir(&path).unwrap();
+        assert!(read().is_err(), "{role:?} read failure must propagate");
+    }
+
+    #[test]
+    fn non_strict_optional_blaze_distinguishes_lookup_and_read_errors() {
+        check_optional_model_path(ModelRole::Blaze);
+    }
+
+    #[test]
+    fn non_strict_optional_adapter_distinguishes_lookup_and_read_errors() {
+        check_optional_model_path(ModelRole::Adapter);
+    }
+
+    #[test]
+    fn strict_optional_adapter_rejects_unresolvable_paths() {
+        const CHILD: &str = "IRLUME_TEST_STRICT_ADAPTER_PATH";
+        let _guard = env_lock();
+        if let Ok(path) = std::env::var(CHILD) {
+            let _ = read_core_model(ModelRole::Adapter, &path, models_strict());
+            panic!("strict mode accepted an adapter lookup failure");
+        }
+
+        let sb = sandbox("strict-adapter-path");
+        let link = sb.dir.join("loop");
+        std::os::unix::fs::symlink("loop", &link).unwrap();
+        let file = sb.dir.join("file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        for path in [link, file.join("adapter.onnx")] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "tests::strict_optional_adapter_rejects_unresolvable_paths",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, &path)
+                .env("IRLUME_MODELS_STRICT", "1")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{path:?}: {out:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("IRLUME_MODELS_STRICT: cannot read model"),
+                "{err}"
+            );
+        }
     }
 
     // PAD verification is deliberately separate from the fatal core-model
@@ -13167,18 +13201,26 @@ mod tests {
     // unavailable (ADR-0019).
     #[test]
     fn pad_cues_stay_out_of_the_fatal_model_verification_path() {
-        let shipped = [
-            "/etc/irlume/det.onnx",
-            "/etc/irlume/face.onnx",
-            "/etc/irlume/face_landmarks_detector.tflite",
-            "/etc/irlume/blaze_face_short_range.onnx",
-        ];
-        // PAD paths are not accepted by the fatal core verifier's interface.
         let _g = env_lock();
-        std::env::remove_var("IRLUME_PAD_VIT");
-        std::env::remove_var("IRLUME_PAD_IR");
-        let v = models_to_verify(shipped, "/nonexistent/irlume-test/ir_adapter.onnx");
-        assert_eq!(v, shipped);
+        let _sb = sandbox("pad-cue-manifest");
+        let _environment = ModelEnvironment::clear();
+        let shipped = verify_models(
+            [
+                &model_path("face_detection_yunet_2023mar.onnx"),
+                &model_path("glintr100.onnx"),
+                &model_path("face_landmarks_detector.tflite"),
+                &model_path("blaze_face_short_range.onnx"),
+            ],
+            "/nonexistent/irlume-test/ir_adapter.onnx",
+        )
+        .unwrap();
+        assert!(shipped.mesh.is_some() && shipped.blaze.is_some() && shipped.adapter.is_none());
+        assert!(
+            verified_pad_model(ModelRole::RgbPad, "/nonexistent/irlume-test/vit", true).is_none()
+        );
+        assert!(
+            verified_pad_model(ModelRole::IrPad, "/nonexistent/irlume-test/ir", true).is_none()
+        );
         assert!(vit_pad_enabled() && pad_ir_enabled());
 
         // A kill switch prevents the separate loader/verifier from running.
@@ -13256,6 +13298,157 @@ mod tests {
     }
 
     #[test]
+    fn strict_role_release_artifacts_are_not_interchangeable() {
+        use ModelRole::*;
+        for line in MODEL_MANIFEST.lines() {
+            let (digest, name) = line.split_once("  ").unwrap();
+            let expected = match name {
+                "face_detection_yunet_2023mar.onnx" => Detector,
+                "glintr100.onnx" => Recognizer,
+                "face_landmark.onnx" | "face_landmarks_detector.tflite" => Mesh,
+                "blaze_face_short_range.onnx" => Blaze,
+                "liveness_vit.onnx" => RgbPad,
+                "flir.onnx" => IrPad,
+                _ => panic!("unclassified release artifact: {name}"),
+            };
+            let accepted: Vec<_> = [Detector, Recognizer, Mesh, Blaze, RgbPad, IrPad, Adapter]
+                .into_iter()
+                .filter(|role| role.accepts(digest))
+                .collect();
+            assert_eq!(accepted, [expected], "{name}");
+        }
+    }
+
+    #[test]
+    fn strict_role_rejects_a_shipped_mesh_as_detector_on_rebuild() {
+        const CHILD: &str = "IRLUME_TEST_REBUILD_ROLE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let config = EngineBuildConfig {
+                det: model_path("face_landmarks_detector.tflite"),
+                model: model_path("glintr100.onnx"),
+                adapter: "/nonexistent/irlume-test/ir_adapter.onnx".into(),
+                adapter_required: false,
+                mesh: model_path("face_landmark.onnx"),
+                blaze: model_path("blaze_face_short_range.onnx"),
+                vit_pad: model_path("liveness_vit.onnx"),
+                pad_ir: model_path("flir.onnx"),
+                rgb_dev: NO_RGB.into(),
+                ir_dev: NO_IR.into(),
+            };
+            let _ = rebuild_engine_from_config(&config);
+            panic!("a different shipped role reached the loader");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::strict_role_rejects_a_shipped_mesh_as_detector_on_rebuild",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("IRLUME_MODELS_STRICT", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            err.contains("refusing to start with unverified models")
+                && err.contains("model role: Detector"),
+            "{err}"
+        );
+    }
+
+    struct ModelEnvironment([(&'static str, Option<std::ffi::OsString>); 4]);
+
+    impl ModelEnvironment {
+        fn clear() -> Self {
+            Self(
+                [
+                    "IRLUME_MODELS_STRICT",
+                    "IRLUME_PAD_VIT",
+                    "IRLUME_PAD_IR",
+                    "IRLUME_FORCE_NO_IR",
+                ]
+                .map(|key| {
+                    let value = std::env::var_os(key);
+                    std::env::remove_var(key);
+                    (key, value)
+                }),
+            )
+        }
+    }
+
+    impl Drop for ModelEnvironment {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_role_rejects_other_shipped_graphs_for_both_pad_cues() {
+        let _guard = env_lock();
+        let _sb = sandbox("wrong-role-pad");
+        let _environment = ModelEnvironment::clear();
+        ort_init();
+        let engine = irlume_auth::Engine::load(
+            &model_path("face_detection_yunet_2023mar.onnx"),
+            &model_path("glintr100.onnx"),
+        )
+        .unwrap();
+        let other = model_path("blaze_face_short_range.onnx");
+        std::env::set_var("IRLUME_MODELS_STRICT", "1");
+        let (engine, rgb, ir) = load_pad_models(engine, &other, &other);
+        assert_eq!(rgb, irlume_common::PadModelStatus::LoadFailed);
+        assert_eq!(ir, irlume_common::PadModelStatus::LoadFailed);
+        assert!(!engine.has_vit_pad() && !engine.has_pad_ir());
+    }
+
+    #[test]
+    fn strict_role_loads_core_from_checked_bytes_after_path_replacement() {
+        let _guard = env_lock();
+        ort_init();
+        let sb = sandbox("model-role-replacement");
+        let _environment = ModelEnvironment::clear();
+        let alias = |path: &str, name: &str| {
+            let dest = sb.dir.join(path);
+            std::os::unix::fs::symlink(model_path(name), &dest).unwrap();
+            dest.to_str().unwrap().to_string()
+        };
+        let config = EngineBuildConfig {
+            det: alias("det.onnx", "face_detection_yunet_2023mar.onnx"),
+            model: alias("face.onnx", "glintr100.onnx"),
+            adapter: sb.dir.join("absent-adapter").to_str().unwrap().into(),
+            adapter_required: false,
+            mesh: alias("mesh.onnx", "face_landmark.onnx"),
+            blaze: alias("rescue.onnx", "blaze_face_short_range.onnx"),
+            vit_pad: sb.dir.join("absent-vit").to_str().unwrap().into(),
+            pad_ir: sb.dir.join("absent-ir").to_str().unwrap().into(),
+            rgb_dev: NO_RGB.into(),
+            ir_dev: NO_IR.into(),
+        };
+        std::env::set_var("IRLUME_MODELS_STRICT", "1");
+        let verified = verify_models(
+            [&config.det, &config.model, &config.mesh, &config.blaze],
+            &config.adapter,
+        )
+        .unwrap();
+        for path in [&config.det, &config.model, &config.mesh, &config.blaze] {
+            std::fs::remove_file(path).unwrap();
+            std::fs::File::create_new(path).unwrap();
+        }
+        std::fs::File::create_new(&config.adapter).unwrap();
+        let result = build_engine_from_config(&config, verified);
+        let (engine, _, _) = result.expect("all checked artifacts survive replacement");
+        assert!(engine.has_mesh() && engine.has_blaze_rescue());
+        assert!(!engine.has_ir_adapter());
+    }
+
+    #[test]
     fn strict_verification_rejects_damaged_pad_without_exiting() {
         let dir =
             std::env::temp_dir().join(format!("irlume-daemon-bad-pad-{}", std::process::id()));
@@ -13264,11 +13457,11 @@ mod tests {
         let pad = dir.join("liveness_vit.onnx");
         std::fs::write(&pad, b"damaged PAD weights").unwrap();
 
-        assert!(verified_pad_model(&pad.to_string_lossy(), false).is_some());
-        assert!(verified_pad_model(&pad.to_string_lossy(), true).is_none());
+        assert!(verified_pad_model(ModelRole::RgbPad, &pad.to_string_lossy(), false).is_some());
+        assert!(verified_pad_model(ModelRole::RgbPad, &pad.to_string_lossy(), true).is_none());
         std::fs::remove_file(&pad).unwrap();
-        assert!(verified_pad_model(&pad.to_string_lossy(), false).is_none());
-        assert!(verified_pad_model(&pad.to_string_lossy(), true).is_none());
+        assert!(verified_pad_model(ModelRole::RgbPad, &pad.to_string_lossy(), false).is_none());
+        assert!(verified_pad_model(ModelRole::RgbPad, &pad.to_string_lossy(), true).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13281,27 +13474,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("accepted.onnx");
-        // Session construction accepts this small, real shipped ONNX graph;
-        // inference contracts are exercised by the PAD model tests separately.
-        let original = std::fs::read(model_path("blaze_face_short_range.onnx")).unwrap();
-        std::fs::write(&path, &original).unwrap();
-        let accepted = verified_pad_model(path.to_str().unwrap(), true)
-            .expect("a manifest-matching model is accepted");
-        assert_eq!(accepted.bytes(), original);
-        assert_eq!(accepted.sha256(), irlume_common::sha256_hex(&original));
-
-        std::fs::write(&path, b"replacement is not ONNX").unwrap();
         let base = irlume_auth::Engine::load(
             &model_path("face_detection_yunet_2023mar.onnx"),
             &model_path("glintr100.onnx"),
         )
         .expect("base engine");
+        std::os::unix::fs::symlink(model_path("liveness_vit.onnx"), &path).unwrap();
+        let accepted = verified_pad_model(ModelRole::RgbPad, path.to_str().unwrap(), true).unwrap();
+        assert!(!ModelRole::IrPad.accepts(accepted.sha256()));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement is not ONNX").unwrap();
         let (base, error) = base.with_vit_pad_weights_degraded(accepted.bytes());
+        drop(accepted);
         assert!(
             error.is_none(),
             "the checked RGB bytes must reach ORT: {error:?}"
         );
         assert!(base.has_vit_pad());
+        let original = std::fs::read(model_path("flir.onnx")).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let accepted = verified_pad_model(ModelRole::IrPad, path.to_str().unwrap(), true).unwrap();
+        assert_eq!(accepted.bytes(), original);
+        assert_eq!(accepted.sha256(), irlume_common::sha256_hex(&original));
+        assert!(!ModelRole::RgbPad.accepts(accepted.sha256()));
         std::fs::remove_file(&path).unwrap();
         let (base, error) = base.with_pad_ir_weights_degraded(accepted.bytes());
         assert!(
@@ -13349,6 +13544,8 @@ mod tests {
     #[test]
     fn strict_damaged_pad_keeps_engine_build_available() {
         let _guard = env_lock();
+        let _sb = sandbox("strict-pad-config");
+        let _environment = ModelEnvironment::clear();
         ort_init();
         std::env::set_var("IRLUME_MODELS_STRICT", "1");
         std::env::set_var("IRLUME_FORCE_NO_IR", "1");
@@ -13368,15 +13565,15 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             adapter_required: false,
-            mesh: dir.join("absent-mesh.onnx").to_string_lossy().into_owned(),
-            blaze: dir.join("absent-blaze.onnx").to_string_lossy().into_owned(),
+            mesh: model_path("face_landmark.onnx"),
+            blaze: model_path("blaze_face_short_range.onnx"),
             vit_pad: damaged_pad.to_string_lossy().into_owned(),
             pad_ir: dir.join("absent-flir.onnx").to_string_lossy().into_owned(),
             rgb_dev: "/dev/irlume-test-none-rgb".into(),
             ir_dev: "/dev/irlume-test-none-ir".into(),
         };
 
-        let (engine, rgb_pad, ir_pad) = build_engine_from_config(&config, None)
+        let (engine, rgb_pad, ir_pad) = rebuild_engine_from_config(&config)
             .expect("damaged PAD must not make the daemon engine unavailable");
         assert_eq!(rgb_pad, irlume_common::PadModelStatus::LoadFailed);
         assert_eq!(ir_pad, irlume_common::PadModelStatus::Missing);
@@ -13394,10 +13591,6 @@ mod tests {
         let (_, rgb_pad, ir_pad) = load_pad_models(engine, &config.vit_pad, &config.pad_ir);
         assert_eq!(rgb_pad, irlume_common::PadModelStatus::Disabled);
         assert_eq!(ir_pad, irlume_common::PadModelStatus::Disabled);
-        std::env::remove_var("IRLUME_PAD_VIT");
-        std::env::remove_var("IRLUME_PAD_IR");
-        std::env::remove_var("IRLUME_MODELS_STRICT");
-        std::env::remove_var("IRLUME_FORCE_NO_IR");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13573,10 +13766,8 @@ mod tests {
         publish_engine_bits_raw(previous_bits);
     }
 
-    // Startup asks for one model and gets back exactly that file's bytes with
-    // exactly the digest this loop checked; every other path is verified and
-    // dropped as before (#346). A mutant that hands back the wrong file, or one
-    // that keeps something it never verified, fails below.
+    // A packaging alias must not exchange the artifacts for two different
+    // roles. Each digest travels with the serialized bytes (#346).
     #[test]
     fn verify_models_hands_back_the_model_it_was_asked_for_with_its_digest() {
         let _env = crate::test_support::env_read();
@@ -13592,7 +13783,10 @@ mod tests {
             other.to_str().unwrap().to_string(),
         );
 
-        let kept = verify_models(&[&o, &w], Some(&w)).expect("the asked-for model comes back");
+        let absent = "/nonexistent/irlume-test/missing.onnx";
+        let models = verify_models([&o, &w, absent, absent], absent).unwrap();
+        assert_eq!(models.detector.bytes(), b"some other model");
+        let kept = models.recognizer;
         assert_eq!(
             kept.bytes(),
             b"recognizer weights",
@@ -13605,19 +13799,11 @@ mod tests {
             irlume_common::sha256_hex(b"recognizer weights"),
             "the digest must be of the bytes handed back"
         );
+        assert!(models.mesh.is_none() && models.blaze.is_none() && models.adapter.is_none());
+        std::fs::remove_file(&w).unwrap();
         assert!(
-            verify_models(&[&o, &w], None).is_none(),
-            "asking for nothing keeps nothing"
-        );
-        assert!(
-            verify_models(&[&o], Some(&w)).is_none(),
-            "a model that was never verified must not be handed back"
-        );
-        // Non-strict, unreadable: the loader reports it, and nothing invented
-        // is handed over in the meantime.
-        assert!(
-            verify_models(&[&o], Some("/nonexistent/irlume-test/face.onnx")).is_none(),
-            "an unread model must not produce bytes"
+            verify_models([&o, &w, absent, absent], absent).is_err(),
+            "a rebuild must not reuse a previously checked recognizer"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13637,16 +13823,18 @@ mod tests {
             Err(e) => e.to_string(),
         };
         let weights = irlume_common::HashedModel::new(b"pinned recognizer weights".to_vec());
-        let err = why(load_shipped_recognizer(det, model, Some(&weights)));
+        let err = why(irlume_auth::Engine::load_with_recognizer_weights(
+            det, &weights,
+        ));
         assert!(
             !err.contains(model),
             "the recognizer path was read despite bytes in hand: {err}"
         );
-        // No bytes: the post-panic rebuild, which does read the path.
-        let err = why(load_shipped_recognizer(det, model, None));
+        // No bytes: the public path loader must read the recognizer path.
+        let err = why(irlume_auth::Engine::load(det, model));
         assert!(
             err.contains(model),
-            "the rebuild must read the recognizer path: {err}"
+            "the path loader must read the recognizer path: {err}"
         );
     }
 
@@ -13654,7 +13842,11 @@ mod tests {
     fn strict_verify_still_refuses_a_missing_shipped_model() {
         if std::env::var("IRLUME_TEST_VERIFY_CHILD").is_ok() {
             // Child: strict verify of an unreadable model must exit(1) here.
-            verify_models(&["/nonexistent/irlume-test/det.onnx"], None);
+            let _ = read_core_model(
+                ModelRole::Detector,
+                "/nonexistent/irlume-test/det.onnx",
+                models_strict(),
+            );
             return; // reaching this line means strict did NOT refuse
         }
         let exe = std::env::current_exe().unwrap();
@@ -21474,13 +21666,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let unknown = dir.join("custom_adapter.onnx");
         std::fs::write(&unknown, b"self-trained weights").unwrap();
-        verify_models(
-            &[
-                unknown.to_str().unwrap(),
-                "/nonexistent/irlume-test/missing.onnx",
-            ],
-            None,
-        );
+        let absent = "/nonexistent/irlume-test/missing.onnx";
+        let custom = unknown.to_str().unwrap();
+        let models = verify_models([custom, custom, absent, absent], custom).unwrap();
+        assert_eq!(models.adapter.unwrap().bytes(), b"self-trained weights");
+        assert!(models.mesh.is_none() && models.blaze.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -21494,11 +21684,18 @@ mod tests {
     #[test]
     fn strict_verify_refuses_a_tampered_model_and_accepts_a_shipped_one() {
         if let Ok(path) = std::env::var("IRLUME_TEST_VERIFY_TAMPER_CHILD") {
-            verify_models(&[&path], None); // must exit(1) before the return
+            let _ = read_core_model(ModelRole::Recognizer, &path, models_strict());
             return;
         }
         if let Ok(path) = std::env::var("IRLUME_TEST_VERIFY_KNOWN_CHILD") {
-            verify_models(&[&path], None); // digest is in the manifest: must survive
+            let role = if path.ends_with("blaze_face_short_range.onnx") {
+                ModelRole::Blaze
+            } else {
+                ModelRole::Mesh
+            };
+            assert!(read_core_model(role, &path, models_strict())
+                .unwrap()
+                .is_some());
             println!("known-model-accepted");
             std::process::exit(0);
         }
@@ -21537,9 +21734,9 @@ mod tests {
         );
         assert!(
             err.contains(
-                "verification runs before startup and post-panic rebuilds; only the recognizer"
+                "verification runs before startup and post-panic rebuilds; model role: Recognizer"
             ),
-            "the refusal must not claim every checked path stays verified through load: {err}"
+            "the refusal must identify the rejected role: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -21547,9 +21744,8 @@ mod tests {
         // strict. The fixture is the mesh because it is the one weight
         // COMMITTED to git; the four .onnx are ignored at `.gitignore:14` and
         // fetched by `scripts/fetch-models.sh`, so an .onnx fixture is absent
-        // in any tree that has not run the fetch. `verify_models` matches on
-        // digest alone and never looks at the extension, so a .tflite exercises
-        // the same accept path a .onnx would.
+        // in any tree that has not run the fetch. The committed model must
+        // match the mesh role regardless of which runtime is installed.
         //
         // No exists() guard on purpose. This half used to return early when the
         // fetched .onnx was missing, which reported the whole test as passed in

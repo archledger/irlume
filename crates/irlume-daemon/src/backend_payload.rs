@@ -18,11 +18,11 @@ pub(super) type BuiltEngine = (
 pub(super) fn build_selected(
     config: &crate::EngineBuildConfig,
     selection: Selection,
-    recognizer: Option<irlume_common::HashedModel>,
+    models: Option<crate::CoreModels>,
 ) -> Result<BuiltEngine> {
     if selection.backend == Backend::Hybrid {
-        let (engine, rgb_pad, ir_pad) = match recognizer {
-            Some(recognizer) => crate::build_engine_from_config(config, Some(recognizer)),
+        let (engine, rgb_pad, ir_pad) = match models {
+            Some(models) => crate::build_engine_from_config(config, models),
             None => crate::rebuild_engine_from_config(config),
         }?;
         return Ok((engine.with_hybrid_selection(selection)?, rgb_pad, ir_pad));
@@ -263,7 +263,7 @@ mod enabled {
 mod tests {
     #[cfg(feature = "litert-backend")]
     use super::enabled::{verify_litert_payload, LiteRtEngineFactory};
-    use crate::{build_engine_from_config, EngineBuildConfig};
+    use crate::{rebuild_engine_from_config, EngineBuildConfig};
     use irlume_common::{
         backend::{Backend, Selection},
         PadModelStatus,
@@ -298,7 +298,7 @@ mod tests {
             pad_ir: model("flir.onnx"),
             ..stock_config()
         };
-        let (engine, rgb_pad, ir_pad) = build_engine_from_config(&config, None).unwrap();
+        let (engine, rgb_pad, ir_pad) = rebuild_engine_from_config(&config).unwrap();
         assert_eq!(engine.profile_selection().backend, Backend::Hybrid);
         assert_eq!(engine.profile_selection().generation, [0; 16]);
         assert_eq!(engine.enrollment_store().backend(), Backend::Hybrid);
@@ -319,9 +319,13 @@ mod tests {
                 ..restored
             })
             .is_err());
-        let verified = irlume_common::HashedModel::new(std::fs::read(&config.model).unwrap());
-        for recognizer in [Some(verified), None] {
-            let (active, _, _) = super::build_selected(&config, restored, recognizer).unwrap();
+        let verified = crate::verify_models(
+            [&config.det, &config.model, &config.mesh, &config.blaze],
+            &config.adapter,
+        )
+        .unwrap();
+        for models in [Some(verified), None] {
+            let (active, _, _) = super::build_selected(&config, restored, models).unwrap();
             assert_eq!(active.profile_selection(), restored);
             assert_eq!(active.enrollment_store(), store);
         }

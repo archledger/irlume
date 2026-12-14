@@ -193,9 +193,12 @@ or prove physical camera/emitter shutdown.
 ## Model stack
 
 Seven model files ship with every package (five recognizers/landmarkers plus
-the two PAD models below). `irlumed` loads the selected models at startup
-and checks their digests against a built-in manifest. Unknown digests warn
-by default. `IRLUME_MODELS_STRICT=1` makes core verification failures
+the two PAD models below). At startup and on a post-panic rebuild, the
+Hybrid backend checks each model against the release digests for its role
+and loads the same bytes it hashed. Packaging can rename a file. Both mesh
+formats are valid for the mesh role, but a detector cannot satisfy a PAD
+checksum. A mismatch warns by default. `IRLUME_MODELS_STRICT=1` makes core
+verification failures
 startup-fatal; a rejected PAD cue instead stays unavailable without stopping
 the daemon, and affected face grants fall back to the password
 ([ADR-0019](adr/0019-fail-closed-pad-availability.md)).

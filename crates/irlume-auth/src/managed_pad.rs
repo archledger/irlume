@@ -292,7 +292,7 @@ pub(super) fn held_pair_presence_retry_kind(
 impl Engine {
     /// Test-facing entry point for [`Self::collect_concurrent_with_retry_observer`]
     /// with a no-op intermediate refusal observer.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn collect_concurrent_pending_with(
         &mut self,
         deadline: Instant,

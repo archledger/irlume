@@ -4,6 +4,7 @@
 //! No device is opened. Backend opens always return an error.
 
 use super::*;
+pub use crate::paired_processing::process_with_pair_drains;
 use std::{marker::PhantomData, rc::Rc};
 
 /// One endpoint's offered formats; roles use the production format classifier.

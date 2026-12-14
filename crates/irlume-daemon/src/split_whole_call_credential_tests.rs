@@ -3,6 +3,231 @@
 
 mod credentials {
     use super::*;
+    use irlume_camera::contracts::StreamRole;
+
+    fn interrupted_sample(
+        mut a: irlume_auth::Assessment,
+    ) -> irlume_common::Result<irlume_auth::Assessment> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        let (tx, rx) = channel();
+        let (rgb, rgb_queue) = channel();
+        let (ir, ir_queue) = channel();
+        rgb.send(StreamRole::Rgb).unwrap();
+        ir.send(StreamRole::Ir).unwrap();
+        let drain = |queue: std::sync::mpsc::Receiver<StreamRole>| {
+            let drained = tx.clone();
+            move || {
+                // Empty queues model bounded device waits. Even a worker
+                // running alone cannot exhaust 128 dequeues in two seconds.
+                match queue.recv_timeout(Duration::from_millis(25)) {
+                    Ok(role) => drained.send(role).unwrap(),
+                    Err(RecvTimeoutError::Timeout) => (),
+                    Err(RecvTimeoutError::Disconnected) => panic!("queue closed during drain"),
+                }
+                Ok(())
+            }
+        };
+        irlume_camera::test_support::process_with_pair_drains(
+            || {
+                let dequeued = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_ne!(dequeued(), dequeued(), "both queues must drain");
+                a.verdict = irlume_liveness::Verdict::Uncertain;
+                a
+            },
+            drain(rgb_queue),
+            drain(ir_queue),
+        )
+    }
+
+    // An ordinary held pair, not a split route. Reuse the arithmetic scans,
+    // private retry store, socket and software-TPM fixtures below.
+    fn managed_retry(engine: &mut irlume_auth::Engine, entry: Entry) {
+        use irlume_auth::{AuthenticationPurpose, AuthenticationWindow};
+        let sb = private_sandbox("managed-retry-delivery");
+        let ir = sb.dir.join("synthetic-ir");
+        std::fs::write(&ir, []).unwrap();
+        engine.set_devices(NO_RGB, ir.to_str().unwrap());
+        assert!(engine.ir_available());
+        let user = known_user();
+        let uid = uid_of(&user);
+        let mut enrollment = primary(&user, engine, absent_binding());
+        enrollment.camera_binding = None;
+        let secret = synthetic_secret();
+        let purpose = match entry {
+            Entry::Authenticate => AuthenticationPurpose::Verify,
+            Entry::UnsealPassword => {
+                arm(&user, &secret);
+                AuthenticationPurpose::CredentialRelease
+            }
+        };
+        let observer = UnsealObserver::install().unwrap();
+        #[derive(Clone, Copy, PartialEq)]
+        enum Case {
+            Disconnect,
+            DifferentIdentity,
+            Short,
+            Deliver,
+        }
+        use Case::*;
+        for (charge, case) in [
+            (1, Disconnect),
+            (2, DifferentIdentity),
+            (3, Short),
+            (4, Deliver),
+        ] {
+            let started = std::time::Instant::now();
+            let window = AuthenticationWindow::for_service(Some("login"));
+            let mut attempt = Some(retry_throttle::FaceAttempt::for_account(uid).unwrap());
+            let mut reply = None;
+            let mut samples = 0;
+            let interrupted = matches!(case, Disconnect | DifferentIdentity);
+            let expected = if interrupted { 8 } else { 5 };
+            let result = irlume_auth::test_support::managed_pair(
+                engine,
+                &enrollment,
+                purpose,
+                window,
+                || {
+                    if case == Short && samples == 4 {
+                        return Err(irlume_common::Error::DeadlineExpired);
+                    }
+                    samples += 1;
+                    assert!(samples <= expected, "unexpected extra capture");
+                    // A previous grant and a matching interrupted presentation
+                    // must not supply the identity for five new nonmatches.
+                    let matching = if case == DifferentIdentity {
+                        samples <= 3
+                    } else {
+                        samples == expected
+                    };
+                    let score = if matching { 0.9 } else { 0.1 };
+                    let a = sample(score, score, 0, false);
+                    if interrupted && samples == 3 {
+                        return interrupted_sample(a);
+                    }
+                    Ok(a)
+                },
+                &mut |engine, outcome| {
+                    assert!(outcome.live);
+                    assert_eq!(outcome.granted, case != DifferentIdentity);
+                    if case == DifferentIdentity {
+                        assert_eq!(outcome.kind, irlume_auth::OutcomeKind::BelowThreshold);
+                    }
+                    let retry_attempt = attempt.take().expect("only one decision");
+                    let mut completion = None;
+                    let response = match entry {
+                        Entry::Authenticate => verify_reply(
+                            engine,
+                            outcome,
+                            &user,
+                            VerifyReplyInputs {
+                                structured_errors: false,
+                                retry_attempt,
+                                shared_unlock: None,
+                                window,
+                                convenience: false,
+                                started,
+                                peer_uid: 0,
+                            },
+                            &mut completion,
+                        ),
+                        Entry::UnsealPassword => unseal_reply(
+                            engine,
+                            outcome,
+                            &user,
+                            window,
+                            retry_attempt,
+                            started,
+                            &mut completion,
+                        ),
+                    };
+                    assert_eq!(is_face_grant(&response), outcome.granted);
+                    assert_eq!(completion.is_some(), outcome.granted);
+                    reply = Some(WorkerReply {
+                        response,
+                        completion,
+                        filing: None,
+                    });
+                },
+            );
+            assert_eq!(retry(&sb, &user)["budget"]["unsuccessful_requests"], charge);
+            if case == Short {
+                assert!(matches!(result, Err(irlume_common::Error::DeadlineExpired)));
+                assert_eq!(samples, 4);
+                assert!(reply.is_none() && attempt.is_some(), "no early decision");
+                continue;
+            }
+            result.unwrap();
+            assert_eq!(samples, expected, "no votes carried across the boundary");
+            let reply = reply.expect("one completed decision");
+            if case == DifferentIdentity {
+                let before = usize::from(matches!(entry, Entry::UnsealPassword));
+                assert!(!is_face_grant(&delivered(reply)));
+                assert_eq!((observer.calls(), observer.successes()), (before, before));
+                let record = retry(&sb, &user);
+                assert_eq!(record["budget"]["unsuccessful_requests"], 2);
+                assert_eq!(record["budget"]["pending"], false);
+            } else if case == Disconnect {
+                let (server, mut client) = UnixStream::pair().unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                assert_eq!(
+                    reply.respond(server).unwrap_err().kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                );
+                let mut wire = zeroize::Zeroizing::new(Vec::new());
+                client.read_to_end(&mut wire).unwrap();
+                assert!(
+                    wire.is_empty(),
+                    "no grant or credential byte after disconnect"
+                );
+                assert_eq!(retry(&sb, &user)["budget"]["unsuccessful_requests"], 1);
+                assert_eq!(retry(&sb, &user)["budget"]["pending"], true);
+            } else {
+                let response = delivered(reply);
+                match entry {
+                    Entry::Authenticate => assert!(matches!(
+                        response,
+                        Response::AuthResult {
+                            granted: true,
+                            live: true,
+                            ..
+                        }
+                    )),
+                    Entry::UnsealPassword => assert_credential(&response, &secret),
+                }
+                assert_reset(&sb, &user);
+            }
+        }
+        let unseals = if matches!(entry, Entry::UnsealPassword) {
+            2
+        } else {
+            0
+        };
+        assert_eq!((observer.calls(), observer.successes()), (unseals, unseals));
+        engine.set_devices(NO_RGB, NO_IR);
+    }
+
+    #[test]
+    fn managed_retry_delivery() {
+        let _guard = env_lock();
+        let mut engine = engine();
+        let _environment = Environment::clear();
+        let _no_tpm = irlume_core::template_key::test_support::TpmPresence::force(false);
+        managed_retry(&mut engine, Entry::Authenticate);
+    }
+
+    #[test]
+    #[ignore = "requires disposable swtpm and private devices; never host TPM"]
+    fn tpm_managed_retry_delivery() {
+        let _guard = env_lock();
+        let transport = swtpm_transport();
+        let mut engine = engine();
+        let _environment = Environment::clear();
+        std::env::set_var("IRLUME_TCTI", transport);
+        let _present = irlume_core::template_key::test_support::TpmPresence::force(true);
+        managed_retry(&mut engine, Entry::UnsealPassword);
+    }
 
     pub(super) fn swtpm_transport() -> String {
         let transport = std::env::var("IRLUME_TCTI")

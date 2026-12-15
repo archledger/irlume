@@ -183,16 +183,31 @@ cargo build --release --locked
 |---|---|
 | `crates/irlume-cli/src/`, including `crates/irlume-cli/src/cli-help.txt` | [Commands](docs/reference/COMMANDS.md); update the terminal synopsis and the relevant command details |
 | `schemas/`, CLI machine output, and doctor check IDs | [Machine API](docs/reference/MACHINE-API.md) and the generated [schema reference](docs/reference/SCHEMAS.md); update the doctor ID table when the engine adds a check |
-| Environment variable declarations and reads | The current guide that describes the variable; dated ADRs and evidence are not instructions |
+| Environment variable declarations and reads | [Configuration reference](docs/reference/CONFIGURATION.md) (or [Tracing](docs/reference/TRACING.md) for cue/IR debug vars); dated ADRs and evidence are not instructions |
 | `docs/hardware/fleet-evidence.json`, `known_control` in `crates/irlume-camera/src/ir_emitter.rs` | Generated [hardware compatibility](docs/reference/HARDWARE.md) |
 | `kcm/` | [KDE System Settings](docs/user/KCM.md) or [TUI](docs/reference/TUI.md) |
-| `packaging/`, `nix/`, `flake.nix`, `.packit.yaml` | [Setup](docs/user/SETUP.md), [platforms](docs/user/PLATFORMS.md), [NixOS](docs/user/NIXOS.md), or the relevant installation or release guide |
+| `packaging/`, `nix/`, `flake.nix`, `.packit.yaml` | [Setup](docs/user/SETUP.md), [platforms](docs/user/PLATFORMS.md), [NixOS](docs/user/NIXOS.md), or the matching user/reference guide |
+
+Keep `docs/user/*.md` short and task-focused; route technical details to their owning reference page instead of appending to quickstart or how-to guides:
+
+| Content type | Owning document |
+|---|---|
+| First-time install, enroll, wire, verify | [docs/user/SETUP.md](docs/user/SETUP.md) |
+| Keyring/KWallet/GNOME token setup; opt-in `sudo` & consent | [docs/user/KEYRING.md](docs/user/KEYRING.md), [docs/user/SUDO.md](docs/user/SUDO.md) |
+| Symptom-first troubleshooting | [docs/user/DEBUGGING.md](docs/user/DEBUGGING.md) |
+| Config files, `IRLUME_*` vars, PAD routes, IR emitter, polkit gates | [docs/reference/CONFIGURATION.md](docs/reference/CONFIGURATION.md) |
+| PAM overrides, numeric jumps (`--adjust-jumps`), reconcile units | [docs/reference/PAM-WIRING.md](docs/reference/PAM-WIRING.md) |
+| Retry budgets, cooldowns, `pam_faillock`, reset rules | [docs/reference/RETRY-ACCOUNTING.md](docs/reference/RETRY-ACCOUNTING.md) |
+| Leftover PAM/SRK manual uninstall cleanup | [docs/reference/UNINSTALL-RECOVERY.md](docs/reference/UNINSTALL-RECOVERY.md) |
+| Experimental IR-only policy & private LiteRT qualification | [docs/reference/EXPERIMENTAL-MODES.md](docs/reference/EXPERIMENTAL-MODES.md) |
+| Journal fields, bounded traces, schemas 1 to 6, `pamtester` | [docs/reference/TRACING.md](docs/reference/TRACING.md) |
 
 Regenerate with `python3 -B scripts/ci/sync-docs.py` and review the diff.
 CI runs `python3 -B scripts/ci/sync-docs.py --check` and checks paths and anchors
 offline. The same command checks current guides for unknown environment
-variables and checks that recognized parser spellings appear in the authored
-help or reference. Review changes to flag behavior and command descriptions
+variables, checks that recognized parser spellings appear in the authored
+help or reference, and rejects Unicode em dashes (`U+2014`) and banned
+terminology in curated docs. Review changes to flag behavior and command descriptions
 even when the spellings have not changed.
 For a PR touching the CLI, schemas, KCM, or packaging, update the matching
 docs or `CHANGELOG.md`. A maintainer may apply `docs-not-needed` when no

@@ -164,6 +164,8 @@ class PullRequestPolicy(unittest.TestCase):
                 self.assertEqual(rule([("M", "crates/irlume-cli/src/main.rs"), ("M", doc)]), [])
 
         packaging_split_docs = (
+            "docs/user/KEYRING.md",
+            "docs/user/SUDO.md",
             "docs/reference/CONFIGURATION.md",
             "docs/reference/PAM-WIRING.md",
             "docs/reference/UNINSTALL-RECOVERY.md",
@@ -217,6 +219,41 @@ class PullRequestPolicy(unittest.TestCase):
                 subprocess.run(["git", "-C", checkout, "checkout", "-q", "--detach", head], check=True)
                 with self.assertRaises(ValueError):
                     sysdoc.pr_policy(Path(checkout), event)
+
+
+class DocsStyle(unittest.TestCase):
+    def test_flags_em_dash_and_banned_terms_in_curated_prose_only(self):
+        sysdoc = load()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            user_doc = root / "docs/user/SETUP.md"
+            user_doc.parent.mkdir(parents=True)
+            user_doc.write_text(
+                "Good line with `irlume camera-mode` and `support bundle` inside backticks.\n"
+                "```sh\n# em dash \u2014 and log dump inside fence stay ignored\n```\n"
+                "Bad em dash \u2014 here.\n"
+                "Attach a Support Bundle or Camera Mode note.\n",
+                encoding="utf-8",
+            )
+            contrib = root / ".github/CONTRIBUTING.md"
+            contrib.parent.mkdir(parents=True)
+            contrib.write_text("Avoid a log dump or dual mode phrase.\n", encoding="utf-8")
+            adr = root / "docs/architecture/adr/0001.md"
+            adr.parent.mkdir(parents=True)
+            adr.write_text("Historical \u2014 support bundle.\n", encoding="utf-8")
+            self.assertEqual(
+                sysdoc.docs_style_problems(root),
+                [
+                    ".github/CONTRIBUTING.md:1: banned term 'dual mode'",
+                    ".github/CONTRIBUTING.md:1: banned term 'log dump'",
+                    "docs/user/SETUP.md:5: Unicode em dash U+2014",
+                    "docs/user/SETUP.md:6: banned term 'camera mode'",
+                    "docs/user/SETUP.md:6: banned term 'support bundle'",
+                ],
+            )
+
+    def test_checked_in_curated_docs_pass_style_check(self):
+        self.assertEqual(load().docs_style_problems(ROOT), [])
 
 
 if __name__ == "__main__":

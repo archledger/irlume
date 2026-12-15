@@ -17,6 +17,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Tighten `docs/reference/COMMANDS.md`, `docs/reference/TUI.md`, and
+  `docs/reference/LIMITATIONS.md` into scannable tables and focused sections,
+  document content-type routing rules in `AGENTS.md` and
+  `.github/CONTRIBUTING.md`, and enforce zero em dashes and canonical
+  terminology in curated docs through `scripts/ci/sync-docs.py --check`.
+
 - Reorganize user-facing documentation into focused quickstart, how-to,
   troubleshooting, and reference guides: split `docs/user/SETUP.md`,
   `docs/user/DISABLE.md`, and `docs/user/DEBUGGING.md` into `docs/user/KEYRING.md`,

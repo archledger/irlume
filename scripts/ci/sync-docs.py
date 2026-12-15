@@ -353,6 +353,53 @@ def unknown_environment(root, known):
     return problems
 
 
+STYLE_BANNED_TERMS = (
+    ("camera mode", re.compile(r"\bcamera\s+mode\b", re.IGNORECASE)),
+    ("dual mode", re.compile(r"\bdual\s+mode\b", re.IGNORECASE)),
+    ("log dump", re.compile(r"\blog\s+dump\b", re.IGNORECASE)),
+    ("support bundle", re.compile(r"\bsupport\s+bundle\b", re.IGNORECASE)),
+)
+STYLE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+STYLE_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+
+
+def docs_style_problems(root):
+    """Flag em dashes and banned terms in curated user, reference, security, and community docs."""
+    candidates = [p for p in (root / "README.md", root / "docs/README.md") if p.is_file()]
+    for folder in ("docs/user", "docs/reference", "docs/security"):
+        base = root / folder
+        if base.is_dir():
+            candidates.extend(base.rglob("*.md"))
+    gh_dir = root / ".github"
+    if gh_dir.is_dir():
+        candidates.extend(gh_dir.glob("*.md"))
+    paths = sorted(set(candidates), key=lambda p: p.relative_to(root).as_posix())
+
+    problems = []
+    for path in paths:
+        relative = path.relative_to(root).as_posix()
+        fence = None
+        for number, line in enumerate(read(path).splitlines(), 1):
+            match = STYLE_FENCE.match(line)
+            if match:
+                marker, rest = match[1], match[2]
+                if fence is None:
+                    if marker[0] != "`" or "`" not in rest:
+                        fence = (marker[0], len(marker))
+                elif marker[0] == fence[0] and len(marker) >= fence[1] and not rest.strip():
+                    fence = None
+                continue
+            if fence is not None:
+                continue
+            if "\u2014" in line:
+                problems.append(f"{relative}:{number}: Unicode em dash U+2014")
+            prose = STYLE_INLINE_CODE.sub(" ", line)
+            for label, pattern in STYLE_BANNED_TERMS:
+                if pattern.search(prose):
+                    problems.append(f"{relative}:{number}: banned term '{label}'")
+    return problems
+
+
 def updates(root):
     commands = root / COMMANDS
     source = root / CLI
@@ -396,7 +443,10 @@ def sync(root, check):
     undocumented = unknown_environment(root, known_environment(root))
     for problem in undocumented:
         print(f"Environment variable not found in code: {problem}", file=sys.stderr)
-    return int(bool(stale or hardware.returncode or undocumented))
+    style = docs_style_problems(root)
+    for problem in style:
+        print(f"Docs style violation: {problem}", file=sys.stderr)
+    return int(bool(stale or hardware.returncode or undocumented or style))
 
 
 def missing_pr_docs(changes, labels=()):
@@ -419,11 +469,12 @@ def missing_pr_docs(changes, labels=()):
                                    "docs/reference/INTEGRATION.md", "schemas/README.md")),
         ("KCM", ("kcm/",), ("docs/user/KCM.md", "docs/reference/TUI.md")),
         ("packaging", ("packaging/", "nix/", ".packit.yaml", "flake.nix", "flake.lock"),
-         ("packaging/README.md", "docs/user/SETUP.md", "docs/user/PLATFORMS.md", "docs/user/NIXOS.md",
-          "docs/user/DISABLE.md", "docs/user/KCM.md", "docs/reference/CONFIGURATION.md",
-          "docs/reference/PAM-WIRING.md", "docs/reference/UNINSTALL-RECOVERY.md",
-          "docs/reference/EXPERIMENTAL-MODES.md", "docs/security/REPRODUCIBILITY.md",
-          "docs/architecture/RELEASING.md", "docs/architecture/UPGRADE-VALIDATION.md")),
+         ("packaging/README.md", "docs/user/SETUP.md", "docs/user/KEYRING.md", "docs/user/SUDO.md",
+          "docs/user/PLATFORMS.md", "docs/user/NIXOS.md", "docs/user/DISABLE.md", "docs/user/KCM.md",
+          "docs/reference/CONFIGURATION.md", "docs/reference/PAM-WIRING.md",
+          "docs/reference/UNINSTALL-RECOVERY.md", "docs/reference/EXPERIMENTAL-MODES.md",
+          "docs/security/REPRODUCIBILITY.md", "docs/architecture/RELEASING.md",
+          "docs/architecture/UPGRADE-VALIDATION.md")),
     ]
 
     def matches(path, patterns):

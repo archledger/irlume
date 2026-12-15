@@ -24,7 +24,7 @@ Configuration files are root-owned. The `key=value` files allow `#` comments. Se
 | `face_sensor_policy` | Set `ir-only-experimental` to opt into experimental IR-only login. Absence selects dual RGB+IR; malformed or unreadable values fail closed to password. | dual (absent) |
 | `privileged_face_consent` | Set `0` to waive the literal `yes` confirmation on privileged services (`sudo`, `su`, `doas`, polkit). Unreadable or malformed files keep confirmation enabled. | on (`1`) |
 | `privileged_grouped_pad_evidence` | Allows privileged services to use grouped sequential or managed concurrent PAD collection and the login grace window. Any value other than `1`/`true`/`yes`/`on`, or an unreadable file, reads as off. Explicit `IRLUME_GRACE_MS` overrides the window. | on (since 0.15) |
-| `split_camera_pairs` | Set `experimental` (`sudo irlume split experimental on --yes`) to enable split camera pairs, read once at `irlumed` start. Absent, `off`, malformed, or unreadable keeps split pairs disabled with a startup warning. | off |
+| `split_camera_pairs` | Set `experimental` (`sudo irlume split experimental on --yes`) to enable split camera pairs, read once at `irlumed` start. Absent or `off` keeps split pairs disabled silently; any other value, a malformed line, or an unreadable file keeps them disabled with a startup warning. | off |
 | `allow_external_split_cameras` | Set `1` to allow split pairs on cameras not reported as `removable: fixed`. Any non-affirmative value keeps built-in only. | off |
 | `enforce_biopolicy` | Set `1` to opt into operation-class gating. | off |
 | `forbid_external_cameras` | Set `1` to restrict face authentication to cameras the kernel reports as `removable: fixed` (`removable: unknown` fails closed to password). | off |

@@ -105,7 +105,7 @@ Measured August 6–7, 2026 (USB2 `#187` session and USB3 dark room):
 | LightDM (`lightdm`, gtk/slick, X11) | Wired and exercised in the login-manager matrix |
 | `greetd` (`tuigreet`) | Wired and exercised in the login-manager matrix |
 | COSMIC (`cosmic-greeter`) | Explicit `yes` prompt, password fallback, and vendor override verified on Fedora 44 / COSMIC 1.8.0; genuine face grants unqualified; user-manager locker fails RGB-only session binding |
-| `ly` (TUI) | Detected, wired, and password fallback verified; face-first wiring is the conservative default |
+| `ly` (TUI) | Detected, wired, and password fallback verified; live face login not driven, so face-first wiring is the conservative default |
 | `polkit-1` (Bitwarden, `pkexec`) | Validated live on Bitwarden Flatpak (originally pre-v0.12 head-nod; current confirmation is typed `yes`) |
 
 <a id="not-tested-yet-reports-welcome"></a>

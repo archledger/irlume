@@ -20,11 +20,13 @@ IR camera. Enrollment stores embeddings, never images. Password fallback stays a
 
 <br>
 
-<img src="docs/assets/irlume-demo.gif" alt="irlume demo: install, guided face enrollment in the TUI, wiring the greeter and lock screen, and opt-in face-sudo" width="760">
+<img src="docs/assets/irlume-demo.gif" alt="irlume TUI walkthrough: Overview, Faces, pixel-free enrollment framing guide, TPM Password Wallet, Login and Apps wiring, Diagnostics, and More actions (F2)" width="760">
 
-<sub>Demo recorded on v0.3.0 (July 2026); the interface and flows have
-evolved since - [COMMANDS.md](docs/reference/COMMANDS.md) and [TUI.md](docs/reference/TUI.md)
-document the current ones.</sub>
+<sub>Rendered directly from the current <code>irlume tui</code> interface using
+synthetic sample data: Overview, Faces, the pixel-free enrollment framing guide,
+TPM 2.0 Password Wallet, Login &amp; Apps, Diagnostics, and <code>F2</code> More
+actions. See [TUI.md](docs/reference/TUI.md) for static screenshots and keyboard
+reference, and [COMMANDS.md](docs/reference/COMMANDS.md) for the CLI.</sub>
 
 </div>
 

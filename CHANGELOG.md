@@ -17,6 +17,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Reorganize user-facing documentation into focused quickstart, how-to,
+  troubleshooting, and reference guides: split `docs/user/SETUP.md`,
+  `docs/user/DISABLE.md`, and `docs/user/DEBUGGING.md` into `docs/user/KEYRING.md`,
+  `docs/user/SUDO.md`, and six `docs/reference/` pages (`CONFIGURATION.md`,
+  `PAM-WIRING.md`, `RETRY-ACCOUNTING.md`, `UNINSTALL-RECOVERY.md`,
+  `EXPERIMENTAL-MODES.md`, `TRACING.md`), reconcile `docs/user/PLATFORMS.md` and
+  sibling user guides against current behavior, refresh `README.md` and
+  `docs/README.md`, and register the split pages in `scripts/ci/sync-docs.py`
+  (#1558).
+
 - `irlumed` notices when a verification client such as `irlume auth test`
   disconnects without waiting for the next 250 ms check. It removes that
   client's queued request or asks the running worker to stop at its next

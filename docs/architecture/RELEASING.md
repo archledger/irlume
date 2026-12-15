@@ -96,14 +96,14 @@ CHANGELOG for each release.
   Password login and explicit administrator recovery remain available.
 - Head nod/shake gestures are removed. Follow [gesture migration](HEAD-GESTURE-REMOVAL.md).
   Typed confirmation remains the default for privileged prompts; the machine
-  owner can explicitly waive it with the documented [consent control](../user/SETUP.md).
+  owner can explicitly waive it with the documented [consent control](../user/SUDO.md#choosing-privileged-face-confirmation).
   This does not install automatic KDE face startup/cancellation integration.
 - Dual RGB+IR remains the default. Experimental IR-only is an explicit opt-in
   with stricter capture evidence and PAD requirements, not a hardware or security
   qualification. Keep its experimental limitations in the release notes.
 - Encrypted v3 template storage was already shipped in v0.11.3; do not describe
   it as a new migration. Existing sealed wallet envelopes need no conversion for
-  the helper change. See [recovery and rollback details](../user/SETUP.md) before downgrading:
+  the helper change. See [recovery and rollback details](../reference/CONFIGURATION.md#enrollment-and-recovery-authorization) before downgrading:
   an older daemon does not enforce all newer management authorization gates.
 
 ## Signed assets and publication

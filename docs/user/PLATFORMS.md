@@ -1,263 +1,121 @@
 # Platform support
 
-Support baseline: **v0.14.0**, reviewed September 19, 2026. This page separates
-implemented behavior, installation checks and attended authentication results.
-Historical validation applies to its named build and environment, not every
-later release. Inferred compatibility is labelled. If you run irlume
-anywhere not listed, an issue report with your distro, camera, and
-`irlume doctor` output (it shows your account name and an added camera's
-serial number; you may replace both) extends this page:
-https://github.com/archledger/irlume/issues/new/choose
+This page separates current shipped behavior, package install lanes, and dated hardware validation results. Recorded hardware tests apply only to the named build and environment, not every later release; inferred compatibility is marked explicitly.
 
-## v0.14.0 behavior and support boundaries
+If you run irlume on hardware or a distro not listed here, share your distro, camera, and `irlume doctor` output (you may redact your account name and any added camera serial number) via [GitHub Issues](https://github.com/archledger/irlume/issues/new/choose).
+
+<a id="v0140-behavior-and-support-boundaries"></a>
+
+## Current behavior and support boundaries
 
 | Surface | Shipped behavior | Qualification or limit |
 |---|---|---|
-| Login, lock, sudo and polkit | IR-backed face authentication on supported PAM surfaces; fingerprint is an fprintd companion | Per-desktop wiring and hardware evidence below. Face plus fingerprint means either factor, not required two-factor authentication |
-| RGB-only cameras | Face is intended only for recognized live-session screen unlock, independently of optional `biopolicy` | The shared-greeter runtime-directory check can misclassify cold login; see the unreleased correction below. Elevation, polkit and secret release refuse |
-| Start and consent | On-demand desktop empty Enter; privileged literal `yes` by default | Older/undetected GNOME and unknown greeters can use face-first; the owner can waive privileged confirmation; stale capture qualification can trigger delayed background measurement ([limits](../reference/LIMITATIONS.md)) |
-| Password and cancellation | Face refusal returns to the separate password provider; daemon deadlines and disconnect checks bound admission | No universal simultaneous password lane or Esc/typing-to-cancel during a synchronous request. Frontend lifecycle and OS `pam_faillock` remain independent ([desktop contract](DESKTOP-AUTH.md)) |
-| Stored enrollment | Primary and secondary embeddings use AES-256-GCM under the account template key on TPM hosts | v0.13.0 plaintext secondary stores migrate on the next authorized write, not install/read. No-TPM hosts and old plaintext backups remain plaintext ([storage](../security/SECURITY_AT_REST.md)) |
-| Multiple cameras | Enrolled groups with scoped scans, calibration and authorization | Exact enrolled pair required; no arbitrary RGB/IR mixing or promised automatic docking failover. Experimental IR-only is primary-only ([ADR-0024](../architecture/adr/0024-multi-camera-enrollment.md)) |
-| Login keyring and app vaults | TPM-backed GNOME/KDE keyring paths; measured Bitwarden polkit quick unlock | First vault unlock and keyring unlock are different operations. No direct KeePassXC/1Password qualification ([app integration](APP-INTEGRATION.md)) |
-| KDE settings | Shipped KCM dashboard and deep-linked TUI actions | Native privileged controls are optional future work; NixOS KCM runtime loading remains unverified and default-off ([KCM](KCM.md)) |
-| MIPI/IPU and other cameras | Census can identify unsupported pipelines | Detection is not a qualified capture/illumination backend. Usable UVC IR needs an accepted 8-bit grey stream and illumination evidence |
-| Acceleration | CPU only | GPU and NPU inference were removed before any release (ADR-0038, ADR-0039) |
+| Login, lock, `sudo`, and polkit | IR-backed face authentication on supported PAM surfaces; fingerprint works as an `fprintd` companion | Face plus fingerprint means either factor, not required two-factor authentication. |
+| RGB-only cameras | Allowed only on recognized live-session lock screens (independent of optional `biopolicy`) | Cold login, GDM (including GDM lock), `sudo`, polkit, and secret release refuse face authentication and fall back to the password provider. |
+| Start and consent | Empty Enter on supported on-demand greeters; `yes` on COSMIC and privileged prompts (`sudo`, polkit) | Older/undetected GNOME and unknown greeters can use face-first. Owners can waive privileged `yes` ([SUDO.md](SUDO.md)); `privileged_grouped_pad_evidence` runs default-on. Stale qualification can run a delayed background measurement ([LIMITATIONS.md](../reference/LIMITATIONS.md)). |
+| Password and cancellation | Face refusal returns to the password provider; daemon windows and disconnect checks bound attempts | No simultaneous password entry or universal Esc/typing cancel during a synchronous scan. OS `pam_faillock` stays independent ([DESKTOP-AUTH.md](DESKTOP-AUTH.md)). |
+| Stored enrollment | Primary and secondary embeddings use AES-256-GCM under the TPM template key | Pre-v0.14 plaintext secondary stores migrate on the next authorized write, not on install or read; older plaintext files and backups retain their earlier exposure. No-TPM hosts remain root-only plaintext ([SECURITY_AT_REST.md](../security/SECURITY_AT_REST.md)). |
+| Multiple cameras | Enrolled groups with scoped scans, calibration, and authorization | Exact enrolled pair required; no arbitrary RGB/IR mixing or automatic docking failover. Experimental IR-only resolves primary and added enrolled pairs ([ADR-0024](../architecture/adr/0024-multi-camera-enrollment.md), [ADR-0028](../architecture/adr/0028-ir-only-secondary-cameras.md)). |
+| Keyring and app vaults | TPM-backed GNOME/KDE keyring unlock; Bitwarden polkit quick unlock | First vault unlock still requires your master password. KeePassXC and 1Password are not qualified ([APP-INTEGRATION.md](APP-INTEGRATION.md)). |
+| KDE settings | Read-only KCM dashboard launching TUI actions | Native privileged GUI controls are not shipped; NixOS KCM runtime loading is unverified and off by default ([KCM.md](KCM.md)). |
+| MIPI/IPU and YUYV IR cameras | Census identifies unsupported MIPI/IPU pipelines; descriptor-attested YUYV IR supported on experimental split pairs or access-hardened IR nodes | Detection is not a capture backend. Ordinary IR requires an 8-bit grey stream and illumination evidence; YUYV-only IR requires [ADR-0031](../architecture/adr/0031-descriptor-attested-yuyv-luma-ir.md) attestation plus either experimental split-pair opt-in or an access-hardened IR node (`72-irlume-ir-nodes.rules`, `#1069`). |
+| Inference acceleration | CPU only | GPU and NPU inference were removed before any release ([ADR-0038](../architecture/adr/0038-remove-gpu-inference.md), [ADR-0039](../architecture/adr/0039-remove-npu-inference.md)). |
 
-## Unreleased: RGB-only shared-greeter admission
+<a id="unreleased-rgb-only-shared-greeter-admission"></a>
 
-The current source no longer infers unlock purpose from `/run/user/<uid>`.
-Dedicated locker services keep their existing policy. For `cosmic-greeter`,
-RGB-only face requires the requesting process itself to belong to the selected
-user's active, local graphical logind session. The process/session binding is
-checked again before a grant is delivered. Missing or ambiguous session evidence
-uses password fallback.
+## RGB-only shared-greeter admission
 
-GDM's separate worker does not expose a qualified transaction-purpose binding
-through Irlume's current protocol. **RGB-only GDM requests now use the password,
-including GDM screen unlock.** Other ambiguous greeter services also refuse
-RGB-only verification. IR-backed authentication retains its existing policy.
-This source change has camera-free daemon/PAM coverage. In the named Fedora
-44/COSMIC 1.8.0 desktop check, the locker runs under the user manager and has no
-logind session for its PID. That shape falls back rather than borrowing the
-user's active Wayland session. See the
-[request-purpose evidence](../research/2026-09-20-shared-greeter-purpose.md) and
-[live frontend results](../research/2026-09-21-cosmic-frontend.md).
+irlume does not infer lock-screen unlock from `/run/user/<uid>`. Dedicated locker services keep their existing policy, while shared greeters require strict session binding:
 
-The unreleased COSMIC on-demand prompt now asks for `yes` to select face, or a
-password to use the password provider. Upstream ignores empty Enter, so the
-previous empty-selection recipe could not initiate face authentication on 1.8.0.
-Real-PAM and live GUI checks cover initiation and password fallback; genuine face
-grants remain unqualified. See [the desktop flow](DESKTOP-AUTH.md).
+- **GDM:** GDM's separate worker does not expose a qualified transaction-purpose binding over irlume's current protocol. **RGB-only GDM requests always fall back to password, including GDM screen unlock.** IR-backed authentication keeps its normal policy.
+- **COSMIC (`cosmic-greeter`):** RGB-only face requires the requesting PID to belong to the user's active local graphical `logind` session, verified again before grant delivery. In the Fedora 44 / COSMIC 1.8.0 check, the locker runs under the user manager without a `logind` session for its PID and therefore falls back to password.
+- **COSMIC on-demand prompt:** `cosmic-greeter` ignores empty Enter, so on-demand wiring shows a hidden `Password or yes for face:` prompt. Initiation and password fallback are verified; genuine face grants on COSMIC remain unqualified (see [request-purpose evidence](../research/2026-09-20-shared-greeter-purpose.md) and [COSMIC frontend checks](../research/2026-09-21-cosmic-frontend.md)).
 
 ## Install lane per distro
 
-| Distro | Lane | Notes |
+All packaged lanes are `x86_64` only today (the arm64 blocker is ONNX Runtime + rebuild validation, not application code).
+
+| Distro | Package lane | Notes |
 |---|---|---|
-| Fedora, current stable releases + rawhide | Copr `archledger/irlume` (`dnf copr enable` + `dnf install irlume`) | SELinux module ships as the `irlume-selinux` subpackage |
-| Ubuntu, current LTS | PPA `ppa:archledger/irlume` | the PPA carries the current LTS only |
-| Debian 12+, Ubuntu derivatives (Mint, Pop!\_OS, Zorin, elementary), older Ubuntu LTS | `.deb` from [Releases](https://github.com/archledger/irlume/releases) | needs glibc 2.35+; the package refuses anything older |
-| Arch | AUR package [`irlume`](https://aur.archlinux.org/packages/irlume) | builds from the signed release tag; models come from the models-v1 release |
-| NixOS | `nixosModules.irlume` from this flake | declarative daemon + PAM wiring (`irlume login enable` and `disable` refuse there), login password keyring unlock only, see [NIXOS.md](NIXOS.md) |
-| anything else | from source | see [DEVELOPMENT.md](../architecture/DEVELOPMENT.md); Rust 1.88+, onnxruntime 1.24+ |
+| Fedora (current stable + Rawhide) | Copr `archledger/irlume` (`dnf copr enable` + `dnf install irlume`) | SELinux policy ships as `irlume-selinux`. |
+| Ubuntu (current LTS: 26.04) | PPA `ppa:archledger/irlume` | Current LTS only. |
+| Debian 12+, Ubuntu 22.04/24.04, Mint, Pop!_OS, Zorin, elementary | Universal `.deb` from [Releases](https://github.com/archledger/irlume/releases) | Requires glibc 2.35+. |
+| Arch | AUR [`irlume`](https://aur.archlinux.org/packages/irlume) | Builds from the signed release tag; weights come from `models-v1`. |
+| NixOS | `nixosModules.irlume` flake module | Declarative daemon and PAM wiring (`login enable`/`disable` refuse); login-password keyring unlock only ([NIXOS.md](NIXOS.md)). |
+| Other Linux | From source | Rust 1.88+ and ONNX Runtime 1.24+ ([DEVELOPMENT.md](../architecture/DEVELOPMENT.md)). |
 
-`scripts/install.sh` used to add the PPA on every Ubuntu release before falling back
-to the `.deb`. On a release the PPA has no Release file for, such as 22.04, every
-`apt update` then fails with `does not have a Release file`. To remove it:
-`sudo add-apt-repository --remove ppa:archledger/irlume`. `irlume update` says so where
-it finds that entry, and `irlume uninstall` removes it.
-
-Every lane is x86_64 only today (Copr chroots, PPA, `.deb`, and the AUR
-`arch=` line all say so).
+If an older `install.sh` run left the Ubuntu PPA configured on an unsupported Ubuntu release (such as 22.04), `apt update` fails with `does not have a Release file`. Remove it with `sudo add-apt-repository --remove ppa:archledger/irlume` (`irlume update` flags this and `irlume uninstall` cleans it up).
 
 ## Nightly channel
 
-Builds of `main`, for trying a fix before the next release
-([ADR-0037](../architecture/adr/0037-nightly-channel.md)). Each build is a commit that passed
-the required checks; none has had the release checks (the install matrix, the
-upgrade and rollback transactions, hardware qualification), and none carries
-an SBOM, VEX or SLSA provenance ([VERIFY.md](../security/VERIFY.md) covers release assets
-only). A nightly build can break face login or its PAM wiring on a given
-machine; the password always works, as with any irlume build.
+Nightly packages track `main` so you can test fixes before the next release ([ADR-0037](../architecture/adr/0037-nightly-channel.md)). Nightly builds pass CI checks but skip release gates (install matrix, upgrade/rollback tests, hardware qualification) and carry no SBOM, VEX, or SLSA provenance. They can break face login; your password stays unaffected.
 
-| Distro | Lane | Updates | Back to releases |
+| Distro | Install nightly | Update | Return to stable release |
 |---|---|---|---|
-| Fedora | Copr `archledger/irlume-nightly`: `sudo dnf copr enable archledger/irlume-nightly && sudo dnf install irlume` | every merge to `main`, once Copr has built it: `sudo dnf upgrade --refresh irlume` | `sudo dnf copr disable archledger/irlume-nightly && sudo dnf copr enable archledger/irlume && sudo dnf distro-sync --skip-unavailable irlume irlume-selinux irlume-kcm` (each subpackage requires the exact `irlume` version, so the installed ones move with it) |
-| Arch | AUR [`irlume-git`](https://aur.archlinux.org/packages/irlume-git) (and `irlume-kcm-git`): `yay -S irlume-git` | `yay -Syu --devel` (or `paru -Syu --devel`) rebuilds from `main` | `yay -S irlume`, with `irlume-kcm` in the same command when `irlume-kcm-git` is installed |
-| Ubuntu 26.04 | PPA [`ppa:archledger/irlume-nightly`](https://launchpad.net/~archledger/+archive/ubuntu/irlume-nightly): `sudo add-apt-repository ppa:archledger/irlume-nightly && sudo apt install irlume` | at most once a day, when `main` moved, once Launchpad has built it: `sudo apt update && sudo apt install --only-upgrade irlume` | `sudo add-apt-repository --remove ppa:archledger/irlume-nightly && sudo add-apt-repository ppa:archledger/irlume && sudo apt install --allow-downgrades irlume/resolute`, with `irlume-kcm/resolute` in the same command when `irlume-kcm` is installed |
+| Fedora | `sudo dnf copr enable archledger/irlume-nightly && sudo dnf install irlume` | `sudo dnf upgrade --refresh irlume` (every `main` merge) | `sudo dnf copr disable archledger/irlume-nightly && sudo dnf copr enable archledger/irlume && sudo dnf distro-sync --skip-unavailable irlume irlume-selinux irlume-kcm` |
+| Arch | `yay -S irlume-git` (optional `irlume-kcm-git`) | `yay -Syu --devel` or `paru -Syu --devel` | `yay -S irlume` (include `irlume-kcm` if installed) |
+| Ubuntu 26.04 | `sudo add-apt-repository ppa:archledger/irlume-nightly && sudo apt install irlume` | `sudo apt update && sudo apt install --only-upgrade irlume` (at most daily) | `sudo add-apt-repository --remove ppa:archledger/irlume-nightly && sudo add-apt-repository ppa:archledger/irlume && sudo apt install --allow-downgrades irlume/resolute` (include `irlume-kcm/resolute` if installed) |
 
-Enable the nightly lane alone: it carries a build at least as new as the
-latest release within a day of it, when the nightly of the release's tag
-builds. A nightly version sorts after the release
-it follows and before the next one, so with both lanes enabled the package
-manager installs the newer build, which right after a release can be the
-release itself until the nightly of its tag arrives. The Copr build keeps the release's `Version` with a
-`Release` naming the build time and commit; `irlume-git` reads as
-`0.15.0.r139.g3c162b83` (139 commits after v0.15.0), and the PPA's build
-as `0.15.0+git139.g3c162b83-0ppa1~resolute1`. `irlume doctor`'s
-`install-origin` names the nightly lane and its package version, and
-`irlume update` on a nightly lane upgrades through it whatever the latest
-release. No aarch64 build exists yet; the blocker is an
-arm64 onnxruntime + rebuild validation, not anything in the code.
+Enable only the nightly lane if you want nightly updates. Nightly versions sort after the latest tag and before the next release (`0.15.0.r139.g3c162b83` on AUR, `0.15.0+git139.g3c162b83-0ppa1~resolute1` on PPA). `irlume doctor` (`install-origin`) and `irlume update` detect and follow the active nightly lane automatically.
 
 ## Release upgrade validation
 
-Package builds and clean-install checks do not establish upgrade or rollback
-behavior. Follow [Package upgrade and rollback validation](../architecture/UPGRADE-VALIDATION.md)
-for the disposable Debian/Ubuntu, Arch, and Fedora guest procedure, authentication
-checks, recovery steps, and evidence limits. A passing package transaction does
-not extend the hardware or login-manager qualification described below.
+Clean-install checks do not prove upgrade or rollback safety. Follow [Package upgrade and rollback validation](../architecture/UPGRADE-VALIDATION.md) for the disposable Debian/Ubuntu, Arch, and Fedora guest procedure. A passing package upgrade does not extend the hardware qualification below.
 
 <a id="validated-on-real-hardware"></a>
 
 ## Recorded hardware and installation validation
 
-The September 17 attended results and September 19 release checks are
-summarized in the [dated validation record](../validation/2026-09-19-support-baseline.md).
-The generated [hardware matrix](../reference/HARDWARE.md) retains its older measurements;
-those dates are not the ceiling of the newer attended evidence.
+Baseline hardware review: **v0.14.0, reviewed September 19, 2026** (summarizing September 17 attended results and September 19 release checks in [the dated validation record](../validation/2026-09-19-support-baseline.md)). The generated [hardware matrix](../reference/HARDWARE.md) keeps earlier measurements separately; newer point releases keep per-release verification notes in release notes and `CHANGELOG.md`.
 
-| Platform | Machine / camera | Tier | What was actually exercised |
+| Platform | Machine / camera | Tier | Exercised scope |
 |---|---|---|---|
-| Fedora 44 KDE (Wayland) | ASUS Zenbook S 14, integrated IR module | IR/Secure | The reference install: greeter face login (Plasma Login Manager), lock screen, face-`sudo`, TPM-sealed keyring unlock, SELinux enforcing, enrollment/liveness calibration, multi-boot journal audits |
-| Ubuntu 26.04 LTS GNOME | ThinkPad X13 Yoga G4, Chicony RGB camera + Synaptics fingerprint | Convenience | PPA install end to end, lock-screen face unlock, fingerprint companion, correct password-only refusals for login and sudo, AppArmor profile enforcing (soak-tested, zero denials) |
-| Arch | desktop, BRIO and NexiGo | IR/Secure | September 17 pre-v0.13 dual-policy grants with default PAD, camera-group churn, hotplug and scoped attack controls; September 19 v0.14 package/state-preserving upgrade and installed KCM loadtest. These are separate campaigns |
-| Debian 12 | container (no camera) | none | from-source build, `.deb` install, `irlume doctor` |
-| external IR camera | NexiGo HelloCam N930W (`3443:c803`) | IR/Secure | presentation-attack testing (photo, screen, replay denied), daemon-to-password fallback end to end |
-| external IR camera | Logitech Brio 4K (046d:085e) | link-dependent, see below | historical link/capture measurements plus September 17 attended sequential dual grants with default PAD and scoped print/phone refusals |
+| Fedora 44 KDE (Wayland) | ASUS Zenbook S 14, integrated IR | IR/Secure | Reference install: `plasmalogin` greeter, lock screen, face-`sudo`, TPM keyring unlock, SELinux enforcing, calibration, multi-boot audits |
+| Ubuntu 26.04 LTS GNOME | ThinkPad X13 Yoga G4, Chicony RGB + Synaptics fingerprint | Convenience | PPA install, lock-screen unlock, fingerprint companion, password-only login/`sudo` refusals, AppArmor enforcing (zero denials) |
+| Arch | Desktop, Logitech BRIO + NexiGo N930W | IR/Secure | Sept 17 pre-v0.13 dual grants with default PAD, camera churn, hotplug, attack controls; Sept 19 v0.14 upgrade and KCM loadtest (separate campaigns) |
+| Debian 12 | Container (no camera) | None | Source build, `.deb` install, `irlume doctor` |
+| External IR | NexiGo HelloCam N930W (`3443:c803`) | IR/Secure | Photo, screen, and replay PAD denials; daemon-to-password fallback |
+| External IR | Logitech BRIO 4K (`046d:085e`) | Link-dependent | Historical USB2/USB3 link measurements plus Sept 17 sequential dual grants with default PAD and scoped print/phone refusals |
 
 ### Logitech Brio 4K: capability depends on the USB link
 
-Measured 2026-08-07 (USB3 host, dark room) and 2026-08-06 (USB2 host, the
-#187 session):
+Measured August 6–7, 2026 (USB2 `#187` session and USB3 dark room):
 
-- **The IR emitter fires only on a USB3 link.** On USB3 it strobes on
-  alternate frames from bare STREAMON after a cold re-enumeration, with no
-  extension-unit write (dark-phase frame mean 0.6, lit-phase 126 to 224 in
-  an ambient-IR-free room). On a USB2 link the same model never strobes,
-  so secure-tier authentication there works only when the environment
-  supplies infrared.
-- **Held dual streams fail on BOTH links.** With the IR stream armed, RGB
-  delivers zero frames and dies with QBUF EINVAL (USB2: `Failed to
-  resubmit video URB`; USB3: immediate EINVAL, three of three probe
-  rounds). Sequential capture works on both.
-- The IR sensor answers 340x340 GREY at ~19 fps regardless of the
-  requested size.
-
-Those August link measurements remain scoped to their tested connections.
-Later BRIO sequential dual-policy authentication with the shipped default-PAD
-configuration succeeded in the September 17 pre-v0.13 workstream, including
-scoped print/phone refusals and hotplug recovery. See the [newer record](../validation/2026-09-19-support-baseline.md).
-This does not establish USB2 dark-room support, every BRIO firmware/link, or a
-fresh v0.14.0 attended qualification campaign.
+- **USB3 required for IR emitter:** On USB3, the emitter strobes on alternate frames after cold re-enumeration with no extension-unit write (dark mean `0.6`, lit `126` to `224`). On USB2, the emitter never strobes, so secure auth works only with external ambient IR.
+- **Historical dual-stream note:** In the August probe, held dual streams failed with `QBUF EINVAL` on both links while sequential capture succeeded on both. The IR sensor delivers `340x340 GREY` at ~19 fps regardless of requested size.
+- Later September 17 sequential dual-policy authentication with default PAD succeeded on USB3 (see [the validation record](../validation/2026-09-19-support-baseline.md)); this does not qualify USB2 dark-room use or every BRIO firmware revision.
 
 ### Buying an external camera: what the model name does not tell you
 
-**The NexiGo N930W name does not identify one camera design.** The HelloCam
-measured by this project is `3443:c803` and carries an IR sensor. A prior survey
-identified `3443:930d` as an RGB-only 60fps N930W, but two `3443:930d` units
-with a 640x360 GREY IR stream are on record: the one #449 reports, which works
-with Windows Hello, and the one whose descriptor and `irlume ir-setup` output
-are recorded in #1311. irlume has a built-in emitter control for that ID. It
-writes that control when an IR stream opens only if the device has one
-configuration and the open node's own function carries the Microsoft
-camera-control unit that advertises it; `IRLUME_IR_EMITTER` (an override or
-`off`) and a control saved by `ir-setup` come first. Do not infer the sensor or
-emitter capability from the box or USB ID alone. Check the nodes with
-`irlume doctor`, and inspect an unrecognised emitter with
-`sudo irlume ir-setup --dry-run` before allowing any write.
-
-More generally, a camera advertised as "Windows Hello compatible" is not
-evidence of anything irlume can use. Microsoft's own implementation guide
-describes three arrangements: RGB-only, IR-only, and one camera carrying both.
-Only the last, or a paired RGB and IR pair inside one physical device, gives a
-secure tier. What to check before trusting a camera:
-
-- It presents a node advertising a GREY or Y-family format, not only YUYV and
-  MJPEG. `irlume doctor` reports what each node advertises.
-- The node count tells you nothing. A simple RGB plus IR camera commonly shows
-  four `/dev/video*` entries, two of them image nodes and two secondary, and
-  more elaborate devices show more. Never select by number; irlume selects by
-  advertised format and device topology, and so should you when reading `lsusb`
-  output.
-- The emitter is the part most likely to be missing. irlume discovers it
-  through the Microsoft camera extension unit where present, and `irlume
-  ir-setup` covers the rest, but a camera whose vendor exposes no control at all
-  can still capture IR only when the room supplies infrared.
-
-Two models turn up often in searches and are **not** recommendable on current
-evidence: the Dell UltraSharp WB7022 and the Lenovo 510 / Performance FHD. Both
-are documented by their vendors as Hello cameras and both plausibly work, but
-neither has a public, reproducible Linux report pairing an IR stream with a
-working emitter, and neither has been measured here. Absence of a report is not
-a verdict against them; it is a reason not to spend money on this project's
-say-so.
-
-The first cross-distro survey (build, daemon, PAM plan, tier detection on
-Arch and Ubuntu) is written up in
-[cross-distro/2026-07-01-arch-ubuntu-survey.md](../cross-distro/2026-07-01-arch-ubuntu-survey.md).
-
-One caveat for cameras not listed: recognition calibrates per enrollment, but
-the liveness cue floors were tuned on the Zenbook and NexiGo modules
-([DEBUGGING.md](DEBUGGING.md) covers reading the cue values if a different
-module misbehaves).
+- **Model names cover multiple hardware revisions.** For example, the tested NexiGo HelloCam N930W is `3443:c803`, whereas `3443:930d` includes both RGB-only units and `640x360 GREY` IR units (`#449`, `#1311`). irlume includes a built-in emitter rule for `3443:930d` guarded by single-configuration and Microsoft XU descriptor checks (`IRLUME_IR_EMITTER` and `ir-setup` override it). Always verify nodes with `irlume doctor` and inspect unknown emitters with `sudo irlume ir-setup --dry-run` before allowing writes.
+- **"Windows Hello compatible" is not enough.** Microsoft allows RGB-only, IR-only, and combined RGB+IR designs. Check for a `GREY` or `Y`-family format in `irlume doctor`, do not guess from `/dev/video*` node counts, and verify emitter control availability.
+- **Unmeasured popular models:** Dell UltraSharp WB7022 and Lenovo 510 / Performance FHD have no reproducible Linux IR+emitter reports here yet, so do not purchase them on this project's say-so.
+- **Cue calibration note:** Recognition calibrates per enrollment, while liveness cue floors were tuned on Zenbook and NexiGo modules (see [Per-camera cue tuning](../reference/TRACING.md#per-camera-cue-tuning-and-ir-debug-variables)). The initial Arch/Ubuntu survey lives in [the cross-distro survey](../cross-distro/2026-07-01-arch-ubuntu-survey.md).
 
 ## Login managers
 
-On-demand wiring generally uses an empty password and Enter to trigger the camera.
-Unreleased COSMIC support uses the explicit `yes` prompt described above.
-`irlume login enable` selects a recipe for the detected login manager; some
-compatibility paths remain face-first. Check the planned PAM changes rather
-than assuming every desktop has the same prompt or cancellation behavior.
+`irlume login enable` selects a PAM recipe for your detected login manager. Most modern greeters use on-demand empty Enter (`yes` on COSMIC); older or undetected stacks can use face-first compatibility wiring. Preview the plan before applying.
 
 | Login manager | Status |
 |---|---|
-| Plasma Login Manager (plasmalogin) | validated live on hardware, daily-driven |
-| KDE lock screen | validated live on hardware, daily-driven |
-| GDM | on-demand for detected GNOME 46+; measured on 50, inferred for 46–49. Older or undetected GNOME receives face-first wiring |
-| SDDM | wired and exercised in the login-manager matrix |
-| LightDM (gtk and slick greeters, X11) | wired and exercised in the login-manager matrix |
-| greetd (tuigreet) | wired and exercised in the login-manager matrix |
-| COSMIC greeter | unreleased explicit-yes prompt and password fallback checked on Fedora 44/COSMIC 1.8.0; vendor-only PAM override covered. Genuine face grants remain unqualified; the observed user-manager locker placement cannot satisfy RGB-only session binding |
-| ly (TUI) | wired and validated on a real `ly` install: detected, wired, password fallback confirmed. The greeter's own login was not driven, so the face-first wiring it gets is the conservative default rather than a measured choice |
-| polkit-1 (app prompts: Bitwarden, pkexec) | validated live (pre-0.12.0 via the then-current head-nod approval; today's confirmation is the typed `yes` field): Bitwarden flatpak biometric unlock approved |
+| Plasma Login Manager (`plasmalogin`) | Validated live on hardware, daily-driven |
+| KDE lock screen (`kde`) | Validated live on hardware, daily-driven |
+| GDM (`gdm-password`) | On-demand for GNOME 46+ (measured on 50, inferred for 46–49); older/undetected GNOME uses face-first |
+| SDDM (`sddm`) | Wired and exercised in the login-manager matrix |
+| LightDM (`lightdm`, gtk/slick, X11) | Wired and exercised in the login-manager matrix |
+| `greetd` (`tuigreet`) | Wired and exercised in the login-manager matrix |
+| COSMIC (`cosmic-greeter`) | Explicit `yes` prompt, password fallback, and vendor override verified on Fedora 44 / COSMIC 1.8.0; genuine face grants unqualified; user-manager locker fails RGB-only session binding |
+| `ly` (TUI) | Detected, wired, and password fallback verified; live face login not driven, so face-first wiring is the conservative default |
+| `polkit-1` (Bitwarden, `pkexec`) | Validated live on Bitwarden Flatpak (originally pre-v0.12 head-nod; current confirmation is typed `yes`) |
 
 <a id="not-tested-yet-reports-welcome"></a>
 
 ## Limited qualification and untested configurations
 
-- openSUSE (Tumbleweed or Leap): no package; from-source should work, nobody
-  has confirmed it.
-- Silverblue 44: [August 25 VM validation](../research/2026-08-25-item5-cosmic-silverblue.md)
-  covered layered installation, reboot, enforcing SELinux, writable `/etc/pam.d`
-  wiring, password fallback, disable and removal. Live face grants were not
-  exercised. Kinoite and current-release Atomic upgrade/rollback remain unqualified.
-- Ubuntu derivatives: that same report covers Pop!_OS 24.04 COSMIC `.deb`
-  installation, wired greeter password login, disable and removal, with a
-  camera-config persistence quirk. Cinnamon/Mint has separate recorded wiring
-  and live prompt validation. Neither is an all-derivative v0.14 qualification;
-  Zorin and elementary remain unconfirmed.
-- Arch derivatives (Manjaro, EndeavourOS) via the AUR package.
-- NixOS: login password keyring unlock only. The module's greeter and
-  lock-screen matrix was recorded on a NixOS VM with camera passthrough when
-  the module was added and has not been re-run since, so it is unverified (see
-  [NIXOS.md](NIXOS.md)); a face login on a physical NixOS machine has not been
-  reported.
-- Other IR cameras: an 8-bit grey format (`GREY`, `Y8`, `Y800`) is the
-  ordinary requirement, and it does not prove emitter, capture or
-  authentication support. A node that offers **only**
-  `Y16`/`Y10`/`Y12`/`NV12` is refused rather than untested: those formats
-  name no sensor ceiling, so the IR exposure check cannot run, and irlume
-  refuses instead of judging a frame it never read (#358). A YUYV-only node
-  is refused the same way unless its USB descriptor attests an IR function,
-  it is the IR side of a split pair under the experimental opt-in, and each
-  burst passes ADR-0031 §4's judgment
-  ([ADR-0031](../architecture/adr/0031-descriptor-attested-yuyv-luma-ir.md)): the format
-  read from the open camera, the session's frames, the stream's active
-  emitter and the burst's own alternation must all qualify (amendments
-  2026-10-13 and 2026-10-14); other bursts refuse. The ThinkPad T480 IR
-  camera (USB 5986:1141, #887) is the first such camera reported. Its emitter
-  write, read-back, optical D1 proof and restore now have reporter evidence,
-  with a face grant (ADR-0031, amendment 2026-10-20); broader qualification
-  remains open. Every other module in the record offers grey.
-- musl-based distros (Alpine): untested; the release binaries assume glibc.
+- **openSUSE (Tumbleweed/Leap):** No package yet; from-source build is unconfirmed.
+- **Fedora Silverblue 44:** [August 25 VM validation](../research/2026-08-25-item5-cosmic-silverblue.md) covered layered install, SELinux enforcing, `/etc/pam.d` wiring, password fallback, disable, and removal (no live face grants). Kinoite and current-release Atomic upgrades remain unqualified.
+- **Ubuntu derivatives:** Pop!_OS 24.04 COSMIC `.deb` install and Cinnamon/Mint prompt wiring have separate records (not an all-derivative qualification); Zorin and elementary remain unconfirmed.
+- **Arch derivatives:** Manjaro and EndeavourOS via AUR are community-tested only.
+- **NixOS:** Login-password keyring unlock only; VM greeter matrix from initial module landing has not been re-run against current nixpkgs, and physical-hardware face login is unreported ([NIXOS.md](NIXOS.md)).
+- **Non-8-bit IR formats (`Y16`, `Y10`, `Y12`, `NV12`):** Refused explicitly (`#358`) because they expose no sensor ceiling for IR exposure checks. YUYV-only IR cameras (such as ThinkPad T480 `5986:1141`, `#887`) require descriptor attestation, per-burst [ADR-0031](../architecture/adr/0031-descriptor-attested-yuyv-luma-ir.md) checks, and either experimental split-pair opt-in or an access-hardened IR node (`72-irlume-ir-nodes.rules`, `#1069`; reporter-evidenced grant on T480; broader qualification stays open).
+- **musl distros (Alpine):** Untested; release binaries target glibc.

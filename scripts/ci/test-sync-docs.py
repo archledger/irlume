@@ -147,6 +147,32 @@ class PullRequestPolicy(unittest.TestCase):
         self.assertEqual(rule(changes), ["CLI", "schemas"])
         self.assertEqual(rule([("M", "packaging/README.md")]), [])
 
+    def test_split_user_and_reference_docs_satisfy_matching_scopes(self):
+        rule = load().missing_pr_docs
+        cli_split_docs = (
+            "docs/user/KEYRING.md",
+            "docs/user/SUDO.md",
+            "docs/reference/CONFIGURATION.md",
+            "docs/reference/PAM-WIRING.md",
+            "docs/reference/RETRY-ACCOUNTING.md",
+            "docs/reference/UNINSTALL-RECOVERY.md",
+            "docs/reference/EXPERIMENTAL-MODES.md",
+            "docs/reference/TRACING.md",
+        )
+        for doc in cli_split_docs:
+            with self.subTest(scope="CLI", doc=doc):
+                self.assertEqual(rule([("M", "crates/irlume-cli/src/main.rs"), ("M", doc)]), [])
+
+        packaging_split_docs = (
+            "docs/reference/CONFIGURATION.md",
+            "docs/reference/PAM-WIRING.md",
+            "docs/reference/UNINSTALL-RECOVERY.md",
+            "docs/reference/EXPERIMENTAL-MODES.md",
+        )
+        for doc in packaging_split_docs:
+            with self.subTest(scope="packaging", doc=doc):
+                self.assertEqual(rule([("M", "packaging/debian/nfpm.yaml"), ("M", doc)]), [])
+
     def test_git_diff_uses_the_pr_merge_parent_not_branch_history(self):
         sysdoc = load()
         with tempfile.TemporaryDirectory() as work:

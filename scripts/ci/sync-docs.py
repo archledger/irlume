@@ -409,14 +409,20 @@ def missing_pr_docs(changes, labels=()):
     scopes = [
         ("CLI", ("crates/irlume-cli/src/", "crates/irlume-cli/tests/", "crates/irlume-cli/Cargo.toml"),
          ("docs/reference/COMMANDS.md", "docs/reference/TUI.md", "docs/reference/MACHINE-API.md",
-          "docs/reference/INTEGRATION.md", "docs/user/SETUP.md", "docs/user/DISABLE.md",
-          "docs/user/DEBUGGING.md", "docs/user/DESKTOP-AUTH.md")),
+          "docs/reference/INTEGRATION.md", "docs/reference/CONFIGURATION.md",
+          "docs/reference/PAM-WIRING.md", "docs/reference/RETRY-ACCOUNTING.md",
+          "docs/reference/UNINSTALL-RECOVERY.md", "docs/reference/EXPERIMENTAL-MODES.md",
+          "docs/reference/TRACING.md", "docs/user/SETUP.md", "docs/user/KEYRING.md",
+          "docs/user/SUDO.md", "docs/user/DISABLE.md", "docs/user/DEBUGGING.md",
+          "docs/user/DESKTOP-AUTH.md")),
         ("schemas", ("schemas/",), ("docs/reference/SCHEMAS.md", "docs/reference/MACHINE-API.md",
                                    "docs/reference/INTEGRATION.md", "schemas/README.md")),
         ("KCM", ("kcm/",), ("docs/user/KCM.md", "docs/reference/TUI.md")),
         ("packaging", ("packaging/", "nix/", ".packit.yaml", "flake.nix", "flake.lock"),
          ("packaging/README.md", "docs/user/SETUP.md", "docs/user/PLATFORMS.md", "docs/user/NIXOS.md",
-          "docs/user/DISABLE.md", "docs/user/KCM.md", "docs/security/REPRODUCIBILITY.md",
+          "docs/user/DISABLE.md", "docs/user/KCM.md", "docs/reference/CONFIGURATION.md",
+          "docs/reference/PAM-WIRING.md", "docs/reference/UNINSTALL-RECOVERY.md",
+          "docs/reference/EXPERIMENTAL-MODES.md", "docs/security/REPRODUCIBILITY.md",
           "docs/architecture/RELEASING.md", "docs/architecture/UPGRADE-VALIDATION.md")),
     ]
 

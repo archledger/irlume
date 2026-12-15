@@ -67,14 +67,14 @@ SCRIPT_ENV_USE = tuple(re.compile(pattern) for pattern in (
 
 # These handlers are not covered by the public synopsis. Their names are
 # pinned here so a newly added public parser does not inherit the exception.
-DEV_MAIN_FUNCTIONS = {
+DEV_TOOLS_FUNCTIONS = {
     "calcapture", "capture", "engine", "enrolldev", "eval", "farbench", "genuine",
     "irbench", "liveness_probe", "normprobe", "selftest_align", "verify",
 }
 PRIVATE_OPTIONS = {
     # Preview is explicitly refused, not part of the accepted argument list.
     ("machine.rs", "valid_auth_test_args", "--preview"),
-    ("main.rs", "set_cameras_request", "--expected-camera"),
+    ("enroll_cmd.rs", "set_cameras_request", "--expected-camera"),
     ("pamwire/lightdm_view.rs", "run", "--permit-module"),
     ("pamwire/lightdm_view.rs", "run", "--session-module"),
 }
@@ -93,14 +93,14 @@ SCOPED_HANDLERS = {
     ("machine.rs", "valid_profiles_list_args"): "profiles list",
     ("machine.rs", "valid_status_args"): "status",
     ("machine.rs", "valid_transaction_args"): "login rollback",
-    ("main.rs", "camera_tune"): "camera-tune",
-    ("main.rs", "doctor_wants_check"): "doctor",
-    ("main.rs", "enroll"): "enroll",
-    ("main.rs", "enrollment_camera_choice_flag"): "enroll",
-    ("main.rs", "enrollment_split_camera_choice_flag"): "enroll",
-    ("main.rs", "ir_setup"): "ir-setup",
-    ("main.rs", "profiles"): "profiles",
-    ("main.rs", "scans_flag"): "enroll",
+    ("enroll_cmd.rs", "camera_tune"): "camera-tune",
+    ("doctor/mod.rs", "doctor_wants_check"): "doctor",
+    ("enroll_cmd.rs", "enroll"): "enroll",
+    ("enroll_cmd.rs", "enrollment_camera_choice_flag"): "enroll",
+    ("enroll_cmd.rs", "enrollment_split_camera_choice_flag"): "enroll",
+    ("enroll_cmd.rs", "ir_setup"): "ir-setup",
+    ("enroll_cmd.rs", "profiles"): "profiles",
+    ("enroll_cmd.rs", "scans_flag"): "enroll",
     ("retry.rs", "valid_arguments"): "retry",
     ("sensor_policy.rs", "run"): "auth sensor preflight",
     ("split.rs", "split_request"): "split",
@@ -205,7 +205,7 @@ def cli_doc_problems(sources, authored):
                     continue
                 if spelling in documented:
                     continue
-                if ((name == "main.rs" and function in DEV_MAIN_FUNCTIONS)
+                if ((name == "dev_tools.rs" and function in DEV_TOOLS_FUNCTIONS)
                         or (name == "pad.rs" and function in {"padcapture", "padreport"})):
                     continue
                 missing.add(spelling)

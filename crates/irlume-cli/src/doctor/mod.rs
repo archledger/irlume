@@ -1,0 +1,1768 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! `irlume doctor`: system readiness diagnostics across cameras, TPM, PAM, and models.
+
+pub(crate) mod tpm;
+pub(crate) use tpm::*;
+
+use crate::*;
+
+/// What `doctor` observed about the active camera pair's capture mode. Kept as
+/// a value so the wording is decided by a pure function and tested, separately
+/// from the root check and config reads that produce it.
+pub(crate) enum CaptureModeReport {
+    /// The daemon could not resolve an exact v2 status.
+    Unreadable(String),
+    /// A verdict was measured for this pair and stored.
+    Measured(irlume_camera::CaptureMode, Option<String>),
+    /// The pair is pinned but no verdict was ever measured for it.
+    Unmeasured,
+    /// This host has no IR endpoint, so RGB+IR qualification does not apply.
+    NoIrPair,
+    /// A controlled attempt ran but could not publish authority.
+    Inconclusive(String),
+    /// `IRLUME_SEQUENTIAL_CAPTURE` is set in THIS process's environment and
+    /// decides alone, whatever is stored.
+    Overridden(bool),
+    /// A qualified concurrent context failed live in this daemon generation.
+    RuntimeDegraded(String),
+}
+
+/// The `doctor` line and machine state for a capture-mode observation.
+///
+/// Pure, so the wording of each case is tested without a camera or a config
+/// file. Every case is `Info` or `Unknown`, never `Warn`/`Fail`: a capture mode
+/// is a strategy, not a fault, and even the slower sequential mode is a correct
+/// choice for a camera that dims under concurrent capture. The point of
+/// reporting it at all is that the adaptation is otherwise silent (#100): a
+/// camera quietly parked in sequential mode forever teaches nobody that it has
+/// that fault, and a bug in irlume's own capture path would then look like
+/// normal behaviour.
+pub(crate) fn capture_mode_report_line(
+    report: &CaptureModeReport,
+) -> (crate::doctor_report::State, String) {
+    use crate::doctor_report::State;
+    use irlume_camera::CaptureMode;
+    match report {
+        CaptureModeReport::Unreadable(why) => (
+            State::Unknown,
+            format!(
+                "the daemon could not resolve v2 capture status ({why}); authentication stays \
+                 on the safe sequential fallback"
+            ),
+        ),
+        CaptureModeReport::Overridden(sequential) => (
+            State::Info,
+            format!(
+                "{}, forced by IRLUME_SEQUENTIAL_CAPTURE in the daemon environment, which \
+                 outranks durable qualification authority",
+                if *sequential {
+                    "sequential"
+                } else {
+                    "concurrent"
+                }
+            ),
+        ),
+        CaptureModeReport::Measured(CaptureMode::Sequential, reason) => (
+            State::Info,
+            // The measured range, not one end of it. 700ms is the ASUS figure,
+            // and the ASUS keeps 102% of its brightness under concurrent
+            // capture, so it is measured CONCURRENT and never reaches this
+            // line. The population that gets a sequential verdict is the
+            // NexiGo-shaped one, measured at 1.3s (#100 review).
+            format!(
+                "sequential, measured for this camera pair (RGB then IR, one after the other: \
+             0.7s to 1.3s more per capture on the modules measured for #340, and the \
+             reliable choice on a camera that dims when both sensors stream at once); reason: {}",
+                reason.as_deref().unwrap_or("unspecified")
+            ),
+        ),
+        CaptureModeReport::Measured(CaptureMode::Concurrent, _) => (
+            State::Info,
+            "concurrent, measured for this camera pair (RGB and IR captured together, the \
+             faster path)"
+                .to_string(),
+        ),
+        CaptureModeReport::Unmeasured => (
+            State::Info,
+            "not measured for this camera pair; using the safe sequential default. \
+             Run `sudo irlume camera-tune` to measure whether this camera can capture RGB \
+             and IR concurrently"
+                .to_string(),
+        ),
+        CaptureModeReport::NoIrPair => (
+            State::Info,
+            "RGB-only capture: no IR endpoint is available, so RGB+IR capture-mode \
+             qualification does not apply on this host"
+                .to_string(),
+        ),
+        CaptureModeReport::Inconclusive(reason) => (
+            State::Info,
+            format!(
+                "the last RGB+IR capture-mode measurement was inconclusive ({reason}); using \
+                 the safe sequential default. Run `sudo irlume camera-tune` under stable, lit \
+                 conditions to measure again"
+            ),
+        ),
+        CaptureModeReport::RuntimeDegraded(reason) => (
+            State::Info,
+            format!(
+                "sequential for this daemon generation after a live concurrent-pair failure \
+             ({reason}); \
+             both streams and camera handles were dropped before the sequential retry. Run \
+             `sudo irlume camera-tune` to publish fresh controlled evidence"
+            ),
+        ),
+    }
+}
+
+pub(crate) fn capture_mode_report_from_status(
+    mode: &str,
+    source: &str,
+    qualification_state: &str,
+    qualification_reason: Option<String>,
+    runtime_degradation: Option<String>,
+) -> CaptureModeReport {
+    let parsed = irlume_camera::CaptureMode::parse(mode);
+    match (source, qualification_state, parsed) {
+        ("IRLUME_SEQUENTIAL_CAPTURE", _, Some(mode)) => {
+            CaptureModeReport::Overridden(mode == irlume_camera::CaptureMode::Sequential)
+        }
+        ("runtime-health", _, _) => CaptureModeReport::RuntimeDegraded(
+            runtime_degradation.unwrap_or_else(|| "unspecified".into()),
+        ),
+        (_, "qualified_concurrent" | "measured_sequential", Some(mode)) => {
+            CaptureModeReport::Measured(mode, qualification_reason)
+        }
+        (_, "unqualified_no_authority", _) => CaptureModeReport::Unmeasured,
+        (_, "no_ir_pair", _) => CaptureModeReport::NoIrPair,
+        (_, "inconclusive", _) => CaptureModeReport::Inconclusive(
+            qualification_reason.unwrap_or_else(|| "unspecified".into()),
+        ),
+        (_, "unqualified_context_changed" | "unreadable", _) => CaptureModeReport::Unreadable(
+            qualification_reason.unwrap_or_else(|| qualification_state.into()),
+        ),
+        _ => CaptureModeReport::Unreadable("invalid daemon response".into()),
+    }
+}
+
+/// Doctor's capture-mode block: which capture strategy the active camera pair
+/// uses, and whether that was measured or is the unmeasured default.
+///
+/// Asks the daemon to resolve policy from the exact pair it owns, serialized as
+/// camera-class work. This includes process-local runtime degradation and the
+/// daemon's environment, neither of which a CLI-side config read can observe.
+/// The wording of every case is [`capture_mode_report_line`].
+pub(crate) fn report_capture_mode(report: &mut crate::doctor_report::Report) {
+    use irlume_common::{Request, Response};
+    let observed = match daemon_request(&Request::CaptureModeStatus) {
+        Ok(Response::CaptureModeStatus {
+            mode,
+            source,
+            qualification_state,
+            qualification_reason,
+            runtime_degradation,
+            ..
+        }) => capture_mode_report_from_status(
+            &mode,
+            &source,
+            &qualification_state,
+            qualification_reason,
+            runtime_degradation,
+        ),
+        Ok(Response::Error(error)) | Err(error) => CaptureModeReport::Unreadable(error),
+        Ok(other) => CaptureModeReport::Unreadable(format!("unexpected response {other:?}")),
+    };
+    let (state, detail) = capture_mode_report_line(&observed);
+    report.check_detail("capture-mode", state, detail.clone());
+    dout!(report, "[doctor] capture mode: {detail}");
+}
+
+/// Preflight diagnostics ("preparing"): discover + classify cameras, flag the
+/// privacy switch, and confirm models + ONNX Runtime are present.
+/// Certify that the polkit agent helper (polkit 126+ socket-activated,
+/// device-sandboxed unit) can still reach the irlume daemon socket. irlume is
+/// structurally immune to the sandbox that broke Howdy (it opens no camera in
+/// the PAM process, only `/run/irlume.sock`), UNLESS a unit override hides the
+/// socket path with a filesystem restriction. Best-effort, informative.
+pub(crate) fn report_polkit_sandbox(report: &mut crate::doctor_report::Report) {
+    use crate::doctor_report::State;
+    // No socket-activated helper unit → pre-126 setuid helper (runs unconfined);
+    // nothing to certify.
+    let unit = std::process::Command::new("systemctl")
+        .args(["cat", "polkit-agent-helper@.service"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let Some(unit) = unit else {
+        // No socket-activated helper: nothing to certify, and silence would make
+        // the check vanish from the machine report entirely.
+        report.check("polkit-helper-sandbox", State::Info);
+        return;
+    };
+    // If the socket-activated helper is inactive, polkit uses the setuid helper,
+    // which runs UNCONFINED: no sandbox applies, so the socket is reachable.
+    let socket_active = std::process::Command::new("systemctl")
+        .args(["is-active", "polkit-agent-helper.socket"])
+        .output()
+        .map(|o| o.stdout.starts_with(b"active"))
+        .unwrap_or(false);
+    // Directives that HIDE /run (and thus /run/irlume.sock) from the sandboxed
+    // helper. Note what is NOT here: PrivateDevices/DeviceAllow (they gate
+    // devices, not an AF_UNIX socket) and ProtectSystem=strict (it makes /run
+    // READ-ONLY, but connect() to a socket does not write the file, so the
+    // socket stays reachable). Only chroot/hide directives actually block it.
+    let hides_run = socket_active
+        && unit.lines().any(|l| {
+            let t = l.trim();
+            (t.starts_with("RootDirectory=") && !t.ends_with('='))
+                || (t.starts_with("InaccessiblePaths=") && t.contains("/run"))
+                || (t.starts_with("TemporaryFileSystem=") && t.contains("/run"))
+        });
+    if hides_run {
+        dout!(report,
+            "[doctor] ⚠ polkit helper sandbox may hide /run/irlume.sock; polkit face prompts\n     \
+             would fall back to the password. Add a drop-in exposing only the socket:\n     \
+             /etc/systemd/system/polkit-agent-helper@.service.d/irlume.conf with\n     \
+             [Service] then a BindReadOnlyPaths=/run/irlume.sock line."
+        );
+        report.check("polkit-helper-sandbox", State::Warn);
+    } else {
+        dout!(
+            report,
+            "[doctor] polkit helper sandbox: OK ✓ (irlume uses the daemon socket, not the \
+             camera, so the device sandbox that breaks Howdy does not apply)"
+        );
+        report.check("polkit-helper-sandbox", State::Pass);
+    }
+}
+
+/// `--check` turns the report into a scriptable verdict; see `Summary`.
+pub(crate) fn doctor_wants_check(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--check")
+}
+
+/// The end of a human doctor run with at least one warning or failure: the
+/// summary line, a blank line, then where to report a problem. Nothing for
+/// a run without either; `unknown` and `info` are not findings.
+pub(crate) fn doctor_closing(summary: crate::doctor_report::Summary) -> Option<String> {
+    if summary.warnings + summary.failures == 0 {
+        return None;
+    }
+    Some(format!(
+        "[doctor] summary: {} warning(s), {} failure(s). Scripts: `irlume doctor --check` exits 1 on warnings, 2 on failures.\n{}",
+        summary.warnings,
+        summary.failures,
+        crate::where_to_report::after_doctor()
+    ))
+}
+
+pub(crate) fn doctor(args: &[String]) -> std::process::ExitCode {
+    let wants_check = doctor_wants_check(args);
+    let mut report = crate::doctor_report::Report::new(crate::doctor_report::Mode::Human);
+    let run = doctor_run(&mut report, args);
+    let summary = report.summary();
+    if let Some(closing) = doctor_closing(summary) {
+        dout!(report, "{closing}");
+    }
+    if wants_check {
+        std::process::ExitCode::from(summary.check_exit_code())
+    } else {
+        run
+    }
+}
+
+/// Whether an unreadable scan entry is a deliberately hardened no-records
+/// YUYV IR node: the open was refused on permissions, the USB identity is in
+/// the table the packaged rule ships, and the node's own state reads
+/// hardened. Pure over the gathered facts so the rule is testable without a
+/// camera (Codex #1109 round 5).
+pub(crate) fn hardened_ir_node_present(
+    errno: Option<i32>,
+    usb: Option<(u16, u16)>,
+    access: irlume_camera::node_access::NodeAccess,
+) -> bool {
+    matches!(errno, Some(libc::EACCES) | Some(libc::EPERM))
+        && usb.is_some_and(|id| irlume_camera::uvc_descriptor::NO_RECORDS_YUYV_IR.contains(&id))
+        && access == irlume_camera::node_access::NodeAccess::Hardened
+}
+
+/// The `camera-nodes` verdict: a classified IR node passes, as does a
+/// deliberately hardened one (the daemon opens it as root); nothing readable
+/// at all fails; some cameras but no IR warns.
+pub(crate) fn camera_nodes_state(
+    has_ir: bool,
+    nothing_classified: bool,
+    hardened_ir_present: bool,
+) -> crate::doctor_report::State {
+    use crate::doctor_report::State;
+    if has_ir || hardened_ir_present {
+        State::Pass
+    } else if nothing_classified {
+        State::Fail
+    } else {
+        State::Warn
+    }
+}
+
+/// One scanned node's facts for `ir_node_access_rows`: its role where the
+/// scan classified it (`None` for the unreadable bucket), its USB identity
+/// where sysfs answered, its measured access state and its path.
+pub(crate) type NodeAccessFact = (
+    Option<irlume_camera::Role>,
+    Option<(u16, u16)>,
+    irlume_camera::node_access::NodeAccess,
+    String,
+);
+
+/// The `ir-node-access` rows: one per in-class device, over its candidate
+/// nodes' measured states (#1069). Candidates are the scan's classified IR
+/// nodes (`Some(Role::Ir)`) and its unreadable nodes (`None`), with their USB
+/// identities where sysfs answered; anything else never reaches a row. A
+/// device with several candidate nodes (its capture and metadata nodes share
+/// the rule) gets one row over their worst state. The rows follow `report`,
+/// as `Report::account` does: the human report names the device's nodes;
+/// `doctor --json` names the device by its USB identity alone. Pure so the
+/// wording is testable without a camera.
+pub(crate) fn ir_node_access_rows(
+    entries: Vec<NodeAccessFact>,
+    report: &crate::doctor_report::Report,
+) -> Vec<(crate::doctor_report::State, String)> {
+    use crate::doctor_report::State;
+    use irlume_camera::node_access::NodeAccess;
+    let mut devices: std::collections::BTreeMap<(u16, u16), Vec<(String, NodeAccess)>> =
+        std::collections::BTreeMap::new();
+    for (role, usb, access, path) in entries {
+        if !matches!(role, None | Some(irlume_camera::Role::Ir)) {
+            continue;
+        }
+        let Some(id) = usb else { continue };
+        if !irlume_camera::uvc_descriptor::NO_RECORDS_YUYV_IR.contains(&id) {
+            continue;
+        }
+        devices.entry(id).or_default().push((path, access));
+    }
+    let mut rows = Vec::new();
+    for (id, nodes) in devices {
+        let paths = nodes
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let worst = nodes
+            .iter()
+            .map(|(_, access)| access)
+            .max_by_key(|access| match access {
+                NodeAccess::Hardened => 0,
+                NodeAccess::Unreadable => 1,
+                NodeAccess::Shared(_) => 2,
+            })
+            .expect("a device row has at least one node");
+        let id_text = format!("{:04x}:{:04x}", id.0, id.1);
+        // The human report names the nodes; `doctor --json` names the camera
+        // by its USB identity (docs/reference/MACHINE-API.md, "Security and privacy").
+        let device = if report.human() {
+            format!("{id_text} ({paths})")
+        } else {
+            id_text
+        };
+        let (state, detail) = match worst {
+            NodeAccess::Hardened => (
+                State::Pass,
+                format!(
+                    "{device}: closed to everyone but root; the burst proof \
+                     stands without the experimental opt-in"
+                ),
+            ),
+            NodeAccess::Shared(why) => (
+                State::Warn,
+                format!(
+                    "{device}: {why}, so a non-root program can reach the \
+                     emitter control within a burst; the burst proof stays inside the \
+                     experimental split opt-in until the packaged udev rule applies (it \
+                     closes the node at the camera's next plug or boot) or an \
+                     administrator closes it"
+                ),
+            ),
+            NodeAccess::Unreadable => (
+                State::Unknown,
+                format!("{device}: the node's access state could not be read"),
+            ),
+        };
+        rows.push((state, detail));
+    }
+    rows
+}
+
+/// The worst of the per-device row states: a shared device outranks an
+/// unreadable one, which outranks a hardened one.
+pub(crate) fn ir_node_access_worst(
+    rows: &[(crate::doctor_report::State, String)],
+) -> crate::doctor_report::State {
+    use crate::doctor_report::State;
+    if rows.iter().any(|(state, _)| *state == State::Warn) {
+        State::Warn
+    } else if rows.iter().any(|(state, _)| *state == State::Unknown) {
+        State::Unknown
+    } else {
+        State::Pass
+    }
+}
+
+/// The negotiated streams against the Windows Hello minimums (#223).
+///
+/// A line, not a gate: an under-spec stream still authenticates, but a smaller
+/// face means fewer pixels behind the centre/edge ratio while a lower rate
+/// means fewer usable frames per burst. Saying so is what the user can act on;
+/// refusing would break cameras that work fine.
+///
+/// Both check ids are ALWAYS emitted, whatever this machine has: the machine
+/// API's contract is that a check never disappears because it had nothing to
+/// say, so an absent node reports Info rather than vanishing. Split from
+/// `doctor_run` so a test can drive it against chosen paths; the camera nodes
+/// come from `select_pair` at the call site.
+pub(crate) fn stream_minimum_checks(
+    report: &mut crate::doctor_report::Report,
+    rgb_node: &str,
+    ir_node: &str,
+) {
+    use crate::doctor_report::State;
+    let checks: [(
+        &str,
+        &str,
+        irlume_camera::Role,
+        &str,
+        &irlume_camera::StreamMinimum,
+    ); 2] = [
+        (
+            "ir-stream-hello-minimum",
+            "IR",
+            irlume_camera::Role::Ir,
+            ir_node,
+            &irlume_camera::HELLO_IR_MIN,
+        ),
+        (
+            "rgb-stream-hello-minimum",
+            "RGB",
+            irlume_camera::Role::Rgb,
+            rgb_node,
+            &irlume_camera::HELLO_RGB_MIN,
+        ),
+    ];
+    for (id, label, role, node, min) in checks {
+        if !std::path::Path::new(node).exists() {
+            dout!(report, "[doctor] {label} stream: no selected node");
+            report.check_detail(id, State::Info, "no selected node");
+            continue;
+        }
+        let floor = format!("{}x{}@{}fps", min.width, min.height, min.fps);
+        match irlume_camera::negotiated_stream(node, role) {
+            Ok(spec) => {
+                // Two decimals, because the floor itself is fractional
+                // (7.5fps) and a 14.9 rounded to 15 would print a value that
+                // contradicts the verdict beside it.
+                let rate = match spec.fps {
+                    Some(fps) => format!("@{fps:.2}fps"),
+                    None => String::new(),
+                };
+                let shown = format!("{}x{}{rate} {}", spec.width, spec.height, spec.fourcc);
+                match spec.meets(min) {
+                    Some(true) => {
+                        dout!(
+                            report,
+                            "[doctor] {label} stream: {shown} ✓ (Windows Hello minimum {floor})"
+                        );
+                        report.check_detail(id, State::Pass, &shown);
+                    }
+                    Some(false) => {
+                        dout!(
+                            report,
+                            "[doctor] {label} stream: {shown} ⚠ below the published Windows \
+                             Hello minimum {floor}; captures work, but expect weaker liveness \
+                             margins on this module"
+                        );
+                        report.check_detail(id, State::Warn, &shown);
+                    }
+                    None => {
+                        dout!(
+                            report,
+                            "[doctor] {label} stream: {shown}; dimensions meet the Windows \
+                             Hello minimum {floor}, the driver reports no frame rate"
+                        );
+                        report.check_detail(id, State::Info, &shown);
+                    }
+                }
+            }
+            // Could not negotiate is "could not look" (the camera may be
+            // mid-capture by the daemon), never silence and never a warn.
+            Err(e) => {
+                dout!(report, "[doctor] {label} stream: not readable now ({e})");
+                report.check_detail(id, State::Unknown, e.to_string());
+            }
+        }
+    }
+}
+
+pub(crate) fn selected_stream_minimum_checks(
+    report: &mut crate::doctor_report::Report,
+    pair: Option<(String, String)>,
+) {
+    let (rgb_node, ir_node) = pair.unwrap_or_default();
+    stream_minimum_checks(report, &rgb_node, &ir_node);
+}
+
+/// One pass over the machine. Prints the human report or stays silent and
+/// records, depending on `report`.
+/// `args` carries `--user`, which doctor reports on in eight per-user lines.
+/// Resolving with an empty slice ignored the flag silently, while
+/// `docs/reference/COMMANDS.md` documents `--user U` as a global convention.
+/// Count the VALID failure records in `faillock --user` output. The tally
+/// format is `When Type Source Valid` rows; a header-only output is zero.
+/// Pure so the parsing is unit-testable against the live incident's shape.
+pub(crate) fn count_faillock_records(text: &str) -> usize {
+    text.lines()
+        .filter(|l| {
+            let t = l.trim_end();
+            // A record row ends in the Valid column; the header ends in
+            // "Valid" itself and the tally title line ends in ':'.
+            t.ends_with(" V") || t.ends_with("\tV")
+        })
+        .count()
+}
+
+/// Report the pam_faillock tally for `user` when doctor can read it (root and
+/// the binary present). Clean emits a quiet pass; any recorded failure warns
+/// with the remedy, because above the deny threshold every password - the
+/// right one included - is refused for the unlock window and the lock screen
+/// shows only a generic failure.
+pub(crate) fn report_faillock_state(report: &mut crate::doctor_report::Report, user: &str) {
+    use crate::doctor_report::State;
+    if !is_root() {
+        return;
+    }
+    let output = match std::process::Command::new("faillock")
+        .args(["--user", user])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        // Absent binary (no pam_faillock on this box) or a refused read:
+        // nothing this check can say.
+        _ => return,
+    };
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let failures = count_faillock_records(&text);
+    if failures == 0 {
+        dout!(
+            report,
+            "[doctor] pam_faillock ({user}): no recorded failures"
+        );
+        report.check("pam-faillock", State::Pass);
+        return;
+    }
+    dout!(
+        report,
+        "  ⠿ pam_faillock ({user}): {failures} recent failed login(s) recorded. Above the \
+         deny threshold EVERY password, the correct one included, is refused until the \
+         unlock window passes - the lock screen shows that as a plain failure. Clear it: \
+         faillock --user {user} --reset"
+    );
+    report.check("pam-faillock", State::Warn);
+}
+
+/// Whether the armed keyring secret survives the next upgrade of this
+/// release. Only a release listed in `upgrade_notice` asks the daemon; every
+/// other host reports `info`. There, a GNOME keyring token warns with the
+/// step, any other answer passes, and a daemon that does not answer the
+/// metadata query or does not report the kind leaves the check `unknown`.
+/// The query is `KeyringMetadata`, which reads the envelope only: the live
+/// PCR diagnosis behind `KeyringInfo` waits on the daemon's TPM queue, and
+/// this check needs only `armed` and `kind`.
+pub(crate) fn report_keyring_os_upgrade(report: &mut crate::doctor_report::Report, user: &str) {
+    use crate::doctor_report::State;
+    const ID: &str = "keyring-os-upgrade";
+    let notice = match upgrade_notice::host_token_upgrade_notice_checked() {
+        Ok(Some(notice)) => notice,
+        // A release that was read and is not listed: nothing to check.
+        Ok(None) => {
+            report.check(ID, State::Info);
+            return;
+        }
+        // No os-release could be read: the check could not run.
+        Err(_) => {
+            report.check(ID, State::Unknown);
+            return;
+        }
+    };
+    let answer = daemon_request(&irlume_common::Request::KeyringMetadata {
+        user: user.to_string(),
+    });
+    match upgrade_notice::token_armed(&answer) {
+        Some(true) => {
+            // By name in the human report, as "this account" in the machine
+            // detail (`Report::account`).
+            let advice = notice.advice(report.account(user));
+            dout!(
+                report,
+                "[doctor] \u{26a0} {user} has a GNOME keyring token armed on {}.\n     {advice}",
+                notice.release
+            );
+            report.check_detail(ID, State::Warn, advice);
+        }
+        Some(false) => report.check(ID, State::Pass),
+        None => report.check(ID, State::Unknown),
+    }
+}
+
+/// Doctor's line for an enrolled account whose active login manager is not
+/// wired. On NixOS `irlume login enable` refuses, so it names the module.
+pub(crate) fn unwired_login_line(user: &str, nixos: bool) -> String {
+    if nixos {
+        format!(
+            "[doctor] ⚠ {user} is enrolled but no login manager is wired for face auth.\n     \
+             On NixOS the system configuration owns the PAM stacks: list the display\n     \
+             manager's PAM service under `services.irlume.pam.services` and rebuild\n     \
+             (docs/user/NIXOS.md)."
+        )
+    } else {
+        format!(
+            "[doctor] ⚠ {user} is enrolled but no login manager is wired for face auth.\n     \
+             A system update (authselect / pam-auth-update) may have regenerated the\n     \
+             PAM stacks. The irlume-reconcile.path unit re-applies this automatically\n     \
+             once login was enabled; if it persists, re-wire with:\n     \
+             sudo irlume login enable --apply"
+        )
+    }
+}
+
+/// Doctor's line when the enrolled account's login screen is one irlume keeps
+/// face off (a LightDM serving remote login screens), in place of
+/// [`unwired_login_line`]: no regeneration stripped it, and re-running
+/// `login enable` leaves it as it is.
+pub(crate) fn face_kept_off_login_line(user: &str, dm: &str) -> String {
+    format!(
+        "[doctor] ⚠ {user} is enrolled, but {dm}'s login screen has no face line: irlume\n     \
+         keeps face off it while it serves remote login screens (the {dm} note below\n     \
+         says why and how to turn that off). `irlume login enable` does not change that."
+    )
+}
+
+/// Doctor's line for an active display manager irlume has no wiring recipe
+/// for. The same condition makes the `display-manager` check a warning, so
+/// the run ends with where to report a problem (`doctor_closing`).
+pub(crate) fn unknown_display_manager_line(dm: &str) -> String {
+    format!(
+        "[doctor] ⚠ irlume has no PAM wiring recipe for the active display manager\n     \
+         '{dm}', so face login cannot be wired for it (your password still works).\n     \
+         This is usually a display manager that is new, or was renamed by an update.\n     \
+         Please report its name so we can add it; where to report is at the\n     \
+         end of this output."
+    )
+}
+
+/// Doctor's line when polkit app prompts are not wired. On NixOS `irlume
+/// login enable` refuses, so it points to docs/user/NIXOS.md instead.
+pub(crate) fn polkit_unwired_line(bitwarden_action: bool, nixos: bool) -> &'static str {
+    match (bitwarden_action, nixos) {
+        (true, false) => {
+            "[doctor] polkit app prompts: NOT wired, but Bitwarden's polkit action is installed.\n     \
+             Its biometric unlock will fall back to the password prompt. Enable with:\n     \
+             sudo irlume login enable --with-polkit --apply"
+        }
+        (true, true) => {
+            "[doctor] polkit app prompts: NOT wired, but Bitwarden's polkit action is installed.\n     \
+             Its biometric unlock will fall back to the password prompt. On NixOS the\n     \
+             system configuration owns the PAM stacks (docs/user/NIXOS.md)."
+        }
+        (false, false) => {
+            "[doctor] polkit app prompts: not wired (opt-in: sudo irlume login enable \
+             --with-polkit --apply)"
+        }
+        (false, true) => {
+            "[doctor] polkit app prompts: not wired (on NixOS the system configuration owns \
+             the PAM stacks; docs/user/NIXOS.md)"
+        }
+    }
+}
+
+pub(crate) fn report_model_runtime_checks(report: &mut crate::doctor_report::Report) {
+    use crate::doctor_report::State;
+
+    dout!(report, "[doctor] models:");
+    if commands::daemon_models_loaded() == Some(true) {
+        dout!(report, "  loaded by the daemon ✓");
+        report.check("models", State::Pass);
+    } else {
+        report.check(
+            "models",
+            if commands::REQUIRED_MODELS
+                .iter()
+                .all(|(f, env)| commands::resolve_model(f, env).is_some())
+            {
+                State::Pass
+            } else {
+                State::Fail
+            },
+        );
+        for (f, env) in commands::REQUIRED_MODELS {
+            match commands::resolve_model(f, env) {
+                Some(p) => dout!(report, "  {f}: present ✓ ({})", p.display()),
+                None => {
+                    dout!(
+                        report,
+                        "  {f}: not found; install the irlume package (or run from the repo)"
+                    )
+                }
+            }
+        }
+    }
+    let ort = std::env::var("ORT_DYLIB_PATH").unwrap_or_default();
+    report.check("ort-dylib-path", State::Info);
+    dout!(
+        report,
+        "[doctor] ORT_DYLIB_PATH: {}",
+        if ort.is_empty() {
+            "(unset)".into()
+        } else {
+            ort
+        }
+    );
+    // Which ONNX Runtime this shell would actually load, and whether it is
+    // usable. The resolver prefers a packaged copy over the system library,
+    // so a stale file at a packaged path silently outranks a healthy system
+    // install; naming the resolved candidate and its version here is what
+    // makes that visible (#187: a below-floor leftover from a previous
+    // distro's package hung the daemon, and nothing reported which library
+    // had been chosen).
+    {
+        let (candidate, verdict) = irlume_vision::runtime_resolution();
+        let source = match &candidate {
+            Some(path) => path.display().to_string(),
+            None => "system libonnxruntime.so".to_string(),
+        };
+        match verdict {
+            Ok(version) => {
+                let detail = format!("{source} ({version})");
+                report.check_detail("onnxruntime", State::Pass, &detail);
+                dout!(report, "[doctor] ONNX Runtime: {detail} ✓");
+            }
+            Err(why) => {
+                report.check_detail("onnxruntime", State::Fail, format!("{source}: {why}"));
+                dout!(
+                    report,
+                    "[doctor] ONNX Runtime: {source} UNUSABLE ✗ ({why}). The daemon \
+                     cannot load models from this; if a packaged path above is a \
+                     leftover from a previous install, remove it"
+                );
+            }
+        }
+    }
+    // The TFLite runtime the mesh runs on, probed the same way the ONNX row
+    // is: a real load in this shell, naming what resolved. The mesh has been
+    // a .tflite since #295 and a packaged daemon refuses to start without
+    // the runtime, yet no surface reported it (found by the 2026-08-12
+    // release audit through the Repair tab's same gap). The caveat both
+    // rows share: this shell is unconfined, so a load that succeeds here
+    // can still fail under the daemon's AppArmor profile.
+    {
+        use irlume_vision::tflite::{tflite_lib_candidates, tflite_runtime, TfliteUnavailable};
+        match tflite_runtime() {
+            Ok(_) => {
+                let path = tflite_lib_candidates(
+                    std::env::var(irlume_vision::tflite::TFLITE_LIB_ENV)
+                        .ok()
+                        .as_deref(),
+                    |p| p.exists(),
+                )
+                .first()
+                .map_or_else(|| "resolved".to_string(), |p| p.display().to_string());
+                report.check_detail("tflite-runtime", State::Pass, &path);
+                dout!(report, "[doctor] TFLite runtime: {path} ✓");
+            }
+            // A visible override error is an operator mistake THIS shell can
+            // see: Fail. A plain not-found is a guess about the daemon's env
+            // (the unit may set IRLUME_TFLITE_LIB), so Warn, matching the
+            // ONNX fallback row's reasoning.
+            Err(
+                e @ (TfliteUnavailable::OverrideInvalid { .. }
+                | TfliteUnavailable::OverrideFailed { .. }),
+            ) => {
+                report.check_detail("tflite-runtime", State::Fail, e.to_string());
+                dout!(
+                    report,
+                    "[doctor] TFLite runtime: UNUSABLE ✗ ({e}); fix or unset \
+                     IRLUME_TFLITE_LIB (the resolver refuses to fall through a \
+                     broken override)"
+                );
+            }
+            Err(e @ TfliteUnavailable::NotFound { .. }) => {
+                report.check_detail("tflite-runtime", State::Warn, e.to_string());
+                dout!(
+                    report,
+                    "[doctor] TFLite runtime: not loadable from this shell ⚠ ({e}). \
+                     The mesh is a .tflite, so a daemon without it does not start; \
+                     install the irlume package's runtime \
+                     (/usr/share/irlume/tflite/libtensorflowlite_c.so) or set \
+                     IRLUME_TFLITE_LIB in the irlumed unit"
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn doctor_run(
+    report: &mut crate::doctor_report::Report,
+    args: &[String],
+) -> std::process::ExitCode {
+    use crate::doctor_report::State;
+    use irlume_common::secureboot;
+    // --- platform / trust anchors ------------------------------------------
+    dout!(
+        report,
+        "[doctor] platform: {}",
+        irlume_common::platform::distro_family().as_str()
+    );
+    report.check_detail(
+        "platform",
+        State::Info,
+        irlume_common::platform::distro_family().as_str(),
+    );
+    let origin = commands::install_origin();
+    let origin_detail = commands::origin_detail(&origin);
+    dout!(report, "[doctor] install origin: {origin_detail}");
+    report.check_detail("install-origin", State::Info, origin_detail);
+    // `irlume logs debug on` persists across reboots, and while it is on the
+    // journal gets exact scores and liveness measurements.
+    match logs::debug_state() {
+        Some(true) => {
+            dout!(
+                report,
+                "[doctor] \u{26a0} debug tracing is on: {}",
+                logs::DEBUG_ACTIVE_DETAIL
+            );
+            report.check_detail("debug-tracing", State::Warn, logs::DEBUG_ACTIVE_DETAIL);
+        }
+        Some(false) => report.check("debug-tracing", State::Pass),
+        None => {
+            dout!(
+                report,
+                "[doctor] debug tracing: unknown: {}",
+                logs::DEBUG_UNKNOWN_DETAIL
+            );
+            report.check_detail("debug-tracing", State::Unknown, logs::DEBUG_UNKNOWN_DETAIL);
+        }
+    }
+    // What irlumed reads about its TPM: the CLI never opens it (irlumed alone
+    // owns the TPM), and the daemon reads with its own TPM and PCR settings.
+    // Asked once: the `tpm` check reads it too.
+    let readiness = irlume_common::client::request(&irlume_common::Request::TpmReadiness);
+    let (state, line) = tpm_check(
+        tpm_device(),
+        &user_arg(args),
+        &readiness,
+        irlume_common::client::request,
+    );
+    dout!(report, "{line}");
+    report.check("tpm", state);
+    let tpm = tpm_readiness(move |_| readiness);
+    for (id, (state, detail)) in [
+        (
+            "tpm-firmware",
+            tpm_firmware_report(
+                &tpm.identity,
+                &tpm.storage_key,
+                &tpm.storage_keys,
+                &tpm.da_exempt_key,
+            ),
+        ),
+        ("tpm-pcr-bank", pcr_bank_check(&tpm.pcr_bank)),
+        (
+            "tpm-lockout",
+            tpm_lockout_check(&tpm.lockout, &tpm.da_exempt_key),
+        ),
+        (
+            "tpm-storage-keys",
+            tpm_storage_keys_check(&tpm.da_exempt_key),
+        ),
+        // ADR-0036: irlumed's root-only TpmEndorsement request, with a
+        // budget of its own, since deriving an EK can take seconds.
+        (
+            "tpm-endorsement",
+            endorsement_check::check(
+                &endorsement_check::from_irlumed(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            ),
+        ),
+        (
+            "secure-boot-certificates",
+            certificate_rollover_check(&secureboot::certificate_rollover()),
+        ),
+        (
+            "shim-validation",
+            shim_validation_check(secureboot::shim_validation()),
+        ),
+        ("pcr7-binding", pcr7_binding_check(&read_event_log())),
+    ] {
+        let mark = match state {
+            State::Pass => " ✓",
+            State::Warn => " ⚠",
+            State::Fail => " ✗",
+            State::Unknown | State::Info => "",
+        };
+        dout!(report, "[doctor] {id}: {detail}{mark}");
+        report.check_detail(id, state, detail);
+    }
+    if !secureboot::secure_boot_present() {
+        dout!(report, "[doctor] Secure Boot: unknown (not a UEFI boot?)");
+        report.check("secure-boot", State::Unknown);
+    } else if secureboot::is_secure_boot_enabled() {
+        dout!(report, "[doctor] Secure Boot: enabled ✓");
+        report.check("secure-boot", State::Pass);
+    } else if secureboot::is_setup_mode() {
+        dout!(report,
+            "[doctor] Secure Boot: SETUP MODE ⚠ (keys not enrolled); PCR-7 binding is NOT enforcing"
+        );
+        report.check_detail("secure-boot", State::Warn, "setup mode: keys not enrolled");
+    } else {
+        dout!(
+            report,
+            "[doctor] Secure Boot: disabled ⚠ (TPM PCR-7 binding is weak; enable for trust)"
+        );
+        report.check_detail("secure-boot", State::Warn, "disabled");
+    }
+    dout!(
+        report,
+        "[doctor] boot mode: {}",
+        secureboot::detect_boot_mode().as_str()
+    );
+    report.check_detail(
+        "boot-mode",
+        State::Info,
+        secureboot::detect_boot_mode().as_str(),
+    );
+    // A control an interrupted `ir-setup` left changed on a camera. The capture
+    // path puts it back on its own, but not when the operator has set
+    // IRLUME_IR_EMITTER=off, and not while the camera is detached — which are
+    // exactly the situations someone runs `doctor` in.
+    match irlume_camera::emitter_journal::pending_summary() {
+        irlume_camera::emitter_journal::PendingSummary::None => {
+            report.check("emitter-undo-pending", State::Pass);
+        }
+        irlume_camera::emitter_journal::PendingSummary::Pending(entries) => {
+            dout!(
+                report,
+                "[doctor] IR emitter: {} camera control(s) left changed by an interrupted \
+                 setup ⚠ — {}. Reconnect the camera and authenticate, or run \
+                 `sudo irlume ir-setup`, to put them back. If irlume has reported that \
+                 its attempts ran out, shut the machine down fully and boot again: a \
+                 reboot does not cut the camera's power, and a full power-off is what \
+                 clears a stuck control on the hardware measured so far",
+                entries.len(),
+                entries.join("; ")
+            );
+            report.check_detail("emitter-undo-pending", State::Warn, entries.join("; "));
+        }
+        irlume_camera::emitter_journal::PendingSummary::Unreadable(why) => {
+            // Root-only by design, so an ordinary run lands here. Unknown, not
+            // Pass: nobody checked.
+            report.check_detail("emitter-undo-pending", State::Unknown, why);
+        }
+    }
+    // The stream store is the OTHER emitter ledger: per-stream writes whose
+    // restore did not finish. A spent applied record here refuses every new
+    // stream write, silently before #429, so a machine in that state had an
+    // emitter that never lit and no surface saying why.
+    match irlume_camera::stream_record::pending_summary() {
+        irlume_camera::emitter_journal::PendingSummary::None => {
+            report.check("emitter-stream-pending", State::Pass);
+        }
+        irlume_camera::emitter_journal::PendingSummary::Pending(entries) => {
+            // The advice splits by record state, because the recovery paths
+            // differ in kind (Codex round on #429): an APPLIED record is
+            // claimed and restored by a later authentication, while a
+            // PREPARED or unparseable one is never claimed (irlume cannot
+            // prove its write reached the camera) and only an administrator
+            // removing the named file resolves it.
+            dout!(
+                report,
+                "[doctor] IR emitter: {} stream control record(s) still pending ⚠ — {}. \
+                 A record marked 'applied' is put back by authenticating while the \
+                 control still holds irlume's value; if its restore attempts ran out, \
+                 shut the machine down fully (not a reboot) or unplug an external \
+                 camera first. A record marked 'write may not have reached the camera' \
+                 is never restored automatically, but stops blocking on its own once \
+                 the control no longer holds its bytes: shut down fully, then \
+                 authenticate once. A record that will not parse is the one case that \
+                 needs an administrator to remove the named file",
+                entries.len(),
+                entries.join("; ")
+            );
+            report.check_detail("emitter-stream-pending", State::Warn, entries.join("; "));
+        }
+        irlume_camera::emitter_journal::PendingSummary::Unreadable(why) => {
+            // Root-only by design, same as the journal store above.
+            report.check_detail("emitter-stream-pending", State::Unknown, why);
+        }
+    }
+    // Which capture strategy this camera pair runs, and whether it was measured
+    // or is the unmeasured default (#100): silent adaptation hides regressions,
+    // so name it.
+    report_capture_mode(report);
+    report.check(
+        "signed-pcr-policy",
+        if irlume_core::pcrsig::signed_policy_available() {
+            State::Pass
+        } else {
+            State::Info
+        },
+    );
+    dout!(
+        report,
+        "[doctor] signed PCR policy: {}",
+        if irlume_core::pcrsig::signed_policy_available() {
+            "systemd PCR-11 signature present; not used for new seals (it binds only what the booted OS measures)"
+        } else {
+            "none (no Tier 1 on this boot chain)"
+        }
+    );
+    // An invalid policy or one covering no firmware-measured PCR is passed
+    // over for sealing. An index from pcrlock_provisioned alone does not
+    // establish which condition made pcrlock_for_sealing reject the policy.
+    let pcrlock = (
+        irlume_core::tpm::pcrlock_provisioned(),
+        irlume_core::tpm::pcrlock_for_sealing(),
+    );
+    report.check(
+        "pcrlock",
+        if pcrlock.1.is_some() {
+            State::Pass
+        } else {
+            State::Info
+        },
+    );
+    dout!(
+        report,
+        "[doctor] pcrlock: {}",
+        match pcrlock {
+            (Some(nv), Some(_)) => format!(
+                "provisioned, NV 0x{nv:x}; an arm binds to it if it unseals on this boot (Tier 2)"
+            ),
+            (Some(nv), None) => format!(
+                "NV 0x{nv:x} reported, not eligible for new seals (invalid policy or no \
+                 firmware-measured PCR (0 to 7)); seals use the configured literal PCR policy"
+            ),
+            (None, _) =>
+                "not provisioned: seals use the literal PCR-7 policy + recovery passphrase \
+                     (re-arm/restore after firmware updates); `systemd-pcrlock make-policy` \
+                     enables Tier 2"
+                    .to_string(),
+        }
+    );
+
+    // --- cameras -----------------------------------------------------------
+    dout!(
+        report,
+        "[doctor] camera nodes (classified by pixel format):"
+    );
+    let scan = irlume_camera::scan_nodes();
+    let nodes = scan.classified.clone();
+    // Capability, not identity: a consumer is told an IR node was classified,
+    // never which device it is. The human report below still names them, since
+    // a person debugging their own machine needs the path.
+    // The verdict is unchanged by #227: a node irlume cannot read is still a
+    // node it cannot use, so "nodes present, none readable" fails exactly as
+    // "no nodes" does. What changed is that the lines below now say which.
+    // One deliberate exception (#1069, Codex round 5): a no-records YUYV IR
+    // node hardened by the packaged udev rule is unreadable to this seat-user
+    // scan BECAUSE hardening succeeded; the daemon opens it as root, so it
+    // counts as the machine's IR capability when its own state proves the
+    // hardening (refused on permissions, in the USB identity table, and
+    // reading hardened).
+    let hardened_ir_present = scan.unreadable.iter().any(|u| {
+        hardened_ir_node_present(
+            u.errno,
+            irlume_camera::uvc_descriptor::usb_ids(&u.path).ok(),
+            irlume_camera::node_access::node_access(std::path::Path::new(&u.path)),
+        )
+    });
+    report.check(
+        "camera-nodes",
+        camera_nodes_state(
+            nodes.iter().any(|(_, r)| *r == irlume_camera::Role::Ir),
+            nodes.is_empty(),
+            hardened_ir_present,
+        ),
+    );
+    // "Could not look" is not "nothing there". Reporting a /dev that would not
+    // list as a machine with no cameras is the same mistake at one level up.
+    if let Some(why) = &scan.listing_error {
+        dout!(
+            report,
+            "  ⚠ {why}; whether this machine has camera nodes is unknown"
+        );
+    } else if nodes.is_empty()
+        && scan.unreadable.is_empty()
+        && scan.mc_centric.is_empty()
+        && scan.other.is_empty()
+    {
+        dout!(report, "  (no /dev/video* nodes on this machine)");
+    }
+    // #575: the census renders every video-adjacent node and every
+    // machine-level camera fact, each line carrying the evidence its
+    // classification keyed on. The pieces this replaces (the per-node loop,
+    // the IPU/bridge fallbacks, the grouped unreadable and MC-centric
+    // lines) each told one part of the story; the census is the whole
+    // answer to "broken, unusable class, or configuration", and it comes
+    // from the same single scan the capability check above read, so doctor
+    // classifies each node exactly once.
+    for entry in irlume_camera::census::census_from(&scan) {
+        dout!(report, "  {}", irlume_camera::census::render_line(&entry));
+    }
+    dout!(report, "[doctor] {}", sensor_policy::PAIRED_SUPPORT_NOTE);
+    dout!(
+        report,
+        "[doctor] experimental split pairs: {}",
+        split::experimental_status_line()
+    );
+
+    // --- IR node access for the no-records YUYV class (#1069) --------------
+    // A descriptor-attested YUYV IR camera without per-frame illumination
+    // records proves active IR from the burst's own alternation, and that
+    // proof is complete only while no non-root program can open the node
+    // (ADR-0031, amendment 2026-10-17). Report the device's real access
+    // state: a node still carrying the seat ACL keeps the proof inside the
+    // experimental opt-in. A successfully hardened node is one this scan
+    // cannot open as the seat user, so it lands in `unreadable`, not
+    // `classified`: both buckets are searched (Codex #1109 round 1). The
+    // class membership is keyed on the USB identity table the packaged udev
+    // rule ships, so this row names exactly the cameras it covers.
+    {
+        let mut entries: Vec<NodeAccessFact> = Vec::new();
+        for (path, role) in &scan.classified {
+            entries.push((
+                Some(*role),
+                irlume_camera::uvc_descriptor::usb_ids(path).ok(),
+                irlume_camera::node_access::node_access(std::path::Path::new(path)),
+                path.clone(),
+            ));
+        }
+        for unreadable in &scan.unreadable {
+            entries.push((
+                None,
+                irlume_camera::uvc_descriptor::usb_ids(&unreadable.path).ok(),
+                irlume_camera::node_access::node_access(std::path::Path::new(&unreadable.path)),
+                unreadable.path.clone(),
+            ));
+        }
+        let rows = ir_node_access_rows(entries, report);
+        for (_, detail) in &rows {
+            dout!(report, "[doctor] IR node access: {detail}");
+        }
+        let (state, detail) = if rows.is_empty() {
+            (
+                State::Info,
+                "no descriptor-attested YUYV IR camera without per-frame illumination \
+                 records on this machine"
+                    .to_string(),
+            )
+        } else {
+            (
+                ir_node_access_worst(&rows),
+                rows.iter()
+                    .map(|(_, detail)| detail.clone())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        };
+        report.check_detail("ir-node-access", state, detail);
+    }
+
+    // --- stream vs the Windows Hello minimums (#223) -----------------------
+    {
+        // deliberate camera probe: doctor's job is to inspect the hardware,
+        // and negotiating a stream format needs the node open. Foreground and
+        // occasional, not a refresh loop, so it is not the #187 shape.
+        selected_stream_minimum_checks(report, irlume_camera::select_pair());
+    }
+
+    report_model_runtime_checks(report);
+
+    // --- pipeline stages (#276) -----------------------------------------
+    // Each stage's model CANDIDATE from this process's search order. A
+    // candidate, not a claim about the daemon: the service unit (or a
+    // drop-in) sets the daemon's own environment, which this shell cannot
+    // observe.
+    dout!(
+        report,
+        "[doctor] pipeline stages (candidate per this shell's search order):"
+    );
+    for s in models::stage_statuses() {
+        let Some(file) = s.file else { continue };
+        let id = match s.stage {
+            "detection" => "stage-detection-model",
+            "landmarks" => "stage-landmarks-model",
+            "recognition" => "stage-recognition-model",
+            other => unreachable!("file-backed stage without a check id: {other}"),
+        };
+        let (state, line) = match &s.resolved {
+            Some(c) if c.readable => (
+                State::Pass,
+                format!("{file} — {} ({})", c.origin, c.path.display()),
+            ),
+            // Present but not readable as a regular file: the daemon's
+            // fs::read of this same candidate would fail, so this is at
+            // least as bad as absent and must not report Pass.
+            Some(c) => (
+                if s.required { State::Fail } else { State::Warn },
+                format!(
+                    "{file} — {} ({}) exists but is NOT readable as a model file; \
+                     the daemon's load of it would fail",
+                    c.origin,
+                    c.path.display()
+                ),
+            ),
+            None if s.required => (
+                State::Fail,
+                format!("{file} — NOT FOUND; the daemon cannot start without it"),
+            ),
+            None => (
+                State::Warn,
+                format!("{file} — not found; detection-rescue alignment is disabled"),
+            ),
+        };
+        dout!(report, "  {}: {line}", s.stage);
+        report.check_detail(id, state, line);
+    }
+    // --- companion factors / data-at-rest ----------------------------------
+    let fp_names = irlume_fingerprint::device_names();
+    let fp = match fp_names.len() {
+        0 if irlume_fingerprint::available() => "present ✓".into(),
+        0 => "none".into(),
+        _ => format!(
+            "{} ✓ (manage with `irlume fingerprint`)",
+            fp_names.join(" + ")
+        ),
+    };
+    dout!(report, "[doctor] fingerprint reader: {fp}");
+    // The same predicate the text line above uses, and the machine `status`
+    // field beside it. `device_name()` answers "fprintd could NAME a device",
+    // which is a narrower thing than "a reader was found": a present reader that
+    // fprintd will not name printed "present ✓" in the text and "not found" in
+    // the check on the same screen, and the machine field agreed with neither.
+    report.check(
+        "fingerprint-reader",
+        if irlume_fingerprint::available() {
+            State::Pass
+        } else {
+            State::Info
+        },
+    );
+    if irlume_fingerprint::fprintd_present() {
+        // Vendor stack behind the fprint bus name: open-fprintd/python-validity
+        // answer the same D-Bus name with different failure modes (stale PPAs,
+        // resume crashes, missing RegisterDevice); name it so bug reports and
+        // remedies point at the right daemon.
+        if let Some(unit) = irlume_fingerprint::bus_owner_unit() {
+            if unit != "fprintd.service" {
+                dout!(
+                    report,
+                    "  ⚠ the fprint bus name is owned by '{unit}', not fprintd.service: a \
+                     vendor driver stack is answering; its failure modes differ from stock \
+                     fprintd"
+                );
+            }
+        }
+        // Stale device claim: pam_fprintd then fails silently and the finger
+        // prompt never appears. The dominant post-suspend fingerprint failure.
+        let user = user_arg(args);
+        if irlume_fingerprint::reader_stuck(&user) {
+            dout!(
+                report,
+                "  ⚠ the reader is held by a stale fprintd claim (finger prompts will not \
+                 appear; common after suspend/resume); fix: sudo systemctl restart fprintd"
+            );
+        }
+        // The same search path libpam uses, so a vendor-only stack is not
+        // missed by a warning whose whole job is noticing one (#208).
+        let pam_path = fingerprint::PamSearchPath::live();
+        if fingerprint::faillock_cohabits(&pam_path) {
+            dout!(
+                report,
+                "  ⚠ pam_faillock and pam_fprintd share a PAM stack: a touch-sensor misread \
+                 can burn every fingerprint retry in seconds, and each one counts toward the \
+                 account lockout. If you get locked out: faillock --user <you> --reset"
+            );
+        }
+        if fingerprint::fprintd_in_sudo(&pam_path) && fingerprint::sshd_present() {
+            dout!(
+                report,
+                "  ⚠ pam_fprintd is reachable from the sudo stack and an SSH server is \
+                 enabled: `sudo` inside an SSH session will stall for the fingerprint \
+                 timeout (up to 30s) waiting on the local reader. Consider scoping \
+                 fingerprint to login/lock services only."
+            );
+        }
+    }
+
+    // Template encryption + recovery come from the daemon (root-only store).
+    let user = user_arg(args);
+    // pam_faillock tally for this account (root-only read; the check is
+    // silently omitted for non-root and absent binaries). A tripped lock
+    // refuses even CORRECT passwords for the unlock window, and the lock
+    // screen surfaces that as a generic failure - after failed face rounds
+    // pushed the user to the password, a mistype or two can escalate into
+    // what looks like a broken password (live incident, 2026-09-17).
+    report_faillock_state(report, &user);
+    let recovery = daemon_request(&irlume_common::Request::RecoveryStatus { user: user.clone() });
+    match recovery {
+        Ok(irlume_common::Response::RecoveryStatus {
+            encrypted,
+            recovery_set,
+            key_present,
+            tpm_present,
+        }) => {
+            dout!(
+                report,
+                "[doctor] templates ({user}): {} · recovery passphrase {}",
+                match (encrypted, key_present) {
+                    (true, true) => "ENCRYPTED ✓",
+                    (true, false) => "ENCRYPTED but the TEMPLATE KEY IS MISSING (unreadable)",
+                    (false, _) => "plaintext at rest",
+                },
+                if recovery_set {
+                    "SET ✓"
+                } else if encrypted && !key_present {
+                    "not set; no backup available"
+                } else if !encrypted && !tpm_present {
+                    // Nothing to wrap: irlumed seals no template key when
+                    // it finds neither a TPM device node nor an explicit
+                    // `IRLUME_TCTI` transport (#1455, #1458).
+                    "not set (irlume finds no TPM on this host to seal a template key)"
+                } else {
+                    "not set (run `irlume recovery setup`)"
+                },
+            );
+            if encrypted && !key_present {
+                dout!(
+                    report,
+                    "[doctor] {}",
+                    crate::recovery::missing_key_advice(recovery_set)
+                );
+            }
+            report.check_detail(
+                "templates",
+                if encrypted && !key_present {
+                    State::Fail
+                } else if encrypted {
+                    State::Pass
+                } else {
+                    State::Warn
+                },
+                if encrypted && !key_present {
+                    crate::recovery::missing_key_advice(recovery_set)
+                } else {
+                    "template key observation complete"
+                },
+            );
+            report.check(
+                "recovery-passphrase",
+                if recovery_set {
+                    State::Pass
+                } else {
+                    State::Warn
+                },
+            );
+        }
+        _ => {
+            dout!(report, "[doctor] templates ({user}): unknown (daemon not reachable; run `irlume recovery status`)");
+            // Unknown, not failing: the store is root-only, so an unreachable
+            // daemon means we did not look, which is different from looking and
+            // finding plaintext.
+            report.check("templates", State::Unknown);
+            report.check("recovery-passphrase", State::Unknown);
+        }
+    }
+    // What protects the sealed secrets at rest: the keyring secret (with its
+    // policy) and the template key, against the storage irlumed reports with
+    // `SealedStorage` for its keyring and template-key directories and `/`,
+    // `/usr` and `/etc` (the CLI's own probe for an older or unreachable
+    // daemon). A TPM seal binds the boot chain, not the root filesystem, so
+    // this applies whatever tier a new seal would get (`seal_storage`). The
+    // template key's policy is not reported; whether seals use a pcrlock
+    // policy here tells which it can be.
+    let sealed = seal_storage::Sealed {
+        keyring: seal_storage::keyring_seal_for(&user, daemon_request),
+        template_key: seal_storage::template_key_sealed(&recovery),
+        pcrlock_seals: pcrlock.1.is_some(),
+    };
+    // The human line below names the account, in its prefix and in the
+    // detail; the machine detail reads "this account" (`Report::account`).
+    let (state, detail) = seal_storage::state_dir_check(report.account(&user), &sealed);
+    dout!(
+        report,
+        "[doctor] {}sealed storage ({user}): {detail}",
+        if state == State::Warn {
+            "\u{26a0} "
+        } else {
+            ""
+        }
+    );
+    report.check_detail("sealed-storage", state, detail);
+
+    // --- polkit app prompts ------------------------------------------------
+    // Apps like Bitwarden implement "biometric unlock" on Linux as a polkit
+    // prompt; wiring pam_irlume into polkit-1 is what lets a face satisfy it.
+    // Bitwarden's polkit action file doubles as the tell that the user expects
+    // biometric unlock to work (its flatpak/snap can't install it themselves).
+    // Counts both the filename Bitwarden's own setup writes AND the one snapd
+    // installs for a snap; keying on only the former made doctor tell snap users
+    // to run `bitwarden setup`, which then refuses (snapd owns that file).
+    let bitwarden_action = bitwarden::action_present();
+    // Reserved v1 check id; the retired feature has no runtime/configuration path.
+    report.check("credential-release-challenge", State::Info);
+    report.check(
+        "polkit-app-prompts",
+        match crate::pamwire::polkit_wired() {
+            Some(true) => State::Pass,
+            Some(false) => State::Info,
+            None => State::Unknown,
+        },
+    );
+    match crate::pamwire::polkit_wired() {
+        Some(true) => dout!(
+            report,
+            "{}",
+            "[doctor] polkit app prompts: wired ✓ (keyboard confirmation required)"
+        ),
+        Some(false) => dout!(
+            report,
+            "{}",
+            polkit_unwired_line(bitwarden_action, crate::nixos::host_is_nixos())
+        ),
+        None => {}
+    }
+    // polkit 126+ moved the agent helper into a sandboxed, socket-activated
+    // systemd unit (PrivateDevices etc.) that BROKE Howdy's polkit face path,
+    // because Howdy opens the camera inside the PAM process. irlume's PAM module
+    // opens no device: it only connects the AF_UNIX daemon socket, which the
+    // device sandbox does not block. Certify that here so a future sandbox
+    // tightening that hid /run/irlume.sock would be visible.
+    if crate::pamwire::polkit_wired() == Some(true) {
+        report_polkit_sandbox(report);
+        // The inverse of the wired-check above: face auth answers polkit, but
+        // Bitwarden is installed without its polkit action, so its biometric
+        // unlock silently falls back to the password. One command fixes it.
+        if !bitwarden_action && bitwarden::app_detected() {
+            dout!(
+                report,
+                "[doctor] Bitwarden is installed but its polkit action is not; its biometric \
+                 unlock\n     falls back to the password. Fix: sudo irlume bitwarden setup --apply"
+            );
+        }
+    } else {
+        // The helper sandbox only matters once polkit prompts are wired, but the
+        // check still has to report: an id missing from the machine document
+        // means "this engine does not run that check", so staying silent here
+        // would tell a consumer the check does not exist rather than that it did
+        // not apply. Same rule that put `keyring-secrets` on Unknown.
+        report.check("polkit-helper-sandbox", State::Info);
+    }
+    // The login keyring an app like Bitwarden reads from: report whether a
+    // Secret Service provider is up and the collection is unlocked. Self-gates
+    // on a session bus, so it stays silent under `sudo irlume doctor`.
+    crate::secrets::report_keyring_status(report);
+    report_keyring_os_upgrade(report, &user);
+
+    // --- wiring drift ------------------------------------------------------
+    // If the user is enrolled but no greeter is wired, a distro tool most
+    // likely regenerated the PAM stacks (authselect apply on Fedora,
+    // pam-auth-update on Debian) and dropped irlume's lines. Face still falls
+    // back to the password, so this is not a lockout, but face login silently
+    // stopped working. Surface it with the one-command fix.
+    let (enrolled, ir_ratio_calibrated, camera_groups, camera_store_error) =
+        match daemon_request(&irlume_common::Request::ListProfiles {
+            user: user.clone(),
+            structured_errors: false,
+            handles: false,
+            report_backend_generation: false,
+        }) {
+            Ok(irlume_common::Response::Enrollment {
+                ref profiles,
+                ir_ratio_calibrated,
+                ref camera_groups,
+                ref camera_store_error,
+                ..
+            }) => (
+                !profiles.is_empty(),
+                ir_ratio_calibrated,
+                camera_groups.clone(),
+                camera_store_error.clone(),
+            ),
+            _ => (false, false, Vec::new(), None),
+        };
+    // Secondary camera groups (ADR-0024): a store that cannot be summarized
+    // or a stale/disconnected group is a Warn, never a silent absence.
+    if let Some(error) = &camera_store_error {
+        dout!(report, "[doctor] camera groups unusable: {error}");
+        report.check("camera-groups", State::Warn);
+    } else if !camera_groups.is_empty() {
+        for group in &camera_groups {
+            let mut problems = Vec::new();
+            if group.stale {
+                problems.push("stale (primary changed; re-add the camera)");
+            }
+            if !group.connected {
+                problems.push("disconnected");
+            }
+            if problems.is_empty() {
+                dout!(report, "[doctor] camera group {} is healthy", group.id);
+            } else {
+                dout!(
+                    report,
+                    "[doctor] camera group {}: {}",
+                    group.id,
+                    problems.join(", ")
+                );
+            }
+        }
+        let unhealthy = camera_groups.iter().any(|g| g.stale || !g.connected);
+        report.check(
+            "camera-groups",
+            if unhealthy { State::Warn } else { State::Pass },
+        );
+    }
+    // An IR enrollment made before the per-user center/edge floor existed carries
+    // no recorded ratio, so the personalized anti-print check never engages (new
+    // IR enrollments fit it automatically). Nudge a re-enroll to activate it.
+    // Secure/IR hardware only, and only when actually enrolled.
+    report.check(
+        "ir-calibration",
+        if !enrolled || !crate::caps().ir_pair {
+            // Not applicable on this machine or for this account; reported so a
+            // consumer sees the check ran rather than silently vanishing.
+            State::Info
+        } else if ir_ratio_calibrated {
+            State::Pass
+        } else {
+            State::Warn
+        },
+    );
+    if enrolled && !ir_ratio_calibrated && crate::caps().ir_pair {
+        dout!(
+            report,
+            "[doctor] {user}'s face enrollment predates the per-user IR center/edge floor\n     \
+             (an anti-print check that new IR enrollments fit automatically).\n     \
+             Re-enroll to activate it: the TUI Profiles tab, or `sudo irlume enroll`."
+        );
+    }
+    // The greeter the ACTIVE display manager consults, not any-of. `login_wired`
+    // is true when ANY greeter, the lock screen, or the fingerprint-keyring
+    // service carries the line, and this file's own sibling documents where that
+    // misleads: a distro update that strips the active greeter while a stale
+    // inactive greeter file keeps the line leaves it true and the real login
+    // broken. Doctor exists to catch exactly that, and was passing it.
+    // Read from the greeter's authentication mode, as `login status` reads
+    // it: a greeter left with only irlume's reseal lines (a LightDM serving
+    // remote login screens) authenticates nothing, though reconcile counts
+    // it as intact.
+    let login_ok = crate::pamwire::active_login_wired_by_mode();
+    report.check(
+        "login-wiring",
+        if login_ok {
+            State::Pass
+        } else if enrolled {
+            State::Warn
+        } else {
+            State::Info
+        },
+    );
+    // A login screen irlume deliberately leaves unwired (a LightDM serving
+    // XDMCP or VNC login screens to remote users); the display-manager check
+    // below reports it.
+    let unwired = crate::pamwire::active_dm_face_blocked();
+    if enrolled && !login_ok {
+        let nixos = crate::nixos::host_is_nixos();
+        let line = match &unwired {
+            Some((dm, _)) if !nixos => face_kept_off_login_line(&user, dm),
+            _ => unwired_login_line(&user, nixos),
+        };
+        dout!(report, "{line}");
+    }
+    // irlume's own /etc copies of vendor PAM files: whether each is in step
+    // with its vendor copy. Emitted on every run; `pass` covers a machine with
+    // none. The detail names services only, never paths.
+    let override_reports = crate::pamwire::override_reports();
+    let worst = override_reports
+        .iter()
+        .map(|r| r.level)
+        .max()
+        .unwrap_or(crate::pamwire::OverrideLevel::Pass);
+    for r in &override_reports {
+        dout!(
+            report,
+            "[doctor] {} login override {}: {}",
+            if r.level == crate::pamwire::OverrideLevel::Warn {
+                "⚠"
+            } else {
+                "·"
+            },
+            r.service,
+            r.note
+        );
+    }
+    // Joined with a separator no note contains, so a reader can split the
+    // detail back into one note per service.
+    let override_detail = override_reports
+        .iter()
+        .map(|r| format!("{}: {}", r.service, r.note))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let override_state = match worst {
+        crate::pamwire::OverrideLevel::Warn => State::Warn,
+        crate::pamwire::OverrideLevel::Info => State::Info,
+        crate::pamwire::OverrideLevel::Pass => State::Pass,
+    };
+    if override_detail.is_empty() {
+        report.check("login-overrides", override_state);
+    } else {
+        report.check_detail("login-overrides", override_state, override_detail);
+    }
+    // A brand-new or renamed display manager irlume has no PAM mapping for:
+    // `login enable` can't target it, so face login there quietly stays on the
+    // password no matter how the reconcile self-heal runs. `active_display_manager`
+    // still resolves the symlink, so name the DM and point at the tracker; adding
+    // one line to dm_pam_services is all support takes.
+    // The machine answer carries the instruction-display limitation too, as
+    // DETAIL rather than a new id or a changed state: the check means "irlume can
+    // wire this display manager", which stays true when the greeter cannot show a
+    // PAM message. Without it a desktop integration reading `doctor --json` would
+    // see `pass` while the human output shows a warning, and this file's own rule
+    // is that the two must not disagree.
+    // A login screen irlume deliberately leaves unwired (`unwired` above) is
+    // one it cannot target either, so the same check warns and says why.
+    match (crate::pamwire::active_dm_recognized(), &unwired) {
+        (Some((dm, true)), Some((_, why))) => report.check_detail(
+            "display-manager",
+            State::Warn,
+            format!("{dm}; irlume keeps face and fingerprint off it: {why}"),
+        ),
+        (Some((dm, true)), None)
+            if crate::pamwire::active_dm_hides_pam_instructions().is_some() =>
+        {
+            report.check_detail(
+                "display-manager",
+                State::Pass,
+                format!("{dm}; does not display PAM instructions to the user"),
+            )
+        }
+        (Some((_, true)), None) => report.check("display-manager", State::Pass),
+        (Some((_, false)), _) => report.check("display-manager", State::Warn),
+        (None, _) => report.check("display-manager", State::Info),
+    }
+    if let Some((dm, why)) = &unwired {
+        // Said from the stack itself: where the reseal lines could not be
+        // placed, irlume took all its lines out, the hand-off too.
+        let handoff = if crate::pamwire::active_greeter_hands_tokens_over() {
+            "a GNOME keyring token is still handed over"
+        } else {
+            "irlume's lines are all out of that stack, so a GNOME keyring token armed for \
+             an account is not handed over there"
+        };
+        dout!(
+            report,
+            "[doctor] ⚠ {why}.\n     irlume keeps face and fingerprint off {dm}'s login screen while \
+             that is so; your\n     password works, and {handoff}. To use face\n     there, turn \
+             that server off in LightDM's configuration and restart LightDM (it\n     keeps the \
+             configuration it started with); the reconcile unit then puts the face\n     lines \
+             back, or run `sudo irlume login enable --apply`."
+        );
+    }
+    if let Some((dm, false)) = crate::pamwire::active_dm_recognized() {
+        dout!(report, "{}", unknown_display_manager_line(&dm));
+    }
+    // authselect / pam-auth-update awareness: on hosts where a distro tool owns
+    // the PAM stacks, confirm the self-heal watcher is in place so the user
+    // knows a future `authselect apply` / `pam-auth-update` won't silently kill
+    // face login (the reconcile.path re-applies it). Only meaningful once wired.
+    if crate::pamwire::login_wired() {
+        report_pam_regeneration_guard(report);
+    } else {
+        // Nothing is wired, so there is no wiring for a regeneration to strip.
+        // Reported rather than skipped, for the same reason as the polkit
+        // sandbox above: a vanished id is read as an absent check.
+        report.check("pam-regeneration-guard", State::Info);
+    }
+    // Leftover backups next to the managed binaries, and hand-installed builds
+    // overlaying the packaged ones (silent when clean).
+    strays::report(report, &origin);
+
+    std::process::ExitCode::SUCCESS
+}
+
+/// Whether a PAM-regenerating distro tool manages this host's stacks, as a
+/// human label: authselect (Fedora/RHEL) or pam-auth-update (Debian/Ubuntu).
+/// `None` on a host where PAM files are hand-managed, so the guard advisory
+/// stays quiet (nothing periodically rewrites the stack there).
+pub(crate) fn pam_regenerator() -> Option<&'static str> {
+    // authselect only "manages" a host when a profile is selected; `current`
+    // exits non-zero on a host that opted out (e.g. custom /etc/pam.d).
+    let authselect_active = std::process::Command::new("authselect")
+        .arg("current")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if authselect_active {
+        return Some("authselect");
+    }
+    if std::path::Path::new("/usr/sbin/pam-auth-update").exists() {
+        return Some("pam-auth-update");
+    }
+    None
+}
+
+/// Confirm the reconcile.path self-heal is armed on hosts whose PAM stacks a
+/// distro tool regenerates. Prints a green line when protected, or a warning
+/// (with the fix) when the tool is present but the watcher is not active.
+pub(crate) fn report_pam_regeneration_guard(report: &mut crate::doctor_report::Report) {
+    use crate::doctor_report::State;
+    let Some(tool) = pam_regenerator() else {
+        // No distro tool owns the PAM stacks here, so there is nothing to guard
+        // against. Recorded rather than skipped so the check never silently
+        // disappears from the machine report.
+        report.check("pam-regeneration-guard", State::Info);
+        return;
+    };
+    let watcher_active = std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", "irlume-reconcile.path"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    report.check(
+        "pam-regeneration-guard",
+        if watcher_active {
+            State::Pass
+        } else {
+            State::Warn
+        },
+    );
+    if watcher_active {
+        dout!(
+            report,
+            "[doctor] PAM regeneration guard: OK ✓ ({tool} manages this host; \
+             irlume-reconcile.path will re-apply face-auth wiring if it gets stripped)"
+        );
+    } else {
+        dout!(report,
+            "[doctor] ⚠ {tool} manages this host's PAM stacks, but the irlume-reconcile.path\n     \
+             self-heal watcher is not active; a future regeneration could silently drop\n     \
+             face login. Enable it: sudo systemctl enable --now irlume-reconcile.path"
+        );
+    }
+}

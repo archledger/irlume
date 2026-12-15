@@ -11,7 +11,9 @@ split across sibling modules (`src/tui/observations.rs`, `src/tui/diagnostics.rs
 ## CLI
 
 - `src/main.rs` parses argv by hand (`flag`, `flag_present` accept `--x v` and
-  `--x=v`); commands are documented in [docs/reference/COMMANDS.md](../../docs/reference/COMMANDS.md).
+  `--x=v`) and dispatches to focused command modules (`src/enroll_cmd.rs`,
+  `src/keyring_cmd.rs`, `src/daemon_client.rs`, `src/dev_tools.rs`, and
+  `src/doctor/`); commands are documented in [docs/reference/COMMANDS.md](../../docs/reference/COMMANDS.md).
   Update `src/cli-help.txt` when terminal help changes. Refresh the generated
   section with `python3 -B scripts/ci/sync-docs.py` from the repository root.
 - Internal entry points, not in docs/reference/COMMANDS.md, change their arguments only
@@ -62,7 +64,7 @@ protocol. The KCM consumes it and the `tui --page` slugs (`PAGE_NAMES` in
    undefined.
    `scripts/machine-api-conformance.py` skips a capability listed in neither
    `CAPABILITY_COMMANDS` nor `STREAMING_CAPABILITY_REFUSALS`.
-3. A new `doctor` check id (emitted from `doctor_run` in `src/main.rs`) goes
+3. A new `doctor` check id (emitted from `doctor_run` in `src/doctor/mod.rs`) goes
    in MACHINE-API.md's `| Check id |` table
    (`every_doctor_check_id_is_documented_and_every_documented_id_exists`);
    one not emitted on every run also goes in that test's

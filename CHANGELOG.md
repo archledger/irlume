@@ -49,6 +49,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Modularize `crates/irlume-cli/src/main.rs` (10.6k -> ~390 lines) into focused
+  command and diagnostic modules (`enroll_cmd`, `keyring_cmd`, `daemon_client`,
+  `dev_tools`, `doctor/{mod,tpm}`, and `main_tests`) with zero behavior changes.
+
 - Modularize `crates/irlume-cli/src/tui.rs` (13.5k -> 1.8k lines) into focused
   sibling modules (`observations`, `diagnostics`, `workers`, `input`, `render`,
   and `views/{overview,faces,devices,security}`) with zero behavior changes, and

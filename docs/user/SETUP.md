@@ -132,7 +132,7 @@ irlume status for 'you'
   templates     : encrypted at rest ✅
   recovery pass : set ✅
   preferences   : daemon observed
-  hands-free    : ON
+  hands-free    : OFF
   biopolicy     : off (default)
   external cams : allowed (default)
   cameras       : rgb=/dev/video0 ir=/dev/video2

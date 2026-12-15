@@ -55,7 +55,7 @@ Rules for this setting:
 - Applies to already-configured privileged services (`sudo`, polkit). It does not wire those services and does not enable automatic scanning at the login or lock screen.
 - Takes effect on the next prompt with no daemon restart and preserves unrelated lines in `/etc/irlume/settings.conf`.
 - Only `0`, `false`, `no`, or `off` (case-insensitive, trimmed) waive confirmation. Missing, empty, unreadable, or malformed values keep confirmation required.
-- A service-level `IRLUME_PRIVILEGED_FACE_CONSENT` environment override takes precedence and blocks CLI/TUI edits until unset (see [Configuration reference](../reference/CONFIGURATION.md#daemon-environment-variables)).
+- Setting `IRLUME_PRIVILEGED_FACE_CONSENT` in the CLI or TUI process environment takes precedence and blocks edits until unset. Setting it only on `irlumed.service` blocks TUI edits (the daemon reports `consent_overridden`), still allows CLI edits to `/etc/irlume/settings.conf`, and can prevent `pam_irlume` and `irlumed` from agreeing to waive confirmation (see [Configuration reference](../reference/CONFIGURATION.md#daemon-environment-variables)).
 
 ## Privileged face and PAD evidence collection
 

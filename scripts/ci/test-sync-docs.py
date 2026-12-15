@@ -72,6 +72,11 @@ class Regeneration(unittest.TestCase):
         self.assertEqual(sysdoc.cli_doc_problems(sources, "`irlume update --new`\n`irlume trace inspect`\n"),
                          [])
 
+    def test_updates_does_not_overwrite_retired_top_level_doc_stubs(self):
+        targets = load().updates(ROOT)
+        self.assertNotIn(ROOT / "docs/MACHINE-API.md", targets)
+        self.assertNotIn(ROOT / "docs/INTEGRATION.md", targets)
+
 
 class Environment(unittest.TestCase):
     def test_documented_environment_names_require_non_comment_code(self):

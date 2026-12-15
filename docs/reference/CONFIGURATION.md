@@ -78,7 +78,7 @@ Set these on the systemd service rather than in a shell (`sudo systemctl edit ir
 
 For `IRLUME_TCTI` without a device node, `irlume doctor`'s TPM check passes when `irlumed` reports reading the TPM through the transport (as root), fails with `irlumed`'s reason if it cannot, and reports unknown when the caller cannot query it.
 
-Per-camera cue tuning and IR capture debug variables live in [Troubleshooting](../user/DEBUGGING.md). Sandbox environment overrides for development and tests live in [DEVELOPMENT.md](../architecture/DEVELOPMENT.md).
+Per-camera cue tuning and IR capture debug variables live in [Logs and pipeline tracing](TRACING.md#per-camera-cue-tuning-and-ir-debug-variables). Sandbox environment overrides for development and tests live in [DEVELOPMENT.md](../architecture/DEVELOPMENT.md).
 
 ## Anti-spoofing (PAD) models
 

@@ -87,7 +87,7 @@ Plasma's greeter runs one PAM stack (`plasmalogin`) with no separate fingerprint
 journalctl -b -t irlume-gkr-unlock
 ```
 
-`credential delivered N ms after the session line` confirms success. Seeing `failed to unlock login keyring on startup` from `gnome-keyring` after a typed-password login is expected on a token-keyed keyring; the token handoff unlocks it right after. See [Troubleshooting](DEBUGGING.md) for all helper messages.
+`credential delivered N ms after the session line` confirms success. Seeing `failed to unlock login keyring on startup` from `gnome-keyring` after a typed-password login is expected on a token-keyed keyring; the token handoff unlocks it right after. See [GNOME keyring delivery](../reference/TRACING.md#gnome-keyring-delivery-irlume-gkr-unlock) for all helper messages.
 
 ### Fingerprint login on GNOME
 

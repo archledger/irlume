@@ -1,0 +1,262 @@
+# Logs, pipeline tracing, and deep diagnostics
+
+This reference documents daemon journal messages, `irlume-gkr-unlock` delivery logs, per-stage pipeline tracing (schemas 1 through 6), persistent debug logging, local PAM testing, SELinux/KWallet checks, camera role classification, YUYV-IR descriptor rules, cue tuning variables, and developer benchmarks.
+
+For symptom-first fixes, start with [Troubleshooting](../user/DEBUGGING.md). All traces record numbers and status lines only, never camera frames, embeddings, credentials, or reusable biometric data.
+
+## Daemon journal reference
+
+`irlume logs` filters the system journal for matching daemon, PAM audit, and keyring lines (plain `pam_unix` failures may not appear in this filtered view):
+
+```sh
+irlume logs                     # this boot (add sudo if the system journal is restricted)
+irlume logs -f                  # live stream while testing a login
+irlume logs --since "20 min ago"
+```
+
+| Journal line | Meaning |
+|---|---|
+| `irlumed: UnsealPassword: attempt for 'x'` | Greeter or lock screen requested a face login (camera starts). |
+| `irlumed: UnsealPassword: OK for 'x' (score 0.8800), <kind> unsealed` | Face matched and TPM released the secret (`login password`, `KDE wallet key`, or `GNOME keyring token`). |
+| `...face matched ... but TPM unseal FAILED` | Face matched, but TPM PCR drift kept the keyring locked. Run `irlume diag`, then `sudo irlume reseal`. |
+| `irlumed: face auth 'x': no decision: <error>` | Attempt ended before a decision (camera, window, or engine error). Logged on convenience tier or under `IRLUME_LOG=debug`. |
+| `irlumed: face auth 'x': grant withdrawn at the completion boundary (<error>)` | Face matched, but the window expired, a binding check failed, or retry state could not be written before delivery (same suffix after `UnsealPassword: 'x':` at notice level). |
+| `irlumed: face auth 'x': refused by the retry accounting (<reason>)` | `too many recent face attempts` (cooldown or 50-request ceiling), `face retry state unavailable`, or `face retry state is busy` (temporary lock contention, not damaged files; see [Retry accounting](RETRY-ACCOUNTING.md)). Rate-limited to once a minute per account. |
+| `... grant not delivered (<reason>)` | Grant decided, but response preparation, final admission, socket write, or queue delivery failed. Does not establish whether partial bytes were sent or final admission ran. |
+| `irlumed: Identify failed: <error>` (or `IdentifyFor`) | Identification failed before a decision (no account or score logged; rate-limited to once per peer per minute unless `IRLUME_LOG=debug`). |
+| `irlumed: <Request> for 'x' failed: <error>` | Camera-worker request (enrollment, scan, profile edit, split pair, `ir-setup`, self-test, recovery, keyring seal) failed. Pre-worker refusals (busy, starting, unauthorized, dismissed polkit, status, `retry`) are not journaled here. |
+| `audit ... grantors=pam_irlume` | PAM audit record confirming the grant came from face authentication. |
+| `pam_unix(<svc>:auth): authentication failure` | Password check failed. An absent daemon line does not establish which route applied or whether PAM reached `irlumed`. |
+| `plasma-kwallet-pam` / `pam_gnome_keyring` | Keyring module receiving the unsealed secret. |
+| `irlume-gkr-unlock[pid]: ...` | GNOME keyring helper activity. Read directly with `journalctl -b -t irlume-gkr-unlock`. |
+| `pam_irlume(<svc>:session): GNOME keyring token hand-off failed: ...` | Session line failed to pass the credential to `irlume-gkr-unlock` (or helper exited nonzero). Check `journalctl -b -t irlume-gkr-unlock` for the helper's reason. |
+
+## GNOME keyring delivery (`irlume-gkr-unlock`)
+
+On GNOME keyring sessions, the login session line invokes `irlume-gkr-unlock` (passing either the GNOME keyring token or `--password` for a login-password arm; failures log as `GNOME keyring token hand-off failed` for both). The helper logs under tag `irlume-gkr-unlock` (`authpriv` facility) with numbers and PIDs only, never secrets or lengths:
+
+```sh
+journalctl -b -t irlume-gkr-unlock
+```
+
+| Helper line | Level | Meaning |
+|---|---|---|
+| `waiting up to 120 s for gnome-keyring to initialize (uid U)` | info | `gnome-keyring` was not ready yet (normal on Fedora 43/44 `--login` sessions); waiter is monitoring. |
+| `credential delivered N ms after the session line (gnome-keyring pid P)` | info | Login keyring unlocked (~2000 ms typical on Fedora 44 GNOME; sub-second with socket activation). |
+| `the login keyring is not keyed to the supplied credential ...` | warning | Sealed copy and keyring are out of step; password still opens a password-keyed keyring. Re-run `irlume keyring arm` (token disarm via `forget` is unavailable). |
+| `gnome-keyring was not initialized within 120 s (not a GNOME session?)` | notice | Nothing claimed `org.gnome.keyring` in time (for example Plasma or an unstarted socket unit; waiter never starts `gnome-keyring`). |
+| `no gnome-keyring in this session ...` | notice | Neither `gnome-keyring` nor its control socket appeared within 15 s (for example Fedora 45 `oo7`; postpone upgrading while token disarm is unavailable). |
+| `the org.gnome.keyring owner (pid A) does not match this user's control socket (listener pid B); not sent` | warning | Bus owner PID did not match socket listener PID; credential withheld and waiter keeps watching. |
+| `the org.gnome.keyring owner (pid A) does not serve this user's control directory; not sent` | warning | Socket-activated listener mismatch against owner control directory; credential withheld. |
+| `no user bus; polling the control socket instead` | notice | `/run/user/<uid>/bus` unavailable after 5 s; helper polls the control socket every 250 ms (unlocks keyring, cannot dismiss an already-open prompt). |
+| `the login keyring was removed while waiting; nothing was sent` | warning | `login.keyring` disappeared during wait; sending was skipped to avoid creating a token-keyed replacement. |
+| `stopped by a signal before delivery; nothing was sent` | notice | `SIGTERM`/`SIGHUP` or the 150 s hard cap stopped the wait before initialization. |
+
+On a token-armed account, `gnome-keyring`'s own `failed to unlock login keyring on startup` message after a typed-password login is expected: it tries the typed password first before the token arrives.
+
+## Per-stage pipeline tracing
+
+Use `irlume trace` to inspect exact per-stage timings and decisions without leaving persistent debug logging enabled:
+
+```sh
+sudo irlume trace --duration 60s --output ./irlume-trace.jsonl
+# reproduce the issue while recording, then:
+irlume trace explain ./irlume-trace.jsonl
+irlume trace analyze ./irlume-trace.jsonl
+```
+
+### Recorder limits and storage safety
+
+- Authorized via `SO_PEERCRED`, one subscriber at a time, capped at 5 minutes, 50,000 events, and 16 MiB.
+- Emission uses a bounded non-blocking channel: a slow reader emits an explicit `events_dropped` record and never delays authentication, capture, fallback, or emitter restore.
+- Trace files contain exact liveness and match measurements, never frames, crops, landmarks, embeddings, credentials, account/profile names, or raw emitter payloads.
+- Output destinations must be private local directories (mode `0600`, creator-owned). Known network filesystems (NFS, SMB/CIFS) are refused before subscribing ([ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md), amendment 2026-10-20). `support-report --json` to stdout is unaffected.
+- `--duration` bounds new observations on the daemon's monotonic clock. Previously admitted records and terminal controls share a 15-second server-side delivery budget after the window ends; closing only the client's write side does not cancel reading. A clean terminal record publishes the final `.jsonl` file; interruptions leave a clearly named partial file.
+
+### Trace schema versions (1 through 6)
+
+The recorder requests schema 6 (current daemons honor schemas 1 through 6; omitting `trace_schema` defaults to schema 1). Each stream uses one fixed schema throughout.
+
+#### Schema 4: `capture_setup` and `finalization`
+
+- `capture_setup`: runs from completed enrollment load until the first capture route begins arming streams (attempt enrollment resolution, secondary-camera unseals, camera lease/open, schedule dispatch, per-attempt admission). Reported once per request when a route begins.
+- `finalization`: runs from streaming session release (`stream_owner_release`) to engine return (final matching, camera handle close, lease release). Reported only when a route owned and released streaming sessions.
+- Stages nest (for example `camera_open` lies inside `capture_setup`), so do not sum stage durations; neither represents desktop-unlock latency.
+
+#### Schema 5: grouped sequential capture stages
+
+On pairs measured as sequential by `irlume camera-tune` when both PAD models are loaded, login and lock screens run one RGB session for 5 samples, release it, then run one IR session for 5 samples:
+
+- `sequential_rgb_start`: RGB session setup on the open camera (stream setup, buffers, backlight write).
+- `sequential_rgb_sample`: one denoised RGB sample. The first sample includes stream start, auto-exposure warm-up, and delivered-rate fill.
+- `sequential_rgb_release`: stream stop, buffer release, and backlight restore.
+- `sequential_ir_start`: IR buffers, metadata queue, emitter enable, stream start/warm-up, and delivered-rate fill (split further by `[capture-stage] ir-arm` debug lines).
+- `sequential_ir_sample`: one IR burst and gate frame.
+- `sequential_ir_release`: stream stop, metadata close, buffer release, and emitter restore.
+- `grouped_evaluation`: evaluation of collected samples (detection, liveness/PAD, final identity), reported once per group on paired and RGB-only grouped routes.
+
+Overlap note on the grouped sequential pair route (excluding split and eager routes): RGB detection and ViT RGB PAD run on a worker while the IR session captures, so their `detection` and `liveness` records appear during the IR phase (and possibly slightly after for the in-flight call). `grouped_evaluation` then holds IR detection, remaining liveness/IR PAD records (without re-counting ViT time), any unreached samples, and rescue detection. `[assessment-stage] grouped-capture` logs total batch time and `after-ir-release`. Because the batch releases sessions before returning, `finalization` includes the final group's `grouped_evaluation`. Eager sequential routes report `rgb_capture` and `ir_capture` per pair; concurrent routes emit none of these seven records.
+
+#### Schema 6: concurrent `rate_evidence`
+
+Emitted once per stream after concurrent `rate_establishment` ([ADR-0021](../architecture/adr/0021-rate-evidence-amortization.md)). Telemetry only; no capture or admission decision reads it, and sequential routes emit none.
+
+- `decision` values: `full_window` (first session after start, node change, or prior fault), `stale_full_window` (last completion older than 24 h), `disabled_full_window` (`IRLUME_RATE_AMORTIZATION=0`), `probe_admitted` (5-delta continuity probe, widened up to 15 deltas, succeeded), or `probe_missed` (probe failed, revoked, followed by full window).
+- `deltas` and `probe_deltas`: window width that established the session and deltas collected before a missed probe.
+- `offset_us` and `elapsed_us`: start offset from pair fill (after startup flush) and collection duration. Two small offsets with overlapping durations show simultaneous collection; a second offset matching the first duration shows sequential fills. Setting aside a faulty startup buffer adds preparation time to both offsets without preventing valid probes. `deltas / elapsed_us` is the delivered stream rate.
+
+## Persistent debug logging (`irlume logs debug`)
+
+For workflows that need continuous journal debug lines instead of bounded `irlume trace`:
+
+```sh
+sudo irlume logs debug on
+irlume logs -f
+sudo irlume logs debug off
+sudo irlume logs debug status
+```
+
+> [!WARNING]
+> **Treat debug logging as a temporary session, not a permanent setting.** While debug logging is on, denied attempts log exact scores next to thresholds. Anyone who can read the system journal (root or `systemd-journal`) could use that as a tuning oracle, especially with face-`sudo` enabled. Turn it on, reproduce, and turn it off. With debug logging off (default), denied journal scores quantize to one decimal (`score ~0.4`) and cue values are redacted, while exact numbers still reach your own CLI/TUI session.
+
+Operational details:
+
+- `on` and `off` manage a systemd drop-in, reload systemd, restart an active daemon (which may interrupt an in-flight request), and wait up to 45 seconds after `systemctl` for readiness. Inactive daemons pick up the setting on next start.
+- Unreadable drop-ins report `unknown` and exit nonzero (never reported as off); inspect with `sudo irlume logs debug status`.
+- Sample granted IR-path lines:
+
+```text
+irlume[debug]: assess: rgb 1280x720 in 412ms, faces=1 top-det=0.93
+irlume[debug]: assess: ir 640x360 in 388ms, faces=1 top-det=0.91
+irlume[debug]: liveness(cross-spectrum): Live (...); ir_bright=142 ir_center_edge_ratio=1.31 glint=0.42 ambient=41 yaw_asym=0.08 pitch=0.51
+irlume[debug]: gate(per-user IR center/edge floor): live 1.31 vs floor 1.12
+irlume[debug]: match(rgb): best 0.912 vs thr 0.574 (3 scans, best profile 'Face Profile 1')
+irlume[debug]: verify 'x' total 1843ms
+```
+
+- Dim/dark routes add `match(fusion)`, `match(ir-fallback)`, `liveness(ir-only/dark)`, and `match(ir/dark)`.
+- Set `IRLUME_SEQUENTIAL_CAPTURE=1` on `irlumed` to force RGB-then-IR capture order while isolating a camera issue regardless of stored capture qualification.
+- Presence grace retries (`grace:` lines) run up to 15 s for login/lock and 10 s for short privileged services (overridden by `IRLUME_GRACE_MS` `0` to `60000`, where `0` is one-shot; out-of-range values fall back to defaults). Only presence-class issues retry; hard spoof and below-threshold rejections settle immediately.
+- Grouped expiry or incomplete RGB PAD vote expiry reports `timed out` ("authentication timed out; use your password") while retaining measurements on the debug `attempt:` line. Missing/failed required PAD evidence or unmeasurable IR exposure reports `unavailable` ("face authentication unavailable; use your password"). Both count as terminal refusals.
+
+## Exercising PAM locally (`pamtester`)
+
+Use `pamtester` only on an already-wired local desktop login or lock service in on-demand mode (check with `irlume login status`). This runs live authentication and can open the camera and spend a face attempt.
+
+```sh
+sudo pamtester SERVICE "$USER" authenticate
+```
+
+| Action at prompt | Expected on an empty-Enter on-demand stack |
+|---|---|
+| Wait without pressing Enter | PAM does not contact `irlumed`. |
+| Submit an empty password | Requests face; refusal falls through to password. |
+| Type a password | Uses password provider without opening the camera. |
+
+Caveats: even under `sudo`, a shell does not reproduce a greeter's prompt, credentials, security label, or mount namespace. Do not use `pamtester` to test LightDM (cannot reproduce [LightDM's private PAM view](../security/THREAT_MODEL.md#remote-sessions)). See [Desktop authentication](../user/DESKTOP-AUTH.md#existing-desktop-flow) for COSMIC (`yes`) and other prompt differences.
+
+## SELinux audit correlation and KWallet checks
+
+- **SELinux (Fedora):** `irlume selinux status` reporting `loaded` reflects only the visible `irlume_runtime_t` socket label in the caller's namespace, not enforcing state or greeter reachability. Correlate actual denials in audit logs by matching the failed attempt, process domain, and target object (a PAM worker denied `/run/irlume.sock` differs from `irlumed` denied `/dev/video*`). Never widen socket or camera permissions based on a shell probe alone.
+- **KWallet status false alarm:** `busctl call org.kde.kwalletd6 ... isOpen` can return `false` even when your wallet is open because it activates an empty legacy daemon. Query the active Secret Service collection instead:
+
+```sh
+busctl --user get-property org.freedesktop.secrets \
+  /org/freedesktop/secrets/collection/kdewallet \
+  org.freedesktop.Secret.Collection Locked
+```
+
+(`b false` means unlocked.)
+
+## Camera role journal lines
+
+`irlumed` tracks RGB and IR node roles per camera connection. A daemon start, USB replug, or kernel `change` event starts a new connection; under the Dual sensor policy, `irlumed` re-scans on its 2-second poll:
+
+```text
+irlumed: classified the capture nodes of 1 connected camera(s) that had no roles yet (ADR-0029 §1)
+```
+
+- One line at startup, login, or VT switch (on desktops emitting `change` events) is normal.
+- While a camera lacks classified roles, automatic selection returns `no eligible enrolled camera is connected (NoEnrolledCameraConnected)` (`UnsealPassword: denied` when releasing a keyring secret; `Authenticate` logged under convenience tier or `IRLUME_LOG=debug`). Pinned pairs, `IRLUME_RGB_DEVICE`/`IRLUME_IR_DEVICE`, and unbound legacy enrollments keep using their standing pair.
+- **Thrash backoff:** If a camera becomes unclassified within 30 s across 4 consecutive scans, `irlumed` spaces further scans to 60 s, 300 s, and 600 s (or 5 s, 30 s, 120 s, 600 s for unreadable nodes, stopping after 5 tries with `is still unclassified after 5 tries`). Spacing clears after 30 s stable or 15 minutes idle. Opening the TUI Cameras page classifies immediately; inspect storms with:
+
+```sh
+udevadm monitor --kernel --subsystem-match=video4linux --subsystem-match=usb
+```
+
+## YUYV IR camera listed as UVC RGB
+
+A node advertising only YUYV defaults to `UVC RGB camera`. irlume classifies a YUYV-only node as an IR sensor only when its USB descriptor meets every requirement of [ADR-0031](../architecture/adr/0031-descriptor-attested-yuyv-luma-ir.md) section 1 (`irlume camera census` and `irlume doctor` print `IR by USB descriptor: ...` or `not IR by USB descriptor: <reason>`):
+
+```sh
+sudo lsusb -v -d <vid:pid> | grep -E 'bInCollection|baInterfaceNr|PROCESSING_UNIT|bmControls|guidExtensionCode|bNumControl'
+```
+
+| Descriptor field | Required value |
+|---|---|
+| VideoControl `HEADER` `bInCollection` | `1` (single streaming interface owned by this function) |
+| `guidExtensionCode` `{0f3f95dc-2632-4c4e-92c9-a04782f43bc8}` | Exactly one Microsoft camera-control extension unit on the VideoControl interface |
+| Extension unit `bNumControl` and `bmControls( 0)` | Bit `0x20` set (selector `0x06`, face authentication), with no more bits set than `bNumControl` |
+| Each `PROCESSING_UNIT` `bmControls` | No hue, saturation, white balance, or auto variants (bits `0x38cc` clear) |
+
+Reference examples: ThinkPad T480 IR (`5986:1141`) shows `bInCollection 1`, unit 8 (`bNumControl 2`, `bmControls 0x22 0x00`), Processing Unit `0x00000000`. Its color camera (`5986:2113`) has no Microsoft unit and `bmControls 0x0000157f`. Cameras offering MJPG beside YUYV (such as Chicony `04f2:b613`) stay RGB. Include the census line, the `lsusb -v` excerpt, and `base64 -w0 /sys/bus/usb/devices/<device>/descriptors` in hardware reports.
+
+### YUYV IR authentication and access rules
+
+- Classification sets the IR frame size to the smallest advertised size >= 340x340.
+- Authentication accepts a YUYV IR burst only when the open format, frames, and burst emitter alternation qualify ([ADR-0031](../architecture/adr/0031-descriptor-attested-yuyv-luma-ir.md) section 4); otherwise it refuses as "IR exposure unmeasurable".
+- Under `IRLUME_LOG=debug`, `irlumed` logs `YUYV clipping ceiling 235 for this burst` or `no YUYV clipping ceiling for this burst: <reason>`, plus `no illumination records; this burst's proven alternation marks its bright frames active IR` when no illumination metadata exists.
+- YUYV IR bursts are judged only on a split pair under the experimental opt-in or on an access-hardened IR node (`72-irlume-ir-nodes.rules` closes seat-user access on plug/boot; check `irlume doctor`'s `ir-node-access` row, [#1069](https://github.com/archledger/irlume/issues/1069)).
+- With no configured emitter control, a device reporting its alternating mode logs `face authentication holds its device-default D1 value (read only)`; otherwise bursts log `the emitter is not active for this stream`.
+- Separate-USB-device IR cameras pair only as an experimental split pair ([Honest limitations](LIMITATIONS.md)). `sudo irlume ir-setup --dry-run` returns `no camera found` until the pair is pinned via `set-cameras` or `IRLUME_IR_DEVICE`; inspect units with `lsusb -v` instead and never write blindly to vendor extension units.
+
+## Per-camera cue tuning and IR debug variables
+
+Set these on `irlumed.service` without rebuilding. Out-of-range or unparseable values are ignored with a journal notice naming the variable and reason.
+
+| Variable | Effect | Default |
+|---|---|---|
+| `IRLUME_RGB_MOIRE_MAX` | Screen-replay moire ceiling (also listed in [Configuration reference](CONFIGURATION.md)) | `28` |
+| `IRLUME_NO_ILLUM_META=1` | Disables the IR illumination-metadata reader to isolate metadata-node issues | off |
+| `IRLUME_DEBUG_IR` | Any value logs per-frame IR burst ambient-subtraction decisions | off |
+
+## Developer tools, capture overlap, and stream failures
+
+Developer subcommands are gated behind `IRLUME_DEV=1` (they open cameras directly outside `irlumed` for measurement only; pair with `IRLUME_LOG=debug`):
+
+| Tool (`IRLUME_DEV=1 irlume ...`) | Purpose |
+|---|---|
+| `verify` | Foreground authentication pipeline run |
+| `liveness` | Live liveness-gate probe with cue readouts |
+| `selftest`, `selftest align` | Liveness and alignment self-tests |
+| `capture`, `calcapture` | Save frames or run a calibrated capture campaign |
+| `eval`, `irbench`, `genuine` | Accuracy benchmarks over captured datasets ([Verification](../security/VERIFY.md)) |
+| `normprobe` | Embedding-norm probe (`meshprobe` is retired) |
+| `padcapture`, `padreport` | ISO/IEC 30107-3 presentation-attack capture and report ([PAD self-test](../security/PAD_SELFTEST.md)) |
+
+### Measuring capture overlap
+
+```sh
+sudo irlume logs debug on
+# run several lock/unlock cycles or `irlume identify`
+journalctl -u irlumed --since -10min > /tmp/irlume.log
+scripts/timing-report.py /tmp/irlume.log
+sudo irlume logs debug off
+```
+
+`timing-report.py` compares overlapped RGB+IR cost (`max`) against sequential cost (`sum`). On the ASUS Zenbook reference laptop, overlap cuts capture time from ~1.46 s to ~1.0 s.
+
+### Kernel stream failures and runtime degradation
+
+`EINVAL`, `EIO`, and `ENOSPC` share one userspace error mapper across open, format selection, stream setup, dequeue, and controls. Always check `dmesg` for the kernel cause:
+
+- `No fast enough alt setting for requested bandwidth` (`EIO` from `uvcvideo`): USB endpoint bandwidth limit.
+- xHCI bandwidth admission failures: often `ENOSPC`.
+- UVC `PROBE`/`COMMIT` transfer errors: usually `EIO`.
+- Unsupported or malformed format/frame descriptors: `EINVAL`.
+
+For bandwidth limits, lowering resolution or frame rate, using MJPEG, moving off a shared USB hub, or loading `uvcvideo` with `quirks=0x80` can change the result.
+
+Run `sudo irlume camera-tune` to measure the daemon-owned pair and store capture qualification (driver-accepted contracts, USB connection, delivered rates, continuity, active-IR provenance, trailing sequential control, signal retention). `irlume camera-mode` and `irlume doctor` query the daemon resolver directly (`unqualified_context_changed` and `unreadable` fail closed to RGB-then-IR).
+
+If a qualified concurrent pair fails mid-request, `irlumed` discards both streams, releases both handles, retries fresh RGB-then-IR once, and applies process-local runtime degradation to sequential for that camera incarnation (cleared by a successful explicit `camera-tune`).

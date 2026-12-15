@@ -23,15 +23,15 @@ For offline distribution builders (Launchpad PPA, Koji/Copr, isolated chroots), 
 
 | Component | Version / source | Integrity & policy | Packaging location |
 |:--|:--|:--|:--|
-| **ONNX Runtime** | **1.32.0** (`api-24` ABI), custom no-telemetry build ([ADR-0044](../architecture/adr/0044-bundled-onnxruntime-built-without-telemetry.md)) | Pinned SHA-256 in [`scripts/fetch-ort.sh`](../../scripts/fetch-ort.sh); symbol-gated without telemetry | Arch uses system `onnxruntime` (>= 1.24); Fedora bundles under `/usr/share/irlume/onnxruntime`; Debian/Ubuntu bundles under `/opt/irlume/onnxruntime` with `ORT_DYLIB_PATH` unit drop-in |
-| **TFLite C runtime** | `libtensorflowlite_c.so` (built from pinned TensorFlow `v2.19.0`, `ubuntu:22.04` glibc/libstdc++ floor) | Signed checksums on `tflite-runtime-v2.19.0` release | Bundled at `/usr/share/irlume/tflite/` on Fedora, Arch, Debian, and PPA (first path `irlumed` probes; Nix sets `IRLUME_TFLITE_LIB`) |
-| **ML models** | `models-v1` GitHub release assets + git-tracked `face_landmarks_detector.tflite` ([models/README.md](../../models/README.md)) | Permissive MIT / Apache-2.0 BOM only (GPLv3-compatible); SHA-256 pinned in [`models/SHA256SUMS`](../../models/SHA256SUMS) and embedded into `irlumed` at build time | Fetched/verified at build time via [`scripts/fetch-models.sh`](../../scripts/fetch-models.sh); installed to `/usr/share/irlume/models/` so end-user installs need no download |
+| **ONNX Runtime** | **1.32.0** (`api-24` ABI), custom no-telemetry build ([ADR-0044](../architecture/adr/0044-bundled-onnxruntime-built-without-telemetry.md)) | Pinned SHA-256 in [`scripts/fetch-ort.sh`](../../scripts/fetch-ort.sh); symbol-gated without telemetry | Arch uses system `onnxruntime` (>= 1.24); Fedora bundles under `/usr/share/irlume/onnxruntime`; Debian/Ubuntu bundles under `/opt/irlume/onnxruntime` with `ORT_DYLIB_PATH` unit drop-in; NixOS (`nix/module.nix`) bundles `1.32.0` via `ORT_DYLIB_PATH` |
+| **TFLite C runtime** | `libtensorflowlite_c.so` (built from pinned TensorFlow `v2.19.0`, `ubuntu:22.04` glibc/libstdc++ floor) | Signed checksums on `tflite-runtime-v2.19.0` release | Bundled at `/usr/share/irlume/tflite/` on Fedora, Arch, Debian, and PPA (first path `irlumed` probes). NixOS does not bundle it yet; users set `IRLUME_TFLITE_LIB` manually and `nix/module.nix` defaults the mesh to `face_landmark.onnx` |
+| **ML models** | `models-v1` GitHub release assets + git-tracked `face_landmarks_detector.tflite` ([models/README.md](../../models/README.md)) | Permissive MIT / Apache-2.0 BOM only (GPLv3-compatible); SHA-256 pinned in [`models/SHA256SUMS`](../../models/SHA256SUMS) and embedded into `irlumed` at build time | Fetched and SHA-256-verified at build time from `models-v1` (directly by Fedora spec, Arch PKGBUILD, and Nix flake, or via [`scripts/fetch-models.sh`](../../scripts/fetch-models.sh) in `.deb`/PPA builds); installed to `/usr/share/irlume/models/` so end-user installs need no download |
 
 ## Installed files and system integration
 
 Every FHS package ships these components together (upgrade daemon, CLI, PAM module, and helpers in lockstep, then restart `irlumed`):
 
-- **Binaries:** `/usr/bin/irlume`, `/usr/bin/irlumed`, and private helpers under `/usr/libexec/` (`irlume-gkr-unlock`, `irlume-kwallet-init`, `irlume-password-verify`).
+- **Binaries:** `/usr/bin/irlume`, `/usr/bin/irlumed`, and private helpers under `/usr/libexec/irlume/` (`irlume-gkr-unlock`, `irlume-kwallet-init`) and `/usr/libexec/irlume-password-verify`.
 - **PAM modules:** `pam_irlume.so` and `pam_irlume_view.so` in the distro's PAM security directory (Fedora `/usr/lib64/security/`, Debian/Ubuntu `/usr/lib/x86_64-linux-gnu/security/`, Arch `/usr/lib/security/`), plus `/etc/pam.d/irlume-retry-reset`.
 - **Systemd units and tmpfiles:** `irlumed.service`, `irlumed.socket`, `irlume-reconcile.{path,timer,service}`, LightDM private PAM view units and `lightdm.service.d` drop-in, and `tmpfiles.d/irlume.conf` (applied before daemon start).
 - **udev and polkit:** `72-irlume-ir-nodes.rules` (sorts between `70-uaccess.rules` and `73-seat-late.rules` to keep `NO_RECORDS_YUYV_IR` IR nodes root-only), plus polkit actions for enrollment and recovery authorization.
@@ -51,7 +51,7 @@ python3 scripts/verify-release-assets.py /path/to/downloaded-assets
 
 # 3. Generate per-crate CycloneDX SBOMs and OpenVEX document for a release tag
 bash scripts/generate-release-sbom.sh <version> <asset-dir>
-python3 scripts/generate-vex.py --version <version>
+python3 scripts/generate-vex.py --version <version> --out <asset-dir>/irlume-<version>-vex.json
 ```
 
 For SBOM contract checks, see [SBOM-INTEGRITY.md](../security/SBOM-INTEGRITY.md). For SLSA attestation verification (`gh attestation verify`), see [VERIFY.md](../security/VERIFY.md). For supported install channels and nightly lane definitions, see [PLATFORMS.md](../user/PLATFORMS.md) and [ADR-0037](../architecture/adr/0037-nightly-channel.md).

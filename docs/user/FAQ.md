@@ -53,7 +53,7 @@ AI-assisted, human-directed, and openly disclosed. A human maintainer sets archi
 You do not need to trust the AI or the author to evaluate whether `irlume` is safe to run:
 
 - **Small, inspectable critical surface:** `irlume-pam` is under 2,000 lines of production Rust with 5 `unsafe` expressions, and `irlume-auth` / `irlume-liveness` have 0 `unsafe` expressions in library code. Start with the 30-minute walkthrough in [Auditing irlume](../security/AUDIT-GUIDE.md).
-- **Mechanical gates over trust:** Every PR must pass `clippy -D warnings` (including per-expression `undocumented_unsafe_blocks`), `cargo-deny`, over 6,000 unit and integration tests (`pam_wrapper` PAM FFI, real `gnome-keyring`, `v4l2loopback` capture), AddressSanitizer, parser fuzzing, and real-TPM hardware checks ([Code review requirements](../architecture/CODE_REVIEW.md)).
+- **Mechanical gates over trust:** Every PR must pass the required CI checks (`clippy -D warnings` with `undocumented_unsafe_blocks`, `cargo-deny`, over 6,000 unit and integration tests including `pam_wrapper` PAM FFI, real `gnome-keyring`, and `v4l2loopback` capture, parser fuzzing, Nix flake check, systemd unit checks, and DCO). Maintainer branches and scheduled runs additionally execute AddressSanitizer, CodeQL, workflow audits, and real-TPM hardware checks ([Code review requirements](../architecture/CODE_REVIEW.md)).
 - **Reproducible measurements:** Every security claim, threat model, error rate, and spoof-test procedure is committed in the repo and mapped to commands in [Verification](../security/VERIFY.md).
 - **Honest status:** `irlume` is pre-1.0, solo-maintained, and has not yet undergone an independent third-party human security audit. Targeted reviews of the Critical-tier crates are welcomed.
 

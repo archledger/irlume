@@ -6,31 +6,31 @@ For threat assumptions, see [THREAT_MODEL.md](THREAT_MODEL.md). For reproducible
 
 ## Codebase and `unsafe` footprint
 
-The workspace looks large at first glance (~477k Rust lines across 14 crates), but **about 76% of those lines are tests** (~362k test LOC vs ~115k production `src/` LOC; snapshot measured at commit `a519ee41`). The core biometric matcher, anti-spoofing gate, and PAM module are small and isolate `unsafe` strictly to OS FFI and syscall boundaries.
+Across `crates/` (excluding `examples/`), the workspace contains `477,476` Rust lines: **`196,775` production `src/` lines (~41%)** and **`280,701` test lines (~59%)** (`368` production `unsafe` expressions in `src/`, plus `9` non-test `unsafe` expressions in unshipped `examples/`). Counts below were measured at commit `a519ee41` by separating `src/` code outside `#[cfg(test)]` modules/items from `tests/`, `*_tests.rs`, `tests.rs`, and `#[cfg(test)]` blocks.
 
-Every crate opts into `[workspace.lints.clippy]` (`undocumented_unsafe_blocks = "warn"`, `missing_errors_doc = "warn"`, `missing_panics_doc = "warn"` in [Cargo.toml](../../Cargo.toml)), compiled under `-D warnings` in CI. Pre-existing debt uses per-expression `#[expect(...)]`, so any new undocumented `unsafe` expression fails the build.
+Every crate opts into `[workspace.lints.clippy]` (`undocumented_unsafe_blocks = "warn"`, `missing_errors_doc = "warn"`, `missing_panics_doc = "warn"` in [Cargo.toml](../../Cargo.toml)), compiled under `-D warnings` in CI. Pre-existing `unsafe` debt uses per-expression `#[expect(...)]` (with two legacy function-level exceptions in `irlume-kwallet-init`), so any new undocumented `unsafe` expression fails the build.
 
-| Crate | Risk tier | Prod LOC (`src/`) | Test LOC | `unsafe` (`src/`) | Primary `unsafe` boundary |
+| Crate | Risk tier (`SECURITY.md`) | Prod LOC (`src/`) | Test LOC | `unsafe` (`src/`) | Primary `unsafe` boundary |
 |:--|:--|--:|--:|--:|:--|
 | `irlume-pam` | Critical | 1,913 | 6,955 | **5** | `SO_PEERCRED` (`getsockopt`), `fcntl(O_NONBLOCK)`, PAM session data (`retrieve_data`/`send_data`) |
-| `irlume-daemon` | Critical | 8,277 | 50,178 | **27** | `SO_PEERCRED`, `flock`, `clock_gettime`, `openat`/`poll`/`prctl`/`setrlimit`/`geteuid` |
-| `irlume-liveness` | High | 927 | 921 | **0** | None |
-| `irlume-vision` | High | 2,599 | 5,674 | **5** | All 5 in private `litert.rs` (`memfd_create`/`F_ADD_SEALS`/`openat`/`geteuid`); **0** in default Hybrid ONNX/TFLite path |
-| `irlume-auth` | Core engine | 6,787 | 49,026 | **0** | **0** in library (7 in unshipped `examples/` for `RLIMIT_CORE`/`dup2`/`getuid`) |
-| `irlume-core` | Medium | 17,283 | 35,151 | **4** | `getpwnam_r` NSS lookup (`account.rs`), `flock` (`template_key.rs`) |
-| `irlume-camera` | Medium | 20,800 | 71,349 | **28** | V4L2/UVC `ioctl` structs and union reads, `flock` (plus 2 in unshipped `examples/`) |
-| `irlume-pam-view` | Medium | 121 | 0 | **5** | `geteuid`, `unshare(CLONE_NEWNS)`, `umount2(MNT_DETACH)` for LightDM private PAM view |
-| `irlume-gkr-unlock` | Medium | 1,198 | 2,766 | **17** | `fork`, `pipe2`, `dup2`, `fcntl`, `poll`, `alarm`, syslog (`LOG_AUTHPRIV`) |
-| `irlume-kwallet-init` | Medium | 969 | 726 | **55** | Privilege drop (`initgroups`/uid/gid), Linux capability syscalls (`SYS_capget`/`SYS_capset`), Unix socket/FD setup |
-| `irlume-password-verify` | Medium | 289 | 223 | **25** | Direct C `libpam` conversation FFI (`pam_start`/`pam_authenticate`/`pam_end`), `RLIMIT_CORE`, `PR_SET_DUMPABLE` |
-| `irlume-common` | Low | 13,720 | 20,622 | **52** | `fchmod`, `fstatfs`, `flock`, `openat`, `secure_getenv`, FD/IPC primitives |
-| `irlume-fingerprint` | Low | 36 | 927 | **0** | None |
-| `irlume-cli` | Low | 40,250 | 117,789 | **40** | `openat2`, `flock`, `geteuid`, `sysconf`, Linux FD/procfs helpers |
+| `irlume-daemon` | Critical | 18,865 | 39,590 | **36** | `SO_PEERCRED`, `crypt()` FFI, `setrlimit`/`prctl`, `fcntl`/`from_raw_fd`, `flock`, `clock_gettime`, `openat`/`poll`/`geteuid`, `attempt_record.rs` |
+| `irlume-liveness` | High | 928 | 920 | **0** | None |
+| `irlume-vision` | High | 5,258 | 3,015 | **11** | 6 on default Hybrid ONNX path (`lib.rs`: `dlopen`/`dlsym`/`dladdr`/`transmute`/`dlclose` runtime probe, `sched_getaffinity`/`CPU_ISSET`); 5 in private `litert.rs` (`memfd_create`/`F_ADD_SEALS`/`openat`/`geteuid`) |
+| `irlume-core` | Medium | 22,070 | 30,364 | **6** | `getpwnam_r` NSS lookup (`account.rs`), `flock` (`template_key.rs`, `storage_key.rs`) |
+| `irlume-camera` | Medium | 40,093 | 52,056 | **65** | V4L2/UVC `ioctl` structs, mmap capture buffers, `flock`, FD access checks (plus 2 in unshipped `examples/`) |
+| `irlume-pam-view` | Medium (session PAM) | 121 | 0 | **5** | `geteuid`, `unshare(CLONE_NEWNS)`, `umount2(MNT_DETACH)` for LightDM private PAM view |
+| `irlume-gkr-unlock` | Medium (helper) | 2,012 | 1,952 | **42** | `SO_PEERCRED`, nonblocking Unix socket `connect`/`poll`, `initgroups`/`setgid`/`setuid`/`getpwnam` privilege drop, `fork`/`pipe2`/`dup2`/`fcntl`/`alarm`, syslog (`LOG_AUTHPRIV`) |
+| `irlume-kwallet-init` | Medium (helper) | 969 | 726 | **55** | Privilege drop (`initgroups`/uid/gid), Linux capability syscalls (`SYS_capget`/`SYS_capset`), Unix socket/FD setup |
+| `irlume-password-verify` | Medium (helper) | 289 | 223 | **25** | Direct C `libpam` conversation FFI (`pam_start`/`pam_authenticate`/`pam_end`), `RLIMIT_CORE`, `PR_SET_DUMPABLE` |
+| `irlume-auth` | Low (`SECURITY.md`; sole face-grant engine) | 18,967 | 36,846 | **0** | **0** in library (7 non-test `unsafe` in unshipped `examples/` for `RLIMIT_CORE`/`dup2`/`getuid`) |
+| `irlume-common` | Low | 16,839 | 17,503 | **53** | `fchmod`, `fstatfs`, `flock`, `openat`, `clock_gettime`, `secure_getenv`, FD/IPC primitives |
+| `irlume-fingerprint` | Low | 603 | 360 | **0** | None |
+| `irlume-cli` | Low | 67,848 | 90,191 | **65** | `openat2`, `flock`, `geteuid`, `sysconf`, Linux FD/procfs helpers |
 
-Verify live counts at any commit directly:
+Quick grep to locate `unsafe` sites in `src/` (note: this raw grep also includes inline `#[cfg(test)]` blocks and comments, so it reports higher counts than the production-only column above):
 
 ```sh
-rg '\bunsafe\b' crates/*/src/ --glob '!*_tests.rs' --glob '!*_test.rs'
+rg '\bunsafe\b' crates/*/src/ --glob '!*_tests.rs' --glob '!*_test.rs' --glob '!tests.rs' --glob '!**/tests/**'
 ```
 
 ## 30-minute critical-path audit tour
@@ -39,21 +39,22 @@ Start with the five paths that control whether a user gets logged in or biometri
 
 ### 1. PAM fail-open floor (~5 min)
 
-- **Read:** [`crates/irlume-pam/src/lib.rs`](../../crates/irlume-pam/src/lib.rs) (`PamServiceModule::authenticate`, around `fn authenticate`) and [`crates/irlume-pam/src/session_state.rs`](../../crates/irlume-pam/src/session_state.rs).
+- **Read:** [`crates/irlume-pam/src/lib.rs`](../../crates/irlume-pam/src/lib.rs) (`PamServiceModule::authenticate`, `setcred`) and [`crates/irlume-pam/src/session_state.rs`](../../crates/irlume-pam/src/session_state.rs).
 - **What to check:**
-  - Every error, timeout, missing daemon, remote-session trigger (`PAM_RHOST`, SSH env, remote service, non-local cgroup/session), or refusal returns `PAM_IGNORE` (never `PAM_SUCCESS` on error, never `PAM_AUTH_ERR` locking out password fallback).
+  - Standard declines, timeouts, missing daemon, remote-session triggers (`PAM_RHOST`, SSH env, remote service, non-local cgroup/session), and errors return `PAM_IGNORE` (never `PAM_SUCCESS` on error, never `PAM_AUTH_ERR` locking out password fallback), and `setcred` always returns `PAM_SUCCESS`.
+  - Two intentional `PAM_ABORT` paths exist: when `clear_authtok` fails on a shared privileged service or `cosmic-greeter` face-intent check, and when an older daemon returns an explicit polkit consent decline (`polkit-1`'s stanza uses `abort=die` to stop the stack; under plain `sufficient` or `success=1 default=ignore`, `PAM_ABORT` falls through to the password module).
   - Privileged elevation services (`sudo`, `polkit-1`) require explicit typed confirmation (`yes`) unless the machine owner opted into hands-free consent.
   - `pam_irlume.so` touches no camera, model, or template directly; it speaks only to `/run/irlume.sock`.
 - **Reproduce locally:** `cargo test -p irlume-pam` (CI also runs `pam_wrapper` FFI integration tests against real `libpam`).
 
 ### 2. Daemon peer authorization and seat gating (~6 min)
 
-- **Read:** [`crates/irlume-daemon/src/main.rs`](../../crates/irlume-daemon/src/main.rs) (`fn peer_cred`, `fn authenticate_for_dispatch`, `fn unseal_keyring`, `fn unseal_reply`).
+- **Read:** [`crates/irlume-daemon/src/main.rs`](../../crates/irlume-daemon/src/main.rs) (`fn peer_cred`, `fn authenticate_for_dispatch`, `fn unseal_keyring`, `fn unseal_reply`), [`crates/irlume-daemon/src/attempt_record.rs`](../../crates/irlume-daemon/src/attempt_record.rs) (`holds_an_active_seat`), and [`crates/irlume-daemon/src/connection_slots.rs`](../../crates/irlume-daemon/src/connection_slots.rs).
 - **What to check:**
   - Every request reads kernel-verified `SO_PEERCRED` (`uid`, `gid`, `pid`) from the Unix socket.
   - Non-root peers can only probe or manage their own account (after NSS UID verification) and can only open cameras while holding an active local logind seat (`ACTIVE_UID` in `/run/systemd/seats/*`).
   - Sealed login passwords / keyring secrets release only to a root peer on an eligible login service class.
-  - Connection slots are bounded (64 total, 16 reserved for root, 12 per non-root UID) so local users cannot starve greeters or `sudo`.
+  - Connection slots are bounded (`64` total, `16` reserved for root, `12` per non-root UID) so local users cannot starve greeters or `sudo`.
 
 ### 3. Sole face grant decision and fail-closed PAD (~7 min)
 
@@ -83,8 +84,8 @@ Start with the five paths that control whether a user gets logged in or biometri
 
 `irlume` is built by a solo maintainer using AI coding assistants for implementation, testing, and documentation. Evaluating an AI-assisted authentication daemon should not rely on trusting the AI or the author's prose; instead, inspect the mechanical gates that reject regressions independently:
 
-- **Static and dependency gates (`.github/workflows/ci.yml`):** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (including per-expression `undocumented_unsafe_blocks`), warnings-denied rustdoc, `cargo-deny` (advisories, licenses, duplicate versions), CodeQL, `actionlint`, and `zizmor`.
-- **Runtime, FFI, and memory-safety gates:** Over 6,000 Rust unit and integration tests (including `pam_wrapper` PAM FFI tests, real `gnome-keyring` token delivery, `v4l2loopback` capture tests, and root-only password helper tests), AddressSanitizer (`asan.yml`), nightly `cargo-fuzz` parser targets (`fuzz/`), systemd unit verification + exposure ratchet, and self-hosted hardware CI with a real TPM and pinned TFLite runtime.
+- **Required PR checks ([`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) and [`.github/workflows/dco.yml`](../../.github/workflows/dco.yml)):** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (including `undocumented_unsafe_blocks`), warnings-denied rustdoc, `cargo-deny` (advisories, licenses, duplicate versions), over 6,000 unit and integration tests (including `pam_wrapper` PAM FFI, real `gnome-keyring` token delivery, `v4l2loopback` capture, and root-only password helper tests), nightly `cargo-fuzz` parser corpus (`fuzz/`), `nix flake check`, systemd unit verification + exposure ratchet, `sync-docs.py --check`, `check-packaging-parity.sh`, and single-trailer DCO.
+- **Maintainer-branch and scheduled security checks:** CodeQL ([`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml), skipped on fork PRs), `actionlint` and `zizmor` ([`.github/workflows/workflow-audit.yml`](../../.github/workflows/workflow-audit.yml)), AddressSanitizer ([`.github/workflows/asan.yml`](../../.github/workflows/asan.yml)), and self-hosted hardware checks with a real TPM and pinned TFLite runtime ([`.github/workflows/hardware-checks.yml`](../../.github/workflows/hardware-checks.yml) and `hardware-suite.yml`).
 - **Policy and evidence gates:** Threshold, consent, retry, and security-posture changes require numbered ADRs ([`docs/architecture/adr/`](../architecture/adr/)); accuracy and anti-spoofing numbers link to committed datasets, scripts, and raw outputs ([VERIFY.md](VERIFY.md), [PAD_SELFTEST.md](PAD_SELFTEST.md), [FAIRNESS.md](FAIRNESS.md)).
 
 ### Honest current limitations for auditors

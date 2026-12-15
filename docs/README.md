@@ -1,25 +1,43 @@
 # irlume documentation
 
-Use this index to find guides, contracts, security evidence, and maintainer notes.
+Use this index to find quickstart steps, task guides, troubleshooting, technical references, security evidence, and maintainer notes.
+
+## Start here
+
+| Guide | What it covers |
+|:--|:--|
+| [Setup](user/SETUP.md) | Install, check hardware, enroll your face, and wire login |
+| [Platform support](user/PLATFORMS.md) | Supported distros, install channels, cameras, and login managers |
 
 ## User guides
 
-| | |
+| Guide | What it covers |
 |:--|:--|
-| [Setup](user/SETUP.md) | Install, enroll, and configure irlume |
-| [Disable or uninstall](user/DISABLE.md) | Stop face authentication on selected surfaces or remove irlume |
-| [Platform support](user/PLATFORMS.md) | Distro, package, and login manager coverage |
-| [NixOS](user/NIXOS.md) | Configure the NixOS module |
-| [KDE System Settings](user/KCM.md) | Install and use the Plasma module |
-| [Desktop authentication](user/DESKTOP-AUTH.md) | What login, unlock, and privileged prompts do |
+| [Keyring and wallet unlock](user/KEYRING.md) | Unlock GNOME Keyring or KWallet automatically after face login |
+| [Face authentication for sudo](user/SUDO.md) | Opt in to face-`sudo`, confirmation rules, and privileged prompts |
 | [Application prompts](user/APP-INTEGRATION.md) | Set up Bitwarden and other polkit prompts |
-| [FAQ](user/FAQ.md) | Common questions |
-| [Debugging](user/DEBUGGING.md) | Trace a failing login and collect a report |
+| [Desktop authentication](user/DESKTOP-AUTH.md) | What login, unlock, and privileged prompts do on each desktop |
+| [Disable or uninstall](user/DISABLE.md) | Turn off face authentication on selected surfaces or remove irlume |
+| [NixOS](user/NIXOS.md) | Configure the NixOS module |
+| [KDE System Settings](user/KCM.md) | Install and use the Plasma 6 settings module |
+| [FAQ](user/FAQ.md) | Answers to common questions |
+
+## Troubleshooting
+
+| Guide | What it covers |
+|:--|:--|
+| [Debugging](user/DEBUGGING.md) | Symptom-first fixes, kernel camera checks, and support reports |
 
 ## Reference
 
-| | |
+| Document | What it covers |
 |:--|:--|
+| [Configuration and daemon reference](reference/CONFIGURATION.md) | Config files, environment variables, PAD models, IR emitters, and authorization gates |
+| [PAM wiring, overrides, and reconcile](reference/PAM-WIRING.md) | `/etc/pam.d` backups, numeric jump adjustment, parser rules, and reconcile units |
+| [Retry accounting and resets](reference/RETRY-ACCOUNTING.md) | Failure budgets, cooldowns, password-verified resets, and `pam_faillock` |
+| [Manual uninstall recovery](reference/UNINSTALL-RECOVERY.md) | Leftover PAM files, retained TPM keys, and manual cleanup steps |
+| [Experimental and private modes](reference/EXPERIMENTAL-MODES.md) | Opt-in experimental IR-only sensor policy and private LiteRT qualification |
+| [Logs and pipeline tracing](reference/TRACING.md) | Journal fields, bounded traces, schema versions, `pamtester`, and overlap checks |
 | [Commands](reference/COMMANDS.md) | Command syntax, flags, and authorization notes |
 | [TUI](reference/TUI.md) | The interactive interface, screen by screen |
 | [Machine API](reference/MACHINE-API.md) | Versioned machine output, field by field |
@@ -31,7 +49,7 @@ Use this index to find guides, contracts, security evidence, and maintainer note
 
 ## Security
 
-| | |
+| Document | What it covers |
 |:--|:--|
 | [Threat model](security/THREAT_MODEL.md) | Attacker assumptions and security boundaries |
 | [Security at rest](security/SECURITY_AT_REST.md) | Stored data, encryption, and the disk-theft test |
@@ -46,7 +64,7 @@ Use this index to find guides, contracts, security evidence, and maintainer note
 
 ## Architecture and maintenance
 
-| | |
+| Document | What it covers |
 |:--|:--|
 | [System overview](architecture/ARCHITECTURE.md) | Daemon, CLI, and PAM relationships |
 | [Decision records](architecture/adr/) | Numbered architecture decisions |
@@ -58,6 +76,7 @@ Use this index to find guides, contracts, security evidence, and maintainer note
 | [Runner maintenance](architecture/RUNNER-MAINTENANCE.md) | Maintain self-hosted CI runners |
 | [Head-gesture removal](architecture/HEAD-GESTURE-REMOVAL.md) | Migration notes for retired settings |
 | [Roadmap](architecture/ROADMAP.md) | Planned work |
+| [Internal plans and specs](superpowers/README.md) | Historical contributor working plans and lab specifications |
 
 For project policies, see [Contributing](../.github/CONTRIBUTING.md),
 [Support](../.github/SUPPORT.md), or [Private security reporting](../.github/SECURITY.md).
@@ -68,7 +87,7 @@ For release history, see the [changelog](../CHANGELOG.md).
 Measurements are committed, not summarised. Each write-up names the instrument
 that produced it and the dataset it ran on.
 
-| | |
+| Directory | What it covers |
 |:--|:--|
 | [`pad-results/`](pad-results/) | Presentation-attack measurements |
 | [`recognition-results/`](recognition-results/) | Recognizer accuracy and demographic spread |

@@ -31,14 +31,15 @@ document the current ones.</sub>
 ---
 
 > [!IMPORTANT]
-> **A printed photograph of an enrolled face passes the algorithmic IR gate
-> alone** (accepted in 69 of 70 measured presentations). The shipped PAD pair
-> (ViT RGB + FLIR IR) refuses it, runs default-on, and verifies against signed
-> checksums at startup. Missing, disabled, or failed required PAD falls back to
-> password without granting face authentication; kill switches
-> `IRLUME_PAD_VIT=0` and `IRLUME_PAD_IR=0` are password-only controls.
-> Read **[Limits](docs/reference/LIMITATIONS.md)** before wiring this
-> into anything that matters.
+> **A printed photograph of an enrolled face passes the infrared liveness check
+> alone** (accepted in 69 of 70 measured tests). To block photo and screen
+> attacks, irlume runs two anti-spoofing models (RGB and IR) on every attempt
+> by default and verifies their signed checksums at startup.
+>
+> If either required check is missing, disabled, or fails, irlume refuses face
+> authentication and falls back to your password. Read
+> **[Limits](docs/reference/LIMITATIONS.md)** before wiring this into anything
+> that matters.
 
 <br>
 
@@ -46,15 +47,15 @@ document the current ones.</sub>
 
 |  |  |
 |:--|:--|
-| 🌑 **Works in the dark** | Infrared recognition with a working emitter; camera and lighting limits are documented in [Platforms](docs/user/PLATFORMS.md) |
-| 🔓 **Login and app prompts** | Login, lock screen (GNOME/KDE/Cinnamon/Omarchy; XFCE's screensaver is unsupported, see [Limits](docs/reference/LIMITATIONS.md)), `sudo`, polkit prompts |
-| 🗝️ **Opens your wallet** | A face match TPM-unseals your keyring secret |
-| 🧬 **No enrollment images** | 512-D embeddings; primary and secondary stores use AES-256-GCM on TPM hosts, with secondary migration on write. No-TPM storage is root-only plaintext ([details](docs/security/SECURITY_AT_REST.md)) |
-| 🙋 **Choose face or password** | Privileged prompts accept `yes` for face or your password before scanning. On-demand desktops use empty Enter; automatic-capture exceptions and active-scan cancellation depend on the [desktop flow](docs/user/DESKTOP-AUTH.md) |
-| 🛡️ **Anti-spoofing by default** | RGB and IR PAD models plus cross-spectrum checks; measured print and screen refusals, with [explicit test limits](docs/reference/LIMITATIONS.md) |
-| 🔁 **Password fallback** | Face refusal returns to the password provider. Frontend delays and OS account lockouts remain possible; see [support boundaries](docs/user/PLATFORMS.md#v0140-behavior-and-support-boundaries) |
-| 📦 **Packaged native authentication** | Rust authentication binaries without a Python/dlib/pip recognition stack; distro, driver and package dependencies still need validation |
-| 🩺 **Repairs itself** | A live TUI fixes faults; PAM wiring survives updates |
+| 🌑 **Works in the dark** | Uses your infrared (Windows Hello) camera and emitter; camera and lighting limits are in [Platforms](docs/user/PLATFORMS.md) |
+| 🔓 **Login, lock, and prompts** | Login and lock screens (GNOME, KDE, Cinnamon, Omarchy; XFCE screensaver is unsupported, see [Limits](docs/reference/LIMITATIONS.md)), plus opt-in `sudo` and polkit prompts |
+| 🗝️ **Unlocks your keyring** | Seals your keyring secret in TPM 2.0 so a face match opens GNOME Keyring or KWallet without a second prompt ([Keyring guide](docs/user/KEYRING.md)) |
+| 🧬 **No photos saved** | Stores mathematical face embeddings only, encrypted with your TPM when present (root-only plaintext without a TPM; [details](docs/security/SECURITY_AT_REST.md)) |
+| 🙋 **Choose face or password** | Press Enter on an empty login field (or type `yes` at `sudo`) to scan, or type your password to skip the camera. Details vary by [desktop flow](docs/user/DESKTOP-AUTH.md) |
+| 🛡️ **Anti-spoofing by default** | Runs RGB and IR anti-spoofing models plus cross-spectrum checks; measured photo and screen refusals with [explicit test limits](docs/reference/LIMITATIONS.md) |
+| 🔁 **Safe password fallback** | Any refusal or camera error returns to your password prompt. Desktop delays and OS account lockouts still apply ([support boundaries](docs/user/PLATFORMS.md#v0140-behavior-and-support-boundaries)) |
+| 📦 **Native Rust packages** | Packaged authentication binaries without a Python, dlib, or pip stack; distro and camera support are tracked in [Platforms](docs/user/PLATFORMS.md) |
+| 🩺 **Guided repair** | A live TUI fixes common faults, and PAM wiring survives distro updates |
 
 </div>
 

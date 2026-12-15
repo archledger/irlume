@@ -22,6 +22,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- On a later unlock, Irlume can use a short IR rate check even when RGB
+  needs a full measurement. A delivered verification can refresh the IR
+  record from 30 fresh frame intervals collected during the scan
+  (ADR-0021 amendment 2026-12-14).
+
 - The Hybrid backend checks each model against the release checksums for
   its role and loads the bytes it checked at startup and after a worker
   panic. A mismatch warns by default. Strict mode rejects mismatched core

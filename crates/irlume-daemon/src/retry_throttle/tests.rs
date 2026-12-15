@@ -503,6 +503,7 @@ mod cumulative {
                 cause: None,
             },
             completion: Some(crate::FaceCompletion {
+                written: None,
                 face_publication: crate::FacePublicationBoundary::SyntheticReply,
                 attempt: start_attempt(f).unwrap().unwrap(),
                 window: irlume_auth::AuthenticationWindow::for_service(None),
@@ -590,6 +591,79 @@ mod cumulative {
             drop(receiver);
             let mut delivery = crate::Delivery::attached(&sender, std::time::Instant::now());
             assert_unsent_early_reply_keeps_admission(&f, &mut delivery, credential);
+        }
+    }
+
+    #[test]
+    fn ir_rate_publication_requires_both_worker_completion_and_early_write() {
+        let _env = crate::test_support::env_read();
+        for (early_write, engine_ok) in [(true, true), (false, true), (true, false)] {
+            let f = Fixture::new();
+            let mut prepared = grant_reply(&f);
+            let (sender, receiver, _) = crate::worker_wait::channel(false);
+            let mut delivery = crate::Delivery::attached(&sender, std::time::Instant::now());
+            delivery.send_or_retain_completion(
+                &prepared.response,
+                prepared.completion.take(),
+                &mut None,
+            );
+            let reply = receiver.try_recv().unwrap();
+            let (server, _client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut write = Some(|| reply.respond(server).unwrap());
+            if early_write {
+                write.take().unwrap()();
+            }
+            let released = if engine_ok {
+                Ok((outcome(Kind::Granted), Some("checked measurement")))
+            } else {
+                Err(irlume_common::Error::DeadlineExpired)
+            };
+            let received = delivery.confirmed_renewal(released);
+            if let Some(write) = write {
+                write();
+            }
+            assert_eq!(received.is_ok(), engine_ok);
+            assert_eq!(received.ok().flatten().is_some(), early_write && engine_ok);
+            assert_eq!(f.saved().budget.unwrap().unsuccessful_requests, 0);
+        }
+    }
+
+    #[test]
+    fn ir_rate_acknowledgement_requires_a_written_live_grant() {
+        let _env = crate::test_support::env_read();
+        for (disconnect, reset_fails, credential) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let f = Fixture::new();
+            let mut prepared = early_reply(&f, credential);
+            if reset_fails {
+                prepared.completion.as_mut().unwrap().attempt.writer = before_rename;
+            }
+            let (sender, receiver, _) = crate::worker_wait::channel(false);
+            let mut delivery = crate::Delivery::attached(&sender, std::time::Instant::now());
+            delivery.send_or_retain_completion(
+                &prepared.response,
+                prepared.completion.take(),
+                &mut None,
+            );
+            assert!(delivery.delivered);
+            assert!(
+                !delivery.verification_written(),
+                "queueing is not a socket acknowledgement"
+            );
+            let reply = receiver.try_recv().unwrap();
+            let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            if disconnect {
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            assert_eq!(reply.respond(server).is_ok(), !disconnect);
+            assert_eq!(
+                delivery.verification_written(),
+                !disconnect && !reset_fails && !credential
+            );
         }
     }
 
@@ -709,6 +783,11 @@ mod cumulative {
 
     #[test]
     fn disconnected_delivery_and_dropped_channel_keep_charge() {
+        if crate::test_support::isolated(
+            "retry_throttle::tests::cumulative::disconnected_delivery_and_dropped_channel_keep_charge",
+        ) {
+            return;
+        }
         let _env = crate::test_support::env_read();
         let f = Fixture::new();
         let reply = grant_reply(&f);

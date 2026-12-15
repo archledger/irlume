@@ -25,7 +25,7 @@ Depending on your desktop and keyring backend, the TPM seals one of three secret
 ## Password changes and firmware updates
 
 - **Password-backed and KDE wallet-key arms:** Check `irlume keyring status` and re-arm with `irlume keyring arm` if needed after a password change. PAM also attempts a best-effort reseal after a typed password login; a failed reseal never blocks sign-in.
-- **After a BIOS, firmware, or Secure Boot update:** If face login matches but your wallet stays locked, check for TPM PCR drift with `irlume diag` and re-bind with `sudo irlume reseal`.
+- **After a BIOS, firmware, or Secure Boot update:** If face login matches but your wallet stays locked, check for TPM PCR drift with `irlume diag`. For password-backed and KDE wallet-key arms, re-bind with `sudo irlume reseal`. For a GNOME keyring token arm, `sudo irlume reseal` exits without re-binding; sign in once with your typed password at the wired login screen so the token re-binds itself from its password wrap.
 - **Fingerprint login:** Releases the sealed secret on irlume's `reseal` session line, routed by secret kind ([ADR-0003](../architecture/adr/0003-fingerprint-keyring-unlock.md)).
 
 ## KDE Plasma (KWallet)
@@ -80,7 +80,7 @@ Plasma's greeter runs one PAM stack (`plasmalogin`) with no separate fingerprint
 
 - **Arm from a GNOME session, after wiring login:** On distros where `pam_gnome_keyring.so auto_start` starts without a socket unit (Fedora 43 and 44), arming refuses outside a GNOME session (for example from Plasma). It also refuses when the active login screen is unwired, unsupported, or configured for automatic login (autologin never prompts, so no token is delivered). If `irlume setup` reports this on a new GNOME install, run `sudo irlume login enable --apply` first, then `irlume keyring arm`.
 - **Repair one change at a time (password vs. firmware):** A token envelope stores both a TPM seal and a password-wrapped copy. Typing your password at a wired login screen repairs either a password change or a firmware/Secure Boot change automatically. Do not change both before logging in with your password once; if both change together, neither half opens until you temporarily restore either the prior firmware state or the prior login password and sign in once.
-- **Never overwritten silently:** `irlume keyring arm` refuses to overwrite an existing token arm with a login-password or KDE-key arm, refuses to overwrite an unreadable newer envelope, and refuses to re-arm over a token where `irlumed` cannot verify passwords. If a partial re-key fails, the keyring remains on your password.
+- **Never overwritten silently:** `irlume keyring arm` refuses to overwrite an existing token arm with a login-password or KDE-key arm, refuses to overwrite an unreadable newer envelope, and refuses to re-arm over a token where `irlumed` cannot verify passwords. If GNOME Keyring rejects the re-key, the keyring remains on your login password. If the keyring applied the token before its reply was lost, arming reports `keyring re-key not verified`, keeps the sealed token envelope in place, and prints the recovery steps to follow.
 - **Inspecting delivery (`irlume-gkr-unlock`):** On socket-less distros (Fedora 43/44), `irlume-gkr-unlock` leaves a short waiter (up to 120 s) until `gnome-keyring` claims `org.gnome.keyring` on the session bus (~2 s after desktop start). On socket-activated distros (Debian, Ubuntu, Arch), delivery runs as soon as `pam_gnome_keyring` or the first client starts `gnome-keyring`. Check delivery with:
 
 ```sh

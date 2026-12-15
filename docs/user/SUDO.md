@@ -28,9 +28,10 @@ PAM shows `Type yes to use face authentication` above the hidden input field:
 > [!NOTE]
 > Face authentication for `sudo`, `su`, and `doas` is offered only in a local login session or a desktop terminal tied to an active local graphical session. Over SSH, in cron jobs, and in system services, privileged prompts go straight to the password (see [Remote sessions](../security/THREAT_MODEL.md#remote-sessions)).
 
-To turn off face-`sudo` while keeping face login at the greeter and lock screen, re-run without `--with-sudo`:
+Re-running `sudo irlume login enable --apply` without `--with-sudo` leaves existing `sudo` PAM wiring in place. To remove face-`sudo`, unwire all surfaces with `sudo irlume login disable --apply`, then re-enable greeter and lock-screen wiring without `--with-sudo` (note that `login disable` refuses while any account holds a GNOME keyring token; see [Turning irlume off](DISABLE.md#stop-face-everywhere)):
 
 ```sh
+sudo irlume login disable --apply
 sudo irlume login enable --apply
 ```
 

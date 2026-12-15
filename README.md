@@ -33,10 +33,12 @@ document the current ones.</sub>
 > [!IMPORTANT]
 > **A printed photograph of an enrolled face passes the infrared liveness check
 > alone** (accepted in 69 of 70 measured tests). To block photo and screen
-> attacks, irlume runs two anti-spoofing models (RGB and IR) on every attempt
-> by default and verifies their signed checksums at startup.
+> attacks, irlume runs default-on anti-spoofing models (ViT RGB and FLIR IR,
+> as required for each authentication route) and checks them against its
+> embedded SHA-256 checksum manifest at startup (logging a warning on mismatch
+> by default; set `IRLUME_MODELS_STRICT=1` to refuse unverified weights).
 >
-> If either required check is missing, disabled, or fails, irlume refuses face
+> If a required check is missing, disabled, or fails, irlume refuses face
 > authentication and falls back to your password. Read
 > **[Limits](docs/reference/LIMITATIONS.md)** before wiring this into anything
 > that matters.
@@ -51,7 +53,7 @@ document the current ones.</sub>
 | 🔓 **Login, lock, and prompts** | Login and lock screens (GNOME, KDE, Cinnamon, Omarchy; XFCE screensaver is unsupported, see [Limits](docs/reference/LIMITATIONS.md)), plus opt-in `sudo` and polkit prompts |
 | 🗝️ **Unlocks your keyring** | Seals your keyring secret in TPM 2.0 so a face match opens GNOME Keyring or KWallet without a second prompt ([Keyring guide](docs/user/KEYRING.md)) |
 | 🧬 **No photos saved** | Stores mathematical face embeddings only, encrypted with your TPM when present (root-only plaintext without a TPM; [details](docs/security/SECURITY_AT_REST.md)) |
-| 🙋 **Choose face or password** | Press Enter on an empty login field (or type `yes` at `sudo`) to scan, or type your password to skip the camera. Details vary by [desktop flow](docs/user/DESKTOP-AUTH.md) |
+| 🙋 **Choose face or password** | On on-demand desktops, press Enter on an empty login field (or type `yes` at `sudo`) to scan, or type your password to skip the camera. On GDM with GNOME older than 46, undetected GNOME versions, or unknown greeters, the camera scans automatically when the login screen appears ([desktop flow](docs/user/DESKTOP-AUTH.md)) |
 | 🛡️ **Anti-spoofing by default** | Runs RGB and IR anti-spoofing models plus cross-spectrum checks; measured photo and screen refusals with [explicit test limits](docs/reference/LIMITATIONS.md) |
 | 🔁 **Safe password fallback** | Any refusal or camera error returns to your password prompt. Desktop delays and OS account lockouts still apply ([support boundaries](docs/user/PLATFORMS.md#v0140-behavior-and-support-boundaries)) |
 | 📦 **Native Rust packages** | Packaged authentication binaries without a Python, dlib, or pip stack; distro and camera support are tracked in [Platforms](docs/user/PLATFORMS.md) |

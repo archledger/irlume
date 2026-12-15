@@ -23,7 +23,7 @@ Experimental automatic desktop integration was retired. Provider-neutral start/c
 Under the opt-in experimental IR-only policy (`face_sensor_policy=ir-only-experimental`; see [Experimental modes](../reference/EXPERIMENTAL-MODES.md)), `irlume auth sensor preflight [user]` checks prerequisites without opening a camera:
 
 - Resolves the configured camera pair to either the primary enrollment (`scope: primary enrollment`) or an added camera group by exact equality of both camera identities (`scope: added camera #N`, [ADR-0028](../architecture/adr/0028-ir-only-secondary-cameras.md)).
-- An added camera invalidated by a primary enrollment change reports `secondary_inactive`; remove the added cameras and add back the ones you use.
+- An added camera invalidated by a primary enrollment change prints that the camera's authorization is inactive since the primary enrollment changed (internal readiness value `secondary_inactive`); remove your added cameras and add back the ones you use.
 - Passing preflight confirms prerequisites only, never capture timing or authentication qualification. Missing prerequisites or unknown daemon readiness values fall back to password.
 
 ## Bounded attempts and cleanup
@@ -38,7 +38,7 @@ One monotonic authentication window bounds engine setup, presence retries, and f
 - `IRLUME_GRACE_MS` (`0` to `60000`) overrides both defaults; `0` selects single-attempt mode.
 - The target-bound IR route uses adaptive startup while preserving the 30-interval rate window, rate floor, and continuity checks (skipping fixed warm-up drops on healthy streams, or spending up to 10 extra dequeues on slow streams). IR-only opt-in does not extend service deadlines.
 - Matches or unsealed credentials arriving after expiry are discarded. Capture checks expiry around driver and inference boundaries without triggering retries or hardware demotion.
-- **Physical and PAM bounds:** An active driver, inference, TPM, or enrollment-load call can finish after expiry, so windows are not hard physical camera-off guarantees. PAM bounds its complete response read to 25 seconds (excluding connection/send time, including daemon queue wait). Legacy `wait` loops sit outside this on-demand contract.
+- **Physical and PAM bounds:** An active driver, inference, TPM, or enrollment-load call can finish after expiry, so windows are not hard physical camera-off guarantees. PAM bounds its complete exchange to 25 seconds (excluding connection setup; covering request send, daemon queue wait, and reply read). Legacy `wait` loops sit outside this on-demand contract.
 - **Retry accounting boundary:** `irlumed` reserves one unsuccessful charge before engine work, admits grants right before writing the first response byte, and attempts to clear the count only after writing and flushing the full reply. Partial or failed delivery keeps the charge; a failed reset after a delivered grant never retracts that grant (see [Retry accounting](../reference/RETRY-ACCOUNTING.md)).
 
 ## Frontend boundary

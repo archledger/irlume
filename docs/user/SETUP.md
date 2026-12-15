@@ -8,7 +8,7 @@ This quickstart takes you from a fresh package install to working face login. In
 ## Prerequisites
 
 - irlume installed (see [README install commands](../../README.md#install)).
-- A supported IR or RGB camera. Run `irlume doctor` to check your cameras, TPM 2.0, and platform support.
+- An IR-capable camera for face login (or an RGB-only camera for lock-screen unlock only). Run `irlume doctor` to check your cameras, TPM 2.0, and platform support.
 
 Choose either setup path below (both configure the same settings):
 
@@ -102,7 +102,7 @@ irlume keyring arm       # unlock GNOME Keyring or KWallet on face login (IR + T
 irlume recovery setup    # back up your TPM template key with a 12+ char passphrase
 ```
 
-- `irlume keyring arm` prompts for your login password and seals it in TPM 2.0 so your wallet unlocks with no second prompt. See [Keyring and wallet unlock](KEYRING.md) for KDE KWallet, GNOME token rules, and `oo7` details.
+- `irlume keyring arm` prompts for your login password and seals the backend-specific secret selected for your desktop in TPM 2.0 (your login password, a KDE wallet key, or a random GNOME keyring token; run `irlume keyring status` to see which) so your wallet unlocks with no second prompt. See [Keyring and wallet unlock](KEYRING.md) for KDE KWallet, GNOME token rules, and `oo7` details.
 - `irlume recovery setup` wraps your TPM template key under a separate passphrase (at least 12 characters). Store it like a disk-encryption recovery key. On a no-TPM host (with no `IRLUME_TCTI` override), templates stay root-only plaintext and no key is sealed.
 
 ### Optional: add a fingerprint companion

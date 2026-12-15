@@ -56,11 +56,11 @@ Set these on the systemd service rather than in a shell (`sudo systemctl edit ir
 | Variable | Effect | Default |
 |---|---|---|
 | `IRLUME_MODELS_STRICT` | Refuse to start if a core model is missing or fails checksum verification; a rejected PAD model keeps the daemon running but makes affected face paths password-only. | warn and continue |
-| `IRLUME_PRIVILEGED_FACE_CONSENT` | Overrides `privileged_face_consent` in `settings.conf`. `0` waives `yes` on privileged services. | on |
+| `IRLUME_PRIVILEGED_FACE_CONSENT` | Overrides `privileged_face_consent` in `settings.conf` for the process reading it. Setting this only on `irlumed` does not waive the prompt because `pam_irlume` also checks the policy and still prompts for `yes`; both processes must resolve it to waived. Use `sudo irlume auth consent off --yes` to write the shared `settings.conf` key ([SUDO.md](../user/SUDO.md#choosing-privileged-face-confirmation)). | on |
 | `IRLUME_PRIVILEGED_GROUPED_PAD` | Overrides `privileged_grouped_pad_evidence` in `settings.conf`. `0` keeps privileged prompts on the short window. | on |
 | `IRLUME_ENFORCE_BIOPOLICY` | Overrides `enforce_biopolicy` in `settings.conf`. | off |
 | `IRLUME_FORBID_EXTERNAL_CAMERAS` | Overrides `forbid_external_cameras` in `settings.conf`. | off |
-| `IRLUME_DET_MODEL`, `IRLUME_MODEL`, `IRLUME_MESH_MODEL`, `IRLUME_BLAZE_MODEL` | Paths to detector, recognizer, FaceMesh, and BlazeFace weights. | `/etc/irlume/*.onnx` (packaged units use `/usr/share/irlume/models/...`) |
+| `IRLUME_DET_MODEL`, `IRLUME_MODEL`, `IRLUME_MESH_MODEL`, `IRLUME_BLAZE_MODEL` | Paths to detector, recognizer, FaceMesh, and BlazeFace weights. | `/etc/irlume/det.onnx`, `/etc/irlume/face.onnx`, `/etc/irlume/face_landmarks_detector.tflite`, `/etc/irlume/blaze_face_short_range.onnx` (packaged units use `/usr/share/irlume/models/...`) |
 | `IRLUME_VIT_PAD_MODEL`, `IRLUME_PAD_IR_MODEL` | Paths to shipped PAD weights (ViT RGB and FLIR IR). | `/etc/irlume/liveness_vit.onnx`, `/etc/irlume/flir.onnx` (packaged units use `/usr/share/irlume/models/...`) |
 | `IRLUME_IR_ADAPTER` | Path to an optional IR-adapter model (none ships; [ADR-0004](../architecture/adr/0004-per-enrollment-ir-adapter.md)). | `/etc/irlume/ir_adapter.onnx` |
 | `IRLUME_RGB_DEVICE`, `IRLUME_IR_DEVICE` | Explicit camera-pair device nodes; both must be set. | auto |

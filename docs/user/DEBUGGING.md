@@ -44,7 +44,7 @@ If TPM unseal succeeded (`UnsealPassword: OK`), check your desktop keyring path:
 
 ### "Too many recent face attempts"
 
-irlume applies a 30-second cooldown after 5 qualifying misses and locks face attempts after 50 consecutive failures until cleared. Your normal password login still works.
+By default, irlume applies a 30-second cooldown after 5 qualifying misses (configurable via `IRLUME_RATE_LIMIT` from 1 to 5 and `IRLUME_RATE_COOLDOWN_SECS` from 30 to 86400; see [Retry accounting](../reference/RETRY-ACCOUNTING.md)) and locks face attempts after 50 consecutive failures until cleared. Your normal password login still works.
 
 ```sh
 irlume retry status

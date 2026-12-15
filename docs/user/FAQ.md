@@ -27,7 +27,7 @@ Where Windows Hello is closed-source, irlume ships a fully open Rust stack with 
 
 irlume takes the opposite default:
 
-- Two anti-spoofing (PAD) models (RGB and IR) run on every attempt by default and refuse printed photo and screen attacks, backed by a reproducible [ISO/IEC 30107-3 self-test](../security/PAD_SELFTEST.md).
+- Shipped anti-spoofing (PAD) models run by default for the active authentication route (ViT RGB and FLIR IR for paired RGB+IR, ViT RGB for RGB-only screen unlock, FLIR IR for automatic dark or experimental IR-only routes; see [Anti-spoofing models](../reference/CONFIGURATION.md#anti-spoofing-pad-models)) and refuse printed photo and screen attacks, backed by a reproducible [ISO/IEC 30107-3 self-test](../security/PAD_SELFTEST.md).
 - Templates are encrypted with AES-256-GCM under a TPM-sealed key on TPM hosts, cameras are device-pinned, and RGB-only webcams are restricted strictly to screen unlock.
 
 Read [Honest limitations](../reference/LIMITATIONS.md) before treating any biometric login as a security boundary.

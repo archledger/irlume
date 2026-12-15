@@ -6,7 +6,7 @@ Choose how much you want to disable, from pausing face recognition to removing i
 |---|---|---|
 | Check what is wired | `irlume login status` | Yes (read-only) |
 | Stop face everywhere | `sudo irlume login disable --apply` | Yes (re-enable anytime) |
-| Keep login, drop `sudo` or polkit | `sudo irlume login enable --apply` | Yes |
+| Keep login, drop `sudo` or polkit | `sudo irlume login disable --apply` then `sudo irlume login enable --apply` | Yes |
 | Pause face (fingerprint only) | `sudo irlume fingerprint enable --fingerprint-only` | Yes |
 | Remove irlume completely | `sudo irlume uninstall` | No (add `--keep-data` to keep) |
 
@@ -46,12 +46,14 @@ To keep wiring intact while stopping automatic re-application on distro updates,
 
 ## Keep some surfaces
 
-Re-run `login enable` with only the surfaces you want active:
+`login enable` without `--with-sudo` or `--with-polkit` leaves existing `sudo` and `polkit-1` wiring in place. To remove an opt-in surface while keeping greeter and lock-screen login, unwire everything first and then re-enable only the surfaces you want (note that `login disable` refuses while a GNOME keyring token is armed):
 
 ```sh
+sudo irlume login disable --apply
 sudo irlume login enable --apply                 # greeter + lock screen only
-sudo irlume login enable --with-sudo --apply     # include face-sudo
-sudo irlume login enable --with-polkit --apply   # include app prompts
+# Optional: add back only the opt-in surfaces you still want:
+# sudo irlume login enable --with-sudo --apply
+# sudo irlume login enable --with-polkit --apply
 ```
 
 On RGB-only cameras (no IR pair), face works only on supported lock screens; greeter and `sudo` always require your password regardless of wiring.
@@ -62,13 +64,21 @@ Leave PAM wired and switch the daemon to fingerprint-only (requires an active `p
 
 ```sh
 sudo irlume fingerprint enable --fingerprint-only
-sudo irlume fingerprint disable   # restore face authentication
 ```
+
+To restore face authentication later:
+
+```sh
+sudo irlume fingerprint disable
+```
+
+> [!NOTE]
+> On Fedora (`authselect`) and Debian (`pam-auth-update`), `sudo irlume fingerprint disable` also disables the system `pam_fprintd` feature even if fingerprint authentication was already enabled before you ran this procedure. Re-enable fingerprint authentication separately if you still want it.
 
 ## Canceling a scan that already started
 
 - **Type before confirming face:** On on-demand greeters (SDDM, Plasma, GNOME 46+, COSMIC) and privileged prompts (`sudo`, polkit with default confirmation), typing your password skips the camera. Once a scan has started, typing is not a universal immediate cancel across stock desktop frontends (see [Desktop authentication](DESKTOP-AUTH.md#bounded-attempts-and-cleanup)).
-- **Close or cancel the caller:** Press **Esc**, click **Cancel**, or press **Ctrl+C** to close the PAM worker or socket; the daemon checks disconnects cooperatively. In `irlume tui`, **Esc** cancels guided enrollment immediately, and `q` or **Esc** backs out of identify or self-test screens.
+- **Close or cancel the caller:** Press **Esc**, click **Cancel**, or press **Ctrl+C**. This interrupts an active daemon request only when the frontend closes the PAM worker or socket; some stock frontends leave an in-flight request running until its window expires (see [Desktop authentication](DESKTOP-AUTH.md#frontend-boundary)). In `irlume tui`, **Esc** cancels guided enrollment immediately, and `q` or **Esc** backs out of identify or self-test screens.
 - **Let the window expire:** Default maximum windows are 15 seconds for login/lock and 10 seconds for short privileged services (extended to 15 seconds when `privileged_grouped_pad_evidence` applies; `IRLUME_GRACE_MS` overrides both).
 
 ### Retry limits and reset
@@ -76,7 +86,7 @@ sudo irlume fingerprint disable   # restore face authentication
 <a id="persistent-retry-records"></a>
 <a id="password-verified-retry-reset"></a>
 
-Face authentication enforces a 30-second cooldown after 5 qualifying misses and a 50-consecutive-unsuccessful-request ceiling per account (ordinary password login still works, and never clears the counter). Check or clear your budget with:
+By default, face authentication enforces a 30-second cooldown after 5 qualifying misses (configurable via `IRLUME_RATE_LIMIT` and `IRLUME_RATE_COOLDOWN_SECS`) and a 50-consecutive-unsuccessful-request ceiling per account (ordinary password login still works, and never clears the counter). Check or clear your budget with:
 
 ```sh
 irlume retry status
@@ -106,6 +116,7 @@ If `irlume uninstall` refused partway through, or if a previous `--keep-data` ru
 
 ## Verify
 
-Run `irlume login status` to confirm nothing remains wired, then lock and unlock your screen once with your password. Run `irlume doctor` to verify PAM stacks and SELinux state.
+- **After disabling or changing surfaces:** Run `irlume login status` to confirm the wired surfaces match your choice (none after `login disable --apply`; only the selected surfaces after keeping specific surfaces or switching to fingerprint-only), then run `irlume doctor` and lock and unlock your screen once with your password.
+- **After full uninstall:** Package removal deletes the `irlume` binary itself. Confirm `command -v irlume` returns nothing, `grep -rn pam_irlume /etc/pam.d/` returns no matches, and lock and unlock your screen once with your password.
 
 See [Setting up irlume](SETUP.md) to re-enable later, or [Troubleshooting](DEBUGGING.md) if login behaves unexpectedly.

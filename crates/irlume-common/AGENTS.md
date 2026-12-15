@@ -32,7 +32,7 @@ depends on it ([crates/README.md](../README.md)).
   `camera_conf_observation_agrees_with_read_camera_pin_on_files_irlume_writes`
   keeps them in step. The grammar is the `parse_camera_conf` doc, the rows of
   `parse_camera_conf_follows_the_grammar` and the
-  `docs/reference/CONFIGURATION.md` files table. A
+  `docs/reference/CONFIGURATION.md` `/etc/irlume/cameras.conf` grammar section. A
   fix that makes the code match it is a `fix(config)` with a new test row;
   accepting or rejecting a new shape (or a key beyond `CAMERA_SELECTION_KEYS`
   and the legacy capture-mode keys) needs the maintainer and an ADR-0029

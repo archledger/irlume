@@ -47,6 +47,6 @@ The KCM is optional everywhere (`irlumed`, `irlume`, and `pam_irlume` work witho
 
 ## Security posture
 
-The KCM runs inside `systemsettings` as your normal user and executes only the packaged absolute path to `irlume`. It renders JSON details as plain text, never reads or writes enrollment or PAM files, and ships no privileged helper.
+The KCM runs inside `systemsettings` as your normal user, preferring the packaged `/usr/bin/irlume` binary and falling back to `PATH` only if `/usr/bin/irlume` is unavailable (the desktop launcher entry also resolves `irlume` on `PATH`). It renders JSON details as plain text, never reads or writes enrollment or PAM files, and ships no privileged helper.
 
 *Contributor note: rejected architecture alternatives (including a KAuth helper) are recorded in the [KCM design spec](../superpowers/specs/2026-09-18-kcm-plasma-settings-design.md).*

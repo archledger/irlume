@@ -60,9 +60,9 @@ Use `irlume trace` to inspect exact per-stage timings and decisions without leav
 
 ```sh
 sudo irlume trace --duration 60s --output ./irlume-trace.jsonl
-# reproduce the issue while recording, then:
-irlume trace explain ./irlume-trace.jsonl
-irlume trace analyze ./irlume-trace.jsonl
+# reproduce the issue while recording, then inspect the root-owned mode-0600 file:
+sudo irlume trace explain ./irlume-trace.jsonl
+sudo irlume trace analyze ./irlume-trace.jsonl
 ```
 
 ### Recorder limits and storage safety
@@ -70,7 +70,7 @@ irlume trace analyze ./irlume-trace.jsonl
 - Authorized via `SO_PEERCRED`, one subscriber at a time, capped at 5 minutes, 50,000 events, and 16 MiB.
 - Emission uses a bounded non-blocking channel: a slow reader emits an explicit `events_dropped` record and never delays authentication, capture, fallback, or emitter restore.
 - Trace files contain exact liveness and match measurements, never frames, crops, landmarks, embeddings, credentials, account/profile names, or raw emitter payloads.
-- Output destinations must be private local directories (mode `0600`, creator-owned). Known network filesystems (NFS, SMB/CIFS) are refused before subscribing ([ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md), amendment 2026-10-20). `support-report --json` to stdout is unaffected.
+- Output files are created as regular mode-`0600` files owned by their creator inside a private, searchable local directory (for example mode `0700`). Known network filesystems (NFS, SMB/CIFS) are refused before subscribing ([ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md), amendment 2026-10-20). `support-report --json` to stdout is unaffected.
 - `--duration` bounds new observations on the daemon's monotonic clock. Previously admitted records and terminal controls share a 15-second server-side delivery budget after the window ends; closing only the client's write side does not cancel reading. A clean terminal record publishes the final `.jsonl` file; interruptions leave a clearly named partial file.
 
 ### Trace schema versions (1 through 6)

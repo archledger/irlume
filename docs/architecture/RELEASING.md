@@ -7,8 +7,9 @@ carries that release's version label.
 
 ## Candidate checks
 
-1. Select the candidate commit and a new version. Update Cargo/workspace lock and
-   package version fields together; run `bash scripts/check-packaging-parity.sh`.
+1. Select the candidate commit and a new version. Update Cargo/workspace lock,
+   package version fields, and the `README.md` latest-release version and pinned
+   `install.sh` tag (`vX.Y.Z`) together; run `bash scripts/check-packaging-parity.sh`.
    Record the commit, toolchains and package SHA256 digests used in validation.
 2. Require the normal CI, workflow audit, full install matrix, and nightly suites
    to pass on that candidate. A targeted regression or an older green run does

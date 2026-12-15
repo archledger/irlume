@@ -1,6 +1,6 @@
 # IR verification-request evaluator implementation plan
 
-Approved scope: [spec](../../docs/superpowers/specs/2026-11-09-ir-request-evaluator.md).
+Approved scope: [spec](../../specs/2026-11-09-ir-request-evaluator.md).
 Base: `bbb2d84f644e3f2d50686cbeb8d2f3d7b37acf8e`. The owner authorized autonomous
 execution of routine planning, implementation and offline validation. Existing
 nightly-snapshot plans remain preserved; this task uses [todo.md](todo.md).

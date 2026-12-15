@@ -35,7 +35,7 @@ code, and say so in the PR. `ADR-NNNN` means `docs/architecture/adr/NNNN-*.md`. 
 | `packaging/`, `nix/` | Distro and Nix lanes, systemd units, AppArmor, SELinux, polkit. | [packaging/README.md](packaging/README.md) |
 | `schemas/`, `models/` | Machine API schema and fixtures, and the nightly-candidate schema; model hashes and BOM. | [models/README.md](models/README.md) |
 | `scripts/` | User-facing and packaging entrypoints, maintainer tooling, and automation. CI-specific helpers go under `scripts/ci/`. Existing entrypoint paths stay stable. `scripts/research/1379-lab-capture` is a separate Cargo workspace with its own `Cargo.lock`, outside the root gate. | [scripts/README.md](scripts/README.md) |
-| `tasks/` | Planning and tracking notes, not executable automation. | `tasks/plan.md`, `tasks/todo.md` |
+| `docs/superpowers/` | Historical internal plans, specifications, and archived task checklists (not user documentation). | [docs/superpowers/README.md](docs/superpowers/README.md) |
 
 The public flake stays at the root; `nix/` stays with its established paths
 because the flake, packaging checks, and Rust tests consume them directly.

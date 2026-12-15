@@ -1,6 +1,6 @@
 # Nightly snapshot foundation implementation
 
-Specification: [daily nightly snapshot](../docs/superpowers/specs/2026-10-25-nightly-snapshot.md).
+Specification: [daily nightly snapshot](../specs/2026-10-25-nightly-snapshot.md).
 Owner approved the specification and its read-only boundary. This plan covers
 only that foundation, not release publication or installation.
 

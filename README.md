@@ -14,9 +14,9 @@ IR camera. Enrollment stores embeddings, never images. Password fallback stays a
 [![Version](https://img.shields.io/github/v/release/archledger/irlume?label=version&color=c0304f)](https://github.com/archledger/irlume/releases)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/archledger/irlume/badge)](https://scorecard.dev/viewer/?uri=github.com/archledger/irlume)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/13671/badge)](https://www.bestpractices.dev/projects/13671)
-[![AI-assisted](https://img.shields.io/badge/AI--assisted-human--directed-7c5cbf)](docs/user/FAQ.md)
+[![AI-assisted](https://img.shields.io/badge/AI--assisted-human--directed-7c5cbf)](docs/user/FAQ.md#is-this-ai-generated)
 
-**[Setup](docs/user/SETUP.md)** · **[Commands](docs/reference/COMMANDS.md)** · **[Limits](docs/reference/LIMITATIONS.md)** · **[FAQ](docs/user/FAQ.md)** · **[Discussions](https://github.com/archledger/irlume/discussions)** · **[Problems?](.github/SUPPORT.md)** · **[All docs](docs/README.md)**
+**[Setup](docs/user/SETUP.md)** · **[Commands](docs/reference/COMMANDS.md)** · **[Limits](docs/reference/LIMITATIONS.md)** · **[Verify](docs/security/VERIFY.md)** · **[FAQ](docs/user/FAQ.md)** · **[Discussions](https://github.com/archledger/irlume/discussions)** · **[Problems?](.github/SUPPORT.md)** · **[All docs](docs/README.md)**
 
 <br>
 
@@ -63,34 +63,50 @@ document the current ones.</sub>
 
 <br>
 
+## Before you install
+
+**Requirements:** x86-64 Linux with `systemd` and PAM. A TPM 2.0 is strongly recommended for encrypted templates and keyring unlock. Your hardware determines what unlocks:
+
+| Hardware | What unlocks | Notes |
+|:--|:--|:--|
+| **Paired RGB + IR (Windows Hello) camera** | Login screen, lock screen, opt-in `sudo` and polkit, TPM keyring unlock, works in the dark | Default policy needs paired RGB and 8-bit grey IR streams with qualified illumination (IR-only is experimental opt-in: [Experimental modes](docs/reference/EXPERIMENTAL-MODES.md), [Platforms](docs/user/PLATFORMS.md), [Hardware](docs/reference/HARDWARE.md)) |
+| **Standard RGB webcam** | Supported live-session lock screens only | Never cold login, GDM lock, `sudo`, polkit, or keyring by design |
+| **Fingerprint reader** | Companion factor via `fprintd` | Works alongside face or in fingerprint-only fallback |
+
+**Can this lock you out?** No: installing the package never wires `pam_irlume` into your existing `/etc/pam.d` login stacks, standard refusals, timeouts, and errors return `PAM_IGNORE` so your password still works, and `sudo irlume login disable --apply` removes PAM wiring (unless a GNOME keyring token guard requires `--force`; see [Turning irlume off](docs/user/DISABLE.md)). On NixOS, `irlume login disable` refuses even with `--force`: remove the entries under `services.irlume.pam.services` and rebuild ([NixOS](docs/user/NIXOS.md)).
+
 ## Install
 
+Install from your distribution's native channel (recommended):
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/archledger/irlume/main/scripts/install.sh | sh
+sudo dnf copr enable archledger/irlume && sudo dnf install irlume          # Fedora
+sudo add-apt-repository ppa:archledger/irlume && sudo apt install irlume   # Ubuntu 26.04; on 22.04/24.04 and derivatives (Mint, Pop!_OS, Zorin, elementary) use the universal .deb from Releases
+yay -S irlume                                                              # Arch (AUR; requires an AUR helper such as yay or paru, or build from https://aur.archlinux.org/packages/irlume)
+sudo apt install ./irlume_*.deb                                            # Debian 12+ and Ubuntu 22.04/24.04 (verify SHA256SUMS.asc first, see below, or use the verified installer script)
 ```
 
+- **NixOS:** use `nixosModules.irlume` from this flake ([docs/user/NIXOS.md](docs/user/NIXOS.md)).
+- **Direct signed downloads & channel table:** GitHub [Releases](https://github.com/archledger/irlume/releases) attach the universal `.deb` and Arch `.pkg.tar.zst` packages alongside `SHA256SUMS.asc`, SBOMs, VEX, and provenance (verify `SHA256SUMS.asc` before installing downloaded packages; see [Verification](docs/security/VERIFY.md)). For Fedora (Copr), Ubuntu 26.04 (PPA), Arch (AUR), and NixOS (flake), see [install lanes per distro](docs/user/PLATFORMS.md#install-lane-per-distro).
+- **Nightly builds:** to test fixes before the next release, see the [nightly channel](docs/user/PLATFORMS.md#nightly-channel) (unreleased: no release checks, and it can break face login; your password still works).
+
 <details>
-<summary>Or install by hand</summary>
+<summary>Or use the one-step installer script (inspect first)</summary>
 
 <br>
 
+Download and inspect the release-pinned script before running it:
+
 ```sh
-sudo dnf copr enable archledger/irlume && sudo dnf install irlume   # Fedora
-sudo add-apt-repository ppa:archledger/irlume && sudo apt install irlume   # Ubuntu 26.04; on 22.04/24.04 and derivatives (Mint, Pop!_OS, Zorin, elementary) the PPA serves no build: use the universal .deb from the latest release
-yay -S irlume                                                       # Arch
-sudo apt install ./irlume_*.deb                                     # Debian 12+, from Releases
+curl -fsSL https://raw.githubusercontent.com/archledger/irlume/v0.17.1/scripts/install.sh -o install.sh
+less install.sh && sh install.sh
 ```
 
-On NixOS use `nixosModules.irlume` from this flake ([docs/user/NIXOS.md](docs/user/NIXOS.md)).
-Signed packages for every distro are attached to each
-[release](https://github.com/archledger/irlume/releases) as a fallback.
-Which lane suits which distro version: [docs/user/PLATFORMS.md](docs/user/PLATFORMS.md#install-lane-per-distro).
-To try a fix before the next release, the [nightly channel](docs/user/PLATFORMS.md#nightly-channel)
-builds `main` (unreleased: no release checks, and it can break face login; the password always works).
+The script installs the appropriate package for your distro, pins release signing key `F350 5339 8E3C 80FE 2089 1B82 C10B 8492 BD7F 30C6`, verifies `SHA256SUMS.asc` before installing any release asset, and never modifies `/etc/pam.d`.
 
 </details>
 
-Then:
+Then check your hardware and run guided setup:
 
 ```sh
 irlume doctor    # what your hardware supports
@@ -107,9 +123,12 @@ in System Settings. It shows status, diagnostics, cameras, and login wiring;
 interactive changes open the TUI. See [KDE System Settings](docs/user/KCM.md) for
 package availability and the optional NixOS configuration.
 
-**You need** x86-64 Linux with systemd and PAM. A TPM 2.0 is strongly recommended.
-Camera support sets your tier (usable IR requires an 8-bit grey stream and qualified illumination; see [Platforms](docs/user/PLATFORMS.md)): **IR** → secure login · **RGB** → screen
-unlock · **fingerprint** → companion factor.
+## Verification and supply chain
+
+- **Reproduce every claim yourself:** [Verification](docs/security/VERIFY.md) maps template encryption, anti-spoofing readings, accuracy benchmarks, and build checks to commands you can run locally.
+- **Signed releases and SLSA provenance:** Releases publish GPG-signed `SHA256SUMS.asc` (key committed at [`.github/release-signing-key.asc`](.github/release-signing-key.asc)) and a provenance bundle (`multiple.intoto.jsonl`, verified with `gh attestation verify` for releases after `v0.16.0`, or `slsa-verifier` for `v0.16.0` and older; see [Verification](docs/security/VERIFY.md)).
+- **SBOM, VEX, and build inputs:** Releases include per-crate CycloneDX SBOMs ([SBOM integrity](docs/security/SBOM-INTEGRITY.md)) and an OpenVEX advisory statement; [Reproducibility](docs/security/REPRODUCIBILITY.md) documents pinned inputs and limits.
+- **No bundled telemetry:** The bundled ONNX Runtime is built from upstream source without Microsoft's telemetry provider and gated in CI ([ADR-0044](docs/architecture/adr/0044-bundled-onnxruntime-built-without-telemetry.md)).
 
 ## Documentation
 
@@ -161,7 +180,7 @@ GPL-3.0-or-later either way.
 
 **GPL-3.0-or-later** · no CLA, no commercial relicensing · [credits](docs/reference/CREDITS.md)
 
-<sub>Built with Rust and AI assistance, human-directed ([details](docs/user/FAQ.md)) ·
+<sub>Built with Rust and AI assistance, human-directed ([details](docs/user/FAQ.md#is-this-ai-generated)) ·
 Windows Hello is a Microsoft trademark; irlume is independent · your face stays yours</sub>
 
 </div>

@@ -359,12 +359,50 @@ STYLE_BANNED_TERMS = (
     ("log dump", re.compile(r"\blog\s+dumps?\b", re.IGNORECASE)),
     ("support bundle", re.compile(r"\bsupport\s+bundles?\b", re.IGNORECASE)),
 )
-STYLE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-STYLE_PARA_BREAK = re.compile(r"\n[ \t]*\n")
+STYLE_BQ_STEP = re.compile(r"^ {0,3}>[ \t]?")
+STYLE_LIST_MARKER = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
+STYLE_FENCE_BODY = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+STYLE_FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+STYLE_ATX_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
+STYLE_THEMATIC_BREAK = re.compile(r"^ {0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$")
+
+
+def _strip_blockquotes(line, max_depth=None):
+    depth = 0
+    rest = line
+    while max_depth is None or depth < max_depth:
+        match = STYLE_BQ_STEP.match(rest)
+        if not match:
+            break
+        depth += 1
+        rest = rest[match.end():]
+    return depth, rest
+
+
+def _peel_containers(line):
+    """Strip leading blockquote and list markers for fence detection."""
+    bq_depth = 0
+    list_col = 0
+    saw_list = False
+    rest = line
+    while True:
+        bq = STYLE_BQ_STEP.match(rest)
+        if bq:
+            bq_depth += 1
+            rest = rest[bq.end():]
+            list_col = 0
+            continue
+        lst = STYLE_LIST_MARKER.match(rest)
+        if lst:
+            saw_list = True
+            list_col += len(rest[:lst.end()].expandtabs(4))
+            rest = rest[lst.end():]
+            continue
+        return bq_depth, list_col, rest, saw_list
 
 
 def _mask_inline_code(text):
-    """Replace CommonMark inline code spans with spaces while preserving newlines."""
+    """Replace CommonMark inline code spans within one block with a non-matching barrier."""
     out = []
     i = 0
     n = len(text)
@@ -379,14 +417,12 @@ def _mask_inline_code(text):
             while end_open < n and text[end_open] == "`":
                 end_open += 1
             ticks = end_open - i
-            brk = STYLE_PARA_BREAK.search(text, end_open)
-            limit = brk.start() if brk else n
             j = end_open
             close_start = -1
-            while j < limit:
+            while j < n:
                 if text[j] == "`":
                     k = j
-                    while k < limit and text[k] == "`":
+                    while k < n and text[k] == "`":
                         k += 1
                     if k - j == ticks:
                         close_start = j
@@ -396,7 +432,7 @@ def _mask_inline_code(text):
                     j += 1
             if close_start != -1:
                 span_end = close_start + ticks
-                out.append("".join("\n" if c == "\n" else " " for c in text[i:span_end]))
+                out.append("".join("\n" if c == "\n" else "\x00" for c in text[i:span_end]))
                 i = span_end
                 continue
             out.append(text[i:end_open])
@@ -405,6 +441,16 @@ def _mask_inline_code(text):
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def _scan_prose_block(relative, block, file_hits):
+    if not block:
+        return
+    masked = _mask_inline_code("\n".join(text for _, text in block))
+    for label, pattern in STYLE_BANNED_TERMS:
+        for hit in pattern.finditer(masked):
+            number = block[masked.count("\n", 0, hit.start())][0]
+            file_hits.add((number, 1, f"{relative}:{number}: banned term '{label}'"))
 
 
 def docs_style_problems(root):
@@ -423,32 +469,63 @@ def docs_style_problems(root):
     for path in paths:
         relative = path.relative_to(root).as_posix()
         fence = None
-        prose_lines = []
+        block = []
+        block_bq = None
         file_hits = set()
         for number, line in enumerate(read(path).splitlines(), 1):
-            match = STYLE_FENCE.match(line)
-            if match:
-                marker, rest = match[1], match[2]
-                if fence is None:
-                    if marker[0] != "`" or "`" not in rest:
-                        fence = (marker[0], len(marker))
-                        prose_lines.append("")
-                        continue
-                elif marker[0] == fence[0] and len(marker) >= fence[1] and not rest.strip():
-                    fence = None
-                    prose_lines.append("")
-                    continue
             if fence is not None:
-                prose_lines.append("")
-                continue
-            prose_lines.append(line)
+                f_char, f_len, f_bq, f_indent = fence
+                got_bq, after_bq = _strip_blockquotes(line, f_bq)
+                if got_bq < f_bq:
+                    fence = None
+                else:
+                    expanded = after_bq.expandtabs(4)
+                    if not expanded.strip():
+                        continue
+                    lead = len(expanded) - len(expanded.lstrip(" "))
+                    if lead < f_indent:
+                        fence = None
+                    else:
+                        close_match = STYLE_FENCE_CLOSE.match(expanded[f_indent:])
+                        if close_match and close_match[1][0] == f_char and len(close_match[1]) >= f_len:
+                            fence = None
+                        continue
+
+            bq_depth, list_col, after_c, saw_list = _peel_containers(line)
+            fence_open = STYLE_FENCE_BODY.match(after_c)
+            if fence_open:
+                lead_spaces = len(fence_open[1].expandtabs(4))
+                marker, rest = fence_open[2], fence_open[3]
+                if marker[0] != "`" or "`" not in rest:
+                    _scan_prose_block(relative, block, file_hits)
+                    block = []
+                    block_bq = None
+                    min_indent = list_col if saw_list else (lead_spaces if lead_spaces >= 4 else 0)
+                    fence = (marker[0], len(marker), bq_depth, min_indent)
+                    continue
+
             if "\u2014" in line:
                 file_hits.add((number, 0, f"{relative}:{number}: Unicode em dash U+2014"))
-        masked = _mask_inline_code("\n".join(prose_lines))
-        for label, pattern in STYLE_BANNED_TERMS:
-            for hit in pattern.finditer(masked):
-                number = masked.count("\n", 0, hit.start()) + 1
-                file_hits.add((number, 1, f"{relative}:{number}: banned term '{label}'"))
+
+            line_bq, bq_rest = _strip_blockquotes(line)
+            if not bq_rest.strip() or STYLE_THEMATIC_BREAK.match(bq_rest):
+                _scan_prose_block(relative, block, file_hits)
+                block = []
+                block_bq = None
+                continue
+            if STYLE_ATX_HEADING.match(bq_rest) or bq_rest.lstrip(" ").startswith("|"):
+                _scan_prose_block(relative, block, file_hits)
+                block = []
+                block_bq = None
+                _scan_prose_block(relative, [(number, bq_rest)], file_hits)
+                continue
+            if STYLE_LIST_MARKER.match(bq_rest) or (block and line_bq != block_bq):
+                _scan_prose_block(relative, block, file_hits)
+                block = []
+            block.append((number, bq_rest))
+            block_bq = line_bq
+
+        _scan_prose_block(relative, block, file_hits)
         problems.extend(msg for _, _, msg in sorted(file_hits))
     return problems
 

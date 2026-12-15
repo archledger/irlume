@@ -299,6 +299,63 @@ class DocsStyle(unittest.TestCase):
                 ],
             )
 
+    def test_style_block_boundaries_containers_and_masked_barriers(self):
+        sysdoc = load()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            doc = root / "docs/reference/BOUNDARIES.md"
+            doc.parent.mkdir(parents=True)
+            doc.write_text(
+                # Thread #7: ATX heading interrupts paragraph without blank line
+                "Stray `tick\n"
+                "# support bundle\n"
+                "Later `tick\n\n"
+                # Thread #8: list-contained fence (code ignored, prose after checked)
+                "- ```sh\n"
+                "  support bundle and \u2014\n"
+                "  ```\n"
+                "After log dump.\n\n"
+                # Thread #8: blockquote-contained fence + blockquote exit auto-close
+                "> ```sh\n"
+                "> support bundle and \u2014\n"
+                "> ```\n"
+                "> After camera mode.\n\n"
+                "> ```sh\n"
+                "> unclosed support bundle\n"
+                "Exited dual mode.\n\n"
+                # Thread #9: boundaries prevent false matches across paragraphs, code, fences, bullets
+                "Paragraph ending in support\n\n"
+                "bundle in next paragraph.\n\n"
+                "Inline support `other` bundle stays safe.\n\n"
+                "Before fence support\n"
+                "```sh\n"
+                "ignored\n"
+                "```\n"
+                "bundle after fence.\n\n"
+                "- Item ending in support\n"
+                "- bundle in next item\n"
+                "- Wrapped list support\n"
+                "  bundle continuation.\n"
+                "- Outer\n"
+                "  - Inner:\n"
+                "    ```sh\n"
+                "    support bundle and \u2014\n"
+                "    ```\n"
+                "  After dual-mode.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                sysdoc.docs_style_problems(root),
+                [
+                    "docs/reference/BOUNDARIES.md:2: banned term 'support bundle'",
+                    "docs/reference/BOUNDARIES.md:8: banned term 'log dump'",
+                    "docs/reference/BOUNDARIES.md:13: banned term 'camera mode'",
+                    "docs/reference/BOUNDARIES.md:17: banned term 'dual mode'",
+                    "docs/reference/BOUNDARIES.md:33: banned term 'support bundle'",
+                    "docs/reference/BOUNDARIES.md:40: banned term 'dual mode'",
+                ],
+            )
+
     def test_checked_in_curated_docs_pass_style_check(self):
         self.assertEqual(load().docs_style_problems(ROOT), [])
 

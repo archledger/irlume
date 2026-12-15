@@ -7,7 +7,7 @@ What irlume does not do, and the measurements behind each limit. The short summa
 | Area | Limitation | What happens or what to do |
 |:--|:--|:--|
 | Printed photos | Algorithmic IR liveness alone accepted a glossy print in 69 of 70 tests | Shipped default-on ViT RGB + FLIR IR PAD pair refused it (`p_fake` 0.941 to 1.000); misses fall back to password |
-| Startup camera activity | No camera opens at daemon start; stale qualification can trigger one delayed background probe | Yields to auth via camera lease; run `irlume camera-tune` to measure on demand |
+| Startup camera activity | No camera opens at daemon start; stale qualification can trigger one delayed background probe | Serialized by camera lease (probe holds lease while measuring; auth waits for active holders); run `irlume camera-tune` on demand |
 | XFCE lock screen | `xfce4-screensaver` is unsupported by design | LightDM greeter, `sudo`, and polkit still work on XFCE |
 | Lighting extremes | Bright outdoor IR (> `~170`) or dim rooms (`ViT` median >= `0.55`) can reject genuine faces | Fails closed; move out of harsh IR, add room light, or type your password |
 | RGB-only cameras | Restricted to live-session screen unlock | Cold login, GDM lock, `sudo`, polkit, and keyring stay password-only by design |
@@ -19,7 +19,7 @@ What irlume does not do, and the measurements behind each limit. The short summa
 
 Since `#603`, `irlumed` no longer opens the IR camera or lights the emitter at startup. Startup verification is deferred to the first authentication, and `irlumed` applies the known emitter control as part of every capture's open path, surfacing a dark emitter through auth-path diagnostics. Camera discovery and classification are query-only (no streaming, no frames, no emitter writes).
 
-One non-interactive capture path remains, and it is conditional: when stored capture qualification no longer matches the live hardware (after a kernel upgrade, USB replug, or driver update), a background requalification probe starts 60 seconds after daemon startup and measures the pair for up to one minute (with the IR emitter firing). It yields immediately to any authentication via the camera lease, and you can run the same measurement manually with `irlume camera-tune`.
+One non-interactive capture path remains, and it is conditional: when stored capture qualification no longer matches the live hardware (after a kernel upgrade, USB replug, or driver update), a background requalification probe starts 60 seconds after daemon startup and measures the pair for up to one minute (with the IR emitter firing). It is serialized through the camera lease: the probe holds the lease for the duration of the measurement and does not preempt an active holder, and an authentication arriving mid-probe waits for active lease holders to finish rather than preempting the probe. You can run the same measurement manually with `irlume camera-tune`.
 
 ## XFCE lock screen (`xfce4-screensaver`)
 
@@ -67,4 +67,4 @@ A dip below the floor refuses with `delivered rate below floor`: authentication 
 
 - **Not lab-certified:** Self-tested against ISO/IEC 30107-3 with no iBeta certification. Demographic accuracy tuning ([FAIRNESS.md](../security/FAIRNESS.md)) is ongoing.
 - **Root on the live machine is trusted:** `irlumed` holds decrypted embeddings in RAM during a match, unlike Windows Hello's VBS enclave.
-- **Offline disk protection:** Templates copied to another machine fail to decrypt ([tested](../security/SECURITY_AT_REST.md)). On the original machine, the TPM seal binds the boot chain rather than the root filesystem, so protecting sealed secrets against offline tampering requires full-disk encryption (unlocked by a passphrase or PIN) or a verified root hash alongside a `pcrlock` policy covering the boot loader (PCR 4); `pcrlock` alone does not protect an unencrypted root ([SECURITY_AT_REST.md](../security/SECURITY_AT_REST.md), layer 3).
+- **Offline disk protection:** Templates copied to another machine fail to decrypt ([tested](../security/SECURITY_AT_REST.md)). On the original machine, the TPM seal binds the boot chain rather than the root filesystem, so protecting sealed secrets against offline tampering requires full-disk encryption (unlocked by a passphrase or PIN), or an integrity-verified root whose root hash is bound by a `pcrlock` policy or signature alongside a `pcrlock` policy covering the boot loader (PCR 4) because PCR 4 alone does not protect a GRUB command-line root hash measured into PCR 8; writable `/var/lib/irlume` still requires passphrase/PIN full-disk encryption, and `pcrlock` alone does not protect an unencrypted root ([SECURITY_AT_REST.md](../security/SECURITY_AT_REST.md), layer 3).

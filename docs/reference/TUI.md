@@ -23,7 +23,7 @@ Global keys stay consistent across every page ([ADR-0030](../architecture/adr/00
 | `F4` | Open **Current observations** (live daemon worker, queue, source freshness). |
 | `A` / `Shift+L` | Expand or collapse Activity strip (`A`); open full-height **Session history** (`Shift+L`). |
 | `↑` / `↓`, `j` / `k`, `g` / `G` | Move list selection; jump to first/last row. |
-| `Enter` | Open a row, details panel, or section (read-only; never mutates state). |
+| `Enter` | Open a row, details panel, or section (read-only on rows and content; activates the focused action when page actions have `F6` focus, which may prompt and mutate state). |
 | `Esc` | Close innermost overlay (help, dialog, details panel), or return to Overview when idle (never quits). |
 | `r` | Refresh only the current page's observations (Diagnostics re-runs checks, Cameras re-lists pairs, others re-poll). |
 | `i` | Run recognition test for the header account without leaving the page. |
@@ -170,13 +170,13 @@ Each profile represents one person: up to **3 people per account** (any enrolled
 1. Enter an unused profile name (or leave blank for an automatic name).
 2. Complete the framing guide and initial countdown (1-minute framing timeout; login requests can interrupt the guide; camera releases before the OS polkit approval prompt). Approve once for the full batch (10 scans for enrollment, 5 for **Improve Recognition**).
 3. Quality, liveness, and identity checks run continuously per scan.
-4. If the face matches an existing profile, the TUI asks whether to add improvement scans to that profile instead (60-second confirmation timeout; canceling discards pending scans; nothing saves until confirmed).
+4. If the face matches an existing profile, the TUI asks whether to add improvement scans to that profile instead (60-second confirmation timeout; in the guided flow, canceling discards pending scans and nothing saves until confirmed).
 5. Unmatched faces create a new profile if a slot is open (at 3 profiles, existing people can still improve recognition; a 4th person is refused). Added scans matching a different enrolled profile are rejected (keep only the intended person in view).
 
 Operational caveats:
 
 - Interruptions before final save discard pending scans (a connection drop right after save can hide confirmation; refresh Faces before retrying).
-- Against an older daemon lacking guided batch or continuous framing support, the TUI warns and falls back to per-scan approval/checks (per-scan mode saves the first scan before confirmation; update and restart `irlumed` for the bounded guided flow; mid-session failures stop rather than switching flows silently).
+- Against an older daemon lacking guided batch or continuous framing support, the TUI warns and falls back to per-scan approval/checks. In that fallback, the first matching scan is saved before the merge confirmation; canceling starts an asynchronous deletion that can fail (or refuse if the face store changed), leaving that scan stored. Check Faces on the original backend if the undo is unconfirmed. Update and restart `irlumed` for the bounded guided flow; mid-session failures stop rather than switching flows silently.
 - Use **F2** for custom scan counts or **Replace face enrollment** (`--reset`, which replaces all profiles after capture succeeds).
 
 ## CLI and TUI parity

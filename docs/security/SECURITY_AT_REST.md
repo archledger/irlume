@@ -86,7 +86,7 @@ A pcrlock policy is worth provisioning **in addition to** encryption, not instea
 
 #### Storage probe diagnostics (`sealed-storage`)
 
-`irlume keyring arm` (after arming), `irlume doctor` (check `sealed-storage`), `irlume setup`, `irlume keyring reseal`, and the TUI's Password Wallet report this posture for the account:
+`irlume keyring arm` (after arming), `irlume doctor` (check `sealed-storage`), `irlume setup`, `irlume reseal`, and the TUI's Password Wallet report this posture for the account:
 
 - **What it probes:** Looks for a `dm-crypt` layer under the sealed-data directories (keyring and template-key directories as `irlumed` resolves them) and the installed system (`/`, `/usr`, `/etc`); the least protected path decides.
 - **What it cannot detect:** Hardware drive encryption, filesystem-native encryption, a verified root (`dm-verity`), or whether a `dm-crypt` volume requires a passphrase/PIN rather than TPM-only or key-file unlock.

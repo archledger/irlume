@@ -23,6 +23,11 @@ All notable changes to irlume are documented here. This project adheres to
   `.github/CONTRIBUTING.md`, and enforce zero em dashes and canonical
   terminology in curated docs through `scripts/ci/sync-docs.py --check`.
 
+- Restructure `docs/security/THREAT_MODEL.md`, `docs/security/SECURITY_AT_REST.md`,
+  and `.github/SECURITY.md` with top "At a glance" summary tables and scannable
+  subsections while preserving all audit measurements, CVEs, ADR references,
+  residual gaps, and inbound anchors.
+
 - Reorganize user-facing documentation into focused quickstart, how-to,
   troubleshooting, and reference guides: split `docs/user/SETUP.md`,
   `docs/user/DISABLE.md`, and `docs/user/DEBUGGING.md` into `docs/user/KEYRING.md`,

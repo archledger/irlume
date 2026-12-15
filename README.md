@@ -122,7 +122,7 @@ See [Contributing](.github/CONTRIBUTING.md) for project guidelines.
 **v0.17.1 is the latest published release.**
 Recorded face-authentication results cover Fedora, Ubuntu and
 Arch; Debian install checks and a NixOS module are also available. Build and
-test dates differ: see the [versioned support matrix](docs/user/PLATFORMS.md).
+test dates differ: see the [support matrix and dated validation record](docs/user/PLATFORMS.md).
 Self-tested against ISO/IEC 30107-3, not
 lab-certified. Interfaces may shift before 1.0. Validated cameras are listed
 in [Hardware compatibility](docs/reference/HARDWARE.md) (generated from measured

@@ -17,6 +17,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Tighten `docs/reference/COMMANDS.md`, `docs/reference/TUI.md`, and
+  `docs/reference/LIMITATIONS.md` into scannable tables and focused sections,
+  document content-type routing rules in `AGENTS.md` and
+  `.github/CONTRIBUTING.md`, and enforce zero em dashes and canonical
+  terminology in curated docs through `scripts/ci/sync-docs.py --check`.
+
 - Restructure `docs/security/THREAT_MODEL.md`, `docs/security/SECURITY_AT_REST.md`,
   and `.github/SECURITY.md` with top "At a glance" summary tables and scannable
   subsections while preserving all audit measurements, CVEs, ADR references,

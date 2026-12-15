@@ -68,7 +68,7 @@ Plasma's greeter runs one PAM stack (`plasmalogin`) with no separate fingerprint
 ### Login-password vs. oo7 vs. GNOME token arms
 
 - **oo7 (Fedora 45 GNOME):** Where `oo7-daemon` and `pam_oo7.so` manage the login keyring (`~/.local/share/keyrings/v1/` or `login.keyring.migrated`), irlume seals your login password because oo7 does not support token-keyed keyrings.
-- **Login-password arm on `gdm-password`:** `pam_gnome_keyring.so` needs both an `auth` line below irlume and `session optional pam_gnome_keyring.so auto_start`. Unlike KWallet, `auto_start` is required here, failure is silent (the keyring simply stays locked until an app prompts), and `only_if=` restricts which services read the token. Upstream GDM ships both halves on Red Hat, Arch, LFS, and Exherbo; GDM 51+ (Fedora 45) also ships `pam_oo7.so`.
+- **Login-password arm on `gdm-password`:** `pam_gnome_keyring.so` needs both an `auth` line below irlume and `session optional pam_gnome_keyring.so auto_start`. Unlike KWallet, `auto_start` is required here, failure is silent (the keyring simply stays locked until an app prompts), and `only_if=` restricts which services read `PAM_AUTHTOK` (the stashed login password). Upstream GDM ships both halves on Red Hat, Arch, LFS, and Exherbo; GDM 51+ (Fedora 45) also ships `pam_oo7.so`.
 - **GNOME token arm:** On classic `gnome-keyring` setups, arming re-keys the login keyring to a random token delivered at login by `irlume-gkr-unlock`.
 
 > [!WARNING]

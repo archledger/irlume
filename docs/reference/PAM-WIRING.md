@@ -15,7 +15,7 @@ For everyday off-switches, see [Turning irlume off](../user/DISABLE.md).
 ### Overrides with administrator edits
 
 - When an override contains administrator lines, irlume edits only its own lines and does not rebuild from a newer vendor file.
-- `irlume login enable` reports how the override differs from the vendor copy. `sudo irlume login enable --apply --force` rebuilds it from the vendor copy while saving the prior override as `<file>.pre-irlume` (add `--with-sudo` or `--with-polkit` for those services).
+- `irlume login enable` reports how the override differs from the vendor copy and lists modified overrides in the preview. `sudo irlume login enable --apply --force` rebuilds it from the vendor copy while saving the prior override as `<file>.pre-irlume` (add `--with-sudo` or `--with-polkit` for those services), refusing until any existing `<file>.pre-irlume` holding a different file is moved away.
 - `--force` still refuses if irlume's lines would shift a numeric jump in the vendor file (such as `[success=1 default=ignore]` right above the password line).
 - Never delete an edited override to force a rebuild: doing so drops your local rules immediately. Before any manual repair, save a root-only copy, compare it against the vendor file, verify every jump target, preview wiring, and test password fallback in a separate session.
 - Blank lines, comment lines, and comments appended to vendor lines do not count as administrator lines. A duplicated vendor line does count as yours (as does the vendor's copy, since irlume cannot distinguish identical copies).
@@ -51,7 +51,7 @@ When `login disable` (or an `enable` removing a no-longer-selected surface) stri
 
 Neither `enable --adjust-jumps` nor `disable --adjust-jumps` rewrites a jump when it cannot prove target preservation:
 
-- A jump crossing an `include`, a jump past the end of the stack, an unbracketed control, or a disable jump that would land past the end of the stack.
+- A jump crossing an `include`, a jump past the end of the stack, an unbracketed control, or a disable jump that would land past the end of the stack once irlume's lines are removed.
 - An `include` above irlume's lines whose target stack contains a jump that could land past its end or onto irlume's auth line (an unreadable included stack counts as unsafe).
 - A `substack` whose file irlume cannot read where PAM finds it or cannot parse as PAM does (PAM counts an unloadable substack as two modules: the substack and a failing rule).
 
@@ -87,6 +87,6 @@ Package upgrades preserve disabled or masked units. Fresh installs (and Arch upg
 
 ## LightDM remote-seat protection and private PAM view
 
-- **Remote-seat safety pass:** When LightDM's remote-seat check blocks face authentication, `reconcile` immediately replaces existing `pam_irlume` authentication and credential-release rules with inert slots (preserving numeric jumps) before waiting on `irlumed` or querying capabilities. Reseal lines and other services stay untouched. Continued/unrecognized lines, symlinks, or explicit non-inert `PAM_IGNORE` actions refuse the rewrite and are reported. If capabilities stay unavailable, `reconcile` exits 1 without adding or restoring rules.
+- **Remote-seat safety pass:** When LightDM's remote-seat check blocks face authentication (XDMCP or VNC enabled), `login enable` keeps face and fingerprint lines out (leaving only keyring hand-off/reseal lines), and `reconcile` immediately replaces existing `pam_irlume` authentication and credential-release rules with inert slots (preserving numeric jumps) before waiting on `irlumed` or querying capabilities. Reseal lines and other services stay untouched. Continued/unrecognized lines, symlinks, or explicit non-inert `PAM_IGNORE` actions refuse the rewrite and are reported. If capabilities stay unavailable, `reconcile` exits 1 without adding or restoring rules.
 - **Private read-only PAM view:** With irlume's LightDM units installed, `irlume-lightdm-prepare.service` builds a private read-only PAM view under `/run/irlume-lightdm` before each LightDM start. While XDMCP or VNC is enabled, that view replaces `pam_fprintd` and irlume credential rules with inert slots without modifying shared `/etc/pam.d` stacks.
 - **Removal:** Uninstalling removes the `lightdm.service.d` drop-in and view units so LightDM returns to ordinary shared stacks after `systemctl daemon-reload` (the universal `.deb` reloads systemd automatically and stops refresh units without stopping LightDM). Runtime files under `/run/irlume-lightdm` remain until reboot so active sessions keep working.

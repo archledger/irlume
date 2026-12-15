@@ -1,273 +1,133 @@
 # Command reference
 
-Every irlume command on one page. `irlume help` prints the short version of
-this list in the terminal; this page adds the flags and the sudo requirements.
+Every irlume command on one page. `irlume help` prints the short synopsis in the terminal; this page adds flags, `sudo` requirements, and command-specific rules.
 
-Conventions that apply everywhere:
+## Global conventions
 
-- Commands act on the current user by default. `--user U` overrides that
-  (managing another account needs root).
-- `-h` is short for `--help`. For `update`, `-n` is short for `--check`.
-  For `uninstall`, `-y` is short for `--yes`.
-- `irlume doctor --check` returns 1 for warnings or 2 for failures.
-- `irlume fingerprint reset --yes` skips the reset confirmation.
-- Commands that change system state (PAM wiring, SELinux, camera config,
-  the daemon) need `sudo`; the tables below mark them. Everything else runs
-  as your own user.
-- Commands that turn the camera on (`enroll`, `profiles add-scan`,
-  `identify`, `auth test`, `camera diagnostics`, and the TUI's framing guide
-  and recognition test) run as your own user only from the session that is
-  active on a seat: the desktop or text console you are logged in at, as
-  for the camera device itself. From an SSH login, or a session that is not
-  the active one on its seat, irlumed refuses them; run them from the active
-  session, or with `sudo`. When irlumed cannot read logind's seat state, only
-  root can turn the camera on. Status, listing and settings commands are not
-  affected.
-- `irlume tui` wraps most of these in a guided interface. If you forget a
-  command, the TUI is the fallback: enrollment, profiles, wiring, keyring,
-  recovery, and fingerprint are all reachable from it.
-- Several commands take `--json` for machine-readable output (marked per row
-  below). Integrations also declare the contract version they implement with
-  `--contract N` anywhere in the invocation; omitted always means 1, and an
-  unimplemented one is refused before anything runs. The stable shapes are
-  specified in [MACHINE-API.md](MACHINE-API.md).
+- **Account scope:** Commands act on the current user by default. `--user U` targets another account (requires root).
+- **Short flags:** `-h` = `--help`; `update -n` = `--check`; `uninstall -y` = `--yes`.
+- **Exit codes & confirmations:** `irlume doctor --check` returns `1` for warnings or `2` for failures. `irlume fingerprint reset --yes` skips the reset confirmation.
+- **Privileges:** Commands modifying PAM wiring, SELinux, camera config, or daemon settings require `sudo` (marked in the tables below).
+- **Active local seat for camera commands:** `enroll`, `profiles add-scan`, `identify`, `auth test`, `camera diagnostics`, and the TUI framing guide / recognition test run as your normal user only from the active session on a local seat. From SSH or an inactive session, `irlumed` refuses them (run from the active local session or with `sudo`); if `logind` seat state cannot be read, only root can open cameras. Status, listing, and settings commands are unaffected.
+- **TUI fallback:** `irlume tui` covers enrollment, profiles, PAM wiring, keyring, recovery, and fingerprint interactively.
+- **Machine output:** Commands marked `--json` follow the versioned [Machine API](MACHINE-API.md). Integrations declare their contract with `--contract N` (omitted means `1`; unimplemented versions refuse before running).
 
 ## Setup and status
 
 | Command | What it does |
 |---|---|
-| `irlume tui` | guided setup + live dashboard; enroll and configure here. `--page P` starts on a named screen (`overview`, `diagnostics`, `cameras`, `faces`, `wallet`, `recovery`, `fingerprint`, `login`, `settings`); `--new` skips the single-instance guard |
-| `irlume setup` | scripted onboarding: enroll, keyring, recovery, PAM wiring, each step prompted y/N |
-| `irlume status` | health dashboard: daemon, enrollment, keyring, cameras; `status --json` uses the read-only public [machine API](MACHINE-API.md) |
-| `irlume detect` | script-friendly probe; exit `0` = ready, `10` = partial, `20` = absent |
-| `irlume doctor` | platform checks in one pass: TPM (its maker and firmware version, flagging a version with a published advisory, whether the SHA-256 PCR bank can carry a seal, and its dictionary-attack lockout state, warning when a lockout blocks irlume's storage key, whether irlume's original storage key is retired or what its retirement at irlumed's start waits for, and whether the TPM is the one its endorsement key certificate names, verified offline against the vendor CAs irlume ships), Secure Boot (whether Microsoft's 2023 certificates are enrolled, since enrolling them changes PCR 7, whether shim's validation is disabled, which leaves PCR 7 binding no boot chain, and what PCR 7 bound in this boot, from the firmware event log), camera, models, polkit app prompts, login-keyring lock state + provider (ksecretd/kwalletd/gnome-keyring/oo7-daemon), the authselect/pam-auth-update regeneration guard, the pam_faillock tally for the target account (root-only; warns above the threshold with the reset remedy), a GNOME keyring token armed on a release whose next upgrade does not carry it over (Fedora 43 or 44, before Fedora 45), what protects the account's sealed keyring secret and template key at rest (whether irlume's state directory is on dm-crypt encryption, and whether a sealed secret's policy covers the boot loader, PCR 4), camera-group health, and install hygiene (leftover backup files next to the managed binaries, hand-installed builds overlaying the packaged ones); human output that has a warning or failure ends with where to report a problem; `doctor --json` uses the read-only public [machine API](MACHINE-API.md) |
-| `irlume deps` | verify runtime dependencies (onnxruntime, models, TPM) |
-| `irlume version` | print the installed version (`--version` / `-V` also work); `version --json` uses the public [machine API](MACHINE-API.md) |
-| `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | inspect or select the machine-wide face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores the default. `preflight` is camera-free and reports prerequisites only, never capture success, login readiness, or qualification |
-| `irlume auth consent <status\|required\|hands-free --yes>` | privileged-prompt consent policy (ADR-0018): `required` (default) asks for the literal `yes` before a face attempt on sudo/polkit-class services; `hands-free --yes` is the root-only owner opt-out that waives it |
-| `irlume auth backend status` | show the configured inference backend and confirm the active engine only if the passive status reply matches, then the LiteRT tier of this system, or that it is unconfirmed while the system manager is busy (see [Inference backend](#inference-backend)). Any user can run it; it never starts the daemon and takes no package lock. Readiness is not authentication qualification |
-| `sudo irlume auth backend preflight litert` | check the installed base package, effective units and LiteRT payload on an admitted system: Debian 12 with LightDM, or Arch with Plasma Login or LightDM. No cameras, selector writes or unit actions |
-| `sudo irlume auth backend set litert --yes` | select LiteRT for every account after preflight. Verify password sign-in and administrator recovery first. Existing Hybrid enrollments are kept but cannot be used by LiteRT |
-| `sudo irlume auth backend set hybrid --yes` | restore the default ONNX Runtime and TFLite backend by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Requires a proven stop before removal and an identifiable `/etc/os-release`, and on a pacman family a trusted `/etc/pacman.conf` (root-owned, with no `Include` in its `[options]`) and `pacman-conf`, but no LiteRT payload or receipt |
+| `irlume tui [--page P] [--new]` | Guided setup and live dashboard (`--page`: `overview`, `diagnostics`, `cameras`, `faces`, `wallet`, `recovery`, `fingerprint`, `login`, `settings`; `--new` skips the single-instance guard). |
+| `irlume setup` | Scripted onboarding prompting y/N for enrollment, keyring, recovery, and PAM wiring. |
+| `irlume status [--json]` | Health dashboard covering daemon, enrollment, keyring, preferences, and cameras (`--json` uses [Machine API](MACHINE-API.md)). |
+| `irlume detect` | Script-friendly probe: exit `0` ready, `10` partial, `20` absent. |
+| `irlume doctor [--check] [--json]` | Full platform audit: TPM endorsement/firmware/DA-lockout/key-retirement, Secure Boot PCR 7 & 2023 certs, cameras, models, polkit app prompts, login keyring lock/provider (`ksecretd`/`kwalletd`/`gnome-keyring`/`oo7-daemon`) and Fedora 43/44 token-upgrade notice, PAM reconcile guard, `pam_faillock` tally (root-only), dm-crypt + PCR 4 sealed-storage posture, camera groups, and install hygiene. Warnings/failures print where to report problems; `--json` uses [Machine API](MACHINE-API.md). |
+| `irlume deps` | Verify runtime dependencies (`onnxruntime`, models, TPM). |
+| `irlume version [--json]` | Print installed version (`--version` / `-V` also work; `--json` uses [Machine API](MACHINE-API.md)). |
+| `irlume auth sensor <status\|preflight [user]\|dual\|ir-only --yes>` | Inspect or set the face sensor policy. `ir-only --yes` is a root-only experimental opt-in; `dual` restores default. `preflight` is camera-free and checks prerequisites only ([EXPERIMENTAL-MODES.md](EXPERIMENTAL-MODES.md)). |
+| `irlume auth consent <status\|required\|hands-free --yes>` | Privileged-prompt consent policy ([ADR-0018](../architecture/adr/0018-owner-opt-in-privileged-consent-waiver.md)): `required` (default) asks for `yes` on `sudo`/polkit; `hands-free --yes` is the root-only opt-out ([SUDO.md](../user/SUDO.md)). |
+| `irlume auth backend status` | Passive check of configured backend, active engine confirmation, and system LiteRT tier without starting `irlumed` or taking package locks (see [Inference backend](#inference-backend)). |
+| `sudo irlume auth backend preflight litert` | Check capable base package, units, and LiteRT payload on admitted systems (Debian 12 + LightDM, or Arch + Plasma Login / LightDM). Read-only: no cameras, selector writes, or unit changes. |
+| `sudo irlume auth backend set litert --yes` | Select LiteRT machine-wide after preflight. Verify password sign-in and admin recovery first; existing Hybrid enrollments stay stored but cannot authenticate under LiteRT. |
+| `sudo irlume auth backend set hybrid --yes` | Restore the default Hybrid backend (ONNX Runtime + TFLite) by removing the selector, even if LiteRT cannot start. Keeps enrollments for both backends. Needs a proven stop, identifiable `/etc/os-release`, and on pacman hosts a trusted `/etc/pacman.conf` (root-owned, no `Include` in `[options]`) + `pacman-conf`, without needing a LiteRT payload or receipt. |
 
 ### Inference backend
 
-The LiteRT commands require the matching capable base package for an
-admitted system and the optional payload for selection. They do not make the payload publicly available.
-See [qualification and downgrade checks](../security/LITERT_OPT_IN_QUALIFICATION.md).
+LiteRT commands require the matching capable base package for an admitted system and the optional payload; they do not make the payload publicly available ([LITERT_OPT_IN_QUALIFICATION.md](../security/LITERT_OPT_IN_QUALIFICATION.md)). [TUI Preferences](TUI.md#inference-backend) shows the same passive status and runs the matching CLI's `auth backend set <target> --yes` after administrator confirmation.
 
-[TUI Preferences](TUI.md#inference-backend) shows the same passive status
-and runs the matching CLI's fixed `auth backend set <target> --yes` after
-administrator confirmation. Use the CLI from the same Irlume version as the
-installed daemon. On an older daemon, a missing or mismatched reply does not
-confirm the active backend. If the TUI cannot read the selection or offer
-the change, run `irlume auth backend status` and choose an explicit admin
-command from the table. `set hybrid --yes` does not need a responsive LiteRT
-engine. Use password sign-in while the engine is unconfirmed or until the
-account has a valid profile for the selected backend.
+Operational rules:
 
-Backend changes do not alter PAM or unit enablement. If the units were
-stopped, the command saves the selection and leaves them stopped. Hybrid
-recovery leaves masked or disabled units stopped. If the selector was
-removed but an automatic restart could not be verified, the command reports
-the reason and the current unit observations. Inspect or repair the units
-and start the known service and socket through the system manager. A saved
-selection without a verified ready reply is not a confirmation of face sign-in.
-If durability is uncertain, the command reports the backend and generation
-it reads back, or that readback failed. It does not start the units or retry.
+- **Version match & recovery:** Use the CLI version matching `irlumed` (on an older daemon, missing or mismatched replies do not confirm the active backend; engine readiness is not authentication qualification). If the TUI cannot read or switch backends, run `irlume auth backend status` and use the explicit CLI command. `set hybrid --yes` works even when LiteRT is unresponsive. Use password sign-in while the engine is unconfirmed or until enrolled under the active backend.
+- **Units & durability:** Backend switches never alter PAM or unit enablement; stopped, disabled, or masked units stay stopped. If selector removal cannot verify an automatic restart, the command reports the reason and current unit observations; inspect/start units manually. A saved selection without a verified ready reply is not a confirmation of face sign-in. If durability is uncertain, the command reports what it read back (or that readback failed) without retrying or starting units.
+- **Package locks:** If a switch or preflight fails to release the package manager lock it acquired, it reports whether the operation completed, prints the recovery line last, and exits `1` (even when the switch itself succeeded).
+- **LightDM private PAM view:** Preflight verifies a running LightDM has mounted the prepared private PAM view and its source directories. Updating disk files does not update a running LightDM (save work before restarting LightDM, since restarting ends active sessions). Switching back to Hybrid skips this check.
 
-A switch or preflight that holds the package manager's lock lets it go when
-it is done. If a lock could not be released as it was taken, the command
-says whether the switch or preflight itself completed, prints the recovery
-line last and exits 1, also when the switch or preflight succeeded.
+`auth backend status` reports the LiteRT tier decided from distro family, systemd major version, and display manager (non-root):
 
-`auth backend status` ends with the LiteRT tier of this system, which the
-same admission preflight runs decides for the distribution family, its
-systemd major and its display manager together, read without root:
+| Tier output | Meaning |
+|---|---|
+| `Tier: admitted, not yet live-qualified on this system` | Performed admission checks passed; stays admitted if any root-only checks were skipped (`Not checked here (needs root): <check> (<file>)`). Run preflight as root to verify skipped checks. |
+| `Tier: qualified` | Record under `/usr/share/irlume/` matches row, daemon, receipt/payload checksums, and PAM stack with zero skipped checks. LightDM rows use a private PAM view and stay admitted until its digest is specified. |
+| `Tier: not admitted on this system (<property>: <detail>)` | Admission refused and names the mismatch (including unreadable `/etc/os-release`). |
+| `Tier: unconfirmed (the system manager is busy: <property>: <detail>)` | Systemd had a queued job or timed out; re-run `status`. |
 
-- `Tier: admitted, not yet live-qualified on this system`: the admission
-  checks status performed passed. If any were skipped, the tier stays
-  admitted even if a matching qualification record exists. Run preflight
-  as root to perform checks marked `Not checked here (needs root)`.
-- `Tier: qualified`: a record under `/usr/share/irlume/` names this row, the
-  installed daemon, receipt and payload checksums, and the PAM stack the row
-  was qualified with, and status skipped no admission checks. A LightDM
-  row uses a private PAM view and stays admitted until a digest of that view
-  is specified.
-- `Tier: not admitted on this system (<property>: <detail>)`: admission
-  refused, and names what it saw. An unreadable `os-release` is reported
-  this way.
-- `Tier: unconfirmed (the system manager is busy: <property>: <detail>)`:
-  a systemd job was queued or the manager did not answer in time, so
-  admission decided nothing; run status again.
-
-A distribution that is not in the table prints no tier. The tier is a
-label: selection still requires preflight. Status does not require the
-service and socket to be running together, as preflight does: a daemon
-that is restarting or failed shows on the `Active` line, not as a tier.
-After an admitted or qualified tier, status says that it does not check the
-package manager's lock, which preflight takes and refuses as busy while another process holds it, and
-names each check it could not perform because its file needs root
-(`Not checked here (needs root): <check> (<file>)`); preflight, run by
-root, performs those.
-
-For LightDM, preflight confirms that the running login manager has mounted
-the prepared private PAM view and its source directories. Preparing the view
-on disk does not update an already running LightDM. If preflight asks you
-to restart LightDM, save your work first: the restart ends active graphical
-sessions. When LightDM is stopped, preflight checks the prepared view for
-the next start. Switching back to Hybrid does not require this check.
+Distros outside the table print no tier. The tier is a label: selection still requires preflight. Status does not check package-manager locks (preflight takes the lock and refuses as busy if held) and does not require service and socket to run simultaneously (`Active` reports restarting/failed state).
 
 ### Doctor TPM transport
 
-The root-only `tpm-endorsement` check in `irlume doctor` and `irlume doctor
---json` names the TPM answering on irlumed's transport: hardware, software
-or unknown. Hardware requires a passing [ADR-0036 endorsement
-check](../architecture/adr/0036-tpm-endorsement-evidence-offline.md) as well
-as usable TPM properties. A device node can also lead to a software TPM,
-and self-reported vendor properties alone cannot prove hardware.
+The root-only `tpm-endorsement` check in `irlume doctor` and `doctor --json` classifies the TPM answering on `irlumed`'s transport as `hardware`, `software`, or `unknown`. `hardware` requires both a passing [ADR-0036 endorsement check](../architecture/adr/0036-tpm-endorsement-evidence-offline.md) and usable TPM properties (a device node can point to a software TPM, and self-reported properties alone do not prove hardware). `irlumed` logs the classification alongside the endorsement result when it runs the check.
 
-When the properties identify a known software TPM, doctor warns in the
-check's detail without changing the endorsement verdict or `--check` exit
-status. If the software TPM's unencrypted state is on the same disk,
-sealing does not protect against offline access to that disk. Software TPM
-PCRs alone do not prove measured boot. Irlumed logs the classification
-alongside the endorsement result when it runs the check. An older daemon,
-unreadable properties or inconclusive evidence can leave the classification
-unknown. The check does not change authentication or sealing.
+For a recognized software TPM, `doctor` warns in the check detail without changing the endorsement verdict or `--check` exit status: unencrypted software-TPM state on the same disk gives no offline-disk protection, and software PCRs do not prove measured boot. Older daemons, unreadable properties, or inconclusive evidence leave classification `unknown`. The check never alters authentication or sealing.
 
 ## Enrollment and profiles
 
 | Command | What it does |
 |---|---|
-| `irlume enroll [--name N] [--scans K] [--reset] [--add-camera] [--camera-choice JSON] [--split-camera-choice JSON]` | capture a face profile; `--reset` replaces profiles and camera binding after successful capture, keeping the template key and recovery setup. `--add-camera` (ADR-0024) enrolls a SECOND camera as its own group with a separate store: the daemon measures an unmeasured ordinary pair first, and the existing enrollment is untouched. `--camera-choice` uses an explicitly guarded ordinary pair for this operation, `--split-camera-choice` an authorized split pair (ADR-0032; the daemon refuses it until split activation), each preserving the standing pair and `cameras.conf` |
-| `irlume profiles` (or `profiles list`) | list profiles and their scans; `profiles list --json` uses the read-only public [machine API](MACHINE-API.md) |
-| `irlume profiles add-scan --profile P [--scans N]` | add scans to profile P: improves recognition in new conditions, and adds templates for a second recognizer without re-enrolling as a new person (scans belong to the recognizer the daemon has loaded). If authentication reports no scans for the current recognition model, add scans to an existing profile; retained scans from other models are preserved |
-| `irlume profiles remove-camera --group ID` | remove one enrolled camera group (its store and scans); the primary enrollment and other groups are untouched. Find the group ID in `profiles list`, which shows every enrolled camera |
-| `irlume profiles rename --profile P [--scan S] --name N` | rename a profile, or one scan inside it |
-| `irlume profiles delete --profile P [--scan S]` | delete a profile, or one scan inside it |
-| `irlume profiles delete --all` | remove this account's face data from both backend stores |
-| `irlume profiles forget-model <model>` | remove one recognizer's scans (and the calibrations fitted from them) from every profile of a user. `<model>` is `shipped` or an `embed:<sha256>` tag as `profiles list` prints it (used to clean scans left by the removed third-party lane, ADR-0015). A profile left with no scans is deleted with them |
-| `irlume profiles eyes-open off` | one-release migration command: clear a stored legacy eyes-open blocker. It cannot be turned on |
-| `irlume identify` | 1:N "who is this?"; as root it checks all users, otherwise scoped to you |
+| `irlume enroll [--name N] [--scans K] [--reset] [--add-camera] [--camera-choice JSON] [--split-camera-choice JSON]` | Capture a face profile. `--reset` replaces profiles and camera binding after capture succeeds (keeping template key and recovery setup). `--add-camera` ([ADR-0024](../architecture/adr/0024-multi-camera-enrollment.md)) enrolls a secondary camera group in its own store (measuring unmeasured ordinary pairs first). `--camera-choice` / `--split-camera-choice` ([ADR-0032](../architecture/adr/0032-cross-device-pairing-by-administrator-pin.md)) pick a guarded pair for this call without changing `cameras.conf`. |
+| `irlume profiles` (or `profiles list [--json]`) | List profiles and scans (`--json` uses [Machine API](MACHINE-API.md)). |
+| `irlume profiles add-scan --profile P [--scans N]` | Add scans to profile `P` for new lighting/angles or a newly loaded recognizer (existing scans from other models stay preserved). |
+| `irlume profiles remove-camera --group ID` | Delete one secondary camera group (find `ID` in `profiles list`); primary and other groups stay intact. |
+| `irlume profiles rename --profile P [--scan S] --name N` | Rename a profile, or one scan inside it. |
+| `irlume profiles delete --profile P [--scan S]` | Delete a profile, or one scan inside it. |
+| `irlume profiles delete --all` | Remove this account's face data from both backend stores. |
+| `irlume profiles forget-model <model>` | Remove one recognizer's scans and calibrations (`shipped` or `embed:<sha256>` from `profiles list`, [ADR-0015](../architecture/adr/0015-remove-thirdparty-model-lane.md)); empties delete the profile. |
+| `irlume profiles eyes-open off` | One-release migration command clearing a stored legacy eyes-open blocker (cannot be enabled). |
+| `irlume identify` | 1:N match test; checks all users as root, otherwise only your account. |
 
-On a standard installation with no activation receipt, profile changes use
-the stock route when the client can confirm there is no selector. If the
-client cannot search the configuration directory, it cannot tell whether a
-selector exists and does not use that route. A capable base still requires
-a trusted selector path, and an explicit selection needs a matching profile
-listing generation.
+On a standard installation with no activation receipt, profile edits use the stock route once the client confirms no backend selector exists (if the config directory is unreadable, it skips the stock route). A capable base requires a trusted selector path, and an explicit selection requires a matching profile listing generation.
 
 ## Keyring, TPM, and recovery
 
 | Command | What it does |
 |---|---|
-| `irlume keyring <arm\|status\|forget>` | TPM-sealed secret so a login also unlocks the wallet/keyring. What is sealed depends on the backend: the login password, the KDE wallet key, or a random token this re-keys a GNOME keyring to. `status` names which. On Fedora 43 or 44, `arm` and `status` tell a token arm to retain the sealed token and postpone upgrading to Fedora 45, since GNOME token disarm is unavailable and neither `forget` nor `--force` removes it. `forget` erases a login password or KDE wallet key; on a GNOME token it is refused and the envelope is kept. `--force` is accepted and changes nothing. `arm` refuses a token, before sealing, when the active login screen's PAM stack has no irlume session line (run `login enable --apply` first) or the account logs in automatically. On NixOS only the login password is sealed, and `arm` refuses an account that has or would get either other kind ([NIXOS.md](../user/NIXOS.md)) |
-| `irlume reseal` | re-bind the sealed secret to the current PCRs after a firmware or kernel update; prompts for the password, safe to re-run. It re-binds the kind that is armed (a login password or a KDE wallet key). A GNOME keyring token re-binds itself on the next password login, so this reports that and does nothing. On NixOS it re-binds only a login password and refuses a KDE wallet key or a GNOME keyring token, as `keyring arm` does ([NIXOS.md](../user/NIXOS.md)) |
-| `irlume recovery <status\|setup\|restore\|forget>` | recovery passphrase + profile encryption |
-| `irlume retry <status\|reset> [--user U]` | face-attempt retry throttle: `status` shows the failure budget and cooldown state (and the separate reset-password budget); `reset` clears the tally for your own account (root can pass `--user` for any account). Does not touch the pam_faillock OS counter; `irlume doctor` reports that one |
-| `irlume diag` | Separate keyring-credential and face-template-key seal/PCR-drift diagnostics; run with `sudo` for full detail |
+| `irlume keyring <arm\|status\|forget> [--force]` | TPM-seal the desktop-appropriate secret (login password, KDE wallet key, or random GNOME keyring token; `status` names which). `arm` refuses a GNOME token before sealing when login PAM lacks an irlume session line or autologin is active; `forget` erases password/KDE seals and refuses GNOME tokens even with `--force`. On Fedora 43/44, `arm` and `status` warn token holders to postpone upgrading to Fedora 45. On NixOS, only login-password sealing is allowed ([KEYRING.md](../user/KEYRING.md), [NIXOS.md](../user/NIXOS.md)). |
+| `irlume reseal` | Re-bind a password or KDE wallet-key seal to current PCRs after firmware/kernel updates (prompts for password; safe to re-run). On GNOME token arms, reports that the token self-rebinds on the next password login and does nothing. On NixOS, re-binds login passwords only ([NIXOS.md](../user/NIXOS.md)). |
+| `irlume recovery <status\|setup\|restore\|forget>` | Manage the 12+ character recovery passphrase wrapping the TPM template key. |
+| `irlume retry <status\|reset> [--user U]` | Inspect or clear the face-attempt failure budget and cooldown (and reset-password budget). Root can pass `--user`. Does not touch OS `pam_faillock` (see [RETRY-ACCOUNTING.md](RETRY-ACCOUNTING.md)). |
+| `irlume diag` | Separate keyring-credential and face-template-key seal/PCR-drift diagnostics; run with `sudo` for full detail. |
 
 ## System integration
 
 | Command | Sudo | What it does |
 |---|---|---|
-| `irlume login <status\|enable\|disable\|reconcile> [--with-sudo] [--with-polkit] [--apply] [--force] [--adjust-jumps]` | yes | PAM wiring for the greeter and lock screen; `--with-sudo` adds face-`sudo`, `--with-polkit` adds app prompts (Bitwarden unlock, pkexec; see docs/user/APP-INTEGRATION.md); `reconcile` re-applies the wiring after a distro PAM regeneration and keeps irlume's `/etc/pam.d` copies of vendor PAM files in step with them (also run by the `irlume-reconcile.path` unit and timer); without `--apply` it previews; `enable --force` rebuilds those copies from the vendor file even when they have lines irlume did not write, keeping each previous file as `<file>.pre-irlume` (the preview lists them, and a different `.pre-irlume` already there stops it); `enable` keeps face and fingerprint off LightDM, leaving only the keyring hand-off, while its XDMCP or VNC server is on, since those serve login screens to remote users; `disable`, and an `enable` that would unwire a login screen delivering it, refuse while an account's GNOME keyring is keyed to an irlume token, since the session line they remove delivers that token, and `--force` goes ahead anyway; `enable` exits 1 when a service asked for with `--with-sudo` or `--with-polkit` is missing or has no line irlume can wire next to, or when irlume's lines in one of those copies are left as they were (or not added) because that would move a numeric jump or cross a line you added, and `enable` and `disable` exit 1 when they keep a PAM file as it is because it has a line irlume does not read as PAM does, which they name ([PAM-WIRING.md](PAM-WIRING.md)); when only a numeric jump of yours in such a copy is in the way, such as `[success=1 default=ignore] pam_fprintd.so` right above the password substack, it says how `--adjust-jumps` would change that line, naming it by its number and quoting no line, so that each jump skips the same lines of yours and lands on the same line (the success of a `pam_fprintd.so` line: on irlume's `pam_permit.so` landing, here `success=2`), and `enable --adjust-jumps` writes it with irlume's lines; where a run takes irlume's lines out of such a copy (`disable`, or an `enable` on a login or lock screen its configuration no longer wants wired) and a numeric jump of yours counts them or lands on one of them, it leaves inactive lines in their places and prints what the same command with `--adjust-jumps` does instead: remove them, lowering a jump that counts them, or moving a landing off a line of irlume's it takes out to the first line after them; where irlume cannot show that the jumps keep their landings (a jump across an `include`, an `include` above irlume's lines whose stack has a jump that could land past its end or on the auth line irlume adds right after it, or a `substack` whose file irlume cannot read as PAM does), the flag keeps the file or the inactive lines, as without it; over the inactive lines a `disable` without the flag left, `enable` says to run `disable --adjust-jumps` and then `enable --adjust-jumps`, or why that disable would keep them too; `login status --json` uses the read-only public [machine API](MACHINE-API.md). On NixOS `enable` and `disable` refuse and `reconcile` does nothing: the module owns PAM ([NIXOS.md](../user/NIXOS.md)) |
-| `irlume logs [-f] [--since T]` | sometimes | the face-auth journal in one view (daemon, PAM, keyring); `-f` follows live, `--since "10 min ago"` widens the window |
-| `irlume support-report [--output FILE.txt] [--since 10m] [--probe]` | only for `--probe` | create a mode-0600, no-replace, inspect-before-sharing report from structurally share-safe facts. The default is read-only and never opens a camera; `--probe` explicitly performs one bounded daemon-owned capture. After writing the report it prints the path (an absolute one inside your home as `~/...`, unless run as root) and ends with where to report a problem. `support-report --json [--since N] [--contract 1]` emits the same privacy-bounded object as the machine API (`support-report-json` capability) instead of writing a file; `--json` does not combine with `--output`/`--probe` |
-| `sudo irlume trace [record] [--duration 60s] [--output FILE.jsonl]` | yes | record one root-authorized, non-persistent typed diagnostic stream (default 60s; cap 5m/50,000 events/16 MiB). One subscriber; no frames, embeddings, credentials, identities, or raw emitter payloads. A final file is published only after a clean terminal record |
-| `irlume trace explain FILE.jsonl [--output FILE.txt]` | no | validate a complete trace offline and render its typed timeline grouped by daemon-generated operation ID; malformed, oversized, sequence-gapped, or truncated traces are refused |
-| `irlume trace analyze FILE.jsonl [--output FILE.txt]` | no | validate a complete trace offline and render its timing envelope per operation: the interval union of every stage (a nested stage never double counts), the span and the residual gap list named by the stages bordering each gap, the sequential-capture envelope, and every `Finalization` paired with the stages it contains (#856) |
-| `irlume logs debug <on\|off>` | yes | legacy persistent journal tracing. Still compatible, but new investigations should use bounded `irlume trace` so the daemon is not restarted and tracing cannot be left enabled |
-| `irlume fingerprint <status\|add\|verify\|reset\|enable\|disable> [--fingerprint-only]` | for wiring | fprintd companion; `enable` = unlock with face OR fingerprint (both), `--fingerprint-only` replaces face |
-| `irlume bitwarden <status\|setup> [--apply]` | for setup | install Bitwarden's biometric-unlock polkit action, flavor-aware (flatpak/native install it; snap is snapd's job; ostree gets the layering steps); see docs/user/APP-INTEGRATION.md |
-| `irlume selinux <status\|load>` | for load | SELinux module for the login greeter (Fedora) |
-| `sudo irlume biopolicy <on\|off\|status>` | for on/off | opt-in operation-class enforcement for IR verification; off by default. Independently, RGB-only face is always limited to recognized live-session screen unlock: login, sudo, polkit and credential release refuse. See [support boundaries](../user/PLATFORMS.md#v0140-behavior-and-support-boundaries) |
-| `irlume ir-setup [--dry-run]` | yes | configure the IR emitter; rarely needed, and only ever run when you ask. Writes to the camera, so read the warning in [CONFIGURATION.md](CONFIGURATION.md#ir-emitter-configuration). `--dry-run` lists the camera's extension units and writes nothing |
-| `irlume set-cameras <rgb> <ir>` | yes | persist the RGB+IR camera pair, e.g. `/dev/video0 /dev/video2`; the TUI camera picker runs this for you |
-| `irlume camera-tune [--rounds N] [--emit-record FILE] [--verify-record FILE]` | yes | qualify the daemon's exact RGB+IR pair, accepted stream contracts, USB connection, delivered rates, continuity, illumination provenance, and concurrent signal retention. The versioned record selects concurrent only for that exact context; missing or changed evidence stays sequential. A successful explicit tune also clears this daemon generation's runtime degradation breaker. `--emit-record FILE` writes the share-safe measurement evidence (not a camera profile; ADR-0023), `--verify-record FILE` checks a record against the machine |
-| `irlume camera-mode` | no | ask the daemon which schedule is active for its exact open pair. Reports qualified concurrent, measured sequential and its reason, no authority, changed/unreadable context, an environment override, or generation-scoped runtime degradation and its cause. It also prints the exact requested/accepted stream and USB context used by v2. RGB-only hosts report `no_ir_pair` without trying to open IR. The CLI does not read legacy `capture_mode.*` entries from `cameras.conf` or open cameras itself |
-| `irlume camera census [--json]` | no | classify every camera-like device on the machine (UVC RGB/IR pairs, metadata-only nodes, Y8-only sensors, dummies, MIPI pipelines and bridges, unreadable nodes, USB camera-class devices with no driver), printing the evidence each classification keyed on (#575). `--json` is the machine API document; the hardware-report template asks for it |
-| `irlume camera diagnostics --json` | no | machine-readable delivered-rate evidence for the configured pair: exact requested/accepted/delivered rationals per role, sequence gaps and drops, timestamp clock/source, RGB/IR skew, and the MS-XU illumination stream state (node present/absent, frames classified/lit, ambient observed). An under-rate stream is a measured `fail` object, never prose. See [MACHINE-API.md](MACHINE-API.md) |
-| `irlume models list --json` | no | the one surviving models subcommand (ADR-0015): the machine model listing. All other models subcommands are removed and answer with a notice. Check installed weights with `irlume doctor` |
-| `irlume update [--check]` | for install | update via the channel irlume was installed from (Copr/PPA: runs it; .deb/pkg/source: shows the steps); on a nightly lane ([ADR-0037](../architecture/adr/0037-nightly-channel.md)) it upgrades through that lane whatever the latest release (the nightly Copr or PPA: runs it; `irlume-git`: shows the AUR steps) and says how to return to releases; `--check` only reports |
-| `irlume uninstall [--keep-data] [--yes]` | yes | un-wire PAM first (lockout-safe order), stop the daemon, sweep the stale socket, the `/etc/systemd/system` unit copies and enabled timer, the kernel-loaded AppArmor profile, and per-user XDG state; wipe enrolled data unless `--keep-data`, evict the persisted TPM storage root key, and irlume's DA-exempt storage key (ADR-0034 §3) at any owner handle, after a fully completed wipe (kept with `--keep-data` or an incomplete wipe; a key that irlume's template does not derive is never touched), through the TPM transport and original-key handle irlumed's unit sets (`IRLUME_TCTI`, `IRLUME_SRK_HANDLE`), which it reports, then report each storage key irlumed's record keeps (its original key, its DA-exempt key, a key that one superseded) that is still persisted, with its handle, TPM name and the manual `tpm2_evictcontrol` command, passing irlumed's `IRLUME_TCTI` with `-T` (ADR-0034, Phase 3 amendment), name the Bitwarden polkit leave-behind if present, then print the package-removal command |
+| `irlume login <status\|enable\|disable\|reconcile> [--with-sudo] [--with-polkit] [--apply] [--force] [--adjust-jumps]` | yes | Manage PAM wiring for greeter and lock screen (`--with-sudo` adds `sudo`, `--with-polkit` adds `polkit-1`; see [APP-INTEGRATION.md](../user/APP-INTEGRATION.md)). Dry-run by default without `--apply`. `reconcile` reapplies wiring after distro PAM updates. `--force` rebuilds admin-edited vendor copies (preview lists them; backs up to `<file>.pre-irlume` and refuses if a differing `.pre-irlume` already exists) or bypasses the GNOME token disable guard. `--adjust-jumps` safely recalculates custom bracketed PAM jumps on `enable`/`disable`. Exits `1` if requested opt-in services cannot wire or if a file is kept due to unsupported PAM syntax or unsafe jumps. Keeps face/fingerprint off LightDM while XDMCP/VNC is active (leaving only the keyring hand-off). `login status --json` uses [Machine API](MACHINE-API.md). Refuses `enable`/`disable` on NixOS (see [PAM-WIRING.md](PAM-WIRING.md), [NIXOS.md](../user/NIXOS.md)). |
+| `irlume logs [-f] [--since T]` | sometimes | Unified face-auth journal view (daemon, PAM, keyring); `-f` follows live, `--since "10 min ago"` widens the window. |
+| `irlume support-report [--output FILE.txt] [--since 10m] [--probe] [--json]` | only for `--probe` | Write a mode-`0600`, no-replace, share-safe diagnostic report (read-only by default; `--probe` performs one bounded capture). Prints the path (`~/...` inside home when non-root) and reporting instructions. `--json [--since DURATION] [--contract 1]` emits the same object to stdout (`support-report-json` capability; cannot combine with `--output` or `--probe`). |
+| `sudo irlume trace [record] [--duration 60s] [--output FILE.jsonl]` | yes | Record one root-authorized, non-persistent typed diagnostic stream (default `60s`; cap `5m`, 50,000 events, 16 MiB; one subscriber; no frames, embeddings, credentials, identities, or raw emitter payloads; publishes final file only on clean terminal record). |
+| `irlume trace explain FILE.jsonl [--output FILE.txt]` | no | Validate a complete trace offline and render its per-operation timeline; malformed, oversized, sequence-gapped, or truncated traces are refused. |
+| `irlume trace analyze FILE.jsonl [--output FILE.txt]` | no | Validate a complete trace offline and render per-operation timing envelopes: stage interval union (nested stages never double-count), span, named residual gaps, sequential-capture envelope, and `Finalization` stage pairing (`#856`). |
+| `irlume logs debug <on\|off>` | yes | Legacy persistent journal tracing. Prefer bounded `irlume trace` so `irlumed` is not restarted and debug logging cannot stay enabled. |
+| `irlume fingerprint <status\|add\|verify\|reset\|enable\|disable> [--fingerprint-only]` | for wiring | `fprintd` companion: `enable` allows face OR fingerprint; `--fingerprint-only` stands face down. |
+| `irlume bitwarden <status\|setup> [--apply]` | for setup | Install Bitwarden's biometric-unlock polkit action (flavor-aware for Flatpak/native/snap/ostree; see [APP-INTEGRATION.md](../user/APP-INTEGRATION.md)). |
+| `irlume selinux <status\|load>` | for load | Load the Fedora SELinux policy module for login greeters. |
+| `sudo irlume biopolicy <on\|off\|status>` | for on/off | Opt-in operation-class enforcement for IR verification (off by default). Independently, RGB-only cameras stay restricted to live-session screen unlock ([PLATFORMS.md](../user/PLATFORMS.md#v0140-behavior-and-support-boundaries)). |
+| `irlume ir-setup [--dry-run]` | yes | Configure an IR emitter (rarely needed; writes to the camera, read [CONFIGURATION.md](CONFIGURATION.md#ir-emitter-configuration) first). `--dry-run` lists extension units without writing. |
+| `irlume set-cameras <rgb> <ir>` | yes | Persist an explicit RGB+IR pair (for example `/dev/video0 /dev/video2`); the TUI camera picker runs this. |
+| `irlume camera-tune [--rounds N] [--emit-record FILE] [--verify-record FILE]` | yes | Qualify the daemon's exact RGB+IR pair, stream contracts, USB link, delivered rates, continuity, illumination provenance, and concurrent signal retention; clears generation-scoped runtime degradation on success. `--emit-record` writes share-safe measurement evidence ([ADR-0023](../architecture/adr/0023-camera-profile-layer.md)); `--verify-record` checks a record against the machine. |
+| `irlume camera-mode` | no | Query the daemon's active capture schedule (`qualified_concurrent`, `measured_sequential` + reason, no authority, changed/unreadable context, env override, or runtime degradation) and exact v2 stream/USB context. RGB-only hosts report `no_ir_pair` without opening IR; never reads legacy `capture_mode.*` keys or opens cameras directly. |
+| `irlume camera census [--json]` | no | Classify all camera-like nodes (UVC RGB/IR pairs, metadata-only, Y8-only, dummies, MIPI/IPU pipelines, unreadable nodes, driverless USB cameras) with classification evidence (`#575`). `--json` is used in hardware reports. |
+| `irlume camera diagnostics --json` | no | Machine-readable delivered-rate evidence for the configured pair: requested/accepted/delivered rationals, sequence gaps/drops, clock source, RGB/IR skew, and MS-XU illumination state. Under-rate streams return a measured `fail` object ([MACHINE-API.md](MACHINE-API.md)). |
+| `irlume models list --json` | no | Surviving machine model listing ([ADR-0015](../architecture/adr/0015-remove-thirdparty-model-lane.md)); other `models` subcommands print a removal notice. Check installed weights with `irlume doctor`. |
+| `irlume update [--check]` | for install | Update via the detected install channel (Copr/PPA runs directly; `.deb`/AUR/source prints steps); nightly lanes ([ADR-0037](../architecture/adr/0037-nightly-channel.md)) stay on nightly and show how to return to releases. `--check` reports only. |
+| `irlume uninstall [--keep-data] [--yes]` | yes | Unwire PAM first (lockout-safe order), stop daemon, remove socket/units/timer/AppArmor profile/per-user XDG state, wipe data unless `--keep-data`, evict eligible TPM SRK and DA-exempt keys via `irlumed`'s `IRLUME_TCTI` and `IRLUME_SRK_HANDLE` (reporting any remaining persisted original, DA-exempt, or superseded keys with handle, TPM name, and manual `tpm2_evictcontrol` commands, including `-T` when an explicit `IRLUME_TCTI` transport is set, [ADR-0034](../architecture/adr/0034-attempt-limiting-stays-in-software.md)), note any Bitwarden polkit file, and remove the package ([UNINSTALL-RECOVERY.md](UNINSTALL-RECOVERY.md)). |
 
-If `login enable`, `login disable` or `login reconcile` cannot update the
-PAM recipe record during apply, it exits 1 and reports the error. PAM
-changes already applied remain in place. LiteRT admission for a shared
-login stack may refuse until the recipe record is repaired.
+### Notes on PAM recipes, traces, and `camera-tune` records
 
-`trace explain` summarizes IR face-region washout by comparing recorded
-clipping fractions with their own recorded limits. "Recorded clipping values
-did not exceed their recorded limits" refers only to usable comparisons, not
-all frames. A recorded zero does not prove the region was sampled. Rate and
-illumination metadata alone are insufficient. The summary is omitted
-when the operation ID spans classes or records follow
-its completion; the timeline is unchanged. The summary does not identify
-a light source, diagnose camera health, or test exposure response.
-With `--output`, if the explanation would exceed the 16 MiB file limit,
-the command omits the summaries and saves the unchanged timeline if it
-fits. If the timeline itself is too large, no output file is created.
-
-`camera-tune --verify-record` compares the reference and fresh records per
-capture arm and role. The drift report keeps stored refusals as `false`,
-including refusals from additional producer checks. A claimed success is
-`true` only when its stored failure list is empty and evaluation against its
-recorded policy succeeds and accepts it; otherwise it is `inconsistent`.
-This consistency check does not certify the artifact or qualify the camera.
-A missing maximum inter-frame gap prints `n/a`; an observed zero prints `0`.
-
-Verification reads and validates the reference once, before requesting tuning.
-Missing, malformed or internally inconsistent references return exit code 2
-without tuning. Fresh evidence is validated after tuning; missing or invalid
-output returns exit code 1. These failures do not roll back any qualification
-the daemon already saved. Verification never automatically retries a tune.
-
-Fresh output uses a new private directory under the shared state directory
-(normally `/var/lib/irlume`). The directory and its ancestors must be controlled
-by root or the invoking user, not writable by other accounts; the state directory
-itself must be owned by the caller. The daemon creates a mode-0600 file inside
-the directory. Ordinary completion removes only that file and the empty directory;
-unexpected contents or changed identities are retained with an error. Forced
-termination can leave the directory behind. A custom `IRLUME_STATE_DIR` must be
-visible at the same path in both namespaces; an absolute path alone does not
-prove that. Paths under `/tmp` and `/var/tmp` are refused because the packaged
-daemon has private temporary directories.
-
-`--emit-record` resolves relative paths from the invoking directory and requires
-an existing parent and absent final filename. It cannot be combined with
-`--verify-record`. Both reference and fresh JSON inputs are limited to 16 MiB.
-
-Diagnostic output files are private artifacts: the opened file must be a
-creator-owned regular file with mode 0600. Known unqualified network
-destinations, including NFS and SMB/CIFS, are refused before data is written.
-Use a private local directory instead. `support-report --json` still writes its
-share-safe document to stdout without creating a file (ADR-0008, amendment
-2026-10-20).
-
-Trace duration bounds collection, not when a slow reader consumes each line.
-The daemon admits one collecting trace and can drain an expired one while its
-replacement collects. Previously admitted records and terminal controls have
-one server-side delivery budget ending 15 seconds after observation expiry;
-timeouts can leave a recoverable partial instead of a final file (ADR-0008,
-lifetime amendment 2026-10-20).
-
-`trace analyze` reports `sequential_union_us=unavailable` when a generic
-RGB/IR capture's own segment has no schedule or fallback evidence. A later
-attempt's schedule does not classify earlier captures. Operations that never
-reach capture keep a zero sequential envelope (#1150).
+- **PAM recipe record errors:** If `login enable`, `login disable`, or `login reconcile` cannot update the PAM recipe record during `--apply`, it exits `1` while leaving already-applied PAM edits intact; shared-stack LiteRT admission may refuse until the recipe record is repaired.
+- **`trace explain` washout summaries:** Compares recorded IR face-region clipping fractions against their recorded limits for usable comparisons only (a recorded zero does not prove the region was sampled, and rate/illumination metadata alone are insufficient). Omitted when an operation ID spans classes or has post-completion records (timeline stays unchanged); never identifies a light source or tests exposure response. Under `--output`, if the annotated output exceeds 16 MiB, summaries are dropped and the timeline is saved if it fits; if the timeline itself exceeds 16 MiB, no file is written.
+- **`trace analyze` schedule availability:** Reports `sequential_union_us=unavailable` when a generic RGB/IR capture segment lacks schedule/fallback evidence (later attempts never classify earlier captures); operations that never reach capture keep a zero sequential envelope (`#1150`).
+- **Trace lifetime & private artifact rules:** Diagnostic outputs (`support-report`, `trace`, `camera-tune --emit-record`) must be creator-owned regular mode-`0600` files in a private local directory; known network filesystems (NFS, SMB/CIFS) are refused before writing (`support-report --json` writes to stdout and is unaffected; [ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md), amendment 2026-10-20). `--duration` bounds new observations on the daemon clock (the daemon admits one collecting trace and can drain an expired one while its replacement collects); previously admitted records and terminal controls share a 15-second server-side delivery budget after expiry, and timeouts leave a recoverable partial file rather than a final file.
+- **`camera-tune --verify-record` & `--emit-record`:**
+  - `--verify-record` compares reference and fresh records per capture arm and role, validating the reference once before tuning (missing, malformed, or inconsistent reference exits `2` without tuning; invalid fresh evidence after tuning exits `1` without rolling back saved qualification or retrying). Drift reports keep stored refusals as `false` (including refusals from additional producer checks); claimed success is `true` only with an empty failure list and passing policy evaluation (otherwise `inconsistent`, never certifying or qualifying hardware). Missing max inter-frame gap prints `n/a`; observed zero prints `0`.
+  - Fresh verification output uses a private directory under `/var/lib/irlume` (caller-owned, ancestors owned by root or caller and not writable by others; daemon writes a mode-`0600` file and cleans up empty dirs on normal completion, retaining unexpected contents with an error; forced termination can leave the directory behind; custom `IRLUME_STATE_DIR` must resolve identically in both namespaces; `/tmp` and `/var/tmp` are refused because the packaged daemon uses private temp dirs).
+  - `--emit-record` resolves relative paths from the caller's working directory, requires an existing parent and absent final filename, and cannot combine with `--verify-record`. Reference and fresh JSON inputs are capped at 16 MiB.
 
 ## Split camera authorizations
 
-`irlume split --help` prints the full syntax without contacting the daemon.
-These commands manage the authorization store described by ADR-0032; they
-do not enable split-pair enrollment or authentication.
+`irlume split --help` prints full syntax without contacting `irlumed`. These commands manage the authorization store in [ADR-0032](../architecture/adr/0032-cross-device-pairing-by-administrator-pin.md); they do not enable split-pair enrollment or authentication on their own.
 
 ### Experimental opt-in
 
-Split enrollment and authentication are disabled unless the machine owner opts
-in (ADR-0032, amendment 2026-10-13):
+Split enrollment and authentication stay disabled until the machine owner opts in ([ADR-0032](../architecture/adr/0032-cross-device-pairing-by-administrator-pin.md), amendment 2026-10-13):
 
 ```sh
 irlume split experimental                  # saved and running state
@@ -276,194 +136,71 @@ sudo irlume split experimental off         # save split_camera_pairs=off
 sudo systemctl restart irlumed             # irlumed reads the setting at startup
 ```
 
-Without `--yes`, `on` prints the warning and changes nothing. A malformed or
-unreadable `split_camera_pairs` setting keeps split pairs disabled and is not
-overwritten. While opted in, the activation message below no longer applies:
-an authorized, selected split pair can enroll (`irlume enroll
---split-camera-choice`) and authenticate through the account route. Split
-evidence stays sequential and grants only on an IR identity match. A YUYV-only
-IR side, such as the T480's, releases credentials only on a burst that earns
-its clipping ceiling (ADR-0031 section 4, amendment 2026-10-13); other bursts
-refuse as IR exposure unmeasurable. On a host whose package carried
-`72-irlume-ir-nodes.rules`, such a camera's IR node is closed to the seat
-user at the next plug or boot, which completes the burst proof without the
-opt-in's residual (ADR-0031, amendment 2026-10-17); `irlume doctor` reports
-the node's state as `ir-node-access`.
-
-Like a Windows Hello sensor group, a split pair uses built-in cameras: both
-sides must report `removable: fixed`, or the choice refuses with `split camera
-pairs use built-in cameras; this choice has an external side
-(allow_external_split_cameras=1 allows it)`. Set
-`allow_external_split_cameras=1` in `/etc/irlume/settings.conf` only for a
-deliberate external rig; `forbid_external_cameras=1` still refuses every
-external camera.
+- Without `--yes`, `on` prints the warning and changes nothing; malformed or unreadable `split_camera_pairs` stays disabled and is never overwritten.
+- While opted in, an authorized, selected split pair can enroll (`irlume enroll --split-camera-choice`) and authenticate sequentially on an IR identity match. YUYV-only IR cameras (such as ThinkPad T480) release credentials only on bursts earning a clipping ceiling ([ADR-0031](../architecture/adr/0031-descriptor-attested-yuyv-luma-ir.md) §4); packaged `72-irlume-ir-nodes.rules` hardens those IR nodes on next plug/boot (`irlume doctor` `ir-node-access`).
+- Both sides must report `removable: fixed` unless `allow_external_split_cameras=1` is set in `/etc/irlume/settings.conf` (otherwise fails with `split camera pairs use built-in cameras; this choice has an external side (allow_external_split_cameras=1 allows it)`); `forbid_external_cameras=1` still blocks every external camera.
 
 ### Two different refusals
 
-Ordinary-only requests and split-capable authentication have different refusal
-reasons. A valid saved split selection is refused by an ordinary-only entry
-when it has no explicit ordinary override. Account-routed authentication
-can use a split pair after admission, so its closed refusal names activation.
-Each refusal occurs before camera work and never falls back to another camera.
+Ordinary-only entry points and split-capable authentication emit distinct refusals before opening any camera and never fall back to another camera:
 
-```
-policy: this request uses the ordinary camera path, which never opens a split camera pair; explicit split enrollment uses `irlume enroll --split-camera-choice`
-```
+1. **Ordinary-path refusal:**
+   ```text
+   policy: this request uses the ordinary camera path, which never opens a split camera pair; explicit split enrollment uses `irlume enroll --split-camera-choice`
+   ```
+   - Applies with a saved split selection and no explicit ordinary override to `enroll` (without `--split-camera-choice`), `profiles add-scan`, `identify`, positioning, and the support probe, and to dual-sensor auth with a proven ordinary override whose primary is split-bound.
+   - Setting both `IRLUME_RGB_DEVICE` and `IRLUME_IR_DEVICE` or passing an explicit ordinary enrollment choice can select a unique Current ordinary pair instead (subject to external-camera policy; invalid/unreadable saved selections refuse first; non-unique ordinary overrides report `ordinary camera override is not a unique Current ordinary pair`).
+   - Experimental IR-only auth keeps its own exceptions: ordinary overrides use target readiness/binding checks (`BindingMismatch` for split-bound primaries), while admitted split choices refuse with `split camera IR-only authentication is not supported; use your password` ([ADR-0032](../architecture/adr/0032-cross-device-pairing-by-administrator-pin.md) D9). Without a saved selected split, `profiles add-scan` carries no split-primary binding gate.
+   - Note that the trailing clause names the split-enrollment entry point, not a remedy for `identify`, `profiles add-scan`, or positioning (which have no split counterpart yet) or for `irlume split` store commands.
 
-With a saved split selection and no explicit ordinary override, the
-ordinary-path refusal covers `enroll` without a split choice, `profiles add-scan`,
-`identify`, positioning and the support probe. A dual-sensor authentication
-request with a proven ordinary override also uses this reason if its primary
-is split-bound:
-that explicit ordinary context cannot route a split, even after activation.
+2. **Activation refusal:**
+   ```text
+   policy: split enrollment and authentication are not enabled
+   ```
+   - Applies to `enroll --split-camera-choice`, `enroll --add-camera --split-camera-choice`, automatic or saved-pin authentication against split input, declared split entries, retained-pin gates, and withdrawn admission whenever the owner has not opted in (see [Experimental opt-in](#experimental-opt-in)). `irlume split` commands are unaffected.
 
-Both `IRLUME_RGB_DEVICE` and `IRLUME_IR_DEVICE`, or an explicit ordinary
-enrollment choice, can select a unique Current ordinary pair instead. The
-combined external-camera policy still applies. An invalid or unreadable saved
-selection refuses before considering an override. A valid saved split selection
-alone therefore does not guarantee refusal when such an override is present.
-An explicit override that cannot prove a unique ordinary pair reports
-`ordinary camera override is not a unique Current ordinary pair`; a forbidden
-external override reports its own policy error. Neither uses the ordinary-path
-split refusal shown above.
-
-IR-only experimental authentication keeps its existing exceptions. Ordinary
-overrides use the configured-target readiness and binding checks, including
-`BindingMismatch` for a split-bound primary once the target is available, rather
-than the dual-sensor ordinary-path message. An admitted automatic or pinned split
-choice refuses with `split camera IR-only authentication is not supported; use
-your password` before installation or camera acquisition (ADR-0032 D9).
-
-These statements describe request configuration and authentication binding
-checks. They do not promise a split-primary binding gate for every ordinary
-command. In particular, without a saved selected split, `profiles add-scan` does
-not have that binding refusal. This wording change adds no gate to add-scan.
-
-```
-policy: split enrollment and authentication are not enabled
-```
-
-That is the activation message. It covers `enroll --split-camera-choice`,
-`enroll --add-camera --split-camera-choice`, automatic or saved-pin authentication
-against split input, and the declared split entries. These contexts can use a
-split pair when the appropriate trust kind is admitted; admission stays closed
-unless the machine owner opted in (see "Experimental opt-in" above). Retained-pin gates and withdrawn admission also keep this
-activation message. `irlume split` commands are unaffected by either refusal;
-they report the authorization store.
-
-The trailing clause of the ordinary-path refusal names the explicit
-split-enrollment entry point; it is not a remedy for the refused operation.
-`identify`, `profiles add-scan` and positioning have no split counterpart yet,
-and the `irlume split` subcommands below manage authorization only, so they are
-not a remedy for any of these refusals either. The enrollment entry point is
-itself refused while split activation is closed, and then reports the
-activation message above:
-
-```
-$ irlume enroll --split-camera-choice '<listing JSON>'
-policy: split enrollment and authentication are not enabled
-```
+### Split commands and JSON guard format
 
 | Command | Sudo | What it does |
 |---|---|---|
-| `irlume split list` | for full facts | list saved authorizations and current role-classified candidate sides, including when the store is empty |
-| `irlume split status` | yes | report store state, record count, referenced generation and selection resolution; a digest failure still names its generation |
-| `irlume split add --guard JSON --rgb JSON --ir JSON` | yes | add or replace an authorization using the exact displayed publication and per-side guards |
-| `irlume split remove 'PAIRKEY'` | yes | remove an authorization without requiring its cameras to remain connected |
-| `irlume split select 'PAIRKEY' --guard JSON` | yes | select an authorized pair after checking its displayed incarnations and facts |
-| `irlume split select --clear --guard JSON` | yes | clear the selection using the displayed guard |
-| `irlume split experimental [status]` | for the saved value | show the saved `split_camera_pairs` setting and what the running daemon latched |
-| `irlume split experimental on --yes` | yes | opt in to experimental split enrollment and authentication; applies after `systemctl restart irlumed` |
-| `irlume split experimental off` | yes | save `split_camera_pairs=off`; applies after a daemon restart |
+| `irlume split list` | for full facts | List saved authorizations and role-classified candidate sides (including when empty). Root listings include canonical `key` for `select`/`remove`; non-root listings omit keys and raw paths/identities. |
+| `irlume split status` | yes | Report store state, record count, generation, and selection resolution (digest failures still name their generation). |
+| `irlume split add --guard JSON --rgb JSON --ir JSON` | yes | Add or replace an authorization using exact displayed publication and per-side guards. |
+| `irlume split remove 'PAIRKEY'` | yes | Remove an authorization even when its cameras are disconnected. |
+| `irlume split select 'PAIRKEY' --guard JSON` | yes | Select an authorized pair after verifying displayed incarnations and facts. |
+| `irlume split select --clear --guard JSON` | yes | Clear the selection using the displayed guard. |
+| `irlume split experimental [status]` | for saved value | Show saved `split_camera_pairs` and the running daemon's latched state. |
+| `irlume split experimental on --yes` | yes | Save `split_camera_pairs=experimental` (applies after `systemctl restart irlumed`). |
+| `irlume split experimental off` | yes | Save `split_camera_pairs=off` (applies after daemon restart). |
 
-Root listings include each saved record's canonical `key` for `select` and
-`remove`; non-root listings omit it. Split listings use a bounded 1 MiB socket
-reply envelope to accommodate JSON escaping of the 64 KiB generation store.
-
-Start with `sudo irlume split list`. Its `candidates` entries carry `role`,
-`guard` and `facts.Root`. Copy the RGB and IR guards, unchanged, into:
+Start with `sudo irlume split list` (1 MiB bounded reply envelope covering the 64 KiB generation store). Copy the exact `guard` values from `candidates` into `--guard`, and each side's `facts.Root` object into `--rgb` / `--ir`:
 
 ```json
 {"supervisor_id":"<displayed supervisor>","revision":7,"rgb":{"instance_id":"<displayed RGB instance>","generation":1,"endpoint":"/dev/video0"},"ir":{"instance_id":"<displayed IR instance>","generation":2,"endpoint":"/dev/video1"}}
 ```
 
-Pass each side's `facts.Root` object as `--rgb` or `--ir`:
-
 ```json
 {"identity":"5986:2113:serial,with,commas","path":"/dev/video0","controller":"0000:00:14.0","domain":"usb2","ports":[8]}
 ```
 
-Use the actual listing values, not the example IDs or revisions. Quote JSON
-and canonical pair keys in the shell. JSON preserves commas, quotes and
-Unicode in serials. Both `--name VALUE` and `--name=VALUE` work. A stale
-listing refuses; obtain a fresh listing and confirm again rather than
-silently refreshing a previously confirmed guard. Non-root listings contain
-endpoint tokens and projections, not raw paths or binding identities.
-
-The commands refuse on an older daemon; they never substitute `set-cameras`.
-`split` does not expose the versioned machine API: `--json` and `--contract`
-are rejected before sending a request.
+Use live listing values (not the examples), shell-quote JSON and pair keys (JSON preserves commas, quotes, and Unicode in serials; both `--name VALUE` and `--name=VALUE` work), and if a stale guard refuses, obtain a fresh listing and confirm again rather than silently refreshing a previously confirmed guard. `irlume split` refuses on older daemons, never substitutes `set-cameras`, and rejects `--json` / `--contract` before sending a request.
 
 ## TUI access
 
-Open **Irlume** from your desktop's application menu or run `irlume tui`. The desktop
-entry uses your desktop's terminal launcher and starts as your account.
-F3 chooses a section, F4 opens Current observations, F6 focuses page actions,
-and Shift+L opens detailed session history. The observations panel shows each
-source's age and availability; session history records earlier activity.
-Administrator access remains attached to the individual action.
+Open **Irlume** from your application menu or run `irlume tui` (starts as your normal account in your desktop terminal; admin prompts attach per action). Key shortcuts: **F2** searches additional CLI tasks with option preview, **F3** switches sections, **F4** opens Current observations (source age/availability), **F6** focuses page actions, and **Shift+L** opens session history.
 
-Face enrollment shows one instruction, a no-video
-[framing guide](TUI.md#enrollment-framing-guide), and the accepted scan
-count. The guide stays in place through the result when the terminal has
-room. The text-only guide remains available.
-
-Press **F2** in the TUI to search additional CLI tasks, fill their options, and
-review the account and effects before running them. See the [workflow and parity
-reference](TUI.md), including multi-person profiles and appearance scans.
+Enrollment shows one instruction, a no-video [framing guide](TUI.md#enrollment-framing-guide) (kept visible through results when terminal space allows, plus a text-only fallback), and the accepted scan count. See [TUI.md](TUI.md) for the full screen-by-screen workflow and multi-person profiles.
 
 ## Developer and benchmark tools
 
-Hidden unless `IRLUME_DEV=1` is set, because most of them open the camera
-directly and bypass the daemon; `backendcapture` reads systemd and opens no
-camera. Not needed for normal use.
+Hidden unless `IRLUME_DEV=1` is set because most open cameras directly and bypass `irlumed` (`backendcapture` reads systemd only and opens no camera). Not needed for normal use:
 
-`capture`, `eval`, `irbench`, `genuine`, `calcapture`, `normprobe`,
-`liveness`, `selftest align`, `padcapture`, `padreport`, `verify`,
-`enrolldev`, `suncal`, `backendcapture`
+`capture`, `eval`, `irbench`, `genuine`, `calcapture`, `normprobe`, `liveness`, `selftest align`, `padcapture`, `padreport`, `verify`, `enrolldev`, `suncal`, `backendcapture`
 
-Each prints its own usage line when run without arguments.
-`backendcapture --label TEXT --output FILE.json` opens no camera: it records
-what the inference-backend switch reads of the systemd manager as a test
-fixture, and needs both `irlumed.socket` and `irlumed.service` running. It is
-read-only and needs no root: it asks the manager for unit properties through
-`busctl`, the package manager for its architecture (and pacman for its
-`DBPath`), the identity of the unit files and daemon it names, and the
-kernel's socket table, starts or stops nothing, takes no
-lock, and writes only `FILE.json`, a new file of mode 0644 (an existing path
-is refused). The file holds the properties the switch reads, each only as
-the stock unit has it: environment entries the switch ignores are left out,
-an entry it refuses fails the capture by its key, and other standard error
-text reads `<stderr not recorded>`. A unit file other than the packaged one
-or its `/lib` alias, a drop-in other than the packaged one, a command other
-than the stock unit's, a condition or an assert fails the capture by its
-property, as does any value in a service property the switch requires empty
-(an environment file, passed or unset variables, `User`, `Group`,
-`WorkingDirectory`, `RootDirectory`, `RootImage`, a bind, read-write,
-read-only or inaccessible path list, or a runtime, state, cache or logs
-directory) and a pacman `DBPath` query that names no directory. The label is
-written as given. `padcapture` /
-`padreport` are the presentation-attack self-test pair documented in
-[PAD_SELFTEST.md](../security/PAD_SELFTEST.md); `suncal` is the outdoor/sunlight
-calibration analyzer. It reads full-scale 8-bit binary P5 frames with positive,
-matching dimensions within each burst. Malformed, truncated or unsupported
-PGM files, or mixed frame dimensions, cause the whole burst to be skipped.
-Raster-leading whitespace is pixel data; bytes after the required raster are
-ignored.
-
-Two diagnostics are NOT dev-gated: `irlume selftest liveness` (goes through
-the daemon; the TUI ships it as Diagnostics -> Test Infrared Camera) and the
-`irlume detect` probe above.
+- **`backendcapture --label TEXT --output FILE.json`:** Read-only, non-root fixture recorder needing both `irlumed.socket` and `irlumed.service` running. Reads unit properties via `busctl`, package manager architecture (and pacman `DBPath`), unit/daemon paths, and the kernel socket table without starting/stopping units or taking locks, writing a new mode-`0644` file (existing path refused). Filters ignored env entries, fails on disallowed env keys, non-stock unit/drop-in/command/condition/assert settings, non-empty restricted service properties (`User`, `Group`, `WorkingDirectory`, `RootDirectory`, `RootImage`, env files, passed/unset vars, binds, path lists, runtime/state/cache/logs dirs), or missing pacman `DBPath`; other stderr becomes `<stderr not recorded>`.
+- **`padcapture` / `padreport`:** ISO/IEC 30107-3 presentation-attack self-test tools ([PAD_SELFTEST.md](../security/PAD_SELFTEST.md)).
+- **`suncal`:** Outdoor/sunlight calibration analyzer reading full-scale 8-bit binary P5 PGM bursts with matching positive dimensions (malformed/truncated/mismatched bursts are skipped; raster-leading whitespace is pixel data; trailing bytes after the raster are ignored).
+- **Not dev-gated:** `irlume selftest liveness` (runs through `irlumed`; available in TUI under Diagnostics -> Test Infrared Camera) and `irlume detect`.
 
 ## Where to go next
 

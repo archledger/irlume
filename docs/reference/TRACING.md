@@ -71,7 +71,7 @@ sudo irlume trace analyze ./irlume-trace.jsonl
 - Emission uses a bounded non-blocking channel: a slow reader emits an explicit `events_dropped` record and never delays authentication, capture, fallback, or emitter restore.
 - Trace files contain exact liveness and match measurements, never frames, crops, landmarks, embeddings, credentials, account/profile names, or raw emitter payloads.
 - Output files are created as regular mode-`0600` files owned by their creator inside a private, searchable local directory (for example mode `0700`). Known network filesystems (NFS, SMB/CIFS) are refused before subscribing ([ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md), amendment 2026-10-20). `support-report --json` to stdout is unaffected.
-- `--duration` bounds new observations on the daemon's monotonic clock. Previously admitted records and terminal controls share a 15-second server-side delivery budget after the window ends; closing only the client's write side does not cancel reading. A clean terminal record publishes the final `.jsonl` file; interruptions leave a clearly named partial file.
+- `--duration` bounds new observations on the daemon's monotonic clock (not when a slow reader consumes each line). `irlumed` admits one collecting trace and can drain an expired trace while its replacement collects. Previously admitted records and terminal controls share a 15-second server-side delivery budget after the window ends; closing only the client's write side does not cancel reading. A clean terminal record publishes the final `.jsonl` file; interruptions leave a clearly named partial file.
 
 ### Trace schema versions (1 through 6)
 

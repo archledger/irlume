@@ -103,23 +103,8 @@ Your PR description says briefly whether and how an AI tool helped.
   Optional IR-only full-path evaluation additionally follows
   [`docs/security/IR_ONLY_QUALIFICATION.md`](../docs/security/IR_ONLY_QUALIFICATION.md); the component
   self-test does not qualify the proposed login mode.
-- **A pull request from a fork is not CodeQL-scanned before merge.** GitHub's
-  default setup for code scanning does not analyse fork pull requests, so an
-  external contribution reaches review with the ordinary CI behind it (clippy as
-  `-D warnings`, cargo-deny, the fuzz corpus, zizmor and actionlint over
-  workflows) but without CodeQL. Measured on this repo (as of 2026-07, the
-  measurement's date): of the last 30 merged
-  pull requests, the 29 from repo branches each ran CodeQL and the one from a
-  fork ran none. Re-measure before relying on the counts. main is analysed straight after the merge, so the code is
-  scanned, later than a maintainer would want. A maintainer who wants CodeQL on
-  a fork contribution first can push the branch into this repository and open
-  the pull request from there, which is the same shape as every scanned PR.
-- Run `cargo fmt`, `cargo clippy`, and `cargo test` before opening a PR; CI
-  runs the same checks (`cargo fmt --check`, `cargo clippy -D warnings`, build,
-  test on Rust 1.88) on every push and PR, so a green local run means a green CI.
-  The codebase is rustfmt-formatted (default style); the bulk-format commit is
-  in `.git-blame-ignore-revs`, so run `git config blame.ignoreRevsFile
-  .git-blame-ignore-revs` once to keep `git blame` meaningful.
+- **Fork PRs and CodeQL:** GitHub's default code scanning does not run on fork pull requests. External PRs still run ordinary CI (`clippy -D warnings`, `cargo-deny`, fuzz corpus, `zizmor`, `actionlint`), and `main` is scanned after merge. (Measured as of 2026-07: 29 of 30 recent merged PRs from repo branches ran CodeQL; 1 from a fork ran none. Re-measure before relying on counts.) Maintainers who want pre-merge CodeQL on a fork PR can push the branch into this repo and open a PR from there.
+- **Local formatting & checks:** Run `cargo fmt`, `cargo clippy`, and `cargo test` before opening a PR (CI runs the same checks on Rust 1.88). Run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once so `git blame` skips the bulk-format commit.
 
 ## Changes that touch cameras, PAM, or the daemon
 
@@ -142,9 +127,24 @@ that gate yourself and are not expected to. What helps review move fast:
 
 ## Writing style
 
-Plain punctuation only: no em dashes anywhere in docs, commits, issues, or PR
-text. Use commas, periods, or parentheses instead. Match the tone of the
-existing documentation pages: concrete, terse, numbers over adjectives.
+Plain punctuation only: no em dashes (`U+2014`) anywhere in docs, commits, issues, or PR text (use commas, periods, or parentheses instead). Match the house tone: concrete, terse, numbers over adjectives, short paragraphs (2 to 4 lines in user guides), and canonical terminology ("capture schedule", "capture qualification", "support report", "diagnostic trace"). `python3 -B scripts/ci/sync-docs.py --check` enforces zero em dashes and banned terms in curated docs.
+
+### Where documentation goes
+
+Put new documentation in the page that owns its content type instead of appending reference caveats to quickstart or how-to guides:
+
+| What you are documenting | Target page |
+|:--|:--|
+| First-time install, enroll, wire, verify | [`docs/user/SETUP.md`](../docs/user/SETUP.md) |
+| Keyring/wallet unlock or opt-in face-`sudo` | [`docs/user/KEYRING.md`](../docs/user/KEYRING.md), [`docs/user/SUDO.md`](../docs/user/SUDO.md) |
+| Symptom-first troubleshooting | [`docs/user/DEBUGGING.md`](../docs/user/DEBUGGING.md) |
+| Config files, `IRLUME_*` vars, PAD routes, IR emitter | [`docs/reference/CONFIGURATION.md`](../docs/reference/CONFIGURATION.md) |
+| PAM overrides, `--adjust-jumps`, reconcile units | [`docs/reference/PAM-WIRING.md`](../docs/reference/PAM-WIRING.md) |
+| Retry limits, cooldowns, `pam_faillock` | [`docs/reference/RETRY-ACCOUNTING.md`](../docs/reference/RETRY-ACCOUNTING.md) |
+| Manual uninstall & TPM key cleanup | [`docs/reference/UNINSTALL-RECOVERY.md`](../docs/reference/UNINSTALL-RECOVERY.md) |
+| Experimental IR-only or private LiteRT modes | [`docs/reference/EXPERIMENTAL-MODES.md`](../docs/reference/EXPERIMENTAL-MODES.md) |
+| Journal fields, bounded traces, schemas, `pamtester` | [`docs/reference/TRACING.md`](../docs/reference/TRACING.md) |
+| Threats, at-rest storage, verification | [`docs/security/`](../docs/security/) |
 
 ## Reporting security issues
 

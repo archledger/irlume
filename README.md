@@ -73,7 +73,7 @@ document the current ones.</sub>
 | **Standard RGB webcam** | Supported live-session lock screens only | Never cold login, GDM lock, `sudo`, polkit, or keyring by design |
 | **Fingerprint reader** | Companion factor via `fprintd` | Works alongside face or in fingerprint-only fallback |
 
-**Can this lock you out?** No: installing the package does not touch `/etc/pam.d`, `pam_irlume` falls through to your password on every refusal, timeout, or error, and `sudo irlume login disable --apply` removes all PAM wiring in one command ([Turning irlume off](docs/user/DISABLE.md)).
+**Can this lock you out?** No: installing the package never wires `pam_irlume` into your existing `/etc/pam.d` login stacks, standard refusals, timeouts, and errors return `PAM_IGNORE` so your password still works, and `sudo irlume login disable --apply` removes PAM wiring (unless a GNOME keyring token guard requires `--force`; see [Turning irlume off](docs/user/DISABLE.md)).
 
 ## Install
 

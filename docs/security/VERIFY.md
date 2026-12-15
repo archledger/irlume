@@ -87,8 +87,7 @@ cargo test --workspace
 ```
 
 Over 6,000 unit and integration tests pass (run `cargo test --workspace -- --list`
-for the exact count); the ones that need camera or TPM hardware are marked
-`ignored`.
+to list all tests, including ~300 ignored hardware, PAM, and TPM tests).
 
 ## 4. The liveness gate is self-tested against ISO/IEC 30107-3 · deeper (needs your own spoofs)
 

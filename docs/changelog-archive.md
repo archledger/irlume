@@ -5259,12 +5259,14 @@ is always the fallback: no lockout, ever.
 
 [0.15.0]: https://github.com/archledger/irlume/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/archledger/irlume/compare/v0.13.0...v0.14.0
-[0.13.0]: https://github.com/archledger/irlume/compare/v0.12.0...v0.13.0
+[0.13.0]: https://github.com/archledger/irlume/compare/v0.12.1...v0.13.0
+[0.12.1]: https://github.com/archledger/irlume/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/archledger/irlume/compare/v0.11.3...v0.12.0
 [0.11.3]: https://github.com/archledger/irlume/compare/v0.11.2...v0.11.3
 [0.11.2]: https://github.com/archledger/irlume/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/archledger/irlume/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/archledger/irlume/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/archledger/irlume/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/archledger/irlume/releases/tag/v0.9.0
 [0.8.1]: https://github.com/archledger/irlume/releases/tag/v0.8.1
 [0.8.0]: https://github.com/archledger/irlume/releases/tag/v0.8.0

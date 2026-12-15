@@ -1,6 +1,6 @@
 # Internal contributor plans and specifications
 
-The `plans/` and `specs/` directories hold internal implementation plans and design records written during development. They are not end-user documentation.
+The `plans/`, `specs/`, and archived `tasks/` directories hold internal implementation plans, design records, and completed checklists written during development. They are not end-user documentation.
 
 These files stay in place so historical architecture decision records (`../architecture/adr/`) and lab verification checks (including issue `#1379` capture and discovery scripts) continue to resolve their paths.
 

@@ -33,7 +33,7 @@ and no image is ever written. If you enrolled a secondary camera (0.13.0+), its
 as an opaque `enc` blob - never as fields and floats.
 
 On a machine **without** a TPM the daemon stores the same embeddings root-only
-but unencrypted. The TUI says so on the Keyring tab, and the cross-machine
+but unencrypted. The TUI says so on the Password Wallet and Diagnostics tabs, and the cross-machine
 disk-theft test (copy the files to a second machine with its own TPM: they do
 not decrypt) is written up in [`SECURITY_AT_REST.md`](SECURITY_AT_REST.md).
 
@@ -43,7 +43,10 @@ not decrypt) is written up in [`SECURITY_AT_REST.md`](SECURITY_AT_REST.md).
 [`cross-distro/2026-07-01-arch-ubuntu-survey.md`](../cross-distro/2026-07-01-arch-ubuntu-survey.md)
 (≈9–13 on one camera, ≈18–27 on another) are real readings from the code.
 
-Turn on the daemon's diagnostic tracing:
+For a bounded, non-persistent recording of pipeline events, use
+`sudo irlume trace --duration 60s --output ./trace.jsonl` (see
+[Logs and pipeline tracing](../reference/TRACING.md)). To inspect journal lines
+directly for this quick check, turn on temporary debug tracing:
 
 ```sh
 sudo irlume logs debug on
@@ -69,6 +72,7 @@ Different camera modules read different values; that per-camera spread is the
 whole reason the threshold is tunable per camera. Put things back when done:
 
 ```sh
+sudo irlume logs debug off
 sudo systemctl revert irlumed && sudo systemctl restart irlumed
 ```
 
@@ -82,8 +86,9 @@ cd irlume && bash scripts/fetch-models.sh
 cargo test --workspace
 ```
 
-Around 2,700 tests pass; the ones that need camera or TPM hardware are
-marked `ignored`.
+Over 6,000 unit and integration tests pass (run `cargo test --workspace -- --list`
+for the exact count); the ones that need camera or TPM hardware are marked
+`ignored`.
 
 ## 4. The liveness gate is self-tested against ISO/IEC 30107-3 · deeper (needs your own spoofs)
 

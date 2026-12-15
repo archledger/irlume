@@ -160,5 +160,5 @@ This removes all PAM wiring and restores your original stacks without touching y
 | Enable face unlock for Bitwarden or polkit app prompts | [Application prompts](APP-INTEGRATION.md) |
 | Troubleshoot a failed scan or collect a support report | [Troubleshooting](DEBUGGING.md) |
 | Configure `/etc/irlume/*.conf`, daemon env vars, IR emitter, PAD switches, or polkit actions | [Configuration reference](../reference/CONFIGURATION.md) |
-| Check face retry counters and password-verified retry reset | [Retry records](DISABLE.md#persistent-retry-records) |
+| Check face retry counters and password-verified retry reset | [Retry accounting](../reference/RETRY-ACCOUNTING.md) |
 | Try experimental IR-only mode or private LiteRT qualification builds | [Experimental modes](../reference/EXPERIMENTAL-MODES.md) |

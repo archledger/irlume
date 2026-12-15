@@ -148,4 +148,4 @@ Additional rules:
 - **Unchanged operations:** Deleting individual scans (except a profile's final scan), renaming profiles or scans, and `recovery restore` (which verifies the existing recovery passphrase directly) do not require a new polkit prompt. Root retains administrative access throughout.
 - **Agent requirement:** Install polkit and run a desktop authentication agent (or register `pkttyagent` in terminal sessions). Missing agents, denials, cancellations, and expired approvals leave enrollment and recovery files unchanged.
 - **Daemon enforcement:** The daemon enforces these gates. Restart `irlumed` after upgrading; an older daemon does not enforce newer gates even when called by a newer client, and rollback leaves recovery envelopes and retry records intact.
-- **Retry counter reset:** Face retry limits are managed separately via `irlume retry status` and `irlume retry reset` (see [Retry records](../user/DISABLE.md#persistent-retry-records)).
+- **Retry counter reset:** Face retry limits are managed separately via `irlume retry status` and `irlume retry reset` (see [Retry accounting](RETRY-ACCOUNTING.md)).

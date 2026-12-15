@@ -1,0 +1,151 @@
+# Configuration and daemon reference
+
+Normal setups do not require manual edits to these files. The TUI (`irlume tui`) and CLI commands manage them for you. Use this reference for scripted or headless setups, environment overrides, IR emitter controls, and authorization rules.
+
+## Configuration files
+
+Configuration files are root-owned. The `key=value` files allow `#` comments. Secrets never live in these files; sealed envelopes are stored separately under `/var/lib/irlume` (see [Security at rest](../security/SECURITY_AT_REST.md)).
+
+| File | Purpose | Managed by |
+|---|---|---|
+| `/etc/irlume/settings.conf` | Machine-wide authentication policies (detailed below) | `irlume auth sensor`, `irlume split experimental`, `irlume auth consent`, TUI Settings |
+| `/etc/irlume/cameras.conf` | Pinned RGB+IR pair (`rgb=`, `ir=`, `rgb_id=`, `ir_id=` as `vid:pid[:serial]`) and split-pair selection keys | `sudo irlume set-cameras`, `sudo irlume split`, TUI Cameras |
+| `/etc/irlume/inference-backend-v1.json` | Machine-wide inference backend and generation; absence selects Hybrid (do not hand-edit; [ADR-0043](../architecture/adr/0043-machine-wide-inference-backend.md)) | `sudo irlume auth backend set` |
+| `/etc/irlume/inference-backend-writer.lock`, `inference-backend-engine.lock` | Root-only (`0600`) locks for backend changes and engine lifetime; never delete a held lock ([ADR-0043](../architecture/adr/0043-machine-wide-inference-backend.md)) | Administrator command and `irlumed` |
+| `/etc/irlume/split-pairs/` | Root-only (`0700`) immutable split-authorization generations (`<N>.conf`, `0600`) named by `split_generation` ([ADR-0032](../architecture/adr/0032-cross-device-pairing-by-administrator-pin.md)) | `sudo irlume split add` / `remove` / `select` |
+| `/etc/irlume/method` | Active auth method: `auto`, `face`, `fingerprint`, or `both` (face or fingerprint) | `sudo irlume fingerprint enable` / `disable` |
+| `/var/lib/irlume/ir_emitter.conf` | UVC extension-unit control that drives the IR emitter | `sudo irlume ir-setup` |
+| `/var/lib/irlume/ir-emitter-journal/` | Root-only undo records storing pre-change emitter bytes during `ir-setup` | `irlume ir-setup`, cleared on restore or next capture |
+
+### `/etc/irlume/settings.conf` keys
+
+| Key | Behavior | Default |
+|---|---|---|
+| `face_sensor_policy` | Set `ir-only-experimental` to opt into experimental IR-only login. Absence selects dual RGB+IR; malformed or unreadable values fail closed to password. | dual (absent) |
+| `privileged_face_consent` | Set `0` to waive the literal `yes` confirmation on privileged services (`sudo`, `su`, `doas`, polkit). Unreadable or malformed files keep confirmation enabled. | on (`1`) |
+| `privileged_grouped_pad_evidence` | Allows privileged services to use grouped sequential or managed concurrent PAD collection and the login grace window. Any value other than `1`/`true`/`yes`/`on`, or an unreadable file, reads as off. Explicit `IRLUME_GRACE_MS` overrides the window. | on (since 0.15) |
+| `split_camera_pairs` | Set `experimental` (`sudo irlume split experimental on --yes`) to enable split camera pairs, read once at `irlumed` start. Absent, `off`, malformed, or unreadable keeps split pairs disabled with a startup warning. | off |
+| `allow_external_split_cameras` | Set `1` to allow split pairs on cameras not reported as `removable: fixed`. Any non-affirmative value keeps built-in only. | off |
+| `enforce_biopolicy` | Set `1` to opt into operation-class gating. | off |
+| `forbid_external_cameras` | Set `1` to restrict face authentication to cameras the kernel reports as `removable: fixed` (`removable: unknown` fails closed to password). | off |
+| `pad_vit`, `pad_ir` | Set `0` for password-only diagnostics (same as `IRLUME_PAD_VIT=0`, `IRLUME_PAD_IR=0`); disabling a required cue never waives it. | on |
+
+Legacy keys `third_party_pad` and `third_party_recognizer` are ignored with a startup notice ([ADR-0015](../architecture/adr/0015-remove-thirdparty-model-lane.md)). Head-gesture keys are retired and ignored (see [Head-gesture removal](../architecture/HEAD-GESTURE-REMOVAL.md)).
+
+During the one-release migration window, a stored legacy eyes-open policy also fails closed. Clear it with `irlume profiles eyes-open off`; no current setup path enables it.
+
+### `/etc/irlume/cameras.conf` grammar and safe writes
+
+- `cameras.conf` stores `rgb=` and `ir=` device nodes plus `rgb_id=` and `ir_id=` USB identities (`vid:pid[:serial]`) so the pair is rediscovered if device nodes renumber. Legacy `capture_mode.*` lines are kept and no longer read.
+- Split-pair selection keys ([ADR-0032](../architecture/adr/0032-cross-device-pairing-by-administrator-pin.md) section 4.1): `split_generation=` and `split_digest=` appear together (`sha256:` plus 64 lowercase hex digits over that generation file), with an optional `split_pair=` carrying the selected pair's canonical key text.
+- At startup, `irlumed` warns on duplicate camera keys, line breaks or control characters, lines without `=`, unrecognized keys, or unreadable files.
+- Writes to `settings.conf` and `cameras.conf` refuse to overwrite an existing unreadable file (to avoid losing other keys) and refuse keys over 1,024 bytes, values over 4,096 bytes, or any line break or control character.
+
+### Camera selection precedence
+
+Under the default dual sensor policy, `irlumed` selects cameras in this order:
+
+1. `IRLUME_RGB_DEVICE` and `IRLUME_IR_DEVICE` environment overrides (both must be set).
+2. The pinned pair in `/etc/irlume/cameras.conf` (matched by USB identity if nodes renumber).
+3. Automatic discovery. When no IR pair is found, the RGB-only convenience tier uses the first discovered RGB camera.
+
+## Daemon environment variables
+
+Set these on the systemd service rather than in a shell (`sudo systemctl edit irlumed`, using `Environment=` lines in the drop-in).
+
+| Variable | Effect | Default |
+|---|---|---|
+| `IRLUME_MODELS_STRICT` | Refuse to start if a core model is missing or fails checksum verification; a rejected PAD model keeps the daemon running but makes affected face paths password-only. | warn and continue |
+| `IRLUME_PRIVILEGED_FACE_CONSENT` | Overrides `privileged_face_consent` in `settings.conf`. `0` waives `yes` on privileged services. | on |
+| `IRLUME_PRIVILEGED_GROUPED_PAD` | Overrides `privileged_grouped_pad_evidence` in `settings.conf`. `0` keeps privileged prompts on the short window. | on |
+| `IRLUME_ENFORCE_BIOPOLICY` | Overrides `enforce_biopolicy` in `settings.conf`. | off |
+| `IRLUME_FORBID_EXTERNAL_CAMERAS` | Overrides `forbid_external_cameras` in `settings.conf`. | off |
+| `IRLUME_DET_MODEL`, `IRLUME_MODEL`, `IRLUME_MESH_MODEL`, `IRLUME_BLAZE_MODEL` | Paths to detector, recognizer, FaceMesh, and BlazeFace weights. | `/etc/irlume/*.onnx` (packaged units use `/usr/share/irlume/models/...`) |
+| `IRLUME_VIT_PAD_MODEL`, `IRLUME_PAD_IR_MODEL` | Paths to shipped PAD weights (ViT RGB and FLIR IR). | `/etc/irlume/liveness_vit.onnx`, `/etc/irlume/flir.onnx` (packaged units use `/usr/share/irlume/models/...`) |
+| `IRLUME_IR_ADAPTER` | Path to an optional IR-adapter model (none ships; [ADR-0004](../architecture/adr/0004-per-enrollment-ir-adapter.md)). | `/etc/irlume/ir_adapter.onnx` |
+| `IRLUME_RGB_DEVICE`, `IRLUME_IR_DEVICE` | Explicit camera-pair device nodes; both must be set. | auto |
+| `IRLUME_IR_EMITTER` | Emitter override: `off`, or `unit:selector:b,b,...` (decimal or `0x` hex bytes). Validated against the USB descriptor, applied once per camera per process, bypasses `ir_emitter.conf`. | conf, else known-module table |
+| `IRLUME_IR_EMITTER_CONF` | Alternate path for `ir_emitter.conf`. | `/var/lib/irlume/ir_emitter.conf` |
+| `IRLUME_LOG_EMITTER_WRITES` | Set `1` to log each emitter read/write and undo-record event with node name and returned bytes. | off |
+| `IRLUME_RGB_MOIRE_MAX` | Per-camera ceiling for the screen-replay moire cue. | `28` |
+| `IRLUME_RGB_FIXED_FRAMERATE` | Set `0` to leave `V4L2_CID_EXPOSURE_AUTO_PRIORITY` untouched (useful if a very dim RGB-only setup prefers longer exposures over frame rate). | on |
+| `IRLUME_IR_AMBIENT_SUBTRACT` | Set `1` to enable experimental lit-minus-ambient IR subtraction. Changes IR frames seen by the matcher, so re-enroll after toggling ([ARCHITECTURE.md](../architecture/ARCHITECTURE.md)). | off |
+| `IRLUME_TCTI` | Pins a TPM transport with no fallback (for example `device:/dev/tpmrm0`). Template keys seal and load through it even without a device node; if unreachable, enrollment fails naming `IRLUME_TCTI` (never its value) instead of writing plaintext. | `device:/dev/tpm0`, falling back to `device:/dev/tpmrm0` ([ADR-0026](../architecture/adr/0026-raw-tpm-device-transport.md)) |
+| `IRLUME_PCRS` | Comma-separated PCR list for literal TPM seals (without a pcrlock policy covering PCRs 0 to 7, omitting all of them leaves a signed Tier 1 envelope as-is). | `7` |
+| `IRLUME_SRK_HANDLE` | Persistent SRK hex handle (`0x81000000` to `0x817fffff`) if the default collides. The DA-exempt key ([ADR-0034](../architecture/adr/0034-attempt-limiting-stays-in-software.md) section 3) uses the next handle (or previous for `0x817fffff`). Startup evicts an unused original key once a fresh derivation confirms ownership. | `0x81010002` |
+| `IRLUME_METHOD_CONF` | Alternate path for `/etc/irlume/method`. | `/etc/irlume/method` |
+| `IRLUME_GRACE_MS` | Explicit authentication admission window override (`0` to `60000` ms; `0` keeps legacy single-attempt behavior). | `15000` login/lock, `10000` privileged |
+
+For `IRLUME_TCTI` without a device node, `irlume doctor`'s TPM check passes when `irlumed` reports reading the TPM through the transport (as root), fails with `irlumed`'s reason if it cannot, and reports unknown when the caller cannot query it.
+
+Per-camera cue tuning and IR capture debug variables live in [Troubleshooting](../user/DEBUGGING.md). Sandbox environment overrides for development and tests live in [DEVELOPMENT.md](../architecture/DEVELOPMENT.md).
+
+## Anti-spoofing (PAD) models
+
+irlume ships two presentation-attack detection (PAD) models: ViT for RGB and FLIR for infrared. Both run by default. A face grant requires usable PAD evidence for the route taken:
+
+| Face authentication route | Required PAD evidence |
+|---|---|
+| Paired RGB+IR with a visible RGB face | ViT RGB and FLIR IR (even when identity matches on IR) |
+| RGB-only convenience (screen unlock only) | ViT RGB |
+| Automatic dark authentication (paired capture, no RGB face) | FLIR IR |
+| [Experimental IR-only sensor policy](EXPERIMENTAL-MODES.md#experimental-ir-only-sensor-policy) | FLIR IR |
+
+`loaded` in daemon health checks means a model is available, not that it evaluated a specific attempt. A PAD model can veto an otherwise live result, never authorize a grant on its own.
+
+At startup, `irlumed` checks present enabled models against `models/SHA256SUMS`. Unknown weights warn by default and are rejected under `IRLUME_MODELS_STRICT` ([ADR-0013](../architecture/adr/0013-ship-pad-models-default-on.md#amendment-2026-11-17-startup-checks-and-required-pad)).
+
+Diagnostic switches `IRLUME_PAD_IR=0` (`pad_ir=0`) and `IRLUME_PAD_VIT=0` (`pad_vit=0`) take effect after restarting `irlumed`. Disabling a required model never waives its requirement: affected routes fall back to password without marking a spoof verdict ([ADR-0019](../architecture/adr/0019-fail-closed-pad-availability.md#decision)).
+
+Third-party model loading was removed ([ADR-0015](../architecture/adr/0015-remove-thirdparty-model-lane.md)). Historical measurements live in [docs/pad-results/](../pad-results/) and [docs/recognition-results/](../recognition-results/).
+
+## IR emitter configuration
+
+Most Windows Hello cameras need no manual emitter setup: irlume applies the validated control automatically on every capture.
+
+If IR frames remain dark on a camera with a working emitter, inspect first and then probe:
+
+```sh
+sudo irlume ir-setup --dry-run   # lists extension units; writes nothing
+sudo irlume ir-setup
+```
+
+> [!WARNING]
+> `irlume ir-setup` writes to camera firmware controls. Before v0.7.1, automatic brute-force probing permanently damaged a reporter's camera ([#159](https://github.com/archledger/irlume/issues/159)). `ir-setup` now runs only when you invoke it directly.
+
+How `ir-setup` protects your hardware:
+
+- Addresses only Microsoft's documented camera-control extension unit and selectors advertised in the camera's USB descriptor.
+- Builds payloads strictly from the camera's own control defaults or advertised interface modes (never invented byte patterns).
+- Accepts a control only when frames brighten on apply and dim again on restore. Stops immediately on any camera error or dropped frame without retrying other controls.
+- Saves an undo record in `/var/lib/irlume/ir-emitter-journal/` before writing and clears it only after verifying the original bytes read back. After a crash or power loss, the next capture restores those bytes; `irlume doctor` reports any pending undo record (including under `IRLUME_IR_EMITTER=off`).
+- Records only which control worked, never raw payload bytes, so future captures rebuild values from the camera.
+
+Set `IRLUME_LOG_EMITTER_WRITES=1` to print each emitter read, write, camera response, and undo-record event in order.
+
+### Vendor-documented manual override
+
+If your vendor documents an extension-unit control that irlume cannot discover, pass it explicitly:
+
+```sh
+IRLUME_IR_EMITTER=unit:selector:b,b,b
+```
+
+Use only values documented by the camera vendor; never guess bytes ([#159](https://github.com/archledger/irlume/issues/159)). Before writing, irlume checks that the USB descriptor publishes that unit and selector, `GET_INFO` allows writes, payload length matches `GET_LEN`, and `GET_CUR` responds. Any failed check or syntax error refuses to write without falling back to built-in discovery; unset the variable to restore built-in behavior. The override is applied at most once per camera per daemon run (fixing [#179](https://github.com/archledger/irlume/issues/179)).
+
+## Enrollment and recovery authorization
+
+Non-root account owners must complete an OS polkit authorization dialog for sensitive enrollment and recovery operations across the CLI, TUI, and direct socket clients:
+
+| Operation | Polkit action | Notes |
+|---|---|---|
+| `enroll`, `enroll --reset`, `profiles add-scan` | `org.irlume.enroll` | Each request needs fresh approval. Successful `--reset` keeps the template key and recovery setup; failed or canceled captures keep existing enrollment. |
+| `profiles delete --profile ...` (whole profile), `profiles forget-model` | `org.irlume.enroll` | Removing the final profile also removes the added-cameras store (`cameras/<user>.json`, [ADR-0024](../architecture/adr/0024-multi-camera-enrollment.md)) and retires the template key and recovery passphrase. |
+| `recovery setup`, `recovery forget` | `org.irlume.recovery-manage` | Dialog names account and operation only; no recovery passphrase is sent to polkit. |
+
+Additional rules:
+
+- **Unchanged operations:** Deleting individual scans (except a profile's final scan), renaming profiles or scans, and `recovery restore` (which verifies the existing recovery passphrase directly) do not require a new polkit prompt. Root retains administrative access throughout.
+- **Agent requirement:** Install polkit and run a desktop authentication agent (or register `pkttyagent` in terminal sessions). Missing agents, denials, cancellations, and expired approvals leave enrollment and recovery files unchanged.
+- **Daemon enforcement:** The daemon enforces these gates. Restart `irlumed` after upgrading; an older daemon does not enforce newer gates even when called by a newer client, and rollback leaves recovery envelopes and retry records intact.
+- **Retry counter reset:** Face retry limits are managed separately via `irlume retry status` and `irlume retry reset` (see [Retry records](../user/DISABLE.md#persistent-retry-records)).

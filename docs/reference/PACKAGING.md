@@ -17,7 +17,7 @@ Two Rust dependencies are pinned by exact commit revision in [Cargo.toml](../../
 | `pamsm` | `github.com/archledger/pam_sm_rust` ([ADR-0012](../architecture/adr/0012-maintain-pamsm-github-fork.md)) | Maintained PAM service module FFI bindings |
 | `tss-esapi` | `github.com/archledger/rust-tss-esapi` | TPM 2.0 ESAPI bindings with project patches |
 
-For offline distribution builders (Launchpad PPA, Koji/Copr, isolated chroots), run `cargo vendor --locked vendor` during source tarball preparation and build with `--offline --locked`. See [REPRODUCIBILITY.md](../security/REPRODUCIBILITY.md) for exact pinned inputs.
+For offline distribution builders (Launchpad PPA, Koji/Copr, isolated chroots), run `mkdir -p .cargo && cargo vendor --locked vendor > .cargo/config.toml` (or merge its source-replacement output into your existing Cargo configuration; see [`scripts/build-ppa-source.sh`](../../scripts/build-ppa-source.sh)) during source tarball preparation, then build with `--offline --locked` (or `--frozen --offline`). See [REPRODUCIBILITY.md](../security/REPRODUCIBILITY.md) for exact pinned inputs.
 
 ## Bundled runtimes and model weights
 

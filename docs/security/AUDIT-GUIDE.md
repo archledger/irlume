@@ -53,7 +53,7 @@ Start with the five paths that control whether a user gets logged in or biometri
 - **What to check:**
   - Every request reads kernel-verified `SO_PEERCRED` (`uid`, `gid`, `pid`) from the Unix socket.
   - Non-root peers can only probe or manage their own account (after NSS UID verification) and can only open cameras while holding an active local logind seat (`ACTIVE_UID` in `/run/systemd/seats/*`).
-  - Sealed login passwords / keyring secrets release only to a root peer on an eligible login service class.
+  - `UnsealPassword` (after a live face match) and `UnsealKeyring` release sealed secrets only to a root peer on an eligible login or unlock service class; for GNOME keyring token management, `SealPassword` (`TokenSealed`) and `ReleaseTokenForDisarm` (after verifying the password wrap) are authorized for root or the account's own UID (`RootOrTarget`) so the CLI can re-key the login keyring (`ADR-0003`).
   - Connection slots are bounded (`64` total, `16` reserved for root, `12` per non-root UID) so local users cannot starve greeters or `sudo`.
 
 ### 3. Sole face grant decision and fail-closed PAD (~7 min)
@@ -69,26 +69,25 @@ Start with the five paths that control whether a user gets logged in or biometri
 - **Read:** [`crates/irlume-camera/src/lib.rs`](../../crates/irlume-camera/src/lib.rs) (`pub fn verify_pinned`).
 - **What to check:**
   - Runs before every `capture_rgb` and `capture_ir` call.
-  - Always enforces physical bus origin via `/sys/class/video4linux/videoN/device` (defeating userspace virtual cameras such as `v4l2loopback` or OBS) unless the root-only CI test env `IRLUME_TEST_ALLOW_VIRTUAL_CAMERA` names the exact path.
-  - Supports optional host `vid:pid` pinning (`IRLUME_CAMERA_PIN`) and `removable=fixed` gating (`IRLUME_CAMERA_REQUIRE_FIXED=1` / `forbid_external_cameras=1`).
+  - Always enforces physical bus origin via `/sys/class/video4linux/videoN/device` (defeating userspace virtual cameras such as `v4l2loopback` or OBS) plus optional host `vid:pid` pinning (`IRLUME_CAMERA_PIN`) and `removable=fixed` gating (`IRLUME_CAMERA_REQUIRE_FIXED=1` / `forbid_external_cameras=1`), unless the root-only CI test env `IRLUME_TEST_ALLOW_VIRTUAL_CAMERA` names the exact path (which returns early and bypasses the physical-bus, `vid:pid`, and fixed-device checks).
 
 ### 5. At-rest encryption, TPM sealing, and UID ownership (~7 min)
 
 - **Read:** [`crates/irlume-core/src/storage.rs`](../../crates/irlume-core/src/storage.rs), [`crates/irlume-core/src/tpm.rs`](../../crates/irlume-core/src/tpm.rs), [`crates/irlume-core/src/template_key.rs`](../../crates/irlume-core/src/template_key.rs), and [`crates/irlume-core/src/account.rs`](../../crates/irlume-core/src/account.rs).
 - **What to check:**
-  - Only 512-D L2-normalized embeddings and calibration scalars are persisted (never raw images), encrypted with AES-256-GCM under a random 32-byte TPM-sealed key on TPM hosts (`SECURITY_AT_REST.md`).
+  - Only 512-D L2-normalized embeddings and calibration scalars are persisted (never raw images), encrypted with AES-256-GCM under a random 32-byte TPM-sealed key on TPM hosts (unmigrated `v0.13.0` secondary camera stores remain plaintext until their next authorized write; see [`SECURITY_AT_REST.md`](SECURITY_AT_REST.md)).
   - Template keys and keyring secrets bind to a `systemd-pcrlock` policy covering a firmware-measured PCR (Tier 2) or literal PCR 7 (Tier 3), and secrets/IPC wire buffers wipe via `zeroize`.
-  - Records carry the numeric account UID and verify against NSS on load so username reuse never inherits another account's enrollment or sealed secret.
+  - Records written by current releases carry the numeric account UID and verify against NSS on load so username reuse never inherits another account's enrollment or sealed secret (legacy records written without a UID are accepted on load and stamped with the current UID on their next write; see [`crates/irlume-core/src/account.rs`](../../crates/irlume-core/src/account.rs)).
 
 ## AI-assisted development and verification posture
 
 `irlume` is built by a solo maintainer using AI coding assistants for implementation, testing, and documentation. Evaluating an AI-assisted authentication daemon should not rely on trusting the AI or the author's prose; instead, inspect the mechanical gates that reject regressions independently:
 
 - **Required PR checks ([`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) and [`.github/workflows/dco.yml`](../../.github/workflows/dco.yml)):** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (including `undocumented_unsafe_blocks`), warnings-denied rustdoc, `cargo-deny` (advisories, licenses, duplicate versions), over 6,000 unit and integration tests (including `pam_wrapper` PAM FFI, real `gnome-keyring` token delivery, `v4l2loopback` capture, and root-only password helper tests), nightly `cargo-fuzz` parser corpus (`fuzz/`), `nix flake check`, systemd unit verification + exposure ratchet, `sync-docs.py --check`, `check-packaging-parity.sh`, and single-trailer DCO.
-- **Maintainer-branch and scheduled security checks:** CodeQL ([`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml), skipped on fork PRs), `actionlint` and `zizmor` ([`.github/workflows/workflow-audit.yml`](../../.github/workflows/workflow-audit.yml)), AddressSanitizer ([`.github/workflows/asan.yml`](../../.github/workflows/asan.yml)), and self-hosted hardware checks with a real TPM and pinned TFLite runtime ([`.github/workflows/hardware-checks.yml`](../../.github/workflows/hardware-checks.yml) and `hardware-suite.yml`).
+- **Additional security and hardware checks:** CodeQL ([`.github/workflows/codeql.yml`](../../.github/workflows/codeql.yml), on pushes/PRs targeting `main` and weekly), `actionlint` and `zizmor` ([`.github/workflows/workflow-audit.yml`](../../.github/workflows/workflow-audit.yml)), AddressSanitizer ([`.github/workflows/asan.yml`](../../.github/workflows/asan.yml), on branch pushes matching crate/build paths and weekly), and self-hosted hardware checks with a real TPM and pinned TFLite runtime ([`.github/workflows/hardware-checks.yml`](../../.github/workflows/hardware-checks.yml) and `hardware-suite.yml`).
 - **Policy and evidence gates:** Threshold, consent, retry, and security-posture changes require numbered ADRs ([`docs/architecture/adr/`](../architecture/adr/)); accuracy and anti-spoofing numbers link to committed datasets, scripts, and raw outputs ([VERIFY.md](VERIFY.md), [PAD_SELFTEST.md](PAD_SELFTEST.md), [FAIRNESS.md](FAIRNESS.md)).
 
 ### Honest current limitations for auditors
 
-- **No independent third-party human security audit yet.** `irlume` is pre-1.0 and solo-maintained ([CODE_REVIEW.md](../architecture/CODE_REVIEW.md)). Independent review of the small Critical-tier crates (`irlume-pam`, `irlume-liveness`, `irlume-pam-view`, and `irlume-daemon` authorization paths) is actively welcomed; report any security issue privately via [SECURITY.md](../../.github/SECURITY.md).
+- **No independent third-party human security audit yet.** `irlume` is pre-1.0 and solo-maintained ([CODE_REVIEW.md](../architecture/CODE_REVIEW.md)). Independent review of the highest-impact authentication crates (Critical-tier `irlume-pam` and `irlume-daemon` authorization paths, High-tier `irlume-liveness`, and the LightDM session helper `irlume-pam-view`) is actively welcomed; report any security issue privately via [SECURITY.md](../../.github/SECURITY.md).
 - **Monolithic source files:** Several core files (`irlume-daemon/src/main.rs`, `irlume-cli/src/tui.rs`, `irlume-camera/src/lib.rs`, `irlume-auth/src/lib.rs`) currently embed large inline `#[cfg(test)]` suites alongside production code, making browser-based code reading harder than necessary. Splitting inline test modules and modularizing `irlume-daemon` into smaller files is tracked as ongoing maintainability work.

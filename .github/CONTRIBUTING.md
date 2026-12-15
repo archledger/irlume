@@ -174,7 +174,7 @@ needs a physical machine.
 
 - **Submit hardware census data:** Run `irlume camera census --json` and `irlume camera diagnostics --json` and share working or broken IR laptop setups in [Hardware & Distros Discussions](https://github.com/archledger/irlume/discussions/categories/hardware-distros) or the *Hardware report* issue template.
 - **Reproduce security and anti-spoofing checks:** Follow [VERIFY.md](../docs/security/VERIFY.md) or run the [PAD self-test](../docs/security/PAD_SELFTEST.md) on your own camera and lighting conditions to help broaden real-world hardware evidence.
-- **Audit a small Critical-tier crate:** `irlume-pam` (~1,900 prod LOC, 5 `unsafe` blocks) and `irlume-liveness` (~930 prod LOC, 0 `unsafe` blocks) can be reviewed independently using [AUDIT-GUIDE.md](../docs/security/AUDIT-GUIDE.md). Report any security bug privately through [`SECURITY.md`](SECURITY.md).
+- **Audit a small Critical- or High-tier crate:** `irlume-pam` (Critical tier, ~1,900 prod LOC, 5 `unsafe` blocks) and `irlume-liveness` (High tier, ~930 prod LOC, 0 `unsafe` blocks) can be reviewed independently using [AUDIT-GUIDE.md](../docs/security/AUDIT-GUIDE.md). Report any security bug privately through [`SECURITY.md`](SECURITY.md).
 
 ### Coding smoke test
 

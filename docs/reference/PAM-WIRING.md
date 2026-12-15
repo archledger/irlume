@@ -51,7 +51,7 @@ When `login disable` (or an `enable` removing a no-longer-selected surface) stri
 
 Neither `enable --adjust-jumps` nor `disable --adjust-jumps` rewrites a jump when it cannot prove target preservation:
 
-- A jump crossing an `include`, a jump past the end of the stack, an unbracketed control, or a disable jump that would land past the end of the stack.
+- A jump crossing an `include`, a jump past the end of the stack, an unbracketed control, or a disable jump that would land past the end of the stack once irlume's lines are removed.
 - An `include` above irlume's lines whose target stack contains a jump that could land past its end or onto irlume's auth line (an unreadable included stack counts as unsafe).
 - A `substack` whose file irlume cannot read where PAM finds it or cannot parse as PAM does (PAM counts an unloadable substack as two modules: the substack and a failing rule).
 

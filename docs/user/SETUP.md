@@ -32,13 +32,13 @@ Administrator approval is requested only when you run an action that needs it. F
 5. **Login & Apps:** press `w` to enable face authentication on your greeter and lock screen (`sudo irlume login enable --apply`). Face-`sudo` is separate and opt-in.
 6. **Diagnostics:** review any warnings and apply guided fixes.
 
-Use `Tab` / `Shift+Tab` or arrow keys to move between sections, `i` to test recognition from any screen, `?` for section shortcuts, `F3` for the section chooser, `F4` for live observations, `F6` to focus actions, and `Shift+L` for session history. Set `IRLUME_REDUCE_MOTION=1` to disable animated spinners and markers. See [TUI reference](../reference/TUI.md) for all controls.
+Use `Tab` / `Shift+Tab` or `Left` / `Right` arrow keys to move between sections, `i` to test recognition from any screen, `?` for section shortcuts, `F3` for the section chooser, `F4` for live observations, `F6` to focus actions, and `Shift+L` for session history. Set `IRLUME_REDUCE_MOTION=1` to disable animated spinners and markers. See [TUI reference](../reference/TUI.md) for all controls.
 
 Skip to [Verify](#verify) once done.
 
 ## Manual setup (CLI)
 
-Commands target `$USER` by default; pass `--user NAME` to target another account.
+Commands target `$USER` by default; pass `--user NAME` to target another account (requires root).
 
 ### 1. Check the daemon and cameras
 

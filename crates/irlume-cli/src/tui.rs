@@ -68,6 +68,49 @@ fn selected_style() -> Style {
     Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
 }
 
+/// Fixed 1-9 jump shortcut for each navigable section (ADR-0030 §1.3).
+fn section_digit(screen: usize) -> Option<char> {
+    match screen {
+        SC_WELCOME => Some('1'),
+        SC_PROFILES => Some('2'),
+        SC_KEYRING => Some('3'),
+        SC_RECOVERY => Some('4'),
+        SC_PAM => Some('5'),
+        SC_REPAIR => Some('6'),
+        SC_CAMERAS => Some('7'),
+        SC_SETTINGS => Some('8'),
+        SC_FINGERPRINT => Some('9'),
+        _ => None,
+    }
+}
+
+/// Dim rendered cells outside an open modal so the dialog separates visually
+/// without hardcoding a background color (keeps `Color::Reset` on light and
+/// dark terminals alike).
+fn dim_backdrop(f: &mut Frame, modal: Rect) {
+    let area = f.area();
+    let buf = f.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if x >= modal.left() && x < modal.right() && y >= modal.top() && y < modal.bottom() {
+                continue;
+            }
+            let cell = &mut buf[(x, y)];
+            cell.modifier.insert(Modifier::DIM);
+            cell.modifier.remove(Modifier::BOLD | Modifier::REVERSED);
+        }
+    }
+}
+
+/// Distinguish secondary cancel/close buttons from primary confirm/open actions.
+fn dialog_button_style(index: usize, count: usize) -> Style {
+    if count > 1 && index == 0 {
+        Style::new().fg(th().accent)
+    } else {
+        selected_style()
+    }
+}
+
 /// A setting state always has a readable word and glyph, including NO_COLOR.
 fn setting_badge(state: Option<bool>) -> Span<'static> {
     let (label, color) = match state {
@@ -2443,7 +2486,7 @@ impl App {
         if sources.iter().any(|source| !self.source_usable(*source))
             || backend_age.is_some_and(|age| age.is_none())
         {
-            format!("daemon {daemon} · some observations unavailable · F4 details")
+            format!(" daemon {daemon} · some observations unavailable · F4 details ")
         } else {
             let age = sources
                 .iter()
@@ -2452,7 +2495,7 @@ impl App {
                 .chain(backend_age.flatten())
                 .max()
                 .map_or(0, |age| age.as_secs());
-            format!("daemon {daemon} · observations ≤{age}s old · F4 details")
+            format!(" daemon {daemon} · observations ≤{age}s old · F4 details ")
         }
     }
 
@@ -7130,8 +7173,10 @@ impl App {
     fn draw_more_actions(&self, f: &mut Frame, query: &str, selected: usize) {
         self.click_targets.borrow_mut().clear();
         let rect = Self::more_actions_rect(f.area());
+        dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
         let block = Block::bordered()
+            .border_type(BorderType::Rounded)
             .title(" More actions ")
             .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(Style::new().fg(th().accent));
@@ -7154,20 +7199,23 @@ impl App {
         let [close, open] =
             Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
                 .areas(rows[3]);
-        for (cell, label, key) in [
+        let button_count = if matches.is_empty() { 1 } else { 2 };
+        for (idx, (cell, label, key)) in [
             (close, "[Esc] Close", KeyCode::Esc),
             (open, "[Enter] Open", KeyCode::Enter),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if key == KeyCode::Enter && matches.is_empty() {
                 continue;
             }
-            let button = Rect::new(
-                cell.x,
-                cell.y,
-                cell.width.min(label.len() as u16),
-                cell.height,
+            let button_w = u16::try_from(Line::raw(label).width()).unwrap_or(u16::MAX);
+            let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
+            f.render_widget(
+                Paragraph::new(label).style(dialog_button_style(idx, button_count)),
+                button,
             );
-            f.render_widget(Paragraph::new(label).style(selected_style()), button);
             self.hit(button, Click::DialogKey(key));
         }
         if matches.is_empty() {
@@ -7217,6 +7265,7 @@ impl App {
     fn draw_sections(&self, f: &mut Frame, selected: usize) {
         self.click_targets.borrow_mut().clear();
         let rect = Self::sections_rect(f.area());
+        dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -7230,11 +7279,11 @@ impl App {
             .visible
             .iter()
             .map(|&screen| {
-                ListItem::new(format!(
-                    "{} {}",
-                    if screen == self.screen { "●" } else { " " },
-                    SCREENS[screen]
-                ))
+                let mark = if screen == self.screen { "●" } else { " " };
+                let digit = section_digit(screen)
+                    .map(|d| format!("{d}  "))
+                    .unwrap_or_else(|| "   ".into());
+                ListItem::new(format!("{mark} {digit}{}", SCREENS[screen]))
             })
             .collect::<Vec<_>>();
         let mut state = ListState::default().with_selected(Some(selected));
@@ -7257,12 +7306,20 @@ impl App {
         let [close, open] =
             Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
                 .areas(controls);
-        for (rect, label, key) in [
+        for (idx, (cell, label, key)) in [
             (close, "[Esc] Close", KeyCode::Esc),
             (open, "[Enter] Open", KeyCode::Enter),
-        ] {
-            f.render_widget(Paragraph::new(label).style(th().chip), rect);
-            self.hit(rect, Click::DialogKey(key));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button_w = u16::try_from(Line::raw(label).width()).unwrap_or(u16::MAX);
+            let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
+            f.render_widget(
+                Paragraph::new(label).style(dialog_button_style(idx, 2)),
+                button,
+            );
+            self.hit(button, Click::DialogKey(key));
         }
     }
 
@@ -7724,22 +7781,36 @@ impl App {
     /// three steps of what happens, and the reassurance that the password never
     /// stops working. Deliberately no sidebar — nothing to parse on run one.
     fn draw_firstrun(&self, f: &mut Frame, area: Rect) {
+        let title = format!(
+            " Set up face unlock · daemon {} · F4 details ",
+            self.daemon_state_label()
+        );
+        let hpad = if area.width >= 50 { 2 } else { 1 };
         let block = Block::bordered()
-            .title(format!(
-                " Set up face unlock · daemon {} ",
-                self.daemon_state_label()
-            ))
+            .title(title.clone())
             .title_bottom(if self.focused_action().is_some() {
                 " PgUp/Dn read · F6 back "
             } else {
                 " F6 controls · wheel to read "
             })
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(th().accent));
+            .border_style(Style::new().fg(th().accent))
+            .padding(ratatui::widgets::Padding::new(
+                hpad,
+                hpad,
+                u16::from(area.height >= 8),
+                0,
+            ));
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let [button_area, guidance] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        self.hit_border_text(area, &title, "F4 details", Click::Key(KeyCode::F(4)));
+        let spacer = u16::from(inner.height >= 6);
+        let [button_area, _, guidance] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(spacer),
+            Constraint::Min(0),
+        ])
+        .areas(inner);
         // The only primary action stays visible even with a one-line guidance
         // viewport. Its hit region is the rendered button, not blank row space.
         let button = Line::from(Span::styled(" [e] Scan my face ", th().chip));
@@ -7850,17 +7921,28 @@ impl App {
                     format!(" {name}"),
                     Style::new().dim().add_modifier(Modifier::BOLD),
                 )),
-                SidebarRow::Nav(s) if s == self.screen => Line::from(vec![
-                    Span::styled("▎", Style::new().fg(th().accent)),
-                    Span::styled(
-                        format!(" {}", self.sidebar_nav_label(s)),
-                        Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                SidebarRow::Nav(s) => Line::from(Span::styled(
-                    format!("  {}", self.sidebar_nav_label(s)),
-                    Style::new().dim(),
-                )),
+                SidebarRow::Nav(s) if s == self.screen => {
+                    let digit = section_digit(s)
+                        .map(|d| format!(" {d} "))
+                        .unwrap_or_else(|| " ".into());
+                    Line::from(vec![
+                        Span::styled("▎", Style::new().fg(th().accent)),
+                        Span::styled(digit, Style::new().dim()),
+                        Span::styled(
+                            self.sidebar_nav_label(s),
+                            Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+                        ),
+                    ])
+                }
+                SidebarRow::Nav(s) => {
+                    let prefix = section_digit(s)
+                        .map(|d| format!("  {d} "))
+                        .unwrap_or_else(|| "  ".into());
+                    Line::from(Span::styled(
+                        format!("{prefix}{}", self.sidebar_nav_label(s)),
+                        Style::new().dim(),
+                    ))
+                }
             })
             .collect();
         let blk = Block::bordered()
@@ -7899,6 +7981,28 @@ impl App {
     /// Record a clickable content region for this frame.
     fn hit(&self, rect: Rect, c: Click) {
         self.click_targets.borrow_mut().push((rect, c));
+    }
+
+    /// Record a clickable region on a block's top border where `needle` appears
+    /// inside `title` (one column past the left corner).
+    fn hit_border_text(&self, area: Rect, title: &str, needle: &str, click: Click) {
+        if area.height == 0 || area.width < 3 {
+            return;
+        }
+        let Some(index) = title.find(needle) else {
+            return;
+        };
+        let left = u16::try_from(Line::raw(&title[..index]).width()).unwrap_or(u16::MAX);
+        let width = u16::try_from(Line::raw(needle).width()).unwrap_or(u16::MAX);
+        let max_x = area.right().saturating_sub(1);
+        let x = area.x.saturating_add(1).saturating_add(left);
+        if x >= max_x {
+            return;
+        }
+        let rect = Rect::new(x, area.y, width.min(max_x.saturating_sub(x)), 1);
+        if !rect.is_empty() {
+            self.hit(rect, click);
+        }
     }
 
     fn live_overlay_visible(&self) -> bool {
@@ -8367,27 +8471,21 @@ impl App {
                 u16::from(area.height >= 6),
                 0,
             ));
-        let blk = if self.focused_action().is_some() {
-            blk.title(format!(
-                " Action: {} ",
-                self.focused_action().map_or("", |(_, label)| label)
-            ))
-        } else {
-            blk
-        };
         // During enrollment the observation caption gives way to the
         // capture flow, but the daemon's state stays visible (ADR-0030
         // §1.9): a daemon that stops mid-capture must not vanish from view.
-        let blk = if self.enroll.is_none() {
-            blk.title(self.page_observation())
+        let obs_title = if self.enroll.is_none() {
+            self.page_observation()
         } else {
-            blk.title(format!(
-                " daemon {} · enrolling ",
+            format!(
+                " daemon {} · enrolling · F4 details ",
                 self.daemon_state_label()
-            ))
+            )
         };
+        let blk = blk.title(obs_title.clone());
         let inner = blk.inner(area);
         f.render_widget(blk.clone(), area);
+        self.hit_border_text(area, &obs_title, "F4 details", Click::Key(KeyCode::F(4)));
         if self.enroll.is_some() {
             self.draw_enroll(f, inner);
             return;
@@ -8408,17 +8506,36 @@ impl App {
             SC_SETTINGS => self.draw_settings(f, inner),
             _ => self.draw_done(f, inner),
         }
-        let (screen, bounds, _, max) = self.page_view.get();
-        if self.focused_action().is_some() {
-            let hint = if screen == self.screen && bounds.height > 0 {
-                " ↑↓ action · Enter/Space · PgUp/Dn read "
+        let (screen, bounds, scroll, max) = self.page_view.get();
+        let scroll_cue = (screen == self.screen && max > 0).then(|| {
+            if scroll == 0 {
+                "▼ more below".to_string()
+            } else if scroll >= max {
+                "▲ more above".to_string()
             } else {
-                " ↑↓ action · Enter/Space · F6 back "
+                let pct = ((u32::from(scroll) * 100) / u32::from(max.max(1))).clamp(1, 99);
+                format!("▲▼ {pct}%")
+            }
+        });
+        if let Some((_, label)) = self.focused_action() {
+            let action_title = format!(" Action: {label} ");
+            let inner_border_w = usize::from(area.width.saturating_sub(2));
+            let action_w = Line::raw(&action_title).width();
+            let right_hint = match (scroll_cue, screen == self.screen && bounds.height > 0) {
+                (Some(cue), true) => format!(" {cue} · ↑↓ · Enter · PgUp/Dn "),
+                (None, true) => " ↑↓ · Enter · PgUp/Dn ".to_string(),
+                (_, false) => " ↑↓ · Enter · F6 back ".to_string(),
             };
-            f.render_widget(blk.title_bottom(hint), area);
-        } else if screen == self.screen && max > 0 {
+            let blk = blk.title_bottom(action_title);
+            let blk = if action_w + 1 + Line::raw(&right_hint).width() <= inner_border_w {
+                blk.title_bottom(Line::raw(right_hint).right_aligned())
+            } else {
+                blk
+            };
+            f.render_widget(blk, area);
+        } else if let Some(cue) = scroll_cue {
             f.render_widget(
-                blk.title_bottom(" Wheel scroll · F6 keyboard controls "),
+                blk.title_bottom(format!(" {cue} · Wheel scroll · F6 keyboard controls ")),
                 area,
             );
         }
@@ -8619,18 +8736,96 @@ impl App {
             f.render_widget(Paragraph::new(msg).wrap(Wrap { trim: false }).dim(), area);
             return;
         }
+        let mut action_lines = Vec::new();
+        let mut action_targets = Vec::new();
+        push_action_row(
+            &mut action_lines,
+            &mut action_targets,
+            &[
+                ("e", "enroll"),
+                ("a", "improve"),
+                ("n", "rename"),
+                ("d", "delete"),
+                ("i", "test"),
+            ],
+            area.width,
+        );
+        let action_h = u16::try_from(action_lines.len()).unwrap_or(0);
+        let area = if action_h > 0 && area.height >= action_h.saturating_add(14) {
+            let [list, _, actions_area] = Layout::vertical([
+                Constraint::Min(0),
+                Constraint::Length(1),
+                Constraint::Length(action_h),
+            ])
+            .areas(area);
+            let focused_key = self
+                .focused_action()
+                .and_then(|(key, _)| footer_keycode(key));
+            for (row_idx, line) in action_lines.into_iter().enumerate() {
+                let y = actions_area.y.saturating_add(row_idx as u16);
+                let row_rect = Rect::new(actions_area.x, y, actions_area.width, 1);
+                let line = match action_targets.iter().find(|target| {
+                    target.line == row_idx
+                        && matches!(target.click, Click::Key(k) if Some(k) == focused_key)
+                }) {
+                    Some(PageTarget {
+                        columns: Some(columns),
+                        ..
+                    }) => highlight_columns(line, *columns),
+                    Some(_) => line.style(selected_style()),
+                    None => line,
+                };
+                f.render_widget(Paragraph::new(line), row_rect);
+            }
+            for target in &action_targets {
+                let y = actions_area.y.saturating_add(target.line as u16);
+                if y >= actions_area.bottom() {
+                    continue;
+                }
+                let hit = match target.columns {
+                    Some((start, end)) => Rect::new(
+                        actions_area.x.saturating_add(start),
+                        y,
+                        end.saturating_sub(start)
+                            .min(actions_area.width.saturating_sub(start)),
+                        1,
+                    ),
+                    None => Rect::new(actions_area.x, y, actions_area.width, 1),
+                };
+                if !hit.is_empty() {
+                    self.hit(hit, target.click);
+                }
+            }
+            list
+        } else {
+            area
+        };
         let width = usize::from(area.width);
         let utc_offset = |at| self.utc_offset(at);
         let items: Vec<ListItem> = rows
             .iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(idx, row)| {
+                let selected = idx == self.sel;
                 let lines = self.face_row_lines(*row, width, &utc_offset);
-                ListItem::new(
-                    lines
-                        .into_iter()
-                        .map(|line| clip_line(line, width))
-                        .collect::<Vec<_>>(),
-                )
+                let lines = lines
+                    .into_iter()
+                    .map(|line| {
+                        let clipped = clip_line(line, width);
+                        if selected {
+                            Line::from(
+                                clipped
+                                    .spans
+                                    .into_iter()
+                                    .map(|span| Span::raw(span.content))
+                                    .collect::<Vec<_>>(),
+                            )
+                        } else {
+                            clipped
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                ListItem::new(lines)
             })
             .collect();
         // Every row's height, from the items as drawn, for the hit targets.
@@ -8646,9 +8841,6 @@ impl App {
             "  One profile per person sharing this Linux account (up to 3).",
         ));
         items.push(ListItem::new(
-            "  [e] Add a person; [a] improve the selected person's recognition.",
-        ));
-        items.push(ListItem::new(
             "  Each enrolled person can authenticate as this account.",
         ));
         // Pre-split like the two lines below: ratatui Lists never wrap a
@@ -8660,11 +8852,11 @@ impl App {
             Style::new().dim(),
         ))));
         items.push(ListItem::new(Line::from(Span::styled(
-            "  Improve Recognition ([a]); same identity, not a second profile.",
+            "  Improve Recognition; same identity, not a second profile.",
             Style::new().dim(),
         ))));
         items.push(ListItem::new(Line::from(Span::styled(
-            "  Add a scan ([a]) after big appearance changes, or where strong sunlight",
+            "  Improve after big appearance changes, or where strong sunlight",
             Style::new().dim(),
         ))));
         items.push(ListItem::new(Line::from(Span::styled(
@@ -9048,7 +9240,7 @@ impl App {
                 Span::raw("  IR-only: "),
                 setting_badge(ir_only),
                 Span::raw(format!(
-                    " — {}",
+                    " · {}",
                     crate::sensor_policy::state_label(state.face_sensor_policy)
                 )),
             ]));
@@ -9077,7 +9269,7 @@ impl App {
             v.push(Line::from(vec![
                 Span::raw("  Hands-free: "),
                 setting_badge(consent.map(|required| !required)),
-                Span::raw(format!(" — {}", crate::consent::state_label(consent))),
+                Span::raw(format!(" · {}", crate::consent::state_label(consent))),
             ]));
             v.push(Line::raw(
                 "  Machine-wide for configured sudo/polkit and other privileged services.",
@@ -9108,9 +9300,9 @@ impl App {
                 section("Biopolicy operation-class gate"),
                 {
                     let detail = match bio {
-                        Some(true) => " — ENFORCING",
-                        Some(false) => " — off (default)",
-                        None => " — settings unavailable",
+                        Some(true) => " · ENFORCING",
+                        Some(false) => " · off (default)",
+                        None => " · settings unavailable",
                     };
                     Line::from(vec![
                         Span::raw("  state  "),
@@ -9575,8 +9767,9 @@ impl App {
         ])
         .areas(list_area);
         f.render_widget(
-            Paragraph::new(section(
-                "Cameras  (● = configured · ↑↓ select · Enter details · u use this camera)",
+            Paragraph::new(clip_line(
+                section("Cameras  (● active · ↑↓ select · Enter details · u use)"),
+                usize::from(hdr_area.width),
             )),
             hdr_area,
         );
@@ -10335,11 +10528,11 @@ impl App {
     }
 
     fn overview_primary(&self) -> (&'static str, &'static str) {
-        let needs_attention = !self.daemon_up
-            || self
-                .repair
-                .iter()
-                .any(|c| c.sev == Sev::Fail || c.sev == Sev::Warn);
+        let has_failure = !self.daemon_up || self.repair.iter().any(|c| c.sev == Sev::Fail);
+        if self.is_first_run() && !has_failure {
+            return ("e", "Enroll Face");
+        }
+        let needs_attention = has_failure || self.repair.iter().any(|c| c.sev == Sev::Warn);
         if needs_attention {
             ("d", "Open Diagnostics")
         } else if self.caps.rgb && self.enrolled_known() != Some(true) {
@@ -10350,6 +10543,103 @@ impl App {
             ("i", "Test Recognition")
         } else {
             ("r", "Refresh Status")
+        }
+    }
+
+    /// Concrete factual summary for an Overview status row (ADR-0030 §1.6:
+    /// facts instead of bare "yes"/"no").
+    fn overview_row_badge(&self, screen: usize, ok: Option<bool>, scans: usize) -> Span<'static> {
+        match screen {
+            SC_PROFILES => count_badge(
+                self.profiles_loaded,
+                self.profiles.len(),
+                scans,
+                self.live_scans(),
+            ),
+            SC_PAM => match ok {
+                Some(true) => {
+                    let wired: Vec<&str> = self
+                        .pam_cache
+                        .rows
+                        .iter()
+                        .filter(|(_, present, is_wired)| *present && *is_wired)
+                        .map(|(label, _, _)| match label.as_str() {
+                            "polkit (apps)" => "polkit",
+                            other => other,
+                        })
+                        .collect();
+                    let text = if wired.is_empty() {
+                        "● wired".to_string()
+                    } else {
+                        format!("● wired: {}", wired.join(", "))
+                    };
+                    Span::styled(text, Style::new().fg(th().ok))
+                }
+                Some(false) => Span::styled("○ not connected", Style::new().dim()),
+                None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+            },
+            SC_KEYRING => match ok {
+                Some(true) => {
+                    let text = match self.keyring_policy.as_deref().and_then(seal_tier_label) {
+                        Some(tier) => format!("● armed · {tier}"),
+                        None => "● armed".to_string(),
+                    };
+                    Span::styled(text, Style::new().fg(th().ok))
+                }
+                Some(false) => Span::styled("○ not armed", Style::new().dim()),
+                None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+            },
+            SC_RECOVERY => match ok {
+                Some(true) => Span::styled("● passphrase set", Style::new().fg(th().ok)),
+                Some(false) => {
+                    if self.recovery.is_some_and(|r| r.encrypted && !r.key_present) {
+                        Span::styled("✕ template key missing", Style::new().fg(th().err))
+                    } else {
+                        Span::styled("○ not set", Style::new().dim())
+                    }
+                }
+                None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+            },
+            SC_FINGERPRINT => match ok {
+                Some(true) => {
+                    let count = self.fp.enrolled.len();
+                    let noun = if count == 1 { "finger" } else { "fingers" };
+                    Span::styled(format!("● {count} {noun}"), Style::new().fg(th().ok))
+                }
+                Some(false) => Span::styled("○ none enrolled", Style::new().dim()),
+                None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+            },
+            SC_REPAIR => {
+                if !self.daemon_up {
+                    return Span::styled("✕ daemon stopped", Style::new().fg(th().err));
+                }
+                let ok_n = self.repair.iter().filter(|c| c.sev == Sev::Ok).count();
+                let warn_n = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
+                let fail_n = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
+                let unk_n = self.repair.iter().filter(|c| c.sev == Sev::Unknown).count();
+                if fail_n > 0 {
+                    let text = if warn_n > 0 {
+                        format!("✕ {fail_n} failed, {warn_n} advisory")
+                    } else {
+                        format!("✕ {fail_n} failed")
+                    };
+                    Span::styled(text, Style::new().fg(th().err))
+                } else if warn_n > 0 {
+                    let text = if ok_n > 0 {
+                        format!("⚠ {ok_n} ok, {warn_n} advisory")
+                    } else {
+                        format!("⚠ {warn_n} advisory")
+                    };
+                    Span::styled(text, Style::new().fg(th().warn))
+                } else if unk_n > 0 || (!self.probes_landed && self.repair.is_empty()) {
+                    Span::styled("◐ unknown", Style::new().fg(th().warn))
+                } else if ok_n > 0 {
+                    Span::styled(format!("● {ok_n} ok"), Style::new().fg(th().ok))
+                } else {
+                    Span::styled("● all ok", Style::new().fg(th().ok))
+                }
+            }
+            _ => onoff_opt(ok),
         }
     }
 
@@ -10477,7 +10767,7 @@ impl App {
         } else if self.enrolled_known() == Some(true) {
             (
                 "Face unlock is ready",
-                "Face confirmed with your keyboard at the prompt.",
+                "Face unlock active; your password always remains available.",
                 th().ok,
             )
         } else {
@@ -10543,22 +10833,13 @@ impl App {
             lines.push(Line::raw(""));
         }
         lines.push(section("Status  (↑↓ select · Enter open)"));
-        for (i, (label, ok, _)) in rows.into_iter().enumerate() {
+        for (i, (label, ok, screen)) in rows.into_iter().enumerate() {
             let selected = i == self.hub_sel;
             let mut style = Style::new();
             if selected {
                 style = style.fg(th().accent).add_modifier(Modifier::BOLD);
             }
-            let badge = if label == "Faces" {
-                count_badge(
-                    self.profiles_loaded,
-                    self.profiles.len(),
-                    scans,
-                    self.live_scans(),
-                )
-            } else {
-                onoff_opt(ok)
-            };
+            let badge = self.overview_row_badge(screen, ok, scans);
             let marker = if selected { '▸' } else { ' ' };
             let y = area.y.saturating_add(lines.len() as u16);
             if y < area.y.saturating_add(area.height) {
@@ -10722,22 +11003,18 @@ impl App {
         } else {
             ("n/a", th().warn)
         };
+        let (tpm_text, tpm_style) = if !self.probes_landed {
+            ("◐ TPM unknown", Style::new().fg(th().warn))
+        } else if self.probes.tpm_present {
+            ("● TPM", Style::new().fg(th().ok))
+        } else {
+            ("✕ no TPM", Style::new().fg(th().err))
+        };
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
             Span::styled("  platform  ", Style::new().dim()),
-            Span::styled(
-                format!(
-                    "TPM {} · ",
-                    if !self.probes_landed {
-                        "unknown"
-                    } else if self.probes.tpm_present {
-                        "●"
-                    } else {
-                        "✕"
-                    }
-                ),
-                Style::new(),
-            ),
+            Span::styled(tpm_text, tpm_style),
+            Span::styled(" · ", Style::new().dim()),
             Span::styled(format!("Secure Boot {} · ", sb.0), Style::new().fg(sb.1)),
             Span::styled(self.probes.boot_mode.clone(), Style::new().dim()),
         ]));
@@ -10827,10 +11104,13 @@ impl App {
         // Everything below renders `self.pam_cache`, computed with the
         // diagnostics: draw used to re-read every PAM service file and probe
         // the LSM on EVERY FRAME, which is I/O in a render loop.
+        let mut absent = Vec::new();
         for (label, present, wired) in &self.pam_cache.rows {
-            let val = if !present {
-                Span::styled("(not present)", Style::new().dim())
-            } else if *wired {
+            if !present {
+                absent.push(label.as_str());
+                continue;
+            }
+            let val = if *wired {
                 Span::styled(
                     "● wired",
                     Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
@@ -10839,6 +11119,12 @@ impl App {
                 Span::styled("○ not wired", Style::new().dim())
             };
             lines.push(Line::from(vec![Span::raw(format!("  {label:<16}")), val]));
+        }
+        if !absent.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  Not installed: {}", absent.join(", ")),
+                Style::new().dim(),
+            )));
         }
         // The #200 advisory, same walk as `login status`: a wired greeter
         // whose released password nothing turns into an open wallet is the
@@ -10951,7 +11237,7 @@ impl App {
             &mut page_actions,
             "w",
             "Wire login + lock",
-            "connect the current authentication method where supported",
+            "connect login and lock screen where supported",
         );
         let extra_wiring_hint = if secure_face {
             "optional; if prompted, type yes for one face attempt"
@@ -11130,7 +11416,7 @@ impl App {
         } else {
             SPIN[self.spin]
         };
-        let history_title = match (&self.op, expanded, scrolled) {
+        let title = match (&self.op, expanded, scrolled) {
             (Some(op), _, _) => format!(" Activity · {spinner} {}… ", op.label),
             (None, true, true) => format!(
                 " Activity · ↑ history ({} up · PgDn/End to follow) ",
@@ -11141,16 +11427,6 @@ impl App {
             }
             (None, false, _) => " Session activity · [A] expand · [L] full history ".to_string(),
         };
-        let title = format!(" [F4] details ·{history_title}");
-        self.hit(
-            Rect::new(
-                area.x.saturating_add(1),
-                area.y,
-                5.min(area.width.saturating_sub(1)),
-                u16::from(area.height > 0),
-            ),
-            Click::Key(KeyCode::F(4)),
-        );
         let history_button = title.find("[L]").map(|index| {
             let left = u16::try_from(Line::raw(&title[..index]).width()).unwrap_or(u16::MAX);
             Rect::new(area.x.saturating_add(1).saturating_add(left), area.y, 16, 1)
@@ -11632,6 +11908,7 @@ impl App {
             width: w,
             height: h,
         };
+        dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
         let blk = Block::bordered()
             .title(format!(" {title} "))
@@ -11674,14 +11951,13 @@ impl App {
                 .map(|_| Constraint::Ratio(1, buttons.len() as u32)),
         )
         .split(button_area);
-        for ((label, key), cell) in buttons.iter().zip(cells.iter()) {
-            let button = Rect::new(
-                cell.x,
-                cell.y,
-                cell.width.min(label.chars().count() as u16),
-                cell.height,
+        for (idx, ((label, key), cell)) in buttons.iter().zip(cells.iter()).enumerate() {
+            let button_w = u16::try_from(Line::raw(*label).width()).unwrap_or(u16::MAX);
+            let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
+            f.render_widget(
+                Paragraph::new(*label).style(dialog_button_style(idx, buttons.len())),
+                button,
             );
-            f.render_widget(Paragraph::new(*label).style(selected_style()), button);
             self.hit(button, Click::DialogKey(*key));
         }
     }
@@ -12764,7 +13040,14 @@ fn draw_enrollment_panel(
     let bar_width = usize::from(area.width.saturating_sub(23).min(24));
     let progress = enrollment_progress_line(captured, total, bar_width);
     let profile = Line::raw(format!("Profile '{profile}'"));
-    let detail = Line::raw(detail);
+    let detail = if detail.is_empty() {
+        Line::from(Span::styled(
+            "Embeddings only · no photos saved",
+            Style::new().dim(),
+        ))
+    } else {
+        Line::raw(detail)
+    };
     if !framing_viewfinder::draw_stack(
         f,
         area,
@@ -12774,7 +13057,7 @@ fn draw_enrollment_panel(
         guide,
     ) {
         f.render_widget(
-            Paragraph::new(vec![cue, progress, detail, profile]).wrap(Wrap { trim: false }),
+            Paragraph::new(vec![cue, progress, profile, detail]).wrap(Wrap { trim: false }),
             area,
         );
     }
@@ -13265,4 +13548,5 @@ mod tests {
     include!("tui/diagnostics_tests.rs");
     include!("tui/activity_window_tests.rs");
     include!("tui/preferences_backend_tests.rs");
+    include!("tui/ux_polish_tests.rs");
 }

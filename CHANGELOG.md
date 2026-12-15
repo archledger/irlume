@@ -22,6 +22,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Polish `irlume tui` usability and visual clarity across screens: show fixed
+  `1`-`9` section digits in the sidebar and `F3` picker, replace bare `yes`/`no`
+  Overview badges with observed facts, consolidate clickable `F4 details` into a
+  single padded top-border indicator, add directional scroll indicators on
+  overflowing pages, fold uninstalled greeters on Login & Apps, give Faces a
+  uniform selection highlight and clickable action row without prose keys,
+  align first-run padding and footer action, dim modal backdrops with distinct
+  cancel/primary buttons, and clean up Cameras/Diagnostics/Preferences layout
+  glitches.
+
 - Extract the 16,487 lines of inline `#[cfg(test)] mod tests` out of
   `crates/irlume-cli/src/tui.rs` into ten focused sibling
   `crates/irlume-cli/src/tui/*_tests.rs` suites with zero production behavior

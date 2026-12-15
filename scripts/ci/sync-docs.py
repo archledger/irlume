@@ -601,10 +601,10 @@ def missing_pr_docs(changes, labels=()):
         ("packaging", ("packaging/", "nix/", ".packit.yaml", "flake.nix", "flake.lock"),
          ("packaging/README.md", "docs/user/SETUP.md", "docs/user/KEYRING.md", "docs/user/SUDO.md",
           "docs/user/PLATFORMS.md", "docs/user/NIXOS.md", "docs/user/DISABLE.md", "docs/user/KCM.md",
-          "docs/reference/CONFIGURATION.md", "docs/reference/PAM-WIRING.md",
-          "docs/reference/UNINSTALL-RECOVERY.md", "docs/reference/EXPERIMENTAL-MODES.md",
-          "docs/security/REPRODUCIBILITY.md", "docs/architecture/RELEASING.md",
-          "docs/architecture/UPGRADE-VALIDATION.md")),
+          "docs/reference/CONFIGURATION.md", "docs/reference/PACKAGING.md",
+          "docs/reference/PAM-WIRING.md", "docs/reference/UNINSTALL-RECOVERY.md",
+          "docs/reference/EXPERIMENTAL-MODES.md", "docs/security/REPRODUCIBILITY.md",
+          "docs/architecture/RELEASING.md", "docs/architecture/UPGRADE-VALIDATION.md")),
     ]
 
     def matches(path, patterns):

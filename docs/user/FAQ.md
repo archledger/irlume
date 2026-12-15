@@ -48,9 +48,14 @@ No, though an IR camera unlocks the full feature set:
 
 ## Is this AI-generated?
 
-AI-assisted, human-directed, and openly disclosed in git history (historical commits carry `Co-Authored-By` trailers naming Anthropic's Claude). A human maintainer sets direction, reviews changes, and validates releases on real hardware (Fedora, Arch, Ubuntu with IR cameras, TPM, and fingerprint readers).
+AI-assisted, human-directed, and openly disclosed. A human maintainer sets architecture and security boundaries, reviews every change, signs releases, and validates behavior on real hardware (Fedora, Arch, and Ubuntu machines with IR cameras, TPM 2.0, and fingerprint readers). Historical git commits also carry `Co-Authored-By` trailers from earlier development.
 
-Every security claim, threat model, error rate, and spoof-test procedure lives in the repository so you can judge and reproduce the results yourself.
+You do not need to trust the AI or the author to evaluate whether `irlume` is safe to run:
+
+- **Small, inspectable critical surface:** `irlume-pam` is under 2,000 lines of production Rust with 5 `unsafe` expressions, and `irlume-auth` / `irlume-liveness` have 0 `unsafe` expressions in library code. Start with the 30-minute walkthrough in [Auditing irlume](../security/AUDIT-GUIDE.md).
+- **Mechanical gates over trust:** Every PR must pass `clippy -D warnings` (including per-expression `undocumented_unsafe_blocks`), `cargo-deny`, over 6,000 unit and integration tests (`pam_wrapper` PAM FFI, real `gnome-keyring`, `v4l2loopback` capture), AddressSanitizer, parser fuzzing, and real-TPM hardware checks ([Code review requirements](../architecture/CODE_REVIEW.md)).
+- **Reproducible measurements:** Every security claim, threat model, error rate, and spoof-test procedure is committed in the repo and mapped to commands in [Verification](../security/VERIFY.md).
+- **Honest status:** `irlume` is pre-1.0, solo-maintained, and has not yet undergone an independent third-party human security audit. Targeted reviews of the Critical-tier crates are welcomed.
 
 ## On Linux Mint/Cinnamon, why does typing at the lock screen ask for my fingerprint first?
 

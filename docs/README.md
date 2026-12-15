@@ -2,6 +2,15 @@
 
 Use this index to find quickstart steps, task guides, troubleshooting, technical references, security evidence, and maintainer notes.
 
+## Start by role
+
+| Who you are | Best starting points |
+|:--|:--|
+| **New Linux user** | [Setup](user/SETUP.md), [Platform support](user/PLATFORMS.md), [Honest limitations](reference/LIMITATIONS.md) |
+| **Security auditor or skeptical engineer** | [Auditing irlume in 30 minutes](security/AUDIT-GUIDE.md), [Threat model](security/THREAT_MODEL.md), [Verification](security/VERIFY.md) |
+| **Distro packager** | [Downstream packaging reference](reference/PACKAGING.md), [Reproducibility](security/REPRODUCIBILITY.md), [SBOM integrity](security/SBOM-INTEGRITY.md) |
+| **Contributor** | [Contributing](../.github/CONTRIBUTING.md), [Crate map](../crates/README.md), [Development](architecture/DEVELOPMENT.md) |
+
 ## Start here
 
 | Guide | What it covers |
@@ -43,6 +52,7 @@ Use this index to find quickstart steps, task guides, troubleshooting, technical
 | [Machine API](reference/MACHINE-API.md) | Versioned machine output, field by field |
 | [JSON schemas](reference/SCHEMAS.md) | Generated command payload and doctor field shapes |
 | [Integration](reference/INTEGRATION.md) | Use irlume from other software |
+| [Downstream packaging](reference/PACKAGING.md) | Build dependencies, vendored pins, bundled runtimes, and parity checks |
 | [Limits](reference/LIMITATIONS.md) | Unsupported configurations and measured limits |
 | [Hardware compatibility](reference/HARDWARE.md) | Generated matrix of recorded results |
 | [Credits](reference/CREDITS.md) | The projects irlume builds on |
@@ -51,6 +61,7 @@ Use this index to find quickstart steps, task guides, troubleshooting, technical
 
 | Document | What it covers |
 |:--|:--|
+| [Auditing irlume in 30 minutes](security/AUDIT-GUIDE.md) | Critical-path code tour, `unsafe` inventory, and verification gates |
 | [Threat model](security/THREAT_MODEL.md) | Attacker assumptions and security boundaries |
 | [Security at rest](security/SECURITY_AT_REST.md) | Stored data, encryption, and the disk-theft test |
 | [Verification](security/VERIFY.md) | Verify release artifacts and reproduce checks |

@@ -1,0 +1,57 @@
+# Downstream packaging reference
+
+One-page guide for distribution packagers and downstream maintainers building `irlume` packages. For per-distro recipe internals (Copr, Launchpad PPA, Debian nfpm, Arch PKGBUILD, Nix), see [packaging/README.md](../../packaging/README.md). For release sign-off and upgrade checks, see [RELEASING.md](../architecture/RELEASING.md) and [UPGRADE-VALIDATION.md](../architecture/UPGRADE-VALIDATION.md).
+
+## Build and runtime dependencies
+
+- **Rust toolchain:** MSRV **1.88** (`edition = "2021"`, `Cargo.lock` locked; [Cargo.toml](../../Cargo.toml)). `fuzz/` is a separate nightly workspace excluded from release builds.
+- **System build libraries:** `clang` / `libclang` (`v4l2-sys-mit` bindgen), Linux kernel headers (`<linux/videodev2.h>`), `pkg-config`, `linux-pam` headers, `tpm2-tss` headers, `dbus` and `systemd` headers (see per-distro package lists in [DEVELOPMENT.md](../architecture/DEVELOPMENT.md)).
+- **Optional KDE module (`kcm/`):** CMake + Qt 6 + KDE Frameworks 6 (`irlume-kcm` is a read-only C++/QML plugin linking distro Qt/KF6 libraries; see [KCM.md](../user/KCM.md)).
+
+### Pinned Git crate dependencies and offline vendoring
+
+Two Rust dependencies are pinned by exact commit revision in [Cargo.toml](../../Cargo.toml) (and frozen in `Cargo.lock`) rather than pulled from crates.io:
+
+| Crate | Repository | Purpose |
+|:--|:--|:--|
+| `pamsm` | `github.com/archledger/pam_sm_rust` ([ADR-0012](../architecture/adr/0012-maintain-pamsm-github-fork.md)) | Maintained PAM service module FFI bindings |
+| `tss-esapi` | `github.com/archledger/rust-tss-esapi` | TPM 2.0 ESAPI bindings with project patches |
+
+For offline distribution builders (Launchpad PPA, Koji/Copr, isolated chroots), run `cargo vendor --locked vendor` during source tarball preparation and build with `--offline --locked`. See [REPRODUCIBILITY.md](../security/REPRODUCIBILITY.md) for exact pinned inputs.
+
+## Bundled runtimes and model weights
+
+| Component | Version / source | Integrity & policy | Packaging location |
+|:--|:--|:--|:--|
+| **ONNX Runtime** | **1.32.0** (`api-24` ABI), custom no-telemetry build ([ADR-0044](../architecture/adr/0044-bundled-onnxruntime-built-without-telemetry.md)) | Pinned SHA-256 in [`scripts/fetch-ort.sh`](../../scripts/fetch-ort.sh); symbol-gated without telemetry | Arch uses system `onnxruntime` (>= 1.24); Fedora bundles under `/usr/share/irlume/onnxruntime`; Debian/Ubuntu bundles under `/opt/irlume/onnxruntime` with `ORT_DYLIB_PATH` unit drop-in |
+| **TFLite C runtime** | `libtensorflowlite_c.so` (built from pinned TensorFlow `v2.19.0`, `ubuntu:22.04` glibc/libstdc++ floor) | Signed checksums on `tflite-runtime-v2.19.0` release | Bundled at `/usr/share/irlume/tflite/` on Fedora, Arch, Debian, and PPA (first path `irlumed` probes; Nix sets `IRLUME_TFLITE_LIB`) |
+| **ML models** | `models-v1` GitHub release assets + git-tracked `face_landmarks_detector.tflite` ([models/README.md](../../models/README.md)) | Permissive MIT / Apache-2.0 BOM only (GPLv3-compatible); SHA-256 pinned in [`models/SHA256SUMS`](../../models/SHA256SUMS) and embedded into `irlumed` at build time | Fetched/verified at build time via [`scripts/fetch-models.sh`](../../scripts/fetch-models.sh); installed to `/usr/share/irlume/models/` so end-user installs need no download |
+
+## Installed files and system integration
+
+Every FHS package ships these components together (upgrade daemon, CLI, PAM module, and helpers in lockstep, then restart `irlumed`):
+
+- **Binaries:** `/usr/bin/irlume`, `/usr/bin/irlumed`, and private helpers under `/usr/libexec/` (`irlume-gkr-unlock`, `irlume-kwallet-init`, `irlume-password-verify`).
+- **PAM modules:** `pam_irlume.so` and `pam_irlume_view.so` in the distro's PAM security directory (Fedora `/usr/lib64/security/`, Debian/Ubuntu `/usr/lib/x86_64-linux-gnu/security/`, Arch `/usr/lib/security/`), plus `/etc/pam.d/irlume-retry-reset`.
+- **Systemd units and tmpfiles:** `irlumed.service`, `irlumed.socket`, `irlume-reconcile.{path,timer,service}`, LightDM private PAM view units and `lightdm.service.d` drop-in, and `tmpfiles.d/irlume.conf` (applied before daemon start).
+- **udev and polkit:** `72-irlume-ir-nodes.rules` (sorts between `70-uaccess.rules` and `73-seat-late.rules` to keep `NO_RECORDS_YUYV_IR` IR nodes root-only), plus polkit actions for enrollment and recovery authorization.
+- **MAC policies:** AppArmor profile `packaging/apparmor/usr.bin.irlumed` (Debian/Ubuntu, Arch; reloaded on upgrade); Fedora ships the `irlume-selinux` subpackage.
+- **Desktop entry:** `io.github.archledger.Irlume.desktop` and SVG icon under `/usr/share/applications/` and `/usr/share/icons/hicolor/scalable/apps/`.
+
+Packages must **never** wire `pam_irlume.so` into `/etc/pam.d/*` automatically during installation; PAM wiring is opt-in via `sudo irlume login enable --apply` (or `nixosModules.irlume` on NixOS; see [NIXOS.md](../user/NIXOS.md)).
+
+## Verification commands for packagers
+
+```sh
+# 1. Verify cross-lane declaration parity (helpers, units, tmpfiles, udev, AppArmor, pamsm pin, hardware matrix)
+bash scripts/check-packaging-parity.sh
+
+# 2. Verify a downloaded release asset set (GPG signature, SHA256SUMS, package layout, no /home builder paths)
+python3 scripts/verify-release-assets.py /path/to/downloaded-assets
+
+# 3. Generate per-crate CycloneDX SBOMs and OpenVEX document for a release tag
+bash scripts/generate-release-sbom.sh <version> <asset-dir>
+python3 scripts/generate-vex.py --version <version>
+```
+
+For SBOM contract checks, see [SBOM-INTEGRITY.md](../security/SBOM-INTEGRITY.md). For SLSA attestation verification (`gh attestation verify`), see [VERIFY.md](../security/VERIFY.md). For supported install channels and nightly lane definitions, see [PLATFORMS.md](../user/PLATFORMS.md) and [ADR-0037](../architecture/adr/0037-nightly-channel.md).

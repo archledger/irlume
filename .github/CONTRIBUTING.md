@@ -144,7 +144,8 @@ Put new documentation in the page that owns its content type instead of appendin
 | Manual uninstall & TPM key cleanup | [`docs/reference/UNINSTALL-RECOVERY.md`](../docs/reference/UNINSTALL-RECOVERY.md) |
 | Experimental IR-only or private LiteRT modes | [`docs/reference/EXPERIMENTAL-MODES.md`](../docs/reference/EXPERIMENTAL-MODES.md) |
 | Journal fields, bounded traces, schemas, `pamtester` | [`docs/reference/TRACING.md`](../docs/reference/TRACING.md) |
-| Threats, at-rest storage, verification | [`docs/security/`](../docs/security/) |
+| Distro build dependencies, vendoring, bundled runtimes | [`docs/reference/PACKAGING.md`](../docs/reference/PACKAGING.md) |
+| Threats, at-rest storage, verification, audit guide | [`docs/security/`](../docs/security/) |
 
 ## Reporting security issues
 
@@ -168,6 +169,14 @@ release (`bash scripts/fetch-models.sh`), and real face/camera/TPM/PAM testing
 needs a physical machine.
 
 ## Where to start
+
+### Ways to help without reading the whole Rust workspace
+
+- **Submit hardware census data:** Run `irlume camera census --json` and `irlume camera diagnostics --json` and share working or broken IR laptop setups in [Hardware & Distros Discussions](https://github.com/archledger/irlume/discussions/categories/hardware-distros) or the *Hardware report* issue template.
+- **Reproduce security and anti-spoofing checks:** Follow [VERIFY.md](../docs/security/VERIFY.md) or run the [PAD self-test](../docs/security/PAD_SELFTEST.md) on your own camera and lighting conditions to help broaden real-world hardware evidence.
+- **Audit a small Critical-tier crate:** `irlume-pam` (~1,900 prod LOC, 5 `unsafe` blocks) and `irlume-liveness` (~930 prod LOC, 0 `unsafe` blocks) can be reviewed independently using [AUDIT-GUIDE.md](../docs/security/AUDIT-GUIDE.md). Report any security bug privately through [`SECURITY.md`](SECURITY.md).
+
+### Coding smoke test
 
 Look for `todo!()` / `TODO` markers in the code. A good first smoke test of a
 working dev setup is the alignment self-test:

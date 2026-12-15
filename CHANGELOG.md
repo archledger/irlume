@@ -22,6 +22,13 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Add `docs/security/AUDIT-GUIDE.md` (30-minute critical-path code audit tour,
+  per-crate production LOC and `unsafe` inventory, and verification posture) and
+  `docs/reference/PACKAGING.md` (downstream packager entry point, registered in
+  `scripts/ci/sync-docs.py`), expand `docs/user/FAQ.md#is-this-ai-generated`,
+  add role-based navigation to `docs/README.md`, and add low-friction
+  contribution paths to `.github/CONTRIBUTING.md`.
+
 - Refresh `README.md` with pre-install hardware and lockout summaries,
   native package manager commands first, a release-pinned inspect-first
   installer foldout, a supply-chain verification summary, and direct

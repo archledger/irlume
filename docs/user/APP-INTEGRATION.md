@@ -1,165 +1,76 @@
-# App integration: face-approve polkit prompts (Bitwarden, pkexec)
+# App integration: Bitwarden and polkit prompts
 
-irlume can satisfy polkit authentication prompts, which is how desktop apps on
-Linux ask the OS to verify you. Bitwarden's "unlock with biometrics" is a
-polkit prompt; so are `pkexec`, GNOME Software's install dialog, and systemd
-unit operations from your desktop. Wire it once and every polkit prompt in
-your session can offer face verification after explicit confirmation, with
-your password as the unchanged fallback.
+irlume can approve Linux polkit prompts such as Bitwarden's biometric unlock, `pkexec`, GNOME Software installs, and desktop systemd prompts. Wire `polkit-1` once to offer face verification after explicit confirmation, keeping your password as the fallback.
 
 ## How it works
 
-An app never talks to irlume, the camera, or your face templates. The chain
-is the same middleman model Windows Hello uses, built from standard Linux
-pieces:
+Desktop apps never talk to irlume, your camera, or your face templates directly:
 
-1. The app asks polkit for authorization
-   (`org.freedesktop.PolicyKit1.Authority.CheckAuthorization`). Bitwarden does
-   exactly this with its `com.bitwarden.Bitwarden.unlock` action.
-2. Your desktop's polkit agent (KDE or GNOME) opens its dialog, which names
-   the app and the action being approved, and starts a PAM conversation on the
-   `polkit-1` service.
-3. By default, `pam_irlume` asks for hidden literal `yes`. Enter, cancellation, or any other
-   response selects password/fingerprint without opening the camera. `yes`
-   authorizes exactly one face attempt.
-4. `irlumed` verifies the face and automatic passive PAD. The app learns only
-   the final verdict.
+1. The app requests polkit authorization (for example Bitwarden's `com.bitwarden.Bitwarden.unlock`).
+2. Your desktop polkit agent (KDE or GNOME) shows the dialog naming the app and action, and opens PAM service `polkit-1`.
+3. By default, `pam_irlume` waits for hidden literal `yes`. Pressing Enter, canceling, or typing anything else uses password/fingerprint without opening the camera.
+4. `irlumed` runs face matching and mandatory passive anti-spoofing (PAD), returning only a yes/no verdict to polkit.
 
-Both the KDE and GNOME agents start the PAM conversation the moment the dialog
-appears, but the default Irlume policy waits for the hidden `yes` before opening the
-camera. The machine owner can opt into hands-free privileged prompts using
-`sudo irlume auth consent hands-free --yes` or TUI Settings > Privileged
-consent [p]. A prompt raised by an app, script or another person can then
-authenticate while you are in view. Restore the default with
-`sudo irlume auth consent required`. See [the scope and override
-rules](SETUP.md#choosing-privileged-face-confirmation).
+Machine owners can opt into hands-free privileged prompts via `sudo irlume auth consent hands-free --yes` (or **TUI Settings > Privileged consent (`p`)**) and restore confirmation with `sudo irlume auth consent required`. See [Choosing privileged face confirmation](SUDO.md#choosing-privileged-face-confirmation) for trade-offs and override rules.
 
 ## Enabling
 
-One wiring step; keyboard confirmation needs no calibration.
+Wire `polkit-1` with one command:
 
-```console
-sudo irlume login enable --with-polkit --apply   # wire pam_irlume into polkit-1
-```
-
-This adds one verify-only line to the `polkit-1` PAM stack (Fedora gets an
-`/etc/pam.d/polkit-1` override of the vendor file, rebuilt when the vendor
-file changes unless you added lines to it; one written by an earlier release
-that no longer matches its vendor file is kept and reported by `irlume
-doctor`; Debian and Arch get an edit-in-place with a `.pre-irlume` backup).
-`sudo irlume login disable --apply` removes it along with everything else,
-flag or no flag.
-
-With the default policy, type hidden literal `yes` for one face attempt.
-Automatic PAD remains mandatory before a face grant. Head gestures have been
-removed; old settings no longer add a challenge. Stored legacy eyes-open policy
-still blocks authentication until `irlume profiles eyes-open off` clears it.
-
-Check the state any time:
-
-```console
-irlume login status     # shows a "polkit app prompts" row
-irlume doctor           # flags Bitwarden-installed-but-polkit-unwired
-```
-
-## Bitwarden specifics
-
-Bitwarden's "Unlock with system authentication" is a polkit prompt for the
-action `com.bitwarden.Bitwarden.unlock` (`auth_self`), so it runs the `polkit-1`
-PAM stack that irlume wires. First wire irlume for polkit if you have not:
-
-```console
+```sh
 sudo irlume login enable --with-polkit --apply
 ```
 
-Then let irlume install Bitwarden's polkit action (it detects how Bitwarden
-was installed and does the right thing per flavor):
+On Fedora this creates a hash-tracked `/etc/pam.d/polkit-1` override; on Debian, Ubuntu, and Arch it edits `/etc/pam.d/polkit-1` in place with a `.pre-irlume` backup. Running `sudo irlume login disable --apply` removes it along with every other wired surface.
 
-```console
-irlume bitwarden status              # what is installed, what is missing
-sudo irlume bitwarden setup --apply  # dry-run first by omitting --apply
+Check status anytime:
+
+```sh
+irlume login status     # shows the "polkit app prompts" row
+irlume doctor           # flags Bitwarden installed while polkit is unwired
 ```
 
-What it does per install flavor:
+Head gestures are removed. If a legacy eyes-open setting blocks authentication, clear it with `irlume profiles eyes-open off`.
 
-- **Flatpak**: installs the action file on the host. The flatpak bundles no
-  policy file and its sandbox cannot write `/usr/share/polkit-1/actions`, so
-  a host-side install is always required; this is the main case.
-- **Snap**: nothing. snapd installs the action itself when the snap's polkit
-  plug connects (auto-connected from the store since Bitwarden 2025.3). If
-  the action is missing there, the fix is `sudo snap connect bitwarden:polkit`.
-- **.deb / .rpm / Arch**: installs the same file the app would self-install
-  on first toggle, sparing the pkexec prompt (the app's own setup also breaks
-  on hosts without SELinux tooling; irlume's does not).
-- **ostree / immutable (Silverblue, Kinoite)**: explains instead of writing.
-  `/usr` is read-only and polkit reads actions from exactly one directory,
-  so the supported route is layering a small rpm that owns the file
-  (`rpm-ostree install --apply-live`), then restarting polkit.
+## Bitwarden specifics
 
-The policy content ships inside irlume (byte-identical to
-`apps/desktop/resources/com.bitwarden.desktop.policy` in bitwarden/clients),
-so nothing is downloaded at install time. An already-present action file with
-different content is left alone: Bitwarden's own setup may have written a
-newer one. After installing, the command asks polkit itself (`pkaction`)
-whether the action registered, which catches label problems a plain file
-check misses.
+Bitwarden's **Unlock with system authentication** triggers polkit action `com.bitwarden.Bitwarden.unlock` (`auth_self`). After enabling `--with-polkit`, install Bitwarden's polkit action file:
 
-Then in Bitwarden: **File > Settings > Security > Unlock with system
-authentication**. `irlume doctor` confirms the action is registered.
+```sh
+irlume bitwarden status
+sudo irlume bitwarden setup          # dry run
+sudo irlume bitwarden setup --apply
+```
 
-- Unlock the vault once with your master password (Bitwarden holds the vault
-  key in protected memory; biometrics never replace the first unlock).
-- "Unlock with system authentication" then pops the polkit dialog. Type `yes`
-  at irlume's hidden confirmation, then complete face verification. Verified on
-  the 2026.6.1 flatpak. Flatpak builds before
-  Bitwarden 2026.5 failed here with polkit's "Unix process subject does not
-  have uid set"; if you hit that, update the flatpak or use the `.deb`/`.rpm`.
-- Browser-extension biometric unlock rides the same desktop app via native
-  messaging; enable "biometric unlock in browser" in the desktop settings.
+Behavior per installation format:
 
-The action installer above is Bitwarden-specific. Authentication uses Irlume's
-generic polkit path and returns a verdict, not a vault key. Other applications
-need their own compatible polkit flow and qualification; Bitwarden's result
-does not establish KeePassXC or 1Password vault support.
+| Bitwarden install | What `irlume bitwarden setup --apply` does |
+|---|---|
+| Flatpak | Installs the host policy file under `/usr/share/polkit-1/actions` (required because the Flatpak sandbox cannot write it). |
+| Snap | Nothing needed (`snapd` connects `bitwarden:polkit` since 2025.3; if missing, run `sudo snap connect bitwarden:polkit`). |
+| `.deb` / `.rpm` / Arch | Installs the policy file without needing `pkexec` or SELinux tooling. |
+| Immutable / ostree (Silverblue, Kinoite) | Explains how to layer an RPM owning the file (`rpm-ostree install --apply-live`) and restart polkit because `/usr` is read-only. |
+
+The policy file ships inside irlume (matching upstream `com.bitwarden.desktop.policy`), so nothing is downloaded. Existing modified policy files are left untouched, and `setup` verifies registration via `pkaction`.
+
+Next, enable **File > Settings > Security > Unlock with system authentication** inside Bitwarden and check `irlume doctor`:
+
+- Unlock the vault once with your master password (biometrics never replace initial vault unlock).
+- Type `yes` at the hidden polkit prompt to trigger face verification. Verified on Bitwarden Flatpak `2026.6.1` (Flatpak builds before `2026.5` failed with `Unix process subject does not have uid set`).
+- Browser-extension biometric unlock rides the desktop app via native messaging once enabled in Bitwarden's settings.
+
+This setup helper is Bitwarden-specific; it returns a polkit verdict rather than a vault key and does not establish KeePassXC or 1Password qualification.
 
 ## Security stance
 
-- **Verify-only, always.** The daemon refuses to release the TPM-sealed login
-  password to a polkit service unconditionally: not tier-dependent, not
-  config-dependent. A polkit prompt gets a yes/no and nothing else, so a
-  misconfigured or malicious stack cannot use a polkit dialog to extract a
-  credential.
-- **Conventional confirmation required.** polkit agents can begin PAM without a
-  user action, so `pam_irlume` requires hidden literal `yes` before contacting
-  the daemon. Production `pam_irlume` sends a typed `PamConversation` assertion;
-  the daemon accepts it only from a root peer and for a recognized privileged
-  service. Missing, non-root, or irrelevant assertions are refused before
-  camera work. Root can forge it, so it is not cryptographic proof against root
-  or a compromised PAM conversation provider.
-- **IR tier only.** RGB-only (convenience) devices never satisfy polkit
-  prompts; a printed photo in front of a webcam must not approve app actions.
-- **What this does not protect against.** Any process in your active session
-  can pop a polkit prompt at any time; read the dialog before typing `yes`.
-  Root or a compromised desktop authentication agent remains inside the trust
-  boundary. The password prompt remains for anything you decline or the camera
-  cannot verify.
+- **Verify-only, always:** `irlumed` unconditionally refuses to release TPM-sealed keyring secrets to polkit services.
+- **Typed confirmation:** Because desktop polkit agents start PAM immediately on dialog open, `pam_irlume` requires literal `yes` by default and sends a root-only `PamConversation` assertion to `irlumed`. (Root or a compromised desktop agent remains inside the trust boundary.)
+- **IR tier only:** RGB-only cameras never satisfy polkit prompts.
+- **Session scope:** Any process in your session can open a polkit dialog; read the app and action name before typing `yes`.
 
 ## Troubleshooting
 
-- Prompt appears but the camera never fires: check `irlume login status` for
-  the polkit row, then `sudo ausearch -m avc -ts recent | grep irlume` on
-  SELinux systems; the shipped policy (1.1.0) grants the polkit helper domain
-  access to the daemon socket.
-- Confirmation appears but the camera stays off: type literal `yes`; Enter or
-  any other response intentionally chooses the password/fingerprint path.
-- Bitwarden says biometrics are unavailable: its polkit action file is
-  missing (`irlume doctor` reports this) or the desktop app needs the
-  Secret Service (GNOME Keyring, KWallet or oo7) running. `irlume doctor` also
-  reports whether a Secret Service provider is up and the login keyring is
-  unlocked; run it as yourself (not under sudo), since it inspects your
-  session bus.
-- Face login stops working after a system update: a distro tool (authselect,
-  pam-auth-update) can rewrite a greeter's PAM file and drop irlume's lines.
-  The `irlume-reconcile.path` unit watches those files and re-applies the
-  wiring automatically once `login enable` has been run; `irlume doctor`
-  flags it if anything slips through.
+- **Prompt appears, camera never starts:** Run `irlume login status` to confirm `polkit-1` is wired. On SELinux systems, check `sudo ausearch -m avc -ts recent | grep irlume` (shipped SELinux policy `1.1.0` allows polkit socket access).
+- **Hidden prompt appears, camera stays off:** Type literal `yes`; empty Enter or any other input intentionally selects password/fingerprint.
+- **Bitwarden says biometrics are unavailable:** Run `irlume doctor` as your normal user (not `sudo`) to check both the Bitwarden polkit action and whether a Secret Service provider (GNOME Keyring, KWallet, or `oo7`) is running and unlocked.
+- **Stopped working after a system update:** `irlume-reconcile.path` automatically restores wiring overwritten by `authselect` or `pam-auth-update`; run `irlume doctor` if anything was skipped.

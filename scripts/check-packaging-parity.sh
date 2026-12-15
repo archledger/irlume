@@ -889,19 +889,6 @@ else
   fail=1
 fi
 
-# The published irlume-git recipe builds main and still uses the old sources.
-# Keep full copies until that recipe uses the canonical docs/reference/ paths.
-echo
-echo "== machine API docs for the published AUR recipe =="
-for page in MACHINE-API.md INTEGRATION.md; do
-  if cmp -s -- "docs/reference/$page" "docs/$page"; then
-    printf '  ok    %s\n' "$page"
-  else
-    printf '  MISS  %s: copy docs/reference/%s to docs/%s\n' "$page" "$page" "$page"
-    fail=1
-  fi
-done
-
 if [ "$fail" -ne 0 ]; then
   echo "packaging parity: FAILED"
   exit 1

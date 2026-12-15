@@ -373,9 +373,6 @@ def updates(root):
     return {
         commands: replace_region(original, CLI_MARKERS, body),
         root / SCHEMAS: schema_reference(machine, nightly),
-        # Temporary copy: the AUR's published recipe still reads this path.
-        root / "docs/MACHINE-API.md": read(root / API),
-        root / "docs/INTEGRATION.md": read(root / "docs/reference/INTEGRATION.md"),
     }
 
 

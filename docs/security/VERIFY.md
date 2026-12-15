@@ -43,9 +43,11 @@ not decrypt) is written up in [`SECURITY_AT_REST.md`](SECURITY_AT_REST.md).
 [`cross-distro/2026-07-01-arch-ubuntu-survey.md`](../cross-distro/2026-07-01-arch-ubuntu-survey.md)
 (≈9–13 on one camera, ≈18–27 on another) are real readings from the code.
 
-For a bounded, non-persistent recording of pipeline events, use
+For a time-bounded recording of pipeline events, use
 `sudo irlume trace --duration 60s --output ./trace.jsonl` (see
-[Logs and pipeline tracing](../reference/TRACING.md)). To inspect journal lines
+[Logs and pipeline tracing](../reference/TRACING.md)). The output file stays on
+disk after recording (mode `0600`); delete it with `sudo rm ./trace.jsonl` when
+you finish. To inspect journal lines
 directly for this quick check, turn on temporary debug tracing:
 
 ```sh

@@ -69,11 +69,11 @@ document the current ones.</sub>
 
 | Hardware | What unlocks | Notes |
 |:--|:--|:--|
-| **IR (Windows Hello) camera** | Login screen, lock screen, opt-in `sudo` and polkit, TPM keyring unlock, works in the dark | Needs an 8-bit grey IR stream and qualified illumination ([Platforms](docs/user/PLATFORMS.md), [Hardware](docs/reference/HARDWARE.md)) |
+| **Paired RGB + IR (Windows Hello) camera** | Login screen, lock screen, opt-in `sudo` and polkit, TPM keyring unlock, works in the dark | Default policy needs paired RGB and 8-bit grey IR streams with qualified illumination (IR-only is experimental opt-in: [Experimental modes](docs/reference/EXPERIMENTAL-MODES.md), [Platforms](docs/user/PLATFORMS.md), [Hardware](docs/reference/HARDWARE.md)) |
 | **Standard RGB webcam** | Supported live-session lock screens only | Never cold login, GDM lock, `sudo`, polkit, or keyring by design |
 | **Fingerprint reader** | Companion factor via `fprintd` | Works alongside face or in fingerprint-only fallback |
 
-**Can this lock you out?** No: installing the package never wires `pam_irlume` into your existing `/etc/pam.d` login stacks, standard refusals, timeouts, and errors return `PAM_IGNORE` so your password still works, and `sudo irlume login disable --apply` removes PAM wiring (unless a GNOME keyring token guard requires `--force`; see [Turning irlume off](docs/user/DISABLE.md)).
+**Can this lock you out?** No: installing the package never wires `pam_irlume` into your existing `/etc/pam.d` login stacks, standard refusals, timeouts, and errors return `PAM_IGNORE` so your password still works, and `sudo irlume login disable --apply` removes PAM wiring (unless a GNOME keyring token guard requires `--force`; see [Turning irlume off](docs/user/DISABLE.md)). On NixOS, `irlume login disable` refuses even with `--force`: remove the entries under `services.irlume.pam.services` and rebuild ([NixOS](docs/user/NIXOS.md)).
 
 ## Install
 
@@ -82,12 +82,12 @@ Install from your distribution's native channel (recommended):
 ```sh
 sudo dnf copr enable archledger/irlume && sudo dnf install irlume          # Fedora
 sudo add-apt-repository ppa:archledger/irlume && sudo apt install irlume   # Ubuntu 26.04; on 22.04/24.04 and derivatives (Mint, Pop!_OS, Zorin, elementary) use the universal .deb from Releases
-yay -S irlume                                                              # Arch (AUR)
-sudo apt install ./irlume_*.deb                                            # Debian 12+ and Ubuntu 22.04/24.04, from Releases
+yay -S irlume                                                              # Arch (AUR; requires an AUR helper such as yay or paru, or build from https://aur.archlinux.org/packages/irlume)
+sudo apt install ./irlume_*.deb                                            # Debian 12+ and Ubuntu 22.04/24.04 (verify SHA256SUMS.asc first, see below, or use the verified installer script)
 ```
 
 - **NixOS:** use `nixosModules.irlume` from this flake ([docs/user/NIXOS.md](docs/user/NIXOS.md)).
-- **Direct signed downloads & channel table:** signed packages for every distro are attached to each [release](https://github.com/archledger/irlume/releases); see [install lanes per distro](docs/user/PLATFORMS.md#install-lane-per-distro).
+- **Direct signed downloads & channel table:** GitHub [Releases](https://github.com/archledger/irlume/releases) attach the universal `.deb` and Arch `.pkg.tar.zst` packages alongside `SHA256SUMS.asc`, SBOMs, VEX, and provenance (verify `SHA256SUMS.asc` before installing downloaded packages; see [Verification](docs/security/VERIFY.md)). For Fedora (Copr), Ubuntu 26.04 (PPA), Arch (AUR), and NixOS (flake), see [install lanes per distro](docs/user/PLATFORMS.md#install-lane-per-distro).
 - **Nightly builds:** to test fixes before the next release, see the [nightly channel](docs/user/PLATFORMS.md#nightly-channel) (unreleased: no release checks, and it can break face login; your password still works).
 
 <details>
@@ -126,7 +126,7 @@ package availability and the optional NixOS configuration.
 ## Verification and supply chain
 
 - **Reproduce every claim yourself:** [Verification](docs/security/VERIFY.md) maps template encryption, anti-spoofing readings, accuracy benchmarks, and build checks to commands you can run locally.
-- **Signed releases and SLSA provenance:** Releases publish GPG-signed `SHA256SUMS.asc` (key committed at [`.github/release-signing-key.asc`](.github/release-signing-key.asc)) and a GitHub artifact attestation bundle (`multiple.intoto.jsonl`, verified with `gh attestation verify`).
+- **Signed releases and SLSA provenance:** Releases publish GPG-signed `SHA256SUMS.asc` (key committed at [`.github/release-signing-key.asc`](.github/release-signing-key.asc)) and a provenance bundle (`multiple.intoto.jsonl`, verified with `gh attestation verify` for releases after `v0.16.0`, or `slsa-verifier` for `v0.16.0` and older; see [Verification](docs/security/VERIFY.md)).
 - **SBOM, VEX, and build inputs:** Releases include per-crate CycloneDX SBOMs ([SBOM integrity](docs/security/SBOM-INTEGRITY.md)) and an OpenVEX advisory statement; [Reproducibility](docs/security/REPRODUCIBILITY.md) documents pinned inputs and limits.
 - **No bundled telemetry:** The bundled ONNX Runtime is built from upstream source without Microsoft's telemetry provider and gated in CI ([ADR-0044](docs/architecture/adr/0044-bundled-onnxruntime-built-without-telemetry.md)).
 

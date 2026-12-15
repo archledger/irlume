@@ -35,6 +35,7 @@ const CAPABILITIES: &[&str] = &[
     "doctor-json",
     "login-status-json",
     "auth-test-events",
+    "auth-test-guidance",
     "login-plan-json",
     "login-transactions",
     "models-list-json",
@@ -2309,6 +2310,7 @@ pub(crate) const CAMERA_BUSY_MESSAGE: &str =
 /// Verification only: no PAM surface or credential release.
 fn auth_test_request(user: String) -> Result<Response, String> {
     crate::daemon_request(&Request::Authenticate {
+        guidance: false,
         user,
         service: None,
         intent_confirmation: None,
@@ -2386,7 +2388,25 @@ pub fn auth_test(args: &[String]) -> ExitCode {
     stream.progress("started", json!({ "operation": "auth-test" }));
     stream.progress("capturing", json!({}));
 
-    match auth_test_request(user) {
+    let response = if args.iter().any(|arg| arg == "--guidance") {
+        let guided =
+            irlume_common::client::verify_with_guidance(user, Duration::from_secs(120), |state| {
+                let hint = match state {
+                    irlume_common::AuthGuidance::LookTowardCamera => Some("look-toward-camera"),
+                    irlume_common::AuthGuidance::Clear => None,
+                };
+                stream.progress("guidance", json!({ "hint": hint }));
+            });
+        match guided {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return stream.fail("protocol-error", false)
+            }
+            other => other.map_err(|e| e.to_string()),
+        }
+    } else {
+        auth_test_request(user)
+    };
+    match response {
         Ok(Response::AuthResult {
             granted,
             live,
@@ -2467,12 +2487,17 @@ fn valid_auth_test_args(args: &[String]) -> bool {
         return false;
     }
     let mut saw_events = false;
+    let mut saw_guidance = false;
     let mut saw_user = false;
     let mut index = 2;
     while index < args.len() {
         match args[index].as_str() {
             "--events=jsonl" if !saw_events => {
                 saw_events = true;
+                index += 1;
+            }
+            "--guidance" if !saw_guidance => {
+                saw_guidance = true;
                 index += 1;
             }
             // Preview is a separate capability that this build does not
@@ -2919,6 +2944,7 @@ mod tests {
                 "doctor-json",
                 "login-status-json",
                 "auth-test-events",
+                "auth-test-guidance",
                 "login-plan-json",
                 "login-transactions",
                 "models-list-json",

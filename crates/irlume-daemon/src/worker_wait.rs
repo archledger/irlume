@@ -7,6 +7,8 @@ use super::{
     arbiter::CancelToken, enrollment_session, peer_gone, position_session, ClientLink, Response,
     WorkerReply, CLIENT_ALIVE_POLL,
 };
+use crate::diagnostics::{OperationScope, VerificationHint};
+use irlume_common::AuthGuidance;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -24,6 +26,60 @@ pub(super) struct ReplySender {
 pub(super) struct Notification {
     reader: UnixStream,
     writer: Arc<Mutex<Option<UnixStream>>>,
+    guidance: Option<Arc<VerificationHint>>,
+    shown: bool,
+}
+
+impl Notification {
+    pub(super) fn enable_guidance(&mut self, scope: &mut OperationScope) {
+        let hint = Arc::new(VerificationHint::default());
+        scope.guidance = Some(Arc::clone(&hint));
+        self.guidance = Some(hint);
+    }
+
+    fn pump_guidance(&mut self, stream: &UnixStream, now: Instant) -> io::Result<()> {
+        let Some(hint) = &self.guidance else {
+            return Ok(());
+        };
+        let visible = hint.visible_at(now, self.shown);
+        if self.shown != visible {
+            let event = if visible {
+                AuthGuidance::LookTowardCamera
+            } else {
+                AuthGuidance::Clear
+            };
+            if send_guidance(event, |line| {
+                enrollment_session::try_write_optional(stream, line)
+            })? {
+                self.shown = visible;
+                if !visible {
+                    self.guidance = None;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn send_guidance(
+    hint: AuthGuidance,
+    write: impl FnOnce(&[u8]) -> io::Result<usize>,
+) -> io::Result<bool> {
+    let mut line = serde_json::to_vec(&Response::AuthGuidance(hint))?;
+    line.push(b'\n');
+    match write(&line) {
+        Ok(0) => Ok(false),
+        // A failed send queued no bytes. Resource pressure can drop a hint,
+        // but must not cancel the verification waiting for its terminal reply.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::ENOMEM)) => Ok(false),
+        Err(e) => Err(e),
+        Ok(sent) if sent == line.len() => Ok(true),
+        // A terminal reply must never be appended to an incomplete JSON line.
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "partial guidance frame",
+        )),
+    }
 }
 
 impl ReplySender {
@@ -59,6 +115,8 @@ pub(super) fn channel(notify: bool) -> (ReplySender, Receiver<WorkerReply>, Opti
         Some(Ok((writer, reader))) => Some(Notification {
             reader,
             writer: Arc::new(Mutex::new(Some(writer))),
+            guidance: None,
+            shown: false,
         }),
         _ => None,
     };
@@ -74,7 +132,7 @@ pub(super) fn wait_verification(
     answer: Receiver<WorkerReply>,
     link: &ClientLink,
     stop: &CancelToken,
-    wake: Notification,
+    mut wake: Notification,
     deadline: Instant,
 ) -> io::Result<()> {
     // Ignore buffered input on the one-request socket. Shutdown still reports RDHUP.
@@ -84,7 +142,14 @@ pub(super) fn wait_verification(
         revents: 0,
     });
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let mut left = deadline.saturating_duration_since(now);
+        if let Some(hint) = &wake.guidance {
+            left = left.min(std::time::Duration::from_millis(100));
+            if let Some(until) = hint.active_until().filter(|until| *until > now) {
+                left = left.min(until.duration_since(now));
+            }
+        }
         let ms = i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
         // SAFETY: both owners keep the descriptors alive and the two records are writable.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
@@ -94,6 +159,16 @@ pub(super) fn wait_verification(
             return reply.respond(stream);
         }
         if (interrupted || n == 0) && Instant::now() < deadline {
+            if n == 0 && wake.guidance.is_some() {
+                if peer_gone(&stream) {
+                    link.abandon(stop);
+                    return Ok(());
+                }
+                if let Err(error) = wake.pump_guidance(&stream, Instant::now()) {
+                    link.abandon(stop);
+                    return Err(error);
+                }
+            }
             continue;
         }
         link.abandon(stop);
@@ -193,6 +268,197 @@ mod tests {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         serde_json::from_str(&line).expect("one complete response")
+    }
+
+    #[test]
+    fn guidance_expires_without_worker_progress_and_keeps_terminal_delivery() {
+        use irlume_common::diagnostics::{DiagnosticSink, OperationClass};
+        use irlume_common::AuthGuidance;
+        let mut scope =
+            crate::diagnostics::DiagnosticState::default().begin(OperationClass::Authentication);
+        let (tx, rx, wake) = channel(true);
+        let mut wake = wake.unwrap();
+        wake.enable_guidance(&mut scope);
+        let (server, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let stop = CancelToken::new();
+        let link = ClientLink::default();
+        assert!(link.claim());
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                wait_verification(
+                    server,
+                    rx,
+                    &link,
+                    &stop,
+                    wake,
+                    Instant::now() + Duration::from_secs(6),
+                )
+            });
+            scope.verification_guidance(Some(Instant::now() + Duration::from_secs(1)));
+            assert!(matches!(
+                read_response(&mut reader),
+                Response::AuthGuidance(AuthGuidance::LookTowardCamera)
+            ));
+            assert!(matches!(
+                read_response(&mut reader),
+                Response::AuthGuidance(AuthGuidance::Clear)
+            ));
+            scope.verification_guidance(Some(Instant::now() + Duration::from_secs(5)));
+            tx.send(Response::Error("terminal".into()).into()).unwrap();
+            assert!(matches!(read_response(&mut reader),Response::Error(s) if s=="terminal"));
+            waiter.join().unwrap().unwrap();
+        });
+        assert!(!stop.cancel_requested());
+    }
+
+    #[test]
+    fn guidance_is_request_local_and_does_not_outlive_a_clear() {
+        use irlume_common::diagnostics::{DiagnosticSink, OperationClass};
+        let state = crate::diagnostics::DiagnosticState::default();
+        let mut scope = state.begin(OperationClass::Authentication);
+        let other = state.begin(OperationClass::Authentication);
+        let (tx, rx, wake) = channel(true);
+        let mut wake = wake.unwrap();
+        assert!(!scope.wants_verification_guidance());
+        wake.enable_guidance(&mut scope);
+        assert!(scope.clone().wants_verification_guidance());
+        assert!(!other.wants_verification_guidance());
+        scope.verification_guidance(Some(Instant::now() + Duration::from_secs(3)));
+        scope.verification_guidance(None);
+        let (server, client) = UnixStream::pair().unwrap();
+        wake.pump_guidance(&server, Instant::now()).unwrap();
+        tx.send(Response::Error("terminal".into()).into()).unwrap();
+        wait_verification(
+            server,
+            rx,
+            &ClientLink::default(),
+            &CancelToken::new(),
+            wake,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(matches!(read_reply(client),Response::Error(s) if s=="terminal"));
+    }
+
+    #[test]
+    fn guidance_clear_survives_a_new_streak_between_polls() {
+        use irlume_common::diagnostics::{DiagnosticSink, OperationClass};
+        let mut scope =
+            crate::diagnostics::DiagnosticState::default().begin(OperationClass::Authentication);
+        let (_tx, _rx, wake) = channel(true);
+        let mut wake = wake.unwrap();
+        wake.enable_guidance(&mut scope);
+        let (server, client) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(client);
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+        scope.verification_guidance(Some(deadline));
+        wake.pump_guidance(&server, now).unwrap();
+        scope.verification_guidance(None);
+        scope.verification_guidance(Some(deadline));
+        wake.pump_guidance(&server, now).unwrap();
+        scope.verification_guidance(Some(deadline));
+        wake.pump_guidance(&server, now).unwrap();
+        drop(server);
+        assert!(matches!(
+            read_response(&mut reader),
+            Response::AuthGuidance(AuthGuidance::LookTowardCamera)
+        ));
+        assert!(matches!(
+            read_response(&mut reader),
+            Response::AuthGuidance(AuthGuidance::Clear)
+        ));
+        assert!(reader.fill_buf().unwrap().is_empty());
+    }
+
+    #[test]
+    fn guidance_unsent_hint_can_be_replaced_and_disconnect_cancels_under_pressure() {
+        use irlume_common::diagnostics::{DiagnosticSink, OperationClass};
+        use std::io::{Read, Write};
+        let mut scope =
+            crate::diagnostics::DiagnosticState::default().begin(OperationClass::Authentication);
+        let (_tx, rx, wake) = channel(true);
+        let mut wake = wake.unwrap();
+        wake.enable_guidance(&mut scope);
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        server
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let fill = |socket: &mut UnixStream| {
+            socket.set_nonblocking(true).unwrap();
+            let mut filled = 0;
+            loop {
+                match socket.write(&[0; 4096]) {
+                    Ok(n) if n != 0 => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    other => panic!("socket fixture {other:?}"),
+                }
+                assert!(filled < 2_000_000);
+            }
+            socket.set_nonblocking(false).unwrap();
+            filled
+        };
+        let filled = fill(&mut server);
+        scope.verification_guidance(Some(deadline));
+        wake.pump_guidance(&server, Instant::now()).unwrap();
+        assert!(!wake.shown);
+        scope.verification_guidance(None);
+        client.read_exact(&mut vec![0; filled]).unwrap();
+        wake.pump_guidance(&server, Instant::now()).unwrap();
+        assert!(!wake.shown);
+        scope.verification_guidance(Some(deadline));
+        wake.pump_guidance(&server, Instant::now()).unwrap();
+        assert!(wake.shown);
+        assert!(matches!(
+            read_response(&mut BufReader::new(&client)),
+            Response::AuthGuidance(AuthGuidance::LookTowardCamera)
+        ));
+        fill(&mut server);
+        scope.verification_guidance(None);
+        wake.pump_guidance(&server, Instant::now()).unwrap();
+        assert!(wake.shown);
+        let link = ClientLink::default();
+        assert!(link.claim());
+        let stop = CancelToken::new();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        wait_verification(server, rx, &link, &stop, wake, deadline).unwrap();
+        assert!(stop.cancel_requested());
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).unwrap();
+        assert!(rest.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn guidance_resource_pressure_leaves_the_terminal_reply_deliverable() -> io::Result<()> {
+        use irlume_common::AuthGuidance::LookTowardCamera;
+        for errno in [libc::ENOBUFS, libc::ENOMEM] {
+            let (server, client) = UnixStream::pair()?;
+            let sent = send_guidance(LookTowardCamera, |_| {
+                Err(io::Error::from_raw_os_error(errno))
+            })?;
+            assert!(!sent);
+            WorkerReply::from(Response::Error("terminal".into())).respond(server)?;
+            assert!(matches!(read_reply(client), Response::Error(s) if s == "terminal"));
+        }
+        let broken = send_guidance(LookTowardCamera, |_| Err(io::ErrorKind::BrokenPipe.into()));
+        assert_eq!(broken.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        Ok(())
+    }
+
+    #[test]
+    fn guidance_write_never_blocks_or_continues_after_a_partial_line() {
+        use irlume_common::AuthGuidance::LookTowardCamera;
+        assert!(!send_guidance(LookTowardCamera, |_| Ok(0)).unwrap());
+        assert!(send_guidance(LookTowardCamera, |_| Ok(1)).is_err());
+        assert!(send_guidance(LookTowardCamera, |line| Ok(line.len())).unwrap());
     }
 
     #[test]

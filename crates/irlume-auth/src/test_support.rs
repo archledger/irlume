@@ -12,10 +12,12 @@ use irlume_camera::contracts::StreamRole;
 use irlume_camera::lease::{
     split_trust_admitted, CameraOperationKind, CameraOperationSession, SplitLeaseRequest,
 };
+use irlume_common::diagnostics::{DiagnosticSink, TraceEventKind, TraceRefusalReason};
 use irlume_common::{Error, Result};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// Raw output of one PAD assessment. Pending belongs to real vote qualification.
@@ -376,6 +378,26 @@ pub enum ManagedTiming {
     BeforeDelivery,
 }
 
+#[derive(Default)]
+struct PendingExpiry {
+    fourth_vote: AtomicBool,
+    expired: AtomicBool,
+}
+
+impl DiagnosticSink for PendingExpiry {
+    fn emit_trace(&self, event: TraceEventKind) {
+        // Advance the clock only when the collector commits the pending retry.
+        if let TraceEventKind::AuthenticationRefusal {
+            reason: TraceRefusalReason::RgbPadPending,
+        } = event
+        {
+            if self.fourth_vote.load(Ordering::Relaxed) {
+                self.expired.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Exercise the managed collector through decision handoff with arithmetic
 /// assessments in place of camera transport and inference. No installed hook,
 /// request routing, enrollment lookup or device access.
@@ -398,14 +420,14 @@ pub fn managed_pair(
     let scope = crate::authentication_window::Scope { engine, previous };
     let engine = &mut *scope.engine;
     engine.begin_attempt();
-    let expired = Cell::new(false);
+    let clock = PendingExpiry::default();
     let (prepared, _, release) = crate::managed_pad::with_managed_pair(
         || Ok(((), ())),
         |_, _| Ok(()),
         |_, _| {
             engine.collect_concurrent_with_retry_observer(
                 deadline,
-                |engine| {
+                |engine, _| {
                     let mut a = engine.settle_fixture(next()?);
                     let rgb = a.embedding.take();
                     let ir = a.ir_embedding.take();
@@ -425,26 +447,22 @@ pub fn managed_pair(
                         assessment: a,
                         identity: (rgb.is_some().then(marker), ir.is_some().then(marker)),
                     };
-                    engine
+                    let prepared = engine
                         .prepare_pair_authentication_with(evidence, |_, mut e| {
                             e.assessment.embedding = rgb;
                             e.assessment.ir_embedding = ir;
                             Ok(e.assessment)
                         })
-                        .map_err(crate::CapturePathError::from)
+                        .map_err(crate::CapturePathError::from);
+                    clock.fourth_vote.store(
+                        timing == ManagedTiming::AfterFourPending && engine.vit_scores.len() == 4,
+                        Ordering::Relaxed,
+                    );
+                    prepared
                 },
-                |engine, kind| {
-                    // Advance only once the fourth pending assessment has
-                    // completed. The collector must refuse the next capture.
-                    if timing == ManagedTiming::AfterFourPending
-                        && kind == crate::OutcomeKind::RgbPadPending
-                        && engine.vit_scores.len() == 4
-                    {
-                        expired.set(true);
-                    }
-                },
+                &clock,
                 || {
-                    if expired.get() {
+                    if clock.expired.load(Ordering::Relaxed) {
                         deadline
                     } else {
                         std::time::Instant::now()

@@ -296,19 +296,29 @@ impl Engine {
     pub(super) fn collect_concurrent_pending_with(
         &mut self,
         deadline: Instant,
-        next: impl FnMut(&mut Self) -> Result<PreparedPairAuthentication, CapturePathError>,
+        mut next: impl FnMut(&mut Self) -> Result<PreparedPairAuthentication, CapturePathError>,
         now: impl FnMut() -> Instant,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
-        self.collect_concurrent_with_retry_observer(deadline, next, |_, _| {}, now)
+        self.collect_concurrent_with_retry_observer(deadline, |engine, _| next(engine), &(), now)
     }
 
     pub(super) fn collect_concurrent_with_retry_observer(
         &mut self,
         deadline: Instant,
-        mut next: impl FnMut(&mut Self) -> Result<PreparedPairAuthentication, CapturePathError>,
-        mut on_retry: impl FnMut(&mut Self, OutcomeKind),
+        mut next: impl FnMut(
+            &mut Self,
+            &mut Option<guidance::Miss>,
+        ) -> Result<PreparedPairAuthentication, CapturePathError>,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         mut now: impl FnMut() -> Instant,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
+        let mut hints = diagnostics.wants_verification_guidance().then(|| {
+            guidance::Guidance::new(
+                diagnostics,
+                self.authentication_deadline
+                    .map_or(deadline, |end| end.min(deadline)),
+            )
+        });
         let mut state = CollectionState::new(self);
         let mut pending_samples = 0usize;
         let mut presence_retries = 0usize;
@@ -320,7 +330,8 @@ impl Engine {
                 return Err(irlume_common::Error::DeadlineExpired.into());
             }
             let sample_started = now();
-            let prepared = next(state.engine)?;
+            let mut candidate = None;
+            let prepared = next(state.engine, &mut candidate)?;
             let sample_cost = now().saturating_duration_since(sample_started);
             costliest_sample = costliest_sample.max(sample_cost);
             state.engine.check_request_cancelled()?;
@@ -352,7 +363,10 @@ impl Engine {
                     state.retain_facts = true;
                     return Ok(prepared);
                 }
-                on_retry(state.engine, OutcomeKind::RgbPadPending);
+                if let Some(hints) = &mut hints {
+                    hints.retry(None, now());
+                }
+                emit_authentication_refusal_kind(diagnostics, OutcomeKind::RgbPadPending);
                 state.engine.note_capture_boundary();
                 continue;
             }
@@ -374,7 +388,16 @@ impl Engine {
                     remaining.as_millis(),
                     costliest_sample.as_millis()
                 );
-                on_retry(state.engine, retry_kind);
+                if let Some(hints) = &mut hints {
+                    // Only a committed retry, after the final drain, may give advice.
+                    hints.retry(
+                        candidate.filter(|_| {
+                            matches!(retry_kind, OutcomeKind::Uncertain | OutcomeKind::NoFace)
+                        }),
+                        now(),
+                    );
+                }
+                emit_authentication_refusal_kind(diagnostics, retry_kind);
                 state.engine.note_capture_boundary();
                 continue;
             }
@@ -478,7 +501,7 @@ impl Engine {
                     let mut windows = PairWindows::default();
                     self.collect_concurrent_with_retry_observer(
                         deadline,
-                        |engine| {
+                        |engine, hint| {
                             engine.prepare_managed_concurrent_sample(
                                 rgb,
                                 ir,
@@ -486,11 +509,10 @@ impl Engine {
                                 operation,
                                 &mut windows,
                                 diagnostics,
+                                diagnostics.wants_verification_guidance().then_some(hint),
                             )
                         },
-                        |_engine, retry_kind| {
-                            emit_authentication_refusal_kind(diagnostics, retry_kind);
-                        },
+                        diagnostics,
                         Instant::now,
                     )
                 },
@@ -529,6 +551,7 @@ impl Engine {
         (outcome, release)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_managed_concurrent_sample(
         &mut self,
         rgb: &mut irlume_camera::RgbSession<'_>,
@@ -537,6 +560,7 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         windows: &mut PairWindows,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+        hint: Option<&mut Option<guidance::Miss>>,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
         let (mut rgb_ms, mut ir_ms) = (0, 0);
         // No recovery within an evidence transaction: either side failing
@@ -655,7 +679,7 @@ impl Engine {
         irlume_camera::process_pair_while_draining(rgb, ir, || {
             self.check_request_active()?;
             let detections = self.detect_rgb_assessment(&rgb_frame, Some(rgb_ms), diagnostics)?;
-            let evidence = self.assess_captured_pair(
+            let evidence = self.assess_pair_with_guidance(
                 PairCapture::Ordinary(rgb_frame, ir_frame, ir_stats),
                 detections,
                 PairAssessmentContext {
@@ -669,6 +693,7 @@ impl Engine {
                     rgb_pad_score: None,
                     diagnostics,
                 },
+                hint,
             )?;
             self.prepare_pair_authentication_with(evidence, |engine, evidence| {
                 engine.materialize_pair_identity(evidence, diagnostics)

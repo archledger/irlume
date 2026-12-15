@@ -760,6 +760,7 @@ mod tests {
         use irlume_common::SecretBytes;
         assert_eq!(
             classify(&Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: "u".into(),
                 service: None,

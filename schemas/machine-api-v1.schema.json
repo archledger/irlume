@@ -885,6 +885,22 @@
         {
           "if": {
             "properties": {
+              "command": { "const": "auth.test" },
+              "event": { "const": "guidance" }
+            },
+            "required": ["command", "event"]
+          },
+          "then": {
+            "required": ["data"],
+            "properties": {
+              "terminal": { "const": false },
+              "data": { "$ref": "#/$defs/authTestGuidanceData" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "event": {
                 "const": "error"
               }
@@ -926,6 +942,15 @@
           }
         }
       ]
+    },
+    "authTestGuidanceData": {
+      "type": "object",
+      "description": "Opt-in positioning advice for an ongoing verification. Null clears the suggestion.",
+      "properties": {
+        "hint": { "enum": ["look-toward-camera", null] }
+      },
+      "required": ["hint"],
+      "additionalProperties": false
     },
     "authTestResultData": {
       "type": "object",

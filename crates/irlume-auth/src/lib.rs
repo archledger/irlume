@@ -303,6 +303,7 @@ mod identity_arms;
 pub use authentication_window::AuthenticationWindow;
 use identity_arms::{ir_match_in, IrMatch};
 mod grouped_auth;
+mod guidance;
 mod managed_pad;
 
 struct DeferredAssessment<I> {
@@ -6592,8 +6593,18 @@ impl Engine {
     fn assess_captured_pair(
         &mut self,
         capture: PairCapture,
+        detections: (Vec<Detection>, Option<Detection>),
+        context: PairAssessmentContext<'_>,
+    ) -> Result<DeferredAssessment<PairIdentity>, CapturePathError> {
+        self.assess_pair_with_guidance(capture, detections, context, None)
+    }
+
+    fn assess_pair_with_guidance(
+        &mut self,
+        capture: PairCapture,
         (mut rgb_faces, mut rgb_top): (Vec<Detection>, Option<Detection>),
         context: PairAssessmentContext<'_>,
+        hint: Option<&mut Option<guidance::Miss>>,
     ) -> Result<DeferredAssessment<PairIdentity>, CapturePathError> {
         self.check_request_active()?;
         let PairAssessmentContext {
@@ -6736,21 +6747,23 @@ impl Engine {
                 emit_capture_schedule(selection, self.ir_available, diagnostics);
             }
         }
-        diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::DetectorCount {
-            role: irlume_common::diagnostics::CameraRoleLabel::Rgb,
-            count: if rgb_top.is_some() {
-                u32::try_from(rgb_faces.len()).unwrap_or(u32::MAX).max(1)
+        // Rescue can select a face even when the primary list was empty.
+        let count = |selected: &Option<Detection>, n| {
+            if selected.is_some() {
+                u32::try_from(n).unwrap_or(u32::MAX).max(1)
             } else {
                 0
-            },
+            }
+        };
+        let rgb_count = count(&rgb_top, rgb_faces.len());
+        let ir_count = count(&ir_top, ir_faces.len());
+        diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::DetectorCount {
+            role: irlume_common::diagnostics::CameraRoleLabel::Rgb,
+            count: rgb_count,
         });
         diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::DetectorCount {
             role: irlume_common::diagnostics::CameraRoleLabel::Ir,
-            count: if ir_top.is_some() {
-                u32::try_from(ir_faces.len()).unwrap_or(u32::MAX).max(1)
-            } else {
-                0
-            },
+            count: ir_count,
         });
 
         // How far apart in time the two frames are. The cross-spectrum cues
@@ -7032,6 +7045,16 @@ impl Engine {
         self.check_request_active()?;
         let (verdict, reason, deny_cause) =
             self.settle_rgb_pad(verdict, reason, deny_cause, rgb_pad);
+        if let Some(hint) = hint.filter(|_| skew <= pairing_limit) {
+            *hint = guidance::candidate(
+                verdict,
+                &cues,
+                &signals,
+                (rgb_count, ir_count),
+                (rgb_top.as_ref(), rgb.width, rgb.height),
+                (ir_top.as_ref(), ir.width, ir.height),
+            );
+        }
         diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
             stage: irlume_common::diagnostics::TraceStage::Liveness,
             elapsed_us: u64::try_from(liveness_started.elapsed().as_micros()).unwrap_or(u64::MAX),

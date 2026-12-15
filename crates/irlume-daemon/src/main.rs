@@ -4553,7 +4553,7 @@ fn serve_peer_until(
             } else {
                 (None, None)
             };
-            let scope = diagnostic_state.begin_for(
+            let mut scope = diagnostic_state.begin_for(
                 diagnostic_operation_class(&req),
                 diagnostic_owner(&req, &peer),
             );
@@ -4574,7 +4574,12 @@ fn serve_peer_until(
                     ..
                 }
             );
-            let (reply, answer, wake) = worker_wait::channel(verification);
+            let (reply, answer, mut wake) = worker_wait::channel(verification);
+            if let Some(notification) = &mut wake {
+                if matches!(req, Request::Authenticate { guidance: true, .. }) {
+                    notification.enable_guidance(&mut scope);
+                }
+            }
             let activity = live::request_kind(&req).map(|(kind, changes_state)| {
                 diagnostic_state.live().register(
                     scope.operation_id(),
@@ -12415,6 +12420,7 @@ mod tests {
         let refused = arbiter::Arbiter::<Queued>::new();
         refused.close();
         let request = Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: "root".into(),
             service: Some("sudo".into()),
@@ -15425,6 +15431,7 @@ mod tests {
         BackendProfileMutation => Request::RenameProfile { user: u(), profile: "original".into(), new_name: "renamed".into() }.bind_profile_generation([0; 16]),
         DeleteAllFaceData => Request::DeleteAllFaceData { user: u() },
         Authenticate => Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: u(),
             service: Some("kde".into()),
@@ -16820,6 +16827,7 @@ mod tests {
         let root = peer(0);
         let nobody = peer(NOBODY);
         let auth = |service: Option<&str>, intent_confirmation| Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: "root".into(),
             service: service.map(str::to_string),
@@ -16881,6 +16889,7 @@ mod tests {
         let _g = env_lock();
         let response = dispatch_before_engine(
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: "root".into(),
                 service: Some("sudo".into()),
@@ -16992,6 +17001,7 @@ mod tests {
         // a typed policy cause (ADR-0030 §5); a legacy one keeps prose.
         let typed_auth = pregate(
             &Request::Authenticate {
+                guidance: false,
                 structured_errors: true,
                 user: SAMPLE_USER.into(),
                 service: None,
@@ -17012,6 +17022,7 @@ mod tests {
         );
         let prose_auth = pregate(
             &Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: SAMPLE_USER.into(),
                 service: None,
@@ -17231,6 +17242,7 @@ mod tests {
             // code with the policy cause.
             let typed = pregate(
                 &Request::Authenticate {
+                    guidance: false,
                     structured_errors: true,
                     user: user.into(),
                     service: Some("kde".into()),
@@ -17284,6 +17296,7 @@ mod tests {
                 Request::Identify,
                 Request::IdentifyFor { user: user.into() },
                 Request::Authenticate {
+                    guidance: false,
                     structured_errors: false,
                     user: user.into(),
                     service: Some("kde".into()),
@@ -17385,6 +17398,7 @@ mod tests {
             )
         };
         let authenticate = |structured_errors| Request::Authenticate {
+            guidance: false,
             structured_errors,
             user: user.into(),
             service: Some("kde".into()),
@@ -17557,6 +17571,7 @@ mod tests {
         // its own cause (ADR-0030 §5), still saying why.
         match dispatch_before_engine(
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: crate::users::name_for_uid(0).unwrap_or_else(|| "root".into()),
                 service: None,
@@ -17577,6 +17592,7 @@ mod tests {
         // unavailable and to retry, not that a face test denied.
         match dispatch_before_engine(
             Request::Authenticate {
+                guidance: false,
                 structured_errors: true,
                 user: crate::users::name_for_uid(0).unwrap_or_else(|| "root".into()),
                 service: None,
@@ -18301,6 +18317,7 @@ mod tests {
         use diagnostics::Owner;
         let _g = test_support::env_read();
         let authenticate = |user: &str| Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: user.into(),
             service: Some("sudo".into()),
@@ -18406,6 +18423,7 @@ mod tests {
         };
         let wire = |user: &str| {
             let mut line = serde_json::to_string(&Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: user.into(),
                 service: Some("sudo".into()),
@@ -18784,6 +18802,7 @@ mod tests {
         for (request, request_peer) in [
             (
                 Request::Authenticate {
+                    guidance: false,
                     structured_errors: false,
                     user: "root".into(),
                     service: Some("sudo".into()),
@@ -18793,6 +18812,7 @@ mod tests {
             ),
             (
                 Request::Authenticate {
+                    guidance: false,
                     structured_errors: false,
                     user: "root".into(),
                     service: Some("sudo".into()),
@@ -18887,6 +18907,7 @@ mod tests {
             })
         };
         let request = Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: "root".into(),
             service: Some("sudo".into()),
@@ -19248,6 +19269,7 @@ mod tests {
         // SAFETY: geteuid takes no arguments and has no preconditions.
         let user = users::name_for_uid(unsafe { libc::geteuid() }).unwrap();
         let request = Request::Authenticate {
+            guidance: false,
             user: user.clone(),
             service: None,
             intent_confirmation: None,
@@ -19324,6 +19346,85 @@ mod tests {
     }
 
     #[test]
+    fn guidance_only_reaches_the_opted_in_verification_connection() {
+        use irlume_common::diagnostics::DiagnosticSink;
+        use std::time::{Duration, Instant};
+        let _guard = env_lock();
+        let _sandbox = sandbox("guidance-verification-wire");
+        for (opt_in, service, expected) in [
+            (false, None, false),
+            (true, Some("kde"), false),
+            (true, None, true),
+        ] {
+            let queue = arbiter::Arbiter::<Queued>::new();
+            let ready = std::sync::atomic::AtomicBool::new(true);
+            let diagnostics = diagnostics::DiagnosticState::default();
+            with_serve_as_peer_and_diagnostics(
+                &queue,
+                &ready,
+                &diagnostics,
+                peer(0),
+                |mut stream| {
+                    let req = Request::Authenticate {
+                        user: "root".into(),
+                        guidance: opt_in,
+                        service: service.map(String::from),
+                        intent_confirmation: None,
+                        structured_errors: true,
+                    };
+                    writeln!(stream, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let job = std::thread::scope(|s| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let queue = &queue;
+                        s.spawn(move || {
+                            let _ = tx.send(queue.take());
+                        });
+                        let received = rx.recv_timeout(Duration::from_secs(5));
+                        queue.close();
+                        received.unwrap().unwrap()
+                    });
+                    assert!(job.payload.link.claim());
+                    assert_eq!(job.payload.scope.wants_verification_guidance(), expected);
+                    job.payload
+                        .scope
+                        .verification_guidance(Some(Instant::now() + Duration::from_secs(5)));
+                    let mut reader = BufReader::new(stream);
+                    let mut response = || {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        serde_json::from_str::<Response>(&line).unwrap()
+                    };
+                    if expected {
+                        assert!(matches!(
+                            response(),
+                            Response::AuthGuidance(irlume_common::AuthGuidance::LookTowardCamera)
+                        ));
+                        job.payload.scope.verification_guidance(None);
+                        assert!(matches!(
+                            response(),
+                            Response::AuthGuidance(irlume_common::AuthGuidance::Clear)
+                        ));
+                    }
+                    job.payload
+                        .reply
+                        .send(retry_verify_refusal("fixture").into())
+                        .unwrap();
+                    assert!(matches!(
+                        response(),
+                        Response::AuthResult { granted: false, .. }
+                    ));
+                    assert!(!queue.cancel_token().cancel_requested());
+                    job.payload.link.released();
+                    queue.finish(job.class, job.uid);
+                },
+            );
+        }
+    }
+
+    #[test]
     fn verification_link_delivers_while_the_worker_still_owns_the_job() {
         use std::io::{BufRead, BufReader};
         let _guard = env_lock();
@@ -19333,6 +19434,7 @@ mod tests {
         let diagnostics = diagnostics::DiagnosticState::default();
         let (mut client, server) = UnixStream::pair().unwrap();
         let request = Request::Authenticate {
+            guidance: false,
             user: "root".into(),
             service: None,
             intent_confirmation: None,
@@ -19391,6 +19493,7 @@ mod tests {
             let stop = arbiter.cancel_token();
             let (mut client, server) = UnixStream::pair().unwrap();
             let request = Request::Authenticate {
+                guidance: false,
                 user: "root".into(),
                 service: None,
                 intent_confirmation: None,
@@ -19443,6 +19546,7 @@ mod tests {
             let peer = peer_cred(&client).unwrap();
             let user = users::name_for_uid(peer.uid).expect("test user exists");
             let request = Request::Authenticate {
+                guidance: false,
                 user,
                 service: Some("kde".into()),
                 intent_confirmation: None,
@@ -20571,6 +20675,7 @@ mod tests {
         .unwrap();
         let verify = dispatch(
             Request::Authenticate {
+                guidance: false,
                 user: user.clone(),
                 service: Some("kde".into()),
                 intent_confirmation: None,
@@ -20810,6 +20915,7 @@ mod tests {
             for request in [
                 Request::KeyringInfo { user: name.clone() },
                 Request::Authenticate {
+                    guidance: false,
                     structured_errors: false,
                     user: name.clone(),
                     service: Some("kde".into()),
@@ -21200,6 +21306,7 @@ mod tests {
     #[test]
     fn trace_correlation_ignores_a_client_supplied_operation_id() {
         let mut wire = serde_json::to_value(Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: "carol".into(),
             service: Some("sudo".into()),
@@ -21980,6 +22087,7 @@ mod tests {
     fn policy_waiver_is_honoured_only_when_the_daemon_reads_the_same_policy() {
         let _g = env_lock();
         let sudo_with = |attestation| Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: "root".into(),
             service: Some("sudo".into()),
@@ -22348,6 +22456,7 @@ mod tests {
                 report_backend_generation: false,
             },
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: "a/b".into(),
                 service: None,
@@ -22416,6 +22525,7 @@ mod tests {
         let _ = &sb;
         match dispatch(
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: "carol".into(),
                 service: None,
@@ -22472,6 +22582,7 @@ mod tests {
             let local_user =
                 users::name_for_uid(unsafe { libc::getuid() }).unwrap_or_else(|| "root".into());
             let request = Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: local_user,
                 // A screen-unlock service so the convenience-tier engine
@@ -22645,6 +22756,7 @@ mod tests {
         std::env::set_var("IRLUME_METHOD_CONF", sb.dir.join("method"));
         match dispatch(
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: "carol".into(),
                 service: Some("kde".into()),
@@ -22692,6 +22804,7 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         let me = crate::users::name_for_uid(uid).expect("own account");
         let verify = Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: me.clone(),
             service: None,
@@ -22725,6 +22838,7 @@ mod tests {
         let me = crate::users::name_for_uid(uid).expect("own account");
         let response = dispatch(
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: me.clone(),
                 service: Some("kde".into()),
@@ -23112,6 +23226,7 @@ mod tests {
         for (service, class) in [("sshd", "Remote"), ("sudo", "Elevation")] {
             match dispatch(
                 Request::Authenticate {
+                    guidance: false,
                     structured_errors: false,
                     user: "carol".into(),
                     service: Some(service.into()),
@@ -23152,6 +23267,7 @@ mod tests {
         // capture (the devices don't exist, so reaching the camera would error).
         match dispatch(
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: user.clone(),
                 service: Some("kde".into()),
@@ -23190,6 +23306,7 @@ mod tests {
         let authenticate = |e: &mut irlume_auth::Engine| {
             dispatch(
                 Request::Authenticate {
+                    guidance: false,
                     structured_errors: false,
                     user: user.clone(),
                     service: Some("kde".into()),
@@ -23340,6 +23457,7 @@ mod tests {
             .expect("nothing held")
             .is_none());
         let authenticate = Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: user.into(),
             service: None,
@@ -23535,6 +23653,7 @@ mod tests {
         let _sb = sandbox("worker-blocked-nss");
         let (me, owner) = own_account();
         let request = || Request::Authenticate {
+            guidance: false,
             user: me.clone(),
             service: Some("kde-fingerprint".into()),
             structured_errors: false,
@@ -23704,6 +23823,7 @@ mod tests {
         let then = unsafe { libc::geteuid() };
         assert_ne!(then, now, "the test does not run as nobody");
         let authenticate = || Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: user.into(),
             // A screen-unlock service: it takes no intent attestation and
@@ -23805,6 +23925,7 @@ mod tests {
         let response = listing(&mut e);
         assert!(refused(&response), "{response:?}");
         let authenticate = Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: user.into(),
             service: Some("kde-fingerprint".into()),
@@ -23898,6 +24019,7 @@ mod tests {
         assert_ne!(then, now, "the test does not run as nobody");
         let me = users::name_for_uid(then).expect("own name");
         let authenticate = |user: &str| Request::Authenticate {
+            guidance: false,
             structured_errors: false,
             user: user.into(),
             // A screen-unlock service: it takes no intent attestation and
@@ -24421,6 +24543,7 @@ mod tests {
                     } else {
                         dispatch(
                             Request::Authenticate {
+                                guidance: false,
                                 structured_errors: false,
                                 user: user.clone(),
                                 service: Some("kde".into()),
@@ -24492,6 +24615,7 @@ mod tests {
             } else {
                 dispatch(
                     Request::Authenticate {
+                        guidance: false,
                         structured_errors: false,
                         user: user.clone(),
                         service: Some("kde".into()),
@@ -24579,6 +24703,7 @@ mod tests {
                 } else {
                     dispatch(
                         Request::Authenticate {
+                            guidance: false,
                             structured_errors: false,
                             user: user.clone(),
                             service: Some("kde".into()),
@@ -24614,6 +24739,7 @@ mod tests {
             } else {
                 dispatch(
                     Request::Authenticate {
+                        guidance: false,
                         structured_errors: false,
                         user: user.clone(),
                         service: Some("kde".into()),
@@ -24662,6 +24788,7 @@ mod tests {
         write_enrollment(&sb.dir, &enrollment_with(&user, &["Face Scan 1"]));
         match dispatch(
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: user.clone(),
                 service: Some("kde".into()),
@@ -26198,6 +26325,7 @@ mod tests {
             std::fs::write(sb.dir.join("config/settings.conf"), contents).unwrap();
             let verify = dispatch(
                 Request::Authenticate {
+                    guidance: false,
                     user: user.clone(),
                     service: Some("plasmalogin".into()),
                     structured_errors: false,
@@ -29085,6 +29213,7 @@ mod tests {
         // whether or not the runner's loopback nodes register as an IR pair.
         let resp = dispatch(
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: user.clone(),
                 service: Some("kde".into()),

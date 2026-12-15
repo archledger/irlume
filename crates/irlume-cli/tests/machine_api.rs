@@ -30,6 +30,7 @@ fn version_json_is_one_machine_document() {
             "doctor-json",
             "login-status-json",
             "auth-test-events",
+            "auth-test-guidance",
             "login-plan-json",
             "login-transactions",
             "models-list-json",
@@ -143,8 +144,13 @@ fn machine_support_report_refuses_probe_without_creating_a_file() {
 /// should not have to parse NDJSON to discover it mis-invoked the command.
 #[test]
 fn auth_test_refusals_are_one_document_not_a_stream() {
-    let cases: [(&[&str], &str); 3] = [
+    let cases: [(&[&str], &str); 5] = [
         (&["auth", "test"], "usage-error"),
+        (&["auth", "test", "--guidance"], "usage-error"),
+        (
+            &["auth", "test", "--events=jsonl", "--guidance", "--guidance"],
+            "usage-error",
+        ),
         (
             &["auth", "test", "--events=jsonl", "--contract", "9"],
             "unsupported-contract",
@@ -998,6 +1004,116 @@ fn an_unconfirmed_record_needs_the_acknowledgement() {
         "half applied\n"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auth_guidance_stream_accepts_legacy_and_guided_daemons() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+    for (index, (flag, replies, unexpected)) in [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some("\"Pong\"")),
+        (true, false, Some(r#"{"AuthGuidance":"Clear"}"#)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir =
+            std::env::temp_dir().join(format!("irlume-guidance-{}-{index}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_irlume"));
+        cmd.args(["auth", "test", "--events=jsonl", "--user", "fixture-user"])
+            .env("IRLUME_SOCKET", &socket)
+            .env("XDG_RUNTIME_DIR", &dir);
+        if flag {
+            cmd.arg("--guidance");
+        }
+        let output =
+            std::thread::scope(|s| {
+                let server = s.spawn(|| {
+                listener.set_nonblocking(true).unwrap();
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < until => {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => return None,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                if let Some(reply) = unexpected {
+                    writeln!(stream, "{reply}").unwrap();
+                } else {
+                    if replies {
+                        stream.write_all(b"{\"AuthGuidance\":\"LookTowardCamera\"}\n").unwrap();
+                        stream.write_all(b"{\"AuthGuidance\":\"Clear\"}\n").unwrap();
+                    }
+                    let result = serde_json::json!({"AuthResult": {
+                        "granted": true, "live": true, "reason": "private-detail", "score": 0.9123
+                    }});
+                    writeln!(stream, "{result}").unwrap();
+                }
+                Some(serde_json::from_str::<Value>(&line).unwrap())
+            });
+                let output = cmd.output().unwrap();
+                let req = server.join().unwrap();
+                std::fs::remove_dir_all(dir).unwrap();
+                assert_eq!(output.status.code(), Some(i32::from(unexpected.is_some())));
+                let req = req.unwrap();
+                assert_eq!(
+                    req["Authenticate"].get("guidance"),
+                    flag.then_some(&Value::Bool(true))
+                );
+                assert_eq!(req["Authenticate"]["service"], Value::Null);
+                assert!(listener.accept().is_err());
+                output
+            });
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        for private in ["fixture-user", "private-detail", "0.9123", "score"] {
+            assert!(!text.contains(private));
+        }
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(lines.len(), if replies { 5 } else { 3 });
+        for (i, event) in lines.iter().enumerate() {
+            assert_eq!(event["sequence"], i);
+            assert_eq!(event["operation_id"], lines[0]["operation_id"]);
+            assert_eq!(event["session_id"], lines[0]["session_id"]);
+            assert_eq!(event["terminal"], i == lines.len() - 1);
+        }
+        if replies {
+            assert_eq!(lines[2]["event"], "guidance");
+            assert_eq!(
+                lines[2]["data"],
+                serde_json::json!({"hint":"look-toward-camera"})
+            );
+            assert_eq!(lines[3]["event"], "guidance");
+            assert_eq!(lines[3]["data"], serde_json::json!({"hint":null}));
+        }
+        let last = lines.last().unwrap();
+        if unexpected.is_some() {
+            assert_eq!(last["event"], "error");
+            assert_eq!(last["error"]["code"], "protocol-error");
+            assert_eq!(last["error"]["retryable"], false);
+        } else {
+            assert_eq!(last["event"], "result");
+            assert_eq!(last["data"]["granted"], true);
+        }
+    }
 }
 
 /// Every published failure code is actionable; daemon prose stays private.

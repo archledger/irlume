@@ -159,6 +159,7 @@ mod split_authentication_gates {
     fn request(entry: Entry, user: &str) -> Request {
         match entry {
             Entry::Authenticate => Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user: user.into(),
                 service: None,

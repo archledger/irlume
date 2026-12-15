@@ -77,6 +77,10 @@ STREAMING_CAPABILITY_REFUSALS = {
         # would tell a consumer that frames were withheld by policy.
         (["auth", "test", "--events=jsonl", "--preview=ir-jpeg"], "usage-error"),
     ],
+    "auth-test-guidance": [
+        (["auth", "test", "--guidance"], "usage-error"),
+        (["auth", "test", "--events=jsonl", "--guidance", "--guidance"], "usage-error"),
+    ],
     "camera-diagnostics": [
         # Runs a bounded, gated capture through the daemon, so this script must
         # not invoke it for real. Accepting an events flag and dropping it would

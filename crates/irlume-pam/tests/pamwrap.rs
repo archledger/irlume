@@ -1691,6 +1691,7 @@ fn pamwrap_privileged_yes_prompts_once_and_attests_every_service() {
         assert!(matches!(pair[0], Request::Health));
         match &pair[1] {
             Request::Authenticate {
+                guidance: false,
                 structured_errors: false,
                 user,
                 service,

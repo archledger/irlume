@@ -1,5 +1,3 @@
-<!-- TODO: Remove the old docs/ copy after the published AUR irlume-git recipe uses docs/reference/. -->
-
 # Integrating with irlume
 
 For people writing a settings panel, an installer, a status widget, or anything

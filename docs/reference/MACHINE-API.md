@@ -1,5 +1,3 @@
-<!-- TODO: Remove the old docs/ copy after the published AUR irlume-git recipe uses docs/reference/. -->
-
 # Machine API
 
 `irlume` exposes a deliberately small, versioned JSON interface for desktop

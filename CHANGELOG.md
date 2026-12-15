@@ -22,6 +22,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Modularize `crates/irlume-cli/src/tui.rs` (13.5k -> 1.8k lines) into focused
+  sibling modules (`observations`, `diagnostics`, `workers`, `input`, `render`,
+  and `views/{overview,faces,devices,security}`) with zero behavior changes, and
+  widen the TUI camera-authority source test to scan every production module
+  under `src/tui/`.
+
 - Redesign the project banner (`docs/assets/banner.svg`,
   `docs/assets/banner-dark.svg`) and desktop application icon
   (`packaging/desktop/io.github.archledger.Irlume.svg`) with the path-outlined

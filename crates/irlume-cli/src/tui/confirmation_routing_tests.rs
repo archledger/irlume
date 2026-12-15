@@ -509,11 +509,46 @@ fn no_tui_code_path_enumerates_cameras_locally() {
     // outside tests. An instrumented run is the empirical half (strace
     // counted 12 node opens before this change, 0 after); this catches
     // a reintroduction at review time instead.
-    for (path, src) in [
-        ("tui.rs", include_str!("../tui.rs")),
-        ("tui/polling.rs", include_str!("polling.rs")),
-    ] {
-        let body = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![src_root.join("tui.rs")];
+    let mut stack = vec![src_root.join("tui")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read src/tui") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if name.ends_with("_tests.rs") {
+                continue;
+            }
+            files.push(path);
+        }
+    }
+    assert!(
+        files.len() >= 15,
+        "expected every production TUI module to be scanned, got {}",
+        files.len()
+    );
+    for path in files {
+        let src = std::fs::read_to_string(&path).expect("read TUI source");
+        let end = [
+            src.find("\n#[cfg(test)]\nmod "),
+            src.find("\n#[cfg(test)]\npub(crate) mod "),
+            src.find("\nmod tests"),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(src.len());
+        let body = &src[..end];
         for banned in [
             "irlume_camera::discover_nodes",
             "irlume_camera::list_pairs",
@@ -525,7 +560,8 @@ fn no_tui_code_path_enumerates_cameras_locally() {
         ] {
             assert!(
                 !body.contains(banned),
-                "{path}: {banned} opens video nodes; the TUI must ask the daemon (#187)"
+                "{}: {banned} opens video nodes; the TUI must ask the daemon (#187)",
+                path.display()
             );
         }
     }

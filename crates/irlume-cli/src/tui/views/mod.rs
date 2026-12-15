@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Screen renderers for each section of `irlume tui`.
+
+mod devices;
+mod faces;
+mod overview;
+mod security;

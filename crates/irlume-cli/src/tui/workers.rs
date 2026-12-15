@@ -1,0 +1,2132 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Background async tasks, event loop, suspended root actions, IPC handoff, and enrollment workers.
+
+use super::*;
+
+impl App {
+    /// Run a daemon request on a worker thread, mapping its response to
+    /// (ok, message) with `map`. Result is logged + routed by `tag` in `poll`.
+    pub(super) fn start_async(
+        &mut self,
+        label: impl Into<String>,
+        tag: OpTag,
+        req: Request,
+        map: impl FnOnce(Response) -> (bool, String) + Send + 'static,
+    ) {
+        let req = match self.profile_generation {
+            Some(generation) => req.bind_profile_generation(generation),
+            None => req,
+        };
+        self.start_async_observed(label, tag, req, map);
+    }
+
+    pub(super) fn start_async_observed(
+        &mut self,
+        label: impl Into<String>,
+        tag: OpTag,
+        req: Request,
+        map: impl FnOnce(Response) -> (bool, String) + Send + 'static,
+    ) {
+        self.start_async_result(label, tag, req, move |result| {
+            result.map_or_else(|error| (false, error), map)
+        });
+    }
+
+    /// [`Self::start_async_observed`] for work whose message must also cover
+    /// a request that failed before any reply reached it.
+    pub(super) fn start_async_result(
+        &mut self,
+        label: impl Into<String>,
+        tag: OpTag,
+        req: Request,
+        map: impl FnOnce(Result<Response, String>) -> (bool, String) + Send + 'static,
+    ) {
+        let label = label.into();
+        self.log('→', format!("daemon: {label}\n{}", request_effect(&req)));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(map(crate::daemon_request_observed(&req)));
+        });
+        self.op = Some(Op { label, tag, rx });
+    }
+
+    /// `start_async` for work that is more than one request→map: the whole
+    /// closure runs on the worker thread. Exists for the token arm (#250),
+    /// where a `TokenSealed` reply must be followed by the keyring re-key,
+    /// which needs the password and user the plain fn-pointer mapper cannot
+    /// capture.
+    pub(super) fn start_async_task(
+        &mut self,
+        label: impl Into<String>,
+        tag: OpTag,
+        task: Box<dyn FnOnce() -> (bool, String) + Send>,
+    ) {
+        let label = label.into();
+        self.log('→', format!("daemon: {label}"));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(task());
+        });
+        self.op = Some(Op { label, tag, rx });
+    }
+
+    /// Start guided enrollment (new profile) or add-scan (`add` = existing name).
+    pub(super) fn start_enroll(&mut self, add: Option<String>) {
+        let resume = match &add {
+            Some(name) => ResumeEnroll::Add(name.clone()),
+            None => ResumeEnroll::New,
+        };
+        if !self.daemon_gate(resume) {
+            return;
+        }
+        let (profile, target) = match &add {
+            Some(name) => (name.clone(), ADD_SCANS),
+            None => (self.next_profile_name(), ENROLL_SCANS),
+        };
+        let user = self.user.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (st, pn, addc) = (stop.clone(), profile.clone(), add.clone());
+        let generation = self.profile_generation;
+        let viewfinder = !self.reduce_motion;
+        std::thread::spawn(move || {
+            enroll_worker_scoped(user, pn, addc, target, st, tx, generation, viewfinder)
+        });
+        self.log(
+            '→',
+            format!("guided enroll → '{profile}' ({target} scan(s))"),
+        );
+        self.enroll = Some(EnrollUi {
+            generation,
+            session_merge: None,
+            rx,
+            stop,
+            profile,
+            last: None,
+            viewfinder: None,
+            phase: EnrollmentPhase::default(),
+            capture_framing: None,
+            count: None,
+            stalled: None,
+            captured: 0,
+            target,
+            base: 0,
+            ambient_base: 0,
+        });
+        self.enrollment_result = None;
+    }
+
+    /// User confirmed the merge: keep the scan already added and, if the profile
+    /// still has room and more scans were requested, capture the rest via
+    /// AddScan targeting the resolved profile (never a new merge).
+    pub(super) fn confirm_enroll_merge(&mut self, mc: MergeConfirm) {
+        if mc.generation != self.profile_generation {
+            self.stale_saved_merge();
+            return;
+        }
+        self.log(
+            '·',
+            format!("adding these scans to '{}' (already your face)", mc.profile),
+        );
+        if mc.remaining == 0 {
+            self.log('✓', format!("scan added to '{}'", mc.profile));
+            self.refresh();
+            return;
+        }
+        let user = self.user.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (st, pn) = (stop.clone(), mc.profile.clone());
+        let add = Some(mc.profile.clone());
+        let base = mc.added_scans.len(); // the merged scan(s), for a continuous count
+        let ambient_base = mc.ambient_lit;
+        let generation = mc.generation;
+        let viewfinder = !self.reduce_motion;
+        std::thread::spawn(move || {
+            enroll_worker_scoped(user, pn, add, mc.remaining, st, tx, generation, viewfinder)
+        });
+        self.enroll = Some(EnrollUi {
+            generation,
+            session_merge: None,
+            rx,
+            stop,
+            profile: mc.profile,
+            last: None,
+            viewfinder: None,
+            phase: EnrollmentPhase::default(),
+            capture_framing: None,
+            count: None,
+            stalled: None,
+            captured: 0,
+            target: mc.remaining,
+            base,
+            ambient_base,
+        });
+        self.enrollment_result = None;
+    }
+
+    /// User declined the merge: remove the scan(s) scan 1 already added, so the
+    /// cancel leaves the existing profile exactly as it was.
+    pub(super) fn cancel_enroll_merge(&mut self, mc: MergeConfirm) {
+        if mc.generation != self.profile_generation {
+            self.stale_saved_merge();
+            return;
+        }
+        self.log(
+            '·',
+            format!(
+                "cancelled; removing the scan added to '{}' (a face can only own one profile)",
+                mc.profile
+            ),
+        );
+        // The split-protocol merge added exactly one scan (scan 1 was Enroll
+        // scans:1). Undo it async so a slow/wedged daemon can't hitch the UI,
+        // and so a delete failure surfaces instead of being silently ignored
+        // (which would leave the scan on the profile).
+        // The scan was saved before the user declined its continuation, so an
+        // undo that fails for any reason must say what to check: a daemon
+        // refusal, and a request that never reached the daemon.
+        const UNDO_UNCONFIRMED: &str =
+            ". The undo was not confirmed. Check Faces on the original backend before trying to remove the scan.";
+        let undo = |outcome: Result<Response, String>| {
+            let (ok, message) = outcome.map_or_else(|error| (false, error), map_confirm);
+            if ok {
+                (ok, message)
+            } else {
+                (false, format!("{message}{UNDO_UNCONFIRMED}"))
+            }
+        };
+        if let Some(scan) = mc.added_scans.into_iter().next() {
+            let req = Request::DeleteScan {
+                user: self.user.clone(),
+                profile: mc.profile,
+                scan,
+            };
+            let req = match mc.generation {
+                Some(generation) => req.bind_profile_generation(generation),
+                None => req,
+            };
+            self.start_async_result("(undo merge)", OpTag::Generic, req, undo);
+        } else {
+            self.refresh();
+        }
+    }
+
+    pub(super) fn stale_saved_merge(&mut self) {
+        self.set_error("The face store changed. No continuation or undo was sent. The scan was already saved on the original backend. To undo it, return to that backend, refresh Faces, and remove the saved scan there.");
+    }
+
+    pub(super) fn poll(&mut self) {
+        let now = self.now();
+        self.backend.poll(now);
+        self.poll_live_apps_and_cameras(now);
+        if let Some(result) = receive_finished(&self.qualification_load) {
+            self.qualification_load = None;
+            if self.freshness.cycle_mut(Worker::Qualification).finish(now) {
+                let value = result.ok().flatten();
+                self.freshness
+                    .observation_mut(Source::Qualification)
+                    .record(value.is_some(), now);
+                if let Some(value) = value {
+                    self.capture_mode = Some(value);
+                }
+            }
+        }
+        if let Some(result) = receive_finished(&self.light_load) {
+            self.light_load = None;
+            if self.freshness.cycle_mut(Worker::Light).finish(now) {
+                match result {
+                    Ok(light) => self.apply_light(light),
+                    Err(()) => {
+                        for source in [
+                            Source::Health,
+                            Source::Preferences,
+                            Source::Wallet,
+                            Source::Recovery,
+                        ] {
+                            self.freshness.observation_mut(source).record(false, now);
+                            self.clear_source(source);
+                        }
+                        self.log('!', "status refresh ended without a result; current status is unavailable. Refresh to retry.");
+                    }
+                }
+                self.run_checks();
+                self.recompute_visible();
+            }
+        }
+        if let Some(result) = receive_finished(&self.probes_load) {
+            self.probes_load = None;
+            if self.freshness.cycle_mut(Worker::Machine).finish(now) {
+                self.freshness
+                    .observation_mut(Source::Machine)
+                    .record(result.is_ok(), now);
+                match result {
+                    Ok(probes) => {
+                        self.freshness
+                            .observation_mut(Source::FingerprintReader)
+                            .record(probes.fp_present.is_some(), now);
+                        self.freshness
+                            .observation_mut(Source::Fingerprint)
+                            .record(probes.fp_enrollment_observed, now);
+                        self.probes = probes;
+                        self.probes_landed = true;
+                        self.recompute_checks();
+                    }
+                    Err(()) => {
+                        for source in [
+                            Source::Machine,
+                            Source::FingerprintReader,
+                            Source::Fingerprint,
+                        ] {
+                            self.freshness.observation_mut(source).record(false, now);
+                            self.clear_source(source);
+                        }
+                        self.log('!', "diagnostics refresh ended without a result; current checks are unavailable. Refresh to retry.");
+                    }
+                }
+            }
+        }
+        if let Some(result) = receive_finished(&self.keyring_load) {
+            self.keyring_load = None;
+            let queued = std::mem::take(&mut self.keyring_refresh_queued);
+            match result {
+                Ok((generation, reply)) if generation == self.keyring_generation => {
+                    self.keyring_drift = match reply {
+                        Ok(Response::KeyringInfo { drifted, .. }) => drifted,
+                        _ => None,
+                    };
+                    self.keyring_checked_at = Some(now);
+                    self.run_checks();
+                    self.recompute_visible();
+                }
+                Err(()) => {
+                    self.keyring_drift = None;
+                    self.log('!', "wallet check ended without a result; current PCR state is unavailable. Check again to retry.");
+                }
+                _ => {}
+            }
+            if queued {
+                self.refresh_keyring_diagnostic();
+            }
+        }
+        if let Some(result) = receive_finished(&self.attempts_load) {
+            self.attempts_load = None;
+            let current = self.freshness.cycle_mut(Worker::Attempts).finish(now);
+            let generation = self.freshness.cycle(Worker::Attempts).generation();
+            match result {
+                Ok((user, asked, reply)) if current && asked == generation && user == self.user => {
+                    let answered = reply != AttemptsReply::Unavailable;
+                    self.freshness
+                        .observation_mut(Source::Attempts)
+                        .record(answered, now);
+                    if answered {
+                        self.attempts = Some(reply);
+                    } else {
+                        self.clear_source(Source::Attempts);
+                    }
+                }
+                // Asked for another account or before an invalidation: never
+                // installed (ADR-0030 §6). `finish` already queued the
+                // replacement for an invalidated request; this queues it for
+                // an account change.
+                Ok(_) => {
+                    if current {
+                        self.freshness.cycle_mut(Worker::Attempts).invalidate();
+                    }
+                }
+                Err(()) => {
+                    if current {
+                        self.freshness
+                            .observation_mut(Source::Attempts)
+                            .record(false, now);
+                        self.clear_source(Source::Attempts);
+                        self.log('!', "last-attempt check ended without a result; the attempt record is unavailable. Refresh to retry.");
+                    }
+                }
+            }
+        }
+        if let Some(result) = receive_finished(&self.profiles_load) {
+            self.profiles_load = None;
+            if self.freshness.cycle_mut(Worker::Profiles).finish(now) {
+                let outcome = result.unwrap_or_else(|()| ProfilesOutcome::Transport("profile refresh ended without a result; current profiles are unavailable. Refresh to retry.".into()));
+                self.freshness
+                    .observation_mut(Source::Profiles)
+                    .record(matches!(&outcome, ProfilesOutcome::Loaded { .. }), now);
+                match outcome {
+                    ProfilesOutcome::Loaded {
+                        backend_generation,
+                        profiles,
+                        camera_groups,
+                        camera_store_error,
+                        primary_camera,
+                    } => {
+                        // Compared against the generation held before this reply,
+                        // not only while a listing is loaded: a backend switch
+                        // restarts the daemon, which clears the listing and parks
+                        // the selected row, and the next listing is another
+                        // store's. A stock host is the all-zero generation.
+                        let changed_generation = self.profile_generation.unwrap_or([0; 16])
+                            != backend_generation.unwrap_or([0; 16]);
+                        self.profile_generation = backend_generation;
+                        if changed_generation {
+                            self.selected_profile_identity = None;
+                            self.faces_expanded.clear();
+                            self.faces_expanded_parked = None;
+                        }
+                        let selected = self.selected_profile_identity.take().or_else(|| {
+                            (self.profiles_loaded || !self.profiles.is_empty()).then(|| {
+                                if changed_generation {
+                                    None
+                                } else {
+                                    self.selected_profile_row()
+                                }
+                            })
+                        });
+                        // Another store's listing: a row index left in place would
+                        // act on whatever row now sits there.
+                        let selection_cleared =
+                            changed_generation || matches!(selected, Some(None));
+                        let selected = selected.flatten();
+                        self.profiles = profiles;
+                        self.camera_groups = camera_groups;
+                        self.camera_store_error = camera_store_error;
+                        self.primary_camera = primary_camera;
+                        // What was open stays open, by profile name, and
+                        // only for the account it was opened on.
+                        if let Some((user, expanded)) = self.faces_expanded_parked.take() {
+                            if user == self.user {
+                                self.faces_expanded.extend(expanded);
+                            }
+                        }
+                        let profiles = &self.profiles;
+                        self.faces_expanded
+                            .retain(|name| profiles.iter().any(|profile| profile.name == *name));
+                        // A reply that outlived an inventory change was
+                        // discarded above, so this one was correlated
+                        // under the current epoch.
+                        self.roles_epoch = self.camera_epoch.clone();
+                        if let Some(selected) = selected {
+                            self.sel = self.rows().iter().position(|row| self.face_row_id(*row) == selected).unwrap_or_else(|| {
+                                self.log('·', match selected {
+                                    FaceRowId::AddedCamera { .. } => "the selected added camera is no longer listed; select a row before acting",
+                                    _ => "the selected profile or scan was removed or renamed; select a row before acting",
+                                });
+                                self.rows().len()
+                            });
+                        }
+                        if selection_cleared {
+                            self.sel = self.rows().len();
+                        }
+                        self.enroll_error = None;
+                        self.profiles_loaded = true;
+                        if let Some(parked) = self.resume_new_enroll_on_load.take() {
+                            // Parked before any store was observed, the intent
+                            // names no store; otherwise it must be the same one.
+                            if self.screen != SC_PROFILES
+                                || self.dialog_open()
+                                || self.activity_history_open
+                                || self.more_actions.is_some()
+                                || self.sections.is_some()
+                                || self.op.is_some()
+                                || self.enroll.is_some()
+                            {
+                                // What the user opened in the gap wins; the
+                                // paused enrollment is dropped, not deferred.
+                                self.log('·', "paused enrollment not resumed: another page or action is open; begin enrollment again from Faces");
+                            } else if parked.is_none() || parked == self.profile_generation {
+                                self.begin_enroll();
+                            } else {
+                                self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
+                            }
+                        }
+                    }
+                    ProfilesOutcome::DaemonError(error) => {
+                        self.clear_source(Source::Profiles);
+                        self.enroll_error = Some(error);
+                        if self.resume_new_enroll_on_load.take().is_some() {
+                            self.log('·', "paused enrollment not resumed: the face list did not load; begin enrollment again from Faces");
+                        }
+                    }
+                    ProfilesOutcome::Transport(error) => {
+                        self.clear_source(Source::Profiles);
+                        self.enroll_error = None;
+                        self.log('·', format!("profile list not refreshed: {error}"));
+                        if self.resume_new_enroll_on_load.take().is_some() {
+                            self.log('·', "paused enrollment not resumed: the face list did not load; begin enrollment again from Faces");
+                        }
+                    }
+                }
+                self.recompute_checks();
+            }
+        }
+        if let Some(op) = &self.op {
+            let tag = op.tag;
+            let result = match op.rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let msg = format!("The {} task ended without a result. Its outcome is unknown; refresh status before retrying.", op.label);
+                    self.op = None;
+                    if matches!(tag, OpTag::Identify) {
+                        self.identify_result = Some((false, msg.clone()));
+                        self.identify_checked_at = Some(now);
+                    }
+                    self.set_error(msg);
+                    None
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some((ok, msg)) = result {
+                if ok {
+                    self.log('✓', msg.clone());
+                } else if !matches!(tag, OpTag::Identify) {
+                    self.set_error(msg.clone());
+                } else {
+                    self.log('·', msg.clone());
+                }
+                if matches!(tag, OpTag::Identify) {
+                    self.identify_result = Some((ok, msg));
+                    self.identify_checked_at = Some(now);
+                }
+                self.op = None;
+                self.refresh();
+            }
+        }
+        if let Some(e) = &self.enroll {
+            let target = e.target;
+            let generation = e.generation;
+            let continuing_saved_merge = e.base != 0;
+            let mut msgs = Vec::new();
+            let disconnected = loop {
+                match e.rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(mpsc::TryRecvError::Empty) => break false,
+                    Err(mpsc::TryRecvError::Disconnected) => break true,
+                }
+            };
+            let mut finished = false;
+            let mut merge: Option<MergeConfirm> = None;
+            for m in msgs {
+                match m {
+                    WMsg::SessionMerge(prompt) => {
+                        if let Some(e) = &mut self.enroll {
+                            e.profile = prompt.profile.clone();
+                            e.session_merge = Some(prompt);
+                            e.count = None;
+                            e.viewfinder = None;
+                            e.capture_framing = None;
+                        }
+                    }
+                    WMsg::Authorizing => {
+                        self.log('·', "approve the system authentication dialog if prompted");
+                        if let Some(e) = &mut self.enroll {
+                            e.phase = EnrollmentPhase::Authorizing;
+                            e.count = None;
+                            e.viewfinder = None;
+                            e.capture_framing = None;
+                            e.last = None;
+                            e.stalled = None;
+                        }
+                    }
+                    WMsg::CaptureStarted => {
+                        if let Some(e) = &mut self.enroll {
+                            e.phase = EnrollmentPhase::Capturing;
+                            e.count = None;
+                            e.capture_framing = None;
+                        }
+                    }
+                    WMsg::LegacyScanRequested => {
+                        if let Some(e) = &mut self.enroll {
+                            e.phase = EnrollmentPhase::LegacyScan;
+                            e.last = None;
+                            e.count = None;
+                            e.viewfinder = None;
+                            e.capture_framing = None;
+                        }
+                    }
+                    WMsg::CaptureFraming {
+                        position,
+                        sampled_mono_ms,
+                    } => {
+                        if let Some(e) = self.enroll.as_mut().filter(|e| {
+                            e.phase == EnrollmentPhase::Capturing && e.session_merge.is_none()
+                        }) {
+                            e.capture_framing = position
+                                .filter(|position| position.in_bounds())
+                                .filter(|_| {
+                                    irlume_common::enrollment_monotonic_ms().is_some_and(|now| {
+                                        irlume_common::enrollment_framing_is_fresh(
+                                            sampled_mono_ms,
+                                            now,
+                                        )
+                                    })
+                                })
+                                .map(|position| (position, sampled_mono_ms));
+                        }
+                    }
+                    WMsg::Cue {
+                        mut report,
+                        sampled_at,
+                    } => {
+                        if let Some(e) = &mut self.enroll {
+                            e.phase = EnrollmentPhase::Framing;
+                            e.capture_framing = None;
+                            let position = report
+                                .viewfinder
+                                .take()
+                                .filter(|p| report.face && p.in_bounds());
+                            e.last = Some((report, sampled_at));
+                            e.viewfinder = Some(ViewfinderSample {
+                                position,
+                                sampled_at,
+                            });
+                            e.count = None;
+                            e.stalled = None;
+                        }
+                    }
+                    WMsg::Viewfinder {
+                        position,
+                        sampled_at,
+                    } => {
+                        if let Some(e) = self
+                            .enroll
+                            .as_mut()
+                            .filter(|e| e.phase == EnrollmentPhase::Framing && e.count.is_some())
+                        {
+                            e.viewfinder = Some(ViewfinderSample {
+                                position: position.filter(|p| p.in_bounds()),
+                                sampled_at,
+                            });
+                        }
+                    }
+                    WMsg::Stall(err) => {
+                        if let Some(e) = &mut self.enroll {
+                            e.phase = EnrollmentPhase::Framing;
+                            e.stalled = Some(err);
+                            e.count = None;
+                            e.last = None;
+                            e.viewfinder = None;
+                            e.capture_framing = None;
+                        }
+                    }
+                    WMsg::Count(c) => {
+                        if let Some(e) = &mut self.enroll {
+                            e.count = Some(c);
+                        }
+                    }
+                    WMsg::Captured(n, t) => {
+                        let base = self.enroll.as_ref().map(|e| e.base).unwrap_or(0);
+                        if let Some(e) = &mut self.enroll {
+                            e.captured = n;
+                            e.target = t;
+                            e.phase = EnrollmentPhase::Capturing;
+                            e.count = None;
+                            e.viewfinder = None;
+                        }
+                        self.log(
+                            '✓',
+                            format!("{CAPTURED_SCAN_LOG_PREFIX}{}/{}", n + base, t + base),
+                        );
+                    }
+                    WMsg::Done { ambient_lit } => {
+                        self.enrollment_result = self
+                            .enroll
+                            .as_ref()
+                            .map(|e| e.result_view("Enrollment complete"));
+                        // Before the completion: the collapsed Activity strip
+                        // shows the newest entry, which stays the completion
+                        // or the ambient-light warning below.
+                        self.log(
+                            '·',
+                            "If face sign-in stops working, the Overview shows why.",
+                        );
+                        self.log('✓', "enrollment complete");
+                        let ambient_lit =
+                            ambient_lit + self.enroll.as_ref().map(|e| e.ambient_base).unwrap_or(0);
+                        if ambient_lit > 0 {
+                            self.log(
+                                '!',
+                                format!(
+                                    "{ambient_lit} scan(s) were lit mainly by the room, not \
+                                     provably by the IR emitter; dark-room login is unverified. \
+                                     Check it with the lights off: irlume identify"
+                                ),
+                            );
+                        }
+                        finished = true;
+                    }
+                    WMsg::Err(e) => {
+                        self.enrollment_result = self
+                            .enroll
+                            .as_ref()
+                            .map(|e| e.result_view("Enrollment failed"));
+                        let e = e.strip_prefix("hardware: ").unwrap_or(&e);
+                        if continuing_saved_merge {
+                            self.set_error(format!("Enrollment failed: {e}. Check Faces on the original backend for the scan saved before this continuation."));
+                        } else {
+                            self.set_error(format!("Enrollment failed: {e}"));
+                        }
+                        finished = true;
+                    }
+                    WMsg::Unknown(e) => {
+                        self.enrollment_result = self
+                            .enroll
+                            .as_ref()
+                            .map(|e| e.result_view("Enrollment outcome unknown"));
+                        if continuing_saved_merge {
+                            self.set_error(format!("{e}. Check Faces on the original backend for the scan saved before this continuation."));
+                        } else {
+                            self.set_error(e);
+                        }
+                        finished = true;
+                    }
+                    WMsg::MergePrompt {
+                        profile,
+                        room,
+                        added_scans,
+                        ambient_lit,
+                    } => {
+                        // The rest of the requested scans, capped at the room
+                        // the DAEMON reports for the loaded recognizer. It was
+                        // computed here from the profile's total scan count,
+                        // which is wrong since the limit became per-recognizer
+                        // (#290): a profile holding two models' templates
+                        // under-counted and the UI refused scans the daemon
+                        // would have accepted.
+                        //
+                        // A daemon older than 0.9.0 does not report room at
+                        // all. Treating that silence as zero offered no
+                        // continuation scans and silently under-enrolled, the
+                        // very failure #290 exists to prevent, in the window
+                        // every upgrade passes through between the package
+                        // swap and the daemon restart. Unknown means ask for
+                        // what the user wanted and let the daemon refuse what
+                        // it will; it is the authority either way.
+                        let rest = target.saturating_sub(1);
+                        let remaining = match room {
+                            Some(room) => rest.min(room),
+                            None => rest,
+                        };
+                        merge = Some(MergeConfirm {
+                            generation,
+                            profile,
+                            added_scans,
+                            remaining,
+                            ambient_lit: ambient_lit.unwrap_or(0),
+                        });
+                        finished = true; // the worker has ended; the modal takes over
+                    }
+                }
+            }
+            if disconnected && !finished {
+                if let Some(enrollment) = &self.enroll {
+                    enrollment.stop.store(true, Ordering::Relaxed);
+                    self.enrollment_result =
+                        Some(enrollment.result_view("Enrollment outcome unknown"));
+                }
+                self.set_error("The enrollment task ended without a result. Its outcome is unknown; refreshing saved profiles before you retry.");
+                finished = true;
+            }
+            if finished {
+                self.enroll = None;
+                self.enroll_merge = merge;
+                self.refresh();
+            }
+        }
+        self.expire_observations(now);
+    }
+
+    pub(super) fn main_loop(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+    ) -> std::io::Result<()> {
+        while !self.quit {
+            terminal.draw(|f| self.draw_window(f))?;
+            if event::poll(Duration::from_millis(100))? {
+                let input = event::read()?;
+                // Re-read dimensions at input time: a shrink between drawing
+                // and pressing Enter must not approve a hidden confirmation.
+                let size = terminal.size()?;
+                self.on_window_event(input, Rect::new(0, 0, size.width, size.height));
+            }
+            // Serve any pending single-instance handoff (navigate-only).
+            self.drain_handoff();
+            self.spin = (self.spin + 1) % SPIN.len();
+            self.poll();
+            self.refresh_due(self.now());
+            // Interactive flows that need a cooked terminal: tear down, run, re-enter.
+            if let Some(s) = self.suspend.take() {
+                let backend_switch = matches!(s, Suspend::BackendSwitch(_));
+                let _ = ratatui::crossterm::execute!(
+                    std::io::stdout(),
+                    ratatui::crossterm::event::DisableMouseCapture
+                );
+                ratatui::restore();
+                // Cooked terminal here: Ctrl-C raises SIGINT to the whole
+                // foreground group, and the TUI parent has the default (fatal)
+                // disposition. Install a no-op HANDLER around every suspended
+                // flow so the TUI survives an abort during the in-process arms
+                // too (fingerprint prompt, update, doctor, login status), not
+                // just the sudo_step ones. A caught signal is reset to the
+                // default across exec, so a child (sudo, dnf, the prompt) still
+                // gets SIGINT and is cancelled; only the parent is shielded.
+                extern "C" fn noop_sigint(_: libc::c_int) {}
+                // Cast through a fn pointer then a data pointer: a direct
+                // fn-item-to-integer cast trips clippy::fn_to_numeric_cast_any.
+                let handler =
+                    noop_sigint as extern "C" fn(libc::c_int) as *const () as libc::sighandler_t;
+                #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
+                let old_int = unsafe { libc::signal(libc::SIGINT, handler) };
+                self.run_suspended(s);
+                #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
+                unsafe {
+                    libc::signal(libc::SIGINT, old_int);
+                }
+                *terminal = ratatui::init();
+                if !self.mouse_select {
+                    let _ = ratatui::crossterm::execute!(
+                        std::io::stdout(),
+                        ratatui::crossterm::event::EnableMouseCapture
+                    );
+                }
+                terminal.clear()?;
+                self.refresh_after_suspend(backend_switch);
+                if backend_switch {
+                    continue;
+                }
+                // irlumed binds its socket only after loading the ONNX models;
+                // give a just-started daemon a bounded moment before judging.
+                if self.resume_enroll.is_some() && !self.daemon_up {
+                    for _ in 0..DAEMON_WAIT_TRIES {
+                        std::thread::sleep(Duration::from_millis(DAEMON_WAIT_POLL_MS));
+                        if matches!(crate::daemon_poll(&Request::Ping), Ok(Response::Pong)) {
+                            self.daemon_up = true;
+                            break;
+                        }
+                    }
+                }
+                self.resume_parked_enrollment();
+            }
+        }
+        if let Some(e) = &self.enroll {
+            e.stop.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// A parked enrollment resumes exactly once: only if the daemon now
+    /// answers (the fix worked); otherwise drop it; the error banner from
+    /// the failed sudo step explains what happened.
+    pub(super) fn resume_parked_enrollment(&mut self) {
+        if let Some(r) = self.resume_enroll.take() {
+            if self.daemon_up {
+                if matches!(r, ResumeEnroll::New) {
+                    // The name prompt binds the store the restarted daemon
+                    // lists, so it opens when that profile load lands (#1450).
+                    self.resume_new_enroll_on_load = Some(self.resume_enroll_generation.take());
+                    self.screen = SC_PROFILES;
+                    self.log('✓', "daemon is up; waiting for the face list");
+                } else if self.resume_enroll_generation.take() == self.profile_generation {
+                    self.screen = SC_PROFILES;
+                    self.log('✓', "daemon is up; continuing enrollment");
+                    match r {
+                        ResumeEnroll::New => self.begin_enroll(),
+                        ResumeEnroll::Add(p) => self.start_enroll(Some(p)),
+                        ResumeEnroll::Named(n) => self.start_enroll_named(n),
+                    }
+                } else {
+                    self.set_error("The face store changed while enrollment was paused. Refresh Faces and begin enrollment again.");
+                }
+            }
+        }
+    }
+
+    /// Terminal boundary: keep hidden controls inactive until this exact size
+    /// has been drawn. Internal page handlers retain their ordinary behavior.
+    pub(super) fn on_window_event(&mut self, input: Event, area: Rect) {
+        // Any user input cancels a pending launch deep link: from here on,
+        // the user owns the navigation.
+        self.launch_destination = None;
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        if !window_fits(area) || self.window_area.get() != Some(area) {
+            self.click_targets.borrow_mut().clear();
+            if let Event::Key(key) = input {
+                if key.kind == KeyEventKind::Press && !key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    match key.code {
+                        KeyCode::Char('q') => {
+                            if let Some(enrollment) = &self.enroll {
+                                enrollment.stop.store(true, Ordering::Relaxed);
+                            }
+                            self.quit = true;
+                        }
+                        KeyCode::Esc => {
+                            if let Some(enrollment) = &self.enroll {
+                                enrollment.stop.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
+        match input {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                // Ctrl-C must not alias to the page's ordinary c action.
+                if !(key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char(_)))
+                {
+                    self.on_key(key.code);
+                }
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.on_scroll(
+                    mouse.column,
+                    mouse.row,
+                    area,
+                    if mouse.kind == MouseEventKind::ScrollUp {
+                        -1
+                    } else {
+                        1
+                    },
+                ),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.on_click(mouse.column, mouse.row, area);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Flip mouse capture so the terminal's native selection (highlight +
+    /// copy) works while released. State survives suspend/resume.
+    pub(super) fn toggle_mouse(&mut self) {
+        self.mouse_select = !self.mouse_select;
+        let mut out = std::io::stdout();
+        if self.mouse_select {
+            let _ =
+                ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableMouseCapture);
+            self.log(
+                '·',
+                "mouse released: highlight + copy with your terminal as usual; [M] restores wheel scroll",
+            );
+        } else {
+            let _ =
+                ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableMouseCapture);
+            self.log('·', "mouse captured: the wheel scrolls the TUI again");
+        }
+    }
+
+    /// Absolute path to the running binary, for re-invoking ourselves as root
+    /// instead of whatever `irlume` PATH resolves to (a running TUI must not
+    /// shell out to a different, older installed build for its privileged half).
+    /// Falls back to the PATH name `irlume` when the path can't be resolved, or
+    /// when an in-session `update` replaced the binary and `/proc/self/exe` now
+    /// points at the unlinked inode (a "(deleted)" path that would fail to exec).
+    pub(super) fn self_exe() -> String {
+        std::env::current_exe()
+            .ok()
+            .filter(|p| p.exists())
+            .and_then(|p| p.to_str().map(String::from))
+            .filter(|s| !s.ends_with(" (deleted)"))
+            .unwrap_or_else(|| "irlume".to_string())
+    }
+
+    /// The command a privileged step runs: `sudo <args>` normally, but `<args>`
+    /// alone when the TUI is ALREADY root.
+    ///
+    /// A second `sudo` from a root process resets `SUDO_USER` to `root`, because
+    /// root is then the invoking user. Every per-user command resolves its target
+    /// from `SUDO_USER` (see `user_arg`), so nested privilege elevation silently
+    /// retargets every per-user step (enrol, keyring).
+    ///
+    /// Running the command directly when root keeps the OUTER sudo's
+    /// `SUDO_USER`, which names the person who started the TUI.
+    pub(super) fn privileged_cmd(args: &[&str], already_root: bool) -> std::process::Command {
+        if already_root {
+            let mut cmd = std::process::Command::new(args[0]);
+            cmd.args(&args[1..]);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new("sudo");
+            cmd.args(args);
+            cmd
+        }
+    }
+
+    /// Run a privileged command and report its exit outcome. Failure does not
+    /// prove rollback: a command can change state before exiting unsuccessfully.
+    /// Suspend-return refreshes diagnostics; refresh the app cache here too.
+    pub(super) fn sudo_step(&mut self, what: &str, args: &[&str]) {
+        // SAFETY: geteuid() reads the caller's own credentials and cannot fail.
+        let already_root = unsafe { libc::geteuid() } == 0;
+        self.sudo_step_as(what, args, already_root);
+    }
+
+    pub(super) fn sudo_step_as(&mut self, what: &str, args: &[&str], already_root: bool) {
+        let status = self.run_sudo_command(what, args, already_root);
+        if status.is_ok() {
+            // A child can change app policy before failing. Refresh after any
+            // exit, since the exit status alone says nothing about rollback.
+            self.preferences = None;
+            self.light_load = None; // discard observations begun before the mutation
+            self.refresh_heavy();
+        }
+        match status {
+            Ok(st) if st.success() => {
+                self.log('✓', format!("{what}: done"));
+            }
+            Ok(st) => {
+                // Without confirmed success, do not automatically continue a
+                // parked enrollment, even if the daemon may have started.
+                self.resume_enroll = None;
+                self.set_error(format!(
+                    "{what}: command did not complete ({st}); some changes may already be applied; \
+                     review its output and current status before retrying"
+                ));
+            }
+            Err(e) => {
+                self.resume_enroll = None;
+                self.set_error(format!("{what}: could not start command: {e}"));
+            }
+        }
+    }
+
+    pub(super) fn run_sudo_command(
+        &self,
+        what: &str,
+        args: &[&str],
+        already_root: bool,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        // Invoke OUR OWN binary as root, not whatever `irlume` PATH resolves
+        // to. Resolve the first "irlume" arg to the current exe; leave
+        // non-irlume commands (systemd-pcrlock, sh -c) as is.
+        let self_exe = Self::self_exe();
+        let resolved: Vec<String> = args
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| match (i, a) {
+                (0, "irlume") => self_exe.clone(),
+                _ => a.to_string(),
+            })
+            .collect();
+        let args: Vec<&str> = resolved.iter().map(String::as_str).collect();
+        eprintln!(
+            "\n{what}; running: {}{}…",
+            if already_root { "" } else { "sudo " },
+            args.join(" ")
+        );
+        // In the cooked terminal, Ctrl-C goes to the whole foreground group:
+        // a user aborting the CHILD (a sudo prompt, the models license flow)
+        // must not also kill the TUI. Ignore SIGINT here while the child runs;
+        // the child gets the default disposition back pre-exec so Ctrl-C still
+        // cancels IT. (Found live: Ctrl-C in the license prompt took the whole
+        // TUI down.)
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Self::privileged_cmd(&args, already_root);
+        #[cfg(test)]
+        if let Some(mock) = &self.mock_sudo_status {
+            return mock(&cmd);
+        }
+        // SAFETY: signal() is async-signal-safe; this runs in the forked child
+        // just before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
+        let old_int = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        let status = cmd.status();
+        #[expect(clippy::undocumented_unsafe_blocks, reason = "doc backlog")]
+        unsafe {
+            libc::signal(libc::SIGINT, old_int)
+        };
+        status
+    }
+
+    pub(super) fn refresh_after_suspend(&mut self, backend_switch: bool) {
+        if self.screen == SC_SETTINGS {
+            // Nothing polled while the terminal was handed over, so the tier
+            // drawn, or a read still running, can be minutes old: supersede
+            // it and read again, as entering the page does.
+            let now = self.now();
+            self.backend.tier_load = None;
+            self.backend.refresh_tier(now, true);
+        }
+        if backend_switch {
+            // The command may have left the daemon stopped. Refresh only
+            // passive status, and supersede reads from before terminal return.
+            let now = self.now();
+            let had_load = self.backend.load.is_some();
+            self.backend.refresh(now, true);
+            if had_load {
+                // If the old worker has already finished, replace it now;
+                // otherwise the normal poll replaces it when it finishes.
+                self.backend.poll(now);
+            }
+        } else {
+            self.refresh();
+        }
+    }
+
+    /// Run an interactive sub-flow outside the alt-screen via the CLI handlers
+    /// (no-echo passphrase / fprintd prompts), then wait for the user to return.
+    /// The arms that call a CLI handler returning `ExitCode` drop it
+    /// (`let _ =`): the handler prints its result, failures included, above
+    /// the Enter prompt below, and the TUI refreshes on return.
+    pub(super) fn run_suspended(&mut self, s: Suspend) {
+        self.run_suspended_action(s);
+        eprint!("\nPress Enter to return to the TUI… ");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+
+    pub(super) fn run_suspended_action(&mut self, s: Suspend) {
+        let none: [String; 0] = [];
+        // The account this TUI is managing, for the steps that act on ONE user.
+        // `irlume tui --user bob` shows bob everywhere and sends bob in every
+        // daemon request, but a step that shells out re-resolves its own subject
+        // from SUDO_USER/$USER, which names whoever launched the TUI: an admin
+        // managing bob could otherwise change their own enrolled fingerprints.
+        // Built here so every per-user arm passes the same target.
+        let for_user: [String; 2] = ["--user".to_string(), self.user.clone()];
+        // A local copy for the shell-out slices: `sudo_step` takes `&mut self`,
+        // so they cannot hold a borrow of `self.user` across the call.
+        let target = self.user.clone();
+        match s {
+            Suspend::TraceRecord => self.sudo_step(
+                "record a 60-second diagnostic trace",
+                &["irlume", "trace", "record", "--duration", "60s"],
+            ),
+            Suspend::MoreAction(invocation) => {
+                let args = invocation.args(&self.user);
+                if invocation.action.args == ["auth", "test", "--events=jsonl"] {
+                    println!("Look at the camera for the authentication test.");
+                    match actions::auth_test_feedback(
+                        std::process::Command::new(Self::self_exe())
+                            .args(&args)
+                            .output(),
+                    ) {
+                        Ok(true) => self.log('✓', "Face authentication succeeded."),
+                        Ok(false) => self.set_error(
+                            "Face authentication did not succeed. You can retry the test.",
+                        ),
+                        Err(message) => self.set_error(message),
+                    }
+                } else if invocation.action.root {
+                    let mut command = vec!["irlume"];
+                    command.extend(args.iter().map(String::as_str));
+                    self.sudo_step(invocation.action.label, &command);
+                } else {
+                    // Exec our current build, with literal argument values. A
+                    // child gets normal Ctrl-C behavior while the TUI survives.
+                    let result = std::process::Command::new(Self::self_exe())
+                        .args(&args)
+                        .status();
+                    match result {
+                        Ok(status) if status.success() => self.log(
+                            '✓',
+                            format!(
+                                "{}: command completed; see the result above",
+                                invocation.action.label
+                            ),
+                        ),
+                        Ok(status) => self.set_error(format!(
+                            "{}: command failed or was cancelled ({status}); review its output",
+                            invocation.action.label
+                        )),
+                        Err(error) => self.set_error(format!(
+                            "{}: could not start: {error}",
+                            invocation.action.label
+                        )),
+                    }
+                }
+            }
+            Suspend::FingerprintAdd => {
+                let _ = crate::fingerprint::run(Some("add"), &for_user);
+            }
+            Suspend::LoginStatus => {
+                let _ = crate::pamwire::run(Some("status"), &none);
+            }
+            // Wire the login stack for the current method+tier (adds the keyring
+            // line where the DM needs it). Idempotent; runs as root.
+            Suspend::LoginEnable => self.sudo_step(
+                "wire the login stack",
+                &["irlume", "login", "enable", "--apply"],
+            ),
+            Suspend::SetCameras(rgb, ir, expected) => {
+                let guard =
+                    serde_json::to_string(&expected).expect("camera selection is serializable");
+                self.sudo_step(
+                    "switch the same connected camera pair",
+                    &[
+                        "irlume",
+                        "set-cameras",
+                        &rgb,
+                        &ir,
+                        "--expected-camera",
+                        &guard,
+                    ],
+                );
+            }
+            Suspend::IrSetup => self.sudo_step("enable the IR emitter", &["irlume", "ir-setup"]),
+            Suspend::CameraTune => self.sudo_step(
+                "measure simultaneous RGB+IR capture",
+                &["irlume", "camera-tune"],
+            ),
+            Suspend::BitwardenSetup => self.sudo_step(
+                "install Bitwarden's polkit action",
+                &["irlume", "bitwarden", "setup", "--apply"],
+            ),
+            Suspend::LoginEnableSudo => self.sudo_step(
+                "wire face-sudo (opt-in)",
+                &["irlume", "login", "enable", "--with-sudo", "--apply"],
+            ),
+            Suspend::LoginEnablePolkit => self.sudo_step(
+                "wire app prompts / polkit (opt-in)",
+                &["irlume", "login", "enable", "--with-polkit", "--apply"],
+            ),
+            Suspend::LoginDisable => self.sudo_step(
+                "un-wire face auth from PAM",
+                &["irlume", "login", "disable", "--apply"],
+            ),
+            Suspend::LoginReconcile => self.sudo_step(
+                "re-apply the login wiring",
+                &["irlume", "login", "reconcile"],
+            ),
+            Suspend::LogsDebug(on) => self.sudo_step(
+                if on {
+                    "turn daemon debug logging ON"
+                } else {
+                    "turn daemon debug logging OFF"
+                },
+                &["irlume", "logs", "debug", if on { "on" } else { "off" }],
+            ),
+            Suspend::FingerprintVerify => {
+                let _ = crate::fingerprint::run(Some("verify"), &for_user);
+            }
+            Suspend::FingerprintEnable => self.sudo_step(
+                "enable fingerprint login",
+                &["irlume", "fingerprint", "enable", "--user", &target],
+            ),
+            Suspend::FingerprintDisable => self.sudo_step(
+                "disable fingerprint for login",
+                &["irlume", "fingerprint", "disable", "--user", &target],
+            ),
+            Suspend::FingerprintReset => self.sudo_step(
+                "delete ALL enrolled fingerprints",
+                &["irlume", "fingerprint", "reset", "--user", &target],
+            ),
+            Suspend::Update => {
+                let _ = crate::commands::update(&none);
+            }
+            Suspend::Diag => {
+                let _ = crate::commands::diag(&["--user".to_string(), self.user.clone()]);
+            }
+            Suspend::Doctor => {
+                // The TUI already knows its target account; pass it so doctor
+                // reports on the same user the rest of the screen does.
+                let _ = crate::doctor(&["--user".to_string(), self.user.clone()]);
+            }
+            Suspend::DoctorAsRoot => self.sudo_step(
+                "run the full diagnostics as administrator",
+                &["irlume", "doctor", "--user", &target],
+            ),
+            Suspend::SupportReport => match crate::support_report::create_read_only_default() {
+                Ok((path, who)) => {
+                    // Print on the SUSPENDED terminal too: the report lands in
+                    // the TUI's working directory, and a success line buried in
+                    // the Activity log read as "nothing happened" (user report
+                    // 2026-08-23: "[s] seems to not work"). Absolute path so
+                    // the file is findable from wherever the TUI was launched,
+                    // with the running account's home shown as `~`.
+                    let absolute = std::fs::canonicalize(&path).unwrap_or(path);
+                    let (printed, logged) = support_report_created(
+                        &absolute,
+                        &crate::where_to_report::display_homes(),
+                        who,
+                    );
+                    print!("{printed}");
+                    self.log('✓', logged);
+                }
+                Err(error) => {
+                    println!("Support report FAILED: {error}");
+                    self.set_error(format!("support report: {error}"));
+                }
+            },
+            Suspend::PcrlockMakePolicy => self.sudo_step(
+                "refresh the pcrlock policy (re-predict the boot measurements)",
+                &["systemd-pcrlock", "make-policy"],
+            ),
+            Suspend::FaceSensorPolicy(ir_only) => self.sudo_step(
+                if ir_only {
+                    "enable experimental IR-only"
+                } else {
+                    "restore dual-camera authentication"
+                },
+                if ir_only {
+                    &["irlume", "auth", "sensor", "ir-only", "--yes"]
+                } else {
+                    &["irlume", "auth", "sensor", "dual"]
+                },
+            ),
+            Suspend::BackendSwitch(target) => {
+                let status = self.run_sudo_command(
+                    "change the machine-wide inference backend",
+                    &actions::backend_set_args(target),
+                    crate::is_root(),
+                );
+                match status {
+                    Ok(status) if status.success() => {
+                        self.log('✓', "Backend command finished; checking current status.");
+                    }
+                    Ok(status) => self.set_error(format!(
+                        "Backend command did not complete ({status}). The selection may have changed. Review its output and current status before retrying. If approval failed, ask an administrator to use the matching CLI."
+                    )),
+                    Err(error) => self.set_error(format!(
+                        "Could not start the backend command: {error}. {}",
+                        BackendPreferences::ADMIN_HELP
+                    )),
+                }
+            }
+            Suspend::PrivilegedConsent(required) => self.sudo_step(
+                if required {
+                    "require confirmation for privileged face authentication"
+                } else {
+                    "enable hands-free privileged face authentication"
+                },
+                if required {
+                    &["irlume", "auth", "consent", "required"]
+                } else {
+                    &["irlume", "auth", "consent", "hands-free", "--yes"]
+                },
+            ),
+            Suspend::Biopolicy(on) => self.sudo_step(
+                if on {
+                    "enable the biopolicy gate"
+                } else {
+                    "disable the biopolicy gate"
+                },
+                &["irlume", "biopolicy", if on { "on" } else { "off" }],
+            ),
+            Suspend::SelfTestLiveness => self.sudo_step(
+                "run the IR liveness self-test",
+                &["irlume", "selftest", "liveness"],
+            ),
+            Suspend::Logs => self.sudo_step("show the face-auth journal", &["irlume", "logs"]),
+            // The TUI already double-confirmed, so pass --yes; the CLI still
+            // does the teardown (un-wire PAM, stop daemon, wipe data) as root
+            // and prints the package-removal command.
+            Suspend::Uninstall => {
+                self.sudo_step("uninstall irlume", &["irlume", "uninstall", "--yes"]);
+                self.quit = true; // irlume is being removed; leave the TUI after
+            }
+            // enable + restart: `enable` makes the unit survive reboots (fresh
+            // installs ship disabled under distro preset policy) and `restart`
+            // also revives an enabled-but-wedged daemon; either alone misses a case.
+            Suspend::RestartDaemon => self.sudo_step(
+                "enable + start irlumed",
+                &[
+                    "sh",
+                    "-c",
+                    "systemctl enable irlumed; systemctl restart irlumed",
+                ],
+            ),
+            // Restarting may clear a claim error, but also interrupts active
+            // fingerprint sessions. The confirmation explains that effect.
+            Suspend::RestartFprintd => self.sudo_step(
+                "restart fprintd (interrupt fingerprint sessions)",
+                &[
+                    "sh",
+                    "-c",
+                    "systemctl restart fprintd 2>/dev/null || pkill fprintd",
+                ],
+            ),
+            // `selinux load` does the whole job: semodule -i, try-restart, and
+            // the restorecon that actually settles the label. The old command
+            // here appended its own `systemctl restart irlumed`, which under
+            // socket activation relabels nothing (systemd owns the socket file
+            // and a service restart never recreates it), so the step reported
+            // done while the row stayed red.
+            Suspend::SelinuxLoad => {
+                // sudo_step resolves the leading "irlume" to the running
+                // binary, so the rpm-path .pp lookup this build ships is the
+                // one that runs, not an older PATH `irlume`.
+                self.sudo_step(
+                    "load the SELinux module + relabel the socket",
+                    &["irlume", "selinux", "load"],
+                );
+            }
+        }
+    }
+
+    /// Serves pending handoff connections from the single-instance guard's
+    /// listener. One message per connection, navigate-only vocabulary,
+    /// same-uid peers only.
+    pub(super) fn drain_handoff(&mut self) {
+        let Some(listener) = self.handoff_listener.take() else {
+            return;
+        };
+        // Lazy so every install site (run, tests) needs no ordering
+        // agreement; repeated calls are cheap no-ops.
+        let _ = listener.set_nonblocking(true);
+        loop {
+            let Ok((stream, _)) = listener.accept() else {
+                break; // EWOULDBLOCK: nothing pending
+            };
+            self.serve_handoff(stream);
+        }
+        self.handoff_listener = Some(listener);
+    }
+
+    /// One accepted handoff connection: check the peer's credentials, read
+    /// one bounded message, navigate if it parses. Never errors: a bad or
+    /// unreadable peer is dropped, the TUI keeps running.
+    pub(super) fn serve_handoff(&mut self, mut stream: std::os::unix::net::UnixStream) {
+        use std::io::Read;
+        if !launch::stream_peer_is_self(&stream) {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(150)));
+        let mut buf = [0u8; 128];
+        let mut len = 0usize;
+        loop {
+            match stream.read(&mut buf[len..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    len += n;
+                    if len == buf.len() || buf[..len].contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let Ok(message) = std::str::from_utf8(&buf[..len]) else {
+            return;
+        };
+        match launch::parse_handoff(message) {
+            Some(launch::Navigation::Goto(screen)) => {
+                self.enter_screen(screen);
+                self.log(
+                    '·',
+                    format!(
+                        "another irlume launch switched to {}",
+                        launch::page_name(screen).unwrap_or("?")
+                    ),
+                );
+            }
+            Some(launch::Navigation::Focus) | None => {}
+        }
+    }
+}
+
+/// Describe the requested effect without formatting request fields. Activity
+/// records intent here; only the later response can establish an outcome.
+pub(super) fn request_effect(request: &Request) -> &'static str {
+    match request {
+        Request::BackendProfileMutation { mutation, .. } => request_effect(&mutation.clone().into_legacy_operation()),
+        Request::IdentifyFor { .. } => {
+            "Requests a camera capture and compares it with this account's enrolled faces only. This recognition test signs nothing in and does not change login wiring."
+        }
+        Request::SetupIrEmitter { dry_run: true } => {
+            "Inspects the IR emitter controls without applying their configuration."
+        }
+        Request::SetupIrEmitter { dry_run: false } => {
+            "Requests configuration of the camera's IR emitter controls."
+        }
+        Request::DeleteProfile { .. } => {
+            "Requests deletion of the selected face profile and its saved scans."
+        }
+        Request::DeleteScan { .. } => "Requests deletion of the selected saved face scan.",
+        Request::RemoveCameraGroup { .. } => {
+            "Requests removal of the selected added camera with its scans and calibration; the primary camera is unchanged."
+        }
+        Request::RenameProfile { .. } | Request::RenameScan { .. } => {
+            "Requests a new name for the selected saved profile or scan; no new capture."
+        }
+        Request::ForgetPassword { .. } => {
+            "Requests removal of the sealed wallet secret; wallet unlock will need its password."
+        }
+        Request::RecoverySetup { .. } => {
+            "Creates a passphrase-protected recovery backup for this account's template key."
+        }
+        Request::RecoveryRestore { .. } => {
+            "Restores the template key from its recovery backup and seals it to the current TPM state."
+        }
+        Request::RecoveryForget { .. } => {
+            "Requests removal of the recovery backup while keeping the current template key."
+        }
+        _ => "Requests an operation from the daemon. Waiting for its result.",
+    }
+}
+
+pub(super) fn unexpected_response() -> String {
+    "unexpected daemon response; the operation's result was not confirmed. Refresh status before retrying.".into()
+}
+
+pub(super) fn map_ok(resp: Response) -> (bool, String) {
+    match resp {
+        Response::Ok(m) => (true, m),
+        Response::Error(e) => (false, e),
+        _ => (false, unexpected_response()),
+    }
+}
+
+/// A recognition test's result in plain words (ADR-0030 §2): who matched,
+/// or the outcome and why nothing matched, in the Overview's words and from
+/// its one cause table. It never shows how the matcher measured: no score,
+/// no threshold.
+pub(super) fn map_identify(resp: Response) -> (bool, String) {
+    use irlume_common::{AttemptResult, OutcomeCause};
+    match resp {
+        // The account is the one the page shows; the profile names who.
+        Response::Identified {
+            user: Some(_),
+            profile,
+            ..
+        } => (
+            true,
+            match profile {
+                Some(profile) => format!("recognized: {profile}"),
+                None => "recognized".into(),
+            },
+        ),
+        // As the daemon files the same reply in the attempt record: a face
+        // verdict, or a cause this client cannot place, was a decision
+        // against a face, and so were the probe throttle and a face method
+        // that is not configured, which it decides before any camera. Any
+        // other cause stopped the test first: it did not complete.
+        Response::Identified { cause, .. } => {
+            let decided = matches!(
+                cause,
+                Some(OutcomeCause::RetryThrottled | OutcomeCause::MethodNotAvailable)
+            ) || !cause.is_some_and(OutcomeCause::is_operational);
+            let outcome = attempts::outcome(if decided {
+                AttemptResult::Refused
+            } else {
+                AttemptResult::Failed
+            });
+            (
+                false,
+                format!("{outcome}: {}", attempts::cause_phrase(cause)),
+            )
+        }
+        // What a daemon without `IdentifyFor` answers any unknown request.
+        Response::Error(e) if e == "bad request" => (
+            false,
+            "recognition test needs a newer irlumed; restart it after the upgrade".into(),
+        ),
+        // A daemon still loading its models answers in a login's words
+        // ("use your password") and files the test as not completed
+        // because it was still starting: the Overview's words for it.
+        Response::Error(e) if e.starts_with("irlumed is still starting") => (
+            false,
+            format!(
+                "{}: {}",
+                attempts::outcome(AttemptResult::Failed),
+                attempts::cause_phrase(Some(OutcomeCause::DaemonStarting))
+            ),
+        ),
+        // Any other refusal (the camera busy, the account not allowed) ran
+        // no test; the daemon's own words say why and when to retry.
+        Response::Error(e) => (
+            false,
+            format!("{}: {e}", attempts::outcome(AttemptResult::Failed)),
+        ),
+        _ => (false, unexpected_response()),
+    }
+}
+
+/// Removing an added camera (ADR-0024). The daemon names the group by the
+/// id it was sent (`group`), which is never shown (ADR-0030 §1.10): its
+/// acknowledgement and its "no such group" refusal (`protocol: no camera
+/// group '<id>' is enrolled` on the wire) read in the TUI's words, and any
+/// other refusal has the id replaced.
+pub(super) fn map_camera_removed(resp: Response, group: &str) -> (bool, String) {
+    match resp {
+        Response::Ok(_) => (
+            true,
+            "added camera removed with its scans and calibration; the primary camera is unchanged"
+                .into(),
+        ),
+        Response::Error(e) if e.contains("no camera group '") => (
+            false,
+            "that added camera is no longer enrolled; nothing was removed".into(),
+        ),
+        Response::Error(e) if group.is_empty() => (false, e),
+        Response::Error(e) => (
+            false,
+            e.replace(&format!("'{group}'"), "this added camera")
+                .replace(group, "this added camera"),
+        ),
+        _ => (false, unexpected_response()),
+    }
+}
+
+/// Confirm-flow ops (delete profile/scan, forget keyring/recovery). Delete and
+/// recovery-forget ack with `Ok`; keyring-forget acks with `PasswordForgotten`.
+pub(super) fn map_confirm(resp: Response) -> (bool, String) {
+    match resp {
+        Response::Ok(m) => (true, m),
+        Response::PasswordForgotten => (
+            true,
+            "sealed keyring secret erased; keyring unlock disarmed".into(),
+        ),
+        Response::Error(e) => (false, e),
+        _ => (false, unexpected_response()),
+    }
+}
+
+/// The first prompt of a keyring arm. Off NixOS irlumed picks what is sealed,
+/// and one kind, a GNOME keyring token, has no disarm in this release, so the
+/// prompt says so before a password is typed, as `irlume keyring arm` and the
+/// `irlume setup` question do. On NixOS only the login password is sealed.
+pub(super) fn keyring_arm_prompt(nixos: bool) -> String {
+    const PASSWORD: &str = "Login password to seal (••):";
+    if nixos {
+        PASSWORD.into()
+    } else {
+        format!(
+            "A GNOME keyring token arm cannot be undone in this release: token disarm is \
+             unavailable.\n\n{PASSWORD}"
+        )
+    }
+}
+
+/// Arm the TPM-sealed login password (a slow op worth keeping off the UI thread).
+/// A keyring arm's result, with the sealed-storage guidance after a
+/// successful one, as `keyring arm` prints it ([`crate::seal_storage_advice`]).
+pub(super) fn with_seal_note(user: &str, (ok, msg): (bool, String)) -> (bool, String) {
+    if !ok {
+        return (ok, msg);
+    }
+    match crate::seal_storage_advice(user) {
+        Some(advice) => {
+            let label = if advice.warn { "Warning" } else { "Note" };
+            (ok, format!("{msg}. {label}: {}", advice.text))
+        }
+        None => (ok, msg),
+    }
+}
+
+pub(super) fn map_sealed(resp: Response) -> (bool, String) {
+    match resp {
+        Response::PasswordSealed => (true, "keyring armed".into()),
+        Response::Error(e) => (false, format!("arm failed: {e}")),
+        _ => (false, unexpected_response()),
+    }
+}
+
+/// One transport miss against the framing guide, counted toward
+/// [`GUIDE_MISS_LIMIT`]. Sends the stall (or the final give-up error) to the
+/// UI. Returns what the caller must do next.
+pub(super) fn guide_miss(
+    misses: &mut u32,
+    e: String,
+    send: &impl Fn(WMsg) -> bool,
+) -> GuideOutcome {
+    *misses += 1;
+    if *misses >= GUIDE_MISS_LIMIT {
+        let _ = send(WMsg::Err(format!(
+            "the camera guide never answered ({e}); this is not a \
+             detection result. Check: journalctl -u irlumed -n 50"
+        )));
+        return GuideOutcome::Halt;
+    }
+    if !send(WMsg::Stall(e)) {
+        return GuideOutcome::Halt;
+    }
+    GuideOutcome::Reframe
+}
+
+pub(super) enum GuideOutcome {
+    /// Well-framed streak held through the countdown: fire the capture.
+    Ready,
+    /// Framing drifted or a sample was missed (under the limit): re-frame.
+    /// The consecutive-miss counter lives with the SCAN, not this attempt,
+    /// so countdown misses cannot reset it by re-entering (Codex round on
+    /// #309: the re-entry reset made a flapping daemon loop forever).
+    Reframe,
+    /// Stop was requested, the UI hung up, or a fatal error was sent.
+    Halt,
+}
+
+pub(super) fn framing_direction(
+    report: &PositionReport,
+    position: FramingPosition,
+) -> Option<&'static str> {
+    if !report.face
+        || report.centered
+        || report.guidance != "Center your face in the frame"
+        || !position.in_bounds()
+        || position.size != 1
+    {
+        return None;
+    }
+    match framing_viewfinder::horizontal_offset(position) {
+        2.. => Some("Move slightly to your left"),
+        ..=-2 => Some("Move slightly to your right"),
+        _ => None,
+    }
+}
+
+/// Framing streak + 3-2-1 countdown for one capture attempt, over an
+/// injectable sampler so the miss/give-up state machine is testable without
+/// a daemon socket.
+pub(super) fn guide_until_capture(
+    user: &str,
+    stop: &AtomicBool,
+    send: &impl Fn(WMsg) -> bool,
+    sample: &mut impl FnMut(&Request) -> Result<Response, String>,
+    misses: &mut u32,
+) -> GuideOutcome {
+    // Framing loop: wait for a well-framed streak. Samples use a bounded
+    // budget: a guide that does not answer is a transport fact, not a
+    // framing fact, and must never leave the last cue on screen reading as
+    // a current biometric verdict (#309). A missed sample shows a visible
+    // "not answering" state; GUIDE_MISS_LIMIT consecutive misses (across
+    // framing AND countdown) end the enrollment saying so plainly.
+    let mut streak = 0u32;
+    let mut seen_viewfinder = false;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return GuideOutcome::Halt;
+        }
+        let result = sample(&Request::PositionSample {
+            user: Some(user.to_owned()),
+        });
+        // A blocking sample may finish after the UI has cancelled. Do not
+        // publish its cue or let it advance the countdown in that case.
+        if stop.load(Ordering::Relaxed) {
+            return GuideOutcome::Halt;
+        }
+        match result {
+            Ok(Response::Position(r)) => {
+                *misses = 0;
+                let good = r.well_framed;
+                seen_viewfinder |= r.face && r.viewfinder.is_some();
+                if !send(WMsg::Cue {
+                    report: r,
+                    sampled_at: Instant::now(),
+                }) {
+                    return GuideOutcome::Halt;
+                }
+                streak = if good { streak + 1 } else { 0 };
+                if streak >= GOOD_STREAK {
+                    break;
+                }
+            }
+            Ok(Response::Error(e)) => {
+                let _ = send(WMsg::Err(e));
+                return GuideOutcome::Halt;
+            }
+            // A response of the wrong type is a protocol break, not a cue to
+            // retry: swallowing it here would spin a tight request loop
+            // against a confused daemon.
+            Ok(_) => {
+                let _ = send(WMsg::Err(unexpected_response()));
+                return GuideOutcome::Halt;
+            }
+            Err(e) => {
+                streak = 0;
+                match guide_miss(misses, e, send) {
+                    GuideOutcome::Reframe => {} // stay in the framing loop
+                    halt => return halt,
+                }
+            }
+        }
+    }
+    // 3-2-1 countdown: re-verify framing at each beat (the poll lands
+    // just before the next beat / the capture). Drift off-angle aborts.
+    for c in (1..=3).rev() {
+        if stop.load(Ordering::Relaxed) {
+            return GuideOutcome::Halt;
+        }
+        if !send(WMsg::Count(c)) {
+            return GuideOutcome::Halt;
+        }
+        std::thread::sleep(Duration::from_millis(650));
+        if stop.load(Ordering::Relaxed) {
+            return GuideOutcome::Halt;
+        }
+        let result = sample(&Request::PositionSample {
+            user: Some(user.to_owned()),
+        });
+        if stop.load(Ordering::Relaxed) {
+            return GuideOutcome::Halt;
+        }
+        match result {
+            // Still framed: keep counting (don't send a Cue; that would
+            // clear the on-screen count). Only surface a cue on abort.
+            Ok(Response::Position(r)) if r.well_framed => {
+                *misses = 0;
+                let position = r.viewfinder.filter(|_| r.face);
+                seen_viewfinder |= position.is_some();
+                if seen_viewfinder
+                    && !send(WMsg::Viewfinder {
+                        position,
+                        sampled_at: Instant::now(),
+                    })
+                {
+                    return GuideOutcome::Halt;
+                }
+            }
+            Ok(Response::Position(r)) => {
+                *misses = 0;
+                let _ = send(WMsg::Cue {
+                    report: r,
+                    sampled_at: Instant::now(),
+                });
+                return GuideOutcome::Reframe;
+            }
+            Ok(Response::Error(e)) => {
+                let _ = send(WMsg::Err(e));
+                return GuideOutcome::Halt;
+            }
+            Ok(_) => {
+                let _ = send(WMsg::Err(unexpected_response()));
+                return GuideOutcome::Halt;
+            }
+            // A mid-countdown miss counts like any other: the counter
+            // survives the trip back through the framing loop.
+            Err(e) => match guide_miss(misses, e, send) {
+                GuideOutcome::Reframe => return GuideOutcome::Reframe,
+                halt => return halt,
+            },
+        }
+    }
+    GuideOutcome::Ready
+}
+
+pub(super) fn merge_confirmation_required(first_new_profile_scan: bool, created: bool) -> bool {
+    first_new_profile_scan && !created
+}
+
+pub(super) fn enrollment_position_sample(request: &Request) -> Result<Response, String> {
+    crate::daemon_sample(request).map(|mut response| {
+        if let Response::Position(report) = &mut response {
+            report.viewfinder = None;
+        }
+        response
+    })
+}
+
+/// One framing/countdown phase followed by one authorized batch connection.
+#[cfg(test)]
+pub(super) fn enroll_worker(
+    user: String,
+    profile: String,
+    add: Option<String>,
+    target: usize,
+    viewfinder: bool,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<WMsg>,
+) {
+    enroll_worker_scoped(user, profile, add, target, stop, tx, None, viewfinder);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the framing request joins the store generation"
+)]
+pub(super) fn enroll_worker_scoped(
+    user: String,
+    profile: String,
+    add: Option<String>,
+    target: usize,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<WMsg>,
+    generation: Option<[u8; 16]>,
+    viewfinder: bool,
+) {
+    use irlume_common::client::PositionSession;
+
+    let send = |m| tx.send(m).is_ok();
+    if generation.is_none() && !crate::profile_backend_record_absent() {
+        let _ = send(WMsg::Err(
+            "refresh face profiles before enrolling on this backend".into(),
+        ));
+        return;
+    }
+    let mut misses = 0;
+    let connect = if viewfinder {
+        PositionSession::connect_with_viewfinder
+    } else {
+        PositionSession::connect
+    };
+    let mut session = match connect(&user, &stop) {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = send(WMsg::Err(format!("camera guide could not start: {error}")));
+            return;
+        }
+    };
+    loop {
+        let mut sample = |request: &Request| match session.as_mut() {
+            Some(session) => Ok(match session.sample(&stop) {
+                Ok(mut report) => {
+                    if !viewfinder || !report.face {
+                        report.viewfinder = None;
+                    }
+                    Response::Position(report)
+                }
+                // An accepted session cannot safely resume through another
+                // connection after a framing, transport or deadline failure.
+                Err(error) => Response::Error(format!("camera guide stopped: {error}")),
+            }),
+            None => enrollment_position_sample(request),
+        };
+        match guide_until_capture(&user, &stop, &send, &mut sample, &mut misses) {
+            GuideOutcome::Ready => break,
+            GuideOutcome::Reframe => continue,
+            GuideOutcome::Halt => return,
+        }
+    }
+    // Await release, not just socket close: the daemon polls disconnects, so
+    // a second camera request could otherwise overtake release of this one.
+    if let Some(session) = session {
+        if let Err(error) = session.finish(&stop) {
+            let _ = send(WMsg::Err(format!("camera guide could not finish: {error}")));
+            return;
+        }
+    }
+    if stop.load(Ordering::Relaxed) || !send(WMsg::Authorizing) {
+        return;
+    }
+    let request = Request::EnrollmentSession {
+        user: user.clone(),
+        profile: Some(profile.clone()),
+        scans: target,
+        improve: add.is_some(),
+        viewfinder,
+    };
+    let request = match generation {
+        Some(generation) => request.bind_profile_generation(generation),
+        None => request,
+    };
+    let mut started = false;
+    let result = irlume_common::client::enrollment_session(&request, &stop, |event| {
+        match event {
+            irlume_common::EnrollmentEvent::Started => {
+                started = true;
+                if !send(WMsg::CaptureStarted) {
+                    return Err(std::io::Error::other("enrollment UI closed"));
+                }
+            }
+            irlume_common::EnrollmentEvent::Framing {
+                position,
+                sampled_mono_ms,
+            } => {
+                if viewfinder
+                    && started
+                    && !send(WMsg::CaptureFraming {
+                        position,
+                        sampled_mono_ms,
+                    })
+                {
+                    return Err(std::io::Error::other("enrollment UI closed"));
+                }
+            }
+            irlume_common::EnrollmentEvent::Progress { captured, target } => {
+                if !send(WMsg::Captured(captured, target)) {
+                    return Err(std::io::Error::other("enrollment UI closed"));
+                }
+            }
+            irlume_common::EnrollmentEvent::Merge { profile, remaining } => {
+                let (answer, reply) = mpsc::channel();
+                if !send(WMsg::SessionMerge(SessionMerge {
+                    profile,
+                    remaining,
+                    answer,
+                })) {
+                    return Err(std::io::Error::other("enrollment UI closed"));
+                }
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                loop {
+                    if stop.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::other("enrollment cancelled"));
+                    }
+                    match reply.recv_timeout(Duration::from_millis(100)) {
+                        Ok(accept) => return Ok(Some(accept)),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(std::io::Error::other("enrollment UI closed"));
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            }
+        }
+        Ok(None)
+    });
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    match result {
+        Ok(Response::Enrolled { ambient_lit, .. }) => {
+            let _ = send(WMsg::Done {
+                ambient_lit: ambient_lit.unwrap_or(0),
+            });
+        }
+        // The old daemon answers an unknown request with exactly "bad request".
+        // Only that pre-acceptance parse refusal permits the old path. Never repeat an accepted operation after a lost reply.
+        Ok(Response::Error(error))
+            if generation.is_none()
+                && !started
+                && error == "bad request"
+                && crate::profile_backend_record_absent() =>
+        {
+            let _ = send(WMsg::Stall("older daemon: using per-scan enrollment; update and restart irlumed for the faster flow".into()));
+            legacy_enroll_worker(user, profile, add, target, stop, tx);
+        }
+        Ok(Response::Error(error)) => {
+            let _ = send(WMsg::Err(if error == "bad request" {
+                "this operation needs a newer irlumed; restart it after the upgrade and list profiles again".into()
+            } else {
+                error
+            }));
+        }
+        Ok(_) => {
+            let _ = send(WMsg::Err(unexpected_response()));
+        }
+        Err(error) => {
+            let _ = send(WMsg::Unknown(format!(
+                "enrollment connection ended: {error}; refresh profiles before retrying"
+            )));
+        }
+    }
+}
+
+/// Guided-enroll worker: poll the framing guide, count down on a good streak,
+/// then capture, repeating until `target` scans. Streams cues to the UI.
+pub(super) fn legacy_enroll_worker(
+    user: String,
+    profile: String,
+    add: Option<String>,
+    target: usize,
+    stop: Arc<AtomicBool>,
+    tx: mpsc::Sender<WMsg>,
+) {
+    let send = |m: WMsg| tx.send(m).is_ok();
+    // Scans this worker added whose IR burst the room mostly lit (#312);
+    // summed across captures and reported once at Done.
+    let mut ambient_lit_total = 0usize;
+    for i in 0..target {
+        if !crate::profile_backend_record_absent() {
+            let _ = send(WMsg::Err(
+                "the face store changed; refresh profiles before enrolling again".into(),
+            ));
+            return;
+        }
+        // Consecutive guide misses for THIS scan, framing and countdown
+        // together; only a successful sample resets it.
+        let mut misses = 0u32;
+        // Retry this scan until it's captured while well-framed: a drift during
+        // the 3-2-1 aborts the countdown and re-frames instead of firing capture.
+        'scan: loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match guide_until_capture(
+                &user,
+                &stop,
+                &send,
+                &mut enrollment_position_sample,
+                &mut misses,
+            ) {
+                GuideOutcome::Ready => {}
+                GuideOutcome::Reframe => continue 'scan,
+                GuideOutcome::Halt => return,
+            }
+            // Capture: first scan of a NEW profile creates it; the rest append.
+            let first_new_profile_scan = i == 0 && add.is_none();
+            let req = if first_new_profile_scan {
+                Request::Enroll {
+                    user: user.clone(),
+                    profile: Some(profile.clone()),
+                    scans: Some(1),
+                    reset: false,
+                }
+            } else {
+                Request::AddScan {
+                    user: user.clone(),
+                    profile: profile.clone(),
+                    scans: None,
+                    // Every scan after the first arrives via AddScan, so
+                    // without the structured reply the #312 ambient-lit
+                    // count would cover only scan 1 (Codex round).
+                    report_enrollment: true,
+                }
+            };
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if !send(WMsg::LegacyScanRequested) {
+                return;
+            }
+            match irlume_common::client::request_cancellable(
+                &req,
+                std::time::Duration::from_secs(380),
+                &stop,
+            )
+            .map_err(|error| error.to_string())
+            {
+                // Scan 1 of a new-profile enroll matched an existing identity:
+                // the daemon merged it. Hand off to the UI to confirm before
+                // adding the rest; the worker ends here (the UI spawns a
+                // continuation on confirm, or undoes the scan on decline).
+                Ok(Response::Enrolled {
+                    created,
+                    profile: resolved,
+                    room,
+                    added_scans,
+                    ambient_lit,
+                    ..
+                }) if merge_confirmation_required(first_new_profile_scan, created) => {
+                    let _ = send(WMsg::MergePrompt {
+                        profile: resolved,
+                        room,
+                        added_scans,
+                        ambient_lit,
+                    });
+                    return;
+                }
+                // A brand-new profile (created) or an AddScan success.
+                Ok(Response::Enrolled { ambient_lit, .. }) => {
+                    ambient_lit_total += ambient_lit.unwrap_or(0);
+                    if !send(WMsg::Captured(i + 1, target)) {
+                        return;
+                    }
+                    break 'scan;
+                }
+                Ok(Response::Ok(_)) => {
+                    if !send(WMsg::Captured(i + 1, target)) {
+                        return;
+                    }
+                    break 'scan;
+                }
+                Ok(Response::Error(e)) => {
+                    let _ = send(WMsg::Err(e));
+                    return;
+                }
+                Ok(_) => {
+                    let _ = send(WMsg::Err(unexpected_response()));
+                    return;
+                }
+                Err(e) => {
+                    let _ = send(WMsg::Err(e));
+                    return;
+                }
+            }
+        }
+    }
+    let _ = send(WMsg::Done {
+        ambient_lit: ambient_lit_total,
+    });
+}

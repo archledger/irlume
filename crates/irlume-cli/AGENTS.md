@@ -1,9 +1,12 @@
 # AGENTS.md: irlume-cli
 
 The root [AGENTS.md](../../AGENTS.md) applies; this adds rules for the `irlume`
-CLI, TUI and machine API. `src/tui.rs` holds the TUI implementation (~13.3k lines;
-test-only hooks from about line 926), while its `mod tests` block includes the
-sibling `src/tui/*_tests.rs` suites: search for the names below.
+CLI, TUI and machine API. `src/tui.rs` holds core TUI state, types and the
+entrypoint (~1.8k lines; test-only hooks around `MockSudoStatus`); TUI logic is
+split across sibling modules (`src/tui/observations.rs`, `src/tui/diagnostics.rs`,
+`src/tui/workers.rs`, `src/tui/input.rs`, `src/tui/render.rs`, and
+`src/tui/views/`), while its `mod tests` block includes the sibling
+`src/tui/*_tests.rs` suites: search for the names below.
 
 ## CLI
 
@@ -96,7 +99,7 @@ where older pages break them.
   Diagnostics. Never show a score, threshold or similarity (section 5).
 - Rendering never opens a device or blocks: loads drain in `poll`, and daemon
   work goes through `start_async` or `start_async_task`, routed by `OpTag`.
-  Device text passes through `printable` (`src/tui.rs`); camera names arrive
+  Device text passes through `printable` (`src/tui/render.rs`); camera names arrive
   already cleaned by `irlume_camera::camera_display_name`.
 - Internal names differ from labels: `SC_WELCOME` Overview, `SC_REPAIR`
   Diagnostics, `SC_PROFILES` Faces, `SC_KEYRING` Password Wallet, `SC_PAM`

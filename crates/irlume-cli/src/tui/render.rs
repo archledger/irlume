@@ -1,0 +1,1985 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! TUI frame chrome, sidebar, modals, activity drawer, scrolling, and shared formatting helpers.
+
+use super::*;
+
+impl App {
+    pub(super) fn more_actions_rect(area: Rect) -> Rect {
+        let width = area.width.saturating_sub(2).min(100);
+        let height = area.height.saturating_sub(2).min(24);
+        Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        )
+    }
+
+    pub(super) fn draw_more_actions(&self, f: &mut Frame, query: &str, selected: usize) {
+        self.click_targets.borrow_mut().clear();
+        let rect = Self::more_actions_rect(f.area());
+        dim_backdrop(f, rect);
+        f.render_widget(Clear, rect);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" More actions ")
+            .padding(ratatui::widgets::Padding::horizontal(1))
+            .border_style(Style::new().fg(th().accent));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let rows = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(4),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+        f.render_widget(
+            Paragraph::new(format!(
+                "Search: {query}▏\nType to filter; click or arrows select; Open continues"
+            )),
+            rows[0],
+        );
+        let matches = actions::matching(query);
+        let [close, open] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .areas(rows[3]);
+        let button_count = if matches.is_empty() { 1 } else { 2 };
+        for (idx, (cell, label, key)) in [
+            (close, "[Esc] Close", KeyCode::Esc),
+            (open, "[Enter] Open", KeyCode::Enter),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if key == KeyCode::Enter && matches.is_empty() {
+                continue;
+            }
+            let button_w = u16::try_from(Line::raw(label).width()).unwrap_or(u16::MAX);
+            let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
+            f.render_widget(
+                Paragraph::new(label).style(dialog_button_style(idx, button_count)),
+                button,
+            );
+            self.hit(button, Click::DialogKey(key));
+        }
+        if matches.is_empty() {
+            f.render_widget(
+                Paragraph::new("No matching actions. Backspace to change the search."),
+                rows[1],
+            );
+            return;
+        }
+        let items: Vec<_> = matches.iter().map(|a| ListItem::new(a.label)).collect();
+        let mut state = ListState::default().with_selected(Some(selected));
+        f.render_stateful_widget(
+            List::new(items)
+                .highlight_style(selected_style())
+                .highlight_symbol("› "),
+            rows[1],
+            &mut state,
+        );
+        for (row, index) in (state.offset()..matches.len())
+            .take(rows[1].height as usize)
+            .enumerate()
+        {
+            self.hit(
+                Rect::new(rows[1].x, rows[1].y + row as u16, rows[1].width, 1),
+                Click::ActionRow(index),
+            );
+        }
+        if let Some(action) = matches.get(selected) {
+            f.render_widget(
+                Paragraph::new(format!("\n{}", action.description)).wrap(Wrap { trim: true }),
+                rows[2],
+            );
+        }
+    }
+
+    pub(super) fn sections_rect(area: Rect) -> Rect {
+        let width = area.width.saturating_sub(2).min(48);
+        let height = area.height.saturating_sub(2).min(16);
+        Rect::new(
+            area.x + area.width.saturating_sub(width) / 2,
+            area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        )
+    }
+
+    pub(super) fn draw_sections(&self, f: &mut Frame, selected: usize) {
+        self.click_targets.borrow_mut().clear();
+        let rect = Self::sections_rect(f.area());
+        dim_backdrop(f, rect);
+        f.render_widget(Clear, rect);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(" Choose section ")
+            .border_style(Style::new().fg(th().accent));
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let [list, controls] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        let items = self
+            .visible
+            .iter()
+            .map(|&screen| {
+                let mark = if screen == self.screen { "●" } else { " " };
+                let digit = section_digit(screen)
+                    .map(|d| format!("{d}  "))
+                    .unwrap_or_else(|| "   ".into());
+                ListItem::new(format!("{mark} {digit}{}", SCREENS[screen]))
+            })
+            .collect::<Vec<_>>();
+        let mut state = ListState::default().with_selected(Some(selected));
+        f.render_stateful_widget(
+            List::new(items)
+                .highlight_style(selected_style())
+                .highlight_symbol("› "),
+            list,
+            &mut state,
+        );
+        for (row, index) in (state.offset()..self.visible.len())
+            .take(list.height as usize)
+            .enumerate()
+        {
+            self.hit(
+                Rect::new(list.x, list.y + row as u16, list.width, 1),
+                Click::SectionRow(index),
+            );
+        }
+        let [close, open] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .areas(controls);
+        for (idx, (cell, label, key)) in [
+            (close, "[Esc] Close", KeyCode::Esc),
+            (open, "[Enter] Open", KeyCode::Enter),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button_w = u16::try_from(Line::raw(label).width()).unwrap_or(u16::MAX);
+            let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
+            f.render_widget(
+                Paragraph::new(label).style(dialog_button_style(idx, 2)),
+                button,
+            );
+            self.hit(button, Click::DialogKey(key));
+        }
+    }
+
+    pub(super) fn frame_rows(&self, area: Rect) -> [Rect; 5] {
+        let expanded = self.activity_open || self.act_scroll > 0 || self.op.is_some();
+        if expanded {
+            tui_rows_with_activity(area, ACTIVITY_EXPANDED_ROWS)
+        } else {
+            tui_rows(area)
+        }
+    }
+
+    /// Render only the resize notice below the supported terminal size.
+    pub(super) fn draw_window(&self, f: &mut Frame) {
+        let area = f.area();
+        self.window_area.set(Some(area));
+        self.click_targets.borrow_mut().clear();
+        if window_fits(area) {
+            self.draw(f);
+            return;
+        }
+        f.render_widget(Clear, area);
+        let mut lines = vec![
+            Line::styled("Window too small", Style::new().fg(th().warn).bold()),
+            Line::raw(""),
+            Line::raw(format!("Minimum: {MIN_WINDOW_COLS} × {MIN_WINDOW_ROWS}")),
+            Line::raw(format!("Current: {} × {}", area.width, area.height)),
+            Line::raw(""),
+            Line::raw("Enlarge the terminal to continue."),
+        ];
+        if self.enroll.is_some() {
+            lines.push(Line::raw("Esc: request enrollment cancellation"));
+        }
+        lines.push(Line::raw(if self.op.is_some() {
+            "q: exit (current task keeps running)"
+        } else {
+            "q: exit"
+        }));
+        let notice = Paragraph::new(lines).centered().wrap(Wrap { trim: false });
+        let rows = notice.line_count(area.width).min(usize::from(u16::MAX)) as u16;
+        let offset = area.height.saturating_sub(rows) / 2;
+        f.render_widget(
+            notice,
+            Rect::new(
+                area.x,
+                area.y.saturating_add(offset),
+                area.width,
+                area.height.saturating_sub(offset),
+            ),
+        );
+    }
+
+    pub(super) fn draw(&self, f: &mut Frame) {
+        self.click_targets.borrow_mut().clear();
+        if self.activity_history_open && !self.dialog_open() {
+            self.draw_activity_history(f);
+            return;
+        }
+        let [header, hint, body, activity, footer] = self.frame_rows(f.area());
+        self.draw_header(f, header);
+        self.draw_hint(f, hint);
+        // Redesign: the body splits into a settings-app sidebar and the content
+        // pane on a roomy terminal, collapsing to full-width content below
+        // SIDEBAR_MIN_COLS (login greeters / TTYs / SSH at 80). Arrows/Tab and
+        // sidebar clicks both drive `self.screen`; `body_split` is shared with
+        // `on_click` so a click lands on exactly the row the eye sees.
+        if self.is_first_run() {
+            // A not-yet-enrolled user gets a focused front door: one screen, one
+            // action, no 12-item sidebar to parse. Tab or [v] leaves it.
+            self.draw_firstrun(f, body);
+        } else {
+            let (sidebar, content) = self.body_split(body);
+            if let Some(sb) = sidebar {
+                self.draw_sidebar(f, sb);
+            }
+            // `draw_content` already frames each screen in its own titled card,
+            // so the content pane needs no extra border here.
+            self.draw_content(f, content);
+        }
+        self.draw_activity(f, activity);
+        self.draw_footer(f, footer);
+        if let Some(err) = &self.error {
+            self.error_modal(f, err);
+        } else if let Some((prompt, buf, pending)) = &self.input {
+            let shown = if pending.masked() {
+                "•".repeat(buf.chars().count())
+            } else {
+                buf.clone()
+            };
+            // Prompt in the wrapping body (a long name/prompt would truncate as a
+            // border title); the typed field on its own line below it.
+            let prompt = self.webcam_setup_copy(matches!(pending, Pending::EnrollName), prompt);
+            self.modal(
+                f,
+                "Input",
+                &format!("{prompt}\n\n{shown}▏"),
+                &[
+                    ("[Esc] Cancel", KeyCode::Esc),
+                    ("[Enter] Continue", KeyCode::Enter),
+                ],
+            );
+        } else if let Some((what, verb, act)) = &self.confirm {
+            // Question in the body so a long target name isn't clipped by the
+            // single-line border title.
+            let face_setup = match act {
+                ConfirmAct::Sus(
+                    Suspend::LoginEnable | Suspend::LoginEnableSudo | Suspend::LoginEnablePolkit,
+                ) => true,
+                ConfirmAct::Sus(Suspend::MoreAction(invocation)) => matches!(
+                    invocation.action.args,
+                    ["enroll"]
+                        | ["enroll", "--reset"]
+                        | ["login", "enable", "--with-sudo", "--with-polkit", "--apply"]
+                ),
+                _ => false,
+            };
+            let what = self.webcam_setup_copy(face_setup, what);
+            self.modal(
+                f,
+                "Confirm",
+                &what,
+                &[
+                    ("[Esc] Cancel", KeyCode::Esc),
+                    (&format!("[y] {verb}"), KeyCode::Char('y')),
+                ],
+            );
+        } else if let Some(prompt) = self.enroll.as_ref().and_then(|e| e.session_merge.as_ref()) {
+            self.modal(f, "Already enrolled", &format!(
+                "This capture matches '{}'. Improve Recognition for this person?\n\nNo scans have been saved. Continue with up to {} more scans, then save the completed capture.", prompt.profile, prompt.remaining), &[("[Esc] Cancel", KeyCode::Esc), ("[y] Continue", KeyCode::Char('y'))]);
+        } else if let Some(mc) = &self.enroll_merge {
+            // Keep the message in the wrapping body, not the border title (which
+            // is a single line clamped to the box width and would truncate).
+            let body = format!(
+                "This capture matches '{}' on this account. Improve Recognition for this person instead of creating another profile?\n\nOne scan has been added; [y] keeps it and captures up to {} more. [n]/Esc cancels and removes that scan.",
+                mc.profile, mc.remaining
+            );
+            self.modal(
+                f,
+                "Already enrolled",
+                &body,
+                &[
+                    ("[Esc] Cancel", KeyCode::Esc),
+                    ("[y] add scans", KeyCode::Char('y')),
+                ],
+            );
+        }
+        if self.live_overlay_visible() {
+            self.modal(
+                f,
+                "Current observations",
+                &self.live_details(),
+                &[("[Esc / F4] Close", KeyCode::Esc)],
+            );
+        }
+        // Tier two of the key-disclosure ladder; drawn last so it sits above
+        // everything except nothing (help is always answerable).
+        if let Some((query, selected)) = &self.more_actions {
+            self.draw_more_actions(f, query, *selected);
+        }
+        if self.show_help {
+            self.modal(
+                f,
+                "Keyboard and mouse",
+                &self.help_body(),
+                &[("[Esc] Close", KeyCode::Esc)],
+            );
+        }
+        if let Some(selected) = self.sections.filter(|_| self.error.is_none()) {
+            self.draw_sections(f, selected);
+        }
+    }
+
+    /// A red, dismissible error banner centred on screen.
+    pub(super) fn error_modal(&self, f: &mut Frame, msg: &str) {
+        self.modal(
+            f,
+            "⚠ Problem",
+            &format!("{msg}\n\n[Esc] dismiss · arrows scroll"),
+            &[("[Esc] Dismiss", KeyCode::Esc)],
+        );
+    }
+
+    /// A brand-new user (face camera present, nothing enrolled yet, sitting on
+    /// Welcome, no capture in flight) gets one focused screen with one action
+    /// instead of the full sidebar. Tab moves off Welcome and restores the
+    /// sidebar; `[v]` changes which technical sections Tab can reach.
+    /// Fingerprint-only / no-camera hosts keep the classic Welcome, whose wording
+    /// already adapts to their hardware.
+    pub(super) fn is_first_run(&self) -> bool {
+        self.enroll.is_none()
+            && self.enrollment_result.is_none()
+            && self.screen == SC_WELCOME
+            && self.caps.rgb
+            && self.enrolled_known() == Some(false)
+    }
+
+    /// The first-run front door: a single "scan your face" call to action, the
+    /// three steps of what happens, and the reassurance that the password never
+    /// stops working. Deliberately no sidebar — nothing to parse on run one.
+    pub(super) fn draw_firstrun(&self, f: &mut Frame, area: Rect) {
+        let raw_title = format!(
+            " Set up face unlock · daemon {} · F4 details ",
+            self.daemon_state_label()
+        );
+        let title = fit_border_title_with_f4(&raw_title, usize::from(area.width.saturating_sub(2)));
+        let hpad = if area.width >= 50 { 2 } else { 1 };
+        let block = Block::bordered()
+            .title(title.clone())
+            .title_bottom(if self.focused_action().is_some() {
+                " PgUp/Dn read · F6 back "
+            } else {
+                " F6 controls · wheel to read "
+            })
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(th().accent))
+            .padding(ratatui::widgets::Padding::new(
+                hpad,
+                hpad,
+                u16::from(area.height >= 8),
+                0,
+            ));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        self.hit_border_text(area, &title, "F4 details", Click::Key(KeyCode::F(4)));
+        let spacer = u16::from(inner.height >= 6);
+        let [button_area, _, guidance] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(spacer),
+            Constraint::Min(0),
+        ])
+        .areas(inner);
+        // The only primary action stays visible even with a one-line guidance
+        // viewport. Its hit region is the rendered button, not blank row space.
+        let button = Line::from(Span::styled(" [e] Scan my face ", th().chip));
+        let button_area = Rect::new(
+            button_area.x,
+            button_area.y,
+            button_area.width.min(button.width() as u16),
+            button_area.height,
+        );
+        f.render_widget(Paragraph::new(button), button_area);
+        self.hit(button_area, Click::Key(KeyCode::Char('e')));
+        let camera = if self.caps.ir_pair {
+            "Private, local enrollment with your RGB + infrared cameras."
+        } else {
+            "Private, local enrollment with your RGB camera."
+        };
+        let webcam_only = self.observed_webcam_only();
+        let mut lines = vec![Line::raw(camera)];
+        if webcam_only {
+            lines.extend(WEBCAM_ONLY_NOTICE.lines().map(Line::raw));
+        } else {
+            lines.push(Line::raw(
+                "Your password remains available during and after setup.",
+            ));
+        }
+        lines.extend([
+            Line::raw(""),
+            Line::raw("1  Look at the camera"),
+            Line::raw("2  Follow the cues"),
+            Line::raw(if webcam_only {
+                "3  Finish setup"
+            } else {
+                "3  Finish login setup"
+            }),
+            Line::raw(""),
+            Line::raw("F3 chooses a section; Tab goes to the next section."),
+            Line::raw("v shows or hides technical tools."),
+        ]);
+        self.draw_action_paragraph(f, guidance, lines, &[]);
+    }
+
+    /// The left navigation rail: the visible screens grouped Setup / System /
+    /// Advanced, current screen marked with an accent bar. This renders the same
+    /// `self.visible` / `self.screen` model the horizontal step-walk used, so
+    /// Tab and the arrows keep working unchanged.
+    /// The grouped rail as a flat row list. Shared by `draw_sidebar` (render)
+    /// and `on_click` (hit-testing) so the two never drift.
+    pub(super) fn sidebar_rows(&self) -> Vec<SidebarRow> {
+        let groups: [(&str, &[usize]); 3] = [
+            (
+                "Setup",
+                &[
+                    SC_WELCOME,
+                    SC_PROFILES,
+                    SC_FINGERPRINT,
+                    SC_KEYRING,
+                    SC_RECOVERY,
+                    SC_PAM,
+                ],
+            ),
+            ("System", &[SC_REPAIR, SC_CAMERAS]),
+            ("Advanced", &[SC_SETTINGS]),
+        ];
+        let mut rows: Vec<SidebarRow> = Vec::new();
+        for (name, members) in groups {
+            let shown = members.iter().copied().filter(|s| self.visible.contains(s));
+            let mut any = false;
+            for s in shown {
+                if !any {
+                    if !rows.is_empty() {
+                        rows.push(SidebarRow::Blank);
+                    }
+                    rows.push(SidebarRow::Group(name));
+                    any = true;
+                }
+                rows.push(SidebarRow::Nav(s));
+            }
+        }
+        rows
+    }
+
+    pub(super) fn sidebar_nav_label(&self, screen: usize) -> String {
+        if screen != SC_REPAIR {
+            return SCREENS[screen].to_string();
+        }
+        let mut issues = self
+            .repair
+            .iter()
+            .filter(|c| c.sev == Sev::Fail || c.sev == Sev::Warn)
+            .count();
+        if !self.daemon_up && issues == 0 {
+            issues = 1;
+        }
+        if issues == 0 {
+            SCREENS[screen].to_string()
+        } else {
+            format!("{}  {issues}", SCREENS[screen])
+        }
+    }
+
+    pub(super) fn draw_sidebar(&self, f: &mut Frame, area: Rect) {
+        let lines: Vec<Line> = self
+            .sidebar_rows()
+            .into_iter()
+            .map(|r| match r {
+                SidebarRow::Blank => Line::raw(""),
+                SidebarRow::Group(name) => Line::from(Span::styled(
+                    format!(" {name}"),
+                    Style::new().dim().add_modifier(Modifier::BOLD),
+                )),
+                SidebarRow::Nav(s) if s == self.screen => {
+                    let digit = section_digit(s)
+                        .map(|d| format!(" {d} "))
+                        .unwrap_or_else(|| " ".into());
+                    Line::from(vec![
+                        Span::styled("▎", Style::new().fg(th().accent)),
+                        Span::styled(digit, Style::new().dim()),
+                        Span::styled(
+                            self.sidebar_nav_label(s),
+                            Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+                        ),
+                    ])
+                }
+                SidebarRow::Nav(s) => {
+                    let prefix = section_digit(s)
+                        .map(|d| format!("  {d} "))
+                        .unwrap_or_else(|| "  ".into());
+                    Line::from(Span::styled(
+                        format!("{prefix}{}", self.sidebar_nav_label(s)),
+                        Style::new().dim(),
+                    ))
+                }
+            })
+            .collect();
+        let blk = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().dim());
+        let offset = self.sidebar_offset(blk.inner(area).height);
+        f.render_widget(
+            Paragraph::new(lines).scroll((offset as u16, 0)).block(blk),
+            area,
+        );
+    }
+
+    pub(super) fn sidebar_offset(&self, height: u16) -> usize {
+        let rows = self.sidebar_rows();
+        let selected = rows
+            .iter()
+            .position(|row| matches!(row, SidebarRow::Nav(screen) if *screen == self.screen))
+            .unwrap_or(0);
+        selected
+            .saturating_sub(usize::from(height.saturating_sub(1)))
+            .min(rows.len().saturating_sub(usize::from(height)))
+    }
+
+    /// Split the body area into (optional sidebar, content). Shared by `draw`
+    /// and `on_click`. Returns no sidebar on the first-run front door or a
+    /// narrow terminal, where the content takes the whole body.
+    pub(super) fn body_split(&self, body: Rect) -> (Option<Rect>, Rect) {
+        if self.is_first_run() || body.width < SIDEBAR_MIN_COLS {
+            return (None, body);
+        }
+        let [sidebar, content] =
+            Layout::horizontal([Constraint::Length(22), Constraint::Min(20)]).areas(body);
+        (Some(sidebar), content)
+    }
+
+    /// Record a clickable content region for this frame.
+    pub(super) fn hit(&self, rect: Rect, c: Click) {
+        self.click_targets.borrow_mut().push((rect, c));
+    }
+
+    /// Record a clickable region on a block's top border where `needle` appears
+    /// inside `title` (one column past the left corner).
+    pub(super) fn hit_border_text(&self, area: Rect, title: &str, needle: &str, click: Click) {
+        if area.height == 0 || area.width < 3 {
+            return;
+        }
+        let Some(index) = title.find(needle) else {
+            return;
+        };
+        let left = u16::try_from(Line::raw(&title[..index]).width()).unwrap_or(u16::MAX);
+        let width = u16::try_from(Line::raw(needle).width()).unwrap_or(u16::MAX);
+        let max_x = area.right().saturating_sub(1);
+        let x = area.x.saturating_add(1).saturating_add(left);
+        if x >= max_x {
+            return;
+        }
+        let rect = Rect::new(x, area.y, width.min(max_x.saturating_sub(x)), 1);
+        if !rect.is_empty() {
+            self.hit(rect, click);
+        }
+    }
+
+    pub(super) fn live_overlay_visible(&self) -> bool {
+        self.show_live
+            && self.error.is_none()
+            && self.input.is_none()
+            && self.confirm.is_none()
+            && self.enroll_merge.is_none()
+            && !self.show_help
+            && self
+                .enroll
+                .as_ref()
+                .is_none_or(|enroll| enroll.session_merge.is_none())
+    }
+
+    pub(super) fn daemon_ready_observed(&self) -> Option<bool> {
+        self.live
+            .as_ref()
+            .filter(|_| self.source_usable(Source::Live))
+            .filter(|live| {
+                live.tracking_available && live.stage != irlume_common::live::LiveStage::Unknown
+            })
+            .map(|live| live.stage == irlume_common::live::LiveStage::Ready)
+    }
+
+    pub(super) fn dialog_open(&self) -> bool {
+        self.error.is_some()
+            || self.input.is_some()
+            || self.confirm.is_some()
+            || self.enroll_merge.is_some()
+            || self.show_help
+            || self.show_live
+            || self
+                .enroll
+                .as_ref()
+                .is_some_and(|e| e.session_merge.is_some())
+    }
+
+    pub(super) fn enrollment_result_is_exposed(&self) -> bool {
+        self.enroll.is_none()
+            && !self.dialog_open()
+            && !self.activity_history_open
+            && self.more_actions.is_none()
+            && self.sections.is_none()
+    }
+
+    pub(super) fn draw_header(&self, f: &mut Frame, area: Rect) {
+        // Slim one-line title bar. On a wide terminal the sidebar shows position;
+        // on a narrow terminal a compact N/M location keeps orientation without
+        // presenting the persistent settings app as a wizard.
+        let mut left = vec![Span::styled(" irlume ", th().chip), Span::raw("  ")];
+        if (60..SIDEBAR_MIN_COLS).contains(&area.width) {
+            left.push(Span::styled(
+                format!(
+                    "{}/{} · ",
+                    self.visible
+                        .iter()
+                        .position(|&s| s == self.screen)
+                        .map_or(1, |p| p + 1),
+                    self.visible.len()
+                ),
+                Style::new().dim(),
+            ));
+        }
+        left.push(Span::styled(
+            SCREENS[self.screen],
+            Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+        ));
+        // Give the page title and Exit separate rectangles. A long account
+        // name must never overwrite either on a compact terminal.
+        let exit_span = Span::styled(" ✕ Exit (q) ", th().chip);
+        let exit_width = (exit_span.width() as u16).min(area.width);
+        let exit = Rect::new(
+            area.right().saturating_sub(exit_width),
+            area.y,
+            exit_width,
+            area.height,
+        );
+        let title = Line::from(left);
+        let remaining = area.width.saturating_sub(exit_width);
+        let account = if self.advanced {
+            format!("advanced (v) · {} ", self.user)
+        } else {
+            format!("{} ", self.user)
+        };
+        let account_width = (Span::raw(&account).width().min(u16::MAX as usize) as u16).min(
+            remaining
+                .saturating_sub((title.width().min(u16::MAX as usize) as u16).saturating_add(1)),
+        );
+        let title_area = Rect::new(
+            area.x,
+            area.y,
+            remaining.saturating_sub(account_width),
+            area.height,
+        );
+        let account_area = Rect::new(title_area.right(), area.y, account_width, area.height);
+        f.render_widget(Paragraph::new(title), title_area);
+        f.render_widget(
+            Paragraph::new(account)
+                .style(Style::new().dim())
+                .right_aligned(),
+            account_area,
+        );
+        f.render_widget(Paragraph::new(exit_span), exit);
+        self.hit(exit, Click::Key(KeyCode::Char('q')));
+    }
+
+    /// A single plain-language line under the header: what THIS tab is for and
+    /// the one thing to do here. The whole point is that a first-time user never
+    /// lands on a screen not knowing why they're there: no jargon, names the key.
+    pub(super) fn draw_hint(&self, f: &mut Frame, area: Rect) {
+        // During a capture the whole UI is about holding still; don't distract.
+        // Kept to ~72 chars so it never wraps off this single row on an 80-col
+        // terminal (the "  ℹ " prefix eats ~4). Each names the key to press.
+        //
+        // The four setup screens key their hint off observed state: a fixed
+        // "go configure this" line told a fully configured user to redo every
+        // step, which reads as "your setup did not take". Unknown state
+        // (daemon unreachable, sweep not landed) asserts neither direction;
+        // the tri-state rule the rest of this file follows.
+        let text = if self.enroll.is_some() {
+            "Follow the guide. Progress counts accepted scans."
+        } else {
+            match self.screen {
+                SC_WELCOME => match self.enrolled_known() {
+                    Some(true) => "Live status and the next recommended action.",
+                    Some(false) => "Set up face unlock while keeping password access available.",
+                    None => "Checking face authentication and system status.",
+                },
+                SC_REPAIR => "System health, clear explanations, and focused repairs.",
+                SC_CAMERAS => "The cameras your face can sign in with; names are for you, the USB identity is what is checked.",
+                SC_PROFILES => "Manage enrolled faces and improve recognition over time.",
+                SC_KEYRING => match self.keyring_armed {
+                    Some(true) => "Face or fingerprint login can open the password wallet.",
+                    Some(false) => "Connect biometric login to the password wallet.",
+                    None => "Checking password-wallet integration.",
+                },
+                SC_RECOVERY => match self.recovery.map(|r| r.recovery_set) {
+                    Some(true) => "A recovery passphrase protects access if the TPM seal changes.",
+                    Some(false) => "Add a recovery passphrase to protect the enrollment.",
+                    None => "Checking enrollment recovery.",
+                },
+                SC_FINGERPRINT => "Manage fingerprint as an optional companion unlock method.",
+                SC_PAM => match self.login_wired_known() {
+                    Some(true) => "Face authentication is connected to system login surfaces.",
+                    Some(false) => "Connect face authentication to login and the lock screen.",
+                    None => "Checking login, lock-screen, and application integration.",
+                },
+                SC_SETTINGS => "Security preferences and per-service consent behavior.",
+                SC_DONE => "Legacy setup summary; Overview now carries completion status.",
+                _ => "",
+            }
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                "  ℹ ",
+                Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(text, Style::new().fg(th().accent)),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+    }
+
+    pub(super) fn draw_content(&self, f: &mut Frame, area: Rect) {
+        let (screen, _, scroll, max) = self.page_view.get();
+        self.page_view.set((screen, Rect::default(), scroll, max));
+        let blk = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(th().accent))
+            // Breathing room (whitespace over chrome): content never touches
+            // the frame.
+            .padding(ratatui::widgets::Padding::new(
+                2,
+                2,
+                u16::from(area.height >= 6),
+                0,
+            ));
+        // During enrollment the observation caption gives way to the
+        // capture flow, but the daemon's state stays visible (ADR-0030
+        // §1.9): a daemon that stops mid-capture must not vanish from view.
+        let raw_obs_title = if self.enroll.is_none() {
+            self.page_observation()
+        } else {
+            format!(
+                " daemon {} · enrolling · F4 details ",
+                self.daemon_state_label()
+            )
+        };
+        let obs_title =
+            fit_border_title_with_f4(&raw_obs_title, usize::from(area.width.saturating_sub(2)));
+        let blk = blk.title(obs_title.clone());
+        let inner = blk.inner(area);
+        f.render_widget(blk.clone(), area);
+        self.hit_border_text(area, &obs_title, "F4 details", Click::Key(KeyCode::F(4)));
+        if self.enroll.is_some() {
+            self.draw_enroll(f, inner);
+            return;
+        }
+        if let Some(result) = &self.enrollment_result {
+            self.draw_enrollment_result(f, inner, result);
+            return;
+        }
+        match self.screen {
+            SC_WELCOME => self.draw_welcome(f, inner),
+            SC_REPAIR => self.draw_repair(f, inner),
+            SC_CAMERAS => self.draw_cameras(f, inner),
+            SC_PROFILES => self.draw_profiles(f, inner),
+            SC_KEYRING => self.draw_keyring(f, inner),
+            SC_RECOVERY => self.draw_recovery(f, inner),
+            SC_FINGERPRINT => self.draw_fingerprint(f, inner),
+            SC_PAM => self.draw_pam(f, inner),
+            SC_SETTINGS => self.draw_settings(f, inner),
+            _ => self.draw_done(f, inner),
+        }
+        let (screen, bounds, scroll, max) = self.page_view.get();
+        let has_viewport = screen == self.screen && !bounds.is_empty();
+        let scroll_cue = (has_viewport && max > 0).then(|| {
+            if scroll == 0 {
+                "▼ more below".to_string()
+            } else if scroll >= max {
+                "▲ more above".to_string()
+            } else {
+                let pct = ((u32::from(scroll) * 100) / u32::from(max.max(1))).clamp(1, 99);
+                format!("▲▼ {pct}%")
+            }
+        });
+        if let Some((_, label)) = self.focused_action() {
+            let action_title = format!(" Action: {label} ");
+            let inner_border_w = usize::from(area.width.saturating_sub(2));
+            let action_w = Line::raw(&action_title).width();
+            let right_hint = match (scroll_cue, has_viewport) {
+                (Some(cue), true) => format!(" {cue} · ↑↓ · Enter · PgUp/Dn "),
+                (None, true) => " ↑↓ · Enter · PgUp/Dn ".to_string(),
+                (_, false) => " ↑↓ · Enter · F6 back ".to_string(),
+            };
+            let blk = blk.title_bottom(action_title);
+            let blk = if action_w + 1 + Line::raw(&right_hint).width() <= inner_border_w {
+                blk.title_bottom(Line::raw(right_hint).right_aligned())
+            } else {
+                blk
+            };
+            f.render_widget(blk, area);
+        } else if let Some(cue) = scroll_cue {
+            f.render_widget(
+                blk.title_bottom(format!(" {cue} · Wheel scroll · F6 keyboard controls ")),
+                area,
+            );
+        }
+    }
+
+    pub(super) fn draw_action_paragraph(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        lines: Vec<Line<'_>>,
+        actions: &[(usize, KeyCode)],
+    ) {
+        let targets: Vec<PageTarget> = actions
+            .iter()
+            .map(|&(row, key)| PageTarget::whole(row, Click::Key(key)))
+            .collect();
+        self.draw_page_paragraph(f, area, lines, &targets, None);
+    }
+
+    /// A page's lines in one wrapped, scrolling paragraph: the page view
+    /// the wheel and PgUp/PgDn read. `targets` says what a click on a line
+    /// does: an action row's key, or selecting the list row the line
+    /// draws, over the whole line or, on a row that carries several
+    /// actions, over each action's own cells (ADR-0030 §1.4); other lines
+    /// never act. The F6-focused action is highlighted the same way, its
+    /// line or its cells. `reveal` is a line range (a selected row and what
+    /// it has open) to bring into view on this frame with the least
+    /// movement; a range taller than the page shows its start.
+    pub(super) fn draw_page_paragraph(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        lines: Vec<Line<'_>>,
+        targets: &[PageTarget],
+        reveal: Option<std::ops::Range<usize>>,
+    ) {
+        let heights: Vec<u16> = lines
+            .iter()
+            .map(|line| {
+                Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(area.width)
+                    .min(u16::MAX as usize) as u16
+            })
+            .collect();
+        let total = heights.iter().fold(0u16, |sum, h| sum.saturating_add(*h));
+        let max = total.saturating_sub(area.height);
+        let (screen, _, old_scroll, _) = self.page_view.get();
+        let mut scroll = if screen == self.screen {
+            old_scroll.min(max)
+        } else {
+            0
+        };
+        let row_of = |line: usize| {
+            heights
+                .iter()
+                .take(line)
+                .fold(0u16, |sum, height| sum.saturating_add(*height))
+        };
+        if let Some(range) = reveal {
+            let (start, end) = (row_of(range.start), row_of(range.end));
+            if start < scroll || end.saturating_sub(start) > area.height {
+                scroll = start;
+            } else if end > scroll.saturating_add(area.height) {
+                scroll = end.saturating_sub(area.height);
+            }
+            scroll = scroll.min(max);
+        }
+        let focused_key = self
+            .focused_action()
+            .and_then(|(key, _)| footer_keycode(key));
+        let focused = targets
+            .iter()
+            .find(|target| matches!(target.click, Click::Key(key) if Some(key) == focused_key));
+        let focused_row = focused.map(|target| target.line);
+        if self.action_reveal.replace(false) {
+            if let Some(row) = focused_row {
+                let start = heights
+                    .iter()
+                    .take(row)
+                    .fold(0u16, |sum, height| sum.saturating_add(*height));
+                let end = start.saturating_add(heights.get(row).copied().unwrap_or(1));
+                if start < scroll || end > scroll.saturating_add(area.height) {
+                    // Prioritize the beginning of a wrapped action even when
+                    // its explanation is taller than the whole viewport.
+                    scroll = if heights.get(row).copied().unwrap_or(0) > area.height {
+                        start
+                    } else {
+                        end.saturating_sub(area.height).min(start)
+                    }
+                    .min(max);
+                }
+            }
+        }
+        self.page_view.set((self.screen, area, scroll, max));
+        let mut offset = 0u16;
+        for (index, (line, height)) in lines.into_iter().zip(heights).enumerate() {
+            let end = offset.saturating_add(height);
+            let skipped = scroll.saturating_sub(offset);
+            let y = area.y.saturating_add(offset.saturating_sub(scroll));
+            if end > scroll && y < area.bottom() {
+                let rect = Rect::new(
+                    area.x,
+                    y,
+                    area.width,
+                    height.saturating_sub(skipped).min(area.bottom() - y),
+                );
+                let line = match focused.filter(|target| target.line == index) {
+                    // A row of several actions highlights only the focused
+                    // action's cells.
+                    Some(PageTarget {
+                        columns: Some(columns),
+                        ..
+                    }) => highlight_columns(line, *columns),
+                    Some(_) => line.style(selected_style()),
+                    None => line,
+                };
+                f.render_widget(
+                    Paragraph::new(line)
+                        .wrap(Wrap { trim: false })
+                        .scroll((skipped, 0)),
+                    rect,
+                );
+                for target in targets.iter().filter(|target| target.line == index) {
+                    match target.columns {
+                        None => self.hit(rect, target.click),
+                        // Cells are exact on a line drawn as one row, which
+                        // `push_action_row` keeps its shared rows to.
+                        Some((start, end)) if height == 1 && start < area.width => self.hit(
+                            Rect::new(
+                                area.x.saturating_add(start),
+                                rect.y,
+                                end.min(area.width).saturating_sub(start),
+                                1,
+                            ),
+                            target.click,
+                        ),
+                        Some(_) => {}
+                    }
+                }
+            }
+            offset = end;
+        }
+    }
+
+    /// Width of the right-hand details column on list pages (ADR-0030 §1.8).
+    pub(super) const DETAILS_COLUMN_WIDTH: u16 = 42;
+
+    /// Cameras rows keep their status column beside the details column
+    /// from here: 142 terminal columns with the sidebar (22) and the
+    /// content frame (6).
+    pub(super) const CAMERA_LIST_MIN_WIDTH: u16 = 72;
+
+    /// Diagnostics rows beside the details column: a 120-column terminal
+    /// leaves the content 92 columns with the sidebar open, 50 for the
+    /// rows and 42 for the column, the width ADR-0030 §1.8 names.
+    pub(super) const DIAGNOSTICS_LIST_MIN_WIDTH: u16 = 50;
+
+    /// Split a list page's content into the list and, when `area` holds
+    /// both `list_min` columns for the rows and the details column, a
+    /// right-hand details column (ADR-0030 §1.8). Each page passes what its
+    /// rows need, so the column appears only where the rows keep what they
+    /// must show.
+    pub(super) fn details_split(area: Rect, list_min: u16) -> (Rect, Option<Rect>) {
+        if area.width < list_min.saturating_add(Self::DETAILS_COLUMN_WIDTH) {
+            return (area, None);
+        }
+        let [list, details] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(Self::DETAILS_COLUMN_WIDTH),
+        ])
+        .areas(area);
+        (list, Some(details))
+    }
+
+    /// Draw a list page's details column (ADR-0030 §1.8): the selected
+    /// row's `lines`, wrapped behind a rule on the left, with the action
+    /// rows `actions` names clickable and the F6-focused one highlighted as
+    /// on the page. The column does not scroll: content taller than the
+    /// column ends in an ellipsis row (§1.7), and what Enter opens on the
+    /// page is the readable copy. Returns whether every action row, and
+    /// every row `required` names (a remedy with no key of its own), was
+    /// drawn whole, so the page can keep its own copy of one the column cut.
+    pub(super) fn draw_details_column(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        lines: Vec<Line<'_>>,
+        actions: &[(usize, KeyCode)],
+        required: &[usize],
+    ) -> bool {
+        let block = Block::new().borders(ratatui::widgets::Borders::LEFT);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let heights: Vec<u16> = lines
+            .iter()
+            .map(|line| {
+                Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(inner.width)
+                    .min(u16::MAX as usize) as u16
+            })
+            .collect();
+        let total = heights.iter().fold(0u16, |sum, h| sum.saturating_add(*h));
+        let room = if total <= inner.height || inner.height == 0 {
+            inner.height
+        } else {
+            // The last row says there is more; Enter opens it on the page.
+            let room = inner.height.saturating_sub(1);
+            f.render_widget(
+                Paragraph::new(Span::styled("  …", Style::new().dim())),
+                Rect::new(inner.x, inner.y.saturating_add(room), inner.width, 1),
+            );
+            room
+        };
+        let focused_key = self
+            .focused_action()
+            .and_then(|(key, _)| footer_keycode(key));
+        let mut whole = 0;
+        let mut required_whole = 0;
+        let mut used = 0u16;
+        for (index, (line, height)) in lines.into_iter().zip(heights).enumerate() {
+            if used >= room {
+                break;
+            }
+            let rect = Rect::new(
+                inner.x,
+                inner.y.saturating_add(used),
+                inner.width,
+                height.min(room - used),
+            );
+            let key = actions
+                .iter()
+                .find(|(row, _)| *row == index)
+                .map(|(_, key)| *key);
+            let line = if key.is_some() && key == focused_key {
+                line.style(selected_style())
+            } else {
+                line
+            };
+            f.render_widget(Paragraph::new(line).wrap(Wrap { trim: false }), rect);
+            // Only a whole action row acts: a cut one would click a fix
+            // whose words the column does not show.
+            if let Some(key) = key.filter(|_| rect.height == height) {
+                self.hit(rect, Click::Key(key));
+                whole += 1;
+            }
+            if required.contains(&index) && rect.height == height {
+                required_whole += 1;
+            }
+            used = used.saturating_add(rect.height);
+        }
+        whole == actions.len() && required_whole == required.len()
+    }
+
+    pub(super) fn draw_activity(&self, f: &mut Frame, area: Rect) {
+        let expanded = area.height >= ACTIVITY_EXPANDED_ROWS;
+        let scrolled = self.act_scroll > 0;
+        let spinner = if self.reduce_motion {
+            "·"
+        } else {
+            SPIN[self.spin]
+        };
+        let title = match (&self.op, expanded, scrolled) {
+            (Some(op), _, _) => format!(" Activity · {spinner} {}… ", op.label),
+            (None, true, true) => format!(
+                " Activity · ↑ history ({} up · PgDn/End to follow) ",
+                self.act_scroll
+            ),
+            (None, true, false) => {
+                " Activity · newest last · [A] collapse · [L] full history ".to_string()
+            }
+            (None, false, _) => " Session activity · [A] expand · [L] full history ".to_string(),
+        };
+        let history_button = title.find("[L]").map(|index| {
+            let left = u16::try_from(Line::raw(&title[..index]).width()).unwrap_or(u16::MAX);
+            Rect::new(area.x.saturating_add(1).saturating_add(left), area.y, 16, 1)
+                .intersection(area)
+        });
+        let blk = Block::bordered()
+            .title(title)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(if scrolled { th().accent } else { th().blue }));
+        let inner = blk.inner(area);
+        f.render_widget(blk, area);
+        // The collapsed strip is one large disclosure target. Once expanded,
+        // only its title row collapses it, leaving log text easy to select/copy.
+        let activity_target = if expanded {
+            Rect::new(area.x, area.y, area.width, 1)
+        } else {
+            area
+        };
+        if let Some(button) = history_button {
+            self.hit(button, Click::Key(KeyCode::Char('L')));
+        }
+        self.hit(activity_target, Click::Key(KeyCode::Char('A')));
+        // Detail text always opens a fully readable view; the title keeps the
+        // compact disclosure behavior. No normal screen action is dispatched.
+        self.hit(inner, Click::Key(KeyCode::Char('L')));
+        let h = inner.height as usize;
+        // Window ends `act_scroll` lines up from the newest entry.
+        // Designed empty state (HIG placeholders): say what will appear, not
+        // nothing.
+        if self.activity.is_empty() {
+            f.render_widget(
+                Paragraph::new("No actions recorded in this TUI session.")
+                    .style(Style::new().dim()),
+                inner,
+            );
+            return;
+        }
+        let end = self.activity.len().saturating_sub(self.act_scroll);
+        let start = end.saturating_sub(h);
+        let lines: Vec<Line> = self.activity[start..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, (g, message))| {
+                if !expanded
+                    && !scrolled
+                    && (self.enroll.is_some() || self.enrollment_result.is_some())
+                    && *g == '✓'
+                    && message.starts_with(CAPTURED_SCAN_LOG_PREFIX)
+                {
+                    return Line::raw("Scan progress is shown above.");
+                }
+                let gs = match g {
+                    '→' => Style::new().fg(th().accent),
+                    '✓' => Style::new().fg(th().ok),
+                    '✗' => Style::new().fg(th().err),
+                    _ => Style::new().dim(),
+                };
+                Line::styled(self.activity.summary(start + offset, inner.width), gs)
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    pub(super) fn draw_activity_history(&self, f: &mut Frame) {
+        let area = f.area();
+        f.render_widget(Clear, area);
+        let block = Block::bordered()
+            .title(" Session history · [F4] Current status ")
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(th().accent));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        self.hit(
+            Rect::new(
+                area.x.saturating_add(1),
+                area.y,
+                area.width.saturating_sub(2),
+                u16::from(area.height > 0),
+            ),
+            Click::DialogKey(KeyCode::F(4)),
+        );
+        let descriptions = [
+            "This TUI session: selected actions only; other apps and past sessions are not recorded. Status refreshes automatically query daemon, device and setup observations; camera enumeration may open devices. Setup/test actions can use the camera or TPM, or change configuration. Completion does not prove rollback or camera shutoff. F2 on the main screen opens history and diagnostic tools.",
+            "This TUI session only. Refreshes query devices; actions may use hardware or change settings. F2: history/diagnostics.",
+            "This TUI session. F2: tools.",
+        ];
+        // Shorten the explanation on small terminals, never the retained
+        // detail viewport. All entry text remains available through scrolling.
+        let scope = descriptions
+            .iter()
+            .copied()
+            .find(|text| {
+                Paragraph::new(*text)
+                    .wrap(Wrap { trim: false })
+                    .line_count(inner.width)
+                    <= usize::from((inner.height / 2).max(1))
+            })
+            .unwrap_or(descriptions[2]);
+        let scope_rows = Paragraph::new(scope)
+            .wrap(Wrap { trim: false })
+            .line_count(inner.width) as u16;
+        let [context, state, _separator, body, controls] = Layout::vertical([
+            Constraint::Length(scope_rows),
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        f.render_widget(
+            Paragraph::new(scope)
+                .wrap(Wrap { trim: false })
+                .style(Style::new().dim()),
+            context,
+        );
+        let status = if let Some(op) = &self.op {
+            format!("In progress: {} (history does not cancel it)", op.label)
+        } else if self.enroll.is_some() {
+            "Enrollment in progress (history does not cancel it)".to_string()
+        } else if self.activity.following() {
+            "Following newest · ↑/PgUp to read earlier".to_string()
+        } else {
+            "Reading history · End to follow newest".to_string()
+        };
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::raw(format!("{} · {status}", self.activity.retention())),
+                Line::raw(format!("{} · F4 details", self.live_summary())),
+            ]),
+            state,
+        );
+        if self.activity.is_empty() {
+            f.render_widget(
+                Paragraph::new("No actions recorded in this TUI session."),
+                body,
+            );
+        } else {
+            f.render_widget(self.activity.paragraph(body.width, body.height), body);
+        }
+        let labels = if controls.width >= 39 {
+            ["[Esc/L] Close", "[Home] First", "[End] Last"]
+        } else {
+            ["[Esc] Close", "[Home]", "[End]"]
+        };
+        let mut x = controls.x;
+        for (label, key) in labels
+            .into_iter()
+            .zip([KeyCode::Esc, KeyCode::Home, KeyCode::End])
+        {
+            let width = (label.len() as u16).min(controls.right().saturating_sub(x));
+            let button = Rect::new(x, controls.y, width, controls.height);
+            f.render_widget(Paragraph::new(label).style(selected_style()), button);
+            self.hit(button, Click::DialogKey(key));
+            x = x
+                .saturating_add(width)
+                .saturating_add(2)
+                .min(controls.right());
+        }
+    }
+
+    pub(super) fn draw_footer(&self, f: &mut Frame, area: Rect) {
+        let key = |k: &str| Span::styled(format!(" {k} "), th().chip);
+        // These controls replay the same state-specific keys as the keyboard.
+        // Leaving a generic operation does not retract its daemon request.
+        if self.enroll.is_some()
+            || self.op.is_some()
+            || (self.enrollment_result.is_some() && self.enrollment_result_is_exposed())
+        {
+            // Esc cancels an enrollment; during a generic task only q leaves
+            // (ADR-0030 §1.2: Esc never quits).
+            let (chip, code, label) = if self.enroll.is_some() {
+                ("esc", KeyCode::Esc, " cancel enrollment")
+            } else if self.op.is_some() {
+                ("q", KeyCode::Char('q'), " quit · task keeps running")
+            } else {
+                ("enter", KeyCode::Enter, " dismiss enrollment result")
+            };
+            let line = Line::from(vec![
+                key(chip),
+                Span::raw(label),
+                Span::raw(if self.op.is_some() && area.width >= 60 {
+                    " · working…"
+                } else {
+                    ""
+                }),
+            ]);
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().dim());
+            let inner = block.inner(area);
+            let width = (line.width().min(u16::MAX as usize) as u16).min(inner.width);
+            f.render_widget(block, area);
+            f.render_widget(Paragraph::new(line), inner);
+            if width > 0 && inner.height > 0 {
+                self.hit(Rect::new(inner.x, inner.y, width, 1), Click::Key(code));
+            }
+            return;
+        }
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().dim());
+        let inner = block.inner(area);
+        let compact = inner.width < 78;
+        let control = |key: &str, label: &str, primary: bool| {
+            Line::from(vec![
+                Span::styled(format!(" {key} "), th().chip),
+                Span::styled(
+                    if compact {
+                        format!("{label} ")
+                    } else {
+                        format!(" {label}  ")
+                    },
+                    if primary {
+                        Style::new().bold()
+                    } else {
+                        Style::new()
+                    },
+                ),
+            ])
+        };
+        let labels = if compact {
+            if inner.width >= 36 {
+                ["Menu", "Focus", "More", "Help"]
+            } else {
+                ["", "", "", ""]
+            }
+        } else {
+            ["sections", "controls", "actions", "shortcuts"]
+        };
+        let fixed = [
+            (control("F3", labels[0], false), KeyCode::F(3)),
+            (
+                control("F6", labels[1], self.focused_action().is_some()),
+                KeyCode::F(6),
+            ),
+            (control("F2", labels[2], false), KeyCode::F(2)),
+            (control("?", labels[3], false), KeyCode::Char('?')),
+        ];
+        let reserved = fixed.iter().map(|(line, _)| line.width()).sum::<usize>();
+        let mut controls = Vec::new();
+        let mut used = 0;
+        // Retain the familiar wide-screen Tab/action placement. On compact
+        // terminals F3 provides direct access to every section in one menu.
+        if !compact {
+            let tab = Line::from(vec![key("Tab"), Span::raw(" sections  ")]);
+            used += tab.width();
+            controls.push((tab, KeyCode::Tab));
+        }
+        let actions = self.focused_action().map_or_else(
+            || {
+                self.screen_actions()
+                    .iter()
+                    .take(2)
+                    .copied()
+                    .collect::<Vec<_>>()
+            },
+            |action| vec![action],
+        );
+        for (index, (key, description)) in actions.into_iter().enumerate() {
+            let line = control(key, description, index == 0);
+            if used + line.width() + reserved <= usize::from(inner.width) {
+                if let Some(key) = footer_keycode(key) {
+                    used += line.width();
+                    controls.push((line, key));
+                }
+            }
+        }
+        controls.extend(fixed);
+        f.render_widget(block, area);
+        let mut x = inner.x;
+        for (line, key) in controls {
+            let width =
+                (line.width().min(u16::MAX as usize) as u16).min(inner.right().saturating_sub(x));
+            if width == 0 || inner.height == 0 {
+                break;
+            }
+            let rect = Rect::new(x, inner.y, width, 1);
+            f.render_widget(Paragraph::new(line), rect);
+            self.hit(rect, Click::Key(key));
+            x = x.saturating_add(width);
+        }
+    }
+
+    pub(super) fn modal(
+        &self,
+        f: &mut Frame,
+        title: &str,
+        body: &str,
+        buttons: &[(&str, KeyCode)],
+    ) {
+        self.click_targets.borrow_mut().clear();
+        let area = f.area();
+        let w = area.width.saturating_sub(4).clamp(20, 72).min(area.width);
+        // Grow the box to fit the wrapped body so a long message never clips,
+        // on any terminal width; borders + 1-col horizontal padding = 4 chars.
+        let inner = (w as usize).saturating_sub(4).max(1);
+        let lines = wrapped_line_count(body, inner) as u16;
+        // `clamp(3, area.height)` PANICS when the frame is shorter than 3 rows
+        // (min > max), taking the whole interface down for anyone whose terminal
+        // is a couple of rows tall (a dragged-narrow window, a small tmux split).
+        // Cap the floor by what the frame actually has, so a tiny frame gets a
+        // cramped box instead of a crash.
+        let max_h = area.height.max(1);
+        let controls = if buttons.is_empty() { 0 } else { 2 };
+        let h = lines
+            .saturating_add(2 + controls)
+            .clamp(3.min(max_h), max_h);
+        let rect = Rect {
+            x: area.width.saturating_sub(w) / 2,
+            y: area.height.saturating_sub(h) / 2,
+            width: w,
+            height: h,
+        };
+        dim_backdrop(f, rect);
+        f.render_widget(Clear, rect);
+        let blk = Block::bordered()
+            .title(format!(" {title} "))
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(if title == "⚠ Problem" {
+                th().err
+            } else {
+                th().accent
+            }))
+            .padding(ratatui::widgets::Padding::horizontal(1));
+        let inner = blk.inner(rect);
+        f.render_widget(blk, rect);
+        let [body_area, _, button_area] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(controls.saturating_sub(1)),
+            Constraint::Length(u16::from(!buttons.is_empty())),
+        ])
+        .areas(inner);
+        let max_scroll = lines.saturating_sub(body_area.height);
+        self.dialog_view.set((rect, max_scroll));
+        let scroll = self.dialog_scroll.get().min(max_scroll);
+        self.dialog_scroll.set(scroll);
+        f.render_widget(
+            Paragraph::new(body.to_string())
+                .wrap(Wrap { trim: true })
+                .scroll((scroll, 0)),
+            body_area,
+        );
+        if max_scroll > 0 {
+            let hint = Rect::new(inner.x, button_area.y.saturating_sub(1), inner.width, 1)
+                .intersection(inner);
+            f.render_widget(
+                Paragraph::new("↑↓ / PgUp/Dn / wheel: read more").style(Style::new().dim()),
+                hint,
+            );
+        }
+        let cells = Layout::horizontal(
+            buttons
+                .iter()
+                .map(|_| Constraint::Ratio(1, buttons.len() as u32)),
+        )
+        .split(button_area);
+        for (idx, ((label, key), cell)) in buttons.iter().zip(cells.iter()).enumerate() {
+            let button_w = u16::try_from(Line::raw(*label).width()).unwrap_or(u16::MAX);
+            let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
+            f.render_widget(
+                Paragraph::new(*label).style(dialog_button_style(idx, buttons.len())),
+                button,
+            );
+            self.hit(button, Click::DialogKey(*key));
+        }
+    }
+}
+
+/// Use the same grapheme-aware wrapper for layout and the scroll limit.
+pub(super) fn wrapped_line_count(text: &str, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    Paragraph::new(text)
+        .wrap(Wrap { trim: true })
+        .line_count(width.clamp(1, u16::MAX as usize) as u16)
+}
+
+/// A bold accent section header line.
+/// The default five stacked regions of the screen. Tests and ordinary frames
+/// use the compact recent-activity strip; [`App::frame_rows`] selects the
+/// expanded history height when needed.
+pub(super) fn tui_rows(area: Rect) -> [Rect; 5] {
+    tui_rows_with_activity(area, ACTIVITY_COLLAPSED_ROWS)
+}
+
+pub(super) fn tui_rows_with_activity(area: Rect, activity_rows: u16) -> [Rect; 5] {
+    // Keep three rows for the footer and recent Activity, plus a usable page
+    // before expanding history. Overconstraining Min(6) at small heights can
+    // squeeze the bordered footer/history down to two rows with no content.
+    let activity_rows = activity_rows.min(area.height.saturating_sub(9));
+    let body_min = 6.min(area.height.saturating_sub(5 + activity_rows));
+    Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(body_min),
+        Constraint::Length(activity_rows),
+        Constraint::Length(3),
+    ])
+    .areas(area)
+}
+
+/// Map a footer chip's label to the key it fires when clicked.
+pub(super) fn footer_keycode(k: &str) -> Option<KeyCode> {
+    match k {
+        "Tab" => Some(KeyCode::Tab),
+        "enter" => Some(KeyCode::Enter),
+        "esc" => Some(KeyCode::Esc),
+        _ => {
+            let mut ch = k.chars();
+            match (ch.next(), ch.next()) {
+                (Some(c), None) => Some(KeyCode::Char(c)),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// A name clipped to a column slot with an ellipsis, so a long USB name
+/// never pushes the role and status columns off the row. Measured in
+/// terminal cells, not characters: a wide (CJK, emoji) name takes two
+/// cells per character and is clipped accordingly.
+pub(super) fn clip_columns(text: &str, width: usize) -> String {
+    let cells = |s: &str| Span::raw(s.to_owned()).width();
+    if cells(text) <= width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        if cells(&candidate) > width.saturating_sub(1) {
+            break;
+        }
+        out = candidate;
+    }
+    out.push('…');
+    out
+}
+
+/// Keep the trailing `F4 details` click target intact on narrow top borders by
+/// clipping only the leading status caption when the full title overflows.
+pub(super) fn fit_border_title_with_f4(title: &str, inner_w: usize) -> String {
+    if Line::raw(title).width() <= inner_w {
+        return title.to_owned();
+    }
+    const SUFFIX: &str = " · F4 details ";
+    const COMPACT: &str = " F4 details ";
+    let Some(prefix) = title.strip_suffix(SUFFIX) else {
+        return clip_columns(title, inner_w);
+    };
+    let suffix_w = Line::raw(SUFFIX).width();
+    if inner_w >= suffix_w + 4 {
+        let prefix_budget = inner_w - suffix_w;
+        format!("{}{SUFFIX}", clip_columns(prefix, prefix_budget))
+    } else if inner_w >= Line::raw(COMPACT).width() {
+        COMPACT.to_owned()
+    } else {
+        title.to_owned()
+    }
+}
+
+/// "1 scan", "3 scans".
+pub(super) fn scan_count(scans: usize) -> String {
+    if scans == 1 {
+        "1 scan".into()
+    } else {
+        format!("{scans} scans")
+    }
+}
+
+/// A scan count against the capture target (ADR-0030 §2): what is stored,
+/// never whether recognition is ready, and nothing about glasses or
+/// lighting, which the store does not record. `live_only` marks a count
+/// that is the loaded recognizer's share of scans made by several.
+pub(super) fn capture_count(scans: usize, target_met: bool, live_only: bool) -> String {
+    let which = if live_only {
+        " for the loaded recognizer"
+    } else {
+        ""
+    };
+    if target_met {
+        format!("{}{which} · capture target met", scan_count(scans))
+    } else {
+        format!("{scans} of {ENROLL_SCANS} scans{which} (capture target)")
+    }
+}
+
+/// `facts` joined by " · " into lines at most `width` cells wide where
+/// they fit: a fact that does not fit moves whole to the next line,
+/// indented under the first. What still does not fit is for [`clip_line`]
+/// to end in an ellipsis.
+pub(super) fn fact_lines(facts: &[String], width: usize, style: Style) -> Vec<Line<'static>> {
+    let indent = facts
+        .first()
+        .map_or(0, |first| first.len() - first.trim_start().len());
+    let indent = " ".repeat(indent + 4);
+    let mut lines: Vec<String> = Vec::new();
+    for fact in facts {
+        match lines.last_mut() {
+            Some(line) if Span::raw(format!("{line} · {fact}")).width() <= width => {
+                line.push_str(" · ");
+                line.push_str(fact);
+            }
+            Some(_) => lines.push(format!("{indent}{fact}")),
+            None => lines.push(fact.clone()),
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, style)))
+        .collect()
+}
+
+/// A styled line clipped to `width` cells, ending in an ellipsis when it
+/// was wider (ADR-0030 §1.7): [`clip_columns`] across spans, each kept
+/// span keeping its style.
+pub(super) fn clip_line(mut line: Line<'_>, width: usize) -> Line<'_> {
+    if line.width() <= width {
+        return line;
+    }
+    let mut room = width.saturating_sub(1);
+    let mut kept = Vec::new();
+    for span in std::mem::take(&mut line.spans) {
+        let cells = span.width();
+        if cells <= room {
+            room -= cells;
+            kept.push(span);
+            continue;
+        }
+        let mut text = String::new();
+        for ch in span.content.chars() {
+            let mut candidate = text.clone();
+            candidate.push(ch);
+            if Span::raw(candidate.clone()).width() > room {
+                break;
+            }
+            text = candidate;
+        }
+        text.push('…');
+        kept.push(Span::styled(text, span.style));
+        break;
+    }
+    line.spans = kept;
+    line
+}
+
+/// The local zone's offset from UTC at `at` (unix seconds), in seconds
+/// east, for dates a person reads; `None` when the C library cannot say.
+pub(super) fn local_utc_offset(at: u64) -> Option<i64> {
+    let at = libc::time_t::try_from(at).ok()?;
+    let mut broken_down = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: `at` is a live local and `broken_down` is writable storage for
+    // exactly one `tm`; `localtime_r` keeps neither pointer.
+    let result = unsafe { libc::localtime_r(&at, broken_down.as_mut_ptr()) };
+    if result.is_null() {
+        return None;
+    }
+    // SAFETY: `localtime_r` returned its non-null destination pointer, so it
+    // initialized the `tm` before this read.
+    let broken_down = unsafe { broken_down.assume_init() };
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "`c_long` is 32 bits on some targets"
+    )]
+    let offset = broken_down.tm_gmtoff as i64;
+    Some(offset)
+}
+
+/// `text` clipped to `width` cells and padded with spaces to exactly that
+/// many cells, so the next column starts where it should whatever the
+/// script.
+pub(super) fn fit_columns(text: &str, width: usize) -> String {
+    let mut out = clip_columns(text, width);
+    let used = Span::raw(out.clone()).width();
+    out.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
+    out
+}
+
+/// Device-supplied text for a screen: control characters blanked so a
+/// crafted descriptor (name or serial) cannot inject terminal sequences.
+pub(super) fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// What the suspended terminal prints after the TUI wrote a support report,
+/// and its Activity entry: the report's absolute path with the running
+/// account's home (`homes`, empty for root) shown as `~`, then where to
+/// report a problem.
+pub(super) fn support_report_created(
+    absolute: &std::path::Path,
+    homes: &[std::path::PathBuf],
+    who: crate::where_to_report::ReportRun,
+) -> (String, String) {
+    let shown = crate::where_to_report::display_path(absolute, homes);
+    (
+        format!(
+            "Support report created: {shown}\n\
+             Inspect it before sharing (no camera data was captured).\n{}",
+            crate::where_to_report::after_support_report(who)
+        ),
+        format!("Support report created: {shown}; inspect it before sharing"),
+    )
+}
+
+pub(super) fn section(title: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        title.to_string(),
+        Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+    ))
+}
+
+/// Green ● ON / dim ○ off badge.
+pub(super) fn onoff(on: bool) -> Span<'static> {
+    if on {
+        Span::styled(
+            "● yes",
+            Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("○ no", Style::new().dim())
+    }
+}
+
+/// [`onoff`] with the honest third state: `None` means the question was never
+/// answered (daemon unreachable), which must render as unknown, never as "no".
+/// Same glyph and reasoning as the Done tab's root-only badge.
+pub(super) fn onoff_opt(state: Option<bool>) -> Span<'static> {
+    match state {
+        Some(v) => onoff(v),
+        None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+    }
+}
+
+/// A screen state row: 2-space indent, label padded to `w`, then the value
+/// span. One shape for every status line so screens line up the same way.
+pub(super) fn state_row(label: &str, w: usize, value: Span<'static>) -> Line<'static> {
+    Line::from(vec![Span::raw(format!("  {label:<w$}")), value])
+}
+
+/// Explicit authored actions: one row per action, no spacer rows (ADR-0030
+/// §1.4). The row metadata travels with the text so labels and wrapped
+/// continuations share one target.
+pub(super) fn push_page_actions(
+    lines: &mut Vec<Line<'_>>,
+    actions: &mut Vec<(usize, KeyCode)>,
+    items: &[(&str, &str)],
+) {
+    for (key, label) in items {
+        push_page_action(lines, actions, key, label, "");
+    }
+}
+
+pub(super) fn push_page_action(
+    lines: &mut Vec<Line<'_>>,
+    actions: &mut Vec<(usize, KeyCode)>,
+    key: &str,
+    label: &str,
+    detail: &str,
+) {
+    if let Some(code) = footer_keycode(key) {
+        actions.push((lines.len(), code));
+    }
+    let mut spans = vec![Span::styled(
+        format!("  [{key}] {label}"),
+        Style::new().fg(th().accent),
+    )];
+    if !detail.is_empty() {
+        spans.push(Span::styled(format!("  {detail}"), Style::new().dim()));
+    }
+    lines.push(Line::from(spans));
+}
+
+/// Append the action `[key] label` to `spans`, the row that becomes line
+/// `line` of a page paragraph, with a click target on the cells it
+/// occupies (ADR-0030 §1.4): several actions, or a fact and its action,
+/// can share a row, and each acts only where its words are. The row must
+/// fit the page's width: a row that wraps gets no column target.
+pub(super) fn append_row_action(
+    spans: &mut Vec<Span<'_>>,
+    targets: &mut Vec<PageTarget>,
+    line: usize,
+    key: &str,
+    label: &str,
+) {
+    let start = spans.iter().map(Span::width).sum::<usize>();
+    let action = Span::styled(format!("[{key}] {label}"), Style::new().fg(th().accent));
+    let end = start + action.width();
+    if let Some(code) = footer_keycode(key) {
+        let cell = |x: usize| u16::try_from(x).unwrap_or(u16::MAX);
+        targets.push(PageTarget {
+            line,
+            columns: Some((cell(start), cell(end))),
+            click: Click::Key(code),
+        });
+    }
+    spans.push(action);
+}
+
+/// A page's actions on one row (ADR-0030 §1.4): `[key] label` two spaces
+/// apart, each a click target on its own cells. An action the row cannot
+/// hold within `width` starts a further row rather than being cut; one
+/// wider than `width` on its own takes a row alone, which wraps and acts
+/// as a whole, as a `push_page_action` row does.
+pub(super) fn push_action_row(
+    lines: &mut Vec<Line<'_>>,
+    targets: &mut Vec<PageTarget>,
+    items: &[(&str, &str)],
+    width: u16,
+) {
+    let width = usize::from(width);
+    let mut row: Vec<Span<'static>> = Vec::new();
+    let mut row_targets = Vec::new();
+    for (key, label) in items {
+        let needed = Span::raw(format!("  [{key}] {label}")).width();
+        let used = row.iter().map(Span::width).sum::<usize>();
+        if !row.is_empty() && used + needed > width {
+            lines.push(Line::from(std::mem::take(&mut row)));
+            targets.append(&mut row_targets);
+        }
+        if row.is_empty() && needed > width {
+            let mut alone = Vec::new();
+            push_page_action(lines, &mut alone, key, label, "");
+            targets.extend(
+                alone
+                    .into_iter()
+                    .map(|(line, code)| PageTarget::whole(line, Click::Key(code))),
+            );
+            continue;
+        }
+        row.push(Span::raw("  "));
+        append_row_action(&mut row, &mut row_targets, lines.len(), key, label);
+    }
+    if !row.is_empty() {
+        lines.push(Line::from(row));
+        targets.append(&mut row_targets);
+    }
+}
+
+/// Highlight one action on a row that carries several (ADR-0030 §1.4):
+/// only the spans inside `columns`, the cells its words occupy.
+pub(super) fn highlight_columns(mut line: Line<'_>, (start, end): (u16, u16)) -> Line<'_> {
+    let mut x = 0usize;
+    for span in &mut line.spans {
+        let width = span.width();
+        if x >= usize::from(start) && x + width <= usize::from(end) {
+            span.style = span.style.patch(selected_style());
+        }
+        x += width;
+    }
+    line
+}
+
+/// Human label for the stored auth method string (`Method::as_str()`): the raw
+/// `"both"` reads as opaque, so spell out the coexistence.
+pub(super) fn method_label(method: &str) -> String {
+    match method {
+        "both" => "face + fingerprint (either)".to_string(),
+        "auto" => "auto (face; fingerprint if present)".to_string(),
+        "fingerprint" => "fingerprint".to_string(),
+        "face" => "face".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The Wallet's binding in words (ADR-0030 §1.10): the seal's tier and how
+/// it binds, from the daemon's policy text (`PolicyKind::describe` in
+/// irlume-core), without the NV index that text carries for a pcrlock
+/// seal. `None` for text that names no tier.
+pub(super) fn seal_tier_label(policy: &str) -> Option<String> {
+    let tier = ["Tier 1", "Tier 2", "Tier 3"]
+        .into_iter()
+        .find(|tier| policy.contains(tier))?;
+    let how = if policy.contains("pcrlock") {
+        "pcrlock"
+    } else if policy.contains("PolicyAuthorize") {
+        "signed policy"
+    } else if policy.contains("PolicyPCR") {
+        "literal PCRs"
+    } else {
+        return Some(tier.to_string());
+    };
+    Some(format!("{tier} · {how}"))
+}
+
+/// "N profile(s), M scan(s)" or a dim "none". `live` is how many of those
+/// scans the loaded recognizer can match, `None` when the daemon does not
+/// report it. Zero live scans is a warning, not a green badge: enrollment
+/// that cannot match is not healthy, however many scans it holds (#288).
+/// `known` = a ListProfiles has landed; an empty list before that is "not
+/// observed", and "○ none" there prompted enrolled users to re-enroll.
+pub(super) fn count_badge(
+    known: bool,
+    profiles: usize,
+    scans: usize,
+    live: Option<usize>,
+) -> Span<'static> {
+    if profiles == 0 {
+        if !known {
+            return Span::styled(
+                "◐ unknown (profile list not read)",
+                Style::new().fg(th().warn),
+            );
+        }
+        return Span::styled("○ none", Style::new().dim());
+    }
+    match live {
+        Some(0) => Span::styled(
+            format!("● {profiles} profile(s), {scans} scan(s), none for the loaded recognizer"),
+            Style::new().fg(th().warn).add_modifier(Modifier::BOLD),
+        ),
+        _ => Span::styled(
+            format!("● {profiles} profile(s), {scans} scan(s)"),
+            Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
+        ),
+    }
+}
+
+pub(super) fn enrollment_progress_line(
+    captured: usize,
+    total: usize,
+    width: usize,
+) -> Line<'static> {
+    let digits = captured.max(total).to_string().len();
+    let count = format!("{captured:digits$} of {total} captured");
+    if width == 0 {
+        return Line::raw(count);
+    }
+    let filled = (captured.saturating_mul(width) / total.max(1)).min(width);
+    Line::from(vec![
+        Span::styled(
+            format!("[{}{}]", "█".repeat(filled), "░".repeat(width - filled)),
+            Style::new().fg(th().accent),
+        ),
+        Span::raw(format!("  {count}")),
+    ])
+}
+
+pub(super) fn draw_enrollment_panel(
+    f: &mut Frame,
+    area: Rect,
+    cue: Line<'_>,
+    (captured, total): (usize, usize),
+    profile: &str,
+    detail: String,
+    guide: framing_viewfinder::Guide,
+) {
+    let bar_width = usize::from(area.width.saturating_sub(23).min(24));
+    let progress = enrollment_progress_line(captured, total, bar_width);
+    let profile = Line::raw(format!("Profile '{profile}'"));
+    let detail = if detail.is_empty() {
+        Line::from(Span::styled(
+            "Embeddings only · no photos saved",
+            Style::new().dim(),
+        ))
+    } else {
+        Line::raw(detail)
+    };
+    if !framing_viewfinder::draw_stack(
+        f,
+        area,
+        cue.clone(),
+        vec![progress.clone()],
+        vec![profile.clone(), detail.clone()],
+        guide,
+    ) {
+        f.render_widget(
+            Paragraph::new(vec![cue, progress, profile, detail]).wrap(Wrap { trim: false }),
+            area,
+        );
+    }
+}

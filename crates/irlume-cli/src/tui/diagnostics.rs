@@ -1,0 +1,1134 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Diagnostics checklist assembly, repair routing, and runtime fallback checks.
+
+use super::*;
+
+impl App {
+    /// Re-derive hardware caps + fingerprint + the PAM/coverage caches + the
+    /// Repair checklist from the CURRENT state (daemon reads + self.profiles).
+    /// Split out so both refresh paths run it AFTER their state reads, and
+    /// run_checks never sees stale profiles (a startup ordering bug showed a
+    /// spurious "no enrollment" warn; the async profile load closes the same
+    /// hole by reporting "loading" instead of "none" while in flight).
+    pub(super) fn recompute_checks(&mut self) {
+        // Copy the landed snapshot into the fields draw reads (hardware caps
+        // so a hot-plugged camera or reader reveals its tabs, the fingerprint
+        // trio, the PAM screen's cache, the coverage table), then rebuild the
+        // checklist. Everything here is in-memory: the machine was observed
+        // by `Probes::gather` on the worker. Before the FIRST sweep lands the
+        // snapshot holds defaults, and defaults are not observations: copying
+        // them would erase the capabilities from Health and hide the
+        // camera screens until the sweep arrives.
+        if self.probes_landed {
+            // Only adopt probed capabilities. When the daemon was up the
+            // sweep skipped the device probe (#187), and its all-false
+            // default is not an observation: `caps_from_health` already set
+            // the authoritative value, and copying the default over it would
+            // hide the camera screens on a machine that has cameras.
+            if self.probes.caps_probed {
+                self.caps = self.probes.caps;
+            }
+            if let Some(present) = self.probes.fp_present {
+                self.fp_present = present;
+                self.fp_known = true;
+                self.fp = self.probes.fp.clone();
+                self.fp_coverage = self.probes.fp_coverage.clone();
+            }
+            self.pam_cache = self.probes.pam_cache.clone();
+        }
+        self.run_checks();
+        // Visibility is state-driven (Repair appears when something fails);
+        // re-derive it from the fresh diagnostics.
+        self.recompute_visible();
+    }
+
+    /// Build the Repair-tab diagnostics from current state + quick local probes.
+    pub(super) fn run_checks(&mut self) {
+        let mut v = Vec::new();
+        let mk = |label: &str, sev, detail: String, fix| Check {
+            label: label.into(),
+            sev,
+            detail,
+            fix,
+        };
+
+        // refresh_light already pinged with the SHORT poll budget and both
+        // refresh paths run it first; asking again here with daemon_request's
+        // 120s budget meant every heavy tick blocked the UI for the whole
+        // arbiter queue whenever the daemon was busy (measured: ~9s per tab
+        // press on a ThinkPad while a TPM-bound ListProfiles was in flight).
+        {
+            use crate::commands::DaemonReach as R;
+            // Four answers, not two. "Starting" got told "not reachable" about
+            // a socket that had just answered, and its [f] restarted a daemon
+            // seconds from ready, reopening the same window. EACCES is the
+            // socket refusing THIS user (mode is 0666, so in practice a
+            // SELinux denial), which a restart does not change either.
+            let (sev, detail, fix) = match self.daemon_reach {
+                R::Running => (Sev::Ok, "running, socket reachable".into(), Fix::None),
+                R::Starting => (
+                    Sev::Warn,
+                    "starting (loading models); re-check in a few seconds".into(),
+                    Fix::None,
+                ),
+                R::AccessDenied => (
+                    Sev::Fail,
+                    format!(
+                        "running, but this user may not connect (EACCES on {})",
+                        irlume_common::client::socket_path().display()
+                    ),
+                    Fix::Action(&actions::SELINUX_STATUS),
+                ),
+                // Name the socket the ping actually used: with IRLUME_SOCKET
+                // set, "/run/irlume.sock" described a path nobody probed.
+                R::Down => (
+                    Sev::Fail,
+                    format!(
+                        "not reachable on {}",
+                        irlume_common::client::socket_path().display()
+                    ),
+                    Fix::Root(RootFix::RestartDaemon),
+                ),
+            };
+            let (sev, detail, fix) = if let Some(live) = self
+                .live
+                .as_ref()
+                .filter(|_| self.source_usable(Source::Live))
+            {
+                let sev = if live.stage == irlume_common::live::LiveStage::Ready
+                    && live.tracking_available
+                {
+                    Sev::Ok
+                } else if live.stage == irlume_common::live::LiveStage::Unknown
+                    || !live.tracking_available
+                {
+                    Sev::Unknown
+                } else {
+                    Sev::Warn
+                };
+                (sev, self.live_summary(), Fix::None)
+            } else if !self.source_usable(Source::Health) && self.daemon_reach == R::Running {
+                (
+                    Sev::Unknown,
+                    "daemon observations unavailable; last reachability result was running".into(),
+                    Fix::None,
+                )
+            } else {
+                (
+                    sev,
+                    format!("{detail}; current worker status unavailable"),
+                    fix,
+                )
+            };
+            v.push(mk("Daemon (irlumed)", sev, detail, fix));
+        }
+
+        if !self.source_usable(Source::Machine) {
+            v.push(mk(
+                "Setup observations",
+                Sev::Unknown,
+                self.source_status(Source::Machine),
+                Fix::None,
+            ));
+            self.repair = v;
+            self.repair_sel = self.repair_sel.min(self.repair.len().saturating_sub(1));
+            return;
+        }
+
+        // ONNX Runtime + Models: the daemon is the ground truth: if it answers
+        // Health it loaded both at startup (it exits otherwise). Static path
+        // probes are only a fallback while the daemon is down; they can't know
+        // the daemon's env (ORT_DYLIB_PATH / IRLUME_*_MODEL of a packaged unit).
+        if let Some(h) = self.health.clone() {
+            v.push(mk(
+                "ONNX Runtime",
+                Sev::Ok,
+                "loaded (reported by the daemon)".into(),
+                Fix::None,
+            ));
+            v.push(mk(
+                "Models",
+                Sev::Ok,
+                format!(
+                    "YuNet + AuraFace loaded{}{}",
+                    if h.adapter { " + IR adapter" } else { "" },
+                    if h.mesh { " + FaceMesh" } else { "" }
+                ),
+                Fix::None,
+            ));
+            let status_name = |status: Option<irlume_common::PadModelStatus>| match status {
+                Some(irlume_common::PadModelStatus::Loaded) => "loaded",
+                Some(irlume_common::PadModelStatus::Disabled) => "disabled",
+                Some(irlume_common::PadModelStatus::Missing) => "missing",
+                Some(irlume_common::PadModelStatus::LoadFailed) => "load failed",
+                None => "unknown",
+            };
+            let rgb_ready = matches!(h.rgb_pad, Some(irlume_common::PadModelStatus::Loaded));
+            let ir_ready = matches!(h.ir_pad, Some(irlume_common::PadModelStatus::Loaded));
+            let (pad_ready, pad_note, pad_fix) = match h.tier.as_str() {
+                "secure" if h.rgb_pad.is_none() || h.ir_pad.is_none() => (
+                    false,
+                    "; PAD availability is unknown",
+                    Fix::Manual(
+                        "upgrade or restart irlumed to obtain PAD health status".into(),
+                    ),
+                ),
+                "secure" => match (rgb_ready, ir_ready) {
+                    (true, true) => (true, "", Fix::None),
+                    (false, true) => (
+                        false,
+                        "; RGB and RGB+IR authentication paths are password-only",
+                        Fix::Manual(
+                            "enable the shipped PAD controls and check their model paths, or reinstall the package"
+                                .into(),
+                        ),
+                    ),
+                    (true, false) => (
+                        false,
+                        "; IR and RGB+IR authentication paths are password-only",
+                        Fix::Manual(
+                            "enable the shipped PAD controls and check their model paths, or reinstall the package"
+                                .into(),
+                        ),
+                    ),
+                    (false, false) => (
+                        false,
+                        "; all face authentication paths are password-only",
+                        Fix::Manual(
+                            "enable the shipped PAD controls and check their model paths, or reinstall the package"
+                                .into(),
+                        ),
+                    ),
+                },
+                "convenience" if h.rgb_pad.is_none() => (
+                    false,
+                    "; PAD availability is unknown",
+                    Fix::Manual(
+                        "upgrade or restart irlumed to obtain PAD health status".into(),
+                    ),
+                ),
+                "convenience" if rgb_ready => (true, "", Fix::None),
+                "convenience" => (
+                    false,
+                    "; RGB authentication paths are password-only",
+                    Fix::Manual(
+                        "enable the shipped PAD controls and check their model paths, or reinstall the package"
+                            .into(),
+                    ),
+                ),
+                _ => (true, "", Fix::None),
+            };
+            let pad_detail = format!(
+                "RGB {} + IR {}{pad_note}",
+                status_name(h.rgb_pad),
+                status_name(h.ir_pad),
+            );
+            v.push(mk(
+                "PAD",
+                if pad_ready { Sev::Ok } else { Sev::Warn },
+                pad_detail,
+                pad_fix,
+            ));
+            // The mesh ships as a .tflite (#295) and the packaged unit points
+            // IRLUME_MESH_MODEL at it, so a running daemon reporting the mesh
+            // is the ground truth that the TFLite runtime loaded, the same way
+            // Health answers for ONNX. A daemon running WITHOUT the mesh loses
+            // BlazeFace rescue alignment; authentication uses the primary
+            // detector's five landmarks and remains available.
+            v.push(mk(
+                "TFLite runtime",
+                if h.mesh { Sev::Ok } else { Sev::Warn },
+                if h.mesh {
+                    "loaded (the daemon reports FaceMesh, which ships as a .tflite)".into()
+                } else {
+                    "FaceMesh is not loaded: BlazeFace rescue alignment is unavailable".into()
+                },
+                if h.mesh {
+                    Fix::None
+                } else {
+                    Fix::Manual(
+                        "check IRLUME_MESH_MODEL in the irlumed unit, or reinstall the package"
+                            .into(),
+                    )
+                },
+            ));
+            // Camera row from the daemon's validated tier (never the raw fallback).
+            let priv_on = self.current_inventory().is_some()
+                && self.source_usable(Source::CameraPrivacy)
+                && self.pairs.iter().any(|p| p.privacy);
+            let (csev, cdetail, cfix) = match h.tier.as_str() {
+                _ if self.face_camera_presence() == Some(false) => (Sev::Warn,
+                    "configured UVC camera disconnected; last engine configuration is historical".into(), Fix::None),
+                _ if self.face_camera_presence().is_none() => (Sev::Unknown,
+                    "current camera presence unconfirmed; engine configuration is not an attachment observation".into(), Fix::None),
+                _ if priv_on => (
+                    Sev::Warn,
+                    "camera present, but a privacy switch is ON".to_string(),
+                    Fix::Manual("turn off the camera privacy switch".into()),
+                ),
+                "secure" => (
+                    Sev::Ok,
+                    format!(
+                        "UVC endpoints present ({} + {}); engine configured secure",
+                        h.rgb_dev.as_deref().unwrap_or("?"),
+                        h.ir_dev.as_deref().unwrap_or("?")
+                    ),
+                    Fix::None,
+                ),
+                "convenience" => (
+                    Sev::Warn,
+                    format!(
+                        "RGB-only ({}), convenience tier: face unlocks the screen only, never sudo/login",
+                        h.rgb_dev.as_deref().unwrap_or("?")
+                    ),
+                    Fix::None,
+                ),
+                _ => (
+                    Sev::Warn,
+                    "camera role unclassified; no physical absence is inferred".to_string(),
+                    Fix::None,
+                ),
+            };
+            v.push(mk("Cameras", csev, cdetail, cfix));
+            // Emitter fix only makes sense when an IR node exists.
+            if h.ir_dev.is_some() {
+                // No row at all. This check has never measured the emitter: it
+                // was unconditionally a warning whenever an IR node existed,
+                // which cried wolf on every working machine and pointed its fix
+                // button at a write to the camera. Turning it into an OK just
+                // moved the false claim to the other side, telling someone with
+                // a genuinely dark feed that everything is fine.
+                //
+                // Repair states verdicts it can support. Emitter setup is not a
+                // verdict, it is an action, and it lives on the Cameras screen
+                // where it is offered without a diagnosis attached.
+            }
+        } else {
+            v.extend(self.probes.runtime_checks.clone());
+
+            let rgb = self
+                .nodes
+                .iter()
+                .any(|(_, r)| matches!(r, irlume_camera::Role::Rgb));
+            let ir = self
+                .nodes
+                .iter()
+                .any(|(_, r)| matches!(r, irlume_camera::Role::Ir));
+            let priv_on = self.current_inventory().is_some()
+                && self.source_usable(Source::CameraPrivacy)
+                && self.pairs.iter().any(|p| p.privacy);
+            let (csev, cdetail, cfix) = if self.nodes.is_empty() {
+                // No observation is not proof of missing cameras. In particular,
+                // restarting cannot fix a still-loading or inaccessible daemon.
+                use crate::commands::DaemonReach as R;
+                match self.daemon_reach {
+                    R::Starting => (Sev::Warn, "camera status pending while models load; wait or re-check".into(), Fix::None),
+                    R::AccessDenied => (Sev::Warn, "camera status unknown: this account cannot access the daemon; inspect the access-policy diagnosis".into(), Fix::None),
+                    R::Running => (Sev::Warn, "camera status not reported by the daemon; re-check or inspect Full Diagnostics".into(), Fix::None),
+                    R::Down => (Sev::Warn, "cannot check the cameras while the daemon is down; use Fix Selected Issue to start it".into(), Fix::Root(RootFix::RestartDaemon)),
+                }
+            } else if !rgb && !ir {
+                (
+                    Sev::Warn,
+                    "camera role unclassified; no physical absence is inferred".to_string(),
+                    Fix::None,
+                )
+            } else if !ir {
+                (
+                    Sev::Warn,
+                    "RGB-only, convenience tier: face unlocks the screen only".to_string(),
+                    Fix::None,
+                )
+            } else if priv_on {
+                (
+                    Sev::Warn,
+                    "RGB+IR present, but a privacy switch is ON".to_string(),
+                    Fix::Manual("turn off the camera privacy switch".into()),
+                )
+            } else {
+                (Sev::Ok, "RGB + IR nodes present".to_string(), Fix::None)
+            };
+            v.push(mk("Cameras", csev, cdetail, cfix));
+            if ir {
+                // No row at all. This check has never measured the emitter: it
+                // was unconditionally a warning whenever an IR node existed,
+                // which cried wolf on every working machine and pointed its fix
+                // button at a write to the camera. Turning it into an OK just
+                // moved the false claim to the other side, telling someone with
+                // a genuinely dark feed that everything is fine.
+                //
+                // Repair states verdicts it can support. Emitter setup is not a
+                // verdict, it is an action, and it lives on the Cameras screen
+                // where it is offered without a diagnosis attached.
+            }
+        }
+
+        if self.probes.selinux_enforcing {
+            let labeled = self.probes.selinux_socket_labeled;
+            // Only a FAILURE once a greeter carries irlume's lines (the
+            // greeter actually needs it then, its reseal lines too).
+            // Pre-wiring it's informational: `login enable --apply` loads the
+            // module itself, so don't alarm a fresh install.
+            let wired = self.probes.login_module_present;
+            v.push(mk(
+                "SELinux policy",
+                if labeled {
+                    Sev::Ok
+                } else if wired {
+                    Sev::Fail
+                } else {
+                    Sev::Warn
+                },
+                if labeled {
+                    "irlume module loaded (socket labeled)".into()
+                } else if wired {
+                    "module not loaded: greeter can't reach the daemon".into()
+                } else {
+                    "loads automatically when you connect Login & Apps".into()
+                },
+                if labeled {
+                    Fix::None
+                } else {
+                    Fix::Root(RootFix::SelinuxLoad)
+                },
+            ));
+        }
+
+        let enrolled = !self.profiles.is_empty();
+        if let Some(err) = &self.enroll_error {
+            // File present but unreadable; never silently read as "not enrolled".
+            v.push(mk("Enrollment", Sev::Fail,
+                format!("enrollment unreadable: {err}"),
+                Fix::Manual("restore the backup, or re-enroll on the Faces page; if encrypted, the template key may be missing".into())));
+        } else if self.profiles_load.is_some() && self.profiles.is_empty() {
+            // The list is still loading in the background (a slow TPM makes
+            // this take seconds): "no face enrolled" would be a claim about
+            // state nobody has observed yet.
+            v.push(mk(
+                "Enrollment",
+                Sev::Unknown,
+                "loading profiles…".into(),
+                Fix::None,
+            ));
+        } else if !self.profiles_loaded {
+            // No ListProfiles has ever landed (the daemon was down before the
+            // first answer). "no face enrolled yet" here sent users with a
+            // working encrypted enrollment to [e], overwriting good data; an
+            // unanswered question renders as unknown, never as a negative.
+            v.push(mk(
+                "Enrollment",
+                Sev::Unknown,
+                "unknown (profile list not read yet)".into(),
+                Fix::None,
+            ));
+        } else {
+            v.push(mk(
+                "Enrollment",
+                if enrolled { Sev::Ok } else { Sev::Warn },
+                if enrolled {
+                    format!("{} profile(s) enrolled", self.profiles.len())
+                } else {
+                    "no face enrolled yet".into()
+                },
+                if enrolled {
+                    Fix::None
+                } else {
+                    Fix::Goto(GotoFix::Enroll)
+                },
+            ));
+        }
+
+        // ---- Checks distilled from live cross-distro debugging (2026-07-01):
+        // every failure mode below cost a human diagnosis session once; Repair
+        // detects and resolves them now.
+
+        // Stale daemon build: the installed daemon predates this CLI (bit us on
+        // Fedora: an old daemon silently missing new behavior).
+        if let Some(h) = &self.health {
+            if !h.version.is_empty() && h.version != env!("CARGO_PKG_VERSION") {
+                v.push(mk(
+                    "Daemon build",
+                    Sev::Warn,
+                    format!(
+                        "daemon v{} ≠ CLI v{}; reinstall/restart the daemon",
+                        h.version,
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                    Fix::Root(RootFix::RestartDaemon),
+                ));
+            }
+        }
+        // A positive claim error is independent of the enrollment list. The
+        // same error can prevent listing, so retain both observations.
+        if self.fp.available && self.source_usable(Source::FingerprintReader) {
+            if self.probes.reader_stuck {
+                v.push(mk(
+                    "Fingerprint reader",
+                    Sev::Fail,
+                    "reader reported a claim error; another fingerprint session may be using it"
+                        .into(),
+                    Fix::Root(RootFix::RestartFprintd),
+                ));
+            }
+            if !self.source_usable(Source::Fingerprint) {
+                v.push(mk(
+                    "Fingerprint enrollment",
+                    Sev::Unknown,
+                    "reader observed; enrollment list unavailable".into(),
+                    Fix::None,
+                ));
+            } else if !self.probes.reader_stuck {
+                v.push(mk(
+                    "Fingerprint reader",
+                    Sev::Ok,
+                    format!("{} finger(s) enrolled", self.fp.enrolled.len()),
+                    Fix::None,
+                ));
+            }
+        }
+        // Method ↔ PAM-wiring coherence: competing biometric stacks intercept
+        // each other's prompts; a chosen method that isn't wired does nothing.
+        // Matched on the DIRECTIVE part (everything before the first '#', all
+        // libpam tokenizes), via the same shared semantics as the wiring: a
+        // module named only in a trailing comment is not wired, and reading it
+        // as wired would suppress this exact Fail diagnostic. `pam_has` stays
+        // a substring scan because its callers hunt LEFTOVERS of other tools
+        // wherever they appear on an active line; the fprintd check below
+        // instead asks "does an auth RULE run this module", the same parsed
+        // question the enable gate asks, so a session line or an argument
+        // naming the file cannot suppress the not-wired Fail.
+        let fprintd_wired = self.probes.fprintd_wired;
+        match self.fp.method.as_str() {
+            "fingerprint" if !self.source_usable(Source::Fingerprint) => {
+                v.push(mk(
+                    "Method wiring",
+                    Sev::Unknown,
+                    "fingerprint enrollment is unobserved".into(),
+                    Fix::None,
+                ));
+            }
+            "fingerprint" => {
+                if !fprintd_wired {
+                    v.push(mk(
+                        "Method wiring",
+                        Sev::Fail,
+                        "method is fingerprint but pam_fprintd is not wired".into(),
+                        Fix::Action(&actions::FINGERPRINT_ONLY),
+                    ));
+                } else if self.fp.enrolled.is_empty() {
+                    v.push(mk(
+                        "Method wiring",
+                        Sev::Fail,
+                        "method is fingerprint but no finger is enrolled".into(),
+                        Fix::Root(RootFix::FingerprintAdd),
+                    ));
+                } else {
+                    v.push(mk(
+                        "Method wiring",
+                        Sev::Ok,
+                        "fingerprint drives; face stands down".into(),
+                        Fix::None,
+                    ));
+                }
+                // Fingerprint keyring unlock (ADR-0003): on a fingerprint box a
+                // login leaves the wallet locked unless the keyring is armed
+                // (TPM-seal the password) AND the greeter carries the `keyring`
+                // line. Surface it so the user isn't left typing the keyring
+                // password after every fingerprint login.
+                if fprintd_wired && !self.fp.enrolled.is_empty() && self.probes.tpm_present {
+                    // DM-aware: the keyring line must be in EVERY login service
+                    // the active DM uses (GDM: gdm-password AND gdm-fingerprint).
+                    let wired = self.probes.fp_keyring_wired;
+                    // None = the daemon never answered; neither "arm it" nor
+                    // "all good" is supportable, so no row at all (the Daemon
+                    // row above already carries the failure).
+                    if self.keyring_armed == Some(false) {
+                        v.push(mk(
+                            "FP keyring unlock",
+                            Sev::Warn,
+                            "wallet won't auto-unlock on fingerprint login; arm the keyring".into(),
+                            Fix::Goto(GotoFix::KeyringArm),
+                        ));
+                    } else if self.keyring_armed == Some(true) && !wired {
+                        v.push(mk(
+                            "FP keyring unlock",
+                            Sev::Warn,
+                            "keyring armed but the login stack lacks the unlock line".into(),
+                            Fix::Root(RootFix::LoginEnable),
+                        ));
+                    } else if self.keyring_armed == Some(true) {
+                        v.push(mk(
+                            "FP keyring unlock",
+                            Sev::Ok,
+                            "a fingerprint login unseals the wallet (no keyring prompt)".into(),
+                            Fix::None,
+                        ));
+                    }
+                }
+            }
+            // Explicit coexistence needs both enrollments and face rules, not
+            // just a keyring landing marker. Auto does not require adding face
+            // enrollment to a fingerprint-only machine.
+            "both" | "auto"
+                if fprintd_wired && self.fp.available && (enrolled || self.fp.method == "both") =>
+            {
+                let face_camera = self.face_camera_presence();
+                let (sev, detail, fix) = if !self.source_usable(Source::FingerprintReader)
+                    || !self.source_usable(Source::Fingerprint)
+                    || !self.source_usable(Source::Profiles)
+                    || !self.profiles_loaded
+                    || self.enroll_error.is_some()
+                {
+                    (
+                        Sev::Unknown,
+                        "face or fingerprint enrollment is unavailable",
+                        Fix::None,
+                    )
+                } else if face_camera.is_none() {
+                    (
+                        Sev::Unknown,
+                        "face camera availability is unobserved",
+                        Fix::None,
+                    )
+                } else if face_camera == Some(false) {
+                    (
+                        Sev::Warn,
+                        "face camera is disconnected; fingerprint remains separate",
+                        Fix::None,
+                    )
+                } else if self.probes.face_login_wired.is_none() {
+                    (Sev::Unknown, "face login wiring is unavailable", Fix::None)
+                } else if self.probes.face_login_wired == Some(false) {
+                    (
+                        Sev::Warn,
+                        "face authentication is not wired for login or unlock",
+                        Fix::Root(RootFix::LoginEnable),
+                    )
+                } else if !enrolled {
+                    (
+                        Sev::Warn,
+                        "no face is enrolled for this account",
+                        Fix::Goto(GotoFix::Enroll),
+                    )
+                } else if self.fp.enrolled.is_empty() {
+                    (
+                        Sev::Warn,
+                        "no finger is enrolled for this account",
+                        Fix::Root(RootFix::FingerprintAdd),
+                    )
+                } else {
+                    (Sev::Ok, "face + fingerprint wiring and enrollment observed; login surfaces may differ", Fix::None)
+                };
+                v.push(mk("Method wiring", sev, detail.into(), fix));
+            }
+            // An EXPLICIT face-only method with a reader still wired: not harmful
+            // (the fingerprint just works too), but it contradicts the chosen
+            // method, so point at the two ways to resolve it. A vendor
+            // pam_fprintd line with NO reader fails instantly and PAM moves on,
+            // so the `self.fp.available` guard keeps this off reader-less boxes.
+            _ if fprintd_wired && enrolled && self.fp.available => {
+                v.push(mk(
+                    "Method wiring",
+                    Sev::Warn,
+                    "method is face-only but a fingerprint reader is also wired; both will unlock"
+                        .into(),
+                    Fix::Manual(
+                        "on the Fingerprint page, enable fingerprint login, or remove fingerprint from login".into(),
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        // Wiring drift: login WAS enabled (marker) but the active greeter's
+        // stack lost the module (authselect/pam-auth-update regenerated the
+        // PAM files). Face silently falls back to password until re-applied.
+        if self.probes.reconcile_needed {
+            v.push(mk(
+                "Login connection",
+                Sev::Fail,
+                "a distro PAM regeneration dropped the face-auth wiring; logins fall back to password".into(),
+                Fix::Root(RootFix::LoginReconcile),
+            ));
+        } else if self.probes.override_refresh_due {
+            // The wiring works; a vendor update has not reached irlume's copy
+            // of that file yet. The reconcile timer does it within 30 minutes.
+            v.push(mk(
+                "Vendor PAM update",
+                Sev::Warn,
+                "a vendor PAM file changed; the next reconcile rebuilds irlume's copy of it".into(),
+                Fix::Root(RootFix::LoginReconcile),
+            ));
+        }
+        // Foreign face-auth modules left over from another tool hijack the same
+        // PAM slots (a leftover module intercepted the greeter in live testing).
+        for foreign in ["howdy", "linhello"] {
+            if self.probes.foreign_pam.contains(&foreign) {
+                v.push(mk("Other face auth", Sev::Warn,
+                    format!("another face-auth module ({foreign}) is wired; it will conflict with irlume"),
+                    Fix::Manual(format!("remove the {foreign} lines from /etc/pam.d (or uninstall it)"))));
+            }
+        }
+        // RGB-only anti-spoof tuning: the moiré cue varies per camera (glasses
+        // reflecting the screen can spike it on a live face).
+        if self
+            .health
+            .as_ref()
+            .is_some_and(|h| h.tier == "convenience")
+        {
+            v.push(mk("RGB anti-spoof", Sev::Ok,
+                "moiré screen-detector active; if real faces read 'screen pattern', tune IRLUME_RGB_MOIRE_MAX on the unit".into(),
+                Fix::None));
+        }
+        // AppArmor: prefer the daemon's SELF-REPORTED confinement (Health.apparmor
+        // read from its /proc/self/attr). The on-disk profile file existing does
+        // NOT prove the daemon is confined: apparmor_parser can fail to load it
+        // (a swallowed install error) and leave irlumed unconfined while the file
+        // is still present. Only fall back to the file heuristic for an older
+        // daemon that doesn't report the field.
+        let aa = self.health.as_ref().and_then(|h| h.apparmor.as_deref());
+        let aa_reload =
+            "reinstall the package, or: sudo apparmor_parser -r /etc/apparmor.d/usr.bin.irlumed";
+        match aa {
+            Some(label) if label.contains("unconfined") => v.push(mk(
+                "AppArmor",
+                Sev::Warn,
+                "daemon running UNCONFINED; the profile is installed but not loaded".into(),
+                Fix::Manual(aa_reload.into()),
+            )),
+            Some(label) if label.contains("(complain)") => v.push(mk(
+                "AppArmor",
+                Sev::Warn,
+                format!("profile loaded in COMPLAIN mode, not enforcing ({label})"),
+                Fix::Manual("enforce it: sudo aa-enforce /etc/apparmor.d/usr.bin.irlumed".into()),
+            )),
+            Some(label) => v.push(mk(
+                "AppArmor",
+                Sev::Ok,
+                format!("daemon confined ({label})"),
+                Fix::None,
+            )),
+            None => {
+                // Older daemon (no field). Fall back to the file heuristic, but
+                // only when AppArmor is actually live this boot.
+                let enabled = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+                    .map(|s| s.trim() == "Y")
+                    .unwrap_or(false);
+                if enabled {
+                    let profiled = std::path::Path::new("/etc/apparmor.d/usr.bin.irlumed").exists();
+                    v.push(mk(
+                        "AppArmor",
+                        if profiled { Sev::Ok } else { Sev::Warn },
+                        if profiled {
+                            "irlume profile installed (update the daemon to confirm it is loaded)"
+                                .into()
+                        } else {
+                            "daemon unconfined; the AppArmor hardening profile is not loaded".into()
+                        },
+                        if profiled {
+                            Fix::None
+                        } else {
+                            Fix::Manual(aa_reload.into())
+                        },
+                    ));
+                }
+            }
+        }
+
+        // A running Secret Service can have a locked default wallet or none
+        // at all. Show the same reason/advice as doctor for an armed account.
+        // An unavailable bus/provider does not establish either problem.
+        if self.keyring_armed == Some(true) {
+            if let Some(problem) = self.probes.keyring_problem {
+                v.push(mk(
+                    "Login keyring",
+                    Sev::Warn,
+                    problem.description().into(),
+                    Fix::Manual(problem.advice().into()),
+                ));
+            }
+        }
+        // A token armed before this build learned the notice gets it here
+        // and on the wallet page, not only right after an arm.
+        if let Some(notice) = self.token_upgrade_notice() {
+            v.push(mk(
+                "Keyring upgrade",
+                Sev::Warn,
+                format!(
+                    "the armed GNOME keyring token does not carry over an upgrade to {}",
+                    notice.next_release
+                ),
+                Fix::Manual(notice.advice(&self.user)),
+            ));
+        }
+
+        // Drift is an explicit historical observation. Metadata cannot detect
+        // external resealing with the same policy/kind, so never present the
+        // old result as a guarantee about the current wallet state.
+        if self.keyring_drift == Some(true) {
+            let age = self
+                .keyring_checked_at
+                .map(|at| format!(" ({}s ago)", at.elapsed().as_secs()))
+                .unwrap_or_default();
+            v.push(mk(
+                "Keyring seal",
+                Sev::Warn,
+                format!("PCRs drifted since sealing at last explicit check{age}; re-check before repairing"),
+                Fix::Goto(GotoFix::KeyringReseal),
+            ));
+        }
+
+        // (Historical: a third-party model enabled but with a CHECKSUM
+        // MISMATCH used to be reported here PER ENTRY: a joined string
+        // smeared one model's failure across every enabled stage (#285
+        // review). The third-party lane was removed by ADR-0015; no such
+        // row is emitted today.)
+
+        // Keyring seal: the wallet-unlock feature is core, and "not armed" was
+        // only visible on the Password Wallet screen — Diagnostics is where a
+        // user goes to find out what is missing. Fixable in-TUI (arm flow).
+        if self.daemon_up && self.keyring_armed == Some(false) {
+            v.push(mk(
+                "Keyring seal",
+                Sev::Warn,
+                "face login will not unlock your password wallet (not armed)".into(),
+                Fix::Goto(GotoFix::KeyringArm),
+            ));
+        }
+        if let Some(r) = self.recovery {
+            if r.encrypted && !r.key_present {
+                v.push(mk(
+                    "Recovery backstop",
+                    Sev::Fail,
+                    if r.recovery_set {
+                        "template key is MISSING; restore it using the existing recovery passphrase"
+                            .into()
+                    } else {
+                        "template key is MISSING and no recovery is set; re-enrollment is required"
+                            .into()
+                    },
+                    if r.recovery_set {
+                        Fix::Goto(GotoFix::RecoveryRestore)
+                    } else {
+                        Fix::Goto(GotoFix::Enroll)
+                    },
+                ));
+            } else if r.encrypted && !r.recovery_set {
+                v.push(mk(
+                    "Recovery backstop",
+                    Sev::Warn,
+                    "templates encrypted but no recovery passphrase".into(),
+                    Fix::Goto(GotoFix::RecoveryPass),
+                ));
+            } else {
+                v.push(mk(
+                    "Recovery backstop",
+                    Sev::Ok,
+                    if r.encrypted {
+                        "encrypted + recovery set".into()
+                    } else if r.tpm_present {
+                        "templates not encrypted yet (TPM available; encrypts at enroll)".into()
+                    } else {
+                        "templates not encrypted (no TPM on this device)".into()
+                    },
+                    Fix::None,
+                ));
+            }
+        }
+
+        // TPM presence: without one, templates are root-only plaintext (not
+        // encrypted at rest) and keyring auto-unlock can't be armed at all.
+        // Face login + sudo still work; this only bounds at-rest hardening and
+        // the wallet-on-login convenience. Info, not a failure.
+        let tpm = self
+            .recovery
+            .map(|r| r.tpm_present)
+            .unwrap_or(self.probes.tpm_present);
+        if self.recovery.is_none() && !self.probes_landed {
+            v.push(mk("TPM", Sev::Unknown, "not checked yet".into(), Fix::None));
+        } else if !tpm {
+            v.push(mk("TPM", Sev::Warn,
+                "no TPM: templates stored root-only plaintext; keyring auto-unlock unavailable (face login/sudo still work)".into(),
+                Fix::Manual("optional: enable the firmware TPM (fTPM/PTT) in BIOS, then re-enroll to encrypt at rest".into())));
+        } else {
+            // Secure Boot binds the TPM seal to the boot state (PCR-7). Off ⇒ the
+            // seal still works but isn't tamper-bound to a trusted boot chain.
+            let (sb_present, sb_enabled, _) = self.probes.secureboot;
+            if sb_present && !sb_enabled {
+                v.push(mk("Secure Boot", Sev::Warn,
+                    "Secure Boot is OFF; TPM seals still work but aren't bound to a trusted boot chain (weaker tamper resistance)".into(),
+                    Fix::Manual("optional: enable Secure Boot in firmware for boot-state-bound sealing".into())));
+            }
+        }
+
+        self.repair = v;
+        if self.repair_sel >= self.repair.len().max(1) {
+            self.repair_sel = self.repair.len().saturating_sub(1);
+        }
+    }
+
+    /// Apply the selected Repair check's fix: daemon fixes run in-place; root
+    /// fixes suspend to a sudo prompt; manual fixes echo the command to Activity.
+    pub(super) fn apply_fix(&mut self, idx: usize) {
+        let fix = match self.repair.get(idx) {
+            Some(c) => c.fix.clone(),
+            // Empty list, or a selection left behind by a list that shrank. The
+            // footer advertises [f], so pressing it has to answer: a silent
+            // return reads as a broken key.
+            None => {
+                self.log('·', "no check is selected to fix");
+                return;
+            }
+        };
+        match fix {
+            Fix::None => self.log(
+                '·',
+                if self.repair[idx].sev == Sev::Ok {
+                    "nothing to fix on this row"
+                } else if self.repair[idx].sev == Sev::Unknown {
+                    "this check has not completed; wait or re-check"
+                } else {
+                    "no automatic repair; review the selected check's details and Full Diagnostics"
+                },
+            ),
+            Fix::Action(action) => self.prepare_action(actions::Invocation {
+                action,
+                values: Vec::new(),
+            }),
+            Fix::Manual(cmd) => self.log('·', format!("manual fix → {cmd}")),
+            // Navigate-and-open: the destination screen's own key handler runs
+            // (with all of its gating), so the fix is the same flow the user
+            // would have driven by hand — one key earlier.
+            Fix::Goto(g) => {
+                let (screen, key, what) = g.route();
+                self.log('→', format!("opening {what}…"));
+                self.enter_screen(screen);
+                self.on_key(key);
+            }
+            // Emitter setup writes the persisted UVC control, a root op now.
+            // A root fix runs as root: it is confirmed like every other
+            // root operation (ADR-0030 §1.1), whether reached by [f] or by
+            // Enter on the F6-focused chip, and the dialog names the command.
+            Fix::Root(root) => {
+                let (command, suspend) = match root {
+                    RootFix::RestartDaemon => (
+                        "sudo sh -c 'systemctl enable irlumed; systemctl restart irlumed' (enables the service and restarts it, so a running but outdated daemon is replaced)",
+                        Suspend::RestartDaemon,
+                    ),
+                    RootFix::RestartFprintd => (
+                        "sudo sh -c 'systemctl restart fprintd || pkill fprintd' (interrupts fingerprint sessions; stops the process if the unit will not restart)",
+                        Suspend::RestartFprintd,
+                    ),
+                    RootFix::LoginEnable => (
+                        "sudo irlume login enable --apply (wires the login stack for your method)",
+                        Suspend::LoginEnable,
+                    ),
+                    RootFix::FingerprintAdd => {
+                        ("enroll a finger (interactive)", Suspend::FingerprintAdd)
+                    }
+                    RootFix::LoginReconcile => (
+                        "sudo irlume login reconcile (re-applies the face-auth PAM wiring)",
+                        Suspend::LoginReconcile,
+                    ),
+                    RootFix::SelinuxLoad => ("sudo irlume selinux load", Suspend::SelinuxLoad),
+                };
+                self.confirm = Some((
+                    format!("Run this fix? {command}. You'll be asked for your password."),
+                    "Fix",
+                    ConfirmAct::Sus(suspend),
+                ));
+            }
+        }
+    }
+}
+
+/// One Diagnostics row (ADR-0030 §2): status glyph, name, the diagnosis
+/// cut to the row with an ellipsis (§1.7) and, in words, whether a fix
+/// exists; the fix's key is on its action row and in the bottom bar
+/// (§1.4). An open row leaves its diagnosis to the lines under it. The
+/// selected row is padded to `width` so its highlight spans the row.
+pub(super) fn repair_row(check: &Check, width: usize, open: bool, selected: bool) -> Line<'static> {
+    let (icon, color) = match check.sev {
+        Sev::Ok => ("●", th().ok),
+        Sev::Warn => ("⚠", th().warn),
+        Sev::Fail => ("✕", th().err),
+        Sev::Unknown => ("◐", th().warn),
+    };
+    let tag = match &check.fix {
+        Fix::None => "",
+        Fix::Manual(_) => " · manual",
+        Fix::Root(_) => " · fix (sudo)",
+        Fix::Goto(_) => " · fix",
+        Fix::Action(_) => " · guided action",
+    };
+    let label = if open {
+        format!("{:<19}", check.label)
+    } else {
+        format!("{:<19} · ", check.label)
+    };
+    let mut spans = vec![
+        Span::styled(
+            format!(" {icon} "),
+            Style::new().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(label, Style::new().add_modifier(Modifier::BOLD)),
+    ];
+    if !open {
+        // Measured, not assumed: a name longer than 19 cells never pushes
+        // the tag off the row.
+        let used = spans.iter().map(Span::width).sum::<usize>() + Span::raw(tag).width();
+        spans.push(Span::styled(
+            clip_columns(&check.detail, width.saturating_sub(used)),
+            Style::new().dim(),
+        ));
+    }
+    spans.push(Span::styled(tag, Style::new().fg(th().accent)));
+    let mut line = clip_line(Line::from(spans), width);
+    if selected {
+        let pad = width.saturating_sub(line.width());
+        line.spans.push(Span::raw(" ".repeat(pad)));
+        line = line.style(selected_style());
+    }
+    line
+}
+
+/// What a Diagnostics row opens to, in place and in the details column
+/// (ADR-0030 §1.7, §1.8): the full diagnosis, then the fix as an action
+/// row (with `with_actions`) or, when nothing runs, what to do instead.
+/// Returns the lines, the action rows among them and the row of a manual
+/// fix's instruction, the remedy a details column must show whole.
+pub(super) fn repair_details(
+    check: &Check,
+    fail: usize,
+    with_actions: bool,
+) -> (Vec<Line<'static>>, Vec<(usize, KeyCode)>, Option<usize>) {
+    let mut lines = vec![Line::raw(format!("  {}", check.detail))];
+    let mut actions = Vec::new();
+    let manual = matches!(check.fix, Fix::Manual(_)).then_some(lines.len());
+    let note = |text: &str| Line::from(Span::styled(format!("  {text}"), Style::new().dim()));
+    match &check.fix {
+        Fix::None => lines.push(note(match check.sev {
+            Sev::Unknown => "This check has not completed; wait or re-check.",
+            Sev::Ok if fail > 0 => {
+                "No action needed for this check; the failed checks are marked ✕."
+            }
+            Sev::Ok => "No action needed.",
+            Sev::Warn | Sev::Fail => {
+                "No automatic repair for this check; use its explanation and Full Diagnostics."
+            }
+        })),
+        Fix::Manual(cmd) => lines.push(Line::from(vec![
+            Span::styled("  manual: ", Style::new().dim()),
+            Span::raw(cmd.clone()),
+        ])),
+        _ if !with_actions => {}
+        Fix::Root(root) => push_page_action(
+            &mut lines,
+            &mut actions,
+            "f",
+            root.label(),
+            "asks first; may ask for your password",
+        ),
+        Fix::Goto(goto) => push_page_action(
+            &mut lines,
+            &mut actions,
+            "f",
+            goto.route().2,
+            "opens the guided flow here",
+        ),
+        Fix::Action(action) => push_page_action(
+            &mut lines,
+            &mut actions,
+            "f",
+            action.label,
+            "shows the command and asks first",
+        ),
+    }
+    (lines, actions, manual)
+}
+
+/// Where the down-mode fallback probe looks for libonnxruntime.so. The first
+/// two are the packaged bundle locations (keep in step with PACKAGED_ORTS in
+/// crates/irlume-vision/src/lib.rs, the canonical list): the packages export
+/// ORT_DYLIB_PATH only inside the daemon's unit drop-in, so this process's
+/// environment cannot see it and the probe false-failed on every packaged
+/// install until these paths were scanned too.
+pub(super) const ORT_FALLBACK_PATHS: &[&str] = &[
+    "/usr/share/irlume/onnxruntime/lib/libonnxruntime.so",
+    "/opt/irlume/onnxruntime/lib/libonnxruntime.so",
+    "/usr/lib64/libonnxruntime.so",
+    "/usr/lib/libonnxruntime.so",
+];
+
+/// The Repair row for the ONNX fallback probe (daemon down). Not-found is a
+/// Warn, not a Fail: with the daemon down the probe is a guess about an env
+/// it cannot see, and the Daemon row above already carries the real failure;
+/// a Fail here sent users off to install packages they may already have.
+pub(super) fn ort_fallback_check(found: bool) -> Check {
+    Check {
+        label: "ONNX Runtime".into(),
+        sev: if found { Sev::Ok } else { Sev::Warn },
+        detail: if found {
+            "library found".into()
+        } else {
+            "not seen by a local probe; the daemon's unit may set its own path".into()
+        },
+        fix: if found {
+            Fix::None
+        } else {
+            Fix::Manual("start the daemon first; it reports its real ONNX state".into())
+        },
+    }
+}
+
+/// The TFLite mirror of [`ort_fallback_check`], with one extra state: an
+/// explicit `IRLUME_TFLITE_LIB` override is the WHOLE candidate list (the
+/// resolver refuses to fall through a broken override), so an override
+/// pointing at a missing file is an operator error this environment CAN see,
+/// and that one is a Fail rather than the not-seen Warn. Existence only, no
+/// dlopen: the TUI runs unconfined and a load that succeeds here can still
+/// fail under the daemon's AppArmor profile, so "found" is the strongest
+/// claim a local probe can honestly make.
+pub(super) fn tflite_fallback_check(
+    env_override: Option<&str>,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Check {
+    let candidates = irlume_vision::tflite::tflite_lib_candidates(env_override, &exists);
+    let (sev, detail, fix) = match (env_override, candidates.first()) {
+        (Some(_), Some(p)) if exists(p) => (
+            Sev::Ok,
+            format!("override found at {}", p.display()),
+            Fix::None,
+        ),
+        (Some(_), Some(p)) => (
+            Sev::Fail,
+            format!(
+                "IRLUME_TFLITE_LIB points at {}, which does not exist",
+                p.display()
+            ),
+            Fix::Manual("fix or unset IRLUME_TFLITE_LIB; the resolver refuses to fall through a broken override".into()),
+        ),
+        (None, Some(p)) => (
+            Sev::Ok,
+            format!("library found at {}", p.display()),
+            Fix::None,
+        ),
+        _ => (
+            Sev::Warn,
+            "not seen by a local probe; the daemon's unit may set its own path".into(),
+            Fix::Manual(
+                "install the irlume package's TFLite runtime (it ships at \
+                 /usr/share/irlume/tflite/libtensorflowlite_c.so), or set \
+                 IRLUME_TFLITE_LIB in the irlumed unit"
+                    .into(),
+            ),
+        ),
+    };
+    Check {
+        label: "TFLite runtime".into(),
+        sev,
+        detail,
+        fix,
+    }
+}

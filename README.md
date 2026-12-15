@@ -1,6 +1,10 @@
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="irlume: face authentication for Linux" width="640">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner.svg">
+  <img src="docs/assets/banner.svg" alt="irlume: face authentication for Linux" width="320">
+</picture>
 
 ### Your face or fingerprint unlocks Linux
 
@@ -11,7 +15,7 @@ IR camera. Enrollment stores embeddings, never images. Password fallback stays a
 ![Platform](https://img.shields.io/badge/platform-Linux-1f2328)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584)
 ![Packaged](https://img.shields.io/badge/packaged-Fedora%20·%20Arch%20·%20Debian%2FUbuntu%20·%20NixOS-2ea44f)
-[![Version](https://img.shields.io/github/v/release/archledger/irlume?label=version&color=c0304f)](https://github.com/archledger/irlume/releases)
+[![Version](https://img.shields.io/github/v/release/archledger/irlume?label=version&color=dc354a)](https://github.com/archledger/irlume/releases)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/archledger/irlume/badge)](https://scorecard.dev/viewer/?uri=github.com/archledger/irlume)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/13671/badge)](https://www.bestpractices.dev/projects/13671)
 [![AI-assisted](https://img.shields.io/badge/AI--assisted-human--directed-7c5cbf)](docs/user/FAQ.md#is-this-ai-generated)

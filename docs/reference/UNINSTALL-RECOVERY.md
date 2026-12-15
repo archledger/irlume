@@ -40,7 +40,7 @@ sudo systemctl start irlumed.socket
 
 - `/var/lib/irlume-uninstall-srk-retention` always stays on disk even when clean. Never unlink its lock-bearing inode.
 - Bitwarden's polkit policy file (`irlume bitwarden setup --apply`) survives uninstall because it belongs to Bitwarden. Journald logs, filesystem snapshots, and backups also survive.
-- Kept state retains its TPM storage root keys (SRKs). A fully completed eligible wipe attempts to evict both the original key at `IRLUME_SRK_HANDLE` and the DA-exempt key ([ADR-0034](../architecture/adr/0034-attempt-limiting-stays-in-software.md) section 3) at any owner handle, each only after a fresh template derivation proves ownership. Both use `irlumed`'s configured `IRLUME_TCTI` and `IRLUME_SRK_HANDLE` verified against the running daemon ([#1088](https://github.com/archledger/irlume/issues/1088)), and both results are reported separately.
+- Kept state retains its TPM storage root keys (SRKs). A fully completed eligible wipe attempts to evict both the original key at `IRLUME_SRK_HANDLE` and the DA-exempt key ([ADR-0034](../architecture/adr/0034-attempt-limiting-stays-in-software.md) section 3) at any owner handle, each only after a fresh template derivation proves ownership. Both use `irlumed`'s configured `IRLUME_TCTI` and `IRLUME_SRK_HANDLE` verified against the running daemon ([#1088](https://github.com/archledger/irlume/issues/1088)), and both results are reported separately. For any remaining persisted key tracked in `irlumed`'s record (original, DA-exempt, or a key superseded by it), `uninstall` reports its handle, TPM name, and the manual `tpm2_evictcontrol -T` command.
 
 ## Manual uninstall recovery
 

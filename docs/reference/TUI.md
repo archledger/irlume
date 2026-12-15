@@ -5,7 +5,7 @@ Open **Irlume** from your desktop application menu, or run `irlume tui` as your 
 ## Window size, navigation, and input
 
 - **Minimum terminal size:** **80 columns x 24 rows**. Smaller windows show a resize prompt while live observations keep refreshing; hidden controls cannot activate. `Esc` requests cancellation of an active enrollment, and `q` quits (general daemon tasks continue running).
-- **Single-instance handoff:** Launching `irlume tui` while one is already running switches the active instance to the requested screen (for example `irlume tui --page faces` prints `irlume TUI is already running; switching it to faces`) and exits. The handoff channel is navigate-only, accepts only your own user's processes, cannot raise the terminal window, and requires `$XDG_RUNTIME_DIR` (if unreachable or unset, a new instance starts). Pass `--new` to start a parallel instance deliberately.
+- **Single-instance handoff:** Launching `irlume tui` while one is already running switches the active instance to the requested screen (for example `irlume tui --page faces` prints `irlume TUI is already running; switching it to faces`) and exits. The handoff channel is navigate-only, accepts only your own user's processes, cannot raise the terminal window, and requires `$XDG_RUNTIME_DIR` (if the running instance is unreachable or `$XDG_RUNTIME_DIR` is unset, a new instance starts). Pass `--new` to start a parallel instance deliberately.
 - **Mouse controls:** Click sidebar items, status rows, and action buttons (standalone action rows activate from their label or wrapped description; shared rows on Password Wallet and Recovery activate only from each action's own words; blank space and explanatory text do nothing). In **More actions**, click a row to read its description, then click **Open**. Dialogs provide explicit **Continue**, **Confirm**, **Cancel**, or **Close** buttons (clicking outside does nothing; typed confirmations require exact text). Scroll lists, Activity, long panels, and dialogs with the mouse wheel (or `Up`/`Down` in non-text dialogs). Press `M` to release mouse capture for terminal text selection/copy, and `M` again to re-enable mouse navigation.
 - **Confirmation safety:** Page shortcuts that modify state or run as root always ask first (even repeatable operations such as refreshing pcrlock). Canceling a daemon-start confirmation also cancels a queued enrollment (an unrelated later command will not resume it). Read-only unprivileged checks run directly. If a command fails or is interrupted, some edits may already have landed; check terminal output and refreshed status before retrying.
 
@@ -56,7 +56,8 @@ Overview leads with the header account's last face attempt from the daemon's att
 Last unlock · 2 h ago · Logitech BRIO · refused: not recognized as an enrolled face · 1.4 s
 ```
 
-- **Format:** Surface (**Last login**, **Last unlock**, **Last admin prompt**, **Last app sign-in**, **Last authentication**, or **Last recognition test**), relative age (`just now`, `N min/h/days ago`, then date), recorded camera name, outcome (`granted`, `refused`, `did not complete`), plain-word reason from a closed list (never a score or threshold), and duration.
+- **Format:** Surface (**Last login**, **Last unlock**, **Last admin prompt**, **Last app sign-in**, **Last authentication**, or **Last recognition test**), relative age (`just now`, `N min/h/days ago`, then date), recorded camera name, outcome (`granted`, `refused`, `did not complete`), plain-word reason from the closed list below (never a score or threshold), and duration.
+  - Closed reason list: `no face seen (were you in frame?)`, `the liveness check did not pass`, `not recognized as an enrolled face`, `camera shutter closed`, `camera unavailable`, `not enrolled on this camera`, `nothing enrolled to compare with`, `cancelled`, `timed out`, `face unlock is not the configured method`, `refused by policy`, `configuration problem`, `too many attempts; wait a moment`, `the daemon was still starting`, or `no reason recorded`.
 - **Test vs real sign-in:** A recognition test never hides the last real sign-in; when a test is newest, a second line shows the last real authentication (for example `Last unlock: granted, 3 h ago`).
 - **Camera identity labels:** Shows the camera name as recorded (`no longer connected` if detached, `different port` if matching descriptor moved ports, `replaced unit` if another camera sits in that port, `before a camera was chosen` when refused before capture). Overview never opens camera devices to list them.
 - **Unavailable states:** Displays `Last attempt: checking…`, `No face attempt retained yet` (also covers unreadable records), `this daemon predates the attempt record`, `readable only by root or ACCOUNT`, or `unavailable (daemon not answering)`. Hosts without a face camera omit the line.
@@ -64,7 +65,7 @@ Last unlock · 2 h ago · Logitech BRIO · refused: not recognized as an enrolle
 
 ## Activity and device transparency
 
-- **Session history (`Shift+L`) and Activity (`A`):** Compact Activity shows one summary per entry so older messages never hide the newest result. **Shift+L** opens full-height scrollable history (`Up`/`Down`, wheel, `PageUp`/`PageDown`, `Home`/`End`; `End` follows new lines; `Esc`/`Shift+L` closes). Bounded in memory to 200 messages, 32 KiB total, and 4,096 bytes per entry (truncation is shown explicitly).
+- **Session history (`Shift+L`) and Activity (`A`):** Compact Activity shows one summary per entry so older messages never hide the newest result. Click **History** or press **Shift+L** to open full-height scrollable history (`Up`/`Down`, wheel, `PageUp`/`PageDown`, `Home`/`End`; scrolling up holds your place while reading older lines, and `End` resumes following new lines; `Esc`/`Shift+L` closes). Bounded in memory to 200 messages, 32 KiB total, and 4,096 bytes per entry (truncation is shown explicitly).
 - **Current observations (`F4`):** Shows live daemon worker activity, queued work, background capture qualification (including other clients), and per-source observation age. Keeps refreshing inside dialogs and enrollments using copied metadata (never captures frames or touches TPM; not a full OS audit or hardware-off proof). Explicit diagnostic actions disclose when they open a camera.
 - **Observation freshness:** Each source expires independently (`unavailable` never means OFF, empty profiles, or idle daemon). Live status polls roughly every second; one-shot tests and qualification results remain past observations until re-run. Older daemons without live-status support show that source as unavailable.
 
@@ -117,7 +118,7 @@ Admin approval is requested per action, state refreshes even after failed comman
 
 ## Password Wallet and Recovery
 
-**Password Wallet** displays seal status, secret kind, last PCR check, TPM status, and seal tier (`Tier 2 · pcrlock`, `Tier 1 · signed policy`, or `Tier 3 · literal PCRs`; full policy appears in `F4` Current observations and Diagnostics).
+**Password Wallet** displays seal status, secret kind, last PCR check, TPM status, and seal tier (`Tier 2 · pcrlock`, `Tier 1 · signed policy`, or `Tier 3 · literal PCRs`; full policy appears in `F4` Current observations and Diagnostics). The page never shows the pcrlock NV index.
 
 - **Wallet actions (shared row, F6 order):** `a` arm/re-arm, `b` reseal (once armed; same seal-type handling as CLI), `f` forget (refuses GNOME keyring tokens and unknown kinds), `p` refresh pcrlock (Tier 2 only), `d` check current PCRs (once armed). Narrow windows wrap actions cleanly.
 - **GNOME & NixOS notes:** The arm prompt warns before password entry that GNOME token arms cannot be undone in this release; Fedora 43/44 token holders see the Fedora 45 upgrade notice on Wallet and Diagnostics. NixOS seals only the login password. Arming confirms sealing only; check Login & Apps for session delivery.
@@ -158,7 +159,7 @@ Lists profiles with scan counts grouped by camera ([ADR-0030](../architecture/ad
 
 ### IR compatibility in Faces
 
-Each profile reports IR compatibility for the loaded recognizer, separating missing, unknown, and incompatible IR scans. Press `a` (**Improve Recognition**) with an IR camera to add fresh IR scans without deleting existing ones (`irlume profiles list` prints the same guidance). A paused-calibration notice means unknown IR scans block stored calibration until cleared (compatible scans still match without calibration). Older daemons show `"not reported"`.
+Each profile reports IR compatibility for the loaded recognizer, separating missing, unknown, and incompatible IR scans. Press `a` (**Improve Recognition**) with an IR camera to add fresh IR scans without deleting existing ones (`irlume profiles list` prints the same guidance). A paused-calibration notice means unknown IR scans block stored calibration until cleared: compatible IR scans still match without calibration, and adding scans alone does not remove the restriction while unknown scans remain. Older daemons show `"not reported"`.
 
 ## Several people on one account
 
@@ -167,7 +168,7 @@ Each profile represents one person: up to **3 people per account** (any enrolled
 **Enroll Face (`e`)** handles both new and already-enrolled faces:
 
 1. Enter an unused profile name (or leave blank for an automatic name).
-2. Complete the framing guide and initial countdown (1-minute framing timeout; camera releases before the OS polkit approval prompt). Approve once for the full batch (10 scans for enrollment, 5 for **Improve Recognition**).
+2. Complete the framing guide and initial countdown (1-minute framing timeout; login requests can interrupt the guide; camera releases before the OS polkit approval prompt). Approve once for the full batch (10 scans for enrollment, 5 for **Improve Recognition**).
 3. Quality, liveness, and identity checks run continuously per scan.
 4. If the face matches an existing profile, the TUI asks whether to add improvement scans to that profile instead (60-second confirmation timeout; canceling discards pending scans; nothing saves until confirmed).
 5. Unmatched faces create a new profile if a slot is open (at 3 profiles, existing people can still improve recognition; a 4th person is refused). Added scans matching a different enrolled profile are rejected (keep only the intended person in view).

@@ -354,13 +354,57 @@ def unknown_environment(root, known):
 
 
 STYLE_BANNED_TERMS = (
-    ("camera mode", re.compile(r"\bcamera\s+mode\b", re.IGNORECASE)),
-    ("dual mode", re.compile(r"\bdual\s+mode\b", re.IGNORECASE)),
-    ("log dump", re.compile(r"\blog\s+dump\b", re.IGNORECASE)),
-    ("support bundle", re.compile(r"\bsupport\s+bundle\b", re.IGNORECASE)),
+    ("camera mode", re.compile(r"\bcamera\s+modes?\b", re.IGNORECASE)),
+    ("dual mode", re.compile(r"\bdual(?:[\s-]+)modes?\b", re.IGNORECASE)),
+    ("log dump", re.compile(r"\blog\s+dumps?\b", re.IGNORECASE)),
+    ("support bundle", re.compile(r"\bsupport\s+bundles?\b", re.IGNORECASE)),
 )
 STYLE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-STYLE_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+STYLE_PARA_BREAK = re.compile(r"\n[ \t]*\n")
+
+
+def _mask_inline_code(text):
+    """Replace CommonMark inline code spans with spaces while preserving newlines."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] in ("\\", "`"):
+            out.append("  ")
+            i += 2
+            continue
+        if ch == "`":
+            end_open = i
+            while end_open < n and text[end_open] == "`":
+                end_open += 1
+            ticks = end_open - i
+            brk = STYLE_PARA_BREAK.search(text, end_open)
+            limit = brk.start() if brk else n
+            j = end_open
+            close_start = -1
+            while j < limit:
+                if text[j] == "`":
+                    k = j
+                    while k < limit and text[k] == "`":
+                        k += 1
+                    if k - j == ticks:
+                        close_start = j
+                        break
+                    j = k
+                else:
+                    j += 1
+            if close_start != -1:
+                span_end = close_start + ticks
+                out.append("".join("\n" if c == "\n" else " " for c in text[i:span_end]))
+                i = span_end
+                continue
+            out.append(text[i:end_open])
+            i = end_open
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def docs_style_problems(root):
@@ -379,6 +423,8 @@ def docs_style_problems(root):
     for path in paths:
         relative = path.relative_to(root).as_posix()
         fence = None
+        prose_lines = []
+        file_hits = set()
         for number, line in enumerate(read(path).splitlines(), 1):
             match = STYLE_FENCE.match(line)
             if match:
@@ -386,17 +432,24 @@ def docs_style_problems(root):
                 if fence is None:
                     if marker[0] != "`" or "`" not in rest:
                         fence = (marker[0], len(marker))
+                        prose_lines.append("")
+                        continue
                 elif marker[0] == fence[0] and len(marker) >= fence[1] and not rest.strip():
                     fence = None
-                continue
+                    prose_lines.append("")
+                    continue
             if fence is not None:
+                prose_lines.append("")
                 continue
+            prose_lines.append(line)
             if "\u2014" in line:
-                problems.append(f"{relative}:{number}: Unicode em dash U+2014")
-            prose = STYLE_INLINE_CODE.sub(" ", line)
-            for label, pattern in STYLE_BANNED_TERMS:
-                if pattern.search(prose):
-                    problems.append(f"{relative}:{number}: banned term '{label}'")
+                file_hits.add((number, 0, f"{relative}:{number}: Unicode em dash U+2014"))
+        masked = _mask_inline_code("\n".join(prose_lines))
+        for label, pattern in STYLE_BANNED_TERMS:
+            for hit in pattern.finditer(masked):
+                number = masked.count("\n", 0, hit.start()) + 1
+                file_hits.add((number, 1, f"{relative}:{number}: banned term '{label}'"))
+        problems.extend(msg for _, _, msg in sorted(file_hits))
     return problems
 
 

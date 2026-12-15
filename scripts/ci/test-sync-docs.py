@@ -252,6 +252,53 @@ class DocsStyle(unittest.TestCase):
                 ],
             )
 
+    def test_style_edge_cases_fences_multiline_spans_plurals_and_scope(self):
+        sysdoc = load()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            # Column-0 inline triple-backtick span, multi-backtick span, tilde & 4-backtick fences,
+            # wrapped inline code (no false positive), wrapped banned term (flagged), plurals, escapes,
+            # and paragraph-bounded unmatched backtick.
+            ref_doc = root / "docs/reference/SAMPLE.md"
+            ref_doc.parent.mkdir(parents=True)
+            ref_doc.write_text(
+                "```inline``` with em dash \u2014 and support bundle.\n"
+                "Multi-backtick ``foo `bar` support bundle`` is safe.\n"
+                "Wrapped `inline\nsupport bundle` span is safe.\n"
+                "Wrapped support\nbundle across lines.\n"
+                "Plurals: log dumps, camera modes, dual-mode.\n"
+                "Escaped \\`support bundle\\` and literal \\\\`log dump`.\n"
+                "~~~md\n```sh\nem dash \u2014 and support bundle inside tilde fence\n```\n~~~\n"
+                "````md\n```\nem dash \u2014 and log dump inside 4-backtick fence\n```\n````\n"
+                "Stray `backtick in paragraph one.\n\n"
+                "Paragraph two still catches support bundles.\n",
+                encoding="utf-8",
+            )
+            for rel, body in (
+                ("README.md", "Root doc \u2014 check.\n"),
+                ("docs/README.md", "Docs index camera modes.\n"),
+                ("docs/security/THREAT.md", "Security dual mode.\n"),
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding="utf-8")
+            self.assertEqual(
+                sysdoc.docs_style_problems(root),
+                [
+                    "README.md:1: Unicode em dash U+2014",
+                    "docs/README.md:1: banned term 'camera mode'",
+                    "docs/reference/SAMPLE.md:1: Unicode em dash U+2014",
+                    "docs/reference/SAMPLE.md:1: banned term 'support bundle'",
+                    "docs/reference/SAMPLE.md:5: banned term 'support bundle'",
+                    "docs/reference/SAMPLE.md:7: banned term 'camera mode'",
+                    "docs/reference/SAMPLE.md:7: banned term 'dual mode'",
+                    "docs/reference/SAMPLE.md:7: banned term 'log dump'",
+                    "docs/reference/SAMPLE.md:8: banned term 'support bundle'",
+                    "docs/reference/SAMPLE.md:21: banned term 'support bundle'",
+                    "docs/security/THREAT.md:1: banned term 'dual mode'",
+                ],
+            )
+
     def test_checked_in_curated_docs_pass_style_check(self):
         self.assertEqual(load().docs_style_problems(ROOT), [])
 

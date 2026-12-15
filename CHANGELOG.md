@@ -49,6 +49,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Extract the 8,041 lines of inline `#[cfg(test)] mod tests` out of
+  `crates/irlume-cli/src/pamwire.rs` (12.4k -> 4.4k lines; zero production edits)
+  into focused sibling modules under `crates/irlume-cli/src/pamwire/pamwire_tests/`.
+
 - Modularize `crates/irlume-cli/src/main.rs` (10.6k -> ~390 lines) into focused
   command and diagnostic modules (`enroll_cmd`, `keyring_cmd`, `daemon_client`,
   `dev_tools`, `doctor/{mod,tpm}`, and `main_tests`) with zero behavior changes.

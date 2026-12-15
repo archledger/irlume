@@ -49,6 +49,10 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Extract the 6,502 lines of inline `#[cfg(test)] pub(crate) mod tests` out of
+  `crates/irlume-core/src/tpm.rs` (10.0k -> 3.5k lines; zero production edits)
+  into focused sibling modules under `crates/irlume-core/src/tpm/tests/`.
+
 - Extract the 8,041 lines of inline `#[cfg(test)] mod tests` out of
   `crates/irlume-cli/src/pamwire.rs` (12.4k -> 4.4k lines; zero production edits)
   into focused sibling modules under `crates/irlume-cli/src/pamwire/pamwire_tests/`.

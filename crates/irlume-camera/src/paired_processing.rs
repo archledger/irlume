@@ -124,7 +124,15 @@ pub(super) fn drain_until_finished(
     }
 }
 
-pub(super) fn process_with_pair_drains<T>(
+/// Run processing while servicing both queues; exposed to downstream tests
+/// through `test_support` only.
+///
+/// # Errors
+/// Returns a drain failure even if processing succeeded.
+///
+/// # Panics
+/// Propagates a worker or processing panic after joining both workers.
+pub fn process_with_pair_drains<T>(
     process: impl FnOnce() -> T,
     rgb_drain: impl FnMut() -> Result<()> + Send,
     ir_drain: impl FnMut() -> Result<()> + Send,

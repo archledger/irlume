@@ -302,7 +302,7 @@ impl Engine {
         self.collect_concurrent_with_retry_observer(deadline, next, |_, _| {}, now)
     }
 
-    fn collect_concurrent_with_retry_observer(
+    pub(super) fn collect_concurrent_with_retry_observer(
         &mut self,
         deadline: Instant,
         mut next: impl FnMut(&mut Self) -> Result<PreparedPairAuthentication, CapturePathError>,

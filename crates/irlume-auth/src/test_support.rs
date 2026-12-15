@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-//! Current-thread assessed inputs for split request tests. This fixture grants
+//! Current-thread assessed inputs for split request tests. The installed fixture grants
 //! no camera admission and decides no outcome. Its caller must hold the real
 //! retained split entry and operation; ordinary and diagnostic capture cannot
-//! use it. Raw PAD evidence is not a prequalified vote or grant.
+//! use it. The separate [`crate::test_support::managed_pair`] harness drives an offline collection
+//! directly and installs nothing. Raw PAD evidence is not a prequalified vote or grant.
 
 use crate::{Assessment, Engine, PadEvidence, Signals, Verdict};
 use irlume_camera::contracts::StreamRole;
@@ -337,8 +338,12 @@ impl Engine {
         let Some(result) = assess_installed(self, operation) else {
             return Ok(None);
         };
-        let mut assessment = result?;
+        let assessment = result?;
         self.check_request_active()?;
+        Ok(Some(self.settle_fixture(assessment)))
+    }
+
+    fn settle_fixture(&mut self, mut assessment: Assessment) -> Assessment {
         assessment.shipped_ir_fake = match assessment.ir_pad {
             PadEvidence::Score(score) => Some(score),
             _ => None,
@@ -356,6 +361,107 @@ impl Engine {
         }
         (assessment.verdict, assessment.reason, assessment.deny_cause) =
             self.settle_rgb_pad(verdict, reason, cause, assessment.rgb_pad);
-        Ok(Some(assessment))
+        assessment
     }
+}
+
+/// Deadline boundary to exercise in an offline managed request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ManagedTiming {
+    /// Use the original request window.
+    InWindow,
+    /// Reach the deadline between the fourth pending vote and the next capture.
+    AfterFourPending,
+    /// Expire an admitted grant before the decision callback.
+    BeforeDelivery,
+}
+
+/// Exercise the managed collector through decision handoff with arithmetic
+/// assessments in place of camera transport and inference. No installed hook,
+/// request routing, enrollment lookup or device access.
+///
+/// # Errors
+/// Returns sample, deadline or engine errors. Requires a bounded pair window.
+pub fn managed_pair(
+    engine: &mut Engine,
+    enrollment: &irlume_core::storage::Enrollment,
+    purpose: crate::AuthenticationPurpose,
+    window: crate::AuthenticationWindow,
+    timing: ManagedTiming,
+    mut next: impl FnMut() -> Result<Assessment>,
+    deliver: crate::DecisionDelivery<'_>,
+) -> Result<()> {
+    let deadline = window
+        .capture_deadline()
+        .ok_or_else(|| refusal("unbounded window"))?;
+    let previous = engine.authentication_deadline.replace(deadline);
+    let scope = crate::authentication_window::Scope { engine, previous };
+    let engine = &mut *scope.engine;
+    engine.begin_attempt();
+    let expired = Cell::new(false);
+    let (prepared, _, release) = crate::managed_pad::with_managed_pair(
+        || Ok(((), ())),
+        |_, _| Ok(()),
+        |_, _| {
+            engine.collect_concurrent_with_retry_observer(
+                deadline,
+                |engine| {
+                    let mut a = engine.settle_fixture(next()?);
+                    let rgb = a.embedding.take();
+                    let ir = a.ir_embedding.take();
+                    // The collector uses presence of deferred identity input.
+                    // Only materialization below can supply the arithmetic probes.
+                    let marker = || crate::IdentityImage {
+                        data: Vec::new(),
+                        width: 0,
+                        height: 0,
+                        face: crate::Detection {
+                            bbox: [0.0; 4],
+                            score: 1.0,
+                            landmarks: crate::align::ARCFACE_REF_112,
+                        },
+                    };
+                    let evidence = crate::DeferredAssessment {
+                        assessment: a,
+                        identity: (rgb.is_some().then(marker), ir.is_some().then(marker)),
+                    };
+                    engine
+                        .prepare_pair_authentication_with(evidence, |_, mut e| {
+                            e.assessment.embedding = rgb;
+                            e.assessment.ir_embedding = ir;
+                            Ok(e.assessment)
+                        })
+                        .map_err(crate::CapturePathError::from)
+                },
+                |engine, kind| {
+                    // Advance only once the fourth pending assessment has
+                    // completed. The collector must refuse the next capture.
+                    if timing == ManagedTiming::AfterFourPending
+                        && kind == crate::OutcomeKind::RgbPadPending
+                        && engine.vit_scores.len() == 4
+                    {
+                        expired.set(true);
+                    }
+                },
+                || {
+                    if expired.get() {
+                        deadline
+                    } else {
+                        std::time::Instant::now()
+                    }
+                },
+            )
+        },
+        &(),
+    );
+    let result =
+        engine.finish_pair_authentication(enrollment, purpose, Some("login"), prepared, None, &());
+    if timing == ManagedTiming::BeforeDelivery && result.as_ref().is_ok_and(|o| o.granted) {
+        engine.authentication_deadline = Some(std::time::Instant::now());
+    }
+    let result = engine.deliver_then_release(result, release, deliver);
+    // Handoff can withhold a grant while preserving the original outcome.
+    // Apply the public entry's final cancellation and deadline check too.
+    engine.check_completed_attempt(&result)?;
+    result.map(|_| ())
 }

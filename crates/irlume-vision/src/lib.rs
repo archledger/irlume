@@ -1780,16 +1780,25 @@ mod onnx {
         pub fn load_from_file(path: &str) -> irlume_common::Result<Self> {
             let bytes = std::fs::read(path).map_err(|e| irlume_common::Error::Io(e.to_string()))?;
             if bytes.len() >= 8 && &bytes[4..8] == b"TFL3" {
-                // TFLite keeps the serialized model alive. Transfer the file's
-                // allocation instead of cloning it through the borrowed API.
+                return Self::load_from_model(irlume_common::HashedModel::new(bytes));
+            }
+            Self::load_from_memory(&bytes)
+        }
+
+        /// Transfer the original allocation to TFLite, retaining its independent pin.
+        ///
+        /// # Errors
+        /// Returns an error on pin mismatch, invalid weights or runtime failure.
+        pub fn load_from_model(model: irlume_common::HashedModel) -> irlume_common::Result<Self> {
+            if model.bytes().get(4..8) == Some(b"TFL3") {
                 let session = crate::tflite::TfliteSession::from_pinned_model(
-                    irlume_common::HashedModel::new(bytes),
+                    model,
                     LANDMARKER_MESH_TFLITE_SHA256,
                     TFLITE_MESH_THREADS,
                 )?;
                 return Self::from_tflite_session(session);
             }
-            Self::load_from_memory(&bytes)
+            Self::load_from_memory(model.bytes())
         }
 
         fn from_tflite_session(

@@ -55,7 +55,7 @@ Set these on the systemd service rather than in a shell (`sudo systemctl edit ir
 
 | Variable | Effect | Default |
 |---|---|---|
-| `IRLUME_MODELS_STRICT` | Refuse to start if a core model is missing or fails checksum verification; a rejected PAD model keeps the daemon running but makes affected face paths password-only. | warn and continue |
+| `IRLUME_MODELS_STRICT` | Hybrid: refuse startup or rebuild if a shipped core model is missing or its checksum does not match its role. Either shipped mesh qualifies. No IR adapter ships: only a file-not-found error permits its absence. A rejected PAD model keeps the daemon available but makes affected face paths password-only. | warn on checksum mismatch and continue |
 | `IRLUME_PRIVILEGED_FACE_CONSENT` | Overrides `privileged_face_consent` in `settings.conf` for the process reading it. Setting this only on `irlumed` does not waive the prompt because `pam_irlume` also checks the policy and still prompts for `yes`; both processes must resolve it to waived. Use `sudo irlume auth consent hands-free --yes` to write the shared `settings.conf` key ([SUDO.md](../user/SUDO.md#choosing-privileged-face-confirmation)). | on |
 | `IRLUME_PRIVILEGED_GROUPED_PAD` | Overrides `privileged_grouped_pad_evidence` in `settings.conf`. `0` keeps privileged prompts on the short window. | on |
 | `IRLUME_ENFORCE_BIOPOLICY` | Overrides `enforce_biopolicy` in `settings.conf`. | off |
@@ -93,7 +93,7 @@ irlume ships two presentation-attack detection (PAD) models: ViT for RGB and FLI
 
 `loaded` in daemon health checks means a model is available, not that it evaluated a specific attempt. A PAD model can veto an otherwise live result, never authorize a grant on its own.
 
-At startup, `irlumed` checks present enabled models against `models/SHA256SUMS`. Unknown weights warn by default and are rejected under `IRLUME_MODELS_STRICT` ([ADR-0013](../architecture/adr/0013-ship-pad-models-default-on.md#amendment-2026-11-17-startup-checks-and-required-pad)).
+At startup and after a worker panic, the Hybrid backend checks each enabled model against the release checksums for its role in `models/SHA256SUMS` and loads the bytes it checked. A mismatch warns by default. With `IRLUME_MODELS_STRICT=1`, a rejected PAD model stays unavailable ([ADR-0013](../architecture/adr/0013-ship-pad-models-default-on.md#amendment-2026-11-17-startup-checks-and-required-pad)).
 
 Diagnostic switches `IRLUME_PAD_IR=0` (`pad_ir=0`) and `IRLUME_PAD_VIT=0` (`pad_vit=0`) take effect after restarting `irlumed`. Disabling a required model never waives its requirement: affected routes fall back to password without marking a spoof verdict ([ADR-0019](../architecture/adr/0019-fail-closed-pad-availability.md#decision)).
 

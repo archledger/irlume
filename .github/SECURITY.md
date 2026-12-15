@@ -48,16 +48,18 @@ Full detail in [`docs/security/THREAT_MODEL.md`](../docs/security/THREAT_MODEL.m
   - **Release pinning:** Weights are pinned by SHA-256 in `models/SHA256SUMS`
     (`scripts/fetch-models.sh` verifies release-hosted files before use) and
     ship inside distro packages under each package manager's integrity checks.
-  - **Startup manifest check (warn-first default):** At startup the daemon
-    compares model digests against the build-time embedded `models/SHA256SUMS`.
-    Unknown digests warn and proceed to the loader by default so custom model
-    paths and self-trained adapters remain usable; this manifest policy does not
-    enforce release weights, though individual loaders can still reject them.
+  - **Hybrid manifest check (warn-first default):** At startup and after a
+    worker panic, the daemon checks each model against the digests for its
+    role in the embedded `models/SHA256SUMS`. The loader consumes those
+    same bytes. Unknown or wrong-role digests warn by default so custom paths
+    and self-trained adapters remain usable. The loader can still reject them.
   - **Strict mode (`IRLUME_MODELS_STRICT=1`):** The hardened option. Missing,
-    unreadable, or unrecognized detection, recognition, mesh, or Blaze weights
-    are startup-fatal. A present optional IR adapter follows the same policy
-    (strict mode refuses startup if its digest is not in the release manifest);
-    an absent adapter is excluded.
+    unreadable, or wrong-role detection, recognition, mesh, or Blaze weights
+    prevent startup or rebuild. Each role requires a matching release digest.
+    Either shipped mesh qualifies. Only a file-not-found error allows the
+    optional IR adapter to be absent. Other lookup errors, including a
+    symlink loop, prevent startup or rebuild. No adapter ships, so strict
+    mode rejects any present adapter.
   - **PAD cues ([ADR-0019](../docs/architecture/adr/0019-fail-closed-pad-availability.md)):**
     Handled separately from core models. Disabled cues skip checksum checking
     and loading; missing cues are unavailable; read errors, strict checksum
@@ -65,8 +67,11 @@ Full detail in [`docs/security/THREAT_MODEL.md`](../docs/security/THREAT_MODEL.m
     daemon, and face grants requiring that cue fall back to the password.
   - **Loader errors:** Separate from checksum policy. Load failures for the
     detector, recognizer, or a present Blaze model or IR adapter are
-    startup-fatal. Outside strict mode, a missing or failed mesh disables rescue
-    alignment while the daemon continues.
+    startup-fatal. Outside strict mode, if reading Blaze or the adapter
+    fails, the daemon checks the path's metadata. If that lookup also
+    fails, even for lack of permission, the model counts as absent.
+    If the lookup succeeds, the read error propagates. A missing or
+    failed mesh disables rescue alignment in this mode.
 
 ## Reporting a vulnerability
 

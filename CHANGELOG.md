@@ -17,6 +17,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- The Hybrid backend checks each model against the release checksums for
+  its role and loads the bytes it checked at startup and after a worker
+  panic. A mismatch warns by default. Strict mode rejects mismatched core
+  models and keeps affected face paths password-only for a rejected PAD
+  model (ADR-0019, #346).
+
 - Tighten `docs/reference/COMMANDS.md`, `docs/reference/TUI.md`, and
   `docs/reference/LIMITATIONS.md` into scannable tables and focused sections,
   document content-type routing rules in `AGENTS.md` and

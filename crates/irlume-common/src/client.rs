@@ -284,6 +284,28 @@ pub fn request_until(req: &Request, deadline: std::time::Instant) -> io::Result<
     )
 }
 
+/// Send one request within a shared `deadline`, using the standard 5-second
+/// connect cap (`CONNECT_TIMEOUT`).
+///
+/// The same deadline covers connection, writing, and reading; an expired
+/// deadline fails with `TimedOut` without opening a connection.
+///
+/// # Errors
+/// Returns transport/decoding errors or `TimedOut` when the deadline expires.
+pub fn request_before_deadline(
+    req: &Request,
+    deadline: std::time::Instant,
+) -> io::Result<Response> {
+    let remaining = observation_remaining(deadline)?;
+    request_with_timeouts_inner(
+        req,
+        remaining.min(CONNECT_TIMEOUT),
+        remaining,
+        None,
+        Some(deadline),
+    )
+}
+
 /// Send `req` with the ordinary bounded connect, then give the write and the
 /// read together one monotonic `reply_budget`.
 ///

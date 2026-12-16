@@ -2309,21 +2309,37 @@ pub(crate) const CAMERA_BUSY_MESSAGE: &str =
 
 /// Verification only: no PAM surface or credential release (ADR-0046).
 /// Falls back once to legacy `Request::Authenticate` when talking to an older
-/// daemon that answers `Error("bad request")`.
+/// daemon that answers `Error("bad request")`, sharing one monotonic deadline
+/// across both attempts so the fallback cannot start a fresh reply budget.
 fn auth_test_request(user: String) -> Result<Response, String> {
-    let reply = crate::daemon_request(&Request::VerifyTest {
-        guidance: false,
-        user: user.clone(),
-        structured_errors: true,
-    })?;
-    if matches!(&reply, Response::Error(msg) if msg == "bad request") {
-        return crate::daemon_request(&Request::Authenticate {
+    auth_test_request_with_budget(user, Duration::from_secs(120))
+}
+
+fn auth_test_request_with_budget(user: String, budget: Duration) -> Result<Response, String> {
+    let deadline = std::time::Instant::now()
+        .checked_add(budget)
+        .ok_or_else(|| "invalid reply budget".to_string())?;
+    let reply = irlume_common::client::request_before_deadline(
+        &Request::VerifyTest {
             guidance: false,
-            user,
-            service: None,
-            intent_confirmation: None,
+            user: user.clone(),
             structured_errors: true,
-        });
+        },
+        deadline,
+    )
+    .map_err(|e| e.to_string())?;
+    if matches!(&reply, Response::Error(msg) if msg == "bad request") {
+        return irlume_common::client::request_before_deadline(
+            &Request::Authenticate {
+                guidance: false,
+                user,
+                service: None,
+                intent_confirmation: None,
+                structured_errors: true,
+            },
+            deadline,
+        )
+        .map_err(|e| e.to_string());
     }
     Ok(reply)
 }
@@ -3023,6 +3039,79 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn auth_test_request_fallback_shares_the_original_deadline() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = std::env::temp_dir().join(format!(
+            "irlume-auth-test-deadline-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let prev = std::env::var_os("IRLUME_SOCKET");
+        std::env::set_var("IRLUME_SOCKET", &path);
+
+        let fallback_seen = Arc::new(AtomicBool::new(false));
+        let fallback_seen_srv = Arc::clone(&fallback_seen);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let mut line1 = String::new();
+            BufReader::new(&first).read_line(&mut line1).unwrap();
+            std::thread::sleep(Duration::from_millis(450));
+            first.write_all(b"{\"Error\":\"bad request\"}\n").unwrap();
+
+            let (second, _) = listener.accept().unwrap();
+            let mut line2 = String::new();
+            BufReader::new(&second).read_line(&mut line2).unwrap();
+            assert!(matches!(
+                serde_json::from_str::<Request>(&line2).unwrap(),
+                Request::Authenticate {
+                    guidance: false,
+                    service: None,
+                    ..
+                }
+            ));
+            fallback_seen_srv.store(true, Ordering::SeqCst);
+            // Hold the fallback connection open without replying until client times out.
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            drop(second);
+        });
+
+        let started = std::time::Instant::now();
+        let reply = auth_test_request_with_budget("alice".into(), Duration::from_millis(800));
+        let elapsed = started.elapsed();
+        drop(done_tx);
+
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+            None => std::env::remove_var("IRLUME_SOCKET"),
+        }
+        let _ = std::fs::remove_file(&path);
+        server.join().unwrap();
+
+        assert!(
+            fallback_seen.load(Ordering::SeqCst),
+            "fallback Authenticate request must reach the server"
+        );
+        assert!(
+            reply.is_err(),
+            "stalled fallback must fail when shared deadline expires, got {reply:?}"
+        );
+        // A fresh 800ms budget on the fallback would take >= 450 + 800 = 1250ms.
+        assert!(
+            elapsed < Duration::from_millis(1150),
+            "fallback must share original 800ms deadline, elapsed={elapsed:?}"
+        );
     }
     use super::*;
 

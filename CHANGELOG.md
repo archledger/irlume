@@ -168,6 +168,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Extend Logitech BRIO 4K (`046d:085e`) `YUYV 800x600` concurrent RGB+IR
+  negotiation and 14-frame AE warm-up from USB 3 (`>= 5 Gbps`) to USB 2.0
+  High-Speed (`>= 480 Mbps`), requesting `15 fps` on USB 2.0 when enumerated
+  so `uvcvideo` selects the 2-transaction-per-microframe alternate setting
+  (`1984 B/uframe`) instead of dropping frames on 3-transaction-per-microframe
+  `24 fps`/`20 fps` endpoints while keeping USB 3 at its factory `30 fps`
+  default.
+
 - IR camera endpoints that advertise compressed `MJPG` alongside `GREY` or
   16-bit grey (such as Shinetech `3277:0033` on the ASUS Zenbook 14X OLED)
   now classify as `Role::Ir` instead of undecodable `Role::Rgb`, restoring

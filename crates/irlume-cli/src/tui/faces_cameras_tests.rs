@@ -1,0 +1,2066 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+// Included inside tui::tests. Faces scan tree, recognition tests, added cameras, Cameras page, and fix routing.
+
+#[test]
+fn welcome_enroll_with_camera_jumps_to_profiles_and_prompts_for_name() {
+    let mut app = test_app();
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.daemon_up = true;
+    app.on_key(KeyCode::Char('e'));
+    assert_eq!(app.screen, SC_PROFILES);
+    match &app.input {
+        Some((prompt, _, Pending::EnrollName)) => {
+            assert!(prompt.contains("New profile name"), "got: {prompt}")
+        }
+        other => panic!("expected the enroll-name prompt, got {:?}", other.is_some()),
+    }
+}
+
+/// `i` runs the recognition test where it is pressed (ADR-0030 §2):
+/// there is no Test Recognition page to jump to, in either view.
+#[test]
+fn test_recognition_stays_on_the_page_it_was_pressed_on() {
+    let _sock = dead_socket();
+    for (screen, advanced) in [
+        (SC_WELCOME, false),
+        (SC_WELCOME, true),
+        (SC_PROFILES, false),
+        (SC_PROFILES, true),
+        (SC_CAMERAS, true),
+    ] {
+        let mut app = test_app();
+        app.caps = irlume_camera::Caps {
+            ir_pair: false,
+            rgb: true,
+        };
+        app.advanced = advanced;
+        app.recompute_visible();
+        app.screen = screen;
+        app.on_key(KeyCode::Char('i'));
+        assert_eq!(app.screen, screen, "advanced {advanced}: stay put");
+        assert!(app.op.is_some(), "the recognition test must start");
+        // (The refresh at op completion re-derives the camera from this
+        // machine's hardware, which may hide camera pages; the key's
+        // own effect is what this checks.)
+        wait_op_done(&mut app);
+        wait_live_done(&mut app);
+        let (ok, _) = app
+            .identify_result
+            .as_ref()
+            .expect("the op result must land for the Faces line");
+        assert!(!ok, "a dead socket cannot recognize anyone");
+        assert!(
+            app.error.is_none(),
+            "a recognition test miss is a result, not the error modal"
+        );
+    }
+}
+
+/// `i` asks for the recognition test of the account the TUI shows,
+/// `IdentifyFor { user }`, never the account-less `Identify` (ADR-0030
+/// §2); the reply is mapped for the Faces line, and an older daemon's
+/// "bad request" reads as needing a newer irlumed.
+#[test]
+fn test_recognition_sends_identify_for_the_shown_account() {
+    let _guard = dead_socket();
+    for (index, (reply, expected)) in [
+        (
+            Response::Error("bad request".into()),
+            (
+                false,
+                "recognition test needs a newer irlumed; restart it after the upgrade",
+            ),
+        ),
+        (
+            Response::Identified {
+                user: Some("alice".into()),
+                profile: Some("Face Profile 1".into()),
+                score: 0.9,
+                live: true,
+                reason: String::new(),
+                cause: None,
+            },
+            (true, "recognized: Face Profile 1"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = std::env::temp_dir().join(format!(
+            "irlume-tui-identify-for-{}-{index}.sock",
+            std::process::id()
+        ));
+        let server = serve_one(
+            &path,
+            |request| matches!(request, Request::IdentifyFor { user } if user == "alice"),
+            reply,
+            Duration::ZERO,
+        );
+        let mut app = test_app();
+        app.user = "alice".into();
+        app.caps.rgb = true;
+        app.screen = SC_PROFILES;
+        app.profiles_loaded = true;
+        app.profiles = vec![profile("Face Profile 1", &["scan"])];
+        assert!(app.attempts_load.is_none());
+        app.on_key(KeyCode::Char('i'));
+        assert_eq!(app.screen, SC_PROFILES);
+        let request = server.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.op.is_some() && Instant::now() < deadline {
+            app.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.op.is_none(), "async op never finished");
+        // The poll that lands the result refreshes, and that re-reads
+        // the attempt record, so Overview's last-attempt line shows the
+        // test.
+        assert!(
+            app.attempts_load.is_some(),
+            "the refresh after the test re-reads the attempt record for Overview"
+        );
+        assert!(
+            app.activity
+                .iter()
+                .any(|(_, m)| m.contains("this account's enrolled faces only")),
+            "Activity names the account-scoped request"
+        );
+        drain_loads(&mut app);
+        wait_live_done(&mut app);
+        assert!(
+            matches!(&request, Request::IdentifyFor { user } if user == "alice"),
+            "{request:?}"
+        );
+        assert_eq!(
+            app.identify_result,
+            Some((expected.0, expected.1.to_string()))
+        );
+        assert!(app.error.is_none(), "{:?}", app.error);
+    }
+}
+
+/// Removing an added camera never shows the group's id (ADR-0030
+/// §1.10): the daemon names the group by the id it was sent, in its
+/// acknowledgement and in its "no such group" refusal, and neither
+/// reaches Activity or the error banner as is. A reload that no longer
+/// lists the camera says so in a camera's words.
+#[test]
+fn removing_an_added_camera_never_shows_its_id() {
+    let _guard = dead_socket();
+    // The store id a root peer sees carries the camera's identity.
+    let id = "cam-046d-085e-SERIAL";
+    for (index, (reply, refusal)) in [
+        (
+            Response::Ok(format!(
+                "camera group '{id}' removed; in-flight use refuses at its boundary"
+            )),
+            None,
+        ),
+        // As the daemon sends it: Error::Protocol's display.
+        (
+            Response::Error(format!("protocol: no camera group '{id}' is enrolled")),
+            Some("that added camera is no longer enrolled; nothing was removed"),
+        ),
+        (
+            Response::Error(format!("policy: the authorization for '{id}' was consumed")),
+            Some("policy: the authorization for this added camera was consumed"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let removed = refusal.is_none();
+        let path = std::env::temp_dir().join(format!(
+            "irlume-tui-remove-added-{}-{index}.sock",
+            std::process::id()
+        ));
+        let server = serve_one(
+            &path,
+            |request| {
+                matches!(request, Request::RemoveCameraGroup { user, group }
+                    if user == "testuser" && group == "cam-046d-085e-SERIAL")
+            },
+            reply,
+            Duration::ZERO,
+        );
+        // A worker another test left running can reach this socket
+        // first: here a keyring check lands before the removal.
+        let mut stray = test_app();
+        stray.refresh_keyring_diagnostic();
+        drain_loads(&mut stray);
+        let mut app = test_app();
+        app.screen = SC_PROFILES;
+        app.profiles_loaded = true;
+        app.profiles = vec![profile("A", &["a1"])];
+        app.camera_groups = vec![camera_group(id, &[("A", 3)], None)];
+        app.sel = 2;
+        assert_eq!(app.rows()[2], Row::AddedCamera(0, 0));
+        app.on_key(KeyCode::Char('d'));
+        app.on_key(KeyCode::Char('y'));
+        let request = server.join().unwrap();
+        wait_op_done(&mut app);
+        wait_live_done(&mut app);
+        assert!(
+            matches!(&request, Request::RemoveCameraGroup { user, group } if user == "testuser" && group == id),
+            "{request:?}"
+        );
+        if removed {
+            assert!(app.error.is_none(), "{:?}", app.error);
+            assert!(
+                app.activity.iter().any(|(icon, m)| *icon == '✓'
+                    && m == "added camera removed with its scans and calibration; the primary camera is unchanged"),
+                "the removal is acknowledged in the TUI's words"
+            );
+            // The next listing no longer has the camera the person
+            // had selected, and says so as a camera.
+            let (tx, rx) = mpsc::channel();
+            app.profiles_load = Some(rx);
+            tx.send(ProfilesOutcome::Loaded {
+                backend_generation: None,
+                profiles: vec![profile("A", &["a1"])],
+                camera_groups: Vec::new(),
+                camera_store_error: None,
+                primary_camera: None,
+            })
+            .unwrap();
+            app.poll();
+            let (_, msg) = app.activity.last().expect("the lost selection is logged");
+            assert_eq!(
+                msg,
+                "the selected added camera is no longer listed; select a row before acting"
+            );
+        } else {
+            assert_eq!(app.error.as_deref(), refusal);
+        }
+        for text in app
+            .activity
+            .iter()
+            .map(|(_, m)| m.as_str())
+            .chain(app.error.as_deref())
+        {
+            assert!(
+                !text.contains("cam-046d") && !text.contains("SERIAL"),
+                "the group id reached the screen: {text}"
+            );
+        }
+    }
+}
+
+/// With an observed empty enrollment there is nothing to recognize:
+/// `i` says so and sends nothing (the engine would open the camera
+/// first). An unobserved enrollment is not an empty one.
+#[test]
+fn test_recognition_without_an_enrollment_explains_and_sends_nothing() {
+    let _guard = dead_socket();
+    for screen in [SC_WELCOME, SC_PROFILES, SC_REPAIR] {
+        let mut app = test_app();
+        app.caps.rgb = true;
+        app.screen = screen;
+        app.profiles_loaded = true;
+        app.on_key(KeyCode::Char('i'));
+        assert!(app.op.is_none(), "screen {screen}: nothing is sent");
+        let (_, msg) = app.activity.last().expect("the reason is logged");
+        assert_eq!(msg, "enroll a face first; there is nothing to recognize");
+    }
+    let mut app = test_app();
+    app.caps.rgb = true;
+    app.screen = SC_PROFILES;
+    app.on_key(KeyCode::Char('i'));
+    assert!(app.op.is_some(), "an unanswered listing is not empty");
+    wait_op_done(&mut app);
+}
+
+#[test]
+fn daemon_gate_parks_the_enroll_intent_and_routes_to_repair() {
+    let mut app = test_app();
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.daemon_up = false;
+    app.screen = SC_PROFILES;
+    app.on_key(KeyCode::Char('e'));
+    assert_eq!(app.screen, SC_REPAIR, "a down daemon routes to Repair");
+    assert_eq!(app.repair_sel, 0, "the Daemon row is selected");
+    assert!(matches!(app.resume_enroll, Some(ResumeEnroll::New)));
+    confirm_suspended_action(&mut app);
+    assert!(matches!(app.suspend, Some(Suspend::RestartDaemon)));
+    assert!(
+        app.input.is_none(),
+        "no name prompt while the daemon is down"
+    );
+    // The add-scan path parks its own intent.
+    let mut app = test_app();
+    app.daemon_up = false;
+    app.profiles = vec![profile("p1", &[])];
+    app.screen = SC_PROFILES;
+    app.on_key(KeyCode::Char('a'));
+    assert!(matches!(app.resume_enroll, Some(ResumeEnroll::Add(ref p)) if p == "p1"));
+}
+
+#[test]
+fn profiles_add_scan_without_profiles_hints_instead_of_starting() {
+    let mut app = test_app();
+    app.daemon_up = true;
+    app.screen = SC_PROFILES;
+    app.on_key(KeyCode::Char('a'));
+    assert!(app.enroll.is_none());
+    let (_, msg) = app.activity.last().expect("a hint is logged");
+    assert!(msg.contains("select a profile first"), "got: {msg}");
+}
+
+#[test]
+fn profiles_add_scan_starts_improve_round_on_selected_profile() {
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.daemon_up = true;
+    app.profiles = vec![profile("p1", &["s1"])];
+    app.screen = SC_PROFILES;
+    app.sel = 1; // the scan row still resolves to its owning profile
+    app.on_key(KeyCode::Char('a'));
+    {
+        let e = app.enroll.as_ref().expect("an improve round must start");
+        assert_eq!(e.profile, "p1");
+        assert_eq!(e.target, ADD_SCANS, "improve rounds capture ADD_SCANS");
+    }
+    wait_enroll_done(&mut app);
+    let err = app.error.as_ref().expect("dead socket fails the capture");
+    assert!(err.contains("Enrollment failed"), "got: {err}");
+}
+
+#[test]
+fn profiles_rename_and_delete_target_the_selected_row() {
+    let mut app = test_app();
+    app.profiles = vec![profile("p1", &["s1", "s2"])];
+    app.camera_groups = vec![
+        camera_group("group-7", &[("p1", 4)], None),
+        // Left by a profile renamed or deleted since.
+        camera_group("group-9", &[("old name", 2)], None),
+    ];
+    app.faces_expanded.insert("p1".into());
+    app.screen = SC_PROFILES;
+    assert_eq!(
+        app.rows(),
+        [
+            Row::Profile(0),
+            Row::PrimaryCamera(0),
+            Row::Scan(0, 0),
+            Row::Scan(0, 1),
+            Row::AddedCamera(0, 0),
+            Row::AddedCamera(1, 0),
+        ]
+    );
+    app.on_key(KeyCode::Char('n'));
+    match &app.input {
+        Some((prompt, _, Pending::RenameProfile(old))) => {
+            assert!(prompt.contains("Rename profile 'p1'"), "got: {prompt}");
+            assert_eq!(old, "p1");
+        }
+        _ => panic!("expected the rename-profile prompt"),
+    }
+    app.input = None;
+    app.sel = 3; // second scan
+    app.on_key(KeyCode::Char('n'));
+    match &app.input {
+        Some((prompt, _, Pending::RenameScan(p, s))) => {
+            assert!(prompt.contains("Rename scan 's2'"), "got: {prompt}");
+            assert_eq!((p.as_str(), s.as_str()), ("p1", "s2"));
+        }
+        _ => panic!("expected the rename-scan prompt"),
+    }
+    app.input = None;
+    // Camera rows name no profile or scan: n explains itself.
+    for sel in [1, 4, 5] {
+        app.sel = sel;
+        app.on_key(KeyCode::Char('n'));
+        assert!(app.input.is_none(), "row {sel}");
+        let (_, msg) = app.activity.last().expect("n explains itself");
+        assert!(msg.contains("select a profile or scan"), "{msg}");
+    }
+    app.sel = 0;
+    app.on_key(KeyCode::Char('d'));
+    match &app.confirm {
+        Some((q, _, ConfirmAct::Daemon(Request::DeleteProfile { user, profile }))) => {
+            assert!(q.contains("Delete profile 'p1'"), "got: {q}");
+            assert!(q.contains("OS approval"), "got: {q}");
+            assert!(q.contains("recovery"), "got: {q}");
+            assert!(q.contains("added cameras' scans"), "got: {q}");
+            assert_eq!((user.as_str(), profile.as_str()), ("testuser", "p1"));
+        }
+        _ => panic!("expected the delete-profile confirm"),
+    }
+    app.confirm = None;
+    app.sel = 2;
+    app.on_key(KeyCode::Char('d'));
+    match &app.confirm {
+        Some((q, _, ConfirmAct::Daemon(Request::DeleteScan { profile, scan, .. }))) => {
+            assert!(q.contains("Delete scan 's1' from 'p1'"), "got: {q}");
+            assert_eq!((profile.as_str(), scan.as_str()), ("p1", "s1"));
+        }
+        _ => panic!("expected the delete-scan confirm"),
+    }
+    app.confirm = None;
+    // The primary camera is not removable on its own.
+    app.sel = 1;
+    app.on_key(KeyCode::Char('d'));
+    assert!(app.confirm.is_none());
+    // An added camera removes its whole group behind the confirmation,
+    // by the id the daemon gave and never shows.
+    for (sel, number, id) in [(4, 1, "group-7"), (5, 2, "group-9")] {
+        app.sel = sel;
+        app.on_key(KeyCode::Char('d'));
+        match &app.confirm {
+            Some((q, _, ConfirmAct::Daemon(Request::RemoveCameraGroup { user, group }))) => {
+                assert_eq!(
+                    q,
+                    &format!("Remove added camera #{number} for testuser? Its scans are deleted; the primary camera is unchanged. OS approval is required for non-root users.")
+                );
+                assert_eq!((user.as_str(), group.as_str()), ("testuser", id));
+            }
+            _ => panic!("expected the remove-camera confirm for row {sel}"),
+        }
+        app.confirm = None;
+    }
+    // Enter on an added camera opens nothing (it carries counts, not
+    // scan names) and says so; it never arms anything.
+    app.sel = 4;
+    app.on_key(KeyCode::Enter);
+    assert!(app.confirm.is_none() && app.input.is_none());
+    assert_eq!(app.faces_expanded.len(), 1);
+    let (_, msg) = app.activity.last().expect("Enter explains itself");
+    assert!(msg.contains("not their names"), "{msg}");
+}
+
+/// Selection identity names the kind of row, so an added camera whose
+/// group id equals a profile's name, and whose profile is named like a
+/// scan, is never taken for that profile or scan across a reload: the
+/// reordered listing puts both of them ahead of the camera, and `d`
+/// still removes the camera.
+#[test]
+fn a_reload_keeps_the_selection_on_the_same_kind_of_row() {
+    let _guard = dead_socket();
+    let mut app = test_app();
+    // The daemon reports a camera, so Faces stays visible when the
+    // listing lands (a poll re-derives `caps` from live state).
+    app.reported_caps.rgb = true;
+    app.recompute_visible();
+    app.screen = SC_PROFILES;
+    app.profiles = vec![profile("Alice", &["a1"]), profile("Bob", &["Alice"])];
+    app.camera_groups = vec![camera_group("Bob", &[("Alice", 3)], None)];
+    app.faces_expanded = ["Bob".to_string()].into();
+    app.sel = 2; // Alice's added camera, whose group id reads "Bob"
+    assert_eq!(app.rows()[2], Row::AddedCamera(0, 0));
+    let (tx, rx) = mpsc::channel();
+    app.profiles_load = Some(rx);
+    tx.send(ProfilesOutcome::Loaded {
+        backend_generation: None,
+        profiles: vec![profile("Bob", &["Alice"]), profile("Alice", &["a1"])],
+        camera_groups: vec![camera_group("Bob", &[("Alice", 3)], None)],
+        camera_store_error: None,
+        primary_camera: None,
+    })
+    .unwrap();
+    app.poll();
+    // Profile "Bob" (0) and Bob's scan "Alice" (2) now come first.
+    assert_eq!(
+        app.rows(),
+        [
+            Row::Profile(0),
+            Row::PrimaryCamera(0),
+            Row::Scan(0, 0),
+            Row::Profile(1),
+            Row::PrimaryCamera(1),
+            Row::AddedCamera(0, 0),
+        ]
+    );
+    assert_eq!(app.sel, 5);
+    assert_eq!(app.rows()[app.sel], Row::AddedCamera(0, 0));
+    app.on_key(KeyCode::Char('d'));
+    assert!(
+        matches!(&app.confirm, Some((_, _, ConfirmAct::Daemon(Request::RemoveCameraGroup { group, .. }))) if group == "Bob"),
+        "the camera, not the profile or scan named like it"
+    );
+}
+
+/// `d` on an added camera removes the group the person selected, by
+/// its id, after a reload that reorders the groups or drops one ahead
+/// of it; the prompt's number follows the camera's new place.
+#[test]
+fn delete_targets_the_selected_added_camera_after_groups_move() {
+    let _guard = dead_socket();
+    let reordered = vec![
+        camera_group("g2", &[("A", 4)], None),
+        camera_group("g1", &[("A", 3)], None),
+    ];
+    let removed = vec![camera_group("g2", &[("A", 4)], None)];
+    for landed in [reordered, removed] {
+        let mut app = test_app();
+        // The daemon reports a camera, so Faces stays visible when the
+        // listing lands (a poll re-derives `caps` from live state).
+        app.reported_caps.rgb = true;
+        app.recompute_visible();
+        app.screen = SC_PROFILES;
+        app.profiles = vec![profile("A", &["a1"])];
+        app.camera_groups = vec![
+            camera_group("g1", &[("A", 3)], None),
+            camera_group("g2", &[("A", 4)], None),
+        ];
+        app.sel = 3; // g2's row
+        assert_eq!(app.rows()[3], Row::AddedCamera(1, 0));
+        let (tx, rx) = mpsc::channel();
+        app.profiles_load = Some(rx);
+        tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
+            profiles: vec![profile("A", &["a1"])],
+            camera_groups: landed,
+            camera_store_error: None,
+            primary_camera: None,
+        })
+        .unwrap();
+        app.poll();
+        assert_eq!(app.rows()[app.sel], Row::AddedCamera(0, 0));
+        app.on_key(KeyCode::Char('d'));
+        match &app.confirm {
+            Some((q, _, ConfirmAct::Daemon(Request::RemoveCameraGroup { user, group }))) => {
+                assert_eq!((user.as_str(), group.as_str()), (app.user.as_str(), "g2"));
+                assert!(q.contains("added camera #1"), "{q}");
+            }
+            _ => panic!("expected the remove-camera confirm"),
+        }
+    }
+}
+
+/// Enter on Faces (ADR-0030 §1.1) opens or closes a profile's primary
+/// camera group from the profile or from that group's row; the rows it
+/// cannot open say why, since Enter is advertised on this page.
+#[test]
+fn enter_on_faces_shows_or_hides_scans_and_explains_the_rest() {
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles = vec![profile("A", &["a1", "a2"])];
+    app.sel = app.rows().len();
+    app.on_key(KeyCode::Enter);
+    let (_, msg) = app.activity.last().expect("Enter explains itself");
+    assert_eq!(msg, "select a profile to show or hide its scans");
+    app.sel = 0;
+    app.on_key(KeyCode::Enter);
+    assert!(app.faces_expanded.contains("A"));
+    assert_eq!(app.rows()[2..], [Row::Scan(0, 0), Row::Scan(0, 1)]);
+    assert_eq!(app.sel, 0, "the selection stays on the profile");
+    app.on_key(KeyCode::Enter);
+    assert!(app.faces_expanded.is_empty());
+    app.faces_expanded.insert("A".into());
+    app.sel = 3;
+    app.on_key(KeyCode::Enter);
+    assert!(app.faces_expanded.contains("A"), "a scan closes nothing");
+    let (_, msg) = app.activity.last().expect("Enter explains itself");
+    assert_eq!(msg, "a scan has nothing more to open");
+    // The advertised chip, focused with F6, does what Enter does.
+    app.sel = 1;
+    app.on_key(KeyCode::F(6));
+    let chip = app
+        .screen_actions()
+        .iter()
+        .position(|(key, _)| *key == "enter")
+        .expect("Faces advertises Enter");
+    for _ in 0..chip {
+        app.on_key(KeyCode::Down);
+    }
+    assert_eq!(app.focused_action(), Some(("enter", "Show or Hide Scans")));
+    app.on_key(KeyCode::Enter);
+    assert!(app.faces_expanded.is_empty());
+    assert!(app.confirm.is_none() && app.input.is_none() && app.suspend.is_none());
+}
+
+/// ADR-0030 acceptance (Faces): an added camera's row states its
+/// calibration and its connection, and a stale one, which cannot
+/// authenticate until it is added again, says so in words and colour.
+#[test]
+fn faces_added_camera_rows_state_calibration_and_connection() {
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("A", &["a1"])];
+    let mut calibrated = camera_group("g1", &[("A", 2)], None);
+    calibrated.profiles[0].calibrated = true;
+    let mut fittable = camera_group("g2", &[("A", 2)], None);
+    fittable.profiles[0].calibration_fittable = true;
+    fittable.connected = false;
+    fittable.selected = true;
+    let mut stale = camera_group("g3", &[("A", 2)], None);
+    stale.stale = true;
+    app.camera_groups = vec![calibrated, fittable, stale];
+    // Wide enough that no row wraps.
+    let area = Rect::new(0, 0, 160, 20);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw_profiles(f, area)).unwrap();
+    let text = rendered(&term);
+    let first = row_with(&text, "added camera #1");
+    assert!(first.contains(" · calibrated · "), "{first}");
+    assert!(first.trim_end().ends_with(" · connected"), "{first}");
+    let second = row_with(&text, "added camera #2");
+    assert!(second.contains(" · uncalibrated · "), "{second}");
+    assert!(
+        second.trim_end().ends_with(" · not connected, selected"),
+        "{second}"
+    );
+    let third = row_with(&text, "added camera #3");
+    assert!(third.contains(" · no IR calibration · "), "{third}");
+    assert!(
+        third.trim_end().ends_with(" · connected, stale: re-add it"),
+        "{third}"
+    );
+    let fg = |needle: &str| {
+        let y = text.lines().position(|line| line.contains(needle)).unwrap();
+        // The "a" of "added camera".
+        term.backend().buffer()[(4, y as u16)].fg
+    };
+    assert_eq!(fg("added camera #3"), th().warn);
+    if th().warn != Color::Reset {
+        assert_ne!(fg("added camera #1"), th().warn);
+    }
+}
+
+/// An added camera left behind by the account's only profile (deleted
+/// or renamed away) is still listed, and removable, with no profile
+/// beside it: the page is not "no face profiles yet".
+#[test]
+fn faces_lists_an_added_camera_whose_profile_is_gone_with_no_profiles() {
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.camera_groups = vec![camera_group("g", &[("gone", 2)], None)];
+    assert_eq!(app.rows(), [Row::AddedCamera(0, 0)]);
+    let text = draw_text(&app);
+    assert!(
+        row_with(&text, "added camera #1")
+            .contains("▣ added camera #1 · profile 'gone' no longer present"),
+        "{text}"
+    );
+    assert!(!text.contains("No face profiles yet"), "{text}");
+    assert!(!text.contains("Press [e] to enroll"), "{text}");
+    assert!(
+        app.click_targets
+            .borrow()
+            .iter()
+            .any(|(_, click)| matches!(click, Click::Select(0))),
+        "the row can be clicked"
+    );
+    app.sel = 0;
+    app.on_key(KeyCode::Char('d'));
+    assert!(
+        matches!(
+            &app.confirm,
+            Some((_, _, ConfirmAct::Daemon(Request::RemoveCameraGroup { user, group })))
+                if user == "testuser" && group == "g"
+        ),
+        "the camera is removable"
+    );
+}
+
+/// A long profile name on an added camera left behind gives way to the
+/// status: the row still says the profile is no longer present.
+#[test]
+fn an_orphan_added_camera_keeps_its_status_whatever_the_name() {
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("Face Profile 1", &["s1"])];
+    let name = "A profile renamed long ago with a long descriptive name";
+    app.camera_groups = vec![camera_group("g", &[(name, 2)], None)];
+    let area = Rect::new(0, 0, 72, 20);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw_profiles(f, area)).unwrap();
+    let text = rendered(&term);
+    let status = row_with(&text, "no longer present");
+    assert!(status.contains("profile 'A profile renamed"), "{text}");
+    assert!(status.contains("…' no longer present"), "{text}");
+}
+
+/// When the added cameras cannot be read, Faces says so under the list,
+/// so the profiles do not read as primary-only (ADR-0030 §1.6); the
+/// line is not a row, and it gives the kind of failure in fixed words:
+/// the daemon's detail can carry a group's internal id (§1.10).
+#[test]
+fn faces_says_when_the_added_cameras_could_not_be_read() {
+    use irlume_core::multi_camera::SecondaryStoreError;
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("A", &["a1"])];
+    let area = Rect::new(0, 0, 80, 20);
+    let targets = |app: &App| {
+        app.click_targets.borrow_mut().clear();
+        let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        term.draw(|f| app.draw_profiles(f, area)).unwrap();
+        let targets: Vec<(Rect, usize)> = app
+            .click_targets
+            .borrow()
+            .iter()
+            .filter_map(|(rect, click)| match click {
+                Click::Select(i) => Some((*rect, *i)),
+                _ => None,
+            })
+            .collect();
+        (rendered(&term), targets)
+    };
+    let (text, before) = targets(&app);
+    assert!(!text.contains("could not be read"), "{text}");
+    // What the daemon sends: the store error's own text.
+    app.camera_store_error = Some(
+        SecondaryStoreError::Invalid("group cam-046d-085e-sn0042 has no profile scans".into())
+            .to_string(),
+    );
+    let (text, after) = targets(&app);
+    assert!(
+        row_with(&text, "added cameras could not be read")
+            .contains("⚠ added cameras could not be read · the file failed its checks"),
+        "{text}"
+    );
+    for raw in ["cam-", "sn0042", "secondary"] {
+        assert!(!text.contains(raw), "{raw}: {text}");
+    }
+    assert_eq!(before, after, "the warning is not a row");
+    assert_eq!(app.rows().len(), 2);
+    // Under the rows, which keep their lines and their targets.
+    let warn_y = u16::try_from(
+        text.lines()
+            .position(|l| l.contains("added cameras could not be read"))
+            .expect("warning drawn"),
+    )
+    .unwrap();
+    assert!(
+        after.iter().all(|(r, _)| r.y + r.height <= warn_y),
+        "the warning follows the rows: {text}"
+    );
+    assert!(
+        text.lines()
+            .nth(usize::from(after[0].0.y))
+            .unwrap()
+            .contains("● A"),
+        "{text}"
+    );
+    // Each kind of store error in its own words, never the detail.
+    for (error, cause) in [
+        (
+            SecondaryStoreError::Invalid(
+                "the account template key is unavailable: unseal failed".into(),
+            ),
+            "the account's template key is unavailable",
+        ),
+        (
+            SecondaryStoreError::Invalid(
+                "the secondary store is encrypted and its template key is unavailable".into(),
+            ),
+            "the account's template key is unavailable",
+        ),
+        (
+            SecondaryStoreError::Io("Permission denied (os error 13)".into()),
+            "the file could not be read",
+        ),
+        (
+            SecondaryStoreError::IncompatibleVersion(99),
+            "the file's format version is not supported",
+        ),
+        (
+            SecondaryStoreError::Corrupt("expected value at line 1 column 1".into()),
+            "the file is damaged",
+        ),
+    ] {
+        app.camera_store_error = Some(error.to_string());
+        let (text, _) = targets(&app);
+        assert!(
+            row_with(&text, "added cameras could not be read")
+                .contains(&format!("⚠ added cameras could not be read · {cause}")),
+            "{error}: {text}"
+        );
+        assert!(!text.contains("secondary"), "{error}: {text}");
+    }
+    app.camera_store_error = Some("an error this client does not know".into());
+    let (text, _) = targets(&app);
+    assert_eq!(
+        row_with(&text, "added cameras could not be read").trim(),
+        "⚠ added cameras could not be read",
+        "{text}"
+    );
+}
+
+/// The store warning is not a List item, so no list can hide it: at
+/// the smallest terminal, with a profile's ten scans open and filling
+/// the pane, it is on screen whatever the selection, and so it is with
+/// a recognition result under three profiles, and on an empty list.
+#[test]
+fn the_added_camera_warning_stays_on_screen_under_a_full_faces_list() {
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.clock_override = Some(Instant::now());
+    app.wall_override = Some(1_790_164_800);
+    app.camera_store_error = Some(
+        irlume_core::multi_camera::SecondaryStoreError::Invalid(
+            "the account template key is unavailable: unseal failed".into(),
+        )
+        .to_string(),
+    );
+    let on_screen = |app: &mut App, sel: usize| {
+        app.sel = sel;
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        rendered(&term).contains("added cameras could not be read")
+    };
+    let ten: Vec<String> = (1..=10).map(|n| format!("s{n}")).collect();
+    let ten: Vec<&str> = ten.iter().map(String::as_str).collect();
+    app.profiles = vec![profile("A", &ten)];
+    app.faces_expanded = ["A".to_string()].into();
+    let rows = app.rows().len();
+    assert_eq!(rows, 12);
+    // `rows` is no selection.
+    for sel in [0, 5, rows - 1, rows] {
+        assert!(on_screen(&mut app, sel), "sel {sel}");
+    }
+    app.faces_expanded.clear();
+    app.profiles = ["A", "B", "C"]
+        .into_iter()
+        .map(|name| profile(name, &["s1"]))
+        .collect();
+    app.identify_result = Some(map_identify(Response::Error("bad request".into())));
+    app.identify_checked_at = Some(app.now());
+    let rows = app.rows().len();
+    for sel in 0..=rows {
+        assert!(on_screen(&mut app, sel), "sel {sel}");
+    }
+    app.profiles.clear();
+    assert!(app.rows().is_empty());
+    assert!(on_screen(&mut app, 0));
+}
+
+/// A List that scrolled to its selection ends at that row, and the
+/// lines a taller row it scrolled past freed stay blank: they select
+/// nothing, as rows the person cannot see.
+#[test]
+fn a_scrolled_faces_list_has_no_hit_target_under_the_selection() {
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    let nine: Vec<String> = (1..=9).map(|n| format!("a{n}")).collect();
+    let nine: Vec<&str> = nine.iter().map(String::as_str).collect();
+    app.profiles = vec![profile("A", &nine), profile("B", &["b1"])];
+    app.faces_expanded = ["A".to_string()].into();
+    let rows = app.rows();
+    assert_eq!(rows[11], Row::Profile(1));
+    assert_eq!(rows[12], Row::PrimaryCamera(1));
+    app.sel = 11;
+    // A (two lines), its primary camera and nine scans take 12 lines,
+    // and B two more: the List drops A to show B and leaves the last
+    // of the 13 lines blank, where B's primary camera would fit.
+    let area = Rect::new(0, 0, 74, 13);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw_profiles(f, area)).unwrap();
+    let text = rendered(&term);
+    assert!(text.lines().nth(10).unwrap().contains("● B"), "{text}");
+    assert_eq!(text.lines().nth(12).unwrap().trim(), "", "{text}");
+    let selects: Vec<usize> = app
+        .click_targets
+        .borrow()
+        .iter()
+        .filter_map(|(_, click)| match click {
+            Click::Select(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(selects, (1..=11).collect::<Vec<_>>(), "{text}");
+    app.on_click(1, 12, area);
+    assert_eq!(app.sel, 11, "a blank line selects nothing");
+}
+
+/// The Faces list draws only rows that fit whole, so a row cut by the
+/// bottom edge is blank there and has no hit target: a click on that
+/// line never selects a row the person cannot see.
+#[test]
+fn a_faces_row_cut_by_the_bottom_edge_has_no_hit_target() {
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("A", &["a1"]), profile("B", &["b1"])];
+    app.camera_groups = vec![
+        camera_group("g1", &[("A", 4)], None),
+        camera_group("g2", &[("B", 4)], None),
+    ];
+    app.sel = 0;
+    // At 60 columns a profile takes two lines (its IR compatibility
+    // line), its primary camera one and its added camera two: B's
+    // profile starts on the last line of 6 and does not fit.
+    let area = Rect::new(0, 0, 60, 6);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw_profiles(f, area)).unwrap();
+    let text = rendered(&term);
+    assert_eq!(app.rows()[3], Row::Profile(1));
+    assert!(
+        text.lines().nth(4).unwrap().contains("no IR calibration"),
+        "{text}"
+    );
+    assert_eq!(text.lines().nth(5).unwrap().trim(), "", "{text}");
+    let selects: Vec<usize> = app
+        .click_targets
+        .borrow()
+        .iter()
+        .filter_map(|(_, click)| match click {
+            Click::Select(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(selects, [0, 1, 2], "{text}");
+    let clicked = app.sel;
+    app.on_click(1, 5, area);
+    assert_eq!(app.sel, clicked, "a blank line selects nothing");
+}
+
+/// The recognition test's result stays on Faces while the listing
+/// reloads after it, and when that reload fails: the page's copy of the
+/// result does not depend on the list (ADR-0030 §2).
+#[test]
+fn the_recognition_result_stays_on_faces_while_the_list_reloads_or_fails() {
+    let _guard = dead_socket();
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.profiles = vec![profile("Alice", &["scan-a"])];
+    app.clock_override = Some(Instant::now());
+    app.wall_override = Some(1_790_164_800);
+    let (tx, op) = fake_op();
+    app.op = Some(op);
+    tx.send((true, "recognized: Alice".into())).unwrap();
+    app.poll();
+    assert!(app.op.is_none());
+    let area = Rect::new(0, 0, 80, 20);
+    let render = |app: &App| {
+        let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        term.draw(|f| app.draw_profiles(f, area)).unwrap();
+        rendered(&term)
+    };
+    // The refresh after the test is reading the list again.
+    assert!(app.profiles_load.is_some() && app.rows().is_empty());
+    let text = render(&app);
+    assert!(text.contains("Loading profiles"), "{text}");
+    assert!(
+        text.contains("Last recognition test: recognized: Alice · just now"),
+        "{text}"
+    );
+    // The dead socket fails that reload: the result stays. The live
+    // poll the refresh started lands first, while the guard holds.
+    wait_live_done(&mut app);
+    let text = render(&app);
+    assert!(text.contains("Profile list not read yet"), "{text}");
+    assert!(
+        text.contains("Last recognition test: recognized: Alice"),
+        "{text}"
+    );
+    app.enroll_error = Some("enrollment unreadable".into());
+    let text = render(&app);
+    assert!(text.contains("Profile list unreadable"), "{text}");
+    assert!(
+        text.contains("Last recognition test: recognized: Alice"),
+        "{text}"
+    );
+}
+
+/// Expansion is keyed by profile name: it survives a reload that moves
+/// the profile, and even one that went through `clear_source`, but not
+/// a listing of another account, nor a profile that is gone.
+#[test]
+fn expansion_survives_a_reload_by_profile_name() {
+    let _guard = dead_socket();
+    let land = |app: &mut App, profiles: Vec<ProfileSummary>| {
+        let (tx, rx) = mpsc::channel();
+        app.profiles_load = Some(rx);
+        tx.send(ProfilesOutcome::Loaded {
+            backend_generation: None,
+            profiles,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        })
+        .unwrap();
+        app.poll();
+    };
+    let mut app = test_app();
+    // The daemon reports a camera, so Faces stays visible when the
+    // listing lands (a poll re-derives `caps` from live state).
+    app.reported_caps.rgb = true;
+    app.recompute_visible();
+    app.screen = SC_PROFILES;
+    land(&mut app, vec![profile("A", &["a1"]), profile("B", &["b1"])]);
+    app.sel = 3; // B's primary camera
+    app.on_key(KeyCode::Enter);
+    assert!(app.faces_expanded.contains("B"));
+    land(&mut app, vec![profile("B", &["b1"]), profile("A", &["a1"])]);
+    assert_eq!(
+        app.rows()[..3],
+        [Row::Profile(0), Row::PrimaryCamera(0), Row::Scan(0, 0)]
+    );
+    assert_eq!(
+        app.rows()[app.sel],
+        Row::PrimaryCamera(0),
+        "the selection followed"
+    );
+    // A full refresh clears the listing and with it what is open; the
+    // next listing of this account opens it again.
+    app.clear_source(Source::Profiles);
+    assert!(app.rows().is_empty() && app.faces_expanded.is_empty());
+    land(&mut app, vec![profile("B", &["b1"])]);
+    assert!(app.faces_expanded.contains("B"));
+    // A profile that is gone takes its expansion with it.
+    land(&mut app, vec![profile("A", &["a1"])]);
+    assert!(app.faces_expanded.is_empty());
+    land(&mut app, vec![profile("B", &["b1"])]);
+    assert!(app.faces_expanded.is_empty(), "B was reopened by nobody");
+    // Opened for one account, never for another.
+    app.sel = 1;
+    app.on_key(KeyCode::Enter);
+    assert!(app.faces_expanded.contains("B"));
+    app.clear_source(Source::Profiles);
+    app.user = "someone-else".into();
+    land(&mut app, vec![profile("B", &["b1"])]);
+    assert!(app.faces_expanded.is_empty());
+}
+
+/// ADR-0030 acceptance (Faces): scans without a capture time read "date
+/// not recorded"; dated ones read their local day, a group its range.
+#[test]
+fn scans_without_captured_at_read_date_not_recorded() {
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.wall_override = Some(1_790_251_200);
+    // 2026-03-03 12:00 and 2026-09-24 12:00 UTC.
+    let (march, september) = (1_790_251_200 - 205 * 86_400, 1_790_251_200);
+    let mut dated = profile("Dated", &["d1", "d2", "d3"]);
+    dated.scan_captured_at = vec![Some(march), None, Some(september)];
+    let mut older = profile("Older", &["o1", "o2"]);
+    // A list that does not line up with the scans dates none of them.
+    older.scan_captured_at = vec![Some(september)];
+    app.profiles = vec![dated, older, profile("Undated", &["u1"])];
+    app.camera_groups = vec![
+        camera_group("g1", &[("Dated", 4)], Some(september)),
+        camera_group("g2", &[("Undated", 4)], None),
+    ];
+    app.faces_expanded = [
+        "Dated".to_string(),
+        "Older".to_string(),
+        "Undated".to_string(),
+    ]
+    .into();
+    let text = draw_text(&app);
+    let primary: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("primary camera"))
+        .collect();
+    assert!(
+        primary[0].contains("▾ primary camera · 3 scans · Mar 3 to Sep 24, 2026 · 1 undated"),
+        "{text}"
+    );
+    assert!(
+        primary[1].contains("▾ primary camera · 2 scans · date not recorded"),
+        "{text}"
+    );
+    assert!(
+        primary[2].contains("▾ primary camera · 1 scan · date not recorded"),
+        "{text}"
+    );
+    assert!(
+        row_with(&text, "↳ d1").contains("↳ d1 · Mar 3, 2026"),
+        "{text}"
+    );
+    assert!(
+        row_with(&text, "↳ d2").contains("↳ d2 · date not recorded"),
+        "{text}"
+    );
+    assert!(
+        row_with(&text, "↳ d3").contains("↳ d3 · Sep 24, 2026"),
+        "{text}"
+    );
+    for scan in ["↳ o1", "↳ o2", "↳ u1"] {
+        assert!(
+            row_with(&text, scan).contains("date not recorded"),
+            "{text}"
+        );
+    }
+    assert!(
+        row_with(&text, "added camera #1").contains("Sep 24, 2026"),
+        "{text}"
+    );
+    assert!(
+        row_with(&text, "added camera #2").contains("date not recorded"),
+        "{text}"
+    );
+    // Collapsed, the group still carries its dates.
+    app.faces_expanded.clear();
+    let text = draw_text(&app);
+    assert!(row_with(&text, "▸ primary camera · 3 scans").contains("Mar 3 to Sep 24, 2026"));
+    assert!(!text.contains("↳ d1"), "{text}");
+}
+
+#[test]
+fn cameras_enter_switches_only_when_a_pair_exists() {
+    let mut app = live_test_app();
+    let mut snapshot = live_test_snapshot();
+    snapshot.cameras.candidates[0].endpoint_paths =
+        vec!["/dev/video0".into(), "/dev/video2".into()];
+    app.apply_live_snapshot(snapshot, app.now());
+    app.screen = SC_CAMERAS;
+    app.on_key(KeyCode::Char('u'));
+    assert!(app.suspend.is_none());
+    assert!(app.confirm.is_none(), "no pair -> no confirm either");
+    let (_, msg) = app.activity.last().expect("the no-pair case is explained");
+    assert!(msg.contains("no paired Hello camera"), "got: {msg}");
+    app.pairs = vec![irlume_common::CameraPairInfo {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        id: Some("abcd:1234".into()),
+        fixed: true,
+        privacy: false,
+        name: None,
+        identity: None,
+        serial_present: false,
+        port_chain: None,
+        descriptor_token: None,
+        handle: None,
+    }];
+    app.cam_sel = 0;
+    // Enter opens the details panel and changes nothing (ADR-0029);
+    // Esc closes it. Switching is [u].
+    app.on_key(KeyCode::Enter);
+    assert!(app.cam_details && app.confirm.is_none() && app.suspend.is_none());
+    app.on_key(KeyCode::Esc);
+    assert!(!app.cam_details, "Esc closes the details panel");
+    assert_eq!(
+        app.screen, SC_CAMERAS,
+        "Esc with details open does not go home"
+    );
+    app.on_key(KeyCode::Char('u'));
+    // [u] ARMS the confirm dialog (0.11.0rc1 finding: a mis-focused
+    // key ran the sudo op blind); only the dialog's y/Esc fires it.
+    assert!(
+        app.suspend.is_none(),
+        "u must not suspend straight into sudo set-cameras"
+    );
+    let (_, _verb, act) = app.confirm.take().expect("confirm dialog armed");
+    match act {
+        ConfirmAct::Sus(Suspend::SetCameras(ref r, ref i, _)) => {
+            assert_eq!((r.as_str(), i.as_str()), ("/dev/video0", "/dev/video2"));
+        }
+        _ => panic!("confirm action must be SetCameras"),
+    }
+}
+
+/// ADR-0029: the row labels a pair by the account's enrollment, from
+/// identities only; an older daemon (no binding field, no groups)
+/// claims no role, and a name never matters.
+#[test]
+fn camera_roles_follow_the_binding_and_the_groups_by_identity() {
+    use irlume_common::{CameraGroupSummary, PrimaryCameraBinding};
+    // A root peer's candidate: the full identity, nothing withheld.
+    let exact = |identity: &'static str| RoleCandidate {
+        identity: Some(identity),
+        id: None,
+        serial_present: identity.matches(':').count() > 1,
+        handle: None,
+    };
+    // An ordinary account's candidate: vid:pid only.
+    let redacted = |id: &'static str, serial_present: bool| RoleCandidate {
+        identity: None,
+        id: Some(id),
+        serial_present,
+        handle: None,
+    };
+    let none = RoleCandidate {
+        identity: None,
+        id: None,
+        serial_present: false,
+        handle: None,
+    };
+    let primary = PrimaryCameraBinding {
+        rgb: Some("046d:085e:e179cb54".into()),
+        ir: Some("046d:085e:e179cb54".into()),
+        connected_handle: None,
+    };
+    let group = |id: &str, rgb: Option<&str>, ir: Option<&str>| CameraGroupSummary {
+        id: id.into(),
+        rgb: rgb.map(str::to_owned),
+        ir: ir.map(str::to_owned),
+        connected: true,
+        selected: false,
+        stale: false,
+        generation: 1,
+        connected_handle: None,
+        profiles: Vec::new(),
+    };
+    let groups = vec![
+        group("desk", Some("3443:c803"), Some("3443:c803")),
+        group("one-sided", None, Some("1bcf:28c4")),
+    ];
+    assert_eq!(
+        camera_role_for(exact("046d:085e:e179cb54"), Some(&primary), &groups, true),
+        CameraRole::Primary
+    );
+    assert_eq!(
+        camera_role_for(exact("3443:c803"), Some(&primary), &groups, true),
+        CameraRole::Secondary(1)
+    );
+    // A one-sided group names its bound side only.
+    assert_eq!(
+        camera_role_for(exact("1bcf:28c4"), Some(&primary), &groups, true),
+        CameraRole::Secondary(2)
+    );
+    assert_eq!(
+        camera_role_for(exact("3277:0059"), Some(&primary), &groups, true),
+        CameraRole::Unenrolled
+    );
+    // The primary keeps precedence over a group with the same pair.
+    let dup = vec![group(
+        "dup",
+        Some("046d:085e:e179cb54"),
+        Some("046d:085e:e179cb54"),
+    )];
+    assert_eq!(
+        camera_role_for(exact("046d:085e:e179cb54"), Some(&primary), &dup, true),
+        CameraRole::Primary
+    );
+    // No identity, or an enrollment the daemon did not describe: no claim.
+    assert_eq!(
+        camera_role_for(none, Some(&primary), &groups, true),
+        CameraRole::Unknown
+    );
+    assert_eq!(
+        camera_role_for(exact("3277:0059"), None, &[], false),
+        CameraRole::Unknown
+    );
+    // Without the serial (a non-root peer), a serial-bearing binding is
+    // never claimed for a unit that reports a serial: the client cannot
+    // tell it from a twin (the daemon resolves this, ADR-0030).
+    assert_eq!(
+        camera_role_for(redacted("046d:085e", true), Some(&primary), &groups, true),
+        CameraRole::Unknown
+    );
+    // A unit without a serial cannot be a serial-bearing binding.
+    assert_eq!(
+        camera_role_for(redacted("046d:085e", false), Some(&primary), &groups, true),
+        CameraRole::Unenrolled
+    );
+    // A serial-less binding matches by vid:pid.
+    assert_eq!(
+        camera_role_for(redacted("3443:c803", false), Some(&primary), &groups, true),
+        CameraRole::Secondary(1)
+    );
+    // ADR-0030 §4: with the daemon's handles the client matches by
+    // handle alone — an ordinary account gets the right label for a
+    // serial-bearing unit, a twin with another handle is not enrolled,
+    // and redacted vid:pid sides are never consulted.
+    let handled = |handle: &'static str| RoleCandidate {
+        identity: None,
+        id: Some("046d:085e"),
+        serial_present: true,
+        handle: Some(handle),
+    };
+    let mut correlated = primary.clone();
+    correlated.rgb = Some("046d:085e".into());
+    correlated.ir = Some("046d:085e".into());
+    correlated.connected_handle = Some("h-brio".into());
+    let mut desk = groups.clone();
+    desk[0].connected_handle = Some("h-desk".into());
+    assert_eq!(
+        camera_role_for(handled("h-brio"), Some(&correlated), &desk, true),
+        CameraRole::Primary
+    );
+    assert_eq!(
+        camera_role_for(handled("h-desk"), Some(&correlated), &desk, true),
+        CameraRole::Secondary(1)
+    );
+    assert_eq!(
+        camera_role_for(handled("h-twin"), Some(&correlated), &desk, true),
+        CameraRole::Unenrolled
+    );
+    assert_eq!(
+        camera_role_for(handled("h-twin"), Some(&correlated), &desk, false),
+        CameraRole::Unknown
+    );
+}
+
+/// ADR-0029: the row leads with the camera's name and its role; the
+/// node pair is the fallback when the daemon sends no name.
+#[test]
+fn cameras_rows_show_names_and_roles_and_details_show_the_identity() {
+    let mut app = live_test_app();
+    let mut snapshot = live_test_snapshot();
+    snapshot.cameras.candidates[0].endpoint_paths =
+        vec!["/dev/video0".into(), "/dev/video2".into()];
+    app.apply_live_snapshot(snapshot, app.now());
+    app.screen = SC_CAMERAS;
+    let now = app.now();
+    app.freshness
+        .observation_mut(Source::Cameras)
+        .record(true, now);
+    app.primary_camera = Some(irlume_common::PrimaryCameraBinding {
+        rgb: Some("3277:0059".into()),
+        ir: Some("3277:0059".into()),
+        connected_handle: None,
+    });
+    app.pairs = vec![
+        irlume_common::CameraPairInfo {
+            rgb: "/dev/video0".into(),
+            ir: "/dev/video2".into(),
+            id: Some("3277:0059".into()),
+            fixed: true,
+            privacy: false,
+            name: Some("ASUS Integrated Camera".into()),
+            identity: Some("3277:0059".into()),
+            serial_present: false,
+            port_chain: None,
+            descriptor_token: None,
+            handle: None,
+        },
+        irlume_common::CameraPairInfo {
+            rgb: "/dev/video4".into(),
+            ir: "/dev/video6".into(),
+            id: Some("3443:c803".into()),
+            fixed: false,
+            privacy: false,
+            name: None,
+            identity: Some("3443:c803".into()),
+            serial_present: false,
+            port_chain: None,
+            descriptor_token: None,
+            handle: None,
+        },
+    ];
+    // The external-camera policy is observed and off, so the external
+    // pair's status reflects its role rather than the policy (the
+    // policy cases are asserted further down).
+    app.preferences = Some(irlume_common::PreferencesState {
+        face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::DefaultDual,
+        privileged_face_consent: None,
+        enforce_biopolicy: None,
+        consent_overridden: false,
+        biopolicy_overridden: false,
+        forbid_external_cameras: Some(false),
+    });
+    let now = app.now();
+    app.freshness
+        .observation_mut(Source::Preferences)
+        .record(true, now);
+    // Below the details-column threshold, so the Enter panel is what
+    // this test exercises (the column has its own test).
+    let render = |app: &mut App| {
+        let mut term = Terminal::new(TestBackend::new(119, 40)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        rendered(&term)
+    };
+    let text = render(&mut app);
+    assert!(text.contains("ASUS Integrated Camera"), "{text}");
+    assert!(text.contains("Primary camera"), "{text}");
+    assert!(
+        text.contains("video4+video6"),
+        "unnamed pair falls back to nodes: {text}"
+    );
+    assert!(text.contains("not enrolled"), "{text}");
+    let unenrolled = text.lines().find(|l| l.contains("not enrolled")).unwrap();
+    assert!(
+        unenrolled.contains("cannot sign in") && !unenrolled.contains("ready"),
+        "{unenrolled}"
+    );
+    assert!(
+        !text.contains("[3277:0059]"),
+        "the USB id leaves the row for the details panel: {text}"
+    );
+    let primary_row = |text: &str| {
+        text.lines()
+            .find(|l| l.contains("Primary camera"))
+            .unwrap()
+            .to_string()
+    };
+    app.freshness
+        .observation_mut(Source::CameraPrivacy)
+        .record(true, now);
+    let text = render(&mut app);
+    assert!(primary_row(&text).contains("ready"), "{text}");
+    // An enrollment with no template for the loaded recognizer is
+    // refused before capture: the row must not say "ready".
+    let mut incompatible = profile("BEN", &["a"]);
+    incompatible.live_recognizer = Some("arcface-v2".into());
+    incompatible.scans_by_recognizer.insert("legacy".into(), 1);
+    app.profiles = vec![incompatible];
+    let text = render(&mut app);
+    let row = primary_row(&text);
+    assert!(
+        row.contains("no usable scans") && !row.contains("ready"),
+        "{row}"
+    );
+    // A daemon that does not report the live recognizer establishes
+    // nothing about usability.
+    app.profiles = vec![profile("BEN", &["a"])];
+    assert!(primary_row(&render(&mut app)).contains("ready"));
+    app.profiles.clear();
+
+    assert!(text.contains("not fetched yet"), "{text}");
+    // A qualification inspection that ran and failed is reported, not
+    // left looking like a fetch that never happened.
+    let now = app.now();
+    app.freshness
+        .observation_mut(Source::Qualification)
+        .record(false, now);
+    let text = render(&mut app);
+    assert!(text.contains("last inspection failed"), "{text}");
+    assert!(!text.contains("not fetched yet"), "{text}");
+    app.freshness
+        .observation_mut(Source::Qualification)
+        .invalidate();
+    app.cam_sel = 0;
+    app.on_key(KeyCode::Enter);
+    let text = render(&mut app);
+    assert!(
+        text.contains("3277:0059"),
+        "details carry the identity: {text}"
+    );
+    assert!(text.contains("no serial"), "{text}");
+    assert!(
+        text.contains("/dev/video0 (RGB) + /dev/video2 (IR)"),
+        "{text}"
+    );
+    assert!(text.contains("primary enrollment"), "{text}");
+    // A serial-bearing camera shows its full identity; an older daemon's
+    // row (no identity field) never claims "no serial".
+    app.on_key(KeyCode::Esc);
+    app.pairs[1].identity = Some("3443:c803:sn0042".into());
+    app.pairs[1].serial_present = true;
+    app.pairs[0].identity = None;
+    app.pairs[0].serial_present = false;
+    app.cam_sel = 1;
+    app.on_key(KeyCode::Enter);
+    let text = render(&mut app);
+    assert!(text.contains("3443:c803:sn0042 · serial present"), "{text}");
+    // A pair not enrolled for the account names how to add it; Faces
+    // has no key for that yet. `irlume enroll --add-camera` adds the
+    // daemon's configured pair, and this one is not it.
+    // The panel's words, as they wrap, without the sidebar's.
+    let flat = |text: &str| {
+        text.lines()
+            .map(|line| line.split_once("││").map_or(line, |(_, pane)| pane))
+            .flat_map(str::split_whitespace)
+            .filter(|word| *word != "│")
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert!(
+        flat(&text).contains(
+            "not enrolled for this account · make it the daemon's camera, then add it with `irlume enroll --add-camera`"
+        ),
+        "{text}"
+    );
+    // The configured pair is the one the command adds, for the profile
+    // it names when the account has several.
+    let health = app.health.clone();
+    if let Some(health) = app.health.as_mut() {
+        health.rgb_dev = Some("/dev/video4".into());
+        health.ir_dev = Some("/dev/video6".into());
+    }
+    let text = render(&mut app);
+    assert!(
+        flat(&text)
+            .contains("not enrolled for this account · add it with `irlume enroll --add-camera`"),
+        "{text}"
+    );
+    assert!(!text.contains("--name"), "{text}");
+    app.profiles = vec![profile("A", &["a1"]), profile("B", &["b1"])];
+    let text = render(&mut app);
+    assert!(
+        flat(&text).contains(
+            "not enrolled for this account · add it with `irlume enroll --add-camera --name <profile>`"
+        ),
+        "{text}"
+    );
+    // With nothing enrolled the command has no enrollment to add to:
+    // a face comes first.
+    app.profiles.clear();
+    app.profiles_loaded = true;
+    let text = render(&mut app);
+    assert!(
+        flat(&text).contains("not enrolled for this account · enroll a face on Faces first"),
+        "{text}"
+    );
+    assert!(!text.contains("--add-camera"), "{text}");
+    app.profiles_loaded = false;
+    app.health = health;
+    app.on_key(KeyCode::Esc);
+    app.cam_sel = 0;
+    app.on_key(KeyCode::Enter);
+    let text = render(&mut app);
+    assert!(
+        text.contains("no serial reported (none, or an older daemon)"),
+        "{text}"
+    );
+    assert!(!text.contains("no serial:"), "{text}");
+    app.on_key(KeyCode::Esc);
+    // Identity withheld from an ordinary account, serial known to exist.
+    app.pairs[0].serial_present = true;
+    app.on_key(KeyCode::Enter);
+    let text = render(&mut app);
+    assert!(
+        text.contains("serial present (shown to root only)"),
+        "{text}"
+    );
+    app.pairs[0].serial_present = false;
+    app.on_key(KeyCode::Esc);
+    // A stale group keeps its role but the row says it is inactive.
+    app.camera_groups = vec![irlume_common::CameraGroupSummary {
+        id: "desk".into(),
+        rgb: Some("3443:c803".into()),
+        ir: Some("3443:c803".into()),
+        connected: true,
+        selected: false,
+        stale: true,
+        generation: 4,
+        connected_handle: None,
+        profiles: Vec::new(),
+    }];
+    app.pairs[1].identity = Some("3443:c803".into());
+    let text = render(&mut app);
+    assert!(text.contains("Added camera #1"), "{text}");
+    assert!(text.contains("inactive (primary changed)"), "{text}");
+    // The schedule observation is shown only on the configured pair.
+    app.cam_sel = 1;
+    app.on_key(KeyCode::Enter);
+    let text = render(&mut app);
+    assert!(
+        text.contains("measured for the configured pair only"),
+        "{text}"
+    );
+    app.on_key(KeyCode::Esc);
+    app.cam_sel = 0;
+    // An unreadable enrollment stops labelling: clearing the profile
+    // source clears the roles with it.
+    app.clear_source(Source::Profiles);
+    let text = render(&mut app);
+    assert!(!text.contains("Primary camera"), "{text}");
+    assert!(!text.contains("Added camera"), "{text}");
+    // A long or hostile name never pushes the role column off the row,
+    // and control characters never reach the terminal.
+    app.primary_camera = Some(irlume_common::PrimaryCameraBinding {
+        rgb: Some("3277:0059".into()),
+        ir: Some("3277:0059".into()),
+        connected_handle: None,
+    });
+    app.pairs[0].identity = Some("3277:0059".into());
+    app.pairs[0].name = Some("\x1b[31mA very long camera product string that keeps going".into());
+    let text = render(&mut app);
+    assert!(text.contains("[31mA very long camera pr…"), "{text}");
+    assert!(text.contains("Primary camera"), "{text}");
+    assert!(!text.contains('\x1b'), "{text}");
+    // A wide-character name is clipped by terminal cells, so the role
+    // column still lands in place.
+    app.pairs[0].name = Some("摄像头摄像头摄像头摄像头摄像头摄像头摄像头摄像头".into());
+    let text = render(&mut app);
+    // 12 wide glyphs (24 cells) + the ellipsis fit the 26-cell slot; the
+    // test backend pads each wide glyph with a spacer cell.
+    let row = text.lines().find(|l| l.contains("Primary camera")).unwrap();
+    assert!(row.contains('…'), "{row}");
+    assert_eq!(row.matches('摄').count(), 4, "{row}");
+    assert!(row.contains("Primary camera        built-in"), "{row}");
+    // A serial with control characters never reaches the terminal.
+    app.pairs[0].identity = Some("3277:0059:\x1b[2Jsn".into());
+    app.pairs[0].serial_present = true;
+    app.cam_sel = 0;
+    app.on_key(KeyCode::Enter);
+    let text = render(&mut app);
+    assert!(text.contains("3277:0059: [2Jsn"), "{text}");
+    assert!(!text.contains('\x1b'), "{text}");
+    app.on_key(KeyCode::Esc);
+    // A cached schedule never outranks a failed retry.
+    app.capture_mode = Some(CaptureObservation {
+        rgb: "/dev/video40".into(),
+        ir: "/dev/video42".into(),
+        text: "sequential (source: test)".into(),
+    });
+    let now = app.now();
+    app.freshness
+        .observation_mut(Source::Qualification)
+        .record(false, now);
+    let text = render(&mut app);
+    assert!(text.contains("last inspection failed"), "{text}");
+    // A successful observation is shown only for the pair it measured;
+    // after a camera switch it is not presented as this pair's.
+    app.freshness
+        .observation_mut(Source::Qualification)
+        .record(true, now);
+    let text = render(&mut app);
+    assert!(text.contains("sequential (source: test)"), "{text}");
+    if let Some(h) = app.health.as_mut() {
+        h.ir_dev = Some("/dev/video4".into());
+    }
+    let text = render(&mut app);
+    assert!(text.contains("measured on a previous pair"), "{text}");
+    assert!(!text.contains("sequential (source: test)"), "{text}");
+    if let Some(h) = app.health.as_mut() {
+        h.ir_dev = Some("/dev/video42".into());
+    }
+    app.capture_mode = None;
+    app.freshness
+        .observation_mut(Source::Qualification)
+        .invalidate();
+    // An all-None binding is an unbound primary: no camera is labelled.
+    app.primary_camera = Some(irlume_common::PrimaryCameraBinding {
+        rgb: None,
+        ir: None,
+        connected_handle: None,
+    });
+    app.camera_groups.clear();
+    let text = render(&mut app);
+    assert!(!text.contains("not enrolled"), "{text}");
+    assert!(!text.contains("Primary camera"), "{text}");
+    // An unbound primary beside a group: the group is labelled, the
+    // unmatched pair stays unknown.
+    app.primary_camera = Some(irlume_common::PrimaryCameraBinding {
+        rgb: None,
+        ir: None,
+        connected_handle: None,
+    });
+    app.camera_groups = vec![irlume_common::CameraGroupSummary {
+        id: "desk".into(),
+        rgb: Some("3443:c803".into()),
+        ir: Some("3443:c803".into()),
+        connected: true,
+        selected: false,
+        stale: false,
+        generation: 1,
+        connected_handle: None,
+        profiles: Vec::new(),
+    }];
+    app.pairs[1].identity = Some("3443:c803".into());
+    let text = render(&mut app);
+    assert!(text.contains("Added camera #1"), "{text}");
+    assert!(!text.contains("not enrolled"), "{text}");
+    app.camera_groups.clear();
+    // An unreadable secondary store keeps unmatched pairs unknown.
+    app.primary_camera = Some(irlume_common::PrimaryCameraBinding {
+        rgb: Some("3277:0059".into()),
+        ir: Some("3277:0059".into()),
+        connected_handle: None,
+    });
+    app.camera_store_error = Some("store unreadable".into());
+    let text = render(&mut app);
+    assert!(!text.contains("not enrolled"), "{text}");
+    app.camera_store_error = None;
+    // An external camera under the external-camera prohibition is
+    // never "ready"; with the policy unobserved it says so.
+    let base = app.preferences.unwrap_or(irlume_common::PreferencesState {
+        face_sensor_policy: irlume_common::config::FaceSensorPolicyObservation::DefaultDual,
+        privileged_face_consent: None,
+        enforce_biopolicy: None,
+        consent_overridden: false,
+        biopolicy_overridden: false,
+        forbid_external_cameras: None,
+    });
+    app.preferences = Some(irlume_common::PreferencesState {
+        forbid_external_cameras: Some(true),
+        ..base
+    });
+    let now = app.now();
+    app.freshness
+        .observation_mut(Source::Preferences)
+        .record(true, now);
+    app.freshness
+        .observation_mut(Source::CameraPrivacy)
+        .record(true, now);
+    let text = render(&mut app);
+    let external = text.lines().find(|l| l.contains("video4+video6")).unwrap();
+    assert!(external.contains("blocked by policy"), "{external}");
+    app.preferences = Some(irlume_common::PreferencesState {
+        forbid_external_cameras: None,
+        ..base
+    });
+    let text = render(&mut app);
+    let external = text.lines().find(|l| l.contains("video4+video6")).unwrap();
+    assert!(external.contains("policy unobserved"), "{external}");
+    app.preferences = Some(irlume_common::PreferencesState {
+        forbid_external_cameras: Some(false),
+        ..base
+    });
+    // A successfully observed empty enrollment labels every camera as
+    // not enrolled instead of claiming nothing.
+    app.primary_camera = None;
+    app.camera_groups.clear();
+    app.profiles.clear();
+    app.profiles_loaded = true;
+    app.pairs[0].identity = Some("3277:0059".into());
+    app.pairs[0].name = Some("ASUS Integrated Camera".into());
+    let text = render(&mut app);
+    assert!(text.contains("not enrolled"), "{text}");
+    // With the daemon's handles, a docking event makes the roles unknown
+    // until the re-issued enrollment reply lands: handles from the old
+    // inventory are never compared with the new listing.
+    app.pairs[0].handle = Some("h-asus".into());
+    app.primary_camera = Some(irlume_common::PrimaryCameraBinding {
+        rgb: Some("3277:0059".into()),
+        ir: Some("3277:0059".into()),
+        connected_handle: Some("h-asus".into()),
+    });
+    app.roles_epoch = app.camera_epoch.clone();
+    // The docking snapshot invalidates the listing (pairs are cleared
+    // until re-listed); the row under test is kept aside.
+    let asus = app.pairs[0].clone();
+    assert_eq!(app.camera_role(&asus), CameraRole::Primary);
+    let mut docked = live_test_snapshot();
+    docked.cameras.revision = docked.cameras.revision.wrapping_add(7);
+    let now = app.now();
+    app.apply_live_snapshot(docked, now);
+    assert_eq!(
+        app.camera_role(&asus),
+        CameraRole::Unknown,
+        "old handles, new inventory: no claim"
+    );
+    assert!(
+        app.freshness.cycle(Worker::Profiles).pending(),
+        "the enrollment reload is queued"
+    );
+    app.roles_epoch = app.camera_epoch.clone();
+    assert_eq!(app.camera_role(&asus), CameraRole::Primary);
+    app.primary_camera = None;
+    // A hotplug (new inventory revision) drops the capture observation:
+    // node paths are reused, so it cannot be this hardware's.
+    app.capture_mode = Some(CaptureObservation {
+        rgb: "/dev/video40".into(),
+        ir: "/dev/video42".into(),
+        text: "sequential (source: test)".into(),
+    });
+    let mut changed = live_test_snapshot();
+    changed.cameras.revision = changed.cameras.revision.wrapping_add(1);
+    let now = app.now();
+    app.apply_live_snapshot(changed, now);
+    assert!(app.capture_mode.is_none(), "hotplug keeps no observation");
+}
+
+/// ADR-0030 §1.8: at 120 columns the selected camera's details sit in a
+/// right-hand column without Enter; at 80 they appear only after Enter.
+#[test]
+fn cameras_details_column_appears_only_on_wide_terminals() {
+    let mut app = live_test_app();
+    let mut snapshot = live_test_snapshot();
+    snapshot.cameras.candidates[0].endpoint_paths =
+        vec!["/dev/video0".into(), "/dev/video2".into()];
+    app.apply_live_snapshot(snapshot, app.now());
+    app.screen = SC_CAMERAS;
+    let now = app.now();
+    app.freshness
+        .observation_mut(Source::Cameras)
+        .record(true, now);
+    // The enrollment is described, so the row's status column shows
+    // the privacy state rather than an unknown role.
+    app.primary_camera = Some(irlume_common::PrimaryCameraBinding {
+        rgb: Some("3277:0059".into()),
+        ir: Some("3277:0059".into()),
+        connected_handle: None,
+    });
+    app.pairs = vec![irlume_common::CameraPairInfo {
+        rgb: "/dev/video0".into(),
+        ir: "/dev/video2".into(),
+        id: Some("3277:0059".into()),
+        fixed: true,
+        privacy: false,
+        name: Some("ASUS Integrated Camera".into()),
+        identity: Some("3277:0059".into()),
+        serial_present: false,
+        port_chain: None,
+        descriptor_token: None,
+        handle: None,
+    }];
+    let render = |app: &mut App, w: u16| {
+        let mut term = Terminal::new(TestBackend::new(w, 40)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        rendered(&term)
+    };
+    let narrow = render(&mut app, 80);
+    assert!(
+        !narrow.contains("(RGB) +"),
+        "no details before Enter at 80 cols: {narrow}"
+    );
+    let wide = render(&mut app, 150);
+    assert!(wide.contains("/dev/video0 (RGB)"), "{wide}");
+    assert!(wide.contains("connection  built-in"), "{wide}");
+    // The status column survives beside the details column.
+    assert!(wide.contains("privacy unobserved"), "{wide}");
+    // Just under the threshold the page keeps the single column.
+    let mid = render(&mut app, 120);
+    assert!(!mid.contains("(RGB) +"), "no column at 120 cols: {mid}");
+    app.on_key(KeyCode::Enter);
+    let narrow = render(&mut app, 80);
+    assert!(
+        narrow.contains("(RGB) +"),
+        "Enter opens the panel at 80 cols: {narrow}"
+    );
+}
+
+#[test]
+fn cameras_emitter_keys_route_setup_and_probe() {
+    let _sock = dead_socket();
+    let mut app = test_app();
+    app.screen = SC_CAMERAS;
+    app.on_key(KeyCode::Char('s'));
+    confirm_suspended_action(&mut app);
+    assert!(matches!(app.suspend, Some(Suspend::IrSetup)));
+    app.suspend = None;
+    // [t] routes capture tuning to sudo (#170: previously no TUI route),
+    // through a confirm modal so the effects are RENDERED before anything
+    // can run: the first version logged an Activity line in the same loop
+    // iteration as the suspend, which never reached the screen (#204
+    // review), and its test read the in-memory vector, which could not
+    // notice.
+    app.on_key(KeyCode::Char('t'));
+    assert!(
+        app.suspend.is_none(),
+        "[t] must show the effects before scheduling camera-tune"
+    );
+    // The popup wraps its message at the box edge, so reflow the rendered
+    // text before asserting: borders become spaces, runs of whitespace
+    // collapse, and the phrases read as written regardless of wrap point.
+    let text = draw_text(&app);
+    let flat = text
+        .replace(['│', '╭', '╮', '╰', '╯', '─'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains("fires the IR emitter for up to a minute")
+            && flat.contains("stores the verdict for this exact camera and connection context")
+            && flat.contains("password will be requested"),
+        "the pre-run confirmation must render every material effect:\n{text}"
+    );
+    app.on_key(KeyCode::Char('y'));
+    assert!(matches!(app.suspend, Some(Suspend::CameraTune)));
+    app.suspend = None;
+    // And [n] declines without scheduling anything.
+    app.on_key(KeyCode::Char('t'));
+    app.on_key(KeyCode::Char('n'));
+    assert!(app.suspend.is_none() && app.confirm.is_none());
+    app.on_key(KeyCode::Char('p'));
+    assert!(app.op.is_some(), "[p] starts the read-only emitter probe");
+    wait_op_done(&mut app);
+}
+
+#[test]
+fn repair_ir_selftest_suspends_to_sudo_not_a_direct_daemon_call() {
+    // The daemon root-gates SelfTest (spoof-tuning oracle), so [l] must run
+    // it via sudo like every other root action, not fail on a peer-uid
+    // error from a direct socket call.
+    let mut app = test_app();
+    app.screen = SC_REPAIR;
+    app.on_key(KeyCode::Char('l'));
+    confirm_suspended_action(&mut app);
+    assert!(matches!(app.suspend, Some(Suspend::SelfTestLiveness)));
+    assert!(app.op.is_none() && app.error.is_none());
+}
+
+#[test]
+fn goto_fixes_navigate_and_open_the_flow() {
+    let mut app = test_app();
+    app.repair = vec![Check {
+        label: "Recovery backstop".into(),
+        sev: Sev::Warn,
+        detail: "templates encrypted but no recovery passphrase".into(),
+        fix: Fix::Goto(GotoFix::RecoveryPass),
+    }];
+    app.screen = SC_REPAIR;
+    app.apply_fix(0);
+    assert_eq!(
+        app.screen, SC_RECOVERY,
+        "the fix must land on the flow's screen"
+    );
+    assert!(
+        app.input.is_some() || app.enroll.is_some() || !app.activity.is_empty(),
+        "the flow's key must actually fire, not just navigate"
+    );
+}
+
+#[test]
+fn header_exit_chip_is_a_click_target() {
+    let app = test_app();
+    let text = draw_text(&app);
+    assert!(
+        text.contains("Exit (q)"),
+        "the exit chip must render: {text}"
+    );
+    assert!(
+        app.click_targets
+            .borrow()
+            .iter()
+            .any(|(_, c)| matches!(c, Click::Key(KeyCode::Char('q')))),
+        "the exit chip must be registered as a clickable quit"
+    );
+}
+
+#[test]
+fn diagnostics_offers_only_the_read_only_support_report() {
+    let mut app = test_app();
+    app.screen = SC_REPAIR;
+    // The 50-column list beside the details column wraps the row.
+    let text = joined(&diagnostics_panes(&app, 120, 50).0);
+    assert!(text.contains("Create Support Report"));
+    assert!(text.contains("read-only; captures no camera data"));
+
+    app.on_key(KeyCode::Char('s'));
+
+    confirm_suspended_action(&mut app);
+    assert!(matches!(app.suspend, Some(Suspend::SupportReport)));
+    let source = include_str!("../tui.rs");
+    let branch = source
+        .split("Suspend::SupportReport =>")
+        .nth(1)
+        .and_then(|tail| tail.split("Suspend::PcrlockMakePolicy").next())
+        .expect("support-report suspend branch");
+    assert!(branch.contains("create_read_only_default"));
+    assert!(!branch.contains("--probe"));
+    assert!(!branch.contains("trace"));
+    // The written path, with the home as `~`, and where to report, both
+    // from `support_report_created`.
+    assert!(branch.contains("canonicalize(&path)"));
+    assert!(branch.contains("support_report_created("));
+    assert!(branch.contains("&crate::where_to_report::display_homes()"));
+    assert!(branch.contains("print!(\"{printed}\")"));
+    assert!(branch.contains("self.log('✓', logged)"));
+    assert!(!branch.contains('\u{2014}'));
+    // The TUI's report is made and described without a probe.
+    let report_source = include_str!("../support_report.rs");
+    let default_report = report_source
+        .split("pub(crate) fn create_read_only_default()")
+        .nth(1)
+        .and_then(|tail| tail.split("\n}\n").next())
+        .expect("create_read_only_default");
+    assert!(
+        default_report.contains("report_run(&report, false)"),
+        "{default_report}"
+    );
+    assert!(!default_report.contains("true"), "{default_report}");
+}
+
+/// After the TUI writes a support report, the suspended terminal shows
+/// its path with the running account's home as `~` (in full for root,
+/// whose `homes` are empty), then where to report; the Activity entry
+/// shows the same path.
+#[test]
+fn the_tui_support_report_shows_the_home_as_tilde_then_where_to_report() {
+    use crate::where_to_report::{OtherAccounts, ReportRun};
+    let user = ReportRun::User {
+        other_accounts: OtherAccounts::Nothing,
+    };
+    let absolute = std::path::Path::new("/home/alice/work/irlume-support-1.txt");
+    let homes = [std::path::PathBuf::from("/home/alice")];
+    let (printed, logged) = support_report_created(absolute, &homes, user);
+    assert_eq!(
+        printed,
+        format!(
+            "Support report created: ~/work/irlume-support-1.txt\n\
+             Inspect it before sharing (no camera data was captured).\n{}",
+            crate::where_to_report::after_support_report(user)
+        )
+    );
+    assert!(
+        printed.contains("https://github.com/archledger/irlume/security/advisories/new\n"),
+        "{printed}"
+    );
+    assert_eq!(
+        logged,
+        "Support report created: ~/work/irlume-support-1.txt; inspect it before sharing"
+    );
+    assert!(!printed.contains('\u{2014}') && !logged.contains('\u{2014}'));
+
+    let root = ReportRun::Root {
+        other_accounts: OtherAccounts::Nothing,
+        probe: false,
+    };
+    let (printed, logged) = support_report_created(absolute, &[], root);
+    assert!(
+        printed.starts_with("Support report created: /home/alice/work/irlume-support-1.txt\n"),
+        "{printed}"
+    );
+    assert!(printed.contains("made as root"), "{printed}");
+    assert!(
+        logged.contains("/home/alice/work/irlume-support-1.txt"),
+        "{logged}"
+    );
+}
+
+#[test]
+fn apply_fix_routes_every_fix_kind() {
+    let mut app = test_app();
+    app.repair = vec![
+        check_row("ok", Sev::Ok, Fix::None),
+        check_row("man", Sev::Warn, Fix::Manual("run `foo --bar`".into())),
+        check_row("emitter", Sev::Warn, Fix::Root(RootFix::SelinuxLoad)),
+        check_row("daemon", Sev::Fail, Fix::Root(RootFix::RestartDaemon)),
+        check_row("reader", Sev::Fail, Fix::Root(RootFix::RestartFprintd)),
+        check_row("wiring", Sev::Fail, Fix::Root(RootFix::LoginEnable)),
+        check_row("finger", Sev::Fail, Fix::Root(RootFix::FingerprintAdd)),
+        check_row("selinux", Sev::Fail, Fix::Root(RootFix::SelinuxLoad)),
+    ];
+    app.apply_fix(0);
+    assert!(app.suspend.is_none());
+    assert!(app.activity.last().unwrap().1.contains("nothing to fix"));
+    app.apply_fix(1);
+    assert!(app.suspend.is_none());
+    assert!(
+        app.activity.last().unwrap().1.contains("run `foo --bar`"),
+        "a manual fix must echo the exact command"
+    );
+    // A root fix arms the confirmation dialog; the dialog's action is
+    // the suspend (ADR-0030 §1.1: root operations always ask first).
+    let suspended_by = |app: &mut App, idx: usize| {
+        app.suspend = None;
+        app.apply_fix(idx);
+        assert!(
+            app.suspend.is_none(),
+            "a root fix never suspends before the dialog"
+        );
+        match app.confirm.take() {
+            Some((_, _, ConfirmAct::Sus(suspend))) => Some(suspend),
+            _ => None,
+        }
+    };
+    assert!(matches!(
+        suspended_by(&mut app, 2),
+        Some(Suspend::SelinuxLoad)
+    ));
+    assert!(matches!(
+        suspended_by(&mut app, 3),
+        Some(Suspend::RestartDaemon)
+    ));
+    assert!(matches!(
+        suspended_by(&mut app, 4),
+        Some(Suspend::RestartFprintd)
+    ));
+    assert!(matches!(
+        suspended_by(&mut app, 5),
+        Some(Suspend::LoginEnable)
+    ));
+    assert!(matches!(
+        suspended_by(&mut app, 6),
+        Some(Suspend::FingerprintAdd)
+    ));
+    assert!(matches!(
+        suspended_by(&mut app, 7),
+        Some(Suspend::SelinuxLoad)
+    ));
+    // Out of range: no panic, and no silent nothing either. [f] is
+    // advertised, so a stale selection has to say why it did not act.
+    let before = app.activity.len();
+    app.apply_fix(99);
+    assert_eq!(app.activity.len(), before + 1);
+    assert!(
+        app.activity
+            .last()
+            .is_some_and(|l| l.1.contains("no check is selected")),
+        "{:?}",
+        app.activity.last()
+    );
+}

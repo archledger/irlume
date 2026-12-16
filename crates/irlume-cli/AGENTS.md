@@ -1,8 +1,9 @@
 # AGENTS.md: irlume-cli
 
 The root [AGENTS.md](../../AGENTS.md) applies; this adds rules for the `irlume`
-CLI, TUI and machine API. `src/tui.rs` is about 30k lines, its test-only code
-from about line 926 (`mod tests` near line 13237): search for the names below.
+CLI, TUI and machine API. `src/tui.rs` holds the TUI implementation (~13.3k lines;
+test-only hooks from about line 926), while its `mod tests` block includes the
+sibling `src/tui/*_tests.rs` suites: search for the names below.
 
 ## CLI
 

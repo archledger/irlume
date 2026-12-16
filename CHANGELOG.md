@@ -22,6 +22,11 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Extract the 16,487 lines of inline `#[cfg(test)] mod tests` out of
+  `crates/irlume-cli/src/tui.rs` into ten focused sibling
+  `crates/irlume-cli/src/tui/*_tests.rs` suites with zero production behavior
+  changes.
+
 - Add `docs/security/AUDIT-GUIDE.md` (30-minute critical-path code audit tour,
   per-crate production LOC and `unsafe` inventory, and verification posture) and
   `docs/reference/PACKAGING.md` (downstream packager entry point, registered in

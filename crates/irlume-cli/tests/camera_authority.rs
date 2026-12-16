@@ -64,7 +64,9 @@ fn no_cli_surface_classifies_a_video_node_behind_the_daemons_back() {
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_string();
-            if exempt_file(&name) {
+            if exempt_file(&name)
+                || (path.starts_with(src.join("tui")) && name.ends_with("_tests.rs"))
+            {
                 continue;
             }
             let text = std::fs::read_to_string(&path).expect("read source");

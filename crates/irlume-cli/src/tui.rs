@@ -274,10 +274,6 @@ enum Click {
     ScrollDialog(u16),
     /// Switch between Simple (`false`) and Advanced (`true`) view modes.
     SetMode(bool),
-    /// Dismiss the Overview Day-1 guided setup checklist.
-    DismissChecklist,
-    /// Open offline recovery passphrase setup directly from the Overview checklist.
-    SimpleRecoveryAction,
 }
 
 /// A click target on one line of a page paragraph (ADR-0030 §1.4).

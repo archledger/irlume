@@ -1090,6 +1090,12 @@ impl App {
                     ConfirmAct::Sus(Suspend::FingerprintReset),
                 ));
             }
+            (SC_WELCOME, KeyCode::Char('x')) if self.simple_checklist_active() => {
+                self.dismiss_checklist();
+            }
+            (SC_WELCOME, KeyCode::Char('c')) if self.simple_checklist_recovery_visible() => {
+                self.trigger_simple_recovery_action();
+            }
             // Login wiring (PAM): [w] wires the login stack (root, suspends to
             // sudo) from either the wiring tab or the Done dashboard; the last
             // setup mile must not require leaving the TUI for a manual command.
@@ -2128,12 +2134,6 @@ impl App {
                         self.set_advanced(advanced, true);
                     }
                 }
-                Click::DismissChecklist => {
-                    self.dismiss_checklist();
-                }
-                Click::SimpleRecoveryAction => {
-                    self.trigger_simple_recovery_action();
-                }
                 Click::ScrollPage(pos) => {
                     let (screen, bounds, _, max) = self.page_view.get();
                     if screen == self.screen && max > 0 {
@@ -2199,6 +2199,20 @@ impl App {
         }
     }
 
+    pub(super) fn simple_checklist_active(&self) -> bool {
+        !self.advanced
+            && !self.checklist_dismissed
+            && self.enrolled_known() == Some(true)
+            && self.login_wired_known() == Some(false)
+    }
+
+    pub(super) fn simple_checklist_recovery_visible(&self) -> bool {
+        self.simple_checklist_active()
+            && !self
+                .recovery
+                .is_some_and(|r| r.encrypted && r.recovery_set && r.key_present)
+    }
+
     pub(super) fn simple_pam_wallet_visible(&self) -> bool {
         !self.advanced && (self.caps.ir_pair || self.reported_caps.ir_pair || self.fp_present)
     }
@@ -2228,8 +2242,33 @@ impl App {
     /// or the user reaches for [?].
     pub(super) fn screen_actions(&self) -> &'static [(&'static str, &'static str)] {
         match self.screen {
-            SC_WELCOME => match self.overview_primary().0 {
-                "d" => &[
+            SC_WELCOME => match (
+                self.overview_primary().0,
+                self.simple_checklist_active(),
+                self.simple_checklist_recovery_visible(),
+            ) {
+                ("d", true, true) => &[
+                    ("d", "Open Diagnostics"),
+                    ("e", "Enroll Face"),
+                    ("w", "Connect Login…"),
+                    ("c", "Set Recovery…"),
+                    ("x", "Dismiss Checklist"),
+                    ("u", "Update…"),
+                    ("r", "Refresh Status"),
+                    ("enter", "Open Selected Section"),
+                    ("U", "Uninstall…"),
+                ],
+                ("d", true, false) => &[
+                    ("d", "Open Diagnostics"),
+                    ("e", "Enroll Face"),
+                    ("w", "Connect Login…"),
+                    ("x", "Dismiss Checklist"),
+                    ("u", "Update…"),
+                    ("r", "Refresh Status"),
+                    ("enter", "Open Selected Section"),
+                    ("U", "Uninstall…"),
+                ],
+                ("d", false, _) => &[
                     ("d", "Open Diagnostics"),
                     ("e", "Enroll Face"),
                     ("u", "Update…"),
@@ -2237,7 +2276,7 @@ impl App {
                     ("enter", "Open Selected Section"),
                     ("U", "Uninstall…"),
                 ],
-                "e" => &[
+                ("e", _, _) => &[
                     ("e", "Enroll Face"),
                     ("i", "Test Recognition"),
                     ("u", "Update…"),
@@ -2245,7 +2284,26 @@ impl App {
                     ("enter", "Open Selected Section"),
                     ("U", "Uninstall…"),
                 ],
-                "w" => &[
+                ("w", true, true) => &[
+                    ("w", "Connect Login…"),
+                    ("c", "Set Recovery…"),
+                    ("x", "Dismiss Checklist"),
+                    ("i", "Test Recognition"),
+                    ("u", "Update…"),
+                    ("r", "Refresh Status"),
+                    ("enter", "Open Selected Section"),
+                    ("U", "Uninstall…"),
+                ],
+                ("w", true, false) => &[
+                    ("w", "Connect Login…"),
+                    ("x", "Dismiss Checklist"),
+                    ("i", "Test Recognition"),
+                    ("u", "Update…"),
+                    ("r", "Refresh Status"),
+                    ("enter", "Open Selected Section"),
+                    ("U", "Uninstall…"),
+                ],
+                ("w", false, _) => &[
                     ("w", "Connect Login…"),
                     ("i", "Test Recognition"),
                     ("u", "Update…"),
@@ -2253,7 +2311,7 @@ impl App {
                     ("enter", "Open Selected Section"),
                     ("U", "Uninstall…"),
                 ],
-                "i" => &[
+                ("i", _, _) => &[
                     ("i", "Test Recognition"),
                     ("e", "Enroll Face"),
                     ("u", "Update…"),

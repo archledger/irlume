@@ -372,11 +372,7 @@ impl App {
         // final place.
         let width = usize::from(area.width);
         let rows = self.hub_rows();
-        let show_checklist = !self.advanced
-            && !self.checklist_dismissed
-            && self.enrolled_known() == Some(true)
-            && self.login_wired_known() == Some(false)
-            && area.height >= 16;
+        let show_checklist = self.simple_checklist_active() && area.height >= 16;
         let checklist_rows = if show_checklist { 4 } else { 0 };
         let needed = |block: &Option<Vec<String>>| {
             block.as_ref().map_or(0, |block| block.len() + 1) + rows.len() + checklist_rows + 8
@@ -427,21 +423,24 @@ impl App {
             Style::new().dim(),
         )));
         if show_checklist {
+            let focused_key = self.focused_action().map(|(key, _)| key);
             let hdr_y = area.y.saturating_add(lines.len() as u16);
             let hdr_prefix = Span::styled(
                 "  Setup checklist  ",
                 Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
             );
-            let dismiss_lbl = "[ Dismiss ]";
+            let dismiss_lbl = "[x] Dismiss";
             let dismiss_x = area.x.saturating_add(hdr_prefix.width() as u16);
             let dismiss_rect = Rect::new(dismiss_x, hdr_y, dismiss_lbl.len() as u16, 1);
-            let dismiss_style = if !overlay_open && self.is_hovered(dismiss_rect) {
+            let dismiss_style = if focused_key == Some("x") {
+                selected_style()
+            } else if !overlay_open && self.is_hovered(dismiss_rect) {
                 hover_style()
             } else {
                 Style::new().dim()
             };
             if hdr_y < area.y.saturating_add(area.height) {
-                self.hit(dismiss_rect, Click::DismissChecklist);
+                self.hit(dismiss_rect, Click::Key(KeyCode::Char('x')));
             }
             lines.push(Line::from(vec![
                 hdr_prefix,
@@ -453,14 +452,16 @@ impl App {
             ]));
             let wire_y = area.y.saturating_add(lines.len() as u16);
             let wire_prefix = Span::raw("  ○ 2. Connect login & lock  ");
-            let wire_btn = "[ Connect Login ]";
+            let wire_btn = "[w] Connect Login";
             let wire_rect = Rect::new(
                 area.x.saturating_add(wire_prefix.width() as u16),
                 wire_y,
                 wire_btn.len() as u16,
                 1,
             );
-            let wire_style = if !overlay_open && self.is_hovered(wire_rect) {
+            let wire_style = if focused_key == Some("w") {
+                selected_style()
+            } else if !overlay_open && self.is_hovered(wire_rect) {
                 button_hover_style()
             } else {
                 Style::new().fg(th().accent).add_modifier(Modifier::BOLD)
@@ -472,9 +473,7 @@ impl App {
                 wire_prefix,
                 Span::styled(wire_btn, wire_style),
             ]));
-            let rec_done = self
-                .recovery
-                .is_some_and(|r| r.encrypted && r.recovery_set && r.key_present);
+            let rec_done = !self.simple_checklist_recovery_visible();
             let rec_y = area.y.saturating_add(lines.len() as u16);
             if rec_done {
                 lines.push(Line::from(vec![
@@ -483,20 +482,22 @@ impl App {
                 ]));
             } else {
                 let rec_prefix = Span::raw("  ○ 3. Recovery backup (optional)  ");
-                let rec_btn = "[ Set passphrase ]";
+                let rec_btn = "[c] Set passphrase";
                 let rec_rect = Rect::new(
                     area.x.saturating_add(rec_prefix.width() as u16),
                     rec_y,
                     rec_btn.len() as u16,
                     1,
                 );
-                let rec_style = if !overlay_open && self.is_hovered(rec_rect) {
+                let rec_style = if focused_key == Some("c") {
+                    selected_style()
+                } else if !overlay_open && self.is_hovered(rec_rect) {
                     button_hover_style()
                 } else {
                     Style::new().fg(th().accent)
                 };
                 if rec_y < area.y.saturating_add(area.height) {
-                    self.hit(rec_rect, Click::SimpleRecoveryAction);
+                    self.hit(rec_rect, Click::Key(KeyCode::Char('c')));
                 }
                 lines.push(Line::from(vec![
                     rec_prefix,

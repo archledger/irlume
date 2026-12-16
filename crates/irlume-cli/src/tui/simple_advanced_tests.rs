@@ -316,21 +316,51 @@ fn simple_overview_shows_dismissible_guided_setup_checklist_when_enrolled_and_un
     term.draw(|f| app.draw(f)).unwrap();
     let text = rendered(&term);
     assert!(text.contains("Setup checklist"), "{text}");
-    assert!(text.contains("[ Connect Login ]"), "{text}");
-    assert!(text.contains("[ Dismiss ]"), "{text}");
+    assert!(text.contains("[w] Connect Login"), "{text}");
+    assert!(text.contains("[x] Dismiss"), "{text}");
+    assert!(text.contains("[c] Set passphrase"), "{text}");
+    assert!(app.screen_actions().iter().any(|(k, _)| *k == "x"));
+    assert!(app.screen_actions().iter().any(|(k, _)| *k == "c"));
+
+    // Keyboard 'x' (and F6 focus) dismisses the checklist cleanly.
+    let mut kb_app = test_app();
+    kb_app.reported_caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    kb_app.daemon_up = true;
+    kb_app.probes_landed = true;
+    kb_app.profiles = vec![profile("Alex", &["front"])];
+    kb_app.profiles_loaded = true;
+    kb_app.pam_cache.rows = vec![("sddm".into(), true, false)];
+    kb_app.recompute_visible();
+    kb_app.on_key(KeyCode::F(6));
+    let mut saw_x = false;
+    for _ in 0..kb_app.screen_actions().len() {
+        if kb_app.focused_action().is_some_and(|(k, _)| k == "x") {
+            saw_x = true;
+            break;
+        }
+        kb_app.on_key(KeyCode::Down);
+    }
+    assert!(saw_x, "F6 must focus Dismiss Checklist");
+    kb_app.on_key(KeyCode::Enter);
+    assert!(kb_app.checklist_dismissed);
 
     let dismiss_rect = app
         .click_targets
         .borrow()
         .iter()
-        .find_map(|(rect, click)| matches!(click, Click::DismissChecklist).then_some(*rect))
+        .find_map(|(rect, click)| {
+            matches!(click, Click::Key(KeyCode::Char('x'))).then_some(*rect)
+        })
         .expect("checklist exposes clickable Dismiss button");
     app.on_click(dismiss_rect.x, dismiss_rect.y, area);
     assert!(app.checklist_dismissed);
 
     term.draw(|f| app.draw(f)).unwrap();
     let after = rendered(&term);
-    assert!(!after.contains("[ Dismiss ]"), "{after}");
+    assert!(!after.contains("[x] Dismiss"), "{after}");
     assert!(!after.contains("1. Face enrolled"), "{after}");
     assert!(after.contains("Setup checklist hidden"), "{after}");
 }

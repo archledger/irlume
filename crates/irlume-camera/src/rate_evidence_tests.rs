@@ -910,7 +910,10 @@ fn paired_rate_evidence_records_parked_startup_buffers_per_role() {
     let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
 
     // Case 1: RGB parks 0, IR parks 1.
-    let (mut rgb, mut ir) = parked_pair(31, &floor_deltas(200), Duration::ZERO);
+    // Give every two-pass concurrent stream 400 deltas (same headroom as
+    // `paced_stream`: 2 passes * (startup_flush + 2 * MAX_RATE_FILL_ATTEMPTS)
+    // <= 268) so slow thread scheduling under coverage cannot exhaust the queue.
+    let (mut rgb, mut ir) = parked_pair(31, &floor_deltas(400), Duration::ZERO);
     establish_concurrent_rate(&mut rgb, &mut ir).expect("fresh fill after IR park");
     assert_eq!(recorded_parked_startup_buffers(&rgb), None);
     assert_eq!(recorded_parked_startup_buffers(&ir), Some(1));
@@ -918,14 +921,14 @@ fn paired_rate_evidence_records_parked_startup_buffers_per_role() {
     // Case 2: RGB parks 1, IR parks 2.
     let mut rgb = TrackedStream::new(
         MultiParkQueue {
-            inner: delta_queue(&floor_deltas(200)),
+            inner: delta_queue(&floor_deltas(400)),
             parks_remaining: 1,
         },
         role_config(contracts::StreamRole::Rgb),
     );
     let mut ir = TrackedStream::new(
         MultiParkQueue {
-            inner: delta_queue(&floor_deltas(200)),
+            inner: delta_queue(&floor_deltas(400)),
             parks_remaining: 2,
         },
         role_config(contracts::StreamRole::Ir),
@@ -935,8 +938,8 @@ fn paired_rate_evidence_records_parked_startup_buffers_per_role() {
     assert_eq!(recorded_parked_startup_buffers(&ir), Some(2));
 
     // Case 3: Neither parks -> both omit parked_startup_buffers.
-    let mut rgb = stream_with_deltas(contracts::StreamRole::Rgb, &floor_deltas(200));
-    let mut ir = stream_with_deltas(contracts::StreamRole::Ir, &floor_deltas(200));
+    let mut rgb = stream_with_deltas(contracts::StreamRole::Rgb, &floor_deltas(400));
+    let mut ir = stream_with_deltas(contracts::StreamRole::Ir, &floor_deltas(400));
     establish_concurrent_rate(&mut rgb, &mut ir).expect("clean concurrent fill");
     assert_eq!(recorded_parked_startup_buffers(&rgb), None);
     assert_eq!(recorded_parked_startup_buffers(&ir), None);

@@ -40,12 +40,13 @@ pub enum Call {
     ScanEndpoints(Vec<String>),
 }
 
-/// The boundary recorder: calls, endpoint identities, and what a scan
-/// answers (`None`: nothing, as for [`Guard::install`]).
+/// The boundary recorder: calls, endpoint identities, optional scan answers,
+/// and per-endpoint advertised fourccs.
 struct Recorder(
     Arc<Mutex<Vec<Call>>>,
     BTreeMap<String, String>,
     Option<Vec<(String, Role)>>,
+    BTreeMap<String, Vec<[u8; 4]>>,
 );
 
 impl Recorder {
@@ -111,6 +112,25 @@ impl CameraBackend for Recorder {
             "fixture RGB open refused".into(),
         ))
     }
+    fn open_rgb_with_format(
+        &self,
+        device: &str,
+        lease: CameraLease,
+        forced_format: Option<[u8; 4]>,
+    ) -> irlume_common::Result<RgbCamera> {
+        if let Some(fourcc) = forced_format {
+            let offered = self
+                .3
+                .get(device)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            crate::select_forced_rgb_format(device, offered, fourcc)?;
+        }
+        self.open_rgb(device, lease)
+    }
+    fn rgb_capture_formats(&self, device: &str, _lease: &CameraLease) -> Option<Vec<[u8; 4]>> {
+        self.3.get(device).cloned()
+    }
     fn open_ir(&self, device: &str, _lease: CameraLease) -> irlume_common::Result<IrCamera> {
         self.record(Call::OpenIr(device.into()));
         Err(irlume_common::Error::Hardware(
@@ -174,10 +194,20 @@ impl Guard {
                 .map(|(path, role)| (path.to_owned(), role))
                 .collect()
         });
+        let formats = cameras
+            .iter()
+            .flat_map(|camera| {
+                camera
+                    .endpoints
+                    .iter()
+                    .map(|endpoint| (endpoint.path.clone(), endpoint.formats.clone()))
+            })
+            .collect();
         let supervisor = Arc::new(CameraSupervisor::new(Recorder(
             calls.clone(),
             identities,
             scan,
+            formats,
         )));
         let observations = cameras
             .iter()

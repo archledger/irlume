@@ -2340,6 +2340,10 @@ fn rate_evidence_to_common(
         },
         latest_timestamp_us: evidence.latest_timestamp_us(),
         stream_epoch: evidence.stream_epoch(),
+        fourcc: None,
+        width: None,
+        height: None,
+        parked_startup_buffers: None,
     }
 }
 
@@ -2463,6 +2467,19 @@ impl<S> TrackedStream<S> {
     fn with_rate_amortization(mut self, node: &str) -> Self {
         self.amort_key = Some(rate_amortization::Key::new(node, self.rate_config.role()));
         self
+    }
+
+    /// Opt out of ADR-0021 rate-evidence amortization so diagnostic passes
+    /// always measure a full window and never read, write, or invalidate the
+    /// authentication amortization cache.
+    fn disable_rate_amortization(&mut self) {
+        self.amort_key = None;
+    }
+
+    /// Number of faulty startup buffers parked during paired concurrent rate
+    /// establishment on this stream.
+    const fn parked_startup_buffers(&self) -> u32 {
+        self.parked_startup_buffers
     }
 
     /// Record how the window just established was established. `collected_since`
@@ -5999,32 +6016,177 @@ pub fn list_pairs() -> Vec<CameraPair> {
     backend::list_pairs()
 }
 
-/// Run one bounded, gated diagnostic capture on an RGB node and return the
-/// exact delivered-rate evidence. The gated session fills its rolling window
-/// before the first delivery, so a single requested frame carries a complete
-/// 30-delta measurement; a stream that cannot fill it fails closed.
-fn diagnose_rgb_rate(
-    device: &str,
-) -> irlume_common::Result<irlume_common::CameraStreamRateEvidence> {
-    let camera = RgbCamera::open(device)?;
-    let mut session = camera.session()?;
-    let frames = session.burst(1)?;
-    let frame = frames
-        .first()
-        .ok_or_else(|| Error::Hardware("diagnostic captured no frame".into()))?;
-    let evidence = frame.provenance().rate_evidence();
-    Ok(rate_evidence_to_common(&evidence))
+/// Filter advertised V4L2 pixel format fourccs to decodable RGB diagnostic
+/// formats in `DECODABLE_RGB` order, deduplicated and capped at 3 entries.
+fn decodable_rgb_formats_from_offered(
+    offered: &[[u8; 4]],
+) -> Vec<irlume_common::DiagnosticRgbFormat> {
+    let mut out = Vec::with_capacity(3);
+    for (fourcc, fmt) in [
+        (*b"YUYV", irlume_common::DiagnosticRgbFormat::Yuyv),
+        (*b"NV12", irlume_common::DiagnosticRgbFormat::Nv12),
+        (*b"MJPG", irlume_common::DiagnosticRgbFormat::Mjpg),
+    ] {
+        if offered.contains(&fourcc) {
+            out.push(fmt);
+        }
+    }
+    out
 }
 
-/// One bounded, gated diagnostic capture on an IR node.
-fn diagnose_ir_rate(
+/// Validate an explicit diagnostic RGB format override against the camera's
+/// advertised formats. Refuses non-decodable or unadvertised formats with
+/// [`Error::Policy`] and never silently falls back to YUYV.
+pub(crate) fn select_forced_rgb_format(
     device: &str,
+    offered: &[[u8; 4]],
+    fourcc: [u8; 4],
+) -> irlume_common::Result<[u8; 4]> {
+    if !DECODABLE_RGB.contains(&&fourcc) {
+        return Err(Error::Policy(format!(
+            "{device}: RGB format {} is not a supported diagnostic format (use yuyv, nv12, or mjpg)",
+            fourcc_str(&fourcc)
+        )));
+    }
+    if offered.contains(&fourcc) {
+        return Ok(fourcc);
+    }
+    if offered.is_empty() {
+        return Err(Error::Policy(format!(
+            "{device}: camera did not advertise capture formats; cannot verify requested RGB format {}",
+            fourcc_str(&fourcc)
+        )));
+    }
+    let offered_str: Vec<String> = offered.iter().map(fourcc_str).collect();
+    Err(Error::Policy(format!(
+        "{device}: requested RGB format {} is not advertised by this camera (offers [{}])",
+        fourcc_str(&fourcc),
+        offered_str.join(", ")
+    )))
+}
+
+/// Enumerate advertised capture fourccs on a UVC RGB endpoint under a held
+/// camera lease without acquiring any additional lease.
+pub(crate) fn uvc_rgb_capture_formats(
+    device: &str,
+    lease: &lease::CameraLease,
+) -> Option<Vec<[u8; 4]>> {
+    let state = V4l2CameraState::new(device, lease.clone());
+    if state.require_endpoint().is_err() || verify_pinned(device).is_err() {
+        return None;
+    }
+    let dev = hostfs::open_video(device).ok()?;
+    if lease
+        .require_split_descriptor(device, &dev, contracts::StreamRole::Rgb)
+        .is_err()
+    {
+        return None;
+    }
+    Capture::enum_formats(&dev)
+        .ok()
+        .map(|formats| formats.into_iter().map(|desc| desc.fourcc.repr).collect())
+}
+
+/// Attach negotiated pixel format, geometry, and optional parked-startup count
+/// onto rate evidence for both `Ok` and `Err(Error::DeliveredRate(_))`.
+fn enrich_rate_evidence(
+    result: irlume_common::Result<irlume_common::CameraStreamRateEvidence>,
+    fourcc: &str,
+    width: u32,
+    height: u32,
+    parked: u32,
+) -> irlume_common::Result<irlume_common::CameraStreamRateEvidence> {
+    let apply = |ev: &mut irlume_common::CameraStreamRateEvidence| {
+        ev.fourcc = Some(fourcc.to_owned());
+        ev.width = Some(width);
+        ev.height = Some(height);
+        ev.parked_startup_buffers = (parked > 0).then_some(parked);
+    };
+    match result {
+        Ok(mut ev) => {
+            apply(&mut ev);
+            Ok(ev)
+        }
+        Err(Error::DeliveredRate(mut ev)) => {
+            apply(&mut ev);
+            Err(Error::DeliveredRate(ev))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Check whether a diagnostic error must propagate directly to the caller
+/// rather than being mapped to `state: "unknown"`.
+fn propagate_diagnostic_error<T>(
+    result: irlume_common::Result<T>,
+    propagate_policy: bool,
+) -> irlume_common::Result<irlume_common::Result<T>> {
+    match result {
+        Err(err @ (Error::Preempted(_) | Error::DeadlineExpired)) => Err(err),
+        Err(err @ Error::Policy(_)) if propagate_policy => Err(err),
+        other => Ok(other),
+    }
+}
+
+fn same_domain_skew_us(
+    rgb: &irlume_common::CameraRoleDiagnostic,
+    ir: &irlume_common::CameraRoleDiagnostic,
+) -> Option<i64> {
+    match (&rgb.evidence, &ir.evidence) {
+        (Some(r), Some(i)) if r.clock == i.clock && r.source == i.source => {
+            i.latest_timestamp_us.checked_sub(r.latest_timestamp_us)
+        }
+        _ => None,
+    }
+}
+
+/// Run one bounded, gated, unamortized diagnostic capture on an RGB node and
+/// return the enriched delivered-rate evidence.
+fn diagnose_rgb_rate_with_options(
+    device: &str,
+    forced_format: Option<[u8; 4]>,
+    control: &CaptureControl,
+) -> irlume_common::Result<irlume_common::CameraStreamRateEvidence> {
+    control.check()?;
+    let camera = RgbCamera::open_with_format(device, forced_format)?;
+    let fourcc = fourcc_str(&camera.chosen);
+    let width = camera.width;
+    let height = camera.height;
+    let mut session = camera.session_unamortized_with_control(control)?;
+    session.disable_rate_amortization();
+    let raw = session.burst(1).and_then(|frames| {
+        let frame = frames
+            .first()
+            .ok_or_else(|| Error::Hardware("diagnostic captured no frame".into()))?;
+        Ok(rate_evidence_to_common(&frame.provenance().rate_evidence()))
+    });
+    enrich_rate_evidence(raw, &fourcc, width, height, 0)
+}
+
+/// One bounded, gated, unamortized diagnostic capture on an IR node.
+fn diagnose_ir_rate_with_options(
+    device: &str,
+    control: &CaptureControl,
 ) -> irlume_common::Result<(irlume_common::CameraStreamRateEvidence, IrCaptureStats)> {
+    control.check()?;
     let camera = IrCamera::open(device)?;
-    let mut session = camera.session()?;
-    let (frame, stats) = session.capture_with_stats()?;
-    let evidence = frame.provenance().rate_evidence();
-    Ok((rate_evidence_to_common(&evidence), stats))
+    let fourcc = camera.fourcc.clone();
+    let width = camera.width;
+    let height = camera.height;
+    let mut session = camera.session_unamortized_with_control(control)?;
+    session.disable_rate_amortization();
+    match session.capture_with_stats() {
+        Ok((frame, stats)) => {
+            let evidence = rate_evidence_to_common(&frame.provenance().rate_evidence());
+            let enriched = enrich_rate_evidence(Ok(evidence), &fourcc, width, height, 0)?;
+            Ok((enriched, stats))
+        }
+        Err(err) => {
+            let enriched_err = enrich_rate_evidence(Err(err), &fourcc, width, height, 0)
+                .expect_err("enriching Err always returns Err");
+            Err(enriched_err)
+        }
+    }
 }
 
 fn role_diagnostic(
@@ -6078,6 +6240,281 @@ fn illumination_state(
     }
 }
 
+fn diagnose_sequential_pair(
+    rgb: &str,
+    ir: Option<&str>,
+    forced_format: Option<[u8; 4]>,
+    propagate_policy: bool,
+    control: &CaptureControl,
+) -> irlume_common::Result<irlume_common::CameraDiagnosticsReport> {
+    control.check()?;
+    let rgb_res = propagate_diagnostic_error(
+        diagnose_rgb_rate_with_options(rgb, forced_format, control),
+        propagate_policy,
+    )?;
+    let rgb_diag = role_diagnostic(true, rgb_res);
+    control.check()?;
+    let (ir_diag, illumination) = match ir {
+        Some(node) => {
+            let presence =
+                ir_metadata::presence_from_discovered(ir_metadata::metadata_node_for(node));
+            let result = propagate_diagnostic_error(
+                diagnose_ir_rate_with_options(node, control),
+                false,
+            )?;
+            let stats = result.as_ref().ok().map(|(_, stats)| stats.clone());
+            (
+                role_diagnostic(true, result.map(|(evidence, _)| evidence)),
+                Some(illumination_state(presence, stats.as_ref())),
+            )
+        }
+        None => (
+            irlume_common::CameraRoleDiagnostic {
+                known: false,
+                state: "missing".into(),
+                evidence: None,
+            },
+            None,
+        ),
+    };
+    let skew_us = same_domain_skew_us(&rgb_diag, &ir_diag);
+    Ok(irlume_common::CameraDiagnosticsReport {
+        rgb: rgb_diag,
+        ir: ir_diag,
+        skew_us,
+        capture_strategy: "burst".into(),
+        illumination,
+        comparisons: Vec::new(),
+    })
+}
+
+fn diagnose_concurrent_pair(
+    rgb: &str,
+    ir: &str,
+    forced_format: Option<[u8; 4]>,
+    propagate_policy: bool,
+    control: &CaptureControl,
+) -> irlume_common::Result<irlume_common::CameraDiagnosticsReport> {
+    control.check()?;
+    let unknown_role = || irlume_common::CameraRoleDiagnostic {
+        known: true,
+        state: "unknown".into(),
+        evidence: None,
+    };
+    let unknown_report = |illumination| irlume_common::CameraDiagnosticsReport {
+        rgb: unknown_role(),
+        ir: unknown_role(),
+        skew_us: None,
+        capture_strategy: "concurrent".into(),
+        illumination,
+        comparisons: Vec::new(),
+    };
+    let operation = match lease::acquire_camera_operation(
+        &[rgb, ir],
+        lease::CameraOperationKind::Diagnostics,
+        std::time::Duration::from_secs(2),
+    ) {
+        Ok(operation) => operation,
+        Err(_) => return Ok(unknown_report(None)),
+    };
+    let rgb_cam = match propagate_diagnostic_error(
+        operation.open_rgb_with_format(rgb, forced_format),
+        propagate_policy,
+    )? {
+        Ok(cam) => cam,
+        Err(_) => return Ok(unknown_report(None)),
+    };
+    let ir_cam = match propagate_diagnostic_error(operation.open_ir(ir), false)? {
+        Ok(cam) => cam,
+        Err(_) => return Ok(unknown_report(None)),
+    };
+    let rgb_fourcc = fourcc_str(&rgb_cam.chosen);
+    let rgb_width = rgb_cam.width;
+    let rgb_height = rgb_cam.height;
+    let ir_fourcc = ir_cam.fourcc.clone();
+    let ir_width = ir_cam.width;
+    let ir_height = ir_cam.height;
+
+    let presence = ir_metadata::presence_from_discovered(ir_metadata::metadata_node_for(ir));
+    let mut rs = match propagate_diagnostic_error(
+        rgb_cam.session_unamortized_with_control(control),
+        false,
+    )? {
+        Ok(session) => session,
+        Err(_) => return Ok(unknown_report(Some(illumination_state(presence, None)))),
+    };
+    let mut is = match propagate_diagnostic_error(
+        ir_cam.session_for_pair_unamortized_with_control(control),
+        false,
+    )? {
+        Ok(session) => session,
+        Err(_) => {
+            drop(rs);
+            return Ok(unknown_report(Some(illumination_state(presence, None))));
+        }
+    };
+    rs.disable_rate_amortization();
+    is.disable_rate_amortization();
+
+    if let Err(err) = establish_pair_rate(&mut rs, &mut is) {
+        drop(rs);
+        drop(is);
+        let _ = propagate_diagnostic_error::<()>(Err(err), false)?;
+        return Ok(unknown_report(Some(illumination_state(presence, None))));
+    }
+
+    let (rgb_raw, ir_raw) = capture_pair_with(
+        &mut rs,
+        &mut is,
+        |session| {
+            let frames = session.burst(1)?;
+            let frame = frames
+                .first()
+                .ok_or_else(|| Error::Hardware("diagnostic captured no frame".into()))?;
+            Ok(rate_evidence_to_common(&frame.provenance().rate_evidence()))
+        },
+        |session| {
+            let (frame, stats) = session.capture_with_stats()?;
+            Ok((rate_evidence_to_common(&frame.provenance().rate_evidence()), stats))
+        },
+    );
+    let rgb_parked = rs.parked_startup_buffers();
+    let ir_parked = is.parked_startup_buffers();
+    drop(rs);
+    drop(is);
+    drop(rgb_cam);
+    drop(ir_cam);
+    drop(operation);
+
+    control.check()?;
+    let rgb_raw = propagate_diagnostic_error(rgb_raw, false)?;
+    let ir_raw = propagate_diagnostic_error(ir_raw, false)?;
+
+    let rgb_enriched = enrich_rate_evidence(rgb_raw, &rgb_fourcc, rgb_width, rgb_height, rgb_parked);
+    let (ir_enriched, ir_stats) = match ir_raw {
+        Ok((ev, stats)) => (
+            enrich_rate_evidence(Ok(ev), &ir_fourcc, ir_width, ir_height, ir_parked),
+            Some(stats),
+        ),
+        Err(err) => (
+            enrich_rate_evidence(Err(err), &ir_fourcc, ir_width, ir_height, ir_parked),
+            None,
+        ),
+    };
+    let rgb_diag = role_diagnostic(true, rgb_enriched);
+    let ir_diag = role_diagnostic(true, ir_enriched);
+    let skew_us = same_domain_skew_us(&rgb_diag, &ir_diag);
+    Ok(irlume_common::CameraDiagnosticsReport {
+        rgb: rgb_diag,
+        ir: ir_diag,
+        skew_us,
+        capture_strategy: "concurrent".into(),
+        illumination: Some(illumination_state(presence, ir_stats.as_ref())),
+        comparisons: Vec::new(),
+    })
+}
+
+fn probe_rgb_formats_for_diagnostics(rgb: &str) -> Vec<irlume_common::DiagnosticRgbFormat> {
+    let offered = match lease::active_permit(rgb) {
+        Ok(Some(permit)) => backend::rgb_capture_formats(rgb, &permit),
+        Ok(None) => lease::acquire_camera_operation(
+            &[rgb],
+            lease::CameraOperationKind::Diagnostics,
+            std::time::Duration::from_secs(2),
+        )
+        .ok()
+        .and_then(|operation| operation.rgb_capture_formats(rgb)),
+        Err(_) => None,
+    };
+    offered
+        .as_deref()
+        .map(decodable_rgb_formats_from_offered)
+        .unwrap_or_default()
+}
+
+/// Parameterized delivered-rate diagnostics for a camera pair: sequential or
+/// concurrent streaming, optional explicit decodable RGB format override, or
+/// multi-format comparison across all advertised decodable RGB formats.
+///
+/// Every diagnostic session disables ADR-0021 rate amortization so passes
+/// measure a full delivered-rate window without reading, writing, or
+/// invalidating live authentication caches. Never writes to `cameras.conf` or
+/// qualification caches.
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] when mutually exclusive options are combined,
+/// [`Error::Policy`] when `--concurrent` is requested without an IR node or an
+/// explicit `--rgb-format` is not advertised by the camera, and
+/// [`Error::Preempted`] or [`Error::DeadlineExpired`] when `control` cancels
+/// or expires during capture.
+pub fn camera_rate_diagnostics_with_options(
+    rgb: &str,
+    ir: Option<&str>,
+    options: &irlume_common::CameraDiagnosticsOptions,
+    control: &CaptureControl,
+) -> irlume_common::Result<irlume_common::CameraDiagnosticsReport> {
+    if options.compare_formats && options.rgb_format.is_some() {
+        return Err(Error::Protocol(
+            "camera diagnostics cannot combine --compare-formats and --rgb-format".into(),
+        ));
+    }
+    if options.concurrent && ir.is_none() {
+        return Err(Error::Policy(
+            "concurrent camera diagnostics require an RGB+IR camera pair; no IR camera is configured"
+                .into(),
+        ));
+    }
+    control.check()?;
+
+    let run_single = |forced: Option<[u8; 4]>, propagate_policy: bool| {
+        if options.concurrent {
+            let Some(ir_node) = ir else {
+                return Err(Error::Policy(
+                    "concurrent camera diagnostics require an RGB+IR camera pair; no IR camera is configured"
+                        .into(),
+                ));
+            };
+            diagnose_concurrent_pair(rgb, ir_node, forced, propagate_policy, control)
+        } else {
+            diagnose_sequential_pair(rgb, ir, forced, propagate_policy, control)
+        }
+    };
+
+    if !options.compare_formats {
+        let forced = options.rgb_format.map(irlume_common::DiagnosticRgbFormat::as_fourcc);
+        return run_single(forced, forced.is_some());
+    }
+
+    let formats = probe_rgb_formats_for_diagnostics(rgb);
+    if formats.is_empty() {
+        return run_single(None, false);
+    }
+
+    let mut comparisons = Vec::with_capacity(formats.len());
+    for fmt in formats {
+        control.check()?;
+        let pass_report = run_single(Some(fmt.as_fourcc()), false)?;
+        comparisons.push(irlume_common::CameraFormatDiagnostic {
+            rgb_format: fmt.as_str().into(),
+            rgb: pass_report.rgb,
+            ir: pass_report.ir,
+            skew_us: pass_report.skew_us,
+            capture_strategy: pass_report.capture_strategy,
+            illumination: pass_report.illumination,
+        });
+    }
+    let primary = comparisons[0].clone();
+    Ok(irlume_common::CameraDiagnosticsReport {
+        rgb: primary.rgb,
+        ir: primary.ir,
+        skew_us: primary.skew_us,
+        capture_strategy: primary.capture_strategy,
+        illumination: primary.illumination,
+        comparisons,
+    })
+}
+
 /// Machine-readable delivered-rate diagnostics for a camera pair (issue #462),
 /// plus the MS-XU illumination metadata stream state of the IR node (#568).
 ///
@@ -6096,40 +6533,65 @@ pub fn camera_rate_diagnostics(
     rgb: &str,
     ir: Option<&str>,
 ) -> irlume_common::Result<irlume_common::CameraDiagnosticsReport> {
-    let rgb_diag = role_diagnostic(true, diagnose_rgb_rate(rgb));
-    let (ir_diag, illumination) = match ir {
-        Some(node) => {
-            let presence =
-                ir_metadata::presence_from_discovered(ir_metadata::metadata_node_for(node));
-            let result = diagnose_ir_rate(node);
-            let stats = result.as_ref().ok().map(|(_, stats)| stats.clone());
-            (
-                role_diagnostic(true, result.map(|(evidence, _)| evidence)),
-                Some(illumination_state(presence, stats.as_ref())),
-            )
-        }
-        None => (
-            irlume_common::CameraRoleDiagnostic {
-                known: false,
-                state: "missing".into(),
-                evidence: None,
-            },
-            None,
-        ),
+    camera_rate_diagnostics_with_options(
+        rgb,
+        ir,
+        &irlume_common::CameraDiagnosticsOptions::default(),
+        &CaptureControl::with_progress(no_progress()),
+    )
+}
+
+/// Parameterized [`split_camera_rate_diagnostics`] for an administrator-authorized
+/// split pair (ADR-0032).
+///
+/// Concurrent capture is refused with [`Error::Policy`] before acquiring any
+/// lease or opening any node (ADR-0032 requires sequential capture). Sequential
+/// `--rgb-format` and `--compare-formats` execute strictly inside one split
+/// Diagnostics operation with zero single-endpoint leases.
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] for mutually exclusive options, [`Error::Policy`]
+/// for `concurrent: true` or an explicit unadvertised `--rgb-format`, and
+/// [`Error::Preempted`] or [`Error::DeadlineExpired`] on cancellation/timeout.
+pub fn split_camera_rate_diagnostics_with_options(
+    pair: &SplitPair,
+    options: &irlume_common::CameraDiagnosticsOptions,
+    control: &CaptureControl,
+) -> irlume_common::Result<irlume_common::CameraDiagnosticsReport> {
+    if options.compare_formats && options.rgb_format.is_some() {
+        return Err(Error::Protocol(
+            "camera diagnostics cannot combine --compare-formats and --rgb-format".into(),
+        ));
+    }
+    if options.concurrent {
+        return Err(Error::Policy(
+            "concurrent camera diagnostics are not supported on split camera pairs (ADR-0032 requires sequential capture)"
+                .into(),
+        ));
+    }
+    control.check()?;
+    let unmeasured = || {
+        unmeasured_pair_report(irlume_common::CameraRoleDiagnostic {
+            known: true,
+            state: "unknown".into(),
+            evidence: None,
+        })
     };
-    let skew_us = match (&rgb_diag.evidence, &ir_diag.evidence) {
-        (Some(r), Some(i)) if r.clock == i.clock && r.source == i.source => {
-            Some(i.latest_timestamp_us - r.latest_timestamp_us)
-        }
-        _ => None,
+    let Ok(operation) = lease::acquire_split_camera_operation(
+        &pair.lease_request(),
+        lease::CameraOperationKind::Diagnostics,
+        std::time::Duration::from_secs(2),
+    ) else {
+        return Ok(unmeasured());
     };
-    Ok(irlume_common::CameraDiagnosticsReport {
-        rgb: rgb_diag,
-        ir: ir_diag,
-        skew_us,
-        capture_strategy: "burst".into(),
-        illumination,
-    })
+    camera_rate_diagnostics_in_split_operation_with_options(
+        &operation,
+        &pair.rgb.path,
+        &pair.ir.path,
+        options,
+        control,
+    )
 }
 
 /// [`camera_rate_diagnostics`] for an administrator-authorized split pair
@@ -6147,6 +6609,47 @@ pub fn camera_rate_diagnostics(
 /// may have changed.
 #[must_use]
 pub fn split_camera_rate_diagnostics(pair: &SplitPair) -> irlume_common::CameraDiagnosticsReport {
+    split_camera_rate_diagnostics_with_options(
+        pair,
+        &irlume_common::CameraDiagnosticsOptions::default(),
+        &CaptureControl::with_progress(no_progress()),
+    )
+    .unwrap_or_else(|_| {
+        unmeasured_pair_report(irlume_common::CameraRoleDiagnostic {
+            known: true,
+            state: "unknown".into(),
+            evidence: None,
+        })
+    })
+}
+
+/// Measurement half of [`split_camera_rate_diagnostics_with_options`] under an
+/// already-held split Diagnostics operation.
+///
+/// # Errors
+///
+/// Propagates [`Error::Protocol`], [`Error::Policy`], [`Error::Preempted`], and
+/// [`Error::DeadlineExpired`] from [`camera_rate_diagnostics_with_options`]; a
+/// wrong-kind or stale operation returns an unmeasured `unknown` report.
+pub fn camera_rate_diagnostics_in_split_operation_with_options(
+    operation: &lease::CameraOperationSession,
+    rgb: &str,
+    ir: &str,
+    options: &irlume_common::CameraDiagnosticsOptions,
+    control: &CaptureControl,
+) -> irlume_common::Result<irlume_common::CameraDiagnosticsReport> {
+    if options.compare_formats && options.rgb_format.is_some() {
+        return Err(Error::Protocol(
+            "camera diagnostics cannot combine --compare-formats and --rgb-format".into(),
+        ));
+    }
+    if options.concurrent {
+        return Err(Error::Policy(
+            "concurrent camera diagnostics are not supported on split camera pairs (ADR-0032 requires sequential capture)"
+                .into(),
+        ));
+    }
+    control.check()?;
     let unmeasured = || {
         unmeasured_pair_report(irlume_common::CameraRoleDiagnostic {
             known: true,
@@ -6154,14 +6657,18 @@ pub fn split_camera_rate_diagnostics(pair: &SplitPair) -> irlume_common::CameraD
             evidence: None,
         })
     };
-    let Ok(operation) = lease::acquire_split_camera_operation(
-        &pair.lease_request(),
-        lease::CameraOperationKind::Diagnostics,
-        std::time::Duration::from_secs(2),
-    ) else {
-        return unmeasured();
-    };
-    camera_rate_diagnostics_in_split_operation(&operation, &pair.rgb.path, &pair.ir.path)
+    if !operation.lease().is_split_pair()
+        || operation.lease().operation() != lease::CameraOperationKind::Diagnostics
+    {
+        return Ok(unmeasured());
+    }
+    match operation.run(|| camera_rate_diagnostics_with_options(rgb, Some(ir), options, control)) {
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(err @ (Error::Preempted(_) | Error::DeadlineExpired | Error::Policy(_) | Error::Protocol(_)))) => {
+            Err(err)
+        }
+        Ok(Err(_)) | Err(_) => Ok(unmeasured()),
+    }
 }
 
 /// The measurement half of [`split_camera_rate_diagnostics`], under a split
@@ -6175,22 +6682,20 @@ pub fn camera_rate_diagnostics_in_split_operation(
     rgb: &str,
     ir: &str,
 ) -> irlume_common::CameraDiagnosticsReport {
-    let unmeasured = || {
+    camera_rate_diagnostics_in_split_operation_with_options(
+        operation,
+        rgb,
+        ir,
+        &irlume_common::CameraDiagnosticsOptions::default(),
+        &CaptureControl::with_progress(no_progress()),
+    )
+    .unwrap_or_else(|_| {
         unmeasured_pair_report(irlume_common::CameraRoleDiagnostic {
             known: true,
             state: "unknown".into(),
             evidence: None,
         })
-    };
-    if !operation.lease().is_split_pair()
-        || operation.lease().operation() != lease::CameraOperationKind::Diagnostics
-    {
-        return unmeasured();
-    }
-    match operation.run(|| camera_rate_diagnostics(rgb, Some(ir))) {
-        Ok(Ok(report)) => report,
-        Ok(Err(_)) | Err(_) => unmeasured(),
-    }
+    })
 }
 
 /// A diagnostics report in which both roles carry `role` and nothing was
@@ -6205,6 +6710,7 @@ pub fn unmeasured_pair_report(
         skew_us: None,
         capture_strategy: "burst".into(),
         illumination: None,
+        comparisons: Vec::new(),
     }
 }
 
@@ -6324,10 +6830,24 @@ impl RgbCamera {
     /// allocated and the capture LED stays off until a session is opened.
     #[expect(clippy::missing_errors_doc, reason = "doc backlog")]
     pub fn open(device: &str) -> irlume_common::Result<Self> {
+        Self::open_with_format(device, None)
+    }
+
+    /// Verify, open, and negotiate an RGB camera with an optional explicit
+    /// decodable pixel format fourcc (used by `camera diagnostics`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Policy`] when `forced_format` is non-decodable or not
+    /// advertised by the camera, or the camera/lease errors of [`Self::open`].
+    pub fn open_with_format(
+        device: &str,
+        forced_format: Option<[u8; 4]>,
+    ) -> irlume_common::Result<Self> {
         if let Some(permit) =
             lease::active_permit(device).map_err(|error| Error::Hardware(error.to_string()))?
         {
-            return backend::open_rgb(device, permit);
+            return backend::open_rgb_with_format(device, permit, forced_format);
         }
         let operation = match lease::acquire_camera_operation(
             &[device],
@@ -6341,10 +6861,18 @@ impl RgbCamera {
             }
             Err(error) => return Err(Error::Hardware(error.to_string())),
         };
-        backend::open_rgb(device, operation.into_lease())
+        backend::open_rgb_with_format(device, operation.into_lease(), forced_format)
     }
 
     fn open_uvc(device: &str, lease: lease::CameraLease) -> irlume_common::Result<Self> {
+        Self::open_uvc_with_format(device, lease, None)
+    }
+
+    fn open_uvc_with_format(
+        device: &str,
+        lease: lease::CameraLease,
+        forced_format: Option<[u8; 4]>,
+    ) -> irlume_common::Result<Self> {
         let state = V4l2CameraState::new(device, lease.clone());
         state
             .require_endpoint()
@@ -6359,12 +6887,12 @@ impl RgbCamera {
         }
         let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
         lease.require_split_descriptor(device, &dev, contracts::StreamRole::Rgb)?;
-        // Pick an uncompressed format the camera actually offers. Some webcams
-        // advertise RGB only as MJPEG (or NV12) and reject YUYV; classify()
-        // still labels them usable, so without this negotiation they would
-        // detect fine then fail at capture with a cryptic "expected YUYV". YUYV
-        // is preferred; NV12 is the common uncompressed fallback.
-        let chosen = negotiate_rgb_format(device, &dev)?;
+        // Pick a decodable format the camera actually offers, or validate an
+        // explicit diagnostic override without silently falling back.
+        let chosen = match forced_format {
+            None => negotiate_rgb_format(device, &dev)?,
+            Some(fourcc) => negotiate_forced_rgb_format(device, &dev, fourcc)?,
+        };
         let fd_context = uvc_descriptor::identity_and_connection_from_fd(dev.handle().fd()).ok();
         let preferred = rgb_request_for_context(fd_context.as_ref(), chosen);
         let (requested, fmt) =
@@ -6430,6 +6958,23 @@ impl RgbCamera {
         &self,
         control: &CaptureControl,
     ) -> irlume_common::Result<RgbSession<'_>> {
+        self.session_with_control_inner(control, true)
+    }
+
+    /// Start an unamortized RGB session for diagnostics so rate-window fills
+    /// never read, write, or invalidate ADR-0021 authentication caches.
+    fn session_unamortized_with_control(
+        &self,
+        control: &CaptureControl,
+    ) -> irlume_common::Result<RgbSession<'_>> {
+        self.session_with_control_inner(control, false)
+    }
+
+    fn session_with_control_inner(
+        &self,
+        control: &CaptureControl,
+        amortize_rate: bool,
+    ) -> irlume_common::Result<RgbSession<'_>> {
         control.check()?;
         self.lease
             .require_endpoint(&self.device)
@@ -6472,18 +7017,20 @@ impl RgbCamera {
         self.lease
             .require_endpoint(&self.device)
             .map_err(|error| Error::Hardware(error.to_string()))?;
+        let mut tracked = TrackedStream::new(
+            stream,
+            rate_gate::StreamRateConfig::new(
+                contracts::StreamRole::Rgb,
+                self.requested_interval,
+                self.accepted_interval,
+            ),
+        );
+        if amortize_rate {
+            tracked = tracked.with_rate_amortization(&self.device);
+        }
         Ok(RgbSession {
             cam: self,
-            stream: TrackedStream::new(
-                stream,
-                rate_gate::StreamRateConfig::new(
-                    contracts::StreamRole::Rgb,
-                    self.requested_interval,
-                    self.accepted_interval,
-                ),
-            )
-            .with_rate_amortization(&self.device)
-            .with_control(control),
+            stream: tracked.with_control(control),
             warmed: false,
             ae_warmup_baseline: 0,
             progress: control.progress.clone(),
@@ -6800,6 +7347,14 @@ pub struct RgbSession<'a> {
 }
 
 impl<'a> RgbSession<'a> {
+    pub(crate) fn disable_rate_amortization(&mut self) {
+        self.stream.disable_rate_amortization();
+    }
+
+    pub(crate) const fn parked_startup_buffers(&self) -> u32 {
+        self.stream.parked_startup_buffers()
+    }
+
     /// Rebuild this session's stream on the SAME open device after a
     /// mid-stream fault.
     ///
@@ -7393,6 +7948,17 @@ fn negotiate_rgb_format(device: &str, dev: &Device) -> irlume_common::Result<[u8
          format (YUYV, NV12, or MJPG).",
         offered_str.join(", ")
     )))
+}
+
+fn negotiate_forced_rgb_format(
+    device: &str,
+    dev: &Device,
+    fourcc: [u8; 4],
+) -> irlume_common::Result<[u8; 4]> {
+    let offered: Vec<[u8; 4]> = Capture::enum_formats(dev)
+        .map(|v| v.into_iter().map(|d| d.fourcc.repr).collect())
+        .unwrap_or_default();
+    select_forced_rgb_format(device, &offered, fourcc)
 }
 
 /// Printable fourcc (trailing spaces trimmed), for diagnostics.
@@ -8346,6 +8912,30 @@ impl IrCamera {
         self.session_with_control_and_startup(control, IrSessionStartup::Paired)
     }
 
+    fn session_unamortized_with_control(
+        &self,
+        control: &CaptureControl,
+    ) -> irlume_common::Result<IrSession<'_>> {
+        self.session_with_control_startup_metadata_inner(
+            control,
+            IrSessionStartup::Fixed,
+            ir_metadata::MetadataSelection::Discover,
+            false,
+        )
+    }
+
+    fn session_for_pair_unamortized_with_control(
+        &self,
+        control: &CaptureControl,
+    ) -> irlume_common::Result<IrSession<'_>> {
+        self.session_with_control_startup_metadata_inner(
+            control,
+            IrSessionStartup::Paired,
+            ir_metadata::MetadataSelection::Discover,
+            false,
+        )
+    }
+
     fn session_with_startup(
         &self,
         progress: &Progress,
@@ -8397,6 +8987,16 @@ impl IrCamera {
         startup: IrSessionStartup,
         metadata: ir_metadata::MetadataSelection<'_>,
     ) -> irlume_common::Result<IrSession<'a>> {
+        self.session_with_control_startup_metadata_inner(control, startup, metadata, true)
+    }
+
+    fn session_with_control_startup_metadata_inner<'a>(
+        &'a self,
+        control: &CaptureControl,
+        startup: IrSessionStartup,
+        metadata: ir_metadata::MetadataSelection<'_>,
+        amortize_rate: bool,
+    ) -> irlume_common::Result<IrSession<'a>> {
         let _setup_timing = control.stage(Stage::SessionSetup);
         control.check()?;
         self.lease
@@ -8417,7 +9017,7 @@ impl IrCamera {
         let arm_alloc_started = std::time::Instant::now();
         let mut stream = {
             let _timing = control.stage(Stage::Buffers);
-            TrackedStream::new(
+            let mut tracked = TrackedStream::new(
                 SafeStream::open(
                     V4l2CameraState::with_ir_interval(
                         &self.device,
@@ -8434,8 +9034,11 @@ impl IrCamera {
                     self.requested_interval,
                     self.accepted_interval,
                 ),
-            )
-            .with_rate_amortization(&self.device)
+            );
+            if amortize_rate {
+                tracked = tracked.with_rate_amortization(&self.device);
+            }
+            tracked
         };
         stream.control = control.clone();
         if let Some(inner) = stream.stream.as_mut() {
@@ -8603,6 +9206,14 @@ impl Drop for IrSession<'_> {
 }
 
 impl IrSession<'_> {
+    pub(crate) fn disable_rate_amortization(&mut self) {
+        self.stream.disable_rate_amortization();
+    }
+
+    pub(crate) const fn parked_startup_buffers(&self) -> u32 {
+        self.stream.parked_startup_buffers()
+    }
+
     // Match capture_pair_with's tail service: discard pixels while retaining
     // rate/continuity checks, metadata servicing and privacy teardown.
     fn discard_frame(&mut self) -> irlume_common::Result<()> {
@@ -19155,6 +19766,10 @@ mod tests {
             source: "end_of_frame".into(),
             latest_timestamp_us: i64::try_from(span).unwrap() + 1,
             stream_epoch: 0,
+            fourcc: None,
+            width: None,
+            height: None,
+            parked_startup_buffers: None,
         }
     }
 
@@ -19186,6 +19801,7 @@ mod tests {
             skew_us: None,
             capture_strategy: "burst".into(),
             illumination: None,
+            comparisons: Vec::new(),
         };
         let json = serde_json::to_value(report).unwrap();
         for (role, evidence) in [("rgb", rgb), ("ir", ir)] {
@@ -19227,6 +19843,218 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decodable_rgb_formats_from_offered_preserves_order_dedups_and_caps_at_three() {
+        use irlume_common::DiagnosticRgbFormat;
+
+        let offered = [*b"MJPG", *b"RGB3", *b"YUYV", *b"MJPG", *b"NV12", *b"YUYV"];
+        assert_eq!(
+            decodable_rgb_formats_from_offered(&offered),
+            vec![
+                DiagnosticRgbFormat::Yuyv,
+                DiagnosticRgbFormat::Nv12,
+                DiagnosticRgbFormat::Mjpg,
+            ]
+        );
+        assert_eq!(
+            decodable_rgb_formats_from_offered(&[*b"MJPG", *b"GREY"]),
+            vec![DiagnosticRgbFormat::Mjpg]
+        );
+        assert!(decodable_rgb_formats_from_offered(&[*b"RGB3", *b"GREY"]).is_empty());
+    }
+
+    #[test]
+    fn select_forced_rgb_format_refuses_unadvertised_and_non_decodable_with_policy_error() {
+        assert_eq!(
+            select_forced_rgb_format("/dev/video0", &[*b"YUYV", *b"MJPG"], *b"MJPG").unwrap(),
+            *b"MJPG"
+        );
+        for (offered, requested) in [
+            (&[*b"YUYV"][..], *b"MJPG"),
+            (&[][..], *b"YUYV"),
+            (&[*b"RGB3"][..], *b"RGB3"),
+        ] {
+            let err = select_forced_rgb_format("/dev/video0", offered, requested).unwrap_err();
+            assert!(
+                matches!(err, Error::Policy(_)),
+                "expected Error::Policy for offered={offered:?} requested={requested:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enrich_rate_evidence_populates_ok_and_delivered_rate_and_omits_zero_parked() {
+        let base = rate_diagnostic_evidence("rgb", true);
+        let ok = enrich_rate_evidence(Ok(base.clone()), "MJPG", 640, 480, 0).unwrap();
+        assert_eq!(ok.fourcc.as_deref(), Some("MJPG"));
+        assert_eq!(ok.width, Some(640));
+        assert_eq!(ok.height, Some(480));
+        assert_eq!(ok.parked_startup_buffers, None);
+
+        let shortfall = rate_diagnostic_evidence("ir", false);
+        let err = enrich_rate_evidence(
+            Err(Error::DeliveredRate(Box::new(shortfall))),
+            "GREY",
+            640,
+            360,
+            2,
+        )
+        .unwrap_err();
+        match err {
+            Error::DeliveredRate(ev) => {
+                assert_eq!(ev.fourcc.as_deref(), Some("GREY"));
+                assert_eq!(ev.width, Some(640));
+                assert_eq!(ev.height, Some(360));
+                assert_eq!(ev.parked_startup_buffers, Some(2));
+            }
+            other => panic!("expected Error::DeliveredRate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn camera_rate_diagnostics_with_options_propagates_preempted_and_deadline_before_role_diagnostic() {
+        let cancelled = CaptureControl::new(no_progress(), std::sync::Arc::new(|| true));
+        let expired = CaptureControl::with_progress(no_progress())
+            .with_deadline(Some(std::time::Instant::now() - std::time::Duration::from_secs(1)));
+
+        for options in [
+            irlume_common::CameraDiagnosticsOptions::default(),
+            irlume_common::CameraDiagnosticsOptions {
+                concurrent: true,
+                ..Default::default()
+            },
+            irlume_common::CameraDiagnosticsOptions {
+                compare_formats: true,
+                ..Default::default()
+            },
+        ] {
+            let err = camera_rate_diagnostics_with_options(
+                "/dev/nonexistent-rgb",
+                Some("/dev/nonexistent-ir"),
+                &options,
+                &cancelled,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Preempted(_)),
+                "expected Preempted for {options:?}, got {err:?}"
+            );
+
+            let err = camera_rate_diagnostics_with_options(
+                "/dev/nonexistent-rgb",
+                Some("/dev/nonexistent-ir"),
+                &options,
+                &expired,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::DeadlineExpired),
+                "expected DeadlineExpired for {options:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn split_camera_rate_diagnostics_with_options_refuses_concurrent_and_keeps_compare_formats_in_one_split_operation() {
+        use crate::backend::test_support::{Call, Camera, Endpoint, Guard};
+        use crate::lease::CameraOperationKind;
+
+        let _roots = crate::hostfs::test::empty_fixture();
+        let rgb_path = "/dev/video90";
+        let ir_path = "/dev/video91";
+        let guard = Guard::install(&[
+            Camera {
+                topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-1".into(),
+                identity: "1111:0001".into(),
+                fixed: false,
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![1],
+                endpoints: vec![Endpoint {
+                    path: rgb_path.into(),
+                    formats: vec![*b"YUYV", *b"MJPG"],
+                }],
+            },
+            Camera {
+                topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+                identity: "2222:0002".into(),
+                fixed: false,
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![2],
+                endpoints: vec![Endpoint {
+                    path: ir_path.into(),
+                    formats: vec![*b"GREY"],
+                }],
+            },
+        ])
+        .expect("install split fixture");
+
+        let record = irlume_common::split_schema::AuthorizationRecord {
+            rgb: irlume_common::split_schema::SideFields {
+                identity: "1111:0001".into(),
+                path: rgb_path.into(),
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![1],
+            },
+            ir: irlume_common::split_schema::SideFields {
+                identity: "2222:0002".into(),
+                path: ir_path.into(),
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![2],
+            },
+        };
+        let view = connected_pairs_with_split(&[record]);
+        let pair = view.split_pairs.into_iter().next().expect("resolved split pair");
+
+        let control = CaptureControl::with_progress(no_progress());
+        let concurrent_err = split_camera_rate_diagnostics_with_options(
+            &pair,
+            &irlume_common::CameraDiagnosticsOptions {
+                concurrent: true,
+                ..Default::default()
+            },
+            &control,
+        )
+        .unwrap_err();
+        assert!(matches!(concurrent_err, Error::Policy(_)), "{concurrent_err:?}");
+        assert!(
+            guard.calls().is_empty(),
+            "concurrent split refusal must not lease or open anything: {:?}",
+            guard.calls()
+        );
+
+        let report = split_camera_rate_diagnostics_with_options(
+            &pair,
+            &irlume_common::CameraDiagnosticsOptions {
+                compare_formats: true,
+                ..Default::default()
+            },
+            &control,
+        )
+        .expect("sequential compare-formats split report");
+        assert_eq!(report.comparisons.len(), 2);
+        assert_eq!(report.comparisons[0].rgb_format, "YUYV");
+        assert_eq!(report.comparisons[1].rgb_format, "MJPG");
+        assert_eq!(
+            guard.calls(),
+            vec![
+                Call::Lease {
+                    endpoints: vec![rgb_path.into(), ir_path.into()],
+                    kind: CameraOperationKind::Diagnostics,
+                },
+                Call::OpenRgb(rgb_path.into()),
+                Call::OpenIr(ir_path.into()),
+                Call::OpenRgb(rgb_path.into()),
+                Call::OpenIr(ir_path.into()),
+            ],
+            "split compare-formats must hold one split Diagnostics lease with zero single-endpoint leases"
+        );
+    }
+
     fn below_floor_error(
         role: &str,
         delivered_num: u64,
@@ -19254,6 +20082,10 @@ mod tests {
             source: "end_of_frame".into(),
             latest_timestamp_us: 1,
             stream_epoch: 0,
+            fourcc: None,
+            width: None,
+            height: None,
+            parked_startup_buffers: None,
         }))
     }
 

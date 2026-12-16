@@ -217,6 +217,10 @@ mod tests {
             source: "end_of_frame".into(),
             latest_timestamp_us: 987_654_321,
             stream_epoch: 42,
+            fourcc: None,
+            width: None,
+            height: None,
+            parked_startup_buffers: None,
         };
         let mut output = Vec::new();
 

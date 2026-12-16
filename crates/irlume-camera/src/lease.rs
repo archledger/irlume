@@ -1019,11 +1019,38 @@ impl CameraOperationSession {
     /// Returns a hardware error for stale or uncovered endpoints and backend
     /// failures.
     pub fn open_rgb(&self, endpoint: &str) -> irlume_common::Result<crate::RgbCamera> {
+        self.open_rgb_with_format(endpoint, None)
+    }
+
+    /// Open one RGB endpoint covered by this operation lease with an optional
+    /// forced V4L2 pixel format fourcc.
+    ///
+    /// # Errors
+    ///
+    /// Returns a hardware or policy error for stale or uncovered endpoints,
+    /// unadvertised formats, and backend failures.
+    pub fn open_rgb_with_format(
+        &self,
+        endpoint: &str,
+        forced_format: Option<[u8; 4]>,
+    ) -> irlume_common::Result<crate::RgbCamera> {
         self.lease
             .require_endpoint(endpoint)
             .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?;
-        self.run(|| crate::backend::open_rgb(endpoint, self.lease.clone()))
+        self.run(|| crate::backend::open_rgb_with_format(endpoint, self.lease.clone(), forced_format))
             .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?
+    }
+
+    /// Enumerate advertised V4L2 capture pixel formats on one RGB endpoint
+    /// covered by this operation lease without acquiring any new lease.
+    #[must_use]
+    pub fn rgb_capture_formats(&self, endpoint: &str) -> Option<Vec<[u8; 4]>> {
+        if self.lease.require_endpoint(endpoint).is_err() {
+            return None;
+        }
+        self.run(|| crate::backend::rgb_capture_formats(endpoint, &self.lease))
+            .ok()
+            .flatten()
     }
 
     /// Open one IR endpoint covered by this operation lease.

@@ -15,12 +15,12 @@ Global keys stay consistent across every page ([ADR-0030](../architecture/adr/00
 
 | Key | Action |
 |:--|:--|
-| `1` to `9` | Jump directly to a section (`1` Overview, `2` Faces, `3` Password Wallet, `4` Recovery, `5` Login & Apps, `6` Diagnostics, `7` Cameras, `8` Preferences, `9` Fingerprint). Hidden sections explain why (missing hardware or technical view off). |
+| `1` to `9` | Jump directly to a section (`1` Overview, `2` Faces, `3` Password Wallet, `4` Recovery, `5` Login & Apps, `6` Diagnostics, `7` Cameras, `8` Preferences, `9` Fingerprint; digits are shown in both the sidebar and `F3`). Hidden sections explain why (missing hardware or technical view off). |
 | `Tab` / `Shift-Tab`, `←` / `→` | Step between sections. |
 | `F3` | Open **Sections** menu (works on narrow terminals where the sidebar is hidden). |
 | `F6` | Toggle focus between page content and page actions (`Up`/`Down` select, `Enter`/`Space` activate; `PageUp`/`PageDown` scrolls the page while actions are focused, otherwise Activity). |
 | `F2` | Open **More actions** (guided filterable launcher for extra CLI tasks). |
-| `F4` | Open **Current observations** (live daemon worker, queue, source freshness). |
+| `F4` | Open **Current observations** (live daemon worker, queue, source freshness; also clickable via `F4 details` in the top border). |
 | `A` / `Shift+L` | Expand or collapse Activity strip (`A`); open full-height **Session history** (`Shift+L`). |
 | `↑` / `↓`, `j` / `k`, `g` / `G` | Move list selection; jump to first/last row. |
 | `Enter` | Open a row, details panel, or section (read-only on rows and content; activates the focused action when page actions have `F6` focus, which may prompt and mutate state). |
@@ -61,7 +61,7 @@ Last unlock · 2 h ago · Logitech BRIO · refused: not recognized as an enrolle
 - **Test vs real sign-in:** A recognition test never hides the last real sign-in; when a test is newest, a second line shows the last real authentication (for example `Last unlock: granted, 3 h ago`).
 - **Camera identity labels:** Shows the camera name as recorded (`no longer connected` if detached, `different port` if matching descriptor moved ports, `replaced unit` if another camera sits in that port, `before a camera was chosen` when refused before capture). Overview never opens camera devices to list them.
 - **Unavailable states:** Displays `Last attempt: checking…`, `No face attempt retained yet` (also covers unreadable records), `this daemon predates the attempt record`, `readable only by root or ACCOUNT`, or `unavailable (daemon not answering)`. Hosts without a face camera omit the line.
-- **Refresh & narrow windows:** Reloads on entering Overview (`Esc`/`h`), after actions, on `r`, and every 15 seconds while idle. On narrow or short windows, outcome/reason stay on line 1 while camera/elapsed time wrap or trim gracefully so the recommended action stays visible.
+- **Refresh & narrow windows:** Reloads on entering Overview (`Esc`/`h`), after actions, on `r`, and every 15 seconds while idle. Status rows summarize observed facts (enrolled scans, wired services, wallet seal tier, recovery status, and Diagnostics counts) rather than bare yes/no flags. On narrow or short windows, outcome/reason stay on line 1 while camera/elapsed time wrap or trim gracefully so the recommended action stays visible.
 
 ## Activity and device transparency
 
@@ -127,7 +127,7 @@ Admin approval is requested per action, state refreshes even after failed comman
 
 ## Login & Apps
 
-Manages greeter, lock screen, `sudo`, polkit, and Bitwarden app unlock. Bitwarden setup appears only after a background check detects an installation missing its polkit action (absent, configured, Snap-managed, or unobserved installs hide it) and re-checks host state before prompting for administrator confirmation.
+Manages greeter, lock screen, `sudo`, polkit, and Bitwarden app unlock. Installed PAM services list their wiring status, while uninstalled display managers fold into a single `Not installed:` summary line. Bitwarden setup appears only after a background check detects an installation missing its polkit action (absent, configured, Snap-managed, or unobserved installs hide it) and re-checks host state before prompting for administrator confirmation.
 
 ## Diagnostics
 
@@ -154,7 +154,7 @@ Lists profiles with scan counts grouped by camera ([ADR-0030](../architecture/ad
 
 - **Profile & primary group rows:** Counts scans for the loaded recognizer against the 10-scan capture target (noting `for the loaded recognizer` when other recognizer scans exist; counts describe stored templates, not readiness). Primary groups expand/collapse (`▸`/`▾`) via `Enter` or second click to show per-scan dates (`date not recorded` for pre-dated or older-daemon scans).
 - **Added camera rows ([ADR-0024](../architecture/adr/0024-multi-camera-enrollment.md)):** Show scan count, IR calibration (`calibrated`, `uncalibrated`, `no IR calibration`), date range, `connected`/`not connected`, `selected`, and `stale: re-add it` when invalidated by primary re-enrollment. Non-expandable; `d` removes the camera group (all profiles on it, confirming camera/account + OS polkit approval; primary unchanged). Orphaned added cameras show `profile 'NAME' no longer present` and remain removable; internal group IDs stay hidden; unreadable added-camera stores show a `⚠` failure-kind line under the list.
-- **Shortcuts:** `e` enroll person, `a` improve recognition on selected profile/camera/scan, `n` rename profile or scan, `d` delete profile/scan/added camera. Selection tracks items by name across refreshes (keeping expanded primary groups open).
+- **Shortcuts & action row:** `e` enroll person, `a` improve recognition on selected profile/camera/scan, `n` rename profile or scan, `d` delete profile/scan/added camera, and `i` test recognition (also shown as a clickable action row below the list when terminal height allows). Selection tracks items by name across refreshes (keeping expanded primary groups open).
 - **Recognition test (`i`):** Runs one capture for the header account from any page (no separate page; `--page identify` opens Faces), displaying results in Activity, under Faces (`Last recognition test`), and on Overview (`recognized: Alice`, `refused: ...`, or `did not complete: ...`, never scores/thresholds; warns when daemon is older than TUI; skips opening the camera once the loaded list confirms zero enrolled faces).
 
 ### IR compatibility in Faces

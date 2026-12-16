@@ -1237,7 +1237,9 @@ impl App {
                     Some(_) => Span::styled("○ not set", Style::new().dim()),
                     None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
                 };
-                let btn_lbl = if self.recovery.is_some_and(|r| r.recovery_set) {
+                let btn_lbl = if self.simple_recovery_needs_restore() {
+                    "[c] Restore template key"
+                } else if self.recovery.is_some_and(|r| r.recovery_set) {
                     "[c] Change passphrase"
                 } else {
                     "[c] Set passphrase"

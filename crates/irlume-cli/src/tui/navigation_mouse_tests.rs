@@ -641,6 +641,7 @@ fn clicking_the_first_run_button_starts_enrollment() {
 #[test]
 fn audit_trace_shortcut_requires_confirmation_and_defers_execution() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_REPAIR;
     let advanced = app.advanced;
     app.on_key(KeyCode::Char('T'));

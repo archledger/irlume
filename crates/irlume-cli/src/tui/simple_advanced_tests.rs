@@ -593,6 +593,156 @@ fn simple_mode_surfaces_async_op_and_suspended_action_completion_feedback() {
     drain_loads(&mut sus_app);
 }
 
+#[test]
+fn simple_mode_replays_deferred_completion_toast_after_f4_details_closes() {
+    let _g = dead_socket();
+    let mut app = test_app();
+    app.recompute_visible();
+    app.show_live = true; // F4 details overlay open
+    let (tx, rx) = mpsc::channel();
+    tx.send((true, "profile renamed".into())).unwrap();
+    app.op = Some(Op {
+        label: "Rename".into(),
+        tag: OpTag::Generic,
+        rx,
+    });
+    app.poll();
+    assert!(app.op.is_none());
+    assert!(
+        app.active_toast().is_none(),
+        "toast waits while F4 details overlay is open"
+    );
+    assert!(app.pending_toast.is_some());
+
+    // Closing F4 immediately displays the deferred completion toast.
+    app.on_key(KeyCode::Esc);
+    assert!(!app.show_live);
+    assert_eq!(
+        app.active_toast(),
+        Some(("profile renamed", false)),
+        "deferred completion toast must display after F4 closes"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+}
+
+#[test]
+fn preference_save_failure_reports_session_only_and_keeps_session_usable() {
+    let _g = dead_socket();
+    let mut app = test_app();
+    // "/" has no filename, so ui_prefs::save deterministically returns an error.
+    app.ui_prefs_path = Some(std::path::PathBuf::from("/"));
+    app.recompute_visible();
+
+    app.set_advanced(true, true);
+    assert!(app.advanced, "mode switch still applies for the session");
+    assert!(
+        app.active_toast()
+            .is_some_and(|(msg, is_err)| is_err && msg.contains("session only")),
+        "mode persistence failure must tell the user the change is session-only"
+    );
+
+    app.dismiss_checklist();
+    assert!(app.checklist_dismissed);
+    assert!(
+        app.active_toast()
+            .is_some_and(|(msg, is_err)| is_err && msg.contains("session only")),
+        "checklist persistence failure must tell the user the change is session-only"
+    );
+    drain_loads(&mut app);
+}
+
+#[test]
+fn missing_template_key_routes_simple_recovery_shortcuts_to_restore() {
+    let _g = dead_socket();
+    let missing_key = RecoveryInfo {
+        encrypted: true,
+        recovery_set: true,
+        tpm_present: true,
+        key_present: false,
+    };
+
+    // 1. Login & Apps Simple Mode card labels and routes to restore.
+    let mut pam_app = test_app();
+    pam_app.reported_caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    pam_app.recovery = Some(missing_key);
+    pam_app.screen = SC_PAM;
+    pam_app.recompute_visible();
+    let pam_text = draw_text_at(&pam_app, 120, 44);
+    assert!(pam_text.contains("[c] Restore template key"), "{pam_text}");
+    pam_app.on_key(KeyCode::Char('c'));
+    assert_eq!(pam_app.screen, SC_RECOVERY);
+    assert!(
+        matches!(pam_app.input, Some((_, _, Pending::RecoveryRestorePw))),
+        "Simple Login & Apps 'c' must open restore flow when template key is missing"
+    );
+    drain_loads(&mut pam_app);
+
+    // 2. Overview Simple Mode setup checklist labels and routes to restore.
+    let mut ov_app = test_app();
+    ov_app.reported_caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    ov_app.daemon_up = true;
+    ov_app.probes_landed = true;
+    ov_app.profiles = vec![profile("Alex", &["front"])];
+    ov_app.profiles_loaded = true;
+    ov_app.pam_cache.rows = vec![("sddm".into(), true, false)];
+    ov_app.recovery = Some(missing_key);
+    ov_app.recompute_visible();
+    let ov_text = draw_text_at(&ov_app, 120, 36);
+    assert!(ov_text.contains("[c] Restore template key"), "{ov_text}");
+    ov_app.on_key(KeyCode::Char('c'));
+    assert_eq!(ov_app.screen, SC_RECOVERY);
+    assert!(
+        matches!(ov_app.input, Some((_, _, Pending::RecoveryRestorePw))),
+        "Overview checklist 'c' must open restore flow when template key is missing"
+    );
+    drain_loads(&mut ov_app);
+}
+
+#[test]
+fn ui_prefs_parse_requires_matching_quotes_for_mode() {
+    assert!(!ui_prefs::parse("mode = \"advanced").advanced);
+    assert!(!ui_prefs::parse("mode = advanced\"").advanced);
+    assert!(!ui_prefs::parse("mode = 'advanced\"").advanced);
+    assert!(!ui_prefs::parse("mode = advanced").advanced);
+    assert!(ui_prefs::parse("mode = \"advanced\"").advanced);
+    assert!(ui_prefs::parse("mode = 'advanced'").advanced);
+}
+
+#[test]
+fn simple_health_screen_actions_and_handlers_omit_developer_diagnostics_tools() {
+    let mut app = test_app();
+    app.screen = SC_REPAIR;
+    app.recompute_visible();
+    assert!(!app.advanced);
+
+    let simple_keys: Vec<&str> = app.screen_actions().iter().map(|(k, _)| *k).collect();
+    assert_eq!(simple_keys, vec!["f", "r", "s", "enter"]);
+    for dev_key in ['d', 'D', 'a', 'T', 'l', 'w', 't'] {
+        assert!(!simple_keys.contains(&dev_key.to_string().as_str()));
+        app.on_key(KeyCode::Char(dev_key));
+        assert!(
+            app.confirm.is_none() && app.suspend.is_none(),
+            "Simple Mode must not dispatch developer diagnostics key '{dev_key}'"
+        );
+    }
+    let simple_help = app.help_body();
+    assert!(!simple_help.contains("Full Diagnostics"), "{simple_help}");
+    assert!(!simple_help.contains("Test Infrared Camera"), "{simple_help}");
+
+    app.advanced = true;
+    let adv_keys: Vec<&str> = app.screen_actions().iter().map(|(k, _)| *k).collect();
+    for dev_key in ["d", "D", "a", "T", "l", "w", "t"] {
+        assert!(adv_keys.contains(&dev_key), "Advanced Mode keeps {dev_key}");
+    }
+}
+
 fn app_unique_tag() -> usize {
     static COUNTER: AtomicUsize = AtomicUsize::new(1);
     COUNTER.fetch_add(1, Ordering::Relaxed)

@@ -20,6 +20,7 @@ impl App {
         let toast_seq = self.toast_seq;
         self.on_key_inner(code);
         self.surface_hidden_activity_feedback(log_seq, toast_seq);
+        self.flush_pending_toast();
     }
 
     fn on_key_inner(&mut self, code: KeyCode) {
@@ -850,7 +851,7 @@ impl App {
             // View the face-auth journal to see WHY a check failed. `logs debug
             // on` (a console step) adds per-stage tracing when a number is needed.
             // Key is 'g'; 'v' is the global basic/all-tabs toggle (on_key).
-            (SC_REPAIR, KeyCode::Char('w')) => {
+            (SC_REPAIR, KeyCode::Char('w')) if self.advanced => {
                 self.log(
                     '→',
                     "sudo irlume logs: the daemon/PAM/keyring journal in one view",
@@ -865,25 +866,25 @@ impl App {
             // including the info-only lines the Repair checklist omits, for a
             // bug report. Runs as the user (no sudo prompt); root-only lines
             // say so.
-            (SC_REPAIR, KeyCode::Char('a')) => {
+            (SC_REPAIR, KeyCode::Char('a')) if self.advanced => {
                 self.log('→', "irlume diag: TPM seal + PCR-drift readout (sudo adds envelope detail)");
                 self.suspend = Some(Suspend::Diag);
             }
-            (SC_REPAIR, KeyCode::Char('T')) => {
+            (SC_REPAIR, KeyCode::Char('T')) if self.advanced => {
                 self.confirm = Some((
                     "Record a 60-second trace? Requires administrator access and records sensitive diagnostic measurements. No frames, embeddings or credentials. Review before sharing.".into(),
                     "Record",
                     ConfirmAct::Sus(Suspend::TraceRecord),
                 ));
             }
-            (SC_REPAIR, KeyCode::Char('d')) => {
+            (SC_REPAIR, KeyCode::Char('d')) if self.advanced => {
                 self.log('→', "irlume doctor: the complete platform readout (it shows your account name)");
                 self.suspend = Some(Suspend::Doctor);
             }
             // The same readout as root, for the checks irlumed answers only
             // to root (the TPM's firmware, lockout, storage keys and
             // endorsement key certificates).
-            (SC_REPAIR, KeyCode::Char('D')) => {
+            (SC_REPAIR, KeyCode::Char('D')) if self.advanced => {
                 self.confirm = Some((
                     "Run the full diagnostics as administrator? sudo asks for your password; the TPM checks need root. Nothing is changed.".into(),
                     "Run",
@@ -904,7 +905,7 @@ impl App {
             // measurements are a spoof-tuning oracle), so like every other root
             // action it suspends to sudo instead of failing with a peer-uid
             // error on the direct socket call.
-            (SC_REPAIR, KeyCode::Char('l')) => {
+            (SC_REPAIR, KeyCode::Char('l')) if self.advanced => {
                 self.log('→', "sudo irlume selftest liveness: fires the IR camera through the daemon and reports the liveness measurements");
                 self.confirm = Some((
                     "Run the IR liveness self-test as administrator? This opens the camera and reports sensitive liveness measurements.".into(),
@@ -1251,7 +1252,7 @@ impl App {
             }
             // Daemon debug logging toggle; deny scores land in the journal
             // while on, so remind the user to turn it back off.
-            (SC_REPAIR, KeyCode::Char('t')) => {
+            (SC_REPAIR, KeyCode::Char('t')) if self.advanced => {
                 let on = crate::logs::debug_active();
                 if !on {
                     self.log('·', "debug logging writes per-stage detail (incl. scores) to the journal; press [t] again to turn it off when done");
@@ -1265,6 +1266,12 @@ impl App {
                     if on { "Turn off" } else { "Turn on" },
                     ConfirmAct::Sus(Suspend::LogsDebug(!on)),
                 ));
+            }
+            (SC_REPAIR, KeyCode::Char('w' | 'a' | 'T' | 'd' | 'D' | 'l' | 't')) => {
+                self.log(
+                    '·',
+                    "Developer diagnostics tools are in Advanced view (press v or click Advanced)",
+                );
             }
             // Origin-aware updater, from the dashboard.
             (SC_WELCOME, KeyCode::Char('u')) => {
@@ -1933,6 +1940,7 @@ impl App {
         let toast_seq = self.toast_seq;
         self.on_click_inner(col, row, area);
         self.surface_hidden_activity_feedback(log_seq, toast_seq);
+        self.flush_pending_toast();
     }
 
     fn on_click_inner(&mut self, col: u16, row: u16, area: Rect) {
@@ -2229,10 +2237,20 @@ impl App {
         }
     }
 
+    pub(super) fn simple_recovery_needs_restore(&self) -> bool {
+        self.recovery
+            .is_some_and(|r| r.encrypted && !r.key_present && r.recovery_set)
+    }
+
     pub(super) fn trigger_simple_recovery_action(&mut self) {
         self.enable_session_advanced();
         self.enter_screen(SC_RECOVERY);
-        self.on_key(KeyCode::Char('s'));
+        let key = if self.simple_recovery_needs_restore() {
+            't'
+        } else {
+            's'
+        };
+        self.on_key(KeyCode::Char(key));
     }
 
     /// Per-screen action keys, ordered primary-first: the footer shows
@@ -2326,7 +2344,7 @@ impl App {
                     ("U", "Uninstall…"),
                 ],
             },
-            SC_REPAIR => &[
+            SC_REPAIR if self.advanced => &[
                 ("f", "Fix Selected Issue…"),
                 ("r", "Recheck"),
                 ("d", "Full Diagnostics"),
@@ -2337,6 +2355,12 @@ impl App {
                 ("l", "Test Infrared Camera"),
                 ("w", "Show Logs"),
                 ("t", "Toggle Debug Logs"),
+                ("enter", "Show or Hide Details"),
+            ],
+            SC_REPAIR => &[
+                ("f", "Fix Selected Issue…"),
+                ("r", "Recheck"),
+                ("s", "Create Support Report"),
                 ("enter", "Show or Hide Details"),
             ],
             SC_CAMERAS => &[

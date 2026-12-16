@@ -4,6 +4,7 @@
 
 fn confirmation_app() -> App {
     let mut app = test_app();
+    app.advanced = true;
     app.fp.available = true;
     app.keyring_policy = Some("Tier 2".into());
     app.preferences = Some(irlume_common::PreferencesState {
@@ -295,6 +296,7 @@ fn parity_keys_route_to_the_right_actions() {
     assert!(app.confirm.is_none() && app.suspend.is_none());
 
     // Repair debug toggle and Done updater.
+    app.advanced = true;
     app.screen = SC_REPAIR;
     app.on_key(KeyCode::Char('t'));
     confirm_suspended_action(&mut app);

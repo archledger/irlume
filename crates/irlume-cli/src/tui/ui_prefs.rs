@@ -136,7 +136,12 @@ pub(super) fn parse(raw: &str) -> UiPrefs {
         let val = val.trim();
         match key {
             "mode" => {
-                let unquoted = val.trim_matches('"').trim_matches('\'').trim();
+                let unquoted = val
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                    .unwrap_or("")
+                    .trim();
                 if unquoted.eq_ignore_ascii_case("advanced") {
                     prefs.advanced = true;
                 } else if unquoted.eq_ignore_ascii_case("simple") {

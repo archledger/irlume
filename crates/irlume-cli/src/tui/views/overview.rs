@@ -481,8 +481,17 @@ impl App {
                     Span::raw("3. Recovery backup set"),
                 ]));
             } else {
-                let rec_prefix = Span::raw("  ○ 3. Recovery backup (optional)  ");
-                let rec_btn = "[c] Set passphrase";
+                let (rec_prefix, rec_btn) = if self.simple_recovery_needs_restore() {
+                    (
+                        Span::raw("  ✕ 3. Template key missing  "),
+                        "[c] Restore template key",
+                    )
+                } else {
+                    (
+                        Span::raw("  ○ 3. Recovery backup (optional)  "),
+                        "[c] Set passphrase",
+                    )
+                };
                 let rec_rect = Rect::new(
                     area.x.saturating_add(rec_prefix.width() as u16),
                     rec_y,

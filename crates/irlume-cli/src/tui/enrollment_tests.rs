@@ -1325,6 +1325,7 @@ fn the_enrollment_hint_never_hides_the_completion_or_the_ambient_warning() {
 fn the_doctor_entry_says_it_shows_the_account_name() {
     let _sock = dead_socket();
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_REPAIR;
     app.on_key(KeyCode::Char('d'));
     assert!(matches!(app.suspend, Some(Suspend::Doctor)));

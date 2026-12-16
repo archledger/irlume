@@ -1855,6 +1855,7 @@ fn repair_ir_selftest_suspends_to_sudo_not_a_direct_daemon_call() {
     // it via sudo like every other root action, not fail on a peer-uid
     // error from a direct socket call.
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_REPAIR;
     app.on_key(KeyCode::Char('l'));
     confirm_suspended_action(&mut app);

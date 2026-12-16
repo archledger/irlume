@@ -98,6 +98,7 @@ fn test_app() -> App {
         dialog_lock_hint: false,
         input_reveal: false,
         toast: None,
+        pending_toast: None,
         log_seq: 0,
         toast_seq: 0,
         click_targets: std::cell::RefCell::new(Vec::new()),

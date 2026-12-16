@@ -1175,6 +1175,8 @@ struct App {
     input_reveal: bool,
     /// Floating non-blocking status toast: (message, created_at, is_error).
     toast: Option<(String, Instant, bool)>,
+    /// Deferred Simple Mode completion toast held while an overlay (such as F4) blocks toasts.
+    pending_toast: Option<(String, bool)>,
     /// Monotonic count of Activity log entries written on this App instance.
     log_seq: u64,
     /// Monotonic count of status toasts raised on this App instance.
@@ -1517,6 +1519,7 @@ impl App {
             dialog_lock_hint: false,
             input_reveal: false,
             toast: None,
+            pending_toast: None,
             log_seq: 0,
             toast_seq: 0,
             click_targets: std::cell::RefCell::new(Vec::new()),
@@ -1838,7 +1841,9 @@ impl App {
 
     /// When Simple Mode hides the idle Activity strip, surface user-triggered
     /// `log()` feedback via a non-blocking toast so guarded or informational
-    /// actions never appear silent.
+    /// actions never appear silent. If an overlay (such as F4 details) blocks
+    /// toasts right now and no error modal is already showing, defer the toast
+    /// until the overlay closes.
     pub(super) fn surface_hidden_activity_feedback(
         &mut self,
         prev_log_seq: u64,
@@ -1847,14 +1852,32 @@ impl App {
         if self.log_seq == prev_log_seq
             || self.toast_seq != prev_toast_seq
             || self.show_activity_strip()
-            || self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
         {
             return;
         }
-        if let Some((glyph, msg)) = self.activity.last().cloned() {
-            self.show_toast(msg, glyph == '✗');
+        let Some((glyph, msg)) = self.activity.last().cloned() else {
+            return;
+        };
+        if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
+            if self.error.is_none() {
+                self.pending_toast = Some((msg, glyph == '✗'));
+            }
+            return;
+        }
+        self.show_toast(msg, glyph == '✗');
+    }
+
+    /// Display any deferred Simple Mode toast once blocking overlays close.
+    pub(super) fn flush_pending_toast(&mut self) {
+        if self.show_activity_strip() {
+            self.pending_toast = None;
+            return;
+        }
+        if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
+            return;
+        }
+        if let Some((msg, is_error)) = self.pending_toast.take() {
+            self.show_toast(msg, is_error);
         }
     }
 
@@ -1930,10 +1953,12 @@ impl App {
     /// persisting the user's choice to `tui.toml`.
     pub(super) fn set_advanced(&mut self, advanced: bool, persist: bool) {
         self.advanced = advanced;
-        if persist {
+        let save_err = if persist {
             self.advanced_session_override = false;
-            self.persist_ui_prefs();
-        }
+            self.persist_ui_prefs().err()
+        } else {
+            None
+        };
         let leaving_adv_screen = !self.advanced && Self::is_advanced_only_screen(self.screen);
         if leaving_adv_screen {
             self.screen = SC_WELCOME;
@@ -1942,20 +1967,36 @@ impl App {
         if leaving_adv_screen {
             self.enter_screen(SC_WELCOME);
         }
-        let msg = if self.advanced {
-            "Advanced mode enabled (all 8 sections shown; v to simplify)"
-        } else {
-            "Simple mode enabled (4 calm sections; v for advanced tools)"
-        };
-        self.log('·', msg);
-        self.show_toast(
-            if self.advanced {
-                "Advanced mode (click Simple or press v to simplify)"
+        if let Some(err) = save_err {
+            let mode_label = if self.advanced {
+                "Advanced mode"
             } else {
-                "Simple mode (click Advanced or press v for full tools)"
-            },
-            false,
-        );
+                "Simple mode"
+            };
+            self.log(
+                '⚠',
+                format!("{mode_label} enabled (session only; could not save preferences: {err})"),
+            );
+            self.show_toast(
+                format!("{mode_label} (session only; could not save preferences)"),
+                true,
+            );
+        } else {
+            let msg = if self.advanced {
+                "Advanced mode enabled (all 8 sections shown; v to simplify)"
+            } else {
+                "Simple mode enabled (4 calm sections; v for advanced tools)"
+            };
+            self.log('·', msg);
+            self.show_toast(
+                if self.advanced {
+                    "Advanced mode (click Simple or press v to simplify)"
+                } else {
+                    "Simple mode (click Advanced or press v for full tools)"
+                },
+                false,
+            );
+        }
     }
 
     /// Temporarily enable Advanced Mode for this session (e.g. from a KCM
@@ -1972,27 +2013,37 @@ impl App {
     /// Dismiss the Overview guided setup checklist and persist the choice.
     pub(super) fn dismiss_checklist(&mut self) {
         self.checklist_dismissed = true;
-        self.persist_ui_prefs();
-        self.show_toast("Setup checklist hidden", false);
+        if let Err(err) = self.persist_ui_prefs() {
+            self.log(
+                '⚠',
+                format!("Setup checklist hidden (session only; could not save preferences: {err})"),
+            );
+            self.show_toast(
+                "Setup checklist hidden (session only; could not save preferences)",
+                true,
+            );
+        } else {
+            self.show_toast("Setup checklist hidden", false);
+        }
     }
 
     /// Save UI-only display preferences when a user config path is active.
-    pub(super) fn persist_ui_prefs(&self) {
+    pub(super) fn persist_ui_prefs(&self) -> std::io::Result<()> {
         let Some(path) = self.ui_prefs_path.as_deref() else {
-            return;
+            return Ok(());
         };
         let saved_advanced = if self.advanced_session_override {
             false
         } else {
             self.advanced
         };
-        let _ = ui_prefs::save(
+        ui_prefs::save(
             path,
             ui_prefs::UiPrefs {
                 advanced: saved_advanced,
                 checklist_dismissed: self.checklist_dismissed,
             },
-        );
+        )
     }
 }
 

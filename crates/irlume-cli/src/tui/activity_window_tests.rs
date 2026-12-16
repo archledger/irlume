@@ -685,13 +685,24 @@ fn activity_history_buttons_have_visible_noninteractive_gaps() {
             .borrow()
             .iter()
             .filter_map(|(rect, click)| match click {
-                Click::DialogKey(key @ (KeyCode::Esc | KeyCode::Home | KeyCode::End)) => {
+                Click::DialogKey(key @ (KeyCode::Esc | KeyCode::Home | KeyCode::End))
+                    if rect.y > 0 =>
+                {
                     Some((*rect, *key))
                 }
                 _ => None,
             })
             .collect();
         assert_eq!(controls.len(), 3);
+        let corner_close = app
+            .click_targets
+            .borrow()
+            .iter()
+            .find_map(|(rect, click)| {
+                (rect.y == 0 && matches!(click, Click::DialogKey(KeyCode::Esc))).then_some(*rect)
+            })
+            .expect("top-right [×] close button registered on border");
+        assert!(corner_close.width >= 3);
         for pair in controls.windows(2) {
             let gap = pair[0].0.right();
             assert!(gap < pair[1].0.x, "buttons touch at width {width}");

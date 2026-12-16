@@ -419,18 +419,28 @@ impl App {
         if gap_before_status {
             lines.push(Line::raw(""));
         }
+        let overlay_open = self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.activity_history_open;
         lines.push(section("Status  (↑↓ select · Enter open)"));
         for (i, (label, ok, screen)) in rows.into_iter().enumerate() {
             let selected = i == self.hub_sel;
+            let y = area.y.saturating_add(lines.len() as u16);
+            let row_rect = Rect::new(area.x, y, area.width, 1);
+            let hovered = !overlay_open
+                && y < area.y.saturating_add(area.height)
+                && self.is_hovered(row_rect);
             let mut style = Style::new();
             if selected {
                 style = style.fg(th().accent).add_modifier(Modifier::BOLD);
+            } else if hovered {
+                style = hover_style();
             }
             let badge = self.overview_row_badge(screen, ok, scans);
             let marker = if selected { '▸' } else { ' ' };
-            let y = area.y.saturating_add(lines.len() as u16);
             if y < area.y.saturating_add(area.height) {
-                self.hit(Rect::new(area.x, y, area.width, 1), Click::Hub(i));
+                self.hit(row_rect, Click::Hub(i));
             }
             lines.push(Line::from(vec![
                 Span::styled(format!("  {marker} {label:<20}"), style),
@@ -452,15 +462,33 @@ impl App {
             Style::new().fg(th().ok),
         )));
         let action_y = area.y.saturating_add(lines.len() as u16);
+        let action_rect = Rect::new(area.x, action_y, area.width, 1);
+        let action_hovered = !overlay_open
+            && action_y < area.y.saturating_add(area.height)
+            && self.is_hovered(action_rect);
         if action_y < area.y.saturating_add(area.height) {
             self.hit(
-                Rect::new(area.x, action_y, area.width, 1),
+                action_rect,
                 Click::Key(footer_keycode(key).expect("overview actions use one key")),
             );
         }
         lines.push(Line::from(vec![
-            Span::styled(format!("  {key} "), th().chip),
-            Span::styled(label, Style::new().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("  {key} "),
+                if action_hovered {
+                    button_hover_style()
+                } else {
+                    th().chip
+                },
+            ),
+            Span::styled(
+                label,
+                if action_hovered {
+                    hover_style()
+                } else {
+                    Style::new().add_modifier(Modifier::BOLD)
+                },
+            ),
         ]));
         // The Paragraph does not wrap (the hit rows above rely on one line
         // per row), so a line wider than the pane ends in an ellipsis rather

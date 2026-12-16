@@ -735,6 +735,9 @@ impl App {
             }
         }
         self.expire_observations(now);
+        if self.active_toast().is_none() {
+            self.toast = None;
+        }
     }
 
     pub(super) fn main_loop(
@@ -760,7 +763,8 @@ impl App {
                 let backend_switch = matches!(s, Suspend::BackendSwitch(_));
                 let _ = ratatui::crossterm::execute!(
                     std::io::stdout(),
-                    ratatui::crossterm::event::DisableMouseCapture
+                    ratatui::crossterm::event::DisableMouseCapture,
+                    ratatui::crossterm::event::DisableBracketedPaste
                 );
                 ratatui::restore();
                 // Cooked terminal here: Ctrl-C raises SIGINT to the whole
@@ -784,6 +788,10 @@ impl App {
                     libc::signal(libc::SIGINT, old_int);
                 }
                 *terminal = ratatui::init();
+                let _ = ratatui::crossterm::execute!(
+                    std::io::stdout(),
+                    ratatui::crossterm::event::EnableBracketedPaste
+                );
                 if !self.mouse_select {
                     let _ = ratatui::crossterm::execute!(
                         std::io::stdout(),
@@ -845,12 +853,19 @@ impl App {
     /// Terminal boundary: keep hidden controls inactive until this exact size
     /// has been drawn. Internal page handlers retain their ordinary behavior.
     pub(super) fn on_window_event(&mut self, input: Event, area: Rect) {
-        // Any user input cancels a pending launch deep link: from here on,
-        // the user owns the navigation.
-        self.launch_destination = None;
         use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        // Passive pointer motion updates hover highlights without cancelling a
+        // pending launch deep link; every intentional input cancels it.
+        let is_passive_move = matches!(
+            input,
+            Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved
+        );
+        if !is_passive_move {
+            self.launch_destination = None;
+        }
         if !window_fits(area) || self.window_area.get() != Some(area) {
             self.click_targets.borrow_mut().clear();
+            self.pointer = None;
             if let Event::Key(key) = input {
                 if key.kind == KeyEventKind::Press && !key.modifiers.contains(KeyModifiers::CONTROL)
                 {
@@ -881,7 +896,14 @@ impl App {
                     self.on_key(key.code);
                 }
             }
+            Event::Paste(mut text) => {
+                self.on_paste(&text);
+                zeroize::Zeroize::zeroize(&mut text);
+            }
             Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Moved => {
+                    self.pointer = Some((mouse.column, mouse.row));
+                }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.on_scroll(
                     mouse.column,
                     mouse.row,
@@ -893,6 +915,7 @@ impl App {
                     },
                 ),
                 MouseEventKind::Down(MouseButton::Left) => {
+                    self.pointer = Some((mouse.column, mouse.row));
                     self.on_click(mouse.column, mouse.row, area);
                 }
                 _ => {}
@@ -907,16 +930,19 @@ impl App {
         self.mouse_select = !self.mouse_select;
         let mut out = std::io::stdout();
         if self.mouse_select {
+            self.pointer = None;
             let _ =
                 ratatui::crossterm::execute!(out, ratatui::crossterm::event::DisableMouseCapture);
             self.log(
                 '·',
                 "mouse released: highlight + copy with your terminal as usual; [M] restores wheel scroll",
             );
+            self.show_toast("Mouse released for native text copy (M to restore)", false);
         } else {
             let _ =
                 ratatui::crossterm::execute!(out, ratatui::crossterm::event::EnableMouseCapture);
             self.log('·', "mouse captured: the wheel scrolls the TUI again");
+            self.show_toast("Mouse controls restored", false);
         }
     }
 

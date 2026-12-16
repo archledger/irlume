@@ -139,6 +139,7 @@ pub fn classify(req: &Request) -> Class {
         | CaptureModeStatus
         | SelfTest { .. }
         | CameraDiagnostics
+        | CameraDiagnosticsWithOptions(_)
         | SupportProbe { .. }
         // Enumeration OPENS every node, so it belongs to the camera class
         // even though it captures nothing (#187).

@@ -1061,6 +1061,10 @@ mod tests {
             source: "private source".into(),
             latest_timestamp_us: 123_456_789,
             stream_epoch: 1,
+            fourcc: None,
+            width: None,
+            height: None,
+            parked_startup_buffers: None,
         };
         let json = Report::new(error_category(irlume_common::Error::DeliveredRate(
             Box::new(evidence),

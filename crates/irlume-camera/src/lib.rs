@@ -2422,9 +2422,13 @@ struct TrackedStream<S> {
     /// fill so the stream's rate evidence can say when its own window
     /// collection began relative to it.
     pair_fill_started: Option<std::time::Instant>,
-    /// Faulty startup buffers parked on this stream during the paired
-    /// preparation pass before the fresh window succeeded.
+    /// Faulty startup buffers parked on this stream during paired priming and
+    /// preparation before the fresh window succeeded.
     parked_startup_buffers: u32,
+    /// Faulty startup buffers parked while priming RGB ahead of IR in
+    /// [`start_rgb_before_ir`], consumed into [`Self::parked_startup_buffers`]
+    /// by the immediately following paired rate fill.
+    primed_parked_startup_buffers: u32,
     /// How this session's rate window was last established (the schema 6/7
     /// `RateEvidence` record), from the fill that established it until the
     /// window is revoked; see [`Self::record_rate_evidence`].
@@ -2453,6 +2457,7 @@ impl<S> TrackedStream<S> {
             admission: None,
             pair_fill_started: None,
             parked_startup_buffers: 0,
+            primed_parked_startup_buffers: 0,
             rate_evidence: None,
             startup_window_refused: None,
         }
@@ -2520,6 +2525,7 @@ impl<S> TrackedStream<S> {
     fn invalidate_rate_evidence(&mut self) {
         self.admission = None;
         self.parked_startup_buffers = 0;
+        self.primed_parked_startup_buffers = 0;
         if let Some(key) = &self.amort_key {
             rate_amortization::invalidate(key);
         }
@@ -3383,7 +3389,13 @@ fn start_rgb_before_ir<A: ValidatedStream, B: ValidatedStream>(
     if (rgb.observations == 0 || rgb.recovery_epoch_pending)
         && (ir.observations == 0 || ir.recovery_epoch_pending)
     {
-        warm_up_stream(device, rgb, progress)?;
+        match warm_up_stream_tracking_parks(device, rgb, progress) {
+            Ok(parked) => rgb.primed_parked_startup_buffers = parked,
+            Err(error) => {
+                rgb.primed_parked_startup_buffers = 0;
+                return Err(error);
+            }
+        }
     }
     Ok(())
 }
@@ -3603,20 +3615,26 @@ fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: Validated
     // Report collection offsets from the start of the entire paired fill,
     // including preparation that is revoked after a Parked buffer.
     let started = std::time::Instant::now();
-    primary.parked_startup_buffers = 0;
-    secondary.parked_startup_buffers = 0;
+    let primary_primed_parked = std::mem::take(&mut primary.primed_parked_startup_buffers);
+    let secondary_primed_parked = std::mem::take(&mut secondary.primed_parked_startup_buffers);
+    primary.parked_startup_buffers = primary_primed_parked;
+    secondary.parked_startup_buffers = secondary_primed_parked;
     let (preparation, primary_parked, secondary_parked) =
         establish_paired_rate_pass(primary, secondary, &cancelled, started, true);
     if primary_parked == 0 && secondary_parked == 0 {
+        if preparation.is_err() {
+            primary.parked_startup_buffers = 0;
+            secondary.parked_startup_buffers = 0;
+        }
         return preparation;
     }
 
-    // Carry each stream's preparation-pass parked count into the fresh pass's
-    // rate evidence. Only a full completion from before this pair started can
-    // qualify a fresh probe.
+    // Carry each stream's priming and preparation-pass parked count into the
+    // fresh pass's rate evidence. Only a full completion from before this pair
+    // started can qualify a fresh probe.
     let result = preparation.and_then(|()| {
-        primary.parked_startup_buffers = primary_parked;
-        secondary.parked_startup_buffers = secondary_parked;
+        primary.parked_startup_buffers = primary_primed_parked.saturating_add(primary_parked);
+        secondary.parked_startup_buffers = secondary_primed_parked.saturating_add(secondary_parked);
         reset_paired_rate_admission(primary);
         reset_paired_rate_admission(secondary);
         let (fresh, fresh_primary_parked, fresh_secondary_parked) =
@@ -6220,7 +6238,8 @@ fn role_diagnostic(
 /// Assemble the #568 illumination section of a diagnostics report: metadata
 /// node presence from the UVCM probe, per-frame classification from the same
 /// bounded capture that produced the delivered-rate evidence. `None` stats
-/// mean the capture could not run, and read as not-measured, never as zero.
+/// mean illumination statistics are unavailable (capture did not run or failed
+/// before producing stats), and read as not-measured, never as zero.
 fn illumination_state(
     presence: capture_qualification::IlluminationMetadataPresence,
     stats: Option<&IrCaptureStats>,
@@ -6308,34 +6327,74 @@ fn diagnose_concurrent_pair(
         illumination,
         comparisons: Vec::new(),
     };
-    let operation = match lease::acquire_camera_operation(
-        &[rgb, ir],
-        lease::CameraOperationKind::Diagnostics,
-        std::time::Duration::from_secs(2),
-    ) {
-        Ok(operation) => operation,
+    let (lease, owned_operation) = match lease::active_permit(rgb) {
+        Ok(Some(active)) => match active.require_endpoint(ir) {
+            Ok(()) => (active, None),
+            Err(_) => {
+                control.check()?;
+                return Ok(unknown_report(None));
+            }
+        },
+        Ok(None) => {
+            let operation = match lease::acquire_camera_operation(
+                &[rgb, ir],
+                lease::CameraOperationKind::Diagnostics,
+                std::time::Duration::from_secs(2),
+            ) {
+                Ok(operation) => operation,
+                Err(_) => {
+                    control.check()?;
+                    return Ok(unknown_report(None));
+                }
+            };
+            let lease = operation.lease().clone();
+            (lease, Some(operation))
+        }
         Err(_) => {
             control.check()?;
             return Ok(unknown_report(None));
         }
     };
-    let rgb_cam = match propagate_diagnostic_error(
-        operation.open_rgb_with_format(rgb, forced_format),
-        propagate_policy,
-    )? {
+    control.check()?;
+    let open_rgb = lease
+        .require_endpoint(rgb)
+        .map_err(|error| Error::Hardware(error.to_string()))
+        .and_then(|()| backend::open_rgb_with_format(rgb, lease.clone(), forced_format))
+        .and_then(|cam| {
+            lease
+                .validate()
+                .map_err(|error| Error::Hardware(error.to_string()))?;
+            Ok(cam)
+        });
+    let rgb_cam = match propagate_diagnostic_error(open_rgb, propagate_policy)? {
         Ok(cam) => cam,
         Err(_) => {
+            drop(owned_operation);
             control.check()?;
             return Ok(unknown_report(None));
         }
     };
-    let ir_cam = match propagate_diagnostic_error(operation.open_ir(ir), false)? {
+    control.check()?;
+    let open_ir = lease
+        .require_endpoint(ir)
+        .map_err(|error| Error::Hardware(error.to_string()))
+        .and_then(|()| backend::open_ir(ir, lease.clone()))
+        .and_then(|cam| {
+            lease
+                .validate()
+                .map_err(|error| Error::Hardware(error.to_string()))?;
+            Ok(cam)
+        });
+    let ir_cam = match propagate_diagnostic_error(open_ir, false)? {
         Ok(cam) => cam,
         Err(_) => {
+            drop(rgb_cam);
+            drop(owned_operation);
             control.check()?;
             return Ok(unknown_report(None));
         }
     };
+    control.check()?;
     let rgb_fourcc = fourcc_str(&rgb_cam.chosen);
     let rgb_width = rgb_cam.width;
     let rgb_height = rgb_cam.height;
@@ -6400,7 +6459,7 @@ fn diagnose_concurrent_pair(
     drop(is);
     drop(rgb_cam);
     drop(ir_cam);
-    drop(operation);
+    drop(owned_operation);
 
     control.check()?;
     let rgb_raw = propagate_diagnostic_error(rgb_raw, false)?;
@@ -6431,22 +6490,41 @@ fn diagnose_concurrent_pair(
     })
 }
 
-fn probe_rgb_formats_for_diagnostics(rgb: &str) -> Vec<irlume_common::DiagnosticRgbFormat> {
-    let offered = match lease::active_permit(rgb) {
-        Ok(Some(permit)) => backend::rgb_capture_formats(rgb, &permit),
-        Ok(None) => lease::acquire_camera_operation(
-            &[rgb],
-            lease::CameraOperationKind::Diagnostics,
-            std::time::Duration::from_secs(2),
-        )
-        .ok()
-        .and_then(|operation| operation.rgb_capture_formats(rgb)),
-        Err(_) => None,
-    };
-    offered
-        .as_deref()
-        .map(decodable_rgb_formats_from_offered)
-        .unwrap_or_default()
+fn compare_lease_error(error: lease::CameraLeaseError) -> Error {
+    match error {
+        lease::CameraLeaseError::DeadlineExpired { .. } => Error::CameraBusy(
+            "camera format comparison could not acquire a diagnostics operation: camera is busy"
+                .into(),
+        ),
+        lease::CameraLeaseError::Stale => Error::CameraUnavailable(
+            "camera format comparison was interrupted because the camera disconnected or changed"
+                .into(),
+        ),
+        lease::CameraLeaseError::SplitPhysicalCamera { .. } => Error::CameraUnavailable(
+            "camera format comparison requires RGB and IR endpoints on one physical camera".into(),
+        ),
+        _ => Error::CameraUnavailable(
+            "camera format comparison could not acquire a diagnostics operation".into(),
+        ),
+    }
+}
+
+fn probe_rgb_formats_under_lease(
+    rgb: &str,
+    lease: &lease::CameraLease,
+) -> irlume_common::Result<Vec<irlume_common::DiagnosticRgbFormat>> {
+    lease.require_endpoint(rgb).map_err(compare_lease_error)?;
+    let offered = backend::rgb_capture_formats(rgb, lease).ok_or_else(|| {
+        Error::CameraUnavailable("camera format comparison could not enumerate RGB formats".into())
+    })?;
+    lease.validate().map_err(compare_lease_error)?;
+    let formats = decodable_rgb_formats_from_offered(&offered);
+    if formats.is_empty() {
+        return Err(Error::Policy(
+            "camera advertised no decodable RGB formats for format comparison".into(),
+        ));
+    }
+    Ok(formats)
 }
 
 /// Parameterized delivered-rate diagnostics for a camera pair: sequential or
@@ -6461,10 +6539,13 @@ fn probe_rgb_formats_for_diagnostics(rgb: &str) -> Vec<irlume_common::Diagnostic
 /// # Errors
 ///
 /// Returns [`Error::Protocol`] when mutually exclusive options are combined,
-/// [`Error::Policy`] when `--concurrent` is requested without an IR node or an
-/// explicit `--rgb-format` is not advertised by the camera, and
-/// [`Error::Preempted`] or [`Error::DeadlineExpired`] when `control` cancels
-/// or expires during capture.
+/// [`Error::Policy`] when `--concurrent` is requested without an IR node, an
+/// explicit `--rgb-format` is not advertised by the camera, or `--compare-formats`
+/// finds no decodable RGB formats, [`Error::CameraBusy`] or
+/// [`Error::CameraUnavailable`] when `--compare-formats` cannot acquire its
+/// diagnostics operation, cannot enumerate RGB formats, or loses camera
+/// continuity between passes, and [`Error::Preempted`] or
+/// [`Error::DeadlineExpired`] when `control` cancels or expires during capture.
 pub fn camera_rate_diagnostics_with_options(
     rgb: &str,
     ir: Option<&str>,
@@ -6505,34 +6586,77 @@ pub fn camera_rate_diagnostics_with_options(
         return run_single(forced, forced.is_some());
     }
 
-    let formats = probe_rgb_formats_for_diagnostics(rgb);
-    control.check()?;
-    if formats.is_empty() {
-        return run_single(None, false);
-    }
-
-    let mut comparisons = Vec::with_capacity(formats.len());
-    for fmt in formats {
+    let run_compare = |lease: &lease::CameraLease| -> irlume_common::Result<
+        irlume_common::CameraDiagnosticsReport,
+    > {
         control.check()?;
-        let pass_report = run_single(Some(fmt.as_fourcc()), false)?;
-        comparisons.push(irlume_common::CameraFormatDiagnostic {
-            rgb_format: fmt.as_str().into(),
-            rgb: pass_report.rgb,
-            ir: pass_report.ir,
-            skew_us: pass_report.skew_us,
-            capture_strategy: pass_report.capture_strategy,
-            illumination: pass_report.illumination,
-        });
+        let formats = probe_rgb_formats_under_lease(rgb, lease)?;
+        let mut comparisons = Vec::with_capacity(formats.len());
+        for fmt in formats {
+            control.check()?;
+            lease.validate().map_err(compare_lease_error)?;
+            let pass_report = run_single(Some(fmt.as_fourcc()), false)?;
+            control.check()?;
+            lease.validate().map_err(compare_lease_error)?;
+            comparisons.push(irlume_common::CameraFormatDiagnostic {
+                rgb_format: fmt.as_str().into(),
+                rgb: pass_report.rgb,
+                ir: pass_report.ir,
+                skew_us: pass_report.skew_us,
+                capture_strategy: pass_report.capture_strategy,
+                illumination: pass_report.illumination,
+            });
+        }
+        let primary = comparisons[0].clone();
+        Ok(irlume_common::CameraDiagnosticsReport {
+            rgb: primary.rgb,
+            ir: primary.ir,
+            skew_us: primary.skew_us,
+            capture_strategy: primary.capture_strategy,
+            illumination: primary.illumination,
+            comparisons,
+        })
+    };
+
+    match lease::active_permit(rgb) {
+        Ok(Some(lease)) => {
+            if let Some(ir_node) = ir {
+                lease
+                    .require_endpoint(ir_node)
+                    .map_err(compare_lease_error)?;
+            }
+            run_compare(&lease)
+        }
+        Ok(None) => {
+            let endpoints: &[&str] = match ir {
+                Some(ir_node) => &[rgb, ir_node],
+                None => &[rgb],
+            };
+            let operation = match lease::acquire_camera_operation(
+                endpoints,
+                lease::CameraOperationKind::Diagnostics,
+                std::time::Duration::from_secs(2),
+            ) {
+                Ok(operation) => operation,
+                Err(error) => {
+                    control.check()?;
+                    return Err(compare_lease_error(error));
+                }
+            };
+            control.check()?;
+            match operation.run(|| run_compare(operation.lease())) {
+                Ok(result) => result,
+                Err(error) => {
+                    control.check()?;
+                    Err(compare_lease_error(error))
+                }
+            }
+        }
+        Err(error) => {
+            control.check()?;
+            Err(compare_lease_error(error))
+        }
     }
-    let primary = comparisons[0].clone();
-    Ok(irlume_common::CameraDiagnosticsReport {
-        rgb: primary.rgb,
-        ir: primary.ir,
-        skew_us: primary.skew_us,
-        capture_strategy: primary.capture_strategy,
-        illumination: primary.illumination,
-        comparisons,
-    })
 }
 
 /// Machine-readable delivered-rate diagnostics for a camera pair (issue #462),
@@ -6572,7 +6696,10 @@ pub fn camera_rate_diagnostics(
 /// # Errors
 ///
 /// Returns [`Error::Protocol`] for mutually exclusive options, [`Error::Policy`]
-/// for `concurrent: true` or an explicit unadvertised `--rgb-format`, and
+/// for `concurrent: true`, an explicit unadvertised `--rgb-format`, or a
+/// `--compare-formats` run with no decodable RGB formats, [`Error::CameraBusy`]
+/// or [`Error::CameraUnavailable`] when `--compare-formats` cannot acquire,
+/// enumerate, or retain its split diagnostics operation, and
 /// [`Error::Preempted`] or [`Error::DeadlineExpired`] on cancellation/timeout.
 pub fn split_camera_rate_diagnostics_with_options(
     pair: &SplitPair,
@@ -6598,13 +6725,19 @@ pub fn split_camera_rate_diagnostics_with_options(
             evidence: None,
         })
     };
-    let Ok(operation) = lease::acquire_split_camera_operation(
+    let operation = match lease::acquire_split_camera_operation(
         &pair.lease_request(),
         lease::CameraOperationKind::Diagnostics,
         std::time::Duration::from_secs(2),
-    ) else {
-        control.check()?;
-        return Ok(unmeasured());
+    ) {
+        Ok(operation) => operation,
+        Err(error) => {
+            control.check()?;
+            if options.compare_formats {
+                return Err(compare_lease_error(error));
+            }
+            return Ok(unmeasured());
+        }
     };
     camera_rate_diagnostics_in_split_operation_with_options(
         &operation,
@@ -6650,8 +6783,11 @@ pub fn split_camera_rate_diagnostics(pair: &SplitPair) -> irlume_common::CameraD
 /// # Errors
 ///
 /// Propagates [`Error::Protocol`], [`Error::Policy`], [`Error::Preempted`], and
-/// [`Error::DeadlineExpired`] from [`camera_rate_diagnostics_with_options`]; a
-/// wrong-kind or stale operation returns an unmeasured `unknown` report.
+/// [`Error::DeadlineExpired`] from [`camera_rate_diagnostics_with_options`],
+/// plus [`Error::CameraBusy`] and [`Error::CameraUnavailable`] when
+/// `--compare-formats` fails enumeration or loses its split operation; on
+/// non-comparison runs, a wrong-kind or stale operation returns an unmeasured
+/// `unknown` report.
 pub fn camera_rate_diagnostics_in_split_operation_with_options(
     operation: &lease::CameraOperationSession,
     rgb: &str,
@@ -6681,6 +6817,11 @@ pub fn camera_rate_diagnostics_in_split_operation_with_options(
     if !operation.lease().is_split_pair()
         || operation.lease().operation() != lease::CameraOperationKind::Diagnostics
     {
+        if options.compare_formats {
+            return Err(Error::CameraUnavailable(
+                "camera format comparison requires a valid split diagnostics operation".into(),
+            ));
+        }
         return Ok(unmeasured());
     }
     match operation.run(|| camera_rate_diagnostics_with_options(rgb, Some(ir), options, control)) {
@@ -6691,6 +6832,11 @@ pub fn camera_rate_diagnostics_in_split_operation_with_options(
             | Error::Policy(_)
             | Error::Protocol(_)),
         )) => Err(err),
+        Ok(Err(err)) if options.compare_formats => Err(err),
+        Err(error) if options.compare_formats => {
+            control.check()?;
+            Err(compare_lease_error(error))
+        }
         Ok(Err(_)) | Err(_) => {
             control.check()?;
             Ok(unmeasured())
@@ -13651,12 +13797,22 @@ fn warm_up_stream<S: ValidatedStream>(
     stream: &mut TrackedStream<S>,
     progress: &Progress,
 ) -> irlume_common::Result<()> {
+    warm_up_stream_tracking_parks(device, stream, progress).map(|_| ())
+}
+
+fn warm_up_stream_tracking_parks<S: ValidatedStream>(
+    device: &str,
+    stream: &mut TrackedStream<S>,
+    progress: &Progress,
+) -> irlume_common::Result<u32> {
+    let mut parked = 0u32;
     warm_up_with(
         device,
-        || stream.next_discarded(),
+        || stream.next_discarded_tracking_parks(&mut parked),
         std::thread::sleep,
         progress,
-    )
+    )?;
+    Ok(parked)
 }
 
 /// [`warm_up_stream`] over an injected dequeue and sleep, so the retry budget
@@ -20189,6 +20345,345 @@ mod tests {
                 Call::OpenIr(ir_path.into()),
             ],
             "split compare-formats must hold one split Diagnostics lease with zero single-endpoint leases"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn diagnose_concurrent_pair_rechecks_cancellation_after_lease_before_opening_cameras() {
+        use crate::backend::test_support::{Call, Camera, Endpoint, Guard};
+        use crate::lease::CameraOperationKind;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _roots = crate::hostfs::test::empty_fixture();
+        let rgb_path = "/dev/video92";
+        let ir_path = "/dev/video93";
+        let guard = Guard::install(&[Camera {
+            topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-3".into(),
+            identity: "1111:0003".into(),
+            fixed: false,
+            controller: "0000:00:14.0".into(),
+            domain: irlume_common::split_key::SplitDomain::Usb2,
+            ports: vec![3],
+            endpoints: vec![
+                Endpoint {
+                    path: rgb_path.into(),
+                    formats: vec![*b"YUYV"],
+                },
+                Endpoint {
+                    path: ir_path.into(),
+                    formats: vec![*b"GREY"],
+                },
+            ],
+        }])
+        .expect("install concurrent cancel fixture");
+
+        // Entry check (0) passes; cancellation arrives while lease acquisition
+        // completes, so RGB and IR must not be opened.
+        let checks = std::sync::Arc::new(AtomicUsize::new(0));
+        let checks_cb = std::sync::Arc::clone(&checks);
+        let control = CaptureControl::new(
+            no_progress(),
+            std::sync::Arc::new(move || checks_cb.fetch_add(1, Ordering::SeqCst) >= 1),
+        );
+        let err = diagnose_concurrent_pair(rgb_path, ir_path, None, false, &control).unwrap_err();
+        assert!(matches!(err, Error::Preempted(_)), "{err:?}");
+        assert_eq!(
+            guard.calls(),
+            vec![Call::Lease {
+                endpoints: vec![rgb_path.into(), ir_path.into()],
+                kind: CameraOperationKind::Diagnostics,
+            }],
+            "cancellation after lease acquisition must stop before opening RGB or IR"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn compare_formats_fails_explicitly_when_enumeration_is_unavailable_or_empty() {
+        use crate::backend::test_support::{Call, Camera, Endpoint, Guard};
+
+        let _roots = crate::hostfs::test::empty_fixture();
+        let control = CaptureControl::with_progress(no_progress());
+        let compare = irlume_common::CameraDiagnosticsOptions {
+            compare_formats: true,
+            ..Default::default()
+        };
+
+        // 1. Standing camera unavailable in inventory: must fail explicitly,
+        // never fall back to a single automatic pass with empty comparisons.
+        let unavailable_err = camera_rate_diagnostics_with_options(
+            "/dev/nonexistent-compare-rgb",
+            None,
+            &compare,
+            &control,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(unavailable_err, Error::CameraUnavailable(_)),
+            "expected CameraUnavailable on failed standing enumeration, got {unavailable_err:?}"
+        );
+        assert!(
+            !unavailable_err.to_string().contains("/dev/"),
+            "error must stay share-safe: {unavailable_err}"
+        );
+
+        // 2. Standing camera advertising only non-decodable RGB3: must fail
+        // explicitly without opening the camera for capture.
+        let rgb_only = "/dev/video94";
+        let guard = Guard::install(&[Camera {
+            topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-4".into(),
+            identity: "1111:0004".into(),
+            fixed: false,
+            controller: "0000:00:14.0".into(),
+            domain: irlume_common::split_key::SplitDomain::Usb2,
+            ports: vec![4],
+            endpoints: vec![Endpoint {
+                path: rgb_only.into(),
+                formats: vec![*b"RGB3"],
+            }],
+        }])
+        .expect("install non-decodable standing fixture");
+        let empty_err =
+            camera_rate_diagnostics_with_options(rgb_only, None, &compare, &control).unwrap_err();
+        assert!(
+            matches!(empty_err, Error::Policy(_)),
+            "expected Policy when camera advertises no decodable RGB formats, got {empty_err:?}"
+        );
+        assert!(
+            !guard.calls().iter().any(|c| matches!(c, Call::OpenRgb(_))),
+            "failed format comparison must not open RGB for automatic fallback: {:?}",
+            guard.calls()
+        );
+        drop(guard);
+
+        // 3. Split pair whose RGB side offers only non-decodable RGB3, and a
+        // stale split operation: both must fail explicitly rather than falling
+        // back to an automatic pass or unmeasured report.
+        let split_rgb = "/dev/video95";
+        let split_ir = "/dev/video96";
+        let split_guard = Guard::install(&[
+            Camera {
+                topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-5".into(),
+                identity: "1111:0005".into(),
+                fixed: false,
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![5],
+                endpoints: vec![Endpoint {
+                    path: split_rgb.into(),
+                    formats: vec![*b"RGB3"],
+                }],
+            },
+            Camera {
+                topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-6".into(),
+                identity: "2222:0006".into(),
+                fixed: false,
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![6],
+                endpoints: vec![Endpoint {
+                    path: split_ir.into(),
+                    formats: vec![*b"GREY"],
+                }],
+            },
+        ])
+        .expect("install non-decodable split fixture");
+        let record = irlume_common::split_schema::AuthorizationRecord {
+            rgb: irlume_common::split_schema::SideFields {
+                identity: "1111:0005".into(),
+                path: split_rgb.into(),
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![5],
+            },
+            ir: irlume_common::split_schema::SideFields {
+                identity: "2222:0006".into(),
+                path: split_ir.into(),
+                controller: "0000:00:14.0".into(),
+                domain: irlume_common::split_key::SplitDomain::Usb2,
+                ports: vec![6],
+            },
+        };
+        let pair = connected_pairs_with_split(&[record])
+            .split_pairs
+            .into_iter()
+            .next()
+            .expect("resolved RGB3 split pair");
+        let split_empty_err =
+            split_camera_rate_diagnostics_with_options(&pair, &compare, &control).unwrap_err();
+        assert!(
+            matches!(split_empty_err, Error::Policy(_)),
+            "expected Policy on split compare-formats with no decodable RGB formats, got {split_empty_err:?}"
+        );
+        assert!(
+            !split_guard
+                .calls()
+                .iter()
+                .any(|c| matches!(c, Call::OpenRgb(_) | Call::OpenIr(_))),
+            "failed split compare-formats must not open cameras for fallback: {:?}",
+            split_guard.calls()
+        );
+        let invalidate = split_guard.invalidation_observer();
+        invalidate();
+        let split_unavail_err =
+            split_camera_rate_diagnostics_with_options(&pair, &compare, &control).unwrap_err();
+        assert!(
+            matches!(split_unavail_err, Error::CameraUnavailable(_)),
+            "expected CameraUnavailable when split compare-formats cannot acquire operation, got {split_unavail_err:?}"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn standing_compare_formats_holds_one_validated_operation_and_discards_on_stale_camera() {
+        use crate::backend::test_support::{Call, Camera, Endpoint, Guard};
+        use crate::lease::CameraOperationKind;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let _roots = crate::hostfs::test::empty_fixture();
+        let rgb_only = "/dev/video97";
+        let guard = Guard::install(&[Camera {
+            topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-7".into(),
+            identity: "1111:0007".into(),
+            fixed: false,
+            controller: "0000:00:14.0".into(),
+            domain: irlume_common::split_key::SplitDomain::Usb2,
+            ports: vec![7],
+            endpoints: vec![Endpoint {
+                path: rgb_only.into(),
+                formats: vec![*b"YUYV", *b"MJPG"],
+            }],
+        }])
+        .expect("install standing compare fixture");
+
+        let control = CaptureControl::with_progress(no_progress());
+        let compare = irlume_common::CameraDiagnosticsOptions {
+            compare_formats: true,
+            ..Default::default()
+        };
+        let report = camera_rate_diagnostics_with_options(rgb_only, None, &compare, &control)
+            .expect("standing sequential compare-formats");
+        assert_eq!(report.comparisons.len(), 2);
+        assert_eq!(report.comparisons[0].rgb_format, "YUYV");
+        assert_eq!(report.comparisons[1].rgb_format, "MJPG");
+        assert_eq!(
+            guard.calls(),
+            vec![
+                Call::Lease {
+                    endpoints: vec![rgb_only.into()],
+                    kind: CameraOperationKind::Diagnostics,
+                },
+                Call::OpenRgb(rgb_only.into()),
+                Call::OpenRgb(rgb_only.into()),
+            ],
+            "standing sequential compare-formats must hold one Diagnostics lease across enumeration and all passes"
+        );
+        drop(guard);
+
+        // Concurrent standing compare-formats must also stay inside one pair Diagnostics lease.
+        let pair_rgb = "/dev/video98";
+        let pair_ir = "/dev/video99";
+        let pair_guard = Guard::install(&[Camera {
+            topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-8".into(),
+            identity: "1111:0008".into(),
+            fixed: false,
+            controller: "0000:00:14.0".into(),
+            domain: irlume_common::split_key::SplitDomain::Usb2,
+            ports: vec![8],
+            endpoints: vec![
+                Endpoint {
+                    path: pair_rgb.into(),
+                    formats: vec![*b"YUYV", *b"MJPG"],
+                },
+                Endpoint {
+                    path: pair_ir.into(),
+                    formats: vec![*b"GREY"],
+                },
+            ],
+        }])
+        .expect("install standing concurrent compare fixture");
+        let concurrent_compare = irlume_common::CameraDiagnosticsOptions {
+            concurrent: true,
+            compare_formats: true,
+            ..Default::default()
+        };
+        let pair_report = camera_rate_diagnostics_with_options(
+            pair_rgb,
+            Some(pair_ir),
+            &concurrent_compare,
+            &control,
+        )
+        .expect("standing concurrent compare-formats");
+        assert_eq!(pair_report.comparisons.len(), 2);
+        assert_eq!(
+            pair_guard.calls(),
+            vec![
+                Call::Lease {
+                    endpoints: vec![pair_rgb.into(), pair_ir.into()],
+                    kind: CameraOperationKind::Diagnostics,
+                },
+                Call::OpenRgb(pair_rgb.into()),
+                Call::OpenRgb(pair_rgb.into()),
+            ],
+            "standing concurrent compare-formats must hold one pair Diagnostics lease with no per-pass reacquisition"
+        );
+        drop(pair_guard);
+
+        // Camera disconnect / invalidation after pass 1 must discard the
+        // partial comparison instead of opening pass 2 or reacquiring by path.
+        let swap_rgb = "/dev/video100";
+        let swap_guard = Guard::install(&[Camera {
+            topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-9".into(),
+            identity: "1111:0009".into(),
+            fixed: false,
+            controller: "0000:00:14.0".into(),
+            domain: irlume_common::split_key::SplitDomain::Usb2,
+            ports: vec![9],
+            endpoints: vec![Endpoint {
+                path: swap_rgb.into(),
+                formats: vec![*b"YUYV", *b"MJPG"],
+            }],
+        }])
+        .expect("install stale compare fixture");
+        let invalidate = swap_guard.endpoint_invalidation_observer(swap_rgb);
+        let invalidated = std::sync::Arc::new(AtomicBool::new(false));
+        let invalidated_cb = std::sync::Arc::clone(&invalidated);
+        let checks = std::sync::Arc::new(AtomicUsize::new(0));
+        let checks_cb = std::sync::Arc::clone(&checks);
+        let stale_control = CaptureControl::new(
+            no_progress(),
+            std::sync::Arc::new(move || {
+                // Trigger disconnect right after pass 1's RGB open check so
+                // pass 1 ran under the lease and pass 2 sees a stale reference.
+                if checks_cb.fetch_add(1, Ordering::SeqCst) == 6
+                    && !invalidated_cb.swap(true, Ordering::SeqCst)
+                {
+                    invalidate();
+                }
+                false
+            }),
+        );
+        let err = camera_rate_diagnostics_with_options(swap_rgb, None, &compare, &stale_control)
+            .unwrap_err();
+        assert!(
+            invalidated.load(Ordering::SeqCst),
+            "test must actually invalidate the camera between passes"
+        );
+        assert!(
+            matches!(err, Error::CameraUnavailable(_)),
+            "stale reference mid-comparison must discard partial results with CameraUnavailable, got {err:?}"
+        );
+        assert_eq!(
+            swap_guard.calls(),
+            vec![
+                Call::Lease {
+                    endpoints: vec![swap_rgb.into()],
+                    kind: CameraOperationKind::Diagnostics,
+                },
+                Call::OpenRgb(swap_rgb.into()),
+            ],
+            "stale comparison must never reacquire a lease or run pass 2"
         );
     }
 

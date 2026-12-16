@@ -195,7 +195,7 @@ fn format_illumination_line(illum: &CameraIlluminationState) -> String {
                 "Illumination: metadata node {node} | {classified} classified, {lit} lit, {ambient_text}"
             )
         }
-        _ => format!("Illumination: metadata node {node} | capture did not run"),
+        _ => format!("Illumination: metadata node {node} | illumination statistics unavailable"),
     }
 }
 
@@ -753,6 +753,44 @@ mod tests {
             "{cmp_text}"
         );
         assert!(!cmp_text.contains('\u{2014}'));
+
+        // IR failed delivered-rate gate retains fail evidence with None illumination stats:
+        // must not claim capture did not run.
+        let ir_rate_fail = CameraDiagnosticsReport {
+            rgb: concurrent.rgb.clone(),
+            ir: CameraRoleDiagnostic {
+                known: true,
+                state: "fail".into(),
+                evidence: Some(sample_evidence(
+                    "ir",
+                    Some("GREY"),
+                    Some((640, 360)),
+                    (10, 1),
+                    false,
+                    None,
+                )),
+            },
+            skew_us: Some(5_000),
+            capture_strategy: "burst".into(),
+            illumination: Some(CameraIlluminationState {
+                node: CameraIlluminationNode::Present,
+                frames_classified: None,
+                frames_lit: None,
+                ambient_observed: None,
+            }),
+            comparisons: Vec::new(),
+        };
+        let ir_fail_text = render_human(&ir_rate_fail);
+        assert!(
+            ir_fail_text.contains(
+                "Illumination: metadata node present | illumination statistics unavailable"
+            ),
+            "{ir_fail_text}"
+        );
+        assert!(
+            !ir_fail_text.contains("capture did not run"),
+            "missing stats after IR capture must not claim capture did not run: {ir_fail_text}"
+        );
     }
 
     #[test]

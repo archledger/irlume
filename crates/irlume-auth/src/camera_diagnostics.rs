@@ -116,6 +116,12 @@ fn camera_diagnostics_for_target(
                 ));
             }
             control.check()?;
+            if options.compare_formats {
+                return Err(irlume_common::Error::CameraUnavailable(
+                    "camera format comparison could not run because the selected split camera pair is not connected"
+                        .into(),
+                ));
+            }
             Ok(irlume_camera::unmeasured_pair_report(role("missing")))
         }
         Target::Unverified => {
@@ -126,6 +132,12 @@ fn camera_diagnostics_for_target(
                 ));
             }
             control.check()?;
+            if options.compare_formats {
+                return Err(irlume_common::Error::CameraUnavailable(
+                    "camera format comparison could not run because the split camera selection could not be verified"
+                        .into(),
+                ));
+            }
             Ok(irlume_camera::unmeasured_pair_report(role("unknown")))
         }
     }
@@ -278,6 +290,30 @@ mod tests {
             )
             .unwrap_err();
             assert!(matches!(err, Error::DeadlineExpired), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn camera_diagnostics_for_target_fails_compare_formats_explicitly_on_unmeasured_split_targets()
+    {
+        let control = irlume_camera::CaptureControl::with_progress(irlume_camera::no_progress());
+        let compare = CameraDiagnosticsOptions {
+            compare_formats: true,
+            ..Default::default()
+        };
+        for make_target in [|| Target::NotConnected(None), || Target::Unverified] {
+            let err = camera_diagnostics_for_target(
+                make_target(),
+                "/dev/nonexistent-rgb",
+                Some("/dev/nonexistent-ir"),
+                &compare,
+                &control,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::CameraUnavailable(_)),
+                "compare-formats must fail explicitly on unmeasured split target, got {err:?}"
+            );
         }
     }
 }

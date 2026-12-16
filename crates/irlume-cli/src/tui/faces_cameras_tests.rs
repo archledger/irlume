@@ -1913,7 +1913,7 @@ fn diagnostics_offers_only_the_read_only_support_report() {
 
     confirm_suspended_action(&mut app);
     assert!(matches!(app.suspend, Some(Suspend::SupportReport)));
-    let source = include_str!("../tui.rs");
+    let source = include_str!("workers.rs");
     let branch = source
         .split("Suspend::SupportReport =>")
         .nth(1)

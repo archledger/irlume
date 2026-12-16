@@ -619,12 +619,19 @@ fn diagnostics_prose_names_no_keys() {
         }
     }
     // The checks' own texts, which the rows open to.
-    let source = include_str!("../tui.rs");
+    let source = include_str!("diagnostics.rs");
     let start = source
-        .find("    fn run_checks(&mut self)")
+        .find("fn run_checks(&mut self)")
         .expect("run_checks");
     let body = &source[start..];
-    let end = body[1..].find("\n    fn ").map_or(body.len(), |at| at + 1);
+    let end = [
+        body[1..].find("\n    pub(super) fn "),
+        body[1..].find("\n    fn "),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .map_or(body.len(), |at| at + 1);
     for line in body[..end]
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))

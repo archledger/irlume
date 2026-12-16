@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Faces (`SC_PROFILES`) and live enrollment views.
+
+use crate::tui::*;
+
+impl App {
+    pub(in crate::tui) fn draw_enroll(&self, f: &mut Frame, area: Rect) {
+        use framing_viewfinder::Guide;
+
+        let e = self.enroll.as_ref().unwrap();
+        let now = self.now();
+        let fresh = |sampled_at| {
+            now.checked_duration_since(sampled_at)
+                .is_some_and(|age| age < Duration::from_secs(2))
+        };
+        let r = e.last.as_ref().filter(|(_, at)| fresh(*at)).map(|(r, _)| r);
+        let framing_marker = e
+            .viewfinder
+            .as_ref()
+            .and_then(|sample| sample.position.filter(|_| fresh(sample.sampled_at)));
+        let captured = e.captured + e.base;
+        let total = e.target + e.base;
+        let cue = if e.stalled.is_some() {
+            Line::from(Span::styled(
+                "Camera guide not answering; this is not about your face or lighting.",
+                Style::new().fg(th().err).bold(),
+            ))
+        } else if e.session_merge.is_some() {
+            Line::from(Span::styled(
+                "Waiting for confirmation",
+                Style::new().bold(),
+            ))
+        } else if e.phase == EnrollmentPhase::Authorizing {
+            Line::from(Span::styled(
+                "Approve the system dialog if prompted",
+                Style::new().bold(),
+            ))
+        } else if e.phase == EnrollmentPhase::LegacyScan {
+            Line::from(Span::styled("Working on scan", Style::new().bold()))
+        } else if e.phase == EnrollmentPhase::Capturing {
+            let status = if captured >= total {
+                "Finishing enrollment…"
+            } else {
+                "Keep facing the camera and hold still"
+            };
+            Line::from(Span::styled(status, Style::new().bold()))
+        } else if let Some(count) = e.count {
+            Line::from(Span::styled(
+                format!("Hold still · {count}"),
+                Style::new().bold(),
+            ))
+        } else {
+            let guidance = r
+                .map(|report| {
+                    framing_marker
+                        .and_then(|position| framing_direction(report, position))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| report.guidance.clone())
+                })
+                .unwrap_or_else(|| {
+                    if e.last.is_some() {
+                        return "Waiting for a fresh position…".into();
+                    }
+                    let spinner = if self.reduce_motion {
+                        "·"
+                    } else {
+                        SPIN[self.spin]
+                    };
+                    format!("{spinner} Starting camera…")
+                });
+            Line::from(Span::styled(guidance, Style::new().bold()))
+        };
+        let guide = if !self.reduce_motion && f.area().width >= SIDEBAR_MIN_COLS && area.width >= 68
+        {
+            let marker = match e.phase {
+                EnrollmentPhase::Framing if e.stalled.is_none() => framing_marker,
+                EnrollmentPhase::Capturing if e.session_merge.is_none() && captured < total => {
+                    e.capture_framing.and_then(|(position, sampled)| {
+                        let now = irlume_common::enrollment_monotonic_ms()?;
+                        irlume_common::enrollment_framing_is_fresh(sampled, now).then_some(position)
+                    })
+                }
+                _ => None,
+            };
+            Guide::Frame(marker)
+        } else {
+            Guide::TextOnly
+        };
+        let detail = if let Some(error) = &e.stalled {
+            format!("Check: journalctl -u irlumed -n 50 ({error})")
+        } else if e.phase == EnrollmentPhase::LegacyScan {
+            "Approve the system dialog if prompted".into()
+        } else {
+            String::new()
+        };
+        draw_enrollment_panel(f, area, cue, (captured, total), &e.profile, detail, guide);
+    }
+
+    pub(in crate::tui) fn draw_enrollment_result(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        result: &EnrollmentResultView,
+    ) {
+        use framing_viewfinder::Guide;
+
+        let cue = Line::from(Span::styled(result.message, Style::new().bold()));
+        let guide = if !self.reduce_motion && f.area().width >= SIDEBAR_MIN_COLS && area.width >= 68
+        {
+            Guide::Frame(None)
+        } else {
+            Guide::TextOnly
+        };
+        draw_enrollment_panel(
+            f,
+            area,
+            cue,
+            (result.captured, result.total),
+            &result.profile,
+            String::new(),
+            guide,
+        );
+    }
+
+    pub(in crate::tui) fn draw_profiles(&self, f: &mut Frame, area: Rect) {
+        // Whether the added cameras could be read, and this session's last
+        // recognition test, sit under the list, not in it: a full list
+        // cannot push them off the pane (the List draws nothing after the
+        // selected row once it scrolls), and they stay while the listing
+        // reloads after the test or cannot be read. Each wraps under its
+        // own start; a bounded footer shows when more text was truncated.
+        let inner = area.width.saturating_sub(2);
+        let mut footer = Vec::new();
+        // Without the added-camera store every profile would look as if
+        // it had its primary camera only (ADR-0030 §1.6).
+        if let Some(err) = &self.camera_store_error {
+            let mut facts = vec!["⚠ added cameras could not be read".to_string()];
+            facts.extend(camera_store_cause(err).map(String::from));
+            footer.extend(fact_lines(
+                &facts,
+                usize::from(inner),
+                Style::new().fg(th().warn),
+            ));
+        }
+        footer.extend(self.recognition_test_line());
+        let area = if footer.is_empty() {
+            area
+        } else {
+            let footer = Paragraph::new(footer).wrap(Wrap { trim: false });
+            let lines = footer.line_count(inner);
+            let height = u16::try_from(lines)
+                .unwrap_or(u16::MAX)
+                .min(area.height / 2);
+            let [list, _, strip] = Layout::vertical([
+                Constraint::Min(0),
+                Constraint::Length(1),
+                Constraint::Length(height),
+            ])
+            .areas(area);
+            let text_area = Rect {
+                x: strip.x.saturating_add(2),
+                width: inner,
+                ..strip
+            };
+            f.render_widget(footer, text_area);
+            if lines > usize::from(text_area.height) && !text_area.is_empty() {
+                // Clear the whole row so no half of a wide glyph survives the marker.
+                let overflow = Rect {
+                    y: text_area.bottom().saturating_sub(1),
+                    height: 1,
+                    ..text_area
+                };
+                f.render_widget(Clear, overflow);
+                f.render_widget(Paragraph::new("…"), overflow);
+            }
+            list
+        };
+        let rows = self.rows();
+        // An added camera whose profile is gone still lists (and can be
+        // removed) with no profile beside it.
+        if rows.is_empty() {
+            // The list loads in the background (a TPM unseal, seconds on slow
+            // TPMs). Until it lands, an empty list is "not loaded yet", and
+            // saying "no profiles" would tell an enrolled user their face is
+            // gone every time they open this tab.
+            let msg = if self.profiles_load.is_some() {
+                "\nLoading profiles… (decrypting the enrollment under the TPM key)".to_string()
+            } else if let Some(err) = &self.enroll_error {
+                // The load FAILED (daemon up, enrollment unreadable). The [e]
+                // prompt here invited overwriting an enrollment that exists;
+                // Repair carries the recovery guidance.
+                format!(
+                    "\nProfile list unreadable: {err}\n\nDo not re-enroll over it; see Diagnostics first."
+                )
+            } else if !self.profiles_loaded {
+                // Never answered (daemon unreachable): the enrollment may
+                // exist and be fine, so no "none" and no enroll prompt.
+                "\nProfile list not read yet: irlumed is not reachable, so nothing is known about your enrollment.\n\nStart the daemon from Diagnostics and this list loads by itself."
+                    .to_string()
+            } else {
+                "\nNo face profiles yet.\n\nPress [e] to enroll; irlume will guide your framing and capture automatically."
+                    .to_string()
+            };
+            f.render_widget(Paragraph::new(msg).wrap(Wrap { trim: false }).dim(), area);
+            return;
+        }
+        let mut action_lines = Vec::new();
+        let mut action_targets = Vec::new();
+        push_action_row(
+            &mut action_lines,
+            &mut action_targets,
+            &[
+                ("e", "enroll"),
+                ("a", "improve"),
+                ("n", "rename"),
+                ("d", "delete"),
+                ("i", "test"),
+            ],
+            area.width,
+        );
+        let action_h = u16::try_from(action_lines.len()).unwrap_or(0);
+        let area = if action_h > 0 && area.height >= action_h.saturating_add(14) {
+            let [list, _, actions_area] = Layout::vertical([
+                Constraint::Min(0),
+                Constraint::Length(1),
+                Constraint::Length(action_h),
+            ])
+            .areas(area);
+            let focused_key = self
+                .focused_action()
+                .and_then(|(key, _)| footer_keycode(key));
+            for (row_idx, line) in action_lines.into_iter().enumerate() {
+                let y = actions_area.y.saturating_add(row_idx as u16);
+                let row_rect = Rect::new(actions_area.x, y, actions_area.width, 1);
+                let line = match action_targets.iter().find(|target| {
+                    target.line == row_idx
+                        && matches!(target.click, Click::Key(k) if Some(k) == focused_key)
+                }) {
+                    Some(PageTarget {
+                        columns: Some(columns),
+                        ..
+                    }) => highlight_columns(line, *columns),
+                    Some(_) => line.style(selected_style()),
+                    None => line,
+                };
+                f.render_widget(Paragraph::new(line), row_rect);
+            }
+            for target in &action_targets {
+                let y = actions_area.y.saturating_add(target.line as u16);
+                if y >= actions_area.bottom() {
+                    continue;
+                }
+                let hit = match target.columns {
+                    Some((start, end)) => Rect::new(
+                        actions_area.x.saturating_add(start),
+                        y,
+                        end.saturating_sub(start)
+                            .min(actions_area.width.saturating_sub(start)),
+                        1,
+                    ),
+                    None => Rect::new(actions_area.x, y, actions_area.width, 1),
+                };
+                if !hit.is_empty() {
+                    self.hit(hit, target.click);
+                }
+            }
+            list
+        } else {
+            area
+        };
+        let width = usize::from(area.width);
+        let utc_offset = |at| self.utc_offset(at);
+        let items: Vec<ListItem> = rows
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let selected = idx == self.sel;
+                let lines = self.face_row_lines(*row, width, &utc_offset);
+                let lines = lines
+                    .into_iter()
+                    .map(|line| {
+                        let clipped = clip_line(line, width);
+                        if selected {
+                            Line::from(
+                                clipped
+                                    .spans
+                                    .into_iter()
+                                    .map(|span| Span::raw(span.content))
+                                    .collect::<Vec<_>>(),
+                            )
+                        } else {
+                            clipped
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                ListItem::new(lines)
+            })
+            .collect();
+        // Every row's height, from the items as drawn, for the hit targets.
+        let heights: Vec<u16> = items
+            .iter()
+            .map(|item| u16::try_from(item.height()).unwrap_or(u16::MAX))
+            .collect();
+        // Windows-Hello-style enrollment guidance (selection never reaches
+        // these: `sel` is clamped to the real rows above).
+        let mut items = items;
+        items.push(ListItem::new(Line::raw("")));
+        items.push(ListItem::new(
+            "  One profile per person sharing this Linux account (up to 3).",
+        ));
+        items.push(ListItem::new(
+            "  Each enrolled person can authenticate as this account.",
+        ));
+        // Pre-split like the two lines below: ratatui Lists never wrap a
+        // ListItem, so one long line here was clipped at the terminal edge
+        // and the sentence ended mid-word at every width. 74 columns is the
+        // budget (80-col terminal minus borders and padding).
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  Tips: look different sometimes (glasses, low light)? Add scans with",
+            Style::new().dim(),
+        ))));
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  Improve Recognition; same identity, not a second profile.",
+            Style::new().dim(),
+        ))));
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  Improve after big appearance changes, or where strong sunlight",
+            Style::new().dim(),
+        ))));
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  (high ambient IR) makes recognition unreliable.",
+            Style::new().dim(),
+        ))));
+        let mut st =
+            ListState::default().with_selected((self.sel < rows.len()).then_some(self.sel));
+        f.render_stateful_widget(
+            List::new(items).highlight_style(selected_style()),
+            area,
+            &mut st,
+        );
+        // Hit targets must use the offset chosen by the rendered List. Long
+        // profiles scroll; row zero in the viewport is not row zero in storage.
+        // The List draws only rows that fit whole, so a row cut by the
+        // bottom edge is blank there and has nothing to click. A List that
+        // scrolled (the state starts at offset 0 each frame) ends at the
+        // selected row and leaves the lines under it blank.
+        let last = if st.offset() > 0 { st.selected() } else { None };
+        let bottom = area.y.saturating_add(area.height);
+        let mut row_y = area.y;
+        for (i, height) in heights.iter().copied().enumerate().skip(st.offset()) {
+            if row_y.saturating_add(height) > bottom || last.is_some_and(|last| i > last) {
+                break;
+            }
+            self.hit(
+                Rect::new(area.x, row_y, area.width, height),
+                Click::Select(i),
+            );
+            row_y = row_y.saturating_add(height);
+        }
+    }
+
+    /// One Faces row's lines within `width` cells where they can be
+    /// (ADR-0030 §2): the facts of a row are " · "-separated, and a fact
+    /// that does not fit moves whole to an indented line of its own.
+    pub(in crate::tui) fn face_row_lines(
+        &self,
+        row: Row,
+        width: usize,
+        utc_offset: &dyn Fn(u64) -> i64,
+    ) -> Vec<Line<'static>> {
+        match row {
+            Row::Profile(pi) => {
+                let p = &self.profiles[pi];
+                // Only the loaded recognizer's scans can match (#288); a
+                // reply from before per-recognizer counts has the total only.
+                let live = p.live_recognizer.as_deref();
+                let live_count = match live {
+                    Some(live) => p.scans_by_recognizer.get(live).copied().unwrap_or(0),
+                    None => p.scans.len(),
+                };
+                let misleading = p.scans_by_recognizer.len() > 1
+                    || (live.is_some() && live_count != p.scans.len());
+                let count = capture_count(live_count, live_count >= ENROLL_SCANS, misleading);
+                let name = format!("● {}", printable(&p.name));
+                let name_style = Style::new().fg(th().accent).add_modifier(Modifier::BOLD);
+                let mut lines = if Span::raw(format!("{name} · {count}")).width() <= width {
+                    vec![Line::from(vec![
+                        Span::styled(name, name_style),
+                        Span::styled(format!(" · {count}"), Style::new().dim()),
+                    ])]
+                } else {
+                    vec![
+                        Line::from(Span::styled(name, name_style)),
+                        Line::from(Span::styled(format!("     {count}"), Style::new().dim())),
+                    ]
+                };
+                if misleading && live_count == 0 {
+                    lines.push(Line::from(Span::styled(
+                        "     none of these match the loaded recognizer; add scans with [a] Improve Recognition",
+                        Style::new().fg(th().warn),
+                    )));
+                }
+                for line in crate::profile_ir::lines(p) {
+                    lines.push(Line::from(Span::styled(
+                        format!("     {line}"),
+                        Style::new().dim(),
+                    )));
+                }
+                if crate::profile_ir::needs_capture(p) {
+                    lines.push(Line::from(
+                        "     [a] Improve Recognition with an IR camera.",
+                    ));
+                }
+                lines
+            }
+            Row::PrimaryCamera(pi) => {
+                let p = &self.profiles[pi];
+                let glyph = if self.faces_expanded.contains(&p.name) {
+                    "▾"
+                } else {
+                    "▸"
+                };
+                let mut facts = vec![
+                    format!("  {glyph} primary camera"),
+                    scan_count(p.scans.len()),
+                ];
+                if !p.scans.is_empty() {
+                    facts.push(match dates::aligned(&p.scan_captured_at, p.scans.len()) {
+                        Some(captured) => dates::scan_dates(captured, utc_offset),
+                        None => dates::UNDATED.into(),
+                    });
+                }
+                fact_lines(&facts, width, Style::new())
+            }
+            Row::Scan(pi, si) => {
+                let p = &self.profiles[pi];
+                let date = dates::aligned(&p.scan_captured_at, p.scans.len())
+                    .and_then(|captured| captured[si])
+                    .map_or_else(
+                        || dates::UNDATED.into(),
+                        |at| dates::capture_range(at, at, utc_offset),
+                    );
+                fact_lines(
+                    &[format!("      ↳ {}", printable(&p.scans[si])), date],
+                    width,
+                    Style::new(),
+                )
+            }
+            Row::AddedCamera(gi, gpi) => {
+                let group = &self.camera_groups[gi];
+                let entry = &group.profiles[gpi];
+                let mut facts = vec![format!("  ▣ added camera #{}", gi + 1)];
+                if !self.profiles.iter().any(|p| p.name == entry.profile) {
+                    // The name gives way to the status: on a line of its
+                    // own the fact always ends in "no longer present".
+                    let room = width.saturating_sub(6 + "profile '' no longer present".len());
+                    facts.push(format!(
+                        "profile '{}' no longer present",
+                        clip_columns(&printable(&entry.profile), room)
+                    ));
+                }
+                facts.push(capture_count(entry.scans, entry.capture_target_met, false));
+                facts.push(
+                    if entry.calibrated {
+                        "calibrated"
+                    } else if entry.calibration_fittable {
+                        "uncalibrated"
+                    } else {
+                        "no IR calibration"
+                    }
+                    .into(),
+                );
+                facts.push(dates::group_dates(
+                    entry.first_captured_at,
+                    entry.last_captured_at,
+                    utc_offset,
+                ));
+                let mut state = String::from(if group.connected {
+                    "connected"
+                } else {
+                    "not connected"
+                });
+                if group.selected {
+                    state.push_str(", selected");
+                }
+                if group.stale {
+                    state.push_str(", stale: re-add it");
+                }
+                facts.push(state);
+                // A stale group cannot authenticate until it is added again
+                // (ADR-0024 §1.1).
+                let style = if group.stale {
+                    Style::new().fg(th().warn)
+                } else {
+                    Style::new()
+                };
+                fact_lines(&facts, width, style)
+            }
+        }
+    }
+
+    /// This session's last recognition test, for the Faces page (ADR-0030
+    /// §2): a line under the list, not a row, so no key can act on it. The
+    /// label already says what was tested, so a result that starts by
+    /// saying so again ("recognition test needs a newer irlumed") drops it.
+    pub(in crate::tui) fn recognition_test_line(&self) -> Option<Line<'static>> {
+        let (recognized, text) = self.identify_result.as_ref()?;
+        let age = self
+            .now()
+            .saturating_duration_since(self.identify_checked_at?)
+            .as_secs();
+        let now = self.wall_now();
+        let when = attempts::relative_time(now.saturating_sub(age), now, &|at| self.utc_offset(at));
+        let text = text.strip_prefix("recognition test ").unwrap_or(text);
+        Some(Line::from(vec![
+            Span::raw("Last recognition test: "),
+            Span::styled(
+                printable(text),
+                Style::new().fg(if *recognized { th().ok } else { th().warn }),
+            ),
+            Span::styled(format!(" · {when}"), Style::new().dim()),
+        ]))
+    }
+}

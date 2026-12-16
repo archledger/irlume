@@ -270,6 +270,12 @@ fn effective_uid() -> u32 {
     }
 }
 
+#[derive(Debug)]
+struct SummaryOutput {
+    stdout: String,
+    durability_warning: Option<String>,
+}
+
 fn run_summary(args: &[String]) -> ExitCode {
     let (input, output) = match parse_summary_args(args) {
         Ok(options) => options,
@@ -279,8 +285,11 @@ fn run_summary(args: &[String]) -> ExitCode {
         }
     };
     match summary(&input, output.as_deref()) {
-        Ok(rendered) => {
-            print!("{rendered}");
+        Ok(outcome) => {
+            if let Some(warning) = outcome.durability_warning {
+                eprintln!("irlume trace summary: durability warning: {warning}");
+            }
+            print!("{}", outcome.stdout);
             ExitCode::SUCCESS
         }
         Err(message) => {
@@ -308,11 +317,16 @@ fn parse_summary_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), &'s
                 ));
                 index += 2;
             }
-            value if value.starts_with("--output=") && output.is_none() => {
-                output = Some(PathBuf::from(value.trim_start_matches("--output=")));
-                index += 1;
+            value => {
+                if let Some(path) = value.strip_prefix("--output=") {
+                    if output.is_none() {
+                        output = Some(PathBuf::from(path));
+                        index += 1;
+                        continue;
+                    }
+                }
+                return Err("usage: irlume trace summary FILE.jsonl [--output FILE.txt]");
             }
-            _ => return Err("usage: irlume trace summary FILE.jsonl [--output FILE.txt]"),
         }
     }
     if output.as_deref().is_some_and(|path| {
@@ -323,14 +337,17 @@ fn parse_summary_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), &'s
     Ok((PathBuf::from(input), output))
 }
 
-fn summary(input: &Path, output: Option<&Path>) -> Result<String, String> {
+fn summary(input: &Path, output: Option<&Path>) -> Result<SummaryOutput, String> {
     let file =
         std::fs::File::open(input).map_err(|error| format!("{}: {error}", input.display()))?;
     let limits = TraceLimits::bounded(MAX_TRACE_DURATION_MS);
     let parsed = parse_trace(BufReader::new(file), limits).map_err(|error| error.to_string())?;
     let rendered = crate::trace_summary::summarize_records(parsed.records())?;
     let Some(output) = output else {
-        return Ok(rendered);
+        return Ok(SummaryOutput {
+            stdout: rendered,
+            durability_warning: None,
+        });
     };
     if !u64::try_from(rendered.len()).is_ok_and(|bytes| bytes <= MAX_TRACE_BYTES) {
         return Err(format!(
@@ -344,11 +361,12 @@ fn summary(input: &Path, output: Option<&Path>) -> Result<String, String> {
         artifact.commit()
     })();
     result
-        .map(|published| {
-            format!(
+        .map(|published| SummaryOutput {
+            stdout: format!(
                 "Share-safe trace summary created: {}\n",
                 published.final_path.display()
-            )
+            ),
+            durability_warning: published.durability_warning,
         })
         .map_err(|error: std::io::Error| format!("{}: {error}", output.display()))
 }
@@ -3480,6 +3498,47 @@ mod tests {
             )
         );
         assert_eq!(
+            parse_summary_args(&s(&[
+                "trace",
+                "summary",
+                "capture.jsonl",
+                "--output=--output=report.txt",
+            ]))
+            .unwrap(),
+            (
+                PathBuf::from("capture.jsonl"),
+                Some(PathBuf::from("--output=report.txt"))
+            )
+        );
+        assert_eq!(
+            parse_summary_args(&s(&[
+                "trace",
+                "summary",
+                "capture.jsonl",
+                "--output",
+                "--output=report.txt",
+            ]))
+            .unwrap(),
+            (
+                PathBuf::from("capture.jsonl"),
+                Some(PathBuf::from("--output=report.txt"))
+            )
+        );
+        assert_eq!(
+            parse_summary_args(&s(&[
+                "trace",
+                "summary",
+                "capture.jsonl",
+                "--output",
+                "./--output=report.txt",
+            ]))
+            .unwrap(),
+            (
+                PathBuf::from("capture.jsonl"),
+                Some(PathBuf::from("./--output=report.txt"))
+            )
+        );
+        assert_eq!(
             parse_summary_args(&s(&["trace", "summary"])).unwrap_err(),
             "a .jsonl trace path is required"
         );
@@ -3589,8 +3648,16 @@ mod tests {
 
         let confirmation = summary(&input, Some(&output)).unwrap();
         assert!(
-            confirmation.contains("Share-safe trace summary created:"),
-            "{confirmation}"
+            confirmation
+                .stdout
+                .contains("Share-safe trace summary created:"),
+            "{}",
+            confirmation.stdout
+        );
+        assert!(
+            confirmation.durability_warning.is_none(),
+            "0700 parent directory must sync cleanly: {:?}",
+            confirmation.durability_warning
         );
         assert_eq!(
             std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,

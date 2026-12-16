@@ -182,8 +182,15 @@ fn support_report_json_accepts_equals_since_and_rejects_malformed_or_duplicate()
 
     // Malformed, zero, duplicate `--since`, and `--output` must all return
     // `usage-error`, exit 2, empty stderr, and create no files.
-    let bad_cases: [&[&str]; 6] = [
+    let bad_cases: [&[&str]; 7] = [
         &["support-report", "--json", "--since=", "--contract", "1"],
+        &[
+            "support-report",
+            "--json",
+            "--since=--since=10m",
+            "--contract",
+            "1",
+        ],
         &["support-report", "--json", "--since=0m", "--contract", "1"],
         &[
             "support-report",

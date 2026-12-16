@@ -119,7 +119,7 @@ Generate a share-safe, mode-`0600` support report and inspect it before attachin
 irlume support-report
 ```
 
-The default command is read-only and never opens a camera. Pass `--probe` (root-only) only when asked to include one bounded live camera check. If you need machine-readable JSON instead of a text file, run `irlume support-report --json --since=10m` (it writes to stdout; redirect stdout to save a file rather than passing `--output`).
+The default command is read-only and never opens a camera. Pass `--probe` (root-only) only when asked to include one bounded live camera check. If you need machine-readable JSON instead of a text file, run `(umask 077; irlume support-report --json --since=10m > report.json)` (it writes to stdout rather than taking `--output`). Remove any existing `report.json` first: shell redirection preserves an existing file's permissions, so a permissive file would stay readable by other local users.
 
 If a maintainer asks for a bounded diagnostic trace, record it as root and paste only the share-safe summary (never attach the raw `.jsonl` file or `irlume trace explain` output):
 

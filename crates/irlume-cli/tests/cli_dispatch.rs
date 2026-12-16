@@ -1587,3 +1587,96 @@ fn tui_without_a_terminal_reports_failure() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("interactive terminal"));
 }
+
+#[test]
+fn trace_summary_warns_on_stderr_when_parent_sync_fails_while_keeping_success() {
+    use irlume_common::diagnostics::{
+        CategoricalOutcome, OperationClass, OperationId, TraceEventKind, TraceLimits, TraceRecord,
+        TraceWarning, CURRENT_TRACE_SCHEMA_VERSION,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let sb = Sandbox::new("trace-summary-durability-warn");
+    let input = sb.root.join("trace.jsonl");
+    let out_dir = sb.root.join("write-only-parent");
+    std::fs::create_dir(&out_dir).unwrap();
+    let output = out_dir.join("summary.txt");
+
+    let ctrl_id = OperationId::from_bytes([0x00; 16]);
+    let limits = TraceLimits::bounded(60_000);
+    let records = [
+        TraceRecord {
+            trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+            sequence: 0,
+            monotonic_us: 0,
+            utc_unix_ms: 1,
+            operation_id: ctrl_id,
+            operation: OperationClass::Status,
+            event: TraceEventKind::TraceStarted {
+                limits,
+                warning: TraceWarning::PrivilegedDiagnosticOracle,
+            },
+            terminal: false,
+        },
+        TraceRecord {
+            trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+            sequence: 1,
+            monotonic_us: 10_000,
+            utc_unix_ms: 1,
+            operation_id: ctrl_id,
+            operation: OperationClass::Status,
+            event: TraceEventKind::Finished {
+                outcome: CategoricalOutcome::Completed,
+            },
+            terminal: true,
+        },
+    ];
+    let mut bytes = Vec::new();
+    for record in &records {
+        serde_json::to_writer(&mut bytes, record).unwrap();
+        bytes.push(b'\n');
+    }
+    std::fs::write(&input, &bytes).unwrap();
+
+    // Write+search without read (0300): non-root can create/rename inside the
+    // directory, while opening the parent directory O_RDONLY for fsync fails
+    // with EACCES and surfaces SecureArtifact's durability_warning.
+    let _restore = RestoreDirMode(out_dir.clone());
+    std::fs::set_permissions(&out_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+    let (code, stdout, stderr) = run(
+        &mut sb.cmd(&[
+            "trace",
+            "summary",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ]),
+        "trace summary with unsyncable parent dir",
+    );
+    drop(_restore);
+
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("Share-safe trace summary created:"),
+        "expected publication confirmation on stdout: {stdout}"
+    );
+    assert!(output.is_file(), "published summary file must be visible");
+    assert_eq!(
+        std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    if !is_root() {
+        assert!(
+            stderr.contains("irlume trace summary: durability warning:"),
+            "non-root parent fsync EACCES must warn on stderr; got stderr={stderr:?}"
+        );
+    }
+}

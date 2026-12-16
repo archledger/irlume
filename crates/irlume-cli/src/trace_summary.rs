@@ -188,6 +188,7 @@ struct StreamSegment {
     last_continuity_epoch: u64,
     active_ir_true: u64,
     active_ir_classified: u64,
+    contract_ref: Option<usize>,
 }
 
 impl StreamSegment {
@@ -197,6 +198,7 @@ impl StreamSegment {
         dropped_frames: u64,
         continuity_epoch: u64,
         active_ir: Option<bool>,
+        contract_ref: Option<usize>,
     ) -> Self {
         let mut segment = Self {
             samples: 1,
@@ -209,6 +211,7 @@ impl StreamSegment {
             last_continuity_epoch: continuity_epoch,
             active_ir_true: 0,
             active_ir_classified: 0,
+            contract_ref,
         };
         segment.record_active_ir(active_ir);
         segment
@@ -247,7 +250,7 @@ impl StreamSegment {
 struct RoleStreamTracker {
     segments: Vec<StreamSegment>,
     split_next: bool,
-    last_contract: Option<(ExactStreamContract, ExactStreamContract)>,
+    last_contract: Option<(usize, ExactStreamContract, ExactStreamContract)>,
 }
 
 impl RoleStreamTracker {
@@ -257,18 +260,24 @@ impl RoleStreamTracker {
         }
     }
 
+    fn mark_fallback_split(&mut self) {
+        self.mark_split();
+        self.last_contract = None;
+    }
+
     fn observe_contract(
         &mut self,
+        contract_id: usize,
         requested: &ExactStreamContract,
         accepted: &ExactStreamContract,
     ) {
         let changed = match &self.last_contract {
-            Some((prev_req, prev_acc)) => prev_req != requested || prev_acc != accepted,
+            Some((_, prev_req, prev_acc)) => prev_req != requested || prev_acc != accepted,
             None => true,
         };
         if changed {
             self.mark_split();
-            self.last_contract = Some((requested.clone(), accepted.clone()));
+            self.last_contract = Some((contract_id, requested.clone(), accepted.clone()));
         }
     }
 
@@ -291,12 +300,14 @@ impl RoleStreamTracker {
             }
         };
         if needs_new {
+            let contract_ref = self.last_contract.as_ref().map(|(id, _, _)| *id);
             self.segments.push(StreamSegment::new(
                 delivered_fps,
                 min_fps,
                 dropped_frames,
                 continuity_epoch,
                 active_ir,
+                contract_ref,
             ));
             self.split_next = false;
         } else if let Some(last) = self.segments.last_mut() {
@@ -360,6 +371,9 @@ impl RoleStreamTracker {
                     write!(line, ", active_ir=false (0/{})", seg.active_ir_classified).unwrap();
                 }
             }
+            if let Some(contract_id) = seg.contract_ref {
+                write!(line, ", contract [{contract_id}]").unwrap();
+            }
             out.push(line);
         }
     }
@@ -403,12 +417,23 @@ impl OperationAccumulator {
                     format_contract(requested),
                     format_contract(accepted),
                 );
-                if !self.contracts.contains(&line) {
-                    self.contracts.push(line);
-                }
+                let contract_id = match self.contracts.iter().position(|existing| existing == &line)
+                {
+                    Some(idx) => idx + 1,
+                    None => {
+                        self.contracts.push(line);
+                        self.contracts.len()
+                    }
+                };
                 match role {
-                    CameraRoleLabel::Rgb => self.rgb_streams.observe_contract(requested, accepted),
-                    CameraRoleLabel::Ir => self.ir_streams.observe_contract(requested, accepted),
+                    CameraRoleLabel::Rgb => {
+                        self.rgb_streams
+                            .observe_contract(contract_id, requested, accepted);
+                    }
+                    CameraRoleLabel::Ir => {
+                        self.ir_streams
+                            .observe_contract(contract_id, requested, accepted);
+                    }
                 }
             }
             TraceEventKind::RateEvidence {
@@ -536,8 +561,8 @@ impl OperationAccumulator {
             }
             ShareSafeEventKind::CaptureFallback { reason } => {
                 self.fallbacks.push(runtime_violation_name(*reason));
-                self.rgb_streams.mark_split();
-                self.ir_streams.mark_split();
+                self.rgb_streams.mark_fallback_split();
+                self.ir_streams.mark_fallback_split();
             }
             ShareSafeEventKind::QualificationChanged { state, reason } => {
                 let entry = match reason {
@@ -575,11 +600,11 @@ fn render_operation(
     let first_class = operation_records[0].operation;
     let mut seen_finished = false;
     let mut reused_or_mixed = false;
-    let mut acc = OperationAccumulator::default();
 
     for record in operation_records {
         if record.operation != first_class || seen_finished {
             reused_or_mixed = true;
+            break;
         }
         if matches!(
             record.event,
@@ -589,6 +614,24 @@ fn render_operation(
         ) {
             seen_finished = true;
         }
+    }
+
+    if reused_or_mixed {
+        writeln!(
+            output,
+            "Operation {index} (ambiguous) | outcome: omitted (integrity anomaly) | envelope: omitted (integrity anomaly)"
+        )
+        .unwrap();
+        writeln!(
+            output,
+            "  integrity: reused or mixed operation ID; outcome, per-operation aggregates, washout, and timing envelope omitted"
+        )
+        .unwrap();
+        return;
+    }
+
+    let mut acc = OperationAccumulator::default();
+    for record in operation_records {
         acc.absorb(record);
     }
 
@@ -604,9 +647,8 @@ fn render_operation(
     )
     .unwrap();
 
-    let envelope_allowed =
-        !reused_or_mixed && !multiple_finalizations && dropped == 0 && acc.outcome.is_some();
-    if reused_or_mixed || multiple_finalizations {
+    let envelope_allowed = !multiple_finalizations && dropped == 0 && acc.outcome.is_some();
+    if multiple_finalizations {
         writeln!(output, " | envelope: omitted (integrity anomaly)").unwrap();
     } else if dropped > 0 {
         writeln!(output, " | envelope: omitted (events dropped)").unwrap();
@@ -649,13 +691,6 @@ fn render_operation(
         writeln!(output).unwrap();
     }
 
-    if reused_or_mixed {
-        writeln!(
-            output,
-            "  integrity: reused or mixed operation ID; washout and timing envelope omitted"
-        )
-        .unwrap();
-    }
     if multiple_finalizations {
         writeln!(
             output,
@@ -683,8 +718,8 @@ fn render_operation(
     }
     if !acc.contracts.is_empty() {
         writeln!(output, "  contracts:").unwrap();
-        for line in &acc.contracts {
-            writeln!(output, "    {line}").unwrap();
+        for (idx, line) in acc.contracts.iter().enumerate() {
+            writeln!(output, "    [{}] {line}", idx + 1).unwrap();
         }
     }
     if !acc.rate_evidence.is_empty() {
@@ -774,14 +809,12 @@ fn render_operation(
         writeln!(output, "  refusals: {}", items.join(", ")).unwrap();
     }
 
-    if !reused_or_mixed
-        && matches!(
-            first_class,
-            OperationClass::Authentication
-                | OperationClass::Enrollment
-                | OperationClass::Identification
-        )
-    {
+    if matches!(
+        first_class,
+        OperationClass::Authentication
+            | OperationClass::Enrollment
+            | OperationClass::Identification
+    ) {
         if dropped > 0 {
             let observed_above = operation_records
                 .iter()
@@ -2342,5 +2375,433 @@ mod tests {
             "completed envelope must saturate leading-edge start at 0 without underflow:\n{out}"
         );
         assert!(out.contains("QueueWait 0 us"), "{out}");
+    }
+
+    #[test]
+    fn summary_omits_outcome_and_aggregates_for_ambiguous_operation_groups() {
+        let ctrl_id = [0x00; 16];
+        let mixed_id = [0xa1; 16];
+        let post_finish_id = [0xa2; 16];
+        let normal_id = [0xa3; 16];
+        let limits = TraceLimits::bounded(60_000);
+        let rgb_yuyv = contract(640, 480, *b"YUYV", 30);
+
+        let records = vec![
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl_id,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            // Group 1: mixed operation classes sharing one ID. The Enrollment
+            // record's outcome and aggregates must not be printed under Authentication.
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                10_000,
+                mixed_id,
+                OperationClass::Authentication,
+                TraceEventKind::StreamContract {
+                    role: CameraRoleLabel::Rgb,
+                    requested: rgb_yuyv.clone(),
+                    accepted: rgb_yuyv.clone(),
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                2,
+                15_000,
+                mixed_id,
+                OperationClass::Enrollment,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::CameraOpen,
+                    elapsed_us: 1_200,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                3,
+                16_000,
+                mixed_id,
+                OperationClass::Enrollment,
+                TraceEventKind::Emitter {
+                    outcome: EmitterTraceOutcome::Applied,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                4,
+                20_000,
+                mixed_id,
+                OperationClass::Enrollment,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Completed,
+                    },
+                },
+                false,
+            ),
+            // Group 2: same class, but records continue after OperationFinished.
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                5,
+                30_000,
+                post_finish_id,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Failed,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                6,
+                35_000,
+                post_finish_id,
+                OperationClass::Authentication,
+                TraceEventKind::AuthenticationRefusal {
+                    reason: TraceRefusalReason::RgbPadPending,
+                },
+                false,
+            ),
+            // Group 3: ordinary clean operation must still render completely.
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                7,
+                40_000,
+                normal_id,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::QueueWait,
+                    elapsed_us: 500,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                8,
+                45_000,
+                normal_id,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                9,
+                50_000,
+                ctrl_id,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+
+        let out = summarize_records(&records).unwrap();
+        let blocks: Vec<&str> = out.split("\n\n").collect();
+        let op1 = blocks
+            .iter()
+            .find(|block| block.starts_with("Operation 1 "))
+            .expect("Operation 1 block present");
+        let op2 = blocks
+            .iter()
+            .find(|block| block.starts_with("Operation 2 "))
+            .expect("Operation 2 block present");
+        let op3 = blocks
+            .iter()
+            .find(|block| block.starts_with("Operation 3 "))
+            .expect("Operation 3 block present");
+
+        for (label, block) in [("op1", op1), ("op2", op2)] {
+            assert!(
+                block.contains("outcome: omitted (integrity anomaly)"),
+                "{label} must omit single outcome:\n{block}"
+            );
+            assert!(
+                block.contains("integrity: reused or mixed operation ID"),
+                "{label} must keep integrity notice:\n{block}"
+            );
+            for leaked in [
+                "Completed",
+                "Failed",
+                "contracts:",
+                "stages:",
+                "emitter:",
+                "refusals:",
+                "streams:",
+                "ir-washout:",
+            ] {
+                assert!(
+                    !block.contains(leaked),
+                    "{label} must omit mixed outcome/aggregate {leaked:?}:\n{block}"
+                );
+            }
+        }
+        assert!(
+            !op1.contains("Authentication") && !op1.contains("Enrollment"),
+            "mixed-class group must not claim a single operation class:\n{op1}"
+        );
+        assert!(
+            op3.contains("Operation 3 (Authentication) | outcome: Granted"),
+            "ordinary group must stay unchanged:\n{op3}"
+        );
+        assert!(op3.contains("QueueWait 500 us"), "{op3}");
+    }
+
+    #[test]
+    fn summary_distinguishes_contract_return_from_counter_reset_by_segment_contract_ref() {
+        let ctrl_id = [0x00; 16];
+        let op_return = [0xb1; 16];
+        let op_reset = [0xb2; 16];
+        let limits = TraceLimits::bounded(60_000);
+        let rgb_yuyv = contract(640, 480, *b"YUYV", 30);
+        let rgb_mjpg = contract(640, 480, *b"MJPG", 30);
+
+        // Case 1: RGB YUYV -> MJPG -> YUYV (returns to contract [1]).
+        let return_trace = vec![
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl_id,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                10_000,
+                op_return,
+                OperationClass::Authentication,
+                TraceEventKind::StreamContract {
+                    role: CameraRoleLabel::Rgb,
+                    requested: rgb_yuyv.clone(),
+                    accepted: rgb_yuyv.clone(),
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                2,
+                15_000,
+                op_return,
+                OperationClass::Authentication,
+                stream_ev(CameraRoleLabel::Rgb, (15, 2), (15, 2), 0, 0, None),
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                3,
+                20_000,
+                op_return,
+                OperationClass::Authentication,
+                TraceEventKind::StreamContract {
+                    role: CameraRoleLabel::Rgb,
+                    requested: rgb_mjpg.clone(),
+                    accepted: rgb_mjpg.clone(),
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                4,
+                25_000,
+                op_return,
+                OperationClass::Authentication,
+                stream_ev(CameraRoleLabel::Rgb, (30, 1), (15, 2), 2, 0, None),
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                5,
+                30_000,
+                op_return,
+                OperationClass::Authentication,
+                TraceEventKind::StreamContract {
+                    role: CameraRoleLabel::Rgb,
+                    requested: rgb_yuyv.clone(),
+                    accepted: rgb_yuyv.clone(),
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                6,
+                35_000,
+                op_return,
+                OperationClass::Authentication,
+                stream_ev(CameraRoleLabel::Rgb, (15, 2), (15, 2), 0, 0, None),
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                7,
+                40_000,
+                op_return,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                8,
+                45_000,
+                ctrl_id,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+
+        // Case 2: RGB YUYV -> MJPG -> counter reset under MJPG (stays on contract [2]).
+        let reset_trace = vec![
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl_id,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                10_000,
+                op_reset,
+                OperationClass::Authentication,
+                TraceEventKind::StreamContract {
+                    role: CameraRoleLabel::Rgb,
+                    requested: rgb_yuyv.clone(),
+                    accepted: rgb_yuyv,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                2,
+                15_000,
+                op_reset,
+                OperationClass::Authentication,
+                stream_ev(CameraRoleLabel::Rgb, (15, 2), (15, 2), 0, 0, None),
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                3,
+                20_000,
+                op_reset,
+                OperationClass::Authentication,
+                TraceEventKind::StreamContract {
+                    role: CameraRoleLabel::Rgb,
+                    requested: rgb_mjpg.clone(),
+                    accepted: rgb_mjpg,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                4,
+                25_000,
+                op_reset,
+                OperationClass::Authentication,
+                stream_ev(CameraRoleLabel::Rgb, (30, 1), (15, 2), 2, 0, None),
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                5,
+                35_000,
+                op_reset,
+                OperationClass::Authentication,
+                stream_ev(CameraRoleLabel::Rgb, (15, 2), (15, 2), 0, 0, None),
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                6,
+                40_000,
+                op_reset,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                7,
+                45_000,
+                ctrl_id,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+
+        let out_return = summarize_records(&return_trace).unwrap();
+        let out_reset = summarize_records(&reset_trace).unwrap();
+
+        assert!(
+            out_return.contains("[1] rgb: requested 640x480 YUYV"),
+            "{out_return}"
+        );
+        assert!(
+            out_return.contains("[2] rgb: requested 640x480 MJPG"),
+            "{out_return}"
+        );
+        assert!(
+            out_return
+                .contains("rgb [1]: 7.50 fps delivered (min 7.50 fps), drops 0, contract [1]"),
+            "{out_return}"
+        );
+        assert!(
+            out_return
+                .contains("rgb [2]: 30.00 fps delivered (min 7.50 fps), drops 2, contract [2]"),
+            "{out_return}"
+        );
+        assert!(
+            out_return
+                .contains("rgb [3]: 7.50 fps delivered (min 7.50 fps), drops 0, contract [1]"),
+            "returning to YUYV must point segment 3 at contract [1]:\n{out_return}"
+        );
+        assert!(
+            out_reset.contains("rgb [3]: 7.50 fps delivered (min 7.50 fps), drops 0, contract [2]"),
+            "counter reset under MJPG must keep segment 3 on contract [2]:\n{out_reset}"
+        );
     }
 }

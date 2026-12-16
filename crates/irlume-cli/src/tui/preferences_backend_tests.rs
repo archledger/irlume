@@ -1641,7 +1641,7 @@ fn preferences_daemon_state_drives_rendering_and_keyboard_mouse_toggles() {
         assert!(text.contains("daemon observed"), "{text}");
         assert!(row_with(&text, "IR-only:").contains("ON"), "{text}");
         assert!(row_with(&text, "Hands-free:").contains("ON"), "{text}");
-        assert!(text.contains("ON · ENFORCING"), "{text}");
+        assert!(text.contains("[ ● ON ] · ENFORCING"), "{text}");
         if mouse {
             click_text(&mut app, "[o] turn IR-only off");
         } else {

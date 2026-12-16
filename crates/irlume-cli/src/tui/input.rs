@@ -16,8 +16,11 @@ impl App {
     }
 
     pub(super) fn on_key(&mut self, code: KeyCode) {
-        // A key between two clicks ends a double click.
+        // A key between two clicks ends a double click and clears pointer hover.
         self.repair_click = None;
+        self.action_click = None;
+        self.pointer = None;
+        self.dialog_lock_hint = false;
         if matches!(code, KeyCode::Enter | KeyCode::Esc)
             && self.enrollment_result_is_exposed()
             && self.enrollment_result.take().is_some()
@@ -240,9 +243,16 @@ impl App {
                         use zeroize::Zeroize;
                         buf.zeroize();
                     }
+                    self.input_reveal = false;
                     self.input = None;
                 }
-                KeyCode::Enter => self.submit_input(),
+                KeyCode::Tab if pending.masked() => {
+                    self.input_reveal = !self.input_reveal;
+                }
+                KeyCode::Enter => {
+                    self.input_reveal = false;
+                    self.submit_input();
+                }
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -399,13 +409,19 @@ impl App {
             KeyCode::Char('v') => {
                 self.advanced = !self.advanced;
                 self.recompute_visible();
-                self.log(
-                    '·',
+                let msg = if self.advanced {
+                    "technical tools shown ([v] to simplify)"
+                } else {
+                    "technical tools hidden ([v] to show)"
+                };
+                self.log('·', msg);
+                self.show_toast(
                     if self.advanced {
-                        "technical tools shown ([v] to simplify)"
+                        "Advanced tools shown (v to simplify)"
                     } else {
-                        "technical tools hidden ([v] to show)"
+                        "Technical tools hidden (v to show)"
                     },
+                    false,
                 );
             }
             KeyCode::Tab | KeyCode::Right => self.step(1),
@@ -1490,6 +1506,7 @@ impl App {
     }
 
     pub(super) fn submit_input(&mut self) {
+        self.input_reveal = false;
         let Some((_, buf, pending)) = self.input.take() else {
             return;
         };
@@ -1748,6 +1765,48 @@ impl App {
         self.enrollment_result = None;
     }
 
+    /// Handle bracketed paste (`Event::Paste`) into active text fields while
+    /// respecting overlay/flow priority, stripping control characters, and
+    /// bounding length.
+    pub(super) fn on_paste(&mut self, text: &str) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Some((_, buf, _)) = self.input.as_mut() {
+            self.pointer = None;
+            self.dialog_lock_hint = false;
+            for c in text.chars().filter(|c| !c.is_control()) {
+                if buf.chars().count() >= 512 {
+                    break;
+                }
+                buf.push(c);
+            }
+            return;
+        }
+        if self.dialog_open()
+            || self.activity_history_open
+            || self.sections.is_some()
+            || self.enroll.is_some()
+            || self.op.is_some()
+        {
+            return;
+        }
+        if let Some((query, selected)) = self.more_actions.as_mut() {
+            self.pointer = None;
+            let mut changed = false;
+            for c in text.chars().filter(|c| !c.is_control()) {
+                if query.len() + c.len_utf8() > 128 {
+                    break;
+                }
+                query.push(c);
+                changed = true;
+            }
+            if changed {
+                *selected = 0;
+            }
+        }
+    }
+
     pub(super) fn on_scroll(&mut self, col: u16, row: u16, area: Rect, direction: i32) {
         if self.activity_history_open && !self.dialog_open() {
             self.activity.scroll(if direction < 0 {
@@ -1848,6 +1907,7 @@ impl App {
     /// screen are ignored.
     pub(super) fn on_click(&mut self, col: u16, row: u16, area: Rect) {
         let last_click = self.repair_click.take();
+        let last_action_click = self.action_click.take();
         if self.activity_history_open && !self.dialog_open() {
             let key = self
                 .click_targets
@@ -1866,8 +1926,9 @@ impl App {
             }
             return;
         }
-        // Only the top overlay registers targets; background clicks never
-        // dismiss a warning, approve an action or navigate behind a dialog.
+        // Only the top overlay registers targets; safety-locked modals never
+        // dismiss or act behind the backdrop, while non-destructive overlays
+        // (`?`, `F2`, `F3`, `F4`) dismiss cleanly on outside backdrop click.
         if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
             let target = self
                 .click_targets
@@ -1875,11 +1936,39 @@ impl App {
                 .iter()
                 .find_map(|(r, c)| r.contains((col, row).into()).then_some(*c));
             match target {
-                Some(Click::DialogKey(key)) => self.on_key(key),
+                Some(Click::DialogKey(key)) => {
+                    self.dialog_lock_hint = false;
+                    self.on_key(key);
+                }
+                Some(Click::ToggleInputReveal) => {
+                    if self.input.as_ref().is_some_and(|(_, _, p)| p.masked()) {
+                        self.input_reveal = !self.input_reveal;
+                        self.dialog_lock_hint = false;
+                    }
+                }
+                Some(Click::ScrollDialog(pos)) if self.dialog_open() => {
+                    let (_, max) = self.dialog_view.get();
+                    self.dialog_scroll.set(pos.min(max));
+                    self.dialog_lock_hint = false;
+                }
                 Some(Click::ActionRow(index)) => {
-                    if let Some((query, selected)) = self.more_actions.as_mut() {
-                        if index < actions::matching(query).len() {
+                    let is_double_click = last_action_click.is_some_and(|(prev, at)| {
+                        prev == index
+                            && self.now().saturating_duration_since(at)
+                                <= Duration::from_millis(DOUBLE_CLICK_MS)
+                    });
+                    let matches_len = self
+                        .more_actions
+                        .as_ref()
+                        .map_or(0, |(query, _)| actions::matching(query).len());
+                    if index < matches_len {
+                        if let Some((_, selected)) = self.more_actions.as_mut() {
                             *selected = index;
+                        }
+                        if is_double_click {
+                            self.on_key(KeyCode::Enter);
+                        } else {
+                            self.action_click = Some((index, self.now()));
                         }
                     }
                 }
@@ -1889,8 +1978,30 @@ impl App {
                         self.enter_screen(screen);
                     }
                 }
-                _ => {}
+                _ => {
+                    let outside = self
+                        .overlay_rect
+                        .get()
+                        .is_some_and(|rect| !rect.contains((col, row).into()));
+                    if outside && self.dismissible_overlay_open() {
+                        self.action_click = None;
+                        self.on_key(KeyCode::Esc);
+                    } else if outside && self.blocking_modal_open() {
+                        self.dialog_lock_hint = true;
+                    }
+                }
             }
+            return;
+        }
+        // Floating toast close button consumes its click before falling through
+        // to page or activity controls.
+        let toast_dismiss = self
+            .click_targets
+            .borrow()
+            .iter()
+            .any(|(r, c)| matches!(c, Click::DismissToast) && r.contains((col, row).into()));
+        if toast_dismiss {
+            self.toast = None;
             return;
         }
         // Activity remains usable while a camera/daemon operation owns normal
@@ -1980,7 +2091,21 @@ impl App {
             }
             match c {
                 Click::Key(kc) => self.on_key(kc),
-                Click::DialogKey(_) | Click::ActionRow(_) | Click::SectionRow(_) => {}
+                Click::DialogKey(_)
+                | Click::ActionRow(_)
+                | Click::SectionRow(_)
+                | Click::ToggleInputReveal
+                | Click::ScrollDialog(_) => {}
+                Click::DismissToast => {
+                    self.toast = None;
+                }
+                Click::ScrollPage(pos) => {
+                    let (screen, bounds, _, max) = self.page_view.get();
+                    if screen == self.screen && max > 0 {
+                        self.page_view.set((screen, bounds, pos.min(max), max));
+                        self.action_reveal.set(false);
+                    }
+                }
                 Click::Hub(i) => {
                     if let Some((_, _, target)) = self.hub_rows().get(i).copied() {
                         self.hub_sel = i;

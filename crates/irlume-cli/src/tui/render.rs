@@ -20,15 +20,26 @@ impl App {
     pub(super) fn draw_more_actions(&self, f: &mut Frame, query: &str, selected: usize) {
         self.click_targets.borrow_mut().clear();
         let rect = Self::more_actions_rect(f.area());
+        self.overlay_rect.set(Some(rect));
         dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
+        let close_rect = Self::corner_close_rect(rect);
+        let close_style = if close_rect.is_some_and(|r| self.is_hovered(r)) {
+            button_hover_style()
+        } else {
+            Style::new().fg(th().accent)
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(" More actions ")
+            .title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned())
             .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(Style::new().fg(th().accent));
         let inner = block.inner(rect);
         f.render_widget(block, rect);
+        if let Some(cr) = close_rect {
+            self.hit(cr, Click::DialogKey(KeyCode::Esc));
+        }
         let rows = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(1),
@@ -38,7 +49,7 @@ impl App {
         .split(inner);
         f.render_widget(
             Paragraph::new(format!(
-                "Search: {query}▏\nType to filter; click or arrows select; Open continues"
+                "Search: {query}▏\nType to filter; click selects, double-click or Open runs"
             )),
             rows[0],
         );
@@ -59,10 +70,12 @@ impl App {
             }
             let button_w = u16::try_from(Line::raw(label).width()).unwrap_or(u16::MAX);
             let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
-            f.render_widget(
-                Paragraph::new(label).style(dialog_button_style(idx, button_count)),
-                button,
-            );
+            let style = if self.is_hovered(button) {
+                button_hover_style()
+            } else {
+                dialog_button_style(idx, button_count)
+            };
+            f.render_widget(Paragraph::new(label).style(style), button);
             self.hit(button, Click::DialogKey(key));
         }
         if matches.is_empty() {
@@ -72,22 +85,45 @@ impl App {
             );
             return;
         }
-        let items: Vec<_> = matches.iter().map(|a| ListItem::new(a.label)).collect();
         let mut state = ListState::default().with_selected(Some(selected));
-        f.render_stateful_widget(
-            List::new(items)
-                .highlight_style(selected_style())
-                .highlight_symbol("› "),
-            rows[1],
-            &mut state,
-        );
-        for (row, index) in (state.offset()..matches.len())
+        // Compute visible scroll offset first so hovered inactive rows highlight cleanly.
+        let preview_items: Vec<_> = matches.iter().map(|a| ListItem::new(a.label)).collect();
+        let list_widget = List::new(preview_items)
+            .highlight_style(selected_style())
+            .highlight_symbol("› ");
+        f.render_stateful_widget(list_widget, rows[1], &mut state);
+        let offset = state.offset();
+        let mut hovered_row = None;
+        for (row, index) in (offset..matches.len())
             .take(rows[1].height as usize)
             .enumerate()
         {
-            self.hit(
-                Rect::new(rows[1].x, rows[1].y + row as u16, rows[1].width, 1),
-                Click::ActionRow(index),
+            let row_rect = Rect::new(rows[1].x, rows[1].y + row as u16, rows[1].width, 1);
+            if index != selected && self.is_hovered(row_rect) {
+                hovered_row = Some(index);
+            }
+            self.hit(row_rect, Click::ActionRow(index));
+        }
+        if let Some(hov) = hovered_row {
+            let items: Vec<_> = matches
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    if i == hov {
+                        ListItem::new(Span::styled(a.label, hover_style()))
+                    } else {
+                        ListItem::new(a.label)
+                    }
+                })
+                .collect();
+            let mut state2 = ListState::default().with_selected(Some(selected));
+            *state2.offset_mut() = offset;
+            f.render_stateful_widget(
+                List::new(items)
+                    .highlight_style(selected_style())
+                    .highlight_symbol("› "),
+                rows[1],
+                &mut state2,
             );
         }
         if let Some(action) = matches.get(selected) {
@@ -112,26 +148,38 @@ impl App {
     pub(super) fn draw_sections(&self, f: &mut Frame, selected: usize) {
         self.click_targets.borrow_mut().clear();
         let rect = Self::sections_rect(f.area());
+        self.overlay_rect.set(Some(rect));
         dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
+        let close_rect = Self::corner_close_rect(rect);
+        let close_style = if close_rect.is_some_and(|r| self.is_hovered(r)) {
+            button_hover_style()
+        } else {
+            Style::new().fg(th().accent)
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(" Choose section ")
+            .title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned())
             .border_style(Style::new().fg(th().accent));
         let inner = block.inner(rect);
         f.render_widget(block, rect);
+        if let Some(cr) = close_rect {
+            self.hit(cr, Click::DialogKey(KeyCode::Esc));
+        }
         let [list, controls] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+        let format_row = |&screen: &usize| {
+            let mark = if screen == self.screen { "●" } else { " " };
+            let digit = section_digit(screen)
+                .map(|d| format!("{d}  "))
+                .unwrap_or_else(|| "   ".into());
+            format!("{mark} {digit}{}", SCREENS[screen])
+        };
         let items = self
             .visible
             .iter()
-            .map(|&screen| {
-                let mark = if screen == self.screen { "●" } else { " " };
-                let digit = section_digit(screen)
-                    .map(|d| format!("{d}  "))
-                    .unwrap_or_else(|| "   ".into());
-                ListItem::new(format!("{mark} {digit}{}", SCREENS[screen]))
-            })
+            .map(|s| ListItem::new(format_row(s)))
             .collect::<Vec<_>>();
         let mut state = ListState::default().with_selected(Some(selected));
         f.render_stateful_widget(
@@ -141,13 +189,40 @@ impl App {
             list,
             &mut state,
         );
-        for (row, index) in (state.offset()..self.visible.len())
+        let offset = state.offset();
+        let mut hovered_row = None;
+        for (row, index) in (offset..self.visible.len())
             .take(list.height as usize)
             .enumerate()
         {
-            self.hit(
-                Rect::new(list.x, list.y + row as u16, list.width, 1),
-                Click::SectionRow(index),
+            let row_rect = Rect::new(list.x, list.y + row as u16, list.width, 1);
+            if index != selected && self.is_hovered(row_rect) {
+                hovered_row = Some(index);
+            }
+            self.hit(row_rect, Click::SectionRow(index));
+        }
+        if let Some(hov) = hovered_row {
+            let items = self
+                .visible
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let text = format_row(s);
+                    if i == hov {
+                        ListItem::new(Span::styled(text, hover_style()))
+                    } else {
+                        ListItem::new(text)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let mut state2 = ListState::default().with_selected(Some(selected));
+            *state2.offset_mut() = offset;
+            f.render_stateful_widget(
+                List::new(items)
+                    .highlight_style(selected_style())
+                    .highlight_symbol("› "),
+                list,
+                &mut state2,
             );
         }
         let [close, open] =
@@ -162,10 +237,12 @@ impl App {
         {
             let button_w = u16::try_from(Line::raw(label).width()).unwrap_or(u16::MAX);
             let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
-            f.render_widget(
-                Paragraph::new(label).style(dialog_button_style(idx, 2)),
-                button,
-            );
+            let style = if self.is_hovered(button) {
+                button_hover_style()
+            } else {
+                dialog_button_style(idx, 2)
+            };
+            f.render_widget(Paragraph::new(label).style(style), button);
             self.hit(button, Click::DialogKey(key));
         }
     }
@@ -221,6 +298,7 @@ impl App {
 
     pub(super) fn draw(&self, f: &mut Frame) {
         self.click_targets.borrow_mut().clear();
+        self.overlay_rect.set(None);
         if self.activity_history_open && !self.dialog_open() {
             self.draw_activity_history(f);
             return;
@@ -248,10 +326,15 @@ impl App {
         }
         self.draw_activity(f, activity);
         self.draw_footer(f, footer);
+        let has_overlay =
+            self.dialog_open() || self.more_actions.is_some() || self.sections.is_some();
+        if !has_overlay {
+            self.draw_toast(f, footer);
+        }
         if let Some(err) = &self.error {
             self.error_modal(f, err);
         } else if let Some((prompt, buf, pending)) = &self.input {
-            let shown = if pending.masked() {
+            let shown = if pending.masked() && !self.input_reveal {
                 "•".repeat(buf.chars().count())
             } else {
                 buf.clone()
@@ -259,15 +342,33 @@ impl App {
             // Prompt in the wrapping body (a long name/prompt would truncate as a
             // border title); the typed field on its own line below it.
             let prompt = self.webcam_setup_copy(matches!(pending, Pending::EnrollName), prompt);
-            self.modal(
-                f,
-                "Input",
-                &format!("{prompt}\n\n{shown}▏"),
-                &[
-                    ("[Esc] Cancel", KeyCode::Esc),
-                    ("[Enter] Continue", KeyCode::Enter),
-                ],
-            );
+            if pending.masked() {
+                let toggle_label = if self.input_reveal {
+                    "[Tab] Hide"
+                } else {
+                    "[Tab] Show"
+                };
+                self.modal_with_clicks(
+                    f,
+                    "Input",
+                    &format!("{prompt}\n\n{shown}▏"),
+                    &[
+                        ("[Esc] Cancel", Click::DialogKey(KeyCode::Esc)),
+                        (toggle_label, Click::ToggleInputReveal),
+                        ("[Enter] Continue", Click::DialogKey(KeyCode::Enter)),
+                    ],
+                );
+            } else {
+                self.modal(
+                    f,
+                    "Input",
+                    &format!("{prompt}\n\n{shown}▏"),
+                    &[
+                        ("[Esc] Cancel", KeyCode::Esc),
+                        ("[Enter] Continue", KeyCode::Enter),
+                    ],
+                );
+            }
         } else if let Some((what, verb, act)) = &self.confirm {
             // Question in the body so a long target name isn't clipped by the
             // single-line border title.
@@ -499,10 +600,25 @@ impl App {
     }
 
     pub(super) fn draw_sidebar(&self, f: &mut Frame, area: Rect) {
+        let blk = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().dim());
+        let inner = blk.inner(area);
+        let offset = self.sidebar_offset(inner.height);
+        let overlay_open = self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.activity_history_open;
+        let hovered_idx = (!overlay_open)
+            .then_some(self.pointer)
+            .flatten()
+            .filter(|&(col, row)| inner.contains((col, row).into()))
+            .map(|(_, row)| usize::from(row.saturating_sub(inner.y)) + offset);
         let lines: Vec<Line> = self
             .sidebar_rows()
             .into_iter()
-            .map(|r| match r {
+            .enumerate()
+            .map(|(idx, r)| match r {
                 SidebarRow::Blank => Line::raw(""),
                 SidebarRow::Group(name) => Line::from(Span::styled(
                     format!(" {name}"),
@@ -525,17 +641,18 @@ impl App {
                     let prefix = section_digit(s)
                         .map(|d| format!("  {d} "))
                         .unwrap_or_else(|| "  ".into());
+                    let style = if hovered_idx == Some(idx) {
+                        hover_style()
+                    } else {
+                        Style::new().dim()
+                    };
                     Line::from(Span::styled(
                         format!("{prefix}{}", self.sidebar_nav_label(s)),
-                        Style::new().dim(),
+                        style,
                     ))
                 }
             })
             .collect();
-        let blk = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().dim());
-        let offset = self.sidebar_offset(blk.inner(area).height);
         f.render_widget(
             Paragraph::new(lines).scroll((offset as u16, 0)).block(blk),
             area,
@@ -693,7 +810,19 @@ impl App {
                 .right_aligned(),
             account_area,
         );
-        f.render_widget(Paragraph::new(exit_span), exit);
+        let overlay_open = self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.activity_history_open;
+        let exit_style = if !overlay_open && self.is_hovered(exit) {
+            button_hover_style()
+        } else {
+            th().chip
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(" ✕ Exit (q) ", exit_style)),
+            exit,
+        );
         self.hit(exit, Click::Key(KeyCode::Char('q')));
     }
 
@@ -838,6 +967,9 @@ impl App {
                 area,
             );
         }
+        if screen == self.screen && max > 0 {
+            self.draw_vertical_scrollbar(f, area, scroll, max, Click::ScrollPage);
+        }
     }
 
     pub(super) fn draw_action_paragraph(
@@ -930,6 +1062,10 @@ impl App {
             }
         }
         self.page_view.set((self.screen, area, scroll, max));
+        let overlay_open = self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.activity_history_open;
         let mut offset = 0u16;
         for (index, (line, height)) in lines.into_iter().zip(heights).enumerate() {
             let end = offset.saturating_add(height);
@@ -942,7 +1078,7 @@ impl App {
                     area.width,
                     height.saturating_sub(skipped).min(area.bottom() - y),
                 );
-                let line = match focused.filter(|target| target.line == index) {
+                let mut line = match focused.filter(|target| target.line == index) {
                     // A row of several actions highlights only the focused
                     // action's cells.
                     Some(PageTarget {
@@ -952,29 +1088,41 @@ impl App {
                     Some(_) => line.style(selected_style()),
                     None => line,
                 };
+                let is_focused_line = focused.is_some_and(|t| t.line == index);
+                for target in targets.iter().filter(|target| target.line == index) {
+                    match target.columns {
+                        None => {
+                            if !overlay_open && !is_focused_line && self.is_hovered(rect) {
+                                line = line.style(hover_style());
+                            }
+                            self.hit(rect, target.click);
+                        }
+                        // Cells are exact on a line drawn as one row, which
+                        // `push_action_row` keeps its shared rows to.
+                        Some((start, end)) if height == 1 && start < area.width => {
+                            let target_rect = Rect::new(
+                                area.x.saturating_add(start),
+                                rect.y,
+                                end.min(area.width).saturating_sub(start),
+                                1,
+                            );
+                            let same_focused_cols = focused.is_some_and(|t| {
+                                t.line == index && t.columns == Some((start, end))
+                            });
+                            if !overlay_open && !same_focused_cols && self.is_hovered(target_rect) {
+                                line = highlight_columns_style(line, (start, end), hover_style());
+                            }
+                            self.hit(target_rect, target.click);
+                        }
+                        Some(_) => {}
+                    }
+                }
                 f.render_widget(
                     Paragraph::new(line)
                         .wrap(Wrap { trim: false })
                         .scroll((skipped, 0)),
                     rect,
                 );
-                for target in targets.iter().filter(|target| target.line == index) {
-                    match target.columns {
-                        None => self.hit(rect, target.click),
-                        // Cells are exact on a line drawn as one row, which
-                        // `push_action_row` keeps its shared rows to.
-                        Some((start, end)) if height == 1 && start < area.width => self.hit(
-                            Rect::new(
-                                area.x.saturating_add(start),
-                                rect.y,
-                                end.min(area.width).saturating_sub(start),
-                                1,
-                            ),
-                            target.click,
-                        ),
-                        Some(_) => {}
-                    }
-                }
             }
             offset = end;
         }
@@ -1070,8 +1218,18 @@ impl App {
                 .iter()
                 .find(|(row, _)| *row == index)
                 .map(|(_, key)| *key);
+            let overlay_open = self.dialog_open()
+                || self.more_actions.is_some()
+                || self.sections.is_some()
+                || self.activity_history_open;
             let line = if key.is_some() && key == focused_key {
                 line.style(selected_style())
+            } else if key.is_some()
+                && rect.height == height
+                && !overlay_open
+                && self.is_hovered(rect)
+            {
+                line.style(hover_style())
             } else {
                 line
             };
@@ -1174,18 +1332,32 @@ impl App {
 
     pub(super) fn draw_activity_history(&self, f: &mut Frame) {
         let area = f.area();
+        self.overlay_rect.set(Some(area));
         f.render_widget(Clear, area);
+        let close_rect = Self::corner_close_rect(area);
+        let close_style = if close_rect.is_some_and(|r| self.is_hovered(r)) {
+            button_hover_style()
+        } else {
+            Style::new().fg(th().accent)
+        };
         let block = Block::bordered()
             .title(" Session history · [F4] Current status ")
+            .title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned())
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(th().accent));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        if let Some(cr) = close_rect {
+            self.hit(cr, Click::DialogKey(KeyCode::Esc));
+        }
+        let f4_right = close_rect
+            .map_or(area.right().saturating_sub(1), |cr| cr.x)
+            .saturating_sub(area.x.saturating_add(1));
         self.hit(
             Rect::new(
                 area.x.saturating_add(1),
                 area.y,
-                area.width.saturating_sub(2),
+                f4_right,
                 u16::from(area.height > 0),
             ),
             Click::DialogKey(KeyCode::F(4)),
@@ -1378,6 +1550,10 @@ impl App {
         }
         controls.extend(fixed);
         f.render_widget(block, area);
+        let overlay_open = self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.activity_history_open;
         let mut x = inner.x;
         for (line, key) in controls {
             let width =
@@ -1386,6 +1562,11 @@ impl App {
                 break;
             }
             let rect = Rect::new(x, inner.y, width, 1);
+            let line = if !overlay_open && self.is_hovered(rect) {
+                line.style(hover_style())
+            } else {
+                line
+            };
             f.render_widget(Paragraph::new(line), rect);
             self.hit(rect, Click::Key(key));
             x = x.saturating_add(width);
@@ -1399,8 +1580,24 @@ impl App {
         body: &str,
         buttons: &[(&str, KeyCode)],
     ) {
+        let mapped: Vec<(&str, Click)> = buttons
+            .iter()
+            .map(|&(label, key)| (label, Click::DialogKey(key)))
+            .collect();
+        self.modal_with_clicks(f, title, body, &mapped);
+    }
+
+    pub(super) fn modal_with_clicks(
+        &self,
+        f: &mut Frame,
+        title: &str,
+        body: &str,
+        buttons: &[(&str, Click)],
+    ) {
         self.click_targets.borrow_mut().clear();
         let area = f.area();
+        let dismissible = !self.blocking_modal_open();
+        let show_lock_hint = !dismissible && self.dialog_lock_hint;
         let w = area.width.saturating_sub(4).clamp(20, 72).min(area.width);
         // Grow the box to fit the wrapped body so a long message never clips,
         // on any terminal width; borders + 1-col horizontal padding = 4 chars.
@@ -1412,7 +1609,12 @@ impl App {
         // Cap the floor by what the frame actually has, so a tiny frame gets a
         // cramped box instead of a crash.
         let max_h = area.height.max(1);
-        let controls = if buttons.is_empty() { 0 } else { 2 };
+        let extra_hint = u16::from(show_lock_hint);
+        let controls = if buttons.is_empty() {
+            extra_hint
+        } else {
+            2 + extra_hint
+        };
         let h = lines
             .saturating_add(2 + controls)
             .clamp(3.min(max_h), max_h);
@@ -1422,9 +1624,11 @@ impl App {
             width: w,
             height: h,
         };
+        self.overlay_rect.set(Some(rect));
         dim_backdrop(f, rect);
         f.render_widget(Clear, rect);
-        let blk = Block::bordered()
+        let close_rect = dismissible.then(|| Self::corner_close_rect(rect)).flatten();
+        let mut blk = Block::bordered()
             .title(format!(" {title} "))
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(if title == "⚠ Problem" {
@@ -1433,11 +1637,22 @@ impl App {
                 th().accent
             }))
             .padding(ratatui::widgets::Padding::horizontal(1));
+        if let Some(cr) = close_rect {
+            let close_style = if self.is_hovered(cr) {
+                button_hover_style()
+            } else {
+                Style::new().fg(th().accent)
+            };
+            blk = blk.title_top(Line::from(Span::styled(" [×] ", close_style)).right_aligned());
+        }
         let inner = blk.inner(rect);
         f.render_widget(blk, rect);
-        let [body_area, _, button_area] = Layout::vertical([
+        if let Some(cr) = close_rect {
+            self.hit(cr, Click::DialogKey(KeyCode::Esc));
+        }
+        let [body_area, hint_area, button_area] = Layout::vertical([
             Constraint::Min(0),
-            Constraint::Length(controls.saturating_sub(1)),
+            Constraint::Length(controls.saturating_sub(u16::from(!buttons.is_empty()))),
             Constraint::Length(u16::from(!buttons.is_empty())),
         ])
         .areas(inner);
@@ -1452,6 +1667,16 @@ impl App {
             body_area,
         );
         if max_scroll > 0 {
+            self.draw_vertical_scrollbar(f, rect, scroll, max_scroll, Click::ScrollDialog);
+        }
+        if show_lock_hint && hint_area.height > 0 {
+            let hint_rect = Rect::new(hint_area.x, hint_area.y, hint_area.width, 1);
+            f.render_widget(
+                Paragraph::new("Choose a button or press Esc (background clicks locked)")
+                    .style(Style::new().fg(th().warn)),
+                hint_rect,
+            );
+        } else if max_scroll > 0 {
             let hint = Rect::new(inner.x, button_area.y.saturating_sub(1), inner.width, 1)
                 .intersection(inner);
             f.render_widget(
@@ -1459,21 +1684,115 @@ impl App {
                 hint,
             );
         }
-        let cells = Layout::horizontal(
-            buttons
-                .iter()
-                .map(|_| Constraint::Ratio(1, buttons.len() as u32)),
-        )
-        .split(button_area);
-        for (idx, ((label, key), cell)) in buttons.iter().zip(cells.iter()).enumerate() {
-            let button_w = u16::try_from(Line::raw(*label).width()).unwrap_or(u16::MAX);
-            let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
-            f.render_widget(
-                Paragraph::new(*label).style(dialog_button_style(idx, buttons.len())),
-                button,
-            );
-            self.hit(button, Click::DialogKey(*key));
+        if !buttons.is_empty() {
+            let cells = Layout::horizontal(
+                buttons
+                    .iter()
+                    .map(|_| Constraint::Ratio(1, buttons.len() as u32)),
+            )
+            .split(button_area);
+            for (idx, ((label, click), cell)) in buttons.iter().zip(cells.iter()).enumerate() {
+                let button_w = u16::try_from(Line::raw(*label).width()).unwrap_or(u16::MAX);
+                let button = Rect::new(cell.x, cell.y, cell.width.min(button_w), cell.height);
+                let style = if self.is_hovered(button) {
+                    button_hover_style()
+                } else {
+                    dialog_button_style(idx, buttons.len())
+                };
+                f.render_widget(Paragraph::new(*label).style(style), button);
+                self.hit(button, *click);
+            }
         }
+    }
+
+    /// Top-right border rectangle for an overlay's ` [×] ` close button.
+    pub(super) fn corner_close_rect(rect: Rect) -> Option<Rect> {
+        if rect.height == 0 || rect.width < 8 {
+            return None;
+        }
+        Some(Rect::new(rect.right().saturating_sub(6), rect.y, 5, 1))
+    }
+
+    /// Render a vertical scrollbar on the right border of `frame_rect` and
+    /// register clickable track rows mapping proportionally onto `0..=max`.
+    pub(super) fn draw_vertical_scrollbar<F>(
+        &self,
+        f: &mut Frame,
+        frame_rect: Rect,
+        scroll: u16,
+        max: u16,
+        make_click: F,
+    ) where
+        F: Fn(u16) -> Click,
+    {
+        if max == 0 || frame_rect.width < 2 || frame_rect.height < 3 {
+            return;
+        }
+        let track = Rect::new(
+            frame_rect.right().saturating_sub(1),
+            frame_rect.y.saturating_add(1),
+            1,
+            frame_rect.height.saturating_sub(2),
+        );
+        let mut state =
+            ScrollbarState::new(usize::from(max).saturating_add(1)).position(usize::from(scroll));
+        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .thumb_symbol("█")
+            .thumb_style(Style::new().fg(th().accent))
+            .track_style(Style::new().dim());
+        f.render_stateful_widget(bar, track, &mut state);
+        let h = track.height;
+        for row in 0..h {
+            let target = if h <= 1 {
+                0
+            } else {
+                ((u32::from(row) * u32::from(max)) / u32::from(h - 1)) as u16
+            };
+            self.hit(Rect::new(track.x, track.y + row, 1, 1), make_click(target));
+        }
+    }
+
+    /// Floating non-blocking status toast above the bottom-right footer.
+    pub(super) fn draw_toast(&self, f: &mut Frame, footer: Rect) {
+        let Some((msg, is_error)) = self.active_toast() else {
+            return;
+        };
+        let area = f.area();
+        if footer.y == 0 || area.width < 20 {
+            return;
+        }
+        let glyph = if is_error { "✗" } else { "✓" };
+        let max_msg_w = usize::from(area.width.saturating_sub(14)).max(6);
+        let trimmed = clip_columns(&printable(msg), max_msg_w);
+        let text = format!(" {glyph} {trimmed}  [×] ");
+        let w = (Line::raw(&text).width() as u16).min(area.width.saturating_sub(2));
+        let y = footer.y.saturating_sub(1);
+        let x = area.right().saturating_sub(w.saturating_add(1));
+        let rect = Rect::new(x, y, w, 1);
+        let close_rect = Rect::new(rect.right().saturating_sub(5), rect.y, 5.min(rect.width), 1);
+        let base_color = if is_error { th().err } else { th().ok };
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {glyph} {trimmed} "),
+                Style::new()
+                    .fg(base_color)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            ),
+            Span::styled(
+                " [×] ",
+                if self.is_hovered(close_rect) {
+                    button_hover_style()
+                } else {
+                    Style::new().add_modifier(Modifier::REVERSED)
+                },
+            ),
+        ]);
+        f.render_widget(Clear, rect);
+        f.render_widget(Paragraph::new(line), rect);
+        self.hit(rect, Click::DismissToast);
     }
 }
 
@@ -1852,12 +2171,21 @@ pub(super) fn push_action_row(
 
 /// Highlight one action on a row that carries several (ADR-0030 §1.4):
 /// only the spans inside `columns`, the cells its words occupy.
-pub(super) fn highlight_columns(mut line: Line<'_>, (start, end): (u16, u16)) -> Line<'_> {
+pub(super) fn highlight_columns(line: Line<'_>, cols: (u16, u16)) -> Line<'_> {
+    highlight_columns_style(line, cols, selected_style())
+}
+
+/// Patch `style` onto only the spans inside `columns` on a shared row.
+pub(super) fn highlight_columns_style(
+    mut line: Line<'_>,
+    (start, end): (u16, u16),
+    style: Style,
+) -> Line<'_> {
     let mut x = 0usize;
     for span in &mut line.spans {
         let width = span.width();
         if x >= usize::from(start) && x + width <= usize::from(end) {
-            span.style = span.style.patch(selected_style());
+            span.style = span.style.patch(style);
         }
         x += width;
     }

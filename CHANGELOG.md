@@ -7,6 +7,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add mouse-first GUI ergonomics to `irlume tui`: ANSI-native pointer hover
+  highlights (`NO_COLOR`-safe), clickable inline setting switch badges on
+  Preferences and Login & Apps (opening the existing confirmation dialogs),
+  double-click execution in **More actions** (`F2`), clickable top-right `[×]`
+  close buttons and outside-click dismissal for non-destructive overlays while
+  keeping confirmation/input/error modals safety-locked (ADR-0030), rendered
+  interactive vertical scrollbars, bracketed paste and `[Tab] Show` / `[Tab] Hide`
+  mask toggling for secret inputs, and timed non-blocking status toasts.
+
 - `irlume auth test --events=jsonl --guidance` can suggest looking toward
   the camera during repeated framing misses. It reuses the verifier's
   detections and never delays a match to wait for centering (ADR-0020,

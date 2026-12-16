@@ -25,6 +25,7 @@ impl App {
 
     pub(in crate::tui) fn draw_settings(&self, f: &mut Frame, area: Rect) {
         let mut page_actions = Vec::new();
+        let mut switch_targets = Vec::new();
         // The shared reader, which agrees with the daemon's truthy set (`yes` and
         // `on` count too) and admits when the root-only file cannot be read. The
         // local `biopolicy_on` accepted only `1`/`true`, so `enforce_biopolicy=yes`
@@ -48,14 +49,23 @@ impl App {
             let ir_only = state.face_sensor_policy.resolve().ok().map(|policy| {
                 policy == irlume_common::config::FaceSensorPolicy::IrOnlyExperimental
             });
-            v.push(Line::from(vec![
-                Span::raw("  IR-only: "),
-                setting_badge(ir_only),
-                Span::raw(format!(
-                    " · {}",
+            let ir_prefix = Span::raw("  IR-only: ");
+            let ir_badge = setting_badge(ir_only);
+            let ir_start = ir_prefix.width() as u16;
+            let ir_end = ir_start.saturating_add(ir_badge.width() as u16);
+            switch_targets.push(PageTarget {
+                line: v.len(),
+                columns: Some((ir_start, ir_end)),
+                click: Click::Key(KeyCode::Char('o')),
+            });
+            v.push(Line::from(vec![ir_prefix, ir_badge]));
+            v.push(Line::from(Span::styled(
+                format!(
+                    "    {}",
                     crate::sensor_policy::state_label(state.face_sensor_policy)
-                )),
-            ]));
+                ),
+                Style::new().dim(),
+            )));
             push_page_actions(
                 &mut v,
                 &mut page_actions,
@@ -78,9 +88,20 @@ impl App {
             v.push(Line::raw(""));
             v.push(section("Face authentication at privileged prompts"));
             v.push(Line::raw(""));
+            let hf_prefix = Span::raw("  Hands-free: ");
+            let hf_badge = setting_badge(consent.map(|required| !required));
+            if !self.consent_override_active() {
+                let hf_start = hf_prefix.width() as u16;
+                let hf_end = hf_start.saturating_add(hf_badge.width() as u16);
+                switch_targets.push(PageTarget {
+                    line: v.len(),
+                    columns: Some((hf_start, hf_end)),
+                    click: Click::Key(KeyCode::Char('p')),
+                });
+            }
             v.push(Line::from(vec![
-                Span::raw("  Hands-free: "),
-                setting_badge(consent.map(|required| !required)),
+                hf_prefix,
+                hf_badge,
                 Span::raw(format!(" · {}", crate::consent::state_label(consent))),
             ]));
             v.push(Line::raw(
@@ -108,20 +129,25 @@ impl App {
                 push_page_actions(&mut v, &mut page_actions, &[("p", action)]);
             }
             v.push(Line::raw(""));
+            v.push(section("Biopolicy operation-class gate"));
+            {
+                let detail = match bio {
+                    Some(true) => " · ENFORCING",
+                    Some(false) => " · off (default)",
+                    None => " · settings unavailable",
+                };
+                let bio_prefix = Span::raw("  state  ");
+                let bio_badge = setting_badge(bio);
+                let bio_start = bio_prefix.width() as u16;
+                let bio_end = bio_start.saturating_add(bio_badge.width() as u16);
+                switch_targets.push(PageTarget {
+                    line: v.len(),
+                    columns: Some((bio_start, bio_end)),
+                    click: Click::Key(KeyCode::Char('b')),
+                });
+                v.push(Line::from(vec![bio_prefix, bio_badge, Span::raw(detail)]));
+            }
             v.extend(vec![
-                section("Biopolicy operation-class gate"),
-                {
-                    let detail = match bio {
-                        Some(true) => " · ENFORCING",
-                        Some(false) => " · off (default)",
-                        None => " · settings unavailable",
-                    };
-                    Line::from(vec![
-                        Span::raw("  state  "),
-                        setting_badge(bio),
-                        Span::raw(detail),
-                    ])
-                },
                 Line::from(Span::styled(
                     "  When on: only Login/Elevation may release the keyring; lock-screen",
                     Style::new().dim(),
@@ -160,7 +186,12 @@ impl App {
             ]);
             v
         };
-        self.draw_action_paragraph(f, area, lines, &page_actions);
+        let mut targets: Vec<PageTarget> = page_actions
+            .into_iter()
+            .map(|(row, key)| PageTarget::whole(row, Click::Key(key)))
+            .collect();
+        targets.extend(switch_targets);
+        self.draw_page_paragraph(f, area, lines, &targets, None);
     }
 
     pub(in crate::tui) fn push_backend_preferences(
@@ -906,6 +937,7 @@ impl App {
 
     pub(in crate::tui) fn draw_pam(&self, f: &mut Frame, area: Rect) {
         let mut page_actions = Vec::new();
+        let mut switch_targets = Vec::new();
         let mut lines = vec![
             section("PAM services (face auth wiring)"),
             Line::raw(format!("  {}", self.source_status(Source::Machine))),
@@ -919,15 +951,32 @@ impl App {
                 absent.push(label.as_str());
                 continue;
             }
+            let prefix = Span::raw(format!("  {label:<16}"));
             let val = if *wired {
                 Span::styled(
-                    "● wired",
+                    "[ ● wired ]",
                     Style::new().fg(th().ok).add_modifier(Modifier::BOLD),
                 )
             } else {
-                Span::styled("○ not wired", Style::new().dim())
+                let lower = label.to_ascii_lowercase();
+                let key = if lower.contains("sudo") {
+                    KeyCode::Char('u')
+                } else if lower.contains("polkit") {
+                    KeyCode::Char('p')
+                } else {
+                    KeyCode::Char('w')
+                };
+                let badge = Span::styled("[ ○ not wired ]", Style::new().dim());
+                let start = prefix.width() as u16;
+                let end = start.saturating_add(badge.width() as u16);
+                switch_targets.push(PageTarget {
+                    line: lines.len(),
+                    columns: Some((start, end)),
+                    click: Click::Key(key),
+                });
+                badge
             };
-            lines.push(Line::from(vec![Span::raw(format!("  {label:<16}")), val]));
+            lines.push(Line::from(vec![prefix, val]));
         }
         if !absent.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -1127,6 +1176,11 @@ impl App {
             }
             _ => {}
         }
-        self.draw_action_paragraph(f, area, lines, &page_actions);
+        let mut targets: Vec<PageTarget> = page_actions
+            .into_iter()
+            .map(|(row, key)| PageTarget::whole(row, Click::Key(key)))
+            .collect();
+        targets.extend(switch_targets);
+        self.draw_page_paragraph(f, area, lines, &targets, None);
     }
 }

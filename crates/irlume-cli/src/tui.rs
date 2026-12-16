@@ -37,7 +37,10 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
+};
 use ratatui::Frame;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -78,6 +81,20 @@ fn selected_style() -> Style {
     Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
 }
 
+/// Terminal-native pointer hover highlight for rows, links, and switches.
+/// Uses ANSI foreground + underline/bold rather than fixed RGB backgrounds so
+/// hover reads cleanly on light terminals, dark terminals, and `NO_COLOR`.
+fn hover_style() -> Style {
+    Style::new()
+        .fg(th().accent)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+}
+
+/// Terminal-native pointer hover highlight for buttons and chips.
+fn button_hover_style() -> Style {
+    Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD | Modifier::UNDERLINED)
+}
+
 /// Fixed 1-9 jump shortcut for each navigable section (ADR-0030 §1.3).
 fn section_digit(screen: usize) -> Option<char> {
     match screen {
@@ -112,9 +129,9 @@ fn dim_backdrop(f: &mut Frame, modal: Rect) {
     }
 }
 
-/// Distinguish secondary cancel/close buttons from primary confirm/open actions.
+/// Distinguish secondary cancel/close/toggle buttons from the primary confirm/open action.
 fn dialog_button_style(index: usize, count: usize) -> Style {
-    if count > 1 && index == 0 {
+    if count > 1 && index + 1 < count {
         Style::new().fg(th().accent)
     } else {
         selected_style()
@@ -122,11 +139,12 @@ fn dialog_button_style(index: usize, count: usize) -> Style {
 }
 
 /// A setting state always has a readable word and glyph, including NO_COLOR.
+/// Styled as an inline toggle switch badge when paired with a click target.
 fn setting_badge(state: Option<bool>) -> Span<'static> {
     let (label, color) = match state {
-        Some(true) => ("● ON", th().ok),
-        Some(false) => ("○ OFF", Color::Reset),
-        None => ("◐ UNKNOWN", th().warn),
+        Some(true) => ("[ ● ON ]", th().ok),
+        Some(false) => ("[ ○ OFF ]", Color::Reset),
+        None => ("[ ◐ UNKNOWN ]", th().warn),
     };
     Span::styled(label, Style::new().fg(color).add_modifier(Modifier::BOLD))
 }
@@ -191,6 +209,8 @@ const SIDEBAR_MIN_COLS: u16 = 90;
 /// A click on the same cell within this many ms of the last one is the
 /// second click of a double click.
 const DOUBLE_CLICK_MS: u64 = 500;
+/// Duration a non-blocking status toast stays visible before auto-expiring.
+const TOAST_DURATION_MS: u64 = 3500;
 
 const MAX_PROFILES: usize = irlume_core::storage::MAX_PROFILES;
 const ENROLL_SCANS: usize = irlume_core::storage::DEFAULT_ENROLL_SCANS;
@@ -243,6 +263,14 @@ enum Click {
     /// resolved when the click is handled: targets are cleared and rebuilt on
     /// every frame, so this cannot address a stale list after navigation.
     Select(usize),
+    /// Toggle masked passphrase visibility inside an active secret prompt.
+    ToggleInputReveal,
+    /// Dismiss the floating non-blocking toast banner.
+    DismissToast,
+    /// Jump the active page scroll position via its rendered scrollbar track.
+    ScrollPage(u16),
+    /// Jump the active modal scroll position via its rendered scrollbar track.
+    ScrollDialog(u16),
 }
 
 /// A click target on one line of a page paragraph (ADR-0030 §1.4).
@@ -1131,6 +1159,19 @@ struct App {
     /// True while mouse capture is released so the terminal's own selection
     /// works (the `[M]` toggle); wheel scroll is unavailable meanwhile.
     mouse_select: bool,
+    /// Last observed mouse pointer cell for ANSI-native hover highlights.
+    /// Cleared on keyboard input or when mouse capture is released.
+    pointer: Option<(u16, u16)>,
+    /// Last click inside the More actions (`F2`) list for double-click open.
+    action_click: Option<(usize, Instant)>,
+    /// Bounds of the active top overlay/modal for backdrop-click handling.
+    overlay_rect: std::cell::Cell<Option<Rect>>,
+    /// Shown inside safety-locked modals when a user clicks the dimmed backdrop.
+    dialog_lock_hint: bool,
+    /// Temporarily reveals masked secret text in `self.input`; reset on close.
+    input_reveal: bool,
+    /// Floating non-blocking status toast: (message, created_at, is_error).
+    toast: Option<(String, Instant, bool)>,
     /// Clickable content regions recorded each frame by `draw`, consulted by
     /// `on_click`. Interior mutability because `draw` takes `&self`.
     click_targets: std::cell::RefCell<Vec<(Rect, Click)>>,
@@ -1319,7 +1360,8 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
-        ratatui::crossterm::event::EnableMouseCapture
+        ratatui::crossterm::event::EnableMouseCapture,
+        ratatui::crossterm::event::EnableBracketedPaste
     );
     let mut app = App::new(crate::user_arg(args));
     if let Some(page) = launch.page {
@@ -1342,7 +1384,8 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
     let res = app.main_loop(&mut terminal);
     let _ = ratatui::crossterm::execute!(
         std::io::stdout(),
-        ratatui::crossterm::event::DisableMouseCapture
+        ratatui::crossterm::event::DisableMouseCapture,
+        ratatui::crossterm::event::DisableBracketedPaste
     );
     ratatui::restore();
     res
@@ -1440,6 +1483,12 @@ impl App {
             input: None,
             confirm: None,
             mouse_select: false,
+            pointer: None,
+            action_click: None,
+            overlay_rect: std::cell::Cell::new(None),
+            dialog_lock_hint: false,
+            input_reveal: false,
+            toast: None,
             click_targets: std::cell::RefCell::new(Vec::new()),
             window_area: std::cell::Cell::new(None),
             dialog_view: std::cell::Cell::new((Rect::default(), 0)),
@@ -1747,6 +1796,50 @@ impl App {
         }
         format!("Face Profile {}", self.profiles.len() + 1)
     }
+
+    /// Show a non-blocking status toast that auto-expires after `TOAST_DURATION_MS`.
+    pub(super) fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.toast = Some((msg.into(), self.now(), is_error));
+    }
+
+    /// Return the currently visible toast message if it has not expired.
+    pub(super) fn active_toast(&self) -> Option<(&str, bool)> {
+        let (msg, at, is_error) = self.toast.as_ref()?;
+        if self.now().saturating_duration_since(*at) < Duration::from_millis(TOAST_DURATION_MS) {
+            Some((msg.as_str(), *is_error))
+        } else {
+            None
+        }
+    }
+
+    /// True when the mouse pointer currently rests inside `rect`.
+    pub(super) fn is_hovered(&self, rect: Rect) -> bool {
+        self.pointer
+            .is_some_and(|(col, row)| rect.contains((col, row).into()))
+    }
+
+    /// Safety-locked dialogs that must never dismiss on a stray backdrop click
+    /// (ADR-0030: confirmations, text entry, errors, enrollment merge prompts).
+    pub(super) fn blocking_modal_open(&self) -> bool {
+        self.error.is_some()
+            || self.input.is_some()
+            || self.confirm.is_some()
+            || self.enroll_merge.is_some()
+            || self
+                .enroll
+                .as_ref()
+                .is_some_and(|e| e.session_merge.is_some())
+    }
+
+    /// Non-destructive read-only or navigation overlays that support both
+    /// explicit `[×]` close buttons and safe outside-backdrop click dismissal.
+    pub(super) fn dismissible_overlay_open(&self) -> bool {
+        !self.blocking_modal_open()
+            && (self.show_help
+                || self.more_actions.is_some()
+                || self.sections.is_some()
+                || self.live_overlay_visible())
+    }
 }
 
 #[cfg(test)]
@@ -1781,4 +1874,5 @@ mod tests {
     include!("tui/activity_window_tests.rs");
     include!("tui/preferences_backend_tests.rs");
     include!("tui/ux_polish_tests.rs");
+    include!("tui/mouse_ergonomics_tests.rs");
 }

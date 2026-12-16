@@ -247,12 +247,28 @@ impl StreamSegment {
 struct RoleStreamTracker {
     segments: Vec<StreamSegment>,
     split_next: bool,
+    last_contract: Option<(ExactStreamContract, ExactStreamContract)>,
 }
 
 impl RoleStreamTracker {
     fn mark_split(&mut self) {
         if !self.segments.is_empty() {
             self.split_next = true;
+        }
+    }
+
+    fn observe_contract(
+        &mut self,
+        requested: &ExactStreamContract,
+        accepted: &ExactStreamContract,
+    ) {
+        let changed = match &self.last_contract {
+            Some((prev_req, prev_acc)) => prev_req != requested || prev_acc != accepted,
+            None => true,
+        };
+        if changed {
+            self.mark_split();
+            self.last_contract = Some((requested.clone(), accepted.clone()));
         }
     }
 
@@ -391,8 +407,8 @@ impl OperationAccumulator {
                     self.contracts.push(line);
                 }
                 match role {
-                    CameraRoleLabel::Rgb => self.rgb_streams.mark_split(),
-                    CameraRoleLabel::Ir => self.ir_streams.mark_split(),
+                    CameraRoleLabel::Rgb => self.rgb_streams.observe_contract(requested, accepted),
+                    CameraRoleLabel::Ir => self.ir_streams.observe_contract(requested, accepted),
                 }
             }
             TraceEventKind::RateEvidence {
@@ -2032,5 +2048,299 @@ mod tests {
                 "{out_legacy}"
             );
         }
+    }
+
+    #[test]
+    fn summary_aggregates_repeated_identical_contracts_in_multi_round_capture() {
+        let ctrl_id = [0x00; 16];
+        let op_id = [0x88; 16];
+        let limits = TraceLimits::bounded(60_000);
+        let rgb_yuyv = contract(640, 480, *b"YUYV", 30);
+        let rgb_mjpg = contract(640, 480, *b"MJPG", 30);
+        let ir_grey = contract(640, 360, *b"GREY", 15);
+
+        // Production RuntimePairContract::diagnostic_trace_events emits identical
+        // StreamContract + StreamEvidence for RGB and IR on every capture round.
+        let mut records = vec![rec(
+            CURRENT_TRACE_SCHEMA_VERSION,
+            0,
+            0,
+            ctrl_id,
+            OperationClass::Status,
+            TraceEventKind::TraceStarted {
+                limits,
+                warning: TraceWarning::PrivilegedDiagnosticOracle,
+            },
+            false,
+        )];
+        let mut seq = 1_u64;
+        for (round, drops) in [(0_u64, 0_u64), (1, 1), (2, 2)] {
+            let t = (round + 1) * 100_000;
+            records.push(rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                seq,
+                t,
+                op_id,
+                OperationClass::Authentication,
+                TraceEventKind::StreamContract {
+                    role: CameraRoleLabel::Rgb,
+                    requested: rgb_yuyv.clone(),
+                    accepted: rgb_yuyv.clone(),
+                },
+                false,
+            ));
+            seq += 1;
+            records.push(rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                seq,
+                t + 1_000,
+                op_id,
+                OperationClass::Authentication,
+                TraceEventKind::StreamContract {
+                    role: CameraRoleLabel::Ir,
+                    requested: ir_grey.clone(),
+                    accepted: ir_grey.clone(),
+                },
+                false,
+            ));
+            seq += 1;
+            records.push(rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                seq,
+                t + 2_000,
+                op_id,
+                OperationClass::Authentication,
+                stream_ev(CameraRoleLabel::Rgb, (15, 2), (15, 2), drops, 0, None),
+                false,
+            ));
+            seq += 1;
+            records.push(rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                seq,
+                t + 3_000,
+                op_id,
+                OperationClass::Authentication,
+                stream_ev(CameraRoleLabel::Ir, (15, 1), (15, 1), 0, 0, Some(true)),
+                false,
+            ));
+            seq += 1;
+        }
+        records.push(rec(
+            CURRENT_TRACE_SCHEMA_VERSION,
+            seq,
+            500_000,
+            op_id,
+            OperationClass::Authentication,
+            TraceEventKind::Shared {
+                transition: ShareSafeEventKind::OperationFinished {
+                    outcome: CategoricalOutcome::Granted,
+                },
+            },
+            false,
+        ));
+        seq += 1;
+        records.push(rec(
+            CURRENT_TRACE_SCHEMA_VERSION,
+            seq,
+            510_000,
+            ctrl_id,
+            OperationClass::Status,
+            TraceEventKind::Finished {
+                outcome: CategoricalOutcome::Completed,
+            },
+            true,
+        ));
+
+        let out = summarize_records(&records).unwrap();
+        assert!(
+            out.contains("rgb (3x): 7.50..7.50 fps delivered (min 7.50 fps), drops 2"),
+            "identical repeated contracts must aggregate into one RGB segment:\n{out}"
+        );
+        assert!(
+            out.contains(
+                "ir (3x): 15.00..15.00 fps delivered (min 15.00 fps), drops 0, active_ir=true (3/3)"
+            ),
+            "identical repeated contracts must aggregate into one IR segment:\n{out}"
+        );
+        assert!(
+            !out.contains("rgb [1]"),
+            "repeated identical contract must not fragment RGB:\n{out}"
+        );
+        assert!(
+            !out.contains("ir [1]"),
+            "repeated identical contract must not fragment IR:\n{out}"
+        );
+
+        // Now add a 4th round where RGB changes contract to MJPG while IR stays GREY:
+        // only RGB must split, and IR must aggregate across all 4 rounds.
+        records.truncate(records.len() - 2);
+        let mut seq2 = records.len() as u64;
+        records.push(rec(
+            CURRENT_TRACE_SCHEMA_VERSION,
+            seq2,
+            400_000,
+            op_id,
+            OperationClass::Authentication,
+            TraceEventKind::StreamContract {
+                role: CameraRoleLabel::Rgb,
+                requested: rgb_mjpg.clone(),
+                accepted: rgb_mjpg,
+            },
+            false,
+        ));
+        seq2 += 1;
+        records.push(rec(
+            CURRENT_TRACE_SCHEMA_VERSION,
+            seq2,
+            401_000,
+            op_id,
+            OperationClass::Authentication,
+            TraceEventKind::StreamContract {
+                role: CameraRoleLabel::Ir,
+                requested: ir_grey.clone(),
+                accepted: ir_grey,
+            },
+            false,
+        ));
+        seq2 += 1;
+        records.push(rec(
+            CURRENT_TRACE_SCHEMA_VERSION,
+            seq2,
+            402_000,
+            op_id,
+            OperationClass::Authentication,
+            stream_ev(CameraRoleLabel::Rgb, (30, 1), (15, 2), 0, 0, None),
+            false,
+        ));
+        seq2 += 1;
+        records.push(rec(
+            CURRENT_TRACE_SCHEMA_VERSION,
+            seq2,
+            403_000,
+            op_id,
+            OperationClass::Authentication,
+            stream_ev(CameraRoleLabel::Ir, (15, 1), (15, 1), 0, 0, Some(true)),
+            false,
+        ));
+        seq2 += 1;
+        records.push(rec(
+            CURRENT_TRACE_SCHEMA_VERSION,
+            seq2,
+            500_000,
+            op_id,
+            OperationClass::Authentication,
+            TraceEventKind::Shared {
+                transition: ShareSafeEventKind::OperationFinished {
+                    outcome: CategoricalOutcome::Granted,
+                },
+            },
+            false,
+        ));
+        seq2 += 1;
+        records.push(rec(
+            CURRENT_TRACE_SCHEMA_VERSION,
+            seq2,
+            510_000,
+            ctrl_id,
+            OperationClass::Status,
+            TraceEventKind::Finished {
+                outcome: CategoricalOutcome::Completed,
+            },
+            true,
+        ));
+
+        let out_changed = summarize_records(&records).unwrap();
+        assert!(
+            out_changed.contains("rgb [1] (3x):"),
+            "first RGB segment must keep 3 rounds:\n{out_changed}"
+        );
+        assert!(
+            out_changed.contains("rgb [2]: 30.00 fps delivered"),
+            "changed RGB contract must start segment 2:\n{out_changed}"
+        );
+        assert!(
+            out_changed.contains("ir (4x):"),
+            "unchanged IR contract must stay one 4x segment:\n{out_changed}"
+        );
+        assert!(
+            !out_changed.contains("ir [1]"),
+            "IR must not split when only RGB contract changed:\n{out_changed}"
+        );
+    }
+
+    #[test]
+    fn summary_computes_completed_envelope_with_zero_duration_and_leading_edge_stage() {
+        let ctrl_id = [0x00; 16];
+        let op_id = [0x99; 16];
+        let limits = TraceLimits::bounded(60_000);
+        let records = vec![
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl_id,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                500,
+                op_id,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::CameraOpen,
+                    elapsed_us: 2_000,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                2,
+                1_500,
+                op_id,
+                OperationClass::Authentication,
+                TraceEventKind::StageTiming {
+                    stage: TraceStage::QueueWait,
+                    elapsed_us: 0,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                3,
+                1_500,
+                op_id,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                4,
+                2_000,
+                ctrl_id,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+
+        let out = summarize_records(&records).unwrap();
+        assert!(
+            out.contains("outcome: Granted | span: 1.5 ms (stages: 500 us, residual: 1.0 ms)"),
+            "completed envelope must saturate leading-edge start at 0 without underflow:\n{out}"
+        );
+        assert!(out.contains("QueueWait 0 us"), "{out}");
     }
 }

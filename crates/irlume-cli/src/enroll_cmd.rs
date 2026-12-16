@@ -1,0 +1,1212 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright the irlume contributors.
+
+//! Face enrollment, profile management, and camera selection/tuning commands.
+
+use crate::*;
+
+/// Parse `--scans N` for a command that captures biometrics. A state-changing
+/// biometric command must not silently substitute a different operation: an
+/// unparseable or zero count is a usage error, not "capture the default". This
+/// lives in one place because `enroll` was written without the check that
+/// `profiles add-scan` documents, so `enroll --scans abc` fired a real capture
+/// at the default count. `Ok(None)` means the flag was absent.
+pub(crate) fn scans_flag(
+    args: &[String],
+    tool: &str,
+) -> Result<Option<usize>, std::process::ExitCode> {
+    match flag(args, "--scans") {
+        // PRESENT with nothing after it is an omission, not an absence. `flag`
+        // answers None for both, so `enroll --scans` fired a real capture at the
+        // default count while the user had asked for a number and lost it.
+        None if flag_present(args, "--scans") => {
+            eprintln!("[{tool}] --scans requires a count");
+            Err(std::process::ExitCode::from(2))
+        }
+        None => Ok(None),
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => Ok(Some(n)),
+            _ => {
+                eprintln!("[{tool}] --scans must be a positive integer");
+                Err(std::process::ExitCode::from(2))
+            }
+        },
+    }
+}
+
+/// `irlume enroll --user U [--name "..."]`: enroll a NEW face profile (captures
+/// the default number of scans) via the daemon, which owns the camera. Default
+/// profile name is "Face Profile N".
+pub(crate) fn enroll(args: &[String]) -> std::process::ExitCode {
+    use irlume_common::{Request, Response};
+    let user = user_arg(args);
+    let name = flag(args, "--name").map(String::from);
+    let scans = match scans_flag(args, "enroll") {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let choice = match enrollment_camera_choice_flag(args) {
+        Ok(choice) => choice,
+        Err(code) => return code,
+    };
+    let split_choice = match enrollment_split_camera_choice_flag(args) {
+        Ok(choice) => choice,
+        Err(code) => return code,
+    };
+    if choice.is_some() && split_choice.is_some() {
+        eprintln!("[enroll] --camera-choice and --split-camera-choice cannot be combined");
+        return std::process::ExitCode::from(2);
+    }
+    let reset = args.iter().any(|a| a == "--reset");
+    let add_camera = args.iter().any(|a| a == "--add-camera");
+    if add_camera {
+        return enroll_add_camera(&user, name, scans, choice, split_choice);
+    }
+    if !is_root() {
+        eprintln!("[enroll] approve the system authentication dialog before capture; each additional scan request needs approval");
+    }
+    if reset {
+        eprintln!("[enroll] --reset: replacing '{user}'s enrollment after successful capture (preserves the template key and recovery setup)");
+    }
+    eprintln!(
+        "[enroll] '{user}': capturing a new face profile; stay in frame, look at the camera…"
+    );
+    // The daemon probes an unmeasured ordinary camera pair before the first
+    // scan (#340), and that probe holds the line above for up to a minute with
+    // no output; without this notice the wait reads as a hang. A split pair
+    // gets no probe or emitter preflight (ADR-0032).
+    if split_choice.is_some() {
+        eprintln!(
+            "[enroll] capturing RGB then IR on the chosen split pair (no capture-mode \
+             measurement)"
+        );
+    } else {
+        eprintln!(
+            "[enroll] if this camera pair has no measured capture mode yet, irlume measures \
+             it first (one time, up to a minute; the IR emitter fires)"
+        );
+    }
+    let request = if let Some(pair) = split_choice {
+        Request::EnrollSplitOn {
+            user: user.clone(),
+            profile: name,
+            scans,
+            reset,
+            pair,
+        }
+    } else {
+        match choice {
+            Some(pair) => Request::EnrollOn {
+                user: user.clone(),
+                profile: name,
+                scans,
+                reset,
+                pair,
+            },
+            None => Request::Enroll {
+                user: user.clone(),
+                profile: name,
+                scans,
+                reset,
+            },
+        }
+    };
+    match daemon_request(&request) {
+        Ok(Response::Enrolled {
+            profile,
+            created,
+            added,
+            total,
+            ambient_lit,
+            ..
+        }) => {
+            if let Some(n) = ambient_lit.filter(|&n| n > 0) {
+                println!(
+                    "[enroll] {n} scan(s) were lit mainly by the room, not provably by the \
+                     IR emitter; dark-room login is unverified. Check it with the lights \
+                     off: irlume identify"
+                );
+            }
+            if created {
+                println!("[enroll] enrolled '{profile}' with {total} scans");
+            } else {
+                println!(
+                    "[enroll] this face is already enrolled as '{profile}'; added {added} scans \
+                     to it ({total} total). A face can only own one profile; to strengthen \
+                     recognition use `irlume profiles add-scan --profile '{profile}'`."
+                );
+            }
+            println!("[enroll] if face sign-in stops working, `irlume tui` shows why.");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(Response::Error(e)) => {
+            eprintln!("enroll failed: {}", enrollment_choice_error(&e, &request));
+            std::process::ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("enroll: unexpected response {other:?}");
+            std::process::ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("enroll: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn enrollment_camera_choice_flag(
+    args: &[String],
+) -> Result<Option<Box<irlume_common::live_camera::EnrollmentCameraChoice>>, std::process::ExitCode>
+{
+    let count = args
+        .iter()
+        .filter(|arg| arg.as_str() == "--camera-choice" || arg.starts_with("--camera-choice="))
+        .count();
+    if count == 0 {
+        return Ok(None);
+    }
+    let parse = || {
+        if count != 1 {
+            return Err("--camera-choice may be given only once".to_owned());
+        }
+        let text = flag(args, "--camera-choice")
+            .ok_or_else(|| "--camera-choice needs a JSON choice".to_owned())?;
+        serde_json::from_str::<irlume_common::live_camera::EnrollmentCameraChoice>(text)
+            .map(Box::new)
+            .map_err(|error| format!("invalid --camera-choice: {error}"))
+    };
+    match parse() {
+        Ok(choice) => Ok(Some(choice)),
+        Err(reason) => {
+            eprintln!("[enroll] {reason}");
+            Err(std::process::ExitCode::from(2))
+        }
+    }
+}
+
+/// The refusal text for the enrollment `request` that was sent. An older
+/// daemon answers a choice request it cannot decode with `bad request`: that
+/// means an upgrade, and the client never retries another operation.
+pub(crate) fn enrollment_choice_error(error: &str, request: &irlume_common::Request) -> String {
+    use irlume_common::Request;
+    if error != "bad request" {
+        return error.into();
+    }
+    match request {
+        Request::EnrollSplitOn { .. } | Request::AddSplitCameraGroupOn { .. } => {
+            "split enrollment needs a newer irlumed; restart it after the upgrade (no fallback attempted)".into()
+        }
+        Request::EnrollOn { .. } | Request::AddCameraGroupOn { .. } => {
+            "operation-scoped camera choice needs a newer irlumed; restart it after the upgrade (no fallback attempted)".into()
+        }
+        _ => error.into(),
+    }
+}
+
+/// `--split-camera-choice JSON`: a split enrollment choice built from
+/// `irlume split list` (side guards plus the opaque authorization proof).
+/// Malformed choices are usage errors before any request; decoding also
+/// validates the choice.
+pub(crate) fn enrollment_split_camera_choice_flag(
+    args: &[String],
+) -> Result<
+    Option<Box<irlume_common::split_wire::SplitEnrollmentCameraChoice>>,
+    std::process::ExitCode,
+> {
+    let count = args
+        .iter()
+        .filter(|arg| {
+            arg.as_str() == "--split-camera-choice" || arg.starts_with("--split-camera-choice=")
+        })
+        .count();
+    if count == 0 {
+        return Ok(None);
+    }
+    let parse = || {
+        if count != 1 {
+            return Err("--split-camera-choice may be given only once".to_owned());
+        }
+        // An empty value or a following flag is a missing choice, as in `split`.
+        let text = flag(args, "--split-camera-choice")
+            .filter(|text| !text.is_empty() && !text.starts_with("--"))
+            .ok_or_else(|| "--split-camera-choice needs a JSON choice".to_owned())?;
+        // A fixed reason for an unparseable choice, as `split add` gives, with
+        // the JSON position when the decoder has one.
+        serde_json::from_str(text).map_err(|error: serde_json::Error| {
+            let reason = "invalid --split-camera-choice: not a valid split choice";
+            match (error.line(), error.column()) {
+                (0, _) => reason.to_owned(),
+                (line, column) => format!("{reason} (JSON line {line}, column {column})"),
+            }
+        })
+    };
+    match parse() {
+        Ok(choice) => Ok(Some(choice)),
+        Err(reason) => {
+            eprintln!("[enroll] {reason}");
+            Err(std::process::ExitCode::from(2))
+        }
+    }
+}
+
+/// `irlume enroll --add-camera [--name P] [--camera-choice JSON |
+/// --split-camera-choice JSON]`: enroll the CURRENT camera pair, or the pair
+/// a choice flag names for this operation only, as a secondary camera group
+/// (ADR-0024 §4). Attended capture on that pair; the daemon derives the
+/// group from the pair's USB identities and authorizes the addition through
+/// the system authentication dialog - the new camera never authorizes its
+/// own addition. An unmeasured ordinary pair is measured first; a split pair
+/// (ADR-0032) never is.
+pub(crate) fn enroll_add_camera(
+    user: &str,
+    profile: Option<String>,
+    scans: Option<usize>,
+    choice: Option<Box<irlume_common::live_camera::EnrollmentCameraChoice>>,
+    split_choice: Option<Box<irlume_common::split_wire::SplitEnrollmentCameraChoice>>,
+) -> std::process::ExitCode {
+    use irlume_common::{Request, Response};
+    let target = if choice.is_some() || split_choice.is_some() {
+        "the chosen pair"
+    } else {
+        "the CURRENT camera pair"
+    };
+    if !is_root() {
+        eprintln!("[add-camera] approve the system authentication dialog before capture");
+    }
+    eprintln!(
+        "[add-camera] '{user}': capturing this face on {target}; stay in \
+         frame, look at the camera…"
+    );
+    if split_choice.is_some() {
+        eprintln!(
+            "[add-camera] capturing RGB then IR on the chosen split pair (no capture-mode \
+             measurement)"
+        );
+    } else {
+        eprintln!(
+            "[add-camera] an unmeasured pair is measured first (one time, up to a minute; \
+             the IR emitter fires)"
+        );
+    }
+    let request = if let Some(pair) = split_choice {
+        Request::AddSplitCameraGroupOn {
+            user: user.to_owned(),
+            profile,
+            scans,
+            pair,
+        }
+    } else {
+        match choice {
+            Some(pair) => Request::AddCameraGroupOn {
+                user: user.to_owned(),
+                profile,
+                scans,
+                pair,
+            },
+            None => Request::AddCameraGroup {
+                user: user.to_owned(),
+                profile,
+                scans,
+            },
+        }
+    };
+    match daemon_request(&request) {
+        Ok(Response::Ok(message)) => {
+            println!("[add-camera] {message}");
+            println!(
+                "[add-camera] manage groups with `irlume profiles` (listing shows every \
+                 enrolled camera)"
+            );
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(Response::Error(e)) => {
+            eprintln!(
+                "add-camera failed: {}",
+                enrollment_choice_error(&e, &request)
+            );
+            std::process::ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("add-camera: unexpected response {other:?}");
+            std::process::ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("add-camera: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Camera-group rows for the profiles listing (ADR-0024 Phase 2): one line
+/// per secondary group with its state flags, then per-profile counts. A
+/// store that exists but cannot be summarized is reported, never silent.
+pub(crate) fn print_camera_groups(
+    groups: &[irlume_common::CameraGroupSummary],
+    store_error: Option<&str>,
+) {
+    if let Some(error) = store_error {
+        println!("[profiles] camera groups unavailable: {error}");
+        return;
+    }
+    if groups.is_empty() {
+        return;
+    }
+    println!("[profiles] enrolled cameras:");
+    for group in groups {
+        let mut state = Vec::new();
+        if group.selected {
+            state.push("selected");
+        }
+        if group.connected {
+            state.push("connected");
+        } else {
+            state.push("disconnected");
+        }
+        if group.stale {
+            state.push("STALE (primary changed; re-add the camera)");
+        }
+        println!("  {} [{}]", group.id, state.join(", "));
+        for row in &group.profiles {
+            let calib = if row.calibrated {
+                "calibrated"
+            } else if row.calibration_fittable {
+                "uncalibrated"
+            } else {
+                "no IR calibration"
+            };
+            let target = if row.capture_target_met {
+                String::new()
+            } else {
+                format!(
+                    " (below the {}-scan target)",
+                    irlume_core::storage::DEFAULT_ENROLL_SCANS
+                )
+            };
+            println!(
+                "      {} · {} scans{target} · {calib}",
+                row.profile, row.scans
+            );
+        }
+    }
+}
+
+/// Wrap a value so a shell reads it as ONE argument, whatever it contains.
+///
+/// Profile names are user text: the rename path accepts any string, root can
+/// list another user's profiles, and this crate prints commands for a person
+/// to copy. A name carrying a quote would otherwise close the quoting and
+/// append its own command to something an administrator runs. Single quotes
+/// are closed, escaped, and reopened, the only sequence a POSIX shell accepts
+/// inside single quotes.
+pub(crate) fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+/// The flags the profiles family reads as `--flag value` pairs. Kept beside
+/// the scanner that steps over them, and pinned against the parsers by a
+/// source-scan test, so a new valued flag cannot silently desync the scan.
+pub(crate) const PROFILES_VALUED: [&str; 6] = [
+    "--user",
+    "--profile",
+    "--scans",
+    "--name",
+    "--scan",
+    "--group",
+];
+
+/// Scan an argument list for its subcommand: the first token that is neither
+/// a flag nor the value of a `--flag value` pair, starting after the command
+/// word. `--flag=value` spellings carry their own value and need no step.
+///
+/// This is the shared core behind the flags-first grammar the usage lines
+/// document (`irlume <command> [--user U] <subcommand>`, #637 for profiles,
+/// the same rule since extended to every per-user subcommand command); the
+/// dispatcher used to bind each subcommand to position 1, so a leading flag
+/// displaced it and a well-formed command answered usage.
+pub(crate) fn subcommand_after_valued<'a>(args: &'a [String], valued: &[&str]) -> Option<&'a str> {
+    subcommand_index_after_valued(args, valued).map(|(sub, _)| sub)
+}
+
+/// The scanner's index form: forget-model reads a POSITIONAL after the
+/// subcommand, so it needs where the subcommand landed, not just what it is.
+pub(crate) fn subcommand_index_after_valued<'a>(
+    args: &'a [String],
+    valued: &[&str],
+) -> Option<(&'a str, usize)> {
+    let mut i = 1;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !a.starts_with('-') {
+            return Some((a, i));
+        }
+        if valued.contains(&a) {
+            i += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The `profiles` subcommand, wherever it sits among the flags.
+///
+/// The usage line documents `irlume profiles [--user U] <subcommand>`, and the
+/// machine path above already matches on presence rather than position for the
+/// same reason. Reading `args[1]` made a leading flag the subcommand, so the
+/// documented order answered usage on a well-formed command: `profiles --user
+/// tester list` looked for a subcommand named `--user`.
+pub(crate) fn profiles_sub(args: &[String]) -> Option<&str> {
+    subcommand_after_valued(args, &PROFILES_VALUED)
+}
+
+/// The same flags-first grammar for the other per-user subcommand commands;
+/// each takes exactly the global `--user` as its only valued flag.
+pub(crate) fn keyring_sub(args: &[String]) -> Option<&str> {
+    subcommand_after_valued(args, &["--user"])
+}
+
+pub(crate) fn recovery_sub(args: &[String]) -> Option<&str> {
+    subcommand_after_valued(args, &["--user"])
+}
+
+pub(crate) fn fingerprint_sub(args: &[String]) -> Option<&str> {
+    subcommand_after_valued(args, &["--user"])
+}
+
+/// The first bare token after the subcommand (forget-model's model name): the
+/// one positional in the profiles family, which used to be read at a fixed
+/// index that a leading flag displaces.
+pub(crate) fn positional_after_subcommand(args: &[String]) -> Option<&str> {
+    let (_, sub_at) = subcommand_index_after_valued(args, &PROFILES_VALUED)?;
+    args[sub_at + 1..]
+        .iter()
+        .map(String::as_str)
+        .find(|a| !a.starts_with('-'))
+}
+
+/// `irlume profiles [list|add-scan|rename|delete|eyes-open] ...`: manage the up-
+/// to-3 face profiles and their scans via the daemon.
+pub(crate) fn profiles(sub: Option<&str>, args: &[String]) -> std::process::ExitCode {
+    use irlume_common::{Request, Response};
+    // A supplied `--user` must carry a real username. `user_arg` falls back
+    // to SUDO_USER/$USER when the flag is ABSENT, which is right for the bare
+    // commands, but a dangling `--user` inheriting that fallback would point
+    // a destructive subcommand (forget-model, delete) at the invoking user's
+    // own enrollment. Checked here, not in `user_arg`: the fallback semantics
+    // of an absent flag belong to every caller, this omission does not.
+    if flag_present(args, "--user")
+        && !matches!(flag(args, "--user"), Some(u) if !u.is_empty() && !u.starts_with("--"))
+    {
+        eprintln!("[profiles] --user requires a username");
+        return std::process::ExitCode::from(2);
+    }
+    let user = user_arg(args);
+    let quoted_user = shell_single_quote(&user);
+    let req = match sub {
+        None | Some("list") => Request::ListProfiles {
+            user,
+            structured_errors: false,
+            handles: false,
+            report_backend_generation: false,
+        },
+        Some("add-scan") => match flag(args, "--profile") {
+            Some(p) => {
+                let scans = match scans_flag(args, "profiles") {
+                    Ok(s) => s,
+                    Err(code) => return code,
+                };
+                if !is_root() {
+                    eprintln!("[profiles] approve the system authentication dialog before capture");
+                }
+                match scans {
+                    Some(n) if n > 1 => eprintln!(
+                        "[profiles] adding {n} scans to '{p}'; stay in frame, vary your pose slightly…"
+                    ),
+                    _ => eprintln!("[profiles] adding a scan to '{p}'; stay in frame…"),
+                }
+                eprintln!(
+                    "[profiles] scans are recorded for the recognizer the daemon has loaded; \
+                     this is also how a profile gains templates for a second model without \
+                     re-enrolling as a new person."
+                );
+                Request::AddScan {
+                    user,
+                    profile: p.into(),
+                    scans,
+                    // Structured reply so the ambient-lit count reaches the
+                    // completion note (#312); an older daemon ignores the
+                    // flag and answers the legacy Ok prose, handled below.
+                    report_enrollment: true,
+                }
+            }
+            None => return usage_profiles(),
+        },
+        Some("forget-model") => {
+            // Positional: `irlume profiles [flags] forget-model <model>`.
+            // Read AFTER the scanned subcommand, not at a fixed index: the
+            // flags-first grammar puts the flag values where args[2] used to
+            // be. A flag must not be read as the model name when the
+            // positional is missing.
+            match positional_after_subcommand(args) {
+                Some(name) => match crate::models::recognizer_space_for(name) {
+                    Ok(space) => Request::ForgetRecognizer { user, space },
+                    Err(e) => {
+                        eprintln!("[profiles] {e}");
+                        return std::process::ExitCode::from(2);
+                    }
+                },
+                None => return usage_profiles(),
+            }
+        }
+        Some("remove-camera") => {
+            // `irlume profiles remove-camera --group <id>`: revoke one
+            // secondary camera group (ADR-0024 §4.2). A dangling --group
+            // must not fall through to usage after the grammar scan.
+            if args.iter().any(|a| a == "--group") && flag(args, "--group").is_none() {
+                eprintln!("[profiles] --group requires a camera group id (see `irlume profiles`)");
+                return std::process::ExitCode::from(2);
+            }
+            match flag(args, "--group") {
+                Some(group) => {
+                    println!("[profiles] Removing an enrolled camera requires OS approval for a non-root user.");
+                    Request::RemoveCameraGroup {
+                        user,
+                        group: group.into(),
+                    }
+                }
+                None => return usage_profiles(),
+            }
+        }
+        Some("delete") => {
+            if flag_present(args, "--all") {
+                if flag_present(args, "--profile") || flag_present(args, "--scan") {
+                    eprintln!("[profiles] --all cannot be combined with --profile or --scan");
+                    return std::process::ExitCode::from(2);
+                }
+                if args
+                    .iter()
+                    .filter(|arg| arg.as_str() == "--all" || arg.starts_with("--all="))
+                    .count()
+                    != 1
+                    || !args.iter().any(|arg| arg == "--all")
+                {
+                    eprintln!("[profiles] specify --all once, without a value");
+                    return std::process::ExitCode::from(2);
+                }
+                // An account is chosen with `--user` only. A bare name or an
+                // unknown option beside `--all` used to be dropped silently,
+                // and the removal then went to the fallback user: the
+                // administrator's own account under sudo, or `root` in a plain
+                // root shell, with nothing removed and success reported. Same
+                // shape as the dangling `--user` resolved above.
+                let mut user_value = false;
+                let mut all_seen = false;
+                // How many of the two command words have been seen, in order.
+                let mut words = 0;
+                // One account: with two --user flags the first one was used.
+                let mut user_seen = false;
+                for arg in args {
+                    if user_value {
+                        user_value = false;
+                        continue;
+                    }
+                    match arg.as_str() {
+                        "profiles" if words == 0 => words = 1,
+                        "delete" if words == 1 => words = 2,
+                        "--user" => {
+                            if user_seen {
+                                eprintln!("[profiles] name one account with --user");
+                                return std::process::ExitCode::from(2);
+                            }
+                            user_seen = true;
+                            user_value = true;
+                        }
+                        "--all" if !all_seen => all_seen = true,
+                        other if other.starts_with("--user=") => {
+                            if user_seen {
+                                eprintln!("[profiles] name one account with --user");
+                                return std::process::ExitCode::from(2);
+                            }
+                            user_seen = true;
+                        }
+                        other => {
+                            eprintln!(
+                                "[profiles] unexpected argument `{other}` beside --all; an account is chosen with --user"
+                            );
+                            return std::process::ExitCode::from(2);
+                        }
+                    }
+                }
+                return delete_all_face_data(user);
+            }
+            // A `--scan` with no value must not widen the deletion from one
+            // scan to the whole profile. `flag` cannot tell "absent" from
+            // "present with nothing after it", and the arms below read absence
+            // as "the user meant the profile", so `profiles delete --profile P
+            // --scan` put `DeleteProfile` on the wire from a command whose
+            // visible intent was a single scan. Same shape as the dangling
+            // `--user` this file resolves above.
+            if args.iter().any(|a| a == "--scan") && flag(args, "--scan").is_none() {
+                eprintln!("[profiles] --scan requires a scan name");
+                return std::process::ExitCode::from(2);
+            }
+            match (flag(args, "--profile"), flag(args, "--scan")) {
+                (Some(p), Some(s)) => Request::DeleteScan {
+                    user,
+                    profile: p.into(),
+                    scan: s.into(),
+                },
+                (Some(p), None) => Request::DeleteProfile {
+                    user,
+                    profile: p.into(),
+                },
+                _ => return usage_profiles(),
+            }
+        }
+        Some("rename") => match (
+            flag(args, "--profile"),
+            flag(args, "--scan"),
+            flag(args, "--name"),
+        ) {
+            (Some(p), Some(s), Some(n)) => Request::RenameScan {
+                user,
+                profile: p.into(),
+                scan: s.into(),
+                new_name: n.into(),
+            },
+            (Some(p), None, Some(n)) => Request::RenameProfile {
+                user,
+                profile: p.into(),
+                new_name: n.into(),
+            },
+            _ => return usage_profiles(),
+        },
+        Some("eyes-open") => match toggle_value(args, "eyes-open") {
+            Some(false) => Request::SetRequireEyesOpen { user, on: false },
+            Some(true) => {
+                eprintln!(
+                    "[profiles] eyes-open can only be turned off; this legacy gate cannot be enabled"
+                );
+                return std::process::ExitCode::from(2);
+            }
+            None => return usage_profiles(),
+        },
+        _ => return usage_profiles(),
+    };
+    if matches!(
+        req,
+        Request::DeleteProfile { .. } | Request::ForgetRecognizer { .. }
+    ) {
+        println!("[profiles] Removing a profile or a recognizer's face data requires OS approval for a non-root user.");
+        println!("[profiles] If no profiles remain, the added cameras' scans, the template key and the recovery passphrase are also erased.");
+    }
+    match daemon_request(&req) {
+        Ok(Response::Enrollment {
+            profiles,
+            require_eyes_open,
+            camera_groups,
+            camera_store_error,
+            ..
+        }) => {
+            if require_eyes_open {
+                println!(
+                    "[profiles] legacy policy blocks authentication; run: sudo irlume profiles eyes-open off --user {quoted_user}"
+                );
+            }
+            if profiles.is_empty() {
+                println!("[profiles] none enrolled");
+            } else {
+                for p in &profiles {
+                    println!("  {} ({} scans)", p.name, p.scans.len());
+                    // Per-recognizer breakdown when a profile holds more than
+                    // one model's templates, or when the loaded recognizer is
+                    // not the one those templates belong to. Only the loaded
+                    // recognizer's scans can match, so a bare total would let
+                    // a profile look usable when none of it is (#288).
+                    let live = p.live_recognizer.as_deref();
+                    let live_count = live
+                        .and_then(|l| p.scans_by_recognizer.get(l).copied())
+                        .unwrap_or(0);
+                    let show_breakdown = p.scans_by_recognizer.len() > 1
+                        || (live.is_some() && live_count != p.scans.len());
+                    if show_breakdown {
+                        for (space, count) in &p.scans_by_recognizer {
+                            let marker = if live == Some(space.as_str()) {
+                                "live"
+                            } else {
+                                "not loaded"
+                            };
+                            println!("      {count} scans · recognizer {space} ({marker})");
+                        }
+                        if live_count == 0 {
+                            println!(
+                                "      none of these match the loaded recognizer; add scans \
+                                 with `irlume profiles add-scan --profile {} --user {quoted_user}`",
+                                shell_single_quote(&p.name)
+                            );
+                        }
+                    }
+                    for line in profile_ir::lines(p) {
+                        println!("      {line}");
+                    }
+                    if profile_ir::needs_capture(p) {
+                        println!("      Add IR scans with an IR camera: irlume profiles add-scan --profile {} --user {quoted_user}", shell_single_quote(&p.name));
+                    }
+                    for s in &p.scans {
+                        println!("      - {s}");
+                    }
+                }
+            }
+            print_camera_groups(&camera_groups, camera_store_error.as_deref());
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(Response::Enrolled {
+            added,
+            total,
+            added_scans,
+            ambient_lit,
+            ..
+        }) => {
+            println!(
+                "[profiles] added {added} scan(s) ({total} for the loaded recognizer): {}",
+                added_scans.join(", ")
+            );
+            if let Some(n) = ambient_lit.filter(|&n| n > 0) {
+                println!(
+                    "[profiles] {n} scan(s) were lit mainly by the room, not provably by \
+                     the IR emitter; dark-room login is unverified. Check it with the \
+                     lights off: irlume identify"
+                );
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(Response::Ok(msg)) => {
+            println!("[profiles] {msg}");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(Response::Error(e)) => {
+            eprintln!("[profiles] {e}");
+            std::process::ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("[profiles] unexpected response {other:?}");
+            std::process::ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("[profiles] {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn delete_all_face_data(user: String) -> std::process::ExitCode {
+    use irlume_common::{Request, Response};
+    println!(
+        "[profiles] Removing both face stores for {user}; wallet and retry state are unchanged."
+    );
+    match daemon_request(&Request::DeleteAllFaceData { user }) {
+        Ok(Response::Ok(message)) => {
+            println!("[profiles] {message}");
+            std::process::ExitCode::SUCCESS
+        }
+        result => {
+            let reason = match result {
+                Ok(Response::Error(message)) if message == "bad request" => {
+                    "this operation needs a newer irlumed; restart it after the upgrade".into()
+                }
+                Ok(Response::Error(message)) | Err(message) => message,
+                _ => "the daemon returned an unexpected reply".into(),
+            };
+            eprintln!("[profiles] Account-wide removal did not complete: {reason}");
+            eprintln!("[profiles] If the selected daemon cannot serve this request, repair it or explicitly switch to a working backend, then retry the account-wide request.");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// `irlume ir-setup [--dry-run]`: enable the IR emitter via the daemon, using
+/// only controls the camera's USB descriptor documents. `--dry-run` lists the
+/// camera's extension units and sends it nothing.
+/// `irlume set-cameras <rgb> <ir>`: persist the active RGB+IR pair. Root only
+/// (the daemon writes /etc/irlume/cameras.conf); the TUI camera picker runs this
+/// via sudo, and headless setups call it directly.
+pub(crate) fn set_cameras(args: &[String]) -> std::process::ExitCode {
+    let request = match set_cameras_request(args) {
+        Ok(request) => request,
+        Err(reason) => {
+            eprintln!("{reason}\nusage: irlume set-cameras <rgb-node> <ir-node> [--expected-camera JSON]   (root)");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    // A guarded request is never retried as the legacy unguarded operation.
+    // Older daemons must refuse rather than silently ignore camera continuity.
+    report_ok_response("set-cameras", daemon_request(&request))
+}
+
+pub(crate) fn set_cameras_request(args: &[String]) -> Result<irlume_common::Request, &'static str> {
+    use irlume_common::Request;
+    let (Some(rgb), Some(ir)) = (args.get(1), args.get(2)) else {
+        return Err("both camera paths are required");
+    };
+    match args.len() {
+        3 => Ok(Request::SetCameras {
+            rgb: rgb.clone(),
+            ir: ir.clone(),
+        }),
+        5 if args[3] == "--expected-camera" => {
+            let expected =
+                serde_json::from_str::<irlume_common::live_camera::CameraSelection>(&args[4])
+                    .map_err(|_| {
+                        "invalid expected camera identity; select the camera again in the TUI"
+                    })?;
+            Ok(Request::SetCamerasIfCurrent {
+                rgb: rgb.clone(),
+                ir: ir.clone(),
+                expected,
+            })
+        }
+        _ => Err("unexpected or incomplete camera-selection arguments"),
+    }
+}
+
+/// Report the daemon's answer to a request whose success case is
+/// `Response::Ok(msg)`: the message on stdout tagged `[tag]`, everything else
+/// on stderr with a FAILURE exit code.
+pub(crate) fn report_ok_response(
+    tag: &str,
+    res: Result<irlume_common::Response, String>,
+) -> std::process::ExitCode {
+    use irlume_common::Response;
+    match res {
+        Ok(Response::Ok(msg)) => {
+            println!("[{tag}] {msg}");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(Response::Error(e)) => {
+            eprintln!("[{tag}] {e}");
+            std::process::ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("[{tag}] unexpected response {other:?}");
+            std::process::ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("[{tag}] {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn ir_setup(args: &[String]) -> std::process::ExitCode {
+    use irlume_common::Request;
+    let dry = args.iter().any(|a| a == "--dry-run");
+    if !dry {
+        eprintln!(
+            "[ir-setup] this writes to your camera. It uses only the controls your camera's USB\n\
+             descriptor documents, and the values it reports for them. A few seconds…"
+        );
+    }
+    report_ok_response(
+        "ir-setup",
+        daemon_request(&Request::SetupIrEmitter { dry_run: dry }),
+    )
+}
+
+/// `irlume camera-tune`: measure whether this camera can stream RGB and IR at
+/// once without losing signal, and persist the answer. Some Hello modules starve
+/// their own RGB interface when both stream (measured: the NexiGo HelloCam N930W
+/// keeps 56% of its RGB brightness), which dims the frame recognition runs on;
+/// others are unaffected and should keep the faster concurrent path. Only a
+/// measurement on the camera in front of the user can tell the two apart.
+/// One human-readable drift line per compared arm+role between a reference
+/// measurement artifact and a fresh one (ADR-0023 `--verify-record`).
+/// Rates are exact rationals in the records; the report renders them as fps
+/// for humans while every comparison stays qualitative (faster/slower/same
+/// by cross-multiplication, never float equality).
+pub(crate) fn measurement_drift_report(
+    reference: &[irlume_camera::measurement::MeasurementRecord],
+    fresh: &[irlume_camera::measurement::MeasurementRecord],
+) -> Vec<String> {
+    let fps = |r: irlume_camera::measurement::RateRational| {
+        r.deltas as f64 * 1_000_000.0 / r.span_us as f64
+    };
+    let acceptance = |record: &irlume_camera::measurement::MeasurementRecord| {
+        // The producer may reject for reasons beyond the generic policy.
+        // Never turn a stored refusal into success when re-evaluating it.
+        if !record.acceptance.accepted {
+            "false"
+        } else if record.acceptance.failures.is_empty()
+            && matches!(record.evaluate_acceptance(), Ok(result) if result.accepted)
+        {
+            "true"
+        } else {
+            "inconsistent"
+        }
+    };
+    let gap = |value: Option<u64>| value.map_or_else(|| "n/a".into(), |us| us.to_string());
+    let mut lines = Vec::new();
+    for reference_record in reference {
+        let arm = &reference_record.method;
+        let Some(fresh_record) = fresh.iter().find(|r| r.method == *arm) else {
+            lines.push(format!("{arm}: no fresh {arm} arm ran; cannot compare"));
+            continue;
+        };
+        let reference_acceptance = acceptance(reference_record);
+        let fresh_acceptance = acceptance(fresh_record);
+        for (role, reference_evidence) in &reference_record.rates {
+            let Some((_, fresh_evidence)) = fresh_record.rates.iter().find(|(r, _)| r == role)
+            else {
+                lines.push(format!("{arm} {role:?}: no fresh rounds; cannot compare"));
+                continue;
+            };
+            let direction = if fresh_evidence.rate_p50.lt(&reference_evidence.rate_p50) {
+                "slower"
+            } else if reference_evidence.rate_p50.lt(&fresh_evidence.rate_p50) {
+                "faster"
+            } else {
+                "same"
+            };
+            lines.push(format!(
+                "{arm} {role:?}: p50 {:.1} -> {:.1} fps ({direction}); max gap {} -> {} us; rounds {} -> {}; accepted {} -> {}",
+                fps(reference_evidence.rate_p50),
+                fps(fresh_evidence.rate_p50),
+                gap(reference_evidence.max_inter_frame_gap_us),
+                gap(fresh_evidence.max_inter_frame_gap_us),
+                reference_evidence.rounds_completed,
+                fresh_evidence.rounds_completed,
+                reference_acceptance,
+                fresh_acceptance,
+            ));
+        }
+    }
+    for fresh_record in fresh {
+        if !reference.iter().any(|r| r.method == fresh_record.method) {
+            lines.push(format!(
+                "{}: fresh arm with no reference counterpart",
+                fresh_record.method
+            ));
+        }
+    }
+    lines
+}
+
+pub(crate) fn camera_tune(args: &[String]) -> std::process::ExitCode {
+    use irlume_common::{Request, Response};
+    // Same rule as `enroll --scans`: this command fires the IR emitter for up to
+    // a minute, so an unparseable count is a usage error rather than a silent
+    // substitution of the default round count.
+    let mut rounds = match flag(args, "--rounds") {
+        None if flag_present(args, "--rounds") => {
+            eprintln!("[camera-tune] --rounds requires a positive integer");
+            return std::process::ExitCode::from(2);
+        }
+        None => None,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                eprintln!("[camera-tune] --rounds must be a positive integer");
+                return std::process::ExitCode::from(2);
+            }
+        },
+    };
+    // ADR-0023 verification: re-measure and compare against a reference
+    // artifact. Runs the same tune with a temporary evidence artifact, then
+    // prints per-arm drift. Reference rounds win so both runs judge the
+    // same workload.
+    let verify_record_path = match flag(args, "--verify-record") {
+        None if flag_present(args, "--verify-record") => {
+            eprintln!("[camera-tune] --verify-record requires a file path");
+            return std::process::ExitCode::from(2);
+        }
+        None => None,
+        Some(raw) if raw.trim().is_empty() => {
+            eprintln!("[camera-tune] --verify-record requires a file path");
+            return std::process::ExitCode::from(2);
+        }
+        Some(raw) => Some(raw.to_string()),
+    };
+    if verify_record_path.is_some() && flag_present(args, "--emit-record") {
+        eprintln!("[camera-tune] --emit-record and --verify-record cannot be combined");
+        return std::process::ExitCode::from(2);
+    }
+    let reference_records = match verify_record_path
+        .as_deref()
+        .map(measurement_records::read_reference)
+        .transpose()
+    {
+        Ok(records) => records,
+        Err(error) => {
+            eprintln!("[camera-tune] invalid reference: {error}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    if let Some(first) = reference_records
+        .as_ref()
+        .and_then(|records| records.iter().find_map(|r| r.rates.first()))
+    {
+        rounds = Some(first.1.rounds_completed.max(1) as usize);
+    }
+    // ADR-0023 evidence emission: asks the daemon to write the completed
+    // arms' measurement records as a JSON artifact. An unparseable or
+    // missing path is a usage error, same discipline as --rounds.
+    let emit_record_path = match flag(args, "--emit-record") {
+        None if flag_present(args, "--emit-record") => {
+            eprintln!("[camera-tune] --emit-record requires a file path");
+            return std::process::ExitCode::from(2);
+        }
+        None => None,
+        Some(raw) if raw.trim().is_empty() => {
+            eprintln!("[camera-tune] --emit-record requires a file path");
+            return std::process::ExitCode::from(2);
+        }
+        Some(raw) => match measurement_records::output_path(raw) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                eprintln!("[camera-tune] invalid output: {error}");
+                return std::process::ExitCode::from(2);
+            }
+        },
+    };
+    let mut fresh = if reference_records.is_some() {
+        match measurement_records::FreshArtifact::create() {
+            Ok(output) => Some(output),
+            Err(error) => {
+                eprintln!("[camera-tune] cannot prepare fresh evidence: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let output_path = match fresh.as_ref().map(|output| output.path()).transpose() {
+        Ok(path) => path.or(emit_record_path),
+        Err(error) => {
+            eprintln!("[camera-tune] cannot prepare fresh evidence: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    eprintln!(
+        "[camera-tune] measuring this camera under load; it fires the IR emitter \
+         for up to a minute…"
+    );
+    let response = daemon_request(&Request::TuneCaptureMode {
+        rounds,
+        emit_record_path: output_path,
+    });
+    let success = matches!(&response, Ok(Response::Ok(_)));
+    let mut result = report_ok_response("camera-tune", response);
+    if let Some(path) = flag(args, "--emit-record") {
+        eprintln!(
+            "[camera-tune] {path} is MEASUREMENT EVIDENCE, not a camera profile; \
+             attach it to the PR that contributes this camera's tuning"
+        );
+    }
+    if success {
+        if let (Some(reference), Some(output)) = (reference_records.as_ref(), fresh.as_mut()) {
+            match output.read() {
+                Ok(records) => {
+                    eprintln!(
+                        "[camera-tune] drift vs {}:",
+                        verify_record_path.as_deref().unwrap_or_default()
+                    );
+                    for line in measurement_drift_report(reference, &records) {
+                        eprintln!("[camera-tune]   {line}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[camera-tune] invalid fresh evidence after tuning: {error}");
+                    result = std::process::ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    if let Some(output) = fresh {
+        if let Err(error) = output.finish() {
+            eprintln!("[camera-tune] {error}");
+            result = std::process::ExitCode::FAILURE;
+        }
+    }
+    result
+}
+
+/// `irlume camera census`: every video-adjacent device on the machine,
+/// classified once, each line printing the evidence its classification
+/// keyed on (#575). The one-shot answer to "broken, an unusable class, or
+/// configuration"; `--json` is the machine-readable twin.
+pub(crate) fn camera_census(_args: &[String]) -> std::process::ExitCode {
+    let scan = irlume_camera::scan_nodes();
+    if let Some(why) = &scan.listing_error {
+        eprintln!("[camera-census] ⚠ {why}; whether this machine has camera nodes is unknown");
+    }
+    for entry in irlume_camera::census::census_from(&scan) {
+        println!("{}", irlume_camera::census::render_line(&entry));
+    }
+    println!("{}", sensor_policy::PAIRED_SUPPORT_NOTE);
+    std::process::ExitCode::SUCCESS
+}
+
+/// `irlume camera-mode`: report which capture strategy the pair irlume would
+/// select uses, and where that verdict came from (a measurement, an auto-switch,
+/// or the unmeasured default). Unlike `doctor`, this opens the camera to
+/// auto-select the pair, so it answers on an install that never ran `set-cameras`.
+pub(crate) fn camera_mode(_args: &[String]) -> std::process::ExitCode {
+    use irlume_common::{Request, Response};
+    match daemon_request(&Request::CaptureModeStatus) {
+        Ok(Response::CaptureModeStatus {
+            mode,
+            source,
+            rgb,
+            ir,
+            runtime_context,
+            qualification_state,
+            qualification_reason,
+            qualification_context,
+            runtime_degradation,
+        }) => {
+            println!(
+                "camera pair: rgb={rgb} ir={}",
+                ir.as_deref().unwrap_or("unavailable")
+            );
+            println!("capture mode: {mode} (daemon source: {source})");
+            println!("qualification: {qualification_state}");
+            if let Some(reason) = qualification_reason {
+                println!("qualification reason: {reason}");
+            }
+            if let Some(reason) = runtime_degradation {
+                println!("runtime degradation: {reason}");
+            }
+            if let Some(context) = runtime_context {
+                println!("runtime context: {context}");
+            }
+            if let Some(context) = qualification_context {
+                println!("exact qualification context: {context}");
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(Response::Error(error)) | Err(error) => {
+            eprintln!("[camera-mode] {error}");
+            std::process::ExitCode::FAILURE
+        }
+        Ok(other) => {
+            eprintln!("[camera-mode] unexpected response {other:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+pub(crate) fn usage_profiles() -> std::process::ExitCode {
+    eprintln!(
+        "usage: irlume profiles [--user U] <subcommand>\n  \
+        (no sub) | list                         list profiles + scans + cameras\n  \
+        add-scan --profile P [--scans N]         add scans to P (improve recognition, or\n  \
+                                                add templates for a second model)\n  \
+        remove-camera --group ID                remove an enrolled camera group\n  \
+                                                (add one with: irlume enroll --add-camera)\n  \
+        rename --profile P [--scan S] --name N  rename a profile or a scan\n  \
+        delete --profile P [--scan S]           delete a profile or a scan\n  \
+        forget-model <model>                    remove one recognizer's scans from every\n  \
+                                                profile (shipped | embed:<sha256>)\n  \
+        eyes-open off                           one-release migration: clear the retired gate\n  \
+        \x20                                       (it cannot be turned on; see issue #386)"
+    );
+    std::process::ExitCode::from(2)
+}

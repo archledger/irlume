@@ -139,6 +139,121 @@ fn machine_support_report_refuses_probe_without_creating_a_file() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn support_report_json_accepts_equals_since_and_rejects_malformed_or_duplicate() {
+    let root = std::env::temp_dir().join(format!(
+        "irlume-support-json-since-it-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Valid `--since=<duration>` succeeds with contract-1 JSON, empty stderr, and no files.
+    let ok_output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["support-report", "--json", "--since=10m", "--contract", "1"])
+        .env("IRLUME_SOCKET", root.join("no-daemon.sock"))
+        .current_dir(&root)
+        .output()
+        .expect("run irlume");
+    assert!(
+        ok_output.status.success(),
+        "expected exit 0, got {:?}, stdout: {}",
+        ok_output.status.code(),
+        String::from_utf8_lossy(&ok_output.stdout)
+    );
+    assert!(
+        ok_output.stderr.is_empty(),
+        "stderr must be empty: {}",
+        String::from_utf8_lossy(&ok_output.stderr)
+    );
+    assert_eq!(
+        ok_output
+            .stdout
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count(),
+        1
+    );
+    let ok_doc: Value = serde_json::from_slice(&ok_output.stdout).expect("valid JSON");
+    assert_eq!(ok_doc["contract_version"], 1);
+    assert_eq!(ok_doc["command"], "support-report");
+    assert_eq!(ok_doc["ok"], true);
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+
+    // Malformed, zero, duplicate `--since`, and `--output` must all return
+    // `usage-error`, exit 2, empty stderr, and create no files.
+    let bad_cases: [&[&str]; 6] = [
+        &["support-report", "--json", "--since=", "--contract", "1"],
+        &["support-report", "--json", "--since=0m", "--contract", "1"],
+        &[
+            "support-report",
+            "--json",
+            "--since=10m",
+            "--since",
+            "5m",
+            "--contract",
+            "1",
+        ],
+        &[
+            "support-report",
+            "--json",
+            "--since",
+            "10m",
+            "--since=5m",
+            "--contract",
+            "1",
+        ],
+        &[
+            "support-report",
+            "--json",
+            "--since=10m",
+            "--since=5m",
+            "--contract",
+            "1",
+        ],
+        &[
+            "support-report",
+            "--json",
+            "--output",
+            "out.txt",
+            "--contract",
+            "1",
+        ],
+    ];
+    for args in bad_cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_irlume"))
+            .args(args)
+            .env("IRLUME_SOCKET", root.join("no-daemon.sock"))
+            .current_dir(&root)
+            .output()
+            .expect("run irlume");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?} must exit 2, stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{args:?} stderr must be empty, got: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            output.stdout.iter().filter(|&&byte| byte == b'\n').count(),
+            1,
+            "{args:?} must emit one JSON line"
+        );
+        let document: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+        assert_eq!(document["ok"], false, "for {args:?}");
+        assert_eq!(document["error"]["code"], "usage-error", "for {args:?}");
+        assert!(
+            std::fs::read_dir(&root).unwrap().next().is_none(),
+            "{args:?} must not create any files"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A refusal happens before the stream begins, so it must arrive as the single
 /// document every other refusal uses. A consumer that mis-invoked the command
 /// should not have to parse NDJSON to discover it mis-invoked the command.

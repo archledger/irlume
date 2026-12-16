@@ -690,6 +690,17 @@ pub fn support_report(args: &[String]) -> ExitCode {
                 since = Some(duration);
                 index += 2;
             }
+            value if value.starts_with("--since=") && since.is_none() => {
+                let raw = value.trim_start_matches("--since=");
+                let Ok(duration) = crate::support_report::parse_since(Some(raw)) else {
+                    return emit(
+                        &failure(COMMAND, "usage-error", false, contract),
+                        ExitCode::from(2),
+                    );
+                };
+                since = Some(duration);
+                index += 1;
+            }
             _ => {
                 return emit(
                     &failure(COMMAND, "usage-error", false, contract),

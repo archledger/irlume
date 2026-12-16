@@ -468,32 +468,7 @@ pub(crate) fn stream_minimum_checks(
                     None => String::new(),
                 };
                 let shown = format!("{}x{}{rate} {}", spec.width, spec.height, spec.fourcc);
-                match spec.meets(min) {
-                    Some(true) => {
-                        dout!(
-                            report,
-                            "[doctor] {label} stream: {shown} ✓ (Windows Hello minimum {floor})"
-                        );
-                        report.check_detail(id, State::Pass, &shown);
-                    }
-                    Some(false) => {
-                        dout!(
-                            report,
-                            "[doctor] {label} stream: {shown} ⚠ below the published Windows \
-                             Hello minimum {floor}; captures work, but expect weaker liveness \
-                             margins on this module"
-                        );
-                        report.check_detail(id, State::Warn, &shown);
-                    }
-                    None => {
-                        dout!(
-                            report,
-                            "[doctor] {label} stream: {shown}; dimensions meet the Windows \
-                             Hello minimum {floor}, the driver reports no frame rate"
-                        );
-                        report.check_detail(id, State::Info, &shown);
-                    }
-                }
+                record_negotiated_stream_check(report, id, label, &shown, &floor, spec.meets(min));
             }
             // Could not negotiate is "could not look" (the camera may be
             // mid-capture by the daemon), never silence and never a warn.
@@ -503,6 +478,47 @@ pub(crate) fn stream_minimum_checks(
             }
         }
     }
+}
+
+pub(crate) fn format_negotiated_stream_line(
+    label: &str,
+    shown: &str,
+    floor: &str,
+    meets: Option<bool>,
+) -> String {
+    match meets {
+        Some(true) => format!(
+            "[doctor] {label} stream (negotiated): {shown} ✓ (Windows Hello minimum {floor})"
+        ),
+        Some(false) => format!(
+            "[doctor] {label} stream (negotiated): {shown} ⚠ below the published Windows \
+             Hello minimum {floor}; captures work, but expect weaker liveness \
+             margins on this module"
+        ),
+        None => format!(
+            "[doctor] {label} stream (negotiated): {shown}; dimensions meet the Windows \
+             Hello minimum {floor}, the driver reports no frame rate"
+        ),
+    }
+}
+
+pub(crate) fn record_negotiated_stream_check(
+    report: &mut crate::doctor_report::Report,
+    id: &'static str,
+    label: &str,
+    shown: &str,
+    floor: &str,
+    meets: Option<bool>,
+) {
+    use crate::doctor_report::State;
+    let line = format_negotiated_stream_line(label, shown, floor, meets);
+    dout!(report, "{line}");
+    let state = match meets {
+        Some(true) => State::Pass,
+        Some(false) => State::Warn,
+        None => State::Info,
+    };
+    report.check_detail(id, state, shown);
 }
 
 pub(crate) fn selected_stream_minimum_checks(

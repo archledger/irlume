@@ -2094,6 +2094,43 @@ fn selected_stream_minimum_checks_emit_both_ids_when_selection_finds_no_pair() {
 }
 
 #[test]
+fn negotiated_stream_line_labels_human_output_without_changing_json_detail() {
+    let shown = "640x480@30.00fps YUYV";
+    let floor = "640x480@7.5fps";
+
+    for meets in [Some(true), Some(false), None] {
+        let line = crate::doctor::format_negotiated_stream_line("RGB", shown, floor, meets);
+        assert!(
+            line.starts_with(&format!("[doctor] RGB stream (negotiated): {shown}")),
+            "unexpected human line for {meets:?}: {line}"
+        );
+        assert!(!line.contains('\u{2014}'), "no em dash: {line}");
+
+        let mut report = crate::doctor_report::Report::new(crate::doctor_report::Mode::Collect);
+        crate::doctor::record_negotiated_stream_check(
+            &mut report,
+            "rgb-stream-hello-minimum",
+            "RGB",
+            shown,
+            floor,
+            meets,
+        );
+        let checks = report.into_checks();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].id, "rgb-stream-hello-minimum");
+        assert_eq!(checks[0].detail.as_deref(), Some(shown));
+        assert!(
+            !checks[0]
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("(negotiated)"),
+            "JSON check detail must remain unchanged"
+        );
+    }
+}
+
+#[test]
 fn devices_from_flags_honors_either_flag_alone() {
     let sel = || Some(("/dev/sel-rgb".to_string(), "/dev/sel-ir".to_string()));
     // No flags: no override, and the selection must not even run.

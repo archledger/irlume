@@ -20,6 +20,7 @@ use std::time::Duration;
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     match args.get(1).map(String::as_str) {
+        Some("summary") => run_summary(args),
         Some("explain") => run_explain(args),
         Some("analyze") => run_analyze(args),
         Some("record") | None | Some("--duration" | "--output") => run_record(args),
@@ -32,7 +33,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: irlume trace [record] [--duration 60s] [--output FILE.jsonl]\n       irlume trace explain FILE.jsonl [--output FILE.txt]\n       irlume trace analyze FILE.jsonl [--output FILE.txt]"
+        "usage: irlume trace [record] [--duration 60s] [--output FILE.jsonl]\n       irlume trace summary FILE.jsonl [--output FILE.txt]\n       irlume trace explain FILE.jsonl [--output FILE.txt]\n       irlume trace analyze FILE.jsonl [--output FILE.txt]"
     );
     ExitCode::from(2)
 }
@@ -267,6 +268,89 @@ fn effective_uid() -> u32 {
     unsafe {
         libc::geteuid()
     }
+}
+
+fn run_summary(args: &[String]) -> ExitCode {
+    let (input, output) = match parse_summary_args(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("irlume trace summary: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    match summary(&input, output.as_deref()) {
+        Ok(rendered) => {
+            print!("{rendered}");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("irlume trace summary: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_summary_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), &'static str> {
+    if args.get(1).map(String::as_str) != Some("summary") {
+        return Err("invalid command");
+    }
+    let input = args.get(2).ok_or("a .jsonl trace path is required")?;
+    if input.starts_with('-') {
+        return Err("a .jsonl trace path is required");
+    }
+    let mut output = None;
+    let mut index = 3;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--output" if output.is_none() => {
+                output = Some(PathBuf::from(
+                    args.get(index + 1).ok_or("--output requires a path")?,
+                ));
+                index += 2;
+            }
+            value if value.starts_with("--output=") && output.is_none() => {
+                output = Some(PathBuf::from(value.trim_start_matches("--output=")));
+                index += 1;
+            }
+            _ => return Err("usage: irlume trace summary FILE.jsonl [--output FILE.txt]"),
+        }
+    }
+    if output.as_deref().is_some_and(|path| {
+        path.extension().and_then(|extension| extension.to_str()) != Some("txt")
+    }) {
+        return Err("--output must end in .txt");
+    }
+    Ok((PathBuf::from(input), output))
+}
+
+fn summary(input: &Path, output: Option<&Path>) -> Result<String, String> {
+    let file =
+        std::fs::File::open(input).map_err(|error| format!("{}: {error}", input.display()))?;
+    let limits = TraceLimits::bounded(MAX_TRACE_DURATION_MS);
+    let parsed = parse_trace(BufReader::new(file), limits).map_err(|error| error.to_string())?;
+    let rendered = crate::trace_summary::summarize_records(parsed.records())?;
+    let Some(output) = output else {
+        return Ok(rendered);
+    };
+    if !u64::try_from(rendered.len()).is_ok_and(|bytes| bytes <= MAX_TRACE_BYTES) {
+        return Err(format!(
+            "{}: artifact byte limit exceeded",
+            output.display()
+        ));
+    }
+    let result = (|| {
+        let mut artifact = SecureArtifact::create(output, MAX_TRACE_BYTES)?;
+        artifact.write_chunk(rendered.as_bytes())?;
+        artifact.commit()
+    })();
+    result
+        .map(|published| {
+            format!(
+                "Share-safe trace summary created: {}\n",
+                published.final_path.display()
+            )
+        })
+        .map_err(|error: std::io::Error| format!("{}: {error}", output.display()))
 }
 
 fn parse_analyze_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), &'static str> {
@@ -3359,5 +3443,252 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn summary_arguments_require_jsonl_and_txt_output() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_summary_args(&s(&["trace", "summary", "capture.jsonl"])).unwrap(),
+            (PathBuf::from("capture.jsonl"), None)
+        );
+        assert_eq!(
+            parse_summary_args(&s(&[
+                "trace",
+                "summary",
+                "capture.jsonl",
+                "--output",
+                "summary.txt",
+            ]))
+            .unwrap(),
+            (
+                PathBuf::from("capture.jsonl"),
+                Some(PathBuf::from("summary.txt"))
+            )
+        );
+        assert_eq!(
+            parse_summary_args(&s(&[
+                "trace",
+                "summary",
+                "capture.jsonl",
+                "--output=summary.txt",
+            ]))
+            .unwrap(),
+            (
+                PathBuf::from("capture.jsonl"),
+                Some(PathBuf::from("summary.txt"))
+            )
+        );
+        assert_eq!(
+            parse_summary_args(&s(&["trace", "summary"])).unwrap_err(),
+            "a .jsonl trace path is required"
+        );
+        assert_eq!(
+            parse_summary_args(&s(&["trace", "summary", "--output", "summary.txt"])).unwrap_err(),
+            "a .jsonl trace path is required"
+        );
+        assert_eq!(
+            parse_summary_args(&s(&[
+                "trace",
+                "summary",
+                "capture.jsonl",
+                "--output",
+                "summary.json",
+            ]))
+            .unwrap_err(),
+            "--output must end in .txt"
+        );
+        assert!(parse_summary_args(&s(&[
+            "trace",
+            "summary",
+            "capture.jsonl",
+            "--output",
+            "a.txt",
+            "--output=b.txt",
+        ]))
+        .is_err());
+        assert!(parse_summary_args(&s(&["trace", "summary", "capture.jsonl", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn summary_writes_mode_0600_file_and_refuses_to_replace_existing() {
+        use irlume_common::diagnostics::TraceMeasurement;
+
+        let (dir, _sandbox) = sandbox("summary-publish");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let input = dir.join("trace.jsonl");
+        let output = dir.join("summary.txt");
+        let ctrl_id = OperationId::from_bytes([0x00; 16]);
+        let op_id = OperationId::from_bytes([0xab; 16]);
+        let limits = TraceLimits::bounded(60_000);
+        let records = vec![
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: 0,
+                monotonic_us: 0,
+                utc_unix_ms: 1,
+                operation_id: ctrl_id,
+                operation: OperationClass::Status,
+                event: TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                terminal: false,
+            },
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: 1,
+                monotonic_us: 10_000,
+                utc_unix_ms: 1,
+                operation_id: op_id,
+                operation: OperationClass::Authentication,
+                event: TraceEventKind::Decision {
+                    verdict: TraceVerdict::NoMatch,
+                    measurements: vec![TraceMeasurement::new(
+                        TraceMetric::MatchCosine,
+                        0.812345,
+                        Some(0.555555),
+                    )
+                    .unwrap()],
+                },
+                terminal: false,
+            },
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: 2,
+                monotonic_us: 20_000,
+                utc_unix_ms: 1,
+                operation_id: op_id,
+                operation: OperationClass::Authentication,
+                event: TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Failed,
+                    },
+                },
+                terminal: false,
+            },
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: 3,
+                monotonic_us: 30_000,
+                utc_unix_ms: 1,
+                operation_id: ctrl_id,
+                operation: OperationClass::Status,
+                event: TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                terminal: true,
+            },
+        ];
+        let mut bytes = Vec::new();
+        for record in &records {
+            serde_json::to_writer(&mut bytes, record).unwrap();
+            bytes.push(b'\n');
+        }
+        std::fs::write(&input, &bytes).unwrap();
+
+        let confirmation = summary(&input, Some(&output)).unwrap();
+        assert!(
+            confirmation.contains("Share-safe trace summary created:"),
+            "{confirmation}"
+        );
+        assert_eq!(
+            std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let written = std::fs::read_to_string(&output).unwrap();
+        assert!(
+            written.contains("Irlume share-safe trace summary (schema 6)"),
+            "{written}"
+        );
+        assert!(!written.contains("0.812"), "{written}");
+        assert!(!written.contains("MatchCosine"), "{written}");
+        assert!(!written.contains("abababab"), "{written}");
+
+        // Second call against the existing file must fail closed (RENAME_NOREPLACE)
+        // and leave the existing contents untouched.
+        let err = summary(&input, Some(&output)).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), written);
+    }
+
+    #[test]
+    fn summary_rejects_corrupted_and_non_monotonic_trace_files() {
+        let (dir, _sandbox) = sandbox("summary-corrupt");
+        let limits = TraceLimits::bounded(60_000);
+
+        // Truncated trace (no terminal record).
+        let truncated = dir.join("truncated.jsonl");
+        let start = TraceRecord {
+            trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+            sequence: 0,
+            monotonic_us: 0,
+            utc_unix_ms: 1,
+            operation_id: OperationId::from_bytes([0x00; 16]),
+            operation: OperationClass::Status,
+            event: TraceEventKind::TraceStarted {
+                limits,
+                warning: TraceWarning::PrivilegedDiagnosticOracle,
+            },
+            terminal: false,
+        };
+        let mut raw = serde_json::to_vec(&start).unwrap();
+        raw.push(b'\n');
+        std::fs::write(&truncated, &raw).unwrap();
+        assert!(summary(&truncated, None).is_err());
+
+        // Non-monotonic timestamps within an operation.
+        let non_mono = dir.join("non-monotonic.jsonl");
+        let op_id = OperationId::from_bytes([0x33; 16]);
+        let records = vec![
+            start,
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: 1,
+                monotonic_us: 50_000,
+                utc_unix_ms: 1,
+                operation_id: op_id,
+                operation: OperationClass::Authentication,
+                event: TraceEventKind::StageTiming {
+                    stage: TraceStage::CameraOpen,
+                    elapsed_us: 1_000,
+                },
+                terminal: false,
+            },
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: 2,
+                monotonic_us: 40_000,
+                utc_unix_ms: 1,
+                operation_id: op_id,
+                operation: OperationClass::Authentication,
+                event: TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Failed,
+                    },
+                },
+                terminal: false,
+            },
+            TraceRecord {
+                trace_schema: CURRENT_TRACE_SCHEMA_VERSION,
+                sequence: 3,
+                monotonic_us: 60_000,
+                utc_unix_ms: 1,
+                operation_id: OperationId::from_bytes([0x00; 16]),
+                operation: OperationClass::Status,
+                event: TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                terminal: true,
+            },
+        ];
+        let mut bytes = Vec::new();
+        for record in &records {
+            serde_json::to_writer(&mut bytes, record).unwrap();
+            bytes.push(b'\n');
+        }
+        std::fs::write(&non_mono, &bytes).unwrap();
+        let err = summary(&non_mono, None).unwrap_err();
+        assert!(err.contains("not monotonic"), "{err}");
     }
 }

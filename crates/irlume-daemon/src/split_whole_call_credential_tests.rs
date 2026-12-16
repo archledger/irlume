@@ -167,6 +167,7 @@ mod credentials {
                         response,
                         completion,
                         filing: None,
+                        reply_facts: None,
                     });
                 },
             );

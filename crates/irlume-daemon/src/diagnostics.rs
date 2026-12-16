@@ -9,7 +9,7 @@ use irlume_common::diagnostics::{
     SupportUnavailable, TraceEventKind, TraceLimits, TraceRecord, TraceWarning, UnavailableReason,
     CURRENT_TRACE_SCHEMA_VERSION, LEGACY_TRACE_SCHEMA_VERSION, MAX_HISTORY_MS,
     MAX_SHARE_SAFE_EVENTS, MAX_TRACE_LINE_BYTES, V2_TRACE_SCHEMA_VERSION, V3_TRACE_SCHEMA_VERSION,
-    V4_TRACE_SCHEMA_VERSION, V5_TRACE_SCHEMA_VERSION,
+    V4_TRACE_SCHEMA_VERSION, V5_TRACE_SCHEMA_VERSION, V6_TRACE_SCHEMA_VERSION,
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -334,6 +334,7 @@ impl DiagnosticState {
                 | V3_TRACE_SCHEMA_VERSION
                 | V4_TRACE_SCHEMA_VERSION
                 | V5_TRACE_SCHEMA_VERSION
+                | V6_TRACE_SCHEMA_VERSION
                 | CURRENT_TRACE_SCHEMA_VERSION
         ) {
             return Err(TraceSubscribeError::UnsupportedSchema);
@@ -498,9 +499,9 @@ impl TraceSubscriber {
     fn emit(&self, operation_id: OperationId, operation: OperationClass, kind: TraceEventKind) {
         // Vocabulary negotiation is not backpressure: omitted newer events
         // must not occupy capacity, flush drop markers, or consume sequence IDs.
-        if !kind.supports_schema(self.trace_schema) {
+        let Some(kind) = kind.for_schema(self.trace_schema) else {
             return;
-        }
+        };
         let mut inner = self
             .inner
             .lock()
@@ -1047,6 +1048,7 @@ mod tests {
             serial_present: true,
             descriptor_token: DigestToken::from_bytes([1; 8]),
             qualification_token: Some(DigestToken::from_bytes([2; 8])),
+            uvc_descriptor: None,
             requested: stream.clone(),
             accepted: stream,
         }
@@ -1701,7 +1703,7 @@ mod tests {
     #[test]
     fn trace_negotiation_defaults_to_legacy_and_rejects_unknown_versions_without_ownership() {
         let state = DiagnosticState::default();
-        for unsupported in [0, 7, u32::MAX] {
+        for unsupported in [0, 8, u32::MAX] {
             assert!(matches!(
                 state.subscribe_trace(0, 60_000, Some(unsupported)),
                 Err(TraceSubscribeError::UnsupportedSchema)
@@ -1715,6 +1717,7 @@ mod tests {
             (Some(4), 4),
             (Some(5), 5),
             (Some(6), 6),
+            (Some(7), 7),
         ] {
             let subscription = state.subscribe_trace(0, 60_000, requested).unwrap();
             let mut records: Vec<_> = subscription.receiver.try_iter().collect();
@@ -1963,6 +1966,7 @@ mod tests {
                 probe_deltas: None,
                 offset_us: 0,
                 elapsed_us: 7,
+                parked_startup_buffers: None,
             };
         let evidence_of = |records: &[TraceRecord]| -> Vec<CameraRoleLabel> {
             records
@@ -2174,5 +2178,108 @@ mod tests {
         assert!((40..400).contains(&capture_ms), "capture_ms = {capture_ms}");
         // Reading the evidence again neither loses nor double-counts a round.
         assert_eq!(scope.capture_evidence().capture_ms, Some(capture_ms));
+    }
+
+    #[test]
+    fn trace_subscriber_honors_schemas_6_and_7_projects_parked_and_refuses_8() {
+        use irlume_common::diagnostics::{
+            CameraRoleLabel, RateEvidenceDecision, V6_TRACE_SCHEMA_VERSION,
+        };
+        let state = DiagnosticState::default();
+        assert!(matches!(
+            state.subscribe_trace(0, 60_000, Some(8)),
+            Err(TraceSubscribeError::UnsupportedSchema)
+        ));
+        let parked_event = TraceEventKind::RateEvidence {
+            role: CameraRoleLabel::Ir,
+            decision: RateEvidenceDecision::FullWindow,
+            deltas: 30,
+            probe_deltas: None,
+            offset_us: 410_000,
+            elapsed_us: 1_000_000,
+            parked_startup_buffers: Some(1),
+        };
+
+        // Schema 7 preserves parked_startup_buffers.
+        let sub7 = state
+            .subscribe_trace(0, 60_000, Some(CURRENT_TRACE_SCHEMA_VERSION))
+            .unwrap();
+        let op7 = state.begin(OperationClass::Authentication);
+        op7.emit_trace(parked_event.clone());
+        let mut records7: Vec<_> = sub7.receiver.try_iter().collect();
+        records7.extend(sub7.finish(CategoricalOutcome::Completed));
+        assert!(records7.iter().all(|r| r.trace_schema == 7));
+        assert_eq!(records7[1].event, parked_event);
+
+        // Schema 6 receives projected RateEvidence with parked_startup_buffers: None.
+        let sub6 = state
+            .subscribe_trace(0, 60_000, Some(V6_TRACE_SCHEMA_VERSION))
+            .unwrap();
+        let op6 = state.begin(OperationClass::Authentication);
+        op6.emit_trace(parked_event);
+        let mut records6: Vec<_> = sub6.receiver.try_iter().collect();
+        records6.extend(sub6.finish(CategoricalOutcome::Completed));
+        assert!(records6.iter().all(|r| r.trace_schema == 6));
+        assert!(matches!(
+            records6[1].event,
+            TraceEventKind::RateEvidence {
+                role: CameraRoleLabel::Ir,
+                parked_startup_buffers: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn schema_6_projection_participates_in_backpressure_while_schema_5_omits() {
+        use irlume_common::diagnostics::{
+            CameraRoleLabel, RateEvidenceDecision, V5_TRACE_SCHEMA_VERSION,
+            V6_TRACE_SCHEMA_VERSION,
+        };
+        let parked_event = TraceEventKind::RateEvidence {
+            role: CameraRoleLabel::Ir,
+            decision: RateEvidenceDecision::FullWindow,
+            deltas: 30,
+            probe_deltas: None,
+            offset_us: 100_000,
+            elapsed_us: 1_000_000,
+            parked_startup_buffers: Some(1),
+        };
+
+        // Capacity-1 channel is full from TraceStarted; schema 6 projects RateEvidence
+        // and must count it as dropped under backpressure.
+        let state6 = DiagnosticState::default();
+        let sub6 = state6
+            .subscribe_trace_with_capacity(0, 60_000, Some(V6_TRACE_SCHEMA_VERSION), 1)
+            .unwrap();
+        let op6 = state6.begin(OperationClass::Authentication);
+        op6.emit_trace(parked_event.clone());
+        let mut records6: Vec<_> = sub6.receiver.try_iter().collect();
+        records6.extend(sub6.finish(CategoricalOutcome::Completed));
+        assert!(
+            records6
+                .iter()
+                .any(|r| matches!(r.event, TraceEventKind::EventsDropped { count: 1 })),
+            "schema 6 must account projected RateEvidence drop: {records6:?}"
+        );
+
+        // Schema 5 omits RateEvidence before backpressure: zero drops, sequence stays contiguous.
+        let state5 = DiagnosticState::default();
+        let sub5 = state5
+            .subscribe_trace_with_capacity(0, 60_000, Some(V5_TRACE_SCHEMA_VERSION), 1)
+            .unwrap();
+        let op5 = state5.begin(OperationClass::Authentication);
+        op5.emit_trace(parked_event);
+        let mut records5: Vec<_> = sub5.receiver.try_iter().collect();
+        records5.extend(sub5.finish(CategoricalOutcome::Completed));
+        assert!(
+            !records5
+                .iter()
+                .any(|r| matches!(r.event, TraceEventKind::EventsDropped { .. })),
+            "schema 5 must not drop omitted RateEvidence: {records5:?}"
+        );
+        assert_eq!(records5.len(), 2);
+        assert_eq!(records5[0].sequence, 0);
+        assert_eq!(records5[1].sequence, 1);
     }
 }

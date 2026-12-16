@@ -1525,7 +1525,7 @@ fn main() {
                             // until the daemon restarts. The link is released in the
                             // same breath: once this job no longer holds the camera, a
                             // late disconnect on it must not cancel the next job.
-                            link.released();
+                            let client_abandoned = link.released();
                             arbiter.finish(job.class, job.uid);
                             let panicked = outcome.is_err();
                             let resp = match outcome {
@@ -1607,7 +1607,11 @@ fn main() {
                                     std::time::Instant::now(),
                                 );
                             }
-                            scope.finish(categorical_outcome(&resp.response));
+                            scope.finish(categorical_outcome_for(
+                                &resp.response,
+                                resp.reply_facts,
+                                client_abandoned && !panicked,
+                            ));
                             // The client may already be gone; its thread owns that.
                             // ADR-0027: a decision handed over inside the engine
                             // call is not sent again; the returned value only
@@ -2425,6 +2429,10 @@ struct WorkerReply {
     /// committed once the reply is admitted and written: a grant that
     /// never reaches the client is filed as a failure instead.
     filing: Option<attempt_record::Pending>,
+    /// Typed cause and decision facts recorded on the worker thread while
+    /// producing `response`, so trace and share-safe outcomes separate
+    /// cancellations from timeouts, completed denials, and hardware faults.
+    reply_facts: Option<ReplyFacts>,
 }
 
 /// The worker's reply channel, lent to the Authenticate arm so the decision
@@ -2556,6 +2564,7 @@ impl<'a> Delivery<'a> {
                 response: response.clone(),
                 completion: completed.take().filter(|_| is_face_grant(response)),
                 filing: None,
+                reply_facts: REPLY_FACTS.with(|cell| cell.get()),
             },
             &mut completed,
         );
@@ -2625,6 +2634,7 @@ impl From<Response> for WorkerReply {
             response,
             completion: None,
             filing: None,
+            reply_facts: None,
         }
     }
 }
@@ -2831,9 +2841,13 @@ impl ClientLink {
 
     /// Worker side: release this link before finishing the arbiter slot and
     /// taking another job. No cancellation from this client can follow us past
-    /// this boundary into the next job's freshly reset shared token.
-    fn released(&self) {
-        *self.lock() = ClientState::Released;
+    /// this boundary into the next job's freshly reset shared token. Returns
+    /// whether the client had abandoned this request before release.
+    fn released(&self) -> bool {
+        let mut state = self.lock();
+        let abandoned = matches!(*state, ClientState::Abandoned);
+        *state = ClientState::Released;
+        abandoned
     }
 
     fn finish_activity(&self) {
@@ -8076,15 +8090,52 @@ fn diagnostic_owner(req: &Request, peer: &Peer) -> diagnostics::Owner {
 }
 
 fn categorical_outcome(response: &Response) -> irlume_common::diagnostics::CategoricalOutcome {
+    categorical_outcome_for(response, None, false)
+}
+
+fn categorical_outcome_for(
+    response: &Response,
+    reply_facts: Option<ReplyFacts>,
+    client_abandoned: bool,
+) -> irlume_common::diagnostics::CategoricalOutcome {
     use irlume_common::diagnostics::{CategoricalOutcome, ProbeOutcome};
+    use irlume_common::{OperationErrorCode, OutcomeCause};
+
+    let reply_cause = reply_facts.and_then(|facts| facts.cause);
+    let reply_decided = reply_facts.is_some_and(|facts| facts.decided);
+
     match response {
         Response::AuthResult { granted: true, .. } => CategoricalOutcome::Granted,
         Response::AuthResult { granted: false, .. } => CategoricalOutcome::Denied,
+        Response::Identified { user, cause, .. } => {
+            if *cause == Some(OutcomeCause::Cancelled)
+                || reply_cause == Some(OutcomeCause::Cancelled)
+            {
+                CategoricalOutcome::Cancelled
+            } else if *cause == Some(OutcomeCause::TimedOut)
+                || reply_cause == Some(OutcomeCause::TimedOut)
+            {
+                CategoricalOutcome::Failed
+            } else if user.is_none()
+                && client_abandoned
+                && !reply_decided
+                && !cause.is_some_and(|c| !c.is_operational())
+            {
+                CategoricalOutcome::Cancelled
+            } else {
+                CategoricalOutcome::Completed
+            }
+        }
         Response::SupportProbe(result) => match result.outcome {
             ProbeOutcome::Captured
             | ProbeOutcome::FallbackCaptured
             | ProbeOutcome::RgbOnlyCaptured => CategoricalOutcome::Completed,
             ProbeOutcome::Unavailable => CategoricalOutcome::Unavailable,
+            ProbeOutcome::Failed
+                if client_abandoned || reply_cause == Some(OutcomeCause::Cancelled) =>
+            {
+                CategoricalOutcome::Cancelled
+            }
             ProbeOutcome::Failed => CategoricalOutcome::Failed,
         },
         Response::Error(message)
@@ -8093,8 +8144,44 @@ fn categorical_outcome(response: &Response) -> irlume_common::diagnostics::Categ
         {
             CategoricalOutcome::Completed
         }
-        Response::Error(_) | Response::OperationError { .. } => CategoricalOutcome::Failed,
+        Response::OperationError { code, cause, .. } => {
+            if *cause == Some(OutcomeCause::Cancelled) {
+                CategoricalOutcome::Cancelled
+            } else if *code == OperationErrorCode::DeadlineExpired
+                || *cause == Some(OutcomeCause::TimedOut)
+            {
+                CategoricalOutcome::Failed
+            } else if client_abandoned || reply_cause == Some(OutcomeCause::Cancelled) {
+                CategoricalOutcome::Cancelled
+            } else {
+                CategoricalOutcome::Failed
+            }
+        }
+        Response::Error(_) => {
+            if reply_cause == Some(OutcomeCause::Cancelled) {
+                CategoricalOutcome::Cancelled
+            } else if reply_cause == Some(OutcomeCause::TimedOut) || reply_decided {
+                CategoricalOutcome::Failed
+            } else if client_abandoned {
+                CategoricalOutcome::Cancelled
+            } else {
+                CategoricalOutcome::Failed
+            }
+        }
         _ => CategoricalOutcome::Completed,
+    }
+}
+
+fn note_pre_assessment_timeout_refusal(
+    diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    error: &irlume_common::Error,
+) {
+    if matches!(error, irlume_common::Error::DeadlineExpired) {
+        diagnostics.emit_trace(
+            irlume_common::diagnostics::TraceEventKind::AuthenticationRefusal {
+                reason: irlume_common::diagnostics::TraceRefusalReason::DeadlineExpired,
+            },
+        );
     }
 }
 
@@ -9149,10 +9236,12 @@ fn dispatch_scoped_session_delivering(
         .attempt
         .take()
         .map(|(attempt, _)| attempt.prepare(&response, scope.capture_evidence()));
+    let reply_facts = REPLY_FACTS.with(|cell| cell.get());
     WorkerReply {
         response,
         completion,
         filing,
+        reply_facts,
     }
 }
 
@@ -9893,7 +9982,10 @@ fn split_enrollment_handler(
             let want = scans.unwrap_or(irlume_core::storage::DEFAULT_ENROLL_SCANS);
             match engine.enroll_split_prepared(user, profile.clone(), want, *reset, diagnostics) {
                 Ok(outcome) => enroll_response(outcome),
-                Err(error) => Response::Error(error.to_string()),
+                Err(error) => {
+                    note_engine_error(&error);
+                    Response::Error(error.to_string())
+                }
             }
         }
         Request::AddSplitCameraGroupOn {
@@ -9918,7 +10010,10 @@ fn split_enrollment_handler(
                     "camera group '{id}' enrolled on this split pair; it can now authenticate \
                      this account"
                 )),
-                Err(error) => Response::Error(error.to_string()),
+                Err(error) => {
+                    note_engine_error(&error);
+                    Response::Error(error.to_string())
+                }
             }
         }
         // The caller passes only the two requests above.
@@ -10137,11 +10232,14 @@ fn dispatch_after_authorization(
                 result.snapshot = scope.snapshot(std::time::Duration::from_millis(since_ms));
                 Response::SupportProbe(Box::new(result))
             }
-            Err(_) => Response::OperationError {
-                code: irlume_common::OperationErrorCode::OperationFailed,
-                retryable: false,
-                cause: None,
-            },
+            Err(error) => {
+                note_engine_error(&error);
+                Response::OperationError {
+                    code: irlume_common::OperationErrorCode::OperationFailed,
+                    retryable: false,
+                    cause: None,
+                }
+            }
         },
         Request::FaceSensorStatus { user: Some(user) } => {
             let policy = irlume_common::config::observe_face_sensor_policy();
@@ -10497,6 +10595,7 @@ fn dispatch_after_authorization(
                     if journals_face_decisions(convenience) {
                         jout_info!("{}", no_decision_line(&user, &e));
                     }
+                    note_pre_assessment_timeout_refusal(scope, &e);
                     authentication_error(e, structured_errors)
                 }
             }
@@ -10605,7 +10704,10 @@ fn dispatch_after_authorization(
                     };
                     match result {
                         Ok(outcome) => enroll_response(outcome),
-                        Err(e) => Response::Error(e.to_string()),
+                        Err(e) => {
+                            note_engine_error(&e);
+                            Response::Error(e.to_string())
+                        }
                     }
                 },
             )
@@ -10726,7 +10828,10 @@ fn dispatch_after_authorization(
                         .join(", "),
                     total = out.total,
                 )),
-                Err(e) => Response::Error(e.to_string()),
+                Err(e) => {
+                    note_engine_error(&e);
+                    Response::Error(e.to_string())
+                }
             }
         }
         // --- keyring unlock (TPM-sealed password) ---------------------------
@@ -11537,7 +11642,10 @@ fn dispatch_after_authorization(
             };
             match r {
                 Ok((passed, detail)) => Response::SelfTest { passed, detail },
-                Err(e) => Response::Error(e.to_string()),
+                Err(e) => {
+                    note_engine_error(&e);
+                    Response::Error(e.to_string())
+                }
             }
         }
     }
@@ -11912,7 +12020,10 @@ fn add_camera_group(
                 Ok(id) => Response::Ok(format!(
                     "camera group '{id}' enrolled on this pair; it can now authenticate this account"
                 )),
-                Err(e) => Response::Error(e.to_string()),
+                Err(e) => {
+                    note_engine_error(&e);
+                    Response::Error(e.to_string())
+                }
             }
         },
     )
@@ -12300,6 +12411,7 @@ fn do_unseal_password_scoped(
                 ""
             };
             jout_warn!("irlumed: UnsealPassword: capture/auth failed for '{user}': {e}{hint}");
+            note_pre_assessment_timeout_refusal(diagnostics, &e);
             note_engine_error(&e);
             return Response::Error(e.to_string());
         }
@@ -12528,6 +12640,7 @@ mod tests {
             },
             completion: None,
             filing: None,
+            reply_facts: None,
         }
     }
 
@@ -22859,6 +22972,7 @@ mod tests {
                             response: Response::Error("stand-in worker".into()),
                             completion: None,
                             filing: None,
+                            reply_facts: None,
                         };
                         job_scope.finish(irlume_common::diagnostics::CategoricalOutcome::Failed);
                         arb.finish(job_class, job_uid);
@@ -23319,6 +23433,7 @@ mod tests {
                         response: Response::Error("stand-in worker".into()),
                         completion: None,
                         filing: None,
+                        reply_facts: None,
                     });
                 }
             });
@@ -26109,6 +26224,257 @@ mod tests {
             CategoricalOutcome::Failed,
             "the privilege refusal is not the successfully served tombstone"
         );
+    }
+
+    #[test]
+    fn categorical_outcome_for_distinguishes_cancel_timeout_decided_denial_and_panic() {
+        use irlume_common::diagnostics::{
+            CaptureSchedule, CaptureScheduleSource, CategoricalOutcome, ProbeOutcome,
+            ProbeRoleOutcome, SupportProbeResult, SupportSnapshot,
+        };
+        use irlume_common::{OperationErrorCode, OutcomeCause};
+
+        let facts = |cause, decided| {
+            Some(ReplyFacts {
+                cause,
+                decided,
+                pre_camera: false,
+            })
+        };
+
+        // Structured OperationError: explicit Cancelled -> Cancelled.
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::OperationError {
+                    code: OperationErrorCode::OperationFailed,
+                    retryable: true,
+                    cause: Some(OutcomeCause::Cancelled),
+                },
+                None,
+                false,
+            ),
+            CategoricalOutcome::Cancelled
+        );
+
+        // Structured DeadlineExpired / TimedOut stays Failed even if client_abandoned.
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::OperationError {
+                    code: OperationErrorCode::DeadlineExpired,
+                    retryable: false,
+                    cause: Some(OutcomeCause::TimedOut),
+                },
+                facts(Some(OutcomeCause::TimedOut), false),
+                true,
+            ),
+            CategoricalOutcome::Failed
+        );
+
+        // Prose Error with Preempted/Cancelled reply_facts -> Cancelled.
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::Error("authentication cancelled".into()),
+                facts(Some(OutcomeCause::Cancelled), false),
+                false,
+            ),
+            CategoricalOutcome::Cancelled
+        );
+
+        // Prose Error with TimedOut stays Failed even if client_abandoned.
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::Error("deadline expired".into()),
+                facts(Some(OutcomeCause::TimedOut), false),
+                true,
+            ),
+            CategoricalOutcome::Failed
+        );
+
+        // Completed UnsealPassword face denial (decided: true) stays Failed on late abandon.
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::Error("face not granted: score below threshold".into()),
+                facts(Some(OutcomeCause::BelowThreshold), true),
+                true,
+            ),
+            CategoricalOutcome::Failed
+        );
+
+        // Handler panic (client_abandoned passed as false) stays Failed.
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::Error("request failed".into()),
+                facts(Some(OutcomeCause::Other), false),
+                false,
+            ),
+            CategoricalOutcome::Failed
+        );
+
+        // Prose Error without decided/timeout when client abandoned in-flight -> Cancelled.
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::Error("enroll interrupted".into()),
+                None,
+                true,
+            ),
+            CategoricalOutcome::Cancelled
+        );
+
+        // Completed AuthResult never downgrades to Cancelled on late abandon.
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::AuthResult {
+                    granted: true,
+                    live: true,
+                    score: 0.9,
+                    reason: "ok".into(),
+                    declined_by_gesture: false,
+                    refused_by_policy: false,
+                    situation: String::from(""),
+                    tier: None,
+                    cause: None,
+                },
+                None,
+                true,
+            ),
+            CategoricalOutcome::Granted
+        );
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::AuthResult {
+                    granted: false,
+                    live: false,
+                    score: 0.1,
+                    reason: "no match".into(),
+                    declined_by_gesture: false,
+                    refused_by_policy: false,
+                    situation: String::from(""),
+                    tier: None,
+                    cause: Some(OutcomeCause::BelowThreshold),
+                },
+                facts(Some(OutcomeCause::BelowThreshold), true),
+                true,
+            ),
+            CategoricalOutcome::Denied
+        );
+
+        // Response::Identified: Cancelled -> Cancelled, TimedOut -> Failed,
+        // matched user / completed non-match -> Completed, undecided abandon -> Cancelled.
+        let identified = |user: Option<&str>, cause| Response::Identified {
+            user: user.map(str::to_owned),
+            profile: None,
+            score: 0.0,
+            live: false,
+            reason: String::new(),
+            cause,
+        };
+        assert_eq!(
+            categorical_outcome_for(&identified(None, Some(OutcomeCause::Cancelled)), None, false),
+            CategoricalOutcome::Cancelled
+        );
+        assert_eq!(
+            categorical_outcome_for(&identified(None, Some(OutcomeCause::TimedOut)), None, true),
+            CategoricalOutcome::Failed
+        );
+        assert_eq!(
+            categorical_outcome_for(&identified(Some("alice"), None), None, true),
+            CategoricalOutcome::Completed
+        );
+        assert_eq!(
+            categorical_outcome_for(
+                &identified(None, Some(OutcomeCause::BelowThreshold)),
+                None,
+                true,
+            ),
+            CategoricalOutcome::Completed
+        );
+        assert_eq!(
+            categorical_outcome_for(&identified(None, None), None, true),
+            CategoricalOutcome::Cancelled
+        );
+
+        // SupportProbe: Failed + abandoned or Cancelled -> Cancelled; Captured/Unavailable preserved.
+        let probe = |outcome| {
+            Response::SupportProbe(Box::new(SupportProbeResult {
+                snapshot: SupportSnapshot::bounded(0, 60_000, None, Vec::new(), Vec::new(), Vec::new()),
+                schedule: CaptureSchedule::Sequential,
+                source: CaptureScheduleSource::SequentialDefault,
+                outcome,
+                fallback_reason: None,
+                rgb: ProbeRoleOutcome::Missing,
+                ir: ProbeRoleOutcome::Missing,
+            }))
+        };
+        assert_eq!(
+            categorical_outcome_for(&probe(ProbeOutcome::Failed), None, true),
+            CategoricalOutcome::Cancelled
+        );
+        assert_eq!(
+            categorical_outcome_for(
+                &probe(ProbeOutcome::Failed),
+                facts(Some(OutcomeCause::Cancelled), false),
+                false,
+            ),
+            CategoricalOutcome::Cancelled
+        );
+        assert_eq!(
+            categorical_outcome_for(&probe(ProbeOutcome::Captured), None, true),
+            CategoricalOutcome::Completed
+        );
+        assert_eq!(
+            categorical_outcome_for(&probe(ProbeOutcome::Unavailable), None, true),
+            CategoricalOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn client_link_released_reports_whether_client_abandoned_while_running() {
+        let stop = arbiter::CancelToken::default();
+        let abandoned = ClientLink::default();
+        assert!(abandoned.claim());
+        assert!(abandoned.abandon(&stop));
+        assert!(abandoned.released());
+        assert!(!abandoned.released());
+
+        let clean = ClientLink::default();
+        assert!(clean.claim());
+        assert!(!clean.released());
+    }
+
+    #[test]
+    fn pre_assessment_deadline_expired_emits_trace_refusal_without_duplicating() {
+        use irlume_common::diagnostics::{
+            CategoricalOutcome, OperationClass, TraceEventKind, TraceRefusalReason,
+            CURRENT_TRACE_SCHEMA_VERSION,
+        };
+        let state = diagnostics::DiagnosticState::default();
+        let sub = state
+            .subscribe_trace(0, 60_000, Some(CURRENT_TRACE_SCHEMA_VERSION))
+            .unwrap();
+        let scope = state.begin(OperationClass::Authentication);
+        note_pre_assessment_timeout_refusal(&scope, &irlume_common::Error::DeadlineExpired);
+        note_pre_assessment_timeout_refusal(
+            &scope,
+            &irlume_common::Error::Preempted("cancelled".into()),
+        );
+        scope.finish(CategoricalOutcome::Failed);
+        let mut records = Vec::new();
+        while let Ok(record) = sub.recv_timeout(std::time::Duration::ZERO) {
+            records.push(record);
+        }
+        records.extend(sub.finish(CategoricalOutcome::Completed));
+        let refusals: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.event,
+                    TraceEventKind::AuthenticationRefusal {
+                        reason: TraceRefusalReason::DeadlineExpired
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(refusals.len(), 1, "{records:?}");
     }
 
     #[test]

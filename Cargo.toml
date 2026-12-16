@@ -109,6 +109,13 @@ rustfft    = "6"        # 2D FFT for the RGB-only moiré/screen-replay PAD cue
 ort     = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic", "api-24"] }
 
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
+# Pure-Rust baseline MJPEG decoder for MJPG-only RGB webcams (ADR-0045).
+# Disables x86/neon SIMD features so irlumed compiles the decoder under
+# zune-jpeg's `#![forbid(unsafe_code)]` (and runtime `set_use_unsafe(false)`
+# holds even under workspace feature unification with `image`). Requires
+# >= 0.5.17 so strict_mode fails closed on premature EOI while decoding
+# DRI/RST restart-interval frames cleanly.
+zune-jpeg = { version = "0.5.17", default-features = false, features = ["std"] }
 
 # --- considered and not used -------------------------------------------------
 # nokhwa  = { version = "0.10", features = ["input-native"] }  # rejected: it

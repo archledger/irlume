@@ -533,6 +533,8 @@ pub enum DequeuedBufferError {
     PayloadSizeOverflow,
     /// The initialized payload cannot contain the negotiated image.
     PayloadTooShort { bytes_used: usize, minimum: usize },
+    /// A compressed payload exceeds the bounded decoder's input ceiling.
+    PayloadTooLarge { bytes_used: usize, maximum: usize },
     /// The driver claims more initialized payload than exists in the mmap slot.
     PayloadExceedsMapping {
         bytes_used: usize,
@@ -578,6 +580,13 @@ impl std::fmt::Display for DequeuedBufferError {
                 f,
                 "dequeued payload uses {bytes_used} bytes but format requires at least {minimum}"
             ),
+            Self::PayloadTooLarge {
+                bytes_used,
+                maximum,
+            } => write!(
+                f,
+                "dequeued payload uses {bytes_used} bytes which exceeds the {maximum}-byte bound"
+            ),
             Self::PayloadExceedsMapping {
                 bytes_used,
                 mapped_len,
@@ -595,10 +604,12 @@ impl std::fmt::Display for DequeuedBufferError {
 
 impl std::error::Error for DequeuedBufferError {}
 
-/// Checked minimum payload for one negotiated, tightly packed image format.
+/// Checked payload bounds for one negotiated image format (tightly packed
+/// uncompressed rows, or bounded variable-length `MJPG` per ADR-0045).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PayloadLayout {
     minimum: usize,
+    maximum: Option<usize>,
 }
 
 impl PayloadLayout {
@@ -610,6 +621,19 @@ impl PayloadLayout {
     ) -> Result<Self, DequeuedBufferError> {
         if width == 0 || height == 0 {
             return Err(DequeuedBufferError::InvalidGeometry { width, height });
+        }
+        if fourcc == *b"MJPG" {
+            if !crate::mjpg::geometry_is_bounded(width, height) {
+                return Err(DequeuedBufferError::InvalidGeometry { width, height });
+            }
+            // V4L2 compressed formats have no linear row stride (`bytesperline`
+            // is normally 0, though some drivers echo a non-zero estimate).
+            // Exact driver-echoed `stride` and `image_size` remain frozen in
+            // `ValidatedFormatIdentity` for stream-drift detection.
+            return Ok(Self {
+                minimum: crate::mjpg::MIN_MJPG_FRAME_BYTES,
+                maximum: Some(crate::mjpg::MAX_MJPG_FRAME_BYTES),
+            });
         }
         if (fourcc == *b"YUYV" && !width.is_multiple_of(2))
             || (fourcc == *b"NV12" && (!width.is_multiple_of(2) || !height.is_multiple_of(2)))
@@ -644,7 +668,10 @@ impl PayloadLayout {
         } else {
             image_rows
         };
-        Ok(Self { minimum })
+        Ok(Self {
+            minimum,
+            maximum: None,
+        })
     }
 
     pub(crate) fn validate(self, facts: &DequeuedBufferFacts) -> Result<(), DequeuedBufferError> {
@@ -653,6 +680,14 @@ impl PayloadLayout {
                 bytes_used: facts.bytes_used,
                 minimum: self.minimum,
             });
+        }
+        if let Some(maximum) = self.maximum {
+            if facts.bytes_used > maximum {
+                return Err(DequeuedBufferError::PayloadTooLarge {
+                    bytes_used: facts.bytes_used,
+                    maximum,
+                });
+            }
         }
         Ok(())
     }
@@ -2221,6 +2256,62 @@ mod tests {
             Err(DequeuedBufferError::InvalidGeometry {
                 width: 3,
                 height: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn mjpg_layout_allows_zero_stride_and_enforces_byte_and_geometry_bounds() {
+        let layout =
+            PayloadLayout::new(*b"MJPG", 640, 480, 0).expect("V4L2 MJPG permits bytesperline == 0");
+
+        let too_short = v4l::buffer::Metadata {
+            bytesused: 3,
+            ..v4l::buffer::Metadata::default()
+        };
+        let short_facts = DequeuedBufferFacts::from_v4l(&too_short, 4096).expect("bounded");
+        assert_eq!(
+            layout.validate(&short_facts),
+            Err(DequeuedBufferError::PayloadTooShort {
+                bytes_used: 3,
+                minimum: crate::mjpg::MIN_MJPG_FRAME_BYTES,
+            })
+        );
+
+        let valid_meta = v4l::buffer::Metadata {
+            bytesused: 12_345,
+            ..v4l::buffer::Metadata::default()
+        };
+        let valid_facts = DequeuedBufferFacts::from_v4l(&valid_meta, 65_536).expect("bounded");
+        assert!(layout.validate(&valid_facts).is_ok());
+
+        let too_large_len = u32::try_from(crate::mjpg::MAX_MJPG_FRAME_BYTES + 1).unwrap();
+        let too_large = v4l::buffer::Metadata {
+            bytesused: too_large_len,
+            ..v4l::buffer::Metadata::default()
+        };
+        let large_facts =
+            DequeuedBufferFacts::from_v4l(&too_large, too_large_len as usize).expect("bounded");
+        assert_eq!(
+            layout.validate(&large_facts),
+            Err(DequeuedBufferError::PayloadTooLarge {
+                bytes_used: crate::mjpg::MAX_MJPG_FRAME_BYTES + 1,
+                maximum: crate::mjpg::MAX_MJPG_FRAME_BYTES,
+            })
+        );
+
+        assert_eq!(
+            PayloadLayout::new(*b"MJPG", crate::mjpg::MAX_MJPG_WIDTH + 1, 480, 0),
+            Err(DequeuedBufferError::InvalidGeometry {
+                width: crate::mjpg::MAX_MJPG_WIDTH + 1,
+                height: 480,
+            })
+        );
+        assert_eq!(
+            PayloadLayout::new(*b"MJPG", 4096, 4096, 0),
+            Err(DequeuedBufferError::InvalidGeometry {
+                width: 4096,
+                height: 4096,
             })
         );
     }

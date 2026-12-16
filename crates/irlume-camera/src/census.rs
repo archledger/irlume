@@ -259,14 +259,16 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
     // An RGB node whose formats contain nothing irlume can decode detects
     // fine and then fails at capture; doctor warned, the census carries it
     // as the verdict. Must match the capture path's DECODABLE_RGB (YUYV,
-    // NV12): listing RGB3/BGR3 here would pass the census then fail at
-    // capture, the exact bug that warning existed to prevent.
+    // NV12, MJPG; ADR-0045 §3): listing RGB3/BGR3 here would pass the census
+    // then fail at capture, the exact bug that warning existed to prevent.
     // Judging decodability needs formats that were actually probed: an
     // unprobed list neither clears nor convicts.
     let undecodable_rgb = matches!(&facts.fourccs, Some(list)
         if facts.role == Role::Rgb
             && !list.is_empty()
-            && !list.iter().any(|f| f == b"YUYV" || f == b"NV12"));
+            && !list
+                .iter()
+                .any(|f| f == b"YUYV" || f == b"NV12" || f == b"MJPG"));
 
     let (class, verdict) = if DUMMY_DRIVERS.contains(&facts.driver.as_str()) {
         (
@@ -326,7 +328,7 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
             Role::Rgb if undecodable_rgb => (
                 CensusClass::UvcRgb { paired: facts.paired },
                 CensusVerdict::SupportedWithLimits(
-                    "detects but fails at capture: offers no uncompressed format irlume can decode (needs YUYV or NV12)",
+                    "detects but fails at capture: offers no RGB format irlume can decode (needs YUYV, NV12, or MJPG)",
                 ),
             ),
             Role::Rgb if facts.paired => (CensusClass::UvcRgb { paired: true }, CensusVerdict::Supported(None)),
@@ -1586,17 +1588,32 @@ mod tests {
 
     #[test]
     fn an_rgb_node_without_decodable_formats_is_supported_with_limits() {
-        let entry = node_entry_from_facts(&facts("/dev/video0", Role::Rgb, &[b"MJPG"]));
+        let entry = node_entry_from_facts(&facts("/dev/video0", Role::Rgb, &[b"RGB3"]));
         assert_eq!(
             entry.verdict,
             CensusVerdict::SupportedWithLimits(
-                "detects but fails at capture: offers no uncompressed format irlume can decode (needs YUYV or NV12)"
+                "detects but fails at capture: offers no RGB format irlume can decode (needs YUYV, NV12, or MJPG)"
             )
         );
         assert!(
-            entry.evidence.join(" | ").contains("MJPG"),
+            entry.evidence.join(" | ").contains("RGB3"),
             "the offered formats are the evidence"
         );
+    }
+
+    #[test]
+    fn an_mjpg_only_rgb_node_is_supported_under_bounded_mjpg_decode() {
+        let mut standalone = facts("/dev/video0", Role::Rgb, &[b"MJPG"]);
+        standalone.paired = false;
+        let entry = node_entry_from_facts(&standalone);
+        assert_eq!(
+            entry.verdict,
+            CensusVerdict::Supported(Some("RGB-only convenience tier"))
+        );
+        assert!(entry.evidence.join(" | ").contains("MJPG"));
+
+        let paired = node_entry_from_facts(&facts("/dev/video0", Role::Rgb, &[b"MJPG"]));
+        assert_eq!(paired.verdict, CensusVerdict::Supported(None));
     }
 
     #[test]

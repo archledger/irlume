@@ -7,6 +7,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add bounded pure-Rust Motion-JPEG (`V4L2_PIX_FMT_MJPEG`) RGB decoding via
+  `zune-jpeg` (compiled without unsafe SIMD in `irlumed`, strict mode, 16 MiB
+  and 4K bounds, single-scan baseline DCT only, automatic ITU-T T.81 Annex K
+  `DHT` injection for DHT-less UVC webcams, and a dedicated `mjpg_decode` fuzz
+  target; ADR-0045). `DECODABLE_RGB` places `MJPG` after `YUYV` and `NV12`,
+  unlocking MJPG-only RGB webcams without altering existing cameras or saved
+  ADR-0007 qualifications.
+
 - Add Simple and Advanced progressive-disclosure modes to `irlume tui`
   (ADR-0030 amendment 2026-12-15): a visible clickable `Simple | Advanced`
   header toggle persisted per user in `$XDG_CONFIG_HOME/irlume/tui.toml`

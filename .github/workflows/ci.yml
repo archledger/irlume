@@ -1052,7 +1052,7 @@ jobs:
           # cargo-fuzz has no --locked flag. Refuse a stale detached lockfile
           # before its build can silently update shared path dependencies.
           cargo fetch --locked
-          for t in ipc_request pcr_signature sealed_envelope uvc_illumination event_log ek_certificate split_key_text split_generation; do
+          for t in ipc_request pcr_signature sealed_envelope uvc_illumination event_log ek_certificate split_key_text split_generation mjpg_decode; do
             echo "::group::fuzz $t"
             mkdir -p "corpus/$t"
             cp -n "seeds/$t"/* "corpus/$t"/ 2>/dev/null || true

@@ -25,10 +25,10 @@
 //! recovered by the cross-spectrum self-heal in irlume-auth (IR-has-a-face
 //! while RGB-does-not triggers an RGB-alone recapture).
 //!
-//! Implementation: the `v4l` crate (V4L2). RGB capture requests the first
-//! uncompressed format the camera offers (YUYV, then NV12) and converts to
-//! RGB8. FOOTGUN: enumerate V4L2 controls defensively; naive control queries
-//! panic on some drivers. Probe, don't assume.
+//! Implementation: the `v4l` crate (V4L2). RGB capture prefers uncompressed
+//! YUYV, then NV12, and falls back to bounded MJPEG decoding (ADR-0045) for
+//! MJPG-only webcams. FOOTGUN: enumerate V4L2 controls defensively; naive
+//! control queries panic on some drivers. Probe, don't assume.
 
 mod backend;
 #[cfg(feature = "test-support")]
@@ -67,6 +67,10 @@ pub use ir_target::{configured_ir_target, ir_target_for_pair, IrCaptureTarget, I
 mod hostfs;
 pub mod lease;
 mod lifecycle;
+/// Public because raw USB MJPEG frames are attacker-reachable input to the
+/// privileged daemon and live in the fuzz workspace
+/// (`fuzz/fuzz_targets/mjpg_decode.rs`, ADR-0045).
+pub mod mjpg;
 
 /// Copy the already-published UVC connection inventory. This never initializes
 /// the supervisor, probes devices, acquires a lease, or starts monitor work.
@@ -4083,11 +4087,12 @@ impl<S: CameraState> Drop for CameraStateStream<'_, S> {
 ///
 /// MJPG sits outside `UNCOMPRESSED_COLOUR_FOURCCS`: Motion-JPEG is a generic
 /// compressed container that Windows Hello IR streams may also advertise beside
-/// GREY (for example Shinetech 3277:0033 on the ASUS Zenbook 14X OLED, #1553),
-/// and irlume's RGB path (`DECODABLE_RGB`) never decodes MJPG anyway. A node
-/// offering GREY/Y16 alongside MJPG with no uncompressed colour format is
-/// therefore `Role::Ir`, while an MJPG-only node with no greyscale format still
-/// classifies as `Role::Rgb` (preserving the census's undecodable-RGB warning).
+/// GREY (for example Shinetech 3277:0033 on the ASUS Zenbook 14X OLED, #1553).
+/// While `DECODABLE_RGB` includes `MJPG` as a last-resort RGB fallback
+/// (ADR-0045), a node offering GREY/Y16 alongside MJPG with no uncompressed
+/// colour format still classifies as `Role::Ir` regardless of whether MJPG is
+/// also present, while an MJPG-only node with no greyscale format classifies as
+/// `Role::Rgb`.
 const UNCOMPRESSED_COLOUR_FOURCCS: [&[u8; 4]; 4] = [b"YUYV", b"RGB3", b"BGR3", b"NV12"];
 const COMPRESSED_CONTAINER_FOURCCS: [&[u8; 4]; 1] = [b"MJPG"];
 /// The one colour container an infrared function may stream luma in and
@@ -4762,7 +4767,7 @@ pub fn classify(device: &str) -> Role {
 /// signatures: Y16-only IR nodes exist and previously classified as Other,
 /// silently demoting the machine to the RGB convenience tier. Compressed MJPG
 /// beside grey (no uncompressed colour) also stays IR (#1553), while MJPG alone
-/// without grey stays RGB so undecodable MJPG-only webcams still warn.
+/// without grey stays RGB (served via the bounded ADR-0045 MJPG fallback).
 pub(crate) fn role_from_formats(fourccs: &[[u8; 4]]) -> Role {
     let mut has_uncompressed_colour = false;
     let mut has_compressed_container = false;
@@ -6914,6 +6919,9 @@ impl<'a> RgbSession<'a> {
             let taken = std::time::Instant::now();
             let data = match &chosen {
                 b"NV12" => nv12_to_rgb(buf, w, h),
+                b"MJPG" => mjpg::mjpg_to_rgb(buf, w, h).map_err(|error| {
+                    Error::Hardware(format!("{device}: MJPEG decode failed: {error}"))
+                })?,
                 _ => yuyv_to_rgb(buf, w, h),
             };
             self.cam
@@ -7074,11 +7082,13 @@ fn capture_stage_summary(
     )
 }
 
-/// The uncompressed RGB fourccs the capture path can decode, best first.
-const DECODABLE_RGB: [&[u8; 4]; 2] = [b"YUYV", b"NV12"];
+/// The RGB fourccs the capture path can decode, best first (ADR-0045 §3).
+/// Uncompressed YUYV and NV12 stay ahead of compressed MJPG so existing
+/// cameras keep their negotiated format and saved ADR-0007 qualifications.
+const DECODABLE_RGB: [&[u8; 4]; 3] = [b"YUYV", b"NV12", b"MJPG"];
 
 /// The first decodable format (`DECODABLE_RGB` order) the camera advertises, or
-/// None if it offers only formats we cannot decode (e.g. MJPEG-only).
+/// None if it offers only formats we cannot decode (e.g. RGB3-only).
 fn choose_rgb_format(offered: &[[u8; 4]]) -> Option<[u8; 4]> {
     DECODABLE_RGB
         .iter()
@@ -7307,7 +7317,7 @@ pub(crate) fn node_capture_formats_probed(device: &str) -> Option<Vec<[u8; 4]>> 
 }
 
 /// Choose the format to capture in: the first `DECODABLE_RGB` entry the camera
-/// advertises. If it advertises none we can decode (e.g. MJPEG-only), fail with
+/// advertises. If it advertises none we can decode (e.g. RGB3-only), fail with
 /// a message that names what it offers rather than a bare "expected YUYV".
 fn negotiate_rgb_format(device: &str, dev: &Device) -> irlume_common::Result<[u8; 4]> {
     let offered: Vec<[u8; 4]> = Capture::enum_formats(dev)
@@ -7322,8 +7332,8 @@ fn negotiate_rgb_format(device: &str, dev: &Device) -> irlume_common::Result<[u8
     }
     let offered_str: Vec<String> = offered.iter().map(fourcc_str).collect();
     Err(Error::Hardware(format!(
-        "{device}: RGB camera offers only [{}]; irlume needs an uncompressed \
-         format (YUYV or NV12). MJPEG-only cameras are not supported yet.",
+        "{device}: RGB camera offers only [{}]; irlume needs a supported RGB \
+         format (YUYV, NV12, or MJPG).",
         offered_str.join(", ")
     )))
 }
@@ -20159,15 +20169,18 @@ mod tests {
     }
 
     #[test]
-    fn rgb_format_choice_prefers_yuyv_then_nv12_else_none() {
+    fn rgb_format_choice_prefers_yuyv_then_nv12_then_mjpg_else_none() {
         // YUYV wins even when listed after MJPG (real ASUS camera order).
         assert_eq!(choose_rgb_format(&[*b"MJPG", *b"YUYV"]), Some(*b"YUYV"));
         // NV12 rescues a camera that offers no YUYV.
         assert_eq!(choose_rgb_format(&[*b"MJPG", *b"NV12"]), Some(*b"NV12"));
         // YUYV still preferred over NV12 when both are present.
         assert_eq!(choose_rgb_format(&[*b"NV12", *b"YUYV"]), Some(*b"YUYV"));
-        // MJPEG-only: nothing decodable, negotiation must fail (not pick MJPG).
-        assert_eq!(choose_rgb_format(&[*b"MJPG"]), None);
+        // MJPG-only rescues cameras without YUYV or NV12 (ADR-0045 §3).
+        assert_eq!(choose_rgb_format(&[*b"MJPG"]), Some(*b"MJPG"));
+        // Undecodable RGB format (e.g. RGB3-only) still fails negotiation.
+        assert_eq!(choose_rgb_format(&[*b"RGB3"]), None);
+        assert_eq!(choose_rgb_format(&[*b"BGR3"]), None);
     }
 
     #[test]

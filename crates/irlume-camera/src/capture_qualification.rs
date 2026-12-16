@@ -450,7 +450,9 @@ impl AcceptedStream {
     fn validate(&self) -> Result<(), QualificationError> {
         validate_geometry(self.width, self.height)?;
         validate_fourcc(&self.fourcc)?;
-        if self.stride == 0 || self.image_size == 0 {
+        // V4L2 sets `bytesperline = 0` for compressed `MJPG` streams (ADR-0045);
+        // uncompressed formats still require a positive row stride.
+        if self.image_size == 0 || (self.fourcc != "MJPG" && self.stride == 0) {
             return Err(QualificationError::InvalidEvidence);
         }
         self.interval.validate()
@@ -2542,6 +2544,25 @@ mod tests {
         assert_eq!(contract.accepted.flags, accepted.flags.bits());
         assert_eq!(contract.accepted.interval.parts(), (1, 25));
         assert_eq!(contract.minimum_rate.parts(), (15, 2));
+    }
+
+    #[test]
+    fn accepted_stream_allows_zero_stride_only_for_mjpg() {
+        let interval = ExactInterval::new(1, 30).unwrap();
+        let mjpg =
+            AcceptedStream::new(640, 480, "MJPG".into(), 0, 153_600, 1, 7, 1, 2, 0, interval)
+                .expect("compressed MJPG may report stride == 0");
+        assert_eq!(mjpg.stride, 0);
+        assert_eq!(mjpg.image_size, 153_600);
+
+        assert_eq!(
+            AcceptedStream::new(640, 480, "MJPG".into(), 0, 0, 1, 7, 1, 2, 0, interval),
+            Err(QualificationError::InvalidEvidence)
+        );
+        assert_eq!(
+            AcceptedStream::new(640, 480, "YUYV".into(), 0, 614_400, 1, 0, 0, 0, 0, interval),
+            Err(QualificationError::InvalidEvidence)
+        );
     }
 
     #[test]

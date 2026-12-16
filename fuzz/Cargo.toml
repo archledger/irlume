@@ -93,3 +93,10 @@ path = "fuzz_targets/ek_certificate.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mjpg_decode"
+path = "fuzz_targets/mjpg_decode.rs"
+test = false
+doc = false
+bench = false

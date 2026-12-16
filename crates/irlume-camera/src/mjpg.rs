@@ -5,10 +5,16 @@
 //! (ADR-0045).
 //!
 //! Camera payloads arrive from USB devices into the privileged daemon, so every
-//! frame passes through explicit byte, marker, dimension, colorspace, and scan
-//! bounds before `zune-jpeg` decodes pixels in safe strict mode. UVC webcams
-//! that omit the standard ITU-T T.81 Annex K Huffman tables (`DHT`) receive
-//! them automatically before `SOS`.
+//! frame passes through explicit byte, marker, dimension, colorspace, sampling,
+//! and scan bounds before `zune-jpeg` decodes pixels in safe strict mode.
+//! Phase 1 supports baseline/extended sequential DCT (`SOF0`/`SOF1`) single-scan
+//! 3-component (`YCbCr`/`RGB`) frames with power-of-two horizontal sampling
+//! factors (`1`, `2`, or `4`, covering UVC 4:4:4, 4:2:2, 4:2:0, and 4:1:1).
+//! Horizontal factor `3` is rejected explicitly as
+//! [`crate::mjpg::MjpgDecodeError::UnsupportedSampling`] because `zune-jpeg`
+//! requires power-of-two horizontal upsampling ratios. UVC webcams that omit
+//! the standard ITU-T T.81 Annex K Huffman tables (`DHT`) receive them
+//! automatically before `SOS`.
 
 use std::borrow::Cow;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -123,6 +129,10 @@ pub enum MjpgDecodeError {
     /// Payload uses a JPEG coding scheme outside Baseline/Extended Sequential
     /// DCT (`SOF0`/`SOF1`), such as Progressive DCT (`SOF2`).
     UnsupportedSof(u8),
+    /// Payload uses a legal JPEG component sampling factor outside Phase 1
+    /// decoder support (specifically non-power-of-two horizontal sampling such
+    /// as `3x1`, which `zune-jpeg` cannot upsample).
+    UnsupportedSampling { horizontal: u8, vertical: u8 },
     /// Marker framing before `SOS` is truncated, malformed, or violates single-
     /// scan 3-component RGB MJPEG invariants.
     MalformedHeader(&'static str),
@@ -162,6 +172,13 @@ impl std::fmt::Display for MjpgDecodeError {
             Self::UnsupportedSof(marker) => write!(
                 f,
                 "MJPEG payload uses unsupported SOF marker 0xFF{marker:02X} (only baseline/extended sequential DCT allowed)"
+            ),
+            Self::UnsupportedSampling {
+                horizontal,
+                vertical,
+            } => write!(
+                f,
+                "unsupported MJPEG sampling factor {horizontal}x{vertical} (requires power-of-two horizontal sampling: 1, 2, or 4)"
             ),
             Self::MalformedHeader(reason) => write!(f, "malformed MJPEG header: {reason}"),
             Self::MissingSos => f.write_str("MJPEG payload missing SOS marker"),
@@ -314,6 +331,17 @@ fn prepare_mjpg_frame(mjpg: &[u8]) -> Result<Cow<'_, [u8]>, MjpgDecodeError> {
                         "SOS must carry all 3 interleaved components",
                     ));
                 }
+                // ITU-T T.81 Table B.3 mandates Ss = 0, Se = 63, Ah = Al = 0
+                // for sequential DCT (SOF0/SOF1). Validate the full tuple
+                // explicitly because zune-jpeg checks only individual ranges.
+                let ss = mjpg[pos + seg_len - 3];
+                let se = mjpg[pos + seg_len - 2];
+                let ah_al = mjpg[pos + seg_len - 1];
+                if ss != 0 || se != 63 || ah_al != 0 {
+                    return Err(MjpgDecodeError::MalformedHeader(
+                        "SOS sequential scan parameters must be Ss=0, Se=63, Ah=Al=0",
+                    ));
+                }
                 let scan_start = pos + seg_len;
                 let bounds = locate_scan_end(mjpg, scan_start, restart_interval, mcus)?;
                 if bounds.data_end == scan_start {
@@ -407,6 +435,15 @@ fn parse_sof_mcus(body: &[u8]) -> Result<usize, MjpgDecodeError> {
             return Err(MjpgDecodeError::MalformedHeader(
                 "invalid SOF sampling factor",
             ));
+        }
+        // Horizontal sampling factor 3 is valid ITU-T T.81 JPEG but outside
+        // zune-jpeg's power-of-two upsampler support (ADR-0045 Phase 1).
+        // Report it distinctly as unsupported sampling rather than malformed.
+        if !h_samp.is_power_of_two() {
+            return Err(MjpgDecodeError::UnsupportedSampling {
+                horizontal: comp[1] >> 4,
+                vertical: comp[1] & 0x0F,
+            });
         }
         max_h = max_h.max(h_samp);
         max_v = max_v.max(v_samp);
@@ -1056,5 +1093,80 @@ mod tests {
                 "unexpected RST marker without DRI"
             ))
         ));
+    }
+
+    #[test]
+    fn sos_requires_sequential_scan_parameters_for_sof0_and_sof1() {
+        for sof_marker in [0xC0u8, 0xC1u8] {
+            let valid = build_uniform_8x8_jpeg(8, 8, true, false, true, sof_marker, 3);
+            let baseline = mjpg_to_rgb(&valid, 8, 8).expect("valid sequential SOS decodes");
+            assert_eq!(baseline.len(), 8 * 8 * 3);
+
+            // Locate SOS (0xFF 0xDA) and keep the exact same entropy scan bytes
+            // while perturbing each of (Ss, Se, Ah|Al) away from (0, 63, 0).
+            let sos = valid
+                .windows(2)
+                .position(|w| w == [0xFF, 0xDA])
+                .expect("valid frame has SOS");
+            let seg_len = usize::from(u16::from_be_bytes([valid[sos + 2], valid[sos + 3]]));
+            let ss_idx = sos + 2 + seg_len - 3;
+            let se_idx = sos + 2 + seg_len - 2;
+            let ah_al_idx = sos + 2 + seg_len - 1;
+            assert_eq!([valid[ss_idx], valid[se_idx], valid[ah_al_idx]], [0, 63, 0]);
+
+            for (label, idx, bad_val) in [
+                ("Ss != 0", ss_idx, 1u8),
+                ("Se != 63", se_idx, 62u8),
+                ("Ah != 0", ah_al_idx, 0x10u8),
+                ("Al != 0", ah_al_idx, 0x01u8),
+            ] {
+                let mut mutated = valid.clone();
+                mutated[idx] = bad_val;
+                assert_eq!(
+                    mjpg_to_rgb(&mutated, 8, 8),
+                    Err(MjpgDecodeError::MalformedHeader(
+                        "SOS sequential scan parameters must be Ss=0, Se=63, Ah=Al=0"
+                    )),
+                    "SOF 0x{sof_marker:02X} with {label} must fail closed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_power_of_two_horizontal_sampling_reports_unsupported_sampling() {
+        let mut frame = build_uniform_8x8_jpeg(24, 8, true, false, true, 0xC0, 3);
+        let sof = frame
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("frame has SOF0");
+        // Component 1 sampling byte sits at sof + 2 (marker) + 2 (len) + 1 (P) + 2 (H) + 2 (W) + 1 (Nf) + 1 (C1) = sof + 11.
+        assert_eq!(frame[sof + 11], 0x11);
+        frame[sof + 11] = 0x31; // 3x1 horizontal/vertical sampling (legal JPEG, unsupported by zune-jpeg)
+
+        let err = mjpg_to_rgb(&frame, 24, 8).expect_err("3x1 horizontal sampling must be rejected");
+        assert_eq!(
+            err,
+            MjpgDecodeError::UnsupportedSampling {
+                horizontal: 3,
+                vertical: 1,
+            }
+        );
+        assert!(
+            err.to_string().contains("unsupported MJPEG sampling"),
+            "error must report unsupported sampling rather than malformed input: {err}"
+        );
+    }
+
+    #[test]
+    fn prefixed_fuzz_seed_decodes_at_prefixed_non_default_dimensions() {
+        let seed = include_bytes!("../../../fuzz/seeds/mjpg_decode/prefixed-16x16.bin");
+        let w = u32::from(seed[0]) % 65;
+        let h = u32::from(seed[1]) % 65;
+        assert_eq!((w, h), (16, 16));
+        let first = mjpg_to_rgb(&seed[2..], w, h).expect("prefixed 16x16 seed decodes");
+        let second = mjpg_to_rgb(&seed[2..], w, h).expect("prefixed 16x16 seed is deterministic");
+        assert_eq!(first, second);
+        assert_eq!(first.len(), (w as usize) * (h as usize) * 3);
     }
 }

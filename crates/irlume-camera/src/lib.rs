@@ -6919,9 +6919,10 @@ impl<'a> RgbSession<'a> {
             let taken = std::time::Instant::now();
             let data = match &chosen {
                 b"NV12" => nv12_to_rgb(buf, w, h),
-                b"MJPG" => mjpg::mjpg_to_rgb(buf, w, h).map_err(|error| {
-                    Error::Hardware(format!("{device}: MJPEG decode failed: {error}"))
-                })?,
+                b"MJPG" => {
+                    let decoded = mjpg::mjpg_to_rgb(buf, w, h);
+                    finish_mjpg_decode(&device, decoded, &self.stream.control)?
+                }
                 _ => yuyv_to_rgb(buf, w, h),
             };
             self.cam
@@ -7010,6 +7011,20 @@ impl<'a> RgbSession<'a> {
             Self::discard_frame,
         )
     }
+}
+
+/// Complete an RGB MJPEG frame decode by checking cooperative cancellation and
+/// the request deadline before returning either pixels or a decode error.
+/// Checking `control` first ensures cancellation/deadline errors take precedence
+/// over both a decoded final frame and a decode failure (avoiding revoking
+/// cached rate evidence on an already-cancelled request).
+fn finish_mjpg_decode(
+    device: &str,
+    decoded: Result<Vec<u8>, mjpg::MjpgDecodeError>,
+    control: &CaptureControl,
+) -> irlume_common::Result<Vec<u8>> {
+    control.check()?;
+    decoded.map_err(|error| Error::Hardware(format!("{device}: MJPEG decode failed: {error}")))
 }
 
 /// Open `device`, let auto-exposure settle, and capture `n` (≥1) RGB frames in a
@@ -20181,6 +20196,51 @@ mod tests {
         // Undecodable RGB format (e.g. RGB3-only) still fails negotiation.
         assert_eq!(choose_rgb_format(&[*b"RGB3"]), None);
         assert_eq!(choose_rgb_format(&[*b"BGR3"]), None);
+    }
+
+    #[test]
+    fn mjpg_decode_checks_cancellation_and_deadline_before_returning_result() {
+        let active = CaptureControl::with_progress(no_progress());
+        assert_eq!(
+            finish_mjpg_decode("/dev/video0", Ok(vec![1, 2, 3]), &active).unwrap(),
+            vec![1, 2, 3]
+        );
+        assert!(matches!(
+            finish_mjpg_decode("/dev/video0", Err(mjpg::MjpgDecodeError::MissingSoi), &active),
+            Err(Error::Hardware(msg)) if msg.contains("MJPEG decode failed")
+        ));
+
+        let cancelled = CaptureControl::new(no_progress(), std::sync::Arc::new(|| true));
+        assert!(matches!(
+            finish_mjpg_decode("/dev/video0", Ok(vec![1, 2, 3]), &cancelled),
+            Err(Error::Preempted(_))
+        ));
+        assert!(matches!(
+            finish_mjpg_decode(
+                "/dev/video0",
+                Err(mjpg::MjpgDecodeError::MissingSoi),
+                &cancelled,
+            ),
+            Err(Error::Preempted(_))
+        ));
+
+        let expired = CaptureControl::with_progress(no_progress()).with_deadline(Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+        ));
+        assert!(matches!(
+            finish_mjpg_decode("/dev/video0", Ok(vec![1, 2, 3]), &expired),
+            Err(Error::DeadlineExpired)
+        ));
+        assert!(matches!(
+            finish_mjpg_decode(
+                "/dev/video0",
+                Err(mjpg::MjpgDecodeError::MissingSoi),
+                &expired,
+            ),
+            Err(Error::DeadlineExpired)
+        ));
     }
 
     #[test]

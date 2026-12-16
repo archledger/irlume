@@ -56,9 +56,16 @@ no measured IR sensor clipping or exposure ceiling (ADR-0031 §4).
      rejecting Progressive DCT (`SOF2`), Lossless, Arithmetic, and Hierarchical
      frames (UVC 1.5 Motion-JPEG payload specification §2.1 mandates baseline
      DCT).
-   - Requires a single interleaved 3-component scan (`Ns = 3`, `Ls = 12`) and
-     sets `jpeg_set_max_scans(1)`, preventing multi-scan full-image coefficient
-     buffering.
+   - Requires a single interleaved 3-component scan (`Ns = 3`, `Ls = 12`) with
+     sequential DCT scan parameters (`Ss = 0`, `Se = 63`, `Ah = Al = 0` per
+     ITU-T T.81 Table B.3) and sets `jpeg_set_max_scans(1)`, preventing
+     multi-scan full-image coefficient buffering and nonconforming sequential
+     scan headers.
+   - Requires power-of-two horizontal component sampling factors (`1`, `2`, or
+     `4`, covering standard UVC 4:4:4, 4:2:2, 4:2:0, and 4:1:1 subsampling);
+     legal-but-unsupported horizontal factor `3` layouts are outside Phase 1
+     support (`zune-jpeg` requires power-of-two horizontal upsampling) and are
+     reported explicitly as `UnsupportedSampling` rather than malformed input.
    - When no `DHT` (`0xFF 0xC4`) segment appeared before `SOS`, splices the
      standard 420-byte ISO/IEC 10918-1 (ITU-T T.81) Annex K `DHT` segment
      (Tables K.3, K.4, K.5, and K.6) immediately before `SOS`. This supports

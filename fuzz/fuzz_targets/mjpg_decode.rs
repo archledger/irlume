@@ -36,9 +36,18 @@ fuzz_target!(|data: &[u8]| {
 
     if data.len() > 2 {
         let payload = &data[2..];
-        let res = mjpg_to_rgb(payload, w_dyn, h_dyn);
-        if let Ok(rgb) = res {
-            assert_eq!(rgb.len(), (w_dyn as usize) * (h_dyn as usize) * 3);
+        let first = mjpg_to_rgb(payload, w_dyn, h_dyn);
+        let second = mjpg_to_rgb(payload, w_dyn, h_dyn);
+        assert_eq!(
+            first, second,
+            "prefixed MJPEG decoding must be deterministic"
+        );
+        if let Ok(rgb) = first {
+            assert_eq!(
+                rgb.len(),
+                (w_dyn as usize) * (h_dyn as usize) * 3,
+                "successful prefixed MJPEG decode must match negotiated RGB8 byte length"
+            );
         }
     }
 });

@@ -24,25 +24,26 @@ IR camera. Enrollment stores embeddings, never images. Password fallback stays a
 
 <br>
 
-<img src="docs/assets/irlume-demo.gif" alt="irlume TUI walkthrough: Overview, Faces, pixel-free enrollment framing guide, TPM Password Wallet, Login and Apps wiring, Diagnostics, and More actions (F2)" width="760">
+<img src="docs/assets/irlume-demo.gif" alt="irlume TUI walkthrough: Simple Mode Overview, Faces and pixel-free enrollment framing guide, Login and Apps with inline TPM Password Wallet, switching to Advanced Mode Diagnostics, and More actions (F2)" width="760">
 
 <sub>Rendered directly from the current <code>irlume tui</code> interface using
-synthetic sample data: Overview, Faces, the pixel-free enrollment framing guide,
-TPM 2.0 Password Wallet, Login &amp; Apps, Diagnostics, and <code>F2</code> More
-actions. See [TUI.md](docs/reference/TUI.md) for static screenshots and keyboard
-reference, and [COMMANDS.md](docs/reference/COMMANDS.md) for the CLI.</sub>
+synthetic sample data: Simple Mode Overview, Faces, the pixel-free enrollment
+framing guide, Login &amp; Apps with inline TPM 2.0 Password Wallet, switching
+to Advanced Mode Diagnostics, and <code>F2</code> More actions. See
+[TUI.md](docs/reference/TUI.md) for static screenshots and controls, and
+[COMMANDS.md](docs/reference/COMMANDS.md) for the CLI.</sub>
 
 </div>
 
 ---
 
 > [!IMPORTANT]
-> **A printed photograph of an enrolled face passes the infrared liveness check
-> alone** (accepted in 69 of 70 measured tests). To block photo and screen
-> attacks, irlume runs default-on anti-spoofing models (ViT RGB and FLIR IR,
-> as required for each authentication route) and checks them against its
-> embedded SHA-256 checksum manifest at startup (logging a warning on mismatch
-> by default; set `IRLUME_MODELS_STRICT=1` to refuse unverified weights).
+> **Anti-spoofing models stay on by default because infrared alone does not
+> block printed photos** (69 of 70 passed IR-only liveness in measured tests).
+> To stop photo and screen attacks, irlume runs RGB and IR presentation-attack
+> models (ViT RGB and FLIR IR, per authentication route) and checks their
+> SHA-256 manifest at startup (logging a warning on mismatch by default; set
+> `IRLUME_MODELS_STRICT=1` to refuse unverified weights).
 >
 > If a required check is missing, disabled, or fails, irlume refuses face
 > authentication and falls back to your password. Read
@@ -53,17 +54,17 @@ reference, and [COMMANDS.md](docs/reference/COMMANDS.md) for the CLI.</sub>
 
 <div align="center">
 
-|  |  |
+| Capability | Details |
 |:--|:--|
-| 🌑 **Works in the dark** | Uses your infrared (Windows Hello) camera and emitter; camera and lighting limits are in [Platforms](docs/user/PLATFORMS.md) |
-| 🔓 **Login, lock, and prompts** | Login and lock screens (GNOME, KDE, Cinnamon, Omarchy; XFCE screensaver is unsupported, see [Limits](docs/reference/LIMITATIONS.md)), plus opt-in `sudo` and polkit prompts |
-| 🗝️ **Unlocks your keyring** | Seals your keyring secret in TPM 2.0 so a face match opens GNOME Keyring or KWallet without a second prompt ([Keyring guide](docs/user/KEYRING.md)) |
-| 🧬 **No photos saved** | Stores mathematical face embeddings only, encrypted with your TPM when present (root-only plaintext without a TPM; [details](docs/security/SECURITY_AT_REST.md)) |
-| 🙋 **Choose face or password** | On on-demand desktops, press Enter on an empty login field (or type `yes` at `sudo`) to scan, or type your password to skip the camera. On GDM with GNOME older than 46, undetected GNOME versions, or unknown greeters, the camera scans automatically when the login screen appears ([desktop flow](docs/user/DESKTOP-AUTH.md)) |
-| 🛡️ **Anti-spoofing by default** | Runs RGB and IR anti-spoofing models plus cross-spectrum checks; measured photo and screen refusals with [explicit test limits](docs/reference/LIMITATIONS.md) |
-| 🔁 **Safe password fallback** | Any refusal or camera error returns to your password prompt. Desktop delays and OS account lockouts still apply ([support boundaries](docs/user/PLATFORMS.md#v0140-behavior-and-support-boundaries)) |
-| 📦 **Native Rust packages** | Packaged authentication binaries without a Python, dlib, or pip stack; distro and camera support are tracked in [Platforms](docs/user/PLATFORMS.md) |
-| 🩺 **Guided repair** | A live TUI fixes common faults, and PAM wiring survives distro updates |
+| **Works in the dark** | Uses your infrared (Windows Hello) camera and emitter; camera and lighting limits are in [Platforms](docs/user/PLATFORMS.md) |
+| **Login, lock, and prompts** | Login and lock screens (GNOME, KDE, Cinnamon, Omarchy; XFCE screensaver is unsupported, see [Limits](docs/reference/LIMITATIONS.md)), plus opt-in `sudo` and polkit prompts |
+| **Unlocks your keyring** | Seals your keyring secret in TPM 2.0 so a face match opens GNOME Keyring or KWallet without a second prompt ([Keyring guide](docs/user/KEYRING.md)) |
+| **No photos saved** | Stores mathematical face embeddings only, encrypted with your TPM when present (root-only plaintext without a TPM; [details](docs/security/SECURITY_AT_REST.md)) |
+| **Choose face or password** | Press Enter on an empty login field (or type `yes` at `sudo`) to scan, or type your password to skip the camera. GDM with GNOME < 46, undetected GNOME versions, and unknown greeters scan automatically ([desktop flow](docs/user/DESKTOP-AUTH.md)) |
+| **Anti-spoofing by default** | Runs RGB and IR anti-spoofing models plus cross-spectrum checks; measured photo and screen refusals with [explicit test limits](docs/reference/LIMITATIONS.md) |
+| **Safe password fallback** | Any refusal or camera error returns to your password prompt; desktop delays and OS account lockouts still apply ([support boundaries](docs/user/PLATFORMS.md#v0140-behavior-and-support-boundaries)) |
+| **Native Rust packages** | Packaged authentication binaries without a Python, dlib, or pip stack; distro and camera support are tracked in [Platforms](docs/user/PLATFORMS.md) |
+| **Guided repair** | Interactive TUI (Simple and Advanced modes, mouse and keyboard) fixes common faults, and PAM wiring survives distro updates |
 
 </div>
 
@@ -79,19 +80,30 @@ reference, and [COMMANDS.md](docs/reference/COMMANDS.md) for the CLI.</sub>
 | **Standard RGB webcam** | Supported live-session lock screens only | Never cold login, GDM lock, `sudo`, polkit, or keyring by design |
 | **Fingerprint reader** | Companion factor via `fprintd` | Works alongside face or in fingerprint-only fallback |
 
-**Can this lock you out?** No: installing the package never wires `pam_irlume` into your existing `/etc/pam.d` login stacks, standard refusals, timeouts, and errors return `PAM_IGNORE` so your password still works, and `sudo irlume login disable --apply` removes PAM wiring (unless a GNOME keyring token guard requires `--force`; see [Turning irlume off](docs/user/DISABLE.md)). On NixOS, `irlume login disable` refuses even with `--force`: remove the entries under `services.irlume.pam.services` and rebuild ([NixOS](docs/user/NIXOS.md)).
+**Can this lock you out?** No. Installing the package never modifies `/etc/pam.d`, and standard refusals, timeouts, or camera errors return `PAM_IGNORE` so your normal password always works.
+
+- **Turn off PAM wiring (Fedora, Ubuntu, Debian, Arch):** run `sudo irlume login disable --apply` (if a GNOME keyring token guard requires `--force`, see [Turning irlume off](docs/user/DISABLE.md)).
+- **Turn off PAM wiring (NixOS):** `irlume login disable` refuses even with `--force`; remove the entries under `services.irlume.pam.services` and rebuild ([NixOS](docs/user/NIXOS.md)).
 
 ## Install
 
 Install from your distribution's native channel (recommended):
 
 ```sh
-sudo dnf copr enable archledger/irlume && sudo dnf install irlume          # Fedora
-sudo add-apt-repository ppa:archledger/irlume && sudo apt install irlume   # Ubuntu 26.04; on 22.04/24.04 and derivatives (Mint, Pop!_OS, Zorin, elementary) use the universal .deb from Releases
-yay -S irlume                                                              # Arch (AUR; requires an AUR helper such as yay or paru, or build from https://aur.archlinux.org/packages/irlume)
-sudo apt install ./irlume_*.deb                                            # Debian 12+ and Ubuntu 22.04/24.04 (verify SHA256SUMS.asc first, see below, or use the verified installer script)
+# Fedora (Copr)
+sudo dnf copr enable archledger/irlume && sudo dnf install irlume
+
+# Ubuntu 26.04 (PPA)
+sudo add-apt-repository ppa:archledger/irlume && sudo apt install irlume
+
+# Arch (AUR; use yay, paru, or build from aur.archlinux.org/packages/irlume)
+yay -S irlume
+
+# Debian 12+ and Ubuntu 22.04/24.04 (verify SHA256SUMS.asc first)
+sudo apt install ./irlume_*.deb
 ```
 
+- **Ubuntu 22.04/24.04 and derivatives (Mint, Pop!_OS, Zorin, elementary):** download the universal `.deb` from GitHub [Releases](https://github.com/archledger/irlume/releases) and verify `SHA256SUMS.asc`, or use the verified installer script below.
 - **NixOS:** use `nixosModules.irlume` from this flake ([docs/user/NIXOS.md](docs/user/NIXOS.md)).
 - **Direct signed downloads & channel table:** GitHub [Releases](https://github.com/archledger/irlume/releases) attach the universal `.deb` and Arch `.pkg.tar.zst` packages alongside `SHA256SUMS.asc`, SBOMs, VEX, and provenance (verify `SHA256SUMS.asc` before installing downloaded packages; see [Verification](docs/security/VERIFY.md)). For Fedora (Copr), Ubuntu 26.04 (PPA), Arch (AUR), and NixOS (flake), see [install lanes per distro](docs/user/PLATFORMS.md#install-lane-per-distro).
 - **Nightly builds:** to test fixes before the next release, see the [nightly channel](docs/user/PLATFORMS.md#nightly-channel) (unreleased: no release checks, and it can break face login; your password still works).
@@ -151,7 +163,8 @@ test dates differ: see the [support matrix and dated validation record](docs/use
 Self-tested against ISO/IEC 30107-3, not
 lab-certified. Interfaces may shift before 1.0. Validated cameras are listed
 in [Hardware compatibility](docs/reference/HARDWARE.md) (generated from measured
-evidence, never hand-edited), with [newer validation records](docs/validation/2026-09-19-support-baseline.md).
+evidence, never hand-edited); dated captures live in the
+[validation record](docs/validation/2026-09-19-support-baseline.md).
 
 For changes by version and historical measurements, see the
 [changelog](CHANGELOG.md) and [release notes](https://github.com/archledger/irlume/releases):
@@ -176,9 +189,11 @@ through [GitHub Sponsors](https://github.com/sponsors/archledger),
 [PayPal](https://www.paypal.me/WisbendjiFimerlus). The project stays free and
 GPL-3.0-or-later either way.
 
-[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-sponsor-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/archledger)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-donate-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/archledger)
-[![PayPal](https://img.shields.io/badge/PayPal-donate-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://www.paypal.me/WisbendjiFimerlus)
+<p align="center">
+  <a href="https://github.com/sponsors/archledger"><img src="https://img.shields.io/badge/GitHub%20Sponsors-sponsor-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors"></a>
+  <a href="https://ko-fi.com/archledger"><img src="https://img.shields.io/badge/Ko--fi-donate-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Ko-fi"></a>
+  <a href="https://www.paypal.me/WisbendjiFimerlus"><img src="https://img.shields.io/badge/PayPal-donate-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="PayPal"></a>
+</p>
 
 ---
 

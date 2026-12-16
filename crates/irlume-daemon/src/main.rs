@@ -8247,6 +8247,33 @@ fn categorical_outcome_for(
     }
 }
 
+fn support_probe_response(
+    outcome: irlume_common::Result<(
+        irlume_common::diagnostics::SupportProbeResult,
+        Option<irlume_common::OutcomeCause>,
+    )>,
+    scope: &diagnostics::OperationScope,
+    since_ms: u64,
+) -> Response {
+    match outcome {
+        Ok((mut result, failure_cause)) => {
+            if let Some(cause) = failure_cause {
+                note_engine_cause(cause);
+            }
+            result.snapshot = scope.snapshot(std::time::Duration::from_millis(since_ms));
+            Response::SupportProbe(Box::new(result))
+        }
+        Err(error) => {
+            note_engine_error(&error);
+            Response::OperationError {
+                code: irlume_common::OperationErrorCode::OperationFailed,
+                retryable: false,
+                cause: None,
+            }
+        }
+    }
+}
+
 fn note_pre_assessment_timeout_refusal(
     diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     error: &irlume_common::Error,
@@ -8934,9 +8961,16 @@ thread_local! {
 /// An engine error became the reply: its typed cause, a failure, camera
 /// reachability left to the evidence.
 fn note_engine_error(error: &irlume_common::Error) {
+    note_engine_cause(error.cause());
+}
+
+/// Record a typed non-decision engine cause on the worker thread for the
+/// reply currently being constructed (including `SupportProbe` failures
+/// returned inside `Ok(SupportProbeResult { outcome: Failed, .. })`).
+fn note_engine_cause(cause: irlume_common::OutcomeCause) {
     REPLY_FACTS.with(|cell| {
         cell.set(Some(ReplyFacts {
-            cause: Some(error.cause()),
+            cause: Some(cause),
             decided: false,
             pre_camera: false,
         }))
@@ -10303,20 +10337,9 @@ fn dispatch_after_authorization(
         | Request::TraceSubscribe { .. } => {
             Response::Error("status request routed past its handler".into())
         }
-        Request::SupportProbe { since_ms } => match engine.support_probe(scope) {
-            Ok(mut result) => {
-                result.snapshot = scope.snapshot(std::time::Duration::from_millis(since_ms));
-                Response::SupportProbe(Box::new(result))
-            }
-            Err(error) => {
-                note_engine_error(&error);
-                Response::OperationError {
-                    code: irlume_common::OperationErrorCode::OperationFailed,
-                    retryable: false,
-                    cause: None,
-                }
-            }
-        },
+        Request::SupportProbe { since_ms } => {
+            support_probe_response(engine.support_probe_with_cause(scope), scope, since_ms)
+        }
         Request::FaceSensorStatus { user: Some(user) } => {
             let policy = irlume_common::config::observe_face_sensor_policy();
             face_sensor_status(
@@ -26767,6 +26790,89 @@ mod tests {
             queued_abandon_outcome(Some(AbandonReason::TimedOut)),
             irlume_common::diagnostics::CategoricalOutcome::Failed
         );
+    }
+
+    #[test]
+    fn support_probe_hardware_failure_preserves_failed_outcome_after_disconnect() {
+        use irlume_common::diagnostics::{
+            CaptureSchedule, CaptureScheduleSource, CategoricalOutcome, OperationClass,
+            ProbeOutcome, ProbeRoleOutcome, SupportProbeResult, SupportSnapshot,
+        };
+        use irlume_common::OutcomeCause;
+
+        let state = diagnostics::DiagnosticState::default();
+        let scope = state.begin(OperationClass::SupportProbe);
+        let failed_probe = || SupportProbeResult {
+            snapshot: SupportSnapshot::bounded(0, 60_000, None, Vec::new(), Vec::new(), Vec::new()),
+            schedule: CaptureSchedule::Sequential,
+            source: CaptureScheduleSource::SequentialDefault,
+            outcome: ProbeOutcome::Failed,
+            fallback_reason: None,
+            rgb: ProbeRoleOutcome::Failed,
+            ir: ProbeRoleOutcome::Failed,
+        };
+
+        // Hardware failure returned inside Ok((SupportProbeResult { outcome: Failed }, Some(CameraUnavailable)))
+        // must record reply_facts and stay Failed even if the client disconnects before link.released().
+        reset_reply_facts();
+        let resp = support_probe_response(
+            Ok((failed_probe(), Some(OutcomeCause::CameraUnavailable))),
+            &scope,
+            60_000,
+        );
+        let facts = REPLY_FACTS.with(|cell| cell.get());
+        assert_eq!(
+            facts.and_then(|f| f.cause),
+            Some(OutcomeCause::CameraUnavailable)
+        );
+        assert_eq!(
+            categorical_outcome_for(&resp, facts, Some(AbandonReason::ClientDisconnected)),
+            CategoricalOutcome::Failed
+        );
+
+        // Preempted / cancelled capture inside Ok((..., Some(Cancelled))) records Cancelled on disconnect,
+        // and Failed on waiter deadline expiry.
+        reset_reply_facts();
+        let cancelled_resp = support_probe_response(
+            Ok((failed_probe(), Some(OutcomeCause::Cancelled))),
+            &scope,
+            60_000,
+        );
+        let cancelled_facts = REPLY_FACTS.with(|cell| cell.get());
+        assert_eq!(
+            categorical_outcome_for(
+                &cancelled_resp,
+                cancelled_facts,
+                Some(AbandonReason::ClientDisconnected),
+            ),
+            CategoricalOutcome::Cancelled
+        );
+        assert_eq!(
+            categorical_outcome_for(
+                &cancelled_resp,
+                cancelled_facts,
+                Some(AbandonReason::TimedOut),
+            ),
+            CategoricalOutcome::Failed
+        );
+
+        // TimedOut capture inside Ok((..., Some(TimedOut))) stays Failed even on late disconnect.
+        reset_reply_facts();
+        let timeout_resp = support_probe_response(
+            Ok((failed_probe(), Some(OutcomeCause::TimedOut))),
+            &scope,
+            60_000,
+        );
+        let timeout_facts = REPLY_FACTS.with(|cell| cell.get());
+        assert_eq!(
+            categorical_outcome_for(
+                &timeout_resp,
+                timeout_facts,
+                Some(AbandonReason::ClientDisconnected),
+            ),
+            CategoricalOutcome::Failed
+        );
+        reset_reply_facts();
     }
 
     #[test]

@@ -22,6 +22,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Redesign the project banner (`docs/assets/banner.svg`,
+  `docs/assets/banner-dark.svg`) and desktop application icon
+  (`packaging/desktop/io.github.archledger.Irlume.svg`) with the path-outlined
+  Lume Eclipse mark and wordmark, and wire `README.md` with GitHub `<picture>`
+  dark/light theme switching.
+
 - Replace the outdated `v0.3.0` `docs/assets/irlume-demo.gif` with a compact,
   synthetic-data TUI walkthrough rendered directly from the current
   `irlume tui` interface, and add static TUI reference screenshots

@@ -579,8 +579,9 @@ Capability: `support-report-json`.
 
 The support report as one document: the same privacy-bounded facts as the
 text report `irlume support-report` writes, without writing a file or opening
-a camera (`--probe` is not available with `--json`). `--since` bounds the
-daemon's recent events (`30s`, `10m`, `1h`; default 10 minutes, at most 30).
+a camera (`--probe` is not available with `--json`). `--since N` or
+`--since=N` bounds the daemon's recent events (`30s`, `10m`, `1h`; default
+10 minutes, at most 30).
 
 ```json
 {

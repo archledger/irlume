@@ -119,13 +119,20 @@ Generate a share-safe, mode-`0600` support report and inspect it before attachin
 irlume support-report
 ```
 
-The default command is read-only and never opens a camera. Pass `--probe` (root-only) only when asked to include one bounded live camera check.
+The default command is read-only and never opens a camera. Pass `--probe` (root-only) only when asked to include one bounded live camera check. If you need machine-readable JSON instead of a text file, run `(umask 077; irlume support-report --json --since=10m > report.json)` (it writes to stdout rather than taking `--output`). Remove any existing `report.json` first: shell redirection preserves an existing file's permissions, so a permissive file would stay readable by other local users.
+
+If a maintainer asks for a bounded diagnostic trace, record it as root and paste only the share-safe summary (never attach the raw `.jsonl` file or `irlume trace explain` output):
+
+```sh
+sudo irlume trace --duration 60s --output ./irlume-trace.jsonl
+sudo irlume trace summary ./irlume-trace.jsonl
+```
 
 ## Deep diagnostics and tracing
 
 When the checks above are not enough, see [Logs, pipeline tracing, and deep diagnostics](../reference/TRACING.md) for:
 
 - Complete `irlumed` and `irlume-gkr-unlock` journal catalogs
-- Bounded per-stage tracing (`sudo irlume trace --duration 60s` and `irlume trace explain`) and Schema 4/5/6 fields
+- Bounded per-stage tracing (`sudo irlume trace --duration 60s`, share-safe `irlume trace summary`, privileged `irlume trace explain`, and `irlume trace analyze`) and Schema 4/5/6 fields
 - Temporary persistent debug logging (`sudo irlume logs debug on` / `off`)
 - Local PAM testing (`pamtester`), Fedora SELinux audit correlation, YUYV-as-RGB descriptor checks, cue tuning variables, and kernel stream errors (`EINVAL`/`EIO`/`ENOSPC`)

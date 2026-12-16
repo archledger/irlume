@@ -47,9 +47,11 @@ body:
         misbehavior has a uvcvideo quirk-table entry for your exact USB ID.
 
 
-        Never paste or attach captures, embeddings, template files,
-        `irlume trace` files, or the output of `irlume identify` or
-        `irlume status`.
+        Never paste or attach captures, embeddings, template files, raw
+        `irlume trace` `.jsonl` files, `irlume trace explain` output, or the
+        output of `irlume identify` or `irlume status`. If a maintainer asks
+        for a trace, run `sudo irlume trace summary FILE.jsonl`, inspect the
+        share-safe output, and paste only that summary.
   - type: input
     id: machine
     attributes:

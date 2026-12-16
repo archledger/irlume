@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add `irlume trace summary FILE.jsonl [--output FILE.txt]`, a structurally
+  share-safe offline renderer for validated diagnostic traces (schemas 1
+  through 6). Renders chronological per-operation capture schedules, stream
+  contracts, rate establishment, segmented delivered rates and cumulative drop
+  counters, per-stage timings, emitter outcomes, detection counts, refusal
+  categories, and fixed categorical IR washout prose while omitting all
+  `Decision` scores, thresholds, metric names, verdicts, and raw `OperationId`
+  hex values, failing closed on dropped events, and publishing `--output`
+  files via mode-`0600` no-replace `SecureArtifact`.
+
 - Add `Request::VerifyTest` and optional `AuthTier` (`secure` or `convenience`)
   on `Response::AuthResult` so `irlume auth test --events=jsonl` (including
   `--guidance` and the TUI's "Test authentication for this account" action)
@@ -60,6 +70,12 @@ All notable changes to irlume are documented here. This project adheres to
   emissive NIR display spoofs (CVE-2025-26644).
 
 ### Changed
+
+- Accept `--since=<duration>` (in addition to `--since <duration>`) on
+  `irlume support-report --json` while preserving empty `stderr` and Contract 1
+  `usage-error` envelopes, and label negotiated V4L2 capability rates in human
+  `irlume doctor` output as `(negotiated)` without changing `doctor --json`
+  check details.
 
 - Extract the 6,502 lines of inline `#[cfg(test)] pub(crate) mod tests` out of
   `crates/irlume-core/src/tpm.rs` (10.0k -> 3.5k lines; zero production edits)

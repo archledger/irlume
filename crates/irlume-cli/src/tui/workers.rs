@@ -478,6 +478,8 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some((ok, msg)) = result {
+                let log_seq = self.log_seq;
+                let toast_seq = self.toast_seq;
                 if ok {
                     self.log('✓', msg.clone());
                 } else if !matches!(tag, OpTag::Identify) {
@@ -490,6 +492,7 @@ impl App {
                     self.identify_checked_at = Some(now);
                 }
                 self.op = None;
+                self.surface_hidden_activity_feedback(log_seq, toast_seq);
                 self.refresh();
             }
         }
@@ -1106,14 +1109,29 @@ impl App {
     /// (`let _ =`): the handler prints its result, failures included, above
     /// the Enter prompt below, and the TUI refreshes on return.
     pub(super) fn run_suspended(&mut self, s: Suspend) {
+        let toast_seq = self.toast_seq;
         self.run_suspended_action(s);
         eprint!("\nPress Enter to return to the TUI… ");
         let _ = std::io::Write::flush(&mut std::io::stderr());
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
+        // Start the toast auto-expiry timer after returning to the alt-screen.
+        if self.toast_seq != toast_seq {
+            let now = self.now();
+            if let Some((_, at, _)) = self.toast.as_mut() {
+                *at = now;
+            }
+        }
     }
 
     pub(super) fn run_suspended_action(&mut self, s: Suspend) {
+        let log_seq = self.log_seq;
+        let toast_seq = self.toast_seq;
+        self.run_suspended_action_inner(s);
+        self.surface_hidden_activity_feedback(log_seq, toast_seq);
+    }
+
+    fn run_suspended_action_inner(&mut self, s: Suspend) {
         let none: [String; 0] = [];
         // The account this TUI is managing, for the steps that act on ONE user.
         // `irlume tui --user bob` shows bob everywhere and sends bob in every

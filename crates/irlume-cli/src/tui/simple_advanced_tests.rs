@@ -547,6 +547,52 @@ fn simple_mode_surfaces_log_only_action_feedback_as_toast_without_showing_idle_a
     drain_loads(&mut app);
 }
 
+#[test]
+fn simple_mode_surfaces_async_op_and_suspended_action_completion_feedback() {
+    let _g = dead_socket();
+    let mut app = test_app();
+    app.recompute_visible();
+    assert!(!app.show_activity_strip());
+
+    // Async op completion surfaces its success line as a toast once Activity hides.
+    let (tx, rx) = mpsc::channel();
+    tx.send((true, "profile renamed".into())).unwrap();
+    app.op = Some(Op {
+        label: "Rename".into(),
+        tag: OpTag::Generic,
+        rx,
+    });
+    app.poll();
+    assert!(app.op.is_none());
+    assert!(!app.show_activity_strip());
+    assert_eq!(
+        app.active_toast(),
+        Some(("profile renamed", false)),
+        "completed async op must surface visible feedback in Simple Mode"
+    );
+    drain_loads(&mut app);
+    wait_live_done(&mut app);
+
+    // Suspended action completion surfaces newly logged feedback when Activity is hidden.
+    let mut sus_app = test_app();
+    sus_app.recompute_visible();
+    assert!(!sus_app.show_activity_strip());
+    let log_seq = sus_app.log_seq;
+    let toast_seq = sus_app.toast_seq;
+    sus_app.log(
+        '✓',
+        "Test authentication for this account: command completed; see the result above",
+    );
+    sus_app.surface_hidden_activity_feedback(log_seq, toast_seq);
+    assert!(
+        sus_app
+            .active_toast()
+            .is_some_and(|(m, err)| !err && m.contains("command completed")),
+        "suspended action log feedback must surface as a toast in Simple Mode"
+    );
+    drain_loads(&mut sus_app);
+}
+
 fn app_unique_tag() -> usize {
     static COUNTER: AtomicUsize = AtomicUsize::new(1);
     COUNTER.fetch_add(1, Ordering::Relaxed)

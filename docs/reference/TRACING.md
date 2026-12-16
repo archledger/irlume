@@ -1,6 +1,6 @@
 # Logs, pipeline tracing, and deep diagnostics
 
-This reference documents daemon journal messages, `irlume-gkr-unlock` delivery logs, per-stage pipeline tracing (schemas 1 through 6), persistent debug logging, local PAM testing, SELinux/KWallet checks, camera role classification, YUYV-IR descriptor rules, cue tuning variables, and developer benchmarks.
+This reference documents daemon journal messages, `irlume-gkr-unlock` delivery logs, per-stage pipeline tracing (schemas 1 through 7), persistent debug logging, local PAM testing, SELinux/KWallet checks, camera role classification, YUYV-IR descriptor rules, cue tuning variables, and developer benchmarks.
 
 For symptom-first fixes, start with [Troubleshooting](../user/DEBUGGING.md). All traces record numbers and status lines only, never camera frames, embeddings, credentials, or reusable biometric data.
 
@@ -71,7 +71,7 @@ sudo irlume trace analyze ./irlume-trace.jsonl
 
 | Command | Intended audience | What it renders |
 |---|---|---|
-| `irlume trace summary FILE.jsonl [--output FILE.txt]` | Public issues (inspect first) | Chronological per-operation summary of capture schedule, stream contracts, rate establishment, segmented delivered rates and drops, per-stage timings, emitter outcomes, detection counts, refusal categories, and fixed categorical IR washout prose. Structurally omits all `Decision` scores, thresholds, metric names, verdicts, and raw `OperationId` hex values. Works on schemas 1 through 6. |
+| `irlume trace summary FILE.jsonl [--output FILE.txt]` | Public issues (inspect first) | Chronological per-operation summary of capture schedule, stream contracts, rate establishment, segmented delivered rates and drops, per-stage timings, emitter outcomes, detection counts, refusal categories, and fixed categorical IR washout prose. Structurally omits all `Decision` scores, thresholds, metric names, verdicts, and raw `OperationId` hex values. Works on schemas 1 through 7. |
 | `irlume trace explain FILE.jsonl [--output FILE.txt]` | Local privileged inspection only | Complete validated event timeline, including exact `Decision` liveness scores, match cosines, and thresholds. Never paste publicly ([ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md)). |
 | `irlume trace analyze FILE.jsonl [--output FILE.txt]` | Local or issue timing triage | Merged wall-clock stage intervals (`span_us`, `stage_union_us`, `residual_us`, blocks, gaps, sequential envelope, `Finalization` pairing; requires schema 5+). |
 
@@ -85,9 +85,9 @@ sudo irlume trace analyze ./irlume-trace.jsonl
 - Output files are created as regular mode-`0600` files owned by their creator inside a private, searchable local directory (for example mode `0700`). Known network filesystems (NFS, SMB/CIFS) are refused before subscribing ([ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md), amendment 2026-10-20). `support-report --json` to stdout is unaffected.
 - `--duration` bounds new observations on the daemon's monotonic clock (not when a slow reader consumes each line). `irlumed` admits one collecting trace and can drain an expired trace while its replacement collects. Previously admitted records and terminal controls share a 15-second server-side delivery budget after the window ends; closing only the client's write side does not cancel reading. A clean terminal record publishes the final `.jsonl` file; interruptions leave a clearly named partial file.
 
-### Trace schema versions (1 through 6)
+### Trace schema versions (1 through 7)
 
-The recorder requests schema 6 (current daemons honor schemas 1 through 6; omitting `trace_schema` defaults to schema 1). Each stream uses one fixed schema throughout.
+The recorder requests schema 7 (current daemons honor schemas 1 through 7; omitting `trace_schema` defaults to schema 1). Each stream uses one fixed schema throughout.
 
 #### Schema 4: `capture_setup` and `finalization`
 
@@ -121,6 +121,13 @@ After a successful verification, a full IR window collected during the
 scan can refresh the daemon's IR rate record independently. A later
 request can therefore report `stale_full_window` for RGB and
 `probe_admitted` for IR. Each record describes that request's startup.
+
+#### Schema 7: parked startup buffers on `rate_evidence`
+
+Schema 7 extends `rate_evidence` with an optional `parked_startup_buffers` count (1 through 64; omitted when zero) reporting how many corrupt or short V4L2 buffers that stream set aside during startup flushing before delivered-rate collection began. `irlume trace summary` appends `, parked N` to that stream's rate-evidence line only when nonzero.
+
+- **Backward compatibility:** Schema-6 subscribers still receive `rate_evidence` with `parked_startup_buffers` stripped before backpressure accounting, while schema-5 and older subscribers continue to omit `rate_evidence`. Offline readers refuse `parked_startup_buffers` in files labeled schema 6 or older.
+- **Cancellation vs timeout outcomes:** In-flight client cancellation or preemption records `outcome: cancelled` in both `Finished` and `OperationFinished` (visible in `trace summary`, `trace explain`, and `support-report`), whereas authentication timeouts emit `AuthenticationRefusal { reason: deadline_expired }` (including timeouts during setup or rate establishment before assessment) alongside `outcome: failed`. Completed biometric verdicts and worker faults never downgrade to `cancelled`.
 
 ## Persistent debug logging (`irlume logs debug`)
 

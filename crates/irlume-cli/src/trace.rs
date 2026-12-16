@@ -1390,9 +1390,15 @@ mod tests {
 
     #[test]
     fn explanation_groups_clipping_by_operation_without_hiding_rate_evidence() {
-        use irlume_common::diagnostics::{CameraRoleLabel, RateEvidenceDecision, TraceVerdict};
+        use irlume_common::diagnostics::{
+            CameraRoleLabel, RateEvidenceDecision, TraceVerdict, V6_TRACE_SCHEMA_VERSION,
+        };
 
-        for schema in [V5_TRACE_SCHEMA_VERSION, CURRENT_TRACE_SCHEMA_VERSION] {
+        for schema in [
+            V5_TRACE_SCHEMA_VERSION,
+            V6_TRACE_SCHEMA_VERSION,
+            CURRENT_TRACE_SCHEMA_VERSION,
+        ] {
             use OperationClass::{Authentication, Enrollment, Identification};
             let mut records = vec![
                 (
@@ -1424,7 +1430,7 @@ mod tests {
                     clipping_decision_with_verdict(TraceVerdict::NoMatch, &[(0.9, Some(0.1))]),
                 ),
             ];
-            if schema == CURRENT_TRACE_SCHEMA_VERSION {
+            if schema >= V6_TRACE_SCHEMA_VERSION {
                 records.insert(
                     0,
                     (
@@ -1474,10 +1480,10 @@ mod tests {
                 ],
                 "{output}"
             );
-            let rate_line = "  +         0 us  #0  RateEvidence { role: Ir, decision: ProbeAdmitted, deltas: 5, probe_deltas: None, offset_us: 30, elapsed_us: 40 }";
+            let rate_line = "  +         0 us  #0  RateEvidence { role: Ir, decision: ProbeAdmitted, deltas: 5, probe_deltas: None, offset_us: 30, elapsed_us: 40, parked_startup_buffers: None }";
             assert_eq!(
                 output.lines().filter(|line| *line == rate_line).count(),
-                usize::from(schema == CURRENT_TRACE_SCHEMA_VERSION),
+                usize::from(schema >= V6_TRACE_SCHEMA_VERSION),
                 "{output}"
             );
         }
@@ -3203,6 +3209,7 @@ mod tests {
             probe_deltas,
             offset_us,
             elapsed_us,
+            parked_startup_buffers: None,
         }
     }
 
@@ -3212,7 +3219,9 @@ mod tests {
     /// with a schema that does not define them.
     #[test]
     fn explain_prints_each_streams_rate_evidence_and_refuses_it_below_schema_6() {
-        use irlume_common::diagnostics::{CameraRoleLabel, RateEvidenceDecision};
+        use irlume_common::diagnostics::{
+            CameraRoleLabel, RateEvidenceDecision, V6_TRACE_SCHEMA_VERSION,
+        };
         let limits = TraceLimits::bounded(1_000);
         let records = vec![
             fixture_record(
@@ -3312,22 +3321,22 @@ mod tests {
         )));
         let evidence_lines = [
             format!(
-                "RateEvidence {{ role: {:?}, decision: {:?}, deltas: 30, probe_deltas: None, offset_us: 95, elapsed_us: 8390000 }}",
+                "RateEvidence {{ role: {:?}, decision: {:?}, deltas: 30, probe_deltas: None, offset_us: 95, elapsed_us: 8390000, parked_startup_buffers: None }}",
                 CameraRoleLabel::Rgb,
                 RateEvidenceDecision::FullWindow
             ),
             format!(
-                "RateEvidence {{ role: {:?}, decision: {:?}, deltas: 30, probe_deltas: None, offset_us: 333000, elapsed_us: 2010000 }}",
+                "RateEvidence {{ role: {:?}, decision: {:?}, deltas: 30, probe_deltas: None, offset_us: 333000, elapsed_us: 2010000, parked_startup_buffers: None }}",
                 CameraRoleLabel::Ir,
                 RateEvidenceDecision::FullWindow
             ),
             format!(
-                "RateEvidence {{ role: {:?}, decision: {:?}, deltas: 30, probe_deltas: Some(15), offset_us: 0, elapsed_us: 8390000 }}",
+                "RateEvidence {{ role: {:?}, decision: {:?}, deltas: 30, probe_deltas: Some(15), offset_us: 0, elapsed_us: 8390000, parked_startup_buffers: None }}",
                 CameraRoleLabel::Rgb,
                 RateEvidenceDecision::ProbeMissed
             ),
             format!(
-                "RateEvidence {{ role: {:?}, decision: {:?}, deltas: 5, probe_deltas: None, offset_us: 333000, elapsed_us: 340000 }}",
+                "RateEvidence {{ role: {:?}, decision: {:?}, deltas: 5, probe_deltas: None, offset_us: 333000, elapsed_us: 340000, parked_startup_buffers: None }}",
                 CameraRoleLabel::Ir,
                 RateEvidenceDecision::ProbeAdmitted
             ),
@@ -3350,6 +3359,45 @@ mod tests {
         }
         assert_eq!(rendered.matches("RateEvidence {").count(), 4, "{rendered}");
 
+        // Schema 6 accepts RateEvidence without parked_startup_buffers, and
+        // refuses parked_startup_buffers: Some(_), which belongs to schema 7.
+        let mut schema6_records = records.clone();
+        for record in &mut schema6_records {
+            record.trace_schema = V6_TRACE_SCHEMA_VERSION;
+        }
+        let schema6 = dir.join("schema-6.jsonl");
+        write(&schema6, &schema6_records);
+        let rendered6 = explain(&schema6, None).unwrap();
+        assert!(rendered6.starts_with(&format!(
+            "Irlume diagnostic trace schema {V6_TRACE_SCHEMA_VERSION}\n"
+        )));
+
+        let mut schema7_parked = records.clone();
+        if let TraceEventKind::RateEvidence {
+            parked_startup_buffers,
+            ..
+        } = &mut schema7_parked[4].event
+        {
+            *parked_startup_buffers = Some(2);
+        }
+        let parked7_path = dir.join("schema-7-parked.jsonl");
+        write(&parked7_path, &schema7_parked);
+        let rendered7_parked = explain(&parked7_path, None).unwrap();
+        assert!(
+            rendered7_parked.contains("parked_startup_buffers: Some(2)"),
+            "{rendered7_parked}"
+        );
+
+        let mut schema6_parked = schema7_parked;
+        for record in &mut schema6_parked {
+            record.trace_schema = V6_TRACE_SCHEMA_VERSION;
+        }
+        let parked6_path = dir.join("schema-6-parked.jsonl");
+        write(&parked6_path, &schema6_parked);
+        assert!(explain(&parked6_path, None)
+            .unwrap_err()
+            .contains("unsupported trace schema"));
+
         for schema in [
             V5_TRACE_SCHEMA_VERSION,
             irlume_common::diagnostics::V4_TRACE_SCHEMA_VERSION,
@@ -3367,12 +3415,14 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Schema 6 only adds records that are not stage timings, so the timing
+    /// Schemas 6 and 7 only add records that are not stage timings, so the timing
     /// envelope still analyzes a schema 5 trace and takes no notice of the
-    /// rate evidence in a schema 6 one.
+    /// rate evidence in a schema 6 or schema 7 one.
     #[test]
     fn analyze_keeps_accepting_schema_5_and_ignores_rate_evidence_in_schema_6() {
-        use irlume_common::diagnostics::{CameraRoleLabel, RateEvidenceDecision};
+        use irlume_common::diagnostics::{
+            CameraRoleLabel, RateEvidenceDecision, V6_TRACE_SCHEMA_VERSION,
+        };
         let write = |path: &Path, records: &mut Vec<TraceRecord>| {
             records.last_mut().unwrap().operation_id =
                 irlume_common::diagnostics::OperationId::from_bytes([9; 16]);
@@ -3384,7 +3434,11 @@ mod tests {
             std::fs::write(path, bytes).unwrap();
         };
         let (dir, _sandbox) = sandbox("analyze-v6");
-        for schema in [V5_TRACE_SCHEMA_VERSION, CURRENT_TRACE_SCHEMA_VERSION] {
+        for schema in [
+            V5_TRACE_SCHEMA_VERSION,
+            V6_TRACE_SCHEMA_VERSION,
+            CURRENT_TRACE_SCHEMA_VERSION,
+        ] {
             // Stream arm 30 ms after its start, the pair fill 8.417 s later.
             let mut records = vec![
                 fixture_record(
@@ -3404,20 +3458,26 @@ mod tests {
                     false,
                 ),
             ];
-            // Only schema 6 may carry the rate evidence.
-            if schema == CURRENT_TRACE_SCHEMA_VERSION {
-                records.push(fixture_record(
+            // Only schema 6+ may carry rate evidence; schema 7 may carry parked_startup_buffers.
+            if schema >= V6_TRACE_SCHEMA_VERSION {
+                let mut ev = rate_evidence(
+                    CameraRoleLabel::Rgb,
+                    RateEvidenceDecision::ProbeAdmitted,
+                    5,
+                    None,
                     0,
-                    rate_evidence(
-                        CameraRoleLabel::Rgb,
-                        RateEvidenceDecision::ProbeAdmitted,
-                        5,
-                        None,
-                        0,
-                        670_000,
-                    ),
-                    false,
-                ));
+                    670_000,
+                );
+                if schema == CURRENT_TRACE_SCHEMA_VERSION {
+                    if let TraceEventKind::RateEvidence {
+                        parked_startup_buffers,
+                        ..
+                    } = &mut ev
+                    {
+                        *parked_startup_buffers = Some(2);
+                    }
+                }
+                records.push(fixture_record(0, ev, false));
             }
             records.extend([
                 fixture_record(
@@ -3665,7 +3725,9 @@ mod tests {
         );
         let written = std::fs::read_to_string(&output).unwrap();
         assert!(
-            written.contains("Irlume share-safe trace summary (schema 6)"),
+            written.contains(&format!(
+                "Irlume share-safe trace summary (schema {CURRENT_TRACE_SCHEMA_VERSION})"
+            )),
             "{written}"
         );
         assert!(!written.contains("0.812"), "{written}");

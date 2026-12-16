@@ -443,6 +443,7 @@ impl OperationAccumulator {
                 probe_deltas,
                 offset_us,
                 elapsed_us,
+                parked_startup_buffers,
             } => {
                 let mut line = format!(
                     "{}: {} ({deltas} deltas",
@@ -454,11 +455,17 @@ impl OperationAccumulator {
                 }
                 write!(
                     line,
-                    ", offset {}, window {})",
+                    ", offset {}, window {}",
                     format_duration_us(*offset_us),
                     format_duration_us(*elapsed_us)
                 )
                 .unwrap();
+                if let Some(parked) = parked_startup_buffers {
+                    if *parked > 0 {
+                        write!(line, ", parked {parked}").unwrap();
+                    }
+                }
+                line.push(')');
                 self.rate_evidence.push(line);
             }
             TraceEventKind::StreamEvidence {
@@ -1131,6 +1138,7 @@ mod tests {
                     probe_deltas: None,
                     offset_us: 368_231,
                     elapsed_us: 4_159_648,
+                    parked_startup_buffers: None,
                 },
                 false,
             ),
@@ -1301,8 +1309,10 @@ mod tests {
                 "summary leaked forbidden token {forbidden:?}:\n{out}"
             );
         }
+        let expected_header =
+            format!("Irlume share-safe trace summary (schema {CURRENT_TRACE_SCHEMA_VERSION})");
         for required in [
-            "Irlume share-safe trace summary (schema 6)",
+            expected_header.as_str(),
             "Operation 1 (Authentication)",
             "outcome: Failed",
             "schedule: concurrent (stored_qualification)",
@@ -2803,5 +2813,151 @@ mod tests {
             out_reset.contains("rgb [3]: 7.50 fps delivered (min 7.50 fps), drops 0, contract [2]"),
             "counter reset under MJPG must keep segment 3 on contract [2]:\n{out_reset}"
         );
+    }
+
+    #[test]
+    fn summary_renders_parked_startup_buffers_only_when_nonzero() {
+        use irlume_common::diagnostics::V6_TRACE_SCHEMA_VERSION;
+
+        let ctrl = [0x00; 16];
+        let op = [0x44; 16];
+        let limits = TraceLimits::bounded(60_000);
+
+        let schema7 = vec![
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                1,
+                100_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::RateEvidence {
+                    role: CameraRoleLabel::Rgb,
+                    decision: RateEvidenceDecision::FullWindow,
+                    deltas: 30,
+                    probe_deltas: None,
+                    offset_us: 410_000,
+                    elapsed_us: 1_980_000,
+                    parked_startup_buffers: None,
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                2,
+                110_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::RateEvidence {
+                    role: CameraRoleLabel::Ir,
+                    decision: RateEvidenceDecision::FullWindow,
+                    deltas: 30,
+                    probe_deltas: None,
+                    offset_us: 412_000,
+                    elapsed_us: 1_000_000,
+                    parked_startup_buffers: Some(2),
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                3,
+                120_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::Shared {
+                    transition: ShareSafeEventKind::OperationFinished {
+                        outcome: CategoricalOutcome::Granted,
+                    },
+                },
+                false,
+            ),
+            rec(
+                CURRENT_TRACE_SCHEMA_VERSION,
+                4,
+                130_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+        let out7 = summarize_records(&schema7).unwrap();
+        assert!(
+            out7.contains("rgb: full_window (30 deltas, offset 410.0 ms, window 1.980 s)\n"),
+            "{out7}"
+        );
+        assert!(
+            out7.contains(
+                "ir: full_window (30 deltas, offset 412.0 ms, window 1.000 s, parked 2)\n"
+            ),
+            "{out7}"
+        );
+
+        let schema6 = vec![
+            rec(
+                V6_TRACE_SCHEMA_VERSION,
+                0,
+                0,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::TraceStarted {
+                    limits,
+                    warning: TraceWarning::PrivilegedDiagnosticOracle,
+                },
+                false,
+            ),
+            rec(
+                V6_TRACE_SCHEMA_VERSION,
+                1,
+                100_000,
+                op,
+                OperationClass::Authentication,
+                TraceEventKind::RateEvidence {
+                    role: CameraRoleLabel::Ir,
+                    decision: RateEvidenceDecision::FullWindow,
+                    deltas: 30,
+                    probe_deltas: None,
+                    offset_us: 412_000,
+                    elapsed_us: 1_000_000,
+                    parked_startup_buffers: None,
+                },
+                false,
+            ),
+            rec(
+                V6_TRACE_SCHEMA_VERSION,
+                2,
+                120_000,
+                ctrl,
+                OperationClass::Status,
+                TraceEventKind::Finished {
+                    outcome: CategoricalOutcome::Completed,
+                },
+                true,
+            ),
+        ];
+        let out6 = summarize_records(&schema6).unwrap();
+        assert!(
+            out6.contains("Irlume share-safe trace summary (schema 6)\n"),
+            "{out6}"
+        );
+        assert!(
+            out6.contains("ir: full_window (30 deltas, offset 412.0 ms, window 1.000 s)\n"),
+            "{out6}"
+        );
+        assert!(!out6.contains("parked"), "{out6}");
     }
 }

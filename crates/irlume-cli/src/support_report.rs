@@ -6,10 +6,11 @@
 use crate::where_to_report::{self, OtherAccounts, ReportRun};
 use irlume_common::artifact::SecureArtifact;
 use irlume_common::diagnostics::{
-    CaptureSchedule, CaptureScheduleSource, DigestToken, ExactStreamContract, OperationClass,
-    ProbeOutcome, ProbeRoleOutcome, QualificationReason, QualificationState, RateShortfallEvidence,
-    RateShortfallsByArm, RateShortfallsByRole, RuntimeViolationLabel, ShareSafeEventKind,
-    SupportProbeResult, SupportSection, SupportSnapshot, SupportUnavailable, UnavailableReason,
+    format_usb_bcd, CaptureSchedule, CaptureScheduleSource, DigestToken, ExactStreamContract,
+    OperationClass, ProbeOutcome, ProbeRoleOutcome, QualificationReason, QualificationState,
+    RateShortfallEvidence, RateShortfallsByArm, RateShortfallsByRole, RuntimeViolationLabel,
+    ShareSafeEventKind, SupportProbeResult, SupportSection, SupportSnapshot, SupportUnavailable,
+    UnavailableReason,
 };
 use irlume_common::{Request, Response};
 use serde::Serialize;
@@ -429,6 +430,36 @@ pub(crate) fn render_text(report: &SupportReport) -> Result<Vec<u8>, &'static st
                     ports,
                 )
                 .unwrap();
+                if let Some(uvc) = camera.uvc_descriptor {
+                    let mut uvc_line = format!("    uvc: rev {}", format_usb_bcd(uvc.bcd_device));
+                    if let Some(bcd_uvc) = uvc.bcd_uvc {
+                        write!(uvc_line, " uvc={}", format_usb_bcd(bcd_uvc)).unwrap();
+                    }
+                    match uvc.ms_xu {
+                        Some(xu) => {
+                            let mut flags = Vec::new();
+                            if xu.face_auth {
+                                flags.push("face-auth");
+                            }
+                            if xu.metadata {
+                                flags.push("metadata");
+                            }
+                            if xu.ir_torch {
+                                flags.push("ir-torch");
+                            }
+                            let label = if flags.is_empty() {
+                                "none".to_string()
+                            } else {
+                                flags.join(",")
+                            };
+                            write!(uvc_line, " msxu=unit{}({label})", xu.unit_id).unwrap();
+                        }
+                        None => {
+                            uvc_line.push_str(" msxu=absent");
+                        }
+                    }
+                    writeln!(body, "{uvc_line}").unwrap();
+                }
                 writeln!(
                     body,
                     "    tokens: descriptor={} qualification={}",
@@ -1243,6 +1274,7 @@ mod tests {
             serial_present: true,
             descriptor_token: DigestToken::from_bytes([0x12; 8]),
             qualification_token: Some(DigestToken::from_bytes([0x34; 8])),
+            uvc_descriptor: None,
             requested: stream.clone(),
             accepted: stream,
         };
@@ -2195,5 +2227,140 @@ mod tests {
             parse_human_args(&["support-report".into(), "--unknown".into()]).err(),
             Some("usage: irlume support-report [--output FILE.txt] [--since 10m] [--probe]")
         );
+    }
+
+    #[test]
+    fn support_report_renders_uvc_descriptor_in_text_and_json() {
+        use irlume_common::diagnostics::{SanitizedMsXu, SanitizedUvcDescriptor};
+
+        let make_camera = |uvc_descriptor| {
+            let stream = ExactStreamContract {
+                width: 640,
+                height: 480,
+                fourcc: FourCc::new(*b"YUYV").unwrap(),
+                interval: ExactFraction::new(1, 30).unwrap(),
+            };
+            SanitizedCameraContext {
+                vid: 0x04f2,
+                pid: 0xb6bf,
+                role: CameraRoleLabel::Ir,
+                interface_number: 2,
+                driver: SafeLabel::new("uvcvideo").unwrap(),
+                backend: SafeLabel::new("uvc-v4l2").unwrap(),
+                speed_millimbps: 480_000,
+                controller: SafeLabel::new("0000:00:14.0").unwrap(),
+                usb_bus: 1,
+                usb_port_chain: vec![4],
+                lifecycle_generation: 1,
+                serial_present: false,
+                descriptor_token: DigestToken::from_bytes([0xab; 8]),
+                qualification_token: None,
+                uvc_descriptor,
+                requested: stream.clone(),
+                accepted: stream,
+            }
+        };
+
+        let report_with = |camera| {
+            let mut report = fixture_report();
+            report.daemon = Some(SupportSnapshot::bounded(
+                10_000,
+                60_000,
+                None,
+                vec![camera],
+                Vec::new(),
+                Vec::new(),
+            ));
+            report
+        };
+
+        let render =
+            |report: &SupportReport| String::from_utf8(render_text(report).unwrap()).unwrap();
+
+        // Full descriptor: bcd_device + bcd_uvc + MS-XU (face-auth, metadata, ir-torch).
+        let full = report_with(make_camera(Some(SanitizedUvcDescriptor {
+            bcd_device: 0x0013,
+            bcd_uvc: Some(0x0150),
+            ms_xu: Some(SanitizedMsXu {
+                unit_id: 10,
+                face_auth: true,
+                metadata: true,
+                ir_torch: false,
+            }),
+        })));
+        let full_text = render(&full);
+        assert!(
+            full_text.contains("    uvc: rev 0.13 uvc=1.50 msxu=unit10(face-auth,metadata)\n"),
+            "{full_text}"
+        );
+        let full_json = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            full_json["daemon"]["cameras"][0]["uvc_descriptor"],
+            serde_json::json!({
+                "bcd_device": 0x0013,
+                "bcd_uvc": 0x0150,
+                "ms_xu": {
+                    "unit_id": 10,
+                    "face_auth": true,
+                    "metadata": true,
+                    "ir_torch": false,
+                }
+            })
+        );
+
+        let torch = report_with(make_camera(Some(SanitizedUvcDescriptor {
+            bcd_device: 0x0013,
+            bcd_uvc: Some(0x0150),
+            ms_xu: Some(SanitizedMsXu {
+                unit_id: 11,
+                face_auth: true,
+                metadata: true,
+                ir_torch: true,
+            }),
+        })));
+        let torch_text = render(&torch);
+        assert!(
+            torch_text
+                .contains("    uvc: rev 0.13 uvc=1.50 msxu=unit11(face-auth,metadata,ir-torch)\n"),
+            "{torch_text}"
+        );
+
+        // Partial descriptor: no bcd_uvc, no MS-XU.
+        let partial = report_with(make_camera(Some(SanitizedUvcDescriptor {
+            bcd_device: 0x0013,
+            bcd_uvc: None,
+            ms_xu: None,
+        })));
+        let partial_text = render(&partial);
+        assert!(
+            partial_text.contains("    uvc: rev 0.13 msxu=absent\n"),
+            "{partial_text}"
+        );
+
+        // MS-XU with all three tracked bits clear -> msxu=unit10(none).
+        let empty_xu = report_with(make_camera(Some(SanitizedUvcDescriptor {
+            bcd_device: 0x0317,
+            bcd_uvc: Some(0x0100),
+            ms_xu: Some(SanitizedMsXu {
+                unit_id: 10,
+                face_auth: false,
+                metadata: false,
+                ir_torch: false,
+            }),
+        })));
+        let empty_xu_text = render(&empty_xu);
+        assert!(
+            empty_xu_text.contains("    uvc: rev 3.17 uvc=1.00 msxu=unit10(none)\n"),
+            "{empty_xu_text}"
+        );
+
+        // Absent uvc_descriptor omits both text line and JSON field.
+        let absent = report_with(make_camera(None));
+        let absent_text = render(&absent);
+        assert!(!absent_text.contains("    uvc:"), "{absent_text}");
+        let absent_json = serde_json::to_value(&absent).unwrap();
+        assert!(absent_json["daemon"]["cameras"][0]
+            .get("uvc_descriptor")
+            .is_none());
     }
 }

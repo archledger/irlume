@@ -80,6 +80,7 @@ PRIVATE_OPTIONS = {
 }
 SCOPED_HANDLERS = {
     ("bitwarden.rs", "run"): "bitwarden",
+    ("camera_diagnostics.rs", "parse_args"): "camera diagnostics",
     ("commands.rs", "update"): "update",
     ("fingerprint.rs", "enable"): "fingerprint",
     ("fingerprint.rs", "reset"): "fingerprint reset",

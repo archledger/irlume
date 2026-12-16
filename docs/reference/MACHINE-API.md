@@ -529,42 +529,63 @@ Row fields:
 `listing_error` is non-null when `/dev` could not be listed: the census may
 be incomplete, which is not the same as empty.
 
-### `irlume camera diagnostics --json`
+### `irlume camera diagnostics [--concurrent] [--rgb-format <auto|yuyv|nv12|mjpg>] [--compare-formats] --json`
 
 Capability: `camera-diagnostics`.
 
 Machine-readable delivered-rate evidence for the configured pair (#462), plus
 the MS-XU illumination stream state (#568). Runs through the daemon: one
-bounded, gated capture per present role. No device path, account identity, or
-template data is exposed.
+bounded, gated, unamortized capture per present role (or per advertised
+decodable RGB format when `--compare-formats` is set). No device path, account
+identity, or template data is exposed. Calling `irlume camera diagnostics`
+without `--json` prints a share-safe human summary with the same options.
+
+- Plain `irlume camera diagnostics --json` sends the legacy unit
+  `Request::CameraDiagnostics` variant and runs sequential `"burst"` capture.
+- Passing `--concurrent`, `--rgb-format <yuyv|nv12|mjpg>`, or
+  `--compare-formats` sends `Request::CameraDiagnosticsWithOptions` with
+  structured error opt-in (`camera-busy`, `not-authorized`, `deadline-expired`,
+  and `retryable: true` preemption/cancellation). Older daemons answer
+  `"bad request"`, which the CLI reports as `operation-failed` without silently
+  falling back.
+- `--compare-formats` and `--rgb-format` (including `--rgb-format auto`) are
+  mutually exclusive (`usage-error`, exit `2`). Neither flag mutates
+  `cameras.conf`, ADR-0007 qualifications, or ADR-0021 rate-amortization caches.
 
 The configured pair is the daemon's standing camera pair, unless a split pair
 (an administrator-authorized RGB camera and IR camera on separate USB devices,
 ADR-0032) is the saved selection and no `IRLUME_RGB_DEVICE`/`IRLUME_IR_DEVICE`
 override is set. Then both sides of the selected pair are measured, RGB then
 IR, under one split diagnostic operation, never the RGB camera the daemon
-would otherwise fall back to. A selected pair that does not resolve (not
-connected, or a side that an ordinary RGB+IR camera claims) reports both roles
-`"missing"`; a split configuration that cannot be verified reports both roles
-`"unknown"`, and no camera is opened. Both carry `known: true`.
+would otherwise fall back to. Requesting `--concurrent` on an active split pair
+or an RGB-only device fails closed before any camera lease or open. A selected
+split pair that does not resolve (not connected, or a side that an ordinary
+RGB+IR camera claims) reports both roles `"missing"` on sequential runs; a
+split configuration that cannot be verified reports both roles `"unknown"`, and
+no camera is opened. Both carry `known: true`.
 
 ```json
 {
-  "rgb": { "known": true, "state": "measured", "evidence": { ... } },
-  "ir": { "known": true, "state": "measured", "evidence": { ... } },
-  "skew_us": 3612533,
-  "capture_strategy": "burst",
-  "illumination": { "node": "present", "frames_classified": 10, "frames_lit": 5, "ambient_observed": true }
+  "rgb": { "known": true, "state": "measured", "evidence": { "fourcc": "YUYV", "width": 640, "height": 480, ... } },
+  "ir": { "known": true, "state": "measured", "evidence": { "fourcc": "GREY", "width": 640, "height": 360, "parked_startup_buffers": 1, ... } },
+  "skew_us": 14200,
+  "capture_strategy": "concurrent",
+  "illumination": { "node": "present", "frames_classified": 10, "frames_lit": 5, "ambient_observed": true },
+  "comparisons": [
+    { "rgb_format": "YUYV", "rgb": { ... }, "ir": { ... }, "skew_us": 14200, "capture_strategy": "concurrent", "illumination": { ... } },
+    { "rgb_format": "MJPG", "rgb": { ... }, "ir": { ... }, "skew_us": 9500, "capture_strategy": "concurrent", "illumination": { ... } }
+  ]
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `rgb`, `ir` | Per-role diagnostic: `"measured"` (floor cleared), `"fail"` (under-rate), `"missing"` (no node), or `"unknown"` (open/transport failure) |
-| `rgb.evidence` / `ir.evidence` | Exact requested/accepted/delivered rationals, floor, tolerance, window count/span, sequence gap, cumulative drops, timestamp clock and source, latest timestamp |
+| `rgb.evidence` / `ir.evidence` | Exact requested/accepted/delivered rationals, floor, tolerance, window count/span, sequence gap, cumulative drops, timestamp clock and source, latest timestamp, plus optional additive `fourcc`, `width`, `height`, and `parked_startup_buffers` (omitted when zero or on sequential bursts) |
 | `skew_us` | Same-domain RGB/IR skew in microseconds. `null` means unknown (the two latest timestamps do not share clock and source, or a role is missing) |
-| `capture_strategy` | The strategy the diagnostic used (`"burst"`, `"streaming"`) |
+| `capture_strategy` | The strategy the diagnostic used (`"burst"` or `"concurrent"`) |
 | `illumination` | The MS-XU illumination metadata stream state (#568): `node` (`"present"`/`"absent"`), `frames_classified`, `frames_lit`, `ambient_observed`. `null` on an RGB-only pair (no IR node to probe). Reports written before #568 deserialize this as `null` |
+| `comparisons` | Optional additive array of per-format passes (`rgb_format`, `rgb`, `ir`, `skew_us`, `capture_strategy`, `illumination`) in `DECODABLE_RGB` order when `--compare-formats` was requested; omitted on single-run reports. Top-level fields mirror `comparisons[0]` |
 
 The `illumination` section: `node` is whether the IR node's metadata sibling
 accepted the UVCM probe; `frames_classified` is how many burst frames the

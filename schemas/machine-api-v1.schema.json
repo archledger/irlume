@@ -246,6 +246,29 @@
             "const": true
           },
           "command": {
+            "const": "camera.diagnostics"
+          }
+        },
+        "required": [
+          "ok",
+          "command"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/cameraDiagnosticsData"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "command": {
             "const": "login.plan"
           }
         },
@@ -1619,6 +1642,279 @@
             "no_ir_pair",
             "not_authorized",
             "collection_failed"
+          ]
+        }
+      }
+    },
+    "cameraDiagnosticsData": {
+      "type": "object",
+      "description": "Share-safe delivered-rate and illumination diagnostics for the configured camera pair.",
+      "required": [
+        "rgb",
+        "ir",
+        "skew_us",
+        "capture_strategy"
+      ],
+      "properties": {
+        "rgb": {
+          "$ref": "#/$defs/cameraRoleDiagnostic"
+        },
+        "ir": {
+          "$ref": "#/$defs/cameraRoleDiagnostic"
+        },
+        "skew_us": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Same-domain RGB/IR skew in microseconds (IR minus RGB), or null when clocks differ or a role is absent."
+        },
+        "capture_strategy": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Capture strategy used by the diagnostic pass (for example \"burst\" or \"concurrent\")."
+        },
+        "illumination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/cameraIlluminationState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MS-XU illumination metadata stream state for the IR node, or null on an RGB-only device."
+        },
+        "comparisons": {
+          "type": "array",
+          "description": "Per-format diagnostic passes in DECODABLE_RGB order when --compare-formats was requested; omitted on single-run reports.",
+          "items": {
+            "$ref": "#/$defs/cameraFormatDiagnostic"
+          }
+        }
+      }
+    },
+    "cameraRoleDiagnostic": {
+      "type": "object",
+      "required": [
+        "known",
+        "state"
+      ],
+      "properties": {
+        "known": {
+          "type": "boolean"
+        },
+        "state": {
+          "enum": [
+            "measured",
+            "fail",
+            "missing",
+            "unknown"
+          ]
+        },
+        "evidence": {
+          "$ref": "#/$defs/cameraStreamRateEvidence"
+        }
+      }
+    },
+    "cameraStreamRateEvidence": {
+      "type": "object",
+      "required": [
+        "role",
+        "requested_num",
+        "requested_den",
+        "accepted_num",
+        "accepted_den",
+        "floor_num",
+        "floor_den",
+        "tolerance_percent",
+        "window_count",
+        "window_span_us",
+        "delivered_num",
+        "delivered_den",
+        "meets_floor",
+        "sequence_gap",
+        "cumulative_drops",
+        "clock",
+        "source",
+        "latest_timestamp_us",
+        "stream_epoch"
+      ],
+      "properties": {
+        "role": {
+          "enum": [
+            "rgb",
+            "ir"
+          ]
+        },
+        "requested_num": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "requested_den": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "accepted_num": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "accepted_den": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "floor_num": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "floor_den": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tolerance_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "window_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "window_span_us": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delivered_num": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "delivered_den": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "meets_floor": {
+          "type": "boolean"
+        },
+        "sequence_gap": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cumulative_drops": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "clock": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "latest_timestamp_us": {
+          "type": "integer"
+        },
+        "stream_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fourcc": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Negotiated V4L2 pixel format fourcc (additive; omitted by older daemons)."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Negotiated frame width in pixels (additive; omitted by older daemons)."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Negotiated frame height in pixels (additive; omitted by older daemons)."
+        },
+        "parked_startup_buffers": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Faulty startup V4L2 buffers parked during paired concurrent rate establishment; omitted when zero or on sequential bursts."
+        }
+      }
+    },
+    "cameraIlluminationState": {
+      "type": "object",
+      "required": [
+        "node"
+      ],
+      "properties": {
+        "node": {
+          "enum": [
+            "present",
+            "absent"
+          ]
+        },
+        "frames_classified": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "frames_lit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "ambient_observed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "cameraFormatDiagnostic": {
+      "type": "object",
+      "required": [
+        "rgb_format",
+        "rgb",
+        "ir",
+        "skew_us",
+        "capture_strategy"
+      ],
+      "properties": {
+        "rgb_format": {
+          "enum": [
+            "YUYV",
+            "NV12",
+            "MJPG"
+          ]
+        },
+        "rgb": {
+          "$ref": "#/$defs/cameraRoleDiagnostic"
+        },
+        "ir": {
+          "$ref": "#/$defs/cameraRoleDiagnostic"
+        },
+        "skew_us": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "capture_strategy": {
+          "type": "string",
+          "minLength": 1
+        },
+        "illumination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/cameraIlluminationState"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       }

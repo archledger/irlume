@@ -181,6 +181,171 @@ class ContractTests(unittest.TestCase):
                 line["data"] = invalid_data
                 self.assertTrue(validate(line, event=True))
 
+    def test_camera_diagnostics_strict_schema_shapes(self):
+        validate, note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        self.assertIsNotNone(validate, note)
+
+        def envelope(data):
+            return {
+                "contract_version": 1,
+                "engine_version": "0.17.1",
+                "command": "camera.diagnostics",
+                "ok": True,
+                "data": data,
+            }
+
+        def evidence(role, **extra):
+            base = {
+                "role": role,
+                "requested_num": 1,
+                "requested_den": 30,
+                "accepted_num": 1,
+                "accepted_den": 30,
+                "floor_num": 15,
+                "floor_den": 1,
+                "tolerance_percent": 98,
+                "window_count": 30,
+                "window_span_us": 1001000,
+                "delivered_num": 30000,
+                "delivered_den": 1001,
+                "meets_floor": True,
+                "sequence_gap": 0,
+                "cumulative_drops": 0,
+                "clock": "monotonic",
+                "source": "end_of_frame",
+                "latest_timestamp_us": 4200000,
+                "stream_epoch": 1,
+            }
+            base.update(extra)
+            return base
+
+        # 1. Single-run sequential with additive fourcc/width/height.
+        single = {
+            "rgb": {
+                "known": True,
+                "state": "measured",
+                "evidence": evidence("rgb", fourcc="YUYV", width=640, height=480),
+            },
+            "ir": {
+                "known": True,
+                "state": "measured",
+                "evidence": evidence("ir", fourcc="GREY", width=640, height=360),
+            },
+            "skew_us": 14200,
+            "capture_strategy": "burst",
+            "illumination": {
+                "node": "present",
+                "frames_classified": 10,
+                "frames_lit": 5,
+                "ambient_observed": True,
+            },
+        }
+        self.assertEqual(validate(envelope(single)), [])
+
+        # 2. Older-daemon report omitting fourcc/width/height/parked_startup_buffers/comparisons.
+        older = {
+            "rgb": {"known": True, "state": "measured", "evidence": evidence("rgb")},
+            "ir": {"known": True, "state": "fail", "evidence": evidence("ir", meets_floor=False)},
+            "skew_us": None,
+            "capture_strategy": "burst",
+            "illumination": {
+                "node": "absent",
+                "frames_classified": None,
+                "frames_lit": None,
+                "ambient_observed": None,
+            },
+        }
+        self.assertEqual(validate(envelope(older)), [])
+
+        # 3. RGB-only / unmeasured report with null skew_us and null illumination.
+        rgb_only = {
+            "rgb": {"known": True, "state": "unknown"},
+            "ir": {"known": False, "state": "missing"},
+            "skew_us": None,
+            "capture_strategy": "burst",
+            "illumination": None,
+        }
+        self.assertEqual(validate(envelope(rgb_only)), [])
+
+        # 4. Concurrent --compare-formats report with parked_startup_buffers and two comparisons.
+        pass_yuyv = {
+            "rgb_format": "YUYV",
+            "rgb": {
+                "known": True,
+                "state": "fail",
+                "evidence": evidence(
+                    "rgb",
+                    fourcc="YUYV",
+                    width=640,
+                    height=480,
+                    meets_floor=False,
+                    parked_startup_buffers=1,
+                ),
+            },
+            "ir": {
+                "known": True,
+                "state": "measured",
+                "evidence": evidence("ir", fourcc="GREY", width=640, height=360),
+            },
+            "skew_us": 14200,
+            "capture_strategy": "concurrent",
+            "illumination": {
+                "node": "present",
+                "frames_classified": 10,
+                "frames_lit": 5,
+                "ambient_observed": True,
+            },
+        }
+        pass_mjpg = copy.deepcopy(pass_yuyv)
+        pass_mjpg["rgb_format"] = "MJPG"
+        pass_mjpg["rgb"]["state"] = "measured"
+        pass_mjpg["rgb"]["evidence"]["fourcc"] = "MJPG"
+        pass_mjpg["rgb"]["evidence"]["meets_floor"] = True
+        compare = copy.deepcopy(pass_yuyv)
+        compare.pop("rgb_format")
+        compare["comparisons"] = [pass_yuyv, pass_mjpg]
+        self.assertEqual(validate(envelope(compare)), [])
+
+        # 5. Strict schema must reject extra/privacy-leaking fields and malformed types.
+        invalid_cases = [
+            {**rgb_only, "device": "/dev/video0"},
+            {
+                **single,
+                "rgb": {
+                    "known": True,
+                    "state": "measured",
+                    "evidence": evidence("rgb", device="/dev/video0"),
+                },
+            },
+            {
+                **single,
+                "rgb": {
+                    "known": True,
+                    "state": "measured",
+                    "evidence": evidence("rgb", parked_startup_buffers=-1),
+                },
+            },
+            {
+                **single,
+                "illumination": {
+                    "node": "bogus",
+                    "frames_classified": None,
+                    "frames_lit": None,
+                    "ambient_observed": None,
+                },
+            },
+            {
+                "rgb": {"known": True, "state": "unknown"},
+                "ir": {"known": False, "state": "missing"},
+                "skew_us": None,
+            },
+        ]
+        for bad in invalid_cases:
+            with self.subTest(bad=bad):
+                self.assertTrue(validate(envelope(bad)))
+
 
 if __name__ == "__main__":
     unittest.main()

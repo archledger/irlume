@@ -108,6 +108,7 @@ SCOPED_HANDLERS = {
     ("trace.rs", "parse_analyze_args"): "trace analyze",
     ("trace.rs", "parse_explain_args"): "trace explain",
     ("trace.rs", "parse_record_args"): "trace",
+    ("trace.rs", "parse_summary_args"): "trace summary",
     ("trace.rs", "run"): "trace",
     ("tui/launch.rs", "parse_launch"): "tui",
     ("uninstall.rs", "run"): "uninstall",

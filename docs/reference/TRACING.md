@@ -60,10 +60,22 @@ Use `irlume trace` to inspect exact per-stage timings and decisions without leav
 
 ```sh
 sudo irlume trace --duration 60s --output ./irlume-trace.jsonl
-# reproduce the issue while recording, then inspect the root-owned mode-0600 file:
+# reproduce the issue while recording, then render a share-safe summary for issues:
+sudo irlume trace summary ./irlume-trace.jsonl
+# or inspect full local detail (privileged: do not paste trace explain publicly):
 sudo irlume trace explain ./irlume-trace.jsonl
 sudo irlume trace analyze ./irlume-trace.jsonl
 ```
+
+### Share-safe summary vs `explain` and `analyze`
+
+| Command | Intended audience | What it renders |
+|---|---|---|
+| `irlume trace summary FILE.jsonl [--output FILE.txt]` | Public issues (inspect first) | Chronological per-operation summary of capture schedule, stream contracts, rate establishment, segmented delivered rates and drops, per-stage timings, emitter outcomes, detection counts, refusal categories, and fixed categorical IR washout prose. Structurally omits all `Decision` scores, thresholds, metric names, verdicts, and raw `OperationId` hex values. Works on schemas 1 through 6. |
+| `irlume trace explain FILE.jsonl [--output FILE.txt]` | Local privileged inspection only | Complete validated event timeline, including exact `Decision` liveness scores, match cosines, and thresholds. Never paste publicly ([ADR-0008](../architecture/adr/0008-privacy-bounded-diagnostics.md)). |
+| `irlume trace analyze FILE.jsonl [--output FILE.txt]` | Local or issue timing triage | Merged wall-clock stage intervals (`span_us`, `stage_union_us`, `residual_us`, blocks, gaps, sequential envelope, `Finalization` pairing; requires schema 5+). |
+
+`trace summary` rejects traces with non-monotonic timestamps inside an operation (exit `1`). When backpressure dropped events before recording (`EventsDropped > 0`), it still prints observed capture schedule, stream contracts, rate establishment, and refusals (exit `0`), but fails closed by omitting computed timing envelopes and replacing negative IR washout claims with `inconclusive (events dropped before recording)` unless above-limit clipping was affirmatively observed. `--output FILE.txt` writes a mode-`0600` file via no-replace atomic publication inside a private local directory.
 
 ### Recorder limits and storage safety
 

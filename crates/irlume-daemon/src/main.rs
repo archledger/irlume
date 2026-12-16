@@ -8131,6 +8131,9 @@ fn categorical_outcome_for(
             | ProbeOutcome::FallbackCaptured
             | ProbeOutcome::RgbOnlyCaptured => CategoricalOutcome::Completed,
             ProbeOutcome::Unavailable => CategoricalOutcome::Unavailable,
+            ProbeOutcome::Failed if reply_cause == Some(OutcomeCause::TimedOut) => {
+                CategoricalOutcome::Failed
+            }
             ProbeOutcome::Failed
                 if client_abandoned || reply_cause == Some(OutcomeCause::Cancelled) =>
             {
@@ -8149,6 +8152,7 @@ fn categorical_outcome_for(
                 CategoricalOutcome::Cancelled
             } else if *code == OperationErrorCode::DeadlineExpired
                 || *cause == Some(OutcomeCause::TimedOut)
+                || reply_cause == Some(OutcomeCause::TimedOut)
             {
                 CategoricalOutcome::Failed
             } else if client_abandoned || reply_cause == Some(OutcomeCause::Cancelled) {
@@ -10128,6 +10132,7 @@ fn dispatch_after_authorization(
                 return Response::Error("guided enrollment requires its live connection".into());
             };
             if let Err(error) = observer.started() {
+                note_engine_error(&error);
                 return Response::Error(error.to_string());
             }
             if improve {
@@ -10347,19 +10352,26 @@ fn dispatch_after_authorization(
                 return Response::Error("framing requires its live connection".into());
             };
             if let Err(error) = observer.started() {
+                note_engine_error(&error);
                 return Response::Error(error.to_string());
             }
             let user = user.as_deref().filter(|u| authorized_for(peer, u));
             let viewfinder = framing_viewfinder_allowed(peer, user, viewfinder);
             match engine.position_session(user, viewfinder, observer) {
                 Ok(()) => Response::PositionSessionEnded,
-                Err(error) => Response::Error(error.to_string()),
+                Err(error) => {
+                    note_engine_error(&error);
+                    Response::Error(error.to_string())
+                }
             }
         }
         Request::PositionSample { user } => {
             match engine.position_sample(user.as_deref().filter(|u| authorized_for(peer, u))) {
                 Ok(r) => Response::Position(r),
-                Err(e) => Response::Error(e.to_string()),
+                Err(e) => {
+                    note_engine_error(&e);
+                    Response::Error(e.to_string())
+                }
             }
         }
         req @ (Request::Authenticate { .. } | Request::VerifyTest { .. }) => {
@@ -26431,6 +26443,107 @@ mod tests {
         assert_eq!(
             categorical_outcome_for(&probe(ProbeOutcome::Unavailable), None, true),
             CategoricalOutcome::Unavailable
+        );
+        // OperationError / SupportProbe with TimedOut reply_facts must stay Failed even when abandoned.
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::OperationError {
+                    code: OperationErrorCode::OperationFailed,
+                    retryable: false,
+                    cause: None,
+                },
+                facts(Some(OutcomeCause::TimedOut), false),
+                true,
+            ),
+            CategoricalOutcome::Failed
+        );
+        assert_eq!(
+            categorical_outcome_for(
+                &probe(ProbeOutcome::Failed),
+                facts(Some(OutcomeCause::TimedOut), false),
+                true,
+            ),
+            CategoricalOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn position_and_enrollment_session_started_preemption_records_cancelled() {
+        use irlume_common::diagnostics::{CategoricalOutcome, OperationClass};
+        let _g = env_lock();
+        let _sb = sandbox("preempted-session-outcome");
+        let mut e = engine();
+        let peer = Peer {
+            uid: 0,
+            gid: 0,
+            pid: 1,
+        };
+        let state = diagnostics::DiagnosticState::default();
+
+        // Pre-cancel the arbiter token so both observer.started() paths fail with Error::Preempted
+        // while the client is still connected (client_abandoned = false).
+        let stop = arbiter::CancelToken::default();
+        stop.request_cancel();
+
+        let (pos_worker, _pos_conn) = position_session::channel(stop.clone());
+        let pos_scope = state.begin(OperationClass::Enrollment);
+        let mut pos_delivery = Delivery::none();
+        let pos_reply = dispatch_scoped_session_delivering(
+            Request::PositionSession {
+                user: None,
+                viewfinder: false,
+            },
+            &peer,
+            &mut e,
+            &pos_scope,
+            None,
+            None,
+            Some(&pos_worker),
+            &mut pos_delivery,
+        );
+        assert!(
+            matches!(&pos_reply.response, Response::Error(msg) if msg.contains("framing stopped")),
+            "expected preempted framing reply, got {:?}",
+            pos_reply.response
+        );
+        assert_eq!(
+            categorical_outcome_for(&pos_reply.response, pos_reply.reply_facts, false),
+            CategoricalOutcome::Cancelled,
+            "preempted PositionSession must record Cancelled, got reply={:?} facts={:?}",
+            pos_reply.response,
+            pos_reply.reply_facts
+        );
+
+        let (enr_worker, _enr_conn) = enrollment_session::channel_with_framing(stop, false);
+        let enr_scope = state.begin(OperationClass::Enrollment);
+        let mut enr_delivery = Delivery::none();
+        let enr_reply = dispatch_scoped_session_delivering(
+            Request::EnrollmentSession {
+                user: "alice".into(),
+                profile: None,
+                scans: 1,
+                improve: false,
+                viewfinder: false,
+            },
+            &peer,
+            &mut e,
+            &enr_scope,
+            None,
+            Some(&enr_worker),
+            None,
+            &mut enr_delivery,
+        );
+        assert!(
+            matches!(&enr_reply.response, Response::Error(msg) if msg.contains("enrollment stopped")),
+            "expected preempted enrollment reply, got {:?}",
+            enr_reply.response
+        );
+        assert_eq!(
+            categorical_outcome_for(&enr_reply.response, enr_reply.reply_facts, false),
+            CategoricalOutcome::Cancelled,
+            "preempted EnrollmentSession must record Cancelled, got reply={:?} facts={:?}",
+            enr_reply.response,
+            enr_reply.reply_facts
         );
     }
 

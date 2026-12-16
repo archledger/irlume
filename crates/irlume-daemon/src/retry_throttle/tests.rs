@@ -501,6 +501,7 @@ mod cumulative {
                 refused_by_policy: false,
                 situation: String::new(),
                 cause: None,
+                tier: None,
             },
             completion: Some(crate::FaceCompletion {
                 written: None,

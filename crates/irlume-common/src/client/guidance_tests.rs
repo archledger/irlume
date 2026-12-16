@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright the irlume contributors.
 
-use super::guidance::{guided_request, read_guided};
+use super::guidance::{guided_request, legacy_guided_request, read_guided};
 use super::*;
 use crate::AuthGuidance::{Clear, LookTowardCamera};
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::UnixListener;
 use std::time::Instant;
 
 const SHOW: &[u8] = b"{\"AuthGuidance\":\"LookTowardCamera\"}\n";
@@ -23,6 +25,17 @@ fn guidance_opts_in_without_changing_legacy_wire() {
         }
     ));
     assert_eq!(serde_json::to_string(&req).unwrap(), legacy);
+
+    let wire = serialize_request(&guided_request("alice".into())).unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<Request>(&wire).unwrap(),
+        Request::VerifyTest {
+            guidance: true,
+            structured_errors: true,
+            ref user,
+        } if user == "alice"
+    ));
+
     #[derive(serde::Deserialize)]
     enum Previous {
         Authenticate {
@@ -30,15 +43,15 @@ fn guidance_opts_in_without_changing_legacy_wire() {
             structured_errors: bool,
         },
     }
-    let wire = serialize_request(&guided_request("alice".into())).unwrap();
+    let fallback_wire = serialize_request(&legacy_guided_request("alice".into())).unwrap();
     let Previous::Authenticate {
         user,
         structured_errors,
-    } = serde_json::from_slice(&wire).unwrap();
+    } = serde_json::from_slice(&fallback_wire).unwrap();
     assert_eq!(user, "alice");
     assert!(structured_errors);
     assert!(matches!(
-        serde_json::from_slice::<Request>(&wire).unwrap(),
+        serde_json::from_slice::<Request>(&fallback_wire).unwrap(),
         Request::Authenticate {
             guidance: true,
             service: None,
@@ -130,4 +143,133 @@ fn guidance_observes_progress_before_result_and_keeps_one_deadline() {
     );
     assert!(seen);
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn verify_with_guidance_falls_back_to_authenticate_on_bad_request() {
+    let _guard = crate::testenv::lock();
+    let path = std::env::temp_dir().join(format!(
+        "irlume-guidance-fallback-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).unwrap();
+    let prev = std::env::var_os("IRLUME_SOCKET");
+    std::env::set_var("IRLUME_SOCKET", &path);
+    let server = std::thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let mut line1 = String::new();
+        BufReader::new(&first).read_line(&mut line1).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line1).unwrap(),
+            Request::VerifyTest {
+                guidance: true,
+                structured_errors: true,
+                ref user,
+            } if user == "alice"
+        ));
+        first.write_all(b"{\"Error\":\"bad request\"}\n").unwrap();
+
+        let (mut second, _) = listener.accept().unwrap();
+        let mut line2 = String::new();
+        BufReader::new(&second).read_line(&mut line2).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line2).unwrap(),
+            Request::Authenticate {
+                guidance: true,
+                structured_errors: true,
+                ref user,
+                service: None,
+                intent_confirmation: None,
+            } if user == "alice"
+        ));
+        second.write_all(&[SHOW, RESULT].concat()).unwrap();
+    });
+    let mut hints = vec![];
+    let response = verify_with_guidance("alice".into(), Duration::from_secs(2), |hint| {
+        hints.push(hint);
+    });
+    match prev {
+        Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+        None => std::env::remove_var("IRLUME_SOCKET"),
+    }
+    let _ = std::fs::remove_file(&path);
+    server.join().unwrap();
+    let response = response.unwrap();
+    assert!(matches!(
+        response,
+        Response::AuthResult {
+            granted: true,
+            live: true,
+            ..
+        }
+    ));
+    assert_eq!(hints, vec![LookTowardCamera]);
+}
+
+#[test]
+fn verify_with_guidance_does_not_retry_other_errors_or_after_guidance() {
+    let _guard = crate::testenv::lock();
+    for (name, reply, expect_hints, expect_err) in [
+        (
+            "other-error",
+            b"{\"Error\":\"busy\"}\n".to_vec(),
+            vec![],
+            "busy",
+        ),
+        (
+            "after-guidance",
+            [SHOW, b"{\"Error\":\"bad request\"}\n".as_slice()].concat(),
+            vec![LookTowardCamera],
+            "bad request",
+        ),
+    ] {
+        let path = std::env::temp_dir().join(format!(
+            "irlume-guidance-noretry-{}-{name}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let prev = std::env::var_os("IRLUME_SOCKET");
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let server = std::thread::spawn(move || {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("{name}: accept failed: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            stream.write_all(&reply).unwrap();
+            // No second connection may arrive after these terminal errors.
+            std::thread::sleep(Duration::from_millis(40));
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "{name} must not open a fallback connection"
+            );
+        });
+        let mut hints = vec![];
+        let response = verify_with_guidance("alice".into(), Duration::from_secs(2), |hint| {
+            hints.push(hint);
+        });
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+            None => std::env::remove_var("IRLUME_SOCKET"),
+        }
+        let _ = std::fs::remove_file(&path);
+        server.join().unwrap();
+        let response = response.unwrap();
+        assert_eq!(hints, expect_hints, "{name}");
+        assert!(
+            matches!(response, Response::Error(ref msg) if msg == expect_err),
+            "{name}: unexpected {response:?}"
+        );
+    }
 }

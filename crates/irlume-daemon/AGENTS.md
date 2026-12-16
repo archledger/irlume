@@ -34,7 +34,8 @@ the `Request::ListProfiles` doc in `crates/irlume-common/src/lib.rs`).
   shipped in an earlier release (adding both in one change protects only new
   clients), or the `wire_compatible` pattern of `IrOnlyReadiness`, where the
   old field carries a value old clients know and the precise one travels in a
-  new field. Only `OutcomeCause`, `OperationErrorCode`, `IrOnlyReadiness`,
+  new field. Only `AuthTier`, `OutcomeCause`, `OperationErrorCode`,
+  `IrOnlyReadiness`,
   `IrScope`, `IrTargetIssue`, `LiveStage`, `LiveOperationKind`,
   `StorageEncryption`, `BackendReadiness`, in `TpmReadiness`, `OriginalKey`,
   `RetirementWait`,

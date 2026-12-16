@@ -7,6 +7,18 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add `Request::VerifyTest` and optional `AuthTier` (`secure` or `convenience`)
+  on `Response::AuthResult` so `irlume auth test --events=jsonl` (including
+  `--guidance` and the TUI's "Test authentication for this account" action)
+  automatically verifies against the active camera's hardware tier on RGB+IR,
+  experimental IR-only, RGB-only convenience, and `biopolicy`-enabled hosts
+  while keeping PAM's `Request::Authenticate` fail-closed gates untouched
+  (ADR-0046). Emits an optional additive `"tier"` field in Contract 1
+  `auth.test` results, omits `"refusal"` on grants to match
+  `schemas/machine-api-v1.schema.json`, falls back once to legacy
+  `Authenticate` on older daemons, and gives tier- and refusal-aware TUI
+  feedback.
+
 - Add bounded pure-Rust Motion-JPEG (`V4L2_PIX_FMT_MJPEG`) RGB decoding via
   `zune-jpeg` (compiled without unsafe SIMD in `irlumed`, strict mode, 16 MiB
   and 4K bounds, single-scan baseline DCT only, automatic ITU-T T.81 Annex K

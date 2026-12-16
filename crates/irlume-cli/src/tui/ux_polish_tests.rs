@@ -348,3 +348,156 @@ fn preferences_modals_and_more_actions_polish() {
         "backdrop behind open modal should be dimmed"
     );
 }
+
+#[test]
+fn narrow_90x24_border_keeps_complete_f4_details_target_when_changing_state() {
+    let mut app = visual_fixture(SC_WELCOME);
+    app.recompute_visible();
+    if let Some(live) = app.live.as_mut() {
+        live.stage = irlume_common::live::LiveStage::Starting;
+    }
+    app.invalidate_source(Source::Machine);
+    assert_eq!(app.daemon_state_label(), "changing state");
+
+    let mut term = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let text = rendered(&term);
+    assert!(
+        text.contains(" F4 details "),
+        "top border must keep complete F4 details label at 90x24:\n{text}"
+    );
+    let f4_rect = app
+        .click_targets
+        .borrow()
+        .iter()
+        .find_map(|(rect, click)| matches!(click, Click::Key(KeyCode::F(4))).then_some(*rect))
+        .expect("F4 click target must be registered at 90x24");
+    let buf = term.backend().buffer();
+    let hit_text: String = (f4_rect.x..f4_rect.right())
+        .map(|x| buf[(x, f4_rect.y)].symbol())
+        .collect();
+    assert_eq!(
+        hit_text, "F4 details",
+        "F4 click target must span all 10 cells of F4 details at 90x24"
+    );
+}
+
+#[test]
+fn scroll_cue_requires_active_viewport_after_leaving_first_run() {
+    let mut app = visual_fixture(SC_WELCOME);
+    app.profiles.clear();
+    app.activity_open = true;
+    app.recompute_visible();
+    assert!(app.is_first_run());
+
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let (_, _, _, max_before) = app.page_view.get();
+    assert!(
+        max_before > 0,
+        "first-run guidance with expanded activity should record overflow at 80x24"
+    );
+
+    // Simulating refresh clears profiles_loaded so normal Overview draws instead of first-run.
+    app.profiles_loaded = false;
+    assert!(!app.is_first_run());
+    term.draw(|f| app.draw(f)).unwrap();
+    let text = rendered(&term);
+    assert!(
+        !text.contains("▼ more below") && !text.contains("▲ more above"),
+        "Overview without an active paragraph viewport must not show stale scroll cues:\n{text}"
+    );
+}
+
+#[test]
+fn overview_recovery_badge_reports_passphrase_independently_of_encryption_state() {
+    let mut app = visual_fixture(SC_WELCOME);
+    app.recompute_visible();
+    let mut term = Terminal::new(TestBackend::new(104, 30)).unwrap();
+
+    app.recovery = Some(RecoveryInfo {
+        encrypted: false,
+        recovery_set: true,
+        tpm_present: true,
+        key_present: true,
+    });
+    term.draw(|f| app.draw(f)).unwrap();
+    let text = rendered(&term);
+    assert!(
+        text.contains("passphrase set · not encrypted"),
+        "malformed/unencrypted store with existing wrap must not say not set:\n{text}"
+    );
+    assert!(
+        !text.contains("Recovery            ○ not set"),
+        "Overview must not misreport an existing passphrase as unset:\n{text}"
+    );
+
+    app.recovery = Some(RecoveryInfo {
+        encrypted: false,
+        recovery_set: true,
+        tpm_present: true,
+        key_present: false,
+    });
+    term.draw(|f| app.draw(f)).unwrap();
+    let text = rendered(&term);
+    assert!(
+        text.contains("passphrase set · unencrypted, no key"),
+        "missing key and unencrypted store should both surface alongside passphrase set:\n{text}"
+    );
+
+    app.recovery = Some(RecoveryInfo {
+        encrypted: true,
+        recovery_set: true,
+        tpm_present: true,
+        key_present: false,
+    });
+    term.draw(|f| app.draw(f)).unwrap();
+    let text = rendered(&term);
+    assert!(
+        text.contains("key missing · passphrase set"),
+        "missing key with set passphrase must preserve both facts:\n{text}"
+    );
+}
+
+#[test]
+fn overview_diagnostics_badge_distinguishes_starting_from_stopped() {
+    let mut app = visual_fixture(SC_WELCOME);
+    app.recompute_visible();
+    let mut snapshot = app.live.clone().expect("fixture live snapshot");
+    snapshot.stage = irlume_common::live::LiveStage::Starting;
+    app.apply_live_snapshot(snapshot.clone(), app.now());
+    assert!(!app.daemon_up);
+    assert_eq!(app.daemon_reach, crate::commands::DaemonReach::Starting);
+
+    let mut term = Terminal::new(TestBackend::new(104, 30)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let text = rendered(&term);
+    assert!(
+        text.contains("daemon starting"),
+        "LiveStage::Starting must show daemon starting, not stopped:\n{text}"
+    );
+    assert!(
+        !text.contains("daemon stopped"),
+        "LiveStage::Starting must not claim daemon stopped:\n{text}"
+    );
+
+    snapshot.stage = irlume_common::live::LiveStage::Unknown;
+    app.apply_live_snapshot(snapshot, app.now());
+    term.draw(|f| app.draw(f)).unwrap();
+    let text = rendered(&term);
+    assert!(
+        text.contains("daemon state unknown"),
+        "LiveStage::Unknown must show daemon state unknown:\n{text}"
+    );
+
+    app.live = None;
+    app.invalidate_source(Source::Live);
+    app.daemon_up = false;
+    app.daemon_reach = crate::commands::DaemonReach::Down;
+    term.draw(|f| app.draw(f)).unwrap();
+    let text = rendered(&term);
+    assert!(
+        text.contains("daemon stopped"),
+        "DaemonReach::Down without live snapshot should show daemon stopped:\n{text}"
+    );
+}

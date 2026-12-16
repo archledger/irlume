@@ -7781,10 +7781,11 @@ impl App {
     /// three steps of what happens, and the reassurance that the password never
     /// stops working. Deliberately no sidebar — nothing to parse on run one.
     fn draw_firstrun(&self, f: &mut Frame, area: Rect) {
-        let title = format!(
+        let raw_title = format!(
             " Set up face unlock · daemon {} · F4 details ",
             self.daemon_state_label()
         );
+        let title = fit_border_title_with_f4(&raw_title, usize::from(area.width.saturating_sub(2)));
         let hpad = if area.width >= 50 { 2 } else { 1 };
         let block = Block::bordered()
             .title(title.clone())
@@ -8474,7 +8475,7 @@ impl App {
         // During enrollment the observation caption gives way to the
         // capture flow, but the daemon's state stays visible (ADR-0030
         // §1.9): a daemon that stops mid-capture must not vanish from view.
-        let obs_title = if self.enroll.is_none() {
+        let raw_obs_title = if self.enroll.is_none() {
             self.page_observation()
         } else {
             format!(
@@ -8482,6 +8483,8 @@ impl App {
                 self.daemon_state_label()
             )
         };
+        let obs_title =
+            fit_border_title_with_f4(&raw_obs_title, usize::from(area.width.saturating_sub(2)));
         let blk = blk.title(obs_title.clone());
         let inner = blk.inner(area);
         f.render_widget(blk.clone(), area);
@@ -8507,7 +8510,8 @@ impl App {
             _ => self.draw_done(f, inner),
         }
         let (screen, bounds, scroll, max) = self.page_view.get();
-        let scroll_cue = (screen == self.screen && max > 0).then(|| {
+        let has_viewport = screen == self.screen && !bounds.is_empty();
+        let scroll_cue = (has_viewport && max > 0).then(|| {
             if scroll == 0 {
                 "▼ more below".to_string()
             } else if scroll >= max {
@@ -8521,7 +8525,7 @@ impl App {
             let action_title = format!(" Action: {label} ");
             let inner_border_w = usize::from(area.width.saturating_sub(2));
             let action_w = Line::raw(&action_title).width();
-            let right_hint = match (scroll_cue, screen == self.screen && bounds.height > 0) {
+            let right_hint = match (scroll_cue, has_viewport) {
                 (Some(cue), true) => format!(" {cue} · ↑↓ · Enter · PgUp/Dn "),
                 (None, true) => " ↑↓ · Enter · PgUp/Dn ".to_string(),
                 (_, false) => " ↑↓ · Enter · F6 back ".to_string(),
@@ -10589,16 +10593,28 @@ impl App {
                 Some(false) => Span::styled("○ not armed", Style::new().dim()),
                 None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
             },
-            SC_RECOVERY => match ok {
-                Some(true) => Span::styled("● passphrase set", Style::new().fg(th().ok)),
-                Some(false) => {
-                    if self.recovery.is_some_and(|r| r.encrypted && !r.key_present) {
-                        Span::styled("✕ template key missing", Style::new().fg(th().err))
-                    } else {
-                        Span::styled("○ not set", Style::new().dim())
-                    }
-                }
+            SC_RECOVERY => match self.recovery {
                 None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+                Some(r) if r.encrypted && !r.key_present => {
+                    let text = if r.recovery_set {
+                        "✕ key missing · passphrase set"
+                    } else {
+                        "✕ key missing · passphrase not set"
+                    };
+                    Span::styled(text, Style::new().fg(th().err))
+                }
+                Some(r) if r.recovery_set && r.encrypted => {
+                    Span::styled("● passphrase set", Style::new().fg(th().ok))
+                }
+                Some(r) if r.recovery_set => {
+                    let text = if r.key_present {
+                        "⚠ passphrase set · not encrypted"
+                    } else {
+                        "⚠ passphrase set · unencrypted, no key"
+                    };
+                    Span::styled(text, Style::new().fg(th().warn))
+                }
+                Some(_) => Span::styled("○ not set", Style::new().dim()),
             },
             SC_FINGERPRINT => match ok {
                 Some(true) => {
@@ -10611,7 +10627,28 @@ impl App {
             },
             SC_REPAIR => {
                 if !self.daemon_up {
-                    return Span::styled("✕ daemon stopped", Style::new().fg(th().err));
+                    use crate::commands::DaemonReach as R;
+                    use irlume_common::live::LiveStage;
+                    let live_stage = self
+                        .live
+                        .as_ref()
+                        .filter(|_| self.source_usable(Source::Live))
+                        .map(|live| live.stage);
+                    return match (live_stage, self.daemon_reach) {
+                        (Some(LiveStage::Starting), _) | (None, R::Starting) => {
+                            Span::styled("◐ daemon starting", Style::new().fg(th().warn))
+                        }
+                        (Some(LiveStage::Stopping), _) => {
+                            Span::styled("⚠ daemon stopping", Style::new().fg(th().warn))
+                        }
+                        (Some(LiveStage::Unknown), _) => {
+                            Span::styled("◐ daemon state unknown", Style::new().fg(th().warn))
+                        }
+                        (None, R::AccessDenied) => {
+                            Span::styled("✕ daemon access denied", Style::new().fg(th().err))
+                        }
+                        _ => Span::styled("✕ daemon stopped", Style::new().fg(th().err)),
+                    };
                 }
                 let ok_n = self.repair.iter().filter(|c| c.sev == Sev::Ok).count();
                 let warn_n = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
@@ -12306,6 +12343,28 @@ fn clip_columns(text: &str, width: usize) -> String {
     }
     out.push('…');
     out
+}
+
+/// Keep the trailing `F4 details` click target intact on narrow top borders by
+/// clipping only the leading status caption when the full title overflows.
+fn fit_border_title_with_f4(title: &str, inner_w: usize) -> String {
+    if Line::raw(title).width() <= inner_w {
+        return title.to_owned();
+    }
+    const SUFFIX: &str = " · F4 details ";
+    const COMPACT: &str = " F4 details ";
+    let Some(prefix) = title.strip_suffix(SUFFIX) else {
+        return clip_columns(title, inner_w);
+    };
+    let suffix_w = Line::raw(SUFFIX).width();
+    if inner_w >= suffix_w + 4 {
+        let prefix_budget = inner_w - suffix_w;
+        format!("{}{SUFFIX}", clip_columns(prefix, prefix_budget))
+    } else if inner_w >= Line::raw(COMPACT).width() {
+        COMPACT.to_owned()
+    } else {
+        title.to_owned()
+    }
 }
 
 /// "1 scan", "3 scans".

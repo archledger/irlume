@@ -168,6 +168,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- IR camera endpoints that advertise compressed `MJPG` alongside `GREY` or
+  16-bit grey (such as Shinetech `3277:0033` on the ASUS Zenbook 14X OLED)
+  now classify as `Role::Ir` instead of undecodable `Role::Rgb`, restoring
+  automatic IR discovery and pairing without `IRLUME_IR_DEVICE`; `MJPG`-only
+  webcams still classify as `Role::Rgb` and warn, and `irlume camera census`
+  passively reports Microsoft `KSDATAFORMAT_SUBTYPE_{L8,L16,MJPG}_IR` GUIDs
+  from single-stream USB descriptors (including `L16_IR`/`MJPG_IR` subtypes
+  not mapped by Linux `uvcvideo`, #1553).
+
 - IR capture statistics and debug logs report the number of frames
   captured when the burst ends early, instead of always reporting the
   ten-frame limit (#739).

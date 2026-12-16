@@ -7,6 +7,16 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add Simple and Advanced progressive-disclosure modes to `irlume tui`
+  (ADR-0030 amendment 2026-12-15): a visible clickable `Simple | Advanced`
+  header toggle persisted per user in `$XDG_CONFIG_HOME/irlume/tui.toml`
+  (overridable via `IRLUME_TUI_CONFIG`), a 4-page Simple default (`Overview`
+  with dismissible Day-1 setup checklist, `Faces`, `Login & Apps` with inline
+  Wallet and Recovery setup, and plain `Health & Help`), a decluttered Simple
+  footer and hidden idle Activity strip, and session-temporary Advanced
+  elevation for `--page`, KDE System Settings `goto:` handoffs, and
+  Diagnostics fixes without overwriting a saved `mode = "simple"` preference.
+
 - Add mouse-first GUI ergonomics to `irlume tui`: ANSI-native pointer hover
   highlights (`NO_COLOR`-safe), clickable inline setting switch badges on
   Preferences and Login & Apps (opening the existing confirmation dialogs),

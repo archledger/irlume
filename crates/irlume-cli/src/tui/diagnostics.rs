@@ -902,6 +902,9 @@ impl App {
             // would have driven by hand — one key earlier.
             Fix::Goto(g) => {
                 let (screen, key, what) = g.route();
+                if Self::is_advanced_only_screen(screen) && !self.advanced {
+                    self.enable_session_advanced();
+                }
                 self.log('→', format!("opening {what}…"));
                 self.enter_screen(screen);
                 self.on_key(key);

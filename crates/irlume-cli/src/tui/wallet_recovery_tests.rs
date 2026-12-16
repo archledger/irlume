@@ -5,6 +5,7 @@
 #[test]
 fn stale_password_forget_confirmation_still_runs_the_safe_cli() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     app.keyring_kind = Some(irlume_common::KeyringSecretKind::LoginPassword);
     app.on_key(KeyCode::Char('f'));
@@ -45,6 +46,7 @@ fn the_arm_prompt_names_the_one_way_token_arm_before_the_password() {
 #[test]
 fn keyring_and_recovery_keys_open_masked_prompts_and_confirms() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     app.on_key(KeyCode::Char('a'));
     match &app.input {
@@ -146,6 +148,7 @@ fn login_wiring_keys_suspend_to_the_right_flows() {
 fn keyring_password_double_entry_gates_the_seal() {
     let _sock = dead_socket();
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     // Empty first entry aborts.
     app.on_key(KeyCode::Char('a'));
@@ -520,6 +523,7 @@ fn the_fingerprint_screen_shows_coverage_only_when_something_reaches() {
 #[test]
 fn keyring_screen_states_render_distinctly() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     // Daemon unreachable: unknown, never a fake "not armed".
     let text = draw_text(&app);
@@ -571,6 +575,7 @@ fn keyring_screen_states_render_distinctly() {
 fn wallet_prose_keeps_what_the_short_action_labels_dropped() {
     use irlume_common::KeyringSecretKind as K;
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     app.daemon_up = true;
     app.daemon_reach = crate::commands::DaemonReach::Running;
@@ -636,6 +641,7 @@ fn an_existing_token_arm_shows_the_upgrade_notice() {
         .find(|notice| notice.release == "Fedora 44")
         .expect("Fedora 44 is listed");
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     app.daemon_up = true;
     app.daemon_reach = crate::commands::DaemonReach::Running;
@@ -830,7 +836,12 @@ fn the_recognition_result_is_whole_under_a_full_faces_list_at_80_columns() {
             ),
             "{text}"
         );
-        assert!(!text.contains("…"), "nothing is cut: {text}");
+        let body_lines: String = text
+            .lines()
+            .take(text.lines().count().saturating_sub(3))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!body_lines.contains("…"), "nothing in the pane is cut: {text}");
     }
 }
 
@@ -1066,6 +1077,7 @@ fn enroll_screen_renders_progress_countdown_and_guidance() {
 #[test]
 fn keyring_binding_and_advice_wait_for_the_daemon() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     let text = draw_text(&app);
     // The pre-KeyringInfo default described a binding nobody read.
@@ -1115,6 +1127,7 @@ fn seal_tier_label_names_each_tier_without_the_nv_index() {
 #[test]
 fn wallet_binding_names_the_tier_and_f4_holds_the_nv_index() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     app.daemon_up = true;
     app.daemon_reach = crate::commands::DaemonReach::Running;
@@ -1306,6 +1319,7 @@ fn wallet_and_recovery_actions_share_one_row_with_a_target_per_action() {
             .collect()
     };
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     app.daemon_up = true;
     app.daemon_reach = crate::commands::DaemonReach::Running;
@@ -1493,6 +1507,7 @@ fn wallet_and_recovery_unknown_rows_give_a_reason_and_an_action() {
     let remedy_drawn =
         |keys: &[(char, u16, u16)]| keys.iter().any(|(key, _, _)| "r6".contains(*key));
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     let (text, keys) = view(&app);
     for needle in ["  state  ", "  binding  "] {
@@ -1540,6 +1555,7 @@ fn wallet_and_recovery_unknown_rows_give_a_reason_and_an_action() {
 
     // The TPM row says why the system checks give no answer.
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     app.daemon_up = true;
     app.daemon_reach = R::Running;
@@ -1647,6 +1663,7 @@ fn wallet_and_recovery_unknown_rows_give_a_reason_and_an_action() {
             .unwrap_or_else(|| panic!("[{wanted}] is drawn"))
     };
     let mut app = test_app();
+    app.advanced = true;
     app.reported_caps = irlume_camera::Caps {
         ir_pair: true,
         rgb: true,
@@ -1767,6 +1784,7 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
         (R::Running, "r"),
     ];
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_KEYRING;
     // The [?] overlay's global list names both remedy keys.
     let help = app.help_body();
@@ -1815,6 +1833,7 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
     // keeps the Wallet a visible section when this machine's own checks
     // land.
     let mut app = test_app();
+    app.advanced = true;
     app.reported_caps = irlume_camera::Caps {
         ir_pair: true,
         rgb: true,
@@ -1909,6 +1928,7 @@ fn f6_reaches_the_unanswered_remedy_exactly_while_it_is_drawn() {
     drain_loads(&mut app);
     // Recovery's remedy runs the same way.
     let mut app = test_app();
+    app.advanced = true;
     app.reported_caps = irlume_camera::Caps {
         ir_pair: true,
         rgb: true,

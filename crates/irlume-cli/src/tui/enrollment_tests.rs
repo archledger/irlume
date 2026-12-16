@@ -739,7 +739,7 @@ fn resumed_new_enrollment_never_overrides_what_the_user_opened_meanwhile() {
         let (mut app, path) = parked_new_enrollment_after_restart();
         assert_eq!(app.screen, SC_PROFILES, "{case}");
         match case {
-            "moved away" => app.screen = SC_SETTINGS,
+            "moved away" => app.screen = SC_PAM,
             "own prompt" => {
                 app.on_key(KeyCode::Char('e'));
                 app.on_key(KeyCode::Char('x'));

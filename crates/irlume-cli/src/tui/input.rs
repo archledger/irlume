@@ -407,22 +407,7 @@ impl App {
             KeyCode::Char('M') => self.toggle_mouse(),
             // Advanced view: also show the diagnostic/tuning tabs.
             KeyCode::Char('v') => {
-                self.advanced = !self.advanced;
-                self.recompute_visible();
-                let msg = if self.advanced {
-                    "technical tools shown ([v] to simplify)"
-                } else {
-                    "technical tools hidden ([v] to show)"
-                };
-                self.log('·', msg);
-                self.show_toast(
-                    if self.advanced {
-                        "Advanced tools shown (v to simplify)"
-                    } else {
-                        "Technical tools hidden (v to show)"
-                    },
-                    false,
-                );
+                self.set_advanced(!self.advanced, true);
             }
             KeyCode::Tab | KeyCode::Right => self.step(1),
             KeyCode::BackTab | KeyCode::Left => self.step(-1),
@@ -558,6 +543,9 @@ impl App {
     /// Land on a screen, from Tab/arrows OR a sidebar click, and run the same
     /// per-screen refresh the step-walk did.
     pub(super) fn enter_screen(&mut self, screen: usize) {
+        if Self::is_advanced_only_screen(screen) && !self.advanced {
+            self.enable_session_advanced();
+        }
         self.enrollment_result = None;
         self.screen = screen;
         self.sel = 0;
@@ -632,13 +620,17 @@ impl App {
         let rgb = self.caps.rgb || self.reported_caps.rgb;
         let ir = self.caps.ir_pair || self.reported_caps.ir_pair;
         match target {
-            SC_PROFILES | SC_RECOVERY => "no camera was found on this machine".into(),
+            SC_PROFILES => "no camera was found on this machine".into(),
+            SC_RECOVERY if !rgb => "no camera was found on this machine".into(),
+            SC_RECOVERY => "it is in Advanced view (click Advanced or press v)".into(),
             SC_CAMERAS if !rgb => "no camera was found on this machine".into(),
-            SC_CAMERAS => "it is a technical tool (v shows them)".into(),
+            SC_CAMERAS => "it is a technical tool (click Advanced or press v)".into(),
             SC_FINGERPRINT => "no fingerprint reader was found on this machine".into(),
-            SC_KEYRING if !ir => {
+            SC_KEYRING if !ir && !self.fp_present => {
                 "it needs an IR camera pair or a fingerprint reader, and neither was found".into()
             }
+            SC_KEYRING => "it is in Advanced view (click Advanced or press v)".into(),
+            SC_SETTINGS => "it is in Advanced view (click Advanced or press v)".into(),
             _ => "it is not available in this view".into(),
         }
     }
@@ -915,6 +907,7 @@ impl App {
             // Cameras: IR emitter auto-setup (root; writes the persisted UVC
             // control) suspends to sudo; the [p] probe below is read-only.
             (SC_CAMERAS, KeyCode::Char('r')) => {
+                self.log('·', "refreshing cameras…");
                 self.freshness.cycle_mut(Worker::Cameras).invalidate();
                 self.invalidate_source(Source::Cameras);
                 self.refresh_camera_listing();
@@ -2109,6 +2102,26 @@ impl App {
                 | Click::ScrollDialog(_) => {}
                 Click::DismissToast => {
                     self.toast = None;
+                }
+                Click::SetMode(advanced) => {
+                    if self.advanced != advanced || self.advanced_session_override {
+                        self.set_advanced(advanced, true);
+                    }
+                }
+                Click::DismissChecklist => {
+                    self.dismiss_checklist();
+                }
+                Click::SimpleWalletAction => {
+                    self.enable_session_advanced();
+                    self.enter_screen(SC_KEYRING);
+                    if self.keyring_armed != Some(true) {
+                        self.on_key(KeyCode::Char('a'));
+                    }
+                }
+                Click::SimpleRecoveryAction => {
+                    self.enable_session_advanced();
+                    self.enter_screen(SC_RECOVERY);
+                    self.on_key(KeyCode::Char('s'));
                 }
                 Click::ScrollPage(pos) => {
                     let (screen, bounds, _, max) = self.page_view.get();

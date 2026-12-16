@@ -174,7 +174,7 @@ impl App {
             let digit = section_digit(screen)
                 .map(|d| format!("{d}  "))
                 .unwrap_or_else(|| "   ".into());
-            format!("{mark} {digit}{}", SCREENS[screen])
+            format!("{mark} {digit}{}", self.screen_title(screen))
         };
         let items = self
             .visible
@@ -251,8 +251,10 @@ impl App {
         let expanded = self.activity_open || self.act_scroll > 0 || self.op.is_some();
         if expanded {
             tui_rows_with_activity(area, ACTIVITY_EXPANDED_ROWS)
-        } else {
+        } else if self.show_activity_strip() {
             tui_rows(area)
+        } else {
+            tui_rows_with_activity(area, 0)
         }
     }
 
@@ -324,7 +326,9 @@ impl App {
             // so the content pane needs no extra border here.
             self.draw_content(f, content);
         }
-        self.draw_activity(f, activity);
+        if activity.height > 0 {
+            self.draw_activity(f, activity);
+        }
         self.draw_footer(f, footer);
         let has_overlay =
             self.dialog_open() || self.more_actions.is_some() || self.sections.is_some();
@@ -547,6 +551,9 @@ impl App {
     /// The grouped rail as a flat row list. Shared by `draw_sidebar` (render)
     /// and `on_click` (hit-testing) so the two never drift.
     pub(super) fn sidebar_rows(&self) -> Vec<SidebarRow> {
+        if !self.advanced {
+            return self.visible.iter().copied().map(SidebarRow::Nav).collect();
+        }
         let groups: [(&str, &[usize]); 3] = [
             (
                 "Setup",
@@ -581,8 +588,9 @@ impl App {
     }
 
     pub(super) fn sidebar_nav_label(&self, screen: usize) -> String {
+        let label = self.screen_title(screen);
         if screen != SC_REPAIR {
-            return SCREENS[screen].to_string();
+            return label.to_string();
         }
         let mut issues = self
             .repair
@@ -593,9 +601,9 @@ impl App {
             issues = 1;
         }
         if issues == 0 {
-            SCREENS[screen].to_string()
+            label.to_string()
         } else {
-            format!("{}  {issues}", SCREENS[screen])
+            format!("{label}  {issues}")
         }
     }
 
@@ -772,11 +780,15 @@ impl App {
             ));
         }
         left.push(Span::styled(
-            SCREENS[self.screen],
+            self.screen_title(self.screen),
             Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
         ));
-        // Give the page title and Exit separate rectangles. A long account
-        // name must never overwrite either on a compact terminal.
+        let overlay_open = self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.activity_history_open;
+        // Give the page title, mode toggle pill, account name, and Exit
+        // separate rectangles so nothing overwrites on compact terminals.
         let exit_span = Span::styled(" ✕ Exit (q) ", th().chip);
         let exit_width = (exit_span.width() as u16).min(area.width);
         let exit = Rect::new(
@@ -786,16 +798,48 @@ impl App {
             area.height,
         );
         let title = Line::from(left);
-        let remaining = area.width.saturating_sub(exit_width);
-        let account = if self.advanced {
-            format!("advanced (v) · {} ", self.user)
-        } else {
-            format!("{} ", self.user)
-        };
-        let account_width = (Span::raw(&account).width().min(u16::MAX as usize) as u16).min(
-            remaining
-                .saturating_sub((title.width().min(u16::MAX as usize) as u16).saturating_add(1)),
-        );
+        let title_w = (title.width().min(u16::MAX as usize) as u16).saturating_add(1);
+        let mut right_edge = exit.x;
+        // Visible, clickable `[ Simple | Advanced ]` segmented mode toggle.
+        const SIMPLE_LBL: &str = " Simple ";
+        const ADV_LBL: &str = " Advanced ";
+        let mode_w = (SIMPLE_LBL.len() + 1 + ADV_LBL.len() + 2) as u16;
+        if area.width >= 60 && right_edge.saturating_sub(area.x) >= title_w.saturating_add(mode_w) {
+            let pill_x = right_edge.saturating_sub(mode_w);
+            let simple_rect = Rect::new(pill_x, area.y, SIMPLE_LBL.len() as u16, area.height);
+            let sep_rect = Rect::new(simple_rect.right(), area.y, 1, area.height);
+            let adv_rect = Rect::new(sep_rect.right(), area.y, ADV_LBL.len() as u16, area.height);
+            let simple_style = if !self.advanced {
+                th().chip
+            } else if !overlay_open && self.is_hovered(simple_rect) {
+                hover_style()
+            } else {
+                Style::new().dim()
+            };
+            let adv_style = if self.advanced {
+                th().chip
+            } else if !overlay_open && self.is_hovered(adv_rect) {
+                hover_style()
+            } else {
+                Style::new().dim()
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(SIMPLE_LBL, simple_style)),
+                simple_rect,
+            );
+            f.render_widget(
+                Paragraph::new(Span::styled("│", Style::new().dim())),
+                sep_rect,
+            );
+            f.render_widget(Paragraph::new(Span::styled(ADV_LBL, adv_style)), adv_rect);
+            self.hit(simple_rect, Click::SetMode(false));
+            self.hit(adv_rect, Click::SetMode(true));
+            right_edge = pill_x;
+        }
+        let remaining = right_edge.saturating_sub(area.x);
+        let account = format!("{} ", self.user);
+        let account_width = (Span::raw(&account).width().min(u16::MAX as usize) as u16)
+            .min(remaining.saturating_sub(title_w));
         let title_area = Rect::new(
             area.x,
             area.y,
@@ -810,10 +854,6 @@ impl App {
                 .right_aligned(),
             account_area,
         );
-        let overlay_open = self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.activity_history_open;
         let exit_style = if !overlay_open && self.is_hovered(exit) {
             button_hover_style()
         } else {
@@ -882,6 +922,24 @@ impl App {
         f.render_widget(Paragraph::new(line), area);
     }
 
+    /// Plain-language status title shown on the content frame in Simple Mode.
+    pub(super) fn simple_status_title(&self) -> String {
+        let fails = self.repair.iter().filter(|c| c.sev == Sev::Fail).count();
+        let warns = self.repair.iter().filter(|c| c.sev == Sev::Warn).count();
+        if !self.daemon_up || fails > 0 {
+            " ✕ Needs attention ".to_string()
+        } else if warns > 0 {
+            let noun = if warns == 1 { "notice" } else { "notices" };
+            format!(" ⚠ {warns} {noun} ")
+        } else if self.enrolled_known() == Some(true) && self.login_wired_known() == Some(false) {
+            " ◐ Finish setup ".to_string()
+        } else if !self.probes_landed {
+            " ◐ Checking… ".to_string()
+        } else {
+            " ● Ready ".to_string()
+        }
+    }
+
     pub(super) fn draw_content(&self, f: &mut Frame, area: Rect) {
         let (screen, _, scroll, max) = self.page_view.get();
         self.page_view.set((screen, Rect::default(), scroll, max));
@@ -899,20 +957,24 @@ impl App {
         // During enrollment the observation caption gives way to the
         // capture flow, but the daemon's state stays visible (ADR-0030
         // §1.9): a daemon that stops mid-capture must not vanish from view.
-        let raw_obs_title = if self.enroll.is_none() {
-            self.page_observation()
-        } else {
+        let raw_obs_title = if self.enroll.is_some() {
             format!(
                 " daemon {} · enrolling · F4 details ",
                 self.daemon_state_label()
             )
+        } else if self.advanced || self.op.is_some() {
+            self.page_observation()
+        } else {
+            self.simple_status_title()
         };
         let obs_title =
             fit_border_title_with_f4(&raw_obs_title, usize::from(area.width.saturating_sub(2)));
         let blk = blk.title(obs_title.clone());
         let inner = blk.inner(area);
         f.render_widget(blk.clone(), area);
-        self.hit_border_text(area, &obs_title, "F4 details", Click::Key(KeyCode::F(4)));
+        if self.advanced || self.enroll.is_some() || self.op.is_some() {
+            self.hit_border_text(area, &obs_title, "F4 details", Click::Key(KeyCode::F(4)));
+        }
         if self.enroll.is_some() {
             self.draw_enroll(f, inner);
             return;
@@ -1501,39 +1563,55 @@ impl App {
                 ),
             ])
         };
-        let labels = if compact {
-            if inner.width >= 36 {
-                ["Menu", "Focus", "More", "Help"]
-            } else {
-                ["", "", "", ""]
-            }
-        } else {
-            ["sections", "controls", "actions", "shortcuts"]
-        };
-        let fixed = [
-            (control("F3", labels[0], false), KeyCode::F(3)),
-            (
-                control("F6", labels[1], self.focused_action().is_some()),
-                KeyCode::F(6),
-            ),
-            (control("F2", labels[2], false), KeyCode::F(2)),
-            (control("?", labels[3], false), KeyCode::Char('?')),
-        ];
-        let reserved = fixed.iter().map(|(line, _)| line.width()).sum::<usize>();
+        let mut fixed: Vec<(Line<'_>, KeyCode)> = Vec::new();
         let mut controls = Vec::new();
         let mut used = 0;
-        // Retain the familiar wide-screen Tab/action placement. On compact
-        // terminals F3 provides direct access to every section in one menu.
-        if !compact {
-            let tab = Line::from(vec![key("Tab"), Span::raw(" sections  ")]);
-            used += tab.width();
-            controls.push((tab, KeyCode::Tab));
+        if self.advanced {
+            let labels = if compact {
+                if inner.width >= 36 {
+                    ["Menu", "Focus", "More", "Help"]
+                } else {
+                    ["", "", "", ""]
+                }
+            } else {
+                ["sections", "controls", "actions", "shortcuts"]
+            };
+            fixed.extend([
+                (control("F3", labels[0], false), KeyCode::F(3)),
+                (
+                    control("F6", labels[1], self.focused_action().is_some()),
+                    KeyCode::F(6),
+                ),
+                (control("F2", labels[2], false), KeyCode::F(2)),
+                (control("?", labels[3], false), KeyCode::Char('?')),
+            ]);
+            // Retain the familiar wide-screen Tab/action placement. On compact
+            // terminals F3 provides direct access to every section in one menu.
+            if !compact {
+                let tab = Line::from(vec![key("Tab"), Span::raw(" sections  ")]);
+                used += tab.width();
+                controls.push((tab, KeyCode::Tab));
+            }
+        } else {
+            // Simple Mode keeps a calm, non-duplicative bar: primary CTA +
+            // More + Help (and Sections only on narrow terminals without sidebar).
+            let show_sections = area.width < SIDEBAR_MIN_COLS;
+            if show_sections {
+                let lbl = if inner.width >= 36 { "Sections" } else { "" };
+                fixed.push((control("F3", lbl, false), KeyCode::F(3)));
+            }
+            let more_lbl = if inner.width >= 36 { "More" } else { "" };
+            let help_lbl = if inner.width >= 36 { "Help" } else { "" };
+            fixed.push((control("F2", more_lbl, false), KeyCode::F(2)));
+            fixed.push((control("?", help_lbl, false), KeyCode::Char('?')));
         }
+        let reserved = fixed.iter().map(|(line, _)| line.width()).sum::<usize>();
+        let action_limit = if self.advanced { 2 } else { 1 };
         let actions = self.focused_action().map_or_else(
             || {
                 self.screen_actions()
                     .iter()
-                    .take(2)
+                    .take(action_limit)
                     .copied()
                     .collect::<Vec<_>>()
             },

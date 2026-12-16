@@ -1439,6 +1439,9 @@ impl App {
         };
         match launch::parse_handoff(message) {
             Some(launch::Navigation::Goto(screen)) => {
+                if Self::is_advanced_only_screen(screen) && !self.advanced {
+                    self.enable_session_advanced();
+                }
                 self.enter_screen(screen);
                 self.log(
                     '·',

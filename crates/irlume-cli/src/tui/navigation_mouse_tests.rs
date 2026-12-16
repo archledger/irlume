@@ -232,7 +232,7 @@ fn header_step_counter_is_narrow_only() {
     let wide = draw_text(&app);
     let wide_hdr = row_with(&wide, "irlume");
     assert!(
-        !wide_hdr.contains("2/4"),
+        !wide_hdr.contains("2/3"),
         "wide header must not show the step counter, got: {wide_hdr}"
     );
     // Narrow: sidebar collapsed, so the header carries position.
@@ -241,7 +241,7 @@ fn header_step_counter_is_narrow_only() {
     let narrow = rendered(&term);
     let narrow_hdr = row_with(&narrow, "irlume");
     assert!(
-        narrow_hdr.contains("2/4 · Login & Apps"),
+        narrow_hdr.contains("2/3 · Login & Apps"),
         "narrow header must show the step counter, got: {narrow_hdr}"
     );
 }
@@ -373,16 +373,11 @@ fn clicking_a_footer_action_label_fires_its_key() {
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
 
-    let [_, _, _, _, footer] = tui_rows(area);
+    let [_, _, _, _, footer] = app.frame_rows(area);
     let inner = Block::bordered().inner(footer);
-    let enroll_action_x =
-        inner.x + " Tab ".chars().count() as u16 + " sections  ".chars().count() as u16;
-    // Land inside the words "Enroll Face", not only the small [e] chip.
-    app.on_click(
-        enroll_action_x + " e  ".chars().count() as u16,
-        inner.y,
-        area,
-    );
+    // Simple Mode places the primary CTA first in the footer; land inside
+    // the words "Enroll Face", not only the small [e] chip.
+    app.on_click(inner.x + " e  ".chars().count() as u16, inner.y, area);
 
     assert_eq!(app.screen, SC_PROFILES, "the [e] chip starts enrollment");
     assert!(
@@ -578,6 +573,9 @@ fn activity_disclosure_click_expands_and_collapses_history() {
     let area = Rect::new(0, 0, 120, 40);
     let mut app = test_app();
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    // Simple Mode hides the idle Activity strip until an op/enrollment runs.
+    assert_eq!(app.frame_rows(area)[3].height, 0);
+    app.advanced = true;
     term.draw(|f| app.draw(f)).unwrap();
     let collapsed = app.frame_rows(area)[3];
     assert_eq!(collapsed.height, ACTIVITY_COLLAPSED_ROWS);
@@ -670,6 +668,7 @@ fn audit_trace_shortcut_requires_confirmation_and_defers_execution() {
 fn full_diagnostics_as_administrator_asks_first_then_runs_doctor_as_root() {
     let _guard = dead_socket();
     let mut app = app_with_user("carol");
+    app.advanced = true;
     app.screen = SC_REPAIR;
     assert!(
         draw_text(&app).contains("doctor as administrator"),
@@ -1131,6 +1130,7 @@ fn page_actions_explicit_rows_cover_other_pages_without_launching_operations() {
         (SC_KEYRING, vec![("[p] refresh pcrlock", 'p')]),
     ] {
         let mut app = test_app();
+        app.advanced = true;
         app.screen = screen;
         app.fp.available = true;
         app.keyring_armed = Some(true);
@@ -1371,6 +1371,7 @@ fn mouse_action_menu_selects_before_opening_and_can_close_without_keyboard() {
 #[test]
 fn mouse_wheel_targets_content_and_does_not_wrap_or_activate() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_PROFILES;
     app.profiles = vec![profile("one", &["a"]), profile("two", &["b"])];
     let area = Rect::new(0, 0, 120, 50);

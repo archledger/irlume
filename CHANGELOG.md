@@ -22,6 +22,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Changed
 
+- Replace the outdated `v0.3.0` `docs/assets/irlume-demo.gif` with a compact,
+  synthetic-data TUI walkthrough rendered directly from the current
+  `irlume tui` interface, and add static TUI reference screenshots
+  (`docs/assets/tui-overview.png`, `docs/assets/tui-framing-guide.png`, and
+  `docs/assets/tui-diagnostics.png`) to `docs/reference/TUI.md`.
+
 - Polish `irlume tui` usability and visual clarity across screens: show fixed
   `1`-`9` section digits in the sidebar and `F3` picker, replace bare `yes`/`no`
   Overview badges with observed facts, consolidate clickable `F4 details` into a

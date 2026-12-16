@@ -50,6 +50,8 @@ Note: Fingerprint shows the selected method without promising face availability 
 
 ## Overview
 
+![irlume TUI Overview showing last unlock result, hardware status, and recommended action](../assets/tui-overview.png)
+
 Overview leads with the header account's last face attempt from the daemon's attempt record ([ADR-0030](../architecture/adr/0030-tui-interaction-model.md) §2, §5):
 
 ```text
@@ -78,6 +80,8 @@ The Cameras page follows connected UVC devices from the daemon's passive monitor
 - **Inventory changes:** While open and idle, inventory changes run camera-role inspection (which can open device nodes to identify RGB/IR roles without re-running capture qualification). Inspection failures show separately from an empty list, selection tracks device identity, and hotplug changes invalidate open camera-switch confirmations.
 
 ## Enrollment framing guide
+
+![irlume TUI enrollment framing guide showing centered marker and scan progress](../assets/tui-framing-guide.png)
 
 When terminal dimensions allow, enrollment centers the instruction, framing box, and accepted scan count:
 
@@ -130,6 +134,8 @@ Admin approval is requested per action, state refreshes even after failed comman
 Manages greeter, lock screen, `sudo`, polkit, and Bitwarden app unlock. Installed PAM services list their wiring status, while uninstalled display managers fold into a single `Not installed:` summary line. Bitwarden setup appears only after a background check detects an installation missing its polkit action (absent, configured, Snap-managed, or unobserved installs hide it) and re-checks host state before prompting for administrator confirmation.
 
 ## Diagnostics
+
+![irlume TUI Diagnostics in wide layout with right-hand details column and one-key repair](../assets/tui-diagnostics.png)
 
 Shows passed, warning, failed, and unknown check counts followed by expandable check rows (`Enter` or second click expands in place without mutating state; wide `>= 120` column terminals also display the selected check's full diagnosis and fix in a right-hand column), then platform facts (TPM, Secure Boot, boot mode, PCR policy) and page actions.
 

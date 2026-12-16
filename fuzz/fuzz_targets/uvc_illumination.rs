@@ -14,8 +14,8 @@
 //! a camera-flagged-dark frame beat a flagged-lit one while a lit one exists.
 use irlume_camera::ir_metadata::{brightest_lit, parse_illumination, Illumination};
 use irlume_camera::uvc_descriptor::{
-    active_descriptor_view, extension_units_for_interface, video_control_function,
-    CameraIdentity, MS_CAMERA_CONTROL_XU,
+    active_descriptor_view, extension_units_for_interface, ir_format_guids_for_function,
+    video_control_function, CameraIdentity, MS_CAMERA_CONTROL_XU,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -64,11 +64,27 @@ fuzz_target!(|data: &[u8]| {
         for interface in [data[0], 0, 1, 2] {
             let function = video_control_function(view, interface);
             assert_eq!(function, video_control_function(view, interface));
-            if let Some(function) = function {
-                assert_eq!(
-                    function.extension_units,
-                    extension_units_for_interface(view, interface)
-                );
+            let ir_guids = ir_format_guids_for_function(view, interface);
+            assert_eq!(ir_guids, ir_format_guids_for_function(view, interface));
+            match &function {
+                Some(function) => {
+                    assert_eq!(
+                        function.extension_units,
+                        extension_units_for_interface(view, interface)
+                    );
+                    if function.streaming_interfaces.len() != 1 {
+                        assert!(
+                            ir_guids.is_none(),
+                            "multi-stream functions must never attribute IR format GUIDs to one node"
+                        );
+                    }
+                }
+                None => {
+                    assert!(
+                        ir_guids.is_none(),
+                        "malformed or non-VC descriptors must never yield IR format GUIDs"
+                    );
+                }
             }
         }
     }

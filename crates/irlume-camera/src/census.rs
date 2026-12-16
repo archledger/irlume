@@ -126,6 +126,11 @@ pub(crate) struct NodeFacts {
     pub luma_ir_check: Option<
         Result<crate::uvc_descriptor::IrFunctionEvidence, crate::uvc_descriptor::IrFunctionRefusal>,
     >,
+    /// Microsoft `KSDATAFORMAT_SUBTYPE_*_IR` format GUIDs read passively from
+    /// sysfs on single-streaming-interface UVC functions. `None` when absent,
+    /// unreadable, or multi-stream (where sysfs cannot attribute one VS
+    /// interface to a single `/dev/videoN` node).
+    pub ir_format_guids: Option<Vec<crate::uvc_descriptor::IrFormatGuid>>,
 }
 
 /// Classify one answering node from gathered facts. Pure, and the part worth
@@ -202,6 +207,38 @@ pub(crate) fn node_entry_from_facts(facts: &NodeFacts) -> CensusEntry {
             ),
             Err(refusal) => format!("not IR by USB descriptor: {refusal}"),
         });
+    }
+
+    if !DUMMY_DRIVERS.contains(&facts.driver.as_str()) {
+        if let Some(guids) = facts.ir_format_guids.as_deref() {
+            if !guids.is_empty() {
+                if facts.role == Role::Ir {
+                    let labels: Vec<&str> = guids.iter().map(|g| g.label()).collect();
+                    let noun = if labels.len() == 1 {
+                        "format"
+                    } else {
+                        "formats"
+                    };
+                    evidence.push(format!("UVC descriptor IR {noun}: {}", labels.join(", ")));
+                }
+                let dropped: Vec<&str> = guids
+                    .iter()
+                    .filter(|g| g.kernel_drops_guid())
+                    .map(|g| g.label())
+                    .collect();
+                if !dropped.is_empty() {
+                    let noun = if dropped.len() == 1 {
+                        "format"
+                    } else {
+                        "formats"
+                    };
+                    evidence.push(format!(
+                        "UVC descriptor IR {noun} not mapped by Linux uvcvideo: {}",
+                        dropped.join(", ")
+                    ));
+                }
+            }
+        }
     }
 
     let y8_only = |fourccs: &Option<Vec<[u8; 4]>>| match fourccs {
@@ -444,6 +481,11 @@ fn facts_for(
         .as_deref()
         .filter(|list| crate::offers_only_luma_ir_container(list))
         .map(|_| crate::uvc_descriptor::ir_function_evidence_for_node(path));
+    let ir_format_guids = if on_usb && driver == "uvcvideo" {
+        crate::uvc_descriptor::ir_format_guids_for_node(path)
+    } else {
+        None
+    };
     NodeFacts {
         node: path.to_string(),
         role,
@@ -459,6 +501,7 @@ fn facts_for(
         privacy: privacy_observed(path),
         paired: paired.contains(path),
         luma_ir_check,
+        ir_format_guids,
     }
 }
 
@@ -818,6 +861,7 @@ mod tests {
             privacy: Some(false),
             paired: true,
             luma_ir_check: None,
+            ir_format_guids: None,
         }
     }
 
@@ -1644,5 +1688,60 @@ mod tests {
             ],
             "one row per node, every bucket, nothing dropped"
         );
+    }
+
+    #[test]
+    fn grey_with_mjpg_ir_node_is_supported_secure_tier_and_reports_ir_guid() {
+        let mut f = facts("/dev/video2", Role::Ir, &[b"GREY", b"MJPG"]);
+        f.usb_id = Some("3277:0033".into());
+        f.ir_format_guids = Some(vec![crate::uvc_descriptor::IrFormatGuid::L8Ir]);
+        let entry = node_entry_from_facts(&f);
+        assert_eq!(entry.class, CensusClass::UvcIr { paired: true });
+        assert_eq!(
+            entry.verdict,
+            CensusVerdict::Supported(Some("secure IR tier"))
+        );
+        assert!(entry.evidence.iter().any(|e| e == "formats GREY/MJPG"));
+        assert!(entry
+            .evidence
+            .iter()
+            .any(|e| e == "UVC descriptor IR format: KSMEDIA_L8_IR"));
+        assert!(!entry
+            .evidence
+            .iter()
+            .any(|e| e.contains("not mapped by Linux uvcvideo")));
+    }
+
+    #[test]
+    fn metadata_node_with_mapped_l8_ir_emits_no_extra_line_but_unmapped_guids_do() {
+        let mut meta_mapped = facts("/dev/video3", Role::Other, &[]);
+        meta_mapped.paired = false;
+        meta_mapped.ir_format_guids = Some(vec![crate::uvc_descriptor::IrFormatGuid::L8Ir]);
+        let entry = node_entry_from_facts(&meta_mapped);
+        assert_eq!(entry.class, CensusClass::MetadataOnly);
+        assert!(!entry
+            .evidence
+            .iter()
+            .any(|e| e.contains("UVC descriptor IR")));
+
+        let mut dropped = facts("/dev/video2", Role::Other, &[]);
+        dropped.paired = false;
+        dropped.ir_format_guids = Some(vec![
+            crate::uvc_descriptor::IrFormatGuid::L16Ir,
+            crate::uvc_descriptor::IrFormatGuid::MjpgIr,
+        ]);
+        let entry = node_entry_from_facts(&dropped);
+        assert!(entry.evidence.iter().any(|e| {
+            e == "UVC descriptor IR formats not mapped by Linux uvcvideo: KSMEDIA_L16_IR, KSMEDIA_MJPG_IR"
+        }));
+
+        // Dummy software nodes never print USB descriptor IR format lines.
+        let mut dummy = dropped;
+        dummy.driver = "v4l2loopback".into();
+        let entry = node_entry_from_facts(&dummy);
+        assert!(!entry
+            .evidence
+            .iter()
+            .any(|e| e.contains("UVC descriptor IR")));
     }
 }

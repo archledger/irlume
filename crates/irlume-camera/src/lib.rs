@@ -4029,16 +4029,26 @@ impl<S: CameraState> Drop for CameraStateStream<'_, S> {
     }
 }
 
-/// Colour pixel formats imply an RGB sensor; greyscale-only implies the IR
-/// companion. linhello lesson: classify by advertised FourCC, never hardcode.
+/// Uncompressed colour pixel formats imply an RGB sensor; greyscale without
+/// uncompressed colour implies the IR companion. linhello lesson: classify by
+/// advertised FourCC, never hardcode.
 ///
-/// YUYV stays a colour format even though one IR camera on record streams
-/// luma in it (the ThinkPad T480's 5986:1141, #887): fourteen of the forty
-/// most-reported UVC webcams offer nothing but YUYV, and so does the CI's
+/// YUYV stays an uncompressed colour format even though one IR camera on record
+/// streams luma in it (the ThinkPad T480's 5986:1141, #887): fourteen of the
+/// forty most-reported UVC webcams offer nothing but YUYV, and so does the CI's
 /// loopback RGB feeder. A YUYV-only node becomes IR only on its USB
 /// descriptor's word, through [`role_with_ir_attestation`] (ADR-0031 §1),
 /// never through this table.
-const COLOUR_FOURCCS: [&[u8; 4]; 5] = [b"YUYV", b"MJPG", b"RGB3", b"BGR3", b"NV12"];
+///
+/// MJPG sits outside `UNCOMPRESSED_COLOUR_FOURCCS`: Motion-JPEG is a generic
+/// compressed container that Windows Hello IR streams may also advertise beside
+/// GREY (for example Shinetech 3277:0033 on the ASUS Zenbook 14X OLED, #1553),
+/// and irlume's RGB path (`DECODABLE_RGB`) never decodes MJPG anyway. A node
+/// offering GREY/Y16 alongside MJPG with no uncompressed colour format is
+/// therefore `Role::Ir`, while an MJPG-only node with no greyscale format still
+/// classifies as `Role::Rgb` (preserving the census's undecodable-RGB warning).
+const UNCOMPRESSED_COLOUR_FOURCCS: [&[u8; 4]; 4] = [b"YUYV", b"RGB3", b"BGR3", b"NV12"];
+const COMPRESSED_CONTAINER_FOURCCS: [&[u8; 4]; 1] = [b"MJPG"];
 /// The one colour container an infrared function may stream luma in and
 /// still be classified IR, when its descriptor attests it (ADR-0031 §1).
 /// NV12 is left out: no NV12 IR camera's descriptor is on record to test
@@ -4709,22 +4719,29 @@ pub fn classify(device: &str) -> Role {
 /// Pure classification over a node's advertised fourccs (unit-testable without
 /// hardware). 8-bit grey and the 16-bit grey family (Y16/Y10/Y12) are both IR
 /// signatures: Y16-only IR nodes exist and previously classified as Other,
-/// silently demoting the machine to the RGB convenience tier.
+/// silently demoting the machine to the RGB convenience tier. Compressed MJPG
+/// beside grey (no uncompressed colour) also stays IR (#1553), while MJPG alone
+/// without grey stays RGB so undecodable MJPG-only webcams still warn.
 pub(crate) fn role_from_formats(fourccs: &[[u8; 4]]) -> Role {
-    let mut has_colour = false;
+    let mut has_uncompressed_colour = false;
+    let mut has_compressed_container = false;
     let mut has_grey = false;
     for cc in fourccs {
-        if COLOUR_FOURCCS.contains(&cc) {
-            has_colour = true;
+        if UNCOMPRESSED_COLOUR_FOURCCS.contains(&cc) {
+            has_uncompressed_colour = true;
+        }
+        if COMPRESSED_CONTAINER_FOURCCS.contains(&cc) {
+            has_compressed_container = true;
         }
         if GREY_FOURCCS.contains(&cc) || GREY16_FOURCCS.contains(&cc) {
             has_grey = true;
         }
     }
-    match (has_colour, has_grey) {
-        (true, _) => Role::Rgb,
-        (false, true) => Role::Ir,
-        _ => Role::Other,
+    match (has_uncompressed_colour, has_grey, has_compressed_container) {
+        (true, _, _) => Role::Rgb,
+        (false, true, _) => Role::Ir,
+        (false, false, true) => Role::Rgb,
+        (false, false, false) => Role::Other,
     }
 }
 
@@ -21323,9 +21340,21 @@ mod tests {
         assert_eq!(role_from_formats(&[*b"Y16 "]), Role::Ir);
         assert_eq!(role_from_formats(&[*b"Y10 "]), Role::Ir);
         assert_eq!(role_from_formats(&[*b"Y12 "]), Role::Ir);
-        // Colour still wins (an RGB cam also advertising grey is an RGB cam).
+        // Uncompressed colour still wins (an RGB cam also advertising grey is an RGB cam).
         assert_eq!(role_from_formats(&[*b"YUYV", *b"GREY"]), Role::Rgb);
+        assert_eq!(
+            role_from_formats(&[*b"YUYV", *b"GREY", *b"MJPG"]),
+            Role::Rgb
+        );
         assert_eq!(role_from_formats(&[*b"NV12"]), Role::Rgb);
+        // #1553: an IR sensor exposing GREY/Y16 beside compressed MJPG (with no
+        // uncompressed colour format) is still IR; MJPG alone stays RGB.
+        assert_eq!(role_from_formats(&[*b"GREY", *b"MJPG"]), Role::Ir);
+        assert_eq!(role_from_formats(&[*b"MJPG", *b"GREY"]), Role::Ir);
+        assert_eq!(role_from_formats(&[*b"Y16 ", *b"MJPG"]), Role::Ir);
+        assert_eq!(role_from_formats(&[*b"Y800", *b"MJPG"]), Role::Ir);
+        assert_eq!(role_from_formats(&[*b"MJPG"]), Role::Rgb);
+        assert_eq!(role_from_formats(&[*b"MJPG", *b"YUYV"]), Role::Rgb);
         // YUYV alone is colour by format; only its descriptor can say IR
         // (ADR-0031 §1, `role_with_ir_attestation`).
         assert_eq!(role_from_formats(&[*b"YUYV"]), Role::Rgb);
@@ -21380,7 +21409,10 @@ mod tests {
         };
         for formats in [
             vec![*b"GREY"],
+            vec![*b"GREY", *b"MJPG"],
             vec![*b"Y16 "],
+            vec![*b"Y16 ", *b"MJPG"],
+            vec![*b"MJPG"],
             vec![*b"UVCM"],
             vec![],
             vec![*b"MJPG", *b"YUYV"],
@@ -21635,6 +21667,9 @@ mod tests {
         for signature in [
             "\npub(crate) fn ir_function_evidence_for_node(",
             "\nfn ir_function_evidence_from_dirs(",
+            "\npub(crate) fn ir_format_guids_for_node(",
+            "\nfn ir_format_guids_from_dirs(",
+            "\npub fn ir_format_guids_for_function(",
             "\nfn raw_descriptors_from_dirs(",
             "\npub(crate) fn ir_function_evidence(",
             "\npub fn video_control_function(",

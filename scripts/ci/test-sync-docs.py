@@ -167,6 +167,7 @@ class PullRequestPolicy(unittest.TestCase):
             "docs/user/KEYRING.md",
             "docs/user/SUDO.md",
             "docs/reference/CONFIGURATION.md",
+            "docs/reference/PACKAGING.md",
             "docs/reference/PAM-WIRING.md",
             "docs/reference/UNINSTALL-RECOVERY.md",
             "docs/reference/EXPERIMENTAL-MODES.md",

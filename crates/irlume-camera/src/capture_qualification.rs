@@ -816,6 +816,7 @@ pub(crate) fn diagnostic_camera_context(
             &endpoint.descriptor_sha256,
         )?,
         qualification_token,
+        uvc_descriptor: None,
         requested,
         accepted,
     })

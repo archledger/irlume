@@ -145,6 +145,7 @@ fn rate_evidence_a_cold_single_stream_reports_its_full_window() {
             probe_deltas: None,
             offset_us: 0,
             elapsed_us: 0..=1_000_000,
+            parked_startup_buffers: None,
         })
     ));
     // A ready window is not established again, so its record stays as it was.
@@ -811,6 +812,7 @@ fn rate_evidence_full_window_decisions_and_the_record_are_typed() {
             Some(15),
             std::time::Duration::from_micros(333_555),
             std::time::Duration::from_micros(2_010_000),
+            Some(1),
         ),
         TraceEventKind::RateEvidence {
             role: CameraRoleLabel::Ir,
@@ -819,6 +821,7 @@ fn rate_evidence_full_window_decisions_and_the_record_are_typed() {
             probe_deltas: Some(15),
             offset_us: 333_555,
             elapsed_us: 2_010_000,
+            parked_startup_buffers: Some(1),
         }
     );
     // A count or duration that does not fit saturates; it never panics on
@@ -831,6 +834,7 @@ fn rate_evidence_full_window_decisions_and_the_record_are_typed() {
             Some(usize::MAX),
             std::time::Duration::MAX,
             std::time::Duration::MAX,
+            None,
         ),
         TraceEventKind::RateEvidence {
             role: CameraRoleLabel::Rgb,
@@ -839,6 +843,7 @@ fn rate_evidence_full_window_decisions_and_the_record_are_typed() {
             probe_deltas: Some(u32::MAX),
             offset_us: u64::MAX,
             elapsed_us: u64::MAX,
+            parked_startup_buffers: None,
         }
     );
 }
@@ -868,4 +873,107 @@ fn sessions_hand_their_streams_rate_evidence_to_the_trace() {
             "{owner} must return the typed record"
         );
     }
+}
+
+fn recorded_parked_startup_buffers<S>(stream: &TrackedStream<S>) -> Option<u32> {
+    match stream.rate_evidence.clone() {
+        Some(TraceEventKind::RateEvidence {
+            parked_startup_buffers,
+            ..
+        }) => parked_startup_buffers,
+        other => panic!("no rate evidence recorded: {other:?}"),
+    }
+}
+
+struct MultiParkQueue {
+    inner: QueuedContinuityFixture,
+    parks_remaining: u32,
+}
+
+impl ValidatedStream for MultiParkQueue {
+    fn next_validated(
+        &mut self,
+    ) -> Result<(&[u8], frame_provenance::DequeuedBufferFacts), ValidatedDequeueError> {
+        if self.parks_remaining > 0 {
+            self.parks_remaining -= 1;
+            return Err(ValidatedDequeueError::Io(
+                mmap_capture::parked_error_for_test(),
+            ));
+        }
+        self.inner.next_validated()
+    }
+}
+
+#[test]
+fn paired_rate_evidence_records_parked_startup_buffers_per_role() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+
+    // Case 1: RGB parks 0, IR parks 1.
+    let (mut rgb, mut ir) = parked_pair(31, &floor_deltas(200), Duration::ZERO);
+    establish_concurrent_rate(&mut rgb, &mut ir).expect("fresh fill after IR park");
+    assert_eq!(recorded_parked_startup_buffers(&rgb), None);
+    assert_eq!(recorded_parked_startup_buffers(&ir), Some(1));
+
+    // Case 2: RGB parks 1, IR parks 2.
+    let mut rgb = TrackedStream::new(
+        MultiParkQueue {
+            inner: delta_queue(&floor_deltas(200)),
+            parks_remaining: 1,
+        },
+        role_config(contracts::StreamRole::Rgb),
+    );
+    let mut ir = TrackedStream::new(
+        MultiParkQueue {
+            inner: delta_queue(&floor_deltas(200)),
+            parks_remaining: 2,
+        },
+        role_config(contracts::StreamRole::Ir),
+    );
+    establish_concurrent_rate(&mut rgb, &mut ir).expect("fresh fill after both park");
+    assert_eq!(recorded_parked_startup_buffers(&rgb), Some(1));
+    assert_eq!(recorded_parked_startup_buffers(&ir), Some(2));
+
+    // Case 3: Neither parks -> both omit parked_startup_buffers.
+    let mut rgb = stream_with_deltas(contracts::StreamRole::Rgb, &floor_deltas(200));
+    let mut ir = stream_with_deltas(contracts::StreamRole::Ir, &floor_deltas(200));
+    establish_concurrent_rate(&mut rgb, &mut ir).expect("clean concurrent fill");
+    assert_eq!(recorded_parked_startup_buffers(&rgb), None);
+    assert_eq!(recorded_parked_startup_buffers(&ir), None);
+}
+
+#[test]
+fn failed_pass_after_parked_startup_clears_parked_buffer_count() {
+    let _lock = crate::testenv::env_lock();
+    let _env = crate::testenv::EnvGuard::unset("IRLUME_RATE_AMORTIZATION");
+
+    // Pass 1 parks 1 on IR; Pass 2 runs out of frames and fails.
+    let (mut rgb, mut ir) = parked_pair(6, &floor_deltas(9), Duration::ZERO);
+    let err = establish_concurrent_rate(&mut rgb, &mut ir).unwrap_err();
+    assert!(err.to_string().contains("fixture exhausted"), "{err}");
+    assert_eq!(rgb.parked_startup_buffers, 0);
+    assert_eq!(ir.parked_startup_buffers, 0);
+
+    // Replace both streams via recovery and establish cleanly: must not inherit stale count.
+    let mut rgb_replacement = Some(PacedQueue {
+        inner: delta_queue(&floor_deltas(200)),
+        interval: Duration::ZERO,
+        before_rendezvous: 0,
+        rendezvous: None,
+        park_delay: None,
+    });
+    let mut ir_replacement = Some(PacedQueue {
+        inner: delta_queue(&floor_deltas(200)),
+        interval: Duration::ZERO,
+        before_rendezvous: 0,
+        rendezvous: None,
+        park_delay: None,
+    });
+    let _ = rgb.take();
+    let _ = ir.take();
+    rgb.install_recovered(&mut rgb_replacement).unwrap();
+    ir.install_recovered(&mut ir_replacement).unwrap();
+    establish_concurrent_rate(&mut rgb, &mut ir).expect("clean fill after recovery");
+    assert_eq!(recorded_parked_startup_buffers(&rgb), None);
+    assert_eq!(recorded_parked_startup_buffers(&ir), None);
 }

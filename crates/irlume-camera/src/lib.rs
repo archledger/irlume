@@ -6537,6 +6537,34 @@ impl RgbCamera {
         ))
     }
 
+    fn qualification_facts_with_descriptor(
+        &self,
+    ) -> Result<
+        (
+            capture_qualification::CameraEndpoint,
+            capture_qualification::StreamContract,
+            Option<irlume_common::diagnostics::SanitizedUvcDescriptor>,
+        ),
+        capture_qualification::QualificationError,
+    > {
+        let (endpoint, uvc_descriptor) =
+            capture_qualification::CameraEndpoint::from_fd_with_descriptor(
+                self.dev.handle().fd(),
+                capture_qualification::QualifiedStreamRole::Rgb,
+                "uvc-v4l2",
+            )?;
+        let stream = capture_qualification::StreamContract::from_negotiated(
+            capture_qualification::QualifiedStreamRole::Rgb,
+            self.requested.0,
+            self.requested.1,
+            self.chosen,
+            self.requested_interval,
+            &self.negotiated,
+            self.accepted_interval,
+        )?;
+        Ok((endpoint, stream, uvc_descriptor))
+    }
+
     /// Project this exact live RGB endpoint into the structurally share-safe
     /// support schema without retaining a device path or serial value.
     ///
@@ -6547,8 +6575,8 @@ impl RgbCamera {
     pub fn diagnostic_camera_context(
         &self,
     ) -> irlume_common::Result<irlume_common::diagnostics::SanitizedCameraContext> {
-        let (endpoint, stream) = self
-            .qualification_facts()
+        let (endpoint, stream, uvc_descriptor) = self
+            .qualification_facts_with_descriptor()
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let generation = self
             .lease
@@ -6556,8 +6584,11 @@ impl RgbCamera {
             .map_err(|error| Error::Hardware(error.to_string()))?
             .generation()
             .get();
-        capture_qualification::diagnostic_camera_context(&endpoint, &stream, generation, None)
-            .map_err(|error| Error::Hardware(error.to_string()))
+        let mut context =
+            capture_qualification::diagnostic_camera_context(&endpoint, &stream, generation, None)
+                .map_err(|error| Error::Hardware(error.to_string()))?;
+        context.uvc_descriptor = uvc_descriptor;
+        Ok(context)
     }
 }
 
@@ -8232,6 +8263,31 @@ impl IrCamera {
                 self.accepted_interval,
             )?,
         ))
+    }
+
+    fn qualification_facts_with_descriptor(
+        &self,
+    ) -> Result<
+        (
+            capture_qualification::CameraEndpoint,
+            capture_qualification::StreamContract,
+            Option<irlume_common::diagnostics::SanitizedUvcDescriptor>,
+        ),
+        capture_qualification::QualificationError,
+    > {
+        let (endpoint, uvc_descriptor) =
+            capture_qualification::CameraEndpoint::from_fd_with_descriptor(
+                self.dev.handle().fd(),
+                capture_qualification::QualifiedStreamRole::Ir,
+                "uvc-v4l2",
+            )?;
+        let stream = ir_stream_contract(
+            self.requested,
+            self.requested_interval,
+            &self.negotiated,
+            self.accepted_interval,
+        )?;
+        Ok((endpoint, stream, uvc_descriptor))
     }
 
     /// Start streaming and fire the emitter.
@@ -10929,6 +10985,8 @@ pub struct RuntimePairContract {
     rgb_binding: frame_provenance::FrameBinding,
     ir_binding: frame_provenance::FrameBinding,
     runtime_key: String,
+    rgb_uvc_descriptor: Option<irlume_common::diagnostics::SanitizedUvcDescriptor>,
+    ir_uvc_descriptor: Option<irlume_common::diagnostics::SanitizedUvcDescriptor>,
 }
 
 impl RuntimePairContract {
@@ -10966,8 +11024,12 @@ impl RuntimePairContract {
         [irlume_common::diagnostics::SanitizedCameraContext; 2],
         irlume_common::diagnostics::InvalidDiagnosticValue,
     > {
-        self.context
-            .diagnostic_camera_contexts(self.rgb_generation(), self.ir_generation())
+        let mut contexts = self
+            .context
+            .diagnostic_camera_contexts(self.rgb_generation(), self.ir_generation())?;
+        contexts[0].uvc_descriptor = self.rgb_uvc_descriptor;
+        contexts[1].uvc_descriptor = self.ir_uvc_descriptor;
+        Ok(contexts)
     }
 
     /// Validate a delivered concurrent pair before either frame reaches recognition.
@@ -11136,7 +11198,14 @@ pub fn runtime_pair_contract_from_cameras(
     rgb_camera: &RgbCamera,
     ir_camera: &IrCamera,
 ) -> irlume_common::Result<RuntimePairContract> {
-    let context = qualification_context_from_cameras(rgb_camera, ir_camera)?;
+    let rgb = rgb_camera
+        .qualification_facts_with_descriptor()
+        .map_err(|error| Error::Hardware(error.to_string()))?;
+    let ir = ir_camera
+        .qualification_facts_with_descriptor()
+        .map_err(|error| Error::Hardware(error.to_string()))?;
+    let context = capture_qualification::QualificationContext::new(rgb.0, ir.0, rgb.1, ir.1)
+        .map_err(|error| Error::Hardware(error.to_string()))?;
     let context_key = context
         .runtime_key()
         .map_err(|error| Error::Hardware(error.to_string()))?;
@@ -11154,6 +11223,8 @@ pub fn runtime_pair_contract_from_cameras(
         rgb_binding,
         ir_binding,
         runtime_key,
+        rgb_uvc_descriptor: rgb.2,
+        ir_uvc_descriptor: ir.2,
     })
 }
 
@@ -18195,6 +18266,8 @@ mod tests {
                 contracts::StreamRole::Ir,
             ),
             runtime_key: "test-runtime-key".into(),
+            rgb_uvc_descriptor: None,
+            ir_uvc_descriptor: None,
         }
     }
 

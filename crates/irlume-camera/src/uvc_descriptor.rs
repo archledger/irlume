@@ -982,6 +982,208 @@ pub fn ir_format_guids_for_function(desc: &[u8], vc_interface: u8) -> Option<Vec
     Some(found.into_iter().collect())
 }
 
+/// Summary of the documented Microsoft `MS_CAMERA_CONTROL_XU` extension unit
+/// (`{0F3F95DC-2632-4C4E-92C9-A04782F43BC8}`) on one VideoControl interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsXuSummary {
+    pub unit_id: u8,
+    pub face_auth: bool,
+    pub metadata: bool,
+    pub ir_torch: bool,
+}
+
+impl MsXuSummary {
+    /// Human-readable comma-separated summary of the tracked MS-XU controls,
+    /// or `"none"` when all three tracked bits are clear.
+    #[must_use]
+    pub fn controls_label(&self) -> String {
+        let mut parts = Vec::with_capacity(3);
+        if self.face_auth {
+            parts.push("face-auth");
+        }
+        if self.metadata {
+            parts.push("metadata");
+        }
+        if self.ir_torch {
+            parts.push("ir-torch");
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+impl From<MsXuSummary> for irlume_common::diagnostics::SanitizedMsXu {
+    fn from(summary: MsXuSummary) -> Self {
+        Self {
+            unit_id: summary.unit_id,
+            face_auth: summary.face_auth,
+            metadata: summary.metadata,
+            ir_torch: summary.ir_torch,
+        }
+    }
+}
+
+/// Share-safe passive UVC descriptor metadata for one VideoControl function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UvcDescriptorSummary {
+    /// USB Device Descriptor `bcdDevice` (hardware/firmware revision in BCD).
+    pub bcd_device: u16,
+    /// UVC Class-Specific `VC_HEADER` `bcdUVC`, when a single well-formed
+    /// default-alternate VideoControl header is present for the interface.
+    pub bcd_uvc: Option<u16>,
+    /// Self-consistent, unambiguous Microsoft `MS_CAMERA_CONTROL_XU` summary
+    /// on this VideoControl interface, when present.
+    pub ms_xu: Option<MsXuSummary>,
+}
+
+impl From<UvcDescriptorSummary> for irlume_common::diagnostics::SanitizedUvcDescriptor {
+    fn from(summary: UvcDescriptorSummary) -> Self {
+        Self {
+            bcd_device: summary.bcd_device,
+            bcd_uvc: summary.bcd_uvc,
+            ms_xu: summary.ms_xu.map(Into::into),
+        }
+    }
+}
+
+/// Passively parse `bcdDevice`, `bcdUVC`, and Microsoft `MS_CAMERA_CONTROL_XU`
+/// capabilities for VideoControl `interface_number` from one active USB
+/// descriptor view (as returned by [`active_descriptor_view`]).
+///
+/// Fails closed (`None`) on truncated descriptors, zero/short lengths, extra
+/// device descriptors, multiple configurations, duplicate default-alternate
+/// target VideoControl interfaces, or duplicate `VC_HEADER` descriptors.
+/// Ambiguous or self-contradictory `MS_CAMERA_CONTROL_XU` units fail closed on
+/// `ms_xu` (`None`) while retaining `bcd_device` and `bcd_uvc`. Never reads
+/// string descriptors or serial numbers.
+#[must_use]
+pub fn parse_uvc_descriptor_summary(
+    active_view: &[u8],
+    interface_number: u8,
+) -> Option<UvcDescriptorSummary> {
+    if active_view.len() < 18 || active_view[0] != 18 || active_view[1] != DESC_DEVICE {
+        return None;
+    }
+    let bcd_device = u16::from_le_bytes([active_view[12], active_view[13]]);
+    let mut configurations = 0usize;
+    let mut found_target_vc = false;
+    let mut in_target_vc = false;
+    let mut vc_block_closed = false;
+    let mut bcd_uvc: Option<u16> = None;
+    let mut ms_xu: Option<MsXuSummary> = None;
+    let mut ms_xu_ambiguous = false;
+
+    let mut i = 18usize;
+    while i < active_view.len() {
+        let header_end = i.checked_add(2)?;
+        let header = active_view.get(i..header_end)?;
+        let len = usize::from(header[0]);
+        let end = i.checked_add(len)?;
+        if len < 2 || end > active_view.len() {
+            return None;
+        }
+        let d = &active_view[i..end];
+
+        match d[1] {
+            DESC_DEVICE => return None,
+            DESC_CONFIGURATION => {
+                configurations += 1;
+                if configurations != 1 || len < 9 || d[5] == 0 {
+                    return None;
+                }
+                in_target_vc = false;
+                vc_block_closed = false;
+            }
+            DESC_INTERFACE => {
+                if len < 9 || configurations != 1 {
+                    return None;
+                }
+                let is_target_vc = d[2] == interface_number
+                    && d[5] == CLASS_VIDEO
+                    && d[6] == SUBCLASS_VIDEOCONTROL;
+                if is_target_vc && d[3] == 0 {
+                    if found_target_vc {
+                        return None;
+                    }
+                    found_target_vc = true;
+                    in_target_vc = true;
+                    vc_block_closed = false;
+                } else {
+                    in_target_vc = false;
+                    vc_block_closed = false;
+                }
+            }
+            DESC_CS_INTERFACE if in_target_vc => {
+                if len < 3 || vc_block_closed {
+                    return None;
+                }
+                match d[2] {
+                    SUBTYPE_VC_HEADER => {
+                        if bcd_uvc.is_some() || len < 12 {
+                            return None;
+                        }
+                        bcd_uvc = Some(u16::from_le_bytes([d[3], d[4]]));
+                    }
+                    SUBTYPE_EXTENSION_UNIT => {
+                        let unit = parse_extension_unit(d)?;
+                        if unit.is_microsoft_xu() && !ms_xu_ambiguous {
+                            if unit.unit_id == 0
+                                || !unit.bitmap_is_self_consistent()
+                                || ms_xu.is_some()
+                            {
+                                ms_xu = None;
+                                ms_xu_ambiguous = true;
+                            } else {
+                                ms_xu = Some(MsXuSummary {
+                                    unit_id: unit.unit_id,
+                                    face_auth: unit.advertises(MSXU_FACE_AUTHENTICATION),
+                                    metadata: unit.advertises(MSXU_METADATA),
+                                    ir_torch: unit.advertises(MSXU_IR_TORCH),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ if in_target_vc => vc_block_closed = true,
+            _ => {}
+        }
+        i = end;
+    }
+
+    if configurations != 1 {
+        return None;
+    }
+    Some(UvcDescriptorSummary {
+        bcd_device,
+        bcd_uvc,
+        ms_xu,
+    })
+}
+
+/// Derive passive UVC descriptor metadata from an already-collected
+/// [`CameraIdentity`] without extra sysfs I/O.
+pub(crate) fn uvc_descriptor_summary_from_identity(
+    identity: &CameraIdentity,
+) -> Option<UvcDescriptorSummary> {
+    let view = active_descriptor_view(&identity.descriptors, identity.active_configuration)?;
+    parse_uvc_descriptor_summary(&view, identity.interface_number)
+}
+
+/// [`parse_uvc_descriptor_summary`] for the USB device behind `video_device`,
+/// read passively from sysfs alone (never opens `/dev/video*`).
+pub(crate) fn uvc_descriptor_summary_for_node(video_device: &str) -> Option<UvcDescriptorSummary> {
+    let iface_dir = interface_dir(video_device).ok()?;
+    let dev_dir = ancestor_with(&iface_dir, "descriptors")?;
+    let (raw, configuration, vc_interface) = raw_descriptors_from_dirs(&iface_dir, &dev_dir).ok()?;
+    let view = active_descriptor_view(&raw, configuration)?;
+    parse_uvc_descriptor_summary(&view, vc_interface)
+}
+
 /// [`ir_format_guids_for_function`] for the USB device behind `video_device`,
 /// read passively from sysfs alone (never opens `/dev/video*`).
 pub(crate) fn ir_format_guids_for_node(video_device: &str) -> Option<Vec<IrFormatGuid>> {
@@ -3752,5 +3954,203 @@ mod tests {
         let cfg_len = after_ep.len() as u16;
         after_ep[2..4].copy_from_slice(&cfg_len.to_le_bytes());
         assert_eq!(ir_format_guids_for_function(&after_ep, 0), None);
+    }
+
+    fn build_uvc_summary_blob(
+        bcd_device: u16,
+        interface_number: u8,
+        vc_header_bcd_uvc: Option<u16>,
+        extra_vc: &[u8],
+    ) -> Vec<u8> {
+        let mut dev = vec![0u8; 18];
+        dev[0] = 18;
+        dev[1] = DESC_DEVICE;
+        dev[12..14].copy_from_slice(&bcd_device.to_le_bytes());
+        dev[17] = 1; // bNumConfigurations
+
+        let mut cfg = vec![9, DESC_CONFIGURATION, 0, 0, 2, 1, 0, 0x80, 50];
+        cfg.extend_from_slice(&[
+            9,
+            DESC_INTERFACE,
+            interface_number,
+            0, // alt 0
+            0,
+            CLASS_VIDEO,
+            SUBCLASS_VIDEOCONTROL,
+            0,
+            0,
+        ]);
+        if let Some(uvc) = vc_header_bcd_uvc {
+            let [lo, hi] = uvc.to_le_bytes();
+            cfg.extend_from_slice(&[
+                13,
+                DESC_CS_INTERFACE,
+                SUBTYPE_VC_HEADER,
+                lo,
+                hi,
+                13,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                interface_number.saturating_add(1),
+            ]);
+        }
+        cfg.extend_from_slice(extra_vc);
+        let cfg_len = cfg.len() as u16;
+        cfg[2..4].copy_from_slice(&cfg_len.to_le_bytes());
+        dev.extend_from_slice(&cfg);
+        dev
+    }
+
+    fn ms_xu_descriptor(unit_id: u8, num_controls: u8, bm_controls: &[u8]) -> Vec<u8> {
+        let mut d = vec![
+            (23 + bm_controls.len()) as u8,
+            DESC_CS_INTERFACE,
+            SUBTYPE_EXTENSION_UNIT,
+            unit_id,
+        ];
+        d.extend_from_slice(&MS_CAMERA_CONTROL_XU);
+        d.push(num_controls);
+        d.push(0); // bNrInPins = 0
+        d.push(bm_controls.len() as u8);
+        d.extend_from_slice(bm_controls);
+        d
+    }
+
+    #[test]
+    fn parse_uvc_descriptor_summary_extracts_bcd_and_ms_xu() {
+        // Face-auth (0x06 -> D5 = 0x20) + Metadata (0x09 -> D8 = 0x01 in byte 1)
+        let xu = ms_xu_descriptor(10, 2, &[0x20, 0x01, 0x00, 0x00]);
+        let desc = build_uvc_summary_blob(0x0013, 2, Some(0x0150), &xu);
+        let summary = parse_uvc_descriptor_summary(&desc, 2).expect("valid UVC summary");
+        assert_eq!(
+            summary,
+            UvcDescriptorSummary {
+                bcd_device: 0x0013,
+                bcd_uvc: Some(0x0150),
+                ms_xu: Some(MsXuSummary {
+                    unit_id: 10,
+                    face_auth: true,
+                    metadata: true,
+                    ir_torch: false,
+                }),
+            }
+        );
+        assert_eq!(summary.ms_xu.unwrap().controls_label(), "face-auth, metadata");
+
+        // RGB interface without MS-XU keeps bcd_device and bcd_uvc
+        let rgb_desc = build_uvc_summary_blob(0x0317, 0, Some(0x0100), &[]);
+        assert_eq!(
+            parse_uvc_descriptor_summary(&rgb_desc, 0),
+            Some(UvcDescriptorSummary {
+                bcd_device: 0x0317,
+                bcd_uvc: Some(0x0100),
+                ms_xu: None,
+            })
+        );
+
+        // Quirky vendor bcdUVC (0x0101) stays diagnostically visible
+        let quirky = build_uvc_summary_blob(0x0001, 0, Some(0x0101), &[]);
+        assert_eq!(
+            parse_uvc_descriptor_summary(&quirky, 0),
+            Some(UvcDescriptorSummary {
+                bcd_device: 0x0001,
+                bcd_uvc: Some(0x0101),
+                ms_xu: None,
+            })
+        );
+
+        // MS-XU with all 3 tracked bits clear reports "none"
+        let empty_xu = ms_xu_descriptor(12, 1, &[0x01, 0x00, 0x00, 0x00]);
+        let empty_desc = build_uvc_summary_blob(0x0013, 0, Some(0x0150), &empty_xu);
+        let parsed = parse_uvc_descriptor_summary(&empty_desc, 0).unwrap();
+        assert_eq!(parsed.ms_xu.unwrap().controls_label(), "none");
+    }
+
+    #[test]
+    fn parse_uvc_descriptor_summary_partial_and_full_fail_closed() {
+        // Duplicate MS-XU on the same VC interface -> fail closed on ms_xu only
+        let mut dup_xu = ms_xu_descriptor(10, 2, &[0x20, 0x01, 0x00, 0x00]);
+        dup_xu.extend_from_slice(&ms_xu_descriptor(11, 1, &[0x20, 0x00, 0x00, 0x00]));
+        let dup_desc = build_uvc_summary_blob(0x0013, 0, Some(0x0150), &dup_xu);
+        assert_eq!(
+            parse_uvc_descriptor_summary(&dup_desc, 0),
+            Some(UvcDescriptorSummary {
+                bcd_device: 0x0013,
+                bcd_uvc: Some(0x0150),
+                ms_xu: None,
+            })
+        );
+
+        // Inconsistent bitmap (more bits set than num_controls) -> fail closed on ms_xu only
+        let bad_bm = ms_xu_descriptor(10, 1, &[0x20, 0x01, 0x00, 0x00]);
+        let bad_bm_desc = build_uvc_summary_blob(0x0013, 0, Some(0x0150), &bad_bm);
+        assert_eq!(
+            parse_uvc_descriptor_summary(&bad_bm_desc, 0),
+            Some(UvcDescriptorSummary {
+                bcd_device: 0x0013,
+                bcd_uvc: Some(0x0150),
+                ms_xu: None,
+            })
+        );
+
+        // unit_id == 0 -> fail closed on ms_xu only
+        let zero_id = ms_xu_descriptor(0, 1, &[0x20, 0x00, 0x00, 0x00]);
+        let zero_id_desc = build_uvc_summary_blob(0x0013, 0, Some(0x0150), &zero_id);
+        assert_eq!(
+            parse_uvc_descriptor_summary(&zero_id_desc, 0),
+            Some(UvcDescriptorSummary {
+                bcd_device: 0x0013,
+                bcd_uvc: Some(0x0150),
+                ms_xu: None,
+            })
+        );
+
+        // Full fail-closed cases (truncated, zero/one bLength, extra DESC_DEVICE, two configs,
+        // duplicate target VC alt 0, duplicate VC_HEADER)
+        let valid = build_uvc_summary_blob(0x0013, 0, Some(0x0150), &[]);
+        assert_eq!(parse_uvc_descriptor_summary(&valid[..17], 0), None);
+        assert_eq!(parse_uvc_descriptor_summary(&valid[..valid.len() - 1], 0), None);
+
+        let mut zero_len = valid.clone();
+        zero_len.extend_from_slice(&[0, DESC_INTERFACE]);
+        assert_eq!(parse_uvc_descriptor_summary(&zero_len, 0), None);
+
+        let mut one_len = valid.clone();
+        one_len.extend_from_slice(&[1, DESC_INTERFACE]);
+        assert_eq!(parse_uvc_descriptor_summary(&one_len, 0), None);
+
+        let mut extra_dev = valid.clone();
+        extra_dev.extend_from_slice(&valid[..18]);
+        assert_eq!(parse_uvc_descriptor_summary(&extra_dev, 0), None);
+
+        let mut two_cfg = valid.clone();
+        two_cfg.extend_from_slice(&[9, DESC_CONFIGURATION, 9, 0, 0, 2, 0, 0x80, 50]);
+        assert_eq!(parse_uvc_descriptor_summary(&two_cfg, 0), None);
+
+        let mut dup_vc = valid.clone();
+        dup_vc.extend_from_slice(&[
+            9,
+            DESC_INTERFACE,
+            0,
+            0,
+            0,
+            CLASS_VIDEO,
+            SUBCLASS_VIDEOCONTROL,
+            0,
+            0,
+        ]);
+        assert_eq!(parse_uvc_descriptor_summary(&dup_vc, 0), None);
+
+        let dup_hdr = build_uvc_summary_blob(
+            0x0013,
+            0,
+            Some(0x0150),
+            &[13, DESC_CS_INTERFACE, SUBTYPE_VC_HEADER, 0x50, 0x01, 13, 0, 0, 0, 0, 0, 1, 1],
+        );
+        assert_eq!(parse_uvc_descriptor_summary(&dup_hdr, 0), None);
     }
 }

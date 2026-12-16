@@ -286,16 +286,36 @@ impl CameraEndpoint {
         role: QualifiedStreamRole,
         backend: &str,
     ) -> Result<Self, QualificationError> {
+        Self::from_fd_with_descriptor(fd, role, backend).map(|(endpoint, _)| endpoint)
+    }
+
+    /// Collect persistent endpoint identity alongside passive share-safe UVC
+    /// descriptor metadata from a single fd/sysfs observation. The descriptor
+    /// summary is never stored inside `CameraEndpoint` or hashed into
+    /// qualification keys.
+    pub(crate) fn from_fd_with_descriptor(
+        fd: std::os::fd::RawFd,
+        role: QualifiedStreamRole,
+        backend: &str,
+    ) -> Result<
+        (
+            Self,
+            Option<irlume_common::diagnostics::SanitizedUvcDescriptor>,
+        ),
+        QualificationError,
+    > {
         let observed = crate::uvc_descriptor::identity_and_connection_from_fd(fd)
             .map_err(|error| QualificationError::System(error.to_string()))?;
         let identity = observed.identity;
+        let uvc_descriptor =
+            crate::uvc_descriptor::uvc_descriptor_summary_from_identity(&identity).map(Into::into);
         let connection = ConnectionContext::new(
             observed.connection.controller_devpath,
             observed.connection.speed_millimbps,
             observed.connection.driver,
             backend.to_owned(),
         )?;
-        Self::new(
+        let endpoint = Self::new(
             identity.descriptor_fingerprint(),
             identity.vid,
             identity.pid,
@@ -304,7 +324,8 @@ impl CameraEndpoint {
             identity.usb_devpath,
             role,
             connection,
-        )
+        )?;
+        Ok((endpoint, uvc_descriptor))
     }
 
     fn validate(&self) -> Result<(), QualificationError> {
@@ -1809,6 +1830,18 @@ mod tests {
         assert!(!json.contains("batch-serial"));
         assert!(!json.contains("/devices/"));
         assert!(!json.contains("/dev/video"));
+    }
+
+    #[test]
+    fn qualification_context_runtime_key_and_endpoint_json_unchanged_by_uvc_descriptor() {
+        let ctx = context("/devices/pci0000:00/0000:00:14.0/usb4/4-2");
+        let endpoint_json = serde_json::to_string(ctx.rgb_endpoint()).unwrap();
+        assert!(!endpoint_json.contains("uvc_descriptor"), "{endpoint_json}");
+        assert!(!endpoint_json.contains("bcd_device"), "{endpoint_json}");
+        let key_before = ctx.runtime_key().unwrap();
+        let contexts = ctx.diagnostic_camera_contexts(7, 9).unwrap();
+        assert!(contexts.iter().all(|c| c.uvc_descriptor.is_none()));
+        assert_eq!(ctx.runtime_key().unwrap(), key_before);
     }
 
     fn arm(rounds: u32) -> ArmEvidence {

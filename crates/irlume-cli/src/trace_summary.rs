@@ -966,18 +966,16 @@ mod tests {
 
     fn stream_ev(
         role: CameraRoleLabel,
-        delivered_num: u32,
-        delivered_den: u32,
-        min_num: u32,
-        min_den: u32,
+        delivered: (u32, u32),
+        minimum: (u32, u32),
         dropped_frames: u64,
         continuity_epoch: u64,
         active_ir: Option<bool>,
     ) -> TraceEventKind {
         TraceEventKind::StreamEvidence {
             role,
-            delivered: ExactFraction::new(delivered_num, delivered_den).unwrap(),
-            minimum: ExactFraction::new(min_num, min_den).unwrap(),
+            delivered: ExactFraction::new(delivered.0, delivered.1).unwrap(),
+            minimum: ExactFraction::new(minimum.0, minimum.1).unwrap(),
             dropped_frames,
             continuity_epoch,
             active_ir,
@@ -1107,10 +1105,8 @@ mod tests {
                 OperationClass::Authentication,
                 stream_ev(
                     CameraRoleLabel::Rgb,
-                    15_000_000,
-                    2_011_961,
-                    15,
-                    2,
+                    (15_000_000, 2_011_961),
+                    (15, 2),
                     0,
                     0,
                     None,
@@ -1125,10 +1121,8 @@ mod tests {
                 OperationClass::Authentication,
                 stream_ev(
                     CameraRoleLabel::Ir,
-                    3_750_000,
-                    251_497,
-                    15,
-                    1,
+                    (3_750_000, 251_497),
+                    (15, 1),
                     0,
                     0,
                     Some(true),
@@ -1372,7 +1366,7 @@ mod tests {
                 10_000,
                 op_id,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Rgb, 15, 2, 15, 2, 2, 1, None),
+                stream_ev(CameraRoleLabel::Rgb, (15, 2), (15, 2), 2, 1, None),
                 false,
             ),
             rec(
@@ -1381,7 +1375,7 @@ mod tests {
                 20_000,
                 op_id,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Rgb, 15, 2, 15, 2, 3, 1, None),
+                stream_ev(CameraRoleLabel::Rgb, (15, 2), (15, 2), 3, 1, None),
                 false,
             ),
             rec(
@@ -1390,7 +1384,7 @@ mod tests {
                 30_000,
                 op_id,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Rgb, 15, 2, 15, 2, 3, 1, None),
+                stream_ev(CameraRoleLabel::Rgb, (15, 2), (15, 2), 3, 1, None),
                 false,
             ),
             // IR has mixed active_ir (true, false, None) across one segment.
@@ -1400,7 +1394,7 @@ mod tests {
                 35_000,
                 op_id,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Ir, 15, 1, 15, 1, 0, 0, Some(true)),
+                stream_ev(CameraRoleLabel::Ir, (15, 1), (15, 1), 0, 0, Some(true)),
                 false,
             ),
             rec(
@@ -1409,7 +1403,7 @@ mod tests {
                 40_000,
                 op_id,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Ir, 15, 1, 15, 1, 0, 0, Some(false)),
+                stream_ev(CameraRoleLabel::Ir, (15, 1), (15, 1), 0, 0, Some(false)),
                 false,
             ),
             rec(
@@ -1418,7 +1412,7 @@ mod tests {
                 45_000,
                 op_id,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Ir, 15, 1, 15, 1, 0, 0, None),
+                stream_ev(CameraRoleLabel::Ir, (15, 1), (15, 1), 0, 0, None),
                 false,
             ),
             // Mid-operation fallback opens a fresh stream session for RGB only.
@@ -1441,7 +1435,7 @@ mod tests {
                 60_000,
                 op_id,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Rgb, 15, 1, 15, 2, 1, 0, None),
+                stream_ev(CameraRoleLabel::Rgb, (15, 1), (15, 2), 1, 0, None),
                 false,
             ),
             rec(
@@ -1450,7 +1444,7 @@ mod tests {
                 70_000,
                 op_id,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Rgb, 15, 1, 15, 2, 1, 0, None),
+                stream_ev(CameraRoleLabel::Rgb, (15, 1), (15, 2), 1, 0, None),
                 false,
             ),
             // Single-role StreamContract splits RGB again without splitting IR.
@@ -1473,7 +1467,7 @@ mod tests {
                 80_000,
                 op_id,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Rgb, 30, 1, 15, 2, 0, 0, None),
+                stream_ev(CameraRoleLabel::Rgb, (30, 1), (15, 2), 0, 0, None),
                 false,
             ),
             rec(
@@ -1541,7 +1535,7 @@ mod tests {
                 10_000,
                 op2,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Rgb, 15, 2, 15, 2, 1, 0, None),
+                stream_ev(CameraRoleLabel::Rgb, (15, 2), (15, 2), 1, 0, None),
                 false,
             ),
             rec(
@@ -1550,7 +1544,7 @@ mod tests {
                 15_000,
                 op2,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Ir, 15, 1, 15, 1, 0, 0, Some(true)),
+                stream_ev(CameraRoleLabel::Ir, (15, 1), (15, 1), 0, 0, Some(true)),
                 false,
             ),
             rec(
@@ -1572,7 +1566,7 @@ mod tests {
                 25_000,
                 op2,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Rgb, 30, 1, 15, 2, 0, 0, None),
+                stream_ev(CameraRoleLabel::Rgb, (30, 1), (15, 2), 0, 0, None),
                 false,
             ),
             rec(
@@ -1581,7 +1575,7 @@ mod tests {
                 30_000,
                 op2,
                 OperationClass::Authentication,
-                stream_ev(CameraRoleLabel::Ir, 15, 1, 15, 1, 0, 0, Some(false)),
+                stream_ev(CameraRoleLabel::Ir, (15, 1), (15, 1), 0, 0, Some(false)),
                 false,
             ),
             rec(

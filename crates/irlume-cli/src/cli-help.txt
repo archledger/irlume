@@ -84,6 +84,10 @@ SYSTEM INTEGRATION
   camera census [--json]          classify every camera-like device on the
                         machine, printing the evidence each classification
                         keyed on (#575; the hardware-report attachment)
+  camera diagnostics [--concurrent] [--rgb-format <auto|yuyv|nv12|mjpg>] [--compare-formats] [--json]
+                        measure delivered RGB/IR frame rates, pixel format,
+                        and skew; optionally stream concurrently or compare
+                        advertised decodable RGB formats
   models list --json           machine model listing; all other models
                         subcommands are removed (ADR-0015) and answer with a notice
   auth consent [status]         show privileged face-confirmation policy

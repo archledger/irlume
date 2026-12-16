@@ -755,13 +755,17 @@ pub fn camera_diagnostics(args: &[String]) -> ExitCode {
             )
         }
     };
-    if without_contract(args) != ["camera", "diagnostics", "--json"] {
-        return emit(
-            &failure(COMMAND, "usage-error", false, contract),
-            ExitCode::from(2),
-        );
-    }
-    match crate::daemon_request(&Request::CameraDiagnostics) {
+    let options = match crate::camera_diagnostics::parse_args(args, true) {
+        Ok(options) => options,
+        Err(_) => {
+            return emit(
+                &failure(COMMAND, "usage-error", false, contract),
+                ExitCode::from(2),
+            )
+        }
+    };
+    let req = crate::camera_diagnostics::build_request(&options);
+    match crate::daemon_request(&req) {
         Ok(Response::CameraDiagnostics(report)) => emit(
             &success(COMMAND, json!(report), contract),
             ExitCode::SUCCESS,

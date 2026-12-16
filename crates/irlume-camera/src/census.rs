@@ -435,15 +435,34 @@ fn node_entries(scan: &crate::NodeScan, pairs: &[crate::CameraPair]) -> Vec<Cens
         out.push(mc_centric_entry(path, mc));
     }
     for unreadable in &scan.unreadable {
-        let uvc = matches!(
-            crate::node_backend(&unreadable.path),
-            Ok((ref driver, true)) if driver == "uvcvideo"
-        )
-        .then(|| crate::uvc_descriptor::uvc_descriptor_summary_for_node(&unreadable.path))
-        .flatten();
+        let uvc = sysfs_is_usb_uvcvideo(&unreadable.path)
+            .then(|| crate::uvc_descriptor::uvc_descriptor_summary_for_node(&unreadable.path))
+            .flatten();
         out.push(unreadable_entry_with_uvc(unreadable, uvc));
     }
     out
+}
+
+/// True when `path`'s sysfs video4linux entry points to a physical USB
+/// interface bound to `uvcvideo`, checked purely via sysfs without opening
+/// `/dev/videoN`. Used for unreadable nodes whose device node cannot be opened.
+fn sysfs_is_usb_uvcvideo(path: &str) -> bool {
+    let node = path.strip_prefix("/dev/").unwrap_or(path);
+    let dev_link = crate::hostfs::video_class_entry(node).join("device");
+    let Ok(resolved_dev) = std::fs::canonicalize(dev_link) else {
+        return false;
+    };
+    let Some(dev_str) = resolved_dev.to_str() else {
+        return false;
+    };
+    if !dev_str.contains("/usb") || dev_str.contains("/devices/virtual") {
+        return false;
+    }
+    let driver_name = std::fs::read_link(resolved_dev.join("driver"))
+        .ok()
+        .and_then(|link| link.file_name().map(std::ffi::OsStr::to_os_string));
+    driver_name.as_deref() == Some(std::ffi::OsStr::new("uvcvideo"))
+        && crate::physical_device_id(path).is_some()
 }
 
 /// Keep failed observations distinct from known released or absent controls.
@@ -1879,7 +1898,10 @@ mod tests {
         meta.uvc_descriptor = Some(full);
         let meta_entry = node_entry_from_facts(&meta);
         assert_eq!(meta_entry.class, CensusClass::MetadataOnly);
-        assert!(!meta_entry.evidence.iter().any(|e| e.starts_with("USB rev ")));
+        assert!(!meta_entry
+            .evidence
+            .iter()
+            .any(|e| e.starts_with("USB rev ")));
         assert!(!meta_entry.evidence.iter().any(|e| e.starts_with("MS-XU ")));
 
         let mut dummy = facts("/dev/video9", Role::Rgb, &[b"YUYV"]);
@@ -1887,7 +1909,10 @@ mod tests {
         dummy.uvc_descriptor = Some(full);
         let dummy_entry = node_entry_from_facts(&dummy);
         assert_eq!(dummy_entry.class, CensusClass::DummyNode);
-        assert!(!dummy_entry.evidence.iter().any(|e| e.starts_with("USB rev ")));
+        assert!(!dummy_entry
+            .evidence
+            .iter()
+            .any(|e| e.starts_with("USB rev ")));
         assert!(!dummy_entry.evidence.iter().any(|e| e.starts_with("MS-XU ")));
     }
 
@@ -1921,5 +1946,137 @@ mod tests {
             line.ends_with("please report it (`irlume support-report` says where)"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn unreadable_usb_uvc_node_reads_descriptor_purely_from_sysfs_without_opening_device() {
+        let _env = crate::testenv::env_lock();
+        let fixture = crate::hostfs::test::fixture_with(|dev, sys| {
+            let usb_dev = sys.join("devices/pci0000:00/0000:00:14.0/usb1/1-4");
+            let usb_if = usb_dev.join("1-4:1.0");
+            let drv_dir = sys.join("bus/usb/drivers/uvcvideo");
+            let v4l_uvc = sys.join("class/video4linux/video4");
+            let virt_dev = sys.join("devices/virtual/video4linux/video9");
+            let v4l_virt = sys.join("class/video4linux/video9");
+            std::fs::create_dir_all(&usb_if).unwrap();
+            std::fs::create_dir_all(&drv_dir).unwrap();
+            std::fs::create_dir_all(&v4l_uvc).unwrap();
+            std::fs::create_dir_all(&virt_dev).unwrap();
+            std::fs::create_dir_all(&v4l_virt).unwrap();
+
+            std::fs::write(usb_dev.join("idVendor"), "04f2\n").unwrap();
+            std::fs::write(usb_dev.join("idProduct"), "b6bf\n").unwrap();
+            std::fs::write(usb_dev.join("bcdDevice"), "0013\n").unwrap();
+            std::fs::write(usb_dev.join("bConfigurationValue"), "1\n").unwrap();
+            // Minimal valid USB device descriptor (bcdDevice=0x0013) + single
+            // configuration descriptor with VC interface 0, VC_HEADER (bcdUVC=0x0150),
+            // and MS-XU unit 10 (face-auth + metadata).
+            let mut vc_hdr = vec![13, 0x24, 0x01, 0x50, 0x01, 0, 0, 0, 0, 0, 0, 1, 1];
+            let mut xu = vec![29, 0x24, 0x06, 10];
+            xu.extend_from_slice(&crate::uvc_descriptor::MS_CAMERA_CONTROL_XU);
+            let bm = (1u32 << (crate::uvc_descriptor::MSXU_FACE_AUTHENTICATION - 1))
+                | (1u32 << (crate::uvc_descriptor::MSXU_METADATA - 1));
+            xu.extend_from_slice(&[2, 1, 1, 4]);
+            xu.extend_from_slice(&bm.to_le_bytes());
+            xu.push(0);
+            let vc_total = (vc_hdr.len() + xu.len()) as u16;
+            vc_hdr[5..7].copy_from_slice(&vc_total.to_le_bytes());
+            let mut body = vec![
+                8, 0x0b, 0, 2, 0x0e, 0x03, 0, 0, // IAD
+                9, 0x04, 0, 0, 0, 0x0e, 0x01, 0, 0, // VC interface 0
+            ];
+            body.extend_from_slice(&vc_hdr);
+            body.extend_from_slice(&xu);
+            body.extend_from_slice(&[9, 0x04, 1, 0, 0, 0x0e, 0x02, 0, 0]); // VS interface 1
+            let cfg_total = (9 + body.len()) as u16;
+            let mut raw = vec![
+                18,
+                0x01,
+                0x00,
+                0x02,
+                0xef,
+                0x02,
+                0x01,
+                64,
+                0xf2,
+                0x04,
+                0xbf,
+                0xb6,
+                0x13,
+                0x00,
+                0,
+                0,
+                0,
+                1,
+                9,
+                0x02,
+                (cfg_total & 0xff) as u8,
+                (cfg_total >> 8) as u8,
+                2,
+                1,
+                0,
+                0x80,
+                250,
+            ];
+            raw.extend_from_slice(&body);
+            std::fs::write(usb_dev.join("descriptors"), raw).unwrap();
+            std::fs::write(usb_if.join("bInterfaceNumber"), "00\n").unwrap();
+            std::os::unix::fs::symlink(&drv_dir, usb_if.join("driver")).unwrap();
+            std::os::unix::fs::symlink(&usb_if, v4l_uvc.join("device")).unwrap();
+            std::os::unix::fs::symlink(&virt_dev, v4l_virt.join("device")).unwrap();
+
+            // Regular files (not V4L2 devices, cannot be opened as cameras).
+            std::fs::write(dev.join("video4"), b"").unwrap();
+            std::fs::write(dev.join("video9"), b"").unwrap();
+        });
+        let uvc_path = fixture.dev().join("video4").to_string_lossy().into_owned();
+        let virt_path = fixture.dev().join("video9").to_string_lossy().into_owned();
+        let scan = crate::NodeScan {
+            classified: Vec::new(),
+            other: Vec::new(),
+            mc_centric: Vec::new(),
+            unreadable: vec![
+                crate::Unreadable {
+                    path: uvc_path.clone(),
+                    at: crate::FailedAt::Open,
+                    errno: Some(libc::EACCES),
+                    holder: None,
+                },
+                crate::Unreadable {
+                    path: virt_path.clone(),
+                    at: crate::FailedAt::Open,
+                    errno: Some(libc::EACCES),
+                    holder: None,
+                },
+            ],
+            listing_error: None,
+        };
+        let entries = node_entries(&scan, &[]);
+        let uvc_entry = entries
+            .iter()
+            .find(|e| e.node.as_deref() == Some(uvc_path.as_str()))
+            .expect("uvc unreadable entry");
+        assert_eq!(uvc_entry.class, CensusClass::UnreadableNode);
+        assert_eq!(
+            uvc_entry.evidence[0], "USB rev 0.13, UVC 1.50",
+            "unreadable USB uvcvideo node must attach sysfs UVC evidence without opening device: {:?}",
+            uvc_entry.evidence
+        );
+        assert_eq!(
+            uvc_entry.evidence[1], "MS-XU unit 10: face-auth, metadata",
+            "{:?}",
+            uvc_entry.evidence
+        );
+        assert_eq!(
+            uvc_entry.evidence.last().unwrap(),
+            &scan.unreadable[0].cause()
+        );
+
+        let virt_entry = entries
+            .iter()
+            .find(|e| e.node.as_deref() == Some(virt_path.as_str()))
+            .expect("virtual unreadable entry");
+        assert_eq!(virt_entry.class, CensusClass::UnreadableNode);
+        assert_eq!(virt_entry.evidence, vec![scan.unreadable[1].cause()]);
     }
 }

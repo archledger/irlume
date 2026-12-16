@@ -2233,8 +2233,7 @@ mod tests {
     #[test]
     fn schema_6_projection_participates_in_backpressure_while_schema_5_omits() {
         use irlume_common::diagnostics::{
-            CameraRoleLabel, RateEvidenceDecision, V5_TRACE_SCHEMA_VERSION,
-            V6_TRACE_SCHEMA_VERSION,
+            CameraRoleLabel, RateEvidenceDecision, V5_TRACE_SCHEMA_VERSION, V6_TRACE_SCHEMA_VERSION,
         };
         let parked_event = TraceEventKind::RateEvidence {
             role: CameraRoleLabel::Ir,

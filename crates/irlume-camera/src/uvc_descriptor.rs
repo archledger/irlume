@@ -1179,7 +1179,8 @@ pub(crate) fn uvc_descriptor_summary_from_identity(
 pub(crate) fn uvc_descriptor_summary_for_node(video_device: &str) -> Option<UvcDescriptorSummary> {
     let iface_dir = interface_dir(video_device).ok()?;
     let dev_dir = ancestor_with(&iface_dir, "descriptors")?;
-    let (raw, configuration, vc_interface) = raw_descriptors_from_dirs(&iface_dir, &dev_dir).ok()?;
+    let (raw, configuration, vc_interface) =
+        raw_descriptors_from_dirs(&iface_dir, &dev_dir).ok()?;
     let view = active_descriptor_view(&raw, configuration)?;
     parse_uvc_descriptor_summary(&view, vc_interface)
 }
@@ -4039,7 +4040,10 @@ mod tests {
                 }),
             }
         );
-        assert_eq!(summary.ms_xu.unwrap().controls_label(), "face-auth, metadata");
+        assert_eq!(
+            summary.ms_xu.unwrap().controls_label(),
+            "face-auth, metadata"
+        );
 
         // RGB interface without MS-XU keeps bcd_device and bcd_uvc
         let rgb_desc = build_uvc_summary_blob(0x0317, 0, Some(0x0100), &[]);
@@ -4113,7 +4117,10 @@ mod tests {
         // duplicate target VC alt 0, duplicate VC_HEADER)
         let valid = build_uvc_summary_blob(0x0013, 0, Some(0x0150), &[]);
         assert_eq!(parse_uvc_descriptor_summary(&valid[..17], 0), None);
-        assert_eq!(parse_uvc_descriptor_summary(&valid[..valid.len() - 1], 0), None);
+        assert_eq!(
+            parse_uvc_descriptor_summary(&valid[..valid.len() - 1], 0),
+            None
+        );
 
         let mut zero_len = valid.clone();
         zero_len.extend_from_slice(&[0, DESC_INTERFACE]);
@@ -4149,7 +4156,21 @@ mod tests {
             0x0013,
             0,
             Some(0x0150),
-            &[13, DESC_CS_INTERFACE, SUBTYPE_VC_HEADER, 0x50, 0x01, 13, 0, 0, 0, 0, 0, 1, 1],
+            &[
+                13,
+                DESC_CS_INTERFACE,
+                SUBTYPE_VC_HEADER,
+                0x50,
+                0x01,
+                13,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                1,
+            ],
         );
         assert_eq!(parse_uvc_descriptor_summary(&dup_hdr, 0), None);
     }

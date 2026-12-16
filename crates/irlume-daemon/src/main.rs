@@ -26312,11 +26312,7 @@ mod tests {
 
         // Prose Error without decided/timeout when client abandoned in-flight -> Cancelled.
         assert_eq!(
-            categorical_outcome_for(
-                &Response::Error("enroll interrupted".into()),
-                None,
-                true,
-            ),
+            categorical_outcome_for(&Response::Error("enroll interrupted".into()), None, true,),
             CategoricalOutcome::Cancelled
         );
 
@@ -26369,7 +26365,11 @@ mod tests {
             cause,
         };
         assert_eq!(
-            categorical_outcome_for(&identified(None, Some(OutcomeCause::Cancelled)), None, false),
+            categorical_outcome_for(
+                &identified(None, Some(OutcomeCause::Cancelled)),
+                None,
+                false
+            ),
             CategoricalOutcome::Cancelled
         );
         assert_eq!(
@@ -26396,7 +26396,14 @@ mod tests {
         // SupportProbe: Failed + abandoned or Cancelled -> Cancelled; Captured/Unavailable preserved.
         let probe = |outcome| {
             Response::SupportProbe(Box::new(SupportProbeResult {
-                snapshot: SupportSnapshot::bounded(0, 60_000, None, Vec::new(), Vec::new(), Vec::new()),
+                snapshot: SupportSnapshot::bounded(
+                    0,
+                    60_000,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
                 schedule: CaptureSchedule::Sequential,
                 source: CaptureScheduleSource::SequentialDefault,
                 outcome,

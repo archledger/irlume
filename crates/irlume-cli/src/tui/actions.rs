@@ -191,11 +191,19 @@ pub(super) fn matching(query: &str) -> Vec<&'static Action> {
         .collect()
 }
 
+/// Terminal verdict summarized for the TUI without rendering raw daemon prose
+/// or similarity scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AuthTestOutcome {
+    pub granted: bool,
+    pub message: &'static str,
+}
+
 /// Summarize the current CLI's terminal event. Keep its session lock, request
 /// validation and single-capture semantics; never display arbitrary error prose.
 pub(super) fn auth_test_feedback(
     output: std::io::Result<std::process::Output>,
-) -> Result<bool, &'static str> {
+) -> Result<AuthTestOutcome, &'static str> {
     let output = output.map_err(|_| "Could not start the authentication test.")?;
     let last = std::str::from_utf8(&output.stdout)
         .ok()
@@ -207,9 +215,31 @@ pub(super) fn auth_test_feedback(
         return Err("Authentication test returned an unexpected result.");
     }
     if output.status.success() && event["terminal"] == true && event["event"] == "result" {
-        return event["data"]["granted"]
+        let granted = event["data"]["granted"]
             .as_bool()
-            .ok_or("Authentication test returned an incomplete result.");
+            .ok_or("Authentication test returned an incomplete result.")?;
+        let message = if granted {
+            match event["data"]["tier"].as_str() {
+                Some("convenience") => {
+                    "Screen-unlock face test succeeded (RGB-only convenience tier; login, sudo, and app prompts still use your password)."
+                }
+                _ => "Face authentication succeeded.",
+            }
+        } else {
+            match event["data"]["refusal"].as_str() {
+                Some("policy") => {
+                    "Face authentication is blocked by policy (check unlock method, retry limit, or restart irlumed after an upgrade)."
+                }
+                Some("not-live") => {
+                    "Face authentication did not pass liveness. Look at the camera in clear light and retry."
+                }
+                Some("no-match") => {
+                    "Face was detected, but it did not match this account. You can retry the test."
+                }
+                _ => "Face authentication did not succeed. You can retry the test.",
+            }
+        };
+        return Ok(AuthTestOutcome { granted, message });
     }
     if !output.status.success() && (event["terminal"] == true || event["ok"] == false) {
         return Err(match event["error"]["code"].as_str() {
@@ -219,6 +249,12 @@ pub(super) fn auth_test_feedback(
             }
             Some("daemon-unavailable") => {
                 "Could not reach Irlume. Check the daemon status and retry."
+            }
+            Some("not-authorized") => {
+                "You are not authorized to run this authentication test from this session."
+            }
+            Some("deadline-expired") => {
+                "Authentication test timed out before a face was verified. Look at the camera and retry."
             }
             _ => "Authentication test failed. Check Irlume diagnostics for details.",
         });
@@ -274,11 +310,22 @@ mod auth_feedback_tests {
     #[test]
     fn auth_feedback_distinguishes_denial_and_grant_and_requires_completion() {
         for granted in [true, false] {
-            let event = serde_json::json!({"command":"auth.test","terminal":true,"event":"result","data":{
+            // Accepts both legacy `"refusal": null` and omitted `"refusal"`.
+            let legacy = serde_json::json!({"command":"auth.test","terminal":true,"event":"result","data":{
                 "granted":granted,"live":true,"reason":"private fixture","refusal":null
             }});
-            assert_eq!(auth_test_feedback(output(0, event.clone())), Ok(granted));
-            assert!(auth_test_feedback(output(1, event)).is_err());
+            let outcome = auth_test_feedback(output(0, legacy.clone())).unwrap();
+            assert_eq!(outcome.granted, granted);
+            assert!(!outcome.message.contains("private fixture"));
+            assert!(auth_test_feedback(output(1, legacy)).is_err());
+
+            let omitted = serde_json::json!({"command":"auth.test","terminal":true,"event":"result","data":{
+                "granted":granted,"live":true,"reason":"granted"
+            }});
+            assert_eq!(
+                auth_test_feedback(output(0, omitted)).unwrap().granted,
+                granted
+            );
         }
         assert!(auth_test_feedback(output(
             0,
@@ -290,5 +337,74 @@ mod auth_feedback_tests {
             serde_json::json!({"command":"auth.test","terminal":true,"event":"result","data":{}})
         ))
         .is_err());
+    }
+
+    #[test]
+    fn auth_feedback_reports_tier_scope_and_refusal_reasons() {
+        let result_event = |data| serde_json::json!({"command":"auth.test","terminal":true,"event":"result","data":data});
+        let secure = auth_test_feedback(output(
+            0,
+            result_event(serde_json::json!({
+                "granted": true, "live": true, "reason": "granted", "tier": "secure"
+            })),
+        ))
+        .unwrap();
+        assert!(secure.granted);
+        assert_eq!(secure.message, "Face authentication succeeded.");
+
+        let convenience = auth_test_feedback(output(
+            0,
+            result_event(serde_json::json!({
+                "granted": true, "live": true, "reason": "granted", "tier": "convenience"
+            })),
+        ))
+        .unwrap();
+        assert!(convenience.granted);
+        assert!(convenience.message.contains("Screen-unlock"));
+        assert!(convenience.message.contains("RGB-only"));
+        assert!(convenience.message.contains("password"));
+
+        let policy = auth_test_feedback(output(
+            0,
+            result_event(serde_json::json!({
+                "granted": false, "live": false, "reason": "not-live", "refusal": "policy"
+            })),
+        ))
+        .unwrap();
+        assert!(!policy.granted);
+        assert!(policy.message.contains("blocked by policy"));
+        assert!(!policy.message.contains("retry the test"));
+
+        let not_live = auth_test_feedback(output(
+            0,
+            result_event(serde_json::json!({
+                "granted": false, "live": false, "reason": "not-live", "refusal": "not-live"
+            })),
+        ))
+        .unwrap();
+        assert!(!not_live.granted);
+        assert!(not_live.message.contains("liveness"));
+
+        let no_match = auth_test_feedback(output(
+            0,
+            result_event(serde_json::json!({
+                "granted": false, "live": true, "reason": "no-match", "refusal": "no-match"
+            })),
+        ))
+        .unwrap();
+        assert!(!no_match.granted);
+        assert!(no_match.message.contains("did not match"));
+
+        let err_event = |code| {
+            serde_json::json!({"command":"auth.test","terminal":true,"event":"error","error":{
+                "code": code, "retryable": false
+            }})
+        };
+        assert!(auth_test_feedback(output(1, err_event("not-authorized")))
+            .unwrap_err()
+            .contains("not authorized"));
+        assert!(auth_test_feedback(output(1, err_event("deadline-expired")))
+            .unwrap_err()
+            .contains("timed out"));
     }
 }

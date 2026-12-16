@@ -199,6 +199,7 @@ fn cosmic_face_denial_consumes_choice_before_fresh_password() {
                 declined_by_gesture: false,
                 situation: String::new(),
                 cause: None,
+                tier: None,
             },
             _ => panic!("unexpected request"),
         });

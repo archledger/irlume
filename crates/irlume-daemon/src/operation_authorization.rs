@@ -75,6 +75,7 @@ fn approval_operation(req: &Request) -> Option<(&'static str, &'static str)> {
         // posture is AddsTrust never belongs here; the request catalog walk
         // in main.rs tests fails if one does.
         Request::Authenticate { .. }
+        | Request::VerifyTest { .. }
         | Request::Identify
         | Request::SetCameras { .. }
         | Request::SetCamerasIfCurrent { .. }

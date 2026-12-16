@@ -614,7 +614,7 @@ daemon's recent events (`30s`, `10m`, `1h`; default 10 minutes, at most 30).
 | `unsupported-contract` | The engine does not implement the requested contract. Refused before any side effect. Exits 2. | no |
 | `daemon-unavailable` | The daemon could not be reached. | yes |
 | `not-authorized` | The caller may not act on the named account. From `auth test`, it can also mean the calling account does not hold the active local session on a seat, which a request that turns the camera on needs unless it comes from root. | no |
-| `operation-failed` | The engine could not carry out a well-formed request. | no, except for a pre-empted operation and for IR frames no illumination record named, which a camera stream that has just opened can produce once ([ADR-0032](https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0032-cross-device-pairing-by-administrator-pin.md), amendment 2026-10-18) |
+| `operation-failed` | The engine could not carry out a well-formed request. | no, except when the daemon is still starting, when internal camera-queue contention defers a self-test to an authentication (ADR-0046), for a pre-empted operation, and for IR frames no illumination record named, which a camera stream that has just opened can produce once ([ADR-0032](https://github.com/archledger/irlume/blob/main/docs/architecture/adr/0032-cross-device-pairing-by-administrator-pin.md), amendment 2026-10-18) |
 | `camera-busy` | The camera driver reported contention. Close apps using the camera, then retry. Auth tests include a fixed human-readable `message`. | yes |
 | `deadline-expired` | The authentication window elapsed before a decision; the attempt ended without a verdict. Not retryable as this transaction; a fresh attempt starts a new window. | no |
 | `protocol-error` | The daemon replied with something this command did not expect. | no |
@@ -703,20 +703,36 @@ and `live`. It is never derived from daemon wording, so a reworded message is no
 a breaking change.
 
 `reason` cannot express a refusal that never looked at a face. The configured
-method being fingerprint, the RGB-only convenience tier, the opt-in biopolicy
-gate and the rate limiter all answer `granted: false, live: false`, and `reason`
-reports every one of them as `not-live`: a face looked fake when none was
-examined. `refusal` carries that distinction and is absent when granted:
+method being fingerprint, the rate limiter, a configuration error, or an older
+daemon's convenience-tier/biopolicy gate all answer `granted: false, live: false`,
+and `reason` reports every one of them as `not-live`: a face looked fake when
+none was examined. `refusal` carries that distinction and is absent when
+granted:
 
 | `refusal` | what happened |
 | --- | --- |
-| `policy` | refused before any capture: the configured method, the tier, the biopolicy gate, or the rate limiter |
+| `policy` | refused before any capture: the configured method is fingerprint, the caller is rate-limited, policy configuration failed, or an older daemon refused the request before `Request::VerifyTest` |
 | `declined` | legacy daemon cancellation; current daemons do not emit this value |
 | `no-match` | a live face that did not match the enrolment |
 | `not-live` | the liveness gate refused the capture |
 
 `reason` keeps its three values and its meaning, so a consumer written before
 `refusal` existed reads exactly what it read before.
+
+`auth test` runs through `Request::VerifyTest` (ADR-0046), which automatically
+exercises the verification pipeline for the active camera's hardware tier
+(cross-spectrum RGB+IR, experimental IR-only, or RGB-only screen-unlock
+verification) without loosening PAM's fail-closed `Request::Authenticate`
+gates. When a camera route was evaluated, `result.data` also carries an
+optional `tier` field:
+
+| `tier` | what was evaluated |
+| --- | --- |
+| `secure` | IR-verified route (RGB+IR or experimental IR-only) |
+| `convenience` | RGB-only screen-unlock route (login, sudo, and app prompts still use the password) |
+
+`tier` is absent on pre-camera refusals (such as policy refusals or unenrolled
+accounts) and when talking to an older daemon.
 
 **The match score is not reported.** A caller that can read a continuous score
 can hill-climb against it, adjusting a presentation until it crosses the
@@ -732,11 +748,13 @@ read `granted` for that. A refusal before the stream begins is reported as a
 single document with the usual error codes and exit 2, not as a stream. A
 failure once the stream has started is a terminal `error` event and exit 1.
 
-Naming an account the caller may not act on is one such failure, and it reports
-`operation-failed` rather than `not-authorized`. That flattening is deliberate:
-distinguishing the two would answer "does this account exist and is it enrolled"
-for any local process, and the engine already refuses to let one account's face
-be tested against another's enrolment for the same reason.
+Naming an account the caller may not act on, or invoking from a non-root
+session that does not hold an active local seat, reports `not-authorized` as a
+terminal `error` event before the enrollment store is consulted. That
+flattening is deliberate: distinguishing a nonexistent or unenrolled account
+from an unauthorized one would answer "does this account exist and is it
+enrolled" for any local process, and the engine already refuses to let one
+account's face be tested against another's enrolment for the same reason.
 
 One session per user runs at a time. A second concurrent invocation is refused
 with `session-busy`, which is retryable. The session lock is

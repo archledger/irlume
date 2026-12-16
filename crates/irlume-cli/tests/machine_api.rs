@@ -1072,10 +1072,10 @@ fn auth_guidance_stream_accepts_legacy_and_guided_daemons() {
                 assert_eq!(output.status.code(), Some(i32::from(unexpected.is_some())));
                 let req = req.unwrap();
                 assert_eq!(
-                    req["Authenticate"].get("guidance"),
+                    req["VerifyTest"].get("guidance"),
                     flag.then_some(&Value::Bool(true))
                 );
-                assert_eq!(req["Authenticate"]["service"], Value::Null);
+                assert!(req["VerifyTest"].get("service").is_none());
                 assert!(listener.accept().is_err());
                 output
             });
@@ -1190,9 +1190,9 @@ fn auth_camera_busy_is_typed_retryable_and_does_not_repeat_capture() {
         assert!(!serde_json::to_string(&events)
             .unwrap()
             .contains("private fixture"));
-        assert_eq!(request["Authenticate"]["structured_errors"], true);
-        assert_eq!(request["Authenticate"]["user"], "root");
-        assert!(request["Authenticate"]["service"].is_null());
+        assert_eq!(request["VerifyTest"]["structured_errors"], true);
+        assert_eq!(request["VerifyTest"]["user"], "root");
+        assert!(request["VerifyTest"].get("service").is_none());
     }
 }
 
@@ -1381,4 +1381,121 @@ fn status_uses_one_health_and_cheap_old_daemon_fallback() {
             "ListProfiles"
         ]
     );
+}
+
+#[test]
+fn auth_test_streams_tier_omits_refusal_on_grant_and_falls_back_on_old_daemon() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let runtime_dir =
+        std::env::temp_dir().join(format!("irlume-auth-test-rt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Case 1: modern daemon answers VerifyTest with tier="convenience" and granted=true.
+    let sock1 = runtime_dir.join("modern.sock");
+    let listener1 = UnixListener::bind(&sock1).unwrap();
+    let server1 = std::thread::spawn(move || {
+        let (mut stream, _) = listener1.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert!(
+            req.get("VerifyTest").is_some(),
+            "must send VerifyTest: {req}"
+        );
+        stream
+            .write_all(
+                b"{\"AuthResult\":{\"granted\":true,\"score\":0.95,\"live\":true,\"reason\":\"match (rgb)\",\"tier\":\"convenience\"}}\n",
+            )
+            .unwrap();
+    });
+    let out1 = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["auth", "test", "--events=jsonl"])
+        .env("IRLUME_SOCKET", &sock1)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .output()
+        .unwrap();
+    server1.join().unwrap();
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let lines1: Vec<Value> = String::from_utf8(out1.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let terminal1 = lines1.last().unwrap();
+    assert_eq!(terminal1["event"], "result");
+    assert_eq!(terminal1["terminal"], true);
+    assert_eq!(
+        terminal1["data"],
+        serde_json::json!({
+            "granted": true,
+            "live": true,
+            "reason": "granted",
+            "tier": "convenience",
+        })
+    );
+    assert!(terminal1["data"].get("refusal").is_none());
+
+    // Case 2: older daemon rejects VerifyTest with Error("bad request") and accepts Authenticate.
+    let sock2 = runtime_dir.join("legacy.sock");
+    let listener2 = UnixListener::bind(&sock2).unwrap();
+    let server2 = std::thread::spawn(move || {
+        let (mut first, _) = listener2.accept().unwrap();
+        let mut line1 = String::new();
+        BufReader::new(&first).read_line(&mut line1).unwrap();
+        let req1: Value = serde_json::from_str(&line1).unwrap();
+        assert!(req1.get("VerifyTest").is_some());
+        first.write_all(b"{\"Error\":\"bad request\"}\n").unwrap();
+
+        let (mut second, _) = listener2.accept().unwrap();
+        let mut line2 = String::new();
+        BufReader::new(&second).read_line(&mut line2).unwrap();
+        let req2: Value = serde_json::from_str(&line2).unwrap();
+        assert!(
+            req2.get("Authenticate").is_some(),
+            "must fall back to Authenticate: {req2}"
+        );
+        second
+            .write_all(
+                b"{\"AuthResult\":{\"granted\":true,\"score\":0.91,\"live\":true,\"reason\":\"match\"}}\n",
+            )
+            .unwrap();
+    });
+    let out2 = Command::new(env!("CARGO_BIN_EXE_irlume"))
+        .args(["auth", "test", "--events=jsonl"])
+        .env("IRLUME_SOCKET", &sock2)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .output()
+        .unwrap();
+    server2.join().unwrap();
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    assert!(
+        out2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let lines2: Vec<Value> = String::from_utf8(out2.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let terminal2 = lines2.last().unwrap();
+    assert_eq!(
+        terminal2["data"],
+        serde_json::json!({
+            "granted": true,
+            "live": true,
+            "reason": "granted",
+        })
+    );
+    assert!(terminal2["data"].get("refusal").is_none());
+    assert!(terminal2["data"].get("tier").is_none());
 }

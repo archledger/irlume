@@ -734,6 +734,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         intent_confirmation: Option<IntentAttestation>,
     },
+    /// Self-test face verification against `user`, matching the active camera's
+    /// hardware tier (ADR-0046). Never called by PAM and never releases
+    /// credentials. Privilege: root or `user` themselves, with an active local
+    /// seat required for non-root peers. Older daemons answer
+    /// `Error("bad request")`.
+    VerifyTest {
+        /// Allow advisory progress during verification. Older daemons reject
+        /// `VerifyTest` with `Error("bad request")`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guidance: bool,
+        /// Opt in to typed hardware and posture errors.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        structured_errors: bool,
+        user: String,
+    },
     /// Enrol a (possibly named) profile for `user`. PRIVILEGED: the daemon must
     /// verify via SO_PEERCRED that the caller is root or `user` themselves.
     /// `reset` (default false) replaces profiles and the camera binding only
@@ -2049,6 +2064,20 @@ pub enum AuthGuidance {
     Clear,
 }
 
+/// Assurance tier that produced a camera-evaluated authentication verdict
+/// (ADR-0046).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthTier {
+    /// IR-verified (cross-spectrum RGB+IR or experimental IR-only).
+    Secure,
+    /// RGB-only convenience tier (screen-unlock verification pipeline).
+    Convenience,
+    /// Forward-compatibility fallback for future daemon values.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Daemon response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Response {
@@ -2131,6 +2160,10 @@ pub enum Response {
         /// empty. Absent on a grant and from an older daemon.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<OutcomeCause>,
+        /// Assurance tier that evaluated the camera route (ADR-0046). Absent
+        /// on pre-camera refusals and from older daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<AuthTier>,
     },
     Profiles(Vec<String>),
     /// Answer to [`Request::ListCameras`]: every physical camera exposing an
@@ -3714,6 +3747,7 @@ mod tests {
             refused_by_policy: false,
             situation: "too far".into(),
             cause: None,
+            tier: None,
         };
         let mut v = serde_json::to_value(&full).expect("serialize");
         let obj = v
@@ -4126,6 +4160,7 @@ mod tests {
             declined_by_gesture: false,
             situation: String::new(),
             cause: Some(OutcomeCause::RetryThrottled),
+            tier: None,
         })
         .unwrap();
         assert_eq!(modern["AuthResult"]["cause"], "retry-throttled");
@@ -4138,6 +4173,7 @@ mod tests {
             declined_by_gesture: false,
             situation: String::new(),
             cause: None,
+            tier: None,
         })
         .unwrap();
         assert!(
@@ -4846,6 +4882,119 @@ mod live_status_request_tests {
                 assert_eq!(emit_record_path.as_deref(), Some("/tmp/evidence.json"));
             }
             other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_test_wire_shape_omits_false_flags_and_is_unknown_to_legacy_decoders() {
+        let minimal = super::Request::VerifyTest {
+            guidance: false,
+            structured_errors: false,
+            user: "alice".into(),
+        };
+        let minimal_wire = serde_json::to_string(&minimal).expect("serialize minimal VerifyTest");
+        assert_eq!(minimal_wire, r#"{"VerifyTest":{"user":"alice"}}"#);
+        let decoded_minimal: super::Request =
+            serde_json::from_str(&minimal_wire).expect("deserialize minimal VerifyTest");
+        assert!(matches!(
+            decoded_minimal,
+            super::Request::VerifyTest {
+                guidance: false,
+                structured_errors: false,
+                ref user,
+            } if user == "alice"
+        ));
+
+        let full = super::Request::VerifyTest {
+            guidance: true,
+            structured_errors: true,
+            user: "alice".into(),
+        };
+        let full_wire = serde_json::to_string(&full).expect("serialize full VerifyTest");
+        assert_eq!(
+            full_wire,
+            r#"{"VerifyTest":{"guidance":true,"structured_errors":true,"user":"alice"}}"#
+        );
+        let decoded_full: super::Request =
+            serde_json::from_str(&full_wire).expect("deserialize full VerifyTest");
+        assert!(matches!(
+            decoded_full,
+            super::Request::VerifyTest {
+                guidance: true,
+                structured_errors: true,
+                ref user,
+            } if user == "alice"
+        ));
+
+        #[derive(serde::Deserialize)]
+        enum OlderDaemonRequest {
+            Authenticate {
+                #[serde(rename = "user")]
+                _user: String,
+            },
+        }
+        assert!(
+            serde_json::from_str::<OlderDaemonRequest>(&full_wire).is_err(),
+            "older daemons must reject VerifyTest as an unknown variant"
+        );
+    }
+
+    #[test]
+    fn auth_result_tier_is_additive_and_unknown_tier_decodes_safely() {
+        let legacy = r#"{"AuthResult":{"granted":true,"score":0.9,"live":true,"reason":"ok"}}"#;
+        match serde_json::from_str::<super::Response>(legacy).expect("legacy AuthResult parses") {
+            super::Response::AuthResult { tier, .. } => assert_eq!(tier, None),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let no_tier = serde_json::to_value(super::Response::AuthResult {
+            granted: false,
+            score: 0.0,
+            live: false,
+            reason: "policy".into(),
+            refused_by_policy: true,
+            declined_by_gesture: false,
+            situation: String::new(),
+            cause: Some(super::OutcomeCause::Policy),
+            tier: None,
+        })
+        .expect("serialize no-tier AuthResult");
+        assert!(
+            no_tier["AuthResult"].get("tier").is_none(),
+            "tier: None must be omitted on the wire"
+        );
+
+        for (wire, want) in [
+            ("secure", super::AuthTier::Secure),
+            ("convenience", super::AuthTier::Convenience),
+        ] {
+            let encoded = serde_json::to_value(super::Response::AuthResult {
+                granted: true,
+                score: 0.9,
+                live: true,
+                reason: "match".into(),
+                refused_by_policy: false,
+                declined_by_gesture: false,
+                situation: String::new(),
+                cause: None,
+                tier: Some(want),
+            })
+            .expect("serialize tiered AuthResult");
+            assert_eq!(encoded["AuthResult"]["tier"], wire);
+            let round_trip: super::Response =
+                serde_json::from_value(encoded).expect("round-trip tiered AuthResult");
+            match round_trip {
+                super::Response::AuthResult { tier, .. } => assert_eq!(tier, Some(want)),
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+
+        let future = r#"{"AuthResult":{"granted":true,"score":0.9,"live":true,"reason":"ok","tier":"future-tier"}}"#;
+        match serde_json::from_str::<super::Response>(future).expect("future tier parses") {
+            super::Response::AuthResult { tier, .. } => {
+                assert_eq!(tier, Some(super::AuthTier::Unknown));
+            }
+            other => panic!("unexpected response: {other:?}"),
         }
     }
 }

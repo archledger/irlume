@@ -142,6 +142,45 @@ class ContractTests(unittest.TestCase):
                 self.assertIn("--json", argv)
                 self.assertIn(expected, {"usage-error", "unsupported-contract"})
 
+    def test_auth_test_result_tier_and_omitted_refusal(self):
+        validate, note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        self.assertIsNotNone(validate, note)
+        path = ROOT / "schemas/fixtures/v1/auth-test-events.ndjson"
+        template = json.loads(path.read_text().splitlines()[-1])
+        self.assertEqual(template["event"], "result")
+        self.assertTrue(template["terminal"])
+
+        for valid_data in [
+            {"granted": True, "live": True, "reason": "granted"},
+            {"granted": True, "live": True, "reason": "granted", "tier": "secure"},
+            {"granted": True, "live": True, "reason": "granted", "tier": "convenience"},
+            {"granted": False, "live": False, "reason": "not-live", "refusal": "policy"},
+            {
+                "granted": False,
+                "live": True,
+                "reason": "no-match",
+                "refusal": "no-match",
+                "tier": "convenience",
+            },
+        ]:
+            with self.subTest(valid=valid_data):
+                line = copy.deepcopy(template)
+                line["data"] = valid_data
+                self.assertEqual(validate(line, event=True), [])
+
+        for invalid_data in [
+            {"granted": True, "live": True, "reason": "granted", "refusal": None},
+            {"granted": True, "live": True, "reason": "granted", "tier": "unknown"},
+            {"granted": True, "live": True, "reason": "granted", "tier": None},
+            {"granted": True, "live": True, "reason": "granted", "score": 0.9},
+        ]:
+            with self.subTest(invalid=invalid_data):
+                line = copy.deepcopy(template)
+                line["data"] = invalid_data
+                self.assertTrue(validate(line, event=True))
+
 
 if __name__ == "__main__":
     unittest.main()

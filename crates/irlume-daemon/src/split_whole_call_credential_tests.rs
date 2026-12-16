@@ -145,6 +145,7 @@ mod credentials {
                                 shared_unlock: None,
                                 window,
                                 convenience: false,
+                                tier_selected: true,
                                 started,
                                 peer_uid: 0,
                             },

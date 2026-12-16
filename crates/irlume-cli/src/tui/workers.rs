@@ -1157,10 +1157,8 @@ impl App {
                             .args(&args)
                             .output(),
                     ) {
-                        Ok(true) => self.log('✓', "Face authentication succeeded."),
-                        Ok(false) => self.set_error(
-                            "Face authentication did not succeed. You can retry the test.",
-                        ),
+                        Ok(outcome) if outcome.granted => self.log('✓', outcome.message),
+                        Ok(outcome) => self.set_error(outcome.message),
                         Err(message) => self.set_error(message),
                     }
                 } else if invocation.action.root {

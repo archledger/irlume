@@ -1885,6 +1885,7 @@ fn early_refusal(refusal: EarlyRefusal, reason: impl Into<String>) -> Response {
         refused_by_policy: true,
         situation: String::new(),
         cause: Some(refusal.cause()),
+        tier: None,
     }
 }
 
@@ -4273,12 +4274,21 @@ fn dispatch_before_engine(req: Request, peer: &Peer) -> Response {
         // errors gets a retryable operational failure (the daemon is
         // unavailable, no face was tested); a legacy client gets the
         // refusal in the shape it decodes.
-        Request::Authenticate {
-            user,
-            service,
-            structured_errors,
-            ..
-        } => {
+        req @ (Request::Authenticate { .. } | Request::VerifyTest { .. }) => {
+            let (user, service, structured_errors) = match req {
+                Request::Authenticate {
+                    user,
+                    service,
+                    structured_errors,
+                    ..
+                } => (user, service, structured_errors),
+                Request::VerifyTest {
+                    user,
+                    structured_errors,
+                    ..
+                } => (user, None, structured_errors),
+                _ => unreachable!(),
+            };
             let uid = attempt_record::arrival_uid(&user, peer.uid);
             attempt_record::record_on_arrival(
                 user.clone(),
@@ -4612,11 +4622,22 @@ fn serve_peer_until(
                     service: None,
                     intent_confirmation: None,
                     ..
+                } | Request::VerifyTest { .. }
+            );
+            let structured_verify_test = matches!(
+                &req,
+                Request::VerifyTest {
+                    structured_errors: true,
+                    ..
                 }
             );
             let (reply, answer, mut wake) = worker_wait::channel(verification);
             if let Some(notification) = &mut wake {
-                if matches!(req, Request::Authenticate { guidance: true, .. }) {
+                if matches!(
+                    req,
+                    Request::Authenticate { guidance: true, .. }
+                        | Request::VerifyTest { guidance: true, .. }
+                ) {
                     notification.enable_guidance(&mut scope);
                 }
             }
@@ -4686,15 +4707,21 @@ fn serve_peer_until(
                 // time rather than costing a thread per attempt (#142).
                 record_refusal(peer.uid);
                 scope.finish(irlume_common::diagnostics::CategoricalOutcome::Unavailable);
+                let reply = if structured_verify_test {
+                    Response::OperationError {
+                        code: irlume_common::OperationErrorCode::OperationFailed,
+                        retryable: true,
+                        cause: Some(irlume_common::OutcomeCause::CameraUnavailable),
+                    }
+                } else {
+                    Response::Error(refusal.message().into())
+                };
                 if let Some(attempt) = refused_attempt {
                     // Contention is a failure to run, not a refusal of a face.
                     note_pre_camera_failure(irlume_common::OutcomeCause::CameraUnavailable);
-                    attempt.file(
-                        &Response::Error(refusal.message().into()),
-                        diagnostics::CaptureEvidence::NONE,
-                    );
+                    attempt.file(&reply, diagnostics::CaptureEvidence::NONE);
                 }
-                return respond(stream, &Response::Error(refusal.message().into()));
+                return respond(stream, &reply);
             }
             let deadline = std::time::Instant::now() + WORKER_REPLY_TIMEOUT;
             let result = if let Some(wake) = wake {
@@ -4719,9 +4746,12 @@ fn serve_peer_until(
             };
             if verification && matches!(*link.lock(), ClientState::Abandoned) {
                 // If the worker already took it, it alone files and finishes it.
-                if let Some(job) =
+                let withdrawn = if class == arbiter::Class::Auth {
                     arbiter.withdraw_auth(|job| std::sync::Arc::ptr_eq(&job.link, &link))
-                {
+                } else {
+                    arbiter.withdraw_camera(|job| std::sync::Arc::ptr_eq(&job.link, &link))
+                };
+                if let Some(job) = withdrawn {
                     note_queue_wait(&job.scope, job.enqueued_at);
                     file_queued_cancellation(job.attempt);
                     link.finish_activity();
@@ -4988,6 +5018,12 @@ fn posture(req: &Request) -> RequestPosture<'_> {
             privilege: RootOrTarget {
                 verb: "authenticate",
             },
+            user: Some(user.as_str()),
+            enrollment: Reads,
+            camera: Captures,
+        },
+        VerifyTest { user, .. } => RequestPosture {
+            privilege: RootOrTarget { verb: "verify" },
             user: Some(user.as_str()),
             enrollment: Reads,
             camera: Captures,
@@ -6323,6 +6359,10 @@ fn not_authorized(req: &Request, verb: &str, user: &str) -> Response {
         Request::Authenticate {
             structured_errors: true,
             ..
+        }
+        | Request::VerifyTest {
+            structured_errors: true,
+            ..
         } => Response::OperationError {
             code: irlume_common::OperationErrorCode::NotAuthorized,
             retryable: false,
@@ -6541,12 +6581,18 @@ fn camera_seat_gate(req: &Request, camera: CameraUse, peer: &Peer) -> Option<Res
         Request::Authenticate {
             structured_errors: true,
             ..
+        }
+        | Request::VerifyTest {
+            structured_errors: true,
+            ..
         } => Response::OperationError {
             code: irlume_common::OperationErrorCode::NotAuthorized,
             retryable: false,
             cause: Some(irlume_common::OutcomeCause::Policy),
         },
-        Request::Authenticate { .. } => early_refusal(EarlyRefusal::Policy, reason),
+        Request::Authenticate { .. } | Request::VerifyTest { .. } => {
+            early_refusal(EarlyRefusal::Policy, reason)
+        }
         _ => Response::Error(reason.into()),
     })
 }
@@ -6672,7 +6718,10 @@ fn refuse_moved_account(kind: &str, user: &str) -> Option<Response> {
 /// The reply to a request [`worker_account_uid`] refused: in the shape its
 /// client decodes, a policy refusal before any camera.
 fn held_account_refusal(req: &Request, error: &irlume_common::Error) -> Response {
-    if matches!(req, Request::Authenticate { .. }) {
+    if matches!(
+        req,
+        Request::Authenticate { .. } | Request::VerifyTest { .. }
+    ) {
         let reason = error.to_string();
         jout_notice!("irlumed: {}", journal_safe(&reason));
         return early_refusal(EarlyRefusal::Policy, reason);
@@ -7918,6 +7967,7 @@ fn diagnostic_operation_class(req: &Request) -> irlume_common::diagnostics::Oper
         // What it seals is decided only when it runs, so every one is
         // classed with the credential releases.
         Authenticate { .. }
+        | VerifyTest { .. }
         | UnsealPassword { .. }
         | UnsealKeyring { .. }
         | ReleaseTokenForDisarm { .. }
@@ -8832,6 +8882,11 @@ impl AttemptContext {
                 irlume_common::AttemptKind::Authenticate,
                 attempt_surface(uid, service.as_deref(), peer),
             ),
+            Request::VerifyTest { user, .. } => (
+                user.clone(),
+                irlume_common::AttemptKind::Authenticate,
+                irlume_common::AttemptSurface::Other,
+            ),
             Request::Identify | Request::IdentifyFor { .. } => {
                 // Root's account-less identify has no account to file under.
                 let name = identify_account(req, peer)?;
@@ -9112,6 +9167,10 @@ struct VerifyReplyInputs {
     shared_unlock: Option<std::sync::Arc<shared_unlock::Binding>>,
     window: irlume_auth::AuthenticationWindow,
     convenience: bool,
+    /// True once the active camera route's tier has been resolved (immediately
+    /// for fixed camera selection, or when the admission hook runs on
+    /// automatic selection).
+    tier_selected: bool,
     started: std::time::Instant,
     /// The requesting peer's uid: the reply's reason is given as
     /// [`reply_reason`] gives it to that peer.
@@ -9125,6 +9184,7 @@ fn request_label(req: &Request) -> &'static str {
         Request::BackendProfileMutation { .. } => "BackendProfileMutation",
         Request::DeleteAllFaceData { .. } => "DeleteAllFaceData",
         Request::Authenticate { .. } => "Authenticate",
+        Request::VerifyTest { .. } => "VerifyTest",
         Request::Enroll { .. } => "Enroll",
         Request::EnrollOn { .. } => "EnrollOn",
         Request::EnrollSplitOn { .. } => "EnrollSplitOn",
@@ -9212,6 +9272,7 @@ impl RequestFailureNote {
         if matches!(
             req,
             Request::Authenticate { .. }
+                | Request::VerifyTest { .. }
                 | Request::UnsealPassword { .. }
                 | Request::UnsealKeyring { .. }
                 | Request::Identify
@@ -9465,6 +9526,37 @@ fn no_decision_line(user: &str, error: &irlume_common::Error) -> String {
     )
 }
 
+/// Report the active assurance tier only on camera-evaluated verification
+/// verdicts (ADR-0046). Pre-camera refusals (unenrolled account, binding
+/// mismatch, missing IR-only prerequisites, un-admitted automatic routes)
+/// return `None` so callers never observe an unverified standing default.
+fn tier_for_outcome(
+    tier_selected: bool,
+    convenience: bool,
+    kind: irlume_auth::OutcomeKind,
+) -> Option<irlume_common::AuthTier> {
+    if !tier_selected {
+        return None;
+    }
+    match kind {
+        irlume_auth::OutcomeKind::Granted
+        | irlume_auth::OutcomeKind::NoFace
+        | irlume_auth::OutcomeKind::Uncertain
+        | irlume_auth::OutcomeKind::RgbPadPending
+        | irlume_auth::OutcomeKind::SpoofNoIrFace
+        | irlume_auth::OutcomeKind::Spoof
+        | irlume_auth::OutcomeKind::BelowThreshold
+        | irlume_auth::OutcomeKind::DeadlineExpired => Some(if convenience {
+            irlume_common::AuthTier::Convenience
+        } else {
+            irlume_common::AuthTier::Secure
+        }),
+        irlume_auth::OutcomeKind::SetupUnavailable
+        | irlume_auth::OutcomeKind::RuntimeUnavailable
+        | irlume_auth::OutcomeKind::OtherDeny => None,
+    }
+}
+
 /// The Authenticate arm's reply for an engine outcome: the completion and
 /// shared-unlock checks, journal line, response, and retry accounting, in the
 /// bounded order `bounded_face_response` enforces. Reads the engine only.
@@ -9481,6 +9573,7 @@ fn verify_reply(
         shared_unlock,
         window,
         convenience,
+        tier_selected,
         started,
         peer_uid,
     } = inputs;
@@ -9538,6 +9631,7 @@ fn verify_reply(
                 // ADR-0030 §5: the engine decided the cause where it built
                 // the outcome; the daemon passes it on, never derives it.
                 cause: o.cause,
+                tier: tier_for_outcome(tier_selected, convenience, o.kind),
             }
         },
         || {
@@ -10170,12 +10264,22 @@ fn dispatch_after_authorization(
                 Err(e) => Response::Error(e.to_string()),
             }
         }
-        Request::Authenticate {
-            user,
-            service,
-            structured_errors,
-            ..
-        } => {
+        req @ (Request::Authenticate { .. } | Request::VerifyTest { .. }) => {
+            let (user, service, structured_errors, enforce_service_policy, retry_label) = match req
+            {
+                Request::Authenticate {
+                    user,
+                    service,
+                    structured_errors,
+                    ..
+                } => (user, service, structured_errors, true, "Authenticate"),
+                Request::VerifyTest {
+                    user,
+                    structured_errors,
+                    ..
+                } => (user, None, structured_errors, false, "VerifyTest"),
+                _ => unreachable!(),
+            };
             // Root (PAM stacks) or the account owner only, from the posture
             // table. Without that gate any local peer could probe
             // Authenticate{other_user} and read the raw similarity score, a
@@ -10202,8 +10306,13 @@ fn dispatch_after_authorization(
             // match may ONLY satisfy a screen unlock; never login, elevation, or
             // a remote/unknown service (those keep the password). Always-on for
             // RGB-only hardware (independent of the opt-in biopolicy for IR boxes).
+            // VerifyTest (ADR-0046) skips only PAM service-class gating so self-tests
+            // exercise the active hardware tier's verification pipeline.
             let mut shared_unlock = None;
-            if !automatic && tier == irlume_core::biopolicy::Tier::Convenience {
+            if enforce_service_policy
+                && !automatic
+                && tier == irlume_core::biopolicy::Tier::Convenience
+            {
                 use irlume_core::biopolicy::{classify, OperationClass, SessionState};
                 let svc = service.as_deref().unwrap_or("");
                 // Runtime directories, lingering managers and somebody else's
@@ -10243,7 +10352,10 @@ fn dispatch_after_authorization(
             // hardware (mirrors the credential-release gate); else a face grant
             // for a Remote/Unknown service would bypass the "face never satisfies
             // remote" invariant. Off by default (behaviour unchanged).
-            if biopolicy_enforced() && tier != irlume_core::biopolicy::Tier::Convenience {
+            if enforce_service_policy
+                && biopolicy_enforced()
+                && tier != irlume_core::biopolicy::Tier::Convenience
+            {
                 use irlume_core::biopolicy::{classify, decide, Action, SessionState, Tier};
                 let svc = service.as_deref().unwrap_or("");
                 if decide(classify(svc, SessionState::Cold), Tier::Secure) == Action::Deny {
@@ -10276,7 +10388,7 @@ fn dispatch_after_authorization(
                 Err(reason) => {
                     journal_retry_refusal(
                         &format!("irlumed: face auth '{user}': "),
-                        "Authenticate",
+                        retry_label,
                         peer.uid,
                         &user,
                         reason,
@@ -10298,6 +10410,7 @@ fn dispatch_after_authorization(
                 shared_unlock: shared_unlock.clone(),
                 window,
                 convenience,
+                tier_selected: !automatic,
                 started: t,
                 peer_uid: peer.uid,
             }));
@@ -10320,7 +10433,8 @@ fn dispatch_after_authorization(
                     inputs.window = final_window;
                     inputs.convenience = face_tier(sensor_policy, selected.tier())
                         == irlume_core::biopolicy::Tier::Convenience;
-                    if automatic {
+                    inputs.tier_selected = true;
+                    if enforce_service_policy && automatic {
                         inputs.shared_unlock = admit_selected_verify(
                             selected,
                             &user,
@@ -12410,6 +12524,7 @@ mod tests {
                 // production `situation: String::new()` sites.
                 situation: String::from(""),
                 cause: None,
+                tier: None,
             },
             completion: None,
             filing: None,
@@ -15479,6 +15594,11 @@ mod tests {
             service: Some("kde".into()),
             intent_confirmation: None,
         },
+        VerifyTest => Request::VerifyTest {
+            guidance: false,
+            structured_errors: false,
+            user: u(),
+        },
         EnrollmentSession => Request::EnrollmentSession { user: u(), profile: None, scans: 10, improve: false, viewfinder: false },
         Enroll => Request::Enroll {
             user: u(),
@@ -15732,7 +15852,7 @@ mod tests {
     #[test]
     fn each_request_labels_itself_by_its_variant_name() {
         let samples = named_samples(SAMPLE_USER);
-        assert_eq!(samples.len(), 67, "one sample per Request variant");
+        assert_eq!(samples.len(), 68, "one sample per Request variant");
         for (name, req) in samples {
             assert_eq!(request_label(&req), name);
         }
@@ -15748,7 +15868,12 @@ mod tests {
             let note = RequestFailureNote::for_request(&req, 1000);
             let own = matches!(
                 name,
-                "Authenticate" | "UnsealPassword" | "UnsealKeyring" | "Identify" | "IdentifyFor"
+                "Authenticate"
+                    | "VerifyTest"
+                    | "UnsealPassword"
+                    | "UnsealKeyring"
+                    | "Identify"
+                    | "IdentifyFor"
             );
             assert_eq!(note.is_none(), own, "{name}");
             if let Some(note) = note {
@@ -16910,6 +17035,7 @@ mod tests {
                     refused_by_policy,
                     situation: _,
                     cause: Some(irlume_common::OutcomeCause::Policy),
+                    tier: None,
                 }) => {
                     assert!(!granted && !live && !declined_by_gesture);
                     assert_eq!(score, 0.0);
@@ -17112,6 +17238,7 @@ mod tests {
                 "SupportProbe",
                 "TuneCaptureMode",
                 "UnsealPassword",
+                "VerifyTest",
             ]
         );
         for req in request_samples() {
@@ -17258,7 +17385,10 @@ mod tests {
             };
             for req in &admitted {
                 let name = variant_name(req);
-                let authenticate = matches!(req, Request::Authenticate { .. });
+                let authenticate = matches!(
+                    req,
+                    Request::Authenticate { .. } | Request::VerifyTest { .. }
+                );
                 match (posture(req).camera, pregate(req, &owner)) {
                     (CameraUse::NoCapture, None) => {}
                     (
@@ -17282,27 +17412,33 @@ mod tests {
             }
             // A client that asked for typed errors gets the authorization
             // code with the policy cause.
-            let typed = pregate(
-                &Request::Authenticate {
+            for typed_req in [
+                Request::Authenticate {
                     guidance: false,
                     structured_errors: true,
                     user: user.into(),
                     service: Some("kde".into()),
                     intent_confirmation: None,
                 },
-                &owner,
-            );
-            assert!(
-                matches!(
-                    typed,
-                    Some(Response::OperationError {
-                        code: OperationErrorCode::NotAuthorized,
-                        retryable: false,
-                        cause: Some(OutcomeCause::Policy),
-                    })
-                ),
-                "{tag}: {typed:?}"
-            );
+                Request::VerifyTest {
+                    guidance: false,
+                    structured_errors: true,
+                    user: user.into(),
+                },
+            ] {
+                let typed = pregate(&typed_req, &owner);
+                assert!(
+                    matches!(
+                        typed,
+                        Some(Response::OperationError {
+                            code: OperationErrorCode::NotAuthorized,
+                            retryable: false,
+                            cause: Some(OutcomeCause::Policy),
+                        })
+                    ),
+                    "{tag}: {typed:?}"
+                );
+            }
             for req in request_samples_with_user(user) {
                 let refused = pregate(&req, &root);
                 assert!(
@@ -18887,6 +19023,7 @@ mod tests {
                     refused_by_policy: true,
                     situation: _,
                     cause: Some(irlume_common::OutcomeCause::Policy),
+                    tier: None,
                 } => {
                     assert_eq!(score, 0.0);
                     assert_eq!(
@@ -22816,6 +22953,7 @@ mod tests {
                 refused_by_policy,
                 situation: _,
                 cause,
+                tier: None,
             } => {
                 assert!(!granted && !live);
                 assert_eq!(score, 0.0);
@@ -23294,6 +23432,368 @@ mod tests {
                 }
                 other => panic!("convenience gate must deny {service}, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn verify_test_on_convenience_tier_reaches_engine_while_authenticate_stays_refused() {
+        let _g = env_lock();
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let mut e = engine();
+        let sb = sandbox("verify-test-conv");
+        let _ = &sb;
+        // VerifyTest skips only PAM service-class gating (ADR-0046), so on
+        // RGB-only Convenience Tier it reaches the engine rather than refusing
+        // with "face limited to screen unlock". Because the account is not
+        // enrolled, the engine refuses pre-camera and leaves tier absent.
+        match dispatch(
+            Request::VerifyTest {
+                guidance: false,
+                structured_errors: true,
+                user: user.clone(),
+            },
+            &peer(0),
+            &mut e,
+        ) {
+            Response::AuthResult {
+                granted,
+                live,
+                refused_by_policy,
+                reason,
+                tier,
+                ..
+            } => {
+                assert!(!granted && !live);
+                assert!(!refused_by_policy, "VerifyTest must reach engine: {reason}");
+                assert_eq!(reason, format!("'{user}' is not enrolled"));
+                assert_eq!(tier, None, "pre-camera refusal must omit tier");
+            }
+            other => panic!("expected AuthResult from VerifyTest, got {other:?}"),
+        }
+        // Authenticate with service=None and service=Some("sudo") must stay
+        // fail-closed by policy on Convenience Tier.
+        for (service, attestation) in [
+            (None, None),
+            (
+                Some("sudo".into()),
+                Some(IntentAttestation::PamConversation),
+            ),
+        ] {
+            match dispatch(
+                Request::Authenticate {
+                    guidance: false,
+                    structured_errors: true,
+                    user: user.clone(),
+                    service: service.clone(),
+                    intent_confirmation: attestation,
+                },
+                &peer(0),
+                &mut e,
+            ) {
+                Response::AuthResult {
+                    granted,
+                    live,
+                    refused_by_policy,
+                    tier,
+                    ..
+                } => {
+                    assert!(!granted && !live);
+                    assert!(
+                        refused_by_policy,
+                        "Authenticate({service:?}) must stay policy-refused"
+                    );
+                    assert_eq!(tier, None);
+                }
+                other => {
+                    panic!("expected policy refusal for Authenticate({service:?}), got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verify_test_under_biopolicy_reaches_engine_while_authenticate_none_stays_refused() {
+        let _g = env_lock();
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let mut e = engine();
+        let sb = sandbox("verify-test-biopolicy");
+        let cfg_dir = sb.dir.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        // IrOnlyExperimental resolves face_tier to Secure without physical IR hardware,
+        // exercising the opt-in biopolicy gate rather than the RGB-only convenience gate.
+        std::fs::write(
+            cfg_dir.join("settings.conf"),
+            "enforce_biopolicy=1\nface_sensor_policy=ir-only-experimental\n",
+        )
+        .unwrap();
+        let prev_cfg = std::env::var_os("IRLUME_CONFIG_DIR");
+        let prev_bio = std::env::var_os("IRLUME_ENFORCE_BIOPOLICY");
+        std::env::set_var("IRLUME_CONFIG_DIR", &cfg_dir);
+        std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY");
+
+        let auth_reply = dispatch(
+            Request::Authenticate {
+                guidance: false,
+                structured_errors: true,
+                user: user.clone(),
+                service: None,
+                intent_confirmation: None,
+            },
+            &peer(0),
+            &mut e,
+        );
+        let test_reply = dispatch(
+            Request::VerifyTest {
+                guidance: false,
+                structured_errors: true,
+                user: user.clone(),
+            },
+            &peer(0),
+            &mut e,
+        );
+
+        match prev_cfg {
+            Some(v) => std::env::set_var("IRLUME_CONFIG_DIR", v),
+            None => std::env::remove_var("IRLUME_CONFIG_DIR"),
+        }
+        match prev_bio {
+            Some(v) => std::env::set_var("IRLUME_ENFORCE_BIOPOLICY", v),
+            None => std::env::remove_var("IRLUME_ENFORCE_BIOPOLICY"),
+        }
+
+        match auth_reply {
+            Response::AuthResult {
+                granted,
+                refused_by_policy,
+                reason,
+                tier,
+                ..
+            } => {
+                assert!(!granted && refused_by_policy);
+                assert!(reason.contains("biopolicy"), "unexpected reason: {reason}");
+                assert_eq!(tier, None);
+            }
+            other => panic!("Authenticate(None) must stay biopolicy-refused, got {other:?}"),
+        }
+        match test_reply {
+            Response::AuthResult {
+                granted,
+                refused_by_policy,
+                tier,
+                ..
+            } => {
+                assert!(!granted);
+                assert!(
+                    !refused_by_policy,
+                    "VerifyTest must not be blocked by PAM biopolicy"
+                );
+                assert_eq!(tier, None, "pre-camera refusal must omit tier");
+            }
+            other => panic!("VerifyTest under biopolicy must reach engine, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_test_respects_fingerprint_only_method() {
+        let _g = env_lock();
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let mut e = engine();
+        let sb = sandbox("verify-test-fp-only");
+        let method_path = sb.dir.join("method");
+        std::fs::write(&method_path, "fingerprint\n").unwrap();
+        let prev = std::env::var_os("IRLUME_METHOD_CONF");
+        std::env::set_var("IRLUME_METHOD_CONF", &method_path);
+
+        let reply = dispatch(
+            Request::VerifyTest {
+                guidance: false,
+                structured_errors: true,
+                user,
+            },
+            &peer(0),
+            &mut e,
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_METHOD_CONF", v),
+            None => std::env::remove_var("IRLUME_METHOD_CONF"),
+        }
+        match reply {
+            Response::AuthResult {
+                granted,
+                live,
+                refused_by_policy,
+                tier,
+                cause,
+                ..
+            } => {
+                assert!(!granted && !live && refused_by_policy);
+                assert_eq!(cause, Some(irlume_common::OutcomeCause::MethodNotAvailable));
+                assert_eq!(tier, None);
+            }
+            other => panic!("fingerprint-only must refuse VerifyTest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verify_test_refuses_other_user_with_structured_not_authorized() {
+        let _g = env_lock();
+        let req = Request::VerifyTest {
+            guidance: false,
+            structured_errors: true,
+            user: "root".into(),
+        };
+        let reply = pregate(&req, &peer(NOBODY));
+        assert!(
+            matches!(
+                reply,
+                Some(Response::OperationError {
+                    code: irlume_common::OperationErrorCode::NotAuthorized,
+                    retryable: false,
+                    cause: Some(irlume_common::OutcomeCause::Policy),
+                })
+            ),
+            "unexpected pregate reply: {reply:?}"
+        );
+    }
+
+    #[test]
+    fn verify_test_refused_by_arbiter_returns_retryable_operation_failed() {
+        let _g = env_lock();
+        let sb = sandbox("verify-test-arbiter");
+        let _ = &sb;
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let arbiter = std::sync::Arc::new(arbiter::Arbiter::<Queued>::new());
+        let diagnostic_state = diagnostics::DiagnosticState::default();
+        let (_dead_reply, _, _) = worker_wait::channel(false);
+        arbiter
+            .submit(
+                arbiter::Class::Auth,
+                0,
+                Queued {
+                    attempt: None,
+                    authorization: None,
+                    session: None,
+                    position: None,
+                    req: Request::Ping,
+                    peer: peer(0),
+                    reply: _dead_reply,
+                    link: std::sync::Arc::new(ClientLink::default()),
+                    scope: diagnostic_state
+                        .begin(irlume_common::diagnostics::OperationClass::Authentication),
+                    enqueued_at: std::time::Instant::now(),
+                },
+            )
+            .unwrap();
+
+        let ready = std::sync::atomic::AtomicBool::new(true);
+        let wire = serde_json::to_string(&Request::VerifyTest {
+            guidance: false,
+            structured_errors: true,
+            user,
+        })
+        .unwrap();
+        let resp = with_serve_as_peer_and_diagnostics(
+            &arbiter,
+            &ready,
+            &diagnostic_state,
+            peer(0),
+            |ours| {
+                (&*ours).write_all(format!("{wire}\n").as_bytes()).unwrap();
+                let mut line = String::new();
+                BufReader::new(ours).read_line(&mut line).unwrap();
+                serde_json::from_str::<Response>(line.trim()).unwrap()
+            },
+        );
+        assert!(
+            matches!(
+                resp,
+                Response::OperationError {
+                    code: irlume_common::OperationErrorCode::OperationFailed,
+                    retryable: true,
+                    cause: Some(irlume_common::OutcomeCause::CameraUnavailable),
+                }
+            ),
+            "arbiter contention must return retryable OperationFailed (not CameraBusy): {resp:?}"
+        );
+    }
+
+    #[test]
+    fn verify_test_before_engine_ready_files_daemon_starting() {
+        let _g = env_lock();
+        let user = users::name_for_uid(0).expect("root NSS account");
+        let sb = sandbox("verify-test-starting");
+        let reply = dispatch_before_engine(
+            Request::VerifyTest {
+                guidance: false,
+                structured_errors: true,
+                user: user.clone(),
+            },
+            &peer(0),
+        );
+        assert!(
+            matches!(
+                reply,
+                Response::OperationError {
+                    code: irlume_common::OperationErrorCode::OperationFailed,
+                    retryable: true,
+                    cause: Some(irlume_common::OutcomeCause::DaemonStarting),
+                }
+            ),
+            "unexpected startup reply: {reply:?}"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let latest = loop {
+            let record = attempt_record::load(&user).unwrap_or_default();
+            if record.latest_authenticate.is_some() || std::time::Instant::now() > deadline {
+                break record.latest_authenticate;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        .expect("startup VerifyTest refusal is filed under latest_authenticate");
+        assert_eq!(latest.kind, irlume_common::AttemptKind::Authenticate);
+        assert_eq!(latest.surface, irlume_common::AttemptSurface::Other);
+        assert_eq!(latest.result, irlume_common::AttemptResult::Failed);
+        assert_eq!(
+            latest.cause,
+            Some(irlume_common::OutcomeCause::DaemonStarting)
+        );
+        drop(sb);
+    }
+
+    #[test]
+    fn tier_for_outcome_emits_tier_only_on_camera_evaluated_outcomes() {
+        use irlume_auth::OutcomeKind as K;
+        use irlume_common::AuthTier;
+        for kind in [
+            K::Granted,
+            K::NoFace,
+            K::Uncertain,
+            K::RgbPadPending,
+            K::SpoofNoIrFace,
+            K::Spoof,
+            K::BelowThreshold,
+            K::DeadlineExpired,
+        ] {
+            assert_eq!(
+                tier_for_outcome(true, false, kind),
+                Some(AuthTier::Secure),
+                "{kind:?} on secure"
+            );
+            assert_eq!(
+                tier_for_outcome(true, true, kind),
+                Some(AuthTier::Convenience),
+                "{kind:?} on convenience"
+            );
+            assert_eq!(
+                tier_for_outcome(false, true, kind),
+                None,
+                "un-admitted automatic route must omit tier for {kind:?}"
+            );
+        }
+        for pre_camera in [K::SetupUnavailable, K::RuntimeUnavailable, K::OtherDeny] {
+            assert_eq!(tier_for_outcome(true, false, pre_camera), None);
+            assert_eq!(tier_for_outcome(true, true, pre_camera), None);
         }
     }
 

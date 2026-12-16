@@ -2307,25 +2307,36 @@ fn lock_exclusive(file: &std::fs::File) -> std::result::Result<(), SessionRefusa
 pub(crate) const CAMERA_BUSY_MESSAGE: &str =
     "Camera busy. Close any app using the camera, then retry.";
 
-/// Verification only: no PAM surface or credential release.
+/// Verification only: no PAM surface or credential release (ADR-0046).
+/// Falls back once to legacy `Request::Authenticate` when talking to an older
+/// daemon that answers `Error("bad request")`.
 fn auth_test_request(user: String) -> Result<Response, String> {
-    crate::daemon_request(&Request::Authenticate {
+    let reply = crate::daemon_request(&Request::VerifyTest {
         guidance: false,
-        user,
-        service: None,
-        intent_confirmation: None,
+        user: user.clone(),
         structured_errors: true,
-    })
+    })?;
+    if matches!(&reply, Response::Error(msg) if msg == "bad request") {
+        return crate::daemon_request(&Request::Authenticate {
+            guidance: false,
+            user,
+            service: None,
+            intent_confirmation: None,
+            structured_errors: true,
+        });
+    }
+    Ok(reply)
 }
 
 /// `irlume auth test --events=jsonl`: does the claimed user's live face match
 /// their own enrolment?
 ///
 /// Verification against one claimed account, never identification. It answers
-/// with a verdict and releases nothing: the daemon's `Authenticate` returns a
-/// decision, while credential release is a separate privileged path this command
-/// does not touch. It also cannot alter a profile or a threshold, because it
-/// sends no request that could.
+/// with a verdict and releases nothing: `Request::VerifyTest` (falling back to
+/// `Authenticate` on older daemons) returns a decision matching the active
+/// camera's hardware tier, while credential release is a separate privileged
+/// path this command does not touch. It also cannot alter a profile or a
+/// threshold, because it sends no request that could.
 ///
 /// The match score is deliberately NOT reported. A caller that can see a
 /// continuous score can hill-climb against it, tuning a presentation until it
@@ -2412,15 +2423,11 @@ pub fn auth_test(args: &[String]) -> ExitCode {
             live,
             declined_by_gesture,
             refused_by_policy,
+            tier,
             ..
         }) => stream.finish(
             "result",
-            json!({
-                "granted": granted,
-                "live": live,
-                "reason": auth_reason(granted, live),
-                "refusal": auth_refusal(granted, live, declined_by_gesture, refused_by_policy),
-            }),
+            auth_test_result_data(granted, live, declined_by_gesture, refused_by_policy, tier),
             // A refusal is a successful test that answered "no". The command
             // failing and the face not matching are different things, and a
             // consumer must be able to tell them apart.
@@ -2445,11 +2452,11 @@ pub fn auth_test(args: &[String]) -> ExitCode {
 ///
 /// `reason` has three published values and a schema that pins them, so it cannot
 /// learn a fourth inside this contract. It also cannot tell the truth about a
-/// POLICY refusal: the configured method being fingerprint, the RGB-only
-/// convenience tier, the opt-in biopolicy gate and the rate limiter all answer
-/// `granted: false, live: false`, which `reason` reports as `not-live`, telling a
-/// desktop the user's face looked fake when no face was ever examined. A head
-/// shake had the same problem: a deliberate decline read as a spoof verdict.
+/// POLICY refusal: the configured method being fingerprint, the rate limiter, a
+/// configuration error, or an older daemon's convenience-tier/biopolicy gate
+/// all answer `granted: false, live: false`, which `reason` reports as
+/// `not-live`, telling a desktop the user's face looked fake when no face was
+/// ever examined. Legacy daemon cancellations had the same problem.
 ///
 /// Added as a NEW field rather than a new `reason` value, which is what the
 /// contract allows: a consumer written against contract 1 keeps reading `reason`
@@ -2478,6 +2485,37 @@ fn auth_reason(granted: bool, live: bool) -> &'static str {
         (false, false) => "not-live",
         (false, true) => "no-match",
     }
+}
+
+fn auth_tier_label(tier: Option<irlume_common::AuthTier>) -> Option<&'static str> {
+    match tier {
+        Some(irlume_common::AuthTier::Secure) => Some("secure"),
+        Some(irlume_common::AuthTier::Convenience) => Some("convenience"),
+        Some(irlume_common::AuthTier::Unknown) | None => None,
+    }
+}
+
+/// Build the Contract 1 `auth.test` terminal result payload, omitting optional
+/// properties (`refusal` on grants, `tier` when absent or unknown) so strict
+/// JSON Schema validation passes without nullable enum values.
+fn auth_test_result_data(
+    granted: bool,
+    live: bool,
+    declined_by_gesture: bool,
+    refused_by_policy: bool,
+    tier: Option<irlume_common::AuthTier>,
+) -> serde_json::Value {
+    let mut data = serde_json::Map::new();
+    data.insert("granted".into(), json!(granted));
+    data.insert("live".into(), json!(live));
+    data.insert("reason".into(), json!(auth_reason(granted, live)));
+    if let Some(refusal) = auth_refusal(granted, live, declined_by_gesture, refused_by_policy) {
+        data.insert("refusal".into(), json!(refusal));
+    }
+    if let Some(tier) = auth_tier_label(tier) {
+        data.insert("tier".into(), json!(tier));
+    }
+    serde_json::Value::Object(data)
 }
 
 fn valid_auth_test_args(args: &[String]) -> bool {
@@ -2847,6 +2885,144 @@ mod tests {
 
         // Policy wins over a gesture flag: it refused before the watch could run.
         assert_eq!(auth_refusal(false, false, true, true), Some("policy"));
+    }
+
+    #[test]
+    fn auth_test_result_data_omits_refusal_on_grant_and_forwards_known_tiers() {
+        use irlume_common::AuthTier;
+
+        let secure_grant = auth_test_result_data(true, true, false, false, Some(AuthTier::Secure));
+        assert_eq!(
+            secure_grant,
+            json!({
+                "granted": true,
+                "live": true,
+                "reason": "granted",
+                "tier": "secure",
+            })
+        );
+        assert!(secure_grant.get("refusal").is_none());
+
+        let conv_grant =
+            auth_test_result_data(true, true, false, false, Some(AuthTier::Convenience));
+        assert_eq!(
+            conv_grant,
+            json!({
+                "granted": true,
+                "live": true,
+                "reason": "granted",
+                "tier": "convenience",
+            })
+        );
+        assert!(conv_grant.get("refusal").is_none());
+
+        for omitted in [None, Some(AuthTier::Unknown)] {
+            let grant = auth_test_result_data(true, true, false, false, omitted);
+            assert_eq!(
+                grant,
+                json!({
+                    "granted": true,
+                    "live": true,
+                    "reason": "granted",
+                })
+            );
+            assert!(grant.get("refusal").is_none());
+            assert!(grant.get("tier").is_none());
+        }
+
+        let policy_deny = auth_test_result_data(false, false, false, true, None);
+        assert_eq!(
+            policy_deny,
+            json!({
+                "granted": false,
+                "live": false,
+                "reason": "not-live",
+                "refusal": "policy",
+            })
+        );
+        assert!(policy_deny.get("tier").is_none());
+
+        let live_no_match =
+            auth_test_result_data(false, true, false, false, Some(AuthTier::Convenience));
+        assert_eq!(
+            live_no_match,
+            json!({
+                "granted": false,
+                "live": true,
+                "reason": "no-match",
+                "refusal": "no-match",
+                "tier": "convenience",
+            })
+        );
+    }
+
+    #[test]
+    fn auth_test_request_falls_back_to_authenticate_on_bad_request() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = std::env::temp_dir().join(format!(
+            "irlume-auth-test-fallback-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let prev = std::env::var_os("IRLUME_SOCKET");
+        std::env::set_var("IRLUME_SOCKET", &path);
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let mut line1 = String::new();
+            BufReader::new(&first).read_line(&mut line1).unwrap();
+            assert!(matches!(
+                serde_json::from_str::<Request>(&line1).unwrap(),
+                Request::VerifyTest {
+                    guidance: false,
+                    structured_errors: true,
+                    ref user,
+                } if user == "alice"
+            ));
+            first.write_all(b"{\"Error\":\"bad request\"}\n").unwrap();
+
+            let (mut second, _) = listener.accept().unwrap();
+            let mut line2 = String::new();
+            BufReader::new(&second).read_line(&mut line2).unwrap();
+            assert!(matches!(
+                serde_json::from_str::<Request>(&line2).unwrap(),
+                Request::Authenticate {
+                    guidance: false,
+                    structured_errors: true,
+                    ref user,
+                    service: None,
+                    intent_confirmation: None,
+                } if user == "alice"
+            ));
+            second
+                .write_all(
+                    b"{\"AuthResult\":{\"granted\":true,\"score\":0.95,\"live\":true,\"reason\":\"ok\"}}\n",
+                )
+                .unwrap();
+        });
+
+        let reply = auth_test_request("alice".into());
+        match prev {
+            Some(v) => std::env::set_var("IRLUME_SOCKET", v),
+            None => std::env::remove_var("IRLUME_SOCKET"),
+        }
+        let _ = std::fs::remove_file(&path);
+        server.join().unwrap();
+
+        assert!(matches!(
+            reply,
+            Ok(Response::AuthResult {
+                granted: true,
+                live: true,
+                tier: None,
+                ..
+            })
+        ));
     }
     use super::*;
 

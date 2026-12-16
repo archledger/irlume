@@ -77,6 +77,7 @@ impl ReplyState {
                 refused_by_policy: false,
                 situation: String::from(""),
                 cause: None,
+                tier: None,
             }
         };
         crate::WorkerReply {

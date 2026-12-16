@@ -525,7 +525,7 @@ pub(crate) fn request_kind(req: &Request) -> Option<(LiveOperationKind, bool)> {
         BackendProfileMutation { mutation, .. } => {
             return request_kind(&mutation.clone().into_legacy_operation())
         }
-        Authenticate { .. } => (K::Authentication, false),
+        Authenticate { .. } | VerifyTest { .. } => (K::Authentication, false),
         // A disarm's token release checks the account's password and hands
         // the token out: a credential release, shown to root and its account
         // only (`LiveState::snapshot_for`).

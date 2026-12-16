@@ -120,6 +120,10 @@ pub fn classify(req: &Request) -> Class {
         | Identify
         // The account-scoped recognition test captures like Identify.
         | IdentifyFor { .. }
+        // Tier-aware verification self-test stays off the PAM priority queue
+        // (ADR-0046): refused while PAM auth is pending, capped to one slot per
+        // non-root uid, and never preempting login or screen unlock.
+        | VerifyTest { .. }
         | Enroll { .. }
         | EnrollOn { .. }
         | EnrollSplitOn { .. }
@@ -419,6 +423,23 @@ impl<T> Arbiter<T> {
         let mut inner = self.lock();
         let index = inner.auth.iter().position(|job| matches(&job.payload))?;
         inner.auth.remove(index).map(|job| job.payload)
+    }
+
+    /// Withdraw a queued `Class::Camera` job before the worker pops it, freeing
+    /// the non-root per-uid camera slot acquired at submit time.
+    pub(super) fn withdraw_camera(&self, matches: impl Fn(&T) -> bool) -> Option<T> {
+        let mut inner = self.lock();
+        let index = inner
+            .other
+            .iter()
+            .position(|job| job.class == Class::Camera && matches(&job.payload))?;
+        let job = inner.other.remove(index)?;
+        if job.uid != 0 {
+            if let Some(slot) = inner.camera_slots.iter().position(|&u| u == job.uid) {
+                inner.camera_slots.swap_remove(slot);
+            }
+        }
+        Some(job.payload)
     }
 
     /// Block until there is work, and take the most urgent job.
@@ -794,6 +815,15 @@ mod tests {
             classify(&Request::IdentifyFor { user: "u".into() }),
             Class::Camera
         );
+        // Self-test verification stays off the PAM auth priority queue (ADR-0046).
+        assert_eq!(
+            classify(&Request::VerifyTest {
+                guidance: false,
+                structured_errors: true,
+                user: "u".into(),
+            }),
+            Class::Camera
+        );
         // Read-only status answers on the connection thread (#212): a TPM-
         // bound listing must not make a login wait, and Ping must answer
         // while the worker grinds.
@@ -858,5 +888,22 @@ mod tests {
             }),
             Class::Plain
         );
+    }
+
+    #[test]
+    fn withdraw_camera_removes_job_and_releases_non_root_slot() {
+        let a = Arbiter::new();
+        assert_eq!(a.submit(Class::Camera, 1000, "verify-test"), Ok(()));
+        assert_eq!(
+            a.submit(Class::Camera, 1000, "second"),
+            Err(Refusal::AlreadyHoldsSlot)
+        );
+        assert_eq!(
+            a.withdraw_camera(|&payload| payload == "verify-test"),
+            Some("verify-test")
+        );
+        assert_eq!(a.withdraw_camera(|&payload| payload == "verify-test"), None);
+        // Releasing the slot lets the same non-root account submit again.
+        assert_eq!(a.submit(Class::Camera, 1000, "fresh"), Ok(()));
     }
 }

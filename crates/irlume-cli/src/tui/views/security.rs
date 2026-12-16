@@ -1187,21 +1187,21 @@ impl App {
         // In Simple Mode, surface Password Wallet and Recovery essentials
         // inline so everyday users never need to switch to Advanced Mode for
         // routine setup while keeping full PCR/TPM controls in Advanced.
-        let has_rgb = self.caps.rgb || self.reported_caps.rgb;
-        let has_ir = self.caps.ir_pair || self.reported_caps.ir_pair;
-        if !self.advanced && (has_ir || self.fp_present || has_rgb) {
+        let show_wallet = self.simple_pam_wallet_visible();
+        let show_recovery = self.simple_pam_recovery_visible();
+        if show_wallet || show_recovery {
             lines.push(Line::raw(""));
             lines.push(section("Wallet & recovery"));
-            if has_ir || self.fp_present {
+            if show_wallet {
                 let wallet_state = match self.keyring_armed {
                     Some(true) => Span::styled("● armed", Style::new().fg(th().ok)),
                     Some(false) => Span::styled("○ not armed", Style::new().dim()),
                     None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
                 };
                 let btn_lbl = if self.keyring_armed == Some(true) {
-                    "[ Manage Wallet ]"
+                    "[a] Manage Wallet"
                 } else {
-                    "[ Connect Wallet ]"
+                    "[a] Connect Wallet"
                 };
                 let prefix = Span::raw("  Password Wallet  ");
                 let sep = Span::raw("  ");
@@ -1210,7 +1210,7 @@ impl App {
                 switch_targets.push(PageTarget {
                     line: lines.len(),
                     columns: Some((start, end)),
-                    click: Click::SimpleWalletAction,
+                    click: Click::Key(KeyCode::Char('a')),
                 });
                 lines.push(Line::from(vec![
                     prefix,
@@ -1219,7 +1219,7 @@ impl App {
                     Span::styled(btn_lbl, Style::new().fg(th().accent)),
                 ]));
             }
-            if has_rgb {
+            if show_recovery {
                 let rec_set = self
                     .recovery
                     .is_some_and(|r| r.encrypted && r.recovery_set && r.key_present);
@@ -1227,13 +1227,20 @@ impl App {
                     Some(_) if rec_set => {
                         Span::styled("● passphrase set", Style::new().fg(th().ok))
                     }
+                    Some(r) if r.encrypted && !r.key_present => {
+                        Span::styled("✕ key missing", Style::new().fg(th().err))
+                    }
+                    Some(r) if r.recovery_set => Span::styled(
+                        "⚠ passphrase set · not encrypted",
+                        Style::new().fg(th().warn),
+                    ),
                     Some(_) => Span::styled("○ not set", Style::new().dim()),
                     None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
                 };
-                let btn_lbl = if rec_set {
-                    "[ Change passphrase ]"
+                let btn_lbl = if self.recovery.is_some_and(|r| r.recovery_set) {
+                    "[c] Change passphrase"
                 } else {
-                    "[ Set passphrase ]"
+                    "[c] Set passphrase"
                 };
                 let prefix = Span::raw("  Recovery backup  ");
                 let sep = Span::raw("  ");
@@ -1242,7 +1249,7 @@ impl App {
                 switch_targets.push(PageTarget {
                     line: lines.len(),
                     columns: Some((start, end)),
-                    click: Click::SimpleRecoveryAction,
+                    click: Click::Key(KeyCode::Char('c')),
                 });
                 lines.push(Line::from(vec![
                     prefix,

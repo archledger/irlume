@@ -16,6 +16,13 @@ impl App {
     }
 
     pub(super) fn on_key(&mut self, code: KeyCode) {
+        let log_seq = self.log_seq;
+        let toast_seq = self.toast_seq;
+        self.on_key_inner(code);
+        self.surface_hidden_activity_feedback(log_seq, toast_seq);
+    }
+
+    fn on_key_inner(&mut self, code: KeyCode) {
         // A key between two clicks ends a double click and clears pointer hover.
         self.repair_click = None;
         self.action_click = None;
@@ -1145,6 +1152,12 @@ impl App {
                 }
                 None => self.log('·', "Bitwarden is not installed on this system"),
             },
+            (SC_PAM, KeyCode::Char('a')) if self.simple_pam_wallet_visible() => {
+                self.trigger_simple_wallet_action();
+            }
+            (SC_PAM, KeyCode::Char('c')) if self.simple_pam_recovery_visible() => {
+                self.trigger_simple_recovery_action();
+            }
             // Sensor selection is explicit; an unknown observation never guesses a toggle.
             (SC_SETTINGS, KeyCode::Char('o')) => {
                 use irlume_common::config::FaceSensorPolicy;
@@ -1910,6 +1923,13 @@ impl App {
     /// first-run button replays its key. Clicks while a modal/flow owns the
     /// screen are ignored.
     pub(super) fn on_click(&mut self, col: u16, row: u16, area: Rect) {
+        let log_seq = self.log_seq;
+        let toast_seq = self.toast_seq;
+        self.on_click_inner(col, row, area);
+        self.surface_hidden_activity_feedback(log_seq, toast_seq);
+    }
+
+    fn on_click_inner(&mut self, col: u16, row: u16, area: Rect) {
         let last_click = self.repair_click.take();
         let last_action_click = self.action_click.take();
         if self.activity_history_open && !self.dialog_open() {
@@ -2111,17 +2131,8 @@ impl App {
                 Click::DismissChecklist => {
                     self.dismiss_checklist();
                 }
-                Click::SimpleWalletAction => {
-                    self.enable_session_advanced();
-                    self.enter_screen(SC_KEYRING);
-                    if self.keyring_armed != Some(true) {
-                        self.on_key(KeyCode::Char('a'));
-                    }
-                }
                 Click::SimpleRecoveryAction => {
-                    self.enable_session_advanced();
-                    self.enter_screen(SC_RECOVERY);
-                    self.on_key(KeyCode::Char('s'));
+                    self.trigger_simple_recovery_action();
                 }
                 Click::ScrollPage(pos) => {
                     let (screen, bounds, _, max) = self.page_view.get();
@@ -2186,6 +2197,28 @@ impl App {
         if let Some(SidebarRow::Nav(s)) = self.sidebar_rows().get(idx).copied() {
             self.enter_screen(s);
         }
+    }
+
+    pub(super) fn simple_pam_wallet_visible(&self) -> bool {
+        !self.advanced && (self.caps.ir_pair || self.reported_caps.ir_pair || self.fp_present)
+    }
+
+    pub(super) fn simple_pam_recovery_visible(&self) -> bool {
+        !self.advanced && (self.caps.rgb || self.reported_caps.rgb)
+    }
+
+    pub(super) fn trigger_simple_wallet_action(&mut self) {
+        self.enable_session_advanced();
+        self.enter_screen(SC_KEYRING);
+        if self.keyring_armed != Some(true) {
+            self.on_key(KeyCode::Char('a'));
+        }
+    }
+
+    pub(super) fn trigger_simple_recovery_action(&mut self) {
+        self.enable_session_advanced();
+        self.enter_screen(SC_RECOVERY);
+        self.on_key(KeyCode::Char('s'));
     }
 
     /// Per-screen action keys, ordered primary-first: the footer shows
@@ -2303,21 +2336,80 @@ impl App {
                 ("d", "Disable…"),
                 ("x", "Reset…"),
             ],
-            SC_PAM if self.bitwarden_setup_needed() => &[
-                ("w", "Connect Login…"),
-                ("u", "Configure Sudo…"),
-                ("p", "Configure App Prompts…"),
-                ("b", "Configure App Unlock…"),
-                ("x", "Disconnect…"),
-                ("s", "Show Status"),
-            ],
-            SC_PAM => &[
-                ("w", "Connect Login…"),
-                ("u", "Configure Sudo…"),
-                ("p", "Configure App Prompts…"),
-                ("x", "Disconnect…"),
-                ("s", "Show Status"),
-            ],
+            SC_PAM => match (
+                self.bitwarden_setup_needed(),
+                self.simple_pam_wallet_visible(),
+                self.simple_pam_recovery_visible(),
+            ) {
+                (true, true, true) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("b", "Configure App Unlock…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Set Recovery…"),
+                ],
+                (true, true, false) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("b", "Configure App Unlock…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                ],
+                (true, false, true) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("b", "Configure App Unlock…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("c", "Set Recovery…"),
+                ],
+                (true, false, false) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("b", "Configure App Unlock…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                ],
+                (false, true, true) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Set Recovery…"),
+                ],
+                (false, true, false) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                ],
+                (false, false, true) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("c", "Set Recovery…"),
+                ],
+                (false, false, false) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                ],
+            },
             SC_SETTINGS if self.consent_override_active() => &[
                 ("o", "IR-only…"),
                 ("c", "Readiness…"),

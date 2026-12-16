@@ -276,9 +276,7 @@ enum Click {
     SetMode(bool),
     /// Dismiss the Overview Day-1 guided setup checklist.
     DismissChecklist,
-    /// Open or arm Password Wallet directly from Simple Mode's Login & Apps view.
-    SimpleWalletAction,
-    /// Open offline recovery passphrase setup directly from Simple Mode.
+    /// Open offline recovery passphrase setup directly from the Overview checklist.
     SimpleRecoveryAction,
 }
 
@@ -1181,6 +1179,10 @@ struct App {
     input_reveal: bool,
     /// Floating non-blocking status toast: (message, created_at, is_error).
     toast: Option<(String, Instant, bool)>,
+    /// Monotonic count of Activity log entries written on this App instance.
+    log_seq: u64,
+    /// Monotonic count of status toasts raised on this App instance.
+    toast_seq: u64,
     /// Clickable content regions recorded each frame by `draw`, consulted by
     /// `on_click`. Interior mutability because `draw` takes `&self`.
     click_targets: std::cell::RefCell<Vec<(Rect, Click)>>,
@@ -1519,6 +1521,8 @@ impl App {
             dialog_lock_hint: false,
             input_reveal: false,
             toast: None,
+            log_seq: 0,
+            toast_seq: 0,
             click_targets: std::cell::RefCell::new(Vec::new()),
             window_area: std::cell::Cell::new(None),
             dialog_view: std::cell::Cell::new((Rect::default(), 0)),
@@ -1744,6 +1748,7 @@ impl App {
 
     fn log(&mut self, g: char, m: impl Into<String>) {
         self.activity.push(g, m.into());
+        self.log_seq = self.log_seq.wrapping_add(1);
         // If the user has scrolled up to read history, hold their view in place
         // as new lines arrive (instead of yanking them to the bottom).
         if self.act_scroll > 0 {
@@ -1832,6 +1837,29 @@ impl App {
     /// Show a non-blocking status toast that auto-expires after `TOAST_DURATION_MS`.
     pub(super) fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some((msg.into(), self.now(), is_error));
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+    }
+
+    /// When Simple Mode hides the idle Activity strip, surface user-triggered
+    /// `log()` feedback via a non-blocking toast so guarded or informational
+    /// actions never appear silent.
+    pub(super) fn surface_hidden_activity_feedback(
+        &mut self,
+        prev_log_seq: u64,
+        prev_toast_seq: u64,
+    ) {
+        if self.log_seq == prev_log_seq
+            || self.toast_seq != prev_toast_seq
+            || self.show_activity_strip()
+            || self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+        {
+            return;
+        }
+        if let Some((glyph, msg)) = self.activity.last().cloned() {
+            self.show_toast(msg, glyph == '✗');
+        }
     }
 
     /// Return the currently visible toast message if it has not expired.

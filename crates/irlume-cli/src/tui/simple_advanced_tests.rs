@@ -138,6 +138,7 @@ fn corrupt_or_missing_tui_toml_fails_open_to_simple_mode() {
 
 #[test]
 fn kcm_handoff_and_fix_goto_open_advanced_session_without_overwriting_saved_simple_pref() {
+    let _g = dead_socket();
     let dir = std::env::temp_dir().join(format!(
         "irlume-tui-prefs-session-{}-{}",
         std::process::id(),
@@ -185,11 +186,13 @@ fn kcm_handoff_and_fix_goto_open_advanced_session_without_overwriting_saved_simp
     );
     assert!(on_disk.checklist_dismissed);
 
+    drain_loads(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fixed_section_digits_stay_invariant_in_simple_mode() {
+    let _g = dead_socket();
     let mut app = test_app();
     // Simulate real daemon-reported caps (no local /dev/video probing per #187).
     app.reported_caps = irlume_camera::Caps {
@@ -206,7 +209,8 @@ fn fixed_section_digits_stay_invariant_in_simple_mode() {
     app.on_key(KeyCode::Char('6'));
     assert_eq!(app.screen, SC_REPAIR);
 
-    // Hidden Advanced digits explain why without silently jumping or breaking ADR-0030 §1.3.
+    // Hidden Advanced digits explain why without silently jumping or breaking ADR-0030 §1.3,
+    // and surface visible feedback even while idle Activity is hidden.
     app.on_key(KeyCode::Char('8'));
     assert_eq!(app.screen, SC_REPAIR);
     assert!(
@@ -215,10 +219,17 @@ fn fixed_section_digits_stay_invariant_in_simple_mode() {
             .any(|(_, msg)| msg.contains("Advanced view")),
         "hidden Advanced digit explains how to reach Preferences"
     );
+    assert!(
+        app.active_toast()
+            .is_some_and(|(msg, _)| msg.contains("Advanced view")),
+        "hidden Advanced digit feedback surfaces visibly in Simple Mode"
+    );
+    drain_loads(&mut app);
 }
 
 #[test]
 fn simple_login_and_apps_surfaces_wallet_and_recovery_and_health_hides_raw_tools() {
+    let _g = dead_socket();
     let area = Rect::new(0, 0, 120, 44);
     let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
     let mut app = test_app();
@@ -243,17 +254,20 @@ fn simple_login_and_apps_surfaces_wallet_and_recovery_and_health_hides_raw_tools
     term.draw(|f| app.draw(f)).unwrap();
     let pam_text = rendered(&term);
     assert!(pam_text.contains("Wallet & recovery"), "{pam_text}");
-    assert!(pam_text.contains("[ Connect Wallet ]"), "{pam_text}");
-    assert!(pam_text.contains("[ Set passphrase ]"), "{pam_text}");
+    assert!(pam_text.contains("[a] Connect Wallet"), "{pam_text}");
+    assert!(pam_text.contains("[c] Set passphrase"), "{pam_text}");
     let rec_btn = app
         .click_targets
         .borrow()
         .iter()
-        .find_map(|(rect, click)| matches!(click, Click::SimpleRecoveryAction).then_some(*rect))
+        .find_map(|(rect, click)| {
+            matches!(click, Click::Key(KeyCode::Char('c'))).then_some(*rect)
+        })
         .expect("Simple Login & Apps exposes clickable Recovery button");
     app.on_click(rec_btn.x, rec_btn.y, area);
     assert_eq!(app.screen, SC_RECOVERY);
     assert!(app.input.is_some(), "opens recovery passphrase prompt");
+    drain_loads(&mut app);
 
     // Simple Health & Help hides raw PCR policy and developer CLI actions.
     let mut health = test_app();
@@ -369,6 +383,138 @@ fn ui_prefs_hardening_rejects_symlinks_oversized_files_and_directory_paths() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn simple_status_title_keeps_pending_glyph_for_unknown_or_unusable_observations() {
+    let mut app = visual_fixture(SC_WELCOME);
+    app.advanced = false;
+    app.repair.clear();
+    app.probes_landed = true;
+    app.probes.login_wired = true;
+    app.probes.face_login_wired = Some(true);
+    app.recompute_visible();
+    assert_eq!(app.simple_status_title(), " ● Ready ");
+
+    // An Unknown diagnostic check prevents claiming Ready even after probes land.
+    app.repair.push(Check {
+        label: "Setup observations".into(),
+        sev: Sev::Unknown,
+        detail: "machine probe unavailable".into(),
+        fix: Fix::None,
+    });
+    assert_eq!(app.simple_status_title(), " ◐ Checking… ");
+
+    // Clearing the check but invalidating Source::Machine still holds pending status.
+    app.repair.clear();
+    app.invalidate_source(Source::Machine);
+    assert_eq!(app.simple_status_title(), " ◐ Checking… ");
+}
+
+#[test]
+fn simple_login_and_apps_inline_wallet_and_recovery_have_keyboard_f6_and_help_support() {
+    let _g = dead_socket();
+    let mut app = test_app();
+    app.reported_caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.profiles = vec![profile("Alex", &["front"])];
+    app.profiles_loaded = true;
+    app.keyring_armed = Some(false);
+    app.screen = SC_PAM;
+    app.recompute_visible();
+
+    // screen_actions() and help_body() expose both 'a' and 'c' in Simple Mode.
+    let actions = app.screen_actions();
+    assert!(actions.iter().any(|(k, _)| *k == "a"));
+    assert!(actions.iter().any(|(k, _)| *k == "c"));
+    let help = app.help_body();
+    assert!(help.contains("Connect Wallet"), "{help}");
+    assert!(help.contains("Set Recovery"), "{help}");
+
+    // F6 focus walks onto both inline actions and Enter activates 'a' with its prompt.
+    app.on_key(KeyCode::F(6));
+    let mut saw_a = false;
+    let mut saw_c = false;
+    for _ in 0..actions.len() {
+        if let Some((key, _)) = app.focused_action() {
+            if key == "a" {
+                saw_a = true;
+            }
+            if key == "c" {
+                saw_c = true;
+            }
+        }
+        app.on_key(KeyCode::Down);
+    }
+    assert!(saw_a && saw_c, "F6 must focus both inline setup actions");
+
+    // Pressing 'a' directly on SC_PAM opens Password Wallet arm prompt.
+    let mut wallet_app = test_app();
+    wallet_app.reported_caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    wallet_app.keyring_armed = Some(false);
+    wallet_app.screen = SC_PAM;
+    wallet_app.recompute_visible();
+    wallet_app.on_key(KeyCode::Char('a'));
+    assert_eq!(wallet_app.screen, SC_KEYRING);
+    assert!(
+        wallet_app.input.is_some(),
+        "keyboard 'a' on Simple Login & Apps opens wallet password prompt"
+    );
+    drain_loads(&mut wallet_app);
+
+    // Pressing 'c' directly on SC_PAM opens Recovery passphrase prompt.
+    let mut rec_app = test_app();
+    rec_app.reported_caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    rec_app.screen = SC_PAM;
+    rec_app.recompute_visible();
+    rec_app.on_key(KeyCode::Char('c'));
+    assert_eq!(rec_app.screen, SC_RECOVERY);
+    assert!(
+        rec_app.input.is_some(),
+        "keyboard 'c' on Simple Login & Apps opens recovery passphrase prompt"
+    );
+    drain_loads(&mut rec_app);
+    drain_loads(&mut app);
+}
+
+#[test]
+fn simple_mode_surfaces_log_only_action_feedback_as_toast_without_showing_idle_activity() {
+    let _g = dead_socket();
+    let mut app = test_app();
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.daemon_up = true;
+    app.profiles_loaded = true;
+    app.profiles.clear();
+    app.screen = SC_PROFILES;
+    app.recompute_visible();
+    assert!(!app.show_activity_strip());
+
+    // Pressing Test Recognition with observed empty enrollment logs a guidance line
+    // and surfaces it via a non-blocking toast while keeping idle Activity hidden.
+    app.on_key(KeyCode::Char('i'));
+    assert!(!app.show_activity_strip());
+    let (msg, is_err) = app
+        .active_toast()
+        .expect("log-only action feedback must surface as a visible toast in Simple Mode");
+    assert!(!is_err);
+    assert!(
+        msg.to_lowercase().contains("enroll"),
+        "toast should carry the guidance message, got: {msg}"
+    );
+    let rendered_ui = draw_text_at(&app, 120, 36);
+    assert!(rendered_ui.contains(msg), "{rendered_ui}");
+    drain_loads(&mut app);
 }
 
 fn app_unique_tag() -> usize {

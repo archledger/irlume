@@ -56,6 +56,7 @@ mod suncal;
 mod support_report;
 mod tpm_presence;
 mod trace;
+mod trace_summary;
 mod tui;
 mod uninstall;
 mod upgrade_notice;

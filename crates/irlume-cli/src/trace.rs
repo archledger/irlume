@@ -491,7 +491,7 @@ fn render_timeline(records: &[TraceRecord], include_summaries: bool) -> String {
     output
 }
 
-fn ir_washout_summary(records: &[&TraceRecord]) -> Option<&'static str> {
+pub(crate) fn ir_washout_summary(records: &[&TraceRecord]) -> Option<&'static str> {
     let operation = records.first()?.operation;
     if !matches!(
         operation,
@@ -527,7 +527,7 @@ fn ir_washout_summary(records: &[&TraceRecord]) -> Option<&'static str> {
     })
 }
 
-fn recorded_ir_clipping(event: &TraceEventKind) -> Option<bool> {
+pub(crate) fn recorded_ir_clipping(event: &TraceEventKind) -> Option<bool> {
     let TraceEventKind::Decision {
         verdict: TraceVerdict::Live | TraceVerdict::Spoof | TraceVerdict::Uncertain,
         measurements,
@@ -555,23 +555,23 @@ fn render_event(event: &TraceEventKind) -> String {
 
 /// One stage interval: the record's timestamp is the stage END, so the
 /// interval is `[monotonic_us - elapsed_us, monotonic_us]`.
-struct StageInterval {
-    stage: String,
-    start_us: u64,
-    end_us: u64,
+pub(crate) struct StageInterval {
+    pub(crate) stage: String,
+    pub(crate) start_us: u64,
+    pub(crate) end_us: u64,
 }
 
 /// A merged block keeps the stages that form its boundaries: the interval
 /// with the earliest start and the interval whose end is the block's end,
 /// which is not necessarily the last one appended.
-struct MergedBlock {
-    start_us: u64,
-    end_us: u64,
-    start_stage: String,
-    end_stage: String,
+pub(crate) struct MergedBlock {
+    pub(crate) start_us: u64,
+    pub(crate) end_us: u64,
+    pub(crate) start_stage: String,
+    pub(crate) end_stage: String,
 }
 
-fn merge_intervals(mut intervals: Vec<StageInterval>) -> Vec<MergedBlock> {
+pub(crate) fn merge_intervals(mut intervals: Vec<StageInterval>) -> Vec<MergedBlock> {
     intervals.sort_by_key(|interval| (interval.start_us, interval.end_us));
     let mut merged: Vec<MergedBlock> = Vec::new();
     for interval in intervals {
@@ -593,7 +593,7 @@ fn merge_intervals(mut intervals: Vec<StageInterval>) -> Vec<MergedBlock> {
     merged
 }
 
-fn union_us(blocks: &[MergedBlock]) -> u64 {
+pub(crate) fn union_us(blocks: &[MergedBlock]) -> u64 {
     blocks
         .iter()
         .map(|block| block.end_us - block.start_us)
@@ -743,41 +743,7 @@ fn render_analysis(records: &[TraceRecord]) -> String {
         // recapture is concurrent again, because the capture mode is not
         // demoted). Within a segment, a fallback boundary still includes
         // the retry that follows it.
-        let mut segments: Vec<SegmentRule> = vec![SegmentRule {
-            start_sequence: 0,
-            end_sequence: u64::MAX,
-            schedule: None,
-            fallback: None,
-        }];
-        for record in &operation_records {
-            match record.event {
-                TraceEventKind::Shared {
-                    transition: ShareSafeEventKind::CaptureScheduleSelected { schedule, .. },
-                } => {
-                    // A new selection closes the running segment at this
-                    // sequence; each segment keeps its own rule and its own
-                    // bounds, so a later Sequential selection cannot reach
-                    // back over an earlier concurrent segment's captures.
-                    let boundary = record.sequence;
-                    segments.last_mut().unwrap().end_sequence = boundary;
-                    segments.push(SegmentRule {
-                        start_sequence: boundary,
-                        end_sequence: u64::MAX,
-                        schedule: Some(schedule),
-                        fallback: None,
-                    });
-                }
-                TraceEventKind::Shared {
-                    transition: ShareSafeEventKind::CaptureFallback { .. },
-                } => {
-                    let segment = segments.last_mut().unwrap();
-                    if segment.fallback.is_none() {
-                        segment.fallback = Some(record.sequence);
-                    }
-                }
-                _ => {}
-            }
-        }
+        let segments = collect_segments(&operation_records);
         let has_generic_captures = operation_records.iter().any(|record| {
             matches!(
                 record.event,
@@ -894,7 +860,7 @@ fn render_analysis(records: &[TraceRecord]) -> String {
 /// One schedule segment's evidence window: every
 /// CaptureScheduleSelected opens a segment that runs until the next one;
 /// `fallback` is the sequence of its CaptureFallback marker, if any.
-struct SegmentRule {
+pub(crate) struct SegmentRule {
     start_sequence: u64,
     end_sequence: u64,
     schedule: Option<CaptureSchedule>,
@@ -919,12 +885,51 @@ impl SegmentRule {
     }
 
     /// Whether the segment carries any evidence at all.
-    fn has_evidence(&self) -> bool {
+    pub(crate) fn has_evidence(&self) -> bool {
         self.schedule.is_some() || self.fallback.is_some()
     }
 }
 
-fn sequential_intervals(
+pub(crate) fn collect_segments(operation_records: &[&TraceRecord]) -> Vec<SegmentRule> {
+    let mut segments: Vec<SegmentRule> = vec![SegmentRule {
+        start_sequence: 0,
+        end_sequence: u64::MAX,
+        schedule: None,
+        fallback: None,
+    }];
+    for record in operation_records {
+        match record.event {
+            TraceEventKind::Shared {
+                transition: ShareSafeEventKind::CaptureScheduleSelected { schedule, .. },
+            } => {
+                // A new selection closes the running segment at this
+                // sequence; each segment keeps its own rule and its own
+                // bounds, so a later Sequential selection cannot reach
+                // back over an earlier concurrent segment's captures.
+                let boundary = record.sequence;
+                segments.last_mut().unwrap().end_sequence = boundary;
+                segments.push(SegmentRule {
+                    start_sequence: boundary,
+                    end_sequence: u64::MAX,
+                    schedule: Some(schedule),
+                    fallback: None,
+                });
+            }
+            TraceEventKind::Shared {
+                transition: ShareSafeEventKind::CaptureFallback { .. },
+            } => {
+                let segment = segments.last_mut().unwrap();
+                if segment.fallback.is_none() {
+                    segment.fallback = Some(record.sequence);
+                }
+            }
+            _ => {}
+        }
+    }
+    segments
+}
+
+pub(crate) fn sequential_intervals(
     operation_records: &[&TraceRecord],
     segments: &[SegmentRule],
 ) -> Option<Vec<StageInterval>> {

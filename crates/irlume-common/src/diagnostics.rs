@@ -30,11 +30,15 @@ pub const V3_TRACE_SCHEMA_VERSION: u32 = 3;
 /// Kept addressable so an older client that negotiated it keeps working.
 pub const V4_TRACE_SCHEMA_VERSION: u32 = 4;
 /// The tier that added the sequential capture phases and the grouped
-/// evaluation but not the per-stream rate evidence of the current tier.
+/// evaluation but not the per-stream rate evidence of the next tier.
 /// Kept addressable so an older client that negotiated it keeps working.
 pub const V5_TRACE_SCHEMA_VERSION: u32 = 5;
+/// The tier that added per-stream concurrent rate evidence without parked
+/// startup buffer counts. Kept addressable so an older client that negotiated
+/// it keeps working and receives projected rate evidence.
+pub const V6_TRACE_SCHEMA_VERSION: u32 = 6;
 /// Latest trace vocabulary, requested explicitly by current clients.
-pub const CURRENT_TRACE_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_TRACE_SCHEMA_VERSION: u32 = 7;
 /// Current schema for callers constructing new records, not a subscription default.
 pub const TRACE_SCHEMA_VERSION: u32 = CURRENT_TRACE_SCHEMA_VERSION;
 pub const DEFAULT_TRACE_DURATION_MS: u64 = 60_000;
@@ -43,6 +47,7 @@ pub const MAX_TRACE_EVENTS: u64 = 50_000;
 pub const MAX_TRACE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_TRACE_LINE_BYTES: usize = 64 * 1024;
 const MAX_TRACE_MEASUREMENTS: usize = 32;
+const MAX_PARKED_STARTUP_BUFFERS: u32 = 64;
 const MAX_SAFE_LABEL_BYTES: usize = 64;
 const MAX_USB_PORT_DEPTH: usize = 8;
 
@@ -328,6 +333,68 @@ pub struct RateShortfallsByArm {
     pub concurrent: Option<RateShortfallsByRole>,
 }
 
+/// Format a USB BCD field (`bcdDevice` or `bcdUVC`) as `major.minor` when all
+/// four nibbles are valid decimal digits (for example `0x0013` -> `"0.13"`,
+/// `0x0150` -> `"1.50"`, `0x1002` -> `"10.02"`), falling back to `0xNNNN` for
+/// non-BCD vendor values.
+#[must_use]
+pub fn format_usb_bcd(value: u16) -> String {
+    let n3 = (value >> 12) & 0x0f;
+    let n2 = (value >> 8) & 0x0f;
+    let n1 = (value >> 4) & 0x0f;
+    let n0 = value & 0x0f;
+    if n3 <= 9 && n2 <= 9 && n1 <= 9 && n0 <= 9 {
+        let major = n3 * 10 + n2;
+        let minor = n1 * 10 + n0;
+        format!("{major}.{minor:02}")
+    } else {
+        format!("0x{value:04x}")
+    }
+}
+
+/// Share-safe summary of a Microsoft `MS_CAMERA_CONTROL_XU` extension unit
+/// parsed passively from cached USB descriptors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct SanitizedMsXu {
+    pub unit_id: u8,
+    pub face_auth: bool,
+    pub metadata: bool,
+    pub ir_torch: bool,
+}
+
+impl<'de> Deserialize<'de> for SanitizedMsXu {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            unit_id: u8,
+            face_auth: bool,
+            metadata: bool,
+            ir_torch: bool,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.unit_id == 0 {
+            return Err(serde::de::Error::custom("MS-XU unit_id must be non-zero"));
+        }
+        Ok(Self {
+            unit_id: wire.unit_id,
+            face_auth: wire.face_auth,
+            metadata: wire.metadata,
+            ir_torch: wire.ir_torch,
+        })
+    }
+}
+
+/// Share-safe UVC descriptor metadata parsed passively from cached USB
+/// descriptors (never includes string descriptors, serials, or paths).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SanitizedUvcDescriptor {
+    pub bcd_device: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bcd_uvc: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms_xu: Option<SanitizedMsXu>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SanitizedCameraContext {
     pub vid: u16,
@@ -345,6 +412,8 @@ pub struct SanitizedCameraContext {
     pub descriptor_token: DigestToken,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qualification_token: Option<DigestToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvc_descriptor: Option<SanitizedUvcDescriptor>,
     pub requested: ExactStreamContract,
     pub accepted: ExactStreamContract,
 }
@@ -368,6 +437,8 @@ impl<'de> Deserialize<'de> for SanitizedCameraContext {
             descriptor_token: DigestToken,
             #[serde(default)]
             qualification_token: Option<DigestToken>,
+            #[serde(default)]
+            uvc_descriptor: Option<SanitizedUvcDescriptor>,
             requested: ExactStreamContract,
             accepted: ExactStreamContract,
         }
@@ -395,6 +466,7 @@ impl<'de> Deserialize<'de> for SanitizedCameraContext {
             serial_present: wire.serial_present,
             descriptor_token: wire.descriptor_token,
             qualification_token: wire.qualification_token,
+            uvc_descriptor: wire.uvc_descriptor,
             requested: wire.requested,
             accepted: wire.accepted,
         })
@@ -921,7 +993,8 @@ pub enum TraceEventKind {
         role: CameraRoleLabel,
         count: u32,
     },
-    /// How one stream's delivered-rate window was established (schema 6).
+    /// How one stream's delivered-rate window was established (schema 6;
+    /// `parked_startup_buffers` added in schema 7).
     RateEvidence {
         role: CameraRoleLabel,
         decision: RateEvidenceDecision,
@@ -937,6 +1010,11 @@ pub enum TraceEventKind {
         offset_us: u64,
         /// Microseconds this stream's own window collection took.
         elapsed_us: u64,
+        /// Faulty startup buffers parked and set aside on this stream during
+        /// the paired preparation pass before a fresh rate window succeeded
+        /// (schema 7). Omitted when zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parked_startup_buffers: Option<u32>,
     },
     Decision {
         verdict: TraceVerdict,
@@ -985,10 +1063,18 @@ impl TraceEventKind {
                     | TraceStage::GroupedEvaluation
             };
         }
-        if matches!(self, Self::RateEvidence { .. }) {
-            // Schema 6 is the first tier that defines the per-stream rate
-            // evidence, and an unknown newer tier is refused as before.
-            return schema == CURRENT_TRACE_SCHEMA_VERSION;
+        if let Self::RateEvidence {
+            parked_startup_buffers,
+            ..
+        } = self
+        {
+            // Schema 6 defines per-stream rate evidence without parked
+            // startup counts; schema 7 adds `parked_startup_buffers`.
+            return match schema {
+                V6_TRACE_SCHEMA_VERSION => parked_startup_buffers.is_none(),
+                CURRENT_TRACE_SCHEMA_VERSION => true,
+                _ => false,
+            };
         }
         match schema {
             LEGACY_TRACE_SCHEMA_VERSION => !matches!(
@@ -1026,10 +1112,40 @@ impl TraceEventKind {
                     ..
                 }
             ),
-            V5_TRACE_SCHEMA_VERSION => true,
-            CURRENT_TRACE_SCHEMA_VERSION => true,
+            V5_TRACE_SCHEMA_VERSION | V6_TRACE_SCHEMA_VERSION | CURRENT_TRACE_SCHEMA_VERSION => {
+                true
+            }
             _ => false,
         }
+    }
+
+    /// Project this event into the vocabulary of `schema`, stripping newer
+    /// optional fields when an older tier supports the event variant itself.
+    #[must_use]
+    pub fn for_schema(self, schema: u32) -> Option<Self> {
+        if schema == V6_TRACE_SCHEMA_VERSION {
+            if let Self::RateEvidence {
+                role,
+                decision,
+                deltas,
+                probe_deltas,
+                offset_us,
+                elapsed_us,
+                parked_startup_buffers: _,
+            } = self
+            {
+                return Some(Self::RateEvidence {
+                    role,
+                    decision,
+                    deltas,
+                    probe_deltas,
+                    offset_us,
+                    elapsed_us,
+                    parked_startup_buffers: None,
+                });
+            }
+        }
+        self.supports_schema(schema).then_some(self)
     }
 }
 
@@ -1217,11 +1333,17 @@ fn validate_trace_event(event: &TraceEventKind) -> Result<(), TraceParseError> {
             decision,
             deltas,
             probe_deltas,
+            parked_startup_buffers,
             ..
         } => {
             use RateEvidenceDecision::{
                 DisabledFullWindow, FullWindow, ProbeAdmitted, ProbeMissed, StaleFullWindow,
             };
+            if !parked_startup_buffers
+                .is_none_or(|count| (1..=MAX_PARKED_STARTUP_BUFFERS).contains(&count))
+            {
+                return Err(TraceParseError::InvalidEvent);
+            }
             match (*decision, *deltas, *probe_deltas) {
                 (ProbeAdmitted, 5..=15, None)
                 | (ProbeMissed, 30, Some(0..=15))
@@ -1334,6 +1456,7 @@ mod tests {
             serial_present: true,
             descriptor_token: DigestToken::from_bytes([0x12; 8]),
             qualification_token: Some(DigestToken::from_bytes([0x34; 8])),
+            uvc_descriptor: None,
             requested: stream(b"MJPG"),
             accepted: stream(b"MJPG"),
         }
@@ -1694,7 +1817,7 @@ mod tests {
                 true,
             ),
         ];
-        for schema in [1, 2, 3, 4, 5, 6] {
+        for schema in [1, 2, 3, 4, 5, 6, 7] {
             for record in &mut records {
                 record.trace_schema = schema;
             }
@@ -1708,7 +1831,7 @@ mod tests {
                 Err(TraceParseError::Schema)
             ));
         }
-        for schema in [0, 7, u32::MAX] {
+        for schema in [0, 8, u32::MAX] {
             records[0].trace_schema = schema;
             assert!(matches!(
                 parse_trace(std::io::Cursor::new(trace_jsonl(&records)), limits),
@@ -2019,6 +2142,7 @@ mod tests {
                 probe_deltas,
                 offset_us: 0,
                 elapsed_us: 1_000,
+                parked_startup_buffers: None,
             };
             let mut record = trace_record(0, event, false);
             record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
@@ -2232,5 +2356,109 @@ mod tests {
             let parsed = parse_trace(std::io::Cursor::new(input), limits).unwrap();
             assert_eq!(parsed.records(), std::slice::from_ref(&finished));
         }
+    }
+
+    #[test]
+    fn rate_evidence_schema_6_projection_and_schema_7_validation() {
+        let parked = TraceEventKind::RateEvidence {
+            role: CameraRoleLabel::Ir,
+            decision: RateEvidenceDecision::FullWindow,
+            deltas: 30,
+            probe_deltas: None,
+            offset_us: 412_000,
+            elapsed_us: 1_000_000,
+            parked_startup_buffers: Some(2),
+        };
+        assert!(parked.supports_schema(CURRENT_TRACE_SCHEMA_VERSION));
+        assert!(!parked.supports_schema(V6_TRACE_SCHEMA_VERSION));
+        assert!(!parked.supports_schema(V5_TRACE_SCHEMA_VERSION));
+
+        let projected = parked
+            .clone()
+            .for_schema(V6_TRACE_SCHEMA_VERSION)
+            .expect("schema 6 must project RateEvidence without parked_startup_buffers");
+        assert!(projected.supports_schema(V6_TRACE_SCHEMA_VERSION));
+        assert!(matches!(
+            projected,
+            TraceEventKind::RateEvidence {
+                parked_startup_buffers: None,
+                ..
+            }
+        ));
+        assert!(parked.clone().for_schema(V5_TRACE_SCHEMA_VERSION).is_none());
+
+        for bad in [Some(0), Some(65)] {
+            let invalid = TraceEventKind::RateEvidence {
+                role: CameraRoleLabel::Rgb,
+                decision: RateEvidenceDecision::FullWindow,
+                deltas: 30,
+                probe_deltas: None,
+                offset_us: 0,
+                elapsed_us: 1_000,
+                parked_startup_buffers: bad,
+            };
+            assert!(
+                matches!(
+                    validate_trace_event(&invalid),
+                    Err(TraceParseError::InvalidEvent)
+                ),
+                "bad parked count {bad:?} must be refused"
+            );
+        }
+        assert!(validate_trace_event(&parked).is_ok());
+
+        let limits = TraceLimits::bounded(1000);
+        let mut record = trace_record(0, parked.clone(), false);
+        record.trace_schema = V6_TRACE_SCHEMA_VERSION;
+        let mut validator = TraceValidator::new(limits).unwrap();
+        assert!(matches!(
+            validator.push_line(&serde_json::to_vec(&record).unwrap()),
+            Err(TraceParseError::Schema)
+        ));
+
+        record.trace_schema = CURRENT_TRACE_SCHEMA_VERSION;
+        let mut validator = TraceValidator::new(limits).unwrap();
+        assert!(validator
+            .push_line(&serde_json::to_vec(&record).unwrap())
+            .is_ok());
+    }
+
+    #[test]
+    fn sanitized_uvc_descriptor_round_trip_rejects_zero_unit_id_and_formats_bcd() {
+        assert_eq!(format_usb_bcd(0x0013), "0.13");
+        assert_eq!(format_usb_bcd(0x0150), "1.50");
+        assert_eq!(format_usb_bcd(0x0317), "3.17");
+        assert_eq!(format_usb_bcd(0x1002), "10.02");
+        assert_eq!(format_usb_bcd(0x01a0), "0x01a0");
+
+        let desc = SanitizedUvcDescriptor {
+            bcd_device: 0x0013,
+            bcd_uvc: Some(0x0150),
+            ms_xu: Some(SanitizedMsXu {
+                unit_id: 10,
+                face_auth: true,
+                metadata: true,
+                ir_torch: false,
+            }),
+        };
+        let json = serde_json::to_string(&desc).unwrap();
+        let parsed: SanitizedUvcDescriptor = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, desc);
+
+        let zero_unit = serde_json::json!({
+            "bcd_device": 19,
+            "ms_xu": {
+                "unit_id": 0,
+                "face_auth": true,
+                "metadata": false,
+                "ir_torch": false
+            }
+        });
+        assert!(serde_json::from_value::<SanitizedUvcDescriptor>(zero_unit).is_err());
+
+        let legacy = serde_json::to_value(camera(CameraRoleLabel::Rgb)).unwrap();
+        assert!(legacy.get("uvc_descriptor").is_none());
+        let decoded: SanitizedCameraContext = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.uvc_descriptor, None);
     }
 }

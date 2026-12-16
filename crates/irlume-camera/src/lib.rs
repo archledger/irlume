@@ -6036,15 +6036,15 @@ fn decodable_rgb_formats_from_offered(
 
 /// Validate an explicit diagnostic RGB format override against the camera's
 /// advertised formats. Refuses non-decodable or unadvertised formats with
-/// [`Error::Policy`] and never silently falls back to YUYV.
+/// [`Error::Policy`] and never silently falls back to YUYV. Messages stay
+/// share-safe (no raw device path or hardware serial; ADR-0008, ADR-0032).
 pub(crate) fn select_forced_rgb_format(
-    device: &str,
     offered: &[[u8; 4]],
     fourcc: [u8; 4],
 ) -> irlume_common::Result<[u8; 4]> {
     if !DECODABLE_RGB.contains(&&fourcc) {
         return Err(Error::Policy(format!(
-            "{device}: RGB format {} is not a supported diagnostic format (use yuyv, nv12, or mjpg)",
+            "RGB format {} is not a supported diagnostic format (use yuyv, nv12, or mjpg)",
             fourcc_str(&fourcc)
         )));
     }
@@ -6053,13 +6053,13 @@ pub(crate) fn select_forced_rgb_format(
     }
     if offered.is_empty() {
         return Err(Error::Policy(format!(
-            "{device}: camera did not advertise capture formats; cannot verify requested RGB format {}",
+            "RGB camera did not advertise capture formats; cannot verify requested RGB format {}",
             fourcc_str(&fourcc)
         )));
     }
     let offered_str: Vec<String> = offered.iter().map(fourcc_str).collect();
     Err(Error::Policy(format!(
-        "{device}: requested RGB format {} is not advertised by this camera (offers [{}])",
+        "requested RGB format {} is not advertised by this camera (offers [{}])",
         fourcc_str(&fourcc),
         offered_str.join(", ")
     )))
@@ -6275,6 +6275,7 @@ fn diagnose_sequential_pair(
             None,
         ),
     };
+    control.check()?;
     let skew_us = same_domain_skew_us(&rgb_diag, &ir_diag);
     Ok(irlume_common::CameraDiagnosticsReport {
         rgb: rgb_diag,
@@ -6313,18 +6314,27 @@ fn diagnose_concurrent_pair(
         std::time::Duration::from_secs(2),
     ) {
         Ok(operation) => operation,
-        Err(_) => return Ok(unknown_report(None)),
+        Err(_) => {
+            control.check()?;
+            return Ok(unknown_report(None));
+        }
     };
     let rgb_cam = match propagate_diagnostic_error(
         operation.open_rgb_with_format(rgb, forced_format),
         propagate_policy,
     )? {
         Ok(cam) => cam,
-        Err(_) => return Ok(unknown_report(None)),
+        Err(_) => {
+            control.check()?;
+            return Ok(unknown_report(None));
+        }
     };
     let ir_cam = match propagate_diagnostic_error(operation.open_ir(ir), false)? {
         Ok(cam) => cam,
-        Err(_) => return Ok(unknown_report(None)),
+        Err(_) => {
+            control.check()?;
+            return Ok(unknown_report(None));
+        }
     };
     let rgb_fourcc = fourcc_str(&rgb_cam.chosen);
     let rgb_width = rgb_cam.width;
@@ -6338,7 +6348,10 @@ fn diagnose_concurrent_pair(
         match propagate_diagnostic_error(rgb_cam.session_unamortized_with_control(control), false)?
         {
             Ok(session) => session,
-            Err(_) => return Ok(unknown_report(Some(illumination_state(presence, None)))),
+            Err(_) => {
+                control.check()?;
+                return Ok(unknown_report(Some(illumination_state(presence, None))));
+            }
         };
     let mut is = match propagate_diagnostic_error(
         ir_cam.session_for_pair_unamortized_with_control(control),
@@ -6347,6 +6360,7 @@ fn diagnose_concurrent_pair(
         Ok(session) => session,
         Err(_) => {
             drop(rs);
+            control.check()?;
             return Ok(unknown_report(Some(illumination_state(presence, None))));
         }
     };
@@ -6356,7 +6370,9 @@ fn diagnose_concurrent_pair(
     if let Err(err) = establish_pair_rate(&mut rs, &mut is) {
         drop(rs);
         drop(is);
+        irlume_common::dlog!("concurrent diagnostics pair rate establishment failed: {err}");
         let _ = propagate_diagnostic_error::<()>(Err(err), false)?;
+        control.check()?;
         return Ok(unknown_report(Some(illumination_state(presence, None))));
     }
 
@@ -6490,6 +6506,7 @@ pub fn camera_rate_diagnostics_with_options(
     }
 
     let formats = probe_rgb_formats_for_diagnostics(rgb);
+    control.check()?;
     if formats.is_empty() {
         return run_single(None, false);
     }
@@ -6586,6 +6603,7 @@ pub fn split_camera_rate_diagnostics_with_options(
         lease::CameraOperationKind::Diagnostics,
         std::time::Duration::from_secs(2),
     ) else {
+        control.check()?;
         return Ok(unmeasured());
     };
     camera_rate_diagnostics_in_split_operation_with_options(
@@ -6673,7 +6691,10 @@ pub fn camera_rate_diagnostics_in_split_operation_with_options(
             | Error::Policy(_)
             | Error::Protocol(_)),
         )) => Err(err),
-        Ok(Err(_)) | Err(_) => Ok(unmeasured()),
+        Ok(Err(_)) | Err(_) => {
+            control.check()?;
+            Ok(unmeasured())
+        }
     }
 }
 
@@ -7964,7 +7985,12 @@ fn negotiate_forced_rgb_format(
     let offered: Vec<[u8; 4]> = Capture::enum_formats(dev)
         .map(|v| v.into_iter().map(|d| d.fourcc.repr).collect())
         .unwrap_or_default();
-    select_forced_rgb_format(device, &offered, fourcc)
+    select_forced_rgb_format(&offered, fourcc).inspect_err(|err| {
+        irlume_common::dlog!(
+            "{device}: RGB format override {} refused: {err}",
+            fourcc_str(&fourcc)
+        );
+    })
 }
 
 /// Printable fourcc (trailing spaces trimmed), for diagnostics.
@@ -19872,7 +19898,7 @@ mod tests {
     #[test]
     fn select_forced_rgb_format_refuses_unadvertised_and_non_decodable_with_policy_error() {
         assert_eq!(
-            select_forced_rgb_format("/dev/video0", &[*b"YUYV", *b"MJPG"], *b"MJPG").unwrap(),
+            select_forced_rgb_format(&[*b"YUYV", *b"MJPG"], *b"MJPG").unwrap(),
             *b"MJPG"
         );
         for (offered, requested) in [
@@ -19880,12 +19906,107 @@ mod tests {
             (&[][..], *b"YUYV"),
             (&[*b"RGB3"][..], *b"RGB3"),
         ] {
-            let err = select_forced_rgb_format("/dev/video0", offered, requested).unwrap_err();
+            let err = select_forced_rgb_format(offered, requested).unwrap_err();
             assert!(
                 matches!(err, Error::Policy(_)),
                 "expected Error::Policy for offered={offered:?} requested={requested:?}, got {err:?}"
             );
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("/dev/") && !msg.contains("by-id"),
+                "policy refusal must stay share-safe: {msg}"
+            );
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn explicit_rgb_format_policy_refusal_never_leaks_by_id_device_path_or_serial() {
+        use crate::backend::test_support::{Camera, Endpoint, Guard};
+
+        let _roots = crate::hostfs::test::empty_fixture();
+        let sensitive_rgb = "/dev/v4l/by-id/usb-Vendor-SERIAL123-video-index0";
+        let _guard = Guard::install(&[Camera {
+            topology: "/devices/pci0000:00/0000:00:14.0/usb1/1-1".into(),
+            identity: "1111:0001".into(),
+            fixed: false,
+            controller: "0000:00:14.0".into(),
+            domain: irlume_common::split_key::SplitDomain::Usb2,
+            ports: vec![1],
+            endpoints: vec![Endpoint {
+                path: sensitive_rgb.into(),
+                formats: vec![*b"YUYV"],
+            }],
+        }])
+        .expect("install fixture");
+
+        let control = CaptureControl::with_progress(no_progress());
+        let err = camera_rate_diagnostics_with_options(
+            sensitive_rgb,
+            None,
+            &irlume_common::CameraDiagnosticsOptions {
+                rgb_format: Some(irlume_common::DiagnosticRgbFormat::Mjpg),
+                ..Default::default()
+            },
+            &control,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Policy(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("/dev/") && !msg.contains("by-id") && !msg.contains("SERIAL123"),
+            "policy refusal must not leak device path or serial: {msg}"
+        );
+    }
+
+    #[test]
+    fn diagnose_pair_propagates_mid_operation_cancellation_instead_of_unknown_report() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _roots = crate::hostfs::test::empty_fixture();
+
+        // Sequential pair: entry check (0), RGB entry check (1), post-RGB
+        // check (2), IR entry check (3) all pass; cancel fires before IR
+        // fallback returns Ok(unknown).
+        let seq_checks = std::sync::Arc::new(AtomicUsize::new(0));
+        let seq_checks_cb = std::sync::Arc::clone(&seq_checks);
+        let seq_control = CaptureControl::new(
+            no_progress(),
+            std::sync::Arc::new(move || seq_checks_cb.fetch_add(1, Ordering::SeqCst) >= 4),
+        );
+        let seq_err = diagnose_sequential_pair(
+            "/dev/nonexistent-rgb-cancel",
+            Some("/dev/nonexistent-ir-cancel"),
+            None,
+            false,
+            &seq_control,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(seq_err, Error::Preempted(_)),
+            "expected Preempted on mid-operation sequential cancel, got {seq_err:?}"
+        );
+
+        // Concurrent pair: entry check (0) passes, open fails with Hardware,
+        // and cancel fires before fallback returns Ok(unknown).
+        let conc_checks = std::sync::Arc::new(AtomicUsize::new(0));
+        let conc_checks_cb = std::sync::Arc::clone(&conc_checks);
+        let conc_control = CaptureControl::new(
+            no_progress(),
+            std::sync::Arc::new(move || conc_checks_cb.fetch_add(1, Ordering::SeqCst) >= 1),
+        );
+        let conc_err = diagnose_concurrent_pair(
+            "/dev/nonexistent-rgb-cancel",
+            "/dev/nonexistent-ir-cancel",
+            None,
+            false,
+            &conc_control,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(conc_err, Error::Preempted(_)),
+            "expected Preempted on mid-operation concurrent cancel, got {conc_err:?}"
+        );
     }
 
     #[test]

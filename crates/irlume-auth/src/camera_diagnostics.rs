@@ -74,12 +74,22 @@ pub fn camera_diagnostics_with_options(
             "camera diagnostics cannot combine --compare-formats and --rgb-format".into(),
         ));
     }
+    camera_diagnostics_for_target(target(), rgb, ir, options, control)
+}
+
+fn camera_diagnostics_for_target(
+    selected: Target,
+    rgb: &str,
+    ir: Option<&str>,
+    options: &irlume_common::CameraDiagnosticsOptions,
+    control: &irlume_camera::CaptureControl,
+) -> irlume_common::Result<CameraDiagnosticsReport> {
     let role = |state: &str| CameraRoleDiagnostic {
         known: true,
         state: state.into(),
         evidence: None,
     };
-    match target() {
+    match selected {
         Target::Standing => {
             if options.concurrent && ir.is_none() {
                 return Err(irlume_common::Error::Policy(
@@ -105,6 +115,7 @@ pub fn camera_diagnostics_with_options(
                         .into(),
                 ));
             }
+            control.check()?;
             Ok(irlume_camera::unmeasured_pair_report(role("missing")))
         }
         Target::Unverified => {
@@ -114,6 +125,7 @@ pub fn camera_diagnostics_with_options(
                         .into(),
                 ));
             }
+            control.check()?;
             Ok(irlume_camera::unmeasured_pair_report(role("unknown")))
         }
     }
@@ -231,5 +243,41 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::Policy(_)), "{err:?}");
+    }
+
+    #[test]
+    fn camera_diagnostics_for_target_honors_cancelled_and_expired_control_on_unmeasured_split_targets(
+    ) {
+        let cancelled = irlume_camera::CaptureControl::new(
+            irlume_camera::no_progress(),
+            std::sync::Arc::new(|| true),
+        );
+        let expired = irlume_camera::CaptureControl::with_progress(irlume_camera::no_progress())
+            .with_deadline(Some(
+                std::time::Instant::now() - std::time::Duration::from_secs(1),
+            ));
+        let opts = CameraDiagnosticsOptions::default();
+
+        for make_target in [|| Target::NotConnected(None), || Target::Unverified] {
+            let err = camera_diagnostics_for_target(
+                make_target(),
+                "/dev/nonexistent-rgb",
+                Some("/dev/nonexistent-ir"),
+                &opts,
+                &cancelled,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Preempted(_)), "{err:?}");
+
+            let err = camera_diagnostics_for_target(
+                make_target(),
+                "/dev/nonexistent-rgb",
+                Some("/dev/nonexistent-ir"),
+                &opts,
+                &expired,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::DeadlineExpired), "{err:?}");
+        }
     }
 }

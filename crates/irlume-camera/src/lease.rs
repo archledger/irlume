@@ -1037,8 +1037,10 @@ impl CameraOperationSession {
         self.lease
             .require_endpoint(endpoint)
             .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?;
-        self.run(|| crate::backend::open_rgb_with_format(endpoint, self.lease.clone(), forced_format))
-            .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?
+        self.run(|| {
+            crate::backend::open_rgb_with_format(endpoint, self.lease.clone(), forced_format)
+        })
+        .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?
     }
 
     /// Enumerate advertised V4L2 capture pixel formats on one RGB endpoint

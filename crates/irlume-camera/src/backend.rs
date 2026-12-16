@@ -488,8 +488,7 @@ type DiscoveryScan = fn() -> NodeScan;
 type PairingScan = fn() -> (NodeScan, Vec<CameraPair>);
 type EndpointScan = fn(&[&str], &dyn Fn() -> bool) -> NodeScan;
 type OpenRgb = fn(&str, CameraLease) -> irlume_common::Result<RgbCamera>;
-type OpenRgbWithFormat =
-    fn(&str, CameraLease, Option<[u8; 4]>) -> irlume_common::Result<RgbCamera>;
+type OpenRgbWithFormat = fn(&str, CameraLease, Option<[u8; 4]>) -> irlume_common::Result<RgbCamera>;
 type RgbCaptureFormats = fn(&str, &CameraLease) -> Option<Vec<[u8; 4]>>;
 type OpenIr = fn(&str, CameraLease) -> irlume_common::Result<IrCamera>;
 
@@ -932,7 +931,9 @@ pub(crate) fn open_rgb_with_format(
     lease
         .require_stream_role(device, crate::contracts::StreamRole::Rgb)
         .map_err(|error| irlume_common::Error::Hardware(error.to_string()))?;
-    with_camera_supervisor(|supervisor| supervisor.open_rgb_with_format(device, lease, forced_format))
+    with_camera_supervisor(|supervisor| {
+        supervisor.open_rgb_with_format(device, lease, forced_format)
+    })
 }
 
 pub(crate) fn rgb_capture_formats(device: &str, lease: &CameraLease) -> Option<Vec<[u8; 4]>> {

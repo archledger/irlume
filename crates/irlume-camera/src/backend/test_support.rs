@@ -119,11 +119,7 @@ impl CameraBackend for Recorder {
         forced_format: Option<[u8; 4]>,
     ) -> irlume_common::Result<RgbCamera> {
         if let Some(fourcc) = forced_format {
-            let offered = self
-                .3
-                .get(device)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let offered = self.3.get(device).map(Vec::as_slice).unwrap_or(&[]);
             crate::select_forced_rgb_format(device, offered, fourcc)?;
         }
         self.open_rgb(device, lease)

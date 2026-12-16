@@ -5161,7 +5161,10 @@ mod live_status_request_tests {
             structured_errors: true,
         });
         let encoded = serde_json::to_string(&req).expect("serialize options request");
-        assert!(encoded.contains("\"CameraDiagnosticsWithOptions\""), "{encoded}");
+        assert!(
+            encoded.contains("\"CameraDiagnosticsWithOptions\""),
+            "{encoded}"
+        );
         assert!(encoded.contains("\"rgb_format\":\"mjpg\""), "{encoded}");
         let decoded: Request = serde_json::from_str(&encoded).expect("decode options request");
         match decoded {

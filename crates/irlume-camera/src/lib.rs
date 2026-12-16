@@ -6258,10 +6258,8 @@ fn diagnose_sequential_pair(
         Some(node) => {
             let presence =
                 ir_metadata::presence_from_discovered(ir_metadata::metadata_node_for(node));
-            let result = propagate_diagnostic_error(
-                diagnose_ir_rate_with_options(node, control),
-                false,
-            )?;
+            let result =
+                propagate_diagnostic_error(diagnose_ir_rate_with_options(node, control), false)?;
             let stats = result.as_ref().ok().map(|(_, stats)| stats.clone());
             (
                 role_diagnostic(true, result.map(|(evidence, _)| evidence)),
@@ -6336,13 +6334,12 @@ fn diagnose_concurrent_pair(
     let ir_height = ir_cam.height;
 
     let presence = ir_metadata::presence_from_discovered(ir_metadata::metadata_node_for(ir));
-    let mut rs = match propagate_diagnostic_error(
-        rgb_cam.session_unamortized_with_control(control),
-        false,
-    )? {
-        Ok(session) => session,
-        Err(_) => return Ok(unknown_report(Some(illumination_state(presence, None)))),
-    };
+    let mut rs =
+        match propagate_diagnostic_error(rgb_cam.session_unamortized_with_control(control), false)?
+        {
+            Ok(session) => session,
+            Err(_) => return Ok(unknown_report(Some(illumination_state(presence, None)))),
+        };
     let mut is = match propagate_diagnostic_error(
         ir_cam.session_for_pair_unamortized_with_control(control),
         false,
@@ -6375,7 +6372,10 @@ fn diagnose_concurrent_pair(
         },
         |session| {
             let (frame, stats) = session.capture_with_stats()?;
-            Ok((rate_evidence_to_common(&frame.provenance().rate_evidence()), stats))
+            Ok((
+                rate_evidence_to_common(&frame.provenance().rate_evidence()),
+                stats,
+            ))
         },
     );
     let rgb_parked = rs.parked_startup_buffers();
@@ -6390,7 +6390,8 @@ fn diagnose_concurrent_pair(
     let rgb_raw = propagate_diagnostic_error(rgb_raw, false)?;
     let ir_raw = propagate_diagnostic_error(ir_raw, false)?;
 
-    let rgb_enriched = enrich_rate_evidence(rgb_raw, &rgb_fourcc, rgb_width, rgb_height, rgb_parked);
+    let rgb_enriched =
+        enrich_rate_evidence(rgb_raw, &rgb_fourcc, rgb_width, rgb_height, rgb_parked);
     let (ir_enriched, ir_stats) = match ir_raw {
         Ok((ev, stats)) => (
             enrich_rate_evidence(Ok(ev), &ir_fourcc, ir_width, ir_height, ir_parked),
@@ -6482,7 +6483,9 @@ pub fn camera_rate_diagnostics_with_options(
     };
 
     if !options.compare_formats {
-        let forced = options.rgb_format.map(irlume_common::DiagnosticRgbFormat::as_fourcc);
+        let forced = options
+            .rgb_format
+            .map(irlume_common::DiagnosticRgbFormat::as_fourcc);
         return run_single(forced, forced.is_some());
     }
 
@@ -6664,9 +6667,12 @@ pub fn camera_rate_diagnostics_in_split_operation_with_options(
     }
     match operation.run(|| camera_rate_diagnostics_with_options(rgb, Some(ir), options, control)) {
         Ok(Ok(report)) => Ok(report),
-        Ok(Err(err @ (Error::Preempted(_) | Error::DeadlineExpired | Error::Policy(_) | Error::Protocol(_)))) => {
-            Err(err)
-        }
+        Ok(Err(
+            err @ (Error::Preempted(_)
+            | Error::DeadlineExpired
+            | Error::Policy(_)
+            | Error::Protocol(_)),
+        )) => Err(err),
         Ok(Err(_)) | Err(_) => Ok(unmeasured()),
     }
 }
@@ -19912,10 +19918,12 @@ mod tests {
     }
 
     #[test]
-    fn camera_rate_diagnostics_with_options_propagates_preempted_and_deadline_before_role_diagnostic() {
+    fn camera_rate_diagnostics_with_options_propagates_preempted_and_deadline_before_role_diagnostic(
+    ) {
         let cancelled = CaptureControl::new(no_progress(), std::sync::Arc::new(|| true));
-        let expired = CaptureControl::with_progress(no_progress())
-            .with_deadline(Some(std::time::Instant::now() - std::time::Duration::from_secs(1)));
+        let expired = CaptureControl::with_progress(no_progress()).with_deadline(Some(
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        ));
 
         for options in [
             irlume_common::CameraDiagnosticsOptions::default(),
@@ -19956,7 +19964,8 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[test]
-    fn split_camera_rate_diagnostics_with_options_refuses_concurrent_and_keeps_compare_formats_in_one_split_operation() {
+    fn split_camera_rate_diagnostics_with_options_refuses_concurrent_and_keeps_compare_formats_in_one_split_operation(
+    ) {
         use crate::backend::test_support::{Call, Camera, Endpoint, Guard};
         use crate::lease::CameraOperationKind;
 
@@ -20008,7 +20017,11 @@ mod tests {
             },
         };
         let view = connected_pairs_with_split(&[record]);
-        let pair = view.split_pairs.into_iter().next().expect("resolved split pair");
+        let pair = view
+            .split_pairs
+            .into_iter()
+            .next()
+            .expect("resolved split pair");
 
         let control = CaptureControl::with_progress(no_progress());
         let concurrent_err = split_camera_rate_diagnostics_with_options(
@@ -20020,7 +20033,10 @@ mod tests {
             &control,
         )
         .unwrap_err();
-        assert!(matches!(concurrent_err, Error::Policy(_)), "{concurrent_err:?}");
+        assert!(
+            matches!(concurrent_err, Error::Policy(_)),
+            "{concurrent_err:?}"
+        );
         assert!(
             guard.calls().is_empty(),
             "concurrent split refusal must not lease or open anything: {:?}",

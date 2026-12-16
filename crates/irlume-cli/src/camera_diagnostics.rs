@@ -381,7 +381,11 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_args(&argv(&["camera", "diagnostics", "--rgb-format=MJPG"]), false).unwrap(),
+            parse_args(
+                &argv(&["camera", "diagnostics", "--rgb-format=MJPG"]),
+                false
+            )
+            .unwrap(),
             CameraDiagnosticsOptions {
                 rgb_format: Some(DiagnosticRgbFormat::Mjpg),
                 ..Default::default()
@@ -444,22 +448,54 @@ mod tests {
             (true, vec!["camera", "diagnostics", "--json", "--json"]),
             (
                 true,
-                vec!["camera", "diagnostics", "--json", "--contract", "1", "--contract", "1"],
+                vec![
+                    "camera",
+                    "diagnostics",
+                    "--json",
+                    "--contract",
+                    "1",
+                    "--contract",
+                    "1",
+                ],
             ),
-            (true, vec!["camera", "diagnostics", "--rgb-format", "--json"]),
             (
                 true,
-                vec!["camera", "diagnostics", "--json", "--rgb-format", "--contract", "1"],
+                vec!["camera", "diagnostics", "--rgb-format", "--json"],
             ),
-            (true, vec!["camera", "diagnostics", "--json", "--contract=1"]),
+            (
+                true,
+                vec![
+                    "camera",
+                    "diagnostics",
+                    "--json",
+                    "--rgb-format",
+                    "--contract",
+                    "1",
+                ],
+            ),
+            (
+                true,
+                vec!["camera", "diagnostics", "--json", "--contract=1"],
+            ),
             (false, vec!["camera", "diagnostics", "--rgb-format"]),
             (false, vec!["camera", "diagnostics", "--rgb-format="]),
-            (false, vec!["camera", "diagnostics", "--rgb-format", "bogus"]),
-            (false, vec!["camera", "diagnostics", "--rgb-format=rgb3"]),
-            (false, vec!["camera", "diagnostics", "--concurrent", "--concurrent"]),
             (
                 false,
-                vec!["camera", "diagnostics", "--compare-formats", "--compare-formats"],
+                vec!["camera", "diagnostics", "--rgb-format", "bogus"],
+            ),
+            (false, vec!["camera", "diagnostics", "--rgb-format=rgb3"]),
+            (
+                false,
+                vec!["camera", "diagnostics", "--concurrent", "--concurrent"],
+            ),
+            (
+                false,
+                vec![
+                    "camera",
+                    "diagnostics",
+                    "--compare-formats",
+                    "--compare-formats",
+                ],
             ),
             (
                 false,
@@ -492,7 +528,10 @@ mod tests {
                     "auto",
                 ],
             ),
-            (true, vec!["camera", "diagnostics", "--json", "--events=jsonl"]),
+            (
+                true,
+                vec!["camera", "diagnostics", "--json", "--events=jsonl"],
+            ),
             (false, vec!["camera", "diagnostics", "--unknown"]),
             (false, vec!["camera", "diagnostics", "extra"]),
             (false, vec!["camera", "diagnostics", "--json"]),
@@ -559,8 +598,16 @@ mod tests {
     }
 
     #[test]
-    fn render_human_covers_single_concurrent_fail_missing_parked_older_daemon_and_compare_summary() {
-        let rgb_ev = sample_evidence("rgb", Some("YUYV"), Some((640, 480)), (30_000, 1001), true, None);
+    fn render_human_covers_single_concurrent_fail_missing_parked_older_daemon_and_compare_summary()
+    {
+        let rgb_ev = sample_evidence(
+            "rgb",
+            Some("YUYV"),
+            Some((640, 480)),
+            (30_000, 1001),
+            true,
+            None,
+        );
         let ir_ev = sample_evidence("ir", Some("GREY"), Some((640, 360)), (15, 1), true, Some(1));
         let concurrent = CameraDiagnosticsReport {
             rgb: CameraRoleDiagnostic {
@@ -584,12 +631,29 @@ mod tests {
             comparisons: Vec::new(),
         };
         let rendered = render_human(&concurrent);
-        assert!(rendered.contains("Camera diagnostics (strategy: concurrent)"), "{rendered}");
-        assert!(rendered.contains("RGB: measured | YUYV 640x480 | 29.97 fps delivered"), "{rendered}");
-        assert!(rendered.contains("IR:  measured | GREY 640x360 | 15.00 fps delivered"), "{rendered}");
+        assert!(
+            rendered.contains("Camera diagnostics (strategy: concurrent)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("RGB: measured | YUYV 640x480 | 29.97 fps delivered"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("IR:  measured | GREY 640x360 | 15.00 fps delivered"),
+            "{rendered}"
+        );
         assert!(rendered.contains(", parked 1)"), "{rendered}");
-        assert!(rendered.contains("Skew (IR - RGB): +14.2 ms (monotonic / end_of_frame)"), "{rendered}");
-        assert!(rendered.contains("Illumination: metadata node present | 10 classified, 5 lit, ambient observed"), "{rendered}");
+        assert!(
+            rendered.contains("Skew (IR - RGB): +14.2 ms (monotonic / end_of_frame)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "Illumination: metadata node present | 10 classified, 5 lit, ambient observed"
+            ),
+            "{rendered}"
+        );
         assert!(!rendered.contains("/dev/video"));
         assert!(!rendered.contains('\u{2014}'));
 
@@ -612,9 +676,15 @@ mod tests {
             comparisons: Vec::new(),
         };
         let older_text = render_human(&older);
-        assert!(older_text.contains("RGB: fail | 7.50 fps delivered"), "{older_text}");
+        assert!(
+            older_text.contains("RGB: fail | 7.50 fps delivered"),
+            "{older_text}"
+        );
         assert!(older_text.contains("IR:  missing"), "{older_text}");
-        assert!(older_text.contains("Skew: unavailable (different clocks or missing role)"), "{older_text}");
+        assert!(
+            older_text.contains("Skew: unavailable (different clocks or missing role)"),
+            "{older_text}"
+        );
         assert!(!older_text.contains("Illumination:"));
         assert!(!older_text.contains("parked"));
 
@@ -678,7 +748,10 @@ mod tests {
         assert!(cmp_text.contains("[2] RGB format: MJPG"), "{cmp_text}");
         assert!(cmp_text.contains("Summary:"), "{cmp_text}");
         assert!(cmp_text.contains("YUYV: RGB fail (7.46 fps)"), "{cmp_text}");
-        assert!(cmp_text.contains("MJPG: RGB measured (30.00 fps)"), "{cmp_text}");
+        assert!(
+            cmp_text.contains("MJPG: RGB measured (30.00 fps)"),
+            "{cmp_text}"
+        );
         assert!(!cmp_text.contains('\u{2014}'));
     }
 
@@ -706,10 +779,8 @@ mod tests {
         let _env_guard = crate::testenv::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!(
-            "irlume-diag-older-daemon-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("irlume-diag-older-daemon-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock_path = dir.join("irlumed.sock");
@@ -723,10 +794,9 @@ mod tests {
                 let mut line = String::new();
                 let _ = reader.read_line(&mut line);
                 seen_clone.fetch_add(1, Ordering::AcqRel);
-                let reply = serde_json::to_string(&irlume_common::Response::Error(
-                    "bad request".into(),
-                ))
-                .unwrap();
+                let reply =
+                    serde_json::to_string(&irlume_common::Response::Error("bad request".into()))
+                        .unwrap();
                 let _ = writeln!(stream, "{reply}");
                 let _ = stream.flush();
             }

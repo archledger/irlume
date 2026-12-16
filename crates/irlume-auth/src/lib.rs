@@ -19272,7 +19272,8 @@ mod engine_tests {
     }
 
     #[test]
-    fn diagnostics_capture_control_triggers_on_both_request_cancelled_and_stop_requested_and_keeps_progress_heartbeat() {
+    fn diagnostics_capture_control_triggers_on_both_request_cancelled_and_stop_requested_and_keeps_progress_heartbeat(
+    ) {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -19308,12 +19309,8 @@ mod engine_tests {
                 let _ = stop();
             })
         };
-        let control = build_diagnostics_capture_control(
-            progress,
-            Some(req_sig),
-            Some(stop_sig),
-            false,
-        );
+        let control =
+            build_diagnostics_capture_control(progress, Some(req_sig), Some(stop_sig), false);
         assert!(control.check().is_ok());
         assert!(
             heartbeats.load(Ordering::Acquire) >= 1,

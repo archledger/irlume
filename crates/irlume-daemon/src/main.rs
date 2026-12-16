@@ -17724,20 +17724,18 @@ mod tests {
         let mut e = engine();
         let _sb = sandbox("diag-options-structured");
 
-        let structured_req = Request::CameraDiagnosticsWithOptions(
-            irlume_common::CameraDiagnosticsOptions {
+        let structured_req =
+            Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
                 concurrent: true,
                 structured_errors: true,
                 ..Default::default()
-            },
-        );
-        let plain_req = Request::CameraDiagnosticsWithOptions(
-            irlume_common::CameraDiagnosticsOptions {
+            });
+        let plain_req =
+            Request::CameraDiagnosticsWithOptions(irlume_common::CameraDiagnosticsOptions {
                 concurrent: true,
                 structured_errors: false,
                 ..Default::default()
-            },
-        );
+            });
 
         // Startup refusal: structured_errors gets retryable OperationError(DaemonStarting);
         // legacy/human gets Response::Error.

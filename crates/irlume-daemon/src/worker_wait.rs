@@ -171,10 +171,11 @@ pub(super) fn wait_verification(
             }
             continue;
         }
-        link.abandon(stop);
         if n > 0 && fds[0].revents != 0 && peer_gone(&stream) {
+            link.abandon(stop);
             return Ok(());
         }
+        link.abandon_timed_out(stop);
         return WorkerReply::from(Response::Error("request did not complete".into()))
             .respond(stream);
     }
@@ -224,7 +225,7 @@ pub(super) fn wait_and_respond(
                 if Instant::now() >= deadline {
                     // Expiry ends every waiter, not only interactive sessions.
                     // The link asks only its own job to stop, under its lock.
-                    link.abandon(stop);
+                    link.abandon_timed_out(stop);
                     break Response::Error("request did not complete".into()).into();
                 }
                 if peer_gone(&stream) {
@@ -584,6 +585,100 @@ mod tests {
         assert!(!link.claim());
         assert!(!stop.cancel_requested());
         assert!(matches!(read_reply(client), Response::Error(_)));
+    }
+
+    #[test]
+    fn waiter_deadline_expiry_classifies_as_failed_not_cancelled() {
+        use irlume_common::diagnostics::CategoricalOutcome;
+
+        // wait_and_respond deadline expiry -> TimedOut -> Failed (even if handler returns Cancelled/Error).
+        let stop = CancelToken::new();
+        let link = ClientLink::default();
+        assert!(link.claim());
+        expire_waiter(&link, &stop, None, None);
+        let abandoned = link.released();
+        assert_eq!(abandoned, Some(crate::AbandonReason::TimedOut));
+        assert_eq!(
+            crate::categorical_outcome_for(&Response::Error("interrupted".into()), None, abandoned,),
+            CategoricalOutcome::Failed
+        );
+
+        // wait_verification deadline expiry -> TimedOut -> Failed.
+        let (_tx, rx, wake) = channel(true);
+        let (server, client) = UnixStream::pair().unwrap();
+        let vlink = ClientLink::default();
+        let vstop = CancelToken::new();
+        assert!(vlink.claim());
+        wait_verification(server, rx, &vlink, &vstop, wake.unwrap(), Instant::now()).unwrap();
+        assert!(matches!(
+            read_reply(client),
+            Response::Error(s) if s == "request did not complete"
+        ));
+        let vabandoned = vlink.released();
+        assert_eq!(vabandoned, Some(crate::AbandonReason::TimedOut));
+        assert_eq!(
+            crate::categorical_outcome_for(
+                &Response::Error("interrupted".into()),
+                None,
+                vabandoned,
+            ),
+            CategoricalOutcome::Failed
+        );
+
+        // wait_verification genuine client disconnect -> ClientDisconnected -> Cancelled.
+        let (_dtx, drx, dwake) = channel(true);
+        let (dserver, dclient) = UnixStream::pair().unwrap();
+        let dlink = ClientLink::default();
+        let dstop = CancelToken::new();
+        assert!(dlink.claim());
+        drop(dclient);
+        wait_verification(
+            dserver,
+            drx,
+            &dlink,
+            &dstop,
+            dwake.unwrap(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let dabandoned = dlink.released();
+        assert_eq!(dabandoned, Some(crate::AbandonReason::ClientDisconnected));
+        assert_eq!(
+            crate::categorical_outcome_for(
+                &Response::Error("interrupted".into()),
+                None,
+                dabandoned,
+            ),
+            CategoricalOutcome::Cancelled
+        );
+
+        // wait_and_respond genuine client disconnect -> ClientDisconnected -> Cancelled.
+        let (_otx, orx) = mpsc::channel();
+        let (oserver, oclient) = UnixStream::pair().unwrap();
+        let olink = ClientLink::default();
+        let ostop = CancelToken::new();
+        assert!(olink.claim());
+        drop(oclient);
+        wait_and_respond(
+            oserver,
+            orx,
+            &olink,
+            &ostop,
+            None,
+            None,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let oabandoned = olink.released();
+        assert_eq!(oabandoned, Some(crate::AbandonReason::ClientDisconnected));
+        assert_eq!(
+            crate::categorical_outcome_for(
+                &Response::Error("interrupted".into()),
+                None,
+                oabandoned,
+            ),
+            CategoricalOutcome::Cancelled
+        );
     }
 
     #[test]

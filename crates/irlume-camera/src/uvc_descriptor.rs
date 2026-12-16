@@ -1125,9 +1125,19 @@ pub fn parse_uvc_descriptor_summary(
                         if bcd_uvc.is_some() || len < 12 {
                             return None;
                         }
+                        let in_collection = usize::from(d[11]);
+                        if len < 12 + in_collection {
+                            return None;
+                        }
                         bcd_uvc = Some(u16::from_le_bytes([d[3], d[4]]));
                     }
                     SUBTYPE_EXTENSION_UNIT => {
+                        // bLength is 24 + bNrInPins + bControlSize, closed by iExtension.
+                        let pins = usize::from(*d.get(21)?);
+                        let control_size = usize::from(*d.get(22 + pins)?);
+                        if len < 24 + pins + control_size {
+                            return None;
+                        }
                         let unit = parse_extension_unit(d)?;
                         if unit.is_microsoft_xu() && !ms_xu_ambiguous {
                             if unit.unit_id == 0
@@ -4008,7 +4018,7 @@ mod tests {
 
     fn ms_xu_descriptor(unit_id: u8, num_controls: u8, bm_controls: &[u8]) -> Vec<u8> {
         let mut d = vec![
-            (23 + bm_controls.len()) as u8,
+            (24 + bm_controls.len()) as u8,
             DESC_CS_INTERFACE,
             SUBTYPE_EXTENSION_UNIT,
             unit_id,
@@ -4018,6 +4028,7 @@ mod tests {
         d.push(0); // bNrInPins = 0
         d.push(bm_controls.len() as u8);
         d.extend_from_slice(bm_controls);
+        d.push(0); // iExtension
         d
     }
 
@@ -4173,5 +4184,82 @@ mod tests {
             ],
         );
         assert_eq!(parse_uvc_descriptor_summary(&dup_hdr, 0), None);
+
+        // 12-byte VC_HEADER with bInCollection = 0 is valid; with bInCollection = 1 it is
+        // missing its required baInterfaceNr byte and must fail closed.
+        let hdr_zero_streams = build_uvc_summary_blob(
+            0x0013,
+            0,
+            None,
+            &[
+                12,
+                DESC_CS_INTERFACE,
+                SUBTYPE_VC_HEADER,
+                0x50,
+                0x01,
+                12,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(
+            parse_uvc_descriptor_summary(&hdr_zero_streams, 0),
+            Some(UvcDescriptorSummary {
+                bcd_device: 0x0013,
+                bcd_uvc: Some(0x0150),
+                ms_xu: None,
+            })
+        );
+        let hdr_missing_iface = build_uvc_summary_blob(
+            0x0013,
+            0,
+            None,
+            &[
+                12,
+                DESC_CS_INTERFACE,
+                SUBTYPE_VC_HEADER,
+                0x50,
+                0x01,
+                12,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+            ],
+        );
+        assert_eq!(parse_uvc_descriptor_summary(&hdr_missing_iface, 0), None);
+
+        // Extension unit truncated right after bmControls (missing trailing iExtension byte)
+        // must fail closed for both bNrInPins = 0 and bNrInPins > 0.
+        let mut xu_no_iext = ms_xu_descriptor(10, 2, &[0x20, 0x01, 0x00, 0x00]);
+        xu_no_iext.pop();
+        xu_no_iext[0] = xu_no_iext.len() as u8;
+        let xu_no_iext_desc = build_uvc_summary_blob(0x0013, 0, Some(0x0150), &xu_no_iext);
+        assert_eq!(parse_uvc_descriptor_summary(&xu_no_iext_desc, 0), None);
+
+        let mut xu_two_pins = vec![0, DESC_CS_INTERFACE, SUBTYPE_EXTENSION_UNIT, 10];
+        xu_two_pins.extend_from_slice(&MS_CAMERA_CONTROL_XU);
+        xu_two_pins.push(2); // bNumControls
+        xu_two_pins.push(2); // bNrInPins
+        xu_two_pins.extend_from_slice(&[1, 2]); // baSourceID
+        xu_two_pins.push(4); // bControlSize
+        xu_two_pins.extend_from_slice(&[0x20, 0x01, 0x00, 0x00]); // bmControls
+                                                                  // Without trailing iExtension -> rejected.
+        xu_two_pins[0] = xu_two_pins.len() as u8;
+        let xu_two_pins_short = build_uvc_summary_blob(0x0013, 0, Some(0x0150), &xu_two_pins);
+        assert_eq!(parse_uvc_descriptor_summary(&xu_two_pins_short, 0), None);
+        // With trailing iExtension -> accepted.
+        xu_two_pins.push(0); // iExtension
+        xu_two_pins[0] = xu_two_pins.len() as u8;
+        let xu_two_pins_ok = build_uvc_summary_blob(0x0013, 0, Some(0x0150), &xu_two_pins);
+        assert!(parse_uvc_descriptor_summary(&xu_two_pins_ok, 0)
+            .and_then(|s| s.ms_xu)
+            .is_some());
     }
 }

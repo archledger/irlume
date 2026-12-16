@@ -455,7 +455,7 @@ pub(crate) fn render_text(report: &SupportReport) -> Result<Vec<u8>, &'static st
                             write!(uvc_line, " msxu=unit{}({label})", xu.unit_id).unwrap();
                         }
                         None => {
-                            uvc_line.push_str(" msxu=absent");
+                            uvc_line.push_str(" msxu=unavailable");
                         }
                     }
                     writeln!(body, "{uvc_line}").unwrap();
@@ -2325,7 +2325,7 @@ mod tests {
             "{torch_text}"
         );
 
-        // Partial descriptor: no bcd_uvc, no MS-XU.
+        // Partial descriptor: no bcd_uvc, unavailable MS-XU summary.
         let partial = report_with(make_camera(Some(SanitizedUvcDescriptor {
             bcd_device: 0x0013,
             bcd_uvc: None,
@@ -2333,9 +2333,45 @@ mod tests {
         })));
         let partial_text = render(&partial);
         assert!(
-            partial_text.contains("    uvc: rev 0.13 msxu=absent\n"),
+            partial_text.contains("    uvc: rev 0.13 msxu=unavailable\n"),
             "{partial_text}"
         );
+
+        // Parser-to-report regression: duplicate Microsoft XUs fail closed on
+        // ms_xu (None) while keeping bcd_device and bcd_uvc, so the report
+        // must print msxu=unavailable rather than falsely claiming msxu=absent.
+        let ms_xu_guid: [u8; 16] = [
+            0x29, 0xe7, 0x12, 0x0f, 0x04, 0x96, 0x04, 0x42, 0xa3, 0xd3, 0x14, 0x00, 0x26, 0x5c,
+            0x0c, 0x2c,
+        ];
+        let build_xu = |unit_id: u8| {
+            let mut d = vec![28, 0x24, 0x06, unit_id];
+            d.extend_from_slice(&ms_xu_guid);
+            d.extend_from_slice(&[2, 0, 4, 0x20, 0x01, 0x00, 0x00, 0]);
+            d
+        };
+        let mut dev = vec![
+            18, 0x01, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 0xf2, 0x04, 0xbf, 0xb6, 0x13, 0x00, 0, 0,
+            0, 1,
+        ];
+        let mut cfg = vec![9, 0x02, 0, 0, 1, 1, 0, 0x80, 50];
+        cfg.extend_from_slice(&[9, 0x04, 2, 0, 0, 0x0e, 0x01, 0, 0]);
+        cfg.extend_from_slice(&[13, 0x24, 0x01, 0x50, 0x01, 13, 0, 0, 0, 0, 0, 1, 3]);
+        cfg.extend_from_slice(&build_xu(10));
+        cfg.extend_from_slice(&build_xu(11));
+        let cfg_len = cfg.len() as u16;
+        cfg[2..4].copy_from_slice(&cfg_len.to_le_bytes());
+        dev.extend_from_slice(&cfg);
+        let parsed_dup = irlume_camera::uvc_descriptor::parse_uvc_descriptor_summary(&dev, 2)
+            .expect("duplicate MS-XU retains bcd_device and bcd_uvc");
+        assert!(parsed_dup.ms_xu.is_none());
+        let dup_report = report_with(make_camera(Some(SanitizedUvcDescriptor::from(parsed_dup))));
+        let dup_text = render(&dup_report);
+        assert!(
+            dup_text.contains("    uvc: rev 0.13 uvc=1.50 msxu=unavailable\n"),
+            "{dup_text}"
+        );
+        assert!(!dup_text.contains("msxu=absent"), "{dup_text}");
 
         // MS-XU with all three tracked bits clear -> msxu=unit10(none).
         let empty_xu = report_with(make_camera(Some(SanitizedUvcDescriptor {

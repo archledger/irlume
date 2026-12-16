@@ -1473,22 +1473,27 @@ fn main() {
                             // the slot first, exactly as the normal path does, so the
                             // uid is not locked out of the camera.
                             if !link.claim() {
-                                // A face request whose client left while it
-                                // queued is a cancelled attempt that reached no
-                                // camera (ADR-0030 §5); its surface was taken
-                                // at submission, while the client still existed.
-                                file_queued_cancellation(attempt);
+                                let abandon_reason = link.abandon_reason();
+                                // A face request whose client left or timed out
+                                // while queued reached no camera (ADR-0030 §5);
+                                // its surface was taken at submission, while
+                                // the client still existed.
+                                file_queued_abandonment(attempt, abandon_reason);
                                 // The arbiter lets the job go before live status
                                 // does, so no refusal it gives for the job comes
                                 // while live status no longer shows it.
                                 arbiter.finish(job.class, job.uid);
                                 link.finish_activity();
-                                scope.finish(
-                                    irlume_common::diagnostics::CategoricalOutcome::Cancelled,
-                                );
-                                irlume_common::dlog!(
-                                    "queued request dropped: its client disconnected first"
-                                );
+                                scope.finish(queued_abandon_outcome(abandon_reason));
+                                if abandon_reason == Some(AbandonReason::TimedOut) {
+                                    irlume_common::dlog!(
+                                        "queued request dropped: its reply deadline expired first"
+                                    );
+                                } else {
+                                    irlume_common::dlog!(
+                                        "queued request dropped: its client disconnected first"
+                                    );
+                                }
                                 note_worker_idle();
                                 continue;
                             }
@@ -1525,7 +1530,7 @@ fn main() {
                             // until the daemon restarts. The link is released in the
                             // same breath: once this job no longer holds the camera, a
                             // late disconnect on it must not cancel the next job.
-                            let client_abandoned = link.released();
+                            let abandon_reason = link.released();
                             arbiter.finish(job.class, job.uid);
                             let panicked = outcome.is_err();
                             let resp = match outcome {
@@ -1610,7 +1615,7 @@ fn main() {
                             scope.finish(categorical_outcome_for(
                                 &resp.response,
                                 resp.reply_facts,
-                                client_abandoned && !panicked,
+                                if panicked { None } else { abandon_reason },
                             ));
                             // The client may already be gone; its thread owns that.
                             // ADR-0027: a decision handed over inside the engine
@@ -2784,13 +2789,33 @@ struct Queued {
     attempt: Option<AttemptContext>,
 }
 
-fn file_queued_cancellation(attempt: Option<AttemptContext>) {
+fn queued_abandon_outcome(
+    reason: Option<AbandonReason>,
+) -> irlume_common::diagnostics::CategoricalOutcome {
+    match reason {
+        Some(AbandonReason::TimedOut) => irlume_common::diagnostics::CategoricalOutcome::Failed,
+        _ => irlume_common::diagnostics::CategoricalOutcome::Cancelled,
+    }
+}
+
+fn file_queued_abandonment(attempt: Option<AttemptContext>, reason: Option<AbandonReason>) {
     if let Some(attempt) = attempt {
-        note_pre_camera_failure(irlume_common::OutcomeCause::Cancelled);
-        attempt.file(
-            &Response::Error("client left".into()),
-            diagnostics::CaptureEvidence::NONE,
-        );
+        match reason {
+            Some(AbandonReason::TimedOut) => {
+                note_pre_camera_failure(irlume_common::OutcomeCause::TimedOut);
+                attempt.file(
+                    &Response::Error("request did not complete".into()),
+                    diagnostics::CaptureEvidence::NONE,
+                );
+            }
+            _ => {
+                note_pre_camera_failure(irlume_common::OutcomeCause::Cancelled);
+                attempt.file(
+                    &Response::Error("client left".into()),
+                    diagnostics::CaptureEvidence::NONE,
+                );
+            }
+        }
     }
 }
 
@@ -2810,12 +2835,18 @@ struct ClientLink {
     activity: Option<live::LiveGuard>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AbandonReason {
+    ClientDisconnected,
+    TimedOut,
+}
+
 #[derive(Default)]
 enum ClientState {
     #[default]
     Queued,
     Running,
-    Abandoned,
+    Abandoned(AbandonReason),
     Released,
 }
 
@@ -2839,13 +2870,23 @@ impl ClientLink {
         true
     }
 
+    fn abandon_reason(&self) -> Option<AbandonReason> {
+        match *self.lock() {
+            ClientState::Abandoned(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
     /// Worker side: release this link before finishing the arbiter slot and
     /// taking another job. No cancellation from this client can follow us past
     /// this boundary into the next job's freshly reset shared token. Returns
-    /// whether the client had abandoned this request before release.
-    fn released(&self) -> bool {
+    /// why the waiter abandoned this request before release, if it did.
+    fn released(&self) -> Option<AbandonReason> {
         let mut state = self.lock();
-        let abandoned = matches!(*state, ClientState::Abandoned);
+        let abandoned = match *state {
+            ClientState::Abandoned(reason) => Some(reason),
+            _ => None,
+        };
         *state = ClientState::Released;
         abandoned
     }
@@ -2856,15 +2897,29 @@ impl ClientLink {
         }
     }
 
-    /// Connection side: abandon this request and stop it if it owns the camera.
-    /// The stop signal MUST be written while holding the ownership lock. Returning
-    /// a decision for the caller to act on later lets the worker release this job
-    /// and start another before that caller writes the shared cancellation token.
-    /// The boolean is only for logging; cancellation is complete before return.
+    /// Connection side: abandon this request due to client disconnect and stop
+    /// it if it owns the camera. The stop signal MUST be written while holding
+    /// the ownership lock. Returning a decision for the caller to act on later
+    /// lets the worker release this job and start another before that caller
+    /// writes the shared cancellation token. The boolean is only for logging;
+    /// cancellation is complete before return.
     fn abandon(&self, stop: &arbiter::CancelToken) -> bool {
+        self.abandon_with(stop, AbandonReason::ClientDisconnected)
+    }
+
+    /// Connection side: abandon this request because the waiter deadline
+    /// expired (recorded as `Failed`, not `Cancelled`) and stop it if it owns
+    /// the camera.
+    fn abandon_timed_out(&self, stop: &arbiter::CancelToken) -> bool {
+        self.abandon_with(stop, AbandonReason::TimedOut)
+    }
+
+    fn abandon_with(&self, stop: &arbiter::CancelToken, reason: AbandonReason) -> bool {
         let mut state = self.lock();
         let running = matches!(*state, ClientState::Running);
-        *state = ClientState::Abandoned;
+        if !matches!(*state, ClientState::Released | ClientState::Abandoned(_)) {
+            *state = ClientState::Abandoned(reason);
+        }
         if running {
             if let Some(activity) = &self.activity {
                 activity.cancel();
@@ -4758,7 +4813,8 @@ fn serve_peer_until(
                     deadline,
                 )
             };
-            if verification && matches!(*link.lock(), ClientState::Abandoned) {
+            let abandon_reason = link.abandon_reason();
+            if verification && abandon_reason.is_some() {
                 // If the worker already took it, it alone files and finishes it.
                 let withdrawn = if class == arbiter::Class::Auth {
                     arbiter.withdraw_auth(|job| std::sync::Arc::ptr_eq(&job.link, &link))
@@ -4767,10 +4823,9 @@ fn serve_peer_until(
                 };
                 if let Some(job) = withdrawn {
                     note_queue_wait(&job.scope, job.enqueued_at);
-                    file_queued_cancellation(job.attempt);
+                    file_queued_abandonment(job.attempt, abandon_reason);
                     link.finish_activity();
-                    job.scope
-                        .finish(irlume_common::diagnostics::CategoricalOutcome::Cancelled);
+                    job.scope.finish(queued_abandon_outcome(abandon_reason));
                 }
             }
             result
@@ -8090,38 +8145,45 @@ fn diagnostic_owner(req: &Request, peer: &Peer) -> diagnostics::Owner {
 }
 
 fn categorical_outcome(response: &Response) -> irlume_common::diagnostics::CategoricalOutcome {
-    categorical_outcome_for(response, None, false)
+    categorical_outcome_for(response, None, None)
 }
 
 fn categorical_outcome_for(
     response: &Response,
     reply_facts: Option<ReplyFacts>,
-    client_abandoned: bool,
+    abandon_reason: Option<AbandonReason>,
 ) -> irlume_common::diagnostics::CategoricalOutcome {
     use irlume_common::diagnostics::{CategoricalOutcome, ProbeOutcome};
     use irlume_common::{OperationErrorCode, OutcomeCause};
 
     let reply_cause = reply_facts.and_then(|facts| facts.cause);
     let reply_decided = reply_facts.is_some_and(|facts| facts.decided);
+    let client_disconnected = abandon_reason == Some(AbandonReason::ClientDisconnected);
+    let waiter_timed_out = abandon_reason == Some(AbandonReason::TimedOut);
 
     match response {
         Response::AuthResult { granted: true, .. } => CategoricalOutcome::Granted,
         Response::AuthResult { granted: false, .. } => CategoricalOutcome::Denied,
         Response::Identified { user, cause, .. } => {
-            if *cause == Some(OutcomeCause::Cancelled)
-                || reply_cause == Some(OutcomeCause::Cancelled)
-            {
-                CategoricalOutcome::Cancelled
-            } else if *cause == Some(OutcomeCause::TimedOut)
-                || reply_cause == Some(OutcomeCause::TimedOut)
-            {
+            let effective_cause = (*cause).or(reply_cause);
+            if user.is_some() {
+                CategoricalOutcome::Completed
+            } else if effective_cause == Some(OutcomeCause::TimedOut) {
                 CategoricalOutcome::Failed
-            } else if user.is_none()
-                && client_abandoned
-                && !reply_decided
-                && !cause.is_some_and(|c| !c.is_operational())
-            {
-                CategoricalOutcome::Cancelled
+            } else if effective_cause == Some(OutcomeCause::Cancelled) {
+                if waiter_timed_out {
+                    CategoricalOutcome::Failed
+                } else {
+                    CategoricalOutcome::Cancelled
+                }
+            } else if effective_cause.is_none() && !reply_decided {
+                if waiter_timed_out {
+                    CategoricalOutcome::Failed
+                } else if client_disconnected {
+                    CategoricalOutcome::Cancelled
+                } else {
+                    CategoricalOutcome::Completed
+                }
             } else {
                 CategoricalOutcome::Completed
             }
@@ -8131,15 +8193,19 @@ fn categorical_outcome_for(
             | ProbeOutcome::FallbackCaptured
             | ProbeOutcome::RgbOnlyCaptured => CategoricalOutcome::Completed,
             ProbeOutcome::Unavailable => CategoricalOutcome::Unavailable,
-            ProbeOutcome::Failed if reply_cause == Some(OutcomeCause::TimedOut) => {
-                CategoricalOutcome::Failed
+            ProbeOutcome::Failed => {
+                if waiter_timed_out {
+                    CategoricalOutcome::Failed
+                } else if reply_cause == Some(OutcomeCause::Cancelled) {
+                    CategoricalOutcome::Cancelled
+                } else if reply_cause.is_some() || reply_decided {
+                    CategoricalOutcome::Failed
+                } else if client_disconnected {
+                    CategoricalOutcome::Cancelled
+                } else {
+                    CategoricalOutcome::Failed
+                }
             }
-            ProbeOutcome::Failed
-                if client_abandoned || reply_cause == Some(OutcomeCause::Cancelled) =>
-            {
-                CategoricalOutcome::Cancelled
-            }
-            ProbeOutcome::Failed => CategoricalOutcome::Failed,
         },
         Response::Error(message)
             if message == CAPTURE_EAR_MEDIAN_RETIRED
@@ -8148,25 +8214,30 @@ fn categorical_outcome_for(
             CategoricalOutcome::Completed
         }
         Response::OperationError { code, cause, .. } => {
-            if *cause == Some(OutcomeCause::Cancelled) {
+            let effective_cause = (*cause).or(reply_cause);
+            if waiter_timed_out || *code == OperationErrorCode::DeadlineExpired {
+                CategoricalOutcome::Failed
+            } else if effective_cause == Some(OutcomeCause::Cancelled) {
                 CategoricalOutcome::Cancelled
-            } else if *code == OperationErrorCode::DeadlineExpired
-                || *cause == Some(OutcomeCause::TimedOut)
-                || reply_cause == Some(OutcomeCause::TimedOut)
+            } else if effective_cause.is_some()
+                || reply_decided
+                || *code != OperationErrorCode::OperationFailed
             {
                 CategoricalOutcome::Failed
-            } else if client_abandoned || reply_cause == Some(OutcomeCause::Cancelled) {
+            } else if client_disconnected {
                 CategoricalOutcome::Cancelled
             } else {
                 CategoricalOutcome::Failed
             }
         }
         Response::Error(_) => {
-            if reply_cause == Some(OutcomeCause::Cancelled) {
-                CategoricalOutcome::Cancelled
-            } else if reply_cause == Some(OutcomeCause::TimedOut) || reply_decided {
+            if waiter_timed_out {
                 CategoricalOutcome::Failed
-            } else if client_abandoned {
+            } else if reply_cause == Some(OutcomeCause::Cancelled) {
+                CategoricalOutcome::Cancelled
+            } else if reply_cause.is_some() || reply_decided {
+                CategoricalOutcome::Failed
+            } else if client_disconnected {
                 CategoricalOutcome::Cancelled
             } else {
                 CategoricalOutcome::Failed
@@ -26254,7 +26325,10 @@ mod tests {
             })
         };
 
-        // Structured OperationError: explicit Cancelled -> Cancelled.
+        let disconnected = Some(AbandonReason::ClientDisconnected);
+        let timed_out = Some(AbandonReason::TimedOut);
+
+        // Structured OperationError: explicit Cancelled -> Cancelled (unless waiter timed out).
         assert_eq!(
             categorical_outcome_for(
                 &Response::OperationError {
@@ -26263,12 +26337,24 @@ mod tests {
                     cause: Some(OutcomeCause::Cancelled),
                 },
                 None,
-                false,
+                None,
             ),
             CategoricalOutcome::Cancelled
         );
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::OperationError {
+                    code: OperationErrorCode::OperationFailed,
+                    retryable: true,
+                    cause: Some(OutcomeCause::Cancelled),
+                },
+                facts(Some(OutcomeCause::Cancelled), false),
+                timed_out,
+            ),
+            CategoricalOutcome::Failed
+        );
 
-        // Structured DeadlineExpired / TimedOut stays Failed even if client_abandoned.
+        // Structured DeadlineExpired / TimedOut stays Failed even if client disconnected.
         assert_eq!(
             categorical_outcome_for(
                 &Response::OperationError {
@@ -26277,58 +26363,79 @@ mod tests {
                     cause: Some(OutcomeCause::TimedOut),
                 },
                 facts(Some(OutcomeCause::TimedOut), false),
-                true,
+                disconnected,
             ),
             CategoricalOutcome::Failed
         );
 
-        // Prose Error with Preempted/Cancelled reply_facts -> Cancelled.
+        // Prose Error with Preempted/Cancelled reply_facts -> Cancelled (unless waiter timed out).
         assert_eq!(
             categorical_outcome_for(
                 &Response::Error("authentication cancelled".into()),
                 facts(Some(OutcomeCause::Cancelled), false),
-                false,
+                None,
             ),
             CategoricalOutcome::Cancelled
         );
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::Error("authentication cancelled".into()),
+                facts(Some(OutcomeCause::Cancelled), false),
+                timed_out,
+            ),
+            CategoricalOutcome::Failed
+        );
 
-        // Prose Error with TimedOut stays Failed even if client_abandoned.
+        // Prose Error with TimedOut stays Failed even if client disconnected.
         assert_eq!(
             categorical_outcome_for(
                 &Response::Error("deadline expired".into()),
                 facts(Some(OutcomeCause::TimedOut), false),
-                true,
+                disconnected,
             ),
             CategoricalOutcome::Failed
         );
 
-        // Completed UnsealPassword face denial (decided: true) stays Failed on late abandon.
+        // Completed UnsealPassword face denial (decided: true) stays Failed on late disconnect.
         assert_eq!(
             categorical_outcome_for(
                 &Response::Error("face not granted: score below threshold".into()),
                 facts(Some(OutcomeCause::BelowThreshold), true),
-                true,
+                disconnected,
             ),
             CategoricalOutcome::Failed
         );
 
-        // Handler panic (client_abandoned passed as false) stays Failed.
+        // Handler panic (abandon_reason passed as None) stays Failed.
         assert_eq!(
             categorical_outcome_for(
                 &Response::Error("request failed".into()),
                 facts(Some(OutcomeCause::Other), false),
-                false,
+                None,
             ),
             CategoricalOutcome::Failed
         );
 
-        // Prose Error without decided/timeout when client abandoned in-flight -> Cancelled.
+        // Prose Error without cause/decided when client disconnected -> Cancelled;
+        // when waiter deadline expired -> Failed.
         assert_eq!(
-            categorical_outcome_for(&Response::Error("enroll interrupted".into()), None, true,),
+            categorical_outcome_for(
+                &Response::Error("enroll interrupted".into()),
+                None,
+                disconnected,
+            ),
             CategoricalOutcome::Cancelled
         );
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::Error("enroll interrupted".into()),
+                None,
+                timed_out
+            ),
+            CategoricalOutcome::Failed
+        );
 
-        // Completed AuthResult never downgrades to Cancelled on late abandon.
+        // Completed AuthResult never downgrades to Cancelled/Failed on late disconnect or timeout.
         assert_eq!(
             categorical_outcome_for(
                 &Response::AuthResult {
@@ -26343,7 +26450,7 @@ mod tests {
                     cause: None,
                 },
                 None,
-                true,
+                disconnected,
             ),
             CategoricalOutcome::Granted
         );
@@ -26361,13 +26468,13 @@ mod tests {
                     cause: Some(OutcomeCause::BelowThreshold),
                 },
                 facts(Some(OutcomeCause::BelowThreshold), true),
-                true,
+                timed_out,
             ),
             CategoricalOutcome::Denied
         );
 
-        // Response::Identified: Cancelled -> Cancelled, TimedOut -> Failed,
-        // matched user / completed non-match -> Completed, undecided abandon -> Cancelled.
+        // Response::Identified: Cancelled -> Cancelled (unless waiter timed out), TimedOut -> Failed,
+        // matched user / completed non-match / recorded failure -> Completed, undecided disconnect -> Cancelled.
         let identified = |user: Option<&str>, cause| Response::Identified {
             user: user.map(str::to_owned),
             profile: None,
@@ -26377,35 +26484,56 @@ mod tests {
             cause,
         };
         assert_eq!(
-            categorical_outcome_for(
-                &identified(None, Some(OutcomeCause::Cancelled)),
-                None,
-                false
-            ),
+            categorical_outcome_for(&identified(None, Some(OutcomeCause::Cancelled)), None, None),
             CategoricalOutcome::Cancelled
         );
         assert_eq!(
-            categorical_outcome_for(&identified(None, Some(OutcomeCause::TimedOut)), None, true),
+            categorical_outcome_for(
+                &identified(None, Some(OutcomeCause::Cancelled)),
+                None,
+                timed_out
+            ),
             CategoricalOutcome::Failed
         );
         assert_eq!(
-            categorical_outcome_for(&identified(Some("alice"), None), None, true),
+            categorical_outcome_for(
+                &identified(None, Some(OutcomeCause::TimedOut)),
+                None,
+                disconnected
+            ),
+            CategoricalOutcome::Failed
+        );
+        assert_eq!(
+            categorical_outcome_for(&identified(Some("alice"), None), None, disconnected),
             CategoricalOutcome::Completed
         );
         assert_eq!(
             categorical_outcome_for(
                 &identified(None, Some(OutcomeCause::BelowThreshold)),
                 None,
-                true,
+                disconnected,
             ),
             CategoricalOutcome::Completed
         );
         assert_eq!(
-            categorical_outcome_for(&identified(None, None), None, true),
+            categorical_outcome_for(
+                &identified(None, Some(OutcomeCause::CameraUnavailable)),
+                facts(Some(OutcomeCause::CameraUnavailable), false),
+                disconnected,
+            ),
+            CategoricalOutcome::Completed
+        );
+        assert_eq!(
+            categorical_outcome_for(&identified(None, None), None, disconnected),
             CategoricalOutcome::Cancelled
         );
+        assert_eq!(
+            categorical_outcome_for(&identified(None, None), None, timed_out),
+            CategoricalOutcome::Failed
+        );
 
-        // SupportProbe: Failed + abandoned or Cancelled -> Cancelled; Captured/Unavailable preserved.
+        // SupportProbe: Failed + disconnect (without non-cancel cause) or Cancelled -> Cancelled;
+        // TimedOut or non-cancel failure stays Failed; Captured/Unavailable preserved.
         let probe = |outcome| {
             Response::SupportProbe(Box::new(SupportProbeResult {
                 snapshot: SupportSnapshot::bounded(
@@ -26425,26 +26553,38 @@ mod tests {
             }))
         };
         assert_eq!(
-            categorical_outcome_for(&probe(ProbeOutcome::Failed), None, true),
+            categorical_outcome_for(&probe(ProbeOutcome::Failed), None, disconnected),
             CategoricalOutcome::Cancelled
+        );
+        assert_eq!(
+            categorical_outcome_for(&probe(ProbeOutcome::Failed), None, timed_out),
+            CategoricalOutcome::Failed
         );
         assert_eq!(
             categorical_outcome_for(
                 &probe(ProbeOutcome::Failed),
                 facts(Some(OutcomeCause::Cancelled), false),
-                false,
+                None,
             ),
             CategoricalOutcome::Cancelled
         );
         assert_eq!(
-            categorical_outcome_for(&probe(ProbeOutcome::Captured), None, true),
+            categorical_outcome_for(
+                &probe(ProbeOutcome::Failed),
+                facts(Some(OutcomeCause::CameraUnavailable), false),
+                disconnected,
+            ),
+            CategoricalOutcome::Failed
+        );
+        assert_eq!(
+            categorical_outcome_for(&probe(ProbeOutcome::Captured), None, disconnected),
             CategoricalOutcome::Completed
         );
         assert_eq!(
-            categorical_outcome_for(&probe(ProbeOutcome::Unavailable), None, true),
+            categorical_outcome_for(&probe(ProbeOutcome::Unavailable), None, timed_out),
             CategoricalOutcome::Unavailable
         );
-        // OperationError / SupportProbe with TimedOut reply_facts must stay Failed even when abandoned.
+        // OperationError / SupportProbe with TimedOut reply_facts must stay Failed even when disconnected.
         assert_eq!(
             categorical_outcome_for(
                 &Response::OperationError {
@@ -26453,7 +26593,53 @@ mod tests {
                     cause: None,
                 },
                 facts(Some(OutcomeCause::TimedOut), false),
-                true,
+                disconnected,
+            ),
+            CategoricalOutcome::Failed
+        );
+        // Recorded non-cancellation worker failures (e.g. CameraUnavailable, CameraBusy) must
+        // stay Failed even if the client disconnects before link.released().
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::OperationError {
+                    code: OperationErrorCode::OperationFailed,
+                    retryable: false,
+                    cause: Some(OutcomeCause::CameraUnavailable),
+                },
+                facts(Some(OutcomeCause::CameraUnavailable), false),
+                disconnected,
+            ),
+            CategoricalOutcome::Failed
+        );
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::OperationError {
+                    code: OperationErrorCode::CameraBusy,
+                    retryable: true,
+                    cause: None,
+                },
+                None,
+                disconnected,
+            ),
+            CategoricalOutcome::Failed
+        );
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::OperationError {
+                    code: OperationErrorCode::OperationFailed,
+                    retryable: false,
+                    cause: None,
+                },
+                None,
+                disconnected,
+            ),
+            CategoricalOutcome::Cancelled
+        );
+        assert_eq!(
+            categorical_outcome_for(
+                &Response::Error("camera unavailable".into()),
+                facts(Some(OutcomeCause::CameraUnavailable), false),
+                disconnected,
             ),
             CategoricalOutcome::Failed
         );
@@ -26461,7 +26647,7 @@ mod tests {
             categorical_outcome_for(
                 &probe(ProbeOutcome::Failed),
                 facts(Some(OutcomeCause::TimedOut), false),
-                true,
+                disconnected,
             ),
             CategoricalOutcome::Failed
         );
@@ -26507,7 +26693,7 @@ mod tests {
             pos_reply.response
         );
         assert_eq!(
-            categorical_outcome_for(&pos_reply.response, pos_reply.reply_facts, false),
+            categorical_outcome_for(&pos_reply.response, pos_reply.reply_facts, None),
             CategoricalOutcome::Cancelled,
             "preempted PositionSession must record Cancelled, got reply={:?} facts={:?}",
             pos_reply.response,
@@ -26539,7 +26725,7 @@ mod tests {
             enr_reply.response
         );
         assert_eq!(
-            categorical_outcome_for(&enr_reply.response, enr_reply.reply_facts, false),
+            categorical_outcome_for(&enr_reply.response, enr_reply.reply_facts, None),
             CategoricalOutcome::Cancelled,
             "preempted EnrollmentSession must record Cancelled, got reply={:?} facts={:?}",
             enr_reply.response,
@@ -26553,12 +26739,34 @@ mod tests {
         let abandoned = ClientLink::default();
         assert!(abandoned.claim());
         assert!(abandoned.abandon(&stop));
-        assert!(abandoned.released());
-        assert!(!abandoned.released());
+        assert!(!abandoned.abandon_timed_out(&stop));
+        assert_eq!(
+            abandoned.released(),
+            Some(AbandonReason::ClientDisconnected)
+        );
+        assert_eq!(abandoned.released(), None);
+
+        let timed_out = ClientLink::default();
+        assert!(timed_out.claim());
+        assert!(timed_out.abandon_timed_out(&stop));
+        assert!(!timed_out.abandon(&stop));
+        assert_eq!(timed_out.released(), Some(AbandonReason::TimedOut));
+        assert_eq!(timed_out.released(), None);
 
         let clean = ClientLink::default();
         assert!(clean.claim());
-        assert!(!clean.released());
+        assert_eq!(clean.released(), None);
+        assert!(!clean.abandon_timed_out(&stop));
+        assert_eq!(clean.abandon_reason(), None);
+
+        assert_eq!(
+            queued_abandon_outcome(Some(AbandonReason::ClientDisconnected)),
+            irlume_common::diagnostics::CategoricalOutcome::Cancelled
+        );
+        assert_eq!(
+            queued_abandon_outcome(Some(AbandonReason::TimedOut)),
+            irlume_common::diagnostics::CategoricalOutcome::Failed
+        );
     }
 
     #[test]

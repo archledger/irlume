@@ -432,3 +432,83 @@ fn review_regressions_wrapped_toggle_paste_layering_and_double_click_reset() {
     assert_ne!(dialog_button_style(1, 3), selected_style());
     assert_eq!(dialog_button_style(2, 3), selected_style());
 }
+
+#[test]
+fn paste_input_accepts_512_chars_and_rejects_513_without_truncating() {
+    let mut app = test_app();
+    app.input = Some((
+        "Enter recovery passphrase:".into(),
+        String::new(),
+        Pending::RecoveryPw(None),
+    ));
+
+    // Exactly 512 printable chars (plus stripped control chars) is accepted.
+    let exact_512 = format!("{}\r\n", "a".repeat(512));
+    app.on_paste(&exact_512);
+    assert!(app.error.is_none());
+    assert_eq!(app.input.as_ref().unwrap().1.chars().count(), 512);
+
+    // Pasting 1 more char onto a 512-char buffer is rejected without modifying it.
+    app.on_paste("b");
+    assert!(app.error.as_deref().is_some_and(|e| e.contains("512")));
+    assert_eq!(app.input.as_ref().unwrap().1.chars().count(), 512);
+
+    // Pasting 513 chars into a fresh buffer leaves it empty and raises an error.
+    let mut fresh = test_app();
+    fresh.input = Some((
+        "Enter recovery passphrase:".into(),
+        "keep".into(),
+        Pending::RecoveryPw(None),
+    ));
+    let over_513 = "z".repeat(513);
+    fresh.on_paste(&over_513);
+    assert!(fresh.error.as_deref().is_some_and(|e| e.contains("512")));
+    assert_eq!(
+        fresh.input.as_ref().unwrap().1,
+        "keep",
+        "overflowing paste must not mutate or silently truncate the buffer"
+    );
+}
+
+#[test]
+fn paste_query_change_clears_pending_more_actions_double_click() {
+    let mut app = test_app();
+    let base = Instant::now();
+    app.clock_override = Some(base);
+    app.more_actions = Some((String::new(), 0));
+    let area = Rect::new(0, 0, 120, 40);
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+
+    let row0 = app
+        .click_targets
+        .borrow()
+        .iter()
+        .find_map(|(rect, click)| matches!(click, Click::ActionRow(0)).then_some(*rect))
+        .expect("ActionRow(0) target");
+
+    // Click row 0, then paste a new filter query within DOUBLE_CLICK_MS.
+    app.on_click(row0.x, row0.y, area);
+    assert!(app.action_click.is_some());
+    app.clock_override = Some(base + Duration::from_millis(50));
+    app.on_paste("retry");
+    assert!(
+        app.action_click.is_none(),
+        "changing More actions query via paste must clear pending double-click"
+    );
+
+    // Redraw filtered results and click the new row 0 within DOUBLE_CLICK_MS.
+    term.draw(|f| app.draw(f)).unwrap();
+    let new_row0 = app
+        .click_targets
+        .borrow()
+        .iter()
+        .find_map(|(rect, click)| matches!(click, Click::ActionRow(0)).then_some(*rect))
+        .expect("filtered ActionRow(0) target");
+    app.clock_override = Some(base + Duration::from_millis(100));
+    app.on_click(new_row0.x, new_row0.y, area);
+    assert!(
+        app.more_actions.is_some(),
+        "first click on a newly filtered result must select, not double-click open"
+    );
+}

@@ -1772,14 +1772,22 @@ impl App {
         if self.error.is_some() {
             return;
         }
-        if let Some((_, buf, _)) = self.input.as_mut() {
+        if self.input.is_some() {
             self.pointer = None;
             self.dialog_lock_hint = false;
-            for c in text.chars().filter(|c| !c.is_control()) {
-                if buf.chars().count() >= 512 {
-                    break;
-                }
-                buf.push(c);
+            let added = text.chars().filter(|c| !c.is_control()).count();
+            let current = self
+                .input
+                .as_ref()
+                .map_or(0, |(_, buf, _)| buf.chars().count());
+            if current.saturating_add(added) > 512 {
+                self.set_error(
+                    "pasted text exceeds the 512-character input limit; input unchanged",
+                );
+                return;
+            }
+            if let Some((_, buf, _)) = self.input.as_mut() {
+                buf.extend(text.chars().filter(|c| !c.is_control()));
             }
             return;
         }
@@ -1791,19 +1799,22 @@ impl App {
         {
             return;
         }
+        let mut query_changed = false;
         if let Some((query, selected)) = self.more_actions.as_mut() {
             self.pointer = None;
-            let mut changed = false;
             for c in text.chars().filter(|c| !c.is_control()) {
                 if query.len() + c.len_utf8() > 128 {
                     break;
                 }
                 query.push(c);
-                changed = true;
+                query_changed = true;
             }
-            if changed {
+            if query_changed {
                 *selected = 0;
             }
+        }
+        if query_changed {
+            self.action_click = None;
         }
     }
 

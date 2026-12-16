@@ -865,34 +865,38 @@ impl App {
         // page names only its tier; no local probe can predict it, so without
         // an answer this line says only whether anything is armed, and that
         // it does not know when the wallet state itself went unobserved.
-        lines.push(Line::from(vec![
-            Span::styled("  PCR policy ", Style::new().dim()),
-            Span::styled(
-                if let Some(p) = &self.keyring_policy {
-                    p.clone()
-                } else if !self.daemon_up {
-                    "unknown (observation unavailable)".to_string()
-                } else if self.keyring_armed == Some(true) {
-                    "unreported by this daemon".to_string()
-                } else if self.keyring_armed == Some(false) {
-                    "not armed; tier decided at arm time".to_string()
-                } else {
-                    "unknown (wallet state not observed)".to_string()
-                },
-                Style::new().dim(),
-            ),
-        ]));
+        if self.advanced {
+            lines.push(Line::from(vec![
+                Span::styled("  PCR policy ", Style::new().dim()),
+                Span::styled(
+                    if let Some(p) = &self.keyring_policy {
+                        p.clone()
+                    } else if !self.daemon_up {
+                        "unknown (observation unavailable)".to_string()
+                    } else if self.keyring_armed == Some(true) {
+                        "unreported by this daemon".to_string()
+                    } else if self.keyring_armed == Some(false) {
+                        "not armed; tier decided at arm time".to_string()
+                    } else {
+                        "unknown (wallet state not observed)".to_string()
+                    },
+                    Style::new().dim(),
+                ),
+            ]));
+        }
         lines.push(Line::raw(""));
 
         // ---- actions ----------------------------------------------------
         let mut page_actions = Vec::new();
-        push_page_action(
-            &mut lines,
-            &mut page_actions,
-            "l",
-            "IR test",
-            "runs the IR PAD self-test with sudo; look at the camera",
-        );
+        if self.advanced {
+            push_page_action(
+                &mut lines,
+                &mut page_actions,
+                "l",
+                "IR test",
+                "runs the IR PAD self-test with sudo; look at the camera",
+            );
+        }
         push_page_action(
             &mut lines,
             &mut page_actions,
@@ -908,16 +912,20 @@ impl App {
         if !fix_shown {
             push_page_action(&mut lines, &mut page_actions, "f", "fix selected", "");
         }
-        push_page_actions(
-            &mut lines,
-            &mut page_actions,
-            &[
-                ("r", "re-check"),
-                ("d", "doctor"),
-                ("D", "doctor as administrator"),
-                ("w", "watch logs"),
-            ],
-        );
+        if self.advanced {
+            push_page_actions(
+                &mut lines,
+                &mut page_actions,
+                &[
+                    ("r", "re-check"),
+                    ("d", "doctor"),
+                    ("D", "doctor as administrator"),
+                    ("w", "watch logs"),
+                ],
+            );
+        } else {
+            push_page_actions(&mut lines, &mut page_actions, &[("r", "re-check")]);
+        }
         targets.extend(
             page_actions
                 .into_iter()
@@ -1175,6 +1183,83 @@ impl App {
                 ]));
             }
             _ => {}
+        }
+        // In Simple Mode, surface Password Wallet and Recovery essentials
+        // inline so everyday users never need to switch to Advanced Mode for
+        // routine setup while keeping full PCR/TPM controls in Advanced.
+        let show_wallet = self.simple_pam_wallet_visible();
+        let show_recovery = self.simple_pam_recovery_visible();
+        if show_wallet || show_recovery {
+            lines.push(Line::raw(""));
+            lines.push(section("Wallet & recovery"));
+            if show_wallet {
+                let wallet_state = match self.keyring_armed {
+                    Some(true) => Span::styled("● armed", Style::new().fg(th().ok)),
+                    Some(false) => Span::styled("○ not armed", Style::new().dim()),
+                    None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+                };
+                let btn_lbl = if self.keyring_armed == Some(true) {
+                    "[a] Manage Wallet"
+                } else {
+                    "[a] Connect Wallet"
+                };
+                let prefix = Span::raw("  Password Wallet  ");
+                let sep = Span::raw("  ");
+                let start = (prefix.width() + wallet_state.width() + sep.width()) as u16;
+                let end = start.saturating_add(btn_lbl.len() as u16);
+                switch_targets.push(PageTarget {
+                    line: lines.len(),
+                    columns: Some((start, end)),
+                    click: Click::Key(KeyCode::Char('a')),
+                });
+                lines.push(Line::from(vec![
+                    prefix,
+                    wallet_state,
+                    sep,
+                    Span::styled(btn_lbl, Style::new().fg(th().accent)),
+                ]));
+            }
+            if show_recovery {
+                let rec_set = self
+                    .recovery
+                    .is_some_and(|r| r.encrypted && r.recovery_set && r.key_present);
+                let rec_state = match self.recovery {
+                    Some(_) if rec_set => {
+                        Span::styled("● passphrase set", Style::new().fg(th().ok))
+                    }
+                    Some(r) if r.encrypted && !r.key_present => {
+                        Span::styled("✕ key missing", Style::new().fg(th().err))
+                    }
+                    Some(r) if r.recovery_set => Span::styled(
+                        "⚠ passphrase set · not encrypted",
+                        Style::new().fg(th().warn),
+                    ),
+                    Some(_) => Span::styled("○ not set", Style::new().dim()),
+                    None => Span::styled("◐ unknown", Style::new().fg(th().warn)),
+                };
+                let btn_lbl = if self.simple_recovery_needs_restore() {
+                    "[c] Restore template key"
+                } else if self.recovery.is_some_and(|r| r.recovery_set) {
+                    "[c] Change passphrase"
+                } else {
+                    "[c] Set passphrase"
+                };
+                let prefix = Span::raw("  Recovery backup  ");
+                let sep = Span::raw("  ");
+                let start = (prefix.width() + rec_state.width() + sep.width()) as u16;
+                let end = start.saturating_add(btn_lbl.len() as u16);
+                switch_targets.push(PageTarget {
+                    line: lines.len(),
+                    columns: Some((start, end)),
+                    click: Click::Key(KeyCode::Char('c')),
+                });
+                lines.push(Line::from(vec![
+                    prefix,
+                    rec_state,
+                    sep,
+                    Span::styled(btn_lbl, Style::new().fg(th().accent)),
+                ]));
+            }
         }
         let mut targets: Vec<PageTarget> = page_actions
             .into_iter()

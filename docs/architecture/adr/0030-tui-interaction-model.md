@@ -717,3 +717,39 @@ camera's roles when it appears. Authentication therefore no longer needs
 a client to have sent the classifying listing first. Whether that listing
 should go back behind its own confirmed letter, as §6 planned, is left
 open here.
+
+## Amendment 2026-12-15: Simple and Advanced progressive disclosure and mouse-first overlays
+
+The `[v]` advanced toggle is upgraded from hiding only `Cameras` into a
+two-tier progressive-disclosure model controlled by a visible, clickable
+`Simple | Advanced` header pill (still bound to `v`) and persisted per user
+in `$XDG_CONFIG_HOME/irlume/tui.toml` (overridable via `IRLUME_TUI_CONFIG`,
+strictly UI display preferences, never read by `irlumed`, never written under
+`sudo` without an explicit override, failing open to Simple Mode):
+
+- **Simple Mode (default):** Exposes four everyday destinations in the
+  sidebar (`Overview`, `Faces`, `Login & Apps`, `Health & Help`, plus
+  `Fingerprint` when a reader exists), keeps the fixed `1`-`9` section digit
+  table of §1.3 intact without renumbering, hides the idle Activity strip
+  until an operation runs or the user opens Activity (`A`/`L`/`PgUp`), shows
+  a plain status caption in the content border and a compact footer
+  (primary action, `More`, `Help`, plus `Sections` on narrow terminals),
+  surfaces Password Wallet and Recovery setup inline on `Login & Apps`,
+  hides raw PCR/developer CLI lines on `Health & Help`, and offers a
+  dismissible guided setup checklist on `Overview` for newly enrolled but
+  unwired accounts.
+- **Advanced Mode (`v` or header pill):** Restores the full grouped eight-page
+  cockpit (`Overview`, `Faces`, `Password Wallet`, `Recovery`, `Login & Apps`,
+  `Diagnostics`, `Cameras`, `Preferences`), persistent Activity strip, `F4`
+  observation caption, and full keyboard footer.
+- **Deep links and repairs:** Explicit `--page wallet|recovery|cameras|settings`
+  launches, single-instance `goto:` handoffs (including KDE System Settings),
+  and Diagnostics `Fix::Goto` actions targeting an Advanced-only screen
+  temporarily enable Advanced Mode for the session without overwriting a
+  saved `mode = "simple"` preference on disk.
+- **Overlay dismissal boundary:** Non-destructive read-only/navigation
+  overlays (`?` Help, `F2` More actions, `F3` Sections, `F4` Current
+  observations, `L` Session history) provide a top-right `[×]` close button
+  and dismiss on outside backdrop clicks. Safety-locked modals (confirmations,
+  text/passphrase entry, errors, and enrollment merge prompts) never dismiss
+  on outside clicks and surface an inline reminder instead.

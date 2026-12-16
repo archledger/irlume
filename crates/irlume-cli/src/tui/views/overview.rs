@@ -65,7 +65,7 @@ impl App {
                 .then_some(self.fp_present && !self.fp.enrolled.is_empty()),
                 SC_FINGERPRINT,
             ),
-            ("Diagnostics", diagnostics, SC_REPAIR),
+            (self.screen_title(SC_REPAIR), diagnostics, SC_REPAIR),
         ];
         all.into_iter()
             .filter(|(_, _, sc)| self.visible.contains(sc))
@@ -372,8 +372,10 @@ impl App {
         // final place.
         let width = usize::from(area.width);
         let rows = self.hub_rows();
+        let show_checklist = self.simple_checklist_active() && area.height >= 16;
+        let checklist_rows = if show_checklist { 4 } else { 0 };
         let needed = |block: &Option<Vec<String>>| {
-            block.as_ref().map_or(0, |block| block.len() + 1) + rows.len() + 8
+            block.as_ref().map_or(0, |block| block.len() + 1) + rows.len() + checklist_rows + 8
         };
         // The camera takes a row of its own only when the pane has one to
         // spare at full spacing.
@@ -394,6 +396,10 @@ impl App {
         let gap_before_status = keep();
         let gap_before_action = keep();
         let method_label = keep();
+        let overlay_open = self.dialog_open()
+            || self.more_actions.is_some()
+            || self.sections.is_some()
+            || self.activity_history_open;
         let mut lines = Vec::new();
         if let Some(block) = block {
             for (index, text) in block.into_iter().enumerate() {
@@ -416,13 +422,101 @@ impl App {
             format!("  {detail}"),
             Style::new().dim(),
         )));
+        if show_checklist {
+            let focused_key = self.focused_action().map(|(key, _)| key);
+            let hdr_y = area.y.saturating_add(lines.len() as u16);
+            let hdr_prefix = Span::styled(
+                "  Setup checklist  ",
+                Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+            );
+            let dismiss_lbl = "[x] Dismiss";
+            let dismiss_x = area.x.saturating_add(hdr_prefix.width() as u16);
+            let dismiss_rect = Rect::new(dismiss_x, hdr_y, dismiss_lbl.len() as u16, 1);
+            let dismiss_style = if focused_key == Some("x") {
+                selected_style()
+            } else if !overlay_open && self.is_hovered(dismiss_rect) {
+                hover_style()
+            } else {
+                Style::new().dim()
+            };
+            if hdr_y < area.y.saturating_add(area.height) {
+                self.hit(dismiss_rect, Click::Key(KeyCode::Char('x')));
+            }
+            lines.push(Line::from(vec![
+                hdr_prefix,
+                Span::styled(dismiss_lbl, dismiss_style),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("  ● ", Style::new().fg(th().ok)),
+                Span::raw("1. Face enrolled"),
+            ]));
+            let wire_y = area.y.saturating_add(lines.len() as u16);
+            let wire_prefix = Span::raw("  ○ 2. Connect login & lock  ");
+            let wire_btn = "[w] Connect Login";
+            let wire_rect = Rect::new(
+                area.x.saturating_add(wire_prefix.width() as u16),
+                wire_y,
+                wire_btn.len() as u16,
+                1,
+            );
+            let wire_style = if focused_key == Some("w") {
+                selected_style()
+            } else if !overlay_open && self.is_hovered(wire_rect) {
+                button_hover_style()
+            } else {
+                Style::new().fg(th().accent).add_modifier(Modifier::BOLD)
+            };
+            if wire_y < area.y.saturating_add(area.height) {
+                self.hit(wire_rect, Click::Key(KeyCode::Char('w')));
+            }
+            lines.push(Line::from(vec![
+                wire_prefix,
+                Span::styled(wire_btn, wire_style),
+            ]));
+            let rec_done = !self.simple_checklist_recovery_visible();
+            let rec_y = area.y.saturating_add(lines.len() as u16);
+            if rec_done {
+                lines.push(Line::from(vec![
+                    Span::styled("  ● ", Style::new().fg(th().ok)),
+                    Span::raw("3. Recovery backup set"),
+                ]));
+            } else {
+                let (rec_prefix, rec_btn) = if self.simple_recovery_needs_restore() {
+                    (
+                        Span::raw("  ✕ 3. Template key missing  "),
+                        "[c] Restore template key",
+                    )
+                } else {
+                    (
+                        Span::raw("  ○ 3. Recovery backup (optional)  "),
+                        "[c] Set passphrase",
+                    )
+                };
+                let rec_rect = Rect::new(
+                    area.x.saturating_add(rec_prefix.width() as u16),
+                    rec_y,
+                    rec_btn.len() as u16,
+                    1,
+                );
+                let rec_style = if focused_key == Some("c") {
+                    selected_style()
+                } else if !overlay_open && self.is_hovered(rec_rect) {
+                    button_hover_style()
+                } else {
+                    Style::new().fg(th().accent)
+                };
+                if rec_y < area.y.saturating_add(area.height) {
+                    self.hit(rec_rect, Click::Key(KeyCode::Char('c')));
+                }
+                lines.push(Line::from(vec![
+                    rec_prefix,
+                    Span::styled(rec_btn, rec_style),
+                ]));
+            }
+        }
         if gap_before_status {
             lines.push(Line::raw(""));
         }
-        let overlay_open = self.dialog_open()
-            || self.more_actions.is_some()
-            || self.sections.is_some()
-            || self.activity_history_open;
         lines.push(section("Status  (↑↓ select · Enter open)"));
         for (i, (label, ok, screen)) in rows.into_iter().enumerate() {
             let selected = i == self.hub_sel;

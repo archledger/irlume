@@ -4,6 +4,7 @@
 
 fn confirmation_app() -> App {
     let mut app = test_app();
+    app.advanced = true;
     app.fp.available = true;
     app.keyring_policy = Some("Tier 2".into());
     app.preferences = Some(irlume_common::PreferencesState {
@@ -295,6 +296,7 @@ fn parity_keys_route_to_the_right_actions() {
     assert!(app.confirm.is_none() && app.suspend.is_none());
 
     // Repair debug toggle and Done updater.
+    app.advanced = true;
     app.screen = SC_REPAIR;
     app.on_key(KeyCode::Char('t'));
     confirm_suspended_action(&mut app);
@@ -483,14 +485,18 @@ fn footer_shows_minimal_keys_during_op() {
         !text.contains("switch tab"),
         "footer advertises dead nav keys during an op:\n{text}"
     );
-    // Sanity: the normal footer returns once the op is gone (trimmed
-    // design: tabs hint + primary action + the [?] disclosure chip).
+    // Sanity: the normal footer returns once the op is gone (Simple Mode
+    // shows primary CTA + More + Help; Advanced adds sections + shortcuts).
     app.op = None;
     term.draw(|f| app.draw_footer(f, f.area())).unwrap();
     let text = rendered(&term);
+    assert!(text.contains("More") && text.contains("Help"), "{text}");
+    app.advanced = true;
+    term.draw(|f| app.draw_footer(f, f.area())).unwrap();
+    let adv_text = rendered(&term);
     assert!(
-        text.contains("sections") && text.contains("shortcuts"),
-        "{text}"
+        adv_text.contains("sections") && adv_text.contains("shortcuts"),
+        "{adv_text}"
     );
 }
 
@@ -1323,27 +1329,57 @@ fn compute_visible_matches_hardware_tiers() {
         ir_pair: true,
         rgb: true,
     };
-    let basic = VisibilityInputs::default();
+    let simple = VisibilityInputs::default();
+    let adv = VisibilityInputs {
+        fp_present: false,
+        advanced: true,
+    };
+    // Simple Mode keeps everyday destinations only.
+    assert_eq!(
+        App::compute_visible(&none, simple, &[]),
+        vec![SC_WELCOME, SC_PAM, SC_REPAIR]
+    );
+    assert_eq!(
+        App::compute_visible(&rgb, simple, &[]),
+        vec![SC_WELCOME, SC_PROFILES, SC_PAM, SC_REPAIR]
+    );
+    assert_eq!(
+        App::compute_visible(&ir, simple, &[]),
+        vec![SC_WELCOME, SC_PROFILES, SC_PAM, SC_REPAIR]
+    );
+    assert_eq!(
+        App::compute_visible(
+            &none,
+            VisibilityInputs {
+                fp_present: true,
+                advanced: false,
+            },
+            &[]
+        ),
+        vec![SC_WELCOME, SC_FINGERPRINT, SC_PAM, SC_REPAIR]
+    );
+    // Advanced Mode hardware tiers:
     // No biometric hardware: only stable system destinations.
     assert_eq!(
-        App::compute_visible(&none, basic, &[]),
+        App::compute_visible(&none, adv, &[]),
         vec![SC_WELCOME, SC_PAM, SC_REPAIR, SC_SETTINGS]
     );
-    // RGB-only adds Faces + Recovery, not Password Wallet.
+    // RGB-only adds Faces + Recovery + Cameras, not Password Wallet.
     assert_eq!(
-        App::compute_visible(&rgb, basic, &[]),
+        App::compute_visible(&rgb, adv, &[]),
         vec![
             SC_WELCOME,
             SC_PROFILES,
             SC_RECOVERY,
             SC_PAM,
             SC_REPAIR,
+            SC_CAMERAS,
             SC_SETTINGS
         ]
     );
     // An IR pair earns Password Wallet.
     assert_eq!(
-        App::compute_visible(&ir, basic, &[]),
+        App::compute_visible(&ir, adv, &[]),
         vec![
             SC_WELCOME,
             SC_PROFILES,
@@ -1351,6 +1387,7 @@ fn compute_visible_matches_hardware_tiers() {
             SC_RECOVERY,
             SC_PAM,
             SC_REPAIR,
+            SC_CAMERAS,
             SC_SETTINGS
         ]
     );
@@ -1360,7 +1397,7 @@ fn compute_visible_matches_hardware_tiers() {
             &none,
             VisibilityInputs {
                 fp_present: true,
-                ..basic
+                advanced: true,
             },
             &[]
         ),
@@ -1388,11 +1425,11 @@ fn compute_visible_matches_hardware_tiers() {
     );
     // Diagnostics never disappears as its live checks change.
     let fail = [check_row("x", Sev::Fail, Fix::None)];
-    assert!(App::compute_visible(&none, basic, &fail).contains(&SC_REPAIR));
+    assert!(App::compute_visible(&none, simple, &fail).contains(&SC_REPAIR));
     let warn = [check_row("x", Sev::Warn, Fix::None)];
-    assert!(App::compute_visible(&none, basic, &warn).contains(&SC_REPAIR));
+    assert!(App::compute_visible(&none, simple, &warn).contains(&SC_REPAIR));
     let ok = [check_row("x", Sev::Ok, Fix::None)];
-    assert!(App::compute_visible(&none, basic, &ok).contains(&SC_REPAIR));
+    assert!(App::compute_visible(&none, simple, &ok).contains(&SC_REPAIR));
 }
 
 #[test]
@@ -1408,23 +1445,30 @@ fn tab_steps_wrap_and_walk_only_visible_screens() {
     assert_eq!(app.screen, SC_WELCOME);
     app.sel = 3;
     app.on_key(KeyCode::Tab);
-    assert_eq!(app.screen, SC_PROFILES, "Tab skips the hidden Repair tab");
+    assert_eq!(app.screen, SC_PROFILES, "Tab steps to Faces");
     assert_eq!(app.sel, 0, "changing tab resets the selection");
     app.on_key(KeyCode::Right);
     assert_eq!(
-        app.screen, SC_RECOVERY,
-        "Cameras stays hidden in the essential view"
+        app.screen, SC_PAM,
+        "Recovery and Cameras stay hidden in Simple Mode"
     );
     app.on_key(KeyCode::BackTab);
     app.on_key(KeyCode::Left);
     assert_eq!(app.screen, SC_WELCOME);
     app.on_key(KeyCode::BackTab);
     assert_eq!(
-        app.screen, SC_SETTINGS,
-        "BackTab from Overview wraps to the final visible destination"
+        app.screen, SC_REPAIR,
+        "BackTab from Overview wraps to the final visible Simple destination"
     );
     app.on_key(KeyCode::Tab);
     assert_eq!(app.screen, SC_WELCOME, "Tab from the last step wraps");
+    // Advanced Mode exposes Recovery, Cameras, and Preferences in the Tab walk.
+    app.set_advanced(true, false);
+    app.on_key(KeyCode::BackTab);
+    assert_eq!(
+        app.screen, SC_SETTINGS,
+        "BackTab in Advanced Mode wraps to Preferences"
+    );
     drain_loads(&mut app);
 }
 

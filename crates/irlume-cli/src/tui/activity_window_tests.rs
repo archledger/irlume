@@ -69,18 +69,26 @@ fn masked_input_renders_bullets_never_the_password() {
 
 #[test]
 fn header_counts_steps_over_visible_screens_only() {
-    let mut app = test_app(); // Overview, Login & Apps, Diagnostics, Preferences
+    let mut app = test_app(); // Simple: Overview, Login & Apps, Health & Help (3)
     app.screen = SC_PAM;
     // The step counter only appears on a narrow terminal (sidebar collapsed);
-    // there it must track VISIBLE tabs, so Login wiring is 2 of 4.
+    // there it must track VISIBLE tabs, so Login wiring is 2 of 3 in Simple Mode
+    // and 2 of 4 in Advanced Mode.
     let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     let text = rendered(&term);
     assert!(
-        text.contains("2/4 · Login & Apps"),
+        text.contains("2/3 · Login & Apps"),
         "the step counter must track visible tabs, got:\n{text}"
     );
     assert!(text.contains("testuser"), "the managed user is shown");
+    app.set_advanced(true, false);
+    term.draw(|f| app.draw(f)).unwrap();
+    let adv_text = rendered(&term);
+    assert!(
+        adv_text.contains("2/4 · Login & Apps"),
+        "Advanced Mode step counter must include Preferences, got:\n{adv_text}"
+    );
 }
 
 /// ADR-0030 §1.3: the global letters keep one meaning everywhere; no
@@ -304,6 +312,7 @@ fn enrollment_frame_keeps_the_daemon_state_visible() {
 #[test]
 fn footer_lists_each_screens_action_keys() {
     let mut app = test_app();
+    app.advanced = true;
     // The Done footer offers [w] only on OBSERVED-unwired state; give the
     // sweep so the case below exercises the offer, not the unknown state.
     app.probes_landed = true;

@@ -998,8 +998,8 @@ impl App {
         }
     }
 
-    pub(super) fn page_observation(&self) -> String {
-        let sources: &[Source] = match self.screen {
+    pub(super) fn page_sources(&self) -> &'static [Source] {
+        match self.screen {
             SC_PROFILES => &[Source::Profiles],
             SC_CAMERAS => &[Source::Live, Source::Cameras, Source::CameraPrivacy],
             SC_RECOVERY => &[Source::Recovery],
@@ -1015,7 +1015,11 @@ impl App {
                 Source::Attempts,
             ],
             _ => &[Source::Health, Source::Profiles, Source::Machine],
-        };
+        }
+    }
+
+    pub(super) fn page_observation(&self) -> String {
+        let sources = self.page_sources();
         // One freshness indicator (ADR-0030 §1.9): the daemon's state and
         // the observation age share this caption; the bottom line is the
         // Activity log alone.

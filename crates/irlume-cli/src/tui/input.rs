@@ -16,6 +16,14 @@ impl App {
     }
 
     pub(super) fn on_key(&mut self, code: KeyCode) {
+        let log_seq = self.log_seq;
+        let toast_seq = self.toast_seq;
+        self.on_key_inner(code);
+        self.surface_hidden_activity_feedback(log_seq, toast_seq);
+        self.flush_pending_toast();
+    }
+
+    fn on_key_inner(&mut self, code: KeyCode) {
         // A key between two clicks ends a double click and clears pointer hover.
         self.repair_click = None;
         self.action_click = None;
@@ -407,22 +415,7 @@ impl App {
             KeyCode::Char('M') => self.toggle_mouse(),
             // Advanced view: also show the diagnostic/tuning tabs.
             KeyCode::Char('v') => {
-                self.advanced = !self.advanced;
-                self.recompute_visible();
-                let msg = if self.advanced {
-                    "technical tools shown ([v] to simplify)"
-                } else {
-                    "technical tools hidden ([v] to show)"
-                };
-                self.log('·', msg);
-                self.show_toast(
-                    if self.advanced {
-                        "Advanced tools shown (v to simplify)"
-                    } else {
-                        "Technical tools hidden (v to show)"
-                    },
-                    false,
-                );
+                self.set_advanced(!self.advanced, true);
             }
             KeyCode::Tab | KeyCode::Right => self.step(1),
             KeyCode::BackTab | KeyCode::Left => self.step(-1),
@@ -558,6 +551,9 @@ impl App {
     /// Land on a screen, from Tab/arrows OR a sidebar click, and run the same
     /// per-screen refresh the step-walk did.
     pub(super) fn enter_screen(&mut self, screen: usize) {
+        if Self::is_advanced_only_screen(screen) && !self.advanced {
+            self.enable_session_advanced();
+        }
         self.enrollment_result = None;
         self.screen = screen;
         self.sel = 0;
@@ -632,13 +628,17 @@ impl App {
         let rgb = self.caps.rgb || self.reported_caps.rgb;
         let ir = self.caps.ir_pair || self.reported_caps.ir_pair;
         match target {
-            SC_PROFILES | SC_RECOVERY => "no camera was found on this machine".into(),
+            SC_PROFILES => "no camera was found on this machine".into(),
+            SC_RECOVERY if !rgb => "no camera was found on this machine".into(),
+            SC_RECOVERY => "it is in Advanced view (click Advanced or press v)".into(),
             SC_CAMERAS if !rgb => "no camera was found on this machine".into(),
-            SC_CAMERAS => "it is a technical tool (v shows them)".into(),
+            SC_CAMERAS => "it is a technical tool (click Advanced or press v)".into(),
             SC_FINGERPRINT => "no fingerprint reader was found on this machine".into(),
-            SC_KEYRING if !ir => {
+            SC_KEYRING if !ir && !self.fp_present => {
                 "it needs an IR camera pair or a fingerprint reader, and neither was found".into()
             }
+            SC_KEYRING => "it is in Advanced view (click Advanced or press v)".into(),
+            SC_SETTINGS => "it is in Advanced view (click Advanced or press v)".into(),
             _ => "it is not available in this view".into(),
         }
     }
@@ -851,7 +851,7 @@ impl App {
             // View the face-auth journal to see WHY a check failed. `logs debug
             // on` (a console step) adds per-stage tracing when a number is needed.
             // Key is 'g'; 'v' is the global basic/all-tabs toggle (on_key).
-            (SC_REPAIR, KeyCode::Char('w')) => {
+            (SC_REPAIR, KeyCode::Char('w')) if self.advanced => {
                 self.log(
                     '→',
                     "sudo irlume logs: the daemon/PAM/keyring journal in one view",
@@ -866,25 +866,25 @@ impl App {
             // including the info-only lines the Repair checklist omits, for a
             // bug report. Runs as the user (no sudo prompt); root-only lines
             // say so.
-            (SC_REPAIR, KeyCode::Char('a')) => {
+            (SC_REPAIR, KeyCode::Char('a')) if self.advanced => {
                 self.log('→', "irlume diag: TPM seal + PCR-drift readout (sudo adds envelope detail)");
                 self.suspend = Some(Suspend::Diag);
             }
-            (SC_REPAIR, KeyCode::Char('T')) => {
+            (SC_REPAIR, KeyCode::Char('T')) if self.advanced => {
                 self.confirm = Some((
                     "Record a 60-second trace? Requires administrator access and records sensitive diagnostic measurements. No frames, embeddings or credentials. Review before sharing.".into(),
                     "Record",
                     ConfirmAct::Sus(Suspend::TraceRecord),
                 ));
             }
-            (SC_REPAIR, KeyCode::Char('d')) => {
+            (SC_REPAIR, KeyCode::Char('d')) if self.advanced => {
                 self.log('→', "irlume doctor: the complete platform readout (it shows your account name)");
                 self.suspend = Some(Suspend::Doctor);
             }
             // The same readout as root, for the checks irlumed answers only
             // to root (the TPM's firmware, lockout, storage keys and
             // endorsement key certificates).
-            (SC_REPAIR, KeyCode::Char('D')) => {
+            (SC_REPAIR, KeyCode::Char('D')) if self.advanced => {
                 self.confirm = Some((
                     "Run the full diagnostics as administrator? sudo asks for your password; the TPM checks need root. Nothing is changed.".into(),
                     "Run",
@@ -905,7 +905,7 @@ impl App {
             // measurements are a spoof-tuning oracle), so like every other root
             // action it suspends to sudo instead of failing with a peer-uid
             // error on the direct socket call.
-            (SC_REPAIR, KeyCode::Char('l')) => {
+            (SC_REPAIR, KeyCode::Char('l')) if self.advanced => {
                 self.log('→', "sudo irlume selftest liveness: fires the IR camera through the daemon and reports the liveness measurements");
                 self.confirm = Some((
                     "Run the IR liveness self-test as administrator? This opens the camera and reports sensitive liveness measurements.".into(),
@@ -915,6 +915,7 @@ impl App {
             // Cameras: IR emitter auto-setup (root; writes the persisted UVC
             // control) suspends to sudo; the [p] probe below is read-only.
             (SC_CAMERAS, KeyCode::Char('r')) => {
+                self.log('·', "refreshing cameras…");
                 self.freshness.cycle_mut(Worker::Cameras).invalidate();
                 self.invalidate_source(Source::Cameras);
                 self.refresh_camera_listing();
@@ -1090,6 +1091,12 @@ impl App {
                     ConfirmAct::Sus(Suspend::FingerprintReset),
                 ));
             }
+            (SC_WELCOME, KeyCode::Char('x')) if self.simple_checklist_active() => {
+                self.dismiss_checklist();
+            }
+            (SC_WELCOME, KeyCode::Char('c')) if self.simple_checklist_recovery_visible() => {
+                self.trigger_simple_recovery_action();
+            }
             // Login wiring (PAM): [w] wires the login stack (root, suspends to
             // sudo) from either the wiring tab or the Done dashboard; the last
             // setup mile must not require leaving the TUI for a manual command.
@@ -1152,6 +1159,12 @@ impl App {
                 }
                 None => self.log('·', "Bitwarden is not installed on this system"),
             },
+            (SC_PAM, KeyCode::Char('a')) if self.simple_pam_wallet_visible() => {
+                self.trigger_simple_wallet_action();
+            }
+            (SC_PAM, KeyCode::Char('c')) if self.simple_pam_recovery_visible() => {
+                self.trigger_simple_recovery_action();
+            }
             // Sensor selection is explicit; an unknown observation never guesses a toggle.
             (SC_SETTINGS, KeyCode::Char('o')) => {
                 use irlume_common::config::FaceSensorPolicy;
@@ -1239,7 +1252,7 @@ impl App {
             }
             // Daemon debug logging toggle; deny scores land in the journal
             // while on, so remind the user to turn it back off.
-            (SC_REPAIR, KeyCode::Char('t')) => {
+            (SC_REPAIR, KeyCode::Char('t')) if self.advanced => {
                 let on = crate::logs::debug_active();
                 if !on {
                     self.log('·', "debug logging writes per-stage detail (incl. scores) to the journal; press [t] again to turn it off when done");
@@ -1253,6 +1266,12 @@ impl App {
                     if on { "Turn off" } else { "Turn on" },
                     ConfirmAct::Sus(Suspend::LogsDebug(!on)),
                 ));
+            }
+            (SC_REPAIR, KeyCode::Char('w' | 'a' | 'T' | 'd' | 'D' | 'l' | 't')) => {
+                self.log(
+                    '·',
+                    "Developer diagnostics tools are in Advanced view (press v or click Advanced)",
+                );
             }
             // Origin-aware updater, from the dashboard.
             (SC_WELCOME, KeyCode::Char('u')) => {
@@ -1917,6 +1936,14 @@ impl App {
     /// first-run button replays its key. Clicks while a modal/flow owns the
     /// screen are ignored.
     pub(super) fn on_click(&mut self, col: u16, row: u16, area: Rect) {
+        let log_seq = self.log_seq;
+        let toast_seq = self.toast_seq;
+        self.on_click_inner(col, row, area);
+        self.surface_hidden_activity_feedback(log_seq, toast_seq);
+        self.flush_pending_toast();
+    }
+
+    fn on_click_inner(&mut self, col: u16, row: u16, area: Rect) {
         let last_click = self.repair_click.take();
         let last_action_click = self.action_click.take();
         if self.activity_history_open && !self.dialog_open() {
@@ -2110,6 +2137,11 @@ impl App {
                 Click::DismissToast => {
                     self.toast = None;
                 }
+                Click::SetMode(advanced) => {
+                    if self.advanced != advanced || self.advanced_session_override {
+                        self.set_advanced(advanced, true);
+                    }
+                }
                 Click::ScrollPage(pos) => {
                     let (screen, bounds, _, max) = self.page_view.get();
                     if screen == self.screen && max > 0 {
@@ -2175,6 +2207,52 @@ impl App {
         }
     }
 
+    pub(super) fn simple_checklist_active(&self) -> bool {
+        !self.advanced
+            && !self.checklist_dismissed
+            && self.enrolled_known() == Some(true)
+            && self.login_wired_known() == Some(false)
+    }
+
+    pub(super) fn simple_checklist_recovery_visible(&self) -> bool {
+        self.simple_checklist_active()
+            && !self
+                .recovery
+                .is_some_and(|r| r.encrypted && r.recovery_set && r.key_present)
+    }
+
+    pub(super) fn simple_pam_wallet_visible(&self) -> bool {
+        !self.advanced && (self.caps.ir_pair || self.reported_caps.ir_pair || self.fp_present)
+    }
+
+    pub(super) fn simple_pam_recovery_visible(&self) -> bool {
+        !self.advanced && (self.caps.rgb || self.reported_caps.rgb)
+    }
+
+    pub(super) fn trigger_simple_wallet_action(&mut self) {
+        self.enable_session_advanced();
+        self.enter_screen(SC_KEYRING);
+        if self.keyring_armed != Some(true) {
+            self.on_key(KeyCode::Char('a'));
+        }
+    }
+
+    pub(super) fn simple_recovery_needs_restore(&self) -> bool {
+        self.recovery
+            .is_some_and(|r| r.encrypted && !r.key_present && r.recovery_set)
+    }
+
+    pub(super) fn trigger_simple_recovery_action(&mut self) {
+        self.enable_session_advanced();
+        self.enter_screen(SC_RECOVERY);
+        let key = if self.simple_recovery_needs_restore() {
+            't'
+        } else {
+            's'
+        };
+        self.on_key(KeyCode::Char(key));
+    }
+
     /// Per-screen action keys, ordered primary-first: the footer shows
     /// the first two, the [?] overlay shows them all. Every bound key of a
     /// screen belongs here; the overlay claims to be the full keymap, so a
@@ -2182,8 +2260,33 @@ impl App {
     /// or the user reaches for [?].
     pub(super) fn screen_actions(&self) -> &'static [(&'static str, &'static str)] {
         match self.screen {
-            SC_WELCOME => match self.overview_primary().0 {
-                "d" => &[
+            SC_WELCOME => match (
+                self.overview_primary().0,
+                self.simple_checklist_active(),
+                self.simple_checklist_recovery_visible(),
+            ) {
+                ("d", true, true) => &[
+                    ("d", "Open Diagnostics"),
+                    ("e", "Enroll Face"),
+                    ("w", "Connect Login…"),
+                    ("c", "Set Recovery…"),
+                    ("x", "Dismiss Checklist"),
+                    ("u", "Update…"),
+                    ("r", "Refresh Status"),
+                    ("enter", "Open Selected Section"),
+                    ("U", "Uninstall…"),
+                ],
+                ("d", true, false) => &[
+                    ("d", "Open Diagnostics"),
+                    ("e", "Enroll Face"),
+                    ("w", "Connect Login…"),
+                    ("x", "Dismiss Checklist"),
+                    ("u", "Update…"),
+                    ("r", "Refresh Status"),
+                    ("enter", "Open Selected Section"),
+                    ("U", "Uninstall…"),
+                ],
+                ("d", false, _) => &[
                     ("d", "Open Diagnostics"),
                     ("e", "Enroll Face"),
                     ("u", "Update…"),
@@ -2191,7 +2294,7 @@ impl App {
                     ("enter", "Open Selected Section"),
                     ("U", "Uninstall…"),
                 ],
-                "e" => &[
+                ("e", _, _) => &[
                     ("e", "Enroll Face"),
                     ("i", "Test Recognition"),
                     ("u", "Update…"),
@@ -2199,7 +2302,26 @@ impl App {
                     ("enter", "Open Selected Section"),
                     ("U", "Uninstall…"),
                 ],
-                "w" => &[
+                ("w", true, true) => &[
+                    ("w", "Connect Login…"),
+                    ("c", "Set Recovery…"),
+                    ("x", "Dismiss Checklist"),
+                    ("i", "Test Recognition"),
+                    ("u", "Update…"),
+                    ("r", "Refresh Status"),
+                    ("enter", "Open Selected Section"),
+                    ("U", "Uninstall…"),
+                ],
+                ("w", true, false) => &[
+                    ("w", "Connect Login…"),
+                    ("x", "Dismiss Checklist"),
+                    ("i", "Test Recognition"),
+                    ("u", "Update…"),
+                    ("r", "Refresh Status"),
+                    ("enter", "Open Selected Section"),
+                    ("U", "Uninstall…"),
+                ],
+                ("w", false, _) => &[
                     ("w", "Connect Login…"),
                     ("i", "Test Recognition"),
                     ("u", "Update…"),
@@ -2207,7 +2329,7 @@ impl App {
                     ("enter", "Open Selected Section"),
                     ("U", "Uninstall…"),
                 ],
-                "i" => &[
+                ("i", _, _) => &[
                     ("i", "Test Recognition"),
                     ("e", "Enroll Face"),
                     ("u", "Update…"),
@@ -2222,7 +2344,7 @@ impl App {
                     ("U", "Uninstall…"),
                 ],
             },
-            SC_REPAIR => &[
+            SC_REPAIR if self.advanced => &[
                 ("f", "Fix Selected Issue…"),
                 ("r", "Recheck"),
                 ("d", "Full Diagnostics"),
@@ -2233,6 +2355,12 @@ impl App {
                 ("l", "Test Infrared Camera"),
                 ("w", "Show Logs"),
                 ("t", "Toggle Debug Logs"),
+                ("enter", "Show or Hide Details"),
+            ],
+            SC_REPAIR => &[
+                ("f", "Fix Selected Issue…"),
+                ("r", "Recheck"),
+                ("s", "Create Support Report"),
                 ("enter", "Show or Hide Details"),
             ],
             SC_CAMERAS => &[
@@ -2290,21 +2418,80 @@ impl App {
                 ("d", "Disable…"),
                 ("x", "Reset…"),
             ],
-            SC_PAM if self.bitwarden_setup_needed() => &[
-                ("w", "Connect Login…"),
-                ("u", "Configure Sudo…"),
-                ("p", "Configure App Prompts…"),
-                ("b", "Configure App Unlock…"),
-                ("x", "Disconnect…"),
-                ("s", "Show Status"),
-            ],
-            SC_PAM => &[
-                ("w", "Connect Login…"),
-                ("u", "Configure Sudo…"),
-                ("p", "Configure App Prompts…"),
-                ("x", "Disconnect…"),
-                ("s", "Show Status"),
-            ],
+            SC_PAM => match (
+                self.bitwarden_setup_needed(),
+                self.simple_pam_wallet_visible(),
+                self.simple_pam_recovery_visible(),
+            ) {
+                (true, true, true) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("b", "Configure App Unlock…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Set Recovery…"),
+                ],
+                (true, true, false) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("b", "Configure App Unlock…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                ],
+                (true, false, true) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("b", "Configure App Unlock…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("c", "Set Recovery…"),
+                ],
+                (true, false, false) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("b", "Configure App Unlock…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                ],
+                (false, true, true) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                    ("c", "Set Recovery…"),
+                ],
+                (false, true, false) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("a", "Connect Wallet…"),
+                ],
+                (false, false, true) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                    ("c", "Set Recovery…"),
+                ],
+                (false, false, false) => &[
+                    ("w", "Connect Login…"),
+                    ("u", "Configure Sudo…"),
+                    ("p", "Configure App Prompts…"),
+                    ("x", "Disconnect…"),
+                    ("s", "Show Status"),
+                ],
+            },
             SC_SETTINGS if self.consent_override_active() => &[
                 ("o", "IR-only…"),
                 ("c", "Readiness…"),

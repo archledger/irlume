@@ -21,6 +21,7 @@ mod launch;
 mod observations;
 mod polling;
 mod render;
+mod ui_prefs;
 mod views;
 mod workers;
 use attempts::AttemptsReply;
@@ -271,6 +272,8 @@ enum Click {
     ScrollPage(u16),
     /// Jump the active modal scroll position via its rendered scrollbar track.
     ScrollDialog(u16),
+    /// Switch between Simple (`false`) and Advanced (`true`) view modes.
+    SetMode(bool),
 }
 
 /// A click target on one line of a page paragraph (ADR-0030 §1.4).
@@ -1172,6 +1175,12 @@ struct App {
     input_reveal: bool,
     /// Floating non-blocking status toast: (message, created_at, is_error).
     toast: Option<(String, Instant, bool)>,
+    /// Deferred Simple Mode completion toast held while an overlay (such as F4) blocks toasts.
+    pending_toast: Option<(String, bool)>,
+    /// Monotonic count of Activity log entries written on this App instance.
+    log_seq: u64,
+    /// Monotonic count of status toasts raised on this App instance.
+    toast_seq: u64,
     /// Clickable content regions recorded each frame by `draw`, consulted by
     /// `on_click`. Interior mutability because `draw` takes `&self`.
     click_targets: std::cell::RefCell<Vec<(Rect, Click)>>,
@@ -1271,9 +1280,19 @@ struct App {
     /// Hardware-adaptive: the subset of screen indices to show (Tab walks these).
     /// e.g. a fingerprint-only desktop hides the camera/face screens entirely.
     visible: Vec<usize>,
-    /// `[v]` advanced view: also show the diagnostic/tuning screens
-    /// (Cameras, Settings, and Repair even when healthy).
+    /// `[v]` / header pill advanced view: when false (Simple Mode), shows the
+    /// 4 everyday destinations (`Overview`, `Faces`, `Login & Apps`, `Health & Help`,
+    /// plus `Fingerprint` if present); when true, shows the full 8-page cockpit.
     advanced: bool,
+    /// True when Advanced Mode was temporarily enabled for this session by a
+    /// `--page`/`goto:` deep link or a Diagnostics fix without changing the
+    /// user's saved `mode = "simple"` preference.
+    advanced_session_override: bool,
+    /// User dismissed the Overview Day-1 guided setup checklist.
+    checklist_dismissed: bool,
+    /// Optional path to per-user UI preferences (`tui.toml`); `None` in tests
+    /// and under `sudo` without `IRLUME_TUI_CONFIG`.
+    ui_prefs_path: Option<std::path::PathBuf>,
     /// Detected face-hardware capabilities (drives `visible` + the recommendation).
     caps: irlume_camera::Caps,
     reported_caps: irlume_camera::Caps,
@@ -1365,9 +1384,15 @@ pub fn run(args: &[String]) -> std::io::Result<()> {
     );
     let mut app = App::new(crate::user_arg(args));
     if let Some(page) = launch.page {
+        // An explicit `--page` targeting an Advanced-only destination (e.g.
+        // from KDE System Settings) activates Advanced Mode for this session
+        // without overwriting the user's saved Simple Mode preference.
+        if App::is_advanced_only_screen(page) && !app.advanced {
+            app.enable_session_advanced();
+        }
         // Applied by recompute_visible once the screen is visible (a
-        // capability- or advanced-gated page waits instead of being
-        // snapped away), and cancelled by any user input.
+        // capability-gated page waits instead of being snapped away), and
+        // cancelled by any user input.
         let start = app.screen;
         app.launch_destination = Some((start, page));
     }
@@ -1421,11 +1446,16 @@ impl App {
         // Keep optional screens discoverable until the background observations
         // land; construction must not wait for daemon, NSS, or fprintd replies.
         let fp_present = true;
+        let ui_prefs_path = ui_prefs::resolve_path();
+        let prefs = ui_prefs_path
+            .as_deref()
+            .map(ui_prefs::load)
+            .unwrap_or_default();
         let visible = Self::compute_visible(
             &caps,
             VisibilityInputs {
                 fp_present,
-                ..VisibilityInputs::default()
+                advanced: prefs.advanced,
             },
             &[],
         );
@@ -1489,6 +1519,9 @@ impl App {
             dialog_lock_hint: false,
             input_reveal: false,
             toast: None,
+            pending_toast: None,
+            log_seq: 0,
+            toast_seq: 0,
             click_targets: std::cell::RefCell::new(Vec::new()),
             window_area: std::cell::Cell::new(None),
             dialog_view: std::cell::Cell::new((Rect::default(), 0)),
@@ -1542,7 +1575,10 @@ impl App {
             caps,
             fp_present,
             fp_known: false,
-            advanced: false,
+            advanced: prefs.advanced,
+            advanced_session_override: false,
+            checklist_dismissed: prefs.checklist_dismissed,
+            ui_prefs_path,
             profiles_load: None,
             profiles_loaded: false,
             profile_generation: None,
@@ -1577,22 +1613,21 @@ impl App {
             .into_iter()
             .filter(|&i| match i {
                 // Essential face path requires a camera.
-                SC_PROFILES | SC_RECOVERY => caps.rgb,
-                // Diagnostics/tuning: advanced view only.
+                SC_PROFILES => caps.rgb,
+                // Everyday Simple Mode keeps 4 calm destinations (+ Fingerprint
+                // if present). Wallet, Recovery, Cameras, and Preferences live
+                // in Advanced Mode (with Wallet & Recovery essentials surfaced
+                // inline on Simple Login & Apps, and KCM `--page` / Fix routing
+                // automatically opening Advanced Mode for the session).
+                SC_KEYRING => advanced && (caps.ir_pair || fp_present),
+                SC_RECOVERY => advanced && caps.rgb,
                 SC_CAMERAS => advanced && caps.rgb,
-                // Settings holds user preferences (biopolicy, consent),
-                // not diagnostics, so it is always
-                // reachable; hiding config behind "advanced" both buries it and
-                // creates dead-end pointers (a Repair fix references Settings).
-                SC_SETTINGS => true,
-                // Diagnostics is stable navigation; its badge carries live state.
+                SC_SETTINGS => advanced,
+                // Diagnostics / Health & Help is stable navigation.
                 SC_REPAIR => true,
-                // Keyring unlock: an IR camera (face releases the credential) OR a
-                // fingerprint reader (ADR-0003: a fingerprint login unseals it too).
-                SC_KEYRING => caps.ir_pair || fp_present,
                 // Fingerprint screen only if a reader exists.
                 SC_FINGERPRINT => fp_present,
-                // Overview / Login & Apps / Preferences: always.
+                // Overview / Login & Apps: always.
                 _ => true,
             })
             .collect()
@@ -1623,7 +1658,7 @@ impl App {
             },
             &self.repair,
         );
-        if (self.screen == SC_CAMERAS || self.current_inventory().is_some())
+        if ((self.advanced && self.current_inventory().is_some()) || self.screen == SC_CAMERAS)
             && !self.visible.contains(&SC_CAMERAS)
         {
             let insert_at = self
@@ -1712,6 +1747,7 @@ impl App {
 
     fn log(&mut self, g: char, m: impl Into<String>) {
         self.activity.push(g, m.into());
+        self.log_seq = self.log_seq.wrapping_add(1);
         // If the user has scrolled up to read history, hold their view in place
         // as new lines arrive (instead of yanking them to the bottom).
         if self.act_scroll > 0 {
@@ -1800,6 +1836,49 @@ impl App {
     /// Show a non-blocking status toast that auto-expires after `TOAST_DURATION_MS`.
     pub(super) fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some((msg.into(), self.now(), is_error));
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+    }
+
+    /// When Simple Mode hides the idle Activity strip, surface user-triggered
+    /// `log()` feedback via a non-blocking toast so guarded or informational
+    /// actions never appear silent. If an overlay (such as F4 details) blocks
+    /// toasts right now and no error modal is already showing, defer the toast
+    /// until the overlay closes.
+    pub(super) fn surface_hidden_activity_feedback(
+        &mut self,
+        prev_log_seq: u64,
+        prev_toast_seq: u64,
+    ) {
+        if self.log_seq == prev_log_seq
+            || self.toast_seq != prev_toast_seq
+            || self.show_activity_strip()
+        {
+            return;
+        }
+        let Some((glyph, msg)) = self.activity.last().cloned() else {
+            return;
+        };
+        if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
+            if self.error.is_none() {
+                self.pending_toast = Some((msg, glyph == '✗'));
+            }
+            return;
+        }
+        self.show_toast(msg, glyph == '✗');
+    }
+
+    /// Display any deferred Simple Mode toast once blocking overlays close.
+    pub(super) fn flush_pending_toast(&mut self) {
+        if self.show_activity_strip() {
+            self.pending_toast = None;
+            return;
+        }
+        if self.dialog_open() || self.more_actions.is_some() || self.sections.is_some() {
+            return;
+        }
+        if let Some((msg, is_error)) = self.pending_toast.take() {
+            self.show_toast(msg, is_error);
+        }
     }
 
     /// Return the currently visible toast message if it has not expired.
@@ -1840,6 +1919,132 @@ impl App {
                 || self.sections.is_some()
                 || self.live_overlay_visible())
     }
+
+    /// True for screens hidden from the 4-destination Simple sidebar and shown
+    /// in Advanced Mode (still directly reachable via `--page`, `goto:`, or Fix).
+    pub(super) fn is_advanced_only_screen(screen: usize) -> bool {
+        matches!(screen, SC_KEYRING | SC_RECOVERY | SC_CAMERAS | SC_SETTINGS)
+    }
+
+    /// Human-facing screen title for the current mode (`Health & Help` in Simple
+    /// Mode vs `Diagnostics` in Advanced Mode).
+    pub(super) fn screen_title(&self, screen: usize) -> &'static str {
+        if screen == SC_REPAIR && !self.advanced {
+            "Health & Help"
+        } else {
+            SCREENS[screen]
+        }
+    }
+
+    /// Whether the bottom Activity strip should occupy frame rows right now.
+    /// Simple Mode hides the idle strip to keep the page uncluttered, while
+    /// surfacing it immediately whenever a task/enrollment runs or the user
+    /// explicitly opens/scrolls Activity.
+    pub(super) fn show_activity_strip(&self) -> bool {
+        self.advanced
+            || self.activity_open
+            || self.op.is_some()
+            || self.enroll.is_some()
+            || self.enrollment_result.is_some()
+            || self.act_scroll > 0
+    }
+
+    /// Switch between Simple (`false`) and Advanced (`true`) modes, optionally
+    /// persisting the user's choice to `tui.toml`.
+    pub(super) fn set_advanced(&mut self, advanced: bool, persist: bool) {
+        self.advanced = advanced;
+        let save_err = if persist {
+            self.advanced_session_override = false;
+            self.persist_ui_prefs().err()
+        } else {
+            None
+        };
+        let leaving_adv_screen = !self.advanced && Self::is_advanced_only_screen(self.screen);
+        if leaving_adv_screen {
+            self.screen = SC_WELCOME;
+        }
+        self.recompute_visible();
+        if leaving_adv_screen {
+            self.enter_screen(SC_WELCOME);
+        }
+        if let Some(err) = save_err {
+            let mode_label = if self.advanced {
+                "Advanced mode"
+            } else {
+                "Simple mode"
+            };
+            self.log(
+                '⚠',
+                format!("{mode_label} enabled (session only; could not save preferences: {err})"),
+            );
+            self.show_toast(
+                format!("{mode_label} (session only; could not save preferences)"),
+                true,
+            );
+        } else {
+            let msg = if self.advanced {
+                "Advanced mode enabled (all 8 sections shown; v to simplify)"
+            } else {
+                "Simple mode enabled (4 calm sections; v for advanced tools)"
+            };
+            self.log('·', msg);
+            self.show_toast(
+                if self.advanced {
+                    "Advanced mode (click Simple or press v to simplify)"
+                } else {
+                    "Simple mode (click Advanced or press v for full tools)"
+                },
+                false,
+            );
+        }
+    }
+
+    /// Temporarily enable Advanced Mode for this session (e.g. from a KCM
+    /// `--page`/`goto:` launch or a Diagnostics fix) without overwriting a
+    /// saved `mode = "simple"` preference on disk.
+    pub(super) fn enable_session_advanced(&mut self) {
+        if !self.advanced {
+            self.advanced = true;
+            self.advanced_session_override = true;
+            self.recompute_visible();
+        }
+    }
+
+    /// Dismiss the Overview guided setup checklist and persist the choice.
+    pub(super) fn dismiss_checklist(&mut self) {
+        self.checklist_dismissed = true;
+        if let Err(err) = self.persist_ui_prefs() {
+            self.log(
+                '⚠',
+                format!("Setup checklist hidden (session only; could not save preferences: {err})"),
+            );
+            self.show_toast(
+                "Setup checklist hidden (session only; could not save preferences)",
+                true,
+            );
+        } else {
+            self.show_toast("Setup checklist hidden", false);
+        }
+    }
+
+    /// Save UI-only display preferences when a user config path is active.
+    pub(super) fn persist_ui_prefs(&self) -> std::io::Result<()> {
+        let Some(path) = self.ui_prefs_path.as_deref() else {
+            return Ok(());
+        };
+        let saved_advanced = if self.advanced_session_override {
+            false
+        } else {
+            self.advanced
+        };
+        ui_prefs::save(
+            path,
+            ui_prefs::UiPrefs {
+                advanced: saved_advanced,
+                checklist_dismissed: self.checklist_dismissed,
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1875,4 +2080,5 @@ mod tests {
     include!("tui/preferences_backend_tests.rs");
     include!("tui/ux_polish_tests.rs");
     include!("tui/mouse_ergonomics_tests.rs");
+    include!("tui/simple_advanced_tests.rs");
 }

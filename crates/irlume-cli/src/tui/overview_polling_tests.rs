@@ -30,12 +30,17 @@ fn overview_prioritizes_status_and_next_action() {
         text.contains("Live status and the next recommended action."),
         "the Overview hint line is missing:\n{text}"
     );
-    // Wide render: position is shown by the sidebar (grouped nav), not a
-    // "step N/N" counter — the header only carries that when the sidebar is
-    // collapsed on a narrow terminal.
+    // Wide render: position is shown by the sidebar (flat in Simple Mode,
+    // grouped Setup / System / Advanced in Advanced Mode), not a step counter.
     assert!(
-        text.contains("Setup"),
-        "the sidebar nav is missing:\n{text}"
+        text.contains("1 Overview") && text.contains("Health & Help"),
+        "the Simple sidebar nav is missing:\n{text}"
+    );
+    app.set_advanced(true, false);
+    let adv_text = draw_text(&app);
+    assert!(
+        adv_text.contains("Setup"),
+        "the Advanced grouped sidebar nav is missing:\n{adv_text}"
     );
     // Unobserved hardware: keep the password fallback without asserting absence.
     let app2 = test_app();
@@ -527,6 +532,7 @@ fn at_80x24_the_attempt_block_keeps_the_recommended_action_on_screen() {
             record.latest_identify = Some(test);
         }
         let mut app = attempts_app(record);
+        app.advanced = true;
         app.profiles_loaded = true;
         app.profiles = vec![profile("me", &["scan-1"])];
         app.fp_present = fingerprint;
@@ -1253,8 +1259,14 @@ fn constructor_draws_unknown_state_without_waiting_for_daemon() {
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
     std::env::set_var("IRLUME_SOCKET", &path);
+    let old_tui_cfg = std::env::var_os("IRLUME_TUI_CONFIG");
+    std::env::set_var("IRLUME_TUI_CONFIG", "");
     let started = std::time::Instant::now();
     let mut app = App::new("constructor-user".into());
+    match old_tui_cfg {
+        Some(v) => std::env::set_var("IRLUME_TUI_CONFIG", v),
+        None => std::env::remove_var("IRLUME_TUI_CONFIG"),
+    }
     assert!(
         started.elapsed() < Duration::from_millis(200),
         "construction must not wait for observations"

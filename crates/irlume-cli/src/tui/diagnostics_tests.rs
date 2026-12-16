@@ -5,6 +5,7 @@
 #[test]
 fn repair_screen_renders_checks_counts_and_fix_hints() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_REPAIR;
     app.repair = vec![
         check_row("Daemon (irlumed)", Sev::Ok, Fix::None),
@@ -430,6 +431,7 @@ fn diagnostics_highlights_the_selected_row_and_the_focused_column_fix() {
 #[test]
 fn diagnostics_focused_enter_chip_opens_the_check() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_REPAIR;
     app.repair = vec![check_row(
         "daemon",
@@ -984,6 +986,7 @@ fn diagnostics_selection_scrolls_into_view_and_the_wheel_reads_the_page() {
 #[test]
 fn diagnostics_enter_brings_the_open_check_into_view() {
     let mut app = forty_checks();
+    app.advanced = true;
     app.repair_sel = 18;
     app.repair_reveal.set(true);
     let (list, _) = diagnostics_panes(&app, 80, 30);
@@ -1445,6 +1448,7 @@ fn tflite_fallback_check_distinguishes_override_packaged_and_absent() {
 #[test]
 fn repair_reports_the_daemons_seal_tier_not_the_weakest_rung() {
     let mut app = test_app();
+    app.advanced = true;
     app.screen = SC_REPAIR;
     // Down: the tier is unknown; "literal PCR-7" told a Tier-2 pcrlock
     // user their seal sat on the weakest rung, contradicting the Keyring

@@ -123,6 +123,8 @@ fn backend_tui_confirms_fixed_admin_invocation() {
     use std::sync::atomic::AtomicUsize;
     let _guard = dead_socket();
     let mut app = test_app();
+    app.advanced = true;
+    app.recompute_visible();
     app.screen = SC_SETTINGS;
     app.user = "--user-not-an-argument".into();
     app.preferences = Some(preference_fixture(false));
@@ -250,6 +252,8 @@ fn check_delayed_backend_reentry(exit: i32) {
 
     let _guard = dead_socket();
     let mut app = test_app();
+    app.advanced = true;
+    app.recompute_visible();
     app.screen = SC_SETTINGS;
     let start = app.now();
     app.clock_override = Some(start);
@@ -322,6 +326,8 @@ fn backend_tui_discards_expired_ready_reply_and_reloads_without_waiting() {
 
     let _guard = dead_socket();
     let mut app = test_app();
+    app.advanced = true;
+    app.recompute_visible();
     app.screen = SC_SETTINGS;
     let started = app.now();
     app.clock_override = Some(started + BackendPreferences::MAX_AGE);
@@ -367,6 +373,8 @@ fn backend_tui_discards_expired_ready_reply_and_reloads_without_waiting() {
 fn backend_tui_unsupported_without_reply_does_not_imply_daemon_failure() {
     let _guard = dead_socket();
     let mut app = test_app();
+    app.advanced = true;
+    app.recompute_visible();
     app.screen = SC_SETTINGS;
     app.backend.snapshot = Some((
         app.now(),
@@ -1003,6 +1011,8 @@ fn backend_tui_restore_is_clickable_when_litert_is_down_and_refreshes_after_fail
     use std::os::unix::process::ExitStatusExt as _;
     let _guard = dead_socket();
     let mut app = test_app();
+    app.advanced = true;
+    app.recompute_visible();
     app.screen = SC_SETTINGS;
     let litert = backend_selection(Backend::LiteRt);
     app.backend.snapshot = Some((
@@ -1357,8 +1367,25 @@ fn interface_short_sidebar_keeps_current_section_visible_and_clickable() {
 
 #[test]
 fn interface_compact_footer_retains_navigation_focus_actions_and_help() {
-    let app = test_app();
+    let mut app = test_app();
     let mut term = Terminal::new(TestBackend::new(40, 16)).unwrap();
+    // Simple Mode compact footer keeps F3 Sections, F2 More, and ? Help.
+    term.draw(|f| app.draw(f)).unwrap();
+    let [_, _, _, _, footer] = app.frame_rows(Rect::new(0, 0, 40, 16));
+    let inner = Block::bordered().inner(footer);
+    for key in [KeyCode::F(3), KeyCode::F(2), KeyCode::Char('?')] {
+        assert!(
+            app.click_targets.borrow().iter().any(|(r, c)| {
+                matches!(c, Click::Key(k) if *k == key)
+                    && r.width > 0
+                    && r.height > 0
+                    && r.intersection(inner) == *r
+            }),
+            "{key:?} must be visibly clickable in Simple compact footer"
+        );
+    }
+    // Advanced Mode compact footer also retains F6 Focus.
+    app.advanced = true;
     term.draw(|f| app.draw(f)).unwrap();
     let [_, _, _, _, footer] = app.frame_rows(Rect::new(0, 0, 40, 16));
     let inner = Block::bordered().inner(footer);

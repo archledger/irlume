@@ -2501,6 +2501,12 @@ impl CapturePathError {
             Self::ConcurrentPair(error) | Self::Other(error) => error,
         }
     }
+
+    fn cause(&self) -> irlume_common::OutcomeCause {
+        match self {
+            Self::ConcurrentPair(error) | Self::Other(error) => error.cause(),
+        }
+    }
 }
 
 impl From<irlume_common::Error> for CapturePathError {
@@ -3864,6 +3870,31 @@ mod capture_mode_switch_tests {
             Some(RuntimeViolationLabel::ContinuityLoss)
         );
         assert!(result.snapshot.events().is_empty());
+    }
+
+    #[test]
+    fn support_probe_capture_path_error_preserves_typed_cause() {
+        use irlume_common::{Error, OutcomeCause};
+        assert_eq!(
+            CapturePathError::Other(Error::CameraUnavailable("open failed".into())).cause(),
+            OutcomeCause::CameraUnavailable
+        );
+        assert_eq!(
+            CapturePathError::ConcurrentPair(Error::CameraBusy("stream busy".into())).cause(),
+            OutcomeCause::CameraUnavailable
+        );
+        assert_eq!(
+            CapturePathError::Other(Error::Hardware("inference fault".into())).cause(),
+            OutcomeCause::Other
+        );
+        assert_eq!(
+            CapturePathError::Other(Error::Preempted("cancelled".into())).cause(),
+            OutcomeCause::Cancelled
+        );
+        assert_eq!(
+            CapturePathError::Other(Error::DeadlineExpired).cause(),
+            OutcomeCause::TimedOut
+        );
     }
 
     #[test]
@@ -5337,6 +5368,24 @@ impl Engine {
         &mut self,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
     ) -> irlume_common::Result<irlume_common::diagnostics::SupportProbeResult> {
+        self.support_probe_with_cause(diagnostics)
+            .map(|(result, _)| result)
+    }
+
+    /// Execute a bounded support probe and return its share-safe wire result
+    /// together with the typed [`irlume_common::OutcomeCause`] of any
+    /// underlying capture error when `outcome == ProbeOutcome::Failed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any camera request preparation error before the probe runs.
+    pub fn support_probe_with_cause(
+        &mut self,
+        diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
+    ) -> irlume_common::Result<(
+        irlume_common::diagnostics::SupportProbeResult,
+        Option<irlume_common::OutcomeCause>,
+    )> {
         let mut request = self.prepare_camera_request()?;
         request.support_probe_prepared(diagnostics)
     }
@@ -5344,7 +5393,10 @@ impl Engine {
     fn support_probe_prepared(
         &mut self,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
-    ) -> irlume_common::Result<irlume_common::diagnostics::SupportProbeResult> {
+    ) -> irlume_common::Result<(
+        irlume_common::diagnostics::SupportProbeResult,
+        Option<irlume_common::OutcomeCause>,
+    )> {
         use irlume_common::diagnostics::{DiagnosticSink as _, ProbeOutcome, ProbeRoleOutcome};
 
         let probe_sink = SupportProbeSink::new(diagnostics);
@@ -5369,13 +5421,16 @@ impl Engine {
                     },
                 );
                 let (schedule, source) = diagnostic_capture_schedule(&selection, self.ir_available);
-                return Ok(support_probe_result(
-                    schedule,
-                    source,
-                    ProbeOutcome::Unavailable,
-                    probe_sink.fallback(),
-                    ProbeRoleOutcome::Missing,
-                    ProbeRoleOutcome::Missing,
+                return Ok((
+                    support_probe_result(
+                        schedule,
+                        source,
+                        ProbeOutcome::Unavailable,
+                        probe_sink.fallback(),
+                        ProbeRoleOutcome::Missing,
+                        ProbeRoleOutcome::Missing,
+                    ),
+                    None,
                 ));
             }
         };
@@ -5400,21 +5455,25 @@ impl Engine {
                 self.assess_rgb_only_with_diagnostics(&probe_sink)
                     .map(|_| ())
             });
-            return Ok(support_probe_result(
-                schedule,
-                source,
-                if captured.is_ok() {
-                    ProbeOutcome::RgbOnlyCaptured
-                } else {
-                    ProbeOutcome::Failed
-                },
-                None,
-                if captured.is_ok() {
-                    ProbeRoleOutcome::Captured
-                } else {
-                    ProbeRoleOutcome::Failed
-                },
-                ProbeRoleOutcome::Missing,
+            let failure_cause = captured.as_ref().err().map(irlume_common::Error::cause);
+            return Ok((
+                support_probe_result(
+                    schedule,
+                    source,
+                    if captured.is_ok() {
+                        ProbeOutcome::RgbOnlyCaptured
+                    } else {
+                        ProbeOutcome::Failed
+                    },
+                    None,
+                    if captured.is_ok() {
+                        ProbeRoleOutcome::Captured
+                    } else {
+                        ProbeRoleOutcome::Failed
+                    },
+                    ProbeRoleOutcome::Missing,
+                ),
+                failure_cause,
             ));
         }
 
@@ -5454,13 +5513,16 @@ impl Engine {
                             &probe_sink,
                         ) {
                             Ok(_) => {
-                                return Ok(support_probe_result(
-                                    selected_schedule,
-                                    selected_source,
-                                    ProbeOutcome::Captured,
-                                    probe_sink.fallback(),
-                                    ProbeRoleOutcome::Captured,
-                                    ProbeRoleOutcome::Captured,
+                                return Ok((
+                                    support_probe_result(
+                                        selected_schedule,
+                                        selected_source,
+                                        ProbeOutcome::Captured,
+                                        probe_sink.fallback(),
+                                        ProbeRoleOutcome::Captured,
+                                        ProbeRoleOutcome::Captured,
+                                    ),
+                                    None,
                                 ));
                             }
                             Err(CapturePathError::ConcurrentPair(_)) => {
@@ -5468,14 +5530,17 @@ impl Engine {
                                 drop(ir_session);
                                 demote_after_concurrent_capture_failure(&mut selection);
                             }
-                            Err(CapturePathError::Other(_)) => {
-                                return Ok(support_probe_result(
-                                    selected_schedule,
-                                    selected_source,
-                                    ProbeOutcome::Failed,
-                                    probe_sink.fallback(),
-                                    ProbeRoleOutcome::Failed,
-                                    ProbeRoleOutcome::Failed,
+                            Err(CapturePathError::Other(error)) => {
+                                return Ok((
+                                    support_probe_result(
+                                        selected_schedule,
+                                        selected_source,
+                                        ProbeOutcome::Failed,
+                                        probe_sink.fallback(),
+                                        ProbeRoleOutcome::Failed,
+                                        ProbeRoleOutcome::Failed,
+                                    ),
+                                    Some(error.cause()),
                                 ));
                             }
                         },
@@ -5498,30 +5563,34 @@ impl Engine {
         drop(held_cams);
         let captured =
             self.assess_full_with_operation(None, Some(&selection), &operation, &probe_sink);
+        let failure_cause = captured.as_ref().err().map(CapturePathError::cause);
         let fallback_reason = probe_sink.fallback();
-        Ok(support_probe_result(
-            selected_schedule,
-            selected_source,
-            if captured.is_ok() {
-                if fallback_reason.is_some() {
-                    ProbeOutcome::FallbackCaptured
+        Ok((
+            support_probe_result(
+                selected_schedule,
+                selected_source,
+                if captured.is_ok() {
+                    if fallback_reason.is_some() {
+                        ProbeOutcome::FallbackCaptured
+                    } else {
+                        ProbeOutcome::Captured
+                    }
                 } else {
-                    ProbeOutcome::Captured
-                }
-            } else {
-                ProbeOutcome::Failed
-            },
-            fallback_reason,
-            if captured.is_ok() {
-                ProbeRoleOutcome::Captured
-            } else {
-                ProbeRoleOutcome::Failed
-            },
-            if captured.is_ok() {
-                ProbeRoleOutcome::Captured
-            } else {
-                ProbeRoleOutcome::Failed
-            },
+                    ProbeOutcome::Failed
+                },
+                fallback_reason,
+                if captured.is_ok() {
+                    ProbeRoleOutcome::Captured
+                } else {
+                    ProbeRoleOutcome::Failed
+                },
+                if captured.is_ok() {
+                    ProbeRoleOutcome::Captured
+                } else {
+                    ProbeRoleOutcome::Failed
+                },
+            ),
+            failure_cause,
         ))
     }
 

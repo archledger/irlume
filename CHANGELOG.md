@@ -7,9 +7,25 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add trace schema 7 with per-stream `parked_startup_buffers` on concurrent
+  `RateEvidence` records, projecting back to schema 6 for schema-6 subscribers
+  without losing rate evidence and rendering `, parked N` in `irlume trace
+  summary` when nonzero.
+- Surface passive, share-safe USB/UVC descriptor metadata (`bcdDevice`,
+  `bcdUVC`, and MS-XU unit ID and control flags) in both `irlume camera
+  census` (`evidence` strings, including unreadable USB `uvcvideo` nodes ahead
+  of their `errno` cause) and `irlume support-report` (additive
+  `uvc_descriptor` on `SanitizedCameraContext` and `uvc:` text line) without
+  opening cameras, invoking ioctls, or altering saved ADR-0007 qualifications.
+- Record in-flight client cancellations and preemptions as `cancelled` instead
+  of `failed` across `irlumed` traces and recent support-report events, while
+  keeping completed biometric decisions, worker faults, and real timeouts
+  (`DeadlineExpired`) distinct and emitting `AuthenticationRefusal { reason:
+  deadline_expired }` when authentication times out before assessment.
+
 - Add `irlume trace summary FILE.jsonl [--output FILE.txt]`, a structurally
   share-safe offline renderer for validated diagnostic traces (schemas 1
-  through 6). Renders chronological per-operation capture schedules, stream
+  through 7). Renders chronological per-operation capture schedules, stream
   contracts, rate establishment, segmented delivered rates and cumulative drop
   counters, per-stage timings, emitter outcomes, detection counts, refusal
   categories, and fixed categorical IR washout prose while omitting all

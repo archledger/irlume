@@ -276,6 +276,7 @@ fn rate_evidence(
         probe_deltas: None,
         offset_us: 0,
         elapsed_us: 7,
+        parked_startup_buffers: None,
     }
 }
 

@@ -512,6 +512,7 @@ mod cumulative {
                 withheld_line: None,
             }),
             filing: None,
+            reply_facts: None,
         }
     }
 
@@ -540,6 +541,7 @@ mod cumulative {
             response: prepared.response.clone(),
             completion: fallback,
             filing: None,
+            reply_facts: None,
         };
         drop(prepared);
         let (server, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -745,6 +747,7 @@ mod cumulative {
                 response: prepared.response.clone(),
                 completion: Some(completion),
                 filing: None,
+                reply_facts: None,
             };
             // Replay the worker's ordinary failed send on the same channel.
             let std::sync::mpsc::SendError(mut ordinary) = sender

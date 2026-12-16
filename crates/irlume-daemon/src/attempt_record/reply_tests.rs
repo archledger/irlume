@@ -109,6 +109,7 @@ impl ReplyState {
                     camera: None,
                 },
             )),
+            reply_facts: None,
         }
     }
 }
@@ -314,6 +315,7 @@ fn armed_early_send_error_files_once_before_ordinary_failure() {
             response,
             completion: unsent_completion,
             filing: None,
+            reply_facts: None,
         };
         let mpsc::SendError(mut ordinary) = sender
             .send(ordinary)

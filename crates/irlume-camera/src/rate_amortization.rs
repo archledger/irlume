@@ -280,7 +280,7 @@ pub(crate) fn full_window_decision(
     }
 }
 
-/// The schema 6 trace record for one stream's established rate window.
+/// The schema 6/7 trace record for one stream's established rate window.
 pub(crate) fn rate_evidence(
     role: StreamRole,
     decision: irlume_common::diagnostics::RateEvidenceDecision,
@@ -288,6 +288,7 @@ pub(crate) fn rate_evidence(
     probe_deltas: Option<usize>,
     offset: Duration,
     elapsed: Duration,
+    parked_startup_buffers: Option<u32>,
 ) -> irlume_common::diagnostics::TraceEventKind {
     let micros = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
     irlume_common::diagnostics::TraceEventKind::RateEvidence {
@@ -300,6 +301,7 @@ pub(crate) fn rate_evidence(
         probe_deltas: probe_deltas.map(|deltas| u32::try_from(deltas).unwrap_or(u32::MAX)),
         offset_us: micros(offset),
         elapsed_us: micros(elapsed),
+        parked_startup_buffers,
     }
 }
 

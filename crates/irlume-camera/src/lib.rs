@@ -2418,7 +2418,10 @@ struct TrackedStream<S> {
     /// fill so the stream's rate evidence can say when its own window
     /// collection began relative to it.
     pair_fill_started: Option<std::time::Instant>,
-    /// How this session's rate window was last established (the schema 6
+    /// Faulty startup buffers parked on this stream during the paired
+    /// preparation pass before the fresh window succeeded.
+    parked_startup_buffers: u32,
+    /// How this session's rate window was last established (the schema 6/7
     /// `RateEvidence` record), from the fill that established it until the
     /// window is revoked; see [`Self::record_rate_evidence`].
     rate_evidence: Option<irlume_common::diagnostics::TraceEventKind>,
@@ -2445,6 +2448,7 @@ impl<S> TrackedStream<S> {
             health_admitted: false,
             admission: None,
             pair_fill_started: None,
+            parked_startup_buffers: 0,
             rate_evidence: None,
             startup_window_refused: None,
         }
@@ -2480,6 +2484,7 @@ impl<S> TrackedStream<S> {
                     collected_since.saturating_duration_since(started)
                 }),
             collected_since.elapsed(),
+            (self.parked_startup_buffers > 0).then_some(self.parked_startup_buffers),
         ));
     }
 
@@ -2497,6 +2502,7 @@ impl<S> TrackedStream<S> {
     /// `invalidate_rate_evidence`. Nothing else about the stream changes.
     fn invalidate_rate_evidence(&mut self) {
         self.admission = None;
+        self.parked_startup_buffers = 0;
         if let Some(key) = &self.amort_key {
             rate_amortization::invalidate(key);
         }
@@ -3580,21 +3586,26 @@ fn establish_concurrent_rate_with_cancel<A: ValidatedStream + Send, B: Validated
     // Report collection offsets from the start of the entire paired fill,
     // including preparation that is revoked after a Parked buffer.
     let started = std::time::Instant::now();
-    let (preparation, parked) =
+    primary.parked_startup_buffers = 0;
+    secondary.parked_startup_buffers = 0;
+    let (preparation, primary_parked, secondary_parked) =
         establish_paired_rate_pass(primary, secondary, &cancelled, started, true);
-    if !parked {
+    if primary_parked == 0 && secondary_parked == 0 {
         return preparation;
     }
 
-    // Discard both workers' observations for rate admission. Only a full
-    // completion from before this pair started can qualify a fresh probe.
+    // Carry each stream's preparation-pass parked count into the fresh pass's
+    // rate evidence. Only a full completion from before this pair started can
+    // qualify a fresh probe.
     let result = preparation.and_then(|()| {
+        primary.parked_startup_buffers = primary_parked;
+        secondary.parked_startup_buffers = secondary_parked;
         reset_paired_rate_admission(primary);
         reset_paired_rate_admission(secondary);
-        let (fresh, pending) =
+        let (fresh, fresh_primary_parked, fresh_secondary_parked) =
             establish_paired_rate_pass(primary, secondary, &cancelled, started, false);
         fresh?;
-        if pending {
+        if fresh_primary_parked != 0 || fresh_secondary_parked != 0 {
             return Err(std::io::Error::other(
                 "paired startup remained pending after the bounded preparation phase",
             ));
@@ -3625,7 +3636,7 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
     cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     pair_fill_started: std::time::Instant,
     allow_early_exit_on_park: bool,
-) -> (std::io::Result<()>, bool) {
+) -> (std::io::Result<()>, u32, u32) {
     let ready_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pair_parked = allow_early_exit_on_park
         .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -3694,7 +3705,7 @@ fn establish_paired_rate_pass<A: ValidatedStream + Send, B: ValidatedStream + Se
             record_paired_rate_completion(secondary, secondary_done);
         }
     });
-    (result, parked)
+    (result, primary_parked, secondary_parked)
 }
 
 // Consume only bounded native Parked returns before this original stream has
@@ -6526,6 +6537,34 @@ impl RgbCamera {
         ))
     }
 
+    fn qualification_facts_with_descriptor(
+        &self,
+    ) -> Result<
+        (
+            capture_qualification::CameraEndpoint,
+            capture_qualification::StreamContract,
+            Option<irlume_common::diagnostics::SanitizedUvcDescriptor>,
+        ),
+        capture_qualification::QualificationError,
+    > {
+        let (endpoint, uvc_descriptor) =
+            capture_qualification::CameraEndpoint::from_fd_with_descriptor(
+                self.dev.handle().fd(),
+                capture_qualification::QualifiedStreamRole::Rgb,
+                "uvc-v4l2",
+            )?;
+        let stream = capture_qualification::StreamContract::from_negotiated(
+            capture_qualification::QualifiedStreamRole::Rgb,
+            self.requested.0,
+            self.requested.1,
+            self.chosen,
+            self.requested_interval,
+            &self.negotiated,
+            self.accepted_interval,
+        )?;
+        Ok((endpoint, stream, uvc_descriptor))
+    }
+
     /// Project this exact live RGB endpoint into the structurally share-safe
     /// support schema without retaining a device path or serial value.
     ///
@@ -6536,8 +6575,8 @@ impl RgbCamera {
     pub fn diagnostic_camera_context(
         &self,
     ) -> irlume_common::Result<irlume_common::diagnostics::SanitizedCameraContext> {
-        let (endpoint, stream) = self
-            .qualification_facts()
+        let (endpoint, stream, uvc_descriptor) = self
+            .qualification_facts_with_descriptor()
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let generation = self
             .lease
@@ -6545,8 +6584,11 @@ impl RgbCamera {
             .map_err(|error| Error::Hardware(error.to_string()))?
             .generation()
             .get();
-        capture_qualification::diagnostic_camera_context(&endpoint, &stream, generation, None)
-            .map_err(|error| Error::Hardware(error.to_string()))
+        let mut context =
+            capture_qualification::diagnostic_camera_context(&endpoint, &stream, generation, None)
+                .map_err(|error| Error::Hardware(error.to_string()))?;
+        context.uvc_descriptor = uvc_descriptor;
+        Ok(context)
     }
 }
 
@@ -8221,6 +8263,31 @@ impl IrCamera {
                 self.accepted_interval,
             )?,
         ))
+    }
+
+    fn qualification_facts_with_descriptor(
+        &self,
+    ) -> Result<
+        (
+            capture_qualification::CameraEndpoint,
+            capture_qualification::StreamContract,
+            Option<irlume_common::diagnostics::SanitizedUvcDescriptor>,
+        ),
+        capture_qualification::QualificationError,
+    > {
+        let (endpoint, uvc_descriptor) =
+            capture_qualification::CameraEndpoint::from_fd_with_descriptor(
+                self.dev.handle().fd(),
+                capture_qualification::QualifiedStreamRole::Ir,
+                "uvc-v4l2",
+            )?;
+        let stream = ir_stream_contract(
+            self.requested,
+            self.requested_interval,
+            &self.negotiated,
+            self.accepted_interval,
+        )?;
+        Ok((endpoint, stream, uvc_descriptor))
     }
 
     /// Start streaming and fire the emitter.
@@ -10918,6 +10985,8 @@ pub struct RuntimePairContract {
     rgb_binding: frame_provenance::FrameBinding,
     ir_binding: frame_provenance::FrameBinding,
     runtime_key: String,
+    rgb_uvc_descriptor: Option<irlume_common::diagnostics::SanitizedUvcDescriptor>,
+    ir_uvc_descriptor: Option<irlume_common::diagnostics::SanitizedUvcDescriptor>,
 }
 
 impl RuntimePairContract {
@@ -10955,8 +11024,12 @@ impl RuntimePairContract {
         [irlume_common::diagnostics::SanitizedCameraContext; 2],
         irlume_common::diagnostics::InvalidDiagnosticValue,
     > {
-        self.context
-            .diagnostic_camera_contexts(self.rgb_generation(), self.ir_generation())
+        let mut contexts = self
+            .context
+            .diagnostic_camera_contexts(self.rgb_generation(), self.ir_generation())?;
+        contexts[0].uvc_descriptor = self.rgb_uvc_descriptor;
+        contexts[1].uvc_descriptor = self.ir_uvc_descriptor;
+        Ok(contexts)
     }
 
     /// Validate a delivered concurrent pair before either frame reaches recognition.
@@ -11125,7 +11198,14 @@ pub fn runtime_pair_contract_from_cameras(
     rgb_camera: &RgbCamera,
     ir_camera: &IrCamera,
 ) -> irlume_common::Result<RuntimePairContract> {
-    let context = qualification_context_from_cameras(rgb_camera, ir_camera)?;
+    let rgb = rgb_camera
+        .qualification_facts_with_descriptor()
+        .map_err(|error| Error::Hardware(error.to_string()))?;
+    let ir = ir_camera
+        .qualification_facts_with_descriptor()
+        .map_err(|error| Error::Hardware(error.to_string()))?;
+    let context = capture_qualification::QualificationContext::new(rgb.0, ir.0, rgb.1, ir.1)
+        .map_err(|error| Error::Hardware(error.to_string()))?;
     let context_key = context
         .runtime_key()
         .map_err(|error| Error::Hardware(error.to_string()))?;
@@ -11143,6 +11223,8 @@ pub fn runtime_pair_contract_from_cameras(
         rgb_binding,
         ir_binding,
         runtime_key,
+        rgb_uvc_descriptor: rgb.2,
+        ir_uvc_descriptor: ir.2,
     })
 }
 
@@ -18184,6 +18266,8 @@ mod tests {
                 contracts::StreamRole::Ir,
             ),
             runtime_key: "test-runtime-key".into(),
+            rgb_uvc_descriptor: None,
+            ir_uvc_descriptor: None,
         }
     }
 

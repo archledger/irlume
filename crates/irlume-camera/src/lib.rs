@@ -694,8 +694,10 @@ fn remaining_ae_warmup_discards(ae_warmup: usize, observed_in_epoch: u64) -> usi
     usize::try_from(target.saturating_sub(observed_in_epoch)).unwrap_or(usize::MAX)
 }
 
-/// Logitech BRIO 4K (`046d:085e`) on USB 3 (`uvcvideo`): its firmware gates
-/// concurrent RGB+IR ISP streaming to its Windows Hello `YUY2 800x600` mode.
+/// Logitech BRIO 4K (`046d:085e`) on USB 2.0 High-Speed (`480 Mbps`) or
+/// SuperSpeed (`5+ Gbps`) under `uvcvideo`: its firmware gates concurrent
+/// RGB+IR ISP streaming to its Windows Hello `YUY2 800x600` mode on both
+/// link speeds, while `640x480 YUYV` pauses RGB whenever IR streams.
 fn brio_rgb_concurrent_endpoint(context: &uvc_descriptor::FdCameraContext) -> bool {
     let identity = &context.identity;
     (
@@ -705,7 +707,18 @@ fn brio_rgb_concurrent_endpoint(context: &uvc_descriptor::FdCameraContext) -> bo
         identity.interface_number,
     ) == (0x046d, 0x085e, 1, 0)
         && context.connection.driver == "uvcvideo"
-        && context.connection.speed_millimbps >= 5_000_000
+        && context.connection.speed_millimbps >= 480_000
+}
+
+/// Logitech BRIO 4K on USB 2.0 High-Speed (`480 Mbps`, below SuperSpeed):
+/// at `800x600 YUYV` its factory `24 fps` (`23.04 MB/s`, alt 11: `1024x3`) and
+/// `20 fps` (`19.20 MB/s`, alt 10: `896x3`) select 3-transaction-per-microframe
+/// USB 2.0 isochronous endpoints that drop frames under `uvcvideo` continuity
+/// checks, whereas `15 fps` (`14.40 MB/s`, alt 9: `992x2`) drops to 2
+/// transactions per microframe while keeping 2x headroom above the `7.5 fps`
+/// RGB floor.
+fn brio_rgb_usb2_concurrent_endpoint(context: &uvc_descriptor::FdCameraContext) -> bool {
+    brio_rgb_concurrent_endpoint(context) && context.connection.speed_millimbps < 5_000_000
 }
 
 fn rgb_request_for_context(
@@ -730,6 +743,20 @@ fn rgb_ae_warmup_for_context(
         BRIO_RGB_AE_WARMUP
     } else {
         AE_WARMUP
+    }
+}
+
+fn rgb_interval_preference_for_context(
+    context: Option<&uvc_descriptor::FdCameraContext>,
+    negotiated: &v4l::Format,
+) -> Option<frame_interval::FrameInterval> {
+    if (negotiated.fourcc.repr, negotiated.width, negotiated.height)
+        == (*b"YUYV", BRIO_RGB_W, BRIO_RGB_H)
+        && context.is_some_and(brio_rgb_usb2_concurrent_endpoint)
+    {
+        frame_interval::FrameInterval::new(1, 15).ok()
+    } else {
+        None
     }
 }
 
@@ -1713,6 +1740,16 @@ fn negotiate_interval_after_format<S: CameraState>(
     dev: &S::Device,
     accepted_format: &Format,
 ) -> irlume_common::Result<NegotiatedInterval> {
+    negotiate_interval_after_format_with_preference(state, device, dev, accepted_format, None)
+}
+
+fn negotiate_interval_after_format_with_preference<S: CameraState>(
+    state: &S,
+    device: &str,
+    dev: &S::Device,
+    accepted_format: &Format,
+    preferred: Option<frame_interval::FrameInterval>,
+) -> irlume_common::Result<NegotiatedInterval> {
     state
         .require_endpoint()
         .map_err(|error| Error::Hardware(error.to_string()))?;
@@ -1723,15 +1760,19 @@ fn negotiate_interval_after_format<S: CameraState>(
         accepted_format.height,
     )
     .map_err(|error| Error::Hardware(format!("{device}: {error}")))?;
-    let requested = state.current_interval(dev, query, "factory default")?;
-    if !domain.contains(requested) {
-        let (numerator, denominator) = requested.parts();
+    let default = state.current_interval(dev, query, "factory default")?;
+    if !domain.contains(default) {
+        let (numerator, denominator) = default.parts();
         return Err(Error::Hardware(format!(
             "{device}: {query:?}: driver default {numerator}/{denominator} is outside the \
              enumerated interval domain"
         )));
     }
-    let accepted = state.set_interval(dev, query, requested, "factory request")?;
+    let (requested, stage) = match preferred {
+        Some(interval) if domain.contains(interval) => (interval, "usb2 bandwidth request"),
+        _ => (default, "factory request"),
+    };
+    let accepted = state.set_interval(dev, query, requested, stage)?;
     if !domain.contains(accepted) {
         let (numerator, denominator) = accepted.parts();
         return Err(Error::Hardware(format!(
@@ -6321,7 +6362,14 @@ impl RgbCamera {
             )));
         }
         let ae_warmup = rgb_ae_warmup_for_context(fd_context.as_ref(), &fmt);
-        let interval = negotiate_interval_after_format(&state, device, &dev, &fmt)?;
+        let preferred_interval = rgb_interval_preference_for_context(fd_context.as_ref(), &fmt);
+        let interval = negotiate_interval_after_format_with_preference(
+            &state,
+            device,
+            &dev,
+            &fmt,
+            preferred_interval,
+        )?;
         Ok(Self {
             lease,
             session_active: std::sync::atomic::AtomicBool::new(false),
@@ -6504,9 +6552,9 @@ pub struct StreamSpec {
     pub height: u32,
     /// The negotiated pixel format's fourcc, e.g. "GREY" or "YUYV".
     pub fourcc: String,
-    /// Frames per second from the driver's reported capture interval. `None`
-    /// when the driver does not report one; irlume never sets a rate, so this
-    /// is the default the stream would actually run at.
+    /// Frames per second from the negotiated capture interval (or the driver's
+    /// reported default interval during read-only probes). `None` when the
+    /// driver does not report one.
     pub fps: Option<f64>,
 }
 
@@ -6620,7 +6668,7 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
         )));
     }
     let dev = hostfs::open_video(device).map_err(|e| map_io(device, e))?;
-    let (fmt, fourcc) = match role {
+    let (fmt, fourcc, preferred_fps) = match role {
         Role::Rgb => {
             let chosen = negotiate_rgb_format(device, &dev)?;
             let fd_context =
@@ -6638,13 +6686,28 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
                     fourcc_str(&chosen)
                 )));
             }
+            let preferred_fps = rgb_interval_preference_for_context(fd_context.as_ref(), &fmt)
+                .and_then(|interval| {
+                    let domain = frame_interval::frame_interval_capabilities_for_fd(
+                        device,
+                        dev.handle().fd(),
+                        fmt.fourcc.repr,
+                        fmt.width,
+                        fmt.height,
+                    )
+                    .ok()?;
+                    domain.contains(interval).then(|| {
+                        let (num, den) = interval.parts();
+                        f64::from(den) / f64::from(num)
+                    })
+                });
             let cc = fourcc_str(&fmt.fourcc.repr);
-            (fmt, cc)
+            (fmt, cc, preferred_fps)
         }
         Role::Ir => {
             let fmt = negotiate_ir_format_via(device, &dev, try_format)?.format;
             let cc = fourcc_str(&fmt.fourcc.repr);
-            (fmt, cc)
+            (fmt, cc, None)
         }
         _ => {
             return Err(Error::Hardware(format!(
@@ -6656,7 +6719,7 @@ pub fn negotiated_stream(device: &str, role: Role) -> irlume_common::Result<Stre
         width: fmt.width,
         height: fmt.height,
         fourcc,
-        fps: driver_fps(&dev),
+        fps: preferred_fps.or_else(|| driver_fps(&dev)),
     })
 }
 
@@ -13031,7 +13094,7 @@ mod tests {
     }
 
     #[test]
-    fn brio_rgb_request_prefers_800x600_only_on_usb3_uvc_brio_yuyv() {
+    fn brio_rgb_request_prefers_800x600_only_on_high_speed_or_faster_uvc_brio_yuyv() {
         let brio = || uvc_descriptor::FdCameraContext {
             identity: uvc_descriptor::CameraIdentity {
                 vid: 0x046d,
@@ -13050,6 +13113,9 @@ mod tests {
             },
         };
         assert_eq!(rgb_request_for_context(Some(&brio()), *b"YUYV"), (800, 600));
+        let mut usb2 = brio();
+        usb2.connection.speed_millimbps = 480_000;
+        assert_eq!(rgb_request_for_context(Some(&usb2), *b"YUYV"), (800, 600));
         let mut gen2 = brio();
         gen2.connection.speed_millimbps = 10_000_000;
         assert_eq!(rgb_request_for_context(Some(&gen2), *b"YUYV"), (800, 600));
@@ -13065,7 +13131,7 @@ mod tests {
             |c| c.identity.active_configuration = 2,
             |c| c.identity.interface_number = 2,
             |c| c.connection.driver = "v4l2loopback".to_owned(),
-            |c| c.connection.speed_millimbps = 480_000,
+            |c| c.connection.speed_millimbps = 12_000,
         ] {
             let mut ctx = brio();
             alter(&mut ctx);
@@ -13136,8 +13202,8 @@ mod tests {
     }
 
     #[test]
-    fn brio_rgb_ae_warmup_applies_only_to_negotiated_800x600_yuyv_on_usb3_brio() {
-        let brio = uvc_descriptor::FdCameraContext {
+    fn brio_rgb_ae_warmup_applies_only_to_negotiated_800x600_yuyv_on_high_speed_or_faster_brio() {
+        let make_brio = |speed_millimbps| uvc_descriptor::FdCameraContext {
             identity: uvc_descriptor::CameraIdentity {
                 vid: 0x046d,
                 pid: 0x085e,
@@ -13150,10 +13216,13 @@ mod tests {
             },
             connection: uvc_descriptor::UsbConnectionFacts {
                 controller_devpath: "/devices/controller".to_owned(),
-                speed_millimbps: 5_000_000,
+                speed_millimbps,
                 driver: "uvcvideo".to_owned(),
             },
         };
+        let brio = make_brio(5_000_000);
+        let usb2 = make_brio(480_000);
+        let full_speed = make_brio(12_000);
         let yuyv_800 = v4l::Format::new(800, 600, FourCC::new(b"YUYV"));
         let yuyv_640 = v4l::Format::new(640, 480, FourCC::new(b"YUYV"));
         let nv12_800 = v4l::Format::new(800, 600, FourCC::new(b"NV12"));
@@ -13161,12 +13230,111 @@ mod tests {
             rgb_ae_warmup_for_context(Some(&brio), &yuyv_800),
             BRIO_RGB_AE_WARMUP
         );
+        assert_eq!(
+            rgb_ae_warmup_for_context(Some(&usb2), &yuyv_800),
+            BRIO_RGB_AE_WARMUP
+        );
         assert_eq!(rgb_ae_warmup_for_context(Some(&brio), &yuyv_640), AE_WARMUP);
         assert_eq!(rgb_ae_warmup_for_context(Some(&brio), &nv12_800), AE_WARMUP);
         assert_eq!(rgb_ae_warmup_for_context(None, &yuyv_800), AE_WARMUP);
-        let mut usb2 = brio;
-        usb2.connection.speed_millimbps = 480_000;
-        assert_eq!(rgb_ae_warmup_for_context(Some(&usb2), &yuyv_800), AE_WARMUP);
+        assert_eq!(
+            rgb_ae_warmup_for_context(Some(&full_speed), &yuyv_800),
+            AE_WARMUP
+        );
+    }
+
+    #[test]
+    fn brio_rgb_usb2_interval_preference_targets_only_usb2_800x600_yuyv_and_falls_back_cleanly() {
+        let make_brio = |speed_millimbps| uvc_descriptor::FdCameraContext {
+            identity: uvc_descriptor::CameraIdentity {
+                vid: 0x046d,
+                pid: 0x085e,
+                active_configuration: 1,
+                interface_number: 0,
+                descriptors: include_bytes!("../tests/fixtures/logitech-046d-085e.descriptors")
+                    .to_vec(),
+                serial: None,
+                usb_devpath: "/devices/usb1/1-5/1-5.1/1-5.1.4".to_owned(),
+            },
+            connection: uvc_descriptor::UsbConnectionFacts {
+                controller_devpath: "/devices/controller".to_owned(),
+                speed_millimbps,
+                driver: "uvcvideo".to_owned(),
+            },
+        };
+        let usb2 = make_brio(480_000);
+        let usb3 = make_brio(5_000_000);
+        let full_speed = make_brio(12_000);
+        let yuyv_800 = v4l::Format::new(800, 600, FourCC::new(b"YUYV"));
+        let yuyv_640 = v4l::Format::new(640, 480, FourCC::new(b"YUYV"));
+        let nv12_800 = v4l::Format::new(800, 600, FourCC::new(b"NV12"));
+        let fps15 = frame_interval::FrameInterval::new(1, 15).unwrap();
+        let fps24 = frame_interval::FrameInterval::new(1, 24).unwrap();
+
+        assert_eq!(
+            rgb_interval_preference_for_context(Some(&usb2), &yuyv_800),
+            Some(fps15)
+        );
+        assert_eq!(
+            rgb_interval_preference_for_context(Some(&usb2), &yuyv_640),
+            None
+        );
+        assert_eq!(
+            rgb_interval_preference_for_context(Some(&usb2), &nv12_800),
+            None
+        );
+        assert_eq!(rgb_interval_preference_for_context(None, &yuyv_800), None);
+
+        // USB 3 SuperSpeed stays on its factory default interval (1/30).
+        assert_eq!(
+            rgb_interval_preference_for_context(Some(&usb3), &yuyv_800),
+            None
+        );
+        // Full-Speed (12 Mbps) is excluded.
+        assert_eq!(
+            rgb_interval_preference_for_context(Some(&full_speed), &yuyv_800),
+            None
+        );
+
+        // When 1/15 is in the enumerated domain, request and verify 1/15.
+        let format = fake_format(b"YUYV");
+        let (mut state, _) = FakeCameraState::new(format);
+        state.interval_domain =
+            frame_interval::FrameIntervalDomain::discrete(vec![fps24, fps15]).unwrap();
+        state.current_interval = fps24;
+        state.set_interval_response = fps15;
+        state.interval_reads.borrow_mut().extend([fps24, fps15]);
+        let negotiated = negotiate_interval_after_format_with_preference(
+            &state,
+            "/dev/fake",
+            &(),
+            &format,
+            Some(fps15),
+        )
+        .expect("USB 2.0 1/15 preference accepted");
+        assert_eq!(negotiated.requested, fps15);
+        assert_eq!(negotiated.accepted, fps15);
+
+        // When 1/15 is absent from the enumerated domain, fall back to factory default.
+        let (mut fallback_state, _) = FakeCameraState::new(format);
+        fallback_state.interval_domain =
+            frame_interval::FrameIntervalDomain::discrete(vec![fps24]).unwrap();
+        fallback_state.current_interval = fps24;
+        fallback_state.set_interval_response = fps24;
+        fallback_state
+            .interval_reads
+            .borrow_mut()
+            .extend([fps24, fps24]);
+        let fallback = negotiate_interval_after_format_with_preference(
+            &fallback_state,
+            "/dev/fake",
+            &(),
+            &format,
+            Some(fps15),
+        )
+        .expect("absent preferred interval falls back to factory default");
+        assert_eq!(fallback.requested, fps24);
+        assert_eq!(fallback.accepted, fps24);
     }
 
     /// #586: the round-continuity verdict is four nameable conditions; the

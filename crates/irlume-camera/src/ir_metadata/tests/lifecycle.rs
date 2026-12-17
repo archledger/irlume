@@ -27,6 +27,8 @@ pub(crate) struct FakeDevice {
     frame_flags: std::collections::VecDeque<u32>,
     delivered: u32,
     payload: Option<Vec<u8>>,
+    /// Per-slot payloads indexed by `buffer_index % slot_payloads.len()`, when non-empty.
+    slot_payloads: Vec<Vec<u8>>,
     timestamps: std::collections::VecDeque<i64>,
     shared_events: Option<Arc<Mutex<Vec<&'static str>>>>,
 }
@@ -50,6 +52,7 @@ impl FakeDevice {
             frame_flags: std::collections::VecDeque::new(),
             delivered: 0,
             payload: None,
+            slot_payloads: Vec::new(),
             timestamps: std::collections::VecDeque::new(),
             shared_events: None,
         }
@@ -136,10 +139,13 @@ impl FakeDevice {
                 };
                 buf.index = self.delivered % self.count;
                 self.delivered += 1;
-                buf.bytesused = self
-                    .payload
-                    .as_ref()
-                    .map_or(16, |payload| payload.len() as u32);
+                buf.bytesused = if !self.slot_payloads.is_empty() {
+                    self.slot_payloads[buf.index as usize % self.slot_payloads.len()].len() as u32
+                } else {
+                    self.payload
+                        .as_ref()
+                        .map_or(16, |payload| payload.len() as u32)
+                };
                 buf.flags = flags;
                 if let Some(timestamp) = self.timestamps.pop_front() {
                     buf.timestamp.sec = timestamp / 1_000_000;
@@ -191,7 +197,12 @@ pub(crate) fn map_buffer(
         )
     };
     assert_ne!(ptr, libc::MAP_FAILED);
-    if let Some(payload) = &state.payload {
+    let slot_payload = if !state.slot_payloads.is_empty() {
+        Some(&state.slot_payloads[buf.index as usize % state.slot_payloads.len()])
+    } else {
+        state.payload.as_ref()
+    };
+    if let Some(payload) = slot_payload {
         assert!(payload.len() <= buf.length as usize);
         assert_eq!(
             // SAFETY: this positive-size anonymous mapping is exclusively owned by
@@ -777,4 +788,237 @@ fn metadata_log_records_capture_stats_per_timestamp_and_clears_on_begin_burst() 
     assert_eq!(log.capture_stats_at(42_000), None);
     drop(log);
     assert_closed(&device, peer);
+}
+
+fn payload_with_stats_and_illum(
+    lit: bool,
+    exposure_time_100ns: u64,
+    iso_speed: u32,
+    fps_num: u32,
+    fps_den: u32,
+) -> Vec<u8> {
+    let mut items = vec![0u8; 80];
+    items[0..4].copy_from_slice(&METADATA_ID_CAPTURE_STATS.to_le_bytes());
+    items[4..8].copy_from_slice(&80u32.to_le_bytes());
+    items[8..12].copy_from_slice(&0x0000_0405u32.to_le_bytes());
+    items[16..24].copy_from_slice(&exposure_time_100ns.to_le_bytes());
+    items[36..40].copy_from_slice(&iso_speed.to_le_bytes());
+    items[72..80].copy_from_slice(&((u64::from(fps_num) << 32) | u64::from(fps_den)).to_le_bytes());
+    items.extend_from_slice(&METADATA_ID_FRAME_ILLUMINATION.to_le_bytes());
+    items.extend_from_slice(&16u32.to_le_bytes());
+    items.extend_from_slice(&u32::from(lit).to_le_bytes());
+    items.extend_from_slice(&[0u8; 4]);
+
+    let mut payload = vec![0u8; 10];
+    payload.push((2 + items.len()) as u8);
+    payload.push(0x82); // EOH | EOF, no PTS/SCR
+    payload.extend_from_slice(&items);
+    payload
+}
+
+#[test]
+fn drain_bounded_preserves_metadata_across_ring_wrap_and_evicts_oldest() {
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));
+    let lit_payload = payload_with_stats_and_illum(true, 40_000, 400, 30, 1);
+    let dark_payload = payload_with_stats_and_illum(false, 20_000, 200, 30, 1);
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = META_BUFFERS; // 8-buffer kernel metadata ring
+        fake.slot_payloads = vec![lit_payload, dark_payload];
+    }
+    let (mut log, peer) = log_for(&device);
+    log.start().unwrap();
+    let initial_qbufs = count(&device, "QBUF");
+    assert_eq!(initial_qbufs, META_BUFFERS as usize);
+
+    // Feed 40 frames (5x kernel ring depth, > MAX_RETAINED_META = 32) in chunks.
+    for chunk in 0..10 {
+        {
+            let mut fake = device.lock().unwrap();
+            for offset in 0..4 {
+                let idx = chunk * 4 + offset;
+                fake.frame_flags.push_back(0);
+                fake.timestamps.push_back((idx as i64 + 1) * 33_333);
+            }
+        }
+        log.drain_bounded(MAX_RETAINED_META);
+    }
+
+    assert_eq!(
+        count(&device, "QBUF"),
+        initial_qbufs + 40,
+        "every metadata buffer must be requeued so the 8-buffer kernel ring never overflows"
+    );
+    // Oldest 8 timestamps (indices 0..8) must be evicted; newest 32 (indices 8..40) survive.
+    for idx in 0..8 {
+        let ts = (idx as i64 + 1) * 33_333;
+        assert_eq!(log.illumination_at(ts), None, "oldest ts {ts} evicted");
+        assert_eq!(log.capture_stats_at(ts), None, "oldest ts {ts} evicted");
+    }
+    for idx in 8..40 {
+        let ts = (idx as i64 + 1) * 33_333;
+        let expected_lit = idx % 2 == 0;
+        assert_eq!(
+            log.illumination_at(ts),
+            Some(if expected_lit {
+                Illumination::Lit
+            } else {
+                Illumination::Dark
+            }),
+            "retained ts {ts} illumination"
+        );
+        assert_eq!(
+            log.capture_stats_at(ts),
+            Some(FrameCaptureStats {
+                exposure_time_100ns: Some(if expected_lit { 40_000 } else { 20_000 }),
+                iso_speed: Some(if expected_lit { 400 } else { 200 }),
+                sensor_framerate_num: Some(30),
+                sensor_framerate_den: Some(1),
+            }),
+            "retained ts {ts} capture_stats"
+        );
+    }
+
+    // Zero cap still drains and requeues kernel buffers while keeping map empty.
+    {
+        let mut fake = device.lock().unwrap();
+        fake.frame_flags.push_back(0);
+        fake.timestamps.push_back(9_999_999);
+    }
+    log.drain_bounded(0);
+    assert_eq!(count(&device, "QBUF"), initial_qbufs + 41);
+    assert_eq!(log.illumination_at(9_999_999), None);
+    assert_eq!(log.illumination_at(40 * 33_333), None);
+
+    drop(log);
+    assert_closed(&device, peer);
+}
+
+#[test]
+fn retain_timestamps_filters_to_retained_set_and_fails_closed() {
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));
+    let lit_payload = payload_with_stats_and_illum(true, 40_000, 400, 30, 1);
+    let dark_payload = payload_with_stats_and_illum(false, 20_000, 200, 30, 1);
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = META_BUFFERS;
+        fake.slot_payloads = vec![lit_payload, dark_payload];
+        for i in 1..=10 {
+            fake.frame_flags.push_back(0);
+            fake.timestamps.push_back(i * 10_000);
+        }
+    }
+    let producer = crate::capture_shutdown::Producer::for_test();
+    let (log, peer) = log_for(&device);
+    let mut log = log.with_producer(producer.clone());
+    log.start().unwrap();
+    log.drain_bounded(MAX_RETAINED_META);
+
+    log.retain_timestamps(&[50_000, 60_000, 80_000, 100_000]);
+    for i in 1..=10 {
+        let ts = i * 10_000;
+        let keep = matches!(ts, 50_000 | 60_000 | 80_000 | 100_000);
+        assert_eq!(log.illumination_at(ts).is_some(), keep, "ts={ts}");
+        assert_eq!(log.capture_stats_at(ts).is_some(), keep, "ts={ts}");
+    }
+
+    // Empty slice clears all entries.
+    log.retain_timestamps(&[]);
+    assert_eq!(log.illumination_at(50_000), None);
+    assert_eq!(log.capture_stats_at(100_000), None);
+
+    // Repopulate and verify retired flag clears fail-closed.
+    {
+        let mut fake = device.lock().unwrap();
+        fake.frame_flags.push_back(0);
+        fake.timestamps.push_back(110_000);
+    }
+    log.drain_bounded(MAX_RETAINED_META);
+    assert!(log.illumination_at(110_000).is_some());
+    log.retired = true;
+    log.retain_timestamps(&[110_000]);
+    assert_eq!(log.illumination_at(110_000), None);
+
+    // Faulted producer clears fail-closed on both drain_bounded and retain_timestamps.
+    log.retired = false;
+    {
+        let mut fake = device.lock().unwrap();
+        fake.frame_flags.push_back(0);
+        fake.timestamps.push_back(120_000);
+    }
+    log.drain_bounded(MAX_RETAINED_META);
+    assert!(log.illumination_at(120_000).is_some());
+    producer.unconfirmed();
+    log.retain_timestamps(&[120_000]);
+    assert_eq!(log.illumination_at(120_000), None);
+
+    // Drop on a faulted producer defers close into the test domain.
+    drop(log);
+    let _ = peer;
+}
+
+#[test]
+fn begin_burst_preserving_retained_keeps_retained_entries_and_sentinel_contract() {
+    let device = Arc::new(Mutex::new(FakeDevice::new((UVCH, 10240))));
+    let lit_payload = payload_with_stats_and_illum(true, 40_000, 400, 30, 1);
+    let dark_payload = payload_with_stats_and_illum(false, 20_000, 200, 30, 1);
+    {
+        let mut fake = device.lock().unwrap();
+        fake.count = META_BUFFERS;
+        fake.slot_payloads = vec![lit_payload, dark_payload];
+        for ts in [10_000, 20_000, 30_000] {
+            fake.frame_flags.push_back(0);
+            fake.timestamps.push_back(ts);
+        }
+    }
+    let (mut log, peer) = log_for(&device);
+    log.start().unwrap();
+    log.drain_bounded(MAX_RETAINED_META);
+    log.retain_timestamps(&[20_000, 30_000]);
+
+    // Queue a newly arrived kernel metadata record right before burst start.
+    {
+        let mut fake = device.lock().unwrap();
+        fake.frame_flags.push_back(0);
+        fake.timestamps.push_back(40_000);
+    }
+    log.begin_burst_preserving_retained();
+    assert_eq!(log.illumination_at(10_000), None);
+    assert!(log.illumination_at(20_000).is_some());
+    assert!(log.illumination_at(30_000).is_some());
+    assert!(log.illumination_at(40_000).is_some());
+    assert!(log.capture_stats_at(40_000).is_some());
+
+    // Ordinary begin_burst still clears everything unchanged.
+    log.begin_burst();
+    assert_eq!(log.illumination_at(20_000), None);
+    assert_eq!(log.illumination_at(30_000), None);
+    assert_eq!(log.illumination_at(40_000), None);
+    drop(log);
+    assert_closed(&device, peer);
+
+    // Sentinel event recording and fail-closed on retired / faulted producer.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let producer = crate::capture_shutdown::Producer::for_test();
+    let mut sentinel =
+        IlluminationLog::test_sentinel(events.clone()).with_producer(producer.clone());
+    sentinel.by_timestamp.insert(
+        55_000,
+        ParsedFrameMetadata {
+            illumination: Some(Illumination::Lit),
+            capture_stats: None,
+        },
+    );
+    sentinel.begin_burst_preserving_retained();
+    assert_eq!(sentinel.illumination_at(55_000), Some(Illumination::Lit));
+    assert_eq!(*events.lock().unwrap(), ["metadata-begin-burst"]);
+
+    // Faulted producer clears even on begin_burst_preserving_retained.
+    producer.unconfirmed();
+    sentinel.begin_burst_preserving_retained();
+    assert_eq!(sentinel.illumination_at(55_000), None);
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["metadata-begin-burst", "metadata-begin-burst"]
+    );
 }

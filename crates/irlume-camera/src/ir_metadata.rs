@@ -92,6 +92,11 @@ const METADATA_ID_FRAME_ILLUMINATION: u32 = 6;
 /// between image dequeues rather than in its own loop; a few frames of slack
 /// costs 1MiB per buffer and avoids losing records to a slow burst iteration.
 const META_BUFFERS: u32 = 8;
+/// Upper bound on timestamp-keyed metadata entries kept during a paired rate
+/// fill with probe-frame retention enabled. Exceeds both `META_BUFFERS` (8)
+/// and `IR_BURST` (10) so per-frame draining keeps the kernel ring recycling
+/// while preserving timestamps for the rolling retained ring.
+pub(crate) const MAX_RETAINED_META: usize = 32;
 /// uvcvideo records one block per payload header and completes a metadata
 /// buffer only together with an image frame, so the first buffer collects
 /// every header sent while the sensor starts: 54 KiB on a Logitech BRIO and up
@@ -791,8 +796,9 @@ pub(crate) struct IlluminationLog {
     /// Parsed standard metadata by image-buffer timestamp in microseconds.
     /// Timestamp rather than dequeue order or sequence: it was measured
     /// identical across both queues for every frame, and it survives a dropped
-    /// metadata buffer.
-    by_timestamp: std::collections::HashMap<i64, ParsedFrameMetadata>,
+    /// metadata buffer. Ordered by timestamp so bounded draining evicts the
+    /// oldest timestamps first.
+    by_timestamp: std::collections::BTreeMap<i64, ParsedFrameMetadata>,
     /// What the metadata node was set to before we changed it, so it can be
     /// put back; the format persists across close and would otherwise be left
     /// changed for the next process to open this camera.
@@ -915,7 +921,7 @@ impl IlluminationLog {
             fd,
             device: crate::camera_text(node),
             buffers: Vec::new(),
-            by_timestamp: std::collections::HashMap::new(),
+            by_timestamp: std::collections::BTreeMap::new(),
             restore_format: None,
             format_change: FormatChange::Unchanged,
             buffers_requested: false,
@@ -1140,12 +1146,73 @@ impl IlluminationLog {
         self.by_timestamp.clear();
     }
 
+    /// Start a burst that reuses retained post-flush probe frames, preserving
+    /// their retained timestamp records and draining any newly arrived kernel
+    /// metadata instead of clearing `by_timestamp`.
+    pub(crate) fn begin_burst_preserving_retained(&mut self) {
+        #[cfg(test)]
+        if let Some(events) = &self.sentinel_events {
+            events
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push("metadata-begin-burst");
+        }
+        if self.retired || self.producer.as_ref().is_some_and(|p| p.check().is_err()) {
+            self.by_timestamp.clear();
+            return;
+        }
+        #[cfg(test)]
+        if self.sentinel_events.is_some() {
+            return;
+        }
+        self.drain_bounded(MAX_RETAINED_META);
+    }
+
+    /// Keep only timestamp-keyed metadata entries present in `timestamps`.
+    /// Passing an empty slice clears all stored records; a retired or faulted
+    /// stream clears fail-closed.
+    pub(crate) fn retain_timestamps(&mut self, timestamps: &[i64]) {
+        if self.retired
+            || self.producer.as_ref().is_some_and(|p| p.check().is_err())
+            || timestamps.is_empty()
+        {
+            self.by_timestamp.clear();
+            return;
+        }
+        if timestamps.len() <= 32 {
+            self.by_timestamp.retain(|ts, _| timestamps.contains(ts));
+        } else {
+            let keep: std::collections::HashSet<i64> = timestamps.iter().copied().collect();
+            self.by_timestamp.retain(|ts, _| keep.contains(ts));
+        }
+    }
+
+    /// Pull every ready metadata buffer without blocking, keeping at most
+    /// `max_entries` newest timestamps in `by_timestamp`.
+    pub(crate) fn drain_bounded(&mut self, max_entries: usize) {
+        self.drain_with_limit(Some(max_entries));
+    }
+
+    fn prune_oldest(&mut self, max_entries: usize) {
+        if max_entries == 0 {
+            self.by_timestamp.clear();
+            return;
+        }
+        while self.by_timestamp.len() > max_entries {
+            self.by_timestamp.pop_first();
+        }
+    }
+
     /// Pull every metadata buffer the driver has ready, without blocking.
     ///
     /// Called between image dequeues rather than from its own thread: the two
     /// queues advance together, so a drain per image frame keeps up, and a
     /// missed record costs one frame's classification rather than a stall.
     pub(crate) fn drain(&mut self) {
+        self.drain_with_limit(None);
+    }
+
+    fn drain_with_limit(&mut self, max_entries: Option<usize>) {
         if self.retired || self.producer.as_ref().is_some_and(|p| p.check().is_err()) {
             self.by_timestamp.clear();
             return;
@@ -1156,9 +1223,15 @@ impl IlluminationLog {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .push("metadata-drain");
+            if let Some(limit) = max_entries {
+                self.prune_oldest(limit);
+            }
             return;
         }
         if !self.streaming {
+            if let Some(limit) = max_entries {
+                self.prune_oldest(limit);
+            }
             return;
         }
         loop {
@@ -1166,6 +1239,9 @@ impl IlluminationLog {
             if !self.dequeue_buffer(&mut buf) {
                 // EAGAIN simply means nothing is ready yet, which is the
                 // ordinary way this loop ends on a non-blocking fd.
+                if let Some(limit) = max_entries {
+                    self.prune_oldest(limit);
+                }
                 return;
             }
             if buf.flags & v4l::buffer::Flags::ERROR.bits() != 0 {
@@ -1209,8 +1285,13 @@ impl IlluminationLog {
                     .flatten()
                     .filter(|meta| meta.illumination.is_some() || meta.capture_stats.is_some())
                 {
-                    let us = buf.timestamp.sec * 1_000_000 + buf.timestamp.usec;
-                    self.by_timestamp.insert(us, parsed);
+                    if max_entries != Some(0) {
+                        let us = buf.timestamp.sec * 1_000_000 + buf.timestamp.usec;
+                        self.by_timestamp.insert(us, parsed);
+                        if let Some(limit) = max_entries {
+                            self.prune_oldest(limit);
+                        }
+                    }
                 }
             }
             let mut again = zeroed_buffer(buf.index);
@@ -1224,6 +1305,9 @@ impl IlluminationLog {
             {
                 // A buffer we cannot return is a buffer the driver will never
                 // refill; stop rather than spin on the remaining ones.
+                if let Some(limit) = max_entries {
+                    self.prune_oldest(limit);
+                }
                 return;
             }
         }
@@ -1291,7 +1375,7 @@ impl IlluminationLog {
             fd: -1,
             device: "test-metadata".into(),
             buffers: Vec::new(),
-            by_timestamp: std::collections::HashMap::new(),
+            by_timestamp: std::collections::BTreeMap::new(),
             restore_format: None,
             format_change: FormatChange::Unchanged,
             buffers_requested: false,

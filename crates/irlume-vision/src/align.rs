@@ -426,6 +426,308 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     dot.clamp(-1.0, 1.0)
 }
 
+/// Minimum paired 2D normalized landmark correspondences required to fit an
+/// IR-to-RGB registration (at least 2 paired 5-landmark scans).
+pub const MIN_REGISTRATION_POINTS: usize = 10;
+/// Maximum normalized RMS reprojection residual accepted from the registration
+/// fitter.
+pub const MAX_REGISTRATION_RMS: f32 = 0.06;
+const MAX_REGISTRATION_INLIER_ERR: f32 = 0.08;
+const MIN_REGISTRATION_SCALE: f32 = 0.35;
+const MAX_REGISTRATION_SCALE: f32 = 2.85;
+const MAX_REGISTRATION_ROT_RAD: f32 = 15.0 * std::f32::consts::PI / 180.0;
+const MAX_REGISTRATION_TRANS: f32 = 0.65;
+
+const MIN_MOTION_COMP_SCALE: f32 = 0.90;
+const MAX_MOTION_COMP_SCALE: f32 = 1.11;
+const MAX_MOTION_COMP_ROT_DEG: f32 = 10.0;
+const MAX_MOTION_COMP_SHIFT_FRAC: f32 = 0.12;
+
+/// Fitted 2D similarity mapping normalized IR coordinates `(0..=1)` into
+/// normalized RGB coordinates `(0..=1)`, stored in row-major 2x3 affine form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FittedRegistration {
+    /// Row-major 2x3 affine `[a, -b, tx, b, a, ty]`.
+    pub matrix: [f32; 6],
+    /// Number of paired inlier correspondences used in the final fit.
+    pub point_pairs: u32,
+    /// Normalized RMS reprojection residual over those inlier pairs.
+    pub rms_error: f32,
+}
+
+/// Fit a non-reflective 2D similarity mapping normalized IR landmarks to
+/// normalized RGB landmarks, with one-step outlier trimming and geometric
+/// sanity bounds. Returns `None` if fewer than [`MIN_REGISTRATION_POINTS`]
+/// valid pairs are supplied, if the transform is degenerate, or if scale,
+/// rotation, translation, or residual exceed bounds.
+#[must_use]
+pub fn fit_ir_to_rgb_registration(
+    ir_norm_pts: &[(f32, f32)],
+    rgb_norm_pts: &[(f32, f32)],
+) -> Option<FittedRegistration> {
+    if ir_norm_pts.len() != rgb_norm_pts.len() || ir_norm_pts.len() < MIN_REGISTRATION_POINTS {
+        return None;
+    }
+    let valid_coord = |&(x, y): &(f32, f32)| {
+        x.is_finite() && y.is_finite() && (-0.1..=1.1).contains(&x) && (-0.1..=1.1).contains(&y)
+    };
+    if !ir_norm_pts.iter().all(valid_coord) || !rgb_norm_pts.iter().all(valid_coord) {
+        return None;
+    }
+
+    let initial = estimate_similarity(ir_norm_pts, rgb_norm_pts)?;
+    if !initial.m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    type Point2 = (f32, f32);
+
+    let residuals = |transform: &Affine2| -> Vec<f32> {
+        ir_norm_pts
+            .iter()
+            .zip(rgb_norm_pts)
+            .map(|(&(ix, iy), &(rx, ry))| {
+                let (px, py) = transform.apply(ix, iy);
+                (px - rx).hypot(py - ry)
+            })
+            .collect()
+    };
+    let filter_by_threshold = |errs: &[f32], thresh: f32| -> (Vec<Point2>, Vec<Point2>) {
+        let mut kept_ir = Vec::with_capacity(ir_norm_pts.len());
+        let mut kept_rgb = Vec::with_capacity(rgb_norm_pts.len());
+        for ((&ir_pt, &rgb_pt), &err) in ir_norm_pts.iter().zip(rgb_norm_pts).zip(errs) {
+            if err.is_finite() && err <= thresh {
+                kept_ir.push(ir_pt);
+                kept_rgb.push(rgb_pt);
+            }
+        }
+        (kept_ir, kept_rgb)
+    };
+
+    let init_errs = residuals(&initial);
+    let (mut inlier_ir, mut inlier_rgb) =
+        filter_by_threshold(&init_errs, MAX_REGISTRATION_INLIER_ERR);
+    if inlier_ir.len() < MIN_REGISTRATION_POINTS {
+        // A large minority outlier can pull the initial L2 fit past the fixed
+        // inlier threshold; if residuals separate cleanly above 2x median,
+        // refit on the lower-residual majority and re-evaluate against the
+        // fixed threshold.
+        let mut sorted = init_errs.clone();
+        sorted.sort_by(f32::total_cmp);
+        let median = sorted[sorted.len() / 2];
+        if median.is_finite() && median > 0.0 {
+            let (seed_ir, seed_rgb) = filter_by_threshold(&init_errs, 2.0 * median);
+            if seed_ir.len() >= MIN_REGISTRATION_POINTS && seed_ir.len() < ir_norm_pts.len() {
+                if let Some(seed_fit) = estimate_similarity(&seed_ir, &seed_rgb) {
+                    if seed_fit.m.iter().all(|v| v.is_finite()) {
+                        let seed_errs = residuals(&seed_fit);
+                        let (refined_ir, refined_rgb) =
+                            filter_by_threshold(&seed_errs, MAX_REGISTRATION_INLIER_ERR);
+                        inlier_ir = refined_ir;
+                        inlier_rgb = refined_rgb;
+                    }
+                }
+            }
+        }
+    }
+
+    let (fit, used_ir, used_rgb): (Affine2, &[Point2], &[Point2]) =
+        if inlier_ir.len() >= MIN_REGISTRATION_POINTS && inlier_ir.len() < ir_norm_pts.len() {
+            let refit = estimate_similarity(&inlier_ir, &inlier_rgb)?;
+            (refit, &inlier_ir, &inlier_rgb)
+        } else {
+            (initial, ir_norm_pts, rgb_norm_pts)
+        };
+
+    if !fit.m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    let [a, _neg_b, tx, b, _a2, ty] = fit.m;
+    let scale = f64::from(a).hypot(f64::from(b)) as f32;
+    let rot = f64::from(b).atan2(f64::from(a)).abs() as f32;
+    if !scale.is_finite()
+        || !(MIN_REGISTRATION_SCALE..=MAX_REGISTRATION_SCALE).contains(&scale)
+        || !rot.is_finite()
+        || rot > MAX_REGISTRATION_ROT_RAD
+        || tx.abs() > MAX_REGISTRATION_TRANS
+        || ty.abs() > MAX_REGISTRATION_TRANS
+    {
+        return None;
+    }
+
+    let sum_sq: f64 = used_ir
+        .iter()
+        .zip(used_rgb)
+        .map(|(&(ix, iy), &(rx, ry))| {
+            let (px, py) = fit.apply(ix, iy);
+            let dx = f64::from(px) - f64::from(rx);
+            let dy = f64::from(py) - f64::from(ry);
+            dx * dx + dy * dy
+        })
+        .sum();
+    let rms_error = (sum_sq / used_ir.len() as f64).sqrt() as f32;
+    if !rms_error.is_finite() || rms_error > MAX_REGISTRATION_RMS {
+        return None;
+    }
+
+    let point_pairs = u32::try_from(used_ir.len()).ok()?;
+    Some(FittedRegistration {
+        matrix: fit.m,
+        point_pairs,
+        rms_error,
+    })
+}
+
+/// Bilinearly warp an 8-bit greyscale image of size `w x h` using `dst_to_src`
+/// (mapping destination pixel coordinates to source pixel coordinates), with
+/// zero-padding outside source bounds. Returns `None` on invalid dimensions,
+/// mismatched buffer length, or non-finite transform entries.
+#[must_use]
+pub fn warp_grey_affine(src: &[u8], w: u32, h: u32, dst_to_src: &Affine2) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || !dst_to_src.m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let w_us = usize::try_from(w).ok()?;
+    let h_us = usize::try_from(h).ok()?;
+    let len = w_us.checked_mul(h_us)?;
+    if src.len() != len {
+        return None;
+    }
+
+    let wf = w as f32;
+    let hf = h as f32;
+    let wi = i64::from(w);
+    let hi = i64::from(h);
+    let sample = |ix: i64, iy: i64| -> f32 {
+        if ix < 0 || iy < 0 || ix >= wi || iy >= hi {
+            0.0
+        } else {
+            src[iy as usize * w_us + ix as usize] as f32
+        }
+    };
+
+    let mut out = vec![0u8; len];
+    for y in 0..h_us {
+        let yf = y as f32;
+        let row = y * w_us;
+        for x in 0..w_us {
+            let (sx, sy) = dst_to_src.apply(x as f32, yf);
+            if !(sx > -1.0 && sx < wf && sy > -1.0 && sy < hf) {
+                continue;
+            }
+            let x0 = sx.floor() as i64;
+            let y0 = sy.floor() as i64;
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let p00 = sample(x0, y0);
+            let p10 = sample(x0 + 1, y0);
+            let p01 = sample(x0, y0 + 1);
+            let p11 = sample(x0 + 1, y0 + 1);
+            let top = p00 * (1.0 - fx) + p10 * fx;
+            let bot = p01 * (1.0 - fx) + p11 * fx;
+            let val = top * (1.0 - fy) + bot * fy;
+            out[row + x] = val.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some(out)
+}
+
+/// Output of landmark-aligned ambient IR subtraction (`lit - warp(ambient)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MotionCompensatedSubtraction {
+    /// Resulting 8-bit greyscale subtracted frame (`w * h` bytes).
+    pub frame: Vec<u8>,
+    /// Mean brightness of `frame` (0..=255).
+    pub mean: f32,
+    /// Inter-frame landmark centroid translation magnitude in pixels.
+    pub shift_px: f32,
+    /// Inter-frame in-plane rotation in degrees (`ambient -> lit`).
+    pub rotation_deg: f32,
+}
+
+/// Align `ambient` onto `lit` via a 2D similarity fitted from their detected
+/// 5-point landmarks, then compute saturating subtraction
+/// `lit.saturating_sub(warped_ambient)`. Returns `None` if inputs are
+/// malformed, inter-frame motion exceeds physical bounds (scale outside
+/// `[0.90, 1.11]`, rotation > 10 deg, centroid shift > 12% of max dimension),
+/// or the subtracted frame mean falls below `min_result_mean`.
+#[must_use]
+pub fn motion_compensated_ambient_subtract(
+    lit: &[u8],
+    ambient: &[u8],
+    w: u32,
+    h: u32,
+    lit_landmarks: &Landmarks5,
+    ambient_landmarks: &Landmarks5,
+    min_result_mean: f32,
+) -> Option<MotionCompensatedSubtraction> {
+    if w == 0 || h == 0 || !min_result_mean.is_finite() || min_result_mean < 0.0 {
+        return None;
+    }
+    let len = usize::try_from(w)
+        .ok()?
+        .checked_mul(usize::try_from(h).ok()?)?;
+    if lit.len() != len || ambient.len() != len {
+        return None;
+    }
+    if !lit_landmarks
+        .iter()
+        .chain(ambient_landmarks.iter())
+        .all(|&(x, y)| x.is_finite() && y.is_finite())
+    {
+        return None;
+    }
+
+    let amb_to_lit = estimate_similarity(ambient_landmarks, lit_landmarks)?;
+    if !amb_to_lit.m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [a, _neg_b, _tx, b, _a2, _ty] = amb_to_lit.m;
+    let scale = f64::from(a).hypot(f64::from(b)) as f32;
+    let rotation_deg = f64::from(b).atan2(f64::from(a)).to_degrees() as f32;
+    if !scale.is_finite()
+        || !(MIN_MOTION_COMP_SCALE..=MAX_MOTION_COMP_SCALE).contains(&scale)
+        || !rotation_deg.is_finite()
+        || rotation_deg.abs() > MAX_MOTION_COMP_ROT_DEG
+    {
+        return None;
+    }
+
+    let centroid = |pts: &Landmarks5| -> (f64, f64) {
+        let (sx, sy) = pts.iter().fold((0.0f64, 0.0f64), |(ax, ay), &(x, y)| {
+            (ax + f64::from(x), ay + f64::from(y))
+        });
+        (sx / pts.len() as f64, sy / pts.len() as f64)
+    };
+    let (lcx, lcy) = centroid(lit_landmarks);
+    let (acx, acy) = centroid(ambient_landmarks);
+    let shift_px = (lcx - acx).hypot(lcy - acy) as f32;
+    let max_shift = MAX_MOTION_COMP_SHIFT_FRAC * w.max(h) as f32;
+    if !shift_px.is_finite() || shift_px > max_shift {
+        return None;
+    }
+
+    let dst_to_src = amb_to_lit.invert()?;
+    let warped = warp_grey_affine(ambient, w, h, &dst_to_src)?;
+    let frame: Vec<u8> = lit
+        .iter()
+        .zip(&warped)
+        .map(|(&l, &a)| l.saturating_sub(a))
+        .collect();
+    let sum: u64 = frame.iter().map(|&p| u64::from(p)).sum();
+    let mean = (sum as f64 / frame.len() as f64) as f32;
+    if !mean.is_finite() || mean < min_result_mean {
+        return None;
+    }
+    Some(MotionCompensatedSubtraction {
+        frame,
+        mean,
+        shift_px,
+        rotation_deg,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,5 +947,336 @@ mod tests {
         assert_eq!(t.len(), 3 * (OUT_SIZE * OUT_SIZE) as usize);
         // (127 - 127.5)/128 = -0.00390625
         assert!((t[0] - (-0.00390625)).abs() < 1e-6);
+    }
+
+    fn normalized_scan_points(cx: f32, cy: f32, s: f32) -> [(f32, f32); 5] {
+        [
+            (cx - 0.08 * s, cy - 0.06 * s),
+            (cx + 0.08 * s, cy - 0.06 * s),
+            (cx, cy),
+            (cx - 0.06 * s, cy + 0.08 * s),
+            (cx + 0.06 * s, cy + 0.08 * s),
+        ]
+    }
+
+    #[test]
+    fn fit_ir_to_rgb_registration_recovers_transform_and_trims_outlier_scan() {
+        let scale = 1.12f32;
+        let theta = 6.0f32.to_radians();
+        let (a, b, tx, ty) = (scale * theta.cos(), scale * theta.sin(), 0.08f32, -0.04f32);
+        let apply = |(x, y): (f32, f32)| (a * x - b * y + tx, b * x + a * y + ty);
+
+        let mut ir_pts = Vec::new();
+        for (cx, cy, s) in [(0.35, 0.40, 1.0), (0.50, 0.45, 1.1), (0.60, 0.55, 0.9)] {
+            ir_pts.extend(normalized_scan_points(cx, cy, s));
+        }
+        let rgb_pts: Vec<(f32, f32)> = ir_pts.iter().copied().map(apply).collect();
+
+        let fit = fit_ir_to_rgb_registration(&ir_pts, &rgb_pts).expect("clean fit");
+        assert_eq!(fit.point_pairs, 15);
+        assert!(fit.rms_error < 1e-4, "rms={}", fit.rms_error);
+        assert!((fit.matrix[0] - a).abs() < 1e-4);
+        assert!((fit.matrix[1] - (-b)).abs() < 1e-4);
+        assert!((fit.matrix[2] - tx).abs() < 1e-4);
+        assert!((fit.matrix[3] - b).abs() < 1e-4);
+        assert!((fit.matrix[4] - a).abs() < 1e-4);
+        assert!((fit.matrix[5] - ty).abs() < 1e-4);
+
+        // Append 1 corrupted scan (5 outlier points): 1-step trimming must recover
+        // the exact clean transform from the 15 inliers.
+        let mut ir_with_outlier = ir_pts.clone();
+        let mut rgb_with_outlier = rgb_pts.clone();
+        let outlier_ir = normalized_scan_points(0.45, 0.50, 1.0);
+        ir_with_outlier.extend(outlier_ir);
+        rgb_with_outlier.extend(outlier_ir.into_iter().map(|p| {
+            let (rx, ry) = apply(p);
+            (rx + 0.25, ry - 0.20)
+        }));
+
+        let trimmed =
+            fit_ir_to_rgb_registration(&ir_with_outlier, &rgb_with_outlier).expect("trimmed fit");
+        assert_eq!(trimmed.point_pairs, 15);
+        assert!(
+            trimmed.rms_error < 1e-4,
+            "trimmed rms={}",
+            trimmed.rms_error
+        );
+        assert!((trimmed.matrix[0] - a).abs() < 1e-4);
+        assert!((trimmed.matrix[2] - tx).abs() < 1e-4);
+        assert!((trimmed.matrix[5] - ty).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fit_ir_to_rgb_registration_rejects_invalid_and_out_of_bounds_inputs() {
+        let mut ir_pts = Vec::new();
+        for (cx, cy, s) in [(0.40, 0.45, 1.0), (0.55, 0.50, 1.0)] {
+            ir_pts.extend(normalized_scan_points(cx, cy, s));
+        }
+
+        // Fewer than MIN_REGISTRATION_POINTS (10) or mismatched lengths.
+        assert!(fit_ir_to_rgb_registration(&ir_pts[..9], &ir_pts[..9]).is_none());
+        assert!(fit_ir_to_rgb_registration(&ir_pts, &ir_pts[..9]).is_none());
+
+        // Non-finite or out-of-range [-0.1, 1.1] coordinates.
+        let mut bad_coord = ir_pts.clone();
+        bad_coord[0] = (f32::NAN, 0.5);
+        assert!(fit_ir_to_rgb_registration(&bad_coord, &ir_pts).is_none());
+        bad_coord[0] = (1.15, 0.5);
+        assert!(fit_ir_to_rgb_registration(&bad_coord, &ir_pts).is_none());
+        bad_coord[0] = (-0.15, 0.5);
+        assert!(fit_ir_to_rgb_registration(&bad_coord, &ir_pts).is_none());
+
+        // Extreme scale (< 0.35 or > 2.85).
+        let tiny_rgb: Vec<(f32, f32)> = ir_pts
+            .iter()
+            .map(|&(x, y)| (0.25 * x + 0.3, 0.25 * y + 0.3))
+            .collect();
+        assert!(fit_ir_to_rgb_registration(&ir_pts, &tiny_rgb).is_none());
+
+        let huge_ir: Vec<(f32, f32)> = ir_pts
+            .iter()
+            .map(|&(x, y)| (0.20 + (x - 0.45) * 0.2, 0.20 + (y - 0.45) * 0.2))
+            .collect();
+        let huge_rgb: Vec<(f32, f32)> = huge_ir
+            .iter()
+            .map(|&(x, y)| (3.2 * (x - 0.20) + 0.5, 3.2 * (y - 0.20) + 0.5))
+            .collect();
+        assert!(fit_ir_to_rgb_registration(&huge_ir, &huge_rgb).is_none());
+
+        // Rotation > 15 deg (22 deg).
+        let rot = 22.0f32.to_radians();
+        let rot_rgb: Vec<(f32, f32)> = ir_pts
+            .iter()
+            .map(|&(x, y)| {
+                let (dx, dy) = (x - 0.5, y - 0.5);
+                (
+                    0.5 + dx * rot.cos() - dy * rot.sin(),
+                    0.5 + dx * rot.sin() + dy * rot.cos(),
+                )
+            })
+            .collect();
+        assert!(fit_ir_to_rgb_registration(&ir_pts, &rot_rgb).is_none());
+
+        // Translation > 0.65.
+        let shifted_ir: Vec<(f32, f32)> =
+            ir_pts.iter().map(|&(x, y)| (x - 0.35, y - 0.2)).collect();
+        let shifted_rgb: Vec<(f32, f32)> = shifted_ir.iter().map(|&(x, y)| (x + 0.70, y)).collect();
+        assert!(fit_ir_to_rgb_registration(&shifted_ir, &shifted_rgb).is_none());
+
+        // High RMS (> 0.06) across all points.
+        let noisy_rgb: Vec<(f32, f32)> = ir_pts
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| {
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                (x + sign * 0.09, y - sign * 0.09)
+            })
+            .collect();
+        assert!(fit_ir_to_rgb_registration(&ir_pts, &noisy_rgb).is_none());
+    }
+
+    #[test]
+    fn warp_grey_affine_identity_translation_zero_padding_and_bounds() {
+        let (w, h) = (16u32, 12u32);
+        let mut src = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                src[(y * w + x) as usize] = ((x * 11 + y * 13 + 7) % 250) as u8;
+            }
+        }
+
+        // Identity preserves every pixel byte-for-byte.
+        let id = Affine2 {
+            m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        };
+        assert_eq!(warp_grey_affine(&src, w, h, &id).unwrap(), src);
+
+        // Shift image right by 3 and down by 2: dst(x, y) reads src(x - 3, y - 2).
+        let dst_to_src = Affine2 {
+            m: [1.0, 0.0, -3.0, 0.0, 1.0, -2.0],
+        };
+        let shifted = warp_grey_affine(&src, w, h, &dst_to_src).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let got = shifted[(y * w + x) as usize];
+                if x < 3 || y < 2 {
+                    assert_eq!(got, 0, "out-of-bounds ({x},{y}) must zero-pad");
+                } else {
+                    assert_eq!(got, src[((y - 2) * w + (x - 3)) as usize]);
+                }
+            }
+        }
+
+        // Reject degenerate dims, overflow, mismatched buffer length, and NaN affine.
+        assert!(warp_grey_affine(&[], 0, 10, &id).is_none());
+        assert!(warp_grey_affine(&[], 10, 0, &id).is_none());
+        assert!(warp_grey_affine(&src[..10], w, h, &id).is_none());
+        assert!(warp_grey_affine(&[], u32::MAX, u32::MAX, &id).is_none());
+        let bad_affine = Affine2 {
+            m: [1.0, 0.0, f32::NAN, 0.0, 1.0, 0.0],
+        };
+        assert!(warp_grey_affine(&src, w, h, &bad_affine).is_none());
+    }
+
+    #[test]
+    fn motion_compensated_ambient_subtract_cancels_shifted_rotated_pedestal() {
+        let (w, h) = (96u32, 96u32);
+        let amb_lm: Landmarks5 = [
+            (36.0, 36.0),
+            (60.0, 36.0),
+            (48.0, 48.0),
+            (40.0, 62.0),
+            (56.0, 62.0),
+        ];
+
+        // True inter-frame motion from ambient -> lit: 4 deg rotation around (48, 48)
+        // plus (+3.0, -2.0) pixel translation.
+        let rot = 4.0f32.to_radians();
+        let (dx, dy) = (3.0f32, -2.0f32);
+        let amb_to_lit = |x: f32, y: f32| {
+            let rx = x - 48.0;
+            let ry = y - 48.0;
+            (
+                48.0 + rx * rot.cos() - ry * rot.sin() + dx,
+                48.0 + rx * rot.sin() + ry * rot.cos() + dy,
+            )
+        };
+        let mut lit_lm = [(0.0f32, 0.0f32); 5];
+        for (i, &(x, y)) in amb_lm.iter().enumerate() {
+            lit_lm[i] = amb_to_lit(x, y);
+        }
+
+        // Smooth ambient background (bright textured pedestal) evaluated in ambient coords.
+        let ambient_pattern = |x: f32, y: f32| -> u8 {
+            let stripe =
+                ((x * 0.20).sin() * 35.0 + (y * 0.15).cos() * 35.0 + 90.0).clamp(20.0, 160.0);
+            stripe.round() as u8
+        };
+        let mut ambient = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                ambient[(y * w + x) as usize] = ambient_pattern(x as f32, y as f32);
+            }
+        }
+
+        // Build lit frame = warped ambient + emitter-lit face glow (+90 in center face region).
+        let exact_aff = estimate_similarity(&amb_lm, &lit_lm).unwrap();
+        let exact_inv = exact_aff.invert().unwrap();
+        let warped_true = warp_grey_affine(&ambient, w, h, &exact_inv).unwrap();
+        let mut lit = warped_true.clone();
+        for y in 24..72 {
+            for x in 24..72 {
+                let idx = (y * w + x) as usize;
+                lit[idx] = lit[idx].saturating_add(90);
+            }
+        }
+
+        let res = motion_compensated_ambient_subtract(&lit, &ambient, w, h, &lit_lm, &amb_lm, 12.0)
+            .expect("valid motion-compensated subtraction");
+        assert!(res.mean >= 12.0, "mean={}", res.mean);
+        assert!(
+            (res.rotation_deg - 4.0).abs() < 0.2,
+            "rot={}",
+            res.rotation_deg
+        );
+        assert!(
+            (res.shift_px - dx.hypot(dy)).abs() < 0.2,
+            "shift={}",
+            res.shift_px
+        );
+
+        // Background interior (away from warp border) cancels close to zero while
+        // the emitter-lit face stays near 90.
+        let mut bg_sum = 0u64;
+        let mut bg_n = 0u64;
+        let mut face_sum = 0u64;
+        let mut face_n = 0u64;
+        for y in 10..(h - 10) {
+            for x in 10..(w - 10) {
+                let p = u64::from(res.frame[(y * w + x) as usize]);
+                if (28..68).contains(&x) && (28..68).contains(&y) {
+                    face_sum += p;
+                    face_n += 1;
+                } else if !(20..76).contains(&x) || !(20..76).contains(&y) {
+                    bg_sum += p;
+                    bg_n += 1;
+                }
+            }
+        }
+        let bg_mean = bg_sum as f64 / bg_n as f64;
+        let face_mean = face_sum as f64 / face_n as f64;
+        assert!(
+            bg_mean < 3.0,
+            "ambient background should cancel, got {bg_mean}"
+        );
+        assert!(
+            face_mean > 80.0,
+            "emitter-lit face should survive, got {face_mean}"
+        );
+
+        // Reject excessive rotation (> 10 deg).
+        let big_rot = 14.0f32.to_radians();
+        let mut big_rot_lm = amb_lm;
+        for (i, &(x, y)) in amb_lm.iter().enumerate() {
+            let (rx, ry) = (x - 48.0, y - 48.0);
+            big_rot_lm[i] = (
+                48.0 + rx * big_rot.cos() - ry * big_rot.sin(),
+                48.0 + rx * big_rot.sin() + ry * big_rot.cos(),
+            );
+        }
+        assert!(motion_compensated_ambient_subtract(
+            &lit,
+            &ambient,
+            w,
+            h,
+            &big_rot_lm,
+            &amb_lm,
+            12.0
+        )
+        .is_none());
+
+        // Reject excessive scale (< 0.90 or > 1.11).
+        let mut big_scale_lm = amb_lm;
+        for (i, &(x, y)) in amb_lm.iter().enumerate() {
+            big_scale_lm[i] = (48.0 + (x - 48.0) * 1.20, 48.0 + (y - 48.0) * 1.20);
+        }
+        assert!(motion_compensated_ambient_subtract(
+            &lit,
+            &ambient,
+            w,
+            h,
+            &big_scale_lm,
+            &amb_lm,
+            12.0
+        )
+        .is_none());
+
+        // Reject excessive shift (> 0.12 * max(w, h) = 11.52 px).
+        let mut big_shift_lm = amb_lm;
+        for (i, &(x, y)) in amb_lm.iter().enumerate() {
+            big_shift_lm[i] = (x + 15.0, y);
+        }
+        assert!(motion_compensated_ambient_subtract(
+            &lit,
+            &ambient,
+            w,
+            h,
+            &big_shift_lm,
+            &amb_lm,
+            12.0
+        )
+        .is_none());
+
+        // Reject collapsed result (mean < min_result_mean).
+        assert!(motion_compensated_ambient_subtract(
+            &warped_true,
+            &ambient,
+            w,
+            h,
+            &lit_lm,
+            &amb_lm,
+            12.0
+        )
+        .is_none());
     }
 }

@@ -273,6 +273,7 @@ impl Rig {
                         profile: enrollment.profiles[0].name.clone(),
                         scans: enrollment.profiles[0].scans.clone(),
                     }],
+                    ir_to_rgb_registration: None,
                 }],
             };
             save_secondary(&secondary_store_path(USER), &store).unwrap();

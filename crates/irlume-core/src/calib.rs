@@ -33,6 +33,59 @@ pub const RIDGE_LAMBDA: f64 = 0.5;
 /// calibration (raw matching, exactly as before).
 pub const MIN_FIT_PAIRS: usize = 3;
 
+/// Minimum paired 2D landmark correspondences required for a valid
+/// [`IrToRgbRegistration`] (at least 2 paired 5-landmark scans).
+pub const MIN_REGISTRATION_POINT_PAIRS: u32 = 10;
+/// Maximum normalized RMS reprojection residual accepted for a stored
+/// [`IrToRgbRegistration`].
+pub const MAX_REGISTRATION_RMS_ERROR: f32 = 0.08;
+/// Lower bound on the positive linear determinant of an [`IrToRgbRegistration`].
+pub const MIN_REGISTRATION_DET: f64 = 0.10;
+/// Upper bound on the positive linear determinant of an [`IrToRgbRegistration`].
+pub const MAX_REGISTRATION_DET: f64 = 10.0;
+/// Maximum normalized translation magnitude in either axis for an
+/// [`IrToRgbRegistration`].
+pub const MAX_REGISTRATION_TRANSLATION: f32 = 0.75;
+
+/// Camera-scoped 2D affine mapping normalized IR coordinates (0..=1) into
+/// normalized RGB coordinates (0..=1), fitted from paired enrollment scans
+/// (ADR-0024: strictly scoped to one physical camera pair).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrToRgbRegistration {
+    /// Row-major 2x3 affine matrix `[m0, m1, m2, m3, m4, m5]`:
+    /// `rgb_x = m0 * ir_x + m1 * ir_y + m2`
+    /// `rgb_y = m3 * ir_x + m4 * ir_y + m5`
+    pub matrix: [f32; 6],
+    /// Number of paired 2D landmark correspondences used to fit `matrix`.
+    pub point_pairs: u32,
+    /// Normalized RMS reprojection residual on the inlier correspondences.
+    pub rms_error: f32,
+}
+
+impl IrToRgbRegistration {
+    /// Whether this registration satisfies finiteness, correspondence count,
+    /// residual, determinant, and translation bounds.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        if !self.matrix.iter().all(|v| v.is_finite()) || !self.rms_error.is_finite() {
+            return false;
+        }
+        if self.point_pairs < MIN_REGISTRATION_POINT_PAIRS {
+            return false;
+        }
+        if !(0.0..=MAX_REGISTRATION_RMS_ERROR).contains(&self.rms_error) {
+            return false;
+        }
+        let [m0, m1, m2, m3, m4, m5] = self.matrix;
+        let det = f64::from(m0) * f64::from(m4) - f64::from(m1) * f64::from(m3);
+        if !det.is_finite() || !(MIN_REGISTRATION_DET..=MAX_REGISTRATION_DET).contains(&det) {
+            return false;
+        }
+        m2.abs() <= MAX_REGISTRATION_TRANSLATION && m5.abs() <= MAX_REGISTRATION_TRANSLATION
+    }
+}
+
 /// Fitted per-profile correction, stored beside the templates it was fitted
 /// from. `m` is d x n column-major-as-rows (d rows of n), `n_rows` is n x d.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,5 +369,111 @@ mod tests {
         assert_eq!(back.fitted_pairs, 3);
         let x = unit(vec![0.3; 8]);
         assert_eq!(c.apply(&x), back.apply(&x));
+    }
+
+    #[test]
+    fn ir_to_rgb_registration_validation_rules() {
+        let valid = IrToRgbRegistration {
+            matrix: [1.02, -0.03, 0.04, 0.03, 1.02, -0.02],
+            point_pairs: 10,
+            rms_error: 0.015,
+        };
+        assert!(valid.is_valid());
+
+        // Boundary values: exact inclusive endpoints pass.
+        assert!(IrToRgbRegistration {
+            matrix: [0.5, 0.0, 0.75, 0.0, 0.2, -0.75], // det = 0.10
+            point_pairs: 10,
+            rms_error: 0.0,
+        }
+        .is_valid());
+        assert!(IrToRgbRegistration {
+            matrix: [2.0, 0.0, -0.75, 0.0, 5.0, 0.75], // det = 10.0
+            point_pairs: 50,
+            rms_error: 0.08,
+        }
+        .is_valid());
+
+        // Non-finite matrix entry or rms_error fails.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for idx in 0..6 {
+                let mut reg = valid.clone();
+                reg.matrix[idx] = bad;
+                assert!(
+                    !reg.is_valid(),
+                    "expected non-finite matrix[{idx}]={bad} to fail"
+                );
+            }
+            let mut reg = valid.clone();
+            reg.rms_error = bad;
+            assert!(
+                !reg.is_valid(),
+                "expected non-finite rms_error={bad} to fail"
+            );
+        }
+
+        // Too few paired points (< 10).
+        assert!(!IrToRgbRegistration {
+            point_pairs: 9,
+            ..valid.clone()
+        }
+        .is_valid());
+        assert!(!IrToRgbRegistration {
+            point_pairs: 0,
+            ..valid.clone()
+        }
+        .is_valid());
+
+        // Out-of-range RMS error.
+        assert!(!IrToRgbRegistration {
+            rms_error: -0.001,
+            ..valid.clone()
+        }
+        .is_valid());
+        assert!(!IrToRgbRegistration {
+            rms_error: 0.081,
+            ..valid.clone()
+        }
+        .is_valid());
+
+        // Singular, negative (reflection), too small, or too large determinant.
+        for bad_matrix in [
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  // det = 0.0
+            [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0], // det = -1.0
+            [0.3, 0.0, 0.0, 0.0, 0.3, 0.0],  // det = 0.09 < 0.10
+            [4.0, 0.0, 0.0, 0.0, 2.6, 0.0],  // det = 10.4 > 10.0
+        ] {
+            assert!(
+                !IrToRgbRegistration {
+                    matrix: bad_matrix,
+                    ..valid.clone()
+                }
+                .is_valid(),
+                "expected bad determinant matrix {bad_matrix:?} to fail"
+            );
+        }
+
+        // Translation out of bounds (|tx| > 0.75 or |ty| > 0.75).
+        for bad_matrix in [
+            [1.0, 0.0, 0.76, 0.0, 1.0, 0.0],
+            [1.0, 0.0, -0.76, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.76],
+            [1.0, 0.0, 0.0, 0.0, 1.0, -0.76],
+        ] {
+            assert!(
+                !IrToRgbRegistration {
+                    matrix: bad_matrix,
+                    ..valid.clone()
+                }
+                .is_valid(),
+                "expected out-of-range translation {bad_matrix:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn ir_to_rgb_registration_serde_rejects_unknown_fields() {
+        let json = r#"{"matrix":[1,0,0,0,1,0],"point_pairs":10,"rms_error":0.01,"extra":1}"#;
+        assert!(serde_json::from_str::<IrToRgbRegistration>(json).is_err());
     }
 }

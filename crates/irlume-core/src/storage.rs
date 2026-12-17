@@ -324,6 +324,8 @@ impl FaceProfile {
 /// split bindings retain both unit keys. Identity-only matching never admits split.
 pub use irlume_common::binding_key::PairBinding as CameraBinding;
 
+pub use crate::calib::IrToRgbRegistration;
+
 #[cfg(test)]
 #[path = "binding_contract_tests.rs"]
 mod binding_contract_tests;
@@ -359,6 +361,12 @@ pub struct Enrollment {
     /// for pre-binding enrollments; enforcement only kicks in once bound.
     #[serde(default)]
     pub camera_binding: Option<CameraBinding>,
+    /// Camera-scoped 2D affine mapping normalized IR coordinates into
+    /// normalized RGB coordinates, fitted from paired enrollment scans
+    /// (ADR-0024). Omitted when absent so pre-registration stores stay
+    /// byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_to_rgb_registration: Option<crate::calib::IrToRgbRegistration>,
     /// Retired eye-closure calibration, retained for one release so old files
     /// load. New saves omit it.
     #[serde(default, skip_serializing)]
@@ -402,6 +410,7 @@ impl Enrollment {
             profiles: Vec::new(),
             require_eyes_open: false,
             camera_binding: None,
+            ir_to_rgb_registration: None,
             closure_calibration: None,
         }
     }
@@ -637,6 +646,7 @@ fn migrate(old: LegacyProfile) -> Enrollment {
         }],
         require_eyes_open: false,
         camera_binding: None,
+        ir_to_rgb_registration: None,
         closure_calibration: None,
     }
 }
@@ -2676,6 +2686,7 @@ mod tests {
             }],
             require_eyes_open: true,
             camera_binding: None,
+            ir_to_rgb_registration: None,
             closure_calibration: None,
         }
     }
@@ -6078,5 +6089,29 @@ mod tests {
                 bright: 2,
             }
         );
+    }
+
+    #[test]
+    fn legacy_enrollment_without_registration_deserializes_as_none_and_omits_field() {
+        let legacy_json = r#"{"user":"alice","profiles":[]}"#;
+        let parsed: Enrollment = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert!(parsed.ir_to_rgb_registration.is_none());
+
+        let reserialized = serde_json::to_string(&parsed).expect("serialize");
+        assert!(
+            !reserialized.contains("ir_to_rgb_registration"),
+            "None registration must be omitted from JSON: {reserialized}"
+        );
+
+        let reg = IrToRgbRegistration {
+            matrix: [1.0, 0.0, 0.02, 0.0, 1.0, -0.01],
+            point_pairs: 15,
+            rms_error: 0.01,
+        };
+        let mut with_reg = parsed;
+        with_reg.ir_to_rgb_registration = Some(reg.clone());
+        let encoded = serde_json::to_string(&with_reg).expect("serialize with reg");
+        let decoded: Enrollment = serde_json::from_str(&encoded).expect("round-trip");
+        assert_eq!(decoded.ir_to_rgb_registration, Some(reg));
     }
 }

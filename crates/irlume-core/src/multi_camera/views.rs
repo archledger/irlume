@@ -154,6 +154,9 @@ pub struct CameraGroupView {
     /// view carries the legacy binding, restated as a pair).
     pub pair: GroupPair,
     pub profiles: Vec<ScopedProfileView>,
+    /// This camera group's own IR-to-RGB affine registration, strictly scoped
+    /// to this physical camera pair (ADR-0024).
+    pub ir_to_rgb_registration: Option<crate::calib::IrToRgbRegistration>,
 }
 
 impl CameraGroupView {
@@ -184,6 +187,7 @@ impl CameraGroupView {
                 })
                 .collect(),
             camera_binding: Some(self.pair.clone()),
+            ir_to_rgb_registration: self.ir_to_rgb_registration.clone(),
             ..Enrollment::default()
         }
     }
@@ -254,6 +258,7 @@ impl CameraScopedViews {
                     ir_calibs: profile.ir_calibs.clone(),
                 })
                 .collect(),
+            ir_to_rgb_registration: primary.ir_to_rgb_registration.clone(),
         }];
         let mut secondary_active = false;
         if let Some(store) = secondary {
@@ -275,6 +280,7 @@ impl CameraScopedViews {
                                 ir_calibs: scans.ir_calibs.clone(),
                             })
                             .collect(),
+                        ir_to_rgb_registration: group.ir_to_rgb_registration.clone(),
                     });
                 }
             }
@@ -370,6 +376,7 @@ mod tests {
                         scan(0.54, 1.4, true),
                     ],
                 }],
+                ir_to_rgb_registration: None,
             }],
         }
     }
@@ -506,5 +513,70 @@ mod tests {
         let error = CameraScopedViews::compose(&enrollment, &bytes, Some(&secondary))
             .expect_err("duplicate ids refuse");
         assert!(error.to_string().contains("duplicate group id"));
+    }
+
+    #[test]
+    fn matching_enrollment_isolates_ir_to_rgb_registration_per_camera_group() {
+        let primary_reg = crate::calib::IrToRgbRegistration {
+            matrix: [1.0, 0.0, 0.05, 0.0, 1.0, -0.02],
+            point_pairs: 15,
+            rms_error: 0.01,
+        };
+        let desk_reg = crate::calib::IrToRgbRegistration {
+            matrix: [0.95, 0.01, -0.04, -0.01, 0.95, 0.03],
+            point_pairs: 20,
+            rms_error: 0.02,
+        };
+
+        let (mut enrollment, _) = primary();
+        enrollment.ir_to_rgb_registration = Some(primary_reg.clone());
+        let bytes = serde_json::to_vec(&enrollment).expect("serialize primary");
+
+        let mut secondary = secondary_for(&bytes);
+        secondary.groups[0].ir_to_rgb_registration = Some(desk_reg.clone());
+        secondary.groups.push(SecondaryGroup {
+            id: CameraGroupId::new("dock".into()).unwrap(),
+            pair: GroupPair::Ordinary {
+                rgb: Some("046d:085e".into()),
+                ir: Some("046d:085e".into()),
+            },
+            profiles: vec![SecondaryProfileScans {
+                ir_calibs: Default::default(),
+                profile: "main".into(),
+                scans: vec![scan(0.30, 1.6, true)],
+            }],
+            ir_to_rgb_registration: None,
+        });
+
+        let views =
+            CameraScopedViews::compose(&enrollment, &bytes, Some(&secondary)).expect("compose");
+
+        // Primary view carries only the primary registration.
+        assert_eq!(
+            views.group_views()[0].ir_to_rgb_registration,
+            Some(primary_reg.clone())
+        );
+        assert_eq!(
+            views.group_views()[0]
+                .matching_enrollment("alice")
+                .ir_to_rgb_registration,
+            Some(primary_reg)
+        );
+
+        // Desk secondary group carries only its own registration.
+        let desk = views.secondary_view("desk").expect("desk view");
+        assert_eq!(desk.ir_to_rgb_registration, Some(desk_reg.clone()));
+        assert_eq!(
+            desk.matching_enrollment("alice").ir_to_rgb_registration,
+            Some(desk_reg)
+        );
+
+        // Dock secondary group without registration never borrows primary or desk.
+        let dock = views.secondary_view("dock").expect("dock view");
+        assert!(dock.ir_to_rgb_registration.is_none());
+        assert!(dock
+            .matching_enrollment("alice")
+            .ir_to_rgb_registration
+            .is_none());
     }
 }

@@ -337,6 +337,7 @@ impl Rig {
                         profile: "fixture".into(),
                         scans: scans.clone(),
                     }],
+                    ir_to_rgb_registration: None,
                 })
                 .collect(),
         };

@@ -785,6 +785,7 @@ fn publish_camera_group_preparing_with(
         id: derived,
         pair: pair.clone(),
         profiles: vec![profile.clone()],
+        ir_to_rgb_registration: None,
     });
     ensure_not_consumed(authorization, next.generation, None)
         .map_err(|error| irlume_common::Error::Policy(error.to_string()))?;
@@ -13619,6 +13620,7 @@ mod tests {
             loaded_for: None,
             require_eyes_open: false,
             camera_binding: None,
+            ir_to_rgb_registration: None,
             closure_calibration: None,
             profiles: vec![
                 FaceProfile {
@@ -17193,6 +17195,7 @@ mod engine_tests {
                 profile: "main".into(),
                 scans: Vec::new(),
             }],
+            ir_to_rgb_registration: None,
         };
         let authorized_against = b"primary v1".to_vec();
         let mut store = SecondaryStore {
@@ -19370,6 +19373,7 @@ mod engine_tests {
                 loaded_for: None,
                 require_eyes_open: false,
                 camera_binding: None,
+                ir_to_rgb_registration: None,
                 closure_calibration: None,
                 profiles: vec![FaceProfile {
                     ir_calib: None,

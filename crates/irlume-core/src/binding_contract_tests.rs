@@ -75,6 +75,7 @@ fn secondary(pair: GroupPair, primary: &[u8]) -> SecondaryStore {
                 }],
                 ir_calibs: Default::default(),
             }],
+            ir_to_rgb_registration: None,
         }],
     }
 }

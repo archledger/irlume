@@ -2468,6 +2468,7 @@ fn automatic_account_primary_is_selected_instead_of_standing_pair_before_open() 
                 scans: enrollment.profiles[0].scans.clone(),
                 ir_calibs: Default::default(),
             }],
+            ir_to_rgb_registration: None,
         }],
     };
     std::fs::create_dir_all(secondary_path.parent().unwrap()).unwrap();

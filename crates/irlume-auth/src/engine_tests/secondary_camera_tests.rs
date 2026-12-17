@@ -165,6 +165,7 @@ fn desk_store(
                 profile: profile.into(),
                 scans,
             }],
+            ir_to_rgb_registration: None,
         }],
     }
 }
@@ -1151,6 +1152,7 @@ fn publish_camera_group_distinguishes_split_locations_and_ordinary_aliases() {
             id: CameraGroupId::new("cam-046d-desk".into()).unwrap(),
             pair: ordinary.clone(),
             profiles: vec![desk_profile_payload()],
+            ir_to_rgb_registration: None,
         }],
     };
     save_secondary(&secondary_store_path("pad-contract"), &store).expect("save ordinary alias");
@@ -1324,6 +1326,7 @@ fn publish_camera_group_refuses_wrong_scope_or_taken_pair() {
             id: CameraGroupId::new("cam-046d-desk".into()).unwrap(),
             pair: pair.clone(),
             profiles: vec![desk_profile_payload()],
+            ir_to_rgb_registration: None,
         }],
     };
     save_secondary(&secondary_store_path("pad-contract"), &occupied).expect("save");

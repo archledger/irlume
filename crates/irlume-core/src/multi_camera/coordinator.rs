@@ -1379,6 +1379,7 @@ mod integration {
                         profile: "main".into(),
                         scans: vec![scan(0.5), scan(0.52), scan(0.54)],
                     }],
+                    ir_to_rgb_registration: None,
                 }],
             };
             let digest = store.primary_snapshot_sha256.clone();
@@ -1431,6 +1432,7 @@ mod integration {
                     profile: "main".into(),
                     scans: vec![scan(0.5), scan(0.52), scan(0.54)],
                 }],
+                ir_to_rgb_registration: None,
             }],
         };
         super::super::save_secondary_with_key(&secondary_path, &store, secondary_key)
@@ -1669,6 +1671,7 @@ mod integration {
                     profile: "Face Profile 1".into(),
                     scans: vec![scan(0.5), scan(0.52), scan(0.54)],
                 }],
+                ir_to_rgb_registration: None,
             }],
         };
         publish_with_intent_key(&rig.secondary_path(), &store, &digest, None).expect("publish");
@@ -1709,6 +1712,7 @@ mod integration {
                     profile: "main".into(),
                     scans: vec![scan(0.5)],
                 }],
+                ir_to_rgb_registration: None,
             }],
         };
         publish_with_intent_key(&rig.secondary_path(), &store, &digest, None).expect("publish");

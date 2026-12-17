@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Cameras: the read-only V4L2/sysfs census document rendered as grouped
-// physical-device cards (paired RGB + IR nodes sharing a passive USB ID group
-// together; unpaired and MIPI entries render individually) with plain-text
-// wrapping evidence chips. Picking the pair happens in the TUI.
+// Cameras: the read-only V4L2/sysfs census document rendered as device cards
+// (an unambiguous single RGB + IR pair sharing a passive USB ID groups into
+// one card; duplicate models, unpaired, and MIPI entries stay separate) with
+// plain-text wrapping evidence chips. Picking the pair happens in the TUI.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -37,37 +37,10 @@ KCMUtils.SimpleKCM {
     readonly property var asides: root.entries.filter(entry => L.censusIsAside(entry || {}))
     readonly property string listingError: L.text(root.censusData.listing_error)
 
-    // Group paired USB camera nodes sharing the same passive USB ID into one
-    // physical-device card while keeping model order intact.
-    readonly property var deviceGroups: {
-        const groups = [];
-        const byUsb = {};
-        for (let i = 0; i < root.devices.length; ++i) {
-            const entry = root.devices[i] || {};
-            const usbId = L.censusUsbId(entry);
-            if (entry.paired === true && usbId.length > 0) {
-                if (!(usbId in byUsb)) {
-                    const g = {
-                        title: L.censusLocation(entry) || "Camera device",
-                        usbId: usbId,
-                        paired: true,
-                        items: []
-                    };
-                    byUsb[usbId] = g;
-                    groups.push(g);
-                }
-                byUsb[usbId].items.push(entry);
-            } else {
-                groups.push({
-                    title: L.censusLocation(entry) || (L.text(entry.node).length > 0 ? "Camera device" : "Camera hardware"),
-                    usbId: usbId,
-                    paired: entry.paired === true,
-                    items: [entry]
-                });
-            }
-        }
-        return groups;
-    }
+    // Group paired USB camera nodes only when a single unambiguous RGB + IR
+    // pair shares that VID:PID and location; keep ambiguous multi-camera
+    // entries separate so distinct devices never share a card or verdict.
+    readonly property var deviceGroups: L.groupCensusDevices(root.devices)
 
     // "/dev/video1, /dev/video3 (metadata interfaces, not cameras)", one
     // group per class.
@@ -329,7 +302,7 @@ KCMUtils.SimpleKCM {
                             }
 
                             StatusBadge {
-                                visible: groupCard.group.paired === true
+                                visible: groupCard.group.paired === true && (groupCard.group.items || []).length === 2
                                 text: "RGB + IR pair"
                                 level: "info"
                                 maxWidth: groupCard.innerRoom

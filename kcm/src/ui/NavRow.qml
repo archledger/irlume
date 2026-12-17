@@ -30,7 +30,9 @@ Controls.ItemDelegate {
     rightPadding: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
 
     Accessible.name: nav.title
-    Accessible.description: nav.subtitle
+    Accessible.description: nav.trailingBadge.length > 0
+        ? (nav.subtitle.length > 0 ? (nav.subtitle + ". " + nav.trailingBadge) : nav.trailingBadge)
+        : nav.subtitle
 
     Keys.onReturnPressed: nav.clicked()
     Keys.onEnterPressed: nav.clicked()

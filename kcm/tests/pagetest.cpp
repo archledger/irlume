@@ -22,6 +22,7 @@
 #include <KQuickConfigModuleLoader>
 
 #include <QAbstractItemModel>
+#include <QAccessible>
 #include <QApplication>
 #include <QClipboard>
 #include <QDir>
@@ -272,6 +273,19 @@ struct Ctx {
         }
         check(found, QStringLiteral("%1 shows \"%2\"").arg(name, expected));
     }
+    // Some item inside the named one shows text containing `needle`.
+    void showsTextContaining(const QString &name, const QString &needle) const
+    {
+        const QQuickItem *target = item(name);
+        bool found = false;
+        if (target != nullptr) {
+            const auto items = allItems(const_cast<QQuickItem *>(target));
+            for (const QQuickItem *inner : items) {
+                found = found || (shown(inner) && textOf(inner).contains(needle));
+            }
+        }
+        check(found, QStringLiteral("%1 contains \"%2\"").arg(name, needle));
+    }
     // No item on the page shows text containing `needle`.
     void nowhere(const QString &needle) const
     {
@@ -425,6 +439,9 @@ void checkOverview(const Ctx &c)
     c.outsideContent(QStringLiteral("footerRefresh"));
     if (c.set == QLatin1String("real")) {
         c.level(QStringLiteral("readinessCard"), QStringLiteral("good"));
+        c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Face sensors are ready"));
+        c.showsTextContaining(QStringLiteral("readinessCard"), QStringLiteral("Login & apps"));
+        c.nowhere(QStringLiteral("Face authentication is ready"));
         for (const QString &row : coreRows) {
             c.level(row, QStringLiteral("good"));
         }
@@ -438,8 +455,22 @@ void checkOverview(const Ctx &c)
         c.visible(QStringLiteral("navCameras"));
         c.visible(QStringLiteral("navDiagnostics"));
         c.visible(QStringLiteral("navSettings"));
+        if (QAccessibleInterface *settingsAcc = QAccessible::queryAccessibleInterface(c.item(QStringLiteral("navSettings")))) {
+            check(settingsAcc->text(QAccessible::Description).contains(QLatin1String("Terminal")),
+                  QStringLiteral("navSettings accessible description announces the Terminal badge"));
+        } else {
+            check(false, QStringLiteral("navSettings exposes an accessible interface"));
+        }
+        if (QAccessibleInterface *loginAcc = QAccessible::queryAccessibleInterface(c.item(QStringLiteral("navLogin")))) {
+            check(loginAcc->text(QAccessible::Description)
+                      == QLatin1String("Display manager, lock screen, sudo, and app prompts"),
+                  QStringLiteral("chevron-only NavRow keeps subtitle-only accessible description"));
+        } else {
+            check(false, QStringLiteral("navLogin exposes an accessible interface"));
+        }
     } else if (c.set == QLatin1String("unreachable")) {
         c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
+        c.showsTextContaining(QStringLiteral("readinessCard"), QStringLiteral("Face login is unavailable"));
         c.level(QStringLiteral("daemonRow"), QStringLiteral("problem"));
         c.level(QStringLiteral("sensorsRow"), QStringLiteral("unknown"));
         c.textContains(QStringLiteral("sensorsRow"), QStringLiteral("not checked (daemon not reachable)"));
@@ -452,11 +483,21 @@ void checkOverview(const Ctx &c)
         c.nowhere(QStringLiteral("not reachable"));
     } else if (c.set == QLatin1String("access-denied")) {
         c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
+        c.showsTextContaining(QStringLiteral("readinessCard"), QStringLiteral("denied access"));
+        c.nowhere(QStringLiteral("Face login is unavailable"));
         c.level(QStringLiteral("daemonRow"), QStringLiteral("problem"));
         c.textContains(QStringLiteral("sensorsRow"), QStringLiteral("(daemon not reachable from this account)"));
     } else if (c.set == QLatin1String("edge")) {
-        // edge/status.json has encrypted templates with key_present: false.
-        c.level(QStringLiteral("readinessCard"), QStringLiteral("problem"));
+        // edge/status.json is fingerprint-only with no reader found and a missing
+        // face template key: the hero leads with the missing fingerprint reader
+        // while keeping the missing template key flagged on its own row.
+        c.level(QStringLiteral("readinessCard"), QStringLiteral("attention"));
+        c.showsText(QStringLiteral("readinessCard"), QStringLiteral("Fingerprint sign-in needs a reader"));
+        c.textContains(QStringLiteral("readinessPrimaryButton"), QStringLiteral("Open preferences"));
+        check(c.page->property("readiness").toMap().value(QStringLiteral("primaryTarget")).toString()
+                  == QLatin1String("settings"),
+              QStringLiteral("edge fingerprint-only hero targets settings"));
+        c.level(QStringLiteral("templatesRow"), QStringLiteral("problem"));
         c.textContains(QStringLiteral("recoveryButton"), QStringLiteral("Set recovery passphrase"));
         // Fingerprint is the sign-in method and no reader was found: no
         // biometric path is left, which is not mere information.
@@ -562,16 +603,28 @@ void checkDiagnostics(const Ctx &c)
         c.visible(QStringLiteral("check-tpm"));
         QMetaObject::invokeMethod(c.page, "toggleCheck", Q_ARG(QVariant, QStringLiteral("tpm")), Q_ARG(QVariant, false));
         waitLayoutStable(c.page);
-        c.visible(QStringLiteral("copyId-tpm"));
-        QMetaObject::invokeMethod(c.page, "copyCheckId", Q_ARG(QVariant, QStringLiteral("tpm")));
+        QQuickItem *copyIdBtn = c.item(QStringLiteral("copyId-tpm"));
+        check(shown(copyIdBtn) && copyIdBtn->isEnabled(),
+              QStringLiteral("copyId-tpm button is visible and enabled"));
+        if (copyIdBtn != nullptr) {
+            check(QMetaObject::invokeMethod(copyIdBtn, "clicked"),
+                  QStringLiteral("copyId-tpm button activates cleanly"));
+        }
         check(c.module->property("lastCopied").toString() == QLatin1String("tpm"),
-              QStringLiteral("copyCheckId copies the raw check id"));
-        QMetaObject::invokeMethod(c.page, "copySummary");
+              QStringLiteral("copyId-tpm button copies the raw check id"));
+        QQuickItem *copySummaryBtn = c.item(QStringLiteral("footerSecondaryAction"));
+        check(shown(copySummaryBtn) && copySummaryBtn->isEnabled(),
+              QStringLiteral("footerSecondaryAction button is visible and enabled"));
+        if (copySummaryBtn != nullptr) {
+            check(QMetaObject::invokeMethod(copySummaryBtn, "clicked"),
+                  QStringLiteral("footerSecondaryAction button activates cleanly"));
+        }
         const QString copiedSummary = c.module->property("lastCopied").toString();
         check(copiedSummary.contains(QLatin1String("[WARN] install-hygiene"))
                   && copiedSummary.contains(QLatin1String("Passing: 21, Informational: 7"))
-                  && !copiedSummary.contains(QLatin1String("Permission denied")),
-              QStringLiteral("copySummary copies a share-safe diagnostics summary"));
+                  && !copiedSummary.contains(QLatin1String("Permission denied"))
+                  && !copiedSummary.contains(QLatin1String("/usr/")),
+              QStringLiteral("footer Copy summary button copies a check-ID-only share-safe diagnostics summary"));
     } else if (c.set == QLatin1String("edge")) {
         check(sections.first() == QLatin1String("Failing (1)") && sections.last() == QLatin1String("Other (1)"),
               QStringLiteral("failing first, unknown states last (%1)").arg(sections.join(QStringLiteral(", "))));
@@ -890,7 +943,8 @@ int main(int argc, char **argv)
             "import \"qrc:/kcm/kcm_irlume/labels.js\" as L\n"
             "QtObject {\n"
             "    property ListModel sampleModel: ListModel {\n"
-            "        ListElement { checkId: \"templates\"; checkState: \"fail\"; shown: \"line1\\n[WARN] forged\" }\n"
+            "        ListElement { checkId: \"tflite-runtime\"; checkState: \"fail\"; shown: \"failed to load /home/alice/private/bad.so: cannot open shared object file\" }\n"
+            "        ListElement { checkId: \"templates\\nforged\"; checkState: \"fail\"; shown: \"line1\\n[WARN] forged\" }\n"
             "        ListElement { checkId: \"emitter-undo-pending\"; checkState: \"unknown\"; shown: \"/var/lib/irlume/ir-emitter-journal: Permission denied (os error 13)\" }\n"
             "        ListElement { checkId: \"tpm\"; checkState: \"PASS \"; shown: \"ok\" }\n"
             "        ListElement { checkId: \"platform\"; checkState: \"info\"; shown: \"Fedora-family\" }\n"
@@ -904,12 +958,26 @@ int main(int argc, char **argv)
             "    readonly property string locInternal: L.censusLocation({evidence: [\"USB 3277:0059\", \"internal\"]})\n"
             "    readonly property string locExternal: L.censusLocation({evidence: [\"external\"]})\n"
             "    readonly property string locNull: L.censusLocation(undefined)\n"
+            "    readonly property var singlePairGroups: L.groupCensusDevices([\n"
+            "        {node: \"/dev/video0\", \"class\": \"uvc_rgb\", paired: true, evidence: [\"USB 3277:0059\", \"internal\"]},\n"
+            "        {node: \"/dev/video2\", \"class\": \"uvc_ir\", paired: true, evidence: [\"USB 3277:0059\", \"internal\"]}\n"
+            "    ])\n"
+            "    readonly property var duplicateModelGroups: L.groupCensusDevices([\n"
+            "        {node: \"/dev/video0\", \"class\": \"uvc_rgb\", paired: true, privacy_engaged: true, verdict: \"supported\", evidence: [\"USB 046d:085e\", \"external\"]},\n"
+            "        {node: \"/dev/video2\", \"class\": \"uvc_ir\", paired: true, verdict: \"supported\", evidence: [\"USB 046d:085e\", \"external\"]},\n"
+            "        {node: \"/dev/video4\", \"class\": \"uvc_rgb\", paired: true, verdict: \"broken\", evidence: [\"USB 046d:085e\", \"external\"]},\n"
+            "        {node: \"/dev/video6\", \"class\": \"uvc_ir\", paired: true, verdict: \"supported\", evidence: [\"USB 046d:085e\", \"external\"]}\n"
+            "    ])\n"
+            "    readonly property var splitLocationGroups: L.groupCensusDevices([\n"
+            "        {node: \"/dev/video0\", \"class\": \"uvc_rgb\", paired: true, evidence: [\"USB 1234:5678\", \"internal\"]},\n"
+            "        {node: \"/dev/video2\", \"class\": \"uvc_ir\", paired: true, evidence: [\"USB 1234:5678\", \"external\"]}\n"
+            "    ])\n"
             "    readonly property string summaryFromModel: L.formatDiagnosticsSummary(\" 0.17.1\\n\", sampleModel)\n"
             "    readonly property string summaryFromArray: L.formatDiagnosticsSummary(\"   \", [\n"
             "        null,\n"
             "        undefined,\n"
             "        \"bad-entry\",\n"
-            "        {checkId: \"install-hygiene\", checkState: \"warn\", shown: \"extra binary\"}\n"
+            "        {checkId: \"install-hygiene\", checkState: \"warn\", shown: \"extra binary at /home/bob/bin/irlume\"}\n"
             "    ])\n"
             "}\n"),
             QUrl(QStringLiteral("qrc:/kcm/kcm_irlume/labels_test.qml")));
@@ -934,22 +1002,40 @@ int main(int argc, char **argv)
                   QStringLiteral("censusLocation identifies external cameras"));
             check(probe->property("locNull").toString().isEmpty(),
                   QStringLiteral("censusLocation handles undefined cleanly"));
+            const QVariantList singlePair = probe->property("singlePairGroups").toList();
+            check(singlePair.size() == 1
+                      && singlePair.first().toMap().value(QStringLiteral("paired")).toBool()
+                      && singlePair.first().toMap().value(QStringLiteral("items")).toList().size() == 2,
+                  QStringLiteral("groupCensusDevices combines an unambiguous single RGB+IR VID:PID pair"));
+            const QVariantList dupModel = probe->property("duplicateModelGroups").toList();
+            check(dupModel.size() == 4
+                      && !dupModel.first().toMap().value(QStringLiteral("paired")).toBool()
+                      && dupModel.first().toMap().value(QStringLiteral("items")).toList().size() == 1,
+                  QStringLiteral("groupCensusDevices keeps two cameras sharing a VID:PID as separate cards"));
+            const QVariantList splitLoc = probe->property("splitLocationGroups").toList();
+            check(splitLoc.size() == 2,
+                  QStringLiteral("groupCensusDevices keeps mismatched-location entries with the same VID:PID separate"));
             const QString summary = probe->property("summaryFromModel").toString();
             check(summary.startsWith(QLatin1String("irlume 0.17.1 diagnostics summary\n")),
                   QStringLiteral("formatDiagnosticsSummary trims engine version and reads ListModel"));
-            check(summary.contains(QLatin1String("[FAIL] templates: line1 [WARN] forged\n")),
-                  QStringLiteral("formatDiagnosticsSummary collapses embedded newlines to single lines"));
-            check(summary.contains(QLatin1String("[UNKNOWN] emitter-undo-pending: Checked only with administrator rights")),
-                  QStringLiteral("formatDiagnosticsSummary redacts raw root-only check detail as defense in depth"));
+            check(summary.contains(QLatin1String("[FAIL] tflite-runtime\n")),
+                  QStringLiteral("formatDiagnosticsSummary keeps check state and ID"));
+            check(!summary.contains(QLatin1String("/home/alice/private/bad.so"))
+                      && !summary.contains(QLatin1String("alice")),
+                  QStringLiteral("formatDiagnosticsSummary keeps local override paths out of copied summary"));
+            check(summary.contains(QLatin1String("[FAIL] templates forged\n")),
+                  QStringLiteral("formatDiagnosticsSummary collapses embedded newlines in check IDs"));
+            check(summary.contains(QLatin1String("[UNKNOWN] emitter-undo-pending\n")),
+                  QStringLiteral("formatDiagnosticsSummary reports root-only check state and ID without detail"));
             check(!summary.contains(QLatin1String("Permission denied")),
-                  QStringLiteral("formatDiagnosticsSummary strips raw permission errors even from unsanitized input"));
+                  QStringLiteral("formatDiagnosticsSummary strips raw permission errors"));
             check(!summary.contains(QLatin1String("Fedora-family")) && !summary.contains(QLatin1String("[PASS]")),
                   QStringLiteral("formatDiagnosticsSummary normalizes state case and collapses pass/info rows"));
             check(summary.endsWith(QLatin1String("Passing: 1, Informational: 1")),
                   QStringLiteral("formatDiagnosticsSummary ends with accurate pass/info counts"));
             const QString arrSummary = probe->property("summaryFromArray").toString();
-            check(arrSummary == QLatin1String("irlume diagnostics summary\n[WARN] install-hygiene: extra binary\nPassing: 0, Informational: 0"),
-                  QStringLiteral("formatDiagnosticsSummary skips null/invalid array items and trims blank version"));
+            check(arrSummary == QLatin1String("irlume diagnostics summary\n[WARN] install-hygiene\nPassing: 0, Informational: 0"),
+                  QStringLiteral("formatDiagnosticsSummary omits arbitrary details, skips invalid items, and trims blank version"));
         }
     }
     // Exercise the production IrlumeKcm::copyToClipboard() directly on the real

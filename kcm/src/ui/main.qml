@@ -187,34 +187,22 @@ KCMUtils.SimpleKCM {
                     secondaryText: "", secondaryTarget: "", secondaryNav: ""};
         }
         const hasDiag = root.caps.indexOf("doctor-json") >= 0;
+        const hasLogin = root.caps.indexOf("login-status-json") >= 0;
         if (s.daemon === "unreachable" || s.daemon === "access-denied") {
             return {
                 level: L.PROBLEM,
                 title: s.daemon === "access-denied"
                     ? "This account cannot reach the irlume daemon"
                     : "The irlume daemon is not reachable",
-                detail: "Face login is unavailable; your password still works.",
+                detail: s.daemon === "access-denied"
+                    ? "This account was denied access to the daemon status socket; daemon health was not determined. Your password still works."
+                    : "Face login is unavailable; your password still works.",
                 primaryText: hasDiag ? "Inspect diagnostics" : "Open irlume",
                 primaryTarget: hasDiag ? "" : "diagnostics",
                 primaryNav: hasDiag ? "DiagnosticsPage.qml" : "",
                 secondaryText: hasDiag ? "Open irlume" : "",
                 secondaryTarget: hasDiag ? "diagnostics" : "",
                 secondaryNav: ""
-            };
-        }
-        if (root.templateKeyMissing) {
-            return {
-                level: L.PROBLEM,
-                title: "Face templates cannot be unlocked",
-                detail: root.passphraseSet
-                    ? "The sealed template key is missing. Restore it with your recovery passphrase. Your password still works."
-                    : "The sealed template key is missing and no recovery passphrase is set. Enroll again in irlume. Your password still works.",
-                primaryText: root.passphraseSet ? "Restore in irlume" : "Enroll face",
-                primaryTarget: root.passphraseSet ? "recovery" : "faces",
-                primaryNav: "",
-                secondaryText: hasDiag ? "Inspect diagnostics" : "",
-                secondaryTarget: "",
-                secondaryNav: hasDiag ? "DiagnosticsPage.qml" : ""
             };
         }
         if (s.daemon === "starting") {
@@ -227,32 +215,6 @@ KCMUtils.SimpleKCM {
                 primaryNav: "",
                 secondaryText: "",
                 secondaryTarget: "",
-                secondaryNav: ""
-            };
-        }
-        if (s.face_disabled !== true && root.sensorsRow.level === L.PROBLEM) {
-            return {
-                level: L.PROBLEM,
-                title: "No supported face camera classified",
-                detail: "Pick or inspect cameras in irlume. Your password still works.",
-                primaryText: "Choose cameras",
-                primaryTarget: "cameras",
-                primaryNav: "",
-                secondaryText: root.caps.indexOf("camera-census") >= 0 ? "Inspect cameras" : "",
-                secondaryTarget: "",
-                secondaryNav: root.caps.indexOf("camera-census") >= 0 ? "CamerasPage.qml" : ""
-            };
-        }
-        if (s.face_disabled !== true && root.enrollmentRow.level === L.ATTENTION) {
-            return {
-                level: L.ATTENTION,
-                title: "Finish setup: enroll your face",
-                detail: "Enroll your face in irlume, then wire your login and lock screens. Your password always remains available.",
-                primaryText: "Enroll face in irlume",
-                primaryTarget: "faces",
-                primaryNav: "",
-                secondaryText: "Open setup",
-                secondaryTarget: "overview",
                 secondaryNav: ""
             };
         }
@@ -270,8 +232,8 @@ KCMUtils.SimpleKCM {
                     secondaryNav: ""
                 };
             }
-            return root.fingerprintRow.level === L.ATTENTION
-                ? {
+            if (root.fingerprintRow.level === L.ATTENTION) {
+                return {
                     level: L.ATTENTION,
                     title: "Fingerprint sign-in needs a reader",
                     detail: "No fingerprint reader was found while the sign-in method is set to fingerprint only.",
@@ -281,18 +243,75 @@ KCMUtils.SimpleKCM {
                     secondaryText: "",
                     secondaryTarget: "",
                     secondaryNav: ""
-                }
-                : {
-                    level: L.GOOD,
-                    title: "Fingerprint sign-in configured",
-                    detail: "Face sensors are disabled by the active sign-in method. Your password always remains available.",
-                    primaryText: "Open irlume",
-                    primaryTarget: "overview",
-                    primaryNav: "",
-                    secondaryText: "Login & apps",
-                    secondaryTarget: "login",
-                    secondaryNav: ""
                 };
+            }
+            if (root.templateKeyMissing) {
+                return {
+                    level: L.PROBLEM,
+                    title: "Stored face templates cannot be unlocked",
+                    detail: root.passphraseSet
+                        ? "Fingerprint sign-in is active, but the sealed face template key is missing. Restore it with your recovery passphrase or open preferences. Your password still works."
+                        : "Fingerprint sign-in is active, but the sealed face template key is missing and no recovery passphrase is set. Open preferences or enroll again if you switch back to face login. Your password still works.",
+                    primaryText: root.passphraseSet ? "Restore in irlume" : "Open preferences",
+                    primaryTarget: root.passphraseSet ? "recovery" : "settings",
+                    primaryNav: "",
+                    secondaryText: hasDiag ? "Inspect diagnostics" : "",
+                    secondaryTarget: "",
+                    secondaryNav: hasDiag ? "DiagnosticsPage.qml" : ""
+                };
+            }
+            return {
+                level: L.GOOD,
+                title: "Fingerprint sign-in configured",
+                detail: "Face sensors are disabled by the active sign-in method. Check Login & apps to verify login wiring. Your password always remains available.",
+                primaryText: "Open irlume",
+                primaryTarget: "overview",
+                primaryNav: "",
+                secondaryText: "Login & apps",
+                secondaryTarget: hasLogin ? "" : "login",
+                secondaryNav: hasLogin ? "LoginPage.qml" : ""
+            };
+        }
+        if (root.templateKeyMissing) {
+            return {
+                level: L.PROBLEM,
+                title: "Face templates cannot be unlocked",
+                detail: root.passphraseSet
+                    ? "The sealed template key is missing. Restore it with your recovery passphrase. Your password still works."
+                    : "The sealed template key is missing and no recovery passphrase is set. Enroll again in irlume. Your password still works.",
+                primaryText: root.passphraseSet ? "Restore in irlume" : "Enroll face",
+                primaryTarget: root.passphraseSet ? "recovery" : "faces",
+                primaryNav: "",
+                secondaryText: hasDiag ? "Inspect diagnostics" : "",
+                secondaryTarget: "",
+                secondaryNav: hasDiag ? "DiagnosticsPage.qml" : ""
+            };
+        }
+        if (root.sensorsRow.level === L.PROBLEM) {
+            return {
+                level: L.PROBLEM,
+                title: "No supported face camera classified",
+                detail: "Pick or inspect cameras in irlume. Your password still works.",
+                primaryText: "Choose cameras",
+                primaryTarget: "cameras",
+                primaryNav: "",
+                secondaryText: root.caps.indexOf("camera-census") >= 0 ? "Inspect cameras" : "",
+                secondaryTarget: "",
+                secondaryNav: root.caps.indexOf("camera-census") >= 0 ? "CamerasPage.qml" : ""
+            };
+        }
+        if (root.enrollmentRow.level === L.ATTENTION) {
+            return {
+                level: L.ATTENTION,
+                title: "Finish setup: enroll your face",
+                detail: "Enroll your face in irlume, then wire your login and lock screens. Your password always remains available.",
+                primaryText: "Enroll face in irlume",
+                primaryTarget: "faces",
+                primaryNav: "",
+                secondaryText: "Open setup",
+                secondaryTarget: "overview",
+                secondaryNav: ""
+            };
         }
         if (root.daemonRow.level === L.UNKNOWN || root.enrollmentRow.level === L.UNKNOWN
                 || root.sensorsRow.level === L.UNKNOWN || root.templatesRow.level === L.UNKNOWN
@@ -324,20 +343,20 @@ KCMUtils.SimpleKCM {
                 primaryTarget: root.recoveryRow.level === L.ATTENTION ? "recovery" : "overview",
                 primaryNav: "",
                 secondaryText: "Login & apps",
-                secondaryTarget: "login",
-                secondaryNav: ""
+                secondaryTarget: hasLogin ? "" : "login",
+                secondaryNav: hasLogin ? "LoginPage.qml" : ""
             };
         }
         return {
             level: L.GOOD,
-            title: "Face authentication is ready",
-            detail: root.sensorsRow.value + " active. Your password always remains available.",
+            title: "Face sensors are ready",
+            detail: root.sensorsRow.value + " active. Check Login & apps to verify login wiring. Your password always remains available.",
             primaryText: "Open irlume",
             primaryTarget: "overview",
             primaryNav: "",
             secondaryText: "Login & apps",
-            secondaryTarget: "login",
-            secondaryNav: ""
+            secondaryTarget: hasLogin ? "" : "login",
+            secondaryNav: hasLogin ? "LoginPage.qml" : ""
         };
     }
 
@@ -529,7 +548,8 @@ KCMUtils.SimpleKCM {
                             visible: root.readiness.secondaryText.length > 0
                             text: root.readiness.secondaryText
                             icon.name: root.readiness.secondaryNav === "CamerasPage.qml" ? "camera-video"
-                                : (root.readiness.secondaryNav.length > 0 ? "tools-report-bug" : "utilities-terminal")
+                                : (root.readiness.secondaryNav === "LoginPage.qml" ? "preferences-system-users"
+                                    : (root.readiness.secondaryNav.length > 0 ? "tools-report-bug" : "utilities-terminal"))
                             onClicked: {
                                 if (root.readiness.secondaryNav.length > 0) {
                                     kcm.push(root.readiness.secondaryNav);

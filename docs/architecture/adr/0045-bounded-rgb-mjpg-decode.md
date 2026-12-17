@@ -125,12 +125,15 @@ ADR-0007 and ADR-0023 is deferred to Phase 2 and requires:
 3. Context-bound ADR-0007 qualification binding the exact negotiated `MJPG`
    contract before authorizing concurrent capture.
 
-### 5. MJPG-only IR remains out of scope
+### 5. MJPG-only IR remains out of scope (amended 2026-12-17 for opt-in IR Phase A lab capture)
 
-`IR_CANDIDATES` does not include `MJPG`. MJPG-only IR endpoints remain refused
-until upstream Linux `uvcvideo` maps `KSDATAFORMAT_SUBTYPE_MJPG_IR` and
-recorded hardware evidence establishes a measurable IR exposure and clipping
-ceiling under ADR-0031 §4.
+In the initial Phase 1 design, `IR_CANDIDATES` did not include `MJPG` and
+MJPG-only IR endpoints remained refused until upstream Linux `uvcvideo` maps
+`KSDATAFORMAT_SUBTYPE_MJPG_IR` and recorded hardware evidence establishes a
+measurable IR exposure and clipping ceiling under ADR-0031 §4. See the
+2026-12-17 amendment below for the default-off IR Phase A lab capture gate
+(`IRLUME_IR_MJPG=1`), which preserves fail-closed credential refusal until IR
+Phase B hardware PAD and exposure-ceiling qualification completes.
 
 ### 6. Continuous fuzzing
 
@@ -200,3 +203,33 @@ device measurements:
    `RuntimePairContract` validation, and delivered-rate floors. Per-camera
    `cameras.d/` entries remain gated on recorded `--concurrent --compare-formats`
    and RGB PAD stability evidence per section 4 above.
+
+## Amendment 2026-12-17: Opt-in IR MJPG lab capture gate (IR Phase A / IR Phase B)
+
+To enable safe hardware evidence collection on MJPEG-delivering infrared
+sensors without weakening default camera classification or credential release,
+section 5 is amended into two explicitly named IR phases (distinct from the
+RGB USB 2.0 Phase 2 concurrency work in section 4 and the 2026-12-16
+amendment):
+
+1. **IR Phase A (default-off lab capture gate, `IRLUME_IR_MJPG=1`):**
+   - `IR_CANDIDATES` appends `IrPixel::MjpgLuma` at lowest priority after
+     `YUYV`, decoded through bounded pure-Rust `mjpg_to_luma()` under the same
+     safe `zune-jpeg` options, pixel/byte caps, and `mjpg_decode` fuzz target
+     as RGB `MJPG`.
+   - With `IRLUME_IR_MJPG` unset or falsy (default), `IrPixel::MjpgLuma` is
+     never selected and `[MJPG]`-only nodes behave identically to Phase 1.
+   - With `IRLUME_IR_MJPG=1`, `IrPixel::MjpgLuma` is selectable in two cases:
+     (a) `[MJPG]`-only nodes passively attested via USB descriptors (single-VS
+     `KSDATAFORMAT_SUBTYPE_MJPG_IR` without overlapping ordinary non-IR `MJPG`,
+     or ADR-0031 §1 MS-XU `0x06` without colour Processing Unit controls)
+     synchronized across `classify_node`, `census`, `lease`, and fd-bound
+     negotiation, and (b) `GREY`/`MJPG` IR nodes falling back to `MJPG` when
+     higher-priority grey formats are rejected by the driver.
+   - `clipping_white_level(IrPixel::MjpgLuma, _)` returns `None`, so
+     credential release remains refused as `exposure_refusal` (exposure
+     unmeasurable) throughout IR Phase A.
+2. **IR Phase B (deferred, requires hardware evidence):**
+   - Authorizing credential release or default enablement for `MJPG` IR
+     requires recorded hardware PAD stability evidence and a measurable
+     exposure and clipping ceiling under ADR-0031 §4.

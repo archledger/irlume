@@ -5570,10 +5570,11 @@ pub(crate) fn offers_only_mjpg_ir_container(fourccs: &[[u8; 4]]) -> bool {
 /// Whether lab-gated MJPEG IR decoding and `[MJPG]`-only IR attestation are
 /// enabled (`IRLUME_IR_MJPG=1`, OFF by default).
 ///
-/// Phase 2A permits diagnostic and lab capture testing of MJPEG-delivered IR
-/// streams while keeping [`clipping_white_level`] at `None` for
-/// [`IrPixel::MjpgLuma`] so credential release still fails closed as exposure
-/// unmeasurable until Phase 2B hardware PAD qualification.
+/// IR Phase A (ADR-0045 §5, amended 2026-12-17) permits diagnostic and lab
+/// capture testing of MJPEG-delivered IR streams while keeping
+/// [`clipping_white_level`] at `None` for [`IrPixel::MjpgLuma`] so credential
+/// release still fails closed as exposure unmeasurable until IR Phase B
+/// hardware PAD and exposure-ceiling qualification.
 pub(crate) fn ir_mjpg_enabled() -> bool {
     std::env::var("IRLUME_IR_MJPG")
         .map(|v| irlume_common::config::truthy(&v))
@@ -9218,8 +9219,8 @@ pub(crate) enum IrPixel {
     /// YUYV: every even byte is 8-bit luma.
     YuyvLuma,
     /// MJPG: Motion-JPEG decoded via bounded pure-Rust `mjpg_to_luma`
-    /// (ADR-0045; opt-in via `IRLUME_IR_MJPG=1`, clipping ceiling `None`
-    /// until Phase 2B hardware PAD qualification).
+    /// (ADR-0045 §5, amended 2026-12-17; opt-in via `IRLUME_IR_MJPG=1`,
+    /// clipping ceiling `None` until IR Phase B hardware PAD qualification).
     MjpgLuma,
 }
 
@@ -15362,7 +15363,9 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
     // exactly the daemon's watchdog deadline, so a stall during setup could get
     // the daemon killed before the control it changed was restored. A fix for a
     // hang is not worth a race with systemd.
+    let last_decode_err = std::cell::RefCell::new(None::<mjpg::MjpgDecodeError>);
     let mut measure = || -> Option<ir_emitter::SetupMeasurement> {
+        *last_decode_err.borrow_mut() = None;
         // A stop signal aborts through the same path a dead stream does, which
         // is the path that puts the control back.
         //
@@ -15412,6 +15415,7 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
                         "[ir-setup] {}: MJPEG decode failed: {err}",
                         camera_text(device)
                     );
+                    *last_decode_err.borrow_mut() = Some(err);
                     return None;
                 }
             };
@@ -15481,9 +15485,32 @@ pub fn setup_ir_emitter(device: &str) -> irlume_common::Result<String> {
             Ok(ir_emitter::DiscoveryOutcome::ActiveByDeviceDefault(control)) => {
                 Ok(active_by_device_default_message(&control))
             }
-            Err(e) => Err(Error::Hardware(e.to_string())),
+            Err(e) => Err(map_setup_discovery_error(
+                device,
+                e,
+                last_decode_err.borrow_mut().take(),
+            )),
         }
     })
+}
+
+/// Convert an `ir_emitter::discover_with_measurements` error into a user-facing
+/// hardware error while preserving an MJPEG decode cause captured during
+/// measurement without ever masking a control-restoration failure.
+fn map_setup_discovery_error(
+    device: &str,
+    err: ir_emitter::DiscoveryError,
+    decode_err: Option<mjpg::MjpgDecodeError>,
+) -> Error {
+    match (&err, decode_err) {
+        (ir_emitter::DiscoveryError::MeasurementFailed, Some(decode_err)) => {
+            Error::Hardware(format!(
+                "{}: MJPEG decode failed during IR emitter setup: {decode_err}",
+                camera_text(device)
+            ))
+        }
+        _ => Error::Hardware(err.to_string()),
+    }
 }
 
 /// What the IR camera's extension units are, for `ir-setup --dry-run`.
@@ -26375,6 +26402,57 @@ mod tests {
             },
         );
         assert!(blind_err.is_err());
+    }
+
+    #[test]
+    fn setup_discovery_error_preserves_mjpg_decode_cause_without_masking_restore_failure() {
+        let decode_reported = map_setup_discovery_error(
+            "/dev/video2",
+            ir_emitter::DiscoveryError::MeasurementFailed,
+            Some(mjpg::MjpgDecodeError::UnsupportedSampling {
+                horizontal: 1,
+                vertical: 2,
+            }),
+        );
+        let msg = decode_reported.to_string();
+        assert!(
+            msg.contains("MJPEG decode failed during IR emitter setup"),
+            "expected MJPEG decode error message, got: {msg}"
+        );
+        assert!(
+            !msg.contains("stopped delivering frames"),
+            "decode cause must not be disguised as a frame stall: {msg}"
+        );
+
+        let stall_reported = map_setup_discovery_error(
+            "/dev/video2",
+            ir_emitter::DiscoveryError::MeasurementFailed,
+            None,
+        );
+        assert!(
+            stall_reported
+                .to_string()
+                .contains("stopped delivering frames"),
+            "non-decode measurement failure keeps stall wording: {stall_reported}"
+        );
+
+        let restore_reported = map_setup_discovery_error(
+            "/dev/video2",
+            ir_emitter::DiscoveryError::RestoreFailed {
+                unit: 8,
+                selector: 6,
+                err: ir_emitter::XuError::Unsupported,
+            },
+            Some(mjpg::MjpgDecodeError::UnsupportedSampling {
+                horizontal: 1,
+                vertical: 2,
+            }),
+        );
+        let restore_msg = restore_reported.to_string();
+        assert!(
+            restore_msg.contains("could not be restored"),
+            "control restoration failure must never be masked by a decode error: {restore_msg}"
+        );
     }
 
     #[test]

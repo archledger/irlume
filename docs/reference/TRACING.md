@@ -243,7 +243,7 @@ Set these on `irlumed.service` without rebuilding. Out-of-range or unparseable v
 | `IRLUME_RGB_MOIRE_MAX` | Screen-replay moire ceiling (also listed in [Configuration reference](CONFIGURATION.md)) | `28` |
 | `IRLUME_NO_ILLUM_META=1` | Disables the IR illumination-metadata reader to isolate metadata-node issues | off |
 | `IRLUME_DEBUG_IR` | Any value logs per-frame IR burst ambient-subtraction decisions | off |
-| `IRLUME_IR_MJPG` | Set `1` to opt in to the Phase 2A lab capture gate for descriptor-attested MJPEG-only IR nodes and bounded `mjpg_to_luma` decoding; credential release remains refused as exposure unmeasurable until hardware PAD qualification ([ADR-0045](../architecture/adr/0045-bounded-rgb-mjpg-decode.md) section 5) | off |
+| `IRLUME_IR_MJPG` | Set `1` to opt in to the IR Phase A lab capture gate for bounded `mjpg_to_luma` decoding on descriptor-attested MJPEG-only IR nodes and on `GREY`/`MJPG` IR nodes falling back to `MJPG` without MJPG descriptor attestation when `GREY` is rejected; set `IRLUME_IR_MJPG=1` for `irlume camera census` too (not only on `irlumed.service`) so census includes MJPG descriptor evidence. Credential release remains refused as exposure unmeasurable until IR Phase B hardware PAD qualification ([ADR-0045](../architecture/adr/0045-bounded-rgb-mjpg-decode.md) §5, amended 2026-12-17) | off |
 
 ## Developer tools, capture overlap, and stream failures
 

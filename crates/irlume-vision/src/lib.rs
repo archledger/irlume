@@ -25,6 +25,7 @@ pub mod light;
 #[cfg(feature = "litert-backend")]
 pub mod litert;
 pub mod moire;
+pub mod quality;
 #[cfg(feature = "tflite")]
 pub mod tflite;
 

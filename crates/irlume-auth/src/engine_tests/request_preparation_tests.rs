@@ -1506,6 +1506,7 @@ fn operation_choice_ancillary_helpers_refuse_a_replacement_at_the_same_paths() {
         ir_only_attempts: 3,
         rgb_mean_sum: 30.0,
         consecutive_ir_only: 3,
+        blurry_rejections: 0,
     };
     // Each healthy helper reaches a real open attempt. Its error is only the
     // non-granting backend, so unconditional refusal cannot satisfy this test.

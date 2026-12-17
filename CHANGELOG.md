@@ -7,6 +7,12 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add shared face bounding-box sharpness, contrast, and inter-ocular quality
+  metrics in `irlume-vision::quality` (deduplicating `irlume-cli` calibration
+  tooling), log RGB face sharpness and contrast as debug telemetry on
+  authentication without altering PAD or match decisions, and reject severely
+  blurred scans during enrollment (`ENROLL_MIN_LAPLACIAN_VAR = 15.0`, disable
+  with `IRLUME_ENROLL_BLUR_GATE=0`) with focus advice on short captures.
 - Add `cameras.d/` schema v2 optional `[capture]` preferences
   (`preferred_rgb_format`, `preferred_rgb_bus_speed`, and
   `parallel_stream_start`) shared between `irlumed` and `irlume doctor` through

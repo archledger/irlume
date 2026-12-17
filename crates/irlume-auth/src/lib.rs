@@ -278,6 +278,14 @@ pub struct Assessment {
     /// image-right / person turned left). Recorded on committed enrollment
     /// scans as coverage metadata only; never a matching input.
     pub head_yaw_signed: Option<f32>,
+    /// Variance of the 3x3 discrete Laplacian on luma inside the detected RGB
+    /// face bounding box, or `None` when no eligible RGB face was present.
+    /// Telemetry-only on authentication; gates severely blurred frames during
+    /// enrollment unless disabled via `IRLUME_ENROLL_BLUR_GATE=0`.
+    pub rgb_sharpness: Option<f32>,
+    /// p90 - p10 luma spread inside the detected RGB face bounding box, or
+    /// `None` when no eligible RGB face was present. Telemetry-only.
+    pub rgb_contrast: Option<f32>,
     /// P(fake) from the SHIPPED IR PAD cue (ADR-0013, `flir.onnx`), when
     /// loaded and an IR face was present. Deny-only: consulted by both the
     /// cross-spectrum verdict (in `assess_full`) and the dark path.
@@ -1606,6 +1614,25 @@ pub const VIT_PAD_VOTE_N: usize = 5;
 /// both legs (see docs/pad-results/2026-07-17-third-party-pad-candidates.md
 /// addendum).
 pub const IR_PAD_THRESHOLD: f32 = 0.9;
+
+/// Minimum 3x3 Laplacian variance on luma inside the detected RGB face
+/// bounding box required to admit an enrollment scan.
+///
+/// Conservative floor targeting severely defocused or motion-smeared frames
+/// while admitting ordinary indoor webcam captures. Disable with
+/// `IRLUME_ENROLL_BLUR_GATE=0`.
+pub const ENROLL_MIN_LAPLACIAN_VAR: f32 = 15.0;
+
+fn enroll_blur_gate_enabled() -> bool {
+    !matches!(
+        std::env::var("IRLUME_ENROLL_BLUR_GATE"),
+        Ok(v) if v.trim() == "0"
+    )
+}
+
+pub(crate) fn enroll_sharpness_rejected(rgb_sharpness: Option<f32>, gate_enabled: bool) -> bool {
+    gate_enabled && rgb_sharpness.is_some_and(|v| !v.is_finite() || v < ENROLL_MIN_LAPLACIAN_VAR)
+}
 
 /// Presence grace window after the PAM confirmation, milliseconds, for the
 /// login and lock-screen path. The user pressed Enter (usually already in
@@ -6008,6 +6035,12 @@ impl Engine {
             .as_ref()
             .map(|f| rgb_luma_stats(&rgb.data, rgb.width, rgb.height, &f.bbox))
             .unwrap_or((0.0, 0.0));
+        let rgb_sharpness = rgb_top.as_ref().map(|f| {
+            irlume_vision::quality::laplacian_var_bbox(&rgb.data, rgb.width, rgb.height, 3, &f.bbox)
+        });
+        let rgb_contrast = rgb_top.as_ref().map(|f| {
+            irlume_vision::quality::contrast_bbox(&rgb.data, rgb.width, rgb.height, 3, &f.bbox)
+        });
         // 2D-FFT moiré / pixel-grid cue (screen-replay deterrent).
         let rgb_moire = rgb_top
             .as_ref()
@@ -6054,11 +6087,17 @@ impl Engine {
             verdict, &signals,
         ));
         irlume_common::dlog!(
-            "liveness(rgb-only): {verdict:?} ({reason}); bright={:.0} specular={:.2} moire={:.0} face_frac={:.3} (recorded for #174, gates nothing)",
+            "liveness(rgb-only): {verdict:?} ({reason}); bright={:.0} specular={:.2} moire={:.0} face_frac={:.3} sharp={} contrast={} (recorded for #174, gates nothing)",
             signals.rgb_face_brightness,
             signals.rgb_specular_frac,
             signals.rgb_moire_score,
-            signals.face_frac
+            signals.face_frac,
+            rgb_sharpness
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "n/a".into()),
+            rgb_contrast
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "n/a".into())
         );
         // Shipped ViT RGB PAD cue (ADR-0013): on the RGB-ONLY tier this is
         // the one measured defence against the life-size print (the 2026-06-30
@@ -6105,6 +6144,8 @@ impl Engine {
             embedding: None,
             rgb_frame_mean,
             head_yaw_signed: pose.map(|p| p.yaw_signed).filter(|v| v.is_finite()),
+            rgb_sharpness,
+            rgb_contrast,
             ir_embedding: None,
             signals,
             ir_center_edge_ratio: 0.0,
@@ -7265,6 +7306,8 @@ impl Engine {
                     deny_cause: irlume_liveness::DenyCause::Other,
                     rgb_frame_mean: irlume_camera::frame_mean(&rgb.data),
                     head_yaw_signed: None,
+                    rgb_sharpness: None,
+                    rgb_contrast: None,
                     reason: format!(
                         "RGB and IR frames are {}ms apart (limit {}ms); they may not show the same moment",
                         skew.as_millis(),
@@ -7328,6 +7371,12 @@ impl Engine {
             .as_ref()
             .map(|f| rgb_luma_stats(&rgb.data, rgb.width, rgb.height, &f.bbox).0)
             .unwrap_or(0.0);
+        let rgb_sharpness = rgb_top.as_ref().map(|f| {
+            irlume_vision::quality::laplacian_var_bbox(&rgb.data, rgb.width, rgb.height, 3, &f.bbox)
+        });
+        let rgb_contrast = rgb_top.as_ref().map(|f| {
+            irlume_vision::quality::contrast_bbox(&rgb.data, rgb.width, rgb.height, 3, &f.bbox)
+        });
         let signals = Signals {
             rgb_face: rgb_top.as_ref().map(|f| fbox(f, rgb.width, rgb.height)),
             ir_face: ir_top.as_ref().map(|f| fbox(f, ir.width, ir.height)),
@@ -7403,7 +7452,7 @@ impl Engine {
             None
         };
         irlume_common::dlog!(
-            "liveness(cross-spectrum): {verdict:?} ({reason}); ir_bright={:.0} ir_center_edge_ratio={:.2} glint={} ambient={:.0} yaw_asym={:.2} pitch={:.2} face_frac={:.3} ir_clipped={} strobe_diff={} (face_frac #174 and strobe_diff recorded only; clipped #237, refused past the limit)",
+            "liveness(cross-spectrum): {verdict:?} ({reason}); ir_bright={:.0} ir_center_edge_ratio={:.2} glint={} ambient={:.0} yaw_asym={:.2} pitch={:.2} face_frac={:.3} sharp={} contrast={} ir_clipped={} strobe_diff={} (face_frac #174, sharp/contrast, and strobe_diff recorded only; clipped #237, refused past the limit)",
             signals.ir_face_brightness, signals.ir_center_edge_ratio,
             // Same "n/a" rule as ir_clipped: a peak that railed measured
             // nothing, and printing a number would claim otherwise (#222).
@@ -7413,6 +7462,12 @@ impl Engine {
                 .unwrap_or_else(|| "n/a".into()),
             signals.ir_ambient, signals.head_yaw_asym, signals.head_pitch_frac,
             signals.face_frac,
+            rgb_sharpness
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "n/a".into()),
+            rgb_contrast
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "n/a".into()),
             // "n/a" is a real answer: this format cannot say where its ceiling
             // is, so no percentage printed here would mean anything.
             signals
@@ -7545,6 +7600,8 @@ impl Engine {
             embedding: None,
             rgb_frame_mean,
             head_yaw_signed: pose.map(|p| p.yaw_signed).filter(|v| v.is_finite()),
+            rgb_sharpness,
+            rgb_contrast,
             ir_embedding: None,
             signals,
             ir_center_edge_ratio,
@@ -10008,7 +10065,9 @@ impl Engine {
             // decides whether the frame is kept, so a turned/tilted (but live)
             // face can't be saved as a bad template even if the user moved during
             // the countdown. Same bounds (and neutral) the enrollment guide uses.
-            if let Some(mut scan) = self.enrollment_scan(a, policy.use_ir, pitch_neutral)? {
+            if let Some(mut scan) =
+                self.enrollment_scan_observed(a, policy.use_ir, pitch_neutral, Some(&mut shape))?
+            {
                 let binding = self
                     .capture_binding_under_operation(operation)
                     .map_err(CapturePathError::Other)?;
@@ -10028,13 +10087,15 @@ impl Engine {
         Ok(out)
     }
 
-    /// Admit one assessed enrollment sample. A request for one scan uses the
-    /// same admission boundary as a multi-scan enrollment.
-    fn enrollment_scan(
+    /// Admit one assessed enrollment sample, recording blur rejections into
+    /// `shape` when provided. A request for one scan uses the same admission
+    /// boundary as a multi-scan enrollment.
+    fn enrollment_scan_observed(
         &mut self,
         mut a: Assessment,
         use_ir: bool,
         pitch_neutral: Option<f32>,
+        shape: Option<&mut CaptureShape>,
     ) -> Result<Option<CapturedScan>, CapturePathError> {
         self.qualify_rgb_pad_evidence(&mut a);
         if a.verdict == Verdict::Live && frontal_signals(&a.signals, pitch_neutral) {
@@ -10055,6 +10116,17 @@ impl Engine {
                 )));
             }
             if let Some(e) = a.embedding {
+                if enroll_sharpness_rejected(a.rgb_sharpness, enroll_blur_gate_enabled()) {
+                    if let Some(shape) = shape {
+                        shape.blurry_rejections += 1;
+                    }
+                    irlume_common::dlog!(
+                        "[enroll] rejected blurry scan: sharp={:.1} (min {:.1})",
+                        a.rgb_sharpness.unwrap_or(0.0),
+                        ENROLL_MIN_LAPLACIAN_VAR
+                    );
+                    return Ok(None);
+                }
                 return Ok(Some(CapturedScan {
                     rgb: e.to_vec(),
                     ir: a.ir_embedding,
@@ -10072,6 +10144,16 @@ impl Engine {
             }
         }
         Ok(None)
+    }
+
+    #[cfg(test)]
+    fn enrollment_scan(
+        &mut self,
+        a: Assessment,
+        use_ir: bool,
+        pitch_neutral: Option<f32>,
+    ) -> Result<Option<CapturedScan>, CapturePathError> {
+        self.enrollment_scan_observed(a, use_ir, pitch_neutral, None)
     }
 
     /// One solo RGB frame after the held sessions were released, to say whether
@@ -12290,6 +12372,9 @@ struct CaptureShape {
     /// IR-only attempts within one held enrolment loop, followed by the solo
     /// probe and A/B/A confirmation of concurrent signal loss.
     consecutive_ir_only: usize,
+    /// Live frontal enrollment attempts rejected because the RGB face region
+    /// fell below [`ENROLL_MIN_LAPLACIAN_VAR`].
+    blurry_rejections: usize,
 }
 
 impl CaptureShape {
@@ -12323,6 +12408,7 @@ impl CaptureShape {
         // loop's streak (which was broken by a successful probe capture) pad
         // the top-up loop's, overcounting.
         self.consecutive_ir_only = other.consecutive_ir_only;
+        self.blurry_rejections += other.blurry_rejections;
     }
 }
 
@@ -12460,14 +12546,18 @@ fn capture_advice(shape: CaptureShape, solo_probe: Option<StarvationProbeResult>
              `sudo irlume camera-tune` in a lit room measures that directly",
         ),
         // Not confirmed, whether the probe refuted it or never ran. Unchanged
-        // from #414: offer both readings, assert neither.
+        // from #414: offer both readings, assert neither. Starvation and
+        // dark/IR-only shortfalls take priority over blur advice.
         None => {
-            let mut advice = String::from("check lighting and framing");
             if let Some(hint) = concurrent_starvation_hint(shape) {
-                advice.push_str(". ");
-                advice.push_str(hint);
+                format!("check lighting and framing. {hint}")
+            } else if shape.blurry_rejections > 0
+                && shape.blurry_rejections >= shape.ir_only_attempts
+            {
+                String::from("frames were too blurry; hold still and keep the camera in focus")
+            } else {
+                String::from("check lighting and framing")
             }
-            advice
         }
     }
 }
@@ -14546,6 +14636,145 @@ mod tests {
     }
 
     #[test]
+    fn enroll_sharpness_rejected_truth_table() {
+        assert!(enroll_sharpness_rejected(Some(0.0), true));
+        assert!(enroll_sharpness_rejected(
+            Some(ENROLL_MIN_LAPLACIAN_VAR - 0.01),
+            true
+        ));
+        assert!(!enroll_sharpness_rejected(
+            Some(ENROLL_MIN_LAPLACIAN_VAR),
+            true
+        ));
+        assert!(!enroll_sharpness_rejected(Some(120.0), true));
+        assert!(enroll_sharpness_rejected(Some(f32::NAN), true));
+        assert!(enroll_sharpness_rejected(Some(f32::INFINITY), true));
+        assert!(enroll_sharpness_rejected(Some(f32::NEG_INFINITY), true));
+        assert!(!enroll_sharpness_rejected(None, true));
+        assert!(!enroll_sharpness_rejected(Some(0.0), false));
+        assert!(!enroll_sharpness_rejected(Some(f32::NAN), false));
+    }
+
+    #[test]
+    fn enroll_blur_gate_env_rollback_valve() {
+        struct RestoreEnv {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var("IRLUME_ENROLL_BLUR_GATE", v),
+                    None => std::env::remove_var("IRLUME_ENROLL_BLUR_GATE"),
+                }
+            }
+        }
+        let _lock = env_guard();
+        let _restore = RestoreEnv {
+            prev: std::env::var_os("IRLUME_ENROLL_BLUR_GATE"),
+        };
+
+        std::env::remove_var("IRLUME_ENROLL_BLUR_GATE");
+        assert!(enroll_blur_gate_enabled());
+        assert!(enroll_sharpness_rejected(
+            Some(5.0),
+            enroll_blur_gate_enabled()
+        ));
+
+        std::env::set_var("IRLUME_ENROLL_BLUR_GATE", "0");
+        assert!(!enroll_blur_gate_enabled());
+        assert!(!enroll_sharpness_rejected(
+            Some(5.0),
+            enroll_blur_gate_enabled()
+        ));
+
+        std::env::set_var("IRLUME_ENROLL_BLUR_GATE", " 0 ");
+        assert!(!enroll_blur_gate_enabled());
+
+        std::env::set_var("IRLUME_ENROLL_BLUR_GATE", "1");
+        assert!(enroll_blur_gate_enabled());
+    }
+
+    #[test]
+    fn short_capture_surfaces_blur_advice_without_overriding_higher_priority_faults() {
+        let blurry = CaptureShape {
+            attempts: 10,
+            blurry_rejections: 4,
+            ..CaptureShape::default()
+        };
+        let advice = capture_advice(blurry, None);
+        assert_eq!(
+            advice,
+            "frames were too blurry; hold still and keep the camera in focus"
+        );
+        let refusal = short_capture_refusal(1, 5, blurry, None).expect("short capture refuses");
+        assert!(
+            refusal.contains("frames were too blurry; hold still and keep the camera in focus"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("  "), "doubled space: {refusal}");
+
+        // Folding across probe and top-up loops preserves blurry_rejections.
+        let mut folded = CaptureShape {
+            attempts: 3,
+            blurry_rejections: 2,
+            ..CaptureShape::default()
+        };
+        folded.include(CaptureShape {
+            attempts: 5,
+            blurry_rejections: 3,
+            ..CaptureShape::default()
+        });
+        assert_eq!(folded.blurry_rejections, 5);
+
+        // Confirmed starvation probe outranks blur advice.
+        let confirmed = capture_advice(
+            blurry,
+            Some(StarvationProbeResult {
+                confirmed: true,
+                held_mean: 50.0,
+                solo_mean: 150.0,
+            }),
+        );
+        assert!(
+            confirmed.contains("cannot sustain both streams"),
+            "{confirmed}"
+        );
+        assert!(!confirmed.contains("too blurry"), "{confirmed}");
+
+        // Held all-IR-only starvation hint outranks blur advice.
+        let starved_and_blurry = CaptureShape {
+            held_sessions: true,
+            attempts: 10,
+            ir_only_attempts: 10,
+            blurry_rejections: 2,
+            ..CaptureShape::default()
+        };
+        let starved_advice = capture_advice(starved_and_blurry, None);
+        assert!(
+            starved_advice.contains("check lighting and framing"),
+            "{starved_advice}"
+        );
+        assert!(
+            starved_advice.contains("dimming its colour stream"),
+            "{starved_advice}"
+        );
+        assert!(!starved_advice.contains("too blurry"), "{starved_advice}");
+
+        // Predominantly dark/IR-only shortfalls keep lighting advice over a
+        // lone blurry frame.
+        let mostly_dark = CaptureShape {
+            attempts: 10,
+            ir_only_attempts: 8,
+            blurry_rejections: 1,
+            ..CaptureShape::default()
+        };
+        assert_eq!(
+            capture_advice(mostly_dark, None),
+            "check lighting and framing"
+        );
+    }
+
+    #[test]
     fn room_is_counted_in_the_loaded_space_and_never_underflows() {
         // The bug the per-space limit created: a profile may legally hold the
         // limit under each of several recognizers, so subtracting the TOTAL
@@ -16195,6 +16424,8 @@ mod engine_tests {
             ir_ambient_share: None,
             rgb_frame_mean: 120.0,
             head_yaw_signed: None,
+            rgb_sharpness: None,
+            rgb_contrast: None,
             shipped_ir_fake: None,
             rgb_pad: PadEvidence::Score(p),
             ir_pad: PadEvidence::NotApplicable,
@@ -17386,6 +17617,104 @@ mod engine_tests {
             a.ir_pad = evidence;
             assert!(e.enrollment_scan(a, true, None).is_err());
         }
+        e.vit_scores.clear();
+    }
+
+    #[test]
+    fn enrollment_blur_gate_rejects_blurry_scans_while_auth_stays_telemetry_only() {
+        struct RestoreEnv {
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var("IRLUME_ENROLL_BLUR_GATE", v),
+                    None => std::env::remove_var("IRLUME_ENROLL_BLUR_GATE"),
+                }
+            }
+        }
+        let _guard = env_guard();
+        let _restore = RestoreEnv {
+            prev: std::env::var_os("IRLUME_ENROLL_BLUR_GATE"),
+        };
+        std::env::remove_var("IRLUME_ENROLL_BLUR_GATE");
+
+        let mut s = shared();
+        let e = &mut s.engine;
+        e.vit_scores.clear();
+        for _ in 0..5 {
+            assert!(!e.vit_pad_votes_deny(0.20));
+        }
+
+        // Enrollment rejects a live frontal scan whose RGB sharpness is below
+        // ENROLL_MIN_LAPLACIAN_VAR and records the rejection on CaptureShape.
+        let mut shape = CaptureShape::default();
+        let (_, mut blurry_enroll) = pad_matching_fixture(0.20, false);
+        blurry_enroll.rgb_sharpness = Some(4.0);
+        blurry_enroll.rgb_contrast = Some(20.0);
+        let rejected = e
+            .enrollment_scan_observed(blurry_enroll, false, None, Some(&mut shape))
+            .unwrap_or_else(|_| panic!("unexpected capture error"));
+        assert!(rejected.is_none(), "blurry scan must not admit enrollment");
+        assert_eq!(shape.blurry_rejections, 1);
+
+        // Non-live frames never count as blurry rejections.
+        let (_, mut blurry_spoof) = pad_matching_fixture(0.99, true);
+        blurry_spoof.rgb_sharpness = Some(1.0);
+        let rejected_spoof = e
+            .enrollment_scan_observed(blurry_spoof, false, None, Some(&mut shape))
+            .unwrap_or_else(|_| panic!("unexpected capture error"));
+        assert!(rejected_spoof.is_none());
+        assert_eq!(shape.blurry_rejections, 1);
+
+        // Broken required PAD still fails closed even on a blurry frame (ADR-0019).
+        let (_, mut blurry_broken_pad) = pad_matching_fixture(0.20, false);
+        blurry_broken_pad.rgb_pad = PadEvidence::Unavailable;
+        blurry_broken_pad.rgb_sharpness = Some(1.0);
+        assert!(e
+            .enrollment_scan_observed(blurry_broken_pad, false, None, Some(&mut shape))
+            .is_err());
+        assert_eq!(shape.blurry_rejections, 1);
+        for _ in 0..5 {
+            assert!(!e.vit_pad_votes_deny(0.20));
+        }
+
+        // Sharp scans at or above the floor admit cleanly.
+        let (_, mut sharp_enroll) = pad_matching_fixture(0.20, false);
+        sharp_enroll.rgb_sharpness = Some(ENROLL_MIN_LAPLACIAN_VAR);
+        sharp_enroll.rgb_contrast = Some(60.0);
+        let admitted = e
+            .enrollment_scan_observed(sharp_enroll, false, None, Some(&mut shape))
+            .unwrap_or_else(|_| panic!("unexpected capture error"));
+        assert!(admitted.is_some(), "sharp scan must admit enrollment");
+        assert_eq!(shape.blurry_rejections, 1);
+
+        // IRLUME_ENROLL_BLUR_GATE=0 disables the gate cleanly.
+        std::env::set_var("IRLUME_ENROLL_BLUR_GATE", "0");
+        let (_, mut disabled_enroll) = pad_matching_fixture(0.20, false);
+        disabled_enroll.rgb_sharpness = Some(2.0);
+        let admitted_off = e
+            .enrollment_scan_observed(disabled_enroll, false, None, Some(&mut shape))
+            .unwrap_or_else(|_| panic!("unexpected capture error"));
+        assert!(
+            admitted_off.is_some(),
+            "IRLUME_ENROLL_BLUR_GATE=0 must admit blurry scan"
+        );
+        assert_eq!(shape.blurry_rejections, 1);
+        std::env::remove_var("IRLUME_ENROLL_BLUR_GATE");
+
+        // Authentication invariant: low rgb_sharpness is strictly telemetry-only
+        // and never blocks or alters grants or LivenessGate decisions.
+        let (enr, mut blurry_auth) = pad_matching_fixture(0.20, false);
+        blurry_auth.rgb_sharpness = Some(1.0);
+        blurry_auth.rgb_contrast = Some(5.0);
+        let out = e
+            .authenticate_assessment(&enr, AuthenticationPurpose::Verify, None, blurry_auth, &())
+            .unwrap();
+        assert!(
+            out.granted && out.live,
+            "low rgb_sharpness must remain telemetry-only on authentication: {out:?}"
+        );
         e.vit_scores.clear();
     }
 
@@ -19315,6 +19644,8 @@ mod engine_tests {
             ir_ambient_share: None,
             rgb_frame_mean: 60.0,
             head_yaw_signed: None,
+            rgb_sharpness: None,
+            rgb_contrast: None,
             shipped_ir_fake: None,
             rgb_pad: PadEvidence::NotApplicable,
             ir_pad: PadEvidence::NotApplicable,
@@ -19374,6 +19705,8 @@ mod engine_tests {
                 ir_ambient_share: None,
                 rgb_frame_mean: 0.0,
                 head_yaw_signed: None,
+                rgb_sharpness: None,
+                rgb_contrast: None,
                 shipped_ir_fake: None,
                 rgb_pad: PadEvidence::NotApplicable,
                 ir_pad: PadEvidence::NotApplicable,

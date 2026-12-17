@@ -266,9 +266,10 @@ pub struct Assessment {
     /// measured against (#389).
     pub rgb_frame_mean: f32,
     /// Signed horizontal head yaw from [`irlume_vision::HeadPose::yaw_signed`]
-    /// when an RGB face was detected (negative = image-left, positive =
-    /// image-right). Recorded on committed enrollment scans as coverage
-    /// metadata only; never a matching input.
+    /// in non-mirrored image space when an RGB face was detected (negative =
+    /// nose toward image-left / person turned right, positive = nose toward
+    /// image-right / person turned left). Recorded on committed enrollment
+    /// scans as coverage metadata only; never a matching input.
     pub head_yaw_signed: Option<f32>,
     /// P(fake) from the SHIPPED IR PAD cue (ADR-0013, `flir.onnx`), when
     /// loaded and an IR face was present. Deny-only: consulted by both the
@@ -18081,9 +18082,9 @@ mod engine_tests {
             };
 
         let samples = [
-            mk_assessment(-0.14, 0.44, 55.0, Some(0.10)),
+            mk_assessment(0.14, 0.44, 55.0, Some(0.10)),
             mk_assessment(0.02, 0.50, 120.0, None),
-            mk_assessment(0.15, 0.57, 130.0, Some(0.65)),
+            mk_assessment(0.16, 0.57, 130.0, Some(0.65)),
         ];
         let captured: Vec<CapturedScan> = samples
             .into_iter()
@@ -18111,13 +18112,13 @@ mod engine_tests {
 
         let scans = &enr.profiles[0].scans;
         assert_eq!(scans.len(), 3);
-        assert_eq!(scans[0].yaw, Some(-0.14));
+        assert_eq!(scans[0].yaw, Some(0.14));
         assert_eq!(scans[0].rgb_brightness, Some(55.0));
         assert_eq!(scans[0].ambient_lit, Some(false));
         assert_eq!(scans[1].yaw, Some(0.02));
         assert_eq!(scans[1].rgb_brightness, Some(120.0));
         assert_eq!(scans[1].ambient_lit, None);
-        assert_eq!(scans[2].yaw, Some(0.15));
+        assert_eq!(scans[2].yaw, Some(0.16));
         assert_eq!(scans[2].rgb_brightness, Some(130.0));
         assert_eq!(scans[2].ambient_lit, Some(true));
 
@@ -18138,9 +18139,9 @@ mod engine_tests {
         assert_eq!(
             coverage.yaw,
             irlume_common::PoseYawBuckets {
-                left: 1,
+                left: 2,
                 center: 1,
-                right: 1,
+                right: 0,
             }
         );
         assert_eq!(
@@ -18180,6 +18181,95 @@ mod engine_tests {
         );
         s.engine.vit_scores.clear();
         teardown_sandbox(&dir);
+    }
+
+    #[test]
+    fn head_pose_yaw_sign_matches_frontality_hint_and_coverage_user_left_bucket() {
+        // Non-mirrored camera geometry: when a user turns to THEIR OWN LEFT,
+        // their nose shifts toward image-right (x > eye_mid_x => yaw_signed > 0).
+        // First confirm with a stronger same-side turn that frontality_hint tells
+        // the user to turn right to face the camera again (proving they turned left).
+        let strong_left_turn: irlume_vision::Landmarks5 = [
+            (20.0, 30.0), // eye 0
+            (60.0, 30.0), // eye 1 (midpoint x = 40, half_span = 20)
+            (52.0, 45.0), // nose shifted image-right => yaw_signed = +0.60
+            (25.0, 60.0), // mouth 0
+            (55.0, 60.0), // mouth 1
+        ];
+        let strong_pose = irlume_vision::head_pose(&strong_left_turn);
+        assert!(strong_pose.yaw_signed > 0.10, "{strong_pose:?}");
+        assert_eq!(
+            frontality_hint(&strong_pose, None),
+            "Turn your head right to face the camera"
+        );
+
+        // Now take an enrollable slight turn to the user's own left
+        // (nose slightly image-right: yaw_signed = +0.15 > 0.10).
+        let slight_left_turn: irlume_vision::Landmarks5 = [
+            (20.0, 30.0),
+            (60.0, 30.0),
+            (43.0, 45.0), // (43 - 40) / 20 = +0.15
+            (25.0, 60.0),
+            (55.0, 60.0),
+        ];
+        let pose = irlume_vision::head_pose(&slight_left_turn);
+        assert!(pose.yaw_signed > 0.10, "{pose:?}");
+
+        let space = "embed:directional-test";
+        let profile = FaceProfile {
+            name: "Main".into(),
+            scans: vec![
+                FaceScan {
+                    name: "s1".into(),
+                    rgb: vec![1.0],
+                    ir: None,
+                    ir_space: None,
+                    embed_space: Some(space.into()),
+                    ir_center_edge_ratio: 0.0,
+                    ir_brightness: 0.0,
+                    pitch: pose.pitch_frac,
+                    captured_at: None,
+                    yaw: Some(pose.yaw_signed),
+                    rgb_brightness: Some(120.0),
+                    ambient_lit: Some(false),
+                },
+                FaceScan {
+                    name: "s2".into(),
+                    rgb: vec![1.0],
+                    ir: None,
+                    ir_space: None,
+                    embed_space: Some(space.into()),
+                    ir_center_edge_ratio: 0.0,
+                    ir_brightness: 0.0,
+                    pitch: 0.50,
+                    captured_at: None,
+                    yaw: Some(0.0),
+                    rgb_brightness: Some(120.0),
+                    ambient_lit: Some(false),
+                },
+            ],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let cov = profile.coverage_in(space);
+        assert_eq!(
+            cov.yaw,
+            irlume_common::PoseYawBuckets {
+                left: 1,
+                center: 1,
+                right: 0,
+            },
+            "obeying 'slight turn left' (nose image-right, yaw_signed > +0.10) must fill yaw.left"
+        );
+        let tips = cov.suggested_next_conditions();
+        assert!(
+            tips.contains(&"slight turn right"),
+            "after turning left, next suggestion should ask for right turn: {tips:?}"
+        );
+        assert!(
+            !tips.contains(&"slight turn left"),
+            "after turning left, left-turn suggestion must clear: {tips:?}"
+        );
     }
 
     #[test]

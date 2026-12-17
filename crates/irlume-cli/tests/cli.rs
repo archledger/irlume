@@ -7394,13 +7394,22 @@ fn enroll_improve_guides_coverage_and_rejects_incompatible_flags() {
     };
 
     let sb = Sandbox::new("enrollimprove");
-    // Incompatible flags fail closed with exit code 2 without contacting the daemon.
+    // Incompatible, duplicate, and unknown flags/positionals fail closed with
+    // exit code 2 without contacting the daemon.
     let (code, _, err) = run(&mut sb.cmd(&["enroll", "--improve", "--reset"]));
     assert_eq!(code, 2, "{err}");
     assert!(
         err.contains("--improve cannot be combined with --reset"),
         "{err}"
     );
+    for bad in [
+        &["enroll", "--improve", "--scnas", "5"][..],
+        &["enroll", "--improve", "Main"][..],
+        &["enroll", "--improve", "--scans", "3", "--scans", "5"][..],
+    ] {
+        let (code, _, err) = run(&mut sb.cmd(bad));
+        assert_eq!(code, 2, "{bad:?}: {err}");
+    }
 
     let pre = ProfileCoverage {
         total_scans: 5,

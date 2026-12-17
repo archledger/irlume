@@ -50,6 +50,40 @@ pub(crate) enum ImproveProfileResolution<'a> {
     Ambiguous(Vec<String>),
 }
 
+/// Consume a global `--user <name>` or `--user=<name>` option at `args[idx]`,
+/// validating that it appears at most once and carries a non-flag username.
+fn consume_global_user_flag(
+    args: &[String],
+    idx: usize,
+    seen_user: &mut bool,
+) -> Option<Result<usize, String>> {
+    let token = args.get(idx)?.as_str();
+    if token == "--user" {
+        if *seen_user {
+            return Some(Err("--user may be given only once".into()));
+        }
+        let Some(value) = args.get(idx + 1).map(String::as_str) else {
+            return Some(Err("--user requires a username".into()));
+        };
+        if value.is_empty() || value.starts_with("--") {
+            return Some(Err("--user requires a username".into()));
+        }
+        *seen_user = true;
+        return Some(Ok(idx + 2));
+    }
+    if let Some(value) = token.strip_prefix("--user=") {
+        if *seen_user {
+            return Some(Err("--user may be given only once".into()));
+        }
+        if value.is_empty() || value.starts_with("--") {
+            return Some(Err("--user requires a username".into()));
+        }
+        *seen_user = true;
+        return Some(Ok(idx + 1));
+    }
+    None
+}
+
 /// Parse `--improve` and its options on `irlume enroll`.
 ///
 /// Returns `Ok(None)` when `--improve` is absent and no `--improve`-only flags
@@ -79,25 +113,90 @@ pub(crate) fn parse_enroll_improve_args(args: &[String]) -> Result<Option<Improv
         }
     }
 
-    let profile = if flag_present(args, "--profile") {
-        match flag(args, "--profile") {
-            Some(p) if !p.is_empty() && !p.starts_with("--") => Some(p.to_string()),
-            _ => return Err("--profile requires a profile name".into()),
+    let mut idx = usize::from(args.first().map(String::as_str) == Some("enroll"));
+    let mut seen_improve = false;
+    let mut seen_user = false;
+    let mut profile: Option<String> = None;
+    let mut scans: Option<usize> = None;
+
+    while idx < args.len() {
+        let token = args[idx].as_str();
+        if token == "--improve" {
+            if seen_improve {
+                return Err("--improve may be given only once".into());
+            }
+            seen_improve = true;
+            idx += 1;
+            continue;
         }
-    } else {
-        None
-    };
+        if let Some(step) = consume_global_user_flag(args, idx, &mut seen_user) {
+            idx = step?;
+            continue;
+        }
+        if token == "--profile" {
+            if profile.is_some() {
+                return Err("--profile may be given only once".into());
+            }
+            let Some(val) = args.get(idx + 1).map(String::as_str) else {
+                return Err("--profile requires a profile name".into());
+            };
+            if val.is_empty() || val.starts_with("--") {
+                return Err("--profile requires a profile name".into());
+            }
+            profile = Some(val.to_string());
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--profile=") {
+            if profile.is_some() {
+                return Err("--profile may be given only once".into());
+            }
+            if val.is_empty() || val.starts_with("--") {
+                return Err("--profile requires a profile name".into());
+            }
+            profile = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if token == "--scans" {
+            if scans.is_some() {
+                return Err("--scans may be given only once".into());
+            }
+            let Some(raw) = args.get(idx + 1).map(String::as_str) else {
+                return Err("--scans requires a count".into());
+            };
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "--scans must be a positive integer".to_string())?;
+            scans = Some(n);
+            idx += 2;
+            continue;
+        }
+        if let Some(raw) = token.strip_prefix("--scans=") {
+            if scans.is_some() {
+                return Err("--scans may be given only once".into());
+            }
+            if raw.is_empty() {
+                return Err("--scans requires a count".into());
+            }
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "--scans must be a positive integer".to_string())?;
+            scans = Some(n);
+            idx += 1;
+            continue;
+        }
+        return Err(format!("unexpected argument '{token}' with --improve"));
+    }
 
-    let scans = match flag(args, "--scans") {
-        None if flag_present(args, "--scans") => return Err("--scans requires a count".into()),
-        None => irlume_core::storage::IMPROVE_SCANS,
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(n) if n > 0 => n,
-            _ => return Err("--scans must be a positive integer".into()),
-        },
-    };
-
-    Ok(Some(ImproveArgs { profile, scans }))
+    Ok(Some(ImproveArgs {
+        profile,
+        scans: scans.unwrap_or(irlume_core::storage::IMPROVE_SCANS),
+    }))
 }
 
 /// Resolve which existing profile `irlume enroll --improve` should add scans to.
@@ -1531,9 +1630,33 @@ mod tests {
                 scans: 7,
             }))
         );
+        assert_eq!(
+            parse_enroll_improve_args(&args(&[
+                "enroll",
+                "--user",
+                "alice",
+                "--improve",
+                "--profile",
+                "Main",
+                "--scans",
+                "4"
+            ])),
+            Ok(Some(ImproveArgs {
+                profile: Some("Main".into()),
+                scans: 4,
+            }))
+        );
+        assert_eq!(
+            parse_enroll_improve_args(&args(&["enroll", "--improve", "--user=alice"])),
+            Ok(Some(ImproveArgs {
+                profile: None,
+                scans: irlume_core::storage::IMPROVE_SCANS,
+            }))
+        );
 
         for bad in [
             args(&["enroll", "--improve=yes"]),
+            args(&["enroll", "--improve", "--improve"]),
             args(&["enroll", "--improve", "--reset"]),
             args(&["enroll", "--improve", "--add-camera"]),
             args(&["enroll", "--improve", "--name", "Other"]),
@@ -1542,8 +1665,16 @@ mod tests {
             args(&["enroll", "--improve", "--profile"]),
             args(&["enroll", "--improve", "--profile="]),
             args(&["enroll", "--improve", "--profile", "--scans", "3"]),
+            args(&["enroll", "--improve", "--profile", "A", "--profile", "B"]),
             args(&["enroll", "--improve", "--scans", "0"]),
             args(&["enroll", "--improve", "--scans", "abc"]),
+            args(&["enroll", "--improve", "--scans", "3", "--scans", "5"]),
+            args(&["enroll", "--improve", "--user"]),
+            args(&["enroll", "--improve", "--user="]),
+            args(&["enroll", "--improve", "--user", "--scans", "3"]),
+            args(&["enroll", "--improve", "--user", "a", "--user", "b"]),
+            args(&["enroll", "--improve", "--scnas", "5"]),
+            args(&["enroll", "--improve", "Main"]),
             args(&["enroll", "--profile", "Main"]),
         ] {
             assert!(

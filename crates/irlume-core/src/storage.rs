@@ -106,10 +106,11 @@ pub struct FaceScan {
     /// cost ADR-0024 accepts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_at: Option<u64>,
-    /// Signed horizontal head yaw (`HeadPose::yaw_signed`, negative = image-left,
-    /// positive = image-right) at capture. Display and coverage metadata only,
-    /// never a matching input. Omitted when absent so legacy scans re-serialize
-    /// byte for byte.
+    /// Signed horizontal head yaw (`HeadPose::yaw_signed`, in non-mirrored
+    /// image space: negative = nose toward image-left / person turned right,
+    /// positive = nose toward image-right / person turned left) at capture.
+    /// Display and coverage metadata only, never a matching input. Omitted when
+    /// absent so legacy scans re-serialize byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yaw: Option<f32>,
     /// Mean 8-bit RGB frame brightness (`0.0..=255.0`) at capture. Display and
@@ -223,10 +224,13 @@ impl FaceProfile {
 
         for s in matching {
             let has_yaw = if let Some(yaw) = s.yaw.filter(|v| v.is_finite()) {
+                // `HeadPose::yaw_signed` is in non-mirrored image space:
+                // negative = nose toward image-left (user turned their right),
+                // positive = nose toward image-right (user turned their left).
                 if yaw < -YAW_CENTER_LIMIT {
-                    cov.yaw.left += 1;
-                } else if yaw > YAW_CENTER_LIMIT {
                     cov.yaw.right += 1;
+                } else if yaw > YAW_CENTER_LIMIT {
+                    cov.yaw.left += 1;
                 } else {
                     cov.yaw.center += 1;
                 }
@@ -5972,12 +5976,14 @@ mod tests {
         );
 
         // Mixed profile with neutral pitch around 0.60, exact threshold edges,
-        // ambient_lit overriding brightness into bright once, other-space scans skipped,
-        // and NaN/infinite/negative values ignored cleanly.
+        // asymmetric user-frame left/right yaw counts (image-space yaw_signed > +0.10
+        // = user turned left; yaw_signed < -0.10 = user turned right), ambient_lit
+        // overriding brightness into bright once, other-space scans skipped, and
+        // NaN/infinite/negative values ignored cleanly.
         let profile = FaceProfile {
             name: "Mixed".into(),
             scans: vec![
-                // Left yaw (< -0.10), pitch up (< 0.60 - 0.08 = 0.52), dim (< 70.0)
+                // Nose image-left (yaw < -0.10 = user turned right), pitch up (< 0.52), dim (< 70.0)
                 mk(
                     "s1",
                     Some(space),
@@ -5997,7 +6003,7 @@ mod tests {
                 ),
                 // Center yaw (0.10 exact), pitch level (0.60), normal (170.0 exact)
                 mk("s3", Some(space), 0.60, Some(0.10), Some(170.0), None),
-                // Right yaw (> 0.10), pitch down (> 0.60 + 0.08 = 0.68), bright (> 170.0)
+                // Nose image-right (yaw > 0.10 = user turned left), pitch down (> 0.68), bright (> 170.0)
                 mk(
                     "s4",
                     Some(space),
@@ -6006,8 +6012,9 @@ mod tests {
                     Some(170.1),
                     Some(false),
                 ),
-                // Center yaw (0.0), pitch 0.60, ambient_lit=true overrides normal brightness into bright ONCE
-                mk("s5", Some(space), 0.60, Some(0.0), Some(110.0), Some(true)),
+                // Second nose image-right (yaw > 0.10 = user turned left), pitch 0.60,
+                // ambient_lit=true overrides normal brightness into bright ONCE
+                mk("s5", Some(space), 0.60, Some(0.18), Some(110.0), Some(true)),
                 // Legacy scan (unclassified) with unrecorded pitch 0.0
                 mk("legacy", Some(space), 0.0, None, None, None),
                 // Non-finite and out-of-range fields must be ignored cleanly
@@ -6047,8 +6054,8 @@ mod tests {
         assert_eq!(
             cov.yaw,
             irlume_common::PoseYawBuckets {
-                left: 1,
-                center: 3,
+                left: 2,
+                center: 2,
                 right: 1,
             }
         );

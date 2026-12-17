@@ -197,7 +197,7 @@ Operational caveats:
 | `enroll --scans`, `enroll --reset` | F2: chosen scan count or Replace face enrollment |
 | `enroll --add-camera` | Faces lists added cameras; Cameras details on `not enrolled` pairs explain the CLI command |
 | `profiles list` | Faces; F2 lists full recognizer tags |
-| `profiles add-scan` | Faces: Improve Recognition (`a`); F2 accepts scan count |
+| `enroll --improve`, `profiles add-scan` | Faces: Improve Recognition (`a`); F2 accepts scan count |
 | `profiles remove-camera --group ID` | Faces: Delete (`d`) on an added camera row (with confirmation) |
 | `profiles rename`, `profiles delete` | Faces: select profile/scan then Rename/Delete; F2 works without camera navigation |
 | `profiles forget-model`, `profiles eyes-open off` | F2: remove recognizer scans or clear legacy blocker |

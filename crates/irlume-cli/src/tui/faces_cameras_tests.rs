@@ -2137,8 +2137,9 @@ fn faces_card_coverage_badge_and_improve_draw_enroll_tip_fit_at_80x24() {
         enroll_screen.contains("Tip: slight left and right turns"),
         "draw_enroll must display missing-condition tip during improve:\n{enroll_screen}"
     );
-    if let Some(enroll) = app.enroll.take() {
+    if let Some(enroll) = &app.enroll {
         enroll.stop.store(true, Ordering::Relaxed);
     }
-    drain_loads(&mut app);
+    wait_enroll_done(&mut app);
+    wait_live_done(&mut app);
 }

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
-    use crate::guidance::Miss;
+    use crate::guidance::{Miss, RetryHint};
     use irlume_common::AuthGuidance;
     use std::sync::Mutex;
     #[derive(Default)]
@@ -45,7 +45,7 @@ fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
                     ));
                 }
                 clock.set(clock.get() + Duration::from_millis(125));
-                *hint = Some(Miss::Turned);
+                *hint = Some(RetryHint::Legacy(Miss::Turned));
                 let mut sample = visible_pair_sample(engine, calls, 0.2, false);
                 sample.assessment.verdict = Verdict::Uncertain;
                 sample.assessment.rgb_pad = PadEvidence::NotApplicable;
@@ -70,6 +70,90 @@ fn guidance_is_only_committed_on_retry_and_retires_on_fault() {
             assert!(sink.0.lock().unwrap().is_empty());
         }
     }
+}
+
+#[test]
+fn detailed_guidance_streams_preemption_and_clears_on_pending_vote_or_fault() {
+    use crate::guidance::{CoachingReason, RetryHint};
+    use irlume_common::AuthGuidance;
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct DetailedSink(Mutex<Vec<Option<(AuthGuidance, Instant)>>>);
+    impl irlume_common::diagnostics::DiagnosticSink for DetailedSink {
+        fn wants_verification_guidance(&self) -> bool {
+            true
+        }
+        fn wants_extended_verification_guidance(&self) -> bool {
+            true
+        }
+        fn verification_guidance(&self, state: Option<(AuthGuidance, Instant)>) {
+            self.0.lock().unwrap().push(state);
+        }
+    }
+    let _guard = env_guard();
+    let mut state = shared();
+    let sink = DetailedSink::default();
+    let start = Instant::now();
+    let clock = Cell::new(start);
+    let end = start + Duration::from_secs(2);
+    let mut calls = 0;
+    let outcome = state.engine.collect_concurrent_with_retry_observer(
+        end,
+        |engine, hint| {
+            calls += 1;
+            clock.set(clock.get() + Duration::from_millis(110));
+            match calls {
+                1 | 2 => {
+                    *hint = Some(RetryHint::Detailed(CoachingReason::MoveCloser));
+                    let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    engine
+                        .prepare_pair_authentication_with(sample, |_, e| {
+                            Ok(materialize_synthetic_pair(e))
+                        })
+                        .map_err(Into::into)
+                }
+                3 => {
+                    // Higher priority SingleFaceOnly preempts immediately inside 300ms freeze.
+                    *hint = Some(RetryHint::Detailed(CoachingReason::SingleFaceOnly));
+                    let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                    sample.assessment.verdict = Verdict::Uncertain;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    engine
+                        .prepare_pair_authentication_with(sample, |_, e| {
+                            Ok(materialize_synthetic_pair(e))
+                        })
+                        .map_err(Into::into)
+                }
+                4 => {
+                    // Spoof terminates immediately and clears active guidance on drop.
+                    *hint = None;
+                    let mut sample = visible_pair_sample(engine, calls, 0.2, false);
+                    sample.assessment.verdict = Verdict::Spoof;
+                    sample.assessment.rgb_pad = PadEvidence::NotApplicable;
+                    engine
+                        .prepare_pair_authentication_with(sample, |_, e| {
+                            Ok(materialize_synthetic_pair(e))
+                        })
+                        .map_err(Into::into)
+                }
+                _ => unreachable!("Spoof terminates the retry loop"),
+            }
+        },
+        &sink,
+        || clock.get(),
+    );
+    assert!(outcome.is_ok());
+    assert_eq!(calls, 4);
+    assert_eq!(
+        *sink.0.lock().unwrap(),
+        [
+            Some((AuthGuidance::MoveCloser, end)),
+            Some((AuthGuidance::SingleFaceOnly, end)),
+            None,
+        ]
+    );
 }
 
 #[test]

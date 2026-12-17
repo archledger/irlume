@@ -7,10 +7,96 @@ use irlume_liveness::{Cues, Signals, Verdict};
 use irlume_vision::Detection;
 use std::time::{Duration, Instant};
 
+const SHOW_DEBOUNCE: Duration = Duration::from_millis(100);
+const FREEZE_DISPLAY_MS: u64 = 300;
+const FREEZE_DISPLAY: Duration = Duration::from_millis(FREEZE_DISPLAY_MS);
+
+const IR_CLIPPED_BRIGHT_MAX: f32 = 0.25;
+const RGB_BLOWOUT_MEAN_MAX: f32 = 240.0;
+const RGB_BACKLIGHT_FACE_MAX: f32 = 65.0;
+const RGB_BACKLIGHT_CONTRAST_MIN: f32 = 85.0;
+const DARK_FRAME_MEAN_MAX: f32 = 25.0;
+const FARTHER_BBOX_FRAC_MAX: f32 = 0.78;
+const CLOSER_BBOX_HEIGHT_FRAC_MIN: f32 = 0.16;
+const CENTER_X_MIN: f32 = 0.18;
+const CENTER_X_MAX: f32 = 0.82;
+const CENTER_Y_MIN: f32 = 0.15;
+const CENTER_Y_MAX: f32 = 0.85;
+const EDGE_MARGIN_PX: f32 = 2.0;
+const MOTION_SHIFT_FACE_WIDTH_FRAC: f32 = 0.12;
+
+/// Legacy single-hint classification (`Absent` or `Turned`) for clients that
+/// requested `guidance: true, extended_guidance: false`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Miss {
     Absent,
     Turned,
+}
+
+/// Priority-ordered detailed coaching causes (highest priority first).
+/// Never derived from PAD scores, `p_spoof`, FLIR scores, or match scores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CoachingReason {
+    SingleFaceOnly,
+    TooBright,
+    TooDark,
+    MoveFarther,
+    MoveCloser,
+    CenterFace,
+    LookTowardCamera,
+    HoldStill,
+}
+
+impl CoachingReason {
+    const fn priority(self) -> u8 {
+        match self {
+            Self::SingleFaceOnly => 8,
+            Self::TooBright => 7,
+            Self::TooDark => 6,
+            Self::MoveFarther => 5,
+            Self::MoveCloser => 4,
+            Self::CenterFace => 3,
+            Self::LookTowardCamera => 2,
+            Self::HoldStill => 1,
+        }
+    }
+
+    pub(super) const fn to_wire(self) -> AuthGuidance {
+        match self {
+            Self::SingleFaceOnly => AuthGuidance::SingleFaceOnly,
+            Self::TooBright => AuthGuidance::TooBright,
+            Self::TooDark => AuthGuidance::TooDark,
+            Self::MoveFarther => AuthGuidance::MoveFarther,
+            Self::MoveCloser => AuthGuidance::MoveCloser,
+            Self::CenterFace => AuthGuidance::CenterFace,
+            Self::LookTowardCamera => AuthGuidance::LookTowardCamera,
+            Self::HoldStill => AuthGuidance::HoldStill,
+        }
+    }
+}
+
+/// Per-retry observation passed from `assess_pair_with_guidance` to
+/// `collect_concurrent_with_retry_observer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetryHint {
+    Legacy(Miss),
+    Detailed(CoachingReason),
+}
+
+/// Frame geometry and lighting inputs for coaching classification.
+/// Deliberately carries no PAD scores, `p_spoof`, FLIR scores, or match scores.
+pub(super) struct GuidanceFrameContext<'a> {
+    pub verdict: Verdict,
+    pub cues: &'a Cues,
+    pub signals: &'a Signals,
+    pub counts: (u32, u32),
+    pub rgb: (Option<&'a Detection>, u32, u32),
+    pub ir: (Option<&'a Detection>, u32, u32),
+    pub rgb_frame_mean: f32,
+    pub ir_brightness: f32,
+    pub ir_clipped_frac: Option<f32>,
+    /// `(face_luma_mean, outer_lr_15pct_luma_mean)` when an RGB face is present.
+    pub rgb_backlight_contrast: Option<(f32, f32)>,
 }
 
 // Degenerate geometry can produce finite defaults in head_pose. Do not
@@ -36,29 +122,50 @@ fn usable(face: &Detection) -> bool {
         && height > 1e-3
 }
 
-pub(super) fn candidate(
-    verdict: Verdict,
-    cues: &Cues,
-    signals: &Signals,
-    counts: (u32, u32),
-    rgb: (Option<&Detection>, u32, u32),
-    ir: (Option<&Detection>, u32, u32),
-) -> Option<Miss> {
-    match (verdict, counts, rgb.0, ir.0) {
+fn valid_face_box(face: &Detection, w: u32, h: u32) -> bool {
+    w > 0
+        && h > 0
+        && irlume_vision::detection_is_finite(face)
+        && (irlume_liveness::MIN_FACE_SCORE..=1.0).contains(&face.score)
+        && irlume_vision::mesh_box_valid(&face.bbox, w, h).is_ok()
+}
+
+fn single_valid_face<'a>(ctx: &GuidanceFrameContext<'a>) -> Option<(&'a Detection, u32, u32)> {
+    match (ctx.counts, ctx.rgb.0, ctx.ir.0) {
+        ((1, 1), Some(rgb), Some(ir))
+            if valid_face_box(rgb, ctx.rgb.1, ctx.rgb.2)
+                && valid_face_box(ir, ctx.ir.1, ctx.ir.2) =>
+        {
+            Some((rgb, ctx.rgb.1, ctx.rgb.2))
+        }
+        ((1, 0), Some(rgb), None) if valid_face_box(rgb, ctx.rgb.1, ctx.rgb.2) => {
+            Some((rgb, ctx.rgb.1, ctx.rgb.2))
+        }
+        ((0, 1), None, Some(ir)) if valid_face_box(ir, ctx.ir.1, ctx.ir.2) => {
+            Some((ir, ctx.ir.1, ctx.ir.2))
+        }
+        _ => None,
+    }
+}
+
+/// Legacy single-hint classification, preserved unchanged for
+/// `guidance: true, extended_guidance: false` clients.
+pub(super) fn candidate_legacy(ctx: &GuidanceFrameContext<'_>) -> Option<Miss> {
+    match (ctx.verdict, ctx.counts, ctx.rgb.0, ctx.ir.0) {
         (Verdict::Uncertain, (0, 0), None, None)
-            if signals.rgb_face.is_none() && signals.ir_face.is_none() =>
+            if ctx.signals.rgb_face.is_none() && ctx.signals.ir_face.is_none() =>
         {
             Some(Miss::Absent)
         }
         (Verdict::Uncertain, (1, 1), Some(face), Some(infrared))
-            if cues.face_in_rgb
-                && cues.face_in_ir
-                && cues.cross_spectrum_aligned
-                && !cues.frontal_ok
-                && signals.head_yaw_asym.is_finite()
-                && signals.head_pitch_frac.is_finite()
-                && irlume_vision::mesh_box_valid(&face.bbox, rgb.1, rgb.2).is_ok()
-                && irlume_vision::mesh_box_valid(&infrared.bbox, ir.1, ir.2).is_ok()
+            if ctx.cues.face_in_rgb
+                && ctx.cues.face_in_ir
+                && ctx.cues.cross_spectrum_aligned
+                && !ctx.cues.frontal_ok
+                && ctx.signals.head_yaw_asym.is_finite()
+                && ctx.signals.head_pitch_frac.is_finite()
+                && irlume_vision::mesh_box_valid(&face.bbox, ctx.rgb.1, ctx.rgb.2).is_ok()
+                && irlume_vision::mesh_box_valid(&infrared.bbox, ctx.ir.1, ctx.ir.2).is_ok()
                 && usable(face) =>
         {
             Some(Miss::Turned)
@@ -67,14 +174,131 @@ pub(super) fn candidate(
     }
 }
 
-pub(super) struct Guidance<'a> {
+/// Normalized `(cx, cy)` center of a single valid uncertain face for adjacent
+/// retry motion detection (`HoldStill`). Returns `None` on `Live` or `Spoof`.
+pub(super) fn face_center(ctx: &GuidanceFrameContext<'_>) -> Option<(f32, f32)> {
+    if ctx.verdict != Verdict::Uncertain {
+        return None;
+    }
+    let (face, w, h) = single_valid_face(ctx)?;
+    let [x1, y1, x2, y2] = face.bbox;
+    let cx = (x1 + x2) * 0.5 / w as f32;
+    let cy = (y1 + y2) * 0.5 / h as f32;
+    (cx.is_finite() && cy.is_finite()).then_some((cx, cy))
+}
+
+/// Priority-ordered detailed coaching classifier.
+///
+/// Always returns `None` for `Verdict::Live` and `Verdict::Spoof` so coaching
+/// never becomes a PAD or match-score oracle.
+pub(super) fn candidate(
+    ctx: &GuidanceFrameContext<'_>,
+    prev_center: Option<(f32, f32)>,
+) -> Option<CoachingReason> {
+    if ctx.verdict != Verdict::Uncertain {
+        return None;
+    }
+
+    // 1. Multiple faces in either stream.
+    if ctx.counts.0 > 1 || ctx.counts.1 > 1 {
+        return Some(CoachingReason::SingleFaceOnly);
+    }
+
+    // 2. Extreme IR clipping, severe RGB blowout without a usable frontal pair,
+    //    or strong backlighting.
+    let ir_clipped = ctx
+        .ir_clipped_frac
+        .is_some_and(|frac| frac.is_finite() && frac > IR_CLIPPED_BRIGHT_MAX);
+    let usable_frontal = ctx.cues.face_in_rgb
+        && ctx.cues.face_in_ir
+        && ctx.cues.cross_spectrum_aligned
+        && ctx.cues.frontal_ok;
+    let rgb_blowout = ctx.rgb_frame_mean.is_finite()
+        && ctx.rgb_frame_mean > RGB_BLOWOUT_MEAN_MAX
+        && !usable_frontal;
+    let backlit = ctx
+        .rgb_backlight_contrast
+        .is_some_and(|(face_mean, outer_mean)| {
+            face_mean.is_finite()
+                && outer_mean.is_finite()
+                && face_mean < RGB_BACKLIGHT_FACE_MAX
+                && (outer_mean - face_mean) >= RGB_BACKLIGHT_CONTRAST_MIN
+        });
+    if ir_clipped || rgb_blowout || backlit {
+        return Some(CoachingReason::TooBright);
+    }
+
+    // 3. Too dark with no usable cross-spectrum face.
+    let has_usable_pair = ctx.cues.face_in_rgb && ctx.cues.face_in_ir;
+    if !has_usable_pair
+        && ctx.rgb_frame_mean.is_finite()
+        && ctx.ir_brightness.is_finite()
+        && ctx.rgb_frame_mean < DARK_FRAME_MEAN_MAX
+        && ctx.ir_brightness < DARK_FRAME_MEAN_MAX
+    {
+        return Some(CoachingReason::TooDark);
+    }
+
+    // 4-6. Single valid face distance and centering geometry.
+    if let Some((face, w, h)) = single_valid_face(ctx) {
+        let [x1, y1, x2, y2] = face.bbox;
+        let (fw, fh) = (w as f32, h as f32);
+        let (box_w, box_h) = (x2 - x1, y2 - y1);
+        if box_h > FARTHER_BBOX_FRAC_MAX * fh || box_w > FARTHER_BBOX_FRAC_MAX * fw {
+            return Some(CoachingReason::MoveFarther);
+        }
+        if box_h < CLOSER_BBOX_HEIGHT_FRAC_MIN * fh {
+            return Some(CoachingReason::MoveCloser);
+        }
+        let cx = (x1 + x2) * 0.5 / fw;
+        let cy = (y1 + y2) * 0.5 / fh;
+        let near_edge = x1 < EDGE_MARGIN_PX
+            || y1 < EDGE_MARGIN_PX
+            || (fw - x2) < EDGE_MARGIN_PX
+            || (fh - y2) < EDGE_MARGIN_PX;
+        if !(CENTER_X_MIN..=CENTER_X_MAX).contains(&cx)
+            || !(CENTER_Y_MIN..=CENTER_Y_MAX).contains(&cy)
+            || near_edge
+        {
+            return Some(CoachingReason::CenterFace);
+        }
+    }
+
+    // 7. Turned away or absent (reusing the exact legacy predicate).
+    if candidate_legacy(ctx).is_some() {
+        return Some(CoachingReason::LookTowardCamera);
+    }
+
+    // 8. Rapid movement across adjacent uncertain retries.
+    if let (Some((face, w, h)), Some((prev_cx, prev_cy))) = (single_valid_face(ctx), prev_center) {
+        if prev_cx.is_finite() && prev_cy.is_finite() {
+            let [x1, y1, x2, y2] = face.bbox;
+            let (fw, fh) = (w as f32, h as f32);
+            let cx = (x1 + x2) * 0.5 / fw;
+            let cy = (y1 + y2) * 0.5 / fh;
+            let shift_px = ((cx - prev_cx) * fw).hypot((cy - prev_cy) * fh);
+            let face_w = x2 - x1;
+            if shift_px.is_finite()
+                && face_w > 0.0
+                && shift_px > MOTION_SHIFT_FACE_WIDTH_FRAC * face_w
+            {
+                return Some(CoachingReason::HoldStill);
+            }
+        }
+    }
+
+    None
+}
+
+/// Legacy single-hint state machine (`Absent`/`Turned` only, 100 ms streak).
+pub(super) struct LegacyGuidance<'a> {
     sink: &'a dyn DiagnosticSink,
     deadline: Instant,
     streak: Option<(Miss, Instant)>,
     visible: bool,
 }
 
-impl<'a> Guidance<'a> {
+impl<'a> LegacyGuidance<'a> {
     pub(super) fn new(sink: &'a dyn DiagnosticSink, deadline: Instant) -> Self {
         Self {
             sink,
@@ -87,9 +311,7 @@ impl<'a> Guidance<'a> {
     pub(super) fn retry(&mut self, miss: Option<Miss>, now: Instant) {
         if let (Some((previous, since)), Some(current)) = (self.streak, miss) {
             if previous == current && now < self.deadline {
-                if !self.visible
-                    && now.saturating_duration_since(since) >= Duration::from_millis(100)
-                {
+                if !self.visible && now.saturating_duration_since(since) >= SHOW_DEBOUNCE {
                     self.visible = true;
                     self.sink.verification_guidance(Some((
                         AuthGuidance::LookTowardCamera,
@@ -110,9 +332,132 @@ impl<'a> Guidance<'a> {
     }
 }
 
+impl Drop for LegacyGuidance<'_> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Prioritized, hysteresis-debounced live coaching state machine.
+pub(super) struct Guidance<'a> {
+    sink: &'a dyn DiagnosticSink,
+    deadline: Instant,
+    streak: Option<(CoachingReason, Instant)>,
+    visible: Option<(CoachingReason, Instant)>,
+}
+
+impl<'a> Guidance<'a> {
+    pub(super) fn new(sink: &'a dyn DiagnosticSink, deadline: Instant) -> Self {
+        Self {
+            sink,
+            deadline,
+            streak: None,
+            visible: None,
+        }
+    }
+
+    pub(super) fn retry(&mut self, reason: Option<CoachingReason>, now: Instant) {
+        let Some(current) = reason else {
+            self.clear();
+            self.streak = None;
+            return;
+        };
+        if now >= self.deadline {
+            self.clear();
+            self.streak = None;
+            return;
+        }
+        match self.visible {
+            None => {
+                if let Some((previous, since)) = self.streak {
+                    if previous == current {
+                        if now.saturating_duration_since(since) >= SHOW_DEBOUNCE {
+                            self.visible = Some((current, now));
+                            self.streak = None;
+                            self.sink
+                                .verification_guidance(Some((current.to_wire(), self.deadline)));
+                        }
+                        return;
+                    }
+                }
+                self.streak = Some((current, now));
+            }
+            Some((active, shown_at)) => {
+                if current == active {
+                    self.streak = None;
+                    return;
+                }
+                if current.priority() > active.priority() {
+                    self.visible = Some((current, now));
+                    self.streak = None;
+                    self.sink
+                        .verification_guidance(Some((current.to_wire(), self.deadline)));
+                    return;
+                }
+                let since = match self.streak {
+                    Some((previous, since)) if previous == current => since,
+                    _ => {
+                        self.streak = Some((current, now));
+                        now
+                    }
+                };
+                if now.saturating_duration_since(shown_at) >= FREEZE_DISPLAY
+                    && now.saturating_duration_since(since) >= SHOW_DEBOUNCE
+                {
+                    self.visible = Some((current, now));
+                    self.streak = None;
+                    self.sink
+                        .verification_guidance(Some((current.to_wire(), self.deadline)));
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.visible.take().is_some() {
+            self.sink.verification_guidance(None);
+        }
+    }
+}
+
 impl Drop for Guidance<'_> {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+/// Request-scoped wrapper choosing legacy single-hint or detailed coaching.
+pub(super) enum ActiveGuidance<'a> {
+    Legacy(LegacyGuidance<'a>),
+    Detailed(Guidance<'a>),
+}
+
+impl<'a> ActiveGuidance<'a> {
+    pub(super) fn new(sink: &'a dyn DiagnosticSink, deadline: Instant) -> Self {
+        if sink.wants_extended_verification_guidance() {
+            Self::Detailed(Guidance::new(sink, deadline))
+        } else {
+            Self::Legacy(LegacyGuidance::new(sink, deadline))
+        }
+    }
+
+    pub(super) fn retry(&mut self, hint: Option<RetryHint>, now: Instant) {
+        match self {
+            Self::Legacy(legacy) => {
+                let miss = match hint {
+                    Some(RetryHint::Legacy(m)) => Some(m),
+                    _ => None,
+                };
+                legacy.retry(miss, now);
+            }
+            Self::Detailed(detailed) => {
+                let reason = match hint {
+                    Some(RetryHint::Detailed(r)) => Some(r),
+                    _ => None,
+                };
+                detailed.retry(reason, now);
+            }
+        }
     }
 }
 
@@ -133,6 +478,42 @@ mod tests {
         }
     }
 
+    fn centered_face() -> Detection {
+        Detection {
+            score: 0.95,
+            bbox: [240., 160., 400., 320.],
+            landmarks: [
+                (290., 210.),
+                (350., 210.),
+                (320., 245.),
+                (295., 280.),
+                (345., 280.),
+            ],
+        }
+    }
+
+    fn base_ctx<'a>(
+        verdict: Verdict,
+        cues: &'a Cues,
+        signals: &'a Signals,
+        counts: (u32, u32),
+        rgb: Option<&'a Detection>,
+        ir: Option<&'a Detection>,
+    ) -> GuidanceFrameContext<'a> {
+        GuidanceFrameContext {
+            verdict,
+            cues,
+            signals,
+            counts,
+            rgb: (rgb, 640, 480),
+            ir: (ir, 640, 480),
+            rgb_frame_mean: 120.0,
+            ir_brightness: 110.0,
+            ir_clipped_frac: Some(0.0),
+            rgb_backlight_contrast: None,
+        }
+    }
+
     #[test]
     fn guidance_requires_a_real_orientation_refusal_or_absence() {
         let mut face = Detection {
@@ -143,14 +524,10 @@ mod tests {
         let ir = face.clone();
         let evaluate = |s: &Signals, counts, rgb: Option<&Detection>| {
             let (v, c, _) = LivenessGate::new().evaluate(s);
-            candidate(
-                v,
-                &c,
-                s,
-                counts,
-                (rgb, 640, 480),
-                (s.ir_face.map(|_| &ir), 320, 340),
-            )
+            let mut ctx = base_ctx(v, &c, s, counts, rgb, s.ir_face.map(|_| &ir));
+            ctx.ir.1 = 320;
+            ctx.ir.2 = 340;
+            candidate_legacy(&ctx)
         };
         let mut s = Signals::default();
         assert_eq!(evaluate(&s, (0, 0), None), Some(Miss::Absent));
@@ -191,17 +568,10 @@ mod tests {
             [0., 0., f32::NAN, 100.],
         ] {
             let malformed = Detection { bbox, ..ir.clone() };
-            assert_eq!(
-                candidate(
-                    v,
-                    &c,
-                    &s,
-                    (1, 1),
-                    (Some(&face), 640, 480),
-                    (Some(&malformed), 320, 340)
-                ),
-                None
-            );
+            let mut ctx = base_ctx(v, &c, &s, (1, 1), Some(&face), Some(&malformed));
+            ctx.ir.1 = 320;
+            ctx.ir.2 = 340;
+            assert_eq!(candidate_legacy(&ctx), None);
         }
         face.landmarks[2] = face.landmarks[0];
         assert_eq!(evaluate(&s, (1, 1), Some(&face)), None);
@@ -213,7 +583,7 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         {
-            let mut hints = Guidance::new(&sink, at(1000));
+            let mut hints = LegacyGuidance::new(&sink, at(1000));
             for (ms, miss) in [(0, Miss::Turned), (150, Miss::Absent), (249, Miss::Absent)] {
                 hints.retry(Some(miss), at(ms));
             }
@@ -233,6 +603,287 @@ mod tests {
         assert_eq!(
             *sink.0.lock().unwrap(),
             [Some((AuthGuidance::LookTowardCamera, at(1000))), None]
+        );
+    }
+
+    #[test]
+    fn coaching_priority_and_thresholds_classify_every_detailed_state() {
+        let face = centered_face();
+        let mut s = Signals::default();
+        s.rgb_face = Some(FaceBox {
+            cx: 0.5,
+            cy: 0.5,
+            score: 0.95,
+        });
+        s.ir_face = s.rgb_face;
+        s.ir_ceiling_known = true;
+        s.ir_saturated_frac = Some(0.0);
+        let (_, mut cues, _) = LivenessGate::new().evaluate(&s);
+        cues.face_in_rgb = true;
+        cues.face_in_ir = true;
+        cues.cross_spectrum_aligned = true;
+        cues.frontal_ok = true;
+
+        // 1. SingleFaceOnly beats MoveCloser and TooBright.
+        let mut tiny = face.clone();
+        tiny.bbox = [300., 210., 350., 260.]; // height 50 < 0.16 * 480 (76.8)
+        let mut ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (2, 1),
+            Some(&tiny),
+            Some(&tiny),
+        );
+        ctx.ir_clipped_frac = Some(0.50);
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::SingleFaceOnly));
+
+        // 2. TooBright via IR clipping, severe RGB blowout, and strong backlighting.
+        let mut ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&tiny),
+            Some(&tiny),
+        );
+        ctx.ir_clipped_frac = Some(0.30);
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::TooBright));
+
+        let mut blowout_cues = cues.clone();
+        blowout_cues.frontal_ok = false;
+        let mut ctx = base_ctx(
+            Verdict::Uncertain,
+            &blowout_cues,
+            &s,
+            (1, 1),
+            Some(&face),
+            Some(&face),
+        );
+        ctx.rgb_frame_mean = 245.0;
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::TooBright));
+
+        let mut ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&face),
+            Some(&face),
+        );
+        ctx.rgb_backlight_contrast = Some((50.0, 145.0)); // outer - face = 95 >= 85, face < 65
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::TooBright));
+
+        // 3. TooDark when rgb_frame_mean < 25 and ir_brightness < 25 with no usable face.
+        let empty = Signals::default();
+        let (_, empty_cues, _) = LivenessGate::new().evaluate(&empty);
+        let mut ctx = base_ctx(Verdict::Uncertain, &empty_cues, &empty, (0, 0), None, None);
+        ctx.rgb_frame_mean = 12.0;
+        ctx.ir_brightness = 10.0;
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::TooDark));
+
+        // 4. MoveFarther when bbox height > 0.78 * 480 (374.4) or width > 0.78 * 640 (499.2).
+        let mut huge = face.clone();
+        huge.bbox = [120., 40., 520., 430.]; // height 390 > 374.4
+        let ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&huge),
+            Some(&huge),
+        );
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::MoveFarther));
+
+        // 5. MoveCloser when bbox height < 0.16 * 480 (76.8).
+        let ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&tiny),
+            Some(&tiny),
+        );
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::MoveCloser));
+
+        // 6. CenterFace when center outside [0.18..0.82] / [0.15..0.85] or < 2 px from edge.
+        let mut off_left = face.clone();
+        off_left.bbox = [20., 160., 160., 300.]; // cx = 90/640 = 0.14 < 0.18
+        let ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&off_left),
+            Some(&off_left),
+        );
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::CenterFace));
+
+        let mut edge = face.clone();
+        edge.bbox = [240., 1.0, 400., 161.]; // y1 = 1.0 < 2.0 px from top edge
+        let ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&edge),
+            Some(&edge),
+        );
+        assert_eq!(candidate(&ctx, None), Some(CoachingReason::CenterFace));
+
+        // 7. LookTowardCamera for Turned and Absent.
+        let mut turned_s = s.clone();
+        turned_s.head_yaw_asym = 0.65;
+        let mut turned_cues = cues.clone();
+        turned_cues.frontal_ok = false;
+        let ctx = base_ctx(
+            Verdict::Uncertain,
+            &turned_cues,
+            &turned_s,
+            (1, 1),
+            Some(&face),
+            Some(&face),
+        );
+        assert_eq!(
+            candidate(&ctx, None),
+            Some(CoachingReason::LookTowardCamera)
+        );
+
+        let ctx = base_ctx(Verdict::Uncertain, &empty_cues, &empty, (0, 0), None, None);
+        assert_eq!(
+            candidate(&ctx, None),
+            Some(CoachingReason::LookTowardCamera)
+        );
+
+        // 8. HoldStill when center shifted > 12% of face width (0.12 * 160 = 19.2 px).
+        let ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&face),
+            Some(&face),
+        );
+        let prev = face_center(&ctx).expect("valid center");
+        let mut shifted = face.clone();
+        shifted.bbox = [265., 160., 425., 320.]; // +25 px shift (> 19.2 px)
+        let shifted_ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&shifted),
+            Some(&shifted),
+        );
+        assert_eq!(
+            candidate(&shifted_ctx, Some(prev)),
+            Some(CoachingReason::HoldStill)
+        );
+        // Small 5 px jitter stays None.
+        let mut steady = face.clone();
+        steady.bbox = [245., 160., 405., 320.];
+        let steady_ctx = base_ctx(
+            Verdict::Uncertain,
+            &cues,
+            &s,
+            (1, 1),
+            Some(&steady),
+            Some(&steady),
+        );
+        assert_eq!(candidate(&steady_ctx, Some(prev)), None);
+    }
+
+    #[test]
+    fn coaching_clears_on_spoof_and_live_never_leaks_pad_oracle() {
+        let face = centered_face();
+        let s = Signals::default();
+        let (_, cues, _) = LivenessGate::new().evaluate(&s);
+        for verdict in [Verdict::Spoof, Verdict::Live] {
+            let mut ctx = base_ctx(verdict, &cues, &s, (2, 2), Some(&face), Some(&face));
+            ctx.ir_clipped_frac = Some(0.95);
+            ctx.rgb_frame_mean = 5.0;
+            ctx.ir_brightness = 5.0;
+            assert_eq!(
+                candidate(&ctx, Some((0.1, 0.1))),
+                None,
+                "{verdict:?} must never emit coaching"
+            );
+            assert_eq!(face_center(&ctx), None);
+        }
+
+        // Clearing during the 300 ms freeze hold happens immediately.
+        let sink = Sink::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hints = Guidance::new(&sink, at(2000));
+        hints.retry(Some(CoachingReason::MoveCloser), at(0));
+        hints.retry(Some(CoachingReason::MoveCloser), at(100));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::MoveCloser, at(2000)))]
+        );
+        // Only 50 ms after show (< 300 ms freeze): None (from Live/Spoof) clears at once.
+        hints.retry(None, at(150));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::MoveCloser, at(2000))), None]
+        );
+    }
+
+    #[test]
+    fn coaching_hysteresis_holds_equal_or_lower_for_300ms_but_preempts_higher_priority() {
+        let sink = Sink::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hints = Guidance::new(&sink, at(5000));
+
+        // 100 ms show threshold.
+        hints.retry(Some(CoachingReason::MoveCloser), at(0));
+        hints.retry(Some(CoachingReason::MoveCloser), at(99));
+        assert!(sink.0.lock().unwrap().is_empty());
+        hints.retry(Some(CoachingReason::MoveCloser), at(100));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::MoveCloser, at(5000)))]
+        );
+
+        // Lower priority CenterFace is held back for 300 ms from shown_at (100 -> 400).
+        hints.retry(Some(CoachingReason::CenterFace), at(150));
+        hints.retry(Some(CoachingReason::CenterFace), at(350));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [Some((AuthGuidance::MoveCloser, at(5000)))]
+        );
+        hints.retry(Some(CoachingReason::CenterFace), at(400));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [
+                Some((AuthGuidance::MoveCloser, at(5000))),
+                Some((AuthGuidance::CenterFace, at(5000))),
+            ]
+        );
+
+        // Higher priority SingleFaceOnly preempts immediately inside the new 300 ms freeze.
+        hints.retry(Some(CoachingReason::SingleFaceOnly), at(450));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [
+                Some((AuthGuidance::MoveCloser, at(5000))),
+                Some((AuthGuidance::CenterFace, at(5000))),
+                Some((AuthGuidance::SingleFaceOnly, at(5000))),
+            ]
+        );
+
+        // Immediate clear even 20 ms after preemption.
+        hints.retry(None, at(470));
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            [
+                Some((AuthGuidance::MoveCloser, at(5000))),
+                Some((AuthGuidance::CenterFace, at(5000))),
+                Some((AuthGuidance::SingleFaceOnly, at(5000))),
+                None,
+            ]
         );
     }
 }

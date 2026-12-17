@@ -6702,7 +6702,7 @@ impl Engine {
         capture: PairCapture,
         (mut rgb_faces, mut rgb_top): (Vec<Detection>, Option<Detection>),
         context: PairAssessmentContext<'_>,
-        hint: Option<&mut Option<guidance::Miss>>,
+        hint: Option<(&mut Option<guidance::RetryHint>, &mut Option<(f32, f32)>)>,
     ) -> Result<DeferredAssessment<PairIdentity>, CapturePathError> {
         self.check_request_active()?;
         let PairAssessmentContext {
@@ -7143,15 +7143,46 @@ impl Engine {
         self.check_request_active()?;
         let (verdict, reason, deny_cause) =
             self.settle_rgb_pad(verdict, reason, deny_cause, rgb_pad);
-        if let Some(hint) = hint.filter(|_| skew <= pairing_limit) {
-            *hint = guidance::candidate(
-                verdict,
-                &cues,
-                &signals,
-                (rgb_count, ir_count),
-                (rgb_top.as_ref(), rgb.width, rgb.height),
-                (ir_top.as_ref(), ir.width, ir.height),
-            );
+        let rgb_frame_mean = irlume_camera::frame_mean(&rgb.data);
+        if let Some((hint, prev_center)) = hint {
+            if skew <= pairing_limit {
+                let ir_brightness_for_guidance = if ir_top.is_some() {
+                    ir_brightness
+                } else {
+                    irlume_camera::frame_mean(&ir.data)
+                };
+                let extended = diagnostics.wants_extended_verification_guidance();
+                let rgb_backlight_contrast = if extended && rgb_top.is_some() {
+                    rgb_outer_lr_luma_mean(&rgb.data, rgb.width, rgb.height)
+                        .map(|outer_mean| (rgb_brightness, outer_mean))
+                } else {
+                    None
+                };
+                let ctx = guidance::GuidanceFrameContext {
+                    verdict,
+                    cues: &cues,
+                    signals: &signals,
+                    counts: (rgb_count, ir_count),
+                    rgb: (rgb_top.as_ref(), rgb.width, rgb.height),
+                    ir: (ir_top.as_ref(), ir.width, ir.height),
+                    rgb_frame_mean,
+                    ir_brightness: ir_brightness_for_guidance,
+                    ir_clipped_frac: signals
+                        .ir_saturated_frac
+                        .or(signals.ir_persistent_saturated_frac),
+                    rgb_backlight_contrast,
+                };
+                if extended {
+                    *hint =
+                        guidance::candidate(&ctx, *prev_center).map(guidance::RetryHint::Detailed);
+                    *prev_center = guidance::face_center(&ctx);
+                } else {
+                    *hint = guidance::candidate_legacy(&ctx).map(guidance::RetryHint::Legacy);
+                    *prev_center = None;
+                }
+            } else {
+                *prev_center = None;
+            }
         }
         diagnostics.emit_trace(irlume_common::diagnostics::TraceEventKind::StageTiming {
             stage: irlume_common::diagnostics::TraceStage::Liveness,
@@ -7166,7 +7197,7 @@ impl Engine {
             reason,
             deny_cause,
             embedding: None,
-            rgb_frame_mean: irlume_camera::frame_mean(&rgb.data),
+            rgb_frame_mean,
             ir_embedding: None,
             signals,
             ir_center_edge_ratio,
@@ -11973,6 +12004,29 @@ fn rgb_luma_stats(rgb: &[u8], w: u32, h: u32, bbox: &[f32; 4]) -> (f32, f32) {
     }
 }
 
+/// Mean Rec.601 luma across the outer left 15% and outer right 15% border
+/// columns of an RGB frame, used for backlighting detection in live coaching.
+fn rgb_outer_lr_luma_mean(rgb: &[u8], w: u32, h: u32) -> Option<f32> {
+    let total_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+    if w < 2 || h == 0 || rgb.len() < total_bytes {
+        return None;
+    }
+    let border_w = ((w as f32 * 0.15).round() as u32).max(1).min(w / 2);
+    let right_start = w - border_w;
+    let (mut sum, mut n) = (0u64, 0u64);
+    for y in 0..h {
+        let row = (y as usize) * (w as usize) * 3;
+        for x in (0..border_w).chain(right_start..w) {
+            let i = row + (x as usize) * 3;
+            let luma =
+                (rgb[i] as u32 * 299 + rgb[i + 1] as u32 * 587 + rgb[i + 2] as u32 * 114) / 1000;
+            sum += luma as u64;
+            n += 1;
+        }
+    }
+    (n > 0).then(|| sum as f32 / n as f32)
+}
+
 /// Mean grey level (0-255) inside `bbox` of a `w`x`h` 8-bit IR frame; the
 /// bbox is clamped to the frame. Returns 0.0 for a degenerate region or a
 /// frame shorter than `w*h`.
@@ -14404,6 +14458,25 @@ mod tests {
         assert!((luma_in_bbox(&rgb, w, h, &[-10.0, -10.0, 100.0, 100.0]) - 50.0).abs() < 0.5);
         // Zero-area region -> 0.
         assert_eq!(luma_in_bbox(&rgb, w, h, &[1.0, 1.0, 1.0, 1.0]), 0.0);
+    }
+
+    #[test]
+    fn rgb_outer_lr_luma_mean_samples_outer_15pct_columns_only() {
+        // 20x4 frame: outer 15% on each side is 3 columns (0..3 and 17..20).
+        let (w, h) = (20u32, 4u32);
+        let mut rgb = vec![40u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in (0..3).chain(17..20) {
+                let i = ((y * w + x) * 3) as usize;
+                rgb[i] = 200;
+                rgb[i + 1] = 200;
+                rgb[i + 2] = 200;
+            }
+        }
+        let outer = rgb_outer_lr_luma_mean(&rgb, w, h).expect("valid frame");
+        assert!((outer - 200.0).abs() < 0.5, "got {outer}");
+        assert_eq!(rgb_outer_lr_luma_mean(&rgb[..10], w, h), None);
+        assert_eq!(rgb_outer_lr_luma_mean(&[], 0, 4), None);
     }
 
     #[test]

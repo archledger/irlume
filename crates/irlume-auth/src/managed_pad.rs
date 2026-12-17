@@ -348,13 +348,13 @@ impl Engine {
         deadline: Instant,
         mut next: impl FnMut(
             &mut Self,
-            &mut Option<guidance::Miss>,
+            &mut Option<guidance::RetryHint>,
         ) -> Result<PreparedPairAuthentication, CapturePathError>,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
         mut now: impl FnMut() -> Instant,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
         let mut hints = diagnostics.wants_verification_guidance().then(|| {
-            guidance::Guidance::new(
+            guidance::ActiveGuidance::new(
                 diagnostics,
                 self.authentication_deadline
                     .map_or(deadline, |end| end.min(deadline)),
@@ -500,6 +500,7 @@ impl Engine {
         let mut owned = false;
         let mut release = None;
         let mut windows = PairWindows::default();
+        let mut prev_face_center: Option<(f32, f32)> = None;
         let prepared = (|| {
             self.check_request_active()?;
             let control = self.capture_control();
@@ -550,7 +551,9 @@ impl Engine {
                                 operation,
                                 &mut windows,
                                 diagnostics,
-                                diagnostics.wants_verification_guidance().then_some(hint),
+                                diagnostics
+                                    .wants_verification_guidance()
+                                    .then_some((hint, &mut prev_face_center)),
                             )
                         },
                         diagnostics,
@@ -614,7 +617,7 @@ impl Engine {
         operation: &irlume_camera::lease::CameraOperationSession,
         windows: &mut PairWindows,
         diagnostics: &dyn irlume_common::diagnostics::DiagnosticSink,
-        hint: Option<&mut Option<guidance::Miss>>,
+        hint: Option<(&mut Option<guidance::RetryHint>, &mut Option<(f32, f32)>)>,
     ) -> Result<PreparedPairAuthentication, CapturePathError> {
         let (mut rgb_ms, mut ir_ms) = (0, 0);
         // No recovery within an evidence transaction: either side failing

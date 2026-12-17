@@ -4717,12 +4717,20 @@ fn serve_peer_until(
             );
             let (reply, answer, mut wake) = worker_wait::channel(verification);
             if let Some(notification) = &mut wake {
-                if matches!(
-                    req,
-                    Request::Authenticate { guidance: true, .. }
-                        | Request::VerifyTest { guidance: true, .. }
-                ) {
-                    notification.enable_guidance(&mut scope);
+                match req {
+                    Request::Authenticate {
+                        guidance: true,
+                        extended_guidance,
+                        ..
+                    }
+                    | Request::VerifyTest {
+                        guidance: true,
+                        extended_guidance,
+                        ..
+                    } => {
+                        notification.enable_guidance(&mut scope, extended_guidance);
+                    }
+                    _ => {}
                 }
             }
             let activity = live::request_kind(&req).map(|(kind, changes_state)| {
@@ -19968,6 +19976,96 @@ mod tests {
                         Response::AuthResult { granted: false, .. }
                     ));
                     assert!(!queue.cancel_token().cancel_requested());
+                    job.payload.link.released();
+                    queue.finish(job.class, job.uid);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn verify_test_extended_guidance_requires_guidance_opt_in_and_streams_transitions() {
+        use irlume_common::diagnostics::DiagnosticSink;
+        use irlume_common::AuthGuidance::{CenterFace, Clear, MoveCloser};
+        use std::io::{BufRead, BufReader};
+        use std::time::{Duration, Instant};
+        let _guard = env_lock();
+        let _sandbox = sandbox("verify-test-extended-guidance");
+        for (guidance, extended_guidance, want_guidance, want_extended) in [
+            (false, true, false, false),
+            (true, false, true, false),
+            (true, true, true, true),
+        ] {
+            let queue = arbiter::Arbiter::<Queued>::new();
+            let ready = std::sync::atomic::AtomicBool::new(true);
+            let diagnostics = diagnostics::DiagnosticState::default();
+            with_serve_as_peer_and_diagnostics(
+                &queue,
+                &ready,
+                &diagnostics,
+                peer(0),
+                |mut stream| {
+                    let req = Request::VerifyTest {
+                        user: "root".into(),
+                        guidance,
+                        extended_guidance,
+                        structured_errors: true,
+                    };
+                    writeln!(stream, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let job = std::thread::scope(|s| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let queue = &queue;
+                        s.spawn(move || {
+                            let _ = tx.send(queue.take());
+                        });
+                        let received = rx.recv_timeout(Duration::from_secs(5));
+                        queue.close();
+                        received.unwrap().unwrap()
+                    });
+                    assert!(job.payload.link.claim());
+                    assert_eq!(
+                        job.payload.scope.wants_verification_guidance(),
+                        want_guidance
+                    );
+                    assert_eq!(
+                        job.payload.scope.wants_extended_verification_guidance(),
+                        want_extended
+                    );
+                    let mut reader = BufReader::new(stream);
+                    let mut response = || {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        serde_json::from_str::<Response>(&line).unwrap()
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    if want_extended {
+                        job.payload
+                            .scope
+                            .verification_guidance(Some((MoveCloser, deadline)));
+                        assert!(matches!(response(), Response::AuthGuidance(MoveCloser)));
+                        job.payload
+                            .scope
+                            .verification_guidance(Some((CenterFace, deadline)));
+                        assert!(matches!(response(), Response::AuthGuidance(CenterFace)));
+                        job.payload.scope.verification_guidance(None);
+                        assert!(matches!(response(), Response::AuthGuidance(Clear)));
+                    } else {
+                        // Non-extended mode must never emit MoveCloser.
+                        job.payload
+                            .scope
+                            .verification_guidance(Some((MoveCloser, deadline)));
+                    }
+                    job.payload
+                        .reply
+                        .send(retry_verify_refusal("fixture").into())
+                        .unwrap();
+                    assert!(matches!(
+                        response(),
+                        Response::AuthResult { granted: false, .. }
+                    ));
                     job.payload.link.released();
                     queue.finish(job.class, job.uid);
                 },

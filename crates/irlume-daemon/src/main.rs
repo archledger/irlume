@@ -219,11 +219,42 @@ fn models_strict() -> bool {
     )
 }
 
+/// Verified recognizer weights carried from startup verification into engine
+/// construction. Warm prepacked cache hits keep only the path and verified
+/// digest (`StreamVerified`) so the 249 MiB monolithic file never enters heap;
+/// misses and unmanifested custom models stay `InMemory`.
+enum VerifiedRecognizer {
+    InMemory(Option<HashedModel>),
+    StreamVerified {
+        path: std::path::PathBuf,
+        sha256: String,
+    },
+}
+
+#[cfg(test)]
+impl VerifiedRecognizer {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::InMemory(Some(model)) => model.bytes(),
+            Self::InMemory(None) => panic!("recognizer bytes already consumed"),
+            Self::StreamVerified { .. } => panic!("stream-verified recognizer has no heap bytes"),
+        }
+    }
+
+    fn sha256(&self) -> &str {
+        match self {
+            Self::InMemory(Some(model)) => model.sha256(),
+            Self::InMemory(None) => panic!("recognizer bytes already consumed"),
+            Self::StreamVerified { sha256, .. } => sha256.as_str(),
+        }
+    }
+}
+
 /// A single startup or rebuild snapshot. Even an absent optional artifact
 /// stays absent until the next check. PAD failures are nonfatal (ADR-0019).
 struct CoreModels {
     detector: HashedModel,
-    recognizer: HashedModel,
+    recognizer: VerifiedRecognizer,
     mesh: Option<HashedModel>,
     blaze: Option<HashedModel>,
     adapter: Option<HashedModel>,
@@ -283,9 +314,45 @@ fn read_core_model(
     Ok(Some(model))
 }
 
-fn verify_models(
+fn verify_recognizer(
+    path: &str,
+    strict: bool,
+    cache_cfg: &onnx_cache::CacheConfig,
+) -> irlume_common::Result<VerifiedRecognizer> {
+    // Only use streaming warm-hit verification when caching is enabled, the
+    // root cache tree is trusted, and a published cache entry already exists
+    // for this manifest-pinned recognizer. Cold misses and unmanifested custom
+    // models read once into HashedModel here so startup stays single-read and
+    // survives post-verification path replacement.
+    if model_cache_enabled() && onnx_cache::validate_cache_root(cache_cfg).is_ok() {
+        if let Ok(sha256) = onnx_cache::stream_sha256(std::path::Path::new(path)) {
+            if ModelRole::Recognizer.accepts(&sha256) {
+                if let Ok((ort_ver, ort_build)) = irlume_auth::ort_runtime_identity() {
+                    if onnx_cache::has_published_entry(
+                        cache_cfg,
+                        onnx_cache::HeavyRole::Recognizer,
+                        &sha256,
+                        ort_ver,
+                        ort_build,
+                    ) {
+                        return Ok(VerifiedRecognizer::StreamVerified {
+                            path: std::path::PathBuf::from(path),
+                            sha256,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let model = read_core_model(ModelRole::Recognizer, path, strict)?
+        .ok_or_else(|| irlume_common::Error::Io("missing Recognizer model".into()))?;
+    Ok(VerifiedRecognizer::InMemory(Some(model)))
+}
+
+fn verify_models_with_cache_config(
     [det, model, mesh, blaze]: [&str; 4],
     adapter: &str,
+    cache_cfg: &onnx_cache::CacheConfig,
 ) -> irlume_common::Result<CoreModels> {
     let strict = models_strict();
     let read = |role, path| read_core_model(role, path, strict);
@@ -294,12 +361,287 @@ fn verify_models(
     };
     Ok(CoreModels {
         detector: required(ModelRole::Detector, det)?,
-        recognizer: required(ModelRole::Recognizer, model)?,
+        recognizer: verify_recognizer(model, strict, cache_cfg)?,
         mesh: read(ModelRole::Mesh, mesh)?,
         blaze: read(ModelRole::Blaze, blaze)?,
         adapter: read(ModelRole::Adapter, adapter)?,
         strict,
     })
+}
+
+fn verify_models(paths: [&str; 4], adapter: &str) -> irlume_common::Result<CoreModels> {
+    verify_models_with_cache_config(paths, adapter, &onnx_cache::CacheConfig::system())
+}
+
+/// Host-local prepacked ONNX model cache kill switch (ADR-0047). Off via
+/// `IRLUME_MODEL_CACHE=0` or `model_cache=0` in settings.conf; on by default.
+fn model_cache_enabled() -> bool {
+    !matches!(
+        std::env::var("IRLUME_MODEL_CACHE").ok().as_deref(),
+        Some(v) if irlume_common::config::falsy(v)
+    ) && !matches!(
+        irlume_common::config::read_kv("settings.conf", "model_cache").as_deref(),
+        Some(v) if irlume_common::config::falsy(v)
+    )
+}
+
+/// Per-build ONNX prepacked cache context and status accumulator (ADR-0047).
+struct EngineCacheContext<'a> {
+    config: Option<onnx_cache::CacheConfig>,
+    heartbeat: &'a dyn Fn(),
+    disabled: bool,
+    cached_roles: Vec<String>,
+    all_fsverity: bool,
+    disk_bytes: u64,
+    fallback_reason: Option<String>,
+}
+
+impl<'a> EngineCacheContext<'a> {
+    fn new(explicit_cfg: Option<&onnx_cache::CacheConfig>, heartbeat: &'a dyn Fn()) -> Self {
+        if !model_cache_enabled() {
+            return Self {
+                config: None,
+                heartbeat,
+                disabled: true,
+                cached_roles: Vec::new(),
+                all_fsverity: false,
+                disk_bytes: 0,
+                fallback_reason: None,
+            };
+        }
+        let cfg = explicit_cfg
+            .cloned()
+            .unwrap_or_else(onnx_cache::CacheConfig::system);
+        match onnx_cache::validate_cache_root(&cfg) {
+            Ok(()) => Self {
+                config: Some(cfg),
+                heartbeat,
+                disabled: false,
+                cached_roles: Vec::new(),
+                all_fsverity: false,
+                disk_bytes: 0,
+                fallback_reason: None,
+            },
+            Err(err) => {
+                let reason = err.to_string();
+                jout_debug!(
+                    "irlumed: prepacked ONNX cache unavailable ({reason}); using in-memory loading"
+                );
+                Self {
+                    config: None,
+                    heartbeat,
+                    disabled: false,
+                    cached_roles: Vec::new(),
+                    all_fsverity: false,
+                    disk_bytes: 0,
+                    fallback_reason: Some(reason),
+                }
+            }
+        }
+    }
+
+    fn record_cached(&mut self, role: onnx_cache::HeavyRole, fsverity: bool, disk_bytes: u64) {
+        if self.cached_roles.is_empty() {
+            self.all_fsverity = fsverity;
+        } else {
+            self.all_fsverity &= fsverity;
+        }
+        self.cached_roles.push(role.tag().to_string());
+        self.disk_bytes = self.disk_bytes.saturating_add(disk_bytes);
+    }
+
+    fn record_fallback(&mut self, reason: impl Into<String>) {
+        if self.fallback_reason.is_none() {
+            self.fallback_reason = Some(reason.into());
+        }
+    }
+
+    fn finish(self) -> irlume_common::ModelCacheStatus {
+        if self.disabled {
+            irlume_common::ModelCacheStatus::Disabled
+        } else if !self.cached_roles.is_empty() {
+            irlume_common::ModelCacheStatus::Active {
+                cached_roles: self.cached_roles,
+                fsverity_active: self.all_fsverity,
+                disk_bytes: self.disk_bytes,
+            }
+        } else {
+            irlume_common::ModelCacheStatus::Fallback {
+                reason: self
+                    .fallback_reason
+                    .unwrap_or_else(|| "no manifest-verified heavy models cached".into()),
+            }
+        }
+    }
+}
+
+/// Re-read and re-verify a recognizer source file after a cache-hit failure so
+/// fallback never loads unverified bytes swapped onto disk since verification.
+fn read_verified_recognizer_fallback(
+    path: &std::path::Path,
+    strict: bool,
+) -> irlume_common::Result<HashedModel> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| irlume_common::Error::Io(format!("{}: {e}", path.display())))?;
+    let model = HashedModel::new(bytes);
+    if !ModelRole::Recognizer.accepts(model.sha256()) {
+        jout_warn!(
+            "irlumed: WARNING: {} does not match a release checksum for Recognizer on cache fallback (sha256 {})",
+            path.display(),
+            model.sha256()
+        );
+        if strict {
+            return Err(irlume_common::Error::Policy(format!(
+                "IRLUME_MODELS_STRICT=1: refusing unverified recognizer {} on cache fallback",
+                path.display()
+            )));
+        }
+    }
+    Ok(model)
+}
+
+fn load_recognizer_for_engine(
+    detector: &HashedModel,
+    recognizer: &mut VerifiedRecognizer,
+    source_path: &std::path::Path,
+    strict: bool,
+    cache_ctx: &mut EngineCacheContext<'_>,
+) -> irlume_common::Result<irlume_auth::Engine> {
+    match recognizer {
+        VerifiedRecognizer::StreamVerified { path, sha256 } => {
+            let path = path.clone();
+            let sha256 = sha256.clone();
+            if let Some(cfg) = cache_ctx.config.clone() {
+                match irlume_auth::ort_runtime_identity() {
+                    Ok((ort_ver, ort_build)) => {
+                        let read_source = || {
+                            let bytes = std::fs::read(&path)?;
+                            let model = HashedModel::new(bytes);
+                            if !ModelRole::Recognizer.accepts(model.sha256()) {
+                                return Err(onnx_cache::CacheError::SourceChanged(
+                                    "recognizer digest no longer matches manifest".into(),
+                                ));
+                            }
+                            Ok(model)
+                        };
+                        match onnx_cache::load_or_build_cached(
+                            &cfg,
+                            onnx_cache::HeavyRole::Recognizer,
+                            &sha256,
+                            ort_ver,
+                            ort_build,
+                            cache_ctx.heartbeat,
+                            read_source,
+                            irlume_auth::Embedder::export_prepacked_model,
+                            irlume_auth::Embedder::load_from_prepacked_file,
+                        ) {
+                            Ok(outcome) => {
+                                jout_info!(
+                                    "irlumed: recognizer loaded from prepacked ONNX cache ({}, {}, {} MiB)",
+                                    if outcome.cache_hit { "hit" } else { "built" },
+                                    if outcome.fsverity_active { "fs-verity" } else { "sha256" },
+                                    outcome.disk_bytes / (1024 * 1024)
+                                );
+                                cache_ctx.record_cached(
+                                    onnx_cache::HeavyRole::Recognizer,
+                                    outcome.fsverity_active,
+                                    outcome.disk_bytes,
+                                );
+                                return irlume_auth::Engine::load_with_embedder(
+                                    detector,
+                                    outcome.session,
+                                    format!("embed:{sha256}"),
+                                );
+                            }
+                            Err(err) => {
+                                let reason = err.to_string();
+                                jout_notice!(
+                                    "irlumed: prepacked ONNX cache fallback for recognizer ({reason}); loading in-memory"
+                                );
+                                cache_ctx.record_fallback(reason);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        cache_ctx.record_fallback(format!("ORT identity unavailable: {err}"));
+                    }
+                }
+            }
+            let fallback = read_verified_recognizer_fallback(&path, strict)?;
+            irlume_auth::Engine::load_with_weights(detector, &fallback)
+        }
+        VerifiedRecognizer::InMemory(slot) => {
+            let model = slot.take().ok_or_else(|| {
+                irlume_common::Error::Io("recognizer buffer already consumed".into())
+            })?;
+            let sha256 = model.sha256().to_string();
+            // Manifest-only caching rule (ADR-0047): custom/unmanifested weights
+            // never enter `/var/cache/irlume/onnx/`.
+            if ModelRole::Recognizer.accepts(&sha256) {
+                if let Some(cfg) = cache_ctx.config.clone() {
+                    if let Ok((ort_ver, ort_build)) = irlume_auth::ort_runtime_identity() {
+                        let mut held = Some(model);
+                        let outcome = onnx_cache::load_or_build_cached(
+                            &cfg,
+                            onnx_cache::HeavyRole::Recognizer,
+                            &sha256,
+                            ort_ver,
+                            ort_build,
+                            cache_ctx.heartbeat,
+                            || {
+                                held.take().ok_or_else(|| {
+                                    onnx_cache::CacheError::SourceChanged(
+                                        "in-memory source already consumed".into(),
+                                    )
+                                })
+                            },
+                            irlume_auth::Embedder::export_prepacked_model,
+                            irlume_auth::Embedder::load_from_prepacked_file,
+                        );
+                        match outcome {
+                            Ok(outcome) => {
+                                jout_info!(
+                                    "irlumed: recognizer loaded from prepacked ONNX cache ({}, {}, {} MiB)",
+                                    if outcome.cache_hit { "hit" } else { "built" },
+                                    if outcome.fsverity_active { "fs-verity" } else { "sha256" },
+                                    outcome.disk_bytes / (1024 * 1024)
+                                );
+                                cache_ctx.record_cached(
+                                    onnx_cache::HeavyRole::Recognizer,
+                                    outcome.fsverity_active,
+                                    outcome.disk_bytes,
+                                );
+                                return irlume_auth::Engine::load_with_embedder(
+                                    detector,
+                                    outcome.session,
+                                    format!("embed:{sha256}"),
+                                );
+                            }
+                            Err(err) => {
+                                let reason = err.to_string();
+                                jout_notice!(
+                                    "irlumed: prepacked ONNX cache fallback for recognizer ({reason}); loading in-memory"
+                                );
+                                cache_ctx.record_fallback(reason);
+                                if let Some(still_held) = held {
+                                    return irlume_auth::Engine::load_with_weights(
+                                        detector,
+                                        &still_held,
+                                    );
+                                }
+                                let fallback =
+                                    read_verified_recognizer_fallback(source_path, strict)?;
+                                return irlume_auth::Engine::load_with_weights(detector, &fallback);
+                            }
+                        }
+                    }
+                }
+            } else if !cache_ctx.disabled {
+                cache_ctx.record_fallback("unmanifested custom model");
+            }
+            irlume_auth::Engine::load_with_weights(detector, &model)
+        }
+    }
 }
 
 /// Shipped ViT RGB PAD cue kill switch (ADR-0013). Off via
@@ -378,10 +720,80 @@ fn verified_pad_model(role: ModelRole, path: &str, strict: bool) -> Option<Hashe
     }
 }
 
+fn try_load_cached_vit_pad(
+    vit_path: &str,
+    cache_ctx: &mut EngineCacheContext<'_>,
+) -> Option<irlume_auth::PadVit> {
+    let cfg = cache_ctx.config.clone()?;
+    let path = std::path::Path::new(vit_path);
+    let sha256 = onnx_cache::stream_sha256(path).ok()?;
+    // Manifest-only caching rule (ADR-0047): unmanifested custom PAD weights
+    // never enter `/var/cache/irlume/onnx/`.
+    if !ModelRole::RgbPad.accepts(&sha256) {
+        return None;
+    }
+    let (ort_ver, ort_build) = match irlume_auth::ort_runtime_identity() {
+        Ok(id) => id,
+        Err(err) => {
+            cache_ctx.record_fallback(format!("ORT identity unavailable: {err}"));
+            return None;
+        }
+    };
+    let read_source = || {
+        let bytes = std::fs::read(path)?;
+        let model = HashedModel::new(bytes);
+        if !ModelRole::RgbPad.accepts(model.sha256()) {
+            return Err(onnx_cache::CacheError::SourceChanged(
+                "RGB PAD digest no longer matches manifest".into(),
+            ));
+        }
+        Ok(model)
+    };
+    match onnx_cache::load_or_build_cached(
+        &cfg,
+        onnx_cache::HeavyRole::RgbPad,
+        &sha256,
+        ort_ver,
+        ort_build,
+        cache_ctx.heartbeat,
+        read_source,
+        irlume_auth::PadVit::export_prepacked_model,
+        irlume_auth::PadVit::load_from_prepacked_file,
+    ) {
+        Ok(outcome) => {
+            jout_info!(
+                "irlumed: RGB PAD loaded from prepacked ONNX cache ({}, {}, {} MiB)",
+                if outcome.cache_hit { "hit" } else { "built" },
+                if outcome.fsverity_active {
+                    "fs-verity"
+                } else {
+                    "sha256"
+                },
+                outcome.disk_bytes / (1024 * 1024)
+            );
+            cache_ctx.record_cached(
+                onnx_cache::HeavyRole::RgbPad,
+                outcome.fsverity_active,
+                outcome.disk_bytes,
+            );
+            Some(outcome.session)
+        }
+        Err(err) => {
+            let reason = err.to_string();
+            jout_notice!(
+                "irlumed: prepacked ONNX cache fallback for RGB PAD ({reason}); loading in-memory"
+            );
+            cache_ctx.record_fallback(reason);
+            None
+        }
+    }
+}
+
 fn load_pad_models(
     engine: irlume_auth::Engine,
     vit_path: &str,
     ir_path: &str,
+    cache_ctx: &mut EngineCacheContext<'_>,
 ) -> (
     irlume_auth::Engine,
     irlume_common::PadModelStatus,
@@ -390,15 +802,25 @@ fn load_pad_models(
     let strict = models_strict();
     let vit_enabled = vit_pad_enabled();
     let vit_present = std::path::Path::new(vit_path).exists();
-    let vit_weights = (vit_enabled && vit_present)
-        .then(|| verified_pad_model(ModelRole::RgbPad, vit_path, strict))
-        .flatten();
-    let vit_allowed = vit_weights.is_some();
-    // Each match owns its artifact. Release the serialized RGB model before
-    // reading or constructing the IR model, including on parse failure.
-    let (engine, vit_error) = match vit_weights {
-        Some(weights) => engine.with_vit_pad_weights_degraded(weights.bytes()),
-        None => (engine, None),
+    let (engine, vit_error, vit_allowed) = if vit_enabled && vit_present {
+        if let Some(pad) = try_load_cached_vit_pad(vit_path, cache_ctx) {
+            (engine.with_vit_pad_session(pad), None, true)
+        } else {
+            // Re-read and re-verify via `verified_pad_model` on cache miss,
+            // fallback, or unmanifested model (zero check-vs-fallback TOCTOU).
+            let vit_weights = verified_pad_model(ModelRole::RgbPad, vit_path, strict);
+            let allowed = vit_weights.is_some();
+            // Each match owns its artifact. Release the serialized RGB model
+            // before reading or constructing the IR model, including on parse
+            // failure.
+            let (engine, vit_error) = match vit_weights {
+                Some(weights) => engine.with_vit_pad_weights_degraded(weights.bytes()),
+                None => (engine, None),
+            };
+            (engine, vit_error, allowed)
+        }
+    } else {
+        (engine, None, false)
     };
     if let Some(error) = &vit_error {
         jout_warn!("irlumed: RGB PAD did not load ({error}); face authentication is password-only");
@@ -560,21 +982,32 @@ fn trim_glibc_arenas() {
 fn build_engine_from_config(
     config: &EngineBuildConfig,
     models: CoreModels,
+    cache_cfg: Option<&onnx_cache::CacheConfig>,
+    heartbeat: Option<&dyn Fn()>,
 ) -> irlume_common::Result<(
     irlume_auth::Engine,
     irlume_common::PadModelStatus,
     irlume_common::PadModelStatus,
 )> {
+    let noop = || {};
+    let hb: &dyn Fn() = heartbeat.unwrap_or(&noop);
+    let mut cache_ctx = EngineCacheContext::new(cache_cfg, hb);
     let CoreModels {
         detector,
-        recognizer,
+        mut recognizer,
         mesh,
         blaze,
         adapter,
         strict,
     } = models;
-    let mut engine = irlume_auth::Engine::load_with_weights(&detector, &recognizer)?
-        .with_devices(&config.rgb_dev, &config.ir_dev);
+    let mut engine = load_recognizer_for_engine(
+        &detector,
+        &mut recognizer,
+        std::path::Path::new(&config.model),
+        strict,
+        &mut cache_ctx,
+    )?
+    .with_devices(&config.rgb_dev, &config.ir_dev);
     // Release the 260 MB serialized recognizer before auxiliary sessions.
     drop(recognizer);
     drop(detector);
@@ -601,13 +1034,15 @@ fn build_engine_from_config(
     if let Some(blaze) = blaze {
         engine = engine.with_blaze_rescue_weights(blaze.bytes())?;
     }
-    let built = load_pad_models(engine, &config.vit_pad, &config.pad_ir);
+    let built = load_pad_models(engine, &config.vit_pad, &config.pad_ir, &mut cache_ctx);
     trim_glibc_arenas();
+    publish_latest_model_cache_status(Some(cache_ctx.finish()));
     Ok(built)
 }
 
-fn rebuild_engine_from_config(
+fn rebuild_engine_from_config_with_heartbeat(
     config: &EngineBuildConfig,
+    heartbeat: Option<&dyn Fn()>,
 ) -> irlume_common::Result<(
     irlume_auth::Engine,
     irlume_common::PadModelStatus,
@@ -617,7 +1052,18 @@ fn rebuild_engine_from_config(
         [&config.det, &config.model, &config.mesh, &config.blaze],
         &config.adapter,
     )?;
-    build_engine_from_config(config, models)
+    build_engine_from_config(config, models, None, heartbeat)
+}
+
+#[cfg(test)]
+fn rebuild_engine_from_config(
+    config: &EngineBuildConfig,
+) -> irlume_common::Result<(
+    irlume_auth::Engine,
+    irlume_common::PadModelStatus,
+    irlume_common::PadModelStatus,
+)> {
+    rebuild_engine_from_config_with_heartbeat(config, None)
 }
 
 /// Put the camera pair `old` was using onto `fresh`, an engine rebuilt after
@@ -1125,8 +1571,11 @@ fn main() {
                 rgb_dev,
                 ir_dev,
             };
-            let build_engine = move |models| {
-                let built = backend_payload::build_selected(&engine_config, selection, models)?;
+            let build_engine = move |models: Option<CoreModels>| {
+                let heartbeat: Option<&dyn Fn()> =
+                    models.is_none().then_some(&note_worker_progress as &dyn Fn());
+                let built =
+                    backend_payload::build_selected(&engine_config, selection, models, heartbeat)?;
                 if built.0.profile_selection() != selection {
                     return Err(irlume_common::Error::Policy(
                         "constructed inference engine does not match the applied selection".into(),
@@ -5470,6 +5919,28 @@ struct EngineBits {
     /// Private class-aware live binding for summary selection. Device paths
     /// alone cannot reconstruct a split key's role-labelled locations.
     live_binding: irlume_core::multi_camera::GroupPair,
+    /// Host-local prepacked ONNX model cache status reported on `Health`
+    /// (`None` under LiteRT or before engine build, ADR-0047).
+    model_cache: Option<irlume_common::ModelCacheStatus>,
+}
+
+fn latest_model_cache_cell() -> &'static std::sync::Mutex<Option<irlume_common::ModelCacheStatus>> {
+    static STATUS: std::sync::OnceLock<std::sync::Mutex<Option<irlume_common::ModelCacheStatus>>> =
+        std::sync::OnceLock::new();
+    STATUS.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn publish_latest_model_cache_status(status: Option<irlume_common::ModelCacheStatus>) {
+    *latest_model_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = status;
+}
+
+fn latest_model_cache_status() -> Option<irlume_common::ModelCacheStatus> {
+    latest_model_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 fn engine_bits() -> &'static std::sync::Mutex<EngineBits> {
@@ -5514,6 +5985,7 @@ fn publish_engine_bits(
         adapter: engine.has_ir_adapter(),
         rgb_pad: Some(rgb_pad),
         ir_pad: Some(ir_pad),
+        model_cache: latest_model_cache_status(),
         ..EngineBits::default()
     };
     copy_engine_camera_selection(&mut bits, engine);
@@ -7117,6 +7589,7 @@ fn dispatch_status_with_diagnostics(
                 version: env!("CARGO_PKG_VERSION").into(),
                 apparmor: apparmor_confinement(),
                 split_trust: Some(irlume_auth::experimental_split_trust()),
+                model_cache: bits.model_cache.clone(),
             }
         }
         // The peer's right to ask about this account was settled by the
@@ -13843,7 +14316,7 @@ mod tests {
         );
     }
 
-    struct ModelEnvironment([(&'static str, Option<std::ffi::OsString>); 4]);
+    struct ModelEnvironment([(&'static str, Option<std::ffi::OsString>); 5]);
 
     impl ModelEnvironment {
         fn clear() -> Self {
@@ -13853,6 +14326,7 @@ mod tests {
                     "IRLUME_PAD_VIT",
                     "IRLUME_PAD_IR",
                     "IRLUME_FORCE_NO_IR",
+                    "IRLUME_MODEL_CACHE",
                 ]
                 .map(|key| {
                     let value = std::env::var_os(key);
@@ -13887,7 +14361,9 @@ mod tests {
         .unwrap();
         let other = model_path("blaze_face_short_range.onnx");
         std::env::set_var("IRLUME_MODELS_STRICT", "1");
-        let (engine, rgb, ir) = load_pad_models(engine, &other, &other);
+        let noop = || {};
+        let mut cache_ctx = EngineCacheContext::new(None, &noop);
+        let (engine, rgb, ir) = load_pad_models(engine, &other, &other, &mut cache_ctx);
         assert_eq!(rgb, irlume_common::PadModelStatus::LoadFailed);
         assert_eq!(ir, irlume_common::PadModelStatus::LoadFailed);
         assert!(!engine.has_vit_pad() && !engine.has_pad_ir());
@@ -13927,7 +14403,7 @@ mod tests {
             std::fs::File::create_new(path).unwrap();
         }
         std::fs::File::create_new(&config.adapter).unwrap();
-        let result = build_engine_from_config(&config, verified);
+        let result = build_engine_from_config(&config, verified, None, None);
         let (engine, _, _) = result.expect("all checked artifacts survive replacement");
         assert!(engine.has_mesh() && engine.has_blaze_rescue());
         assert!(!engine.has_ir_adapter());
@@ -14105,6 +14581,241 @@ mod tests {
     }
 
     #[test]
+    fn model_cache_kill_switch_reads_env_and_settings_conf() {
+        let _guard = env_lock();
+        let sb = sandbox("model-cache-switch");
+        let _environment = ModelEnvironment::clear();
+        assert!(model_cache_enabled(), "enabled by default");
+
+        std::env::set_var("IRLUME_MODEL_CACHE", "0");
+        assert!(!model_cache_enabled(), "IRLUME_MODEL_CACHE=0 disables");
+        std::env::set_var("IRLUME_MODEL_CACHE", "false");
+        assert!(!model_cache_enabled(), "IRLUME_MODEL_CACHE=false disables");
+        std::env::remove_var("IRLUME_MODEL_CACHE");
+        assert!(model_cache_enabled(), "re-enabled after env removal");
+
+        std::fs::write(sb.dir.join("config/settings.conf"), "model_cache=0\n").unwrap();
+        assert!(
+            !model_cache_enabled(),
+            "settings.conf model_cache=0 disables"
+        );
+        std::fs::write(sb.dir.join("config/settings.conf"), "model_cache=1\n").unwrap();
+        assert!(model_cache_enabled(), "settings.conf model_cache=1 enables");
+    }
+
+    #[test]
+    fn cache_fallback_re_verifies_source_against_strict_policy() {
+        let dir = std::env::temp_dir().join(format!(
+            "irlume-daemon-cache-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tampered = dir.join("tampered.onnx");
+        std::fs::write(&tampered, b"not a manifest recognizer").unwrap();
+
+        assert!(
+            read_verified_recognizer_fallback(&tampered, true).is_err(),
+            "strict fallback must refuse tampered source weights"
+        );
+        assert!(
+            read_verified_recognizer_fallback(&tampered, false).is_ok(),
+            "non-strict fallback permits custom weights"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_only_rule_keeps_unmanifested_custom_models_out_of_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = env_lock();
+        let _sb = sandbox("manifest-only-cache");
+        let _environment = ModelEnvironment::clear();
+        ort_init();
+        let base = std::env::temp_dir().join(format!(
+            "irlume-daemon-manifest-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_root = base.join("var/cache/irlume");
+        std::fs::create_dir_all(&cache_root).unwrap();
+        for anc in [base.as_path(), &base.join("var"), &base.join("var/cache")] {
+            std::fs::set_permissions(anc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(&cache_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let cache_cfg = onnx_cache::CacheConfig {
+            cache_root: cache_root.clone(),
+            expected_uid: uid,
+            min_free_bytes: 1024,
+            trust_base: Some(base.clone()),
+        };
+
+        // Create a valid ONNX recognizer whose digest does NOT match the
+        // release manifest by copying YuNet (valid ONNX, wrong role digest).
+        let custom_rec = base.join("custom_rec.onnx");
+        std::fs::copy(model_path("face_detection_yunet_2023mar.onnx"), &custom_rec).unwrap();
+        std::env::set_var("IRLUME_MODELS_STRICT", "0");
+        let config = EngineBuildConfig {
+            det: model_path("face_detection_yunet_2023mar.onnx"),
+            model: custom_rec.to_string_lossy().into_owned(),
+            adapter: base.join("absent-adapter").to_string_lossy().into_owned(),
+            adapter_required: false,
+            mesh: base.join("absent-mesh").to_string_lossy().into_owned(),
+            blaze: base.join("absent-blaze").to_string_lossy().into_owned(),
+            vit_pad: base.join("absent-vit").to_string_lossy().into_owned(),
+            pad_ir: base.join("absent-ir").to_string_lossy().into_owned(),
+            rgb_dev: NO_RGB.into(),
+            ir_dev: NO_IR.into(),
+        };
+        let verified = verify_models_with_cache_config(
+            [&config.det, &config.model, &config.mesh, &config.blaze],
+            &config.adapter,
+            &cache_cfg,
+        )
+        .unwrap();
+        assert!(matches!(
+            verified.recognizer,
+            VerifiedRecognizer::InMemory(_)
+        ));
+        let (_engine, _, _) =
+            build_engine_from_config(&config, verified, Some(&cache_cfg), None).unwrap();
+        assert!(
+            !cache_root.join("onnx").exists(),
+            "unmanifested custom model must never touch /var/cache/irlume/onnx"
+        );
+        assert!(matches!(
+            latest_model_cache_status(),
+            Some(irlume_common::ModelCacheStatus::Fallback { .. })
+        ));
+        publish_latest_model_cache_status(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_engine_from_config_caches_heavy_models_fires_heartbeat_and_reports_health() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = env_lock();
+        let _sb = sandbox("engine-cache-e2e");
+        let _environment = ModelEnvironment::clear();
+        ort_init();
+        let rec_path = model_path("glintr100.onnx");
+        let vit_path = model_path("liveness_vit.onnx");
+        if !std::path::Path::new(&rec_path).is_file() || !std::path::Path::new(&vit_path).is_file()
+        {
+            return;
+        }
+        let base =
+            std::env::temp_dir().join(format!("irlume-daemon-engine-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_root = base.join("var/cache/irlume");
+        std::fs::create_dir_all(&cache_root).unwrap();
+        for anc in [base.as_path(), &base.join("var"), &base.join("var/cache")] {
+            std::fs::set_permissions(anc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(&cache_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let cache_cfg = onnx_cache::CacheConfig {
+            cache_root: cache_root.clone(),
+            expected_uid: uid,
+            min_free_bytes: 1024,
+            trust_base: Some(base.clone()),
+        };
+
+        let config = EngineBuildConfig {
+            det: model_path("face_detection_yunet_2023mar.onnx"),
+            model: rec_path,
+            adapter: base.join("absent-adapter").to_string_lossy().into_owned(),
+            adapter_required: false,
+            mesh: model_path("face_landmark.onnx"),
+            blaze: model_path("blaze_face_short_range.onnx"),
+            vit_pad: vit_path,
+            pad_ir: model_path("flir.onnx"),
+            rgb_dev: NO_RGB.into(),
+            ir_dev: NO_IR.into(),
+        };
+        std::env::set_var("IRLUME_MODELS_STRICT", "1");
+
+        // Cold build: derives both heavy models and invokes heartbeat before/after each.
+        let beats = AtomicUsize::new(0);
+        let beat = || {
+            beats.fetch_add(1, Ordering::Relaxed);
+        };
+        let verified_cold = verify_models_with_cache_config(
+            [&config.det, &config.model, &config.mesh, &config.blaze],
+            &config.adapter,
+            &cache_cfg,
+        )
+        .unwrap();
+        let (engine, rgb_pad, ir_pad) =
+            build_engine_from_config(&config, verified_cold, Some(&cache_cfg), Some(&beat))
+                .expect("cold cached build succeeds");
+        assert!(engine.has_vit_pad() && engine.has_pad_ir());
+        assert_eq!(rgb_pad, irlume_common::PadModelStatus::Loaded);
+        assert_eq!(ir_pad, irlume_common::PadModelStatus::Loaded);
+        assert!(
+            beats.load(Ordering::Relaxed) >= 4,
+            "heartbeat must fire before and after each heavy model cache export"
+        );
+        match latest_model_cache_status() {
+            Some(irlume_common::ModelCacheStatus::Active {
+                cached_roles,
+                disk_bytes,
+                ..
+            }) => {
+                assert_eq!(cached_roles, vec!["recognizer", "rgb_pad"]);
+                assert!(disk_bytes > 0);
+            }
+            other => panic!("expected Active model cache status, got {other:?}"),
+        }
+        drop(engine);
+
+        // Warm reload: verify_models returns StreamVerified (no 249 MiB heap read).
+        let verified_warm = verify_models_with_cache_config(
+            [&config.det, &config.model, &config.mesh, &config.blaze],
+            &config.adapter,
+            &cache_cfg,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                verified_warm.recognizer,
+                VerifiedRecognizer::StreamVerified { .. }
+            ),
+            "warm startup must stream-verify recognizer instead of allocating 249 MiB"
+        );
+        let (warm_engine, _, _) =
+            build_engine_from_config(&config, verified_warm, Some(&cache_cfg), None)
+                .expect("warm cached reload succeeds");
+        assert!(warm_engine.has_vit_pad());
+        drop(warm_engine);
+
+        // Disabled via kill switch reports Disabled on Health.
+        std::env::set_var("IRLUME_MODEL_CACHE", "0");
+        let verified_off = verify_models_with_cache_config(
+            [&config.det, &config.model, &config.mesh, &config.blaze],
+            &config.adapter,
+            &cache_cfg,
+        )
+        .unwrap();
+        assert!(matches!(
+            verified_off.recognizer,
+            VerifiedRecognizer::InMemory(_)
+        ));
+        let (_off_engine, _, _) =
+            build_engine_from_config(&config, verified_off, Some(&cache_cfg), None).unwrap();
+        assert_eq!(
+            latest_model_cache_status(),
+            Some(irlume_common::ModelCacheStatus::Disabled)
+        );
+        publish_latest_model_cache_status(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn strict_damaged_pad_keeps_engine_build_available() {
         let _guard = env_lock();
         let _sb = sandbox("strict-pad-config");
@@ -14144,14 +14855,18 @@ mod tests {
         // Permissive mode accepts custom bytes, but parse failure still keeps
         // both cues unavailable and retains the base engine for repair.
         std::env::set_var("IRLUME_MODELS_STRICT", "0");
-        let (engine, rgb_pad, ir_pad) = load_pad_models(engine, &config.vit_pad, &config.vit_pad);
+        let noop = || {};
+        let mut cache_ctx = EngineCacheContext::new(None, &noop);
+        let (engine, rgb_pad, ir_pad) =
+            load_pad_models(engine, &config.vit_pad, &config.vit_pad, &mut cache_ctx);
         assert_eq!(rgb_pad, irlume_common::PadModelStatus::LoadFailed);
         assert_eq!(ir_pad, irlume_common::PadModelStatus::LoadFailed);
         assert!(!engine.has_vit_pad() && !engine.has_pad_ir());
 
         std::env::set_var("IRLUME_PAD_VIT", "0");
         std::env::set_var("IRLUME_PAD_IR", "0");
-        let (_, rgb_pad, ir_pad) = load_pad_models(engine, &config.vit_pad, &config.pad_ir);
+        let (_, rgb_pad, ir_pad) =
+            load_pad_models(engine, &config.vit_pad, &config.pad_ir, &mut cache_ctx);
         assert_eq!(rgb_pad, irlume_common::PadModelStatus::Disabled);
         assert_eq!(ir_pad, irlume_common::PadModelStatus::Disabled);
         let _ = std::fs::remove_dir_all(&dir);
@@ -21688,6 +22403,7 @@ mod tests {
             rgb_dev: None,
             ir_dev: None,
             live_binding: Default::default(),
+            model_cache: Some(irlume_common::ModelCacheStatus::Disabled),
         });
         let peer = Peer {
             uid: 0,
@@ -21702,6 +22418,7 @@ mod tests {
                 rgb_pad,
                 ir_pad,
                 split_trust,
+                model_cache,
                 ..
             } => {
                 assert!(mesh && adapter);
@@ -21710,6 +22427,7 @@ mod tests {
                 assert_eq!(split_trust, Some(false));
                 assert_eq!(rgb_pad, Some(irlume_common::PadModelStatus::Loaded));
                 assert_eq!(ir_pad, Some(irlume_common::PadModelStatus::Disabled));
+                assert_eq!(model_cache, Some(irlume_common::ModelCacheStatus::Disabled));
             }
             other => panic!("expected Health, got {other:?}"),
         }

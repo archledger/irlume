@@ -29,6 +29,7 @@ Configuration files are root-owned. The `key=value` files allow `#` comments. Se
 | `enforce_biopolicy` | Set `1` to opt into operation-class gating. | off |
 | `forbid_external_cameras` | Set `1` to restrict face authentication to cameras the kernel reports as `removable: fixed` (`removable: unknown` fails closed to password). | off |
 | `pad_vit`, `pad_ir` | Set `0` for password-only diagnostics (same as `IRLUME_PAD_VIT=0`, `IRLUME_PAD_IR=0`); disabling a required cue never waives it. | on |
+| `model_cache` | Set `0` to disable the host-local prepacked ONNX model cache under `/var/cache/irlume/onnx/` and load heavy models in memory (same as `IRLUME_MODEL_CACHE=0`). Ignored under LiteRT. | on |
 
 Legacy keys `third_party_pad` and `third_party_recognizer` are ignored with a startup notice ([ADR-0015](../architecture/adr/0015-remove-thirdparty-model-lane.md)). Head-gesture keys are retired and ignored (see [Head-gesture removal](../architecture/HEAD-GESTURE-REMOVAL.md)).
 
@@ -63,6 +64,7 @@ Set these on the systemd service rather than in a shell (`sudo systemctl edit ir
 | `IRLUME_IGNORE_LID_STATE` | Set `1` to skip reading systemd-logind `LidClosed` state on `irlumed` (escape hatch for faulty ACPI lid switches; keeps built-in cameras selectable even when the lid reports closed). | off |
 | `IRLUME_DET_MODEL`, `IRLUME_MODEL`, `IRLUME_MESH_MODEL`, `IRLUME_BLAZE_MODEL` | Paths to detector, recognizer, FaceMesh, and BlazeFace weights. | `/etc/irlume/det.onnx`, `/etc/irlume/face.onnx`, `/etc/irlume/face_landmarks_detector.tflite`, `/etc/irlume/blaze_face_short_range.onnx` (packaged units use `/usr/share/irlume/models/...`) |
 | `IRLUME_VIT_PAD_MODEL`, `IRLUME_PAD_IR_MODEL` | Paths to shipped PAD weights (ViT RGB and FLIR IR). | `/etc/irlume/liveness_vit.onnx`, `/etc/irlume/flir.onnx` (packaged units use `/usr/share/irlume/models/...`) |
+| `IRLUME_MODEL_CACHE` | Set `0` to disable the host-local prepacked ONNX model cache under `/var/cache/irlume/onnx/` and fall back to in-memory `HashedModel` loading (same as `model_cache=0` in `settings.conf`). Ignored under LiteRT. | on |
 | `IRLUME_IR_ADAPTER` | Path to an optional IR-adapter model (none ships; [ADR-0004](../architecture/adr/0004-per-enrollment-ir-adapter.md)). | `/etc/irlume/ir_adapter.onnx` |
 | `IRLUME_RGB_DEVICE`, `IRLUME_IR_DEVICE` | Explicit camera-pair device nodes; both must be set. | auto |
 | `IRLUME_IR_EMITTER` | Emitter override: `off`, or `unit:selector:b,b,...` (decimal or `0x` hex bytes). Validated against the USB descriptor, applied once per camera per process, bypasses `ir_emitter.conf`. | conf, else known-module table |

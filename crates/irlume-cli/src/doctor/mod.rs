@@ -774,6 +774,7 @@ pub(crate) fn report_model_runtime_checks(report: &mut crate::doctor_report::Rep
             }
         }
     }
+    report_model_cache(report);
     // The TFLite runtime the mesh runs on, probed the same way the ONNX row
     // is: a real load in this shell, naming what resolved. The mesh has been
     // a .tflite since #295 and a packaged daemon refuses to start without
@@ -1780,5 +1781,105 @@ pub(crate) fn report_pam_regeneration_guard(report: &mut crate::doctor_report::R
              self-heal watcher is not active; a future regeneration could silently drop\n     \
              face login. Enable it: sudo systemctl enable --now irlume-reconcile.path"
         );
+    }
+}
+
+fn format_model_cache_status(
+    status: &irlume_common::ModelCacheStatus,
+) -> (crate::doctor_report::State, String) {
+    use crate::doctor_report::State;
+    use irlume_common::ModelCacheStatus;
+    match status {
+        ModelCacheStatus::Active {
+            cached_roles,
+            fsverity_active,
+            disk_bytes,
+        } => {
+            let roles = if cached_roles.is_empty() {
+                "none".to_string()
+            } else {
+                cached_roles.join(", ")
+            };
+            let integrity = if *fsverity_active {
+                "fs-verity active"
+            } else {
+                "SHA-256 verified"
+            };
+            let mib = disk_bytes / (1024 * 1024);
+            (
+                State::Pass,
+                format!("active ({roles}; {integrity}; {mib} MiB)"),
+            )
+        }
+        ModelCacheStatus::Disabled => (State::Info, "disabled".to_string()),
+        ModelCacheStatus::Fallback { reason } => (
+            State::Info,
+            format!(
+                "in-memory fallback ({})",
+                irlume_common::single_line(reason, 160)
+            ),
+        ),
+        ModelCacheStatus::Unknown => (State::Unknown, "unknown daemon state".to_string()),
+    }
+}
+
+/// Report the daemon's host-local prepacked ONNX model cache status from
+/// `Response::Health` (ADR-0047). Because `/var/cache/irlume` is `0700 root`,
+/// non-root `irlume doctor` reads this summary from `irlumed` rather than
+/// inspecting the cache directory directly.
+pub(crate) fn report_model_cache(report: &mut crate::doctor_report::Report) {
+    if let Ok(irlume_common::Response::Health {
+        model_cache: Some(status),
+        ..
+    }) = daemon_request(&irlume_common::Request::Health)
+    {
+        let (state, detail) = format_model_cache_status(&status);
+        report.check_detail("model-cache", state, &detail);
+        let mark = match state {
+            crate::doctor_report::State::Pass => " ✓",
+            _ => "",
+        };
+        dout!(report, "[doctor] ONNX model cache: {detail}{mark}");
+    }
+}
+
+#[cfg(test)]
+mod model_cache_report_tests {
+    use super::format_model_cache_status;
+    use crate::doctor_report::State;
+    use irlume_common::ModelCacheStatus;
+
+    #[test]
+    fn format_model_cache_status_covers_all_states() {
+        let (state, detail) = format_model_cache_status(&ModelCacheStatus::Active {
+            cached_roles: vec!["recognizer".into(), "rgb_pad".into()],
+            fsverity_active: true,
+            disk_bytes: 950 * 1024 * 1024,
+        });
+        assert_eq!(state, State::Pass);
+        assert!(detail.contains("recognizer, rgb_pad"));
+        assert!(detail.contains("fs-verity active"));
+        assert!(detail.contains("950 MiB"));
+
+        let (state, detail) = format_model_cache_status(&ModelCacheStatus::Active {
+            cached_roles: vec!["recognizer".into()],
+            fsverity_active: false,
+            disk_bytes: 298 * 1024 * 1024,
+        });
+        assert_eq!(state, State::Pass);
+        assert!(detail.contains("SHA-256 verified"));
+
+        let (state, detail) = format_model_cache_status(&ModelCacheStatus::Disabled);
+        assert_eq!(state, State::Info);
+        assert_eq!(detail, "disabled");
+
+        let (state, detail) = format_model_cache_status(&ModelCacheStatus::Fallback {
+            reason: "insufficient free space".into(),
+        });
+        assert_eq!(state, State::Info);
+        assert!(detail.contains("insufficient free space"));
+
+        let (state, _) = format_model_cache_status(&ModelCacheStatus::Unknown);
+        assert_eq!(state, State::Unknown);
     }
 }

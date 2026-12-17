@@ -11,11 +11,6 @@
 //! Runtime maps the verified `.onnx.data` file cleanly into kernel-evictable
 //! `RssFile`, dropping five-model `RssAnon` by ~95% while staying bit-exact.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into daemon startup in follow-up commit")
-)]
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString, OsStr};
@@ -534,6 +529,51 @@ pub(crate) fn load_or_build_cached<T>(
             .saturating_add(receipt_len),
         cache_hit: false,
     })
+}
+
+/// Fast non-destructive check for whether a published `<cache_key>` directory
+/// exists beneath a trusted `cache_root` (used by `verify_models` to avoid
+/// allocating a 249 MiB source buffer on warm cache hits).
+pub(crate) fn has_published_entry(
+    config: &CacheConfig,
+    role: HeavyRole,
+    source_sha256: &str,
+    ort_version: &str,
+    ort_build_info: &str,
+) -> bool {
+    let Ok(root_fd) = open_cache_root(config) else {
+        return false;
+    };
+    let Ok(onnx_fd) = openat_fd(
+        root_fd.as_raw_fd(),
+        c"onnx",
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    ) else {
+        return false;
+    };
+    let key = compute_cache_key(
+        role,
+        source_sha256,
+        ort_version,
+        ort_build_info,
+        &cpu_isa_fingerprint(),
+    );
+    let Ok(key_c) = CString::new(key) else {
+        return false;
+    };
+    openat_fd(
+        onnx_fd.as_raw_fd(),
+        &key_c,
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )
+    .is_ok()
+}
+
+/// Check whether `config` resolves to a trusted private cache root.
+pub(crate) fn validate_cache_root(config: &CacheConfig) -> Result<(), CacheError> {
+    open_cache_root(config).map(|_| ())
 }
 
 fn open_cache_root(config: &CacheConfig) -> Result<File, CacheError> {

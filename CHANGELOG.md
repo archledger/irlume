@@ -355,6 +355,14 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Fixed
 
+- Pin `irlumed.service` with `org.freedesktop.systemd1.Manager.RefUnit` on a
+  private system D-Bus connection across `irlume uninstall` teardown (and
+  explicitly `UnrefUnit` before disabling/removing units) so stopping a
+  manually started `disabled` or otherwise unreferenced daemon does not
+  trigger systemd `CollectMode=inactive` unit garbage collection and wipe
+  `InvocationID`/`ExecMain*` before quiescence is verified; also refuse
+  `LoadState != "loaded"` in `check_stopped()` for installed disk units.
+
 - Extend Logitech BRIO 4K (`046d:085e`) `YUYV 800x600` concurrent RGB+IR
   negotiation and 14-frame AE warm-up from USB 3 (`>= 5 Gbps`) to USB 2.0
   High-Speed (`>= 480 Mbps`), requesting `15 fps` on USB 2.0 when enumerated

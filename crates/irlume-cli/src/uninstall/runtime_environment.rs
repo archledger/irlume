@@ -10,6 +10,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use dbus::channel::Channel;
+use dbus::Message;
+
+const SYSTEM_BUS_SOCKET_PATH: &str = "/run/dbus/system_bus_socket";
+const SYSTEM_BUS_ADDRESS: &str = "unix:path=/run/dbus/system_bus_socket";
+const DBUS_SERVICE: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
+const SYSTEMD_SERVICE: &str = "org.freedesktop.systemd1";
+const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
+const SYSTEMD_MANAGER_INTERFACE: &str = "org.freedesktop.systemd1.Manager";
+const SERVICE_UNIT: &str = "irlumed.service";
+const UNIT_PIN_TIMEOUT: Duration = Duration::from_secs(2);
+const UNIT_UNPIN_TIMEOUT: Duration = Duration::from_millis(500);
+const UNIT_PIN_POLL_STEP: Duration = Duration::from_millis(50);
+
 fn show(args: &[&str]) -> Result<String, String> {
     let out = irlume_common::process::output_until(
         Command::new("systemctl").args(args),
@@ -175,6 +191,37 @@ pub(super) fn capture() -> Result<Snapshot, String> {
 }
 
 impl Snapshot {
+    /// Pin `irlumed.service` in systemd via `Manager.RefUnit` across teardown so
+    /// stopping a disabled or otherwise unreferenced service does not trigger
+    /// `CollectMode=inactive` unit garbage collection and erase its
+    /// `InvocationID`/`ExecMain*` evidence before quiescence is verified.
+    ///
+    /// Best-effort: if no unit is installed, capture was offline, or the system
+    /// bus is unavailable, returns `None` and the subsequent quiescence checks
+    /// stay fail-closed.
+    pub(super) fn pin_for_teardown(&self) -> Option<UnitPin> {
+        self.pin_for_teardown_with(|| {
+            pin_unit_on_address(SYSTEM_BUS_ADDRESS, SERVICE_UNIT, UNIT_PIN_TIMEOUT)
+        })
+    }
+
+    fn pin_for_teardown_with<T>(&self, pin: impl FnOnce() -> Result<T, String>) -> Option<T> {
+        if !self.disk.installed || self.status.is_none() {
+            return None;
+        }
+        match pin() {
+            Ok(pin) => Some(pin),
+            Err(e) => {
+                if Path::new(SYSTEM_BUS_SOCKET_PATH).exists() {
+                    eprintln!(
+                        "[uninstall] warning: could not pin {SERVICE_UNIT} via systemd RefUnit ({e}); teardown will still refuse if systemd garbage-collects unit state"
+                    );
+                }
+                None
+            }
+        }
+    }
+
     /// Re-read the complete identified snapshot before stopping anything.
     pub fn revalidate(&self) -> Result<(), String> {
         if *self != capture()? {
@@ -184,8 +231,10 @@ impl Snapshot {
     }
 
     /// Disk input must survive the stop unchanged. ExecMain and InvocationID
-    /// identify the last execution even after MainPID becomes zero. If systemd
-    /// garbage-collected that evidence, refuse rather than infer continuity.
+    /// identify the last execution even after MainPID becomes zero. Hold
+    /// [`Self::pin_for_teardown`] across stop so systemd does not garbage-collect
+    /// an unreferenced unit; if that evidence is missing anyway, refuse rather
+    /// than infer continuity.
     pub fn quiescent(&self) -> Result<(), String> {
         self.still_quiescent()?;
         if self.disk != super::unit_environment::snapshot(Path::new("/"))? {
@@ -225,6 +274,9 @@ impl Snapshot {
             .status
             .as_deref()
             .ok_or("cannot prove daemon quiescence offline")?;
+        if self.disk.installed && property(text, "LoadState") != Some("loaded") {
+            return Err("irlumed disk unit is not loaded by the service manager".into());
+        }
         if main_pid(text)?.is_some() || generation(prior)? != generation(text)? {
             return Err(
                 "irlumed execution changed during teardown; data and SRK are retained".into(),
@@ -399,6 +451,153 @@ fn finish_capture(
     Ok(Snapshot {
         disk,
         status: Some(text),
+    })
+}
+
+/// Private D-Bus handle holding `org.freedesktop.systemd1.Manager.RefUnit` for
+/// `irlumed.service`. While alive, systemd's `unit_may_gc()` keeps the stopped
+/// unit in memory so `InvocationID`, `ExecMainPID`, and
+/// `ExecMainStartTimestampMonotonic` remain observable across teardown even for
+/// a disabled or otherwise unreferenced unit. Dropping the pin sends
+/// `UnrefUnit` and closes the private connection so systemd releases the
+/// reference immediately (and also on crash or `SIGKILL`).
+pub(super) struct UnitPin {
+    channel: Channel,
+    unit: &'static str,
+    owner: String,
+}
+
+impl Drop for UnitPin {
+    fn drop(&mut self) {
+        let _ = systemd_unit_call(
+            &self.channel,
+            &self.owner,
+            "UnrefUnit",
+            self.unit,
+            Instant::now() + UNIT_UNPIN_TIMEOUT,
+        );
+    }
+}
+
+fn bounded_unique_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.starts_with(':')
+        && name.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn dbus_driver_call(
+    channel: &Channel,
+    mut message: Message,
+    deadline: Instant,
+) -> Result<Message, String> {
+    message.set_auto_start(false);
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| "system bus call timed out".to_owned())?;
+    if remaining.is_zero() {
+        return Err("system bus call timed out".into());
+    }
+    let mut reply = channel
+        .send_with_reply_and_block(message, remaining)
+        .map_err(|_| "system bus call failed".to_owned())?;
+    if reply.sender().as_deref() != Some(DBUS_SERVICE) {
+        return Err("unexpected system bus reply sender".into());
+    }
+    reply
+        .as_result()
+        .map_err(|_| "system bus returned error".to_owned())?;
+    Ok(reply)
+}
+
+fn systemd_unit_call(
+    channel: &Channel,
+    owner: &str,
+    member: &str,
+    unit: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut message = Message::new_method_call(
+        SYSTEMD_SERVICE,
+        SYSTEMD_PATH,
+        SYSTEMD_MANAGER_INTERFACE,
+        member,
+    )
+    .map_err(|_| format!("build systemd {member} message failed"))?
+    .append1(unit);
+    message.set_auto_start(false);
+    let serial = channel
+        .send(message)
+        .map_err(|()| format!("send systemd {member} failed"))?;
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| format!("systemd {member} timed out"))?;
+        if remaining.is_zero() {
+            return Err(format!("systemd {member} timed out"));
+        }
+        let step = remaining
+            .min(UNIT_PIN_POLL_STEP)
+            .max(Duration::from_millis(1));
+        if channel.read_write(Some(step)).is_err() {
+            return Err(format!("system bus read_write failed during {member}"));
+        }
+        while let Some(mut reply) = channel.pop_message() {
+            if reply.get_reply_serial() != Some(serial) {
+                continue;
+            }
+            let msg_type = reply.msg_type();
+            let sender = reply.sender();
+            if sender.as_deref() == Some(owner)
+                && matches!(
+                    msg_type,
+                    dbus::message::MessageType::MethodReturn | dbus::message::MessageType::Error
+                )
+            {
+                reply
+                    .as_result()
+                    .map_err(|_| format!("systemd {member} returned error"))?;
+                return Ok(());
+            }
+            if msg_type == dbus::message::MessageType::Error
+                && sender.as_deref() == Some(DBUS_SERVICE)
+            {
+                return Err(format!("system bus rejected systemd {member}"));
+            }
+        }
+    }
+}
+
+fn pin_unit_on_address(
+    address: &str,
+    unit: &'static str,
+    timeout: Duration,
+) -> Result<UnitPin, String> {
+    let deadline = Instant::now() + timeout;
+    // Never honor DBUS_SYSTEM_BUS_ADDRESS or a caller-selected bus.
+    let channel =
+        Channel::open_private(address).map_err(|_| "cannot open system bus".to_owned())?;
+    let hello = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "Hello")
+        .map_err(|_| "build Hello message failed".to_owned())?;
+    let _ = dbus_driver_call(&channel, hello, deadline)?;
+
+    let owner_msg =
+        Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "GetNameOwner")
+            .map_err(|_| "build GetNameOwner message failed".to_owned())?
+            .append1(SYSTEMD_SERVICE);
+    let owner_reply = dbus_driver_call(&channel, owner_msg, deadline)?;
+    let owner: String = owner_reply
+        .read1()
+        .map_err(|_| "invalid GetNameOwner reply".to_owned())?;
+    if !bounded_unique_name(&owner) {
+        return Err("invalid systemd unique bus owner".into());
+    }
+
+    systemd_unit_call(&channel, &owner, "RefUnit", unit, deadline)?;
+    Ok(UnitPin {
+        channel,
+        unit,
+        owner,
     })
 }
 
@@ -660,5 +859,367 @@ mod tests {
         );
         assert!(capture_with(&root, &proc, owner, |_| Err("unavailable".into())).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn check_stopped_rejects_not_found_for_installed_unit_and_preserves_gc_refusal() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "irlume-check-stopped-installed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+        let empty_root = root.join("empty");
+        let installed_root = root.join("installed");
+        std::fs::create_dir_all(&empty_root).unwrap();
+        let unit = installed_root.join("etc/systemd/system/irlumed.service");
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "[Service]\nExecStart=/usr/bin/irlumed\n").unwrap();
+
+        let installed_disk = super::super::unit_environment::snapshot(&installed_root).unwrap();
+        assert!(installed_disk.installed);
+        let uninstalled_disk = super::super::unit_environment::snapshot(&empty_root).unwrap();
+        assert!(!uninstalled_disk.installed);
+
+        let stopped_empty = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nNeedDaemonReload=no\nRootDirectory=\nRootImage=\nExecMainPID=0\nExecMainStartTimestampMonotonic=0\nInvocationID=\n";
+        let not_found_empty = stopped_empty.replace("LoadState=loaded", "LoadState=not-found");
+        let masked_empty = stopped_empty.replace("LoadState=loaded", "LoadState=masked");
+        let installed_stopped = Snapshot {
+            disk: super::super::unit_environment::snapshot(&installed_root).unwrap(),
+            status: Some(stopped_empty.to_owned()),
+        };
+        assert!(
+            installed_stopped.check_stopped(&not_found_empty).is_err(),
+            "installed disk unit must not pass check_stopped as LoadState=not-found"
+        );
+        assert!(
+            installed_stopped.check_stopped(&masked_empty).is_err(),
+            "installed disk unit must not pass check_stopped as LoadState=masked"
+        );
+
+        let offline = Snapshot {
+            disk: super::super::unit_environment::snapshot(&installed_root).unwrap(),
+            status: None,
+        };
+        assert!(
+            offline.check_stopped(stopped_empty).is_err(),
+            "offline snapshot must fail closed in check_stopped"
+        );
+
+        let uninstalled = Snapshot {
+            disk: uninstalled_disk,
+            status: Some(not_found_empty.clone()),
+        };
+        assert!(
+            uninstalled.check_stopped(&not_found_empty).is_ok(),
+            "uninstalled source build may remain LoadState=not-found"
+        );
+
+        let running = "LoadState=loaded\nActiveState=active\nMainPID=42\nNeedDaemonReload=no\nRootDirectory=\nRootImage=\nExecMainPID=42\nExecMainStartTimestampMonotonic=100\nInvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        let installed_running = Snapshot {
+            disk: installed_disk,
+            status: Some(running.to_owned()),
+        };
+        assert!(
+            installed_running.check_stopped(stopped_empty).is_err(),
+            "GC-cleared empty generation after a live daemon must remain fail-closed"
+        );
+    }
+
+    #[test]
+    fn pin_for_teardown_skips_uninstalled_and_offline_snapshots() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("irlume-pin-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+        let empty_root = root.join("empty");
+        let installed_root = root.join("installed");
+        std::fs::create_dir_all(&empty_root).unwrap();
+        let unit = installed_root.join("etc/systemd/system/irlumed.service");
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "[Service]\nExecStart=/usr/bin/irlumed\n").unwrap();
+
+        let uninstalled = Snapshot {
+            disk: super::super::unit_environment::snapshot(&empty_root).unwrap(),
+            status: Some("LoadState=not-found\nActiveState=inactive\nMainPID=0\n".into()),
+        };
+        let offline = Snapshot {
+            disk: super::super::unit_environment::snapshot(&installed_root).unwrap(),
+            status: None,
+        };
+        let installed_online = Snapshot {
+            disk: super::super::unit_environment::snapshot(&installed_root).unwrap(),
+            status: Some("LoadState=loaded\nActiveState=active\nMainPID=42\n".into()),
+        };
+
+        let mut called = 0usize;
+        assert!(uninstalled
+            .pin_for_teardown_with(|| {
+                called += 1;
+                Ok::<_, String>(())
+            })
+            .is_none());
+        assert!(offline
+            .pin_for_teardown_with(|| {
+                called += 1;
+                Ok::<_, String>(())
+            })
+            .is_none());
+        assert_eq!(
+            called, 0,
+            "uninstalled and offline snapshots must short-circuit without calling D-Bus"
+        );
+
+        assert_eq!(
+            installed_online.pin_for_teardown_with(|| {
+                called += 1;
+                Ok::<_, String>(7usize)
+            }),
+            Some(7)
+        );
+        assert!(installed_online
+            .pin_for_teardown_with(|| {
+                called += 1;
+                Err::<usize, String>("simulated bus refusal".into())
+            })
+            .is_none());
+        assert_eq!(called, 2);
+    }
+
+    #[test]
+    fn pin_unit_roundtrip_unref_on_drop_and_fail_closed_dbus_cases() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Stdio};
+
+        struct Bus(Child);
+        impl Drop for Bus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn spawn_bus() -> (Bus, String) {
+            let mut child = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn private dbus-daemon");
+            let mut address = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut address)
+                .expect("read dbus-daemon address");
+            let address = address.trim().to_owned();
+            assert!(!address.is_empty(), "dbus-daemon printed an empty address");
+            (Bus(child), address)
+        }
+
+        // 1. Unreachable socket fails cleanly.
+        assert!(pin_unit_on_address(
+            "unix:path=/nonexistent/irlume-unit-pin-test.sock",
+            SERVICE_UNIT,
+            Duration::from_millis(200),
+        )
+        .is_err());
+
+        // 2. Unowned org.freedesktop.systemd1 fails cleanly.
+        {
+            let (_bus, address) = spawn_bus();
+            assert!(
+                pin_unit_on_address(&address, SERVICE_UNIT, Duration::from_secs(2)).is_err(),
+                "unowned systemd bus name must fail"
+            );
+        }
+
+        // 3. RefUnit succeeds and Drop sends UnrefUnit on the same connection.
+        {
+            let (_bus, address) = spawn_bus();
+            let server = dbus::blocking::Connection::new_address(&address).unwrap();
+            server
+                .request_name(SYSTEMD_SERVICE, false, true, false)
+                .unwrap();
+
+            let worker = std::thread::spawn(move || {
+                let mut seen: Vec<(String, String, String)> = Vec::new();
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while seen.len() < 2 && Instant::now() < deadline {
+                    if server
+                        .channel()
+                        .read_write(Some(Duration::from_millis(10)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    while let Some(msg) = server.channel().pop_message() {
+                        let Some(member) = msg.member().map(|m| m.to_string()) else {
+                            continue;
+                        };
+                        if member != "RefUnit" && member != "UnrefUnit" {
+                            continue;
+                        }
+                        assert_eq!(msg.destination().as_deref(), Some(SYSTEMD_SERVICE));
+                        assert_eq!(msg.path().as_deref(), Some(SYSTEMD_PATH));
+                        assert_eq!(msg.interface().as_deref(), Some(SYSTEMD_MANAGER_INTERFACE));
+                        let unit: String = msg.read1().unwrap();
+                        let sender = msg.sender().unwrap().to_string();
+                        seen.push((member, unit, sender));
+                        let reply = msg.method_return();
+                        let _ = server.channel().send(reply);
+                        let _ = server.channel().read_write(Some(Duration::from_millis(10)));
+                    }
+                }
+                seen
+            });
+
+            let pin = pin_unit_on_address(&address, SERVICE_UNIT, Duration::from_secs(2))
+                .expect("RefUnit must succeed against mock manager");
+            drop(pin);
+
+            let seen = worker.join().unwrap();
+            assert_eq!(seen.len(), 2, "expected RefUnit then UnrefUnit: {seen:?}");
+            assert_eq!(seen[0].0, "RefUnit");
+            assert_eq!(seen[0].1, SERVICE_UNIT);
+            assert_eq!(seen[1].0, "UnrefUnit");
+            assert_eq!(seen[1].1, SERVICE_UNIT);
+            assert_eq!(
+                seen[0].2, seen[1].2,
+                "RefUnit and UnrefUnit must originate from the same private connection"
+            );
+        }
+
+        // 4. D-Bus Error reply from systemd manager fails closed.
+        {
+            let (_bus, address) = spawn_bus();
+            let server = dbus::blocking::Connection::new_address(&address).unwrap();
+            server
+                .request_name(SYSTEMD_SERVICE, false, true, false)
+                .unwrap();
+
+            let worker = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if server
+                        .channel()
+                        .read_write(Some(Duration::from_millis(10)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    while let Some(msg) = server.channel().pop_message() {
+                        if msg.member().as_deref() == Some("RefUnit") {
+                            let reply = msg.error(
+                                &"org.freedesktop.systemd1.NoSuchUnit".into(),
+                                &std::ffi::CString::new("unit not found").unwrap(),
+                            );
+                            let _ = server.channel().send(reply);
+                            let _ = server.channel().read_write(Some(Duration::from_millis(10)));
+                            return;
+                        }
+                    }
+                }
+            });
+
+            assert!(
+                pin_unit_on_address(&address, SERVICE_UNIT, Duration::from_secs(2)).is_err(),
+                "RefUnit error reply must fail"
+            );
+            worker.join().unwrap();
+        }
+
+        // 5. Forged replies from an unrelated bus peer are ignored in both directions
+        //    (sender pinned strictly to GetNameOwner).
+        for forged_returns_ok in [true, false] {
+            let (_bus, address) = spawn_bus();
+            let server = dbus::blocking::Connection::new_address(&address).unwrap();
+            server
+                .request_name(SYSTEMD_SERVICE, false, true, false)
+                .unwrap();
+            let intruder = dbus::blocking::Connection::new_address(&address).unwrap();
+
+            let worker = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline {
+                    if server
+                        .channel()
+                        .read_write(Some(Duration::from_millis(10)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    while let Some(msg) = server.channel().pop_message() {
+                        let member = msg.member().map(|m| m.to_string());
+                        if member.as_deref() == Some("RefUnit") {
+                            let forged = if forged_returns_ok {
+                                msg.method_return()
+                            } else {
+                                msg.error(
+                                    &"org.freedesktop.systemd1.NoSuchUnit".into(),
+                                    &std::ffi::CString::new("forged error").unwrap(),
+                                )
+                            };
+                            let _ = intruder.channel().send(forged);
+                            // Barrier ensures the forged reply is flushed through dbus-daemon
+                            // ahead of the real owner's reply.
+                            let barrier = Message::new_method_call(
+                                DBUS_SERVICE,
+                                DBUS_PATH,
+                                DBUS_INTERFACE,
+                                "GetId",
+                            )
+                            .unwrap();
+                            let _ = intruder
+                                .channel()
+                                .send_with_reply_and_block(barrier, Duration::from_secs(2));
+
+                            let real = if forged_returns_ok {
+                                msg.error(
+                                    &"org.freedesktop.systemd1.NoSuchUnit".into(),
+                                    &std::ffi::CString::new("real error").unwrap(),
+                                )
+                            } else {
+                                msg.method_return()
+                            };
+                            let _ = server.channel().send(real);
+                            let _ = server.channel().read_write(Some(Duration::from_millis(10)));
+                            if forged_returns_ok {
+                                return;
+                            }
+                        } else if member.as_deref() == Some("UnrefUnit") {
+                            let reply = msg.method_return();
+                            let _ = server.channel().send(reply);
+                            let _ = server.channel().read_write(Some(Duration::from_millis(10)));
+                            return;
+                        }
+                    }
+                }
+            });
+
+            let result = pin_unit_on_address(&address, SERVICE_UNIT, Duration::from_secs(2));
+            if forged_returns_ok {
+                assert!(
+                    result.is_err(),
+                    "forged MethodReturn from intruder must not override real owner Error"
+                );
+            } else {
+                let pin = result
+                    .expect("forged Error from intruder must not override real owner MethodReturn");
+                drop(pin);
+            }
+            worker.join().unwrap();
+        }
     }
 }

@@ -976,6 +976,13 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
             _ => {}
         }
     }
+    // Hold a systemd Manager.RefUnit reference across revalidation, stop, wipe,
+    // and final SRK-eviction quiescence checks so stopping a disabled or
+    // otherwise unreferenced `irlumed.service` does not trigger
+    // `CollectMode=inactive` unit GC and clear its InvocationID/ExecMain*
+    // generation evidence. Dropped explicitly before `finish_teardown` disables
+    // and removes units.
+    let unit_pin = snapshot.pin_for_teardown();
     if let Err(e) = snapshot.revalidate() {
         return refused_teardown(keep_data, e);
     }
@@ -1361,6 +1368,7 @@ fn perform_held_teardown(keep_data: bool, retained: &mut retention::Retention) -
         kept_keys,
         retention: RetentionState::Unverified,
     };
+    drop(unit_pin);
     if finish_teardown(&report, finish_services) == Some(false) {
         report.data_wiped = false;
         report

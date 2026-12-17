@@ -378,6 +378,7 @@ fn audit_enroll_at_cap_points_to_improve_recognition() {
             live_recognizer: None,
             ir: None,
             scan_captured_at: Vec::new(),
+            coverage: None,
         })
         .collect();
     app.begin_enroll();

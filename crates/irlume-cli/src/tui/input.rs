@@ -1780,6 +1780,7 @@ impl App {
             target: ENROLL_SCANS,
             base: 0,
             ambient_base: 0,
+            improve: false,
         });
         self.enrollment_result = None;
     }

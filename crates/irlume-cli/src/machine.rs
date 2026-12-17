@@ -2868,6 +2868,9 @@ fn profiles_data(profiles: Vec<ProfileSummary>, _require_eyes_open: bool) -> Val
             if let Some(ir) = profile.ir {
                 obj["ir"] = json!(ir);
             }
+            if let Some(coverage) = profile.coverage {
+                obj["coverage"] = json!(coverage);
+            }
             obj
         })
         .collect::<Vec<_>>();
@@ -3303,6 +3306,7 @@ mod tests {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             false,
         );
@@ -3323,6 +3327,7 @@ mod tests {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             false,
         );
@@ -3333,6 +3338,56 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn profiles_data_emits_coverage_when_present_and_omits_when_absent() {
+        use irlume_common::{LightingBuckets, PosePitchBuckets, PoseYawBuckets, ProfileCoverage};
+        let cov = ProfileCoverage {
+            total_scans: 5,
+            max_scans: 30,
+            classified_scans: 5,
+            yaw: PoseYawBuckets {
+                left: 1,
+                center: 3,
+                right: 1,
+            },
+            pitch: PosePitchBuckets {
+                up: 0,
+                level: 5,
+                down: 0,
+            },
+            lighting: LightingBuckets {
+                dim: 1,
+                normal: 4,
+                bright: 0,
+            },
+        };
+        let data = profiles_data(
+            vec![
+                ProfileSummary {
+                    name: "Tracked".into(),
+                    scans: vec!["s1".into()],
+                    scans_by_recognizer: Default::default(),
+                    live_recognizer: None,
+                    ir: None,
+                    scan_captured_at: Vec::new(),
+                    coverage: Some(cov.clone()),
+                },
+                ProfileSummary {
+                    name: "Legacy".into(),
+                    scans: vec!["s1".into()],
+                    scans_by_recognizer: Default::default(),
+                    live_recognizer: None,
+                    ir: None,
+                    scan_captured_at: Vec::new(),
+                    coverage: None,
+                },
+            ],
+            false,
+        );
+        assert_eq!(data["profiles"][0]["coverage"], serde_json::json!(cov));
+        assert!(data["profiles"][1].get("coverage").is_none());
     }
 
     #[test]
@@ -3352,6 +3407,7 @@ mod tests {
                 live_recognizer: Some("embed:model-b".into()),
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             false,
         );
@@ -4139,6 +4195,7 @@ mod tests {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             true,
         );

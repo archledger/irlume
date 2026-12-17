@@ -463,6 +463,15 @@ not clear this restriction while the unknown scans remain.
 An absent `ir` means the daemon did not report compatibility; do not treat it
 as zero scans or prescribe re-enrollment. These are template counts, not a
 camera/liveness check or a guarantee that dark authentication will succeed.
+
+Profiles may also carry `coverage`: pose (`yaw`: `left`/`center`/`right`,
+`pitch`: `up`/`level`/`down`) and lighting (`dim`/`normal`/`bright`) bucket
+counts across the loaded recognizer's scans, alongside `total_scans`,
+`max_scans`, and `classified_scans`. Legacy pre-coverage scans leave
+`classified_scans` at `0` so older enrollments do not falsely appear empty. An
+absent `coverage` means the daemon predates coverage reporting; this is display
+and enrollment-guidance metadata only, never a matching input or readiness
+verdict.
 The field is additive within contract 1; older consumers ignore it.
 
 ### `irlume models list --json`

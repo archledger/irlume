@@ -100,6 +100,7 @@ SCOPED_HANDLERS = {
     ("enroll_cmd.rs", "enrollment_camera_choice_flag"): "enroll",
     ("enroll_cmd.rs", "enrollment_split_camera_choice_flag"): "enroll",
     ("enroll_cmd.rs", "ir_setup"): "ir-setup",
+    ("enroll_cmd.rs", "parse_enroll_improve_args"): "enroll",
     ("enroll_cmd.rs", "profiles"): "profiles",
     ("enroll_cmd.rs", "scans_flag"): "enroll",
     ("retry.rs", "valid_arguments"): "retry",

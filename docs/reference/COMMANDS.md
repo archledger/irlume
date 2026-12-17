@@ -63,6 +63,7 @@ For a recognized software TPM, `doctor` warns in the check detail without changi
 | Command | What it does |
 |---|---|
 | `irlume enroll [--name N] [--scans K] [--reset] [--add-camera] [--camera-choice JSON] [--split-camera-choice JSON]` | Capture a face profile. `--reset` replaces profiles and camera binding after capture succeeds (keeping template key and recovery setup). `--add-camera` ([ADR-0024](../architecture/adr/0024-multi-camera-enrollment.md)) enrolls a secondary camera group in its own store (measuring unmeasured ordinary pairs first). `--camera-choice` / `--split-camera-choice` ([ADR-0032](../architecture/adr/0032-cross-device-pairing-by-administrator-pin.md)) pick a guarded pair for this call without changing `cameras.conf`. |
+| `irlume enroll --improve [--profile P] [--scans K]` | Show current pose and lighting bucket coverage and suggested next conditions, then add scans (default `5`) to existing profile `P` (auto-selected when only one profile exists). Cannot combine with `--reset`, `--add-camera`, `--name`, `--camera-choice`, or `--split-camera-choice`. |
 | `irlume profiles` (or `profiles list [--json]`) | List profiles and scans (`--json` uses [Machine API](MACHINE-API.md)). |
 | `irlume profiles add-scan --profile P [--scans N]` | Add scans to profile `P` for new lighting/angles or a newly loaded recognizer (existing scans from other models stay preserved). |
 | `irlume profiles remove-camera --group ID` | Delete one secondary camera group (find `ID` in `profiles list`); primary and other groups stay intact. |
@@ -217,7 +218,7 @@ This section uses the same synopsis as `irlume help`. The sections above cover
 command-specific details that do not fit in terminal help.
 
 <!-- cli-help:start -->
-<!-- parser option inventory sha256: 01c6d39621d427b1c672eb3416cf0f095ed2803949835fab958af6a9ed9ad6c8 -->
+<!-- parser option inventory sha256: ef05ce2f0bcce934f738926ca85dbef02ae441adda1b72ac7c7be616c88a43e2 -->
 
 ```text
 irlume - local face authentication
@@ -255,6 +256,8 @@ ENROLLMENT & AUTH
                         ADR-0024); a choice flag names a guarded ordinary
                         or authorized split pair for this operation only
                         (split stays refused until activation)
+  enroll --improve [--profile P] [--scans K]
+                        add coverage scans to an existing profile (default 5)
   profiles [list|add-scan|remove-camera|rename|delete|forget-model|eyes-open off]   manage profiles
                         (one-release migration only: clears the retired gate;
                         it cannot be turned on, see issue #386)

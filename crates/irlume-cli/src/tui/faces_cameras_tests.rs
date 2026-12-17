@@ -2065,3 +2065,81 @@ fn apply_fix_routes_every_fix_kind() {
         app.activity.last()
     );
 }
+
+#[test]
+fn faces_card_coverage_badge_and_improve_draw_enroll_tip_fit_at_80x24() {
+    use irlume_common::{LightingBuckets, PosePitchBuckets, PoseYawBuckets, ProfileCoverage};
+    let _guard = dead_socket();
+    let cov = ProfileCoverage {
+        total_scans: 5,
+        max_scans: 30,
+        classified_scans: 5,
+        yaw: PoseYawBuckets {
+            left: 0,
+            center: 5,
+            right: 0,
+        },
+        pitch: PosePitchBuckets {
+            up: 0,
+            level: 5,
+            down: 0,
+        },
+        lighting: LightingBuckets {
+            dim: 0,
+            normal: 5,
+            bright: 0,
+        },
+    };
+    let legacy_cov = ProfileCoverage {
+        total_scans: 10,
+        max_scans: 30,
+        classified_scans: 0,
+        yaw: PoseYawBuckets::default(),
+        pitch: PosePitchBuckets::default(),
+        lighting: LightingBuckets::default(),
+    };
+
+    let mut tracked = profile("Face Profile 1", &["s1", "s2", "s3", "s4", "s5"]);
+    tracked.coverage = Some(cov);
+    let mut legacy = profile("Legacy", &["old"]);
+    legacy.coverage = Some(legacy_cov);
+
+    let mut app = test_app();
+    app.screen = SC_PROFILES;
+    app.profiles_loaded = true;
+    app.daemon_up = true;
+    app.caps = irlume_camera::Caps {
+        ir_pair: true,
+        rgb: true,
+    };
+    app.profiles = vec![tracked, legacy];
+
+    let faces_screen = draw_text_at(&app, 80, 24);
+    assert!(
+        faces_screen.contains("coverage: yaw 1/3 · pitch 1/3 · light 1/3 (5/30)"),
+        "Faces card must render compact coverage badge at 80x24:\n{faces_screen}"
+    );
+    assert!(
+        faces_screen.contains("coverage: legacy scans (no pose/light data)"),
+        "Faces card must render legacy coverage note at 80x24:\n{faces_screen}"
+    );
+
+    // Pressing [a] on the selected profile must immediately transition to draw_enroll
+    // (preserving existing TUI enrollment contract) and show the missing-condition tip.
+    app.sel = 0;
+    app.on_key(KeyCode::Char('a'));
+    assert!(
+        app.enroll.is_some(),
+        "[a] must immediately transition into draw_enroll"
+    );
+    let enroll_screen = draw_text_at(&app, 80, 24);
+    assert!(
+        enroll_screen.contains("Tip: slight left and right turns"),
+        "draw_enroll must display missing-condition tip during improve:\n{enroll_screen}"
+    );
+    if let Some(enroll) = &app.enroll {
+        enroll.stop.store(true, Ordering::Relaxed);
+    }
+    wait_enroll_done(&mut app);
+    wait_live_done(&mut app);
+}

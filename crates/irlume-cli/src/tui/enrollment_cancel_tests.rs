@@ -193,6 +193,7 @@ fn enrollment_fallback_requests(improve: bool, cancel: bool) -> Vec<(Request, bo
                             room: Some(29),
                             added_scans: Vec::new(),
                             ambient_lit: Some(0),
+                            coverage: None,
                         }
                     }
                     Request::AddScan {

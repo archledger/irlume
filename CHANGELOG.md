@@ -7,6 +7,15 @@ All notable changes to irlume are documented here. This project adheres to
 
 ### Added
 
+- Add explicit pose and lighting coverage telemetry (`ProfileCoverage`) and
+  guided `irlume enroll --improve [--profile P] [--scans N]` (default `5` scans
+  over `Request::AddScan`). Newly committed enrollment and add-scan captures
+  record optional `yaw`, `rgb_brightness`, and `ambient_lit` display metadata on
+  `FaceScan` (omitted when absent so legacy enrollments load and re-serialize
+  byte-for-byte unchanged, with zero auth-time template mutation per ADR-0017).
+  `ProfileSummary` and `Response::Enrolled` carry additive `coverage` buckets
+  surfaced in `irlume profiles list` (human and Contract 1 `--json`), CLI
+  enrollment output, and the TUI Faces card and `[a] improve` enrollment panel.
 - Add prioritized, hysteresis-debounced live verification coaching for the
   managed concurrent RGB+IR path via additive `AuthGuidance` wire variants,
   opt-in `extended_guidance` on `Request::VerifyTest` and

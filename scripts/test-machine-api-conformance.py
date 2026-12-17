@@ -419,6 +419,65 @@ class ContractTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertTrue(validate(envelope(bad)))
 
+    def test_profiles_list_coverage_is_optional_and_strictly_validated(self):
+        validate, note = CONFORMANCE.load_validator(
+            ROOT / "schemas/machine-api-v1.schema.json", strict=True
+        )
+        self.assertIsNotNone(validate, note)
+
+        base = fixture("profiles-list.json")
+        self.assertEqual(validate(base), [])
+
+        with_cov = copy.deepcopy(base)
+        with_cov["data"]["profiles"] = [
+            {
+                "display_name": "Face Profile 1",
+                "scans": [{"display_name": "Face Scan 1"}],
+                "coverage": {
+                    "total_scans": 5,
+                    "max_scans": 30,
+                    "classified_scans": 5,
+                    "yaw": {"left": 1, "center": 3, "right": 1},
+                    "pitch": {"up": 0, "level": 5, "down": 0},
+                    "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                },
+            }
+        ]
+        self.assertEqual(validate(with_cov), [])
+
+        invalid_coverages = [
+            {
+                "total_scans": -1,
+                "max_scans": 30,
+                "classified_scans": 0,
+                "yaw": {"left": 0, "center": 0, "right": 0},
+                "pitch": {"up": 0, "level": 0, "down": 0},
+                "lighting": {"dim": 0, "normal": 0, "bright": 0},
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+            },
+            {
+                "total_scans": 5,
+                "max_scans": 30,
+                "classified_scans": 5,
+                "yaw": {"left": 1, "center": 3, "right": 1},
+                "pitch": {"up": 0, "level": 5, "down": 0},
+                "lighting": {"dim": 1, "normal": 3, "bright": 1},
+                "score": 0.91,
+            },
+        ]
+        for bad_cov in invalid_coverages:
+            with self.subTest(bad_cov=bad_cov):
+                doc = copy.deepcopy(with_cov)
+                doc["data"]["profiles"][0]["coverage"] = bad_cov
+                self.assertTrue(validate(doc))
+
 
 if __name__ == "__main__":
     unittest.main()

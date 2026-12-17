@@ -2285,6 +2285,7 @@ fn cancelling_an_enrolment_re_reads_the_profiles() {
         target: 5,
         base: 0,
         ambient_base: 0,
+        improve: false,
     });
     assert!(app.profiles_load.is_none(), "premise: no load in flight");
     app.on_key(KeyCode::Esc);

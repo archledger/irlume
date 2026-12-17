@@ -4502,6 +4502,7 @@ fn usable_scans_counts_only_the_loaded_recognizer() {
             live_recognizer: live.map(str::to_string),
             ir: None,
             scan_captured_at: Vec::new(),
+            coverage: None,
         }
     };
 

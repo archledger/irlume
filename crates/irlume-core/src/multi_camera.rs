@@ -1050,6 +1050,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 

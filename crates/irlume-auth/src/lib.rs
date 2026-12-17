@@ -265,6 +265,12 @@ pub struct Assessment {
     /// statistic `CONCLUSIVE_SCENE_BRIGHTNESS` and `CONCURRENT_SIGNAL_FLOOR` were
     /// measured against (#389).
     pub rgb_frame_mean: f32,
+    /// Signed horizontal head yaw from [`irlume_vision::HeadPose::yaw_signed`]
+    /// in non-mirrored image space when an RGB face was detected (negative =
+    /// nose toward image-left / person turned right, positive = nose toward
+    /// image-right / person turned left). Recorded on committed enrollment
+    /// scans as coverage metadata only; never a matching input.
+    pub head_yaw_signed: Option<f32>,
     /// P(fake) from the SHIPPED IR PAD cue (ADR-0013, `flir.onnx`), when
     /// loaded and an IR face was present. Deny-only: consulted by both the
     /// cross-spectrum verdict (in `assess_full`) and the dark path.
@@ -550,6 +556,10 @@ struct CapturedScan {
     /// ([`Assessment::ir_ambient_share`]); `None` = no emitter-off frame
     /// was observed, which never counts as ambient-lit.
     ambient_share: Option<f32>,
+    /// Signed horizontal yaw (`HeadPose::yaw_signed`) at capture.
+    yaw: Option<f32>,
+    /// Mean 8-bit RGB frame brightness (`0.0..=255.0`) at capture.
+    rgb_brightness: Option<f32>,
 }
 
 /// Enrollment may deliberately use the convenience-tier RGB path after a
@@ -1304,6 +1314,8 @@ pub struct AddScanOutcome {
     pub room: usize,
     /// Scans among `added_scans` whose IR burst the room at least half lit.
     pub ambient_lit: usize,
+    /// Pose and lighting bucket coverage for this profile after the add-scan.
+    pub coverage: irlume_common::ProfileCoverage,
 }
 
 /// A scan whose IR burst the ROOM at least half lit counts as ambient-lit:
@@ -2055,6 +2067,9 @@ mod adapter_match_tests {
                 ir_brightness: 0.0,
                 pitch: 0.0,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -5815,6 +5830,7 @@ impl Engine {
             deny_cause,
             embedding: None,
             rgb_frame_mean,
+            head_yaw_signed: pose.map(|p| p.yaw_signed).filter(|v| v.is_finite()),
             ir_embedding: None,
             signals,
             ir_center_edge_ratio: 0.0,
@@ -6942,6 +6958,7 @@ impl Engine {
                     // custom reason exactly as the prefix rule did.
                     deny_cause: irlume_liveness::DenyCause::Other,
                     rgb_frame_mean: irlume_camera::frame_mean(&rgb.data),
+                    head_yaw_signed: None,
                     reason: format!(
                         "RGB and IR frames are {}ms apart (limit {}ms); they may not show the same moment",
                         skew.as_millis(),
@@ -7206,6 +7223,7 @@ impl Engine {
             deny_cause,
             embedding: None,
             rgb_frame_mean,
+            head_yaw_signed: pose.map(|p| p.yaw_signed).filter(|v| v.is_finite()),
             ir_embedding: None,
             signals,
             ir_center_edge_ratio,
@@ -9684,6 +9702,10 @@ impl Engine {
                     brightness: a.ir_brightness,
                     pitch: a.signals.head_pitch_frac,
                     ambient_share: a.ir_ambient_share,
+                    yaw: a.head_yaw_signed.filter(|v| v.is_finite()),
+                    rgb_brightness: (a.rgb_frame_mean.is_finite()
+                        && (0.0..=255.0).contains(&a.rgb_frame_mean))
+                    .then_some(a.rgb_frame_mean),
                 }));
             }
         }
@@ -10333,7 +10355,11 @@ impl Engine {
             // One capture session, one date (ADR-0030 §2).
             let captured_at = irlume_core::storage::capture_time_now();
             for s in captured.into_iter().take(room) {
-                if s.ambient_share.is_some_and(|v| v >= AMBIENT_LIT_SHARE) {
+                let scan_ambient_lit = s
+                    .ambient_share
+                    .filter(|v| v.is_finite())
+                    .map(|v| v >= AMBIENT_LIT_SHARE);
+                if scan_ambient_lit == Some(true) {
                     ambient_lit += 1;
                 }
                 let sname = enr.profiles[idx].next_scan_name();
@@ -10349,6 +10375,11 @@ impl Engine {
                     ir_brightness: s.brightness,
                     pitch: s.pitch,
                     captured_at,
+                    yaw: s.yaw.filter(|v| v.is_finite()),
+                    rgb_brightness: s
+                        .rgb_brightness
+                        .filter(|v| v.is_finite() && (0.0..=255.0).contains(v)),
+                    ambient_lit: scan_ambient_lit,
                 });
             }
             self.refit_profile_calib(&mut enr.profiles[idx]);
@@ -10357,6 +10388,7 @@ impl Engine {
             // (#290), so compute it from the same helper enrollment itself
             // uses rather than leaving a client to derive it from `total`.
             let room = scan_room_in(&enr.profiles[idx], &self.embed_space);
+            let coverage = enr.profiles[idx].coverage_in(&self.embed_space);
             return Ok((
                 enr,
                 EnrollOutcome::Merged {
@@ -10366,6 +10398,7 @@ impl Engine {
                     room,
                     added_scans,
                     ambient_lit,
+                    coverage,
                 },
             ));
         }
@@ -10386,7 +10419,11 @@ impl Engine {
         // scans are captured here too and keep it in the camera store.
         let captured_at = irlume_core::storage::capture_time_now();
         for s in captured {
-            if s.ambient_share.is_some_and(|v| v >= AMBIENT_LIT_SHARE) {
+            let scan_ambient_lit = s
+                .ambient_share
+                .filter(|v| v.is_finite())
+                .map(|v| v >= AMBIENT_LIT_SHARE);
+            if scan_ambient_lit == Some(true) {
                 ambient_lit += 1;
             }
             let sname = prof.next_scan_name();
@@ -10401,10 +10438,16 @@ impl Engine {
                 ir_brightness: s.brightness,
                 pitch: s.pitch,
                 captured_at,
+                yaw: s.yaw.filter(|v| v.is_finite()),
+                rgb_brightness: s
+                    .rgb_brightness
+                    .filter(|v| v.is_finite() && (0.0..=255.0).contains(v)),
+                ambient_lit: scan_ambient_lit,
             });
         }
         let n = prof.scans.len();
         self.refit_profile_calib(&mut prof);
+        let coverage = prof.coverage_in(&self.embed_space);
         enr.profiles.push(prof);
         if enr.camera_binding.is_none() {
             enr.camera_binding = Some(self.current_binding());
@@ -10415,6 +10458,7 @@ impl Engine {
                 name,
                 scans: n,
                 ambient_lit,
+                coverage,
             },
         ))
     }
@@ -10789,7 +10833,11 @@ impl Engine {
         // One capture session, one date (ADR-0030 §2).
         let captured_at = storage::capture_time_now();
         for c in captured {
-            if c.ambient_share.is_some_and(|v| v >= AMBIENT_LIT_SHARE) {
+            let scan_ambient_lit = c
+                .ambient_share
+                .filter(|v| v.is_finite())
+                .map(|v| v >= AMBIENT_LIT_SHARE);
+            if scan_ambient_lit == Some(true) {
                 ambient_lit += 1;
             }
             let sname = enr.profiles[idx].next_scan_name();
@@ -10804,6 +10852,11 @@ impl Engine {
                 ir_brightness: c.brightness,
                 pitch: c.pitch,
                 captured_at,
+                yaw: c.yaw.filter(|v| v.is_finite()),
+                rgb_brightness: c
+                    .rgb_brightness
+                    .filter(|v| v.is_finite() && (0.0..=255.0).contains(v)),
+                ambient_lit: scan_ambient_lit,
             });
             added.push(sname);
         }
@@ -10813,6 +10866,7 @@ impl Engine {
         }
         let total = enr.profiles[idx].scans_in(&self.embed_space);
         let room = scan_room_in(&enr.profiles[idx], &self.embed_space);
+        let coverage = enr.profiles[idx].coverage_in(&self.embed_space);
         observer.check()?;
         if self.should_stop() {
             return Err(irlume_common::Error::Preempted(
@@ -10825,6 +10879,7 @@ impl Engine {
             total,
             room,
             ambient_lit,
+            coverage,
         })
     }
 
@@ -11610,6 +11665,7 @@ pub enum EnrollOutcome {
         name: String,
         scans: usize,
         ambient_lit: usize,
+        coverage: irlume_common::ProfileCoverage,
     },
     /// The captured face already owned `name`, so the capture was added to that
     /// profile instead (`added` new scans, `total` scans now) and the
@@ -11632,6 +11688,7 @@ pub enum EnrollOutcome {
         /// ([`AMBIENT_LIT_SHARE`]); above zero, dark-room login is
         /// unverified for the new scans (#312).
         ambient_lit: usize,
+        coverage: irlume_common::ProfileCoverage,
     },
 }
 
@@ -12536,6 +12593,9 @@ mod tests {
                 ir_brightness: 0.0,
                 pitch: 0.0,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             })
             .collect();
         // an unseen genuine IR probe: same identity base, fresh noise
@@ -13450,6 +13510,9 @@ mod tests {
             ir_brightness: 0.0,
             pitch: 0.0,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 
@@ -14454,6 +14517,9 @@ mod tests {
                 ir_brightness: 0.0,
                 pitch: 0.0,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             }],
         };
         let mut enr = Enrollment::new("u");
@@ -15564,6 +15630,9 @@ mod engine_tests {
             ir_brightness: 90.0,
             pitch: 0.5,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 
@@ -15585,6 +15654,9 @@ mod engine_tests {
                 ir_brightness: 0.0,
                 pitch: 0.5,
                 captured_at: None,
+                yaw: None,
+                rgb_brightness: None,
+                ambient_lit: None,
             }],
             ir_calib: None,
             ir_calibs: Default::default(),
@@ -15606,6 +15678,7 @@ mod engine_tests {
             ir_brightness: 0.0,
             ir_ambient_share: None,
             rgb_frame_mean: 120.0,
+            head_yaw_signed: None,
             shipped_ir_fake: None,
             rgb_pad: PadEvidence::Score(p),
             ir_pad: PadEvidence::NotApplicable,
@@ -17961,6 +18034,8 @@ mod engine_tests {
                             brightness: 100.0,
                             pitch: 0.4,
                             ambient_share: None,
+                            yaw: None,
+                            rgb_brightness: None,
                         })
                         .collect())
                 },
@@ -17978,6 +18053,223 @@ mod engine_tests {
         let (existing, merged) = candidate.profiles[0].scans.split_at(1);
         assert_eq!(existing[0].captured_at, None);
         assert!(merged.iter().all(|scan| scan.captured_at.is_some()));
+    }
+
+    #[test]
+    fn enrollment_coverage_records_signed_yaw_rgb_brightness_ambient_lit_and_auth_never_mutates_scans(
+    ) {
+        let _g = env_guard();
+        let mut s = shared();
+        let dir = state_sandbox("enroll-coverage-adr0017");
+        s.engine.vit_scores.clear();
+        for _ in 0..VIT_PAD_VOTE_N {
+            let _ = s.engine.vit_pad_votes_deny(0.1);
+        }
+
+        // Build three live frontal Assessments spanning left/center/right signed yaw
+        // and dim/normal/bright RGB lighting (including ambient_lit=true override).
+        let mk_assessment =
+            |yaw_signed: f32, pitch: f32, rgb_mean: f32, ambient_share: Option<f32>| {
+                let mut a = pad_matching_fixture(0.1, false).1;
+                a.embedding = Some(unit512(7).try_into().unwrap());
+                a.signals.head_yaw_asym = yaw_signed.abs();
+                a.signals.head_pitch_frac = pitch;
+                a.signals.rgb_face_brightness = rgb_mean;
+                a.rgb_frame_mean = rgb_mean;
+                a.ir_ambient_share = ambient_share;
+                a.head_yaw_signed = Some(yaw_signed);
+                a
+            };
+
+        let samples = [
+            mk_assessment(0.14, 0.44, 55.0, Some(0.10)),
+            mk_assessment(0.02, 0.50, 120.0, None),
+            mk_assessment(0.16, 0.57, 130.0, Some(0.65)),
+        ];
+        let captured: Vec<CapturedScan> = samples
+            .into_iter()
+            .map(|a| {
+                s.engine
+                    .enrollment_scan(a, false, None)
+                    .ok()
+                    .flatten()
+                    .expect("frontal live assessment must admit")
+            })
+            .collect();
+
+        let mut pending = Some(captured);
+        let (enr, outcome) = s
+            .engine
+            .capture_enrollment_observed(
+                Enrollment::new("coverage-user"),
+                Some("Main".into()),
+                3,
+                |_, _, _, _| Ok(pending.take().unwrap_or_default()),
+                &(),
+                true,
+            )
+            .unwrap();
+
+        let scans = &enr.profiles[0].scans;
+        assert_eq!(scans.len(), 3);
+        assert_eq!(scans[0].yaw, Some(0.14));
+        assert_eq!(scans[0].rgb_brightness, Some(55.0));
+        assert_eq!(scans[0].ambient_lit, Some(false));
+        assert_eq!(scans[1].yaw, Some(0.02));
+        assert_eq!(scans[1].rgb_brightness, Some(120.0));
+        assert_eq!(scans[1].ambient_lit, None);
+        assert_eq!(scans[2].yaw, Some(0.16));
+        assert_eq!(scans[2].rgb_brightness, Some(130.0));
+        assert_eq!(scans[2].ambient_lit, Some(true));
+
+        let EnrollOutcome::New {
+            name,
+            scans: count,
+            ambient_lit,
+            coverage,
+        } = outcome
+        else {
+            panic!("expected EnrollOutcome::New, got {outcome:?}");
+        };
+        assert_eq!(name, "Main");
+        assert_eq!(count, 3);
+        assert_eq!(ambient_lit, 1);
+        assert_eq!(coverage.total_scans, 3);
+        assert_eq!(coverage.classified_scans, 3);
+        assert_eq!(
+            coverage.yaw,
+            irlume_common::PoseYawBuckets {
+                left: 2,
+                center: 1,
+                right: 0,
+            }
+        );
+        assert_eq!(
+            coverage.lighting,
+            irlume_common::LightingBuckets {
+                dim: 1,
+                normal: 1,
+                bright: 1,
+            }
+        );
+
+        // ADR-0017: persist enrollment on disk, run authentication with a live
+        // matching assessment carrying different pose/brightness, and verify the
+        // stored file is byte-for-byte unchanged.
+        write_enrollment(&dir, &enr);
+        let path = dir.join("coverage-user.json");
+        let before_bytes = std::fs::read(&path).unwrap();
+        let mut auth_a = pad_matching_fixture(0.1, false).1;
+        auth_a.embedding = Some(unit512(7).try_into().unwrap());
+        auth_a.rgb_frame_mean = 220.0;
+        auth_a.head_yaw_signed = Some(0.20);
+        let auth_out = s
+            .engine
+            .authenticate_assessment(
+                &enr,
+                AuthenticationPurpose::Verify,
+                Some("login"),
+                auth_a,
+                &(),
+            )
+            .unwrap();
+        assert!(auth_out.granted);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before_bytes,
+            "ADR-0017: authentication must never mutate stored FaceScans"
+        );
+        s.engine.vit_scores.clear();
+        teardown_sandbox(&dir);
+    }
+
+    #[test]
+    fn head_pose_yaw_sign_matches_frontality_hint_and_coverage_user_left_bucket() {
+        // Non-mirrored camera geometry: when a user turns to THEIR OWN LEFT,
+        // their nose shifts toward image-right (x > eye_mid_x => yaw_signed > 0).
+        // First confirm with a stronger same-side turn that frontality_hint tells
+        // the user to turn right to face the camera again (proving they turned left).
+        let strong_left_turn: irlume_vision::Landmarks5 = [
+            (20.0, 30.0), // eye 0
+            (60.0, 30.0), // eye 1 (midpoint x = 40, half_span = 20)
+            (52.0, 45.0), // nose shifted image-right => yaw_signed = +0.60
+            (25.0, 60.0), // mouth 0
+            (55.0, 60.0), // mouth 1
+        ];
+        let strong_pose = irlume_vision::head_pose(&strong_left_turn);
+        assert!(strong_pose.yaw_signed > 0.10, "{strong_pose:?}");
+        assert_eq!(
+            frontality_hint(&strong_pose, None),
+            "Turn your head right to face the camera"
+        );
+
+        // Now take an enrollable slight turn to the user's own left
+        // (nose slightly image-right: yaw_signed = +0.15 > 0.10).
+        let slight_left_turn: irlume_vision::Landmarks5 = [
+            (20.0, 30.0),
+            (60.0, 30.0),
+            (43.0, 45.0), // (43 - 40) / 20 = +0.15
+            (25.0, 60.0),
+            (55.0, 60.0),
+        ];
+        let pose = irlume_vision::head_pose(&slight_left_turn);
+        assert!(pose.yaw_signed > 0.10, "{pose:?}");
+
+        let space = "embed:directional-test";
+        let profile = FaceProfile {
+            name: "Main".into(),
+            scans: vec![
+                FaceScan {
+                    name: "s1".into(),
+                    rgb: vec![1.0],
+                    ir: None,
+                    ir_space: None,
+                    embed_space: Some(space.into()),
+                    ir_center_edge_ratio: 0.0,
+                    ir_brightness: 0.0,
+                    pitch: pose.pitch_frac,
+                    captured_at: None,
+                    yaw: Some(pose.yaw_signed),
+                    rgb_brightness: Some(120.0),
+                    ambient_lit: Some(false),
+                },
+                FaceScan {
+                    name: "s2".into(),
+                    rgb: vec![1.0],
+                    ir: None,
+                    ir_space: None,
+                    embed_space: Some(space.into()),
+                    ir_center_edge_ratio: 0.0,
+                    ir_brightness: 0.0,
+                    pitch: 0.50,
+                    captured_at: None,
+                    yaw: Some(0.0),
+                    rgb_brightness: Some(120.0),
+                    ambient_lit: Some(false),
+                },
+            ],
+            ir_calib: None,
+            ir_calibs: Default::default(),
+        };
+        let cov = profile.coverage_in(space);
+        assert_eq!(
+            cov.yaw,
+            irlume_common::PoseYawBuckets {
+                left: 1,
+                center: 1,
+                right: 0,
+            },
+            "obeying 'slight turn left' (nose image-right, yaw_signed > +0.10) must fill yaw.left"
+        );
+        let tips = cov.suggested_next_conditions();
+        assert!(
+            tips.contains(&"slight turn right"),
+            "after turning left, next suggestion should ask for right turn: {tips:?}"
+        );
+        assert!(
+            !tips.contains(&"slight turn left"),
+            "after turning left, left-turn suggestion must clear: {tips:?}"
+        );
     }
 
     #[test]
@@ -18021,6 +18313,8 @@ mod engine_tests {
                         brightness: 100.0,
                         pitch: 0.4,
                         ambient_share: None,
+                        yaw: None,
+                        rgb_brightness: None,
                     })
                     .collect())
             },
@@ -18069,6 +18363,8 @@ mod engine_tests {
                         brightness: 100.0,
                         pitch: 0.4,
                         ambient_share: None,
+                        yaw: None,
+                        rgb_brightness: None,
                     })
                     .collect())
             },
@@ -18195,6 +18491,8 @@ mod engine_tests {
             brightness: 100.0,
             pitch: 0.4,
             ambient_share: None,
+            yaw: None,
+            rgb_brightness: None,
         };
         for preempt in [false, true] {
             let result = s.engine.capture_enrollment(
@@ -18490,6 +18788,7 @@ mod engine_tests {
             ir_brightness: 150.0,
             ir_ambient_share: None,
             rgb_frame_mean: 60.0,
+            head_yaw_signed: None,
             shipped_ir_fake: None,
             rgb_pad: PadEvidence::NotApplicable,
             ir_pad: PadEvidence::NotApplicable,
@@ -18547,6 +18846,7 @@ mod engine_tests {
                 ir_brightness,
                 ir_ambient_share: None,
                 rgb_frame_mean: 0.0,
+                head_yaw_signed: None,
                 shipped_ir_fake: None,
                 rgb_pad: PadEvidence::NotApplicable,
                 ir_pad: PadEvidence::NotApplicable,

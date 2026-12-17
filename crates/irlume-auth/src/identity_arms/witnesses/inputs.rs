@@ -78,6 +78,9 @@ fn scan(rgb: Vec<f32>, ir: Vec<f32>) -> FaceScan {
         ir_brightness: 0.0,
         pitch: 0.0,
         captured_at: None,
+        yaw: None,
+        rgb_brightness: None,
+        ambient_lit: None,
     }
 }
 

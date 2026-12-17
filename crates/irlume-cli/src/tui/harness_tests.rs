@@ -205,6 +205,7 @@ fn fake_enroll(base: usize, target: usize) -> (mpsc::Sender<WMsg>, EnrollUi) {
             target,
             base,
             ambient_base: 0,
+            improve: false,
         },
     )
 }
@@ -448,6 +449,7 @@ fn profile(name: &str, scans: &[&str]) -> ProfileSummary {
         live_recognizer: None,
         ir: None,
         scan_captured_at: Vec::new(),
+        coverage: None,
     }
 }
 

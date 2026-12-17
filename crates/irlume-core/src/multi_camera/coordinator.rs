@@ -1317,6 +1317,9 @@ mod integration {
             ir_brightness: 1.0,
             pitch,
             captured_at: None,
+            yaw: None,
+            rgb_brightness: None,
+            ambient_lit: None,
         }
     }
 

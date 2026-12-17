@@ -114,6 +114,7 @@ impl App {
             target,
             base: 0,
             ambient_base: 0,
+            improve: add.is_some(),
         });
         self.enrollment_result = None;
     }
@@ -163,6 +164,7 @@ impl App {
             target: mc.remaining,
             base,
             ambient_base,
+            improve: true,
         });
         self.enrollment_result = None;
     }

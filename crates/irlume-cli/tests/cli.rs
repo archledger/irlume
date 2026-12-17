@@ -6718,6 +6718,7 @@ fn profiles_listing_renders_profiles_and_toggle_state() {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             require_eyes_open: true,
             closure_calibrated: false,
@@ -6767,6 +6768,7 @@ fn profile_ir_listing_text_and_json_keep_counts_and_targeted_refresh_command() {
                         calibration_withheld: true,
                     }),
                     scan_captured_at: Vec::new(),
+                    coverage: None,
                 }],
                 require_eyes_open: false,
                 closure_calibrated: false,
@@ -6822,6 +6824,7 @@ fn profile_recognizer_refresh_hint_keeps_the_selected_account() {
                     live_recognizer: Some("embed:current".into()),
                     ir: None,
                     scan_captured_at: Vec::new(),
+                    coverage: None,
                 }],
                 require_eyes_open: false,
                 closure_calibrated: false,
@@ -7061,6 +7064,7 @@ fn split_camera_choice_cli_forwards_user_profile_and_scans_without_reset() {
         room: Some(27),
         added_scans: vec!["Scan 1".into(), "Scan 2".into(), "Scan 3".into()],
         ambient_lit: None,
+        coverage: None,
     });
     let (code, out, err) = run(&mut sb.cmd(&[
         "enroll",
@@ -7352,6 +7356,7 @@ fn enroll_reports_a_new_profile_and_forwards_the_flags() {
         room: Some(27),
         added_scans: vec!["Scan 1".into(), "Scan 2".into(), "Scan 3".into()],
         ambient_lit: None,
+        coverage: None,
     });
     let (code, out, _) = run(&mut sb.cmd(&[
         "enroll", "--user", "tester", "--name", "Night", "--scans", "3",
@@ -7383,6 +7388,210 @@ fn enroll_reports_a_new_profile_and_forwards_the_flags() {
 }
 
 #[test]
+fn enroll_improve_guides_coverage_and_rejects_incompatible_flags() {
+    use irlume_common::{
+        LightingBuckets, PosePitchBuckets, PoseYawBuckets, ProfileCoverage, ProfileSummary,
+    };
+
+    let sb = Sandbox::new("enrollimprove");
+    // Incompatible, duplicate, and unknown flags/positionals fail closed with
+    // exit code 2 without contacting the daemon.
+    let (code, _, err) = run(&mut sb.cmd(&["enroll", "--improve", "--reset"]));
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("--improve cannot be combined with --reset"),
+        "{err}"
+    );
+    for bad in [
+        &["enroll", "--improve", "--scnas", "5"][..],
+        &["enroll", "--improve", "Main"][..],
+        &["enroll", "--improve", "--scans", "3", "--scans", "5"][..],
+    ] {
+        let (code, _, err) = run(&mut sb.cmd(bad));
+        assert_eq!(code, 2, "{bad:?}: {err}");
+    }
+
+    let pre = ProfileCoverage {
+        total_scans: 5,
+        max_scans: 30,
+        classified_scans: 5,
+        yaw: PoseYawBuckets {
+            left: 0,
+            center: 5,
+            right: 0,
+        },
+        pitch: PosePitchBuckets {
+            up: 0,
+            level: 5,
+            down: 0,
+        },
+        lighting: LightingBuckets {
+            dim: 0,
+            normal: 5,
+            bright: 0,
+        },
+    };
+    let post = ProfileCoverage {
+        total_scans: 10,
+        max_scans: 30,
+        classified_scans: 10,
+        yaw: PoseYawBuckets {
+            left: 2,
+            center: 6,
+            right: 2,
+        },
+        pitch: PosePitchBuckets {
+            up: 1,
+            level: 8,
+            down: 1,
+        },
+        lighting: LightingBuckets {
+            dim: 2,
+            normal: 6,
+            bright: 2,
+        },
+    };
+    let pre_c = pre.clone();
+    let post_c = post.clone();
+    let log = serve(&sock(&sb), move |req| match req {
+        Request::ListProfiles { .. } => Response::Enrollment {
+            profiles: vec![ProfileSummary {
+                name: "Main".into(),
+                scans: vec!["Face Scan 1".into()],
+                scans_by_recognizer: Default::default(),
+                live_recognizer: None,
+                ir: None,
+                scan_captured_at: Vec::new(),
+                coverage: Some(pre_c.clone()),
+            }],
+            backend_generation: None,
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        },
+        Request::AddScan { .. } => Response::Enrolled {
+            profile: "Main".into(),
+            created: false,
+            added: 5,
+            total: 10,
+            room: Some(20),
+            added_scans: vec!["Face Scan 6".into()],
+            ambient_lit: Some(0),
+            coverage: Some(post_c.clone()),
+        },
+        other => panic!("unexpected request: {other:?}"),
+    });
+
+    let (code, out, err) = run(&mut sb.cmd(&["enroll", "--improve", "--user", "tester"]));
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(
+        out.contains("improving 'Main': coverage: 5/30 scans"),
+        "{out}"
+    );
+    assert!(out.contains("suggested next conditions:"), "{out}");
+    assert!(
+        out.contains("improved 'Main': added 5 scan(s) (10 total)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("coverage: 10/30 scans | yaw L:2 C:6 R:2"),
+        "{out}"
+    );
+
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(matches!(
+        &log[0],
+        Request::ListProfiles {
+            user,
+            report_backend_generation: true,
+            ..
+        } if user == "tester"
+    ));
+    assert!(matches!(
+        &log[1],
+        Request::AddScan {
+            user,
+            profile,
+            scans: Some(5),
+            report_enrollment: true,
+        } if user == "tester" && profile == "Main"
+    ));
+}
+
+#[test]
+fn enroll_improve_binds_listed_backend_generation_without_relisting() {
+    use irlume_common::{BackendProfileMutation, ProfileSummary};
+
+    let sb = Sandbox::new("enrollimprovegen");
+    let listed_gen = [0x42; 16];
+    let log = serve(&sock(&sb), move |req| match req {
+        Request::ListProfiles { .. } => Response::Enrollment {
+            profiles: vec![ProfileSummary {
+                name: "Main".into(),
+                scans: vec!["Face Scan 1".into()],
+                scans_by_recognizer: Default::default(),
+                live_recognizer: None,
+                ir: None,
+                scan_captured_at: Vec::new(),
+                coverage: None,
+            }],
+            backend_generation: Some(listed_gen),
+            require_eyes_open: false,
+            closure_calibrated: false,
+            ir_ratio_calibrated: false,
+            camera_groups: Vec::new(),
+            camera_store_error: None,
+            primary_camera: None,
+        },
+        Request::BackendProfileMutation {
+            generation,
+            mutation: BackendProfileMutation::AddScan { .. },
+        } if *generation == listed_gen => Response::Error(
+            "the inference backend changed; list face profiles and confirm again".into(),
+        ),
+        other => panic!("unexpected request: {other:?}"),
+    });
+
+    let (code, _, err) = run(&mut sb.cmd(&["enroll", "--improve", "--user", "tester"]));
+    assert_eq!(code, 1, "changed backend must fail closed: {err}");
+    assert!(
+        err.contains("the inference backend changed"),
+        "expected backend-change refusal in stderr: {err}"
+    );
+
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.len(),
+        2,
+        "must not issue a second ListProfiles or retry with a fresh generation: {log:?}"
+    );
+    assert!(matches!(
+        &log[0],
+        Request::ListProfiles {
+            user,
+            report_backend_generation: true,
+            ..
+        } if user == "tester"
+    ));
+    assert!(matches!(
+        &log[1],
+        Request::BackendProfileMutation {
+            generation,
+            mutation: BackendProfileMutation::AddScan {
+                user,
+                profile,
+                scans: Some(5),
+                report_enrollment: true,
+            },
+        } if *generation == listed_gen && user == "tester" && profile == "Main"
+    ));
+}
+
+#[test]
 fn enroll_merge_points_at_add_scan() {
     let sb = Sandbox::new("enrollmerge");
     serve(&sock(&sb), |_| Response::Enrolled {
@@ -7393,6 +7602,7 @@ fn enroll_merge_points_at_add_scan() {
         room: Some(22),
         added_scans: vec!["Scan 7".into(), "Scan 8".into()],
         ambient_lit: None,
+        coverage: None,
     });
     let (code, out, _) = run(&mut sb.cmd(&["enroll", "--user", "tester"]));
     assert_eq!(code, 0);
@@ -7461,6 +7671,7 @@ fn status_renders_the_full_dashboard_from_daemon_answers() {
                 live_recognizer: None,
                 ir: None,
                 scan_captured_at: Vec::new(),
+                coverage: None,
             }],
             require_eyes_open: false,
             closure_calibrated: false,
@@ -7588,6 +7799,7 @@ fn setup_walks_every_step_noninteractively() {
             room: Some(24),
             added_scans: Vec::new(),
             ambient_lit: None,
+            coverage: None,
         },
         Request::SealPassword { .. } => Response::PasswordSealed,
         _ => Response::Error("unexpected request".into()),

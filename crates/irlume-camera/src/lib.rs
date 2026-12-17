@@ -8038,26 +8038,26 @@ impl<'a> RgbSession<'a> {
         let device = self.cam.device.clone();
         let progress = self.progress.clone();
         let warmup_started = std::time::Instant::now();
-        let mut observed = self
+        let observed = self
             .stream
             .sound_observations
             .saturating_sub(self.ae_warmup_baseline);
         if observed == 0 {
+            self.stream.clear_retained_probe_frames();
             warm_up_stream(&device, &mut self.stream, &progress)?;
-            observed = self
-                .stream
-                .sound_observations
-                .saturating_sub(self.ae_warmup_baseline);
         }
-        for _ in 0..remaining_ae_warmup_discards(self.cam.ae_warmup, observed) {
-            self.cam
-                .lease
-                .require_endpoint(&device)
-                .map_err(|error| Error::Hardware(error.to_string()))?;
-            self.stream
-                .next_discarded()
-                .map_err(|e| map_io(&device, e))?; // discard while AE settles
-        }
+        let lease = self.cam.lease.clone();
+        warm_up_ae_discards(
+            &mut self.stream,
+            self.cam.ae_warmup,
+            self.ae_warmup_baseline,
+            &device,
+            || {
+                lease
+                    .require_endpoint(&device)
+                    .map_err(|error| Error::Hardware(error.to_string()))
+            },
+        )?;
         self.warmed = true;
         irlume_common::dlog!(
             "[capture-stage] warmup {device}: {}ms (stream recovery discards plus \
@@ -8085,56 +8085,24 @@ impl<'a> RgbSession<'a> {
             .map_err(|error| Error::Hardware(error.to_string()))?;
         let format =
             frame_provenance::ValidatedFormatIdentity::from_stable_format(&self.cam.negotiated);
-        let mut frames = Vec::with_capacity(n.max(1));
-        let burst_started = std::time::Instant::now();
-        for _ in 0..n.max(1) {
-            self.cam
-                .lease
-                .require_endpoint(&device)
-                .map_err(|error| Error::Hardware(error.to_string()))?;
-            let (buf, facts, sequence, timestamp, rate_evidence) = self
-                .stream
-                .next()
-                .map_err(|error| map_delivery(&device, error))?;
-            if frames.is_empty() {
-                irlume_common::dlog!(
-                    "[capture-stage] first-frame {device}: {}ms after warmup \
-                     (the gated delivery window fills here)",
-                    burst_started.elapsed().as_millis()
-                );
-            }
-            let taken = std::time::Instant::now();
-            let data = match &chosen {
-                b"NV12" => nv12_to_rgb(buf, w, h),
-                b"MJPG" => {
-                    let decoded = mjpg::mjpg_to_rgb(buf, w, h);
-                    finish_mjpg_decode(&device, decoded, &self.stream.control)?
-                }
-                _ => yuyv_to_rgb(buf, w, h),
-            };
-            self.cam
-                .lease
-                .require_endpoint(&device)
-                .map_err(|error| Error::Hardware(error.to_string()))?;
-            let provenance = checked_single_provenance(
-                binding.clone(),
-                format.clone(),
-                facts,
-                sequence,
-                timestamp,
-                taken,
-                contracts::IlluminationProvenance::Unknown,
-                rate_evidence,
-            )?;
-            frames.push(Frame::from_provenance(
-                w,
-                h,
-                Spectrum::Rgb,
-                data,
-                provenance,
-            )?);
-        }
-        Ok(frames)
+        let ae_satisfied = self.ae_warmup_satisfied();
+        let lease = self.cam.lease.clone();
+        capture_rgb_burst_from_stream(
+            &mut self.stream,
+            n,
+            ae_satisfied,
+            &device,
+            chosen,
+            w,
+            h,
+            binding,
+            format,
+            || {
+                lease
+                    .require_endpoint(&device)
+                    .map_err(|error| Error::Hardware(error.to_string()))
+            },
+        )
     }
 
     /// One frame (framing guide, liveness probe).
@@ -8198,6 +8166,123 @@ impl<'a> RgbSession<'a> {
             Self::discard_frame,
         )
     }
+}
+
+/// Discard any remaining RGB AE warm-up frames in the current stream epoch.
+/// Clears any retained probe frames before executing any discard so stale
+/// pre-warmup frames can never be mixed with post-warmup frames.
+fn warm_up_ae_discards<S: ValidatedStream>(
+    stream: &mut TrackedStream<S>,
+    ae_warmup: usize,
+    ae_warmup_baseline: u64,
+    device: &str,
+    mut check_endpoint: impl FnMut() -> irlume_common::Result<()>,
+) -> irlume_common::Result<()> {
+    let observed = stream.sound_observations.saturating_sub(ae_warmup_baseline);
+    let discards = remaining_ae_warmup_discards(ae_warmup, observed);
+    if discards > 0 {
+        stream.clear_retained_probe_frames();
+    }
+    for _ in 0..discards {
+        check_endpoint()?;
+        stream.next_discarded().map_err(|e| map_io(device, e))?; // discard while AE settles
+    }
+    Ok(())
+}
+
+/// Capture `n.max(1)` RGB frames from `stream`, prepending up to `n` retained
+/// post-AE-warmup probe frames when fresh and floor-passing and dequeuing only
+/// the remaining frames fresh through the exact same decoder and provenance
+/// checks.
+#[allow(clippy::too_many_arguments)]
+fn capture_rgb_burst_from_stream<S: ValidatedStream>(
+    stream: &mut TrackedStream<S>,
+    n: usize,
+    ae_warmup_satisfied: bool,
+    device: &str,
+    chosen: [u8; 4],
+    w: u32,
+    h: u32,
+    binding: frame_provenance::FrameBinding,
+    format: frame_provenance::ValidatedFormatIdentity,
+    mut check_endpoint: impl FnMut() -> irlume_common::Result<()>,
+) -> irlume_common::Result<Vec<Frame>> {
+    let count = n.max(1);
+    let mut retained = if ae_warmup_satisfied {
+        let mut frames = stream.take_retained_probe_frames(std::time::Instant::now());
+        // Keep the newest `count` frames so continuity and rate evidence stay
+        // anchored at the live tail of the stream.
+        while frames.len() > count {
+            frames.pop_front();
+        }
+        frames
+    } else {
+        stream.clear_retained_probe_frames();
+        std::collections::VecDeque::new()
+    };
+    let mut frames = Vec::with_capacity(count);
+    let burst_started = std::time::Instant::now();
+    for _ in 0..count {
+        check_endpoint()?;
+        let retained_frame = retained.pop_front();
+        let (buf, facts, sequence, timestamp, taken, rate_evidence) =
+            if let Some(frame) = retained_frame.as_ref() {
+                stream.control.check()?;
+                (
+                    frame.payload.as_slice(),
+                    frame.facts.clone(),
+                    frame.sequence,
+                    frame.timestamp,
+                    frame.observed_at,
+                    frame.rate_evidence,
+                )
+            } else {
+                let (buf, facts, sequence, timestamp, rate_evidence) =
+                    stream.next().map_err(|error| map_delivery(device, error))?;
+                (
+                    buf,
+                    facts,
+                    sequence,
+                    timestamp,
+                    std::time::Instant::now(),
+                    rate_evidence,
+                )
+            };
+        if frames.is_empty() {
+            irlume_common::dlog!(
+                "[capture-stage] first-frame {device}: {}ms after warmup \
+                 (the gated delivery window fills here)",
+                burst_started.elapsed().as_millis()
+            );
+        }
+        let data = match &chosen {
+            b"NV12" => nv12_to_rgb(buf, w, h),
+            b"MJPG" => {
+                let decoded = mjpg::mjpg_to_rgb(buf, w, h);
+                finish_mjpg_decode(device, decoded, &stream.control)?
+            }
+            _ => yuyv_to_rgb(buf, w, h),
+        };
+        check_endpoint()?;
+        let provenance = checked_single_provenance(
+            binding.clone(),
+            format.clone(),
+            facts,
+            sequence,
+            timestamp,
+            taken,
+            contracts::IlluminationProvenance::Unknown,
+            rate_evidence,
+        )?;
+        frames.push(Frame::from_provenance(
+            w,
+            h,
+            Spectrum::Rgb,
+            data,
+            provenance,
+        )?);
+    }
+    Ok(frames)
 }
 
 /// Complete an RGB MJPEG frame decode by checking cooperative cancellation and
@@ -9964,10 +10049,17 @@ impl IrSession<'_> {
         // emitter proof is read against; never the vector index.
         let mut sequences: Vec<u32> = Vec::with_capacity(IR_BURST);
         let mut meta = self.meta.as_mut();
+        let mut retained = stream.take_retained_probe_frames(std::time::Instant::now());
         // A session is reused across captures, so last burst's records are both
-        // useless and unbounded growth if kept.
+        // useless and unbounded growth if kept. When retained post-flush probe
+        // frames are reused, keep their timestamp records and drain newly
+        // arrived metadata instead of clearing `by_timestamp`.
         if let Some(log) = meta.as_mut() {
-            log.begin_burst();
+            if retained.is_empty() {
+                log.begin_burst();
+            } else {
+                log.begin_burst_preserving_retained();
+            }
         }
         // No re-fire mid-burst. The mode is set once before the stream starts,
         // which is the sequence Microsoft documents and tests: set the property,
@@ -9982,14 +10074,35 @@ impl IrSession<'_> {
             lease
                 .require_endpoint(device)
                 .map_err(|error| Error::Hardware(error.to_string()))?;
-            let (buf, bmeta, sequence, timestamp, rate_evidence) =
-                stream.next().map_err(|error| map_delivery(device, error))?;
+            stream.control.check()?;
+            let retained_frame = retained.pop_front();
+            let (buf, bmeta, sequence, timestamp, frame_taken, rate_evidence) =
+                if let Some(frame) = retained_frame.as_ref() {
+                    (
+                        frame.payload.as_slice(),
+                        frame.facts.clone(),
+                        frame.sequence,
+                        frame.timestamp,
+                        frame.observed_at,
+                        frame.rate_evidence,
+                    )
+                } else {
+                    let (buf, bmeta, sequence, timestamp, rate_evidence) =
+                        stream.next().map_err(|error| map_delivery(device, error))?;
+                    (
+                        buf,
+                        bmeta,
+                        sequence,
+                        timestamp,
+                        std::time::Instant::now(),
+                        rate_evidence,
+                    )
+                };
             lease
                 .require_endpoint(device)
                 .map_err(|error| Error::Hardware(error.to_string()))?;
             stamps.push(bmeta.timestamp_micros());
             sequences.push(sequence.raw());
-            let frame_taken = std::time::Instant::now();
             taken.push(frame_taken);
             dequeue_evidence.push((bmeta, sequence, timestamp, frame_taken, rate_evidence));
             // Drain every iteration, not once at the end. The metadata ring is
@@ -10017,22 +10130,26 @@ impl IrSession<'_> {
             // the clip ceiling and the camera's flags; the newest frame's
             // record can lag one drain, which at worst delays the exit by
             // one frame (the tail's authoritative drain still makes the
-            // final selection).
+            // final selection). Only evaluate once all retained frames have
+            // been consumed so the aggregate tail carries the floor-verified
+            // rate evidence.
             if let Some(w) = format_white_level {
-                let flags_now: Vec<Option<ir_metadata::Illumination>> = match meta.as_mut() {
-                    Some(log) => stamps.iter().map(|&t| log.illumination_at(t)).collect(),
-                    None => vec![None; stamps.len()],
-                };
-                let clipped_now: Vec<f64> = frames
-                    .iter()
-                    .map(|f| ir_probe::saturated_fraction(f, w))
-                    .collect();
-                if burst_plateau_guard(&means, &flags_now, Some(&clipped_now)) {
-                    irlume_common::dlog!(
-                        "[ir-burst] plateau after {} frames (cap {IR_BURST}); the gate frame is decided",
-                        frames.len()
-                    );
-                    break;
+                if retained.is_empty() {
+                    let flags_now: Vec<Option<ir_metadata::Illumination>> = match meta.as_mut() {
+                        Some(log) => stamps.iter().map(|&t| log.illumination_at(t)).collect(),
+                        None => vec![None; stamps.len()],
+                    };
+                    let clipped_now: Vec<f64> = frames
+                        .iter()
+                        .map(|f| ir_probe::saturated_fraction(f, w))
+                        .collect();
+                    if burst_plateau_guard(&means, &flags_now, Some(&clipped_now)) {
+                        irlume_common::dlog!(
+                            "[ir-burst] plateau after {} frames (cap {IR_BURST}); the gate frame is decided",
+                            frames.len()
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -10650,12 +10767,22 @@ pub fn establish_pair_rate(
 /// # Panics
 ///
 /// Propagates a panic from either callback after joining the companion worker.
+/// Keep RGB and IR in lockstep when RGB still owes AE warm-up discards (for
+/// example BRIO after parallel startup): clear retained IR probe frames so the
+/// IR burst captures freshly alongside RGB's remaining warm-up frames.
+fn enforce_pair_retention_skew_guard<I>(rgb_ae_warmup_satisfied: bool, ir: &mut TrackedStream<I>) {
+    if !rgb_ae_warmup_satisfied {
+        ir.clear_retained_probe_frames();
+    }
+}
+
 pub fn capture_pair_with<R: Send, I: Send>(
     rgb: &mut RgbSession<'_>,
     ir: &mut IrSession<'_>,
     capture_rgb: impl FnOnce(&mut RgbSession<'_>) -> irlume_common::Result<R>,
     capture_ir: impl FnOnce(&mut IrSession<'_>) -> irlume_common::Result<I> + Send,
 ) -> (irlume_common::Result<R>, irlume_common::Result<I>) {
+    enforce_pair_retention_skew_guard(rgb.ae_warmup_satisfied(), &mut ir.stream);
     let completed = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let ir_thread = scope.spawn(hostfs::inherit(|| {
@@ -16466,6 +16593,9 @@ mod tests {
         let (burst, _) = burst
             .split_once("\n        }\n")
             .expect("the burst loop ends at column 8");
+        let retained_pop = burst
+            .find("retained.pop_front()")
+            .expect("the burst checks retained frames inside its body");
         let dequeued = burst
             .find("stream.next()")
             .expect("the burst dequeues in its body");
@@ -16478,13 +16608,14 @@ mod tests {
             .find("\n            let data = dec.decode(buf, w, h);\n")
             .expect("every frame is decoded directly in the loop body");
         assert!(
-            dequeued < observed && observed < decoded,
-            "the observation sits between the dequeue and the decode"
+            retained_pop < observed && dequeued < observed && observed < decoded,
+            "the observation sits between both frame sources and the decode"
         );
         for skip in ["continue", "break", "return", ".filter("] {
             assert!(
-                !source_code_lines(&burst[dequeued..decoded]).any(|line| line.contains(skip)),
-                "{skip} between the dequeue and the decode could pass a frame by the latch"
+                !source_code_lines(&burst[retained_pop.min(dequeued)..decoded])
+                    .any(|line| line.contains(skip)),
+                "{skip} between frame acquisition and decode could pass a frame by the latch"
             );
         }
     }

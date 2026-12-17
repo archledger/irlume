@@ -1389,6 +1389,15 @@ impl IlluminationLog {
             lifecycle: None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_records(
+        records: impl IntoIterator<Item = (i64, ParsedFrameMetadata)>,
+    ) -> Self {
+        let mut log = Self::from_fd(-1, "test-metadata-records");
+        log.by_timestamp.extend(records);
+        log
+    }
 }
 
 impl Drop for IlluminationLog {
